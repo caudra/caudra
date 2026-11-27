@@ -450,13 +450,13 @@ test.each<[string, (store: AppStore) => void, string]>([
   act(() => store.getState().patchControls(SESSION, { features: SUMMARIZING }))
   open(store)
   const panel = input.closest<HTMLElement>("aside")!
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
 
   type(panel, "/summarize")
   act(() => button(panel, ASK)!.click())
 
   expect(ask).not.toHaveBeenCalled()
-  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: refusal }])
+  expect(shown()).toMatchObject([{ type: "error", title: refusal }])
   expect(input.value).toBe("/summarize")
 })
 
@@ -484,14 +484,14 @@ test("a suggestion fills the waiting form, unsubmitted, and returns to it", () =
   openedAbout(store, false, QUESTIONS, SUMMARIZING)
   summarized(store, "question", SUGGESTED)
   const container = render(store)
-  const before = toast.getHistory().length
+  const shown = toastsFromNow()
 
   act(() => button(container, RESULT_ACTIONS.question)!.click())
 
   expect(store.getState().askDrafts[SESSION]?.[String(WAITING.requestId)]?.answers).toEqual([{ picked: ["eu"], typed: "" }])
   expect(store.getState().sessions[SESSION]?.asks).toEqual([WAITING])
   expect(store.getState().btwOpen).toBeNull()
-  expect(toast.getHistory().slice(before)).toMatchObject([{ title: filledAnswers(1) }])
+  expect(shown()).toMatchObject([{ title: filledAnswers(1) }])
 })
 
 test("an answer that did not fit the form offers no Apply and says to copy it", () => {
