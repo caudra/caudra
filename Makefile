@@ -36,7 +36,7 @@ JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 ANDROID_TARGET := aarch64-linux-android
 ANDROID_FORBIDDEN := aws-lc-sys|aws-lc-rs|crossterm|image|hyper
 
-.PHONY: help hooks js-guest incremental-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -47,7 +47,7 @@ help:
 		'  make install-fast   Install using the release-fast profile' \
 		'  make hooks          Install the repository git hooks for every worktree' \
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
-		'  make incremental-sweep  Trim incremental caches to INCREMENTAL_CACHE_SIZE (default 25G)' \
+		'  make target-sweep   Trim build units and incremental caches to TARGET_CACHE_SIZE (default 40G)' \
 		'  make jobserver-status  Show the free tokens of the build jobserver every checkout shares' \
 		'  make jobserver-reset   Restart the shared build jobserver with BUILD_JOBS tokens' \
 		'  make check          Type-check workspace tests' \
@@ -106,8 +106,8 @@ hooks:
 js-guest:
 	$(PYTHON) scripts/build-js-guest.py
 
-incremental-sweep:
-	$(PYTHON) scripts/sweep-incremental.py
+target-sweep:
+	$(PYTHON) scripts/sweep-target.py
 
 jobserver-status:
 	$(PYTHON) scripts/host-jobserver.py status
@@ -115,47 +115,47 @@ jobserver-status:
 jobserver-reset:
 	$(PYTHON) scripts/host-jobserver.py reset
 
-install: js-guest incremental-sweep
+install: js-guest target-sweep
 	$(CARGO) install --locked --path . --force $(WEB_UI_FEATURES)
 
-install-fast: js-guest incremental-sweep
+install-fast: js-guest target-sweep
 	$(CARGO) install --locked --path . --force --profile release-fast $(WEB_UI_FEATURES)
 
-build: js-guest incremental-sweep
+build: js-guest target-sweep
 	$(CARGO) build $(WEB_UI_FEATURES) $(ARGS)
 
-check: js-guest incremental-sweep
+check: js-guest target-sweep
 	$(CARGO) check --workspace --tests $(WEB_UI_FEATURES) $(ARGS)
 
-run: js-guest incremental-sweep
+run: js-guest target-sweep
 	$(CARGO) run --package caudra $(WEB_UI_FEATURES) $(ARGS)
 
 test: export CARGO := $(CARGO)
-test: js-guest incremental-sweep
+test: js-guest target-sweep
 	$(CARGO) nextest run --workspace --no-run $(WEB_UI_FEATURES) $(ARGS)
 	$(PYTHON) scripts/changed-tests.py $(WEB_UI_FEATURES) $(ARGS)
 
-test-all: js-guest incremental-sweep
+test-all: js-guest target-sweep
 	$(CARGO) nextest run --workspace $(WEB_UI_FEATURES) $(ARGS)
 
-test-ui-hosts: js-guest incremental-sweep
+test-ui-hosts: js-guest target-sweep
 	CAUDRA_UI_TEST_HOST=slots $(CARGO) nextest run -p caudra-ui $(ARGS)
 	CAUDRA_UI_TEST_HOST=native $(CARGO) nextest run -p caudra-ui $(ARGS)
 
 test-mcp-servers: export CARGO := $(CARGO)
-test-mcp-servers: js-guest incremental-sweep
+test-mcp-servers: js-guest target-sweep
 	$(PYTHON) scripts/mcp-servers.py test $(ARGS)
 
 lint: export CARGO := $(CARGO)
-lint: js-guest incremental-sweep
+lint: js-guest target-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
 	$(PYTHON) scripts/changed-lint.py $(WEB_UI_FEATURES)
 
-lint-all: js-guest incremental-sweep
+lint-all: js-guest target-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
 	$(CARGO) clippy --all --tests $(WEB_UI_FEATURES) -- -D warnings
 
-lint-fix: js-guest incremental-sweep
+lint-fix: js-guest target-sweep
 	$(CARGO) clippy --all --tests --fix $(WEB_UI_FEATURES)
 
 fmt-check:
@@ -176,7 +176,7 @@ pylint:
 
 distribution-tests:
 	$(PYTHON) scripts/test-ci-runners.py
-	$(PYTHON) scripts/test-sweep-incremental.py
+	$(PYTHON) scripts/test-sweep-target.py
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
 	$(PYTHON) scripts/test-nextest.py
@@ -201,17 +201,17 @@ formats-check:
 features-lint:
 	$(PYTHON) scripts/feature-parity.py
 
-standalone-check: incremental-sweep
+standalone-check: target-sweep
 	$(CARGO) check -p caudra-h3 --lib --tests
 	$(CARGO) check -p caudra-mobile-transport --lib --tests
 	$(CARGO) check -p caudra-mobile-transport --features bindgen --bin uniffi-bindgen
 	$(CARGO) tree -p caudra-mobile-transport --target $(ANDROID_TARGET) -e normal,build --prefix none \
 		| { ! grep -E '^($(ANDROID_FORBIDDEN)) '; }
 
-gen-docs: js-guest incremental-sweep
+gen-docs: js-guest target-sweep
 	$(CARGO) run -p caudra-docgen
 
-gen-docs-check: js-guest incremental-sweep
+gen-docs-check: js-guest target-sweep
 	$(CARGO) run -p caudra-docgen -- --check
 
 sync-pstack:
@@ -223,19 +223,19 @@ sync-mattpocock:
 sync-emil:
 	$(PYTHON) scripts/sync-skillpack.py emil $(ARGS)
 
-workcell-build: js-guest incremental-sweep
+workcell-build: js-guest target-sweep
 	$(CARGO) build $(if $(filter --locked,$(ARGS)),,--locked) --package workcell-mcp $(ARGS)
 
-workcell-run: js-guest incremental-sweep
+workcell-run: js-guest target-sweep
 	$(CARGO) run --locked --package workcell-mcp -- $(ARGS)
 
-workcell-release: js-guest incremental-sweep
+workcell-release: js-guest target-sweep
 	$(CARGO) build --locked --release --package workcell-mcp
 
-workcell-check-native: js-guest incremental-sweep
+workcell-check-native: js-guest target-sweep
 	$(MAKE) -C workcell check-native
 
-workcell-doc-test: js-guest incremental-sweep
+workcell-doc-test: js-guest target-sweep
 	$(CARGO) test --locked --doc --package 'workcell*'
 
 machete:
@@ -291,7 +291,7 @@ mobile-check:
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run scripts/check-shared-deps.ts && $(BUN) run typecheck && $(BUN) test && $(BUN) run test:components
 
 # UniFFI reads the interface from a host build of the library, as the Android one is stripped.
-mobile-transport-bindgen: incremental-sweep
+mobile-transport-bindgen: target-sweep
 	$(CARGO) build -p $(MOBILE_TRANSPORT) --features bindgen --lib --bin uniffi-bindgen
 
 mobile-transport-kotlin: mobile-transport-bindgen

@@ -468,7 +468,7 @@ strip = "none"
 # sets CARGO_PROFILE_DEV_DEBUG=2. Unpacked split debuginfo leaves those tables in the object
 # files instead of copying them into every multi-hundred-MiB test binary at link time.
 # Incremental compilation only applies to workspace crates, so dependencies still go through
-# sccache; `scripts/sweep-incremental.py` bounds its cache on disk.
+# sccache; `scripts/sweep-target.py` bounds the target directory on disk.
 #
 # `lto` stays at its default. With `lto = "off"`, Cargo hashes a crate that build scripts share
 # with runtime code differently depending on which packages a command selects, so switching
