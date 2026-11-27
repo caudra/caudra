@@ -248,6 +248,14 @@ pub(crate) enum BtwResult {
 }
 
 impl BtwResult {
+    fn origin(&self) -> BtwOrigin {
+        match self {
+            Self::Message(_) => BtwOrigin::Chat,
+            Self::Plan(_) => BtwOrigin::Plan,
+            Self::Suggestion(_) => BtwOrigin::Question,
+        }
+    }
+
     fn control(&self) -> &'static Control {
         match self {
             Self::Message(_) => &USE_IN_CHAT_CONTROL,
@@ -444,15 +452,26 @@ impl SideTranscript {
         self.footer_hits.reset();
     }
 
+    pub fn origin(&self) -> BtwOrigin {
+        self.origin
+    }
+
+    /// A summary written for another origin goes with the change.
     pub fn set_origin(&mut self, origin: BtwOrigin) {
+        if origin != self.origin {
+            self.result = None;
+        }
         self.origin = origin;
         self.footer_hits.reset();
     }
 
-    /// Offers `result` until it is used or the next run starts.
+    /// Offers `result` until it is used or the next run starts, if it is for
+    /// where the window was opened now.
     pub fn offer(&mut self, result: BtwResult) {
-        self.result = Some(result);
-        self.footer_hits.reset();
+        if result.origin() == self.origin {
+            self.result = Some(result);
+            self.footer_hits.reset();
+        }
     }
 
     #[cfg(test)]
@@ -517,11 +536,13 @@ impl SideTranscript {
         &self.header
     }
 
-    /// Starts the status row's clock for a run the owner just started.
+    /// Starts the status row's clock for a run the owner just started. The
+    /// footer's controls change with it, so a press held over one is let go.
     pub fn begin_run(&mut self) {
         self.started = Some(Instant::now());
         self.spend = RunSpend::default();
         self.result = None;
+        self.footer_hits.reset();
     }
 
     /// Counts one request of the live run towards the line under its answer.
@@ -534,6 +555,7 @@ impl SideTranscript {
         let Some(started) = self.started.take() else {
             return;
         };
+        self.footer_hits.reset();
         self.chat.flush();
         let summary = self.spend.summary(live_elapsed(started));
         self.push_notice(summary);
@@ -1405,6 +1427,25 @@ mod tests {
         assert!(side.is_open());
     }
 
+    #[test]
+    fn a_press_on_stop_never_lands_on_what_replaces_it() {
+        let mut side = answered(SideFooter::FollowUp);
+        type_text(&mut side, LATER);
+        side.begin_run();
+        draw(&mut side, WIDE);
+        let stop = side.footer_hit(0).as_position();
+        mouse(&mut side, MouseEventKind::Down(MouseButton::Left), stop);
+
+        side.finish_run();
+        draw(&mut side, WIDE);
+
+        assert_eq!(
+            mouse(&mut side, MouseEventKind::Up(MouseButton::Left), stop),
+            SideAction::Consumed
+        );
+        assert_eq!(side.input_text(), LATER);
+    }
+
     #[test_case(BtwOrigin::Chat, SUMMARIZE_HINT ; "chat_summarizes")]
     #[test_case(BtwOrigin::Question, SUGGEST_HINT ; "question_suggests")]
     #[test_case(BtwOrigin::Plan, REFINE_HINT ; "plan_refines")]
@@ -1446,6 +1487,7 @@ mod tests {
     #[test_case(BtwResult::Suggestion(Suggestion { answers: Vec::new(), why: None }), APPLY_HINT ; "suggestion")]
     fn an_offered_summary_is_used_once(result: BtwResult, hint: &str) {
         let mut side = answered(SideFooter::FollowUp);
+        side.set_origin(result.origin());
         side.offer(result.clone());
         let screen = buffer_text(&draw(&mut side, NARROW));
         assert!(screen.contains(hint.trim()), "{NOT_DRAWN}: {screen}");
@@ -1460,6 +1502,22 @@ mod tests {
             side.handle_key(key::BTW_USE.to_key_event()),
             SideAction::Use(_)
         ));
+    }
+
+    #[test]
+    fn a_summary_for_another_origin_is_not_offered() {
+        let mut side = answered(SideFooter::FollowUp);
+        side.set_origin(BtwOrigin::Plan);
+        side.offer(BtwResult::Message(ANSWER.into()));
+        assert_eq!(side.result(), None);
+    }
+
+    #[test]
+    fn changing_origin_withdraws_an_offered_summary() {
+        let mut side = answered(SideFooter::FollowUp);
+        side.offer(BtwResult::Message(ANSWER.into()));
+        side.set_origin(BtwOrigin::Plan);
+        assert_eq!(side.result(), None);
     }
 
     #[test]

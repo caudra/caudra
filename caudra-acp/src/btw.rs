@@ -56,8 +56,12 @@ pub(crate) const SUGGEST_ASKS_NOTHING: &str =
     "a suggestion asks no question: send `suggest` without `question` or `catchUp`";
 pub(crate) const SUGGEST_WITHOUT_FORM: &str =
     "a suggestion needs the form: send `clarify` with its `questions` beside `suggest`";
-pub(crate) const QUESTIONS_TOO_LARGE: &str = "the side question's form questions are over 64 KiB";
+pub(crate) const QUESTIONS_TOO_LARGE: &str =
+    "the side question's form has over 64 questions, 64 options to one, or 64 KiB of labels";
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
+/// Each question, and each option, grows the schema a suggestion's prompt carries.
+const MAX_FORM_QUESTIONS: usize = 64;
+const MAX_QUESTION_OPTIONS: usize = 64;
 /// The `type` of a `_caudra/btw/update` that carries one of the run's `session/update`s.
 const SESSION_STEP: &str = "session";
 const EVENT_STEP: &str = "event";
@@ -283,7 +287,13 @@ fn form_checked(clarify: &Clarify) -> Result<(), AcpError> {
         Err(invalid_params(CONTEXT_EMPTY))
     } else if clarify.context.len() > MAX_QUESTION_BYTES {
         Err(invalid_params(CONTEXT_TOO_LARGE))
-    } else if label_bytes > MAX_QUESTION_BYTES {
+    } else if label_bytes > MAX_QUESTION_BYTES
+        || clarify.questions.len() > MAX_FORM_QUESTIONS
+        || clarify
+            .questions
+            .iter()
+            .any(|question| question.labels.len() > MAX_QUESTION_OPTIONS)
+    {
         Err(invalid_params(QUESTIONS_TOO_LARGE))
     } else {
         Ok(())
@@ -802,6 +812,8 @@ mod tests {
     #[test_case(json!({"suggest": true, "clarify": {"context": FORM}}), SUGGEST_WITHOUT_FORM ; "suggestion_without_questions")]
     #[test_case(json!({"suggest": true, "question": QUESTION, "clarify": {"context": FORM, "questions": questions()}}), SUGGEST_ASKS_NOTHING ; "suggestion_with_a_question")]
     #[test_case(json!({"suggest": true, "clarify": {"context": FORM, "questions": [{"labels": ["x".repeat(MAX_QUESTION_BYTES + 1)]}]}}), QUESTIONS_TOO_LARGE ; "suggestion_with_oversized_labels")]
+    #[test_case(json!({"suggest": true, "clarify": {"context": FORM, "questions": vec![json!({}); MAX_FORM_QUESTIONS + 1]}}), QUESTIONS_TOO_LARGE ; "suggestion_with_too_many_questions")]
+    #[test_case(json!({"suggest": true, "clarify": {"context": FORM, "questions": [{"labels": vec![""; MAX_QUESTION_OPTIONS + 1]}]}}), QUESTIONS_TOO_LARGE ; "suggestion_with_too_many_options")]
     fn a_question_the_server_cannot_put_is_refused(params: Value, reason: &str) {
         assert_eq!(ask(params)["error"]["data"], json!(reason));
     }

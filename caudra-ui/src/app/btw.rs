@@ -613,6 +613,9 @@ impl App {
             }
             Err(error) => self.status_bar.flash(error),
         }
+        if let Some(window) = self.btw.window_mut() {
+            window.set_origin(BtwOrigin::Chat);
+        }
         let _ = self.refresh_btw_header();
     }
 
@@ -846,11 +849,13 @@ impl App {
             ASIDE_CATCHUP => {
                 let (header, text) = catch_up_question(command.args.trim());
                 let question = aside_question(&submission, text);
+                let origin = self.btw.window().map(SideTranscript::origin);
                 self.open_btw(
                     self.active_subagent_id().map(str::to_owned),
                     header,
                     question,
                     Purpose::CatchUp,
+                    origin.unwrap_or_default(),
                     Some(unsent),
                 );
             }
@@ -1027,11 +1032,13 @@ impl App {
         }
         self.forget_btw_thread(cleared);
         self.close_btw_dropdowns();
+        let origin = self.btw.window().map(SideTranscript::origin);
         if let Some(side) = self.btw.side.take() {
             self.unmark_btw_cutoff(side.task.as_deref());
         }
         self.btw.parked.remove(&task);
-        let window = self.btw_window(TITLE, SideFooter::Ask);
+        let mut window = self.btw_window(TITLE, SideFooter::Ask);
+        window.set_origin(origin.unwrap_or_default());
         self.btw.side = Some(SideQuestion::new(task, window));
         let _ = self.refresh_btw_header();
     }
@@ -1074,7 +1081,6 @@ impl App {
             },
         };
         side.window.open();
-        side.window.set_origin(BtwOrigin::Chat);
         if side.thread.is_some() && !current {
             side.note_moved_on();
         }
@@ -1243,7 +1249,14 @@ impl App {
             ..InputDraft::default()
         };
         let unsent = InputState::new(draft, Vec::new());
-        self.open_btw(task, question, asked, Purpose::Question, Some(unsent));
+        self.open_btw(
+            task,
+            question,
+            asked,
+            Purpose::Question,
+            BtwOrigin::Chat,
+            Some(unsent),
+        );
     }
 
     /// A `/btw` with a canned question, headed by a short label rather than
@@ -1255,19 +1268,22 @@ impl App {
             header,
             AsideQuestion::text(question),
             Purpose::CatchUp,
+            BtwOrigin::Chat,
             None,
         );
     }
 
     /// Asks `question` in the thread the target conversation kept, or in a
-    /// new one, for `purpose`. When it was not asked, the reason is flashed
-    /// and `unsent` goes back in the window.
+    /// new one, for `purpose`, in a window whose summaries are for `origin`.
+    /// When it was not asked, the reason is flashed and `unsent` goes back in
+    /// the window.
     fn open_btw(
         &mut self,
         task: Option<String>,
         header: String,
         question: AsideQuestion,
         purpose: Purpose,
+        origin: BtwOrigin,
         unsent: Option<InputState>,
     ) {
         let kept = Unasked {
@@ -1289,6 +1305,9 @@ impl App {
         if !resumed {
             let window = self.btw_window(TITLE, SideFooter::FollowUp);
             self.btw.side = Some(SideQuestion::new(task, window));
+        }
+        if let Some(window) = self.btw.window_mut() {
+            window.set_origin(origin);
         }
         let unasked = Unasked {
             fresh_window: !resumed,
@@ -1567,10 +1586,14 @@ impl App {
                 (Some(Purpose::Summary(BtwOrigin::Question)), _, None) => {
                     self.status_bar.flash(NO_SUGGESTION.into());
                 }
-                (Some(Purpose::Summary(BtwOrigin::Chat)), Some(answer), _) => {
+                (Some(Purpose::Summary(BtwOrigin::Chat)), Some(answer), _)
+                    if !answer.trim().is_empty() =>
+                {
                     side.window.offer(BtwResult::Message(answer));
                 }
-                (Some(Purpose::Summary(BtwOrigin::Plan)), Some(answer), _) => {
+                (Some(Purpose::Summary(BtwOrigin::Plan)), Some(answer), _)
+                    if !answer.trim().is_empty() =>
+                {
                     side.window.offer(BtwResult::Plan(answer));
                 }
                 _ => {}

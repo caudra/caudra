@@ -507,9 +507,10 @@ impl QuestionForm {
     }
 
     /// What a suggestion may answer, question by question. `None` for a form
-    /// it cannot fill: a secret, or a consent with no questions.
+    /// it cannot fill: a secret, a consent with no questions, or a server's
+    /// form, which takes no words of the user's own where it lists choices.
     pub(crate) fn suggest_form(&self) -> Option<SuggestForm> {
-        if self.questions.is_empty() || self.is_secret() {
+        if self.questions.is_empty() || self.is_secret() || self.source.is_some() {
             return None;
         }
         let questions = self
@@ -530,12 +531,11 @@ impl QuestionForm {
 
     /// Fills the answers `suggestion` gives, as the user could have picked
     /// them: a single answer replaces the pick, a multiple one adds to it,
-    /// and a typed answer, or words of the user's own where the form takes
-    /// them, fill the answer box. Nothing advances or submits. How many
-    /// questions changed.
+    /// and a typed answer, or words of the user's own, fill the answer box.
+    /// Nothing submits: a reviewed form shows its review, and a single
+    /// question waits on the answer it now holds. How many questions changed.
     pub(crate) fn apply_suggestion(&mut self, suggestion: &Suggestion) -> usize {
         self.keep_draft();
-        let offers_custom = self.offers_custom();
         let mut filled = 0;
         for answer in &suggestion.answers {
             let Some(index) = answer.question.checked_sub(1) else {
@@ -551,7 +551,7 @@ impl QuestionForm {
                 .custom
                 .as_deref()
                 .map(str::trim)
-                .filter(|custom| !custom.is_empty() && (typed || offers_custom))
+                .filter(|custom| !custom.is_empty())
                 .map(str::to_owned);
             let picks = answer.pick.iter().filter(|label| offered(label)).cloned();
             let mut next: Vec<String> = match question.multiple && !typed {
@@ -576,11 +576,30 @@ impl QuestionForm {
         }
         if filled > 0 {
             self.touched = true;
-            if self.mode != Mode::Confirming {
-                self.enter(self.tab);
+            match self.has_review() {
+                true => {
+                    self.error = None;
+                    self.mode = Mode::Confirming;
+                }
+                false => self.focus_answer(),
             }
         }
         filled
+    }
+
+    /// Opens the question shown on the answer it holds, so the next Enter
+    /// takes that answer rather than the first row.
+    fn focus_answer(&mut self) {
+        self.enter(self.tab);
+        let Some(answer) = self.answers[self.tab].first() else {
+            return;
+        };
+        let offered = self
+            .question()
+            .options
+            .iter()
+            .position(|option| &option.label == answer);
+        self.cursor = offered.unwrap_or_else(|| self.custom_row());
     }
 
     fn described(&self, shown: impl Fn(usize) -> bool) -> String {
@@ -2029,6 +2048,8 @@ mod tests {
     const NO: &str = "No";
     const NO_DESC: &str = "negative";
     const TYPED: &str = "something else";
+    const SUGGESTED: &str = "only on Fridays";
+    const UNOFFERED: &str = "Maybe";
 
     fn question(header: &str, multiple: bool) -> AskedQuestion {
         AskedQuestion {
@@ -4459,9 +4480,6 @@ mod tests {
         ));
     }
 
-    const SUGGESTED: &str = "only on Fridays";
-    const UNOFFERED: &str = "Maybe";
-
     fn suggested(question: usize, pick: &[&str], custom: Option<&str>) -> Suggestion {
         Suggestion {
             answers: vec![SuggestedAnswer {
@@ -4517,12 +4535,31 @@ mod tests {
     }
 
     #[test]
-    fn a_server_form_takes_no_words_of_its_own() {
-        let mut form = asked_by_server(vec![question(HEADER, false)]);
+    fn a_server_form_cannot_be_suggested() {
         assert_eq!(
-            form.apply_suggestion(&suggested(1, &[], Some(SUGGESTED))),
-            0
+            asked_by_server(vec![question(HEADER, false)]).suggest_form(),
+            None
         );
+    }
+
+    #[test]
+    fn enter_after_a_suggestion_takes_the_suggested_answer() {
+        let mut form = opened(vec![question(HEADER, false)]);
+        form.apply_suggestion(&suggested(1, &[NO], None));
+
+        let action = press(&mut form, KeyCode::Enter);
+
+        assert!(
+            matches!(&action, QuestionFormAction::Submit(picks) if picks == &[vec![NO.to_owned()]]),
+            "Enter must submit the suggested answer"
+        );
+    }
+
+    #[test]
+    fn a_suggestion_on_a_reviewed_form_shows_the_review() {
+        let mut form = opened(vec![question(HEADER, false), question(HEADER, true)]);
+        form.apply_suggestion(&suggested(2, &[YES], None));
+        assert_eq!(form.mode, Mode::Confirming);
     }
 
     #[test]

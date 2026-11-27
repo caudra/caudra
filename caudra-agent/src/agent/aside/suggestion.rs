@@ -3,6 +3,8 @@
 //! reading of the reply. The schema rides in the question, so the side
 //! question's tools, and the conversation's cached prefix, stay as they are.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -23,6 +25,10 @@ const FENCE: &str = "```";
 const JSON_FENCE_LANGUAGE: &str = "json";
 const NO_JSON: &str = "the reply holds no JSON";
 const MAX_SCHEMA_ERRORS: usize = 8;
+/// A typed answer holds more than whitespace.
+const NONBLANK: &str = "\\S";
+const REPEATED_PREFIX: &str = "question ";
+const REPEATED_SUFFIX: &str = " is answered more than once; answer each question at most once";
 
 /// What the form asks, question by question, numbered from 1 as its
 /// clarification context numbers them.
@@ -68,7 +74,7 @@ impl SuggestQuestion {
                 "type": "object",
                 "properties": {
                     "question": { "const": number },
-                    "custom": { "type": "string", "minLength": 1 },
+                    "custom": { "type": "string", "pattern": NONBLANK },
                 },
                 "required": ["question", "custom"],
                 "additionalProperties": false,
@@ -92,7 +98,7 @@ impl SuggestQuestion {
             "required": ["question"],
             "anyOf": [
                 { "required": ["pick"], "properties": { "pick": { "minItems": 1 } } },
-                { "required": ["custom"], "properties": { "custom": { "type": "string", "minLength": 1 } } },
+                { "required": ["custom"], "properties": { "custom": { "type": "string", "pattern": NONBLANK } } },
             ],
             "additionalProperties": false,
         })
@@ -140,7 +146,19 @@ impl SuggestForm {
         if !errors.is_empty() {
             return Err(errors);
         }
-        serde_json::from_value(value).map_err(|error| vec![error.to_string()])
+        let suggestion: Suggestion =
+            serde_json::from_value(value).map_err(|error| vec![error.to_string()])?;
+        let mut seen = HashSet::new();
+        let repeated: Vec<String> = suggestion
+            .answers
+            .iter()
+            .filter(|answer| !seen.insert(answer.question))
+            .map(|answer| format!("{REPEATED_PREFIX}{}{REPEATED_SUFFIX}", answer.question))
+            .collect();
+        match repeated.is_empty() {
+            true => Ok(suggestion),
+            false => Err(repeated),
+        }
     }
 }
 
@@ -226,9 +244,23 @@ mod tests {
     #[test_case(json!({ "answers": [{ "question": 4, "custom": CUSTOM }] }) ; "no_such_question")]
     #[test_case(json!({ "answers": [{ "question": 1 }] }) ; "neither_pick_nor_custom")]
     #[test_case(json!({ "answers": [], "extra": true }) ; "unknown_field")]
+    #[test_case(json!({ "answers": [{ "question": 3, "custom": "  " }] }) ; "a_blank_typed_answer")]
+    #[test_case(json!({ "answers": [{ "question": 1, "custom": " " }] }) ; "blank_words_instead_of_a_pick")]
     fn a_reply_off_the_schema_is_refused(reply: Value) {
         let errors = form().read(&fenced(&reply)).unwrap_err();
         assert!(!errors.is_empty());
+    }
+
+    #[test]
+    fn a_question_answered_twice_is_refused() {
+        let reply = json!({
+            "answers": [
+                { "question": 1, "pick": [DATABASE] },
+                { "question": 1, "pick": [OTHER_DATABASE] },
+            ],
+        });
+        let errors = form().read(&fenced(&reply)).unwrap_err();
+        assert_eq!(errors, [format!("{REPEATED_PREFIX}1{REPEATED_SUFFIX}")]);
     }
 
     #[test_case("no json here" ; "prose")]

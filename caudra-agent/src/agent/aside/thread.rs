@@ -188,10 +188,12 @@ impl AsideThread {
     }
 
     /// A suggestion reads the whole form whatever the thread saw before, so
-    /// the numbers its reply answers by are the ones `context` shows.
+    /// the numbers its reply answers by are the ones `context` shows. The
+    /// next clarification states the form and its reminder again, since the
+    /// last instruction the model read asked for answers, not explanations.
     pub fn ask_suggestion(&mut self, mut question: AsideQuestion, context: String) {
         question.text = format!("{SUGGESTION_REMINDER}\n\n{context}\n\n{}", question.text);
-        self.clarification_context = Some(context);
+        self.clarification_context = None;
         self.ask(question);
     }
 
@@ -401,6 +403,19 @@ mod tests {
         } else {
             assert_eq!(follow_up, FOLLOW_UP);
         }
+    }
+
+    #[test]
+    fn a_clarification_after_a_suggestion_restates_the_reminder() {
+        let mut thread = thread();
+        thread.ask_suggestion(AsideQuestion::text(Q), CLARIFY_STORAGE.into());
+        settle_answered(&mut thread);
+
+        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), CLARIFY_STORAGE.into());
+
+        let follow_up = thread.question();
+        assert!(follow_up.contains(CLARIFICATION_REMINDER));
+        assert!(follow_up.contains(CLARIFY_STORAGE));
     }
 
     #[test_case(false ; "interrupted")]

@@ -168,7 +168,7 @@ A `question` that starts with the name of a [custom command](#slash-commands), s
 {"answers": [{"question": 1, "pick": ["eu"]}], "why": "The deploy already runs in eu."}
 ```
 
-In each answer, `question` is the question's number, counting from 1. `pick` holds offered labels, and `custom` holds a typed answer. `why` is optional. A reply that never matches ends `answered` without `suggestion`, and its `answer` text is still there to show or copy. Send `suggest` with an empty `question` and without `catchUp`. `suggest` without `clarify.questions`, or with labels over 64 KiB in total, fails with `invalid_params`. Sessions list `btw/suggest` wherever they list `btw/clarify`.
+In each answer, `question` is the question's number, counting from 1. `pick` holds offered labels, and `custom` holds a typed answer. `why` is optional. A reply that never matches ends `answered` without `suggestion`, and its `answer` text is still there to show or copy. Send `suggest` with an empty `question` and without `catchUp`. `suggest` without `clarify.questions` fails with `invalid_params`, and so does a form with over 64 questions, over 64 options to one question, or over 64 KiB of labels. Sessions list `btw/suggest` wherever they list `btw/clarify`.
 
 ### Token estimates (experimental)
 
