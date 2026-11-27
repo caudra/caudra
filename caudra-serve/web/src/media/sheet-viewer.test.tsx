@@ -949,9 +949,9 @@ test("a version of the workbook that stopped its engine opens next time to a not
   expect([status(), heldNotice(), shownEngine.started]).toEqual([SAVED, null, starts + 1])
 })
 
-test("on a page whose storage takes no writes, Open anyway opens the version that stopped its engine, and the view says it goes without its note until storage takes one", async () => {
-  const disk = new Disk()
-  await trappedAndClosed(disk)
+/** Has the page's storage refuse every write, as a full one does, until the function this answers
+ * runs or the test ends. */
+function fillStorage(): () => void {
   const own = Object.getOwnPropertyDescriptor(window, "localStorage")!
   const full = new Proxy(localStorage, {
     get: (target, property) => {
@@ -964,7 +964,15 @@ test("on a page whose storage takes no writes, Open anyway opens the version tha
     },
   })
   Object.defineProperty(window, "localStorage", { configurable: true, get: () => full })
-  spies.push({ mockRestore: () => Object.defineProperty(window, "localStorage", own) })
+  const restore = () => Object.defineProperty(window, "localStorage", own)
+  spies.push({ mockRestore: restore })
+  return restore
+}
+
+test("on a page whose storage takes no writes, Open anyway opens the version that stopped its engine, and the view says it goes without its note until storage takes one", async () => {
+  const disk = new Disk()
+  await trappedAndClosed(disk)
+  const restore = fillStorage()
 
   const show = mountLive(disk.hash())
   await settled(() => heldNotice() !== null)
@@ -976,11 +984,28 @@ test("on a page whose storage takes no writes, Open anyway opens the version tha
   await elapse(SAVE_DELAY_MS)
   expect([disk.saves.length, status()]).toEqual([1, SAVED])
 
-  Object.defineProperty(window, "localStorage", own)
+  restore()
   show(disk.write(BOOK, OUTSIDE_EDIT))
   await elapse(RELOAD_DELAY_MS)
   await settled(() => shownModel()?.bytes.join() === OUTSIDE_EDIT.join())
   expect([status(), unnoted()]).toEqual([SAVED, undefined])
+})
+
+test.each<[string, () => void]>([
+  ["the back-forward cache", () => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }))],
+  ["being frozen", () => document.dispatchEvent(new Event("resume"))],
+])("a view whose note storage refuses as the page comes back from %s says it goes without its note until storage takes one", async (_away, comeBack) => {
+  const disk = new Disk()
+  await opened(disk)
+  expect(unnoted()).toBeUndefined()
+  window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }))
+  const restore = fillStorage()
+
+  await act(async () => comeBack())
+  expect(unnoted()).toBe(UNNOTED)
+  restore()
+  await act(async () => comeBack())
+  expect(unnoted()).toBeUndefined()
 })
 
 test("a workbook that stopped its engine opens as usual once the file changes", async () => {

@@ -228,9 +228,9 @@ export default function SheetViewer({
     })
   }, [saver, heldVersion])
 
-  /** Notes that the view's engine holds the version `hash` of the workbook `file`, and says so once
-   * page storage refuses the note. */
-  const note = (file: string, hash: string) => setUnnoted(!hold(noteKey, file, hash))
+  /** Notes that the view's engine holds the version `hash` of the workbook `file`, and says so while
+   * page storage refuses the note, as when the page writes it back. */
+  const note = (file: string, hash: string) => hold(noteKey, file, hash, (taken) => setUnnoted(!taken))
 
   /** Writes the view's note as `noteNames` names it, or takes it away. */
   const renote = () => (noteNames.current ? note(noteNames.current.file, noteNames.current.hash) : release(noteKey))

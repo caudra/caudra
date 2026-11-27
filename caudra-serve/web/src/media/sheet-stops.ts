@@ -70,23 +70,28 @@ export function forgetStop(file: string, hash: string, storage?: Storage, now = 
   keep(storage, remembered(storage, now).filter(other(file, hash)))
 }
 
-/** The notes this page's views hold, by key. The page takes them out of storage as it goes, and
- * writes them back when it comes back from the back-forward cache or from being frozen. */
-const held = new Map<string, Stop>()
+/** Hears whether page storage took a view's note. */
+export type Noted = (taken: boolean) => void
+
+/** The notes this page's views hold, by key, each with whom to tell whether storage took it. The
+ * page takes them out of storage as it goes, and writes them back when it comes back from the
+ * back-forward cache or from being frozen. */
+const held = new Map<string, { note: Stop; noted: Noted }>()
 let answering: BroadcastChannel | null = null
 let listening = false
 
 /** Notes that the view `view` holds the version `hash` of the workbook `file` in its engine, until
- * `release`, and answers whether storage took the note. Chromium loses a page storage write made in
- * the task its renderer ends in, so the view notes a version a task before it hands it to the
- * engine, and keeps the note while the engine holds it. */
-export function hold(view: string, file: string, hash: string, storage?: Storage, now = Date.now()): boolean {
+ * `release`, and tells `noted` whether storage took the note, now and each time the page writes it
+ * back. Chromium loses a page storage write made in the task its renderer ends in, so the view
+ * notes a version a task before it hands it to the engine, and keeps the note while the engine
+ * holds it. */
+export function hold(view: string, file: string, hash: string, noted: Noted, storage?: Storage, now = Date.now()) {
   listen()
   answer()
   const key = `${OWN}${view}`
   const note = { file, hash, at: now }
-  held.set(key, note)
-  return write(storage, key, JSON.stringify(note))
+  held.set(key, { note, noted })
+  noted(write(storage, key, JSON.stringify(note)))
 }
 
 /** Takes away the note of the view `view`. */
@@ -124,7 +129,7 @@ function listen() {
   if (listening) return
   listening = true
   const rewrite = () => {
-    for (const [key, note] of held) write(undefined, key, JSON.stringify(note))
+    for (const [key, { note, noted }] of held) noted(write(undefined, key, JSON.stringify(note)))
   }
   window.addEventListener("pagehide", () => {
     for (const key of held.keys()) forget(undefined, key)

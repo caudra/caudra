@@ -58,6 +58,15 @@ function blockStorage(): () => void {
   return () => Object.defineProperty(window, "localStorage", own)
 }
 
+/** Whether page storage took each note, oldest first, and whom to tell. */
+function heard() {
+  const taken: boolean[] = []
+  return { taken, noted: (took: boolean) => void taken.push(took) }
+}
+
+/** Hears nothing of whether storage took a note. */
+const ignored = () => {}
+
 /** This page's notes in the page's storage. */
 const kept = () => Object.keys(localStorage).filter((key) => key.startsWith(ENGINE_NOTE_KEY))
 
@@ -65,7 +74,7 @@ test("a page without BroadcastChannel still takes its notes out of storage as it
   const channel = globalThis.BroadcastChannel
   Reflect.deleteProperty(globalThis, "BroadcastChannel")
   try {
-    hold(VIEW, FILE, HASH)
+    hold(VIEW, FILE, HASH, ignored)
     window.dispatchEvent(new Event("pagehide"))
     expect(kept()).toEqual([])
   } finally {
@@ -123,7 +132,10 @@ test("storage that takes no writes leaves the page opening the workbook, and ref
   const page = storage(true)
 
   expect(() => rememberStop(FILE, HASH, page, NOW)).not.toThrow()
-  expect([stoppedBefore(FILE, HASH, page, NOW), hold(VIEW, FILE, HASH, page, NOW), hold(VIEW, FILE, HASH, storage(), NOW)]).toEqual([false, false, true])
+  const { taken, noted } = heard()
+  hold(VIEW, FILE, HASH, noted, page, NOW)
+  hold(VIEW, FILE, HASH, noted, storage(), NOW)
+  expect([stoppedBefore(FILE, HASH, page, NOW), taken]).toEqual([false, [false, true]])
   release(VIEW, page)
 })
 
@@ -144,7 +156,9 @@ test("a page whose browser blocks page storage opens every workbook and notes no
     rememberStop(FILE, HASH)
     forgetStop(FILE, HASH)
     await settle(undefined, NOW, pages().ask)
-    expect([stoppedBefore(FILE, HASH), hold(VIEW, FILE, HASH)]).toEqual([false, false])
+    const { taken, noted } = heard()
+    hold(VIEW, FILE, HASH, noted)
+    expect([stoppedBefore(FILE, HASH), taken]).toEqual([false, [false]])
     release(VIEW)
   } finally {
     unblock()
@@ -190,7 +204,7 @@ test("a note another page claims stays and stops nothing", async () => {
 test("the page's own notes stop nothing, and a released one leaves storage", async () => {
   const page = storage()
   const { asked, ask } = pages()
-  hold(VIEW, FILE, HASH, page, NOW)
+  hold(VIEW, FILE, HASH, ignored, page, NOW)
 
   await settle(page, NOW, ask)
   expect([stoppedBefore(FILE, HASH, page, NOW), page.length, asked]).toEqual([false, 1, []])
@@ -208,7 +222,7 @@ test("a note the page did not write is taken away and asked for of no page", asy
 })
 
 test("the page takes its notes out of storage as it goes, and writes them back when it comes back", () => {
-  hold(VIEW, FILE, HASH)
+  hold(VIEW, FILE, HASH, ignored)
   const [key] = kept()
 
   window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }))
@@ -220,11 +234,29 @@ test("the page takes its notes out of storage as it goes, and writes them back w
 })
 
 test("a page the browser froze writes back the notes another page took meanwhile once it runs again", () => {
-  hold(VIEW, FILE, HASH)
+  hold(VIEW, FILE, HASH, ignored)
   const [key] = kept()
   localStorage.removeItem(key!)
 
   document.dispatchEvent(new Event("resume"))
   expect(kept()).toEqual([key])
   release(VIEW)
+})
+
+test.each([
+  ["comes back from the back-forward cache", () => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }))],
+  ["runs again once frozen", () => document.dispatchEvent(new Event("resume"))],
+])("the view hears whether storage took its note each time the page %s", (_back, comeBack) => {
+  const { taken, noted } = heard()
+  hold(VIEW, FILE, HASH, noted)
+  window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }))
+  const unblock = blockStorage()
+  try {
+    comeBack()
+  } finally {
+    unblock()
+  }
+  comeBack()
+  release(VIEW)
+  expect(taken).toEqual([true, false, true])
 })
