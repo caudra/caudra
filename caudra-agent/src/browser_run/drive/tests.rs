@@ -1,0 +1,615 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use async_trait::async_trait;
+use caudra_browser::agent::{AgentCall, AgentReply};
+use caudra_browser::marks::{Image, PNG};
+use caudra_browser::observe::{Crop, Op};
+use caudra_config::browser::BrowserDriver;
+use caudra_config::decisions::{
+    DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
+};
+use caudra_decision::{
+    Answer, Capabilities, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest,
+    DecisionResponse, NoulAnswer, QuestionType, Usage,
+};
+use caudra_storage::StateDir;
+use serde_json::{Value, json};
+use test_case::test_case;
+
+use super::super::tests::{GOAL, TAB, element, observation};
+use super::super::{
+    Compose, Composed, Driver, GIVEN, Mode, NO_ENGINE, NOT_WAITING_FOR_TEXT, RunSpec,
+    UNKNOWN_RUN, resolve,
+};
+use super::*;
+use crate::tools::native::browser::{Answer as Reply, BrowserReach};
+
+#[cfg(target_os = "linux")]
+mod chromium;
+
+const EMAIL_KEY: &str = "email";
+const EMAIL: &str = "ada@example.com";
+const THANKS: &str = "Thanks for subscribing";
+const SURE: f64 = 0.95;
+const ENDPOINT: &str = "http://127.0.0.1:9/v1";
+const MARKS_DATA: &str = "iVBORw0K";
+const FIRST_CANDIDATE: &str = "c1";
+
+/// A signup form: an email field and a button, and a thank-you page once it is sent.
+#[derive(Default)]
+struct Form {
+    email: Option<String>,
+    sent: bool,
+    password: bool,
+    /// Performs to refuse as stale before taking any.
+    stale: usize,
+    performs: Vec<(Op, Option<String>)>,
+}
+
+#[derive(Default)]
+struct Page(Mutex<Form>);
+
+impl Page {
+    fn with(form: Form) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(form)))
+    }
+
+    fn reply(&self, call: AgentCall) -> Result<Value, String> {
+        let mut form = self.0.lock().unwrap();
+        match call.request {
+            AgentRequest::Observe { marks, crops, .. } => {
+                let mut page = observation();
+                match form.sent {
+                    true => page.text = THANKS.to_owned(),
+                    false => {
+                        let mut email = element("e1", "textbox", "Email", &[Op::Type, Op::Press]);
+                        email.value = form.email.clone();
+                        page.elements = vec![email, element("e2", "button", "Subscribe", &[Op::Click])];
+                        if form.password {
+                            let mut password = element("e3", "textbox", "Password", &[Op::Type]);
+                            password.sensitive = true;
+                            page.elements.push(password);
+                        }
+                    }
+                }
+                let image = Image {
+                    mime: PNG.to_owned(),
+                    width: 1,
+                    height: 1,
+                    data: MARKS_DATA.to_owned(),
+                };
+                page.marks = marks.then(|| image.clone());
+                page.crops = crops
+                    .into_iter()
+                    .map(|element| Crop {
+                        element,
+                        image: image.clone(),
+                    })
+                    .collect();
+                Ok(json!(page))
+            }
+            AgentRequest::Perform {
+                op, element, value, ..
+            } => {
+                if form.stale > 0 {
+                    form.stale -= 1;
+                    return Err(STALE_ELEMENT.to_owned());
+                }
+                form.performs.push((op, value.clone()));
+                match (op, element.as_deref()) {
+                    (Op::Type, Some("e1")) => form.email = value,
+                    (Op::Click, Some("e2")) => form.sent = true,
+                    _ => {}
+                }
+                Ok(json!({ "tab": TAB }))
+            }
+            other => Err(format!("unexpected {other:?}")),
+        }
+    }
+}
+
+impl BrowserReach for Page {
+    fn call(&self, call: AgentCall) -> Reply {
+        let reply = AgentReply::from(self.reply(call));
+        Box::pin(async move { reply })
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        None
+    }
+}
+
+type Answers = dyn Fn(&DecisionRequest) -> Result<DecisionResponse, DecisionError> + Send + Sync;
+
+/// An engine that answers each request as `answers` says and keeps every request.
+struct Scripted {
+    sees: bool,
+    answers: Box<Answers>,
+    requests: Arc<Mutex<Vec<DecisionRequest>>>,
+}
+
+#[async_trait]
+impl DecisionEngine for Scripted {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities { images: self.sees }
+    }
+
+    async fn decide(
+        &self,
+        request: &DecisionRequest,
+        _deadline: Instant,
+    ) -> Result<DecisionResponse, DecisionError> {
+        self.requests.lock().unwrap().push(request.clone());
+        (self.answers)(request)
+    }
+}
+
+/// Writes `text` for every field, and counts the calls.
+#[derive(Default)]
+struct Writer {
+    text: Option<String>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Compose for Writer {
+    async fn compose(&self, _prompt: &str) -> Result<Composed, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Composed {
+            text: self.text.clone(),
+            usd: None,
+        })
+    }
+}
+
+/// An answer to every question of `request`: each choice on what `picks` names at its
+/// probability, the rest shared out, else on its first key; each predicate at `met`.
+fn reply(request: &DecisionRequest, picks: &[(&str, &str, f64)], met: f64) -> DecisionResponse {
+    let answers = request
+        .questions
+        .iter()
+        .map(|(name, question)| {
+            let answer = match question.kind {
+                QuestionType::Noul => Answer::Noul(NoulAnswer { noul: met }),
+                _ => {
+                    let keys: Vec<&String> = question
+                        .criteria
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .map(|criteria| criteria.keys().collect())
+                        .unwrap_or_default();
+                    let (choice, p) = picks
+                        .iter()
+                        .find(|(question, _, _)| question == name)
+                        .map_or((keys[0].as_str(), 1.0), |(_, choice, p)| (*choice, *p));
+                    let rest = (1.0 - p) / (keys.len() - 1) as f64;
+                    Answer::Choice(ChoiceAnswer {
+                        choice: choice.to_owned(),
+                        probabilities: keys
+                            .iter()
+                            .map(|key| ((*key).clone(), if *key == choice { p } else { rest }))
+                            .collect(),
+                        confidence: p,
+                    })
+                }
+            };
+            (name.clone(), answer)
+        })
+        .collect();
+    DecisionResponse {
+        model: request.model.clone(),
+        answers,
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        cache_hit: false,
+    }
+}
+
+fn state(request: &DecisionRequest) -> &str {
+    request.state[STATE_FIELD].as_str().unwrap_or_default()
+}
+
+/// Fills the email from `value` (an input id or `compose`), then sends the form, at `p`.
+fn filling(value: &'static str, p: f64) -> Box<Answers> {
+    Box::new(move |request| {
+        let page = state(request);
+        let picks: &[(&str, &str, f64)] = if page.contains(THANKS) {
+            &[(ask::OPERATION, ask::DONE, p)]
+        } else if !page.contains("\"Email\" = ") {
+            &[
+                (ask::OPERATION, "type", p),
+                ("type_target", "e1", p),
+                (ask::TYPE_VALUE, value, p),
+            ]
+        } else {
+            &[(ask::OPERATION, "click", p), ("click_target", "e2", p)]
+        };
+        let met = if page.contains(THANKS) { SURE } else { 0.0 };
+        Ok(reply(request, picks, met))
+    })
+}
+
+struct Harness {
+    page: Arc<Page>,
+    writer: Arc<Writer>,
+    requests: Arc<Mutex<Vec<DecisionRequest>>>,
+    driver: Driver,
+    _root: tempfile::TempDir,
+}
+
+fn harness(form: Form, sees: bool, answers: Box<Answers>, written: Option<&str>) -> Harness {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let page = Page::with(form);
+    let writer = Arc::new(Writer {
+        text: written.map(str::to_owned),
+        ..Writer::default()
+    });
+    let driver = Driver {
+        reach: Arc::clone(&page) as Arc<dyn BrowserReach>,
+        directory: root.path().to_path_buf(),
+        decisions: Some(decisions(
+            root.path(),
+            Scripted {
+                sees,
+                answers,
+                requests: Arc::clone(&requests),
+            },
+        )),
+        composer: Arc::clone(&writer) as Arc<dyn Compose>,
+        progress: Box::new(|_| {}),
+        configured: BrowserDriver::Auto,
+        session: None,
+    };
+    Harness {
+        page,
+        writer,
+        requests,
+        driver,
+        _root: root,
+    }
+}
+
+fn decisions(root: &Path, engine: Scripted) -> Decisions {
+    let mut config = DecisionsConfig {
+        endpoint: Some(DecisionEndpoint::new(
+            "test",
+            DecisionProtocol::OpenAI,
+            ENDPOINT.parse().unwrap(),
+        )),
+        log: false,
+        features: DecisionFeatures::OFF,
+        ..DecisionsConfig::default()
+    };
+    config.features.browser = FeatureMode::Enforce;
+    Decisions::with_engine(config, &StateDir::from_path(root.into()), engine).unwrap()
+}
+
+fn spec(inputs: &[(&str, &str)]) -> RunSpec {
+    RunSpec {
+        goal: Some(GOAL.to_owned()),
+        inputs: inputs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect::<BTreeMap<_, _>>(),
+        ..RunSpec::default()
+    }
+}
+
+fn ops(result: &Value) -> Vec<&str> {
+    result["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["op"].as_str().unwrap())
+        .collect()
+}
+
+fn run(harness: &Harness, spec: RunSpec, once: bool) -> Value {
+    smol::block_on(harness.driver.call(spec, once)).unwrap()
+}
+
+#[test]
+fn a_run_fills_the_form_from_its_inputs_and_confirms_the_goal() {
+    let harness = harness(Form::default(), false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(ops(&result), ["type", "click", "done"]);
+    assert_eq!(result["steps"][0]["value"], "i1");
+    assert_eq!(harness.page.0.lock().unwrap().email.as_deref(), Some(EMAIL));
+    let requests = harness.requests.lock().unwrap();
+    assert!(!requests[0].state.to_string().contains(EMAIL));
+    assert_eq!(harness.writer.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test_case(0.95, 0.97, SURE, "stepped", 0 ; "sure_acts")]
+#[test_case(0.7, 0.9, SURE, "stepped", 1 ; "middling_compares_candidates_then_acts")]
+#[test_case(0.7, 0.9, 0.4, "needs", 1 ; "middling_with_no_sure_candidate_asks_for_guidance")]
+#[test_case(0.5, 0.9, SURE, "needs", 0 ; "unsure_asks_for_guidance")]
+fn confidence_routes_a_step(
+    op_p: f64,
+    target_p: f64,
+    candidate_p: f64,
+    status: &str,
+    comparisons: usize,
+) {
+    let answers: Box<Answers> = Box::new(move |request| {
+        Ok(match request.questions.contains_key(FIRST_CANDIDATE) {
+            true => reply(request, &[], candidate_p),
+            false => reply(
+                request,
+                &[(ask::OPERATION, "click", op_p), ("click_target", "e2", target_p)],
+                0.0,
+            ),
+        })
+    });
+    let form = Form {
+        email: Some(EMAIL.to_owned()),
+        ..Form::default()
+    };
+    let harness = harness(form, false, answers, None);
+
+    let result = run(&harness, spec(&[]), true);
+
+    assert_eq!(result["status"], status, "{result}");
+    let compared = harness
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.questions.contains_key(FIRST_CANDIDATE))
+        .count();
+    assert_eq!(compared, comparisons);
+    assert_eq!(harness.page.0.lock().unwrap().sent, status == "stepped");
+}
+
+#[test]
+fn an_answer_that_does_not_hold_together_asks_for_guidance() {
+    let answers: Box<Answers> = Box::new(|request| {
+        let mut response = reply(request, &[(ask::OPERATION, "click", SURE)], 0.0);
+        if let Some(Answer::Choice(answer)) = response.answers.get_mut(ask::OPERATION) {
+            answer.choice = ask::BLOCKED.to_owned();
+        }
+        Ok(response)
+    });
+    let harness = harness(Form::default(), false, answers, None);
+
+    let result = run(&harness, spec(&[]), false);
+
+    assert_eq!(result["status"], "needs");
+    assert_eq!(result["needs"], "guidance");
+    assert_eq!(result["reason"], ask::MALFORMED);
+    assert!(harness.page.0.lock().unwrap().performs.is_empty());
+}
+
+#[test]
+fn a_run_without_text_stops_for_it_and_resumes_with_it() {
+    let harness = harness(Form::default(), false, filling(ask::COMPOSE, SURE), None);
+
+    let stopped = run(&harness, spec(&[]), false);
+
+    assert_eq!(stopped["status"], "needs", "{stopped}");
+    assert_eq!(stopped["needs"], "text");
+    assert_eq!(stopped["field"]["element"], "e1");
+    assert_eq!(harness.writer.calls.load(Ordering::SeqCst), 1);
+    let resumed = run(
+        &harness,
+        RunSpec {
+            resume: stopped["run"].as_str().map(str::to_owned),
+            text: Some(EMAIL.to_owned()),
+            ..RunSpec::default()
+        },
+        false,
+    );
+    assert_eq!(resumed["status"], "done", "{resumed}");
+    assert_eq!(resumed["run"], stopped["run"]);
+    assert_eq!(resumed["steps"][0]["value"], GIVEN);
+    assert_eq!(harness.page.0.lock().unwrap().email.as_deref(), Some(EMAIL));
+}
+
+#[test]
+fn the_side_model_writes_text_no_input_holds() {
+    let harness = harness(Form::default(), false, filling(ask::COMPOSE, SURE), Some(EMAIL));
+
+    let result = run(&harness, spec(&[]), false);
+
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(result["steps"][0]["value"], COMPOSED);
+    assert_eq!(result["cost"]["text_calls"], 1);
+    assert_eq!(harness.page.0.lock().unwrap().email.as_deref(), Some(EMAIL));
+}
+
+#[test]
+fn a_password_field_never_gets_written_text() {
+    let answers: Box<Answers> = Box::new(|request| {
+        Ok(reply(
+            request,
+            &[(ask::OPERATION, "type", SURE), ("type_target", "e3", SURE)],
+            0.0,
+        ))
+    });
+    let form = Form {
+        password: true,
+        ..Form::default()
+    };
+    let harness = harness(form, false, answers, Some(EMAIL));
+
+    let result = run(&harness, spec(&[]), false);
+
+    assert_eq!(result["needs"], "text", "{result}");
+    assert_eq!(result["reason"], SENSITIVE_FIELD);
+    assert_eq!(result["field"]["sensitive"], true);
+    assert_eq!(harness.writer.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_run_stops_at_its_step_cap() {
+    let harness = harness(Form::default(), false, filling("i1", SURE), None);
+    let capped = RunSpec {
+        max_steps: Some(1),
+        ..spec(&[(EMAIL_KEY, EMAIL)])
+    };
+
+    let result = run(&harness, capped, false);
+
+    assert_eq!(result["status"], "limit");
+    assert_eq!(result["reason"], STEP_LIMIT);
+    assert_eq!(ops(&result), ["type"]);
+}
+
+#[test]
+fn an_endpoint_that_refuses_images_gets_text_only_for_the_rest_of_the_run() {
+    let fill = filling("i1", SURE);
+    let answers: Box<Answers> = Box::new(move |request| match request.images.is_empty() {
+        true => fill(request),
+        false => Err(DecisionError::Http {
+            status: BAD_REQUEST,
+            retry_after: None,
+        }),
+    });
+    let harness = harness(Form::default(), true, answers, None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["status"], "done", "{result}");
+    let requests = harness.requests.lock().unwrap();
+    assert_eq!(requests[0].images.len(), 1);
+    assert!(requests[1..].iter().all(|request| request.images.is_empty()));
+}
+
+#[test]
+fn a_stale_element_is_observed_again_and_retried() {
+    let form = Form {
+        stale: 1,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(ops(&result), ["type", "click", "done"]);
+}
+
+#[test]
+fn a_page_that_stays_stale_ends_the_run() {
+    let form = Form {
+        stale: usize::MAX,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["status"], "blocked");
+    assert_eq!(result["reason"], STALE_TOO_OFTEN);
+}
+
+#[test]
+fn a_page_off_the_allowed_origins_ends_the_run() {
+    let harness = harness(Form::default(), false, filling("i1", SURE), None);
+    let fenced = RunSpec {
+        allowed_origins: Some(vec!["https://other.example".to_owned()]),
+        ..spec(&[(EMAIL_KEY, EMAIL)])
+    };
+
+    let result = run(&harness, fenced, false);
+
+    assert_eq!(result["reason"], OUTSIDE_ORIGINS);
+    assert!(harness.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_agent_driver_hands_back_the_page() {
+    let harness = harness(Form::default(), false, filling("i1", SURE), None);
+    let handed = RunSpec {
+        driver: Some(BrowserDriver::Agent),
+        ..spec(&[])
+    };
+
+    let result = run(&harness, handed, false);
+
+    assert_eq!(result["status"], "agent");
+    assert_eq!(result["observation"]["elements"][0]["id"], "e1");
+    assert!(harness.requests.lock().unwrap().is_empty());
+}
+
+#[test_case(None, BrowserDriver::Auto, true, Ok("engine") ; "auto_with_an_endpoint")]
+#[test_case(None, BrowserDriver::Auto, false, Ok("agent") ; "auto_without_one")]
+#[test_case(Some(BrowserDriver::Agent), BrowserDriver::Decisions, true, Ok("agent") ; "the_call_wins")]
+#[test_case(None, BrowserDriver::Decisions, false, Err(NO_ENGINE) ; "decisions_without_an_endpoint")]
+fn the_driver_resolves_from_the_call_then_the_config(
+    asked: Option<BrowserDriver>,
+    configured: BrowserDriver,
+    endpoint: bool,
+    resolved: Result<&str, &str>,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let engine = endpoint.then(|| {
+        decisions(
+            root.path(),
+            Scripted {
+                sees: false,
+                answers: filling("i1", SURE),
+                requests: Arc::default(),
+            },
+        )
+    });
+
+    let mode = resolve(asked, configured, engine.as_ref()).map(|mode| match mode {
+        Mode::Engine(_) => "engine",
+        Mode::Agent => "agent",
+    });
+
+    assert_eq!(mode, resolved);
+}
+
+#[test]
+fn text_for_a_run_that_waits_for_none_is_refused() {
+    let harness = harness(Form::default(), false, filling("i1", SURE), None);
+    let first = run(
+        &harness,
+        RunSpec {
+            max_steps: Some(1),
+            ..spec(&[(EMAIL_KEY, EMAIL)])
+        },
+        false,
+    );
+
+    let refused = smol::block_on(harness.driver.call(
+        RunSpec {
+            resume: first["run"].as_str().map(str::to_owned),
+            text: Some(EMAIL.to_owned()),
+            ..RunSpec::default()
+        },
+        false,
+    ));
+
+    assert_eq!(refused, Err(NOT_WAITING_FOR_TEXT.to_owned()));
+}
+
+#[test]
+fn a_finished_run_cannot_be_resumed() {
+    let harness = harness(Form::default(), false, filling("i1", SURE), None);
+    let done = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    let refused = smol::block_on(harness.driver.call(
+        RunSpec {
+            resume: done["run"].as_str().map(str::to_owned),
+            ..RunSpec::default()
+        },
+        false,
+    ));
+
+    assert_eq!(refused, Err(UNKNOWN_RUN.to_owned()));
+}

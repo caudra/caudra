@@ -111,12 +111,13 @@ pub enum ModelPurpose {
     Learn,
     Dream,
     Autopilot,
+    Browser,
     Fast,
     Best,
 }
 
 impl ModelPurpose {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Chat,
         Self::Plan,
         Self::Subagent,
@@ -128,6 +129,7 @@ impl ModelPurpose {
         Self::Learn,
         Self::Dream,
         Self::Autopilot,
+        Self::Browser,
         Self::Fast,
         Self::Best,
     ];
@@ -153,6 +155,7 @@ impl ModelPurpose {
             Self::Learn => "Learn",
             Self::Dream => "Dream",
             Self::Autopilot => "Autopilot",
+            Self::Browser => "Browser",
             Self::Fast => "Fast",
             Self::Best => "Best",
         }
@@ -171,6 +174,7 @@ impl ModelPurpose {
             Self::Learn => "learn",
             Self::Dream => "dream",
             Self::Autopilot => "autopilot",
+            Self::Browser => "browser",
             Self::Fast => "fast",
             Self::Best => "best",
         }
@@ -196,7 +200,7 @@ impl FromStr for ModelPurpose {
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "unknown model purpose '{0}', expected one of: chat, plan, subagent, compact, title, goal, extract, memory, learn, dream, autopilot, fast, best"
+    "unknown model purpose '{0}', expected one of: chat, plan, subagent, compact, title, goal, extract, memory, learn, dream, autopilot, browser, fast, best"
 )]
 pub struct UnknownPurpose(pub String);
 
@@ -1862,6 +1866,7 @@ best = "gpt-4.1"
     #[test_case("learn", ModelPurpose::Learn ; "learn")]
     #[test_case("dream", ModelPurpose::Dream ; "dream")]
     #[test_case("autopilot", ModelPurpose::Autopilot ; "autopilot")]
+    #[test_case("browser", ModelPurpose::Browser ; "browser")]
     #[test_case("fast", ModelPurpose::Fast ; "fast")]
     #[test_case("best", ModelPurpose::Best ; "best")]
     fn purpose_parses_and_renders_the_same_name(input: &str, expected: ModelPurpose) {
@@ -1885,6 +1890,7 @@ best = "gpt-4.1"
                 ModelPurpose::Learn,
                 ModelPurpose::Dream,
                 ModelPurpose::Autopilot,
+                ModelPurpose::Browser,
                 ModelPurpose::Fast,
                 ModelPurpose::Best,
             ]

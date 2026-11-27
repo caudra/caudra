@@ -25,6 +25,7 @@ use workcell_mcp_web::{
     extract_html_for_prompt, normalize_pdf_text, truncate_model_output,
 };
 
+use crate::browser_run::{Driver, RunSpec, SideComposer};
 use crate::scratch;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool,
@@ -32,10 +33,10 @@ use crate::tools::registry::{
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext};
-use crate::types::{TextOutput, ToolOutput};
+use crate::types::{AgentEvent, TextOutput, ToolOutput};
 
 pub const NAME: &str = "browser";
-pub const DESCRIPTION: &str = "Drive the built-in browser of `caudra serve` through the `browser` module in the code tool: `await browser.open(url)`, then `observe`, `perform`, `read`, `screenshot` and the rest. See `help(\"browser\")` in a snippet.";
+pub const DESCRIPTION: &str = "Drive the built-in browser of `caudra serve` through the `browser` module in the code tool: `await browser.open(url)`, then `observe`, `perform`, `read`, `screenshot` and the rest, or `run` a goal that the decision engine drives step by step. See `help(\"browser\")` in a snippet.";
 pub const UNAVAILABLE: &str = "browser is unavailable: it needs `[experimental] serve`, and a `caudra serve` running for this state directory";
 const ACTION_FIELD: &str = "action";
 const PATH_FIELD: &str = "path";
@@ -51,6 +52,8 @@ const PDF_TOO_LARGE: &str = "the download is larger than read takes";
 const NOT_A_PDF: &str = "read takes PDF downloads only";
 const PDF_UNREADABLE: &str = "the PDF text could not be extracted";
 const READ_ACTION: &str = "read";
+const RUN_ACTION: &str = "run";
+const STEP_ACTION: &str = "step";
 const IMAGES_DIRECTORY: &str = "browser";
 const MARKS_FIELD: &str = "marks";
 const CROPS_FIELD: &str = "crops";
@@ -71,6 +74,8 @@ const ACTIONS: &[&str] = &[
     "network",
     "wait_for",
     "dialog",
+    RUN_ACTION,
+    STEP_ACTION,
 ];
 const OPS: &[&str] = &[
     "click",
@@ -82,6 +87,8 @@ const OPS: &[&str] = &[
     "wait",
 ];
 const FORMATS: &[&str] = &["markdown", "text"];
+const DRIVERS: &[&str] = &["auto", "decisions", "agent"];
+const IMAGE_MODES: &[&str] = &["auto", "off"];
 
 static ACTION_PARAM: ParamSchema = ParamSchema::Enum {
     variants: ACTIONS,
@@ -93,7 +100,7 @@ static TAB_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static URL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "http, https, data: or about:blank URL, for open and navigate; part of the URL to wait for, for wait_for.",
+    description: "http, https, data: or about:blank URL, for open, navigate and the start of a run; part of the URL to wait for, for wait_for.",
 };
 static MARKS_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
@@ -137,7 +144,46 @@ static EXPRESSION_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static TEXT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Text to wait for, for wait_for; the prompt's answer, for dialog.",
+    description: "Text to wait for, for wait_for; the prompt's answer, for dialog; the text of the field a resumed run stopped on, for run and step.",
+};
+static GOAL_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "What run and step drive the page toward, such as \"subscribe with the email in inputs\".",
+};
+static INPUTS_PARAM: ParamSchema = ParamSchema::Any {
+    description: "Object of named strings a run types into fields, such as {\"email\": \"...\"}; the engine sees only their names.",
+};
+static DRIVER_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: DRIVERS,
+    description: "Who picks each step of run and step: `[browser] driver` when omitted.",
+};
+static MAX_STEPS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Most actions one run call takes, 60 by default.",
+};
+static MAX_DECISIONS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Most decision requests one run call makes, 120 by default.",
+};
+static ORIGIN_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "An origin, such as https://example.com.",
+};
+static ALLOWED_ORIGINS_PARAM: ParamSchema = ParamSchema::Array {
+    items: &ORIGIN_PARAM,
+    description: "Origins a run may act on; it stops on a page elsewhere.",
+};
+static IMAGES_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: IMAGE_MODES,
+    description: "Whether the decision engine also sees the page: `auto` when the endpoint takes images, or `off`.",
+};
+static RESUME_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Run id to resume, from a run or step result.",
+};
+static GUIDANCE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Advice a resumed run adds to its goal.",
 };
 static SELECTOR_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -183,6 +229,15 @@ static PROPERTIES: &[Property] = &[
     (PATH_FIELD, &PATH_PARAM, false, &[]),
     ("profile", &PROFILE_PARAM, false, &[]),
     ("incognito", &INCOGNITO_PARAM, false, &[]),
+    ("goal", &GOAL_PARAM, false, &[]),
+    ("inputs", &INPUTS_PARAM, false, &[]),
+    ("driver", &DRIVER_PARAM, false, &[]),
+    ("max_steps", &MAX_STEPS_PARAM, false, &[]),
+    ("max_decisions", &MAX_DECISIONS_PARAM, false, &[]),
+    ("allowed_origins", &ALLOWED_ORIGINS_PARAM, false, &[]),
+    ("images", &IMAGES_PARAM, false, &[]),
+    ("resume", &RESUME_PARAM, false, &[]),
+    ("guidance", &GUIDANCE_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -256,12 +311,20 @@ impl Tool for BrowserTool {
             (false, Some(_)) => return Err(ParseError::custom(PATH_ONLY_FOR_SCREENSHOT)),
             (false, None) => None,
         };
-        let request = match fields.get(ACTION_FIELD).and_then(Value::as_str) == Some(READ_ACTION) {
-            true => {
+        let request = match fields.get(ACTION_FIELD).and_then(Value::as_str) {
+            Some(READ_ACTION) => {
                 fields.remove(ACTION_FIELD);
                 Request::Read(parsed(fields)?)
             }
-            false => Request::Agent(parsed(fields)?),
+            Some(action @ (RUN_ACTION | STEP_ACTION)) => {
+                let once = action == STEP_ACTION;
+                fields.remove(ACTION_FIELD);
+                Request::Run {
+                    spec: parsed(fields)?,
+                    once,
+                }
+            }
+            _ => Request::Agent(parsed(fields)?),
         };
         Ok(Box::new(BrowserCall { request, save_to }))
     }
@@ -275,6 +338,8 @@ fn parsed<T: DeserializeOwned>(fields: Map<String, Value>) -> Result<T, ParseErr
 enum Request {
     Agent(AgentRequest),
     Read(Read),
+    /// `run`, or `step` when `once`: the decision engine drives the page toward a goal.
+    Run { spec: RunSpec, once: bool },
 }
 
 /// A `read`: the agent extracts what the page or PDF says, after the server sent it over.
@@ -312,6 +377,7 @@ impl ToolInvocation for BrowserCall {
         let read_only = match &self.request {
             Request::Agent(request) => request.is_read_only() && self.save_to.is_none(),
             Request::Read(_) => true,
+            Request::Run { .. } => false,
         };
         match read_only {
             true => ToolEffect::ReadOnly,
@@ -336,6 +402,7 @@ impl ToolInvocation for BrowserCall {
                 }
                 Request::Agent(request) => ask(ctx, request).await,
                 Request::Read(read) => self::read(ctx, read).await,
+                Request::Run { spec, once } => drive(ctx, spec, once).await,
             };
             let (answer, written) = match (answer, self.save_to) {
                 (Ok(shot), Some(path)) => {
@@ -372,6 +439,39 @@ pub(crate) async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Valu
         request,
     };
     reach.call(call).await.into()
+}
+
+/// Runs or resumes a decision-driven run, telling the card of the call that started it each step.
+async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, String> {
+    let reach = reach().ok_or(UNAVAILABLE)?;
+    let events = ctx.event_tx.clone();
+    let card = ctx
+        .local_root_tool_use_id
+        .clone()
+        .or_else(|| ctx.tool_use_id.clone());
+    let driver = Driver {
+        reach,
+        directory: ctx.permissions.project_cwd(),
+        decisions: ctx.permissions.decisions(),
+        composer: Arc::new(SideComposer {
+            provider: Arc::clone(&ctx.chat_provider),
+            model: Arc::clone(&ctx.chat_model),
+            timeouts: ctx.timeouts,
+            model_policy: Arc::clone(&ctx.model_policy),
+            cancel: ctx.cancel.clone(),
+            events: ctx.event_tx.clone(),
+        }),
+        progress: Box::new(move |annotation| {
+            if let Some(id) = card.clone() {
+                events.try_send(AgentEvent::ToolAnnotation { id, annotation });
+            }
+        }),
+        configured: ctx.config.browser.driver,
+        session: ctx.session_id.as_ref().map(ToString::to_string),
+    };
+    let answer = driver.call(spec, once).await;
+    (driver.progress)(String::new());
+    answer
 }
 
 /// Writes a screenshot's PNG to `path` and answers with where, in place of the image.
@@ -528,9 +628,14 @@ fn header(request: &Request) -> String {
         Request::Read(read) => {
             json!({ ACTION_FIELD: READ_ACTION, TAB_FIELD: read.tab, "download": read.download })
         }
+        Request::Run { spec, once } => json!({
+            ACTION_FIELD: if *once { STEP_ACTION } else { RUN_ACTION },
+            "goal": spec.goal,
+            "resume": spec.resume,
+        }),
     };
     let action = value[ACTION_FIELD].as_str().unwrap_or(NAME);
-    match ["url", "element", "expression", "download", TAB_FIELD]
+    match ["goal", "resume", "url", "element", "expression", "download", TAB_FIELD]
         .iter()
         .find_map(|field| value[*field].as_str())
     {

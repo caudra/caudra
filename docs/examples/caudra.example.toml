@@ -1622,6 +1622,13 @@ version = 8
 # Type: bool.
 # allow_unsandboxed = false
 
+# Who drives `browser.run` and `browser.step` when the call names no `driver`:
+# `decisions` has the decision engine pick each action, `agent` hands the page
+# back to the calling agent, and `auto` uses the engine while a decision
+# endpoint is active.
+# Type: string.
+# driver = "auto"
+
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this
 # table and its backend tables, because they hold credentials and decide where

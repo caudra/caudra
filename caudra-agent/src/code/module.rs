@@ -411,6 +411,8 @@ mod tests {
         "browser.screenshot",
         "browser.evaluate",
         "browser.dialog",
+        "browser.run",
+        "browser.step",
         "pstack.log",
         "pstack.orch",
         "pstack.statechart",

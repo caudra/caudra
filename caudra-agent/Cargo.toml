@@ -74,6 +74,7 @@ workspace-hack.workspace = true
 
 [dev-dependencies]
 test-case = { workspace = true }
+tokio = { workspace = true }
 
 # The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
 [lints.clippy]
