@@ -13,9 +13,10 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::mem;
 
+use quick_xml::XmlVersion;
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
 
+use super::archive::Markup;
 use super::{SheetError, named};
 
 /// The most characters a formula may hold, as in Excel.
@@ -378,7 +379,8 @@ struct PartScan<'a> {
 
 /// Refuses the first formula of the XML part named `part` past either limit, read as IronCalc
 /// reads it before it parses any: a cell's, a conditional format's or a defined name's. A formula
-/// element inside another is refused too, as IronCalc would take the inner one's text. Hands
+/// element inside another is refused too, as IronCalc would take the inner one's text, and so is
+/// markup [`Markup`] refuses, which IronCalc reads otherwise than its names say. Hands
 /// `seen` every element the part opens, for what else its caller looks for in the same pass.
 pub fn check_part(
     part: &str,
@@ -391,12 +393,10 @@ pub fn check_part(
         cell: None,
         held: None,
     };
-    let mut reader = Reader::from_reader(markup);
-    let mut buffer = Vec::new();
+    let mut markup = Markup::new(markup);
     loop {
-        buffer.clear();
-        match reader
-            .read_event_into(&mut buffer)
+        match markup
+            .next_event()
             .map_err(|error| scan.unreadable(error))?
         {
             Event::Eof => return Ok(()),
@@ -653,7 +653,7 @@ mod tests {
     #[test_case(WORKSHEET, &worksheet(&format!("<c r=\"B3\"><f>{}&amp;{}</f></c>", "(".repeat(MAX_FORMULA_NESTING - 1), "((")), Err(SheetError::FormulaTooDeep(IN_CELL.to_owned())) ; "text_around_an_entity_is_one_formula")]
     #[test_case(WORKSHEET, &worksheet(&format!("<c r=\"B3\"><f><![CDATA[{}]]></f></c>", deep())), Err(SheetError::FormulaTooDeep(IN_CELL.to_owned())) ; "character_data")]
     #[test_case(WORKSHEET, &format!("<worksheet><conditionalFormatting><cfRule type=\"expression\"><formula>{}</formula></cfRule></conditionalFormatting></worksheet>", deep()), Err(SheetError::FormulaTooDeep(WORKSHEET.to_owned())) ; "a_conditional_format")]
-    #[test_case(WORKSHEET, &format!("<worksheet><extLst><ext><x14:cfRule><xm:f>{}</xm:f></x14:cfRule></ext></extLst></worksheet>", long()), Err(SheetError::FormulaTooLong(WORKSHEET.to_owned())) ; "an_extended_conditional_format")]
+    #[test_case(WORKSHEET, &format!("<worksheet><extLst><ext xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\"><x14:cfRule><xm:f>{}</xm:f></x14:cfRule></ext></extLst></worksheet>", long()), Err(SheetError::FormulaTooLong(WORKSHEET.to_owned())) ; "an_extended_conditional_format")]
     #[test_case(WORKSHEET, &format!("<worksheet><cfRule type=\"colorScale\"><colorScale><cfvo type=\"formula\" val=\"{}\"/></colorScale></cfRule></worksheet>", deep()), Err(SheetError::FormulaTooDeep(WORKSHEET.to_owned())) ; "a_threshold_formula")]
     #[test_case(WORKSHEET, &format!("<worksheet><cfRule type=\"colorScale\"><colorScale><cfvo type=\"num\" val=\"{}\"/></colorScale></cfRule></worksheet>", deep()), Ok(()) ; "a_threshold_number")]
     #[test_case(WORKBOOK, &format!("<workbook><definedNames><definedName name=\"Total\">{}</definedName></definedNames></workbook>", deep()), Err(SheetError::FormulaTooDeep(IN_NAME.to_owned())) ; "a_defined_name")]

@@ -9,7 +9,9 @@ use std::mem;
 
 use quick_xml::errors::IllFormedError;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::name::{NamespaceError, NamespaceResolver, ResolveResult};
+use quick_xml::{NsReader, XmlVersion};
+use thiserror::Error;
 use zip::ZipArchive;
 
 use super::address::Address;
@@ -319,9 +321,10 @@ const SPILL_RANGE: &str = "ref";
 /// part whose markup does not read counts as [`UNREADABLE_PARTS`], beside what it declared
 /// before that, unless it is the workbook's relationships, which refuse the workbook. A formula
 /// of a worksheet or a defined name past Excel's limits refuses the workbook before IronCalc
-/// makes any of them, as do two sheets loaded from one part, and worksheets holding more than
-/// [`MAX_CELLS`] cells or array formulas filling more. Runs in the engine's process only:
-/// another asks [`Engine::inspect`](super::engine::Engine::inspect).
+/// makes any of them, as do markup there or in the workbook's relationships that IronCalc reads
+/// otherwise than its names say (see [`Markup`]), two sheets loaded from one part, and worksheets
+/// holding more than [`MAX_CELLS`] cells or array formulas filling more. Runs in the engine's
+/// process only: another asks [`Engine::inspect`](super::engine::Engine::inspect).
 pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<&'static str>, SheetError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(SheetError::TooLarge {
@@ -646,50 +649,88 @@ fn each_element(
     }
 }
 
+/// Why markup quick-xml reads does not read as IronCalc reads it.
+#[derive(Debug, Error)]
+pub(super) enum MarkupError {
+    #[error(transparent)]
+    Xml(#[from] quick_xml::Error),
+    #[error("a second root element <{0}>, which IronCalc would skip")]
+    SecondRoot(String),
+}
+
 /// The markup of an XML part, read one event at a time. quick-xml's reader answers
 /// [`Event::Eof`] where markup ends inside an element as where it ends whole, so this one counts
 /// the elements still open and refuses a part cut short, or one with an end tag that closes none,
-/// which quick-xml's default settings refuse before it.
-struct Markup<R> {
-    reader: Reader<R>,
+/// which quick-xml's default settings refuse before it. IronCalc reads a prefix no element in
+/// scope declares as no prefix at all, so an attribute `foo:val` as `val`, and keeps only the
+/// first root element, so this one refuses both.
+pub(super) struct Markup<R> {
+    reader: NsReader<R>,
     buffer: Vec<u8>,
     open: usize,
     /// The name of the element that holds the others.
     outermost: String,
+    rooted: bool,
 }
 
 impl<R: BufRead> Markup<R> {
-    fn new(markup: R) -> Self {
+    pub(super) fn new(markup: R) -> Self {
         Self {
-            reader: Reader::from_reader(markup),
+            reader: NsReader::from_reader(markup),
             buffer: Vec::new(),
             open: 0,
             outermost: String::new(),
+            rooted: false,
         }
     }
 
-    fn next_event(&mut self) -> quick_xml::Result<Event<'_>> {
+    pub(super) fn next_event(&mut self) -> Result<Event<'_>, MarkupError> {
         self.buffer.clear();
         let event = self.reader.read_event_into(&mut self.buffer)?;
         match &event {
-            Event::Start(element) => {
+            Event::Start(element) | Event::Empty(element) => {
                 if self.open == 0 {
+                    if mem::replace(&mut self.rooted, true) {
+                        return Err(MarkupError::SecondRoot(element.name().as_ref().to_owned()));
+                    }
                     self.outermost = element.name().as_ref().to_owned();
                 }
-                self.open += 1;
+                declared(self.reader.resolver(), element)?;
+                if matches!(event, Event::Start(_)) {
+                    self.open += 1;
+                }
             }
             Event::End(element) => {
-                self.open = self.open.checked_sub(1).ok_or_else(|| {
-                    IllFormedError::UnmatchedEndTag(element.name().as_ref().to_owned())
-                })?;
+                let Some(open) = self.open.checked_sub(1) else {
+                    let unmatched =
+                        IllFormedError::UnmatchedEndTag(element.name().as_ref().to_owned());
+                    return Err(quick_xml::Error::from(unmatched).into());
+                };
+                self.open = open;
             }
             Event::Eof if self.open > 0 => {
-                return Err(IllFormedError::MissingEndTag(mem::take(&mut self.outermost)).into());
+                let unclosed = IllFormedError::MissingEndTag(mem::take(&mut self.outermost));
+                return Err(quick_xml::Error::from(unclosed).into());
             }
             _ => {}
         }
         Ok(event)
     }
+}
+
+/// Refuses a prefix of `element`'s name or of one of its attributes' names that no element in
+/// scope declares. `xml` and `xmlns` need no declaration.
+fn declared(resolver: &NamespaceResolver, element: &BytesStart) -> quick_xml::Result<()> {
+    let (resolved, _) = resolver.resolve_element(element.name());
+    if let ResolveResult::Unknown(prefix) = resolved {
+        return Err(NamespaceError::UnknownPrefix(prefix).into());
+    }
+    for attribute in element.attributes() {
+        if let (ResolveResult::Unknown(prefix), _) = resolver.resolve_attribute(attribute?.key) {
+            return Err(NamespaceError::UnknownPrefix(prefix).into());
+        }
+    }
+    Ok(())
 }
 
 /// The value of the attribute `key` of `element`, of the XML part `part`.
@@ -776,7 +817,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::code::sheet::book::{Book, CellInput};
-    use crate::code::sheet::formula::MAX_FORMULA_NESTING;
+    use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
 
     const SHEET_PART: &str = "xl/worksheets/sheet1.xml";
     const SHEET_END: &str = "</worksheet>";
@@ -847,7 +888,7 @@ pub(super) mod tests {
     const COMMENTS: &str = "comments";
     const IMAGES: &str = "images";
     /// A sheet showing the picture its relationship names as its background.
-    const BACKGROUND_SHEET: &str = "<worksheet><picture r:id=\"rId1\"/></worksheet>";
+    const BACKGROUND_SHEET: &str = "<worksheet xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><picture r:id=\"rId1\"/></worksheet>";
     /// Where an image is outside `xl/media/`, as its sheet's relationship names it and as a part.
     const MOVED_IMAGE_TARGET: &str = "../other/picture1.png";
     const MOVED_IMAGE_PART: &str = "xl/other/picture1.png";
@@ -873,6 +914,9 @@ pub(super) mod tests {
     const END_TAG_START: &str = "</";
     /// A reference to an entity that no part declares.
     const UNKNOWN_ENTITY: &str = "&bogus;";
+    /// A prefix no element declares.
+    const UNDECLARED: &str = "foo";
+    const RELATIONSHIPS_ROOT: &str = "Relationships";
 
     /// An archive holding `parts`, each a name and its contents.
     pub fn archive(parts: &[(&str, &[u8])]) -> Vec<u8> {
@@ -997,16 +1041,16 @@ pub(super) mod tests {
     }
 
     #[test_case(&[("xl/workbook.xml", b"<workbook/>")], &[] ; "plain")]
-    #[test_case(&[("xl/charts/chart1.xml", b"<c/>"), (DRAWING_PART, b"<xdr:wsDr><xdr:twoCellAnchor/></xdr:wsDr>")], &["charts", DRAWINGS.feature] ; "chart")]
+    #[test_case(&[("xl/charts/chart1.xml", b"<c/>"), (DRAWING_PART, b"<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\"><xdr:twoCellAnchor/></xdr:wsDr>")], &["charts", DRAWINGS.feature] ; "chart")]
     #[test_case(&[("xl/vbaProject.bin", b"\0")], &["macros"] ; "macros")]
     #[test_case(&[("xl/pivotTables/p1.xml", b"<p/>"), ("xl/pivotCache/c1.xml", b"<c/>")], &["pivot tables"] ; "pivot_named_once")]
     #[test_case(&[("xl/tables/table1.xml", b"<table/>")], &[TABLES] ; "a_table")]
     #[test_case(&[(SHEET_PART, b"<worksheet><tableParts count=\"1\"/></worksheet>")], &[TABLES] ; "a_sheet_holding_a_table")]
     #[test_case(&[(SHEET_PART, b"<worksheet><autoFilter ref=\"A1:B3\"/></worksheet>")], &["filters"] ; "a_filter")]
     #[test_case(&[(SHEET_PART, b"<worksheet><dataValidations count=\"1\"/></worksheet>")], &[DATA_VALIDATION] ; "validation")]
-    #[test_case(&[(SHEET_PART, b"<worksheet><extLst><ext><x14:dataValidations count=\"1\"/></ext></extLst></worksheet>")], &[DATA_VALIDATION] ; "validation_in_an_extension")]
-    #[test_case(&[(SHEET_PART, b"<x:worksheet><x:dataValidations count=\"1\"/></x:worksheet>")], &[DATA_VALIDATION] ; "validation_under_a_prefix")]
-    #[test_case(&[(SHEET_PART, b"<worksheet><extLst><ext><x14:sparklineGroups/></ext></extLst></worksheet>")], &["sparklines"] ; "sparklines")]
+    #[test_case(&[(SHEET_PART, b"<worksheet><extLst><ext xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:dataValidations count=\"1\"/></ext></extLst></worksheet>")], &[DATA_VALIDATION] ; "validation_in_an_extension")]
+    #[test_case(&[(SHEET_PART, b"<x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><x:dataValidations count=\"1\"/></x:worksheet>")], &[DATA_VALIDATION] ; "validation_under_a_prefix")]
+    #[test_case(&[(SHEET_PART, b"<worksheet><extLst><ext xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:sparklineGroups/></ext></extLst></worksheet>")], &["sparklines"] ; "sparklines")]
     #[test_case(&[(SHEET_PART, b"<worksheet><sheetProtection sheet=\"1\"/></worksheet>")], &["sheet protection"] ; "a_protected_sheet")]
     #[test_case(&[(SHEET_PART, b"<worksheet><sheetProtection sheet=\"true\" password=\"CC3D\" objects=\"true\"/></worksheet>")], &["sheet protection"] ; "a_sheet_libreoffice_protected")]
     #[test_case(&[(SHEET_PART, b"<worksheet><sheetProtection sheet=\"0\" objects=\"1\" scenarios=\"1\"/></worksheet>")], &[] ; "a_sheet_protection_leaving_the_sheet_unprotected")]
@@ -1053,8 +1097,8 @@ pub(super) mod tests {
     #[test_case(&[(VML_PART, EMPTY_VML.as_bytes())], &[] ; "vml_without_a_shape")]
     #[test_case(&[(COMMENTS_PART, b"<comments/>"), (VML_PART, NOTE_VML.as_bytes())], &[COMMENTS, DRAWINGS.feature] ; "the_vml_of_a_note")]
     #[test_case(&[(SHEET_RELATIONSHIPS, relationships(DRAWING_RELATIONSHIP, LACKING_DRAWING_TARGET).as_bytes()), (DRAWING_PART, EMPTY_DRAWING.as_bytes())], &[DRAWINGS.feature] ; "a_drawing_the_archive_lacks")]
-    #[test_case(&[(DRAWING_PART, b"<xdr:wsDr><")], &[DRAWINGS.feature] ; "a_drawing_that_does_not_read")]
-    #[test_case(&[(DRAWING_PART, b"<xdr:wsDr>")], &[DRAWINGS.feature] ; "a_drawing_cut_short")]
+    #[test_case(&[(DRAWING_PART, b"<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\"><")], &[DRAWINGS.feature] ; "a_drawing_that_does_not_read")]
+    #[test_case(&[(DRAWING_PART, b"<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\">")], &[DRAWINGS.feature] ; "a_drawing_cut_short")]
     fn a_drawing_counts_once_it_places_something_on_a_sheet(
         parts: &[(&str, &[u8])],
         expected: &[&str],
@@ -1291,6 +1335,50 @@ pub(super) mod tests {
         expected: Result<Vec<&str>, SheetError>,
     ) {
         assert_eq!(inspect(&sheets_loading(sheets, relationships)), expected);
+    }
+
+    /// A formula one character past the limit.
+    fn too_long() -> String {
+        format!("1{}", "+1".repeat(MAX_FORMULA_CHARS / 2))
+    }
+
+    /// IronCalc reads `foo:val` as `val` where no element declares `foo`, the first of the two in
+    /// document order, so a threshold's formula would escape the check under such a prefix.
+    #[test_case("<cfvo type=\"formula\" foo:val=\"{formula}\"/>" ; "its_value")]
+    #[test_case("<cfvo foo:type=\"formula\" val=\"{formula}\"/>" ; "its_type")]
+    #[test_case("<cfvo type=\"formula\" foo:val=\"{formula}\" val=\"1\"/>" ; "its_value_before_the_plain_one")]
+    fn an_undeclared_prefix_refuses_the_workbook(threshold: &str) {
+        let threshold = threshold.replace("{formula}", &too_long());
+        let sheet = format!(
+            "<worksheet><conditionalFormatting sqref=\"A1\"><cfRule type=\"colorScale\" priority=\"1\"><colorScale>{threshold}<cfvo type=\"max\"/><color rgb=\"FFFF0000\"/><color rgb=\"FF00FF00\"/></colorScale></cfRule></conditionalFormatting></worksheet>"
+        );
+        assert_eq!(
+            inspect(&archive(&[(SHEET_PART, sheet.as_bytes())])),
+            Err(unreadable(
+                SHEET_PART,
+                &NamespaceError::UnknownPrefix(UNDECLARED.into())
+            ))
+        );
+    }
+
+    /// The workbook's relationships name the part IronCalc loads a sheet from, here outside
+    /// `xl/worksheets/` and holding a formula past the limit, in a way only IronCalc reads.
+    #[test_case(&format!("<Relationships><Relationship foo:Id=\"rId1\" Type=\"{WORKSHEET_RELATIONSHIP}\" Target=\"{MOVED_SHEET_TARGET}\"/></Relationships>"), NamespaceError::UnknownPrefix(UNDECLARED.into()).to_string() ; "by_an_id_under_an_undeclared_prefix")]
+    #[test_case(&format!("<Relationships><Relationship Id=\"rId1\" Type=\"{WORKSHEET_RELATIONSHIP}\" Target=\"{MOVED_SHEET_TARGET}\"/></Relationships><Relationships><Relationship Id=\"rId1\" Type=\"{WORKSHEET_RELATIONSHIP}\" Target=\"worksheets/sheet1.xml\"/></Relationships>"), MarkupError::SecondRoot(RELATIONSHIPS_ROOT.into()).to_string() ; "by_an_id_a_second_root_remaps")]
+    fn workbook_relationships_ironcalc_reads_otherwise_are_refused(
+        relationships: &str,
+        refusal: String,
+    ) {
+        let sheet = worksheet(&format!("<c r=\"B3\"><f>{}</f></c>", too_long()));
+        let xlsx = archive(&[
+            (WORKBOOK_RELATIONSHIPS, relationships.as_bytes()),
+            (MOVED_SHEET_PART, sheet.as_bytes()),
+            (SHEET_PART, worksheet(EMPTY_CELL).as_bytes()),
+        ]);
+        assert_eq!(
+            inspect(&xlsx),
+            Err(unreadable(WORKBOOK_RELATIONSHIPS, &refusal))
+        );
     }
 
     /// A part past the bound refuses the workbook whether or not the inspection reads its
