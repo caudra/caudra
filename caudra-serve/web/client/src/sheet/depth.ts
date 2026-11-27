@@ -21,7 +21,9 @@
  *   parentheses (`parser/stringify.rs:726-822`), so a run also counts the operators of every plain
  *   group in it, and calls a name it read as no function in lowercase less `_xlpm.`, which can read
  *   as a function next time (`parser/stringify.rs:918-919`, `parser/mod.rs:964-989`), so each such
- *   reading is measured too.
+ *   reading is measured too. It writes any other name it read as no defined name less `_xlpm.`,
+ *   which can read as one next time (`parser/mod.rs:1005-1017`), so such a name, a LET variable's
+ *   or a LAMBDA call's included, also adds what that defined name adds.
  * - A formula that holds LAMBDA, or calls a defined name or a LET variable's LAMBDA, takes the sum
  *   of every weight in it plus each call's own bound instead: without recursion no text is
  *   evaluated twice on one path more often than it is called.
@@ -54,6 +56,9 @@ const SHEET_QUOTE = "'"
 const BRACKET_OPEN = "["
 const BRACKET_CLOSE = "]"
 const ARRAY_OPEN = "{"
+const DIGIT = /[0-9]/
+const EXPONENT = new Set(["e", "E"])
+const EXPONENT_SIGNS = new Set(["+", "-"])
 /** The most times a name a call spells is read again, as IronCalc writes it back and parses it,
  * before it has to settle: `MAX_WRITE_BACKS` in depth.rs. */
 const MAX_WRITE_BACKS = 8
@@ -73,6 +78,9 @@ const TABLE_SPECIFIERS = ["#This Row]", "#All]", "#Data]", "#Headers]", "#Totals
 /** A name IronCalc's lexer can read a table's name from: no reference, no boolean (utils/mod.rs:211-247). */
 const TABLE_NAME = /^[A-Za-z_\\][\p{Alphabetic}\p{N}_.]*$/u
 const A1_REFERENCE = /^([A-Z]{1,3})(\d+)$/
+/** A name IronCalc's lexer reads as a cell once it parses a formula written back in R1C1
+ * (lexer/ranges.rs:239-310). */
+const R1C1_REFERENCE = /^R\d+C\d+$/i
 const COLUMN_LETTERS = 26
 const COLUMN_BASE = "A".charCodeAt(0) - 1
 const LAST_COLUMN = 16_384
@@ -277,6 +285,23 @@ function cellReference(upper: string): boolean {
  * (lexer/mod.rs:353-415): what it reads as a boolean or a cell is no table. */
 const tableName = (name: string) => TABLE_NAME.test(name) && !BOOLEANS.has(name.toUpperCase()) && !cellReference(name.toUpperCase())
 
+/** Where the digits from `at` and their exponent end, as IronCalc's lexer reads a number
+ * (lexer/mod.rs:571-610). A decimal point needs no reading: no token starts with one, so the digits
+ * after it read as a number of their own. */
+function numberEnd(chars: readonly string[], at: number): number {
+  let position = at
+  const digits = () => {
+    while (position < chars.length && DIGIT.test(chars[position])) position++
+  }
+  digits()
+  const sign = chars[position + 1]
+  if (position + 1 < chars.length && EXPONENT.has(chars[position]) && (EXPONENT_SIGNS.has(sign) || DIGIT.test(sign))) {
+    position += 2
+    digits()
+  }
+  return position
+}
+
 /** The tokens of `text`, read a code point at a time as IronCalc's lexer reads its characters
  * (lexer/mod.rs:327-360), so a name may hold any letter. */
 function tokenize(text: string): Token[] {
@@ -309,6 +334,9 @@ function tokenize(text: string): Token[] {
     } else if (OPERATORS.has(char)) {
       tokens.push({ kind: "op" })
       at++
+    } else if (DIGIT.test(char)) {
+      at = numberEnd(chars, at)
+      tokens.push({ kind: "leaf" })
     } else if (IDENTIFIER_START.test(char)) {
       const start = at
       while (at < chars.length && IDENTIFIER.test(chars[at])) at++
@@ -436,6 +464,9 @@ function walk(group: Group, scope: Scope, named: Named): number {
     if (bound === Infinity) throw new Unbounded(NAME_CYCLE)
     return bound ?? 0
   }
+  /** What the name spelled `raw` adds as IronCalc reads it typed, and once it wrote it back less
+   * `_xlpm.`, which can read as a defined name then (parser/mod.rs:1005-1017). */
+  const reachRead = (raw: string) => Math.max(reach(raw), reach(variableName(raw)))
   const visit = (arg: Item[], inner: Scope) => {
     let previous: Item | null = null
     for (const item of arg) {
@@ -444,7 +475,7 @@ function walk(group: Group, scope: Scope, named: Named): number {
         added += walk(item, inner, named)
       } else if (item.kind === "ident") {
         if (inner.get(variableName(item.name))?.kind === "pending") throw new Unbounded(OWN_VALUE)
-        added += reach(item.name)
+        added += reachRead(item.name)
       }
       previous = item
     }
@@ -473,7 +504,8 @@ function walk(group: Group, scope: Scope, named: Named): number {
     for (let index = 0; index < last; index += 2) {
       const declared = loneName(group.args[index])
       if (declared === null) visit(group.args[index], inner)
-      const name = declared === null ? null : variableName(declared)
+      else added += reachRead(declared)
+      const name = declared === null || named(declared) !== null ? null : variableName(declared)
       const value = group.args[index + 1] ?? []
       const before = added
       visit(value, name === null ? inner : new Map(inner).set(name, PENDING))
@@ -483,12 +515,17 @@ function walk(group: Group, scope: Scope, named: Named): number {
     }
     visit(group.args[last] ?? [], inner)
   } else {
-    if (kind === "call") added += Math.max(...callNames(group.fn).map((name) => call(name, scope, CALLS_A_VALUE) ?? reach(name)))
+    if (kind === "call") added += Math.max(...callNames(group.fn).map((name) => Math.max(call(name, scope, CALLS_A_VALUE) ?? 0, reach(name))))
     if (kind === "slot") {
       const slot = group.args[last]
       const name = loneName(slot)
-      if (name !== null && namedValue(name)) added += call(variableName(name), scope, OPEN_SLOT) ?? reach(name)
-      else if (!isLambda(slot)) throw new Unbounded(OPEN_SLOT)
+      if (name === null || !namedValue(name)) {
+        if (!isLambda(slot)) throw new Unbounded(OPEN_SLOT)
+      } else {
+        const variable = variableName(name)
+        if (!namedValue(variable) || R1C1_REFERENCE.test(variable)) throw new Unbounded(OPEN_SLOT)
+        added += call(variable, scope, OPEN_SLOT) ?? reachRead(name)
+      }
     }
     for (const arg of group.args) visit(arg, scope)
   }

@@ -2,7 +2,7 @@ import { beforeAll, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { getSupportedLocales, initSync, Model } from "@ironcalc/wasm"
 
-import { csvFields, READ_LANGUAGES, READ_LOCALES } from "./sheet-gate"
+import { csvFields, gated, READ_LANGUAGES, READ_LOCALES } from "./sheet-gate"
 
 const WASM = "@ironcalc/wasm/wasm_bg.wasm"
 const BOOK = "Book"
@@ -16,6 +16,8 @@ const IDENTITY = "LAMBDA(n,n)"
 const OLD_NAME = "OLD"
 const NEW_NAME = "NEW"
 const OTHER_NAME = "OTHER"
+/** What IronCalc reads a LAMBDA parameter's name after, and takes off any other name it writes back. */
+const PARAMETER_PREFIX = "_xlpm."
 
 beforeAll(() => {
   initSync({ module: readFileSync(require.resolve(WASM)) })
@@ -55,4 +57,24 @@ test("IronCalc writes a renamed name where a cell names it alone, and nowhere el
     `LAMBDA(n,MAP(n,${OLD_NAME}))`,
   ])
   model.free()
+})
+
+test("IronCalc writes a name spelled with _xlpm. back without it, as the defined name it reads next", () => {
+  const model = englishModel()
+  model.newDefinedName(OLD_NAME, undefined, IDENTITY)
+  model.newDefinedName(OTHER_NAME, undefined, `LAMBDA(n,MAP(n,${PARAMETER_PREFIX}${OLD_NAME}))`)
+  expect(model.getDefinedNameList().find(({ name }) => name === OTHER_NAME)?.formula).toBe(`LAMBDA(n,MAP(n,${OLD_NAME}))`)
+  model.free()
+})
+
+test("a name edit that reaches the name through _xlpm. in a lambda slot is kept from IronCalc, which goes on", () => {
+  const engine = englishModel()
+  const model = gated(engine, () => {})
+  model.setUserInput(0, 1, 1, "1")
+  model.newDefinedName(OLD_NAME, undefined, IDENTITY)
+  model.setUserInput(0, 2, 1, `=${OLD_NAME}(A1)`)
+  expect(() => model.updateDefinedName(OLD_NAME, undefined, OLD_NAME, undefined, `LAMBDA(n,MAP(n,${PARAMETER_PREFIX}${OLD_NAME}))`)).toThrow()
+  engine.evaluate()
+  expect([engine.getDefinedNameList().map(({ formula }) => formula), engine.getFormattedCellValue(0, 2, 1)]).toEqual([[IDENTITY], "1"])
+  engine.free()
 })

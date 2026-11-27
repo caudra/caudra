@@ -94,4 +94,9 @@ describe("estimate", () => {
   test("takes a name's depth into a formula that names it, in any case", () => {
     expect(tooDeep("=x+1", [["X", sum(BROWSER_FORMULA_DEPTH)]])).not.toBeNull()
   })
+
+  test("reads a number's exponent as part of it, as IronCalc's lexer does, so it names nothing", () => {
+    const deep: [string, string][] = ["e", "E"].map((name) => [name, sum(BROWSER_FORMULA_DEPTH)])
+    expect(estimate("=1e+3+5E-2*1E0", deep)).toEqual(estimate("=1+5*1"))
+  })
 })

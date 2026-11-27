@@ -276,6 +276,12 @@ test("a defined name edited to call itself is kept from the engine when a cell c
   expect(engine.calls).toEqual([])
 })
 
+test("a defined name edited to reach itself through _xlpm. in a lambda slot is kept from the engine when a cell calls it", () => {
+  const { engine, model } = open([{ name: NAME, formula: SHALLOW_LAMBDA }], [[1, 1, CALLER]])
+  expect(() => model.updateDefinedName(NAME, null, NAME, null, `=LAMBDA(n,MAP(n,_xlpm.${NAME}))`)).toThrow()
+  expect(engine.calls).toEqual([])
+})
+
 test("a defined name edited deeper is kept from the engine, naming the cell it takes past the bound", () => {
   const edited = `=LAMBDA(n,n${"+1".repeat(BROWSER_FORMULA_DEPTH / 2)})`
   const caller = `${SHALLOW}${"+A1".repeat(BROWSER_FORMULA_DEPTH / 2)}+${NAME}(1)`
