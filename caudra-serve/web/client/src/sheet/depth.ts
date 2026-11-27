@@ -505,7 +505,9 @@ function walk(group: Group, scope: Scope, named: Named): number {
       const declared = loneName(group.args[index])
       if (declared === null) visit(group.args[index], inner)
       else added += reachRead(declared)
-      const name = declared === null || named(declared) !== null ? null : variableName(declared)
+      // Bound though a defined name shares it: defined names come without their sheets, and IronCalc
+      // reads a name defined for another sheet as no defined name (parser/mod.rs:429-441).
+      const name = declared === null ? null : variableName(declared)
       const value = group.args[index + 1] ?? []
       const before = added
       visit(value, name === null ? inner : new Map(inner).set(name, PENDING))

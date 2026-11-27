@@ -2,6 +2,8 @@ import { beforeAll, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { getSupportedLocales, initSync, Model } from "@ironcalc/wasm"
 
+import { OWN_VALUE } from "@/sheet/depth"
+
 import { csvFields, gated, READ_LANGUAGES, READ_LOCALES } from "./sheet-gate"
 
 const WASM = "@ironcalc/wasm/wasm_bg.wasm"
@@ -18,6 +20,12 @@ const NEW_NAME = "NEW"
 const OTHER_NAME = "OTHER"
 /** What IronCalc reads a LAMBDA parameter's name after, and takes off any other name it writes back. */
 const PARAMETER_PREFIX = "_xlpm."
+const LET_NAME = "g"
+/** A LET whose variable calls itself, which IronCalc reads as a call of the defined name `g` where
+ * one is defined for the sheet or the workbook. */
+const CALLS_ITSELF = `=LET(${LET_NAME},LAMBDA(x,${LET_NAME}(x)),${LET_NAME}(1))`
+/** The second sheet, by index. */
+const OTHER_SHEET = 1
 
 beforeAll(() => {
   initSync({ module: readFileSync(require.resolve(WASM)) })
@@ -76,5 +84,28 @@ test("a name edit that reaches the name through _xlpm. in a lambda slot is kept 
   expect(() => model.updateDefinedName(OLD_NAME, undefined, OLD_NAME, undefined, `LAMBDA(n,MAP(n,${PARAMETER_PREFIX}${OLD_NAME}))`)).toThrow()
   engine.evaluate()
   expect([engine.getDefinedNameList().map(({ formula }) => formula), engine.getFormattedCellValue(0, 2, 1)]).toEqual([[IDENTITY], "1"])
+  engine.free()
+})
+
+test("a LET variable that calls itself in its own value, named as a name defined for another sheet, is kept from IronCalc, which goes on", () => {
+  const engine = englishModel()
+  const model = gated(engine, () => {})
+  engine.newSheet()
+  model.newDefinedName(LET_NAME, OTHER_SHEET, IDENTITY)
+  expect(() => model.setUserInput(0, 1, 1, CALLS_ITSELF)).toThrow(OWN_VALUE)
+  engine.evaluate()
+  expect(engine.getCellContent(0, 1, 1)).toBe("")
+  engine.free()
+})
+
+test("moving a name to another sheet is kept from IronCalc while a LET variable named as it would call itself in its own value then", () => {
+  const engine = englishModel()
+  const model = gated(engine, () => {})
+  engine.newSheet()
+  engine.newDefinedName(LET_NAME, undefined, IDENTITY)
+  engine.setUserInput(0, 1, 1, CALLS_ITSELF)
+  expect(() => model.updateDefinedName(LET_NAME, undefined, LET_NAME, OTHER_SHEET, IDENTITY)).toThrow(OWN_VALUE)
+  engine.evaluate()
+  expect(engine.getDefinedNameList().map(({ scope }) => scope)).toEqual([undefined])
   engine.free()
 })

@@ -122,6 +122,9 @@ struct Vector {
     /// Names defined for the sheet the formula is in alone.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     local: BTreeMap<String, String>,
+    /// Names defined for another sheet alone, which the formula can't reach.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    elsewhere: BTreeMap<String, String>,
     depth: Value,
 }
 
@@ -149,14 +152,16 @@ fn typed<'a>(
     text: &str,
     names: impl IntoIterator<Item = (&'a String, &'a String)>,
 ) -> Model<'static> {
-    typed_with_local(text, names, [])
+    typed_with_scoped(text, names, [], [])
 }
 
-/// [`typed`], with `local` defined for the sheet [`DATA`] alone.
-fn typed_with_local<'a>(
+/// [`typed`], with `local` defined for the sheet [`DATA`] alone and `elsewhere` for the first
+/// sheet alone.
+fn typed_with_scoped<'a>(
     text: &str,
     names: impl IntoIterator<Item = (&'a String, &'a String)>,
     local: impl IntoIterator<Item = (&'a String, &'a String)>,
+    elsewhere: impl IntoIterator<Item = (&'a String, &'a String)>,
 ) -> Model<'static> {
     let mut model = Model::new_empty("depth", "en", "UTC", "en").unwrap();
     model.rename_sheet_by_index(0, SHEETS[0]).unwrap();
@@ -165,10 +170,16 @@ fn typed_with_local<'a>(
     }
     let mut workbook = model.workbook.clone();
     let local_id = workbook.worksheets[DATA as usize].sheet_id;
+    let elsewhere_id = workbook.worksheets[0].sheet_id;
     let scoped = names
         .into_iter()
         .map(|named| (named, None))
-        .chain(local.into_iter().map(|named| (named, Some(local_id))));
+        .chain(local.into_iter().map(|named| (named, Some(local_id))))
+        .chain(
+            elsewhere
+                .into_iter()
+                .map(|named| (named, Some(elsewhere_id))),
+        );
     for ((name, formula), sheet_id) in scoped {
         workbook.defined_names.push(DefinedName {
             name: name.clone(),
@@ -188,9 +199,14 @@ fn depth_of(text: &str, names: &BTreeMap<String, String>) -> Depth {
 }
 
 /// The depth of `vector` as typed, and as IronCalc writes it back and parses it again, its local
-/// names defined for the sheet it is typed in.
+/// names defined for the sheet it is typed in and those `elsewhere` for another.
 fn vector_depth(vector: &Vector) -> Value {
-    let model = typed_with_local(&vector.text, &vector.names, &vector.local);
+    let model = typed_with_scoped(
+        &vector.text,
+        &vector.names,
+        &vector.local,
+        &vector.elsewhere,
+    );
     let formula = model.workbook.worksheets[DATA as usize]
         .cell(ROW, COLUMN)
         .and_then(|cell| cell.get_formula())
@@ -261,6 +277,7 @@ fn generated() -> Vec<Vector> {
                 text,
                 names: BTreeMap::new(),
                 local: BTreeMap::new(),
+                elsewhere: BTreeMap::new(),
                 depth: Value::Null,
             }
         })
