@@ -295,3 +295,33 @@ test("a reload drops the edits the earlier engine held, and the answer of its sa
   expect(saver.knows(FIRST_SAVE)).toBe(false)
   saver.release(reloaded)
 })
+
+test("once its engine stopped, the view says so even after the save on its way lands, and asks that engine nothing again", async () => {
+  edit(1)
+  jest.advanceTimersByTime(SAVE_DELAY_MS)
+  await settle()
+  engine.edit(2)
+  const asked = jest.spyOn(engine, "flushSendQueue")
+
+  saver.halt()
+  calls[0].answer(FIRST_SAVE)
+  await settle()
+  jest.advanceTimersByTime(EDIT_POLL_MS + SAVE_DELAY_MS)
+  await saver.save()
+
+  expect(saver.state()).toEqual({ status: "stopped" })
+  expect([asked.mock.calls.length, calls.length, saver.clean(), saver.release(engine)]).toEqual([0, 1, true, null])
+})
+
+test("a view that shows a new engine after the old one stopped saves again", async () => {
+  saver.halt()
+  engine = new Engine()
+  saver.adopt(engine, RELOADED, write)
+
+  edit(3)
+  jest.advanceTimersByTime(SAVE_DELAY_MS)
+  await settle()
+
+  expect(calls.map(({ bytes, base }) => [bytes, base])).toEqual([[[3], RELOADED]])
+  expect(saver.state()).toEqual({ status: "saving" })
+})

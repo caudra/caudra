@@ -28,6 +28,7 @@ import type { RevertBlock } from "@/sheet/revert"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { EVERY_SESSION, createSendGate, type Flush, type GateScope } from "@/store/send-gate"
 import { WorkbenchError } from "@/workbench/client"
+import { sharedEngine } from "./sheet-faults"
 import type { NotesHost } from "./sheet-notes"
 import { EDIT_POLL_MS, keptEdits, SAVE_DELAY_MS } from "./sheet-saver"
 import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
@@ -67,6 +68,10 @@ import {
   SELECT,
   SHOWN_WITHOUT,
   STOP,
+  STOPPED,
+  STOPPED_LOST,
+  STOPPED_PAGE,
+  STOPPED_RELOAD,
   STORED_VERSION,
   UNSAVED,
   WOULD_LOSE,
@@ -305,6 +310,9 @@ const kept = () => document.querySelector('[data-testid="sheet-kept"]')
 const refusedSave = () => document.querySelector('[data-testid="sheet-save-refused"]')?.textContent
 const formulaRefused = () => document.querySelector('[data-testid="sheet-formula-refused"] p')?.textContent
 const readOnlyNotice = () => document.querySelector('[data-testid="sheet-read-only"]')?.textContent
+const statuses = () => [...document.querySelectorAll('[data-testid="sheet-viewer"] [role="status"]')].map((shown) => shown.textContent)
+const stoppedPanel = () => document.querySelector<HTMLElement>('[data-testid="sheet-stopped"]')
+const stoppedText = () => stoppedPanel()?.querySelector("p")?.textContent
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
 
@@ -340,6 +348,14 @@ async function opened(disk: Disk, onEdit?: () => void, notes?: NotesHost) {
   const show = mountLive(disk.hash(), onEdit, notes)
   await settled(() => engine() !== null)
   return show
+}
+
+/** Has IronCalc in the page's view `index` recalculate a model set to trap, as after an edit. */
+async function trapIn(index = 0) {
+  const section = document.querySelectorAll('[data-testid="sheet-viewer"]')[index]
+  const model = shownEngine.draws.findLast(({ rootContainer }) => section.contains(rootContainer ?? null))!.model as unknown as StandInModel
+  model.trapping = true
+  await act(async () => expect(() => model.evaluate()).toThrow(WebAssembly.RuntimeError))
 }
 
 /** Makes edits in the engine, and lets the view see them. */
@@ -781,6 +797,77 @@ test("a formula past what the browser's engine takes never reaches it, and the v
   expect(shownModel()!.getCellContent(0, 1, 1)).toBe("")
   await act(async () => button(DISMISS).click())
   expect(formulaRefused()).toBeUndefined()
+})
+
+test("a view whose engine traps says so in place of the grid, never says Saved for edits the engine kept, and Reload opens the file on a new engine", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  const starts = shownEngine.started
+  const [trapped] = shownEngine.models
+  await edit(7)
+  trapped.edit(8)
+
+  await trapIn(0)
+  await elapse(SAVE_DELAY_MS)
+
+  expect([status(), engine(), stoppedText()?.includes(STOPPED_LOST)]).toEqual([STOPPED, null, true])
+  expect(() => button(ASK_ABOUT_SELECTION)).toThrow()
+  expect(disk.saves).toEqual([])
+  expect([trapped.forgotten, shownEngine.freed]).toEqual([true, 0])
+  await act(async () => button(RELOAD, stoppedPanel()!).click())
+  await settled(() => engine() !== null)
+  expect([status(), stoppedPanel(), shownEngine.started, shownEngine.models.length]).toEqual([SAVED, null, starts + 1, 2])
+})
+
+test("a trap in one view's engine stops that view alone, while another view of the file goes on editing and saving", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  mountLive(disk.hash())
+  await settled(() => shownEngine.models.length === 2)
+  const [, other] = shownEngine.models
+
+  await trapIn(0)
+  other.edit(7)
+  await elapse(EDIT_POLL_MS + SAVE_DELAY_MS)
+  await elapse(RELOAD_DELAY_MS)
+
+  expect(statuses()).toEqual([STOPPED, SAVED])
+  expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+  expect([disk.reads.length, shownEngine.models.length]).toEqual([2, 2])
+})
+
+test("an engine that traps while IronCalc draws stops its view, and the page goes on", async () => {
+  await opened(new Disk())
+  shownEngine.models[0].trapping = true
+
+  await act(async () => setTheme("dark"))
+
+  expect([status(), stoppedText()?.endsWith(STOPPED_RELOAD)]).toEqual([STOPPED, true])
+})
+
+test("once the engine every view shares stops, every view says so and only a page reload helps", async () => {
+  let stopped = false
+  const listeners: (() => void)[] = []
+  spies.push(
+    spyOn(sharedEngine, "stopped").mockImplementation(() => stopped),
+    spyOn(sharedEngine, "subscribe").mockImplementation((listener) => {
+      listeners.push(listener)
+      return () => {}
+    })
+  )
+  const disk = new Disk()
+  await opened(disk)
+  mountLive(disk.hash())
+  await settled(() => shownEngine.models.length === 2)
+
+  stopped = true
+  act(() => listeners.forEach((listener) => listener()))
+
+  expect(statuses()).toEqual([STOPPED, STOPPED])
+  expect([...document.querySelectorAll('[data-testid="sheet-stopped"]')].map((panel) => [panel.querySelector("p")?.textContent?.endsWith(STOPPED_PAGE), panel.querySelector("button")])).toEqual([
+    [true, null],
+    [true, null],
+  ])
 })
 
 test.each<[string, (disk: Disk) => void, string]>([

@@ -17,9 +17,9 @@ export interface SheetEngine {
  * the file it wrote. */
 export type WriteSheet = (bytes: Uint8Array<ArrayBuffer>, base: string) => Promise<string>
 
-/** Where a view's edits are: all in the file, waiting for their save, in a save, refused by what the
- * file holds now, or not saved for another reason. */
-export type SaveState = { status: "saved" | "unsaved" | "saving" } | { status: "conflict" | "failed"; error: unknown }
+/** Where a view's edits are: all in the file, waiting for their save, in a save, lost with the
+ * engine that held them, refused by what the file holds now, or not saved for another reason. */
+export type SaveState = { status: "saved" | "unsaved" | "saving" | "stopped" } | { status: "conflict" | "failed"; error: unknown }
 
 /** Edits a view let go of before its file took them: the workbook in the engine's encoding, and why
  * the file did not take it. */
@@ -30,6 +30,7 @@ export type Kept = Unsaved & { file: string }
 const SAVED: SaveState = { status: "saved" }
 const UNSAVED: SaveState = { status: "unsaved" }
 const SAVING: SaveState = { status: "saving" }
+const STOPPED: SaveState = { status: "stopped" }
 
 /** Saves the edits made in a workbook view to its file: a second after the last, one save at a
  * time, each with every edit made before it began. Once the file refuses a save for what it holds
@@ -43,6 +44,7 @@ export class SheetSaver {
   /** The file versions the view's saves wrote that it has not taken as its base yet. */
   private readonly landing = new Set<string>()
   private edited = false
+  private halted = false
   private failure: unknown = null
   /** The save on its way, which answers the hash of the file version it wrote. */
   private flight: Promise<string> | null = null
@@ -76,6 +78,7 @@ export class SheetSaver {
     this.base = hash
     this.landing.clear()
     this.edited = false
+    this.halted = false
     this.failure = null
     clearTimeout(this.delay)
     this.poller ??= setInterval(() => this.poll(), EDIT_POLL_MS)
@@ -91,6 +94,18 @@ export class SheetSaver {
   /** Tells the view that its save wrote the file version `hash`, before the save's answer reaches it. */
   know(hash: string) {
     this.landing.add(hash)
+  }
+
+  /** Lets go of the view's engine, which stopped and gives no bytes again. Whatever it held past the
+   * bytes it last gave is lost, so the view never says its edits are saved until it shows another
+   * engine. A save already on its way goes on. */
+  halt() {
+    this.engine = null
+    this.halted = true
+    clearInterval(this.poller)
+    clearTimeout(this.delay)
+    this.poller = undefined
+    this.publish()
   }
 
   /** Takes the engine's edits as the person's from now on, or drops them while the view is
@@ -201,8 +216,11 @@ export class SheetSaver {
 
   private publish() {
     const { failure } = this
-    const next: SaveState =
-      this.flight !== null ? SAVING : failure !== null ? { status: saveConflict(failure) ? "conflict" : "failed", error: failure } : this.edited ? UNSAVED : SAVED
+    const next: SaveState = this.halted
+      ? STOPPED
+      : this.flight !== null
+        ? SAVING
+        : failure !== null ? { status: saveConflict(failure) ? "conflict" : "failed", error: failure } : this.edited ? UNSAVED : SAVED
     const shown = this.shown
     if (next.status === shown.status && ("error" in next ? next.error : null) === ("error" in shown ? shown.error : null)) return
     this.shown = next

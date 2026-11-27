@@ -1,8 +1,8 @@
 import "@ironcalc/workbook/style.css"
-import { darkThemeVariables, init, IronCalc, Model } from "@ironcalc/workbook"
+import { darkThemeVariables, IronCalc, type Model } from "@ironcalc/workbook"
 import type { SelectedView } from "@ironcalc/wasm"
 import { MessageSquareQuoteIcon } from "lucide-react"
-import { memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
+import { Component, memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { toast } from "sonner"
 
 import { sessionTitle } from "#web/chat/chat-pane"
@@ -31,9 +31,11 @@ import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { SheetChanges } from "./sheet-changes"
 import { remeasure, reveal, selection, sheetCells } from "./sheet-engine"
+import { sharedEngine, stopping } from "./sheet-faults"
 import { gated, type Refusal } from "./sheet-gate"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
+import { ViewEngine } from "./sheet-instance"
 import { keptEdits, SheetSaver, type SaveState, type Unsaved, type WriteSheet } from "./sheet-saver"
 import {
   AGENT_EDITING,
@@ -72,6 +74,11 @@ import {
   SAVING,
   SHOWN_WITHOUT,
   STOP,
+  STOPPED,
+  STOPPED_DESCRIPTION,
+  STOPPED_LOST,
+  STOPPED_PAGE,
+  STOPPED_RELOAD,
   STORED_VERSION,
   UNSAVED,
   WOULD_LOSE,
@@ -92,7 +99,6 @@ const Engine = memo(IronCalc)
 type Shown = { key: string; serial: number; model: Model; hash: string; dropped: string; saveRefused: string; readOnly: string }
 type Loaded = Shown | { key: string; error: string }
 
-let engine: Promise<unknown> | null = null
 let loads = 0
 /** Numbers the holds that going views put on prompts, so a view's second hold never replaces its
  * first. */
@@ -100,15 +106,6 @@ let holds = 0
 /** Every live view in the page, which hears of each save any of them makes: the file, by node and
  * absolute path, and the hash it has since. */
 const pageSaves = new Set<(file: string, hash: string) => void>()
-
-/** Loads the engine once per page. A load that failed is tried again by the next viewer. */
-function startEngine(): Promise<unknown> {
-  engine ??= init().catch((error: unknown) => {
-    engine = null
-    throw error
-  })
-  return engine
-}
 
 /** A workbook in IronCalc, with the cells the call left shown while it loads. A `live` workbook is
  * the file as it is on disk: the view saves the person's edits to it, tells `onEdit` once it holds
@@ -119,7 +116,11 @@ function startEngine(): Promise<unknown> {
  * Beside the grid, the view lists the changes of the latest turn that wrote the workbook, or, for a
  * stored version, of the turn that left it, and a live view offers to revert them. Ask about
  * selection attaches the selected cells to the chat. With `notes`, the worktree that holds a live
- * workbook, the view also keeps notes on ranges of its cells. */
+ * workbook, the view also keeps notes on ranges of its cells.
+ *
+ * The view runs IronCalc on an engine of its own. Once that engine stops, as when a formula runs it
+ * out of stack, the view says so in place of the grid and offers to load the file again on a new
+ * one, while every other view goes on. Once the engine every view shares stops, all of them say so. */
 export default function SheetViewer({
   item,
   live = null,
@@ -166,29 +167,52 @@ export default function SheetViewer({
   const [root, setRoot] = useState<HTMLDivElement | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
   const [refusal, setRefusal] = useState<Refusal | null>(null)
+  const [stopped, setStopped] = useState(false)
+  const sharedStopped = useSyncExternalStore(sharedEngine.subscribe, sharedEngine.stopped)
+  const engine = useRef<Promise<ViewEngine> | null>(null)
   const last = useRef<Shown | null>(null)
   const forced = useRef(false)
   const delay = useRef<ReturnType<typeof setTimeout>>(undefined)
   const gateKey = useId()
   const current = loaded?.key === key ? loaded : null
   const workbook = current !== null && "model" in current ? current : null
-  const model = workbook?.model ?? null
-  const editing = workbook !== null && live !== null && !phone && !workbook.dropped && !workbook.readOnly
+  const halted = stopped || sharedStopped
+  const model = halted ? null : (workbook?.model ?? null)
+  const editing = !halted && workbook !== null && live !== null && !phone && !workbook.dropped && !workbook.readOnly
   const locked = editor !== null
   const editable = editing && !locked
   const disk = model === null ? null : (live?.hash ?? null)
   const target = (): SheetTarget => ({ tree: worktree(), node, instance, session })
 
+  /** Stops the view on its engine's fault. The fault can come while IronCalc draws, when React takes
+   * no update to another component, and no save or poll runs before the next microtask. */
+  const halt = useCallback(() => {
+    queueMicrotask(() => {
+      saver.halt()
+      setStopped(true)
+    })
+  }, [saver])
+
+  /** Starts the view's engine, unless it has one. A start that failed is tried again by the next load. */
+  const startEngine = () => {
+    engine.current ??= ViewEngine.start(halt).catch((error: unknown) => {
+      engine.current = null
+      throw error
+    })
+    return engine.current
+  }
+
   useEffect(() => {
+    if (halted) return
     const controller = new AbortController()
     const previous = last.current?.key === key ? last.current : null
     const where = target()
     Promise.all([startEngine(), loadWorkbook(opened, where, mediaRequest, controller.signal)])
-      .then(([, { bytes, hash, dropped, saveRefused, readOnly }]) => {
+      .then(([started, { bytes, hash, dropped, saveRefused, readOnly }]) => {
         if (controller.signal.aborted) return
         if (previous !== null && !forced.current && (!saver.clean() || hash === saver.version)) return
         forced.current = false
-        const next = gated(Model.fromBytes(bytes, LANGUAGE), setRefusal)
+        const next = gated(started.open(bytes, LANGUAGE), setRefusal)
         if (previous !== null) keepView(next, previous.model.getSelectedView())
         if (live) saver.adopt(next, hash, liveWrite(live, where, saver))
         setLoaded({ key, serial: ++loads, model: next, hash, dropped, saveRefused, readOnly })
@@ -197,7 +221,7 @@ export default function SheetViewer({
         if (!controller.signal.aborted) setLoaded({ key, error: mediaError(error) })
       })
     return () => controller.abort()
-  }, [key, attempt, reloads, treeKey, worktree, node, instance, session])
+  }, [key, attempt, reloads, halted, treeKey, worktree, node, instance, session])
 
   useEffect(() => {
     last.current = workbook
@@ -259,6 +283,14 @@ export default function SheetViewer({
     clearTimeout(delay.current)
     forced.current = true
     setReloads((count) => count + 1)
+  }
+  /** Loads the file again on a new engine, in place of the one that stopped. */
+  const restart = () => {
+    engine.current = null
+    last.current = null
+    setLoaded(null)
+    setStopped(false)
+    reloadNow()
   }
   useEffect(() => () => clearTimeout(delay.current), [])
 
@@ -397,8 +429,9 @@ export default function SheetViewer({
       )
   }
 
-  const status =
-    current === null
+  const status = halted
+    ? STOPPED
+    : current === null
       ? LOADING_WORKBOOK
       : "error" in current
         ? current.error
@@ -490,16 +523,21 @@ export default function SheetViewer({
         />
       )}
       <div className="flex min-h-0 flex-1 flex-col @2xl:flex-row">
-        {workbook ? (
+        {halted ? (
+          <div role="alert" className="media-placeholder flex flex-1 flex-col items-center justify-center gap-2 text-center" data-testid="sheet-stopped">
+            <p>{[STOPPED_DESCRIPTION, live !== null && save.status === "stopped" && STOPPED_LOST, sharedStopped ? STOPPED_PAGE : STOPPED_RELOAD].filter(Boolean).join(" ")}</p>
+            {!sharedStopped && (
+              <button className="media-action" onClick={restart}>
+                {RELOAD}
+              </button>
+            )}
+          </div>
+        ) : workbook ? (
           <div ref={setRoot} className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
             {root && shown && (
-              <Engine
-                key={`${workbook.serial}:${theme}:${editable}`}
-                model={workbook.model}
-                rootContainer={root}
-                canEdit={editable}
-                themeVariables={theme === "dark" ? darkThemeVariables : undefined}
-              />
+              <EngineBoundary key={`${workbook.serial}:${theme}:${editable}`} onFault={halt}>
+                <Engine model={workbook.model} rootContainer={root} canEdit={editable} themeVariables={theme === "dark" ? darkThemeVariables : undefined} />
+              </EngineBoundary>
             )}
           </div>
         ) : item.preview ? (
@@ -519,6 +557,27 @@ export default function SheetViewer({
       {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
     </section>
   )
+}
+
+/** Keeps an engine that stopped while IronCalc drew from it from taking the page down with it:
+ * draws nothing and tells `onFault`. Any other error goes on up. */
+class EngineBoundary extends Component<{ onFault: () => void; children: ReactNode }, { failed: unknown }> {
+  state = { failed: null }
+
+  static getDerivedStateFromError(failed: unknown) {
+    return { failed }
+  }
+
+  componentDidCatch(error: unknown) {
+    if (stopping(error)) this.props.onFault()
+  }
+
+  render() {
+    const { failed } = this.state
+    if (failed === null) return this.props.children
+    if (stopping(failed)) return null
+    throw failed
+  }
 }
 
 /** Edits the file lacks and why, with Save as copy, and `drop`, which lets them go once the person
@@ -571,6 +630,8 @@ function savedText(save: SaveState): string {
       return UNSAVED
     case "saving":
       return SAVING
+    case "stopped":
+      return STOPPED
     case "conflict":
       return NOT_SAVED
     case "failed":
