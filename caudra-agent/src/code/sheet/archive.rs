@@ -796,6 +796,17 @@ pub(super) mod tests {
     const TABLE_RELATIONSHIP: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
     const SHEET_RELATIONSHIPS: &str = "xl/worksheets/_rels/sheet1.xml.rels";
+    /// The sheets of a workbook [`with_table`] gives: the first holds the table `T`, its name as
+    /// long as a sheet name may be, and the second a formula, in its part.
+    pub const TABLE_SHEET: &str = "Sales figures for the year 2026";
+    pub const FORMULA_SHEET: &str = "Data";
+    pub const FORMULA_SHEET_PART: &str = "xl/worksheets/sheet2.xml";
+    /// The table `T` over `F1:F4`, its one column `C` headed in `F1`, and the cells below that a
+    /// reference to the column covers, as a save writes them.
+    const TABLE: &str = "<table id=\"1\" name=\"T\" ref=\"F1:F4\"><tableColumns count=\"1\"><tableColumn id=\"1\" name=\"C\"/></tableColumns></table>";
+    pub const TABLE_COLUMN_CELLS: &str = "$F$2:$F$4";
+    const TABLE_PART: &str = "xl/tables/table1.xml";
+    const TABLE_TARGET: &str = "../tables/table1.xml";
     const MOVED_TIMELINE_PART: &str = "xl/other/timeline1.xml";
     /// The content type of a timeline as [MS-XLSX] spells it, in other case than Excel writes it.
     const TIMELINE_TYPE: &str = "application/vnd.ms-excel.Timeline+xml";
@@ -929,6 +940,41 @@ pub(super) mod tests {
     /// A workbook IronCalc wrote with one number, `markup` added at the end of its first sheet.
     pub fn with_markup(markup: &str) -> Vec<u8> {
         holding(Held::Sheet, markup, "")
+    }
+
+    /// A workbook IronCalc wrote with one number, `markup` added at the end of its workbook part.
+    pub fn with_book_markup(markup: &str) -> Vec<u8> {
+        holding(Held::Book, markup, "")
+    }
+
+    /// A workbook IronCalc wrote with the sheets [`TABLE_SHEET`], holding the table `T`, and
+    /// [`FORMULA_SHEET`], holding `formula` in A1 as another program saved it.
+    pub fn with_table(formula: &str) -> Vec<u8> {
+        let book = Book::create(&[TABLE_SHEET.to_owned(), FORMULA_SHEET.to_owned()]).unwrap();
+        let held = [
+            (
+                FORMULA_SHEET_PART,
+                worksheet(&format!("<c r=\"A1\"><f>{formula}</f></c>")),
+            ),
+            (
+                SHEET_RELATIONSHIPS,
+                relationships(TABLE_RELATIONSHIP, TABLE_TARGET),
+            ),
+            (TABLE_PART, TABLE.to_owned()),
+        ];
+        let mut files = files(&book.save().unwrap());
+        files.retain(|(name, _)| held.iter().all(|(part, _)| name != part));
+        files.extend(held.map(|(part, markup)| (part.to_owned(), markup.into_bytes())));
+        packed(&files)
+    }
+
+    /// An archive holding `files`, each a name and its contents.
+    fn packed(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let parts: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, contents)| (name.as_str(), contents.as_slice()))
+            .collect();
+        archive(&parts)
     }
 
     /// The files of an archive, each a name and its contents.
@@ -1090,11 +1136,7 @@ pub(super) mod tests {
             files.retain(|(name, _)| name != marker);
             files.push((marker.to_owned(), markup.as_bytes().to_vec()));
         }
-        let parts: Vec<(&str, &[u8])> = files
-            .iter()
-            .map(|(name, contents)| (name.as_str(), contents.as_slice()))
-            .collect();
-        archive(&parts)
+        packed(&files)
     }
 
     /// What IronCalc saves once it loaded `xlsx`.

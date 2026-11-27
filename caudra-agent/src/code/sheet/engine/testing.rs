@@ -10,7 +10,7 @@ use zip::{ZipArchive, ZipWriter};
 
 use super::process::MEBIBYTE;
 use super::{Act, CallJob, LIMITS, Limits};
-use crate::code::sheet::formula::MAX_FORMULA_CHARS;
+use crate::code::sheet::formula::{MAX_FORMULA_CHARS, at_the_limit};
 use crate::code::sheet::{Book, SheetError, edit};
 
 pub const SHEET: &str = "Q1";
@@ -110,14 +110,6 @@ pub fn crowded(xlsx: &[u8]) -> Vec<u8> {
 /// `=Q1!B3+Q1!B3…`, `terms` of them.
 pub fn summed(terms: usize) -> String {
     format!("={}", vec![QUOTED_TERM; terms].join("+"))
-}
-
-/// `=` and `term` summed as often as fits, then a number, in exactly as many characters as the
-/// limit lets in as typed and as a file holds it.
-pub fn at_the_limit(term: &str) -> String {
-    let terms = (MAX_FORMULA_CHARS - 1) / (term.len() + 1);
-    let digits = MAX_FORMULA_CHARS - terms * (term.len() + 1);
-    format!("={}+{}", vec![term; terms].join("+"), "1".repeat(digits))
 }
 
 /// [`at_the_limit`] of `Q1!B3`, which IronCalc keeps and a save writes past the limit.

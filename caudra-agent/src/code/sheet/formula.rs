@@ -82,10 +82,13 @@ pub enum Form {
     /// As IronCalc keeps a cell's formula once loaded, which can run longer than the text it came
     /// from: with R1C1 references, where `B3` can run to `R[-997]C[-98]`, numbers in all their
     /// digits, `1E+15` as `1000000000000000`, an `@` wherever a range meets one cell, quotes
-    /// around a sheet name that also names a cell, `Q1!B3` as `'Q1'!R[2]C[1]`, and parentheses
-    /// around what a power raises, `2^2^2` as `(2^2)^2`. Each reference and number counts as one
-    /// character, and each `@`, parenthesis and quote around a sheet name as none, so a formula
-    /// within Excel's length limit in A1 never passes it here. It may nest deeper.
+    /// around a sheet name that also names a cell, `Q1!B3` as `'Q1'!R[2]C[1]`, parentheses
+    /// around what a power raises, `2^2^2` as `(2^2)^2`, and a table's column, `T[C]`, as the
+    /// range it covers, named with the table's sheet when that is another. Each reference and
+    /// number counts as one character, and each `@`, parenthesis and quote around a sheet name as
+    /// none, but the name of a table's sheet counts in full, so this form can count more than the
+    /// text it came from. An open counts each formula's length as its file holds it. It may nest
+    /// deeper.
     Engine,
 }
 
@@ -139,6 +142,8 @@ impl Word {
 #[derive(Debug, Default)]
 pub struct FormulaScan {
     form: Form,
+    /// Whether the scan holds the formula to the nesting limit alone, however long it runs.
+    nesting_only: bool,
     chars: usize,
     depth: usize,
     state: State,
@@ -189,7 +194,7 @@ impl FormulaScan {
 
     fn count(&mut self, chars: usize) -> Result<(), Excess> {
         self.chars += chars;
-        match self.chars > MAX_FORMULA_CHARS {
+        match self.chars > MAX_FORMULA_CHARS && !self.nesting_only {
             true => Err(Excess::Length),
             false => Ok(()),
         }
@@ -312,6 +317,15 @@ pub fn check(formula: &str, form: Form) -> Result<(), Excess> {
     scan.end_word()
 }
 
+/// Refuses a formula, without its leading `=`, nesting past Excel's limit, however long it runs.
+pub fn check_nesting(formula: &str) -> Result<(), Excess> {
+    FormulaScan {
+        nesting_only: true,
+        ..FormulaScan::default()
+    }
+    .feed(formula)
+}
+
 /// Refuses text typed into the cell `at` when IronCalc reads it as a formula past either limit:
 /// what follows a leading `=`, or the whole text when it starts with a sign that no
 /// [`finite_number`] follows.
@@ -333,6 +347,15 @@ pub fn check_typed(text: &str, at: impl FnOnce() -> String) -> Result<(), SheetE
 /// through.
 fn finite_number(text: &str) -> bool {
     text.trim().parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// `=` and `term` summed as often as fits, then a number, in exactly as many characters as the
+/// limit lets in as typed and as a file holds it.
+#[cfg(any(test, debug_assertions))]
+pub fn at_the_limit(term: &str) -> String {
+    let terms = (MAX_FORMULA_CHARS - 1) / (term.len() + 1);
+    let digits = MAX_FORMULA_CHARS - terms * (term.len() + 1);
+    format!("={}+{}", vec![term; terms].join("+"), "1".repeat(digits))
 }
 
 /// The formula an element of an XML part holds as its text, scanned as the text comes.

@@ -186,13 +186,13 @@ impl Book {
     }
 
     /// The workbook in `bytes`, recalculated, once its archive passed the bounds and its formulas
-    /// Excel's limits, as the file holds them and as IronCalc keeps them, which is how
-    /// [`Book::from_bytes`] checks a save.
+    /// Excel's limits as the file holds them, and Excel's nesting limit as IronCalc keeps them,
+    /// which can run longer and nest deeper.
     pub fn load(bytes: &[u8]) -> Result<Self, SheetError> {
         let dropped = archive::inspect(bytes)?;
         let workbook = load_from_xlsx_bytes(bytes, BOOK_NAME, LOCALE, TIMEZONE)
             .map_err(|error| SheetError::Archive(error.to_string()))?;
-        check_formulas(&workbook)?;
+        check_formulas(&workbook, |formula, _| formula::check_nesting(formula))?;
         let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
         let mut book = Self::of(model, dropped);
         book.evaluate()?;
@@ -201,7 +201,8 @@ impl Book {
 
     /// The workbook in IronCalc's own encoding, as the web viewer's engine sends it back,
     /// recalculated once it passed the bounds, the cell bound before IronCalc models it, and its
-    /// formulas passed Excel's limits. Pairs with [`Book::to_bytes`].
+    /// formulas Excel's limits as IronCalc keeps them, since no file bounds how long they run.
+    /// Pairs with [`Book::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SheetError> {
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if size > MAX_ENGINE_BYTES {
@@ -214,7 +215,7 @@ impl Book {
         let workbook: Workbook =
             bitcode::decode(bytes).map_err(|error| engine(format!("{UNDECODABLE}: {error}")))?;
         within_cell_bound(&workbook)?;
-        check_formulas(&workbook)?;
+        check_formulas(&workbook, formula::check)?;
         let model = Model::from_workbook(workbook, LANGUAGE).map_err(engine)?;
         let mut book = Self::of(model, Vec::new());
         book.evaluate()?;
@@ -293,7 +294,7 @@ impl Book {
     }
 
     /// Writes `input` into a cell, refusing a formula past Excel's limits as typed, as IronCalc
-    /// keeps it, which an open checks, or as a save writes it.
+    /// keeps it, or as a save writes it.
     pub fn set(
         &mut self,
         sheet: u32,
@@ -492,23 +493,25 @@ fn within_cell_bound(workbook: &Workbook) -> Result<(), SheetError> {
     }
 }
 
-/// Refuses the first formula of `workbook` past Excel's limits, before IronCalc parses any: those
-/// its cells share, in the form IronCalc keeps them, its defined names', as the file holds them,
-/// and its conditional formats', as a save writes them, never longer than the file holds them. A
-/// save may write the others longer, which [`Book::savable`] checks.
-fn check_formulas(workbook: &Workbook) -> Result<(), SheetError> {
+/// Refuses the first formula of `workbook` that `check` refuses in the form given, before IronCalc
+/// parses any: those its cells share, in the form IronCalc keeps them, its defined names', in A1
+/// as IronCalc's import wrote them again, and its conditional formats', as a save writes them,
+/// never longer than the file holds them. A save may write the others longer, which
+/// [`Book::savable`] checks.
+fn check_formulas(
+    workbook: &Workbook,
+    check: impl Fn(&str, Form) -> Result<(), Excess>,
+) -> Result<(), SheetError> {
     for name in &workbook.defined_names {
-        formula::check(&name.formula, Form::A1)
-            .map_err(|excess| excess.at(in_defined_name(&name.name)))?;
+        check(&name.formula, Form::A1).map_err(|excess| excess.at(in_defined_name(&name.name)))?;
     }
     for sheet in &workbook.worksheets {
         for (index, shared) in sheet.shared_formulas.iter().enumerate() {
-            formula::check(shared, Form::Engine)
-                .map_err(|excess| refused_cell(sheet, index, excess))?;
+            check(shared, Form::Engine).map_err(|excess| refused_cell(sheet, index, excess))?;
         }
         for format in &sheet.conditional_formatting {
             for text in rule_formulas(&format.cf_rule) {
-                formula::check(text, Form::A1)
+                check(text, Form::A1)
                     .map_err(|excess| excess.at(in_conditional_format(&sheet.name)))?;
             }
         }
@@ -594,10 +597,16 @@ pub(super) mod tests {
     use test_case::test_case;
 
     use super::*;
-    #[cfg(debug_assertions)]
-    use crate::code::sheet::engine::testing::at_the_limit;
+    use crate::code::sheet::archive::tests::{
+        FORMULA_SHEET, FORMULA_SHEET_PART, TABLE_COLUMN_CELLS, TABLE_SHEET, with_book_markup,
+        with_table,
+    };
+    use crate::code::sheet::formula::at_the_limit;
 
     const SHEET: &str = "Q1";
+    /// The column `C` of the table `T`, which [`with_table`] puts on another sheet.
+    const TABLE_COLUMN: &str = "T[C]";
+    const DEFINED_NAME: &str = "Total";
     const UNKNOWN_LOCALE: &str = "xx";
     pub const LONG_TEXT_BYTES: usize = 1024 * 1024;
     const LONG_TEXT: &str = "x";
@@ -720,6 +729,21 @@ pub(super) mod tests {
         assert_eq!(loaded.snapshot().unwrap(), book.snapshot().unwrap());
     }
 
+    /// No file bounded how long the formula runs, so its length counts as IronCalc keeps it.
+    #[test]
+    fn engine_bytes_holding_a_formula_past_the_length_limit_are_refused() {
+        let mut workbook = book(&[(1, 1, "=1")]).model.workbook.clone();
+        workbook.worksheets[0].shared_formulas[0] =
+            format!("{}1", "1+".repeat(formula::MAX_FORMULA_CHARS / 2));
+        assert_eq!(
+            Book::from_bytes(&bitcode::encode(&workbook)).err(),
+            Some(SheetError::FormulaTooLong(qualified(
+                SHEET,
+                &Rect::cell(1, 1)
+            )))
+        );
+    }
+
     #[test]
     fn engine_bytes_that_do_not_decode_are_refused() {
         assert!(matches!(
@@ -775,24 +799,60 @@ pub(super) mod tests {
         assert_eq!(book.set(0, 1, 1, &typed), Err(too_deep_at(1, 1)));
     }
 
+    /// A workbook whose defined name [`DEFINED_NAME`] holds `formula` as its file does.
+    fn naming(formula: &str) -> Vec<u8> {
+        with_book_markup(&format!(
+            "<definedNames><definedName name=\"{DEFINED_NAME}\">{formula}</definedName></definedNames>"
+        ))
+    }
+
+    /// [`TABLE_COLUMN`] as a save writes it from another sheet: the cells it covers, named with
+    /// the table's sheet.
+    fn table_column_written() -> String {
+        format!("'{TABLE_SHEET}'!{TABLE_COLUMN_CELLS}")
+    }
+
     /// A formula the file holds in exactly as many characters as the limit lets in, which IronCalc
-    /// keeps and a save writes longer: with quotes around a sheet name that also names a cell,
-    /// parentheses around what a power raises, or a number in all its digits. It opens, and a save
-    /// is refused, naming its cell.
-    #[cfg(debug_assertions)]
-    #[test_case("Q1!B3", "'Q1'!B3" ; "quotes_around_a_sheet_name")]
-    #[test_case("2^2^2", "(2^2)^2" ; "parentheses_around_a_power")]
-    #[test_case("1E+15", "1000000000000000" ; "a_number_in_all_its_digits")]
-    fn a_formula_at_the_limit_that_ironcalc_keeps_longer_opens(term: &str, written: &str) {
+    /// keeps and a save writes longer: with quotes around a sheet name that also names a cell, in
+    /// a cell or in a defined name, parentheses around what a power raises, a number in all its
+    /// digits, or a table's column on another sheet as the cells it covers, named with that
+    /// sheet. It opens, and a save is refused, naming where the formula is.
+    #[test_case(holding_formula, "Q1!B3", "'Q1'!B3", &qualified(SHEET, &Rect::cell(1000, 100)) ; "quotes_around_a_sheet_name")]
+    #[test_case(holding_formula, "2^2^2", "(2^2)^2", &qualified(SHEET, &Rect::cell(1000, 100)) ; "parentheses_around_a_power")]
+    #[test_case(holding_formula, "1E+15", "1000000000000000", &qualified(SHEET, &Rect::cell(1000, 100)) ; "a_number_in_all_its_digits")]
+    #[test_case(naming, "Q1!B3", "'Q1'!B3", &in_defined_name(DEFINED_NAME) ; "quotes_around_a_sheet_name_in_a_defined_name")]
+    #[test_case(with_table, TABLE_COLUMN, &table_column_written(), &qualified(FORMULA_SHEET, &Rect::cell(1, 1)) ; "a_table_column_on_another_sheet")]
+    fn a_formula_at_the_limit_that_ironcalc_keeps_longer_opens(
+        holding: fn(&str) -> Vec<u8>,
+        term: &str,
+        written: &str,
+        at: &str,
+    ) {
         let held = at_the_limit(term);
-        let book = Book::load(&holding_formula(held.trim_start_matches(FORMULA_START))).unwrap();
+        let book = Book::load(&holding(held.trim_start_matches(FORMULA_START))).unwrap();
         let grown = held.matches(term).count() * (written.len() - term.len());
         assert_eq!(
             book.savable(),
             Err(SheetError::FormulaWrittenTooLong {
-                at: qualified(SHEET, &Rect::cell(1000, 100)),
+                at: at.to_owned(),
                 chars: formula::MAX_FORMULA_CHARS + grown,
             })
+        );
+    }
+
+    /// The same formulas one character past the limit as the file holds them are refused on
+    /// open.
+    #[test_case(naming, "Q1!B3", &in_defined_name(DEFINED_NAME) ; "in_a_defined_name")]
+    #[test_case(with_table, TABLE_COLUMN, &format!("cell A1 of {FORMULA_SHEET_PART}") ; "a_table_column_on_another_sheet")]
+    fn a_formula_past_the_limit_as_the_file_holds_it_is_refused_on_open(
+        holding: fn(&str) -> Vec<u8>,
+        term: &str,
+        at: &str,
+    ) {
+        let held = format!("{}1", at_the_limit(term));
+        assert_eq!(
+            Book::load(&holding(held.trim_start_matches(FORMULA_START))).err(),
+            Some(SheetError::FormulaTooLong(at.to_owned()))
         );
     }
 
