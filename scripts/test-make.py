@@ -53,6 +53,7 @@ SCCACHE_DEFAULTS = {
 }
 UNCACHED = dict.fromkeys(SCCACHE_DEFAULTS)
 SCCACHE_RAN = "sccache-ran"
+MISSING_SCCACHE = "sccache not found"
 SWEEP = "sweep"
 WEB_UI = ["--features", "caudra-serve/web-ui"]
 NEXTEST_RUN = ["nextest", "run", "--workspace"]
@@ -484,6 +485,8 @@ class MakeTests(unittest.TestCase):
         if not shutil.which("bash", path=self.env["PATH"]):
             self.skipTest("sccache shares a directory with bash")
         self.assertEqual(self.cache_environments("build"), [UNCACHED] * 2)
+        self.assertEqual(self.run_make("build").stderr.count(MISSING_SCCACHE), 1)
+        self.assertNotIn(MISSING_SCCACHE, self.run_make("build", "SCCACHE=").stderr)
 
     def test_sccache_selection_and_settings_can_be_overridden(self):
         self.env["PATH"] = self.path_with_sccache
