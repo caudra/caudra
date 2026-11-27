@@ -333,21 +333,22 @@ The toolbar says when a drawing is read-only and why. A stored version is read-o
 - The image is over 16 megapixels. A GIF, or an animated PNG or WebP, counts as large as its frames reach.
 - The image would bring the drawing's images over 32 megapixels together.
 
-An animated image shows its first frame. The toolbar names what shows as empty boxes or plain frames, and the card names it along the bottom of its picture. A drawing with empty boxes or plain frames is read-only.
+An animated image shows its first frame. The picture cuts a frame's name short when the name is wider than the frame. The toolbar names what shows as empty boxes or plain frames, and the frames whose names the picture cuts short. The card names them along the bottom of its picture. A drawing with any of these is read-only.
 
 A file that cannot draw whole shows as text, up to its first 2 MiB, with the reason. Its card shows the reason in place of a picture. A file cannot draw whole in these cases:
 
 - It is not an Excalidraw drawing.
 - The `drawing` module refuses it, because it starts with a byte order mark or nests lists and objects more than 127 levels deep.
 - It holds a lone surrogate escape, such as `\ud800` without its pair, or a number too large for a 64-bit float, such as `1e309`. The `drawing` module refuses these too.
+- It uses `$serde_json::private::RawValue` as an object key, written plainly or with escapes.
 - It has over 20,000 elements, or element types that Caudra's Excalidraw version does not know.
 - An element is past the viewer's limits, such as a position beyond ±100,000, a text over 64 KiB, or a fractional `index` over 300 characters.
 - A field has the wrong type or is out of range, such as an `opacity` over 100 or an unknown arrowhead.
-- Caudra's Excalidraw version would leave out an element or would not draw it as the file describes it, such as a second label in one shape.
+- Caudra's Excalidraw version would leave out an element or would not draw it as the file describes it, such as a second label in one shape, a label linked to its shape in one direction only, or a `scale` on an element other than an image.
 - Caudra's Excalidraw version fails to draw it, even in part.
-- Caudra estimates that it takes too long to draw. The reason names what costs the most, such as fill patterns or text. A diagram of a few thousand elements, such as labelled shapes and arrows, is under the limit, and so is one with 1,000 labels of up to 20 Chinese or Japanese characters.
+- Caudra estimates that it takes too long to draw. The reason names what costs the most, such as fill patterns or text. A diagram of 5,000 elements, such as labelled shapes and bound arrows, is under the limit, whether Excalidraw saved it indented or a program wrote it on one line. So is one with 1,000 labels of up to 20 Chinese or Japanese characters. A diagram of 6,000 such elements is over the limit. Text with 10,500 different characters that Caudra's fonts lack, such as Chinese or Japanese ones, is over it on its own.
 
-When an element is at fault, the reason names it. A drawing over 8 MiB does not open.
+When an element is at fault, the reason names it. A drawing over 8 MiB does not open. The limit counts the file as saved, indentation included.
 
 Files and conversation media rows use the same viewers. Conversation rows include previewable files that an agent reads or writes. A file-backed row reads the current file in the session's worktree, so it shows the latest version rather than the version from when the agent read or wrote it.
 
@@ -355,7 +356,7 @@ HTML results run inline when their rows are near the viewport. Drag the frame's 
 
 The **Artifacts** panel collects the pages, images, and other media the conversation showed, and the previewable project files an agent read or wrote. It opens on the artifact that changed last. The **Artifacts** button in its toolbar lists them all, the one changed last first. When `render.html` renders a page under a title it used before, the page becomes a new version of the earlier one. An untitled page stands alone. The versions that `sheet` calls store of one workbook are versions of one artifact, and so are the versions that `drawing` calls store of one drawing. A page, workbook, or drawing with several versions gets a **Version** menu. The panel follows the latest version. **Open in Artifacts** on a chat card opens the version that card shows, and **Show latest** returns to the newest one. A project file has one version: the file as it is now.
 
-**Download** saves the artifact. **Save to project** copies a page, an image, an SVG, a PDF, a drawing, or an audio or video file into the session's worktree at a path you pick, up to 8 MiB, and creates any missing folders. If a file is already there, it asks before replacing it. **Attach to chat** adds an image, or the text of a page, an SVG, a table, or a Markdown file, to the message box. For a workbook, it adds the cells the call's card shows, as tab-separated text. For a drawing, it adds a PNG picture in light colors. The picture is at most 1,568 pixels on its longest side, the size the agent reads images at, and never larger than the drawing itself. While the picture is over 5 MiB, Caudra draws it smaller. When the picture shows something as an empty box or a plain frame, the attachment includes a note that tells the model so. The notice and the attachment's tooltip show you the same note.
+**Download** saves the artifact. **Save to project** copies a page, an image, an SVG, a PDF, a drawing, or an audio or video file into the session's worktree at a path you pick, up to 8 MiB, and creates any missing folders. If a file is already there, it asks before replacing it. **Attach to chat** adds an image, or the text of a page, an SVG, a table, or a Markdown file, to the message box. For a workbook, it adds the cells the call's card shows, as tab-separated text. For a drawing, it adds a PNG picture in light colors. The picture is at most 1,568 pixels on its longest side, the size the agent reads images at, and never larger than the drawing itself. While the picture is over 5 MiB, Caudra draws it smaller. When the picture shows something as an empty box or a plain frame, or cuts a frame's name short, the attachment includes a note that tells the model so. The notice and the attachment's tooltip show you the same note.
 
 A tool call that shows a new artifact during a turn opens the panel beside the chat. It stays closed on a phone, while another panel is open, and for the rest of a turn in which you closed it. It does not switch the shown artifact while the keyboard focus is in the panel, while a dialog is open, or after you picked a version. Loading or replaying a session opens nothing. To turn this off in a browser, clear **Open new artifacts beside the chat** in **Settings**.
 
