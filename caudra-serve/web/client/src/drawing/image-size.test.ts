@@ -78,6 +78,12 @@ test.each([
     { type: "image/webp", width: 30, height: 20, ...STILL, frames: 2 }
   ],
   [
+    "an animated WebP whose frame holds another chunk after its bitstream",
+    riff(extended(1, 1), animationFrame(30, 20, 0, [...lossy(30, 20), ...webpChunk("UNKN", [1])])),
+    "image/webp",
+    { type: "image/webp", width: 30, height: 20, ...STILL }
+  ],
+  [
     "a JPEG whose size follows other segments",
     jpeg(jpegSegment(0xe1, Array(300).fill(0)), jpegSegment(0xdb, Array(64).fill(1)), JPEG_FRAME),
     "image/jpeg",
@@ -106,10 +112,18 @@ test.each([
   ["a WebP longer than its bytes", url(riff(lossy(320, 200)).slice(0, -1))],
   ["a WebP without an image", url(riff(extended(10, 10)))],
   ["a WebP bitstream too short to declare its size", url(riff(webpChunk("VP8L", [0x2f, 1, 2])))],
+  ["a lossy WebP bitstream too short to declare its size", url(riff(webpChunk("VP8 ", [0, 0, 0, 0x9d, 0x01, 0x2a, 10, 0]), lossless(10, 10)))],
   ["an animated WebP frame whose bitstream reaches past the frame", url(riff(extended(40, 40), animationFrame(10, 10, 0, lossless(20, 10))))],
   ["an animated WebP frame without a bitstream", url(riff(extended(10, 10), animationFrame(10, 10, 0, lossless(10, 10)), animationFrame(10, 10, 0, webpChunk("ALPH", [0, 1]))))],
   ["an animated WebP frame whose bitstream it cannot size", url(riff(extended(10, 10), animationFrame(10, 10, 0, lossless(10, 10)), animationFrame(10, 10, 0, webpChunk("VP8 ", [0, 0, 0, 1, 2, 3, 10, 0, 10, 0]))))],
   ["an animated WebP frame whose chunk runs past the frame", url(riff(extended(10, 10), animationFrame(10, 10, 0, [...ascii("VP8L"), ...little32(50), ...lossless(10, 10).slice(8)])))],
+  ["an APNG frame control shorter than its fields", url(png(1, 1, pngChunk("fcTL", [...big32(0), ...big32(4000), ...big32(3000)])))],
+  ["an APNG frame data chunk shorter than its sequence number", url([...pngHeader(3, 2), ...pngChunk("IDAT", [1]), ...frameControl(1, 1), ...pngChunk("fdAT", [0, 0, 1]), ...pngChunk("IEND", [])])],
+  ["an extended WebP header shorter than its canvas", url(riff(webpChunk("VP8X", [0, 0, 0, 0, 1, 0]), lossless(64, 200)))],
+  ["a WebP whose chunk's padding byte falls past its end", url(riff(lossless(64, 200)).slice(0, -1).map((byte, index) => (index === 4 ? byte - 1 : byte)))],
+  ["an animated WebP frame whose chunk after its bitstream runs past the frame", url(riff(extended(10, 10), animationFrame(10, 10, 0, [...lossless(10, 10), ...ascii("ALPH"), ...little32(50)])))],
+  ["an animated WebP frame that ends inside a chunk's head", url(riff(extended(10, 10), animationFrame(10, 10, 0, [...lossless(10, 10), 1, 2])))],
+  ["a JPEG frame header shorter than its sides", url(jpeg(jpegSegment(0xc0, [8, ...big16(10)])))],
   ["a JPEG without a frame", url([0xff, 0xd8, ...jpegSegment(0xe0, [1, 2]), 0xff, 0xd9])],
   ["a JPEG without its end", url(jpeg(jpegSegment(0xc0, [8, ...big16(10), ...big16(10), 3])).slice(0, -2))],
   ["a JPEG whose segment runs past its end", url([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xff])],

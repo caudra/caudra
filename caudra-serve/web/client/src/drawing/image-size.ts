@@ -31,6 +31,12 @@ const PNG_HEADER_LENGTH = 13
 const PNG_HEADER_DATA = 16
 /** The sequence number before an APNG frame's data. */
 const APNG_SEQUENCE = 4
+/** The fewest bytes a PNG chunk of each type the size reads holds: an APNG frame control's sequence
+ * number, size, offset, delay, and disposal, and a frame data chunk's sequence number. */
+const PNG_RECORDS: ReadonlyMap<string, number> = new Map([
+  ["fcTL", 26],
+  ["fdAT", APNG_SEQUENCE],
+])
 /** The channels a pixel of each PNG colour type holds, and the bit depths it may have. */
 const PNG_CHANNELS: ReadonlyMap<number, { count: number; depths: ReadonlySet<number> }> = new Map([
   [0, { count: 1, depths: new Set([1, 2, 4, 8, 16]) }],
@@ -70,6 +76,15 @@ const WEBP_SIDE = 0x3fff
 const WEBP_OFFSET_UNIT = 2
 /** The bytes of an animated WebP frame's position, size, timing, and flags before its bitstream. */
 const WEBP_FRAME_HEAD = 16
+/** The fewest bytes a WebP chunk of each type the size reads holds: the extended header's flags and
+ * canvas, and the bytes each bitstream declares its size in. */
+const WEBP_RECORDS: ReadonlyMap<string, number> = new Map([
+  ["VP8X", 10],
+  ["VP8 ", WEBP_LOSSY_HEAD],
+  ["VP8L", WEBP_LOSSLESS_HEAD],
+])
+/** The bytes of a JPEG frame header up to its component count: its length, precision, and sides. */
+const JPEG_FRAME_HEAD = 8
 
 /** The image types a picture draws. */
 export type ImageType = "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -101,7 +116,7 @@ export interface PngStream {
   inflated: number
 }
 
-interface PngChunk {
+interface Chunk {
   type: string
   body: number
   length: number
@@ -153,15 +168,17 @@ function pngSize(bytes: Uint8Array<ArrayBuffer>): Structure | null {
   return { type: "image/png", width, height, frames: Math.max(1, frames), scans: 0, inflated, interlaced: interlaced(bytes) }
 }
 
-/** The chunks of a PNG that run whole from its header to its end, or null. */
-function pngChunks(bytes: Uint8Array): PngChunk[] | null {
+/** The chunks of a PNG that run whole from its header to its end, each as long as its type's record,
+ * or null. */
+function pngChunks(bytes: Uint8Array): Chunk[] | null {
   if (!matches(bytes, 0, PNG) || big32(bytes, PNG.length) !== PNG_HEADER_LENGTH || chunkType(bytes, PNG.length) !== "IHDR") return null
-  const chunks: PngChunk[] = []
+  const chunks: Chunk[] = []
   for (let offset = PNG.length; offset + PNG_CHUNK_FRAMING <= bytes.length; ) {
     const length = big32(bytes, offset)
     const next = offset + PNG_CHUNK_FRAMING + length
     if (next > bytes.length) return null
     const type = chunkType(bytes, offset)
+    if (length < (PNG_RECORDS.get(type) ?? 0)) return null
     chunks.push({ type, body: offset + PNG_CHUNK_HEAD, length })
     if (type === "IEND") return chunks
     offset = next
@@ -179,7 +196,7 @@ export function pngStreams(bytes: Uint8Array<ArrayBuffer>): PngStream[] | null {
 /** The streams of `chunks` a browser may draw: browsers draw an animation's first frame alone, which
  * is the image's own data when a frame control comes before it, and else the first frame after it,
  * so both count then. */
-function drawnStreams(bytes: Uint8Array<ArrayBuffer>, chunks: readonly PngChunk[]): PngStream[] | null {
+function drawnStreams(bytes: Uint8Array<ArrayBuffer>, chunks: readonly Chunk[]): PngStream[] | null {
   const channels = PNG_CHANNELS.get(bytes[PNG_HEADER_DATA + 9])
   const depth = bytes[PNG_HEADER_DATA + 8]
   if (channels === undefined || !channels.depths.has(depth)) return null
@@ -252,11 +269,12 @@ function subBlocks(bytes: Uint8Array, offset: number): number {
 }
 
 /** A WebP's size: its canvas or bitstream, grown to reach every animation frame, once its chunks
- * run whole to the end its RIFF header declares and each frame's chunks run whole within it to a
+ * run whole to the end its RIFF header declares and each frame's chunks run whole within it, with a
  * bitstream that declares a size within the frame. */
 function webpSize(bytes: Uint8Array): Structure | null {
   const end = RIFF_HEAD + little32(bytes, 4)
-  if (end > bytes.length) return null
+  const chunks = end <= bytes.length ? riffChunks(bytes, WEBP_FIRST_CHUNK, end) : null
+  if (chunks === null) return null
   let width = 0
   let height = 0
   let images = 0
@@ -266,14 +284,10 @@ function webpSize(bytes: Uint8Array): Structure | null {
     height = Math.max(height, size.height)
     return true
   }
-  for (let offset = WEBP_FIRST_CHUNK; offset < end; ) {
-    const length = little32(bytes, offset + 4)
-    const body = offset + RIFF_HEAD
-    if (body + length > end) return null
-    const type = ascii4(bytes, offset)
+  for (const { type, body, length } of chunks) {
     if (type === "VP8X") grow({ width: little24(bytes, body + 4) + 1, height: little24(bytes, body + 7) + 1 })
     else if (type === "VP8 " || type === "VP8L") {
-      if (!grow(bitstreamSize(bytes, type, body, length))) return null
+      if (!grow(bitstreamSize(bytes, type, body))) return null
       images++
     } else if (type === "ANMF") {
       const frame = { width: little24(bytes, body + 6) + 1, height: little24(bytes, body + 9) + 1 }
@@ -282,31 +296,38 @@ function webpSize(bytes: Uint8Array): Structure | null {
       grow({ width: little24(bytes, body) * WEBP_OFFSET_UNIT + frame.width, height: little24(bytes, body + 3) * WEBP_OFFSET_UNIT + frame.height })
       images++
     }
-    offset = body + length + (length & 1)
   }
   return images > 0 ? { type: "image/webp", width, height, frames: images, scans: 0, inflated: 0, interlaced: false } : null
 }
 
-/** The size of the bitstream an animation frame holds in its chunks from `offset` to `end`, past
- * any alpha or other chunk before it, or null when none runs whole within the frame and declares one. */
+/** The size of the first bitstream an animation frame holds in its chunks from `offset` to `end`,
+ * past any alpha or other chunk before it, or null unless they all run whole within the frame and
+ * the first bitstream declares one. */
 function frameBitstream(bytes: Uint8Array, offset: number, end: number): { width: number; height: number } | null {
-  while (offset + RIFF_HEAD <= end) {
-    const length = little32(bytes, offset + 4)
-    const body = offset + RIFF_HEAD
-    if (body + length > end) return null
-    const type = ascii4(bytes, offset)
-    if (type === "VP8 " || type === "VP8L") return bitstreamSize(bytes, type, body, length)
-    offset = body + length + (length & 1)
-  }
-  return null
+  const bitstream = riffChunks(bytes, offset, end)?.find(({ type }) => type === "VP8 " || type === "VP8L")
+  return bitstream ? bitstreamSize(bytes, bitstream.type, bitstream.body) : null
 }
 
-/** The size the VP8 or VP8L bitstream of a chunk of `type` and `length` whose data starts at
- * `offset` declares, or null when it is too short to declare one. */
-function bitstreamSize(bytes: Uint8Array, type: string, offset: number, length: number): { width: number; height: number } | null {
-  if (type === "VP8 ")
-    return length >= WEBP_LOSSY_HEAD && matches(bytes, offset + 3, WEBP_LOSSY_START) ? { width: little16(bytes, offset + 6) & WEBP_SIDE, height: little16(bytes, offset + 8) & WEBP_SIDE } : null
-  if (type !== "VP8L" || length < WEBP_LOSSLESS_HEAD || bytes[offset] !== WEBP_LOSSLESS_SIGNATURE) return null
+/** The RIFF chunks from `offset` to `end`, or null unless each runs whole within them, its padding
+ * byte included, and is as long as its type's record. */
+function riffChunks(bytes: Uint8Array, offset: number, end: number): Chunk[] | null {
+  const chunks: Chunk[] = []
+  while (offset < end) {
+    const length = little32(bytes, offset + 4)
+    const body = offset + RIFF_HEAD
+    const type = ascii4(bytes, offset)
+    offset = body + length + (length & 1)
+    if (offset > end || length < (WEBP_RECORDS.get(type) ?? 0)) return null
+    chunks.push({ type, body, length })
+  }
+  return chunks
+}
+
+/** The size the VP8 or VP8L bitstream of a chunk of `type` whose data starts at `offset` declares, or
+ * null when it does not start as one. */
+function bitstreamSize(bytes: Uint8Array, type: string, offset: number): { width: number; height: number } | null {
+  if (type === "VP8 ") return matches(bytes, offset + 3, WEBP_LOSSY_START) ? { width: little16(bytes, offset + 6) & WEBP_SIDE, height: little16(bytes, offset + 8) & WEBP_SIDE } : null
+  if (type !== "VP8L" || bytes[offset] !== WEBP_LOSSLESS_SIGNATURE) return null
   const bits = little32(bytes, offset + 1)
   return { width: (bits & WEBP_SIDE) + 1, height: ((bits >>> 14) & WEBP_SIDE) + 1 }
 }
@@ -328,6 +349,7 @@ function jpegSize(bytes: Uint8Array): Structure | null {
     const length = big16(bytes, offset)
     if (length < 2 || offset + length > bytes.length) return null
     if (FRAME_MARKERS.has(marker)) {
+      if (length < JPEG_FRAME_HEAD) return null
       height = Math.max(height, big16(bytes, offset + 3))
       width = Math.max(width, big16(bytes, offset + 5))
     }
