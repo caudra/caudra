@@ -3,8 +3,10 @@ import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import { lineCount } from "@/drawing/restore"
 import type { Frame } from "@/drawing/work"
 
-type CommonBounds = typeof import("@excalidraw/excalidraw").getCommonBounds
+type Excalidraw = typeof import("@excalidraw/excalidraw")
+type CommonBounds = Excalidraw["getCommonBounds"]
 type ElementsMap = NonNullable<Parameters<CommonBounds>[1]>
+type FrameElement = Extract<ExcalidrawElement, { type: keyof typeof DEFAULT_FRAME_NAMES }>
 
 /** The margin the pinned export leaves around a whole drawing, in scene units. */
 const EXPORT_PADDING = 10
@@ -15,13 +17,51 @@ const EXPORT_PADDING = 10
 const CANVAS_PADDING = 20
 const ARROWHEAD_PADDING = 40
 const FREEDRAW_PADDING = 12
+/** How far the pinned package's ink can reach past the box `commonBounds` measures of an element,
+ * in scene units, as fitted to its own shapes and checked on 400,000 random shapes, lines, arrows
+ * and freehand strokes, with stroke widths to 100 and roughness to 10, none of which inked past it.
+ * A stroke reaches half its width past its line, and a dashed one is drawn `dashWidening` wider.
+ * A roughness `r` above 0 strays as `r + leastRoughness`: per unit of that, rough.js bends a line by
+ * up to `bend`, or `bendShare` of the box's diagonal once that is longer, and its ends and control
+ * points stray up to `stray` further. A fill strays `fillStray` further per unit, growing by a fifth
+ * of a unit per unit, and its pattern's lines pass the shape by `hatch` of their gap of `hatchGap`
+ * stroke widths, at least 1, plus `hatchSlack`, a quarter stroke width, and for a zigzag `zigzag`
+ * stroke widths more. A shape's outline passes its box by `edge` more. A curve through points
+ * passes them by up to `overshoot` of their spread; an ellipse's by that and 2 `r`, never more than
+ * (1 + `r`²)² / 2, then `ellipseSlack`, and a rough one bulges by `ellipseBulge` of its spread where
+ * it starts. An elbow arrow's line strays twice as far, and an arrowhead reaches `arrowhead` and a
+ * stroke width past its line. A freehand outline reaches `outline` stroke widths past its points,
+ * the package's widest stroke radius, plus `outlineSlack`. */
+const SKETCH = {
+  dashWidening: 0.5,
+  leastRoughness: 0.8,
+  bend: 2.29,
+  bendShare: 0.004,
+  stray: 3,
+  fillStray: 3,
+  hatch: 0.76,
+  hatchGap: 4,
+  hatchSlack: 0.4,
+  zigzag: 1.52,
+  overshoot: 1 / 6,
+  ellipseBulge: 1 / 120,
+  ellipseSlack: 1.3,
+  edge: 1.5,
+  arrowhead: 33,
+  outline: 4.25,
+  outlineSlack: 13,
+}
 /** Where the pinned export writes a frame's name: this far above the frame, in lines of this height. */
 const FRAME_NAME_OFFSET = 3
-const FRAME_NAME_LINE = 14 * 1.25
+const FRAME_NAME_SIZE = 14
+const FRAME_NAME_LINE = FRAME_NAME_SIZE * 1.25
 const DEFAULT_FRAME_NAMES = { frame: "Frame", magicframe: "AI Frame" } as const
 const FRAMES: ReadonlySet<string> = new Set(Object.keys(DEFAULT_FRAME_NAMES))
 const LINEAR: ReadonlySet<string> = new Set(["line", "arrow"])
 const NO_ELEMENTS = new Map() as unknown as ElementsMap
+const TRANSPARENT = "transparent"
+const SOLID = "solid"
+const ZIGZAG = "zigzag"
 
 /** The area of the scene that holds what the pinned editor shows of `elements`, as restore keeps
  * them with none deleted, measured with the package's `commonBounds`. The editor draws each element
@@ -40,7 +80,7 @@ export function shownArea(elements: readonly ExcalidrawElement[], commonBounds: 
   for (const element of elements) {
     const { x, y, width, height, angle } = element
     if (element.type === "frame" || element.type === "magicframe") {
-      const nameLines = lineCount(element.name ?? DEFAULT_FRAME_NAMES[element.type])
+      const nameLines = lineCount(frameName(element))
       hold(x, y, x + width, y + height, EXPORT_PADDING)
       hold(x, y - FRAME_NAME_OFFSET, x + width, y - FRAME_NAME_OFFSET - nameLines * FRAME_NAME_LINE, EXPORT_PADDING)
       continue
@@ -57,6 +97,21 @@ export function shownArea(elements: readonly ExcalidrawElement[], commonBounds: 
   return { x: left, y: top, width: right - left, height: bottom - top }
 }
 
+/** How many of `elements`' frames the pinned export draws with their names cut short. It writes a
+ * name in Helvetica at 14 units and cuts one whose widest line, as the package's
+ * `convertToExcalidrawElements` measures a text, is wider than its frame, while the editor shows
+ * more of the name as it zooms in. */
+export function cutFrameNames(elements: readonly ExcalidrawElement[], { convertToExcalidrawElements, FONT_FAMILY }: Pick<Excalidraw, "convertToExcalidrawElements" | "FONT_FAMILY">): number {
+  const frames = elements.filter((element): element is FrameElement => FRAMES.has(element.type) && frameName(element as FrameElement) !== "")
+  if (frames.length === 0) return 0
+  const names = convertToExcalidrawElements(frames.map((frame) => ({ type: "text", x: 0, y: 0, text: frameName(frame), fontFamily: FONT_FAMILY.Helvetica, fontSize: FRAME_NAME_SIZE })))
+  return frames.filter(({ width }, index) => names[index].width > width).length
+}
+
+function frameName(frame: FrameElement): string {
+  return frame.name ?? DEFAULT_FRAME_NAMES[frame.type]
+}
+
 /** Whether the pinned renderer clips `element` to the frame it is in, whose area then holds it: a
  * frame clips what is in it but arrows, and a label draws with its container's clip. */
 function clipped(element: ExcalidrawElement, byId: ReadonlyMap<string, ExcalidrawElement>): boolean {
@@ -69,8 +124,14 @@ function inFrame({ frameId }: ExcalidrawElement, byId: ReadonlyMap<string, Excal
   return frameId !== null && FRAMES.has(byId.get(frameId)?.type ?? "")
 }
 
-/** How far past its box the editor shows what `element` draws. */
+/** How far past its box the editor shows what `element` draws. Its canvas keeps a margin of
+ * `canvasPadding` device pixels, which holds more of the scene as the device pixel ratio falls below
+ * 1, up to all the ink the element draws. */
 function reach(element: ExcalidrawElement): number {
+  return Math.max(canvasPadding(element), inkReach(element))
+}
+
+function canvasPadding(element: ExcalidrawElement): number {
   switch (element.type) {
     case "image":
       return 0
@@ -82,5 +143,34 @@ function reach(element: ExcalidrawElement): number {
       return element.endArrowhead ? ARROWHEAD_PADDING : CANVAS_PADDING
     default:
       return CANVAS_PADDING
+  }
+}
+
+/** How far past its box the pinned package can ink `element`, as `SKETCH` bounds it. A text's
+ * glyphs and an image draw within their canvas's margin. */
+function inkReach(element: ExcalidrawElement): number {
+  if (element.type === "text" || element.type === "image") return 0
+  const { strokeWidth, roughness, width, height } = element
+  const extent = Math.max(width, height)
+  const stroke = (strokeWidth + SKETCH.dashWidening) / 2
+  const rough = roughness > 0 ? roughness + SKETCH.leastRoughness : 0
+  const stray = rough * (Math.max(SKETCH.bend, SKETCH.bendShare * Math.hypot(width, height)) + SKETCH.stray)
+  const filled = element.backgroundColor !== TRANSPARENT
+  const gap = Math.max(SKETCH.hatchGap * strokeWidth, 1)
+  const pattern = filled && element.fillStyle !== SOLID ? SKETCH.hatch * gap + SKETCH.hatchSlack + strokeWidth / 4 + (element.fillStyle === ZIGZAG ? SKETCH.zigzag * strokeWidth : 0) : 0
+  const fill = filled ? stray + SKETCH.fillStray * rough * (1 + rough / 5) + pattern : 0
+  switch (element.type) {
+    case "freedraw":
+      return Math.max(SKETCH.outline * strokeWidth + SKETCH.outlineSlack, filled ? SKETCH.overshoot * extent + fill : 0)
+    case "line":
+      return Math.max(stroke, fill)
+    case "arrow":
+      return Math.max(stroke + ("elbowed" in element && element.elbowed ? 2 * stray : 0), fill, element.startArrowhead || element.endArrowhead ? SKETCH.arrowhead + strokeWidth : 0)
+    case "ellipse": {
+      const bulge = (roughness > 0 ? SKETCH.ellipseBulge * extent : 0) + Math.min(SKETCH.overshoot * extent + 2 * roughness, (1 + roughness ** 2) ** 2 / 2) + SKETCH.ellipseSlack
+      return stray + Math.max(stroke, pattern) + SKETCH.edge + bulge
+    }
+    default:
+      return stray + Math.max(stroke, pattern) + SKETCH.edge
   }
 }

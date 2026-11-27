@@ -44,6 +44,18 @@ const FRAME = { id: "frame", type: "frame", x: 0, y: 0, width: 200, height: 200,
 const LEAVING_ARROW = { id: "out", type: "arrow", frameId: FRAME.id, x: 100, y: 100, width: 300, height: 0, points: [[0, 0], [300, 0]], endArrowhead: "arrow", roughness: 0 }
 /** Three lines of text in a box of 1 by 1, which the editor shows half its font size around. */
 const CRAMPED_TEXT = { id: "cramped", type: "text", x: 0, y: 0, width: 1, height: 1, text: "MMM\nWWW\nHHH", fontSize: 40, fontFamily: 5, lineHeight: 1.25 }
+const WIDE_FILE = "wide.excalidraw"
+/** A box whose stroke reaches 40 past it, which the editor's canvas cuts at 20 at a device pixel
+ * ratio of 1 and shows whole at a ratio of 0.5. */
+const WIDE_STROKE = { ...BOX, id: "wide", strokeWidth: 80, roughness: 0 }
+const NAMES_FILE = "names.excalidraw"
+/** One name over a frame wide enough for it and over one too narrow, which the export cuts it to
+ * fit, while the editor shows more of it as it zooms in. */
+const FRAME_NAME = "Quarterly planning board"
+const NAMED_FRAMES = [
+  { ...FRAME, id: "roomy", width: 400, height: 100, name: FRAME_NAME },
+  { ...FRAME, id: "narrow", y: 200, width: 60, height: 100, name: FRAME_NAME },
+]
 const UNLOADED_FILE = "unloaded.excalidraw"
 /** A PNG of 2 by 2 pixels whose header fails its checksum, which a browser's image load refuses. */
 const BAD_HEADER_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpyAAAAEUlEQVR4nGP4z8AARAxg8j8AG/ID/fPnS7EAAAAASUVORK5CYII="
@@ -59,6 +71,17 @@ const ARROW_AREA = { width: 450, height: 240.5 }
 const ARROW_CROPPED_AT = { width: 220 / 450, height: 1 }
 const TEXT_AREA = { width: 41, height: 41 }
 const TEXT_CROPPED_AT = { width: 31 / 41, height: 31 / 41 }
+/** The area the picture of `WIDE_STROKE` frames: its box and half its stroke width, half a unit for a
+ * dash it does not have, and the edge of its ink. */
+const WIDE_AREA = { width: 283.5, height: 183.5 }
+/** The area the picture of `NAMED_FRAMES` frames: the export's margin of 10 around the frames and
+ * around each name, a line of 17.5 that ends 3 above its frame; where each name draws, from the top
+ * left of that area; and where the narrow frame ends. */
+const NAMES_AREA = { width: 420, height: 340.5 }
+const NAME_ROWS = { roomy: [10, 27.5], narrow: [210, 227.5] } as const
+const NARROW_RIGHT = 70
+/** How many pixels of a picture past where its ink should end antialiasing may still colour. */
+const BLUR = 2
 /** How far a channel strays from the background where a picture draws something. */
 const INK = 60
 /** How many base64 characters hold a PNG's signature and the width and height in its header. */
@@ -223,6 +246,47 @@ function inkPast(picture: Locator, cropped: Size): Promise<number> {
   )
 }
 
+/** How many pixels on the edges of `picture` the page decodes in a colour other than its centre's,
+ * which is the background inside the box it frames. */
+function inkOnEdges(picture: Locator): Promise<number> {
+  return picture.evaluate(async (image: HTMLImageElement, ink) => {
+    const bitmap = await createImageBitmap(image)
+    const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!
+    context.drawImage(bitmap, 0, 0)
+    const { data, width, height } = context.getImageData(0, 0, bitmap.width, bitmap.height)
+    const centre = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 4
+    let count = 0
+    for (let row = 0; row < height; row++)
+      for (let column = 0; column < width; column++) {
+        const at = (row * width + column) * 4
+        const edge = row === 0 || row === height - 1 || column === 0 || column === width - 1
+        if (edge && [0, 1, 2].some((channel) => Math.abs(data[at + channel] - data[centre + channel]) > ink)) count++
+      }
+    return count
+  }, INK)
+}
+
+/** The rightmost pixel column of `picture` that the page decodes in a colour other than its top left
+ * pixel's background, among the rows from `top` to `bottom` pixels down, or -1. */
+function inkRight(picture: Locator, [top, bottom]: readonly [number, number]): Promise<number> {
+  return picture.evaluate(
+    async (image: HTMLImageElement, [rows, ink]) => {
+      const bitmap = await createImageBitmap(image)
+      const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!
+      context.drawImage(bitmap, 0, 0)
+      const { data, width } = context.getImageData(0, 0, bitmap.width, bitmap.height)
+      let right = -1
+      for (let row = Math.ceil(rows[0]); row <= Math.floor(rows[1]); row++)
+        for (let column = right + 1; column < width; column++) {
+          const at = (row * width + column) * 4
+          if ([0, 1, 2].some((channel) => Math.abs(data[at + channel] - data[channel]) > ink)) right = column
+        }
+      return right
+    },
+    [[top, bottom], INK] as const
+  )
+}
+
 /** Loads the open session's page with `path` in a Files tab, and answers its drawing viewer. */
 async function openInFiles(page: Page, path: string): Promise<Locator> {
   await page.goto(`${new URL(page.url()).pathname}?file=${path}`)
@@ -351,6 +415,31 @@ test("a picture holds what the editor shows at the scene's edge: an arrow that l
     expect(await naturalSize(picture)).toEqual({ width: area.width * SMALL_SCALE, height: area.height * SMALL_SCALE })
     expect(await inkPast(picture, cropped), `${file} draws past where the export cropped it`).toBeGreaterThan(0)
   }
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a picture holds what the editor shows below a device pixel ratio of 1, a stroke past the canvas's margin, and names a frame's name the export cuts", async ({ page, context }, info) => {
+  const { root, errors, external } = await drawFlow(page, context, info, "drawing-scales")
+  await writeFile(join(root, WIDE_FILE), drawingFile([WIDE_STROKE]))
+  await writeFile(join(root, NAMES_FILE), drawingFile(NAMED_FRAMES))
+
+  const viewer = await openInFiles(page, WIDE_FILE)
+  const picture = viewer.getByRole("img")
+  await expectDrawn(picture)
+  await expect(viewer.getByRole("status")).toHaveText("")
+  expect(await naturalSize(picture)).toEqual({ width: WIDE_AREA.width * SMALL_SCALE, height: WIDE_AREA.height * SMALL_SCALE })
+  expect(await inkOnEdges(picture), "the stroke's ink ends inside the picture").toBe(0)
+
+  await openInFiles(page, NAMES_FILE)
+  await expectDrawn(picture)
+  await expect(viewer.getByRole("status")).toHaveText(readOnlyText([leftOutText("frameNames", 1)]))
+  expect(await naturalSize(picture)).toEqual({ width: NAMES_AREA.width * SMALL_SCALE, height: NAMES_AREA.height * SMALL_SCALE })
+  const scaled = (rows: readonly [number, number]) => [rows[0] * SMALL_SCALE, rows[1] * SMALL_SCALE] as const
+  const [roomy, narrow] = [await inkRight(picture, scaled(NAME_ROWS.roomy)), await inkRight(picture, scaled(NAME_ROWS.narrow))]
+  expect(narrow, "the narrow frame's name draws cut to fit it").toBeGreaterThan(0)
+  expect(narrow, "the narrow frame's name draws cut to fit it").toBeLessThanOrEqual(NARROW_RIGHT * SMALL_SCALE + BLUR)
+  expect(roomy, "the same name over the roomy frame draws past the narrow frame's width").toBeGreaterThan(NARROW_RIGHT * SMALL_SCALE + BLUR)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })

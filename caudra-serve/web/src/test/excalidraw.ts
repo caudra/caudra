@@ -12,7 +12,11 @@ export const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCA
 export const BROKEN_PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVQAAAAAAAAAAAAAAAAAAMJFerUAAAAASUVORK5CYII="
 /** A whole PNG of 1 by 2 pixels. */
 export const TALL_PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAD0lEQVR4nGMQUDD4zwAiAArjAr/+Xrd2AAAAAElFTkSuQmCC"
+/** How wide the stand-in measures each character of a text's longest line. */
+export const GLYPH_WIDTH = 8
 const UNDECODED = "The source image could not be decoded."
+/** The fields the pinned restore gives an element that sets none of them. */
+const DEFAULT_FIELDS = { x: 0, y: 0, angle: 0, strokeWidth: 2, roughness: 1, backgroundColor: "transparent", fillStyle: "solid" }
 
 type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number; fileId?: string }
 type Picture = {
@@ -112,17 +116,20 @@ function loadImages({ data, config }: Picture): void {
   }
 }
 
-/** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring places an
- * element that sets no position at the origin, unturned, and deletes what it cannot see when asked,
- * and a picture loads its images, is recorded, and starts with the same bytes. */
+/** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring gives an element
+ * the pinned defaults of the fields it lacks, placing it at the origin, unturned, and deletes what it
+ * cannot see when asked; a text measures `GLYPH_WIDTH` for each character of its longest line; and a
+ * picture loads its images, is recorded, and starts with the same bytes. */
 void mock.module("@excalidraw/excalidraw", () => ({
   Fonts: { registered: shownDrawings.fonts },
+  FONT_FAMILY: { Helvetica: 2 },
   getCommonBounds: commonBounds,
+  convertToExcalidrawElements: (texts: readonly { text: string }[]) => texts.map((text) => ({ ...text, width: Math.max(...text.text.split("\n").map((line) => line.length)) * GLYPH_WIDTH })),
   restoreElements: (elements: readonly Element[], _local: unknown, options?: { deleteInvisibleElements?: boolean }) => {
     shownDrawings.restores.push({ ids: elements.map(({ id }) => id), options })
     return elements
       .filter(({ id }) => id !== shownDrawings.unreadable)
-      .map((element) => ({ x: 0, y: 0, angle: 0, ...element, ...(options?.deleteInvisibleElements && (invisible(element) || element.id === shownDrawings.deletes) ? { isDeleted: true } : {}) }))
+      .map((element) => ({ ...DEFAULT_FIELDS, ...element, ...(options?.deleteInvisibleElements && (invisible(element) || element.id === shownDrawings.deletes) ? { isDeleted: true } : {}) }))
   },
   exportScene: async (picture: Picture) => {
     if (shownDrawings.exportError) throw new Error(shownDrawings.exportError)

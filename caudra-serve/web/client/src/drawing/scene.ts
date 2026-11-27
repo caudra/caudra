@@ -186,6 +186,7 @@ export const LEFT_OUT = {
     `image beyond the ${DRAWING_LIMITS.drawingImagePixels / MEGAPIXEL} megapixels a drawing's images may hold shows as an empty box`,
     `images beyond the ${DRAWING_LIMITS.drawingImagePixels / MEGAPIXEL} megapixels a drawing's images may hold show as empty boxes`,
   ],
+  frameNames: ["frame name shows cut to fit its frame", "frame names show cut to fit their frames"],
 } as const
 
 export type LeftOut = keyof typeof LEFT_OUT

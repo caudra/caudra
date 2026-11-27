@@ -11,7 +11,7 @@ import { turns } from "#web/lib/turns"
 import type { DrawingMedia } from "@/media/model"
 import type { DrawingCamera } from "@/media/schema"
 import { mediaRequest } from "./client"
-import { shownArea } from "./drawing-area"
+import { cutFrameNames, shownArea } from "./drawing-area"
 import { DRAWING_FONT_FOLDERS } from "./drawing-fonts"
 import { undecodedImages } from "./drawing-images"
 import { BUSY, EMPTY_DRAWING, NO_EXPORT, PAINT_FAILED, RESTORE_CUTS, UNPRICED_SCALE } from "./drawing-words"
@@ -114,22 +114,25 @@ function servedHere(url: URL | string): boolean {
 }
 
 /** A PNG of `drawing` as the package's export draws it, and what it draws in place of what it leaves
- * out: what `openDrawing` found, and the images this browser does not decode whole or the package
- * fails to load. The elements reach the package as the file holds them, deleted ones left out, and
- * are restored here with the options the export restores them with, so both keep the same elements.
+ * out: what `openDrawing` found, the images this browser does not decode whole or the package fails
+ * to load, and the frames whose names the export cuts short. The elements reach the package as the
+ * file holds them, deleted ones left out, and are restored here with the options the export
+ * restores them with, so both keep the same elements.
  * The picture frames `camera`, or else the area that holds what the pinned editor shows of the
  * drawing. Throws `NotDrawn` when restore would leave out an element the file draws, the export would
  * draw at a larger scale than the estimate priced, or the package fails or fails to draw an element,
  * and `EmptyDrawing` when nothing is left to draw. */
 async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge, camera }: PictureOptions): Promise<Picture> {
   const { elements, background, files, images, area } = drawing.scene
-  const { exportScene, getCommonBounds, restoreElements } = await loadExcalidraw()
+  const excalidraw = await loadExcalidraw()
+  const { exportScene, getCommonBounds, restoreElements } = excalidraw
   const restored = await inPackage(() => restoreElements(elements as unknown as readonly ExcalidrawElement[], null, { deleteInvisibleElements: true }))
   const lost = lostElements(elements, restored)
   if (lost) throw new NotDrawn(lost)
   const kept = restored.filter((element) => !element.isDeleted)
   if (kept.length === 0) throw new EmptyDrawing()
   const framed = camera ?? (await inPackage(() => shownArea(kept, getCommonBounds)))
+  const cutNames = await inPackage(() => cutFrameNames(kept, excalidraw))
   const undecoded = await undecodedImages(drawing.scene)
   const shown: Record<string, ImageFile> = Object.create(null)
   for (const id of images.keys()) if (!undecoded.has(id)) shown[id] = files[id]
@@ -162,6 +165,7 @@ async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge,
   for (const [id, { elements: showing }] of images) if (undecoded.has(id) || unloaded.has(files[id].dataURL)) unread += showing
   const leftOut = new Map(drawing.leftOut)
   if (unread > 0) leftOut.set("unread", (leftOut.get("unread") ?? 0) + unread)
+  if (cutNames > 0) leftOut.set("frameNames", cutNames)
   return { blob, leftOut }
 }
 

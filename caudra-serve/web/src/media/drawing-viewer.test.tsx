@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { setTheme } from "#web/components/theme"
-import { BROKEN_PNG_URL, DRAWING_ASSETS, PNG_URL, resetShownDrawings, shownDrawings, TALL_PNG_URL } from "#web/test/excalidraw"
+import { BROKEN_PNG_URL, DRAWING_ASSETS, GLYPH_WIDTH, PNG_URL, resetShownDrawings, shownDrawings, TALL_PNG_URL } from "#web/test/excalidraw"
 import { leftOutText, OTHER_BINDINGS, OTHER_FILL } from "@/drawing/scene"
 import type { DrawingMedia } from "@/media/model"
 import type { TextSnapshot } from "@/workbench/model"
@@ -218,6 +218,15 @@ test("a picture that draws AI frames as plain frames says how many, and keeps th
   await settled(() => pictures().length === 1)
 
   expect(status()).toBe(readOnlyText([leftOutText("aiFrames", frames.length)]))
+})
+
+test("a picture whose export cuts frames' names to fit them says how many, and keeps the drawing read-only", async () => {
+  const fits = "w".repeat(BOX.width / GLYPH_WIDTH)
+  const frames = [fits, `${fits}w`, `${fits}ww`].map((name, index) => ({ ...BOX, id: `frame-${index}`, type: "frame", name }))
+  mount(FILE_ITEM, snapshot(drawing(frames)))
+  await settled(() => pictures().length === 1)
+
+  expect(status()).toBe(readOnlyText([leftOutText("frameNames", 2)]))
 })
 
 test("a picture leaves out an image this browser does not decode whole, says so, and hands the package only what it reads of the rest", async () => {
