@@ -1,0 +1,337 @@
+//! A source kept parsed in the guest, so edits reparse incrementally and queries, S-expressions
+//! and node-rooted searches run against it.
+
+use std::ptr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::abi::{self, Edit, NODE_HAS_CHANGES, NodeRow, Status};
+use crate::error::SyntaxError;
+use crate::instance::{Call, Instance, ParseRequest, QueryKind, QueryRows};
+use crate::query::{Query, QueryMatch, QueryOptions};
+use crate::runtime::{ParseOptions, SyntaxRuntime, call};
+use crate::tree::{InputEdit, Language, Node, SyntaxTree, wire_point, wire_usize};
+
+/// Where a document's tree lives in the guest: the instance that holds it and its handle there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuestTree {
+    instance: u64,
+    handle: u32,
+}
+
+/// tree-sitter's `Tree` together with the source it was parsed from. The node table answers
+/// every `Node` method on the host; the guest keeps the tree itself for incremental reparsing and
+/// queries. When the instance holding it is discarded, the next call that needs it parses the
+/// source again in another.
+#[derive(Debug)]
+pub struct Document {
+    runtime: SyntaxRuntime,
+    source: Vec<u8>,
+    ranges: Vec<abi::Range>,
+    limits: abi::Limits,
+    tree: SyntaxTree,
+    guest: Mutex<Option<GuestTree>>,
+}
+
+impl Document {
+    pub fn parse(
+        runtime: &SyntaxRuntime,
+        language: &Language,
+        source: impl Into<Vec<u8>>,
+        options: &ParseOptions,
+    ) -> Result<Self, SyntaxError> {
+        let source = source.into();
+        let ranges = options.wire_ranges()?;
+        let (tree, guest) = runtime.guard(language.grammar(), &source, || {
+            let mut lease = runtime.lease(None)?;
+            let request = ParseRequest {
+                language,
+                source: &source,
+                ranges: &ranges,
+                limits: &options.limits,
+            };
+            let output = lease.guarded(&options.call(), |instance| {
+                instance.parse(&request, 0, true)
+            })?;
+            let guest = GuestTree {
+                instance: lease.id,
+                handle: output.tree,
+            };
+            Ok((SyntaxTree::new(language.clone(), output), guest))
+        })?;
+        Ok(Self {
+            runtime: runtime.clone(),
+            source,
+            ranges,
+            limits: options.limits.clone(),
+            tree,
+            guest: Mutex::new(Some(guest)),
+        })
+    }
+
+    #[must_use]
+    pub fn tree(&self) -> &SyntaxTree {
+        &self.tree
+    }
+
+    #[must_use]
+    pub fn root_node(&self) -> Node<'_> {
+        self.tree.root_node()
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
+    /// tree-sitter's `Tree::edit` followed by `Parser::parse` with the edited tree as the old
+    /// one. `source` is the whole text after the edit. On failure the document keeps its previous
+    /// source and tree.
+    pub fn edit(
+        &mut self,
+        edit: &InputEdit,
+        source: impl Into<Vec<u8>>,
+        options: &ParseOptions,
+    ) -> Result<(), SyntaxError> {
+        let source = source.into();
+        let wire = wire_edit(edit)?;
+        let ranges = options.wire_ranges()?;
+        let previous = self
+            .guest
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let runtime = &self.runtime;
+        let language = self.tree.language().clone();
+        let mut edited = false;
+        let parsed = runtime.guard(language.grammar(), &source, || {
+            let mut lease = runtime.lease(previous.map(|guest| guest.instance))?;
+            let old = previous.filter(|guest| guest.instance == lease.id);
+            edited = old.is_some();
+            let request = ParseRequest {
+                language: &language,
+                source: &source,
+                ranges: &ranges,
+                limits: &options.limits,
+            };
+            let output = lease.guarded(&options.call(), |instance| {
+                let old_tree = match old {
+                    Some(guest) => {
+                        instance.edit(guest.handle, &wire)?;
+                        guest.handle
+                    }
+                    None => 0,
+                };
+                instance.parse(&request, old_tree, true)
+            });
+            if let Some(guest) = old
+                && !lease.poisoned
+            {
+                let dropped = lease.guarded(&call(None, None), |instance| {
+                    instance.drop_tree(guest.handle)
+                });
+                if dropped.is_err() {
+                    tracing::debug!("could not free an edited syntax tree in the guest");
+                }
+            }
+            let output = output?;
+            let guest = GuestTree {
+                instance: lease.id,
+                handle: output.tree,
+            };
+            Ok((SyntaxTree::new(language.clone(), output), guest))
+        });
+        let untouched = previous.filter(|_| !edited);
+        let (tree, guest) = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                *self.guest.get_mut().unwrap_or_else(PoisonError::into_inner) = untouched;
+                return Err(error);
+            }
+        };
+        if let Some(stale) = untouched {
+            self.runtime.orphan(stale.instance, stale.handle);
+        }
+        self.source = source;
+        self.ranges = ranges;
+        self.limits = options.limits.clone();
+        self.tree = tree;
+        *self.guest.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(guest);
+        Ok(())
+    }
+
+    /// tree-sitter's `Node::to_sexp`, which the guest renders from the tree it keeps.
+    pub fn to_sexp(&self, node: Node<'_>) -> Result<String, SyntaxError> {
+        let index = self.own(node)?;
+        self.with_guest(&call(None, None), |instance, handle| {
+            instance.sexp(handle, index)
+        })
+    }
+
+    /// tree-sitter's `QueryCursor::matches` over `node`.
+    pub fn matches<'document>(
+        &'document self,
+        query: &Query,
+        node: Node<'document>,
+        options: &QueryOptions,
+    ) -> Result<Vec<QueryMatch<'document>>, SyntaxError> {
+        let QueryRows::Matches(matches) = self.run(QueryKind::Matches, query, node, options)?
+        else {
+            return Err(SyntaxError::Refused(Status::InvalidInput));
+        };
+        Ok(matches
+            .iter()
+            .map(|matched| QueryMatch::resolve(&self.tree, matched))
+            .collect())
+    }
+
+    /// tree-sitter's `QueryCursor::captures` over `node`: each match with the position of the
+    /// capture it is yielded for, in capture order.
+    pub fn captures<'document>(
+        &'document self,
+        query: &Query,
+        node: Node<'document>,
+        options: &QueryOptions,
+    ) -> Result<Vec<(QueryMatch<'document>, usize)>, SyntaxError> {
+        let QueryRows::Captures(events) = self.run(QueryKind::Captures, query, node, options)?
+        else {
+            return Err(SyntaxError::Refused(Status::InvalidInput));
+        };
+        Ok(events
+            .iter()
+            .map(|event| {
+                (
+                    QueryMatch::resolve(&self.tree, &event.matched),
+                    event.position as usize,
+                )
+            })
+            .collect())
+    }
+
+    fn run(
+        &self,
+        kind: QueryKind,
+        query: &Query,
+        node: Node<'_>,
+        options: &QueryOptions,
+    ) -> Result<QueryRows, SyntaxError> {
+        let index = self.own(node)?;
+        if query.grammar() != self.tree.grammar() {
+            return Err(SyntaxError::Refused(Status::GrammarMismatch));
+        }
+        let range = options.range();
+        let limits = options.limits();
+        let node_count = self.tree.node_count();
+        self.with_guest(&options.call(), |instance, handle| {
+            let (compiled, _) = instance.query(query.key())?;
+            instance.run_query(
+                kind,
+                handle,
+                compiled,
+                query.info(),
+                index,
+                &range,
+                node_count,
+                &limits,
+            )
+        })
+    }
+
+    fn own(&self, node: Node<'_>) -> Result<u32, SyntaxError> {
+        if !ptr::eq(node.tree(), &self.tree) {
+            return Err(SyntaxError::Refused(Status::UnknownNode));
+        }
+        u32::try_from(node.id()).map_err(|_| SyntaxError::Refused(Status::UnknownNode))
+    }
+
+    /// Runs `operation` on the instance that keeps this document's tree, first parsing the source
+    /// into another instance when that one is gone or busy.
+    fn with_guest<R>(
+        &self,
+        bounds: &Call,
+        operation: impl FnOnce(&mut Instance, u32) -> Result<R, SyntaxError>,
+    ) -> Result<R, SyntaxError> {
+        let mut guest = self.lock_guest();
+        let runtime = &self.runtime;
+        runtime.guard(self.tree.grammar(), &self.source, || {
+            let mut lease = runtime.lease(guest.map(|kept| kept.instance))?;
+            let handle = match *guest {
+                Some(kept) if kept.instance == lease.id => kept.handle,
+                _ => {
+                    if let Some(lost) = guest.take() {
+                        runtime.orphan(lost.instance, lost.handle);
+                    }
+                    let handle = self.reparse(&mut lease, bounds)?;
+                    *guest = Some(GuestTree {
+                        instance: lease.id,
+                        handle,
+                    });
+                    handle
+                }
+            };
+            lease.guarded(bounds, |instance| operation(instance, handle))
+        })
+    }
+
+    /// Parses the source again into `instance`, which must give the nodes the caller holds.
+    fn reparse(&self, instance: &mut Instance, bounds: &Call) -> Result<u32, SyntaxError> {
+        let request = ParseRequest {
+            language: self.tree.language(),
+            source: &self.source,
+            ranges: &self.ranges,
+            limits: &self.limits,
+        };
+        let output = instance.guarded(bounds, |instance| instance.parse(&request, 0, true))?;
+        if same_nodes(&output.rows, self.tree.rows()) {
+            return Ok(output.tree);
+        }
+        instance.guarded(&call(None, None), |instance| {
+            instance.drop_tree(output.tree)
+        })?;
+        Err(SyntaxError::Reparsed)
+    }
+
+    fn lock_guest(&self) -> MutexGuard<'_, Option<GuestTree>> {
+        self.guest.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        if let Some(guest) = self
+            .guest
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            self.runtime.orphan(guest.instance, guest.handle);
+        }
+    }
+}
+
+/// Whether a fresh parse gave the same nodes as an incremental one, which alone marks changes.
+fn same_nodes(fresh: &[NodeRow], held: &[NodeRow]) -> bool {
+    fresh.len() == held.len()
+        && fresh.iter().zip(held).all(|(fresh, held)| {
+            NodeRow {
+                flags: fresh.flags & !NODE_HAS_CHANGES,
+                ..fresh.clone()
+            } == NodeRow {
+                flags: held.flags & !NODE_HAS_CHANGES,
+                ..held.clone()
+            }
+        })
+}
+
+fn wire_edit(edit: &InputEdit) -> Result<Edit, SyntaxError> {
+    let invalid = || SyntaxError::Refused(Status::InvalidEdit);
+    let point = |point| wire_point(point).ok_or_else(invalid);
+    let byte = |byte| wire_usize(byte).ok_or_else(invalid);
+    Ok(Edit {
+        start_byte: byte(edit.start_byte)?,
+        old_end_byte: byte(edit.old_end_byte)?,
+        new_end_byte: byte(edit.new_end_byte)?,
+        start: point(edit.start_position)?,
+        old_end: point(edit.old_end_position)?,
+        new_end: point(edit.new_end_position)?,
+    })
+}

@@ -1,5 +1,5 @@
 //! The module's exports, named and typed as `abi::export` documents. `no_mangle` is the only
-//! `unsafe` in the guest: every body calls safe code in the crate root.
+//! `unsafe` here: every body calls safe code in the crate root.
 
 use crate::abi::{self, Edit, Point, QueryRange};
 use crate::{QueryKind, call, with};
@@ -30,8 +30,14 @@ pub extern "C" fn language_info(grammar: u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn parse(grammar: u32, old_tree: u32, range_count: u32) -> u32 {
-    call(|guest| guest.parse(grammar, old_tree, range_count))
+pub extern "C" fn parse(
+    grammar: u32,
+    old_tree: u32,
+    range_count: u32,
+    max_nodes: u32,
+    keep: u32,
+) -> u32 {
+    call(|guest| guest.parse(grammar, old_tree, range_count, max_nodes, keep))
 }
 
 #[unsafe(no_mangle)]
@@ -57,11 +63,6 @@ pub extern "C" fn edit(
         new_end: point(new_end_row, new_end_column),
     };
     call(|guest| guest.edit(tree, &edit))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn flatten(tree: u32, max_nodes: u32) -> u32 {
-    call(|guest| guest.flatten(tree, max_nodes))
 }
 
 #[unsafe(no_mangle)]

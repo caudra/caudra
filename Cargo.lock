@@ -11428,6 +11428,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-typescript",
  "wasmtime",
+ "workcell-wasm-host",
  "workspace-hack",
  "zstd",
 ]
@@ -11725,6 +11726,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "workcell-syntax-runtime"
+version = "0.2.0-preview.17"
+dependencies = [
+ "proptest",
+ "test-case",
+ "thiserror 2.0.21",
+ "tracing",
+ "tree-sitter",
+ "tree-sitter-astro-next",
+ "tree-sitter-bash",
+ "tree-sitter-c",
+ "tree-sitter-c-sharp",
+ "tree-sitter-cmake",
+ "tree-sitter-containerfile",
+ "tree-sitter-cpp",
+ "tree-sitter-css",
+ "tree-sitter-cuda",
+ "tree-sitter-dart",
+ "tree-sitter-elixir",
+ "tree-sitter-gleam",
+ "tree-sitter-go",
+ "tree-sitter-hcl",
+ "tree-sitter-html",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-json",
+ "tree-sitter-kotlin-ng",
+ "tree-sitter-lua",
+ "tree-sitter-make",
+ "tree-sitter-md",
+ "tree-sitter-nix",
+ "tree-sitter-objc",
+ "tree-sitter-php",
+ "tree-sitter-proto",
+ "tree-sitter-python",
+ "tree-sitter-ruby",
+ "tree-sitter-rust",
+ "tree-sitter-scala",
+ "tree-sitter-sequel",
+ "tree-sitter-starlark",
+ "tree-sitter-swift",
+ "tree-sitter-tlaplus",
+ "tree-sitter-toml-ng",
+ "tree-sitter-typescript",
+ "tree-sitter-xml",
+ "tree-sitter-yaml",
+ "tree-sitter-zig",
+ "wasm-encoder",
+ "wasmtime",
+ "workcell-source-languages",
+ "workcell-wasm-host",
+ "workspace-hack",
+ "zstd",
+]
+
+[[package]]
 name = "workcell-tool-contract"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -11733,6 +11790,15 @@ dependencies = [
  "sha2 0.11.1",
  "test-case",
  "thiserror 2.0.21",
+ "workspace-hack",
+]
+
+[[package]]
+name = "workcell-wasm-host"
+version = "0.2.0-preview.17"
+dependencies = [
+ "tracing",
+ "wasmtime",
  "workspace-hack",
 ]
 
@@ -11800,6 +11866,7 @@ dependencies = [
  "clap",
  "clap_builder",
  "concurrent-queue",
+ "cranelift-bitset",
  "crc32fast",
  "crossbeam-utils",
  "crossterm",
@@ -11852,6 +11919,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "percent-encoding",
  "proc-macro2",
+ "pulley-interpreter",
  "quick-xml 0.42.0",
  "quinn",
  "quote",
@@ -11903,6 +11971,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "wasmtime-internal-core",
  "winapi",
  "windows-sys 0.61.2",
  "winnow",

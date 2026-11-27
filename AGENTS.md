@@ -41,13 +41,13 @@ Cheapest first, and scope to the crate you touched while iterating:
 - `make test` before handoff. It builds every test binary, then runs the tests of the crates you changed and of every crate that depends on them
 - `make test-all` - `cargo nextest run --workspace`, for CI and integration gates
 
-`make test` diffs against the merge base with `TEST_BASE`. When `TEST_BASE` is unset, it uses the branch's upstream, else `main`. It also counts uncommitted and untracked files. It runs every test when the change touches `Cargo.lock`, a `Cargo.toml`, a `build.rs`, a `clippy.toml`, a `rust-toolchain.toml`, `.cargo/`, `.config/`, `scripts/`, or `workcell/crates/js-guest/`. Its `rdeps` filter follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that spawn the binary and tests that read `docs/content`. `make test-all` still runs them.
+`make test` diffs against the merge base with `TEST_BASE`. When `TEST_BASE` is unset, it uses the branch's upstream, else `main`. It also counts uncommitted and untracked files. It runs every test when the change touches `Cargo.lock`, a `Cargo.toml`, a `build.rs`, a `clippy.toml`, a `rust-toolchain.toml`, `.cargo/`, `.config/`, `scripts/`, `workcell/crates/js-guest/`, or `workcell/crates/syntax-guest/`. Its `rdeps` filter follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that spawn the binary and tests that read `docs/content`. `make test-all` still runs them.
 
 On Unix, nextest gives each run fresh `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` under one temporary root (`scripts/nextest-dirs.py`), so tests never open your session database, config, or cached model catalog. A test binary run by hand puts each of these that is unset under `$TMPDIR/caudra-test-<pid>/`, and refuses one that names your own directory below `HOME` (`caudra-storage/src/paths.rs`). That fallback covers only the test binary. Outside nextest, a `caudra` binary that a test starts resolves your own directories unless the test passes it others.
 
 Read `Makefile` for more. It requires GNU Make, Bash, and Python 3. On Windows, use Git Bash and install GNU Make separately. Python defaults to `python3`, overridable with `make PYTHON=python <target>`. Pass Cargo flags through `ARGS='...'`, such as `make build ARGS='--release'`. `run` passes arguments to Cargo, so use `make run ARGS='-- auth login'` for Caudra arguments.
 
-Cargo-compiling targets depend on `js-guest` automatically: it builds the QuickJS guest wasm and fetches the pinned `typescript.js`, both cached by fingerprint under `target/js-guest/`, and Make exports `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name them. Before plain Cargo, run `make js-guest` once and export both as `$PWD/target/js-guest/js-guest.wasm` and `$PWD/target/js-guest/typescript.js.gz`. Keep build logic in Cargo and Python.
+Cargo-compiling targets depend on `js-guest` automatically: it builds the QuickJS guest wasm and fetches the pinned `typescript.js`, both cached by fingerprint under `target/js-guest/`, and Make exports `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name them. They also depend on `syntax-guest`, which builds the tree-sitter guest wasm into `target/syntax-guest/` and exports `WORKCELL_SYNTAX_GUEST_WASM`. Before plain Cargo, run `make js-guest syntax-guest` once and export the three as `$PWD/target/js-guest/js-guest.wasm`, `$PWD/target/js-guest/typescript.js.gz` and `$PWD/target/syntax-guest/syntax-guest.wasm`. Keep build logic in Cargo and Python.
 
 Make targets build with `--features caudra-serve/web-ui`, so they need bun on `PATH` or a stamped `CAUDRA_WEB_UI_DIST`. `WEB_UI=0` builds without the web UI. Pass the same feature to plain Cargo, or it builds `caudra-serve` and the `caudra` crate a second time.
 
@@ -124,10 +124,12 @@ call from `[automations] allow_private_network`. Policy checks, secrets, and red
 
 `workcell/crates/js-guest` is QuickJS-NG on rquickjs, built for `wasm32-unknown-unknown` by
 `scripts/build-js-guest.py` from its own `Cargo.lock`, outside the workspace. Building it needs that
-rustup target and a clang with the WebAssembly backend. Caudra's unsafe code lives in two places:
-the guest's `src/abi.rs`, guarded by its own `[lints]` and the wasm32 Clippy run in `make lint`, and
-one `#[allow(unsafe_code)]` function in `workcell-js-runtime`'s `src/engine.rs` that calls
-`Module::deserialize`. That crate's `[lints]` lower `unsafe_code` from forbid to deny for it.
+rustup target and a clang with the WebAssembly backend. Caudra's unsafe code lives in three places:
+the JavaScript guest's `src/abi.rs` and the syntax guest's `src/exports.rs` and `src/allocator.rs`
+(a global allocator that hands out zeroed memory), each guarded by its own
+`[lints]` and the wasm32 Clippy run in `make lint`, and one `#[allow(unsafe_code)]` function in
+`workcell-wasm-host`'s `src/lib.rs` that calls `Module::deserialize` for both runtimes. That crate's
+`[lints]` lower `unsafe_code` from forbid to deny for it.
 `workcell-js-runtime` embeds the guest and the gzipped `typescript.js`. Its `build.rs` compiles the
 guest with wasmtime for the build's `TARGET` into `OUT_DIR`, and the crate embeds that too. Each
 process loads the precompiled guest once and keeps it in memory, never on disk. If the engine refuses

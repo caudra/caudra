@@ -1,17 +1,19 @@
 #[path = "../../syntax-runtime/src/abi.rs"]
 pub mod abi;
 #[allow(unsafe_code)]
+mod allocator;
+#[allow(unsafe_code)]
 mod exports;
 mod grammars;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU16;
 
-use std::collections::hash_map::Entry;
-
 use tree_sitter::{
-    CaptureQuantifier, InputEdit, Parser, Point as TsPoint, Query, QueryCapture, QueryCursor,
+    CaptureQuantifier, InputEdit, Node, Parser, Point as TsPoint, Query, QueryCapture, QueryCursor,
     QueryErrorKind as TsQueryErrorKind, QueryPredicateArg, Range as TsRange, StreamingIterator,
     Tree,
 };
@@ -19,11 +21,21 @@ use tree_sitter::{
 use abi::{
     Capture, DecodeError, Edit, Grammar, LanguageInfo, Limit, MAX_CAPTURES, MAX_HANDLES,
     MAX_INPUT_BYTES, MAX_NODES, MAX_QUERY_BYTES, NODE_ERROR, NODE_EXTRA, NODE_HAS_CHANGES,
-    NODE_HAS_ERROR, NODE_MISSING, NODE_NAMED, NONE, NodeRow, Parsed, Pattern, Point, Predicate,
-    PredicateArg, Property, Quantifier, QueryError, QueryErrorKind, QueryInfo, QueryRange, Rows,
-    SYMBOL_NAMED, SYMBOL_SUPERTYPE, SYMBOL_VISIBLE, Status, Symbol, begin_nodes, begin_rows,
-    decode_parse_input, end_rows, set_next_sibling,
+    NODE_HAS_ERROR, NODE_MISSING, NODE_NAMED, NONE, Navigation, NodeRow, Override, Pattern, Point,
+    Predicate, PredicateArg, Property, Quantifier, QueryError, QueryErrorKind, QueryInfo,
+    QueryRange, Rows, SYMBOL_NAMED, SYMBOL_SUPERTYPE, SYMBOL_VISIBLE, Status, Symbol, begin_rows,
+    children, decode_parse_input, encode_parse, end_rows, navigate,
 };
+
+/// A keep flag of `1` asks [`Guest::parse`] to keep the tree for edits, queries and S-expressions.
+const KEEP: u32 = 1;
+/// rustc-hash's multiplier and rotation. Node ids are guest addresses, so SipHash's flooding
+/// resistance buys nothing and costs a hash per node on every parse.
+const ID_HASH_MULTIPLIER: u64 = 0xf135_7aea_2e62_a9c5;
+const ID_HASH_ROTATION: u32 = 26;
+
+/// Flat node indexes by `Node::id`.
+type Indexes = HashMap<usize, u32, BuildHasherDefault<IdHasher>>;
 
 thread_local! {
     static GUEST: RefCell<Guest> = RefCell::default();
@@ -73,8 +85,8 @@ struct SyntaxTree {
     grammar: Grammar,
     tree: Tree,
     source: Vec<u8>,
-    /// `Node::id` to flat index, from the last flatten since the tree was parsed or edited.
-    indexes: Option<HashMap<usize, u32>>,
+    /// `Node::id` to flat index, until the tree is edited.
+    indexes: Option<Indexes>,
 }
 
 struct CompiledQuery {
@@ -133,6 +145,30 @@ impl<T> Slab<T> {
     }
 }
 
+/// Hashes a `Node::id`, an address in the guest, with one multiplication.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(ID_HASH_ROTATION)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = self.0.wrapping_add(value).wrapping_mul(ID_HASH_MULTIPLIER);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum QueryKind {
     Matches,
@@ -176,7 +212,8 @@ impl Guest {
                 Ok(Symbol {
                     name: name.to_owned(),
                     flags,
-                    lookup: language.id_for_node_kind(name, named),
+                    named_lookup: language.id_for_node_kind(name, true),
+                    anonymous_lookup: language.id_for_node_kind(name, false),
                 })
             })
             .collect::<Result<Vec<_>, Status>>()?;
@@ -201,7 +238,14 @@ impl Guest {
         Ok(())
     }
 
-    fn parse(&mut self, grammar_id: u32, old_tree: u32, range_count: u32) -> Result<(), Status> {
+    fn parse(
+        &mut self,
+        grammar_id: u32,
+        old_tree: u32,
+        range_count: u32,
+        max_nodes: u32,
+        keep: u32,
+    ) -> Result<(), Status> {
         let grammar = grammar(grammar_id)?;
         let (ranges, source) =
             decode_parse_input(&self.input, range_count).map_err(|error| match error {
@@ -245,21 +289,31 @@ impl Guest {
             return Err(Status::ParseFailed);
         };
         let node_count = tree.root_node().descendant_count();
-        if node_count > MAX_NODES as usize {
+        if node_count > max_nodes.min(MAX_NODES) as usize {
             return Err(Status::TooManyNodes);
         }
-        let source = source.to_vec();
-        let handle = self.trees.insert(SyntaxTree {
-            grammar,
-            tree,
-            source,
-            indexes: None,
-        })?;
-        Parsed {
-            tree: handle,
-            node_count: wire(node_count),
-        }
-        .encode(&mut self.output);
+        let table = Table::flatten(&tree, node_count);
+        let field_count =
+            u16::try_from(tree.language().field_count()).map_err(|_| Status::OutputLimit)?;
+        let overrides = table.overrides(field_count);
+        let Table {
+            rows,
+            nodes,
+            indexes,
+        } = table;
+        drop(nodes);
+        let handle = if keep == KEEP {
+            let source = source.to_vec();
+            self.trees.insert(SyntaxTree {
+                grammar,
+                tree,
+                source,
+                indexes: Some(indexes),
+            })?
+        } else {
+            0
+        };
+        encode_parse(&mut self.output, handle, &rows, &overrides);
         Ok(())
     }
 
@@ -278,71 +332,6 @@ impl Guest {
         });
         entry.indexes = None;
         Ok(())
-    }
-
-    fn flatten(&mut self, handle: u32, max_nodes: u32) -> Result<(), Status> {
-        let entry = self.trees.get_mut(handle).ok_or(Status::UnknownTree)?;
-        let count = entry.tree.root_node().descendant_count();
-        if count > max_nodes.min(MAX_NODES) as usize {
-            return Err(Status::TooManyNodes);
-        }
-        let out = &mut self.output;
-        begin_nodes(out, wire(count));
-        let mut indexes = HashMap::with_capacity(count);
-        let mut cursor = entry.tree.walk();
-        let mut parents: Vec<(u32, Option<u32>)> = Vec::new();
-        let mut index = 0;
-        loop {
-            let node = cursor.node();
-            let parent = match parents.last_mut() {
-                Some((parent, last_child)) => {
-                    if let Some(previous) = last_child.replace(index) {
-                        set_next_sibling(out, previous, index);
-                    }
-                    *parent
-                }
-                None => NONE,
-            };
-            indexes.insert(node.id(), index);
-            let child_count = node.child_count();
-            let flags = [
-                (node.is_named(), NODE_NAMED),
-                (node.is_error(), NODE_ERROR),
-                (node.is_missing(), NODE_MISSING),
-                (node.is_extra(), NODE_EXTRA),
-                (node.has_error(), NODE_HAS_ERROR),
-                (node.has_changes(), NODE_HAS_CHANGES),
-            ]
-            .into_iter()
-            .filter(|&(set, _)| set)
-            .fold(0, |flags, (_, flag)| flags | flag);
-            NodeRow {
-                kind: node.kind_id(),
-                flags,
-                field: cursor.field_id().map_or(0, NonZeroU16::get),
-                parent,
-                first_child: if child_count > 0 { index + 1 } else { NONE },
-                next_sibling: NONE,
-                child_count,
-                start_byte: wire(node.start_byte()),
-                end_byte: wire(node.end_byte()),
-                start: point(node.start_position()),
-                end: point(node.end_position()),
-            }
-            .encode(out);
-            index += 1;
-            if cursor.goto_first_child() {
-                parents.push((index - 1, None));
-                continue;
-            }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    entry.indexes = Some(indexes);
-                    return Ok(());
-                }
-                parents.pop();
-            }
-        }
     }
 
     fn sexp(&mut self, handle: u32, node: u32) -> Result<(), Status> {
@@ -476,10 +465,179 @@ impl Guest {
     }
 }
 
+/// A tree as the rows a `TreeCursor` visits in pre-order, with each row's native node.
+struct Table<'tree> {
+    rows: Vec<NodeRow>,
+    nodes: Vec<Node<'tree>>,
+    indexes: Indexes,
+}
+
+impl<'tree> Table<'tree> {
+    fn flatten(tree: &'tree Tree, count: usize) -> Self {
+        let mut table = Self {
+            rows: Vec::with_capacity(count),
+            nodes: Vec::with_capacity(count),
+            indexes: Indexes::with_capacity_and_hasher(count, BuildHasherDefault::default()),
+        };
+        let mut cursor = tree.walk();
+        let mut parents: Vec<(u32, Option<u32>)> = Vec::new();
+        loop {
+            let node = cursor.node();
+            let index = wire(table.rows.len());
+            let parent = match parents.last_mut() {
+                Some((parent, last_child)) => {
+                    if let Some(row) = last_child
+                        .replace(index)
+                        .and_then(|previous| table.rows.get_mut(previous as usize))
+                    {
+                        row.next_sibling = index;
+                    }
+                    *parent
+                }
+                None => NONE,
+            };
+            table.indexes.insert(node.id(), index);
+            table.nodes.push(node);
+            let child_count = node.child_count();
+            let flags = [
+                (node.is_named(), NODE_NAMED),
+                (node.is_error(), NODE_ERROR),
+                (node.is_missing(), NODE_MISSING),
+                (node.is_extra(), NODE_EXTRA),
+                (node.has_error(), NODE_HAS_ERROR),
+                (node.has_changes(), NODE_HAS_CHANGES),
+            ]
+            .into_iter()
+            .filter(|&(set, _)| set)
+            .fold(0, |flags, (_, flag)| flags | flag);
+            table.rows.push(NodeRow {
+                kind: node.kind_id(),
+                flags,
+                field: cursor.field_id().map_or(0, NonZeroU16::get),
+                parent,
+                first_child: if child_count > 0 { index + 1 } else { NONE },
+                next_sibling: NONE,
+                child_count,
+                start_byte: wire(node.start_byte()),
+                end_byte: wire(node.end_byte()),
+                start: point(node.start_position()),
+                end: point(node.end_position()),
+            });
+            if cursor.goto_first_child() {
+                parents.push((index, None));
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return table;
+                }
+                parents.pop();
+            }
+        }
+    }
+
+    fn index(&self, node: Option<Node<'tree>>) -> Option<u32> {
+        match node {
+            Some(node) => self.indexes.get(&node.id()).copied(),
+            None => Some(NONE),
+        }
+    }
+
+    /// Native answers that differ from the table's rules. Field lookups are checked for every
+    /// field of every node with children, since a field inherited through a child that aliases a
+    /// hidden rule finds a node below that child, which no child reports; native tree-sitter
+    /// answers a field its node's production lacks without looking at the children. Sibling calls
+    /// are checked only among children where native tree-sitter's position-based walk can differ
+    /// from the sibling chain: next to a zero-width child, or an anonymous child holding named
+    /// nodes, which named lookups descend into.
+    fn overrides(&self, field_count: u16) -> Vec<Override> {
+        let rows = self.rows.as_slice();
+        let mut overrides = Vec::new();
+        let mut first_in_field = vec![NONE; usize::from(field_count) + 1];
+        let mut filled = Vec::new();
+        for ((node, native), row) in (0..).zip(&self.nodes).zip(rows) {
+            if row.child_count == 0 {
+                continue;
+            }
+            for child in children(rows, node) {
+                let field = rows.get(child as usize).map_or(0, |child| child.field);
+                if let Some(first) = first_in_field.get_mut(usize::from(field))
+                    && field != 0
+                    && *first == NONE
+                {
+                    *first = child;
+                    filled.push(field);
+                }
+            }
+            for (field, &table) in (1..=field_count).zip(first_in_field.iter().skip(1)) {
+                if let Some(target) = self.index(native.child_by_field_id(field))
+                    && target != table
+                {
+                    overrides.push(Override {
+                        node,
+                        navigation: Navigation::ChildByField,
+                        field,
+                        target,
+                    });
+                }
+            }
+            for field in filled.drain(..) {
+                if let Some(first) = first_in_field.get_mut(usize::from(field)) {
+                    *first = NONE;
+                }
+            }
+            if children(rows, node).any(|child| self.irregular(child)) {
+                for child in children(rows, node) {
+                    self.sibling_overrides(child, &mut overrides);
+                }
+            }
+        }
+        overrides.sort_unstable_by_key(Override::key);
+        overrides
+    }
+
+    fn irregular(&self, node: u32) -> bool {
+        let rows = self.rows.as_slice();
+        rows.get(node as usize).is_some_and(|row| {
+            row.start_byte == row.end_byte
+                || (!row.is(NODE_NAMED)
+                    && children(rows, node).any(|child| {
+                        rows.get(child as usize)
+                            .is_some_and(|row| row.is(NODE_NAMED))
+                    }))
+        })
+    }
+
+    fn sibling_overrides(&self, node: u32, overrides: &mut Vec<Override>) {
+        let Some(native) = self.nodes.get(node as usize) else {
+            return;
+        };
+        for navigation in Navigation::SIBLINGS {
+            let answer = match navigation {
+                Navigation::NextSibling => native.next_sibling(),
+                Navigation::PrevSibling => native.prev_sibling(),
+                Navigation::NextNamedSibling => native.next_named_sibling(),
+                Navigation::PrevNamedSibling => native.prev_named_sibling(),
+                Navigation::ChildByField => continue,
+            };
+            if let Some(target) = self.index(answer)
+                && target != navigate(&self.rows, node, navigation, 0)
+            {
+                overrides.push(Override {
+                    node,
+                    navigation,
+                    field: 0,
+                    target,
+                });
+            }
+        }
+    }
+}
+
 /// Query results as rows of flat node indexes, failing past the caller's capture budget.
 struct QueryOutput<'a> {
     out: &'a mut Vec<u8>,
-    indexes: &'a HashMap<usize, u32>,
+    indexes: &'a Indexes,
     budget: usize,
     rows: Rows,
     captures: Vec<Capture>,

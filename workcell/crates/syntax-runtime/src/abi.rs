@@ -21,20 +21,30 @@
 //! or [`Status::QueryError`], whose output is a [`QueryError`]. Tree and query handles are
 //! nonzero.
 //!
-//! Node indexes are positions in the table [`export::FLATTEN`] returns: every node a
-//! `TreeCursor` visits, in pre-order, which is also tree-sitter's descendant index. Calls that
-//! take or return node indexes need the tree flattened since it was parsed or last edited.
+//! Node indexes are positions in the table [`export::PARSE`] returns: every node a `TreeCursor`
+//! visits, in pre-order, which is also tree-sitter's descendant index. Calls that take or return
+//! node indexes need a tree that was not edited since it was parsed.
+//!
+//! # Navigation
+//!
+//! The table holds the tree a `TreeCursor` walks, and most of tree-sitter's `Node` navigation is a
+//! rule over it: [`next_sibling`], [`prev_sibling`] and [`child_by_field`]. Native tree-sitter
+//! answers some calls from the hidden nodes the table leaves out instead: sibling calls next to
+//! zero-width nodes, and field lookups through hidden rules. For every node where the two differ,
+//! the guest computes the native answer and sends it as an [`Override`].
 
 use std::fmt;
 use std::ops::Range as StdRange;
 
 /// Raised when any layout or export changes; the host refuses a guest that reports another.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 pub const NONE: u32 = u32::MAX;
 /// tree-sitter's `ts_builtin_sym_error`, the kind id of every `ERROR` node.
 pub const ERROR_SYMBOL: u16 = u16::MAX;
 pub const ERROR_KIND: &str = "ERROR";
+pub const ERROR_REPEAT_SYMBOL: u16 = u16::MAX - 1;
+pub const ERROR_REPEAT_KIND: &str = "_ERROR";
 
 pub const MAX_SOURCE_BYTES: u32 = 16 * 1024 * 1024;
 pub const MAX_RANGES: u32 = 4096;
@@ -58,10 +68,13 @@ pub const RANGE_WORDS: u32 = 6;
 pub const RANGE_BYTES: u32 = RANGE_WORDS * WORD as u32;
 pub const NODE_WORDS: u32 = 13;
 pub const NODE_BYTES: u32 = NODE_WORDS * WORD as u32;
-const NEXT_SIBLING_WORD: usize = 5;
+pub const OVERRIDE_WORDS: u32 = 4;
+pub const OVERRIDE_BYTES: u32 = OVERRIDE_WORDS * WORD as u32;
+/// The tree handle, the row count and the override count.
+const PARSE_HEADER_WORDS: usize = 3;
 const CAPTURE_BYTES: usize = 2 * WORD;
 const MATCH_HEADER_BYTES: usize = 3 * WORD;
-const SYMBOL_MIN_BYTES: usize = 3 * WORD;
+const SYMBOL_MIN_BYTES: usize = 4 * WORD;
 const PATTERN_MIN_BYTES: usize = 3 * WORD;
 const STRING_MIN_BYTES: usize = WORD;
 
@@ -97,18 +110,19 @@ pub mod export {
     pub const OUTPUT_LEN: &str = "output_len";
     /// `(grammar) -> status`, output [`super::LanguageInfo`].
     pub const LANGUAGE_INFO: &str = "language_info";
-    /// `(grammar, old_tree, range_count) -> status`, output [`super::Parsed`].
+    /// `(grammar, old_tree, range_count, max_nodes, keep) -> status`, output what
+    /// [`super::decode_parse`] reads: the tree handle, `0` unless `keep` is `1`, then the node
+    /// table, then the [`super::Override`]s.
     ///
     /// Input is `range_count` ranges then the source. No ranges parses the whole source.
     /// `old_tree` is `0`, or an edited tree of the same grammar to reparse incrementally against;
-    /// it stays alive. Fails with [`super::Status::TooManyNodes`] past [`super::MAX_NODES`].
+    /// it stays alive. Fails with [`super::Status::TooManyNodes`] past `max_nodes` or
+    /// [`super::MAX_NODES`].
     pub const PARSE: &str = "parse";
     /// `(tree, start_byte, old_end_byte, new_end_byte, start_row, start_column, old_end_row,
     /// old_end_column, new_end_row, new_end_column) -> status`: tree-sitter's `Tree::edit`.
-    /// Drops the tree's flattened indexes.
+    /// Its node indexes stay unusable until a parse against it returns a new tree.
     pub const EDIT: &str = "edit";
-    /// `(tree, max_nodes) -> status`, output the node table [`super::decode_nodes`] reads.
-    pub const FLATTEN: &str = "flatten";
     /// `(tree, node) -> status`, output the node's S-expression as UTF-8 (`Node::to_sexp`).
     pub const SEXP: &str = "sexp";
     /// `(grammar) -> status`, input the query source, output [`super::QueryInfo`], or a
@@ -290,7 +304,7 @@ pub enum Status {
     UnknownQuery = 9,
     UnknownNode = 10,
     UnknownPattern = 11,
-    /// The tree was edited, or never flattened, since its node indexes were last handed out.
+    /// The tree was edited since its node indexes were handed out.
     NotFlattened = 12,
     GrammarMismatch = 13,
     InvalidEdit = 14,
@@ -418,8 +432,10 @@ impl QueryRange {
 pub struct Symbol {
     pub name: String,
     pub flags: u32,
-    /// `Language::id_for_node_kind(name, named)`, so the host answers that lookup exactly.
-    pub lookup: u16,
+    /// `Language::id_for_node_kind(name, true)`, so the host answers that lookup exactly.
+    pub named_lookup: u16,
+    /// `Language::id_for_node_kind(name, false)`.
+    pub anonymous_lookup: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,12 +449,26 @@ pub struct LanguageInfo {
 
 impl LanguageInfo {
     pub fn kind(&self, id: u16) -> Option<&str> {
-        if id == ERROR_SYMBOL {
-            return Some(ERROR_KIND);
+        match id {
+            ERROR_SYMBOL => Some(ERROR_KIND),
+            ERROR_REPEAT_SYMBOL => Some(ERROR_REPEAT_KIND),
+            _ => self
+                .symbols
+                .get(usize::from(id))
+                .map(|symbol| symbol.name.as_str()),
         }
-        self.symbols
-            .get(usize::from(id))
-            .map(|symbol| symbol.name.as_str())
+    }
+
+    /// The `SYMBOL_*` flags of a symbol, including tree-sitter's two built-in error symbols.
+    pub fn flags(&self, id: u16) -> u32 {
+        match id {
+            ERROR_SYMBOL => SYMBOL_NAMED | SYMBOL_VISIBLE,
+            ERROR_REPEAT_SYMBOL => 0,
+            _ => self
+                .symbols
+                .get(usize::from(id))
+                .map_or(0, |symbol| symbol.flags),
+        }
     }
 
     pub fn field_name(&self, id: u16) -> Option<&str> {
@@ -451,15 +481,22 @@ impl LanguageInfo {
         u16::try_from(index + 1).ok()
     }
 
-    /// `Language::id_for_node_kind`, including its prefix match on `ERROR` for named kinds.
+    /// `Language::id_for_node_kind`, including the `strncmp` against `ERROR` it starts with for
+    /// named kinds, which every prefix of `ERROR` passes.
     pub fn id_for_node_kind(&self, kind: &str, named: bool) -> u16 {
-        if named && ERROR_KIND.starts_with(kind) {
+        if named && strncmp_error(kind) {
             return ERROR_SYMBOL;
         }
         self.symbols
             .iter()
-            .find(|symbol| symbol.name == kind && (symbol.flags & SYMBOL_NAMED != 0) == named)
-            .map_or(0, |symbol| symbol.lookup)
+            .find(|symbol| symbol.name == kind)
+            .map_or(0, |symbol| {
+                if named {
+                    symbol.named_lookup
+                } else {
+                    symbol.anonymous_lookup
+                }
+            })
     }
 
     /// Whether [`decode_language_info`] accepts it.
@@ -475,28 +512,14 @@ impl LanguageInfo {
         put_len(out, self.symbols.len());
         for symbol in &self.symbols {
             put(out, symbol.flags);
-            put(out, u32::from(symbol.lookup));
+            put(out, u32::from(symbol.named_lookup));
+            put(out, u32::from(symbol.anonymous_lookup));
             put_str(out, &symbol.name);
         }
         put_len(out, self.fields.len());
         for field in &self.fields {
             put_str(out, field);
         }
-    }
-}
-
-/// The result of [`export::PARSE`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Parsed {
-    pub tree: u32,
-    /// `Node::descendant_count` of the root: the rows [`export::FLATTEN`] will return.
-    pub node_count: u32,
-}
-
-impl Parsed {
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        put(out, self.tree);
-        put(out, self.node_count);
     }
 }
 
@@ -549,17 +572,142 @@ impl NodeRow {
     }
 }
 
-/// Starts a node table of `count` rows at the beginning of `out`.
-pub fn begin_nodes(out: &mut Vec<u8>, count: u32) {
-    out.clear();
-    put(out, count);
+/// Which `Node` method an [`Override`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u32)]
+pub enum Navigation {
+    NextSibling = 0,
+    PrevSibling = 1,
+    NextNamedSibling = 2,
+    PrevNamedSibling = 3,
+    /// `child_by_field_id`, for the override's field.
+    ChildByField = 4,
 }
 
-/// Sets `next_sibling` of row `node` in a table [`begin_nodes`] started.
-pub fn set_next_sibling(out: &mut [u8], node: u32, next: u32) {
-    let offset = WORD + node as usize * NODE_BYTES as usize + NEXT_SIBLING_WORD * WORD;
-    if let Some(slot) = out.get_mut(offset..offset + WORD) {
-        slot.copy_from_slice(&next.to_le_bytes());
+impl Navigation {
+    pub const SIBLINGS: [Self; 4] = [
+        Self::NextSibling,
+        Self::PrevSibling,
+        Self::NextNamedSibling,
+        Self::PrevNamedSibling,
+    ];
+    const ALL: [Self; 5] = [
+        Self::NextSibling,
+        Self::PrevSibling,
+        Self::NextNamedSibling,
+        Self::PrevNamedSibling,
+        Self::ChildByField,
+    ];
+
+    pub fn from_u32(value: u32) -> Option<Self> {
+        Self::ALL.get(usize::try_from(value).ok()?).copied()
+    }
+}
+
+/// Native tree-sitter's answer for one node and method where the table's rule gives another.
+/// Overrides are sorted by `node`, then `navigation`, then `field`, without duplicates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Override {
+    pub node: u32,
+    pub navigation: Navigation,
+    /// The field id for [`Navigation::ChildByField`], else `0`.
+    pub field: u16,
+    /// The node index, or [`NONE`].
+    pub target: u32,
+}
+
+impl Override {
+    pub fn key(&self) -> (u32, Navigation, u16) {
+        (self.node, self.navigation, self.field)
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        for word in [
+            self.node,
+            self.navigation as u32,
+            u32::from(self.field),
+            self.target,
+        ] {
+            put(out, word);
+        }
+    }
+}
+
+/// Writes [`export::PARSE`] output.
+pub fn encode_parse(out: &mut Vec<u8>, tree: u32, rows: &[NodeRow], overrides: &[Override]) {
+    out.reserve(
+        PARSE_HEADER_WORDS * WORD
+            + rows.len() * NODE_BYTES as usize
+            + overrides.len() * OVERRIDE_BYTES as usize,
+    );
+    put(out, tree);
+    put_len(out, rows.len());
+    for row in rows {
+        row.encode(out);
+    }
+    put_len(out, overrides.len());
+    for entry in overrides {
+        entry.encode(out);
+    }
+}
+
+/// The children of `node`, first to last, along the table's sibling chain.
+pub fn children(rows: &[NodeRow], node: u32) -> impl Iterator<Item = u32> + '_ {
+    let first = rows.get(node as usize).map_or(NONE, |row| row.first_child);
+    std::iter::successors((first != NONE).then_some(first), |&child| {
+        rows.get(child as usize)
+            .map(|row| row.next_sibling)
+            .filter(|&next| next != NONE)
+    })
+}
+
+fn named_or_any(rows: &[NodeRow], node: u32, named: bool) -> bool {
+    !named
+        || rows
+            .get(node as usize)
+            .is_some_and(|row| row.is(NODE_NAMED))
+}
+
+/// The table's rule for `Node::next_sibling` (`named` false) and `Node::next_named_sibling`.
+pub fn next_sibling(rows: &[NodeRow], node: u32, named: bool) -> u32 {
+    let next = |index: u32| {
+        rows.get(index as usize)
+            .map(|row| row.next_sibling)
+            .filter(|&next| next != NONE)
+    };
+    std::iter::successors(next(node), |&sibling| next(sibling))
+        .find(|&sibling| named_or_any(rows, sibling, named))
+        .unwrap_or(NONE)
+}
+
+/// The table's rule for `Node::prev_sibling` (`named` false) and `Node::prev_named_sibling`.
+pub fn prev_sibling(rows: &[NodeRow], node: u32, named: bool) -> u32 {
+    let parent = rows.get(node as usize).map_or(NONE, |row| row.parent);
+    children(rows, parent)
+        .take_while(|&sibling| sibling != node)
+        .filter(|&sibling| named_or_any(rows, sibling, named))
+        .last()
+        .unwrap_or(NONE)
+}
+
+/// The table's rule for `Node::child_by_field_id`: the first child the cursor reports in `field`.
+pub fn child_by_field(rows: &[NodeRow], node: u32, field: u16) -> u32 {
+    children(rows, node)
+        .find(|&child| {
+            rows.get(child as usize)
+                .is_some_and(|row| row.field == field)
+        })
+        .unwrap_or(NONE)
+}
+
+/// The table's rule for `navigation` from `node`.
+pub fn navigate(rows: &[NodeRow], node: u32, navigation: Navigation, field: u16) -> u32 {
+    match navigation {
+        Navigation::NextSibling => next_sibling(rows, node, false),
+        Navigation::PrevSibling => prev_sibling(rows, node, false),
+        Navigation::NextNamedSibling => next_sibling(rows, node, true),
+        Navigation::PrevNamedSibling => prev_sibling(rows, node, true),
+        Navigation::ChildByField => child_by_field(rows, node, field),
     }
 }
 
@@ -867,6 +1015,12 @@ pub struct Limits {
     pub max_captures: u32,
 }
 
+impl Default for Limits {
+    fn default() -> Self {
+        Self::MAX
+    }
+}
+
 impl Limits {
     pub const MAX: Self = Self {
         max_nodes: MAX_NODES,
@@ -902,6 +1056,7 @@ pub enum Limit {
     Properties,
     Predicates,
     PredicateArgs,
+    Overrides,
 }
 
 /// A rule a structurally complete result broke.
@@ -937,6 +1092,11 @@ pub enum Violation {
     MatchCapture,
     MatchNode,
     CapturePosition,
+    OverrideNode,
+    OverrideField,
+    OverrideTarget,
+    OverrideOrder,
+    Navigation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -976,15 +1136,20 @@ pub fn decode_language_info(bytes: &[u8]) -> Result<LanguageInfo, DecodeError> {
         if flags & !SYMBOL_FLAGS != 0 {
             return Err(DecodeError::Invalid(Violation::SymbolFlags));
         }
-        let lookup = reader.u32()?;
-        let lookup = u16::try_from(lookup)
-            .ok()
-            .filter(|&id| usize::from(id) < symbol_count)
-            .ok_or(DecodeError::Invalid(Violation::SymbolLookup))?;
+        let mut lookup = || {
+            let id = reader.u32()?;
+            u16::try_from(id)
+                .ok()
+                .filter(|&id| usize::from(id) < symbol_count || id == ERROR_SYMBOL)
+                .ok_or(DecodeError::Invalid(Violation::SymbolLookup))
+        };
+        let named_lookup = lookup()?;
+        let anonymous_lookup = lookup()?;
         symbols.push(Symbol {
             name: reader.string()?,
             flags,
-            lookup,
+            named_lookup,
+            anonymous_lookup,
         });
     }
     let field_count = reader.count(MAX_FIELDS, Limit::Fields, STRING_MIN_BYTES)?;
@@ -1000,21 +1165,89 @@ pub fn decode_language_info(bytes: &[u8]) -> Result<LanguageInfo, DecodeError> {
     })
 }
 
-pub fn decode_parsed(bytes: &[u8], limits: &Limits) -> Result<Parsed, DecodeError> {
+/// [`export::PARSE`] output, validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseOutput {
+    /// `0` when the call did not keep the tree.
+    pub tree: u32,
+    pub rows: Vec<NodeRow>,
+    pub overrides: Vec<Override>,
+}
+
+/// Reads [`export::PARSE`] output: the node table as [`decode_nodes`] checks it, then overrides
+/// sorted without duplicates, each naming nodes of the table, a field of `language` exactly when
+/// it answers [`Navigation::ChildByField`], and for that navigation a child of its node.
+pub fn decode_parse(
+    bytes: &[u8],
+    source: &[u8],
+    language: &LanguageInfo,
+    limits: &Limits,
+) -> Result<ParseOutput, DecodeError> {
     let mut reader = Reader::new(bytes);
     let tree = reader.u32()?;
-    let node_count = reader.u32()?;
+    let rows = read_nodes(&mut reader, source, language, limits)?;
+    let limit = rows.len().saturating_mul(Navigation::ALL.len());
+    let count = reader.count(
+        u32::try_from(limit).unwrap_or(u32::MAX),
+        Limit::Overrides,
+        OVERRIDE_BYTES as usize,
+    )?;
+    let mut overrides: Vec<Override> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let entry = reader.override_entry()?;
+        check_override(&entry, &rows, language)?;
+        if overrides
+            .last()
+            .is_some_and(|last| last.key() >= entry.key())
+        {
+            return Err(DecodeError::Invalid(Violation::OverrideOrder));
+        }
+        overrides.push(entry);
+    }
     reader.finish()?;
-    if tree == 0 {
-        return Err(DecodeError::Invalid(Violation::TreeHandle));
+    Ok(ParseOutput {
+        tree,
+        rows,
+        overrides,
+    })
+}
+
+fn check_override(
+    entry: &Override,
+    rows: &[NodeRow],
+    language: &LanguageInfo,
+) -> Result<(), DecodeError> {
+    if entry.node as usize >= rows.len() {
+        return Err(DecodeError::Invalid(Violation::OverrideNode));
     }
-    if node_count == 0 {
-        return Err(DecodeError::Invalid(Violation::EmptyTable));
+    let is_field = entry.navigation == Navigation::ChildByField;
+    let field_valid = if is_field {
+        entry.field != 0 && usize::from(entry.field) <= language.fields.len()
+    } else {
+        entry.field == 0
+    };
+    if !field_valid {
+        return Err(DecodeError::Invalid(Violation::OverrideField));
     }
-    if node_count > limits.nodes() {
-        return Err(DecodeError::Limit(Limit::Nodes));
+    if entry.target == NONE {
+        return Ok(());
     }
-    Ok(Parsed { tree, node_count })
+    let target = rows
+        .get(entry.target as usize)
+        .ok_or(DecodeError::Invalid(Violation::OverrideTarget))?;
+    if entry.target == entry.node || (is_field && !descends(rows, target, entry.node)) {
+        return Err(DecodeError::Invalid(Violation::OverrideTarget));
+    }
+    Ok(())
+}
+
+/// Whether `row` lies below `ancestor`, whose index precedes every node under it.
+fn descends(rows: &[NodeRow], row: &NodeRow, ancestor: u32) -> bool {
+    let mut parent = row.parent;
+    while parent != NONE && parent > ancestor {
+        parent = rows[parent as usize].parent;
+    }
+    parent == ancestor
 }
 
 /// Reads a node table and checks it describes one tree over `source`: pre-order, parents before
@@ -1030,6 +1263,17 @@ pub fn decode_nodes(
     limits: &Limits,
 ) -> Result<Vec<NodeRow>, DecodeError> {
     let mut reader = Reader::new(bytes);
+    let rows = read_nodes(&mut reader, source, language, limits)?;
+    reader.finish()?;
+    Ok(rows)
+}
+
+fn read_nodes(
+    reader: &mut Reader<'_>,
+    source: &[u8],
+    language: &LanguageInfo,
+    limits: &Limits,
+) -> Result<Vec<NodeRow>, DecodeError> {
     let count = reader.count(limits.nodes(), Limit::Nodes, NODE_BYTES as usize)?;
     if count == 0 {
         return Err(DecodeError::Invalid(Violation::EmptyTable));
@@ -1038,7 +1282,6 @@ pub fn decode_nodes(
     for _ in 0..count {
         rows.push(reader.node()?);
     }
-    reader.finish()?;
     let lines = Lines::new(source)?;
     let mut stack: Vec<Frame> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -1375,6 +1618,18 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn override_entry(&mut self) -> Result<Override, DecodeError> {
+        let node = self.u32()?;
+        let navigation =
+            Navigation::from_u32(self.u32()?).ok_or(DecodeError::Invalid(Violation::Navigation))?;
+        Ok(Override {
+            node,
+            navigation,
+            field: self.id16(Violation::OverrideField)?,
+            target: self.u32()?,
+        })
+    }
+
     fn pattern(
         &mut self,
         capture_count: usize,
@@ -1496,6 +1751,15 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// `strncmp(kind, "ERROR", kind.len()) == 0`: a prefix of `ERROR`, or `ERROR` and a NUL.
+fn strncmp_error(kind: &str) -> bool {
+    let error = ERROR_KIND.as_bytes();
+    match kind.as_bytes() {
+        short if short.len() <= error.len() => error.starts_with(short),
+        long => long.starts_with(error) && long[error.len()] == 0,
+    }
+}
+
 fn fits(text: &str) -> bool {
     text.len() <= MAX_STRING_BYTES as usize
 }
@@ -1515,19 +1779,27 @@ fn put_str(out: &mut Vec<u8>, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
+    use proptest::collection::vec;
+    use proptest::prelude::{any, prop_assert, proptest};
+    use proptest::test_runner::{Config as ProptestConfig, RngSeed};
     use test_case::test_case;
 
     use super::{
         Capture, CaptureEvent, DecodeError, ERROR_SYMBOL, Edit, Grammar, LanguageInfo, Limit,
         Limits, MAX_NODES, MAX_RANGES, MAX_STRING_BYTES, Match, NODE_ERROR, NODE_NAMED, NONE,
-        NodeRow, Parsed, Pattern, Point, Predicate, PredicateArg, Property, Quantifier, QueryError,
-        QueryErrorKind, QueryInfo, Range, Rows, SYMBOL_NAMED, SYMBOL_VISIBLE, Status, Symbol,
-        Violation, begin_nodes, begin_rows, decode_captures, decode_language_info, decode_matches,
-        decode_nodes, decode_parse_input, decode_parsed, decode_query_error, decode_query_info,
-        decode_text, encode_ranges, end_rows, set_next_sibling,
+        Navigation, NodeRow, OVERRIDE_BYTES, Override, ParseOutput, Pattern, Point, Predicate,
+        PredicateArg, Property, Quantifier, QueryError, QueryErrorKind, QueryInfo, Range, Rows,
+        SYMBOL_NAMED, SYMBOL_VISIBLE, Status, Symbol, Violation, begin_rows, child_by_field,
+        children, decode_captures, decode_language_info, decode_matches, decode_nodes,
+        decode_parse, decode_parse_input, decode_query_error, decode_query_info, decode_text,
+        encode_parse, encode_ranges, end_rows, next_sibling, prev_sibling,
     };
 
     const SOURCE: &[u8] = b"ab\ncd";
+    const MAX_FUZZ_BYTES: usize = 512;
+    const FUZZ_CASES: u32 = 2048;
     const QUERY_SOURCE_LEN: usize = 40;
     const FIELD: &str = "name";
 
@@ -1539,7 +1811,8 @@ mod tests {
         let symbol = |name: &str, flags: u32, lookup: u16| Symbol {
             name: name.to_owned(),
             flags,
-            lookup,
+            named_lookup: if flags & SYMBOL_NAMED == 0 { 0 } else { lookup },
+            anonymous_lookup: if flags & SYMBOL_NAMED == 0 { lookup } else { 0 },
         };
         LanguageInfo {
             abi_version: 15,
@@ -1597,9 +1870,10 @@ mod tests {
         ]
     }
 
+    const TREE: u32 = 7;
+
     fn table(rows: &[NodeRow]) -> Vec<u8> {
-        let mut out = Vec::new();
-        begin_nodes(&mut out, rows.len() as u32);
+        let mut out = (rows.len() as u32).to_le_bytes().to_vec();
         for row in rows {
             row.encode(&mut out);
         }
@@ -1679,6 +1953,10 @@ mod tests {
     #[test_case("cd", false, 3; "anonymous")]
     #[test_case("cd", true, 0; "wrong_namedness")]
     #[test_case("ERR", true, ERROR_SYMBOL; "error_prefix")]
+    #[test_case("", true, ERROR_SYMBOL; "empty_is_an_error_prefix")]
+    #[test_case("ERROR\0tail", true, ERROR_SYMBOL; "error_then_nul")]
+    #[test_case("ERRORS", true, 0; "longer_than_error")]
+    #[test_case("ERR", false, 0; "anonymous_error_prefix")]
     #[test_case("missing", true, 0; "unknown")]
     fn id_for_node_kind_matches_tree_sitter(kind: &str, named: bool, expected: u16) {
         assert_eq!(language().id_for_node_kind(kind, named), expected);
@@ -1693,8 +1971,17 @@ mod tests {
         assert_eq!(language.kind(ERROR_SYMBOL), Some(super::ERROR_KIND));
     }
 
+    #[test_case(ERROR_SYMBOL, Some(crate::abi::ERROR_KIND), SYMBOL_NAMED | SYMBOL_VISIBLE; "error")]
+    #[test_case(crate::abi::ERROR_REPEAT_SYMBOL, Some(crate::abi::ERROR_REPEAT_KIND), 0; "error_repeat")]
+    #[test_case(4, None, 0; "past_the_symbols")]
+    fn built_in_symbols_match_tree_sitter(id: u16, kind: Option<&str>, flags: u32) {
+        let language = language();
+        assert_eq!(language.kind(id), kind);
+        assert_eq!(language.flags(id), flags);
+    }
+
     #[test_case(|info| info.symbols[1].flags = 1 << 3, DecodeError::Invalid(Violation::SymbolFlags); "symbol_flags")]
-    #[test_case(|info| info.symbols[1].lookup = 4, DecodeError::Invalid(Violation::SymbolLookup); "lookup_past_symbols")]
+    #[test_case(|info| info.symbols[1].named_lookup = 4, DecodeError::Invalid(Violation::SymbolLookup); "lookup_past_symbols")]
     #[test_case(|info| info.fields[0] = "x".repeat(MAX_STRING_BYTES as usize + 1), DecodeError::Limit(Limit::String); "long_name")]
     fn language_info_rejects(change: fn(&mut LanguageInfo), expected: DecodeError) {
         let mut info = language();
@@ -1714,40 +2001,105 @@ mod tests {
     }
 
     #[test]
-    fn parsed_round_trips() {
-        let parsed = Parsed {
-            tree: 3,
-            node_count: 9,
-        };
-        let mut out = Vec::new();
-        parsed.encode(&mut out);
-        assert_eq!(decode_parsed(&out, &Limits::MAX), Ok(parsed));
-    }
-
-    #[test_case(0, 1, Limits::MAX, DecodeError::Invalid(Violation::TreeHandle); "zero_handle")]
-    #[test_case(1, 0, Limits::MAX, DecodeError::Invalid(Violation::EmptyTable); "no_nodes")]
-    #[test_case(1, 3, Limits { max_nodes: 2, ..Limits::MAX }, DecodeError::Limit(Limit::Nodes); "over_limit")]
-    fn parsed_rejects(tree: u32, node_count: u32, limits: Limits, expected: DecodeError) {
-        let mut out = Vec::new();
-        Parsed { tree, node_count }.encode(&mut out);
-        assert_eq!(decode_parsed(&out, &limits), Err(expected));
-    }
-
-    #[test]
     fn nodes_round_trip() {
         assert_eq!(decode(&rows(), &Limits::MAX), Ok(rows()));
     }
 
+    fn sibling(node: u32, navigation: Navigation, target: u32) -> Override {
+        Override {
+            node,
+            navigation,
+            field: 0,
+            target,
+        }
+    }
+
+    fn field_child(node: u32, field: u16, target: u32) -> Override {
+        Override {
+            node,
+            navigation: Navigation::ChildByField,
+            field,
+            target,
+        }
+    }
+
+    fn parse_output(overrides: &[Override]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_parse(&mut out, TREE, &rows(), overrides);
+        out
+    }
+
     #[test]
-    fn next_sibling_patches_the_row() {
-        let mut expected = rows();
-        let mut unlinked = rows();
-        unlinked[1].next_sibling = NONE;
-        let mut out = table(&unlinked);
-        set_next_sibling(&mut out, 1, 2);
-        set_next_sibling(&mut out, 7, 2);
-        expected[1].next_sibling = 2;
-        assert_eq!(out, table(&expected));
+    fn parse_output_round_trips() {
+        let overrides = vec![
+            field_child(0, 1, 2),
+            sibling(1, Navigation::NextSibling, NONE),
+            sibling(2, Navigation::PrevNamedSibling, 1),
+        ];
+        assert_eq!(
+            decode_parse(&parse_output(&overrides), SOURCE, &language(), &Limits::MAX),
+            Ok(ParseOutput {
+                tree: TREE,
+                rows: rows(),
+                overrides,
+            })
+        );
+    }
+
+    #[test_case(&[sibling(3, Navigation::NextSibling, NONE)], Violation::OverrideNode; "node_past_table")]
+    #[test_case(&[Override { field: 1, ..sibling(1, Navigation::NextSibling, NONE) }], Violation::OverrideField; "field_on_a_sibling")]
+    #[test_case(&[field_child(0, 0, 1)], Violation::OverrideField; "no_field")]
+    #[test_case(&[field_child(0, 2, 1)], Violation::OverrideField; "field_past_fields")]
+    #[test_case(&[sibling(1, Navigation::NextSibling, 3)], Violation::OverrideTarget; "target_past_table")]
+    #[test_case(&[sibling(1, Navigation::NextSibling, 1)], Violation::OverrideTarget; "target_is_the_node")]
+    #[test_case(&[field_child(1, 1, 2)], Violation::OverrideTarget; "field_target_not_a_child")]
+    #[test_case(&[sibling(2, Navigation::PrevSibling, 1), sibling(1, Navigation::NextSibling, 2)], Violation::OverrideOrder; "unsorted")]
+    #[test_case(&[sibling(1, Navigation::NextSibling, 2), sibling(1, Navigation::NextSibling, 2)], Violation::OverrideOrder; "duplicate")]
+    fn parse_output_rejects(overrides: &[Override], violation: Violation) {
+        assert_eq!(
+            decode_parse(&parse_output(overrides), SOURCE, &language(), &Limits::MAX),
+            Err(DecodeError::Invalid(violation))
+        );
+    }
+
+    #[test]
+    fn parse_output_rejects_framing() {
+        let entry = sibling(1, Navigation::NextSibling, NONE);
+        let mut bytes = parse_output(slice::from_ref(&entry));
+        let navigation = bytes.len() - OVERRIDE_BYTES as usize + 4;
+        bytes[navigation..navigation + 4].copy_from_slice(&9u32.to_le_bytes());
+        assert_eq!(
+            decode_parse(&bytes, SOURCE, &language(), &Limits::MAX),
+            Err(DecodeError::Invalid(Violation::Navigation))
+        );
+        let mut counted = parse_output(&[]);
+        let count = counted.len() - 4;
+        counted[count..].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            decode_parse(&counted, SOURCE, &language(), &Limits::MAX),
+            Err(DecodeError::Limit(Limit::Overrides))
+        );
+        let mut trailing = parse_output(&[entry]);
+        trailing.push(0);
+        assert_eq!(
+            decode_parse(&trailing, SOURCE, &language(), &Limits::MAX),
+            Err(DecodeError::TrailingBytes)
+        );
+    }
+
+    #[test]
+    fn table_rules_follow_the_sibling_chain() {
+        let rows = rows();
+        assert_eq!(children(&rows, 0).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(children(&rows, 1).count(), 0);
+        assert_eq!(next_sibling(&rows, 1, false), 2);
+        assert_eq!(next_sibling(&rows, 1, true), NONE);
+        assert_eq!(prev_sibling(&rows, 2, false), 1);
+        assert_eq!(prev_sibling(&rows, 2, true), 1);
+        assert_eq!(prev_sibling(&rows, 1, false), NONE);
+        assert_eq!(prev_sibling(&rows, 0, false), NONE);
+        assert_eq!(child_by_field(&rows, 0, 1), 1);
+        assert_eq!(child_by_field(&rows, 0, 2), NONE);
     }
 
     #[test_case(|rows| rows[1].flags = 1 << 6, Violation::NodeFlags; "unknown_flag")]
@@ -1984,5 +2336,58 @@ mod tests {
             decode_text(b"(program)", 4),
             Err(DecodeError::Limit(Limit::String))
         );
+    }
+
+    /// Every decoder takes whatever the guest wrote: bytes off a valid encoding, a valid
+    /// encoding with words overwritten, or noise. None may panic, and what one accepts must
+    /// encode back to the bytes it read.
+    fn decode_everything(bytes: &[u8]) -> bool {
+        let language = language();
+        let query = query();
+        let limits = Limits::MAX;
+        let _ = decode_language_info(bytes);
+        let _ = decode_query_info(bytes, QUERY_SOURCE_LEN);
+        let _ = decode_query_error(bytes);
+        let _ = decode_matches(bytes, &query, rows().len(), &limits);
+        let _ = decode_captures(bytes, &query, rows().len(), &limits);
+        let _ = decode_text(bytes, MAX_FUZZ_BYTES);
+        let _ = decode_parse_input(bytes, 1);
+        match decode_parse(bytes, SOURCE, &language, &limits) {
+            Ok(output) => {
+                let mut out = Vec::new();
+                encode_parse(&mut out, output.tree, &output.rows, &output.overrides);
+                out == bytes
+            }
+            Err(_) => true,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: FUZZ_CASES,
+            rng_seed: RngSeed::Fixed(0x5eed_7ab1e),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn decoders_survive_noise(bytes in vec(any::<u8>(), 0..MAX_FUZZ_BYTES)) {
+            prop_assert!(decode_everything(&bytes));
+        }
+
+        #[test]
+        fn decoders_survive_corrupted_output(
+            edits in vec((any::<usize>(), any::<u32>()), 1..4),
+            cut in any::<usize>(),
+        ) {
+            let mut bytes = parse_output(&[field_child(0, 1, 2)]);
+            let words = bytes.len() / 4;
+            for (word, value) in edits {
+                let at = (word % words) * 4;
+                bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            bytes.truncate(cut % (bytes.len() + 1));
+            prop_assert!(decode_everything(&bytes));
+        }
     }
 }

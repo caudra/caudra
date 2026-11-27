@@ -1,0 +1,28 @@
+[package]
+name = "workcell-wasm-host"
+description = "Loading, precompiling, and interrupting Workcell's embedded wasm guests under wasmtime"
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+tracing.workspace = true
+wasmtime.workspace = true
+workspace-hack.workspace = true
+
+# The workspace lints, except that `unsafe_code` is deny rather than forbid, so the one
+# `#[allow(unsafe_code)]` in src/lib.rs can load a guest precompiled at build time, and that
+# unsafe block must carry a SAFETY comment.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints.cargo]
+unused_dependencies = "allow"

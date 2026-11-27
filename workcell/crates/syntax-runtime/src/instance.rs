@@ -1,0 +1,499 @@
+//! One guest instance: its store, limits and typed exports, and the calls the runtime makes on
+//! it. Every guest result is decoded and validated before anything is built from it.
+
+use std::collections::HashMap;
+use std::mem;
+use std::sync::Arc;
+use std::time::Instant;
+
+use wasmtime::{
+    Engine, InstancePre, Memory, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap,
+    TypedFunc, UpdateDeadline, WasmParams, WasmResults,
+};
+
+use crate::abi::{
+    self, CaptureEvent, Edit, Grammar, LanguageInfo, Limits, Match, ParseOutput, QueryInfo,
+    QueryRange, Status, VERSION, Violation,
+};
+use crate::error::{InvalidOutput, SyntaxError, TrapKind};
+use crate::runtime::Cancel;
+use crate::tree::Language;
+
+const MEMORY_EXPORT: &str = "memory";
+const EPOCH_TICKS: u64 = 1;
+const MAX_TABLE_ELEMENTS: usize = 1 << 16;
+/// A guest instantiates one module with one memory and one table.
+const MAX_STORE_ITEMS: usize = 1;
+/// Compiled queries an instance keeps before it drops them all.
+const MAX_CACHED_QUERIES: usize = 64;
+const KEEP: u32 = 1;
+const DISCARD: u32 = 0;
+/// Larger S-expressions are refused rather than copied out of the guest.
+const MAX_SEXP_BYTES: usize = 64 << 20;
+
+/// What stops a call: the caller's deadline and cancellation, checked on every epoch tick.
+#[derive(Clone, Default)]
+pub(crate) struct Call {
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) cancel: Option<Cancel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    Deadline,
+    Cancelled,
+}
+
+pub(crate) struct State {
+    limits: StoreLimits,
+    memory_exceeded: bool,
+    call: Call,
+    interrupt: Option<Interrupt>,
+}
+
+impl State {
+    fn new(memory_limit_bytes: usize) -> Self {
+        Self {
+            limits: StoreLimitsBuilder::new()
+                .memory_size(memory_limit_bytes)
+                .table_elements(MAX_TABLE_ELEMENTS)
+                .instances(MAX_STORE_ITEMS)
+                .tables(MAX_STORE_ITEMS)
+                .memories(MAX_STORE_ITEMS)
+                .trap_on_grow_failure(true)
+                .build(),
+            memory_exceeded: false,
+            call: Call::default(),
+            interrupt: None,
+        }
+    }
+
+    fn tick(&mut self) -> UpdateDeadline {
+        let interrupt = if self.call.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
+            Some(Interrupt::Cancelled)
+        } else if self
+            .call
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Some(Interrupt::Deadline)
+        } else {
+            None
+        };
+        match interrupt {
+            Some(interrupt) => {
+                self.interrupt = Some(interrupt);
+                UpdateDeadline::Interrupt
+            }
+            None => UpdateDeadline::Continue(EPOCH_TICKS),
+        }
+    }
+}
+
+impl ResourceLimiter for State {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let grown = self.limits.memory_growing(current, desired, maximum);
+        if grown.is_err() {
+            self.memory_exceeded = true;
+        }
+        grown
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.limits.table_growing(current, desired, maximum)
+    }
+
+    fn instances(&self) -> usize {
+        self.limits.instances()
+    }
+
+    fn tables(&self) -> usize {
+        self.limits.tables()
+    }
+
+    fn memories(&self) -> usize {
+        self.limits.memories()
+    }
+}
+
+type Words10 = (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
+
+struct Exports {
+    input_reserve: TypedFunc<u32, u32>,
+    output_ptr: TypedFunc<(), u32>,
+    output_len: TypedFunc<(), u32>,
+    language_info: TypedFunc<u32, u32>,
+    parse: TypedFunc<(u32, u32, u32, u32, u32), u32>,
+    edit: TypedFunc<Words10, u32>,
+    sexp: TypedFunc<(u32, u32), u32>,
+    query_new: TypedFunc<u32, u32>,
+    query_disable_pattern: TypedFunc<(u32, u32), u32>,
+    matches: TypedFunc<Words10, u32>,
+    captures: TypedFunc<Words10, u32>,
+    drop_tree: TypedFunc<u32, u32>,
+    drop_query: TypedFunc<u32, u32>,
+}
+
+/// A compiled query's identity within an instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct QueryKey {
+    pub(crate) grammar: Grammar,
+    pub(crate) source: Arc<str>,
+    pub(crate) disabled: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum QueryKind {
+    Matches,
+    Captures,
+}
+
+pub(crate) enum QueryRows {
+    Matches(Vec<Match>),
+    Captures(Vec<CaptureEvent>),
+}
+
+pub(crate) struct Instance {
+    pub(crate) id: u64,
+    store: Store<State>,
+    memory: Memory,
+    exports: Exports,
+    pub(crate) calls: u32,
+    /// Set by any error that leaves the guest suspect; the pool discards the instance.
+    pub(crate) poisoned: bool,
+    queries: HashMap<QueryKey, (u32, Arc<QueryInfo>)>,
+}
+
+impl Instance {
+    pub(crate) fn new(
+        engine: &Engine,
+        pre: &InstancePre<State>,
+        id: u64,
+        memory_limit_bytes: usize,
+    ) -> Result<Self, SyntaxError> {
+        let unavailable =
+            |error: wasmtime::Error| SyntaxError::Unavailable(error.to_string().into());
+        let mut store = Store::new(engine, State::new(memory_limit_bytes));
+        store.limiter(|state| state as &mut dyn ResourceLimiter);
+        store.epoch_deadline_callback(|mut context| Ok(context.data_mut().tick()));
+        store.set_epoch_deadline(EPOCH_TICKS);
+        let instance = pre.instantiate(&mut store).map_err(unavailable)?;
+        let memory = instance
+            .get_memory(&mut store, MEMORY_EXPORT)
+            .ok_or_else(|| SyntaxError::Unavailable("the syntax guest exports no memory".into()))?;
+        let mut typed = |name: &str| {
+            instance
+                .get_export(&mut store, name)
+                .and_then(wasmtime::Extern::into_func)
+                .ok_or_else(|| {
+                    SyntaxError::Unavailable(
+                        format!("the syntax guest does not export {name}").into(),
+                    )
+                })
+        };
+        let funcs = [
+            typed(abi::export::ABI_VERSION)?,
+            typed(abi::export::INPUT_RESERVE)?,
+            typed(abi::export::OUTPUT_PTR)?,
+            typed(abi::export::OUTPUT_LEN)?,
+            typed(abi::export::LANGUAGE_INFO)?,
+            typed(abi::export::PARSE)?,
+            typed(abi::export::EDIT)?,
+            typed(abi::export::SEXP)?,
+            typed(abi::export::QUERY_NEW)?,
+            typed(abi::export::QUERY_DISABLE_PATTERN)?,
+            typed(abi::export::MATCHES)?,
+            typed(abi::export::CAPTURES)?,
+            typed(abi::export::DROP_TREE)?,
+            typed(abi::export::DROP_QUERY)?,
+        ];
+        let [
+            abi_version,
+            input_reserve,
+            output_ptr,
+            output_len,
+            language_info,
+            parse,
+            edit,
+            sexp,
+            query_new,
+            query_disable_pattern,
+            matches,
+            captures,
+            drop_tree,
+            drop_query,
+        ] = funcs;
+        let abi_version: TypedFunc<(), u32> = abi_version.typed(&store).map_err(unavailable)?;
+        let exports = Exports {
+            input_reserve: input_reserve.typed(&store).map_err(unavailable)?,
+            output_ptr: output_ptr.typed(&store).map_err(unavailable)?,
+            output_len: output_len.typed(&store).map_err(unavailable)?,
+            language_info: language_info.typed(&store).map_err(unavailable)?,
+            parse: parse.typed(&store).map_err(unavailable)?,
+            edit: edit.typed(&store).map_err(unavailable)?,
+            sexp: sexp.typed(&store).map_err(unavailable)?,
+            query_new: query_new.typed(&store).map_err(unavailable)?,
+            query_disable_pattern: query_disable_pattern.typed(&store).map_err(unavailable)?,
+            matches: matches.typed(&store).map_err(unavailable)?,
+            captures: captures.typed(&store).map_err(unavailable)?,
+            drop_tree: drop_tree.typed(&store).map_err(unavailable)?,
+            drop_query: drop_query.typed(&store).map_err(unavailable)?,
+        };
+        let found = abi_version.call(&mut store, ()).map_err(unavailable)?;
+        if found != VERSION {
+            return Err(SyntaxError::Unavailable(
+                InvalidOutput::Version {
+                    found,
+                    expected: VERSION,
+                }
+                .to_string()
+                .into(),
+            ));
+        }
+        Ok(Self {
+            id,
+            store,
+            memory,
+            exports,
+            calls: 0,
+            poisoned: false,
+            queries: HashMap::new(),
+        })
+    }
+
+    /// The guest's linear memory, which only grows while the instance lives.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.memory.data_size(&self.store)
+    }
+
+    /// Runs `operation` under `call`'s deadline and cancellation, marking the instance poisoned
+    /// when it fails in a way that leaves the guest suspect.
+    pub(crate) fn guarded<R>(
+        &mut self,
+        call: &Call,
+        operation: impl FnOnce(&mut Self) -> Result<R, SyntaxError>,
+    ) -> Result<R, SyntaxError> {
+        self.calls = self.calls.saturating_add(1);
+        let state = self.store.data_mut();
+        state.call = call.clone();
+        state.interrupt = None;
+        self.store.set_epoch_deadline(EPOCH_TICKS);
+        let result = operation(self);
+        self.store.data_mut().call = Call::default();
+        if result.as_ref().is_err_and(SyntaxError::poisons) {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn invoke<P: WasmParams, R: WasmResults>(
+        &mut self,
+        export: impl FnOnce(&Exports) -> &TypedFunc<P, R>,
+        params: P,
+    ) -> Result<R, SyntaxError> {
+        export(&self.exports)
+            .call(&mut self.store, params)
+            .map_err(|error| self.classify(&error))
+    }
+
+    fn classify(&self, error: &wasmtime::Error) -> SyntaxError {
+        let state = self.store.data();
+        match state.interrupt {
+            Some(Interrupt::Deadline) => SyntaxError::Deadline,
+            Some(Interrupt::Cancelled) => SyntaxError::Cancelled,
+            None if state.memory_exceeded => SyntaxError::Trapped {
+                kind: TrapKind::OutOfMemory,
+            },
+            None => SyntaxError::Trapped {
+                kind: TrapKind::of(error.downcast_ref::<Trap>().copied()),
+            },
+        }
+    }
+
+    /// Checks a status, reading the compile error a failed query leaves as output.
+    fn status(&mut self, code: u32) -> Result<(), SyntaxError> {
+        match Status::from_u32(code) {
+            Some(Status::Ok) => Ok(()),
+            Some(Status::QueryError) => {
+                let error = self.output(|bytes| Ok(abi::decode_query_error(bytes)?))?;
+                Err(SyntaxError::Query(error))
+            }
+            Some(status) => Err(SyntaxError::Refused(status)),
+            None => Err(InvalidOutput::Status(code).into()),
+        }
+    }
+
+    fn write_input(&mut self, parts: &[&[u8]]) -> Result<(), SyntaxError> {
+        let len = parts.iter().map(|part| part.len()).sum::<usize>();
+        let len = u32::try_from(len).map_err(|_| SyntaxError::Refused(Status::SourceTooLarge))?;
+        let address = self.invoke(|exports| &exports.input_reserve, len)?;
+        if address == 0 {
+            return Err(SyntaxError::Refused(Status::SourceTooLarge));
+        }
+        let mut offset = address as usize;
+        for part in parts {
+            self.memory
+                .write(&mut self.store, offset, part)
+                .map_err(|_| InvalidOutput::OutOfBounds)?;
+            offset += part.len();
+        }
+        Ok(())
+    }
+
+    /// Decodes the last call's output in place in guest memory.
+    fn output<R>(
+        &mut self,
+        decode: impl FnOnce(&[u8]) -> Result<R, SyntaxError>,
+    ) -> Result<R, SyntaxError> {
+        let address = self.invoke(|exports| &exports.output_ptr, ())? as usize;
+        let len = self.invoke(|exports| &exports.output_len, ())? as usize;
+        let bytes = address
+            .checked_add(len)
+            .and_then(|end| self.memory.data(&self.store).get(address..end))
+            .ok_or(InvalidOutput::OutOfBounds)?;
+        decode(bytes)
+    }
+
+    pub(crate) fn language_info(&mut self, grammar: Grammar) -> Result<LanguageInfo, SyntaxError> {
+        let status = self.invoke(|exports| &exports.language_info, grammar.id())?;
+        self.status(status)?;
+        self.output(|bytes| Ok(abi::decode_language_info(bytes)?))
+    }
+
+    /// Parses `source`, against `old_tree` when it is nonzero, keeping the new tree when `keep`.
+    pub(crate) fn parse(
+        &mut self,
+        request: &ParseRequest<'_>,
+        old_tree: u32,
+        keep: bool,
+    ) -> Result<ParseOutput, SyntaxError> {
+        let mut ranges = Vec::new();
+        abi::encode_ranges(request.ranges, &mut ranges);
+        self.write_input(&[&ranges, request.source])?;
+        let range_count = u32::try_from(request.ranges.len())
+            .map_err(|_| SyntaxError::Refused(Status::InvalidRanges))?;
+        let params = (
+            request.language.grammar().id(),
+            old_tree,
+            range_count,
+            request.limits.max_nodes,
+            if keep { KEEP } else { DISCARD },
+        );
+        let status = self.invoke(|exports| &exports.parse, params)?;
+        self.status(status)?;
+        let output = self.output(|bytes| {
+            Ok(abi::decode_parse(
+                bytes,
+                request.source,
+                request.language.info(),
+                request.limits,
+            )?)
+        })?;
+        match (keep, output.tree) {
+            (true, 0) => {
+                Err(InvalidOutput::Decode(abi::DecodeError::Invalid(Violation::TreeHandle)).into())
+            }
+            (false, tree) if tree != 0 => Err(InvalidOutput::TreeHandle(tree).into()),
+            _ => Ok(output),
+        }
+    }
+
+    pub(crate) fn edit(&mut self, tree: u32, edit: &Edit) -> Result<(), SyntaxError> {
+        let [a, b, c, d, e, f, g, h, i] = edit.params();
+        let status = self.invoke(|exports| &exports.edit, (tree, a, b, c, d, e, f, g, h, i))?;
+        self.status(status)
+    }
+
+    pub(crate) fn sexp(&mut self, tree: u32, node: u32) -> Result<String, SyntaxError> {
+        let status = self.invoke(|exports| &exports.sexp, (tree, node))?;
+        self.status(status)?;
+        self.output(|bytes| Ok(abi::decode_text(bytes, MAX_SEXP_BYTES)?))
+    }
+
+    /// The query's handle in this instance and what compiling it reported, compiling it on first
+    /// use.
+    pub(crate) fn query(&mut self, key: &QueryKey) -> Result<(u32, Arc<QueryInfo>), SyntaxError> {
+        if let Some((handle, info)) = self.queries.get(key) {
+            return Ok((*handle, info.clone()));
+        }
+        if self.queries.len() >= MAX_CACHED_QUERIES {
+            for (_, (handle, _)) in mem::take(&mut self.queries) {
+                let status = self.invoke(|exports| &exports.drop_query, handle)?;
+                self.status(status)?;
+            }
+        }
+        self.write_input(&[key.source.as_bytes()])?;
+        let status = self.invoke(|exports| &exports.query_new, key.grammar.id())?;
+        self.status(status)?;
+        let info = self.output(|bytes| Ok(abi::decode_query_info(bytes, key.source.len())?))?;
+        for &pattern in &key.disabled {
+            let status = self.invoke(
+                |exports| &exports.query_disable_pattern,
+                (info.query, pattern),
+            )?;
+            self.status(status)?;
+        }
+        let handle = info.query;
+        let info = Arc::new(info);
+        self.queries.insert(key.clone(), (handle, info.clone()));
+        Ok((handle, info))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_query(
+        &mut self,
+        kind: QueryKind,
+        tree: u32,
+        query: u32,
+        info: &QueryInfo,
+        node: u32,
+        range: &QueryRange,
+        node_count: usize,
+        limits: &Limits,
+    ) -> Result<QueryRows, SyntaxError> {
+        let [a, b, c, d, e, f] = range.params();
+        let params = (tree, query, node, a, b, c, d, e, f, limits.max_captures);
+        let status = self.invoke(
+            |exports| match kind {
+                QueryKind::Matches => &exports.matches,
+                QueryKind::Captures => &exports.captures,
+            },
+            params,
+        )?;
+        self.status(status)?;
+        self.output(|bytes| {
+            Ok(match kind {
+                QueryKind::Matches => {
+                    QueryRows::Matches(abi::decode_matches(bytes, info, node_count, limits)?)
+                }
+                QueryKind::Captures => {
+                    QueryRows::Captures(abi::decode_captures(bytes, info, node_count, limits)?)
+                }
+            })
+        })
+    }
+
+    pub(crate) fn drop_tree(&mut self, tree: u32) -> Result<(), SyntaxError> {
+        let status = self.invoke(|exports| &exports.drop_tree, tree)?;
+        self.status(status)
+    }
+}
+
+/// What one parse reads: the source, the grammar's symbols it is checked against, the included
+/// ranges, and the bounds on its table.
+pub(crate) struct ParseRequest<'a> {
+    pub(crate) language: &'a Language,
+    pub(crate) source: &'a [u8],
+    pub(crate) ranges: &'a [abi::Range],
+    pub(crate) limits: &'a Limits,
+}

@@ -151,7 +151,9 @@ members = [
   "workcell/crates/snapshot-store",
   "workcell/crates/source-icons",
   "workcell/crates/source-languages",
+  "workcell/crates/syntax-runtime",
   "workcell/crates/tool-contract",
+  "workcell/crates/wasm-host",
   "workcell/crates/workcell",
   "workcell/crates/workcell-host-contract",
   "workcell/crates/workspace-scm",
@@ -236,6 +238,7 @@ workcell-snapshot-store = { path = "workcell/crates/snapshot-store" }
 workcell-source-icons = { path = "workcell/crates/source-icons" }
 workcell-source-languages = { path = "workcell/crates/source-languages" }
 workcell-tool-contract = { path = "workcell/crates/tool-contract" }
+workcell-wasm-host = { path = "workcell/crates/wasm-host" }
 workcell-workspace-scm = { path = "workcell/crates/workspace-scm" }
 workcell-workspace-snapshot = { path = "workcell/crates/workspace-snapshot" }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -411,6 +414,7 @@ lru = "0.19.0"
 notify-8 = { package = "notify", version = "8.2.0", default-features = false, features = ["macos_kqueue"] }
 pdf_oxide = { version = "0.3.74", default-features = false }
 proptest = "1.11.0"
+wasm-encoder = "0.261"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls", "stream"] }
 resvg = { version = "=0.49.0", default-features = false }
 roxmltree = "0.21.1"

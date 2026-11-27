@@ -1,11 +1,10 @@
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use async_lock::OnceCell;
 use wasmtime::wasmparser::{Parser, Payload};
 use wasmtime::{Config, Engine, ExternType, InstancePre, Module};
+pub(crate) use workcell_wasm_host::Origin;
+use workcell_wasm_host::Ticker;
 
 use crate::compilation;
 use crate::digest::sha256_hex;
@@ -17,7 +16,7 @@ pub(crate) static GUEST_WASM: &[u8] = include_bytes!(env!("WORKCELL_JS_GUEST_WAS
 /// [`GUEST_WASM`] as `build.rs` compiled it for the target, or empty when it could not.
 pub(crate) static PRECOMPILED_GUEST: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/js-guest.cwasm"));
-const EPOCH_TICK: Duration = Duration::from_millis(10);
+const GUEST_NAME: &str = "JavaScript";
 const STACK_POINTER_GLOBAL: usize = 0;
 const TICKER_THREAD: &str = "js-runtime-epoch";
 pub(crate) const MAX_WASM_STACK_BYTES: usize = 1 << 20;
@@ -86,7 +85,7 @@ impl Runtime {
             inner: Arc::new(Inner {
                 engine_sha256: engine_digest(&engine),
                 wasm_sha256: sha256_hex(&[GUEST_WASM]),
-                _ticker: Ticker::start(engine.clone())?,
+                _ticker: Ticker::start(engine.clone(), TICKER_THREAD).map_err(Error::Ticker)?,
                 engine,
                 pre,
             }),
@@ -115,13 +114,6 @@ impl Runtime {
     }
 }
 
-/// Whether a build-time artifact was used, or this process did that work itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Origin {
-    Embedded,
-    Fallback,
-}
-
 pub(crate) fn engine(max_wasm_stack: usize) -> Result<Engine, Error> {
     let mut config = Config::new();
     compilation::configure(&mut config)
@@ -131,35 +123,16 @@ pub(crate) fn engine(max_wasm_stack: usize) -> Result<Engine, Error> {
     Engine::new(&config).map_err(Error::Compile)
 }
 
-/// Loads `precompiled`, or compiles `wasm` when `engine` refuses it: an empty artifact, another
-/// wasmtime version, another engine configuration, or CPU features this machine lacks.
+/// Loads `precompiled`, or compiles `wasm` when `engine` refuses it.
 pub(crate) fn guest_module(
     engine: &Engine,
     wasm: &[u8],
     precompiled: &[u8],
 ) -> Result<(Module, Origin), Error> {
-    match deserialize(engine, precompiled) {
-        Ok(module) => Ok((module, Origin::Embedded)),
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                precompiled_bytes = precompiled.len(),
-                wasm_bytes = wasm.len(),
-                "the engine refused the precompiled JavaScript guest, compiling it instead"
-            );
-            let module = Module::new(engine, wasm).map_err(Error::Compile)?;
-            Ok((module, Origin::Fallback))
-        }
-    }
-}
-
-#[allow(unsafe_code)]
-fn deserialize(engine: &Engine, precompiled: &[u8]) -> wasmtime::Result<Module> {
-    // SAFETY: wasmtime runs `precompiled` as trusted machine code. `build.rs` produced it from our
-    // own guest with `Engine::precompile_module` of this same wasmtime version (the workspace pins
-    // it exactly), and it reaches here only embedded in this binary. Wasmtime checks the version,
-    // the engine configuration and the CPU features on load, and returns an error when they differ.
-    unsafe { Module::deserialize(engine, precompiled) }
+    workcell_wasm_host::guest_module(engine, GUEST_NAME, precompiled, || {
+        Module::new(engine, wasm)
+    })
+    .map_err(Error::Compile)
 }
 
 /// Initializes `cell` on a blocking thread, publishing [`Phase::InitializingRuntime`] when the
@@ -197,36 +170,4 @@ pub(crate) fn check_globals(wasm: &[u8]) -> Result<(), Error> {
         "snapshots need exactly one mutable global (the stack pointer at index \
          {STACK_POINTER_GLOBAL}), found mutable globals {mutable:?}"
     )))
-}
-
-struct Ticker {
-    stop: Option<Sender<()>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Ticker {
-    fn start(engine: Engine) -> Result<Self, Error> {
-        let (stop, ticks) = mpsc::channel::<()>();
-        let thread = thread::Builder::new()
-            .name(TICKER_THREAD.to_owned())
-            .spawn(move || {
-                while let Err(RecvTimeoutError::Timeout) = ticks.recv_timeout(EPOCH_TICK) {
-                    engine.increment_epoch();
-                }
-            })
-            .map_err(Error::Ticker)?;
-        Ok(Self {
-            stop: Some(stop),
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for Ticker {
-    fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
