@@ -2,11 +2,12 @@
 //! replay read, kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Sheet` carries one [`SheetOutput`]. Its JSON is
-//! `{ action, path, media: { sha256, bytes }, before_media?, after?, sheets, changed, more?, refused?, more_refused?, copied_from?, preview?, text, tells? }`:
+//! `{ action, path, media: { sha256, bytes }, before_media?, step?, follows?, sheets, changed, more?, refused?, more_refused?, copied_from?, preview?, text, tells? }`:
 //! `media.sha256` is the workbook version the call left, and the media store holds those bytes.
-//! `before_media` is the version an edit started from, also in the media store. `after`, the
-//! hash of a version an earlier call of the same `code` run left, is present only when the call
-//! compared the file with that version rather than with the one last seen. Each of
+//! `before_media` is the version an edit started from, also in the media store. `step` counts
+//! the calls of the same `code` run that left a version before this one did. `follows`, the step
+//! of such an earlier call, is present only when the call compared the file with the version
+//! that call left rather than with the one last seen. Each of
 //! `changed` and `refused` is a list of at most [`MAX_LISTED_CELLS`] [`SheetCell`]s, and `more`
 //! and `more_refused` count the rest: `{ sheet, cell, kind, input, value, error?, before? }`,
 //! each text cut to [`MAX_CELL_CHARS`]. Every sheet name here, in `sheets` too, is cut as
@@ -17,7 +18,9 @@
 //! sheet with no cells has none. `tells`, present only when true, says `text` tells what the
 //! other side changed.
 
-use caudra_storage::media::{MediaHash, StoredMedia};
+#[cfg(test)]
+use caudra_storage::media::MediaHash;
+use caudra_storage::media::StoredMedia;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -163,11 +166,14 @@ pub struct SheetOutput {
     /// first edit of a copy, and none for `create` or a call that only reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_media: Option<StoredMedia>,
-    /// The version an earlier call of the same `code` run left, when the call compared the file
-    /// with it rather than with the version last seen: `media` counts as seen only if a call of
-    /// the run that left this version counts.
+    /// The call's place in the order the calls of its `code` run left their versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<MediaHash>,
+    pub step: Option<u64>,
+    /// The step of the earlier call of the same `code` run whose version the call compared the
+    /// file with, rather than the version last seen: `media` counts as seen only if that call
+    /// counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<u64>,
     pub sheets: Vec<String>,
     /// Cells whose content, value or formatting the call changed, at most [`MAX_LISTED_CELLS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -279,7 +285,8 @@ impl SheetOutput {
                 height: None,
             },
             before_media: None,
-            after: None,
+            step: None,
+            follows: None,
             sheets: Vec::new(),
             changed: Vec::new(),
             more: 0,
@@ -292,11 +299,19 @@ impl SheetOutput {
         }
     }
 
-    /// The same answer from a call that compared the file with the version holding `contents`,
-    /// which an earlier call of its run left.
-    pub fn after(self, contents: &[u8]) -> Self {
+    /// The same answer from a call that took `step` of its run.
+    pub fn at(self, step: u64) -> Self {
         Self {
-            after: Some(MediaHash::of(contents)),
+            step: Some(step),
+            ..self
+        }
+    }
+
+    /// The same answer from a call that compared the file with the version the call of its run
+    /// that took `step` left.
+    pub fn following(self, step: u64) -> Self {
+        Self {
+            follows: Some(step),
             ..self
         }
     }
@@ -327,7 +342,8 @@ mod tests {
             "path": "/project/budget.xlsx",
             "media": {"sha256": HASH, "bytes": 5},
             "before_media": {"sha256": BEFORE_HASH, "bytes": 5},
-            "after": BEFORE_HASH,
+            "step": 2,
+            "follows": 1,
             "sheets": ["Q1"],
             "changed": [
                 {"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=1/0", "value": null, "error": "#DIV/0!", "before": {"input": "=B2*1.2", "shown": "1,440.00"}},

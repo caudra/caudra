@@ -555,8 +555,8 @@ impl ToolInvocation for SheetCall {
                     .await
             };
             match ran {
-                Ok((output, value)) => {
-                    run.leave(&path, output.media.sha256.clone(), output.tells);
+                Ok((mut output, value)) => {
+                    output.step = Some(run.leave(&path, output.media.sha256.clone(), output.tells));
                     if let Some(hosted) = hosted {
                         hosted.offer(value);
                     }
@@ -633,8 +633,8 @@ impl Session {
     }
 
     /// Runs `call` on `target` as a call of the `code` run that shares `run`: a call compares the
-    /// file with what the run's last call on it left, naming that version as its output's
-    /// `after`, and an edit merges with it and is refused once a call of the run told what the
+    /// file with what the run's last call on it left, naming that call's step as its output's
+    /// `follows`, and an edit merges with it and is refused once a call of the run told what the
     /// other side changed in the file it loads or writes, so a read of an original refuses the
     /// first edit of its copy. Refused as [`SheetError::Cancelled`], with nothing
     /// written, once `stop` answers true while the engine computes or before the write's rename.
@@ -673,8 +673,9 @@ impl Session {
         if edits && (run.told(&target.path) || run.told(&target.source)) {
             return Err(SheetError::Invalid(TOLD_EARLIER.to_owned()));
         }
-        let after = run.left(&target.path).filter(|_| target.in_place());
-        let (base, unshown) = match self.base(call, target, &current, after.as_ref()) {
+        let left = run.left(&target.path).filter(|_| target.in_place());
+        let left_version = left.as_ref().map(|left| &left.version);
+        let (base, unshown) = match self.base(call, target, &current, left_version) {
             Err(SheetError::UnknownBase) if !edits => (None, true),
             base => (base?, false),
         };
@@ -691,7 +692,7 @@ impl Session {
         let mut applied = Applied {
             sheets: called.sheets,
             preview: called.preview,
-            after,
+            follows: left.map(|left| left.step),
             tells: theirs.is_some(),
             unsavable: called.save_refused.is_some(),
             ..Applied::default()
@@ -969,7 +970,8 @@ impl Session {
             path: target.path.display().to_string(),
             media,
             before_media: applied.before_media,
-            after: applied.after,
+            step: None,
+            follows: applied.follows,
             sheets: applied.sheets,
             changed: applied.changed,
             more: applied.more,
@@ -1063,8 +1065,8 @@ struct Applied {
     more_refused: usize,
     /// The version an edit started from.
     before_media: Option<StoredMedia>,
-    /// The version an earlier call of the run left, which the call compared the file with.
-    after: Option<MediaHash>,
+    /// The step of the earlier call of the run whose version the call compared the file with.
+    follows: Option<u64>,
     /// Whether the text tells what the other side changed, or cells an edit left as they changed
     /// them.
     tells: bool,
@@ -1249,6 +1251,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
+    use caudra_providers::{ContentBlock, HistoryItem, Message, Role, expand_message};
     use caudra_storage::StateDir;
     use caudra_storage::tool_outputs::ToolOutputStore;
     use ironcalc::base::Model;
@@ -1275,7 +1278,7 @@ mod tests {
     use crate::code::sheet::engine::{LIMITS, Limits, OTHER_SIDE, UNCOMPARED};
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
     use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};
-    use crate::code::sheet::{MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS};
+    use crate::code::sheet::{MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS, retraced};
     use crate::tools::CODE_TOOL_NAME;
     use crate::tools::native::code::{CODE_FIELD, TIMEOUT_FIELD};
     use crate::tools::test_support::stub_ctx_in;
@@ -1340,6 +1343,15 @@ try {
 } catch (error) {
   return (error as Error).message;
 }"#;
+    /// An edit and a read at once. The read's preflight does not inspect the workbook, so it
+    /// usually takes the file's lock and leaves its version first.
+    const OPEN_THEN_EDIT_AND_READ: &str = r#"const book = await sheet.open("budget.xlsx");
+await Promise.all([sheet.set(book, { "Q1!D1": 5 }), sheet.read(book, "Q1!A1:D2")]);"#;
+    const EDIT_THEN_EDIT_AND_READ: &str = r#"await sheet.set("budget.xlsx", { "Q1!C1": 7 });
+await Promise.all([
+  sheet.set("budget.xlsx", { "Q1!D1": 5 }),
+  sheet.read("budget.xlsx", "Q1!A1:D2"),
+]);"#;
     /// Cells of quotes whose read, escaped as JSON, is larger than a snippet may receive, though
     /// their text is within what one read may hold.
     const QUOTE: &str = "\"";
@@ -1619,6 +1631,21 @@ try {
             .unwrap();
             fs::write(&path, book.save().unwrap()).unwrap();
         }
+    }
+
+    /// The conversation that holds `done`'s result, as a session's record keeps it.
+    fn transcript_of(done: &ToolDoneEvent) -> Vec<HistoryItem> {
+        let result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: done.id.clone(),
+                content: done.composed_model_output(),
+                is_error: done.is_error,
+                output_ref: None,
+            }],
+            ..Message::default()
+        };
+        expand_message(&result, None)
     }
 
     /// `xlsx` with each part as `change` gives it back, as another program saved it.
@@ -2248,26 +2275,46 @@ try {
     }
 
     /// A snippet's first call on a workbook compares the file with the version last seen, and
-    /// each later one with the version the call before it left, which its output names.
+    /// each later one with the version the call before it left, whose step its output names.
     #[test]
-    fn a_snippet_call_names_the_version_of_its_run_it_compared_with() {
+    fn a_snippet_call_names_the_step_of_its_run_it_follows() {
         let project = Project::under(vec![rule(Effect::Allow, BOOK)]);
         project.created();
         let done = project.snippet(WRITE_READ_FIX, SNIPPET_SECS);
         let ToolOutput::Code(run) = &done.output else {
             panic!("a code card, got {:?}", done.output);
         };
-        let observed: Vec<_> = run
+        let steps: Vec<_> = run
             .calls
             .iter()
             .filter_map(|call| call.observed())
+            .map(|observed| (observed.step, observed.follows))
             .collect();
-        let [first, second, third] = observed.as_slice() else {
-            panic!("three sheet calls, got {run:?}");
-        };
-        assert_eq!(first.after, None);
-        assert_eq!(second.after, Some(first.version));
-        assert_eq!(third.after, Some(second.version));
+        assert_eq!(
+            steps,
+            [(Some(0), None), (Some(1), Some(0)), (Some(2), Some(1))]
+        );
+    }
+
+    /// An edit and a read run at once after an open, and whichever leaves the file last, the
+    /// version the snippet left is the one seen, so the next turn starts with no reminder, live
+    /// or in a conversation taken back to the result.
+    #[test_case(OPEN_THEN_EDIT_AND_READ ; "after_an_open")]
+    #[test_case(EDIT_THEN_EDIT_AND_READ ; "after_an_edit")]
+    fn an_edit_and_a_read_at_once_leave_the_version_the_snippet_left_seen(snippet: &str) {
+        let project = Project::under(vec![rule(Effect::Allow, BOOK)]);
+        project.created();
+        let done = project.snippet(snippet, SNIPPET_SECS);
+        assert!(!done.is_error, "{:?}", done.output);
+        let tip = project.version();
+        let restored = retraced(&transcript_of(&done), |_| Some(&done.output));
+        project.commit(done);
+        assert_eq!(project.seen(), Some(tip.clone()));
+        assert_eq!(
+            restored,
+            BTreeMap::from([(project.path(BOOK).display().to_string(), tip)])
+        );
+        assert!(project.changed().is_empty());
     }
 
     /// Once a call of a snippet told what the user changed in a workbook, its later edits of

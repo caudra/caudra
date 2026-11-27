@@ -131,20 +131,29 @@ impl HostedCall {
 }
 
 /// What the hosted calls of one `code` run leave for the calls after them, until the run's result
-/// is committed: the version each file was left at, and the files whose other side's changes a
-/// call told.
+/// is committed: the version each file was left at and the step that left it, the files whose
+/// other side's changes a call told, and the next step.
 #[derive(Clone, Debug, Default)]
 pub struct HostedRun(Arc<Mutex<Left>>);
 
 #[derive(Debug, Default)]
 struct Left {
-    versions: BTreeMap<String, MediaHash>,
+    versions: BTreeMap<String, LeftVersion>,
     told: BTreeSet<String>,
+    steps: u64,
+}
+
+/// The version of a file a call of a `code` run left or read, and the step it took doing so.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeftVersion {
+    pub version: MediaHash,
+    pub step: u64,
 }
 
 impl HostedRun {
-    /// The version of the file at `path` that the run's last call on it left or read.
-    pub fn left(&self, path: &Path) -> Option<MediaHash> {
+    /// The version of the file at `path` that the run's last call on it left or read, with that
+    /// call's step.
+    pub fn left(&self, path: &Path) -> Option<LeftVersion> {
         self.lock()
             .versions
             .get(path.to_string_lossy().as_ref())
@@ -157,14 +166,17 @@ impl HostedRun {
     }
 
     /// A call of the run left or read `version` of the file at `path`, and told what the other
-    /// side changed when `told`.
-    pub fn leave(&self, path: &Path, version: MediaHash, told: bool) {
+    /// side changed when `told`: the step it takes, the run's next.
+    pub fn leave(&self, path: &Path, version: MediaHash, told: bool) -> u64 {
         let path = path.to_string_lossy().into_owned();
         let mut left = self.lock();
         if told {
             left.told.insert(path.clone());
         }
-        left.versions.insert(path, version);
+        let step = left.steps;
+        left.steps += 1;
+        left.versions.insert(path, LeftVersion { version, step });
+        step
     }
 
     fn lock(&self) -> MutexGuard<'_, Left> {
@@ -173,24 +185,24 @@ impl HostedRun {
 }
 
 /// A version of a file that a hosted call left or read, what the call told of the other side's
-/// changes, and `after`, the version an earlier call of its `code` run left that the call
-/// compared the file with, rather than with the version last seen. It counts as seen only once
-/// a result whose model text holds `told` is committed to the conversation, and, with `after`,
-/// only if a call of the run that left `after` counts too.
+/// changes, `step`, the call's place in the order the calls of its `code` run left their files,
+/// and `follows`, the step of the call of the run whose version this call compared the file with,
+/// rather than with the version last seen. It counts as seen only once a result whose model text
+/// holds `told` is committed to the conversation, and, with `follows`, only if that call counts.
 #[derive(Clone, Copy, Debug)]
 pub struct Observed<'a> {
     pub path: &'a str,
     pub version: &'a MediaHash,
     pub told: Option<&'a str>,
-    pub after: Option<&'a MediaHash>,
+    pub step: Option<u64>,
+    pub follows: Option<u64>,
 }
 
 /// Each version a hosted call in `output` left or read that counts as seen once the result is
 /// committed, in the order seeing them must take. A call counts when `delivered` says the model
-/// text holds what it told and, with `after`, a counted call of its run on the file left
-/// `after`. Calls run at once, so the order they began need not be the order they left the file
-/// in: each run gives first its calls with no `after`, then, layer by layer, each call whose
-/// `after` a call of an earlier layer left, in the order the calls began within a layer.
+/// text holds what it told and, with `follows`, the call of its run it follows on the file
+/// counts. Calls run at once, so the order they began need not be the order they left their
+/// files in: each run gives its calls by step, so the version it left last is seen last.
 pub fn seen_once_committed<'o>(
     output: &'o ToolOutput,
     delivered: &dyn Fn(&str) -> bool,
@@ -218,29 +230,27 @@ fn collect<'o>(
     }
 }
 
-/// The observations of one run that count, in the layers [`seen_once_committed`] gives.
+/// The observations of one run that count, by step. A call only follows one that took an earlier
+/// step, so by the time one pass reaches a call, whether the call it follows counted is settled.
+/// Outputs without a step come first, in the order their calls began.
 fn credited<'o>(
     observations: impl Iterator<Item = Observed<'o>>,
     delivered: &dyn Fn(&str) -> bool,
 ) -> Vec<Observed<'o>> {
-    let mut pending: Vec<Observed<'o>> = observations
-        .filter(|observed| observed.told.is_none_or(delivered))
-        .collect();
+    let mut observations: Vec<Observed<'o>> = observations.collect();
+    observations.sort_by_key(|observed| observed.step);
     let mut credited: Vec<Observed<'o>> = Vec::new();
-    loop {
-        let (layer, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|observed| {
-            observed.after.is_none_or(|after| {
-                credited
-                    .iter()
-                    .any(|counted| counted.path == observed.path && counted.version == after)
-            })
+    for observed in observations {
+        let follows_counted = observed.follows.is_none_or(|follows| {
+            credited
+                .iter()
+                .any(|counted| counted.step == Some(follows) && counted.path == observed.path)
         });
-        if layer.is_empty() {
-            return credited;
+        if follows_counted && observed.told.is_none_or(delivered) {
+            credited.push(observed);
         }
-        credited.extend(layer);
-        pending = rest;
     }
+    credited
 }
 
 /// Whether `text` holds `told` as written, or as a JSON string shows it, the way a snippet's

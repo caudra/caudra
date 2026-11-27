@@ -2495,15 +2495,16 @@ impl ToolOutput {
     }
 
     /// The file version a hosted call that answered with this output left or read, with what it
-    /// told of the other side's changes and the version of its run it compared the file with: a
-    /// `sheet` call's.
+    /// told of the other side's changes, its step in its run and the step whose version it
+    /// compared the file with: a `sheet` call's.
     pub fn observed(&self) -> Option<Observed<'_>> {
         match self {
             Self::Sheet(sheet) => Some(Observed {
                 path: &sheet.path,
                 version: &sheet.media.sha256,
                 told: sheet.tells.then_some(sheet.text.as_str()),
-                after: sheet.after.as_ref(),
+                step: sheet.step,
+                follows: sheet.follows,
             }),
             _ => None,
         }

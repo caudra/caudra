@@ -249,11 +249,14 @@ mod tests {
     const CREATED: &[u8] = b"created";
     const WRITTEN: &[u8] = b"written";
     const FIXED: &[u8] = b"fixed";
-    /// What no call of a run left.
-    const NEVER_LEFT: &[u8] = b"never left";
+    /// A step no call of a run took.
+    const UNTAKEN: u64 = 7;
     /// What one call told and the result shows, and what another told that it does not.
     const TOLD: &str = "Q1!B2    1200 → 1350";
     const UNTOLD: &str = "Q1!C3    (empty) → 9";
+    /// What later reads told as the other side changed the cell back, then again.
+    const TOLD_BACK: &str = "Q1!B2    1350 → 1200";
+    const TOLD_AGAIN: &str = "Q1!B2    1200 → 1500";
 
     /// A `code` run whose calls of `sheet` answered `outputs`, in the order the calls began.
     fn code_run(outputs: Vec<SheetOutput>) -> ToolOutput {
@@ -275,8 +278,8 @@ mod tests {
     /// A `code` run whose snippet created the workbook, then wrote to it.
     fn created_then_written() -> ToolOutput {
         code_run(vec![
-            SheetOutput::left(BOOK, CREATED, None),
-            SheetOutput::left(BOOK, WRITTEN, None).after(CREATED),
+            SheetOutput::left(BOOK, CREATED, None).at(0),
+            SheetOutput::left(BOOK, WRITTEN, None).at(1).following(0),
         ])
     }
 
@@ -343,14 +346,13 @@ mod tests {
     }
 
     /// A run's calls in the order they began, as calls running at once leave them: the first
-    /// began once the second had left the workbook changed, so it compared the file with that
-    /// version and told nothing, while the second told what changed. A call on another workbook
-    /// told what the result shows.
+    /// compared the file with the version the second had left changed, and told nothing, while
+    /// the second told what changed. A call on another workbook told what the result shows.
     fn begun_after_a_later_call_left() -> ToolOutput {
         code_run(vec![
-            SheetOutput::left(BOOK, WRITTEN, None).after(WRITTEN),
-            SheetOutput::left(BOOK, WRITTEN, Some(UNTOLD)),
-            SheetOutput::left(OTHER_BOOK, CREATED, Some(TOLD)),
+            SheetOutput::left(BOOK, WRITTEN, None).at(1).following(0),
+            SheetOutput::left(BOOK, WRITTEN, Some(UNTOLD)).at(0),
+            SheetOutput::left(OTHER_BOOK, CREATED, Some(TOLD)).at(2),
         ])
     }
 
@@ -358,8 +360,10 @@ mod tests {
     /// told what changed since that version, which the result does not show.
     fn first_seen_then_untold() -> ToolOutput {
         code_run(vec![
-            SheetOutput::left(BOOK, CREATED, None),
-            SheetOutput::left(BOOK, WRITTEN, Some(UNTOLD)).after(CREATED),
+            SheetOutput::left(BOOK, CREATED, None).at(0),
+            SheetOutput::left(BOOK, WRITTEN, Some(UNTOLD))
+                .at(1)
+                .following(0),
         ])
     }
 
@@ -367,21 +371,41 @@ mod tests {
     /// the second left, which wrote over what the third left.
     fn each_begun_before_the_one_it_started_from() -> ToolOutput {
         code_run(vec![
-            SheetOutput::left(BOOK, FIXED, None).after(WRITTEN),
-            SheetOutput::left(BOOK, WRITTEN, None).after(CREATED),
-            SheetOutput::left(BOOK, CREATED, None),
+            SheetOutput::left(BOOK, FIXED, None).at(2).following(1),
+            SheetOutput::left(BOOK, WRITTEN, None).at(1).following(0),
+            SheetOutput::left(BOOK, CREATED, None).at(0),
         ])
     }
 
-    /// What committing `output` in a result whose text shows only [`TOLD`] counts as seen, and
+    /// A run that opened the workbook, then began an edit and a read at once. The read left the
+    /// version it opened before the edit took the file, so the edit followed the read.
+    fn an_edit_begun_before_a_read_that_left_first() -> ToolOutput {
+        code_run(vec![
+            SheetOutput::left(BOOK, CREATED, None).at(0),
+            SheetOutput::left(BOOK, WRITTEN, None).at(2).following(1),
+            SheetOutput::left(BOOK, CREATED, None).at(1).following(0),
+        ])
+    }
+
+    /// The same run, its edit leaving the file before the read, which then read what it left.
+    fn an_edit_that_left_before_a_read() -> ToolOutput {
+        code_run(vec![
+            SheetOutput::left(BOOK, CREATED, None).at(0),
+            SheetOutput::left(BOOK, WRITTEN, None).at(1).following(0),
+            SheetOutput::left(BOOK, WRITTEN, None).at(2).following(1),
+        ])
+    }
+
+    /// What committing `output` in a result whose text shows only `shown` counts as seen, and
     /// what a conversation taken back to that result counts.
     fn seen_once(
         output: &ToolOutput,
+        shown: &str,
     ) -> (BTreeMap<String, MediaHash>, BTreeMap<String, MediaHash>) {
         let done = ToolDoneEvent {
             output: output.clone(),
             is_error: false,
-            model_output: Some(TOLD.to_owned()),
+            model_output: Some(shown.to_owned()),
             ..ToolDoneEvent::error(CALL.to_owned(), String::new())
         };
         let versions = SheetVersions::default();
@@ -392,39 +416,48 @@ mod tests {
         (versions.stored(), restored)
     }
 
-    /// A call counts once the result shows what it told and, when it compared the file with a
-    /// version an earlier call of its run left, once a counted call of the run left that version
-    /// of the file, whatever order the calls began in. A conversation taken back to the result
-    /// counts the same.
+    /// A call counts once the result shows what it told and, when it compared the file with the
+    /// version an earlier call of its run left, once that call counts, whatever order the calls
+    /// began in. A conversation taken back to the result counts the same.
     #[test_case(begun_after_a_later_call_left(), &[(OTHER_BOOK, CREATED)] ; "a_call_after_a_version_only_an_untold_call_left")]
     #[test_case(first_seen_then_untold(), &[(BOOK, CREATED)] ; "a_workbook_first_seen_then_untold")]
     #[test_case(
         code_run(vec![
-            SheetOutput::left(BOOK, WRITTEN, None).after(CREATED),
-            SheetOutput::left(BOOK, CREATED, None),
+            SheetOutput::left(BOOK, WRITTEN, None).at(1).following(0),
+            SheetOutput::left(BOOK, CREATED, None).at(0),
         ]),
         &[(BOOK, WRITTEN)] ;
         "a_call_begun_before_the_one_it_started_from"
     )]
     #[test_case(each_begun_before_the_one_it_started_from(), &[(BOOK, FIXED)] ; "a_chain_begun_in_reverse")]
+    #[test_case(an_edit_begun_before_a_read_that_left_first(), &[(BOOK, WRITTEN)] ; "an_edit_and_a_read_the_read_leaving_first")]
+    #[test_case(an_edit_that_left_before_a_read(), &[(BOOK, WRITTEN)] ; "an_edit_and_a_read_the_edit_leaving_first")]
     #[test_case(
         code_run(vec![
-            SheetOutput::left(BOOK, WRITTEN, None).after(NEVER_LEFT),
-            SheetOutput::left(OTHER_BOOK, CREATED, Some(TOLD)),
+            SheetOutput::left(BOOK, WRITTEN, None).at(1).following(UNTAKEN),
+            SheetOutput::left(OTHER_BOOK, CREATED, Some(TOLD)).at(0),
         ]),
         &[(OTHER_BOOK, CREATED)] ;
-        "an_after_no_call_left"
+        "a_step_no_call_took"
     )]
-    #[test_case(code_run(vec![SheetOutput::left(BOOK, WRITTEN, None).after(WRITTEN)]), &[] ; "an_after_only_the_call_itself_left")]
+    #[test_case(code_run(vec![SheetOutput::left(BOOK, WRITTEN, None).at(0).following(0)]), &[] ; "a_call_following_its_own_step")]
     #[test_case(
         code_run(vec![
-            SheetOutput::left(OTHER_BOOK, CREATED, None),
-            SheetOutput::left(BOOK, WRITTEN, None).after(CREATED),
+            SheetOutput::left(OTHER_BOOK, CREATED, None).at(0),
+            SheetOutput::left(BOOK, WRITTEN, None).at(1).following(0),
         ]),
         &[(OTHER_BOOK, CREATED)] ;
-        "an_after_another_workbook_left"
+        "a_step_on_another_workbook"
     )]
-    fn a_result_counts_each_call_after_the_counted_call_it_started_from(
+    #[test_case(
+        code_run(vec![
+            SheetOutput::left(BOOK, CREATED, None),
+            SheetOutput::left(BOOK, WRITTEN, None),
+        ]),
+        &[(BOOK, WRITTEN)] ;
+        "calls_without_steps_in_the_order_they_began"
+    )]
+    fn a_result_counts_each_call_after_the_counted_call_it_follows(
         output: ToolOutput,
         seen: &[(&str, &[u8])],
     ) {
@@ -433,7 +466,39 @@ mod tests {
             .map(|(path, contents)| ((*path).to_owned(), MediaHash::of(contents)))
             .collect();
 
-        let (counted, restored) = seen_once(&output);
+        let (counted, restored) = seen_once(&output, TOLD);
+
+        assert_eq!(counted, seen);
+        assert_eq!(restored, seen);
+    }
+
+    /// Four reads of a workbook the other side changed between them, each telling what changed
+    /// since the read before it: the first version, another, the first again, and a third.
+    fn read_four_times() -> ToolOutput {
+        code_run(vec![
+            SheetOutput::left(BOOK, CREATED, None).at(0),
+            SheetOutput::left(BOOK, WRITTEN, Some(TOLD))
+                .at(1)
+                .following(0),
+            SheetOutput::left(BOOK, CREATED, Some(TOLD_BACK))
+                .at(2)
+                .following(1),
+            SheetOutput::left(BOOK, FIXED, Some(TOLD_AGAIN))
+                .at(3)
+                .following(2),
+        ])
+    }
+
+    /// A run that left one version twice counts each call through the call it follows, never
+    /// through another that left the same version: a call counts only while every call before it
+    /// in its chain told what the result shows.
+    #[test_case(&[TOLD, TOLD_BACK, TOLD_AGAIN], FIXED ; "every_text_shown")]
+    #[test_case(&[TOLD, TOLD_AGAIN], WRITTEN ; "the_third_text_cut")]
+    #[test_case(&[TOLD_BACK, TOLD_AGAIN], CREATED ; "the_second_text_cut")]
+    fn a_version_left_twice_counts_through_the_call_each_follows(shown: &[&str], seen: &[u8]) {
+        let seen = BTreeMap::from([(BOOK.to_owned(), MediaHash::of(seen))]);
+
+        let (counted, restored) = seen_once(&read_four_times(), &shown.join("\n"));
 
         assert_eq!(counted, seen);
         assert_eq!(restored, seen);
