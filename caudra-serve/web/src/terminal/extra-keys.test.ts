@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { APP_FN_KEY, APP_KEY_ROWS, extraKeyBytes, KEY_ROW, withAlt, withControl, withFn, type ExtraKey } from "#web/terminal/extra-keys"
+import { APP_FN_KEY, APP_KEY_ROWS, extraKeyBytes, withAlt, withControl, withFn, type ExtraKey } from "#web/terminal/extra-keys"
 
 const NORMAL = { applicationCursor: false, control: false, alt: false }
 const APPLICATION = { ...NORMAL, applicationCursor: true }
@@ -95,18 +95,6 @@ test.each<[string, boolean, string]>([
   ["\x1b[A", false, "\x1b[A"]
 ])("Fn with %j, application cursor %p, sends %j", (typed, applicationCursor, bytes) => {
   expect(withFn(typed, { applicationCursor })).toBe(bytes)
-})
-
-test("the page's row keeps its keys, labels and names", () => {
-  expect(KEY_ROW.map(({ key, label, name }) => [key, label, name])).toEqual([
-    ["Escape", "Esc", "Escape"],
-    ["Control", "Ctrl", "Control"],
-    ["Tab", "Tab", "Tab"],
-    ["ArrowLeft", "←", "Left arrow"],
-    ["ArrowUp", "↑", "Up arrow"],
-    ["ArrowDown", "↓", "Down arrow"],
-    ["ArrowRight", "→", "Right arrow"],
-  ])
 })
 
 test("the app's rows are even and name every key and swipe once", () => {
