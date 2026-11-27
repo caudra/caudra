@@ -35,25 +35,27 @@ type ChangesetFilesProps = {
   /** The diff each file's section reads. */
   query: (file: ChangedFile) => DiffQuery
   commands: RowCommands
+  /** Reads each diff shown again when it changes, for a side in the working tree. */
+  refresh?: string
 }
 
 /** Every changed file's diff, stacked, each folding away under its header. A
  * `NearRoot` above it names the scroller they load as they near. */
-export function ChangesetFiles({ files, client, query, commands }: ChangesetFilesProps) {
+export function ChangesetFiles({ files, client, query, commands, refresh }: ChangesetFilesProps) {
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
-  return files.map(file => <FileSection key={file.path} file={file} client={client} query={query(file)} commands={commands}
+  return files.map(file => <FileSection key={file.path} file={file} client={client} query={query(file)} commands={commands} refresh={refresh}
     open={!closed.has(file.path)} toggle={() => setClosed(previous => toggled(previous, file.path))} />)
 }
 
 /** The height a file's diff holds until it draws: its changed lines and their context. */
 export const placeholderHeight = (file: ChangedFile) => diffHeight((file.stats?.additions ?? 0) + (file.stats?.deletions ?? 0) + 2 * CONTEXT_LINES)
 
-type FileSectionProps = { file: ChangedFile; client: Client; query: DiffQuery; commands: RowCommands; open: boolean; toggle: () => void }
+type FileSectionProps = { file: ChangedFile; client: Client; query: DiffQuery; commands: RowCommands; refresh: string | undefined; open: boolean; toggle: () => void }
 
 /** A changed file under a header that folds it away. Its diff is read once
  * it nears the view and drawn once nearer, in its turn among the files
  * that came near together, and stays drawn. */
-function FileSection({ file, client, query, commands, open, toggle }: FileSectionProps) {
+function FileSection({ file, client, query, commands, refresh, open, toggle }: FileSectionProps) {
   const { ref, element, near: approaching } = useNear<HTMLElement>(`${READ_MARGIN_PX}px`)
   const near = useNearOf(element)
   const root = useContext(NearRoot)
@@ -63,7 +65,7 @@ function FileSection({ file, client, query, commands, open, toggle }: FileSectio
   useLayoutEffect(() => { if (element && withinView(element, root, READ_MARGIN_PX)) setApproached(true) }, [element, root])
   if (near && !seen) setSeen(true)
   const read = approached && open
-  const diff = useFileDiff(client, read ? query : null)
+  const diff = useFileDiff(client, read ? query : null, refresh)
   useEffect(() => { if (read) void language(file.path) }, [read, file.path])
   const drawn = useMountTurn(element, seen && open && diff.kind !== "loading")
   const reserve = placeholderHeight(file)

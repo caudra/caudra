@@ -6,6 +6,7 @@ import { CreateRequestForm } from "#web/integrations/change-requests/create"
 import { requestNames } from "#web/integrations/change-requests/naming"
 import { useIntegrations } from "#web/integrations/use-integrations"
 import { descriptorForHost } from "@/integrations/connection"
+import type { Worktree } from "@/projects/api"
 import type { GitRefs, ResolvedSide } from "@/workbench/schema"
 import type { HostedWorkbench } from "../../editors"
 import { splitRemoteBranch } from "../graph/format"
@@ -14,11 +15,17 @@ import { checkedOut } from "./merge"
 
 const NOOP = () => undefined
 
-/** The branch a change request from the compare merges into: the base
- * branch, or the branch a remote base tracks on its remote. Null for any other base. */
-export function requestBase(base: ResolvedSide, remotes: readonly string[]): string | null {
+type Repository = { host: string; path: string }
+
+/** The branch a change request from the compare merges into on `repository`:
+ * the base branch, or the branch a remote base tracks where its remote is
+ * `repository`, as the worktree's `remotes` name them. Null for any other base. */
+export function requestBase(base: ResolvedSide, remoteNames: readonly string[], remotes: Worktree["remotes"], repository: Repository): string | null {
   if (base.kind === "branch") return base.name
-  return base.kind === "remote" ? splitRemoteBranch(base.name, remotes)?.[1] ?? null : null
+  const split = base.kind === "remote" ? splitRemoteBranch(base.name, remoteNames) : null
+  if (!split) return null
+  const remote = remotes?.find(remote => remote.name === split[0])
+  return remote?.host === repository.host && remote.path === repository.path ? split[1] : null
 }
 
 type CreateRequestActionProps = { hosted: HostedWorkbench; git: GitRunner; refs: GitRefs; base: ResolvedSide; head: ResolvedSide }
@@ -31,7 +38,7 @@ export function CreateRequestAction({ hosted, git, refs, base, head }: CreateReq
   const remote = hosted.workbench.status?.remote
   const capabilities = remote ? descriptorForHost(data, remote.host)?.capabilities : undefined
   const branch = checkedOut(head, refs.current)
-  const into = requestBase(base, refs.remote_names)
+  const into = remote ? requestBase(base, refs.remote_names, hosted.worktree.remotes, remote) : null
   if (!remote || !capabilities?.create_change_requests || branch === null || into === null || into === branch) return null
   const { noun } = requestNames(capabilities)
   return <>

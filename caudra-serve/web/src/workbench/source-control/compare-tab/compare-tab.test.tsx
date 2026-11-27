@@ -19,9 +19,11 @@ import { Listings } from "../../listings"
 import compareFixture from "../../fixtures/compare.json"
 import mergeFixture from "../../fixtures/merge.json"
 import { CHECKING, COMMIT_TO_CHECK, PREVIEW_CONFLICT, STILL_CHECKING } from "./banner"
-import CompareTab, { DIRECT, OPEN_COMMIT, REFRESH, SINCE_MERGE_BASE, SWAP } from "."
-import { MERGE, MERGE_OPTIONS, STRATEGIES, SWITCH } from "./merge"
-import { RECHECK_MS } from "./use-compare"
+import CompareTab, { DIRECT, NO_FILES, NO_MERGE_BASE, OPEN_COMMIT, REFRESH, SINCE_MERGE_BASE, SWAP, SWITCH_TO_DIRECT } from "."
+import { MERGE, MERGE_OPTIONS, STRATEGIES, SWITCH, UNCOMMITTED } from "./merge"
+import { RECHECK_MS, WORKING_REREAD_MS } from "./use-compare"
+import { unpublishedBranch } from "#web/integrations/change-requests/create"
+import { requestNames } from "#web/integrations/change-requests/naming"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -33,6 +35,8 @@ const HEAD_ID = BRANCHES.head!.id
 const MAIN: CompareSide = { rev: "main" }
 const FEATURE: CompareSide = { rev: "feature" }
 const TAG = "v1"
+const FULL_TAG = `refs/tags/${TAG}`
+const FULL_MAIN = "refs/heads/main"
 const REFS: GitRefs = {
   branches: [{ name: "main", target: BASE_ID }, { name: "feature", target: HEAD_ID }], remotes: [], tags: [{ name: TAG, target: BASE_ID }],
   current: "main", upstream: null, remote_names: [], branch_states: { default: null, branches: [] }, fetched_at: null,
@@ -45,6 +49,11 @@ const STALE = "HEAD moved since this merge was prepared; refresh and try again"
 const STOPPED = "The merge stopped on conflicts; resolve them in Merge Changes, then commit"
 const CONFLICTED: GitStatus = { branch: "main", conflicts: [{ path: CONFLICT_PATH, status: "!" }], staged: [], unstaged: [], untracked: [], truncated: false, operation: "merge" }
 const ON_REMOTE: GitStatus = { branch: "feature", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false, operation: null, remote: { host: HOST, path: REPO } }
+const EDITED: GitStatus = { ...ON_REMOTE, unstaged: [{ path: CONFLICT_PATH, status: "M" }] }
+const ORIGIN = { name: "origin", host: HOST, path: REPO }
+const FORK = { name: "fork", host: HOST, path: `${REPO}-fork` }
+const CAPPED = 1001
+const CAPPED_COUNT = "1000+"
 const NO_HISTORY = "No history to prefill from"
 const CREATE_REQUEST = `Create ${DESCRIPTOR.capabilities.change_request_noun}`
 const WIDTH = 400
@@ -103,12 +112,16 @@ function onlineStore(): AppStore {
   return store
 }
 
-type Mount = { base?: CompareSide; head?: CompareSide; direct?: boolean; comparison?: Comparison; merges?: Mergeability[]; current?: string; merge?: () => Promise<typeof COMMAND>; remote?: boolean; connected?: boolean }
+type Mount = {
+  base?: CompareSide; head?: CompareSide; direct?: boolean; comparison?: Comparison; merges?: (Mergeability | Promise<Mergeability>)[]; current?: string; merge?: () => Promise<typeof COMMAND>
+  remote?: boolean; connected?: boolean; status?: GitStatus; refs?: Partial<GitRefs>; remotes?: { name: string; host: string; path: string }[]
+}
 
 /** Opens a compare tab over a client that answers `comparison`, and each
  * mergeability check with the next of `merges`, the last one from then on.
- * With `remote`, the worktree's remote is on `HOST`, which `connected` connects. */
-async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHES, merges = [MERGES.clean], current = "main", merge = async () => COMMAND, remote = false, connected = false }: Mount = {}) {
+ * With `remote`, the worktree's remote is on `HOST`, which `connected` connects.
+ * `move` says the working tree changed. */
+async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHES, merges = [MERGES.clean], current = "main", merge = async () => COMMAND, remote = false, connected = false, status, refs, remotes }: Mount = {}) {
   const store = onlineStore()
   if (connected) store.setState({ integrations: { integrations: [DESCRIPTOR], connections: [CONNECTION] } })
   store.getState().openCompare(WORKTREE, base, head, { direct })
@@ -117,7 +130,7 @@ async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHE
     worktreeId: WORKTREE.worktree,
     compare: mock(async (_query: CompareQuery) => comparison),
     mergeability: mock(async (_base: string, _head: string) => merges[Math.min(client.mergeability.mock.calls.length, merges.length) - 1]!),
-    refs: mock(async () => ({ ...REFS, current })),
+    refs: mock(async () => ({ ...REFS, ...refs, current })),
     merge: mock((_request: MergeRequest) => merge()),
     status: mock(async () => CONFLICTED),
     switchBranch: mock(async (_branch: string) => COMMAND),
@@ -125,8 +138,9 @@ async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHE
     graph: mock(async () => { throw new Error(NO_HISTORY) }),
     templates: mock(async () => ({ items: [] })),
   }
-  const workbench = { status: remote ? ON_REMOTE : null, listings: new Listings({ "": { entries: [], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
-  publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo", branch: current, main: true, sessions: [] }, client, workbench } as unknown as HostedWorkbench)
+  const workbench = { status: status ?? (remote ? ON_REMOTE : null), listings: new Listings({ "": { entries: [], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  const worktree = { id: "w1", root: "/repo", branch: current, main: true, sessions: [], remotes }
+  publishWorkbench(KEY, { worktree, client, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
@@ -138,7 +152,11 @@ async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHE
       <StoreContext.Provider value={store}><TooltipProvider><CompareTab id={tabId(tab)} tab={tab} /></TooltipProvider></StoreContext.Provider>
     </RouterContextProvider>
   ))
-  return { store, client, router }
+  const move = () => act(async () => {
+    workbench.batch = { ...workbench.batch, sequence: workbench.batch.sequence + 1 }
+    publishWorkbench(KEY, { worktree, client, workbench: { ...workbench } } as unknown as HostedWorkbench)
+  })
+  return { store, client, router, move }
 }
 
 const button = (label: string, within: ParentNode = document) => [...within.querySelectorAll<HTMLButtonElement>("button")].find(element => element.textContent === label || element.getAttribute("aria-label") === label)!
@@ -162,15 +180,37 @@ test("the header names each side with its short commit, and says how far they we
   expect(client.compare.mock.calls.map(([query]) => query)).toEqual([{ base: "main", head: "feature", direct: false }])
 })
 
-test.each<[string, string, CompareSide, string]>([
-  ["a tag on the base", "Base: main", { rev: TAG }, "base"],
-  ["the working tree as the head", "Head: feature", {}, "head"],
-])("picking %s puts it on that side", async (_, side, picked, role) => {
+test.each<[string, string, string, CompareSide, string]>([
+  ["a tag on the base, by its full name", "Base: main", TAG, { rev: FULL_TAG }, "base"],
+  ["the working tree as the head", "Head: feature", WORKING_TREE, {}, "head"],
+])("picking %s puts it on that side", async (_, side, label, picked, role) => {
   const { store } = await mount()
   await click(button(side))
-  await click(option(picked.rev ?? WORKING_TREE))
+  await click(option(label))
 
   expect(shownCompare(store)).toEqual({ kind: "compare", ...WORKTREE, base: role === "base" ? picked : MAIN, head: role === "head" ? picked : FEATURE })
+})
+
+test("a side held by its full ref name is labelled by its short one", async () => {
+  await mount({ base: { rev: FULL_MAIN } })
+
+  expect(button("Base: main")).toBeDefined()
+})
+
+test("counts past the cap say where counting stopped", async () => {
+  await mount({ comparison: { ...BRANCHES, ahead: CAPPED, behind: CAPPED } })
+
+  expect(document.body.textContent).toContain(`${CAPPED_COUNT} ahead, ${CAPPED_COUNT} behind`)
+  expect(button(`Commits (${CAPPED_COUNT})`)).toBeDefined()
+})
+
+test("a since merge base compare of unrelated histories offers to compare directly", async () => {
+  const { store } = await mount({ comparison: { ...BRANCHES, merge_base: null, no_merge_base: true, files: [], total: 0, truncated: false } })
+
+  expect(document.body.textContent).toContain(NO_MERGE_BASE)
+  expect(document.body.textContent).not.toContain(NO_FILES)
+  await click(button(SWITCH_TO_DIRECT))
+  expect(shownCompare(store)).toEqual({ kind: "compare", ...WORKTREE, base: MAIN, head: FEATURE, direct: true })
 })
 
 test("a typed revision no ref names is offered as it stands", async () => {
@@ -393,4 +433,70 @@ test("Switch checks out the base to merge into", async () => {
   await click(button(SWITCH))
 
   expect(client.switchBranch).toHaveBeenCalledWith("main")
+})
+
+test("a working tree compare reads itself and each diff shown again once the tree settles", async () => {
+  jest.useFakeTimers()
+  const { client, move } = await mount({ base: {}, head: { rev: "HEAD" }, comparison: WORKING })
+  await nearAll()
+  const reads = client.diff.mock.calls.length
+  expect(reads).toBeGreaterThan(0)
+
+  await move()
+  await move()
+  expect(client.compare).toHaveBeenCalledTimes(1)
+  await act(async () => { jest.advanceTimersByTime(WORKING_REREAD_MS) })
+
+  expect(client.compare).toHaveBeenCalledTimes(2)
+  expect(client.diff.mock.calls.length).toBe(2 * reads)
+  jest.useRealTimers()
+})
+
+test("a check asked again before the last one answered schedules no retry for it", async () => {
+  jest.useFakeTimers()
+  let answer: (value: Mergeability) => void = () => undefined
+  const { client } = await mount({ merges: [new Promise<Mergeability>(resolve => { answer = resolve }), MERGES.clean] })
+  await click(button(REFRESH))
+  await act(async () => answer(MERGES.checking))
+
+  await act(async () => { jest.advanceTimersByTime(RECHECK_MS) })
+  expect(client.mergeability).toHaveBeenCalledTimes(2)
+  jest.useRealTimers()
+})
+
+test("a remote base, which switching would leave behind, offers no Switch", async () => {
+  const remoteBase = { ...BRANCHES, base: { ...BRANCHES.base!, name: "origin/main", kind: "remote" as const } }
+  await mount({ current: "other", comparison: remoteBase, refs: { remote_names: ["origin"] } })
+
+  expect(button(SWITCH)).toBeUndefined()
+})
+
+const REMOTE_BASE = { ...ON_FEATURE.comparison!, base: { ...BRANCHES.base!, name: "origin/main", kind: "remote" as const } }
+
+test.each<[string, Mount["remotes"], boolean]>([
+  ["the worktree's repository", [ORIGIN], true],
+  ["another repository", [{ ...FORK, name: "origin" }], false],
+  ["a remote the worktree does not list", [FORK], false],
+])("Create pull request into a remote base on %s is offered: %p", async (_, remotes, shown) => {
+  await mount({ ...ON_REMOTE_FEATURE, comparison: REMOTE_BASE, refs: { remote_names: ["origin", "fork"] }, remotes })
+
+  expect(!!button(CREATE_REQUEST)).toBe(shown)
+})
+
+test("Create pull request for an unpublished head says it pushes the branch first", async () => {
+  await mount(ON_REMOTE_FEATURE)
+  await click(button(CREATE_REQUEST))
+
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain(unpublishedBranch(requestNames(DESCRIPTOR.capabilities).noun))
+})
+
+test.each<[string, Mount, boolean]>([
+  ["warns that an abort may not restore uncommitted changes", { merges: [MERGES.conflicts], status: EDITED }, true],
+  ["says nothing of an abort for a clean worktree", { merges: [MERGES.conflicts] }, false],
+  ["says nothing of an abort for a merge that cannot stop", { status: EDITED }, false],
+])("the merge confirmation %s", async (_, options, warned) => {
+  await mount(options)
+  await click(button(MERGE))
+
+  expect(document.querySelector('[role="dialog"]')!.textContent!.includes(UNCOMMITTED)).toBe(warned)
 })

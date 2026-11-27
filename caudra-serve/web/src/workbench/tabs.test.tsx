@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, jest, mock, test } from "bun:test"
 import { EditorView } from "@codemirror/view"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
@@ -13,6 +13,7 @@ import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import DiffTab from "./diff-tab"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
+import { WORKING_REREAD_MS } from "./source-control/compare-tab/use-compare"
 import FileTab from "./file-tab"
 import { BINARY_FILE, VIEW_AS_TEXT } from "./binary-file"
 import { ADD_AS_PROJECT, CONFIG_AS_TYPED, LOOSE_TEXT, LOOSE_UNSERVED } from "./hosted-tab"
@@ -208,29 +209,52 @@ const COMPARE_BASE = "a".repeat(40)
 const COMPARE_HEAD = "b".repeat(40)
 const COMPARE_LABEL = "feature vs main"
 const COMPARED: Extract<WorktreeTab, { kind: "diff" }> = { kind: "diff", ...WORKTREE, path: "right/a.ts", from: "left/a.ts", target: "compare", base: COMPARE_BASE, revision: COMPARE_HEAD, label: COMPARE_LABEL }
+const FOLDERS = { base: "left", head: "right" }
+const FROM_WORKING_TREE: Extract<WorktreeTab, { kind: "diff" }> = { kind: "diff", ...WORKTREE, path: "right/a.ts", from: "left/a.ts", target: "compare", revision: COMPARE_HEAD, label: COMPARE_LABEL, folders: FOLDERS }
 
-/** Shows `tab` over a client whose comparison lists two files. */
+/** Shows `tab` over a client whose comparison lists two files. `move` says the working tree changed at `paths`. */
 async function mountCompared(tab: Extract<WorktreeTab, { kind: "diff" }>) {
   const store = onlineStore()
   store.getState().openCenterTab(tab, { focus: true, preview: true })
   const diff = mock((_query: object) => new Promise(() => undefined))
   const compare = mock(async (_query: object) => ({ files: [{ path: "right/a.ts", from: "left/a.ts" }, { path: "right/b.ts", from: "left/b.ts" }] }))
-  const workbench = { documents: {}, status: null, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
-  publishWorkbench(KEY, { worktree: {}, client: { worktreeId: WORKTREE.worktree, diff, compare }, workbench } as unknown as HostedWorkbench)
+  const client = { worktreeId: WORKTREE.worktree, diff, compare }
+  const workbench = { documents: {}, status: null, batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false }, settle: async () => undefined }
+  publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
   await mount(store, <DiffTab id={tabId(tab)} tab={tab} />)
-  return { store, diff, compare }
+  const move = (paths: string[]) => act(async () => {
+    workbench.batch = { ...workbench.batch, sequence: workbench.batch.sequence + 1, paths: new Set(paths) }
+    publishWorkbench(KEY, { worktree: {}, client, workbench: { ...workbench } } as unknown as HostedWorkbench)
+  })
+  return { store, diff, compare, move }
 }
 
 test("a diff opened from a folder compare reads the compare, and steps through its folders' files", async () => {
-  const { store, diff, compare } = await mountCompared({ ...COMPARED, folders: { base: "left", head: "right" } })
+  const { store, diff, compare } = await mountCompared({ ...COMPARED, folders: FOLDERS })
 
   expect(diff.mock.calls[0]![0]).toEqual({ path: "right/a.ts", from: "left/a.ts", target: "compare", base: COMPARE_BASE, revision: COMPARE_HEAD })
-  expect(compare.mock.calls[0]![0]).toEqual({ base: COMPARE_BASE, head: COMPARE_HEAD, base_path: "left", head_path: "right", direct: true })
+  expect(compare.mock.calls[0]![0]).toEqual({ base: COMPARE_BASE, head: COMPARE_HEAD, base_path: "left", head_path: "right", direct: true, files_only: true })
   expect(document.body.textContent).toContain(COMPARE_LABEL)
   await act(async () => document.querySelector<HTMLButtonElement>(NEXT)!.click())
 
-  const next = { ...COMPARED, path: "right/b.ts", from: "left/b.ts", folders: { base: "left", head: "right" } }
+  const next = { ...COMPARED, path: "right/b.ts", from: "left/b.ts", folders: FOLDERS }
   expect(store.getState().center.tabs[tabId(next)]).toEqual(next)
+})
+
+test("a compare diff from the working tree lists its files again once the tree settles, and reads its diff again when the old side's file changes", async () => {
+  jest.useFakeTimers()
+  const { diff, compare, move } = await mountCompared(FROM_WORKING_TREE)
+  expect(compare.mock.calls.map(([query]) => query)).toEqual([{ head: COMPARE_HEAD, base_path: "left", head_path: "right", direct: true, files_only: true }])
+
+  await move(["elsewhere.ts"])
+  expect(compare).toHaveBeenCalledTimes(1)
+  expect(diff).toHaveBeenCalledTimes(1)
+  await act(async () => { jest.advanceTimersByTime(WORKING_REREAD_MS) })
+  expect(compare).toHaveBeenCalledTimes(2)
+
+  await move(["left/a.ts"])
+  expect(diff).toHaveBeenCalledTimes(2)
+  jest.useRealTimers()
 })
 
 test("a compare diff without a file list reads its file alone, with nowhere to step", async () => {

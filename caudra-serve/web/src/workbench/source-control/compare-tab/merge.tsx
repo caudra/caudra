@@ -7,6 +7,7 @@ import type { Mergeability, MergeStrategy, ResolvedSide } from "@/workbench/sche
 export const MERGE = "Merge"
 export const MERGE_OPTIONS = "More Merge Options"
 export const SWITCH = "Switch"
+export const UNCOMMITTED = "You have uncommitted changes. Commit or stash them first, because an abort may not restore them."
 /** The strategies the menu offers, each by its name there. */
 export const STRATEGIES = { no_fast_forward: "Create Merge Commit", fast_forward_only: "Fast-forward Only", squash: "Squash" } as const satisfies Partial<Record<MergeStrategy, string>>
 
@@ -50,7 +51,7 @@ export function mergePlan(current: string | null, base: ResolvedSide, head: Reso
   const intoHead = checkedOut(head, current)
   const back = reversed(state)
   if (intoHead !== null) return mergeable(back) ? { kind: "merge", into: { ...head, branch: intoHead }, from: base, state: back, update: true } : null
-  return mergeable(state) && (base.kind === "branch" || base.kind === "remote") ? { kind: "switch", branch: base.name } : null
+  return mergeable(state) && base.kind === "branch" ? { kind: "switch", branch: base.name } : null
 }
 
 /** The strategy the primary button merges with: only a fast-forward where it can, else a merge commit. */
@@ -58,9 +59,9 @@ export function primaryStrategy(state: Mergeable): MergeStrategy {
   return state === "fast_forward" ? "fast_forward_only" : "no_fast_forward"
 }
 
-/** What the confirmation says merging `plan` with `strategy` does. */
-export function mergeDialog({ into, from, state }: MergeInto, strategy: MergeStrategy) {
-  const conflicts = state === "conflicts" ? " Git stops on the conflicting files for you to resolve them in Merge Changes." : ""
+/** What the confirmation says merging `plan` with `strategy` does, warning of `uncommitted` changes that aborting a stopped merge may not bring back. */
+export function mergeDialog({ into, from, state }: MergeInto, strategy: MergeStrategy, uncommitted: boolean) {
+  const conflicts = state !== "conflicts" ? "" : ` Git stops on the conflicting files for you to resolve them in Merge Changes.${uncommitted ? ` ${UNCOMMITTED}` : ""}`
   const moves = `${into.branch} moves up to ${from.name}. No merge commit is made.`
   const commits = `Git creates a merge commit on ${into.branch} that brings in ${from.name}.${conflicts}`
   const description = strategy === "fast_forward_only" ? moves

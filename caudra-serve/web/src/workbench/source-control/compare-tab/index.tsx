@@ -6,6 +6,7 @@ import type { CompareSide, TabId, WorktreeTab } from "@/center/model"
 import { NearRoot } from "#web/chat/near"
 import { PageHeld } from "#web/diff/anchor"
 import { Button } from "#web/components/ui/button"
+import { useDebounced } from "#web/hooks/use-debounced"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import { MERGE_CONFLICTS, WorkbenchError } from "@/workbench/client"
@@ -21,6 +22,7 @@ import { RevisionPicker } from "../branch-picker"
 import { ChangesetFiles, type ChangedFile, type RowCommands } from "../changeset-files"
 import { CommitSummary } from "../commit-facts"
 import { PageHold } from "../commit-tab/hold"
+import { commitCount } from "../graph/format"
 import { paint } from "../graph/lanes"
 import { shownNote } from "../graph/row"
 import { Action, GitOutputPanel } from "../parts"
@@ -29,7 +31,7 @@ import { useInWorktree } from "../working-tree"
 import { CommitToCheck, MergeBanner } from "./banner"
 import { CreateRequestAction } from "./create-request"
 import { MergeActions, mergeDialog, mergePlan, type MergeInto } from "./merge"
-import { useComparison } from "./use-compare"
+import { useComparison, WORKING_REREAD_MS } from "./use-compare"
 
 export const SINCE_MERGE_BASE = "Since merge base"
 export const DIRECT = "Direct"
@@ -38,6 +40,8 @@ export const REFRESH = "Refresh"
 export const OPEN_COMMIT = "Open Commit"
 export const NO_FILES = "No files changed."
 export const NO_COMMITS = "No commits."
+export const NO_MERGE_BASE = "No common history. Switch to Direct to compare the two sides as they are."
+export const SWITCH_TO_DIRECT = "Switch to Direct"
 const PICKS = {
   base: { title: "Compare against", description: "Pick the base the changes are read against." },
   head: { title: "Compare", description: "Pick what to compare with the base." },
@@ -68,7 +72,7 @@ function changed({ direct: _, ...tab }: CompareTab, base: CompareSide, head: Com
 
 /** How far the head and base went apart, as far as it was counted. */
 function divergence({ ahead, behind }: Comparison): string | null {
-  const parts = [ahead !== null && `${ahead.toLocaleString()} ahead`, behind !== null && `${behind.toLocaleString()} behind`].filter(Boolean)
+  const parts = [ahead !== null && `${commitCount(ahead)} ahead`, behind !== null && `${commitCount(behind)} behind`].filter(Boolean)
   return parts.length === 0 ? null : parts.join(", ")
 }
 
@@ -85,7 +89,8 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
   const direct = choosing && !!tab.direct
   const working = tab.base.rev === undefined || tab.head.rev === undefined
   const [refreshed, setRefreshed] = useState(0)
-  const reread = `${workbench.batch.moved}:${git.generation}:${refreshed}:${working ? workbench.batch.sequence : 0}`
+  const sequence = useDebounced(working ? workbench.batch.sequence : 0, WORKING_REREAD_MS)
+  const reread = `${workbench.batch.moved}:${git.generation}:${refreshed}:${sequence}`
   const loaded = useComparison(client, { base: tab.base.rev, head: tab.head.rev, base_path: tab.base.path, head_path: tab.head.path, direct }, reread)
   const comparison = loaded.kind === "ready" ? loaded.value : null
   const apart = comparison && divergence(comparison)
@@ -123,7 +128,7 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
     if (conflicted) openInTab.merge(worktreeRef, conflicted.path)
   }
   const merge = (plan: MergeInto, strategy: MergeStrategy) => setDialog({
-    ...mergeDialog(plan, strategy),
+    ...mergeDialog(plan, strategy, !!workbench.status && workbench.status.staged.length + workbench.status.unstaged.length > 0),
     run: async () => {
       let stopped = false
       const merged = await git.run(`Merge ${plan.from.name} into ${plan.into.branch}`, () =>
@@ -160,7 +165,7 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
     {history && comparison?.base && comparison.head && <MergeBanner client={client} base={comparison.base} head={comparison.head} reread={refreshed} preview={preview(comparison.base, comparison.head)} actions={mergeActions(comparison.base, comparison.head)} />}
     {tab.base.rev !== undefined && tab.head.rev === undefined && tab.base.path === undefined && tab.head.path === undefined && <CommitToCheck />}
     {comparison && history && <div role="tablist" aria-label="Comparison" className="flex shrink-0 items-center gap-1 border-b px-2 py-1 text-xs">
-      <SectionTab selected={shownSection === "commits"} select={() => setSection("commits")}>Commits ({(comparison.ahead ?? comparison.commits.length).toLocaleString()})</SectionTab>
+      <SectionTab selected={shownSection === "commits"} select={() => setSection("commits")}>Commits ({commitCount(comparison.ahead ?? comparison.commits.length)})</SectionTab>
       <SectionTab selected={shownSection === "files"} select={() => setSection("files")}>Files changed ({comparison.total.toLocaleString()})</SectionTab>
     </div>}
     <div ref={setScroller} className="min-h-0 flex-1 overflow-auto overscroll-contain [overflow-anchor:none]">
@@ -170,10 +175,15 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
         : <>
           <NearRoot.Provider value={scroller}>
             <PageHeld value={hold}>
-              <ChangesetFiles key={`${comparison.old_id}:${comparison.head?.id}`} files={files} client={client} query={query} commands={commands} />
+              <ChangesetFiles key={`${comparison.old_id}:${comparison.head?.id}`} files={files} client={client} query={query} commands={commands} refresh={working ? reread : undefined} />
             </PageHeld>
           </NearRoot.Provider>
-          {files.length === 0 && <p className="wb-empty">{NO_FILES}</p>}
+          {comparison.no_merge_base
+            ? <div role="note" className="wb-empty flex flex-col items-center gap-2">
+              <p>{NO_MERGE_BASE}</p>
+              <Button variant="outline" size="xs" className="pointer-coarse:min-h-11" onClick={() => update(tab.base, tab.head, true)}>{SWITCH_TO_DIRECT}</Button>
+            </div>
+            : files.length === 0 && <p className="wb-empty">{NO_FILES}</p>}
           {comparison.truncated && <p role="note" className="px-3 py-2 text-xs text-muted-foreground">{shownNote(comparison)}</p>}
         </>)}
     </div>

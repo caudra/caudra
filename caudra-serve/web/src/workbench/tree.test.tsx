@@ -345,15 +345,15 @@ test("a file selected for compare opens as the old side of a diff with the file 
   expect(shownTab(store, "diff")).toEqual({ kind: "diff", ...WORKTREE, path: TARGET, target: "compare", from: VIEW, label: "view.ts (Working tree) ↔ main.ts (Working tree)" })
 })
 
-test("a folder selected for compare opens a compare tab with the folder compared, and the root with the root menu", async () => {
+test("a folder selected for compare opens a direct compare tab with the folder compared, and the root with the root menu", async () => {
   const { store } = await mountInApp(<Files />)
   await click("src")
   await fromMenu("src", COMPARE_LABELS.select)
   await fromMenu("lib", COMPARE_LABELS.withSelected)
   await fromMenu(null, COMPARE_LABELS.withSelected)
 
-  const compared = Object.values(store.getState().center.tabs).flatMap(tab => tab.kind === "compare" ? [{ base: tab.base, head: tab.head }] : [])
-  expect(compared).toEqual([{ base: { path: "src" }, head: { path: "src/lib" } }, { base: { path: "src" }, head: {} }])
+  const compared = Object.values(store.getState().center.tabs).flatMap(tab => tab.kind === "compare" ? [{ base: tab.base, head: tab.head, direct: tab.direct }] : [])
+  expect(compared).toEqual([{ base: { path: "src" }, head: { path: "src/lib" }, direct: true }, { base: { path: "src" }, head: {}, direct: true }])
 })
 
 test("Compare selected compares two picked rows of one kind, the first picked as the old side", async () => {

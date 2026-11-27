@@ -21,7 +21,7 @@ import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { useOpenChangeRequest } from "#web/integrations/change-requests/open"
 import { copy } from "#web/lib/clipboard"
 import { useApp } from "@/store"
-import { HEAD } from "@/workbench/compare"
+import { HEAD, qualifiedRef } from "@/workbench/compare"
 import { SHORT_HASH } from "@/workbench/model"
 import { COMPARE_TITLES, CompareItems } from "../../compare-selection"
 import { onMiddleClick, openIntent, useOpenInTab, type OpenIntent } from "../../open"
@@ -193,14 +193,15 @@ function RefItems({ reference, actions, worktree, current }: { reference: Ref; a
   const { checkout, remove, fetch } = actions
   const open = useOpenInTab()
   const askRevision = useApp(state => state.setComparingRevision)
-  const target = rootAt(worktree, reference.name)
+  const full = qualifiedRef(reference.kind === "head" ? "branch" : reference.kind, reference.name)
+  const target = rootAt(worktree, full, reference.name)
   return <>
     <DropdownMenuItem onSelect={actions.copyName}><CopyIcon />Copy Name</DropdownMenuItem>
     <DropdownMenuItem disabled={!checkout} onSelect={() => checkout?.()}><GitBranchIcon />{reference.kind === "tag" ? "Checkout (Detached)…" : "Checkout"}</DropdownMenuItem>
     <DropdownMenuItem onSelect={actions.branchFrom}><GitBranchPlusIcon />Create Branch From…</DropdownMenuItem>
     {fetch && <DropdownMenuItem onSelect={fetch.run}><CloudDownloadIcon />Fetch {fetch.remote}</DropdownMenuItem>}
     <DropdownMenuSeparator />
-    <DropdownMenuItem disabled={reference.kind === "head"} onSelect={() => open.compare(worktree, { rev: current ?? HEAD }, { rev: reference.name })}><GitCompareArrowsIcon />{COMPARE_WITH_CURRENT}</DropdownMenuItem>
+    <DropdownMenuItem disabled={reference.kind === "head"} onSelect={() => open.compare(worktree, { rev: current === null ? HEAD : qualifiedRef("branch", current) }, { rev: full })}><GitCompareArrowsIcon />{COMPARE_WITH_CURRENT}</DropdownMenuItem>
     <DropdownMenuItem onSelect={() => askRevision(target)}><HistoryIcon />{COMPARE_WITH}</DropdownMenuItem>
     <CompareItems target={target} kind="dropdown" labels={COMPARE_TITLES} />
     <DropdownMenuSeparator />

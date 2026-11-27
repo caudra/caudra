@@ -525,6 +525,9 @@ mod tests {
     const TAG: &str = "v1";
     const TREE_TAG: &str = "tree-tag";
     const PARENT_OF_MAIN: &str = "main~1";
+    const FULL_MAIN: &str = "refs/heads/main";
+    const FULL_ORIGIN_MAIN: &str = "refs/remotes/origin/main";
+    const FULL_TAG: &str = "refs/tags/v1";
     const UNKNOWN: &str = "no-such-branch";
     const TEST_AUTHOR: &str = "Workbench Test";
     const TEST_EMAIL: &str = "test@example.invalid";
@@ -690,6 +693,9 @@ mod tests {
     #[test_case(Named::Spec(MAIN), MAIN, RevisionKind::Branch, Commit::Second ; "branch")]
     #[test_case(Named::Spec(ORIGIN_MAIN), ORIGIN_MAIN, RevisionKind::Remote, Commit::Second ; "remote_branch")]
     #[test_case(Named::Spec(TAG), TAG, RevisionKind::Tag, Commit::First ; "annotated_tag_peeled")]
+    #[test_case(Named::Spec(FULL_MAIN), MAIN, RevisionKind::Branch, Commit::Second ; "full_branch_name")]
+    #[test_case(Named::Spec(FULL_ORIGIN_MAIN), ORIGIN_MAIN, RevisionKind::Remote, Commit::Second ; "full_remote_branch_name")]
+    #[test_case(Named::Spec(FULL_TAG), TAG, RevisionKind::Tag, Commit::First ; "full_tag_name")]
     #[test_case(Named::Spec(PARENT_OF_MAIN), PARENT_OF_MAIN, RevisionKind::Commit, Commit::First ; "ancestry")]
     #[test_case(Named::ShortFirst, "", RevisionKind::Commit, Commit::First ; "abbreviated_id")]
     #[test_case(Named::FullFirst, "", RevisionKind::Commit, Commit::First ; "full_id")]

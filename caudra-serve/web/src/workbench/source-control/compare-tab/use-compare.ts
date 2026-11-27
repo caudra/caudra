@@ -6,6 +6,8 @@ import type { Client, Loaded } from "../commit-detail"
 
 /** How long a mergeability the server is still working out waits before it asks once more. */
 export const RECHECK_MS = 3000
+/** How long the working tree stays unchanged before a compare that reads it reads it again. */
+export const WORKING_REREAD_MS = 400
 
 const LOADING = { kind: "loading" } as const
 
@@ -40,6 +42,7 @@ export function useMergeability(client: Client, base: string, head: string, rere
     let timer: ReturnType<typeof setTimeout> | undefined
     const done = (loaded: MergeCheck) => { if (!disposed) setCheck({ key, loaded }) }
     const ask = (again: boolean) => client.mergeability(base, head).then(value => {
+      if (disposed) return
       if (value.state !== "checking") done({ kind: "ready", value })
       else if (!again) done({ kind: "ready", value: { state: "still_checking" } })
       else {

@@ -4,7 +4,9 @@ import { CheckIcon, CloudIcon, FolderIcon, GitBranchIcon, GitCommitHorizontalIco
 import { MAX_REVISION_SPEC } from "@/center/model"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
-import { WORKING_TREE } from "@/workbench/compare"
+import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
+import { useSmallScreen } from "#web/hooks/use-mobile"
+import { qualifiedRef, WORKING_TREE } from "@/workbench/compare"
 import type { GitRefs } from "@/workbench/schema"
 
 /** Switch to a branch, or create one, at `from` or else the current commit.
@@ -20,14 +22,15 @@ export const CURRENT_COMMIT = "Current commit"
 
 const matches = (name: string, typed: string) => name.toLowerCase().includes(typed.toLowerCase())
 
-/** Local branches, then remote ones, then with `tags` the tags, whose names hold `typed`. */
-function refItems(refs: GitRefs | null, typed: string, pick: (ref: string) => void, tags: boolean): Item[] {
+/** Local branches, then remote ones, then with `tags` the tags, whose names hold `typed`.
+ * `pick` takes the ref's short name and its full one. */
+function refItems(refs: GitRefs | null, typed: string, pick: (name: string, full: string) => void, tags: boolean): Item[] {
   const remotes = refs?.remotes.filter(branch => !branch.name.endsWith("/HEAD")) ?? []
   return [
-    ...(refs?.branches ?? []).map(({ name: ref }) => ({ key: `branch:${ref}`, label: ref, icon: ref === refs?.current ? <CheckIcon className={ICON} /> : <GitBranchIcon className={MUTED_ICON} /> })),
-    ...remotes.map(({ name: ref }) => ({ key: `remote:${ref}`, label: ref, icon: <CloudIcon className={MUTED_ICON} />, detail: "Remote branch" })),
-    ...tags ? (refs?.tags ?? []).map(({ name: ref }) => ({ key: `tag:${ref}`, label: ref, icon: <TagIcon className={MUTED_ICON} />, detail: "Tag" })) : [],
-  ].filter(item => matches(item.label, typed)).map(item => ({ ...item, pick: () => pick(item.label) }))
+    ...(refs?.branches ?? []).map(({ name: ref }) => ({ kind: "branch" as const, label: ref, icon: ref === refs?.current ? <CheckIcon className={ICON} /> : <GitBranchIcon className={MUTED_ICON} /> })),
+    ...remotes.map(({ name: ref }) => ({ kind: "remote" as const, label: ref, icon: <CloudIcon className={MUTED_ICON} />, detail: "Remote branch" })),
+    ...tags ? (refs?.tags ?? []).map(({ name: ref }) => ({ kind: "tag" as const, label: ref, icon: <TagIcon className={MUTED_ICON} />, detail: "Tag" })) : [],
+  ].filter(item => matches(item.label, typed)).map(({ kind, ...item }) => ({ ...item, key: `${kind}:${item.label}`, pick: () => pick(item.label, qualifiedRef(kind, item.label)) }))
 }
 
 type PickerListProps = { label: string; placeholder: string; listLabel: string; loading: boolean; items: (typed: string) => Item[] }
@@ -57,7 +60,15 @@ function PickerList({ label, placeholder, listLabel, loading, items }: PickerLis
   </>
 }
 
+/** The picker as a dialog, or on a small screen as a sheet from the bottom. */
 function PickerDialog({ title, description, close, children }: { title: string; description: string; close: () => void; children: ReactNode }) {
+  const smallScreen = useSmallScreen()
+  if (smallScreen) return <Sheet open onOpenChange={open => { if (!open) close() }}>
+    <SheetContent side="bottom" className="workbench wb-picker-sheet h-[calc(0.8*var(--viewport-height,100dvh))]! gap-0 pb-[env(safe-area-inset-bottom)]">
+      <SheetHeader><SheetTitle>{title}</SheetTitle><SheetDescription>{description}</SheetDescription></SheetHeader>
+      <SheetBody className="flex flex-col gap-3 pb-4">{children}</SheetBody>
+    </SheetContent>
+  </Sheet>
   return <Dialog open onOpenChange={open => { if (!open) close() }}>
     <DialogContent className="workbench wb-picker flex max-h-[min(32rem,80dvh)] flex-col gap-3">
       <DialogHeader>
@@ -100,7 +111,8 @@ type RevisionPickerProps = {
   /** Whether the working tree is a choice. */
   working: boolean
   close: () => void
-  /** Takes the revision picked, undefined for the working tree. */
+  /** Takes the revision picked: a listed ref by its full name, typed text as
+   * it stands, and undefined for the working tree. */
   choose: (revision: string | undefined) => void
 }
 
@@ -110,7 +122,7 @@ type RevisionPickerProps = {
 export function RevisionPicker({ title, description, refs, working, close, choose }: RevisionPickerProps) {
   const done = (revision: string | undefined) => { close(); choose(revision) }
   const items = (typed: string): Item[] => {
-    const listed = refItems(refs, typed, done, true)
+    const listed = refItems(refs, typed, (_, full) => done(full), true)
     const named = typed === "" || typed === HEAD || typed.length > MAX_REVISION_SPEC || listed.some(item => item.label === typed)
     return [
       ...named ? [] : [{ key: "typed", label: typed, icon: <GitCommitHorizontalIcon className={MUTED_ICON} />, detail: "Revision", pick: () => done(typed) }],

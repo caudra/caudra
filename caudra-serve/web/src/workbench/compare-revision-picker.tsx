@@ -3,7 +3,7 @@ import { toast } from "sonner"
 import { worktreeKey } from "@/center/model"
 import { errorMessage } from "@/lib/error-message"
 import { useApp } from "@/store"
-import { compareItemLabel, type CompareItem } from "@/workbench/compare"
+import { compareItemLabel, shortRef, type CompareItem } from "@/workbench/compare"
 import { useOpenComparison } from "./compare-selection"
 import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import { RevisionPicker } from "./source-control/branch-picker"
@@ -25,7 +25,7 @@ function RevisionDialog({ target, hosted: { client, workbench }, close }: { targ
   const openComparison = useOpenComparison()
   const choose = async (rev: string) => {
     const id = target.kind === "file" ? (await client.compare({ base: rev, head: rev, direct: true })).base?.id : rev
-    if (id) openComparison({ ...target, rev: id, revLabel: rev }, target)
+    if (id) openComparison({ ...target, rev: id, revLabel: shortRef(rev) }, target)
   }
   return <RevisionPicker title={COMPARE_WITH_REVISION} description={`Pick a revision to compare ${compareItemLabel(target)} with.`} refs={refs} working={false} close={close}
     choose={rev => { if (rev !== undefined) choose(rev).catch((error: unknown) => { toast.error(errorMessage(error)) }) }} />

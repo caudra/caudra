@@ -10,6 +10,8 @@ export const SELECT_A_FILE = "Select a file to compare with a file."
 export const SELECT_A_FOLDER = "Select a folder to compare with a folder."
 export const SAME_ITEM = "This is the selected item."
 const ROOT = "/"
+/** Where each kind of ref lives under `refs/`. */
+const REF_PREFIXES = { branch: "refs/heads/", remote: "refs/remotes/", tag: "refs/tags/" } as const
 
 type CompareTab = Extract<CenterTab, { kind: "compare" }>
 
@@ -30,7 +32,7 @@ export type CompareSelection = CompareItem & { label: string }
 
 /** `a.ts (v1.2)`, or for the whole worktree the revision alone. */
 export function compareItemLabel({ path, rev, revLabel }: CompareItem): string {
-  const at = revLabel ?? rev ?? WORKING_TREE
+  const at = revLabel ?? sideName({ rev })
   return path === "" ? at : `${path.slice(path.lastIndexOf("/") + 1)} (${at})`
 }
 
@@ -47,8 +49,19 @@ export function compareSide({ rev, path }: CompareItem): CompareSide {
   return { ...rev === undefined ? {} : { rev }, ...path === "" ? {} : { path } }
 }
 
+/** The full name of the branch, remote branch or tag `name`, which no other ref can shadow. */
+export function qualifiedRef(kind: keyof typeof REF_PREFIXES, name: string): string {
+  return `${REF_PREFIXES[kind]}${name}`
+}
+
+/** `rev` without the `refs/heads/`, `refs/remotes/` or `refs/tags/` a full ref name starts with. */
+export function shortRef(rev: string): string {
+  const prefix = Object.values(REF_PREFIXES).find(prefix => rev.startsWith(prefix) && rev.length > prefix.length)
+  return prefix ? rev.slice(prefix.length) : rev
+}
+
 export function sideName({ rev }: CompareSide): string {
-  return rev ?? WORKING_TREE
+  return rev === undefined ? WORKING_TREE : shortRef(rev)
 }
 
 /** Whether `side` is a whole revision, whose history a compare can walk. */

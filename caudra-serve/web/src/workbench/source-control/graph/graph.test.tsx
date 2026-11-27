@@ -26,6 +26,8 @@ const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", commit
 const UPSTREAM = { name: "origin/main", tip: "c3", ahead: 1, behind: 1, merge_base: "c1" }
 const MERGE = "merge feature"
 const FEATURE = "feature"
+const FULL_FEATURE = `refs/heads/${FEATURE}`
+const FULL_MAIN = "refs/heads/main"
 const BRANCH_STATES = {
   default: { name: UPSTREAM.name, target: UPSTREAM.tip },
   branches: [
@@ -339,17 +341,17 @@ test("a commit selected for compare opens a compare tab with the commit compared
   expect(document.querySelector('[role="menu"]')!.textContent).toContain(SELECT_A_FOLDER)
 })
 
-test("a ref selected for compare opens a compare tab with another ref compared", async () => {
+test("a ref selected for compare by its full name opens a compare tab with another ref compared", async () => {
   const { store } = await mount()
   await act(async () => { row(FEATURE_WORK).querySelector(FEATURE_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
   await act(async () => menuItem(COMPARE_TITLES.select).click())
-  expect(store.getState().compareSelection).toMatchObject({ rev: FEATURE, path: "", kind: "folder", label: FEATURE })
+  expect(store.getState().compareSelection).toMatchObject({ rev: FULL_FEATURE, path: "", kind: "folder", label: FEATURE })
 
   await act(async () => { row(MERGE).querySelector(MAIN_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
   await act(async () => menuItem("main").click())
   await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
 
-  expect(shownTab(store, "compare")).toMatchObject({ base: { rev: FEATURE }, head: { rev: "main" } })
+  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: FULL_FEATURE }, head: { rev: FULL_MAIN }, direct: true })
 })
 
 const openRefMenu = (name: string, label: string) => act(async () => { row(name).querySelector(label)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
@@ -358,11 +360,11 @@ test("a ref compares with the checked-out branch, which itself cannot, and Compa
   const { store } = await mount()
   await openRefMenu(FEATURE_WORK, FEATURE_LABEL)
   await act(async () => menuItem(COMPARE_WITH_CURRENT).click())
-  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: "main" }, head: { rev: FEATURE } })
+  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: FULL_MAIN }, head: { rev: FULL_FEATURE } })
 
   await openRefMenu(FEATURE_WORK, FEATURE_LABEL)
   await act(async () => menuItem(COMPARE_WITH).click())
-  expect(store.getState().comparingRevision).toEqual({ worktree: WORKTREE, rev: FEATURE, revLabel: FEATURE, path: "", kind: "folder" })
+  expect(store.getState().comparingRevision).toEqual({ worktree: WORKTREE, rev: FULL_FEATURE, revLabel: FEATURE, path: "", kind: "folder" })
 
   await openRefMenu(MERGE, MAIN_LABEL)
   await act(async () => menuItem("main").click())

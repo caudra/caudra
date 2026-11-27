@@ -130,7 +130,7 @@ export function workbenchClient(id: string, options: Options) {
       return detail.origin ? detail : { ...detail, origin: (await hubOrigins([detail.id]))[detail.id] ?? null }
     },
     range: (base: string, head: string) => get(rangeSchema, "git/range", { base, head }),
-    compare: ({ direct, ...query }: CompareQuery) => get(compareSchema, "git/compare", { ...query, direct: direct || undefined }),
+    compare: ({ direct, files_only, ...query }: CompareQuery) => get(compareSchema, "git/compare", { ...query, direct: direct || undefined, files_only: files_only || undefined }),
     /** How merging commit `head` into commit `base` goes, or `checking` while the server still works it out. */
     mergeability: (base: string, head: string) => get(mergeabilitySchema, "git/mergeability", { base, head }),
     compareConflict: (query: MergePreviewQuery) => get(conflictSchema, "git/compare/conflict", query),

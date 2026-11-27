@@ -205,8 +205,8 @@ export type Mergeability = z.infer<typeof mergeabilitySchema>
 export type MergeStrategy = "merge" | "no_fast_forward" | "fast_forward_only" | "squash"
 /** Merges commit `revision` into the checked-out branch, unless that is no longer `expected_branch` at the full commit id `expected_head`. */
 export type MergeRequest = { revision: string; name?: string; expected_branch: string; expected_head: string; strategy: MergeStrategy }
-/** Each side a revision spec, the working tree when absent, at a folder when its path is set. */
-export type CompareQuery = { base?: string; head?: string; base_path?: string; head_path?: string; direct?: boolean }
+/** Each side a revision spec, the working tree when absent, at a folder when its path is set. With `files_only`, leaves out the commits and how far the sides went apart. */
+export type CompareQuery = { base?: string; head?: string; base_path?: string; head_path?: string; direct?: boolean; files_only?: boolean }
 /** One file of merging commit `head` into commit `base`, its sides named by the labels. */
 export type MergePreviewQuery = { base: string; head: string; path: string; from?: string; base_label?: string; head_label?: string }
 export type Stash = z.infer<typeof stashesSchema>["stashes"][number]

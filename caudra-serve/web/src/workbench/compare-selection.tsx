@@ -23,11 +23,12 @@ export type CompareLabels = typeof COMPARE_LABELS
 /** Select for Compare on an item, and Compare with Selected, null with the `reason` it cannot. */
 export type ComparePick = { select: () => void; compareWithSelected: (() => void) | null; reason: string | null }
 
-/** Opens what `next` changed against `old`: two files in a diff tab, two folders in a compare tab. */
+/** Opens what `next` changed against `old`: two files in a diff tab, two
+ * folders in a compare tab that reads them directly, as they stand. */
 export function useOpenComparison() {
   const open = useOpenInTab()
   return (old: CompareItem, next: CompareItem) => {
-    if (next.kind === "folder") open.compare(next.worktree, compareSide(old), compareSide(next))
+    if (next.kind === "folder") open.compare(next.worktree, compareSide(old), compareSide(next), { direct: true })
     else open.diff(next.worktree, next.path, "compare", {
       keep: true, base: old.rev, revision: next.rev, ...old.path === next.path ? {} : { from: old.path },
       label: `${compareItemLabel(old)}${PAIR}${compareItemLabel(next)}`,

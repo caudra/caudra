@@ -6,6 +6,7 @@ import { Button } from "#web/components/ui/button"
 import { useLiveStructure } from "#web/diff/live"
 import { DiffLayoutToggle } from "#web/diff/layout-toggle"
 import { useSplitDiffs, useSplitFits } from "#web/diff/split-setting"
+import { useDebounced } from "#web/hooks/use-debounced"
 import { useSmallScreen } from "#web/hooks/use-mobile"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
@@ -17,6 +18,7 @@ import { errorMessage } from "@/lib/error-message"
 import { WORKING_TREE } from "@/workbench/compare"
 import { changedFiles, dirty, SHORT_HASH } from "@/workbench/model"
 import { useOpenInTab } from "./open"
+import { WORKING_REREAD_MS } from "./source-control/compare-tab/use-compare"
 import { commitDetail } from "./source-control/commit-detail"
 import { changePaths, changeTitle } from "./source-control/model"
 import type { DiffQuery } from "@/workbench/schema"
@@ -41,6 +43,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   const atRevision = target === "revision"
   const range = target === "range"
   const compare = target === "compare"
+  const workingCompare = compare && (base === undefined || revision === undefined)
   const history = target === "commit" || atRevision || range || compare
   const smallScreen = useSmallScreen()
   const replace = useApp(state => state.replaceCenterTab)
@@ -57,15 +60,15 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   const index = files.findIndex(file => file.path === path && file.target === target)
   const entry = (staged ? status?.staged : [...status?.conflicts ?? [], ...status?.unstaged ?? [], ...status?.untracked ?? []])?.find(file => file.path === path)?.status
   const [moved, setMoved] = useState(batch.sequence)
-  if (moved !== batch.sequence && (batch.all || batch.git || batch.paths.has(path))) setMoved(batch.sequence)
+  if (moved !== batch.sequence && (batch.all || batch.git || batch.paths.has(path) || (workingCompare && from !== undefined && batch.paths.has(from)))) setMoved(batch.sequence)
   const show = (file: { path: string; from?: string; target: DiffTarget }) => replace(id, { ...tab, ...file })
   const listing = compare ? folders !== undefined : !!revision
-  const relisted = compare ? moved : 0
+  const relisted = useDebounced(workingCompare ? batch.sequence : 0, WORKING_REREAD_MS)
   useEffect(() => {
     if (!history || !listing) return
     let disposed = false
     const files = compare
-      ? client.compare({ base, head: revision, base_path: folders?.base || undefined, head_path: folders?.head || undefined, direct: true })
+      ? client.compare({ base, head: revision, base_path: folders?.base || undefined, head_path: folders?.head || undefined, direct: true, files_only: true })
       : range ? client.range(base ?? "", revision ?? "") : commitDetail(client, revision ?? "")
     void files.then(detail => { if (!disposed) setCommitFiles(detail.files.map(file => ({ path: file.path, from: file.from }))) }, () => undefined)
     return () => { disposed = true }
