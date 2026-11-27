@@ -40,7 +40,8 @@ test.each([
 
 const SQUARE = { id: "square", type: "rectangle", x: 0, y: 0, width: 1000, height: 1000, fillStyle: "hachure", strokeWidth: 1, backgroundColor: "#a5d8ff" }
 const FRAME = { id: "frame", type: "frame", x: 0, y: 0, width: 1000, height: 1000 }
-const ZIGZAG = Array.from({ length: 9_999 }, (_, index) => [index * 5, (index % 2) * 50])
+/** A line of many points one unit wide, which costs well within the bound to draw. */
+const ZIGZAG = Array.from({ length: 9_999 }, (_, index) => [index % 2, 0])
 const LEGACY_BINDING = { elementId: "line", focus: 0, gap: 1 }
 const NO_FILE: FileBytes = { tokens: 0, whitespace: 0 }
 
@@ -140,6 +141,19 @@ test("a picture whose estimate is no number is too complex, never within the lim
   const opened = openDrawing(text, text.length)
   if ("refused" in opened) throw new Error(opened.refused)
   expect(overBudget(opened.scene, DRAWING_LIMITS.pixels, { x: 0, y: 0, width: Number.NaN, height: 1 })).toStartWith(TOO_COMPLEX)
+})
+
+test("the estimate stops at the first element once its total passes the bound, so the elements after it add nothing", () => {
+  const line = { id: "line", type: "line", x: 0, y: 0, points: Array.from({ length: 9_999 }, (_, index) => [index * 5, (index % 2) * 50]) }
+  const boxes = Array.from({ length: 100 }, (_, index) => ({ ...SQUARE, id: `${index}`, width: 10, height: 10 }))
+  expect(sceneWork([line])).toBeGreaterThan(DRAWING_LIMITS.work)
+  expect(sceneWork([line, ...boxes])).toBe(sceneWork([line]))
+})
+
+test("the walk over glyphs stops at the first text once the total passes the bound, so the texts after it add nothing", () => {
+  const unserved = (count: number, from: number) => String.fromCodePoint(...Array.from({ length: count }, (_, index) => from + index))
+  const work = (last: string) => lettersWork([{ text: unserved(12_000, 0x4e00), fontFamily: 2 }, { text: last, fontFamily: 2 }])
+  expect(work(unserved(100, 0x4e00 + 12_000))).toBe(work("a".repeat(100)))
 })
 
 const STILL_PNG: ImageSize = { type: "image/png", width: 1, height: 1, bytes: 100, frames: 1, scans: 0, inflated: 5, interlaced: false }

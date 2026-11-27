@@ -84,16 +84,25 @@ type Add = (part: WorkPart, cost: number) => void
  * `file` the bytes of the file that parsing it costs. A picture draws the elements restore
  * keeps, each as often as the renderer draws it. Restore still reads each element a picture does not
  * draw, and an editor restores the deleted ones too, copying the points of each path. The elements
- * must have passed `openDrawing`'s checks. */
+ * must have passed `openDrawing`'s checks.
+ *
+ * The estimate checks its total before each drawn element, before each draw of a text, and once
+ * the texts are drawn, and stops at the first check that finds it past `DRAWING_LIMITS.work`,
+ * answering the total so far, so a drawing far past the bound costs little to refuse. No cost is
+ * below 0, so the total only grows, and stopping gives the verdict the whole estimate would. */
 export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<string, { size: ImageSize }>, file: FileBytes, pixels: number, frame?: Frame): Work {
   const { counts, order, byId } = drawCounts(elements)
   const area = frame ?? padded(sceneBounds([...counts.keys()].filter((element) => !framed(element, byId))))
   const scale = pictureScale(area.width, area.height, pixels)
   const parts = new Map<WorkPart, number>([["elements", 0]])
+  const add: Add = (part, cost) => parts.set(part, (parts.get(part) ?? 0) + cost)
+  const past = () => !(totalOf(parts) <= DRAWING_LIMITS.work)
+  const work = (): Work => ({ total: totalOf(parts), largest: [...parts].reduce((most, part) => (part[1] > most[1] ? part : most))[0], area })
   const decoded = new Set<string>()
   let covered = 0
   for (const [element, draws] of counts) {
-    elementWork(element, scale, pixels, (part, cost) => parts.set(part, (parts.get(part) ?? 0) + cost * draws))
+    if (past()) return work()
+    elementWork(element, scale, pixels, (part, cost) => add(part, cost * draws))
     if (kindOf(element) !== IMAGE || draws === 0) continue
     const { width, height } = boxOf(element)
     covered += width * height * scale * scale * draws
@@ -101,21 +110,32 @@ export function drawingWork(elements: readonly Fields[], images: ReadonlyMap<str
     if (typeof fileId !== "string" || decoded.has(fileId)) continue
     decoded.add(fileId)
     const image = images.get(fileId)
-    if (image) parts.set("images", (parts.get("images") ?? 0) + imageWork(image.size))
+    if (image) add("images", imageWork(image.size))
   }
-  parts.set("images", (parts.get("images") ?? 0) + Math.min(covered, pixels) * DRAWING_COSTS.imageCoverPixel)
-  parts.set("text", (parts.get("text") ?? 0) + glyphWork(order, scale))
+  add("images", Math.min(covered, pixels) * DRAWING_COSTS.imageCoverPixel)
+  const text = parts.get("text") ?? 0
+  const glyphs = glyphWork(order, scale, (sum) => {
+    parts.set("text", text + sum)
+    return !past()
+  })
+  parts.set("text", text + glyphs)
+  if (past()) return work()
   const undrawn = elements.filter((element) => !drawn(element))
-  parts.set("points", (parts.get("points") ?? 0) + undrawn.reduce((sum, element) => sum + pathPoints(element), 0) * DRAWING_COSTS.restorePoint)
+  add("points", undrawn.reduce((sum, element) => sum + pathPoints(element), 0) * DRAWING_COSTS.restorePoint)
   const opening = restoreWork(elements)
   const picturing = restoreWork(elements.filter((element) => !element.isDeleted))
-  parts.set("arrow bindings", opening.bindings + PICTURE_RESTORES * picturing.bindings)
+  add("arrow bindings", opening.bindings + PICTURE_RESTORES * picturing.bindings)
   const longestIndex = elements.reduce((longest, element) => Math.max(longest, typeof element.index === "string" ? element.index.length : 0), 0)
-  parts.set("elements", (parts.get("elements") ?? 0) + opening.routes + undrawn.length * DRAWING_COSTS.undrawn + elements.length * longestIndex * DRAWING_COSTS.indexCharacter)
-  parts.set("file size", file.tokens * DRAWING_COSTS.fileByte + file.whitespace * DRAWING_COSTS.whitespaceByte)
-  const total = [...parts.values()].reduce((sum, cost) => sum + cost, DRAWING_COSTS.picture)
-  const [largest] = [...parts].reduce((most, part) => (part[1] > most[1] ? part : most))
-  return { total, largest, area }
+  add("elements", opening.routes + undrawn.length * DRAWING_COSTS.undrawn + elements.length * longestIndex * DRAWING_COSTS.indexCharacter)
+  add("file size", file.tokens * DRAWING_COSTS.fileByte + file.whitespace * DRAWING_COSTS.whitespaceByte)
+  return work()
+}
+
+/** An estimate's total: the cost of any picture, then each part in the order it was first added. */
+function totalOf(parts: ReadonlyMap<WorkPart, number>): number {
+  let total = DRAWING_COSTS.picture
+  for (const cost of parts.values()) total += cost
+  return total
 }
 
 /** What drawing `element` once costs, added part by part. */
@@ -182,8 +202,9 @@ function textWork(text: string, fontSize: number, scale: number, pixels: number)
 /** What the fonts and glyphs of the texts `order` draws cost. A font, a family at a size, costs
  * `newFont` the first time a text draws in it. A code point costs each time a text draws it, and more
  * the first time each font draws it, by whether the fonts the web UI serves for the family hold it.
- * Each of these grows with the font's size in pixels. */
-function glyphWork(order: readonly Fields[], scale: number): number {
+ * Each of these grows with the font's size in pixels. Before each draw, `within` answers whether the
+ * estimate with the cost so far is still within its bound, and the walk stops at the first no. */
+function glyphWork(order: readonly Fields[], scale: number, within: (work: number) => boolean): number {
   const fonts = new Map<unknown, Map<number, number>>()
   const drawnGlyphs = new Set<number>()
   let fontCount = 0
@@ -191,6 +212,7 @@ function glyphWork(order: readonly Fields[], scale: number): number {
   for (const element of order) {
     const text = drawnText(element)
     if (text === null) continue
+    if (!within(work)) break
     const sizes = fonts.get(text.family) ?? new Map<number, number>()
     fonts.set(text.family, sizes)
     const known = sizes.get(text.size)

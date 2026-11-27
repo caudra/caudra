@@ -102,6 +102,8 @@ const REFUSALS: Readonly<Record<string, string>> = {
   work: TOO_COMPLEX
 }
 const OPENS = "opens"
+/** The start of the names of the cases that pin where the estimate stops once its total passes the bound. */
+const STOPPED = "estimate_stopped_"
 const NO_FILE: FileBytes = { tokens: 0, whitespace: 0 }
 /** The characters JSON reads as whitespace between its tokens. */
 const JSON_WHITESPACE = new Set([" ", "\t", "\n", "\r"])
@@ -263,9 +265,10 @@ test("the shared limit cases refuse past every limit the gate refuses for", () =
   ])
 })
 
-test("the work threshold's neighbours price either side of it, a pair for each cost", () => {
-  const neighbours = LIMIT_CASES.filter((limitCase) => limitCase.total !== undefined)
-  for (const { name, total, expect: verdict } of neighbours) expect({ name, within: (total ?? 0) <= DRAWING_LIMITS.work }).toEqual({ name, within: verdict === OPENS })
+test("the work threshold's neighbours price either side of it, a pair for each cost, and the cases where the estimate stops are past it", () => {
+  const priced = LIMIT_CASES.filter((limitCase) => limitCase.total !== undefined)
+  const neighbours = priced.filter(({ name }) => !name.startsWith(STOPPED))
+  for (const { name, total, expect: verdict } of priced) expect({ name, within: (total ?? 0) <= DRAWING_LIMITS.work }).toEqual({ name, within: verdict === OPENS })
   expect(neighbours.filter(({ expect: verdict }) => verdict === OPENS)).toHaveLength(neighbours.length / 2)
 })
 
