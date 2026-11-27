@@ -32,7 +32,7 @@ use caudra_providers::{
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
-use caudra_storage::id::{CallId, ItemId, MessageId, OperationId, SessionId, SessionRef};
+use caudra_storage::id::{ItemId, MessageId, OperationId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::media::MediaHash;
 use caudra_storage::permission_state::PermissionRuleRecord;
@@ -4129,7 +4129,7 @@ impl Resumer for TaskRestarter {
         let held = background.hold_restart();
         smol::spawn(async move {
             let _held = held;
-            let call_id = CallId::generate().to_string();
+            let call_id = host.call_ids.fresh();
             let resumed = async {
                 let mut ctx = restart_context(
                     &host,

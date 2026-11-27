@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_providers::{ContentBlock, HistoryItemKind, ProviderEvent, StreamResponse};
@@ -17,37 +18,46 @@ use crate::stored_session::StoredSession;
 pub struct SessionCallIds(Mutex<HashSet<String>>);
 
 impl SessionCallIds {
-    /// The ids `session`'s record went by: every stored output's, and every
-    /// call its conversations and its subagents' hold.
+    /// The ids `session`'s record went by: every stored output's, every call
+    /// and result its conversations hold, every subagent history's, the
+    /// calls each subagent ran under, and every call that ran without a
+    /// change record.
     pub(crate) fn stored(session: &StoredSession) -> Arc<Self> {
-        let subagents = session
-            .subagent_messages()
-            .values()
-            .flat_map(|items| items.iter());
+        let histories = session.subagent_messages();
         let calls = session
             .messages()
             .iter()
-            .chain(subagents)
+            .chain(histories.values().flat_map(|items| items.iter()))
             .filter_map(|item| match &item.kind {
-                HistoryItemKind::ToolCall { call_id, .. } => Some(call_id),
+                HistoryItemKind::ToolCall { call_id, .. }
+                | HistoryItemKind::ToolResult { call_id, .. } => Some(call_id),
                 _ => None,
             });
+        let subagents = session.subagents().iter().flat_map(|subagent| {
+            iter::once(&subagent.tool_use_id)
+                .chain(&subagent.parent_tool_use_id)
+                .chain(&subagent.root_tool_use_id)
+        });
+        let unrecorded = session.meta.unrecorded.iter().map(|gap| &gap.call_id);
         let ids = session
             .tool_outputs()
             .keys()
+            .chain(histories.keys())
+            .chain(subagents)
+            .chain(unrecorded)
             .chain(calls)
             .cloned()
             .collect();
         Arc::new(Self(Mutex::new(ids)))
     }
 
+    /// A fresh id, which the session goes by from then on.
+    pub fn fresh(&self) -> String {
+        mint(&mut self.ids())
+    }
+
     fn take<'a>(&self, taken: impl IntoIterator<Item = &'a str>) {
-        let mut ids = self.ids();
-        for id in taken {
-            if !ids.contains(id) {
-                ids.insert(id.to_owned());
-            }
-        }
+        self.ids().extend(taken.into_iter().map(str::to_owned));
     }
 
     /// `raw` unless it is empty or the session went by it already, else a
@@ -58,14 +68,28 @@ impl SessionCallIds {
             ids.insert(raw.to_owned());
             return raw.to_owned();
         }
-        let minted = CallId::generate().to_string();
+        let minted = mint(&mut ids);
         warn!(provider_id = raw, id = %minted, "tool call id empty or already used; minted a fresh one");
-        ids.insert(minted.clone());
         minted
     }
 
     fn ids(&self) -> MutexGuard<'_, HashSet<String>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> HashSet<String> {
+        self.ids().clone()
+    }
+}
+
+/// A generated id none of `ids` holds, which `ids` holds from then on.
+fn mint(ids: &mut HashSet<String>) -> String {
+    loop {
+        let id = CallId::generate().to_string();
+        if ids.insert(id.clone()) {
+            return id;
+        }
     }
 }
 
@@ -171,6 +195,8 @@ impl CallIds {
 #[cfg(test)]
 mod tests {
     use caudra_providers::{InvalidToolInput, Message, Role};
+    use caudra_storage::id::ItemId;
+    use caudra_storage::sessions::{StoredSubagent, StoredSubagentOutcome, UnrecordedCall};
     use serde_json::json;
     use test_case::test_case;
 
@@ -257,17 +283,72 @@ mod tests {
         Output,
         Conversation,
         Subagent,
+        ResultOfConversation,
+        ResultOfSubagent,
+        SubagentHistory,
+        SubagentTask(TaskId),
+        Unrecorded,
+    }
+
+    /// Which id of a subagent's task the record keeps.
+    enum TaskId {
+        Own,
+        Parent,
+        Root,
     }
 
     fn recorded(record: Record) -> StoredSession {
         let mut session = StoredSession::new(MODEL_SPEC, CWD);
-        let call = History::new(vec![response(&[EARLIER]).message]).into_items();
+        let result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: EARLIER.into(),
+                content: OUTPUT.into(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Default::default()
+        };
+        let (call, result): (Vec<_>, Vec<_>) =
+            History::new(vec![response(&[EARLIER]).message, result])
+                .into_items()
+                .into_iter()
+                .partition(|item| matches!(item.kind, HistoryItemKind::ToolCall { .. }));
         match record {
             Record::Output => {
                 session.insert_tool_output(EARLIER.into(), ToolOutput::Plain(OUTPUT.into()));
             }
             Record::Conversation => call.into_iter().for_each(|item| session.push_message(item)),
             Record::Subagent => session.set_subagent_history(TASK.into(), call, None),
+            Record::ResultOfConversation => {
+                result
+                    .into_iter()
+                    .for_each(|item| session.push_message(item));
+            }
+            Record::ResultOfSubagent => session.set_subagent_history(TASK.into(), result, None),
+            Record::SubagentHistory => {
+                session.set_subagent_history(EARLIER.into(), Vec::new(), None)
+            }
+            Record::SubagentTask(id) => session.set_subagents(vec![StoredSubagent {
+                tool_use_id: if matches!(id, TaskId::Own) {
+                    EARLIER
+                } else {
+                    TASK
+                }
+                .into(),
+                parent_tool_use_id: matches!(id, TaskId::Parent).then(|| EARLIER.into()),
+                root_tool_use_id: matches!(id, TaskId::Root).then(|| EARLIER.into()),
+                name: TASK.into(),
+                model: None,
+                thinking: None,
+                fast: false,
+                outcome: StoredSubagentOutcome::Unknown,
+            }]),
+            Record::Unrecorded => session.meta.push_unrecorded(UnrecordedCall {
+                at: ItemId::generate(),
+                call_id: EARLIER.into(),
+                reason: OUTPUT.into(),
+            }),
         }
         session
     }
@@ -311,10 +392,25 @@ mod tests {
     #[test_case(Record::Output ; "a_stored_output")]
     #[test_case(Record::Conversation ; "a_call_of_its_conversation")]
     #[test_case(Record::Subagent ; "a_call_of_a_subagent")]
+    #[test_case(Record::ResultOfConversation ; "a_result_of_its_conversation")]
+    #[test_case(Record::ResultOfSubagent ; "a_result_of_a_subagent")]
+    #[test_case(Record::SubagentHistory ; "a_subagent_history")]
+    #[test_case(Record::SubagentTask(TaskId::Own) ; "a_subagents_task")]
+    #[test_case(Record::SubagentTask(TaskId::Parent) ; "the_call_a_subagent_ran_under")]
+    #[test_case(Record::SubagentTask(TaskId::Root) ; "the_root_call_of_a_subagent")]
+    #[test_case(Record::Unrecorded ; "a_call_without_a_change_record")]
     fn an_id_the_stored_session_went_by_is_replaced(record: Record) {
         let session = SessionCallIds::stored(&recorded(record));
         let (_, response) = stream(&mut CallIds::new([], &session), &[EARLIER]);
         assert_ne!(call_ids(&response), [EARLIER]);
+    }
+
+    #[test]
+    fn an_id_the_session_minted_is_replaced() {
+        let session = Arc::<SessionCallIds>::default();
+        let minted = session.fresh();
+        let (_, response) = stream(&mut CallIds::new([], &session), &[&minted]);
+        assert_ne!(call_ids(&response), [minted.as_str()]);
     }
 
     #[test]

@@ -9914,25 +9914,42 @@ mod tests {
                 .collect();
             let distinct: HashSet<_> = calls.iter().collect();
             assert_eq!(distinct.len(), calls.len(), "{SHARED_ID}: {calls:?}");
-            let mut seen: Vec<_> = conversations
+            let made: HashMap<_, _> = conversations[0]
                 .iter()
-                .map(|conversation| books_seen(&stored, conversation))
+                .filter_map(|item| match &item.kind {
+                    HistoryItemKind::ToolCall { call_id, input, .. } => {
+                        let prompt = input["prompt"].as_str()?;
+                        let book = TASK_PROMPTS.iter().position(|asked| *asked == prompt)?;
+                        Some((call_id.as_str(), vec![TASK_BOOKS[book].to_owned()]))
+                    }
+                    _ => None,
+                })
                 .collect();
-            seen.sort();
-            let mut made: Vec<_> = TASK_BOOKS[..tasks]
+            let seen: HashMap<_, _> = stored
+                .subagents()
                 .iter()
-                .map(|book| vec![(*book).to_owned()])
+                .map(|task| {
+                    let conversation = &stored.subagent_messages()[&task.tool_use_id];
+                    (
+                        task.parent_tool_use_id.as_deref().unwrap(),
+                        books_seen(&stored, conversation),
+                    )
+                })
                 .collect();
-            made.push(Vec::new());
-            made.sort();
+            assert_eq!(made.len(), tasks);
             assert_eq!(seen, made, "{OUTPUT_OF_ANOTHER_CALL}");
+            assert_eq!(books_seen(&stored, &conversations[0]), Vec::<String>::new());
         });
     }
 
-    fn task_left_open(store: &mut SessionStore) {
+    fn task_left_open_with_its_output(store: &mut SessionStore) {
+        task_left_open(store);
         store
             .session
             .insert_tool_output(FIRST_CALL.into(), ToolOutput::Plain(ANSWER.into()));
+    }
+
+    fn task_left_open(store: &mut SessionStore) {
         store.session.set_subagents(vec![StoredSubagent {
             tool_use_id: OPEN_TASK.into(),
             parent_tool_use_id: Some(FIRST_CALL.into()),
@@ -9947,11 +9964,12 @@ mod tests {
 
     /// The record holds a task whose outcome its call never settled, and the provider names a
     /// new task call as that call went by. The new call settles its own task's outcome alone.
-    #[test]
-    fn a_task_calls_end_settles_its_own_task_alone() {
+    #[test_case(task_left_open ; "its_call_stored_no_output")]
+    #[test_case(task_left_open_with_its_output ; "its_call_stored_an_output")]
+    fn a_task_calls_end_settles_its_own_task_alone(seed: fn(&mut SessionStore)) {
         smol::block_on(async {
             let session = TestSession {
-                seed_store: Some(task_left_open),
+                seed_store: Some(seed),
                 ..TestSession::new(false)
             };
             crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
@@ -10026,6 +10044,110 @@ mod tests {
                 sheet_reminders(&session).last(),
                 Some(&vec![vec![EDITED_COST.to_owned(), EDITED_TOTAL.to_owned()]])
             );
+        });
+    }
+
+    const ECHO_PROMPT: &str = "Call the tool by the id the task went by.";
+
+    const ECHO_TOOL: &str = "echo";
+
+    const NO_RESTART_ADMITTED: &str = "the cut-off task's restart was never admitted";
+
+    const RESTART_UNFINISHED: &str = "the cut-off task's restart never finished";
+
+    const MINTED_ID_KEPT: &str = "a call named as an id the session minted kept that id";
+
+    /// Has the main conversation's provider name a call `id`.
+    async fn echo(session: &TestSession, handle: &InteractiveHandle, id: &str) {
+        let call = ContentBlock::tool_use(id, ECHO_TOOL, serde_json::json!({}));
+        route(
+            session,
+            ECHO_PROMPT,
+            vec![calling(vec![call]), text_answer()],
+        );
+        handle.queue.prompt(prompt(ECHO_PROMPT)).unwrap();
+        wait_for_turn(&handle.event_rx).await;
+    }
+
+    /// The ids the main conversation's record keeps for its calls of [`ECHO_TOOL`].
+    fn echoed(session: &TestSession) -> Vec<String> {
+        let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+        stored
+            .messages()
+            .iter()
+            .filter_map(|item| match &item.kind {
+                HistoryItemKind::ToolCall { call_id, name, .. } if name == ECHO_TOOL => {
+                    Some(call_id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A user's message continues a failed task under an id the session mints, which the main
+    /// conversation's provider then names a call. The call goes by another id.
+    #[test]
+    fn a_call_named_as_a_continuation_went_by_gets_a_fresh_id() {
+        smol::block_on(async {
+            let mut session = TestSession::new(false);
+            session.tab.task_host = true;
+            let handle = session.spawn_session(None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let failed = failed_background_child(tasks, FAILED_TASK_ID).await;
+            let receipt = request_guide(&handle, &failed.task_id, false)
+                .try_recv()
+                .expect(GUIDE_NOT_ANSWERED_AT_ONCE)
+                .unwrap();
+            let TaskGuideState::Continuing { call_id, outcome } = receipt.state else {
+                panic!("expected a continuation, got {:?}", receipt.state);
+            };
+            outcome.recv().await.unwrap().unwrap();
+            within(MINTED_ID_KEPT, echo(&session, &handle, &call_id)).await;
+            tasks.stop().await.unwrap();
+            shutdown_interactive(handle).await;
+
+            let echoed = echoed(&session);
+            assert_eq!(echoed.len(), 1);
+            assert_ne!(echoed[0], call_id, "{MINTED_ID_KEPT}");
+        });
+    }
+
+    /// A reopened session restarts a cut-off task under an id it mints, which the main
+    /// conversation's provider then names a call. The call goes by another id.
+    #[test]
+    fn a_call_named_as_a_restart_went_by_gets_a_fresh_id() {
+        smol::block_on(async {
+            let session = resumable_cut_off_task();
+            let handle = session.spawn_session(None, true).await;
+            within(NO_RESTART_ADMITTED, loop_rested(&handle)).await;
+            handle.restored.resume().unwrap();
+            let restart = within(NO_RESTART_ADMITTED, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::TaskAdmitted(card) = envelope.event
+                        && card.task_id == CUT_OFF_TASK
+                    {
+                        return card.call_id;
+                    }
+                }
+            })
+            .await;
+            let background = handle.background.as_ref().unwrap();
+            within(RESTART_UNFINISHED, async {
+                while background.work().active {
+                    smol::future::yield_now().await;
+                }
+            })
+            .await;
+            within(RESTART_UNFINISHED, loop_rested(&handle)).await;
+            while handle.event_rx.try_recv().is_ok() {}
+            within(MINTED_ID_KEPT, echo(&session, &handle, &restart)).await;
+            background.stop().await.unwrap();
+            shutdown_interactive(handle).await;
+
+            let echoed = echoed(&session);
+            assert_eq!(echoed.len(), 1);
+            assert_ne!(echoed[0], restart, "{MINTED_ID_KEPT}");
         });
     }
 
