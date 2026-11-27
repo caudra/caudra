@@ -63,7 +63,7 @@ const INCOMING: GitGraph = {
   upstream: { name: "origin/main", tip: TIP, ahead: 0, behind: 1, merge_base: C3 },
 }
 const COMMAND_OUTPUT = { stdout: "", stderr: "", truncated: false }
-const CHANGED: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false }
+const CHANGED: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false, operation: null }
 const VIEWPORT_PX = 600
 const STORED_SPLIT = `react-resizable-panels:${GRAPH_SPLIT}-horizontal`
 const SAVED_COMMITS_SIZE = 70

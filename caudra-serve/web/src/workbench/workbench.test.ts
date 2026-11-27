@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test"
 import { z } from "zod"
 import { sourceUrl } from "@/media/source"
 import { workbenchBinarySource } from "./binary-source"
-import { workbenchClient, WorkbenchError } from "@/workbench/client"
+import { MERGE_CONFLICTS, workbenchClient, WorkbenchError } from "@/workbench/client"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, compareSchema, conflictSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   mergeabilitySchema, originsSchema, quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
@@ -17,13 +17,13 @@ const REFUSAL = "The file changed since it was read; reload it before saving"
 const fixtureSchema = z.strictObject({
   tree: treeSchema, caudra: caudraMountsSchema, hash: hashSchema, quick: quickOpenSchema, status: statusSchema,
   graph: graphSchema, origins: originsSchema, refs: refsSchema, commit: commitDetailSchema, range: rangeSchema, stashes: stashesSchema,
-  diff: diffSchema, binaryDiff: diffSchema, command: commandSchema, undo: undoCommitSchema, error: errorSchema, events: z.array(eventSchema),
+  diff: diffSchema, binaryDiff: diffSchema, command: commandSchema, undo: undoCommitSchema, error: errorSchema, mergeConflicts: errorSchema, events: z.array(eventSchema),
 })
 
 describe("workbench wire contracts", () => {
   test("repository remote is nullable and absent on older nodes", () => {
     const status = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
-    expect(statusSchema.parse(status)).toEqual(status)
+    expect(statusSchema.parse(status)).toEqual({ ...status, operation: null })
     expect(statusSchema.parse({ ...status, remote: null }).remote).toBeNull()
     const remote = { host: "forge.example.test", path: "team/project" }
     expect(statusSchema.parse({ ...status, remote }).remote).toEqual(remote)
@@ -170,6 +170,23 @@ describe("workbench client", () => {
     expect(await source.read!("old", 4, 2, new AbortController().signal)).toEqual(new Uint8Array([1, 2]))
     expect(requests).toEqual([{ path: "/api/n/self/worktrees/id/git/blob?path=b.png&from=a.png&target=commit&revision=HEAD&side=old", range: "bytes=4-5" }])
     expect(sourceUrl(source.media!("old"))).toBe("/api/n/self/worktrees/id/git/blob?path=b.png&target=commit&side=old&from=a.png&revision=HEAD")
+  })
+
+  test("merges and aborts by posting their requests, and a merge that stopped on conflicts says so", async () => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const sent: { path: string; body: unknown }[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (path, init) => {
+      sent.push({ path, body: JSON.parse(String(init?.body)) })
+      return path.endsWith("git/merge") ? Response.json(golden.mergeConflicts, { status: 409 }) : Response.json(golden.command)
+    } })
+    const request = { revision: "b2", name: "feature", expected_head: "a1", strategy: "no_fast_forward" } as const
+
+    const refused = await client.merge(request).catch((error: unknown) => error)
+    await client.abort()
+
+    expect(refused).toBeInstanceOf(WorkbenchError)
+    expect(refused).toMatchObject({ status: 409, message: golden.mergeConflicts.error, reason: MERGE_CONFLICTS })
+    expect(sent).toEqual([{ path: "/api/n/self/worktrees/id/git/merge", body: request }, { path: "/api/n/self/worktrees/id/git/abort", body: {} }])
   })
 
   test("does not treat an HTTP refusal as a successful empty mutation", async () => {

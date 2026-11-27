@@ -6,10 +6,13 @@ import type { CompareSide, TabId, WorktreeTab } from "@/center/model"
 import { NearRoot } from "#web/chat/near"
 import { PageHeld } from "#web/diff/anchor"
 import { Button } from "#web/components/ui/button"
+import { usePanel } from "#web/router"
 import { useApp } from "@/store"
+import { MERGE_CONFLICTS, WorkbenchError } from "@/workbench/client"
 import { compareLabel, comparesHistory, sideName } from "@/workbench/compare"
 import { SHORT_HASH } from "@/workbench/model"
-import type { Comparison, DiffQuery, ResolvedSide } from "@/workbench/schema"
+import type { Comparison, DiffQuery, Mergeability, MergeStrategy, ResolvedSide } from "@/workbench/schema"
+import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { HostedTab } from "../../hosted-tab"
 import { useOpenInTab } from "../../open"
@@ -20,10 +23,11 @@ import { CommitSummary } from "../commit-facts"
 import { PageHold } from "../commit-tab/hold"
 import { paint } from "../graph/lanes"
 import { shownNote } from "../graph/row"
-import { Action } from "../parts"
+import { Action, GitOutputPanel } from "../parts"
 import { useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { CommitToCheck, MergeBanner } from "./banner"
+import { MergeActions, mergeDialog, mergePlan, type MergeInto } from "./merge"
 import { useComparison } from "./use-compare"
 
 export const SINCE_MERGE_BASE = "Since merge base"
@@ -38,6 +42,7 @@ const PICKS = {
   head: { title: "Compare", description: "Pick what to compare with the base." },
 } as const
 const FROM = [{ label: SINCE_MERGE_BASE, direct: false }, { label: DIRECT, direct: true }] as const
+const CONFLICT = 409
 
 type CompareTab = Extract<WorktreeTab, { kind: "compare" }>
 type CompareTabProps = { id: TabId; tab: CompareTab }
@@ -70,6 +75,7 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
   const { client, workbench, worktree } = hosted
   const worktreeRef = worktreeRefOf(worktree)
   const openInTab = useOpenInTab(id)
+  const { setPanel } = usePanel()
   const replace = useApp(state => state.replaceCenterTab)
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
@@ -82,6 +88,7 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
   const comparison = loaded.kind === "ready" ? loaded.value : null
   const apart = comparison && divergence(comparison)
   const [picking, setPicking] = useState<Role | null>(null)
+  const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const [section, setSection] = useState<Section>("files")
   const shownSection = history ? section : "files"
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
@@ -106,6 +113,30 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
   }
   const preview = (into: ResolvedSide, merged: ResolvedSide) => (file: { path: string; from?: string }) =>
     openInTab.mergePreview(worktreeRef, { path: file.path, ...file.from ? { from: file.from } : {}, base: into.id, head: merged.id, baseLabel: into.name, headLabel: merged.name })
+  /** Shows Changes, with the first file the merge left conflicted in the merge editor. */
+  const resolve = async () => {
+    const conflicted = (await client.status().catch(() => null))?.conflicts[0]
+    setPanel("changes")
+    if (conflicted) openInTab.merge(worktreeRef, conflicted.path)
+  }
+  const merge = (plan: MergeInto, strategy: MergeStrategy) => setDialog({
+    ...mergeDialog(plan, strategy),
+    run: async () => {
+      let stopped = false
+      const merged = await git.run(`Merge ${plan.from.name} into ${plan.into.branch}`, () =>
+        client.merge({ revision: plan.from.id, name: plan.from.name, expected_head: plan.into.id, strategy }).catch((error: unknown) => {
+          stopped = error instanceof WorkbenchError && error.status === CONFLICT && error.reason === MERGE_CONFLICTS
+          throw error
+        }))
+      if (merged) setRefreshed(count => count + 1)
+      if (stopped) await resolve()
+    },
+  })
+  const mergeActions = (base: ResolvedSide, head: ResolvedSide) => ({ state }: { state: Mergeability["state"] }) => {
+    const plan = refs && mergePlan(refs.current, base, head, state)
+    return plan && <MergeActions plan={plan} busy={!!git.running} merge={merge}
+      switchTo={branch => { void git.run(`Switch to ${branch}`, () => client.switchBranch(branch)) }} />
+  }
 
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col">
     <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b px-2 py-1">
@@ -122,7 +153,7 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
       <Action label={REFRESH} onClick={() => setRefreshed(count => count + 1)}><RefreshCwIcon /></Action>
     </div>
     {loaded.kind === "error" && <p role="alert" className="wb-error">{loaded.error}</p>}
-    {history && comparison?.base && comparison.head && <MergeBanner client={client} base={comparison.base} head={comparison.head} reread={refreshed} preview={preview(comparison.base, comparison.head)} />}
+    {history && comparison?.base && comparison.head && <MergeBanner client={client} base={comparison.base} head={comparison.head} reread={refreshed} preview={preview(comparison.base, comparison.head)} actions={mergeActions(comparison.base, comparison.head)} />}
     {tab.base.rev !== undefined && tab.head.rev === undefined && tab.base.path === undefined && tab.head.path === undefined && <CommitToCheck />}
     {comparison && history && <div role="tablist" aria-label="Comparison" className="flex shrink-0 items-center gap-1 border-b px-2 py-1 text-xs">
       <SectionTab selected={shownSection === "commits"} select={() => setSection("commits")}>Commits ({(comparison.ahead ?? comparison.commits.length).toLocaleString()})</SectionTab>
@@ -142,7 +173,9 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
           {comparison.truncated && <p role="note" className="px-3 py-2 text-xs text-muted-foreground">{shownNote(comparison)}</p>}
         </>)}
     </div>
+    <GitOutputPanel git={git} />
     {picking && <RevisionPicker {...PICKS[picking]} refs={refs} working close={() => setPicking(null)} choose={rev => pick(picking, rev)} />}
+    {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
   </div>
 }
 

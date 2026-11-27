@@ -16,7 +16,7 @@ use tracing::debug;
 
 use crate::fs::tree::GitMark;
 use crate::scm::repo::{
-    Commit, RefTarget, Refs, Repo, ScmError, configured_globally, split_remote_branch,
+    Commit, Operation, RefTarget, Refs, Repo, ScmError, configured_globally, split_remote_branch,
     valid_branch_name, valid_tag_name,
 };
 
@@ -45,6 +45,10 @@ const MAX_SUBJECT_CHARS: usize = 200;
 const MAX_REMOTE_NAME: usize = 64;
 const REMOTE_NAME_PUNCTUATION: &[u8] = b"._-";
 const MAX_URL: usize = 2048;
+const MAX_MERGE_NAME: usize = 256;
+const SHORT_ID: usize = 7;
+/// What `git merge` exits with when it stopped on conflicts.
+const MERGE_STOPPED: i32 = 1;
 /// Variables that would point git at another repository than the one asked.
 const FOREIGN_REPOSITORY: [&str; 4] = [
     "GIT_DIR",
@@ -92,6 +96,13 @@ pub const UNMIRRORED: &str = "mirrors no branch of its remote, so it cannot be d
 pub const INVALID_URL: &str = "That repository address cannot be used";
 pub const REMOTE_TAKEN: &str = "points to another repository already";
 pub const NOTHING_TO_PUSH: &str = "The repository has no commit yet, so nothing was pushed";
+pub const STALE_HEAD: &str = "HEAD moved since this merge was prepared; refresh and try again";
+pub const IN_PROGRESS: &str = "in progress; finish or abort it first";
+pub const NOTHING_IN_PROGRESS: &str = "No merge, cherry-pick, revert or rebase is in progress";
+pub const INVALID_MERGE_NAME: &str =
+    "Name what is merged in at most 256 bytes, without control characters";
+pub const MERGE_CONFLICTS: &str =
+    "The merge stopped on conflicts; resolve them in Merge Changes, then commit";
 
 #[derive(Debug, Error)]
 pub enum OpsError {
@@ -165,6 +176,17 @@ pub enum OpsError {
     InvalidUrl,
     #[error("The remote \"{0}\" {REMOTE_TAKEN}")]
     RemoteTaken(String),
+    #[error("{STALE_HEAD}")]
+    StaleHead,
+    #[error("A {} is {IN_PROGRESS}", .0.command())]
+    InProgress(Operation),
+    #[error("{NOTHING_IN_PROGRESS}")]
+    NothingInProgress,
+    #[error("{INVALID_MERGE_NAME}")]
+    InvalidMergeName,
+    /// The merge stopped with conflicted paths left in the index.
+    #[error("{MERGE_CONFLICTS}")]
+    MergeConflicts,
     /// The runner could not run git to the end.
     #[error("{0}")]
     Run(String),
@@ -209,7 +231,8 @@ impl OpsError {
             | Self::InvalidRefspec
             | Self::InvalidRemote
             | Self::Unmirrored(_)
-            | Self::InvalidUrl => Refusal::Invalid,
+            | Self::InvalidUrl
+            | Self::InvalidMergeName => Refusal::Invalid,
             Self::NoSuchRemote(_)
             | Self::NoSuchBranch(_)
             | Self::NoSuchStash(_)
@@ -231,7 +254,11 @@ impl OpsError {
             | Self::NotShallow
             | Self::StashChanged
             | Self::Uncommitted(_)
-            | Self::RemoteTaken(_) => Refusal::Conflict,
+            | Self::RemoteTaken(_)
+            | Self::StaleHead
+            | Self::InProgress(_)
+            | Self::NothingInProgress
+            | Self::MergeConflicts => Refusal::Conflict,
             Self::Run(_) | Self::Failed { .. } | Self::Scm(_) => Refusal::Failed,
         }
     }
@@ -405,6 +432,43 @@ pub struct StashEntryRequest {
     /// The stash commit the entry was listed with. When it no longer sits at
     /// `index`, the stash changed since and nothing is done.
     pub id: Option<String>,
+}
+
+/// How a merge records what it brings in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStrategy {
+    /// Fast-forwards when it can, else makes a merge commit.
+    #[default]
+    Merge,
+    NoFastForward,
+    FastForwardOnly,
+    /// Stages the changes as one and commits nothing.
+    Squash,
+}
+
+impl MergeStrategy {
+    const fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::Merge => None,
+            Self::NoFastForward => Some("--no-ff"),
+            Self::FastForwardOnly => Some("--ff-only"),
+            Self::Squash => Some("--squash"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct MergeRequest {
+    /// The commit to merge into the checked-out branch.
+    pub revision: String,
+    /// What the commit goes by, such as a branch name, for the merge message.
+    pub name: Option<String>,
+    /// The commit `HEAD` was at when the merge was asked for. When it moved
+    /// since, nothing is done.
+    pub expected_head: String,
+    #[serde(default)]
+    pub strategy: MergeStrategy,
 }
 
 #[derive(Clone, Copy)]
@@ -1037,6 +1101,72 @@ pub fn cherry_pick(
     git(repo, runner, &args(&["cherry-pick", &id]))
 }
 
+/// Merges a commit into the checked-out branch, unless `HEAD` moved since
+/// the request was made or another operation is under way. A merge that
+/// stops on conflicts leaves them in the index to resolve.
+pub fn merge(
+    repo: &Repo,
+    runner: &dyn Runner,
+    request: MergeRequest,
+) -> Result<GitOutput, OpsError> {
+    checked_id(&request.revision)?;
+    checked_id(&request.expected_head)?;
+    let name = merge_name(request.name)?;
+    if let Some(operation) = repo.operation()? {
+        return Err(OpsError::InProgress(operation));
+    }
+    let current = current_branch(repo)?;
+    let expected = request.expected_head.to_ascii_lowercase();
+    if !repo
+        .head_commit()?
+        .is_some_and(|head| head.id.starts_with(&expected))
+    {
+        return Err(OpsError::StaleHead);
+    }
+    let revision = repo.commit(&request.revision)?.id;
+    let merged = name.unwrap_or_else(|| revision[..SHORT_ID].to_owned());
+    let mut command = args(&["merge", "--no-edit"]);
+    command.extend(request.strategy.flag().map(str::to_owned));
+    command.extend([
+        "-m".to_owned(),
+        format!("Merge {merged} into {current}"),
+        "--".to_owned(),
+        revision,
+    ]);
+    match git(repo, runner, &command) {
+        Err(OpsError::Failed { status, .. })
+            if status.code() == Some(MERGE_STOPPED) && conflicted(repo)? =>
+        {
+            Err(OpsError::MergeConflicts)
+        }
+        result => result,
+    }
+}
+
+fn merge_name(name: Option<String>) -> Result<Option<String>, OpsError> {
+    match name {
+        Some(name) if name.len() > MAX_MERGE_NAME || name.chars().any(char::is_control) => {
+            Err(OpsError::InvalidMergeName)
+        }
+        Some(name) if name.trim().is_empty() => Ok(None),
+        name => Ok(name),
+    }
+}
+
+fn conflicted(repo: &Repo) -> Result<bool, OpsError> {
+    Ok(repo
+        .status()?
+        .iter()
+        .any(|change| change.mark == GitMark::Conflicted))
+}
+
+/// Aborts the merge, cherry-pick, revert or rebase under way, which puts
+/// back the branch and files it started from.
+pub fn abort(repo: &Repo, runner: &dyn Runner) -> Result<GitOutput, OpsError> {
+    let operation = repo.operation()?.ok_or(OpsError::NothingInProgress)?;
+    git(repo, runner, &args(&[operation.command(), "--abort"]))
+}
+
 pub fn stash(
     repo: &Repo,
     runner: &dyn Runner,
@@ -1113,6 +1243,8 @@ mod tests {
     const MAIN: &str = "main";
     const MERGED: &str = "merged";
     const ORIGIN_MAIN: &str = "origin/main";
+    const ZEROS: &str = "0000000000000000000000000000000000000000";
+    const OTHER_FILE: &str = "other.txt";
 
     /// Runs git as asked, without bounds, and keeps what it was asked to run.
     #[derive(Default)]
@@ -1202,6 +1334,79 @@ mod tests {
         }
     }
 
+    fn merging(revision: &str, expected_head: &str, name: Option<&str>) -> MergeRequest {
+        MergeRequest {
+            revision: revision.to_owned(),
+            name: name.map(str::to_owned),
+            expected_head: expected_head.to_owned(),
+            strategy: MergeStrategy::Merge,
+        }
+    }
+
+    /// Runs git where it is meant to stop, such as on a conflict.
+    fn run_git_stopping(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "git {args:?} went through");
+    }
+
+    /// Where `main` went after `topic` left it.
+    #[derive(Clone, Copy)]
+    enum Main {
+        Behind,
+        Diverged,
+        Conflicting,
+    }
+
+    /// A repository whose `topic` changed [`FILE`] after the first commit,
+    /// with `main` checked out, and the tip of `topic`.
+    fn topic(main: Main) -> (TempDir, Repo, String) {
+        let (tmp, repo) = repository();
+        let root = tmp.path();
+        run_git(root, &["switch", "-qc", BRANCH]);
+        fs::write(root.join(FILE), SECOND).unwrap();
+        run_git(root, &["commit", "-qam", SECOND]);
+        let tip = run_git(root, &["rev-parse", "HEAD"]);
+        run_git(root, &["switch", "-q", MAIN]);
+        let changed = match main {
+            Main::Behind => return (tmp, repo, tip),
+            Main::Diverged => OTHER_FILE,
+            Main::Conflicting => FILE,
+        };
+        fs::write(root.join(changed), TAG).unwrap();
+        run_git(root, &["add", changed]);
+        run_git(root, &["commit", "-qm", TAG]);
+        (tmp, repo, tip)
+    }
+
+    fn merge_topic(
+        repo: &Repo,
+        runner: &dyn Runner,
+        tip: &str,
+        strategy: MergeStrategy,
+    ) -> Result<GitOutput, OpsError> {
+        let head = run_git(repo.workdir(), &["rev-parse", "HEAD"]);
+        let request = MergeRequest {
+            strategy,
+            ..merging(tip, &head, Some(BRANCH))
+        };
+        merge(repo, runner, request)
+    }
+
+    /// What a merge did to the checked-out branch.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Merged {
+        FastForwarded,
+        MergeCommit,
+        Staged,
+        Refused,
+    }
+
     fn branch_from(from: &str) -> BranchRequest {
         BranchRequest {
             name: BRANCH.to_owned(),
@@ -1261,6 +1466,12 @@ mod tests {
     #[test_case(|repo, git| fetch(repo, git, FetchRequest { deepen: NonZeroU32::new(1), unshallow: true, ..FetchRequest::default() }), Refusal::Invalid ; "deepen_exclusive")]
     #[test_case(|repo, git| fetch(repo, git, FetchRequest { unshallow: true, ..FetchRequest::default() }), Refusal::Conflict ; "unshallow_complete")]
     #[test_case(|repo, git| fetch(repo, git, FetchRequest { deepen: NonZeroU32::new(1), ..FetchRequest::default() }), Refusal::Conflict ; "deepen_complete")]
+    #[test_case(|repo, git| merge(repo, git, merging("-n", ZEROS, None)), Refusal::Invalid ; "merge_option")]
+    #[test_case(|repo, git| merge(repo, git, merging(ZEROS, "HEAD", None)), Refusal::Invalid ; "merge_symbolic_head")]
+    #[test_case(|repo, git| merge(repo, git, merging(ZEROS, ZEROS, Some("a\nb"))), Refusal::Invalid ; "merge_name_control")]
+    #[test_case(|repo, git| merge(repo, git, merging(ZEROS, ZEROS, Some(&"a".repeat(MAX_MERGE_NAME + 1)))), Refusal::Invalid ; "merge_name_long")]
+    #[test_case(|repo, git| merge(repo, git, merging(ZEROS, ZEROS, None)), Refusal::Conflict ; "merge_stale_head")]
+    #[test_case(abort, Refusal::Conflict ; "abort_nothing_in_progress")]
     fn refusals_never_run_git(
         operation: fn(&Repo, &dyn Runner) -> Result<GitOutput, OpsError>,
         refusal: Refusal,
@@ -1939,5 +2150,124 @@ mod tests {
                 assert_eq!(repo.current_branch().unwrap().as_deref(), Some(BRANCH));
             }
         }
+    }
+
+    #[test_case(Main::Behind, MergeStrategy::Merge, Merged::FastForwarded ; "merge_fast_forwards")]
+    #[test_case(Main::Behind, MergeStrategy::NoFastForward, Merged::MergeCommit ; "no_fast_forward_commits_a_fast_forward")]
+    #[test_case(Main::Behind, MergeStrategy::FastForwardOnly, Merged::FastForwarded ; "fast_forward_only")]
+    #[test_case(Main::Behind, MergeStrategy::Squash, Merged::Staged ; "squash_of_a_fast_forward")]
+    #[test_case(Main::Diverged, MergeStrategy::Merge, Merged::MergeCommit ; "merge_of_diverged")]
+    #[test_case(Main::Diverged, MergeStrategy::NoFastForward, Merged::MergeCommit ; "no_fast_forward_of_diverged")]
+    #[test_case(Main::Diverged, MergeStrategy::FastForwardOnly, Merged::Refused ; "fast_forward_only_of_diverged")]
+    #[test_case(Main::Diverged, MergeStrategy::Squash, Merged::Staged ; "squash_of_diverged")]
+    fn each_merge_strategy_records_the_merge_its_own_way(
+        main: Main,
+        strategy: MergeStrategy,
+        expected: Merged,
+    ) {
+        let (tmp, repo, tip) = topic(main);
+        let root = tmp.path();
+        let before = run_git(root, &["rev-parse", "HEAD"]);
+        let runner = Recording::default();
+
+        let merged = merge_topic(&repo, &runner, &tip, strategy);
+
+        let mut command = vec!["merge", "--no-edit"];
+        command.extend(strategy.flag());
+        command.extend(["-m", "Merge topic into main", "--", &tip]);
+        assert_eq!(runner.ran.borrow()[0].args, command);
+        let head = run_git(root, &["rev-parse", "HEAD"]);
+        let outcome = match merged {
+            Err(error) => {
+                assert_eq!(error.refusal(), Refusal::Failed, "{error}");
+                assert_eq!(head, before);
+                Merged::Refused
+            }
+            Ok(_) if head == tip => Merged::FastForwarded,
+            Ok(_) if head == before => {
+                assert_eq!(run_git(root, &["diff", "--cached", "--name-only"]), FILE);
+                Merged::Staged
+            }
+            Ok(_) => {
+                assert_eq!(
+                    run_git(root, &["log", "-1", "--format=%P%n%s"]),
+                    format!("{before} {tip}\nMerge topic into main")
+                );
+                Merged::MergeCommit
+            }
+        };
+        assert_eq!(outcome, expected);
+        assert_eq!(repo.operation().unwrap(), None);
+    }
+
+    #[test_case(MergeStrategy::Merge, Some(Operation::Merge) ; "merge")]
+    #[test_case(MergeStrategy::Squash, None ; "squash")]
+    fn a_merge_that_stops_on_conflicts_leaves_them_in_the_index(
+        strategy: MergeStrategy,
+        operation: Option<Operation>,
+    ) {
+        let (tmp, repo, tip) = topic(Main::Conflicting);
+
+        let error = merge_topic(&repo, &Recording::default(), &tip, strategy).unwrap_err();
+
+        assert!(matches!(error, OpsError::MergeConflicts), "{error}");
+        assert_eq!(error.refusal(), Refusal::Conflict);
+        assert_eq!(repo.operation().unwrap(), operation);
+        assert_eq!(
+            run_git(tmp.path(), &["diff", "--name-only", "--diff-filter=U"]),
+            FILE
+        );
+    }
+
+    #[test]
+    fn a_merge_waits_for_the_operation_under_way() {
+        let (tmp, repo, tip) = topic(Main::Conflicting);
+        run_git_stopping(tmp.path(), &["merge", BRANCH]);
+        let runner = Recording::default();
+
+        let error = merge_topic(&repo, &runner, &tip, MergeStrategy::Merge).unwrap_err();
+
+        assert!(
+            matches!(error, OpsError::InProgress(Operation::Merge)),
+            "{error}"
+        );
+        assert_eq!(error.to_string(), format!("A merge is {IN_PROGRESS}"));
+        assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+    }
+
+    #[test]
+    fn a_detached_head_takes_no_merge() {
+        let (tmp, repo, tip) = topic(Main::Diverged);
+        run_git(tmp.path(), &["switch", "-q", "--detach"]);
+        let runner = Recording::default();
+
+        let error = merge_topic(&repo, &runner, &tip, MergeStrategy::Merge).unwrap_err();
+
+        assert!(matches!(error, OpsError::Detached), "{error}");
+        assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+    }
+
+    #[test_case(Operation::Merge, &["merge", BRANCH] ; "merge")]
+    #[test_case(Operation::CherryPick, &["cherry-pick", BRANCH] ; "cherry_pick")]
+    #[test_case(Operation::Revert, &["revert", "--no-edit", "HEAD~1"] ; "revert")]
+    #[test_case(Operation::Rebase, &["rebase", BRANCH] ; "rebase")]
+    fn aborting_puts_back_what_the_operation_started_from(operation: Operation, stopping: &[&str]) {
+        let (tmp, repo, _) = topic(Main::Conflicting);
+        let root = tmp.path();
+        let before = run_git(root, &["rev-parse", "HEAD"]);
+        run_git_stopping(root, stopping);
+        assert_eq!(repo.operation().unwrap(), Some(operation));
+        let runner = Recording::default();
+
+        abort(&repo, &runner).unwrap();
+
+        assert_eq!(
+            runner.ran.borrow()[0].args,
+            [operation.command(), "--abort"]
+        );
+        assert_eq!(repo.operation().unwrap(), None);
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some(MAIN));
+        assert_eq!(run_git(root, &["rev-parse", "HEAD"]), before);
+        assert_eq!(run_git(root, &["status", "--porcelain"]), "");
     }
 }

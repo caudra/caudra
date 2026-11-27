@@ -11,13 +11,15 @@ import { randomId } from "@/lib/random-id"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { WORKING_TREE } from "@/workbench/compare"
-import { compareSchema, mergeabilitySchema, type Comparison, type CompareQuery, type DiffQuery, type GitRefs, type Mergeability } from "@/workbench/schema"
+import { MERGE_CONFLICTS, WorkbenchError } from "@/workbench/client"
+import { compareSchema, mergeabilitySchema, type Comparison, type CompareQuery, type DiffQuery, type GitRefs, type GitStatus, type Mergeability, type MergeRequest } from "@/workbench/schema"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import { Listings } from "../../listings"
 import compareFixture from "../../fixtures/compare.json"
 import mergeFixture from "../../fixtures/merge.json"
 import { CHECKING, COMMIT_TO_CHECK, PREVIEW_CONFLICT, STILL_CHECKING } from "./banner"
 import CompareTab, { DIRECT, OPEN_COMMIT, REFRESH, SINCE_MERGE_BASE, SWAP } from "."
+import { MERGE, MERGE_OPTIONS, STRATEGIES, SWITCH } from "./merge"
 import { RECHECK_MS } from "./use-compare"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -37,6 +39,10 @@ const REFS: GitRefs = {
 const RENAME_TITLE = "left/shared.txt → right/shared.txt"
 const CONFLICT_PATH = "hello.txt"
 const AHEAD = "1 ahead"
+const COMMAND = { stdout: "", stderr: "", truncated: false }
+const STALE = "HEAD moved since this merge was prepared; refresh and try again"
+const STOPPED = "The merge stopped on conflicts; resolve them in Merge Changes, then commit"
+const CONFLICTED: GitStatus = { branch: "main", conflicts: [{ path: CONFLICT_PATH, status: "!" }], staged: [], unstaged: [], untracked: [], truncated: false, operation: "merge" }
 const WIDTH = 400
 const FAR_BELOW = 10_000
 
@@ -93,11 +99,11 @@ function onlineStore(): AppStore {
   return store
 }
 
-type Mount = { base?: CompareSide; head?: CompareSide; direct?: boolean; comparison?: Comparison; merges?: Mergeability[] }
+type Mount = { base?: CompareSide; head?: CompareSide; direct?: boolean; comparison?: Comparison; merges?: Mergeability[]; current?: string; merge?: () => Promise<typeof COMMAND> }
 
 /** Opens a compare tab over a client that answers `comparison`, and each
  * mergeability check with the next of `merges`, the last one from then on. */
-async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHES, merges = [MERGES.clean] }: Mount = {}) {
+async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHES, merges = [MERGES.clean], current = "main", merge = async () => COMMAND }: Mount = {}) {
   const store = onlineStore()
   store.getState().openCompare(WORKTREE, base, head, { direct })
   const tab: CompareTabState = { kind: "compare", ...WORKTREE, base, head, ...direct ? { direct: true as const } : {} }
@@ -105,7 +111,10 @@ async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHE
     worktreeId: WORKTREE.worktree,
     compare: mock(async (_query: CompareQuery) => comparison),
     mergeability: mock(async (_base: string, _head: string) => merges[Math.min(client.mergeability.mock.calls.length, merges.length) - 1]!),
-    refs: mock(async () => REFS),
+    refs: mock(async () => ({ ...REFS, current })),
+    merge: mock((_request: MergeRequest) => merge()),
+    status: mock(async () => CONFLICTED),
+    switchBranch: mock(async (_branch: string) => COMMAND),
     diff: mock(async (query: DiffQuery) => ({ value: { path: query.path, old: "same\n", new: "same\n", binary: false, structure: null }, etag: "" })),
   }
   const workbench = { status: null, listings: new Listings({ "": { entries: [], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
@@ -121,7 +130,7 @@ async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHE
       <StoreContext.Provider value={store}><TooltipProvider><CompareTab id={tabId(tab)} tab={tab} /></TooltipProvider></StoreContext.Provider>
     </RouterContextProvider>
   ))
-  return { store, client }
+  return { store, client, router }
 }
 
 const button = (label: string, within: ParentNode = document) => [...within.querySelectorAll<HTMLButtonElement>("button")].find(element => element.textContent === label || element.getAttribute("aria-label") === label)!
@@ -130,6 +139,10 @@ const banner = () => document.querySelector<HTMLElement>('section[aria-label="Me
 const bannerText = () => banner()?.querySelector('[role="status"]')?.textContent
 const shownCompare = (store: AppStore) => Object.values(store.getState().center.tabs).find(tab => tab.kind === "compare")
 const section = (title: string) => document.querySelector<HTMLElement>(`section[aria-label="${title}"]`)!
+const confirm = () => act(async () => document.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit())
+const menu = (label: string) => act(async () => button(label).dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
+const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === label)!
+const choose = (item: HTMLElement) => act(async () => item.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })))
 const option = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(element => element.textContent?.startsWith(label))!
 
 test("the header names each side with its short commit, and says how far they went apart", async () => {
@@ -263,4 +276,81 @@ test("Commits lists what the head has, and each opens in a commit tab", async ()
   await click(button(OPEN_COMMIT))
   const opened = { kind: "commit" as const, ...WORKTREE, id: commit.id }
   expect(store.getState().center.tabs[tabId(opened)]).toEqual(opened)
+})
+
+/** Feature checked out instead of main, with the head a branch. */
+const ON_FEATURE: Mount = { current: "feature", comparison: { ...BRANCHES, head: { ...BRANCHES.head!, kind: "branch" } } }
+
+test.each<[string, Mount, string | null]>([
+  ["merges a clean head into the checked-out base", {}, MERGE],
+  ["merges a fast-forward", { merges: [MERGES.fast_forward] }, MERGE],
+  ["merges into conflicts", { merges: [MERGES.conflicts] }, MERGE],
+  ["offers nothing already up to date", { merges: [MERGES.up_to_date] }, null],
+  ["offers nothing with no common history", { merges: [MERGES.unrelated] }, null],
+  ["updates the checked-out head from a base ahead of it", { ...ON_FEATURE, merges: [MERGES.up_to_date] }, "Update feature from main"],
+  ["offers nothing when the checked-out head has the base", { ...ON_FEATURE, merges: [MERGES.fast_forward] }, null],
+  ["asks to check out the base when neither side is", { current: "other" }, SWITCH],
+])("the banner %s", async (_, options, control) => {
+  await mount(options)
+
+  const labels = [...banner()!.querySelectorAll("button")].map(element => element.textContent).filter(text => text === MERGE || text === SWITCH || text?.startsWith("Update"))
+  expect(labels).toEqual(control ? [control] : [])
+  if (control === SWITCH) expect(banner()!.textContent).toContain("Check out main to merge")
+})
+
+test.each<[string, Mount, string | null, Partial<MergeRequest> & Pick<MergeRequest, "strategy">]>([
+  ["Merge commits a clean merge", {}, null, { strategy: "no_fast_forward" }],
+  ["Merge fast-forwards where it can", { merges: [MERGES.fast_forward] }, null, { strategy: "merge" }],
+  ["Fast-forward Only asks git to only fast-forward", { merges: [MERGES.fast_forward] }, STRATEGIES.fast_forward_only, { strategy: "fast_forward_only" }],
+  ["Squash stages the changes", {}, STRATEGIES.squash, { strategy: "squash" }],
+  ["Create Merge Commit commits even a fast-forward", { merges: [MERGES.fast_forward] }, STRATEGIES.no_fast_forward, { strategy: "no_fast_forward" }],
+  ["Update merges the base into the checked-out head", { ...ON_FEATURE, merges: [MERGES.up_to_date] }, null, { revision: BASE_ID, name: "main", expected_head: HEAD_ID, strategy: "merge" }],
+])("%s after it is confirmed", async (_, options, strategy, sent) => {
+  const { client } = await mount(options)
+  const primary = [...banner()!.querySelectorAll("button")].find(element => element.textContent === MERGE || element.textContent?.startsWith("Update"))!
+  if (strategy) {
+    await menu(MERGE_OPTIONS)
+    await choose(menuItem(strategy))
+  } else await click(primary)
+  expect(client.merge).not.toHaveBeenCalled()
+
+  await confirm()
+
+  expect(client.merge.mock.calls.map(([request]) => request)).toEqual([{ revision: HEAD_ID, name: "feature", expected_head: BASE_ID, ...sent }])
+})
+
+test("Fast-forward Only is off for a merge that cannot fast-forward", async () => {
+  await mount()
+  await menu(MERGE_OPTIONS)
+
+  expect(menuItem(STRATEGIES.fast_forward_only).hasAttribute("data-disabled")).toBe(true)
+  expect(menuItem(STRATEGIES.squash).hasAttribute("data-disabled")).toBe(false)
+})
+
+test("a merge that stops on conflicts shows Changes with the first conflict in the merge editor", async () => {
+  const { store, client, router } = await mount({ merges: [MERGES.conflicts], merge: async () => { throw new WorkbenchError(409, STOPPED, { error: STOPPED, reason: MERGE_CONFLICTS }) } })
+  await click(button(MERGE))
+  await confirm()
+
+  expect(client.status).toHaveBeenCalledTimes(1)
+  expect(router.state.location.search).toMatchObject({ panel: "changes" })
+  const merge = { kind: "merge" as const, ...WORKTREE, path: CONFLICT_PATH }
+  expect(store.getState().center.tabs[tabId(merge)]).toEqual(merge)
+})
+
+test("a merge refused because HEAD moved says so and opens nothing", async () => {
+  const { store, client } = await mount({ merge: async () => { throw new WorkbenchError(409, STALE, { error: STALE }) } })
+  await click(button(MERGE))
+  await confirm()
+
+  expect(document.querySelector('[role="alert"]')!.textContent).toBe(STALE)
+  expect(client.status).not.toHaveBeenCalled()
+  expect(Object.values(store.getState().center.tabs).some(tab => tab.kind === "merge")).toBe(false)
+})
+
+test("Switch checks out the base to merge into", async () => {
+  const { client } = await mount({ current: "other" })
+  await click(button(SWITCH))
+
+  expect(client.switchBranch).toHaveBeenCalledWith("main")
 })

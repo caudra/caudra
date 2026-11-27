@@ -67,16 +67,23 @@ const INCLUDED: &str = "true";
 const BUSY: &str = "This worktree is busy or being removed; retry after the operation finishes";
 const STOPPING: &str = "The server is stopping";
 const BODY_LIMIT: usize = MAX_FILE_BYTES as usize * 2;
+/// The reason a merge refused with 409 gives when it stopped on conflicts.
+const MERGE_CONFLICTS_REASON: &str = "conflicts";
 
 #[derive(Debug, Clone)]
 struct ApiError {
     status: StatusCode,
     message: String,
+    reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
 struct ErrorReply {
     error: String,
+    /// What kind of refusal it is, for a client that acts on it rather than
+    /// only showing the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 impl ApiError {
@@ -84,6 +91,7 @@ impl ApiError {
         Self {
             status,
             message: message.to_string(),
+            reason: None,
         }
     }
 
@@ -98,6 +106,7 @@ impl IntoResponse for ApiError {
             self.status,
             Json(ErrorReply {
                 error: self.message,
+                reason: self.reason,
             }),
         )
             .into_response()
@@ -166,6 +175,10 @@ impl From<OpsError> for ApiError {
         };
         match error {
             OpsError::Scm(error) => error.into(),
+            OpsError::MergeConflicts => Self {
+                reason: Some(MERGE_CONFLICTS_REASON),
+                ..Self::new(status, error)
+            },
             error => Self::new(status, error),
         }
     }
@@ -380,6 +393,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         )
         .route("/worktrees/{id}/git/tag", post(git::tag))
         .route("/worktrees/{id}/git/cherry-pick", post(git::cherry_pick))
+        .route("/worktrees/{id}/git/merge", post(git::merge))
+        .route("/worktrees/{id}/git/abort", post(git::abort))
         .route("/worktrees/{id}/git/stash", post(git::stash))
         .route("/worktrees/{id}/git/stash/apply", post(git::stash_apply))
         .route("/worktrees/{id}/git/stash/pop", post(git::stash_pop))

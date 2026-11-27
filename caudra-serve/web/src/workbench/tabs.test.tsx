@@ -118,7 +118,7 @@ test.each<[string, string, "tracked" | "untracked" | "conflicts" | "truncated" |
   const store = onlineStore()
   store.getState().openFile(WORKTREE, PATH)
   store.getState().setSourceOpen(FILE_ID, true)
-  const status: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: kind === "truncated" }
+  const status: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: kind === "truncated", operation: null }
   if (kind === "untracked" || kind === "conflicts") status[kind].push({ path: PATH, status: "M" })
   const file: Document = { path: PATH, snapshot: { kind: "text", contents: old, hash: "h1" }, draft: "# Draft", revision: 0, saving: false, issue: null, error: null }
   const diff = mock(async () => ({ etag: "v1", value: { path: PATH, old, new: old, binary: false, structure: fallbackStructure(old, old) } }))

@@ -27,6 +27,8 @@ export const statusSchema = z.strictObject({
   unstaged: z.array(statusEntry),
   untracked: z.array(statusEntry),
   truncated: z.boolean(),
+  /** The merge, cherry-pick, revert or rebase that stopped partway, absent on older nodes. */
+  operation: z.enum(["merge", "cherry_pick", "revert", "rebase"]).nullable().default(null),
 })
 const commitFields = {
   id: z.string(), summary: z.string(), body: z.string().nullable(),
@@ -134,7 +136,8 @@ const commandFields = { stdout: z.string(), stderr: z.string(), truncated: z.boo
 export const commandSchema = z.strictObject(commandFields)
 export const undoCommitSchema = z.strictObject({ ...commandFields, commit: commitSchema, pushed: z.boolean() })
 export const ticketSchema = z.strictObject({ ticket: z.string().min(1) })
-export const errorSchema = z.strictObject({ error: z.string() })
+/** `reason` names a refusal a client acts on, such as a merge that stopped on `conflicts`. */
+export const errorSchema = z.strictObject({ error: z.string(), reason: z.string().optional() })
 /** Which of the paths an upload names hold a file it would replace, and which it can never write. */
 export const uploadCheckSchema = z.strictObject({
   existing: z.array(z.string()),
@@ -183,6 +186,7 @@ export type TreeEntry = Tree["entries"][number]
 export type CaudraKind = (typeof CAUDRA_KINDS)[number]
 export type CaudraMount = z.infer<typeof caudraMountsSchema>["mounts"][number]
 export type GitStatus = z.infer<typeof statusSchema>
+export type GitOperation = NonNullable<GitStatus["operation"]>
 export type GitEntry = GitStatus["staged"][number]
 export type FileDiff = z.infer<typeof diffSchema>
 export type BinarySides = z.infer<typeof binarySidesSchema>
@@ -197,6 +201,10 @@ export type RangeFiles = z.infer<typeof rangeSchema>
 export type Comparison = z.infer<typeof compareSchema>
 export type ResolvedSide = NonNullable<Comparison["base"]>
 export type Mergeability = z.infer<typeof mergeabilitySchema>
+/** How a merge records what it brings in: `merge` fast-forwards when it can, `squash` stages without committing. */
+export type MergeStrategy = "merge" | "no_fast_forward" | "fast_forward_only" | "squash"
+/** Merges commit `revision` into the checked-out branch, unless `HEAD` is no longer at `expected_head`. */
+export type MergeRequest = { revision: string; name?: string; expected_head: string; strategy: MergeStrategy }
 /** Each side a revision spec, the working tree when absent, at a folder when its path is set. */
 export type CompareQuery = { base?: string; head?: string; base_path?: string; head_path?: string; direct?: boolean }
 /** One file of merging commit `head` into commit `base`, its sides named by the labels. */

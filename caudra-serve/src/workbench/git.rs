@@ -17,15 +17,15 @@ use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::ops::{
     self, BranchRequest, CommitRequest, DeleteBranchRequest, DeleteRemoteBranchRequest,
-    DeleteTagRequest, FetchRequest, GitOutput, OpsError, PublishRequest, Published, PullRequest,
-    PushRequest, Ran, RevisionRequest, Runner, StashAction, StashEntryRequest, StashRequest,
-    SwitchRequest, TagRequest, Undone,
+    DeleteTagRequest, FetchRequest, GitOutput, MergeRequest, OpsError, PublishRequest, Published,
+    PullRequest, PushRequest, Ran, RevisionRequest, Runner, StashAction, StashEntryRequest,
+    StashRequest, SwitchRequest, TagRequest, Undone,
 };
 use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
     BlobSides, BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource,
-    HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo,
-    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
+    HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Operation, Ref, RefKind,
+    Refs, Repo, ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
 };
 use caudra_storage::commit_origins::CommitOrigin;
 use caudra_storage::id::SessionId;
@@ -119,6 +119,9 @@ pub(super) struct StatusReply {
     pub unstaged: Vec<StatusEntry>,
     pub untracked: Vec<StatusEntry>,
     pub truncated: bool,
+    /// The merge, cherry-pick, revert or rebase that stopped partway, which
+    /// the view offers to abort.
+    pub operation: Option<Operation>,
 }
 
 #[derive(Deserialize, Default)]
@@ -471,6 +474,7 @@ pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
         unstaged: Vec::new(),
         untracked: Vec::new(),
         truncated: changes.len() > MAX_STATUS,
+        operation: repo.operation()?,
     };
     for change in changes.into_iter().take(MAX_STATUS) {
         if confined::validate(&change.relative).is_err()
@@ -1321,6 +1325,26 @@ pub(super) async fn cherry_pick(
         ops::cherry_pick(repo, runner, request)
     })
     .await
+}
+
+pub(super) async fn merge(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Path(id): Path<String>,
+    Json(request): Json<MergeRequest>,
+) -> Result<Json<GitOutput>, ApiError> {
+    git_command(state, lifetime, id, move |repo, runner| {
+        ops::merge(repo, runner, request)
+    })
+    .await
+}
+
+pub(super) async fn abort(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Path(id): Path<String>,
+) -> Result<Json<GitOutput>, ApiError> {
+    git_command(state, lifetime, id, ops::abort).await
 }
 
 pub(super) async fn stash(

@@ -34,6 +34,7 @@ use gix::remote::Direction;
 use gix::revision::walk::Sorting;
 use gix::revwalk::Graph;
 use gix::revwalk::graph::Commit as GraphNode;
+use gix::state::InProgress;
 use gix::status::UntrackedFiles;
 use gix::status::index_worktree::Item as WorktreeItem;
 use gix::status::tree_index::TrackRenames;
@@ -148,6 +149,29 @@ pub enum ScmError {
     NotAFolder(String),
     #[error("{TOO_LARGE_TO_COMPARE}")]
     TooLargeToCompare,
+}
+
+/// An operation git stopped partway through, which it either finishes or
+/// aborts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Merge,
+    CherryPick,
+    Revert,
+    Rebase,
+}
+
+impl Operation {
+    /// The git subcommand that runs it, and aborts it with `--abort`.
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Rebase => "rebase",
+        }
+    }
 }
 
 /// One path the repository has something to say about. A path modified both in
@@ -922,6 +946,19 @@ impl Repo {
             .try_find_reference(MERGE_HEAD)
             .map_err(read_error)?
             .is_some())
+    }
+
+    /// The merge, cherry-pick, revert or rebase under way in this worktree.
+    pub fn operation(&self) -> Result<Option<Operation>, ScmError> {
+        Ok(self.open()?.state().and_then(|state| match state {
+            InProgress::Merge => Some(Operation::Merge),
+            InProgress::CherryPick | InProgress::CherryPickSequence => Some(Operation::CherryPick),
+            InProgress::Revert | InProgress::RevertSequence => Some(Operation::Revert),
+            InProgress::Rebase | InProgress::RebaseInteractive | InProgress::ApplyMailboxRebase => {
+                Some(Operation::Rebase)
+            }
+            InProgress::ApplyMailbox | InProgress::Bisect => None,
+        }))
     }
 
     /// Whether every commit of the local branch `name` is in its upstream, or

@@ -3,10 +3,11 @@ import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
-import type { CommitRequest, GitRefs, GitStatus } from "@/workbench/schema"
+import type { CommitRequest, GitOperation, GitRefs, GitStatus } from "@/workbench/schema"
 import { CHANGES_VIEW } from "./file-view"
 import { SPLIT_LAYOUT } from "."
 import { NESTED_REPOSITORY } from "./change-list"
+import { abortLabel } from "./operation-bar"
 import { mountSourceControl, unmountAll } from "./testing"
 
 const STATUS: GitStatus = {
@@ -16,6 +17,7 @@ const STATUS: GitStatus = {
   unstaged: [{ path: "src/app/main.ts", status: "M" }],
   untracked: [{ path: "notes.txt", status: "U" }],
   truncated: false,
+  operation: null,
 }
 const TAG = "v1.0"
 const BRANCH = "hotfix"
@@ -44,6 +46,7 @@ async function mount(status: GitStatus) {
     unstage: mock(async (_paths: string[]) => undefined),
     commit: mock(async (_request: CommitRequest) => COMMAND),
     createBranch: mock(async (_name: string, _from?: string) => COMMAND),
+    abort: mock(async () => COMMAND),
   }
   return { client, ...await mountSourceControl(client, status) }
 }
@@ -328,4 +331,28 @@ test("the split between Changes and the Graph comes back as it was saved", async
   await mount(STATUS)
 
   expect(document.querySelector<HTMLElement>('[data-panel][id="changes"]')!.style.flexGrow).toBe(String(SAVED_CHANGES_SIZE))
+})
+
+test("no operation under way offers no abort", async () => {
+  await mount(STATUS)
+
+  expect(document.body.textContent).not.toContain("in progress")
+})
+
+test.each<[GitOperation, string, string]>([
+  ["merge", "Abort Merge", "A merge is in progress."],
+  ["cherry_pick", "Abort Cherry Pick", "A cherry-pick is in progress."],
+  ["revert", "Abort Revert", "A revert is in progress."],
+  ["rebase", "Abort Rebase", "A rebase is in progress."],
+])("a %s under way offers %s, which asks first", async (operation, label, note) => {
+  const { client } = await mount({ ...STATUS, operation })
+  expect(abortLabel(operation)).toBe(label)
+  expect(document.body.textContent).toContain(note)
+
+  await act(async () => [...document.querySelectorAll("button")].find(element => element.textContent === label)!.click())
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain(`${label}?`)
+  expect(client.abort).not.toHaveBeenCalled()
+  await act(async () => document.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit())
+
+  expect(client.abort).toHaveBeenCalledTimes(1)
 })

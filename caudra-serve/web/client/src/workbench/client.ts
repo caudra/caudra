@@ -3,7 +3,7 @@ import {
   caudraMountsSchema, commandSchema, commitDetailSchema, compareSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   mergeabilitySchema, originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema, uploadCheckSchema,
-  type CommitOrigins, type CommitRequest, type CompareQuery, type DiffQuery, type MergePreviewQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
+  type CommitOrigins, type CommitRequest, type CompareQuery, type DiffQuery, type MergePreviewQuery, type MergeRequest, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
   type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type UploadCheck, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
@@ -18,11 +18,19 @@ const UPLOAD_CHECK_LIMIT = 10_000
 /** The `read` reply header that says whether the file holds binary bytes. */
 export const BINARY_HEADER = "x-caudra-binary"
 
+/** The reason a merge refused with 409 gives when it stopped on conflicts. */
+export const MERGE_CONFLICTS = "conflicts"
+
 export class WorkbenchError extends Error {
   readonly status: number
   /** The refusal's JSON body, for a caller that needs more than its message. */
   readonly body: unknown
   constructor(status: number, message: string, body?: unknown) { super(message); this.status = status; this.body = body }
+  /** The refusal's reason, when its body names one. */
+  get reason(): string | undefined {
+    const parsed = errorSchema.safeParse(this.body)
+    return parsed.success ? parsed.data.reason : undefined
+  }
 }
 
 export type FileRead = { status: 304; hash: string } | {
@@ -209,6 +217,10 @@ export function workbenchClient(id: string, options: Options) {
     checkoutDetached: (commitId: string) => command("checkout-detached", { id: commitId }),
     tag: (request: TagRequest) => command("tag", request),
     cherryPick: (commitId: string) => command("cherry-pick", { id: commitId }),
+    /** Refused with 409 and reason {@link MERGE_CONFLICTS} when the merge stopped on conflicts it left to resolve. */
+    merge: (request: MergeRequest) => command("merge", request),
+    /** Aborts the merge, cherry-pick, revert or rebase that stopped partway. */
+    abort: () => command("abort"),
     stash: (request: StashRequest = {}) => command("stash", request),
     stashApply: (entry: StashEntry) => command("stash/apply", entry),
     stashPop: (entry: StashEntry) => command("stash/pop", entry),
