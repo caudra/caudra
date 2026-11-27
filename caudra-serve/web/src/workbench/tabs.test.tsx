@@ -64,7 +64,7 @@ function onlineStore(): AppStore {
 
 function host(draft: string, unserved = false) {
   const document: Document = { path: PATH, snapshot: { kind: "text", contents: "# Saved", hash: "h1" }, draft, revision: 0, saving: false, issue: null, error: null }
-  const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, unserved, save: async () => undefined, update: () => undefined, read: async () => undefined }
+  const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, unserved, save: async () => undefined, update: () => undefined, read: async () => undefined }
   const client = { worktreeId: WORKTREE.worktree, diff: () => new Promise(() => undefined) }
   publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
 }
@@ -122,7 +122,7 @@ test.each<[string, string, "tracked" | "untracked" | "conflicts" | "truncated" |
   if (kind === "untracked" || kind === "conflicts") status[kind].push({ path: PATH, status: "M" })
   const file: Document = { path: PATH, snapshot: { kind: "text", contents: old, hash: "h1" }, draft: "# Draft", revision: 0, saving: false, issue: null, error: null }
   const diff = mock(async () => ({ etag: "v1", value: { path: PATH, old, new: old, binary: false, structure: fallbackStructure(old, old) } }))
-  const tree = mock(async () => ({ entries: kind === "ignored" ? [] : [{ path: PATH, kind: "file", symlink: false, bytes: 0 }], truncated: false }))
+  const tree = mock(async () => ({ entries: [{ path: PATH, kind: "file", symlink: false, bytes: 0, ignored: kind === "ignored" }], truncated: false }))
   const client = { worktreeId: WORKTREE.worktree, diff, tree, previewDiff: () => new Promise(() => undefined) }
   const workbench = { documents: { [PATH]: file }, status, batch: { sequence: 0, paths: new Set(), git: false, all: false }, update: () => undefined }
   publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
@@ -232,7 +232,7 @@ async function mountBinary(path: string, contentType: string, bytes: Uint8Array,
   })
   const read = mock(async () => ({ status: 200, hash: "h1", etag: "", binary: true, contentType, contentRange: null, bytes: bytes.slice().buffer }))
   const client = { worktreeId: WORKTREE.worktree, readUrl: (filePath: string) => `/read?path=${filePath}`, send, read }
-  const workbench = { documents: { [path]: file }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, update: () => undefined }
+  const workbench = { documents: { [path]: file }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, update: () => undefined }
   publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
   await mount(store, <FileTab id={tabId(tab)} tab={tab} shown={false} focused={false} />)
   return { send, read }

@@ -22,6 +22,8 @@ const STICKY_BODY_LINES = 120
 const STICKY_GAP_LINES = 10
 const STICKY_HEADERS = ["mod outer {", "impl Thing {", "fn method(&self) {"]
 const UNTRACKED = "src/app/fresh.ts"
+const IGNORED = "Ignored"
+const IGNORED_CONTENTS = "listed, greyed and opened"
 const SELECTION_PROBE = { left: 40, width: 80 }
 const TOO_NARROW = "Too narrow for side by side"
 const SIDES_DRAG = 200
@@ -54,7 +56,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await writeFile(join(root, "src", "app", "main.ts"), ORIGINAL)
   await writeFile(join(root, "README.md"), "# Workbench fixture\n\nA local project for browser checks.\n\n- Files\n  - Markdown previews\n\n## Tasks\n\n- [o] Draw task states\n- [-] Drop old markers\n")
   await writeFile(join(root, ".gitignore"), "ignored.txt\n")
-  await writeFile(join(root, "ignored.txt"), "hidden by default\n")
+  await writeFile(join(root, "ignored.txt"), `${IGNORED_CONTENTS}\n`)
   await writeFile(join(root, "image.bin"), new Uint8Array([0, 1, 2, 3]))
   await writeFile(join(root, "long.ts"), Array.from({ length: LONG_FILE_LINES }, (_, index) => `export const line${index + 1} = ${index + 1}`).join("\n"))
   const indented = (indent: string, count: number, line: (index: number) => string) => Array.from({ length: count }, (_, index) => `${indent}${line(index + 1)}\n`).join("")
@@ -72,7 +74,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   const assets: string[] = []
   const external: string[] = []
   const watchers: WebSocketRoute[] = []
-  await page.routeWebSocket(/\/watch\/connect\?/, socket => { socket.connectToServer(); watchers.push(socket) })
+  await page.routeWebSocket(/\/watch\/connect(\?|$)/, socket => { socket.connectToServer(); watchers.push(socket) })
   page.on("pageerror", error => errors.push(error.message))
   page.on("console", message => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
   page.on("request", request => { const url = new URL(request.url()); if (url.pathname.startsWith("/assets/")) assets.push(url.pathname); if (url.origin !== runtime.origin) external.push(url.origin) })
@@ -86,10 +88,12 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await page.goto(`${session}?panel=files`)
   const tree = page.getByRole("tree", { name: "Worktree files" })
   await expect(tree).toBeVisible()
-  await expect(tree.getByRole("treeitem", { name: "ignored.txt", exact: true })).not.toBeVisible()
-  await page.getByRole("checkbox", { name: "Show ignored", exact: true }).check()
-  await expect(tree.getByRole("treeitem", { name: "ignored.txt", exact: true })).toBeVisible()
-  await page.getByRole("checkbox", { name: "Show ignored", exact: true }).uncheck()
+  const ignored = tree.getByRole("treeitem", { name: "ignored.txt", exact: true })
+  await expect(ignored).toHaveAccessibleDescription(IGNORED)
+  await expect(tree.getByRole("treeitem", { name: ".gitignore", exact: true })).not.toHaveAccessibleDescription(IGNORED)
+  await ignored.click()
+  await expect(page.getByRole("textbox", { name: "Editor for ignored.txt", exact: true })).toContainText(IGNORED_CONTENTS)
+  await showFiles()
   await tree.getByRole("treeitem", { name: "src", exact: true }).click()
   await expect(tree.getByRole("treeitem", { name: "src/app", exact: true })).toBeVisible()
   const labelX = async (name: string) => (await tree.getByRole("treeitem", { name, exact: true }).getByText(name, { exact: true }).boundingBox())!.x

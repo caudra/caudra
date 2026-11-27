@@ -86,7 +86,7 @@ impl Replacement {
         root: &'a Path,
         include_ignored: bool,
     ) -> impl Iterator<Item = String> + 'a {
-        walk(root, include_ignored, include_ignored).filter_map(move |entry| {
+        walk(root, true, include_ignored, true).filter_map(move |entry| {
             let entry = entry.ok()?;
             if !entry.file_type()?.is_file() {
                 return None;

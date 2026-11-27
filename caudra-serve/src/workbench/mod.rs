@@ -59,10 +59,9 @@ const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
 const DOWNLOAD_TICKET_PATH: &str = "/worktrees/{id}/download-ticket";
 const ID_SEGMENT: &str = "{id}";
 const PATH_FIELD: &str = "path";
-const INCLUDE_IGNORED_FIELD: &str = "include_ignored";
-const INCLUDED: &str = "true";
 const BUSY: &str = "This worktree is busy or being removed; retry after the operation finishes";
 const STOPPING: &str = "The server is stopping";
+const NOT_FOUND: &str = "No file or folder is at this path";
 const BODY_LIMIT: usize = MAX_FILE_BYTES as usize * 2;
 
 #[derive(Debug)]
@@ -123,7 +122,12 @@ impl From<confined::Error> for ApiError {
             },
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        Self::new(status, error)
+        match error {
+            confined::Error::Io(error) if error.kind() == ErrorKind::NotFound => {
+                Self::new(status, NOT_FOUND)
+            }
+            error => Self::new(status, error),
+        }
     }
 }
 
@@ -395,18 +399,9 @@ pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
 
 /// Where `route` of the node whose frames sit under `prefix` serves the file at `path`, which
 /// a ticket for that file is minted for.
-pub(crate) fn file_scope(
-    prefix: &str,
-    route: &str,
-    id: &str,
-    path: &str,
-    include_ignored: bool,
-) -> String {
+pub(crate) fn file_scope(prefix: &str, route: &str, id: &str, path: &str) -> String {
     let mut query = form_urlencoded::Serializer::new(String::new());
     query.append_pair(PATH_FIELD, path);
-    if include_ignored {
-        query.append_pair(INCLUDE_IGNORED_FIELD, INCLUDED);
-    }
     format!(
         "{prefix}{}?{}",
         route.replace(ID_SEGMENT, id),

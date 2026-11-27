@@ -25,5 +25,5 @@ export function sourceUrl(
     node
   )
   if (!url) throw new Error("This file is outside the current worktree.")
-  return instancePath(source.includeIgnored ? `${url}&include_ignored=true` : url, instance)
+  return instancePath(url, instance)
 }

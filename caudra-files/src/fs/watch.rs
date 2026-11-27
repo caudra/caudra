@@ -318,9 +318,13 @@ impl Layout {
         });
     }
 
-    /// Whether `path` sits in a directory the tree leaves out.
-    fn hides(&self, path: &Path) -> bool {
-        path.ancestors().any(|dir| self.hidden.contains(dir))
+    /// Whether `path` is a directory the watch leaves out, or sits in one. A
+    /// `structural` event still reports the directory itself, so a tree that
+    /// lists it sees it appear and vanish, while writes inside it stay quiet.
+    fn hides(&self, path: &Path, structural: bool) -> bool {
+        path.ancestors()
+            .skip(usize::from(structural))
+            .any(|dir| self.hidden.contains(dir))
     }
 }
 
@@ -774,7 +778,7 @@ fn fold(
                 changes.git |= git.is_some();
                 continue;
             }
-            if layout.is_some_and(|layout| layout.hides(&path)) {
+            if layout.is_some_and(|layout| layout.hides(&path, structural)) {
                 continue;
             }
             changes.structural |= structural;
@@ -1326,15 +1330,20 @@ mod tests {
         );
     }
 
-    #[test_case("/root/web/dist/a.js", true ; "inside")]
-    #[test_case("/root/web/dist", true ; "itself")]
-    #[test_case("/root/web/src/a.js", false ; "beside")]
-    fn a_path_in_a_hidden_directory_is_left_out(path: &str, hidden: bool) {
+    #[test_case("/root/web/dist/a.js", true, true ; "inside")]
+    #[test_case("/root/web/dist", true, false ; "itself_reshaped")]
+    #[test_case("/root/web/dist", false, true ; "itself_written")]
+    #[test_case("/root/web/src/a.js", true, false ; "beside")]
+    fn a_path_in_a_hidden_directory_is_left_out(path: &str, structural: bool, hidden: bool) {
         let layout = Layout {
             hidden: HashSet::from([PathBuf::from("/root/web/dist")]),
             ..Layout::default()
         };
-        assert_eq!(layout.hides(Path::new(path)), hidden, "{IGNORED_LEAKED}");
+        assert_eq!(
+            layout.hides(Path::new(path), structural),
+            hidden,
+            "{IGNORED_LEAKED}"
+        );
     }
 
     #[test]
@@ -1366,7 +1375,10 @@ mod tests {
         fs::create_dir(&ignored).unwrap();
         layout.follow(&mut watcher, &ignored, &git);
         assert!(!layout.placed.contains(&ignored), "{IGNORED_LEAKED}");
-        assert!(layout.hides(&ignored.join(SOURCE_FILE)), "{IGNORED_LEAKED}");
+        assert!(
+            layout.hides(&ignored.join(SOURCE_FILE), true),
+            "{IGNORED_LEAKED}"
+        );
 
         fs::remove_dir_all(&fresh).unwrap();
         layout.follow(&mut watcher, &fresh, &git);

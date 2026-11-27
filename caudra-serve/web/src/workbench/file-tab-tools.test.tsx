@@ -27,7 +27,7 @@ afterEach(() => {
 
 async function mount(path: string, draft: string, shown = document(path, draft)) {
   const save = mock(async (_path: string, _overwrite?: boolean) => undefined)
-  const workbench = { documents: { [path]: shown }, includeIgnored: false, save }
+  const workbench = { documents: { [path]: shown }, save }
   publishWorkbench(KEY, { worktree: { id: WORKTREE.worktree, root: "/repo", node: SELF_NODE }, client: { worktreeId: WORKTREE.worktree }, workbench } as unknown as HostedWorkbench)
   const id = tabId({ kind: "file", ...WORKTREE, path })
   const { store } = await mountInApp(<FileTabTools id={id} />, store => store.getState().openFile(WORKTREE, path))
@@ -39,8 +39,8 @@ const button = (label: string) => [...globalThis.document.querySelectorAll("butt
 
 test("document media retains the workbench client's routing target", () => {
   const client = { worktreeId: WORKTREE.worktree, node: NODE, instance: INSTANCE }
-  expect(documentMedia(IMAGE, binary(IMAGE, "image/png"), client, true)).toMatchObject({
-    kind: "image", source: { type: "file", path: IMAGE, worktreeId: client.worktreeId, node: NODE, instance: INSTANCE, includeIgnored: true }
+  expect(documentMedia(IMAGE, binary(IMAGE, "image/png"), client)).toMatchObject({
+    kind: "image", source: { type: "file", path: IMAGE, worktreeId: client.worktreeId, node: NODE, instance: INSTANCE }
   })
 })
 

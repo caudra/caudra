@@ -6,7 +6,7 @@ const hash = z.string().regex(/^[a-f0-9]{64}$/)
 export const treeSchema = z.strictObject({
   entries: z.array(z.strictObject({
     path: z.string(), kind: z.enum(["file", "directory", "unknown"]), symlink: z.boolean(), bytes: natural,
-    modified_ms: natural.nullable().optional(),
+    modified_ms: natural.nullable().optional(), ignored: z.boolean(),
   })),
   truncated: z.boolean(),
 })

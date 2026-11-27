@@ -173,7 +173,12 @@ impl Worker {
             .build();
         let mut budget = MAX_HITS;
 
-        let walk = walk(&self.root, self.hidden, self.include_ignored);
+        let walk = walk(
+            &self.root,
+            self.hidden,
+            self.include_ignored,
+            self.confined.is_some(),
+        );
 
         for entry in walk {
             if self.cancelled() {
@@ -339,13 +344,21 @@ pub(super) fn build_globs(include: &str) -> Result<Option<GlobSet>, SearchError>
         .map_err(|error| SearchError::Glob(include.to_owned(), error.to_string()))
 }
 
-pub(super) fn walk(root: &Path, hidden: bool, include_ignored: bool) -> ignore::Walk {
+/// A walk of `root` for a search. A `confined` one applies ignore files
+/// whether or not git is there, as the Files tree does.
+pub(super) fn walk(
+    root: &Path,
+    hidden: bool,
+    include_ignored: bool,
+    confined: bool,
+) -> ignore::Walk {
     ignore::WalkBuilder::new(root)
         .hidden(!hidden)
         .ignore(!include_ignored)
         .git_ignore(!include_ignored)
         .git_global(!include_ignored)
         .git_exclude(!include_ignored)
+        .require_git(!confined)
         .filter_entry(|entry| entry.file_name() != GIT_DIR)
         .sort_by_file_path(Path::cmp)
         .build()
@@ -379,7 +392,10 @@ mod tests {
     }
 
     fn run(root: &Path, query: Query) -> Vec<Hit> {
-        let mut run = Run::start(root, &query).expect("a search");
+        collect(Run::start(root, &query).expect("a search"))
+    }
+
+    fn collect(mut run: Run) -> Vec<Hit> {
         let mut hits = Vec::new();
         loop {
             for event in run.drain() {
@@ -425,6 +441,30 @@ mod tests {
         );
         assert!(!names(&hits).contains(&"config".to_owned()), "{LEAKED}");
         assert!(names(&hits).contains(&".hidden".to_owned()), "{NO_HITS}");
+    }
+
+    #[test_case(false, &[".hidden", "a.rs"]; "ignored_left_out")]
+    #[test_case(true, &[".env", ".hidden", "a.rs"]; "ignored_included")]
+    fn a_confined_search_applies_ignore_files_outside_git(
+        include_ignored: bool,
+        expected: &[&str],
+    ) {
+        let dir = TempDir::new().expect("a temporary directory");
+        for (name, contents) in [
+            (".gitignore", ".env\n"),
+            (".env", "needle\n"),
+            (".hidden", "needle\n"),
+            ("a.rs", "let needle = 1;\n"),
+        ] {
+            fs::write(dir.path().join(name), contents).expect("a file");
+        }
+        let query = Query {
+            hidden: true,
+            ..query("needle")
+        };
+        let search =
+            Run::start_confined(dir.path(), &query, "", include_ignored).expect("a search");
+        assert_eq!(names(&collect(search)), expected, "{LEAKED}");
     }
 
     #[test]

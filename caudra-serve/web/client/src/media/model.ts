@@ -13,7 +13,6 @@ export type FileSource = {
   type: "file"
   path: string
   worktreeId?: string
-  includeIgnored?: boolean
   node?: NodeId
   instance?: string
 }
@@ -114,14 +113,13 @@ export function fileMedia(
   {
     contentType,
     worktreeId,
-    includeIgnored,
     node,
     instance
   }: Omit<FileSource, "type" | "path"> & { contentType?: string } = {}
 ): MediaItem | null {
   const kind = previewKind({ filename: path, contentType })
   if (!kind || kind === "html") return null
-  const source: FileSource = { type: "file", path, worktreeId, includeIgnored, node, instance }
+  const source: FileSource = { type: "file", path, worktreeId, node, instance }
   const title = path.split("/").at(-1) || path
   return kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
 }
@@ -133,7 +131,7 @@ export function mediaKey(item: MediaItem): string {
     case "media":
       return `${source.node ?? ""}:${source.instance ?? ""}:${source.sha256}`
     case "file":
-      return `${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId ?? ""}:${source.includeIgnored ?? false}:${source.path}`
+      return `${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId ?? ""}:${source.path}`
     case "revision":
       return `revision:${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId}:${source.target}:${source.base ?? ""}:${source.revision ?? ""}:${source.from ?? ""}:${source.path}:${source.side}`
     case "base64":

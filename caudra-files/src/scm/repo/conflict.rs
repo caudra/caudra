@@ -195,7 +195,7 @@ impl Repo {
         root: &Root,
         relative: &str,
     ) -> Result<Option<WorkingResult>, ResolveError> {
-        let path = root.entry_path(relative, true)?;
+        let path = root.entry_path(relative)?;
         let bytes = match fs::symlink_metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(confined::Error::Io(error).into()),

@@ -21,9 +21,9 @@ const TEXT_PREVIEWS: ReadonlySet<PreviewKind> = new Set(["csv", "tsv", "svg", "m
 const TOOL = "min-h-9 text-xs pointer-coarse:min-h-11"
 
 /** The viewer a file tab's document opens in, if any. */
-export function documentMedia(path: string, document: Document | null, client: Pick<HostedWorkbench["client"], "worktreeId" | "node" | "instance">, includeIgnored: boolean): MediaItem | null {
+export function documentMedia(path: string, document: Document | null, client: Pick<HostedWorkbench["client"], "worktreeId" | "node" | "instance">): MediaItem | null {
   if (!document?.snapshot) return null
-  return fileMedia(path, { contentType: document.snapshot.kind === "binary" ? document.snapshot.contentType : undefined, worktreeId: client.worktreeId, node: client.node, instance: client.instance, includeIgnored })
+  return fileMedia(path, { contentType: document.snapshot.kind === "binary" ? document.snapshot.contentType : undefined, worktreeId: client.worktreeId, node: client.node, instance: client.instance })
 }
 
 /** Whether `media` is a text format whose source the editor also opens. */
@@ -59,7 +59,7 @@ function Tools({ id, path, worktree, workbench, client }: { id: TabId; path: str
   const openFind = useApp(state => state.openFind)
   const save = useSaveFile(id, path, workbench)
   const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
-  const media = documentMedia(path, document, client, workbench.includeIgnored)
+  const media = documentMedia(path, document, client)
   const toggle = (label: string) => <Button variant="ghost" size="sm" className={TOOL} aria-pressed={sourceOpen} onClick={() => setSourceOpen(id, !sourceOpen)}>{sourceOpen ? PREVIEW : label}</Button>
   if (document?.snapshot?.kind === "binary") return media && toggle(HEX)
   if (document?.snapshot?.kind !== "text") return null

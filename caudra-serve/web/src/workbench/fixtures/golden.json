@@ -6,7 +6,8 @@
         "kind": "file",
         "symlink": false,
         "bytes": 16,
-        "modified_ms": 1
+        "modified_ms": 1,
+        "ignored": false
       }
     ],
     "truncated": false

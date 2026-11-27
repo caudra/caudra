@@ -11,12 +11,12 @@ import type { HostedWorkbench } from "./editors"
 import type { Tree } from "@/workbench/schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import { Listings } from "./listings"
-import { FileTree } from "./tree"
+import { FileTree, IGNORED } from "./tree"
 import { EXPAND_ON_HOVER_MS } from "./uploads/use-drop"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const TARGET = "src/app/main.ts"
-const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
+const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0, ignored: false })
 const LISTINGS: Record<string, Tree> = {
   "": { entries: [entry("src", "directory"), entry("README.md", "file")], truncated: false },
   src: { entries: [entry("src/app", "directory"), entry("src/lib", "directory")], truncated: false },
@@ -48,7 +48,7 @@ function Files({ client = {} }: { client?: Partial<HostedWorkbench["client"]> })
     return tab?.kind === "file" && worktreeKey(tab) === worktreeKey(WORKTREE) ? tab.path : null
   })
   const loadChildren = async (path: string) => { await Promise.resolve(); listings.set(previous => ({ ...previous, [path]: LISTINGS[path]! })) }
-  const workbench = { listings, expanded, setExpanded, loadChildren, settle: async () => undefined, includeIgnored: false, setIncludeIgnored: () => undefined, status: null, documents: {} }
+  const workbench = { listings, expanded, setExpanded, loadChildren, settle: async () => undefined, status: null, documents: {} }
   return <FileTree hosted={{ worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench} current={current} shown />
 }
 
@@ -91,6 +91,18 @@ test("a folder listed again draws again only the rows whose entry changed", asyn
   await act(async () => relist("", { entries: [{ ...folder }, { ...file, bytes: file.bytes + 1 }], truncated: false }))
   expect(drawn.mock.calls.map(([props]) => props.path)).toEqual([file.path])
   drawn.mockRestore()
+})
+
+test("an ignored entry is listed greyed, and a screen reader hears that it is ignored", async () => {
+  await mountInApp(<Files />)
+  const [folder, file] = LISTINGS[""]!.entries
+  await act(async () => relist("", { entries: [folder, { ...file, ignored: true }], truncated: false }))
+
+  const row = (name: string) => item(name)!.closest("[data-tree-row]")!
+  expect(item("README.md")!.getAttribute("aria-description")).toBe(IGNORED)
+  expect(row("README.md").hasAttribute("data-ignored")).toBe(true)
+  expect(item("src")!.hasAttribute("aria-description")).toBe(false)
+  expect(row("src").hasAttribute("data-ignored")).toBe(false)
 })
 
 test("opening a folder draws again only the rows it adds or moves", async () => {
@@ -168,7 +180,7 @@ test.each<[string, string]>([
   await act(async () => menuItem(label)!.click())
 
   click.mockRestore()
-  expect(downloadTicket).toHaveBeenCalledWith(name, false)
+  expect(downloadTicket).toHaveBeenCalledWith(name)
   expect(saved).toEqual([DOWNLOAD_URL])
 })
 
@@ -181,7 +193,6 @@ test("a right click on the tree's empty space opens the tree's own menu", async 
 
   expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1)
   expect(ROOT_ITEMS.every(label => menuItem(label))).toBe(true)
-  expect(document.querySelector('[role="menuitemcheckbox"]')?.textContent).toBe("Show ignored files")
   expect(menuItem("Rename…")).toBeUndefined()
 })
 

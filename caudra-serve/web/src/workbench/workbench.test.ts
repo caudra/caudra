@@ -66,10 +66,10 @@ describe("workbench client", () => {
         return Response.json({ entries: [], truncated: false })
       },
     })
-    await client.tree("src/a & b", true)
+    await client.tree("src/a & b")
     token = "replacement"
     await client.tree()
-    expect(requests[0]?.path).toBe("/api/n/self/worktrees/worktree%20id/tree?path=src%2Fa+%26+b&include_ignored=true")
+    expect(requests[0]?.path).toBe("/api/n/self/worktrees/worktree%20id/tree?path=src%2Fa+%26+b")
     expect(requests[0]?.headers.get("authorization")).toBe(`Bearer ${TOKEN}`)
     expect(requests[1]?.headers.get("authorization")).toBe("Bearer replacement")
   })
@@ -90,7 +90,7 @@ describe("workbench client", () => {
       expect(error).toBeInstanceOf(WorkbenchError)
       expect(error).toMatchObject({ status: 412, message: REFUSAL })
     }
-    expect(sent).toEqual({ path: "a.txt", contents: "edited", expected_hash: HASH, include_ignored: false })
+    expect(sent).toEqual({ path: "a.txt", contents: "edited", expected_hash: HASH })
   })
 
   test.each([200, 206, 304])("reads file responses with status %s", async status => {
@@ -196,7 +196,7 @@ describe("workbench client", () => {
     await firstRead
     writing.resolve(new Response(null, { status: 204 }))
     await Promise.all([stage, lastRead])
-    expect(calls.map(path => path.split("/id/")[1])).toEqual(["tree?path=&include_ignored=false", "git/stage", "tree?path=src&include_ignored=false"])
+    expect(calls.map(path => path.split("/id/")[1])).toEqual(["tree?path=", "git/stage", "tree?path=src"])
   })
 
   test.each<[GraphQuery, string]>([

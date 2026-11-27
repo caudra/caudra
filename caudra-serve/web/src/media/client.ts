@@ -87,14 +87,13 @@ async function sourceTicket<T extends { url: string }>(
   const base =
     source.type === "media" ? sourcePath.pathname : sourcePath.pathname.replace(/\/read$/, "")
   const path = sourcePath.searchParams.get("path")
-  const includeIgnored = source.type === "file" && !!source.includeIgnored
   const selected = sourcePath.searchParams.get("instance")
   const response = await send(instancePath(`${base}/${kind}-ticket`, selected ?? undefined), {
     method: "POST",
     signal,
     ...(source.type === "file" && {
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, include_ignored: includeIgnored })
+      body: JSON.stringify({ path })
     })
   })
   const ticket = schema.parse(await response.json())
@@ -102,8 +101,7 @@ async function sourceTicket<T extends { url: string }>(
   if (
     url.pathname !== framePath(`${base}/${kind}`) ||
     url.searchParams.get("instance") !== selected ||
-    url.searchParams.get("path") !== path ||
-    (url.searchParams.get("include_ignored") === "true") !== includeIgnored
+    url.searchParams.get("path") !== path
   )
     throw new Error("The preview ticket belongs to another media item.")
   return ticket

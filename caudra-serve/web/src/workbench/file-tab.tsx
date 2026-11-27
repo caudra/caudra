@@ -42,7 +42,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const setShownLanguage = useApp(state => state.setShownLanguage)
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
   const find = useApp(state => state.find[id])
-  const media = documentMedia(path, document, client, workbench.includeIgnored)
+  const media = documentMedia(path, document, client)
   const textPreview = hasTextPreview(media)
   const [comparison, setComparison] = useState<string | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
@@ -66,7 +66,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
     else void run()
   }
   const compare = () => {
-    void client.read(path, { include_ignored: workbench.includeIgnored }).then(read => {
+    void client.read(path).then(read => {
       if (read.status === 304) return
       const next = snapshot(read)
       if (next.kind !== "text") throw new Error("The file on disk is not UTF-8 text.")
@@ -99,7 +99,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
     {(!document || (!document.snapshot && !document.error)) && <p className="wb-empty">Loading file…</p>}
     {document?.snapshot?.kind === "binary" && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
       {media && !sourceOpen ? shown && <Preview key={`${path}:${document.snapshot.hash}`} item={media} />
-        : <BinaryFile client={client} path={path} includeIgnored={workbench.includeIgnored} snapshot={document.snapshot} />}
+        : <BinaryFile client={client} path={path} snapshot={document.snapshot} />}
     </Suspense>}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>
       {comparison !== null ? <>

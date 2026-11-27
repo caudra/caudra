@@ -57,7 +57,7 @@ const GRAPH: GitGraph = {
 }
 const RENAME = { path: "src/c.ts", from: "old/c.ts", status: "R" as const, stats: { additions: 0, deletions: 0 } }
 const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, origin: null, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }, RENAME], truncated: false, total: 2, web_url: null }
-const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
+const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0, ignored: false })
 const WORKTREE_FILES: Record<string, Tree> = { "": { entries: [entry("src", "directory")], truncated: false }, src: { entries: [entry("src/a.ts", "file")], truncated: false } }
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 

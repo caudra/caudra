@@ -91,7 +91,7 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
   useEffect(() => {
     if (!target) return
     let current = true
-    client.tree(listed, true).then(
+    client.tree(listed).then(
       reply => { if (current) setFolders(reply.entries.filter(entry => entry.kind === "directory").map(entry => `${entry.path}/`)) },
       () => { if (current) setFolders([]) },
     )
@@ -124,9 +124,9 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
     }
   })
   const replace = (replaced: string) => perform(async () => {
-    const read = await client.read(replaced, { include_ignored: true })
+    const read = await client.read(replaced)
     if (read.status !== 304 && read.binary) throw new Error(BINARY_TARGET)
-    await client.write(replaced, drafts.text(tab.nonce), read.hash, true)
+    await client.write(replaced, drafts.text(tab.nonce), read.hash)
     saved()
   })
 

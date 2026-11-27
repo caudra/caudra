@@ -45,8 +45,6 @@ const TAG_SEPARATOR: char = ',';
 pub(super) struct FileQuery {
     #[serde(default)]
     pub path: String,
-    #[serde(default)]
-    pub include_ignored: bool,
 }
 
 #[derive(Serialize)]
@@ -56,6 +54,7 @@ pub(super) struct TreeEntry {
     pub symlink: bool,
     pub bytes: u64,
     pub modified_ms: Option<u64>,
+    pub ignored: bool,
 }
 
 #[derive(Serialize)]
@@ -74,8 +73,6 @@ pub(super) struct WriteRequest {
     path: String,
     contents: String,
     expected_hash: String,
-    #[serde(default)]
-    include_ignored: bool,
 }
 
 #[derive(Deserialize)]
@@ -114,7 +111,7 @@ pub(super) async fn tree(
     Query(query): Query<FileQuery>,
 ) -> Result<Json<TreeReply>, ApiError> {
     run(state, id, Access::Read, move |root, _| {
-        let (entries, truncated) = root.tree(&query.path, query.include_ignored)?;
+        let (entries, truncated) = root.tree(&query.path)?;
         Ok(Json(TreeReply {
             entries: entries
                 .into_iter()
@@ -124,6 +121,7 @@ pub(super) async fn tree(
                     symlink: entry.symlink,
                     bytes: entry.bytes,
                     modified_ms: entry.modified_ms,
+                    ignored: entry.ignored,
                 })
                 .collect(),
             truncated,
@@ -189,7 +187,7 @@ pub(super) async fn read(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     run(state, id, Access::Read, move |root, _| {
-        require_file(root, &query.path, query.include_ignored)?;
+        require_file(root, &query.path)?;
         let bytes = root.read(&query.path)?;
         let digest = hash(&bytes);
         let binary = binary(&bytes);
@@ -279,11 +277,11 @@ fn byte_range(value: &str, size: usize) -> Option<Range<usize>> {
     (start < end && start < size).then_some(start..end)
 }
 
-fn require_file(root: &Root, path: &str, include_ignored: bool) -> Result<(), ApiError> {
+fn require_file(root: &Root, path: &str) -> Result<(), ApiError> {
     if path.is_empty() {
         return Err(ApiError::bad(EMPTY_PATH));
     }
-    root.resolve(path, include_ignored)?;
+    root.resolve(path)?;
     Ok(())
 }
 
@@ -294,13 +292,7 @@ pub(super) async fn play_ticket(
     Query(selection): Query<Selection>,
     Json(request): Json<FileQuery>,
 ) -> Result<Json<PlayTicketReply>, ApiError> {
-    let scope = file_scope(
-        &state.frame_prefix,
-        PLAY_PATH,
-        &id,
-        &request.path,
-        request.include_ignored,
-    );
+    let scope = file_scope(&state.frame_prefix, PLAY_PATH, &id, &request.path);
     run(Arc::clone(&state), id, Access::Read, move |root, _| {
         playable(root, &request).map(drop)
     })
@@ -324,13 +316,7 @@ pub(super) async fn play(
     Query(ticket): Query<TicketQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let scope = file_scope(
-        &state.frame_prefix,
-        PLAY_PATH,
-        &id,
-        &query.path,
-        query.include_ignored,
-    );
+    let scope = file_scope(&state.frame_prefix, PLAY_PATH, &id, &query.path);
     let closed = state
         .auth
         .admit_playback_ticket(ticket.ticket(), &scope, Instant::now())
@@ -344,7 +330,7 @@ pub(super) async fn play(
 }
 
 fn playable(root: &Root, query: &FileQuery) -> Result<(File, u64, Kind), ApiError> {
-    require_file(root, &query.path, query.include_ignored)?;
+    require_file(root, &query.path)?;
     let mut file = root.open(&query.path)?;
     let size = file.metadata().map_err(confined::Error::from)?.len();
     let kind = media::sniff(&mut file).map_err(confined::Error::from)?;
@@ -364,13 +350,7 @@ pub(super) async fn svg_frame_ticket(
     Query(selection): Query<Selection>,
     Json(request): Json<FileQuery>,
 ) -> Result<Json<FrameTicketReply>, ApiError> {
-    let scope = file_scope(
-        &state.frame_prefix,
-        SVG_FRAME_PATH,
-        &id,
-        &request.path,
-        request.include_ignored,
-    );
+    let scope = file_scope(&state.frame_prefix, SVG_FRAME_PATH, &id, &request.path);
     run(Arc::clone(&state), id, Access::Read, move |root, _| {
         svg(root, &request).map(drop)
     })
@@ -389,13 +369,7 @@ pub(super) async fn svg_frame(
     Query(query): Query<FileQuery>,
     Query(ticket): Query<TicketQuery>,
 ) -> Result<Response, ApiError> {
-    let scope = file_scope(
-        &state.frame_prefix,
-        SVG_FRAME_PATH,
-        &id,
-        &query.path,
-        query.include_ignored,
-    );
+    let scope = file_scope(&state.frame_prefix, SVG_FRAME_PATH, &id, &query.path);
     state
         .auth
         .redeem_workbench_ticket(ticket.ticket(), &scope, Instant::now())
@@ -406,7 +380,7 @@ pub(super) async fn svg_frame(
 }
 
 fn svg(root: &Root, query: &FileQuery) -> Result<Vec<u8>, ApiError> {
-    require_file(root, &query.path, query.include_ignored)?;
+    require_file(root, &query.path)?;
     let bytes = root.read(&query.path)?;
     if media::content_type(&bytes) != media::SVG_KIND {
         return Err(ApiError::new(
@@ -423,7 +397,7 @@ pub(super) async fn write(
     Json(request): Json<WriteRequest>,
 ) -> Result<Json<HashReply>, ApiError> {
     run(state, id, Access::Write, move |root, _| {
-        require_file(root, &request.path, request.include_ignored)?;
+        require_file(root, &request.path)?;
         if request.contents.len() as u64 > MAX_FILE_BYTES {
             return Err(caudra_files::fs::confined::Error::TooLarge.into());
         }
@@ -492,7 +466,7 @@ pub(super) async fn delete(
         if request.path.is_empty() {
             return Err(ApiError::bad(EMPTY_PATH));
         }
-        root.entry_path(&request.path, request.include_ignored)?;
+        root.entry_path(&request.path)?;
         root.delete(&request.path)?;
         Ok(StatusCode::NO_CONTENT)
     })

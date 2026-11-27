@@ -44,6 +44,8 @@ const OWN_MENU = `${TREE_ROW}, [role="menu"]`
 const OUTSIDE_SESSION = "Add to chat works only for files in the session's directory."
 const UNSAVED = "Save or close unsaved tabs before renaming or deleting."
 const UNSAVED_DELETE = "Save or close unsaved tabs before deleting."
+/** How a screen reader describes a row git ignores, which the tree draws greyed. */
+export const IGNORED = "Ignored"
 const OVERSCAN = 8
 /** The keys that open a menu button's dropdown, as Radix's trigger takes them. */
 const OPENING_KEYS = new Set(["Enter", " ", "ArrowDown"])
@@ -72,7 +74,7 @@ type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: b
  * A reveal request, or a change of `current`, expands the folders above its file, then selects and scrolls to it once the tree is `shown`.
  * In a `section`, its header holds New and Refresh in place of the toolbar, which otherwise starts with `lead`. */
 export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order, section, lead }: FileTreeProps) {
-  const { listings, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored, settle, refresh } = workbench
+  const { listings, expanded, setExpanded, loadChildren, settle, refresh } = workbench
   const children = useFolders(listings)
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
@@ -155,13 +157,13 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   /** Deletes `targets` deepest first, so a folder whose every entry is among them is empty by its turn. */
   const remove = (targets: TreeRow[]) => setAction({ title: "Delete from disk?", description: `${targets.length === 1 ? targets[0]!.path : counted(targets.length, "item", "items")} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: () => settling(async () => {
     for (const { path } of targets.toSorted((a, b) => b.depth - a.depth)) {
-      await client.delete(path, includeIgnored)
+      await client.delete(path)
       closeTabs(path)
     }
   }, () => settle(new Set(targets.map(target => target.path)))) })
   /** The rows a command on `row` acts on: every picked row when `row` is one of them, else `row` alone. */
   const targetsOf = (row: TreeRow) => selection.paths.has(row.path) ? rows.filter(listed => selection.paths.has(listed.path)) : [row]
-  const download = (path: string) => client.downloadTicket(path, includeIgnored)
+  const download = (path: string) => client.downloadTicket(path)
     .then(ticket => downloadUrl(ticket.url), (error: unknown) => { toast.error(errorMessage(error)) })
   const uploads = useUploads({
     client, settle, place: placeOf(worktree.root),
@@ -173,7 +175,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   )
   /** The commands for `row`, or for the tree's root when null, as a right-click menu or as the dropdown of a button. */
   const menuItems = (row: TreeRow | null, kind: MenuKind) => {
-    const { Item, Separator, Label: Note, CheckboxItem: Checkbox } = menuParts(kind)
+    const { Item, Separator, Label: Note } = menuParts(kind)
     const parent = row === null ? "" : row.kind === "directory" ? `${row.path}/` : row.path.slice(0, row.path.lastIndexOf("/") + 1)
     const folder = row === null ? "" : row.kind === "directory" ? row.path : null
     const creates = <>
@@ -194,7 +196,6 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         <Separator />
         <Item onSelect={() => { void refresh() }}><RefreshCwIcon />Refresh</Item>
         <Item disabled={expanded.size === 0} onSelect={() => setExpanded(new Set())}><ChevronsDownUpIcon />Collapse all folders</Item>
-        <Checkbox inset checked={includeIgnored} onCheckedChange={checked => setIncludeIgnored(checked === true)}>Show ignored files</Checkbox>
       </>
     }
     const targets = targetsOf(row)
@@ -291,8 +292,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   return <div className="flex min-h-0 flex-1 flex-col">
     <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-2 border-y px-2">
       {lead}
-      <label className="ml-auto flex items-center gap-1.5 text-xs"><input type="checkbox" checked={includeIgnored} onChange={event => setIncludeIgnored(event.target.checked)} />Show ignored</label>
-      {newEntry}
+      <span className="ml-auto flex">{newEntry}</span>
     </div>
     {body}
   </div>
@@ -341,11 +341,11 @@ const sameRow = (before: FileRowProps, after: FileRowProps) => (Object.keys(afte
 const FileRow = memo(function FileRow({ row, index, top, height, status, tabbable, current, selected, menuOpen, actions, drop }: FileRowProps) {
   const { choose, keep, focusRow, rowCount, selectAll, narrow, remove, toggle, setMenu } = actions
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}>
-    <div role="none" data-tree-row data-path={row.path} data-folder={row.kind === "directory" || undefined} data-collapsed={(row.kind === "directory" && !row.expanded) || undefined} data-drop={drop}
+    <div role="none" data-tree-row data-path={row.path} data-folder={row.kind === "directory" || undefined} data-collapsed={(row.kind === "directory" && !row.expanded) || undefined} data-ignored={row.ignored || undefined} data-drop={drop}
       className={cn(ROW, "absolute left-0 w-full", selected ? "bg-primary/10" : current && "bg-accent/50", "data-[drop=inside]:bg-primary/5 data-[drop=target]:bg-primary/10 data-[drop=target]:ring-1 data-[drop=target]:ring-primary data-[drop=target]:ring-inset")} style={{ top, height }}>
       <Indent depth={row.depth} start={TREE_START} />
       <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
-        tabIndex={tabbable ? 0 : -1} aria-current={current ? "true" : undefined} aria-selected={selected}
+        tabIndex={tabbable ? 0 : -1} aria-current={current ? "true" : undefined} aria-selected={selected} aria-description={row.ignored ? IGNORED : undefined}
         className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px] focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" title={row.path}
         onClick={event => choose(row, pickOf(event))}
         onDoubleClick={event => { if (pickOf(event) === "only") keep(row) }}
@@ -363,7 +363,7 @@ const FileRow = memo(function FileRow({ row, index, top, height, status, tabbabl
         }} data-row={index}>
         {row.kind === "directory" ? <Chevron open={row.expanded} /> : <ChevronSpace />}
         <FileTypeIcon path={row.path} folder={row.kind === "directory"} open={row.expanded} />
-        <span className="truncate">{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
+        <span className={cn("truncate", row.ignored && "text-muted-foreground")}>{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
         {status && <span className="ml-auto flex" aria-label={`Git status ${status}`}><StatusLetter status={status} /></span>}
       </button>
       <span className={cn(ON_HOVER, "has-data-[state=open]:opacity-100")}>

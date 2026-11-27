@@ -69,7 +69,7 @@ pub(super) async fn conflict(
         return Err(ApiError::bad(PATH_REQUIRED));
     }
     run(state, id, Access::Read, move |root, _| {
-        root.entry_path(&query.path, true)?;
+        root.entry_path(&query.path)?;
         let repo = repository(root)?;
         let sides = repo
             .conflict_sides(&query.path)?
@@ -125,7 +125,7 @@ pub(super) async fn resolve(
         _ => return Err(ApiError::bad(ONE_RESOLUTION)),
     };
     run(state, id, Access::Write, move |root, _| {
-        root.entry_path(&request.path, true)?;
+        root.entry_path(&request.path)?;
         repository(root)?.resolve(
             root,
             &request.path,

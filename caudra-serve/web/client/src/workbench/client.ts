@@ -46,7 +46,7 @@ type Options = {
    * open, and the hub reads the same store. */
   originsFrom?: (commits: string[]) => Promise<CommitOrigins>
 }
-type ReadOptions = { include_ignored?: boolean; etag?: string; range?: string; signal?: AbortSignal }
+type ReadOptions = { etag?: string; range?: string; signal?: AbortSignal }
 /** A diff with the ETag that names it, which a later read sends to skip an unchanged reply. */
 export type CachedDiff = { value: FileDiff; etag: string }
 
@@ -106,7 +106,7 @@ export function workbenchClient(id: string, options: Options) {
     async publish(body: { https_url: string; ssh_url: string | null; remote: string }) {
       return z.object({ remote: z.string(), pushed: z.boolean(), output: z.string() }).parse(await (await post("git/publish", body)).json())
     },
-    tree: (filePath = "", include_ignored = false) => get(treeSchema, "tree", { path: filePath, include_ignored }),
+    tree: (filePath = "") => get(treeSchema, "tree", { path: filePath }),
     caudraMounts: () => get(caudraMountsSchema, "caudra"),
     quickOpen: (q: string, include_ignored = false, limit = 50) => get(quickOpenSchema, "quick-open", { q, include_ignored, limit }),
     status: () => get(statusSchema, "git/status"),
@@ -141,19 +141,19 @@ export function workbenchClient(id: string, options: Options) {
       const headers = new Headers()
       if (readOptions.etag) headers.set("If-None-Match", readOptions.etag)
       if (readOptions.range) headers.set("Range", readOptions.range)
-      const response = await request(path("read", { path: filePath, include_ignored: readOptions.include_ignored }), { headers, signal: readOptions.signal })
+      const response = await request(path("read", { path: filePath }), { headers, signal: readOptions.signal })
       const hash = hashSchema.parse({ hash: response.headers.get("x-caudra-content-hash") }).hash
       if (response.status === 304) return { status: 304, hash }
       const status = z.union([z.literal(200), z.literal(206)]).parse(response.status)
       return { status, hash, etag: response.headers.get("etag") ?? "", binary: response.headers.get(BINARY_HEADER) === "true", contentType: response.headers.get("content-type") ?? "application/octet-stream", contentRange: response.headers.get("content-range"), bytes: await response.arrayBuffer() }
     },
     /** Where `read` fetches `filePath` from, for a reader that asks for its own ranges through `send`. */
-    readUrl: (filePath: string, include_ignored = false) => path("read", { path: filePath, include_ignored }),
+    readUrl: (filePath: string) => path("read", { path: filePath }),
     /** A request on this worktree's node as this device, which throws the server's refusal. */
     send: request,
     url: path,
-    async write(path: string, contents: string, expected_hash: string, include_ignored = false) {
-      return hashSchema.parse(await (await post("write", { path, contents, expected_hash, include_ignored })).json())
+    async write(path: string, contents: string, expected_hash: string) {
+      return hashSchema.parse(await (await post("write", { path, contents, expected_hash })).json())
     },
     async replacePreview(request: ReplaceRequest) {
       return replacePreviewSchema.parse(await (await post("replace/preview", request)).json())
@@ -168,10 +168,10 @@ export function workbenchClient(id: string, options: Options) {
     },
     async rename(from: string, to: string) { await post("rename", { from, to }) },
     /** A link that downloads the file `path` names, or the folder as a zip archive. */
-    async downloadTicket(path: string, include_ignored = false) {
-      return downloadTicketSchema.parse(await (await post("download-ticket", { path, include_ignored })).json())
+    async downloadTicket(path: string) {
+      return downloadTicketSchema.parse(await (await post("download-ticket", { path })).json())
     },
-    async delete(path: string, include_ignored = false) { await post("delete", { path, include_ignored }) },
+    async delete(path: string) { await post("delete", { path }) },
     /** Where a `PUT` of a file's bytes uploads it to `path`, replacing a file there only with `replace`. */
     uploadUrl: (filePath: string, replace: boolean) => path("upload", { path: filePath, replace }),
     /** Which of `paths` hold a file an upload would replace, and which an upload can never write. */
@@ -209,9 +209,9 @@ export function workbenchClient(id: string, options: Options) {
     stashApply: (entry: StashEntry) => command("stash/apply", entry),
     stashPop: (entry: StashEntry) => command("stash/pop", entry),
     stashDrop: (entry: StashEntry) => command("stash/drop", entry),
-    async connect(kind: "watch" | "search", onEvent: (event: WorkbenchEvent) => void, origin: string, include_ignored = false) {
+    async connect(kind: "watch" | "search", onEvent: (event: WorkbenchEvent) => void, origin: string) {
       const { ticket } = ticketSchema.parse(await (await post(`${kind}/ticket`)).json())
-      const url = new URL(path(`${kind}/connect`, { include_ignored }), origin)
+      const url = new URL(path(`${kind}/connect`), origin)
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
       const socket = openSocket(url, [PROTOCOL, `caudra.ticket.${ticket}`])
       socket.addEventListener("message", event => {

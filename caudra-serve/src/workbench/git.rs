@@ -895,9 +895,9 @@ fn side_bytes(root: &Root, query: &DiffQuery) -> Result<BlobSides, ApiError> {
     if query.path.is_empty() {
         return Err(ApiError::bad(PATHS_REQUIRED));
     }
-    root.entry_path(&query.path, true)?;
+    root.entry_path(&query.path)?;
     if let Some(from) = &query.from {
-        root.entry_path(from, true)?;
+        root.entry_path(from)?;
     }
     let from = query.from.as_deref();
     let before = from.unwrap_or(&query.path);
@@ -946,7 +946,7 @@ enum Mutation {
 }
 
 fn working_file(root: &Root, path: &str) -> Result<Option<IndexedFile>, ApiError> {
-    let entry = root.entry_path(path, true)?;
+    let entry = root.entry_path(path)?;
     let metadata = match fs::symlink_metadata(entry) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -987,7 +987,7 @@ async fn mutate(
             if path.is_empty() {
                 return Err(ApiError::bad(PATHS_REQUIRED));
             }
-            root.entry_path(path, true)?;
+            root.entry_path(path)?;
             if !matches!(mutation, Mutation::Unstage) {
                 repo.refuse_repository(path)?;
             }
@@ -1073,9 +1073,9 @@ pub(super) async fn hunk(
         _ => return Err(ApiError::bad(HUNK_TARGET)),
     }
     run(state, id, Access::Write, move |root, _| {
-        root.entry_path(&edit.path, true)?;
+        root.entry_path(&edit.path)?;
         if let Some(from) = &edit.from {
-            root.entry_path(from, true)?;
+            root.entry_path(from)?;
         }
         repository(root)?.apply_hunk(root, &edit)?;
         Ok(StatusCode::NO_CONTENT)

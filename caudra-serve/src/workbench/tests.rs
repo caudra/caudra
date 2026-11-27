@@ -56,6 +56,7 @@ use super::git::{
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
+use super::NOT_FOUND;
 use crate::SERVE_LIMITS;
 use crate::compression::COMPRESSIBLE_ROUTE;
 use crate::media::{self, PLAYBACK_CACHE};
@@ -117,7 +118,7 @@ const CLIP: &str = "clip.mp4";
 const OTHER_CLIP: &str = "other.mp4";
 const CLIP_BYTES: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom";
 const VIDEO_TYPE: &str = "video/mp4";
-const INCLUDE_IGNORED: &str = "&include_ignored=true";
+const IGNORED_FILE: &str = "ignored.txt";
 const PLAY_TICKET: &str = "play-ticket";
 const SVG_FRAME_TICKET: &str = "svg-frame-ticket";
 const DOWNLOAD_TICKET: &str = "download-ticket";
@@ -708,46 +709,77 @@ fn entry_names(directory: &Path) -> Vec<String> {
     names
 }
 
-#[test_case((); "binary_ignore_caps")]
-fn binary_ignore_and_size_limits(_: ()) {
+#[test_case((); "binary_caps")]
+fn binary_and_size_limits(_: ()) {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join("binary.bin"), [0, 1, 2]).unwrap();
     let read = fixture.get("read?path=binary.bin");
     assert_eq!(read.status, StatusCode::OK);
     assert_eq!(read.headers["x-caudra-binary"], "true");
     assert_eq!(read.headers["content-type"], "application/octet-stream");
-    fs::write(fixture.root.path().join(".gitignore"), "hidden.txt\n").unwrap();
-    fs::write(fixture.root.path().join("hidden.txt"), ORIGINAL).unwrap();
-    assert_eq!(
-        fixture.get("read?path=hidden.txt").status,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        fixture
-            .get("read?path=hidden.txt&include_ignored=true")
-            .body,
-        ORIGINAL
-    );
-    assert!(
-        !fixture.json("tree")["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["path"] == "hidden.txt")
-    );
-    assert!(
-        fixture.json("tree?include_ignored=true")["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["path"] == "hidden.txt")
-    );
     let file = fs::File::create(fixture.root.path().join("large")).unwrap();
     file.set_len(caudra_files::fs::confined::MAX_FILE_BYTES + 1)
         .unwrap();
     for read in ["read?path=large", "git/blob?path=large&side=new"] {
         assert_eq!(fixture.get(read).status, StatusCode::PAYLOAD_TOO_LARGE);
     }
+}
+
+#[test_case((); "flagged")]
+fn ignored_files_are_listed_flagged_and_served(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::write(
+        root.join(GITIGNORE),
+        format!("{IGNORED_FILE}\n{BUILT_DIR}/\n"),
+    )
+    .unwrap();
+    fs::write(root.join(IGNORED_FILE), ORIGINAL).unwrap();
+    fs::create_dir(root.join(BUILT_DIR)).unwrap();
+    fs::write(root.join(BUILT_FILE), ORIGINAL).unwrap();
+    let flags = |listing: Value| -> Vec<(String, bool)> {
+        listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().unwrap().to_owned(),
+                    entry["ignored"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        flags(fixture.json("tree")),
+        [
+            (BUILT_DIR.to_owned(), true),
+            (GITIGNORE.to_owned(), false),
+            (FILE.to_owned(), false),
+            (IGNORED_FILE.to_owned(), true),
+        ]
+    );
+    assert_eq!(
+        flags(fixture.json(&format!("tree?path={BUILT_DIR}"))),
+        [(BUILT_FILE.to_owned(), true)]
+    );
+    for path in [IGNORED_FILE, BUILT_FILE] {
+        assert_eq!(fixture.get(&format!("read?path={path}")).body, ORIGINAL);
+        fixture.ok(
+            "write",
+            json!({"path": path, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())}),
+        );
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), CHANGED);
+        assert_eq!(
+            fixture.post("delete", json!({"path": path})).status,
+            StatusCode::NO_CONTENT
+        );
+        assert!(!root.join(path).exists());
+    }
+    let missing = fixture.get(&format!("read?path={IGNORED_FILE}"));
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert!(missing.body.contains(NOT_FOUND), "{}", missing.body);
 }
 
 #[test_case("git/stage" ; "staged")]
@@ -2615,11 +2647,28 @@ fn watch_never_tells_of_writes_under_an_ignored_directory(_: ()) {
         let sentinel = format!("{SOURCE_DIR}/{FILE}");
         fs::write(root.join(&sentinel), ORIGINAL).unwrap();
         let told = changes_until(&mut connection, &sentinel).await;
+        let under = format!("{SOURCE_DIR}/{BUILT_DIR}/");
         let leaked = told
             .iter()
             .flat_map(|event| event["paths"].as_array().cloned().unwrap_or_default())
-            .find(|path| path.as_str().is_some_and(|path| path.contains(BUILT_DIR)));
+            .find(|path| path.as_str().is_some_and(|path| path.starts_with(&under)));
         assert_eq!(leaked, None);
+        connection.close(None).await.unwrap();
+    });
+}
+
+#[test_case((); "ignored_file")]
+fn watch_tells_of_an_ignored_file_in_a_watched_folder(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::write(root.join(GITIGNORE), format!("{IGNORED_FILE}\n")).unwrap();
+    let ticket = fixture.ticket("watch");
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut connection = socket(&fixture, "watch", &ticket).await;
+        assert_eq!(frame(&mut connection).await["type"], "ready");
+        fs::write(root.join(IGNORED_FILE), ORIGINAL).unwrap();
+        changes_until(&mut connection, IGNORED_FILE).await;
         connection.close(None).await.unwrap();
     });
 }
@@ -2728,32 +2777,19 @@ fn file_playback_serves_every_seek_until_sign_out(_: ()) {
 #[test_case((); "ignored_clip")]
 fn file_play_tickets_open_only_their_own_file(_: ()) {
     let fixture = Fixture::new();
-    fs::write(fixture.root.path().join(".gitignore"), format!("{CLIP}\n")).unwrap();
+    fs::write(fixture.root.path().join(GITIGNORE), format!("{CLIP}\n")).unwrap();
     fs::write(fixture.root.path().join(CLIP), CLIP_BYTES).unwrap();
     fs::write(fixture.root.path().join(OTHER_CLIP), CLIP_BYTES).unwrap();
-    assert_eq!(
-        fixture.post(PLAY_TICKET, json!({"path": CLIP})).status,
-        StatusCode::NOT_FOUND
-    );
-    let url = ticket_url(
-        &fixture,
-        PLAY_TICKET,
-        json!({"path": CLIP, "include_ignored": true}),
-    );
+    let url = ticket_url(&fixture, PLAY_TICKET, json!({"path": CLIP}));
     let play = |url: &str| {
         fixture
             .server
             .send_without_origin(Method::GET, url, |request| request)
             .status
     };
-    assert!(url.contains(INCLUDE_IGNORED), "{url}");
     assert_eq!(play(&url), StatusCode::OK);
     assert_eq!(
         play(&url.replacen(CLIP, OTHER_CLIP, 1)),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        play(&url.replacen(INCLUDE_IGNORED, "", 1)),
         StatusCode::UNAUTHORIZED
     );
 }
@@ -2809,13 +2845,14 @@ fn archived(body: &[u8], folder: &str) -> Vec<String> {
     names
 }
 
-#[test_case("", false, &["", FILE, LINK, "new-directory/", NESTED_FILE]; "the_worktree_as_the_tree_shows_it")]
-#[test_case("", true, &["", GITIGNORE, "dist/", BUILT_FILE, FILE, LINK, "new-directory/", NESTED_FILE]; "the_worktree_with_ignored_files")]
-#[test_case(NESTED_DIR, false, &["", "nested.txt"]; "a_folder_in_it")]
-fn a_folder_downloads_as_a_zip_of_what_the_tree_shows_but_never_git(
+#[test_case("", &["", GITIGNORE, FILE, LINK, "new-directory/", NESTED_FILE], NESTED_FILE, CHANGED; "the_worktree_without_ignored_files")]
+#[test_case(NESTED_DIR, &["", "nested.txt"], "nested.txt", CHANGED; "a_folder_in_it")]
+#[test_case(BUILT_DIR, &["", "out.js"], "out.js", ORIGINAL; "an_ignored_folder_whole")]
+fn a_folder_downloads_as_a_zip_of_its_files_but_never_git(
     path: &str,
-    include_ignored: bool,
     expected: &[&str],
+    inside: &str,
+    contents: &str,
 ) {
     let fixture = Fixture::new();
     for (file, contents) in [
@@ -2828,11 +2865,7 @@ fn a_folder_downloads_as_a_zip_of_what_the_tree_shows_but_never_git(
         fs::write(file, contents).unwrap();
     }
     symlink(FILE, fixture.root.path().join(LINK)).unwrap();
-    let url = ticket_url(
-        &fixture,
-        DOWNLOAD_TICKET,
-        json!({"path": path, "include_ignored": include_ignored}),
-    );
+    let url = ticket_url(&fixture, DOWNLOAD_TICKET, json!({"path": path}));
     let reply = fixture
         .server
         .send_raw(None, Method::GET, &url, |request| request);
@@ -2860,18 +2893,13 @@ fn a_folder_downloads_as_a_zip_of_what_the_tree_shows_but_never_git(
     );
     assert_eq!(archived(&reply.body, &folder), expected);
     let mut archive = zip::ZipArchive::new(Cursor::new(&reply.body)).unwrap();
-    let nested = NESTED_FILE.strip_prefix(&format!("{NESTED_DIR}/")).unwrap();
-    let inside = match path {
-        "" => NESTED_FILE,
-        _ => nested,
-    };
-    let mut contents = String::new();
+    let mut archived_contents = String::new();
     archive
         .by_name(&format!("{folder}/{inside}"))
         .unwrap()
-        .read_to_string(&mut contents)
+        .read_to_string(&mut archived_contents)
         .unwrap();
-    assert_eq!(contents, CHANGED);
+    assert_eq!(archived_contents, contents);
     if path.is_empty() {
         let mut link = archive.by_name(&format!("{folder}/{LINK}")).unwrap();
         assert!(link.is_symlink());
@@ -2902,10 +2930,6 @@ fn download_tickets_open_only_their_own_path(_: ()) {
     assert_eq!(status(&url), StatusCode::OK);
     assert_eq!(
         status(&url.replacen(NESTED_DIR, FILE, 1)),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        status(&url.replacen("&ticket=", &format!("{INCLUDE_IGNORED}&ticket="), 1)),
         StatusCode::UNAUTHORIZED
     );
 }
@@ -2970,7 +2994,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
         merge_base: Some("b".repeat(40)),
     };
     let value = json!({
-        "tree": TreeReply { entries: vec![TreeEntry { path: FILE.to_owned(), kind: EntryKind::File, symlink: false, bytes: ORIGINAL.len() as u64, modified_ms: Some(1) }], truncated: false },
+        "tree": TreeReply { entries: vec![TreeEntry { path: FILE.to_owned(), kind: EntryKind::File, symlink: false, bytes: ORIGINAL.len() as u64, modified_ms: Some(1), ignored: false }], truncated: false },
         "caudra": MountsReply { mounts: vec![Mount { kind: Kind::Plans, id: format!("caudra.plans.{UNKNOWN_ID}"), root: "/state/projects/repo/plans".to_owned() }] },
         "hash": HashReply { hash: hash(ORIGINAL.as_bytes()) },
         "quick": vec![FILE.to_owned()],
