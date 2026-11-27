@@ -15,12 +15,12 @@ use caudra_diff::wire::Structure;
 use caudra_files::fs::confined::{self, EntryKind, MAX_FILE_BYTES};
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
 use caudra_files::scm::ops::{
-    BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, FETCH_ALL_EXCLUSIVE, GitOutput,
-    IN_PROGRESS, INVALID_BRANCH, INVALID_ID, INVALID_MERGE_NAME, INVALID_REFSPEC, INVALID_REMOTE,
-    INVALID_TAG, INVALID_URL, MERGE_CONFLICTS, MESSAGE_REQUIRED, NO_REMOTE, NO_SUCH_STASH,
-    NO_SUCH_TAG, NOT_SHALLOW, NOTHING_IN_PROGRESS, NOTHING_STAGED, NOTHING_TRACKED, REMOTE_TAKEN,
-    ROOT_COMMIT, STALE_HEAD, STASH_CHANGED, STASH_EXCLUSIVE, UNCOMMITTED_AFTER, UNCOMMITTED_BEFORE,
-    UNMERGED, UNRESOLVED, Undone,
+    BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, FETCH_ALL_EXCLUSIVE,
+    FULL_HEAD_REQUIRED, GitOutput, IN_PROGRESS, INVALID_BRANCH, INVALID_ID, INVALID_MERGE_NAME,
+    INVALID_REFSPEC, INVALID_REMOTE, INVALID_TAG, INVALID_URL, MERGE_CONFLICTS, MESSAGE_REQUIRED,
+    NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOT_SHALLOW, NOTHING_IN_PROGRESS, NOTHING_STAGED,
+    NOTHING_TRACKED, OTHER_IN_PROGRESS, REMOTE_TAKEN, ROOT_COMMIT, STALE_HEAD, STASH_CHANGED,
+    STASH_EXCLUSIVE, UNCOMMITTED_AFTER, UNCOMMITTED_BEFORE, UNMERGED, UNRESOLVED, Undone,
 };
 use caudra_files::scm::repo::{
     BaseState, BranchState, BranchStates, Commit, Divergence, GraphPage, HistoryCommit,
@@ -183,6 +183,8 @@ const MANY_LISTED: usize = 40;
 /// Bytes of a file well past that kibibyte.
 const LARGE_FILE_BYTES: usize = 4096;
 const STYLED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect style=\"stroke:blue\" width=\"4\" height=\"4\"/></svg>";
+const MERGE_OPERATION: &str = "merge";
+const PICK_OPERATION: &str = "cherry_pick";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -1840,8 +1842,20 @@ fn merges_fast_forward_stop_on_conflicts_and_abort(_: ()) {
     git(root, &["switch", "-qc", FEATURE]);
     let feature = fixture.commit_file(CHANGED, SECOND);
     git(root, &["switch", "-q", MAIN]);
-    let merging = |expected_head: &str, strategy: &str| json!({"revision": feature, "name": FEATURE, "expected_head": expected_head, "strategy": strategy});
+    let merging = |expected_head: &str, strategy: &str| json!({"revision": feature, "name": FEATURE, "expected_branch": MAIN, "expected_head": expected_head, "strategy": strategy});
 
+    fixture.refused(
+        "git/merge",
+        merging(&initial[..SHORT_ID], "fast_forward_only"),
+        StatusCode::BAD_REQUEST,
+        FULL_HEAD_REQUIRED,
+    );
+    fixture.refused(
+        "git/merge",
+        json!({"revision": feature, "expected_branch": FEATURE, "expected_head": initial}),
+        StatusCode::CONFLICT,
+        STALE_HEAD,
+    );
     fixture.ok("git/merge", merging(&initial, "fast_forward_only"));
     assert_eq!(fixture.head(), feature);
     git(root, &["reset", "-q", "--hard", &initial]);
@@ -1869,16 +1883,53 @@ fn merges_fast_forward_stop_on_conflicts_and_abort(_: ()) {
         IN_PROGRESS,
     );
 
-    fixture.ok("git/abort", json!({}));
+    fixture.refused(
+        "git/abort",
+        json!({"expected": "rebase"}),
+        StatusCode::CONFLICT,
+        OTHER_IN_PROGRESS,
+    );
+    assert_eq!(fixture.json("git/status")["operation"], "merge");
+    fixture.ok("git/abort", json!({"expected": "merge"}));
     assert_eq!(fixture.json("git/status")["operation"], Value::Null);
     assert_eq!(fixture.head(), main);
     assert_eq!(fixture.read_file(), THEIRS);
     fixture.refused(
         "git/abort",
-        json!({}),
+        json!({"expected": "merge"}),
         StatusCode::CONFLICT,
         NOTHING_IN_PROGRESS,
     );
+}
+
+#[test_case((); "conflicting_pick")]
+fn an_abort_names_the_operation_status_reports(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    git(root, &["switch", "-qc", FEATURE]);
+    let picked = fixture.commit_file(CHANGED, SECOND);
+    git(root, &["switch", "-q", MAIN]);
+    let main = fixture.commit_file(THEIRS, AMENDED);
+
+    let pick = fixture.post("git/cherry-pick", json!({"id": picked}));
+
+    assert_eq!(
+        pick.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        pick.body
+    );
+    assert_eq!(fixture.json("git/status")["operation"], PICK_OPERATION);
+    fixture.refused(
+        "git/abort",
+        json!({"expected": MERGE_OPERATION}),
+        StatusCode::CONFLICT,
+        OTHER_IN_PROGRESS,
+    );
+    fixture.ok("git/abort", json!({"expected": PICK_OPERATION}));
+    assert_eq!(fixture.json("git/status")["operation"], Value::Null);
+    assert_eq!(fixture.head(), main);
+    assert_eq!(fixture.read_file(), THEIRS);
 }
 
 #[test_case((); "delete_refs")]
@@ -1975,8 +2026,8 @@ fn stash_pushes_lists_applies_pops_and_drops(_: ()) {
 #[test_case("git/tag", json!({"name": "v1", "id": "HEAD"}), INVALID_ID; "tag_symbolic_id")]
 #[test_case("git/checkout-detached", json!({"id": "abc"}), INVALID_ID; "short_id")]
 #[test_case("git/cherry-pick", json!({"id": "-n"}), INVALID_ID; "id_option")]
-#[test_case("git/merge", json!({"revision": "-n", "expected_head": "abcd"}), INVALID_ID; "merge_option")]
-#[test_case("git/merge", json!({"revision": "abcd", "expected_head": "abcd", "name": "a\nb"}), INVALID_MERGE_NAME; "merge_name_control")]
+#[test_case("git/merge", json!({"revision": "-n", "expected_branch": "main", "expected_head": "abcd"}), INVALID_ID; "merge_option")]
+#[test_case("git/merge", json!({"revision": "abcd", "expected_branch": "main", "expected_head": "abcd", "name": "a\nb"}), INVALID_MERGE_NAME; "merge_name_control")]
 #[test_case("git/stash", json!({"staged_only": true, "include_untracked": true}), STASH_EXCLUSIVE; "stash_exclusive")]
 #[test_case("git/fetch", json!({"refspec": "+refs/pull/1/head:refs/heads/main"}), INVALID_REFSPEC; "forced_refspec")]
 #[test_case("git/fetch", json!({"refspec": "refs/pull/1/head:refs/tags/v1"}), INVALID_REFSPEC; "refspec_into_a_tag")]

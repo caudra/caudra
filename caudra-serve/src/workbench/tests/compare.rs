@@ -26,6 +26,7 @@ const MISSING_FOLDER: &str = "missing";
 const MODIFIED: &str = "M";
 const ADDED: &str = "A";
 const DELETED: &str = "D";
+const ORPHAN: &str = "orphan";
 
 /// `main` and `feature` both moved on from the first commit: `feature`
 /// changed [`FILE`] and `main` added [`NEW_FILE`]. Returns the first commit
@@ -81,6 +82,44 @@ fn two_branches_compare_since_they_met_unless_direct(
     assert_eq!(reply["commits_truncated"], false);
     let old_id = if against_base { &main } else { &initial };
     assert_eq!(reply["old_id"], old_id.as_str());
+    assert_eq!(listed(&reply), files);
+}
+
+#[test_case((); "files_only")]
+fn a_files_only_compare_walks_no_commits(_: ()) {
+    let (fixture, initial, _) = diverged();
+
+    let reply = fixture.json(&format!(
+        "git/compare?base={MAIN}&head={FEATURE}&files_only=true"
+    ));
+
+    assert_eq!(reply["commits"], json!([]));
+    assert_eq!(
+        (&reply["ahead"], &reply["behind"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(reply["merge_base"], initial.as_str());
+    assert_eq!(listed(&reply), [(FILE, MODIFIED)]);
+}
+
+#[test_case("", true, &[] ; "since_they_met")]
+#[test_case("&direct=true", false, &[(FILE, MODIFIED)] ; "direct")]
+fn unrelated_histories_list_files_only_directly(
+    direct: &str,
+    no_merge_base: bool,
+    files: &[(&str, &str)],
+) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    git(root, &["switch", "-q", "--orphan", ORPHAN]);
+    fs::write(root.join(FILE), CHANGED).unwrap();
+    git(root, &["add", FILE]);
+    git(root, &["commit", "-qm", ORPHAN]);
+
+    let reply = fixture.json(&format!("git/compare?base={MAIN}&head={ORPHAN}{direct}"));
+
+    assert_eq!(reply["merge_base"], Value::Null);
+    assert_eq!(reply["no_merge_base"], no_merge_base);
     assert_eq!(listed(&reply), files);
 }
 
@@ -234,6 +273,7 @@ fn write_and_check_compare_contract_fixture(_: ()) {
             base: Some(Resolved { id: base.clone(), name: MAIN.to_owned(), kind: RevisionKind::Branch }),
             head: Some(Resolved { id: head.clone(), name: FEATURE.to_owned(), kind: RevisionKind::Tag }),
             merge_base: Some(base.clone()),
+            no_merge_base: false,
             ahead: Some(1),
             behind: None,
             commits: vec![commit],
@@ -247,6 +287,7 @@ fn write_and_check_compare_contract_fixture(_: ()) {
             base: None,
             head: Some(Resolved { id: head, name: SECOND.to_owned(), kind: RevisionKind::Commit }),
             merge_base: None,
+            no_merge_base: false,
             ahead: None,
             behind: None,
             commits: vec![],

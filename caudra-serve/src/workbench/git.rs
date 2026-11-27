@@ -16,10 +16,10 @@ use caudra_diff::{ENGINE_REVISION, Effort};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::ops::{
-    self, BranchRequest, CommitRequest, DeleteBranchRequest, DeleteRemoteBranchRequest,
-    DeleteTagRequest, FetchRequest, GitOutput, MergeRequest, OpsError, PublishRequest, Published,
-    PullRequest, PushRequest, Ran, RevisionRequest, Runner, StashAction, StashEntryRequest,
-    StashRequest, SwitchRequest, TagRequest, Undone,
+    self, AbortRequest, BranchRequest, CommitRequest, DeleteBranchRequest,
+    DeleteRemoteBranchRequest, DeleteTagRequest, FetchRequest, GitOutput, MergeRequest, OpsError,
+    PublishRequest, Published, PullRequest, PushRequest, Ran, RevisionRequest, Runner, StashAction,
+    StashEntryRequest, StashRequest, SwitchRequest, TagRequest, Undone,
 };
 use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
@@ -1343,8 +1343,12 @@ pub(super) async fn abort(
     State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
     Path(id): Path<String>,
+    Json(request): Json<AbortRequest>,
 ) -> Result<Json<GitOutput>, ApiError> {
-    git_command(state, lifetime, id, ops::abort).await
+    git_command(state, lifetime, id, move |repo, runner| {
+        ops::abort(repo, runner, request)
+    })
+    .await
 }
 
 pub(super) async fn stash(

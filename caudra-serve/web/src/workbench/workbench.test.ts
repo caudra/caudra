@@ -179,14 +179,14 @@ describe("workbench client", () => {
       sent.push({ path, body: JSON.parse(String(init?.body)) })
       return path.endsWith("git/merge") ? Response.json(golden.mergeConflicts, { status: 409 }) : Response.json(golden.command)
     } })
-    const request = { revision: "b2", name: "feature", expected_head: "a1", strategy: "no_fast_forward" } as const
+    const request = { revision: "b2", name: "feature", expected_branch: "main", expected_head: "a1", strategy: "no_fast_forward" } as const
 
     const refused = await client.merge(request).catch((error: unknown) => error)
-    await client.abort()
+    await client.abort("merge")
 
     expect(refused).toBeInstanceOf(WorkbenchError)
     expect(refused).toMatchObject({ status: 409, message: golden.mergeConflicts.error, reason: MERGE_CONFLICTS })
-    expect(sent).toEqual([{ path: "/api/n/self/worktrees/id/git/merge", body: request }, { path: "/api/n/self/worktrees/id/git/abort", body: {} }])
+    expect(sent).toEqual([{ path: "/api/n/self/worktrees/id/git/merge", body: request }, { path: "/api/n/self/worktrees/id/git/abort", body: { expected: "merge" } }])
   })
 
   test("does not treat an HTTP refusal as a successful empty mutation", async () => {

@@ -308,11 +308,11 @@ test.each<[string, Mount, string | null]>([
 
 test.each<[string, Mount, string | null, Partial<MergeRequest> & Pick<MergeRequest, "strategy">]>([
   ["Merge commits a clean merge", {}, null, { strategy: "no_fast_forward" }],
-  ["Merge fast-forwards where it can", { merges: [MERGES.fast_forward] }, null, { strategy: "merge" }],
+  ["Merge only fast-forwards where it can", { merges: [MERGES.fast_forward] }, null, { strategy: "fast_forward_only" }],
   ["Fast-forward Only asks git to only fast-forward", { merges: [MERGES.fast_forward] }, STRATEGIES.fast_forward_only, { strategy: "fast_forward_only" }],
   ["Squash stages the changes", {}, STRATEGIES.squash, { strategy: "squash" }],
   ["Create Merge Commit commits even a fast-forward", { merges: [MERGES.fast_forward] }, STRATEGIES.no_fast_forward, { strategy: "no_fast_forward" }],
-  ["Update merges the base into the checked-out head", { ...ON_FEATURE, merges: [MERGES.up_to_date] }, null, { revision: BASE_ID, name: "main", expected_head: HEAD_ID, strategy: "merge" }],
+  ["Update merges the base into the checked-out head", { ...ON_FEATURE, merges: [MERGES.up_to_date] }, null, { revision: BASE_ID, name: "main", expected_branch: "feature", expected_head: HEAD_ID, strategy: "fast_forward_only" }],
 ])("%s after it is confirmed", async (_, options, strategy, sent) => {
   const { client } = await mount(options)
   const primary = [...banner()!.querySelectorAll("button")].find(element => element.textContent === MERGE || element.textContent?.startsWith("Update"))!
@@ -324,7 +324,7 @@ test.each<[string, Mount, string | null, Partial<MergeRequest> & Pick<MergeReque
 
   await confirm()
 
-  expect(client.merge.mock.calls.map(([request]) => request)).toEqual([{ revision: HEAD_ID, name: "feature", expected_head: BASE_ID, ...sent }])
+  expect(client.merge.mock.calls.map(([request]) => request)).toEqual([{ revision: HEAD_ID, name: "feature", expected_branch: "main", expected_head: BASE_ID, ...sent }])
 })
 
 test("Fast-forward Only is off for a merge that cannot fast-forward", async () => {

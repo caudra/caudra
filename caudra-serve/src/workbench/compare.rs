@@ -8,9 +8,12 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use caudra_diff::ENGINE_REVISION;
+use caudra_diff::wire::content_hash;
 use caudra_files::fs::confined;
 use caudra_files::scm::ops;
-use caudra_files::scm::repo::{Commit, CommitRange, ConflictLabels, Resolved, Side, SideAt};
+use caudra_files::scm::repo::{
+    Commit, CommitFiles, CommitRange, ConflictLabels, Resolved, Side, SideAt,
+};
 use http::header::ETAG;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -41,6 +44,10 @@ pub(super) struct CompareQuery {
     /// met.
     #[serde(default)]
     direct: bool,
+    /// Lists only the files, leaving out the commits and how far apart the
+    /// sides are, which take a walk of the history.
+    #[serde(default)]
+    files_only: bool,
 }
 
 /// What `head` changed against `base`. Two whole revisions also list the
@@ -51,6 +58,9 @@ pub(super) struct CompareReply {
     pub base: Option<Resolved>,
     pub head: Option<Resolved>,
     pub merge_base: Option<String>,
+    /// Set when the files read against where the two met, and they never
+    /// did: `files` is then empty, and only a direct compare reads them.
+    pub no_merge_base: bool,
     /// Commits `head` has that `base` lacks, `None` where uncounted.
     pub ahead: Option<usize>,
     pub behind: Option<usize>,
@@ -84,40 +94,48 @@ pub(super) async fn compare(
         };
         let (base, head) = (resolve(&query.base)?, resolve(&query.head)?);
         let whole = query.base_path.is_empty() && query.head_path.is_empty();
+        let met = whole && !query.direct;
         let range = match (&base, &head) {
-            (Some(base), Some(head)) if whole => repo.compare_commits(&base.id, &head.id)?,
+            (Some(base), Some(head)) if whole && !query.files_only => {
+                repo.compare_commits(&base.id, &head.id)?
+            }
             _ => CommitRange::default(),
         };
         let merge_base = match (&base, &head) {
-            (Some(_), Some(_)) => range.merge_base,
+            (Some(base), Some(head)) if whole => repo.merge_base(&base.id, &head.id)?,
             (Some(base), None) if whole => match repo.head_commit()? {
                 Some(current) => repo.merge_base(&base.id, &current.id)?,
                 None => None,
             },
             _ => None,
         };
+        let no_merge_base = met && base.is_some() && merge_base.is_none();
         let old_id = base.as_ref().map(|base| {
             merge_base
                 .clone()
-                .filter(|_| whole && !query.direct)
+                .filter(|_| met)
                 .unwrap_or_else(|| base.id.clone())
         });
-        let listed = repo.compare_files(
-            &SideAt {
-                side: old_id.clone().map_or(Side::Working, Side::Commit),
-                path: query.base_path,
-            },
-            &SideAt {
-                side: head
-                    .as_ref()
-                    .map_or(Side::Working, |head| Side::Commit(head.id.clone())),
-                path: query.head_path,
-            },
-        )?;
+        let listed = match no_merge_base {
+            true => CommitFiles::default(),
+            false => repo.compare_files(
+                &SideAt {
+                    side: old_id.clone().map_or(Side::Working, Side::Commit),
+                    path: query.base_path,
+                },
+                &SideAt {
+                    side: head
+                        .as_ref()
+                        .map_or(Side::Working, |head| Side::Commit(head.id.clone())),
+                    path: query.head_path,
+                },
+            )?,
+        };
         Ok(Json(CompareReply {
             base,
             head,
             merge_base,
+            no_merge_base,
             ahead: range.ahead,
             behind: range.behind,
             commits: range.commits,
@@ -174,7 +192,7 @@ pub(super) async fn mergeability(
     let (repo, key) = run(state, id, Access::Read, move |root, _| {
         let repo = repository(root)?;
         let key = MergeKey {
-            repository: repo.common_dir()?,
+            worktree: repo.workdir().to_owned(),
             base: repo.resolve_revision(&query.base)?.id,
             head: repo.resolve_revision(&query.head)?.id,
         };
@@ -197,12 +215,19 @@ pub(super) async fn mergeability(
     })
 }
 
-/// Names the merge of two commits, which only another merge engine can
-/// answer differently. Weak, as the gzipped and the plain reply share it.
+/// Names the merge of two commits in one worktree, the identity the merge
+/// is remembered by, which only another merge engine can answer differently.
+/// Weak, as the gzipped and the plain reply share it.
 fn mergeability_etag(key: &MergeKey) -> String {
+    let identity = [
+        key.worktree.to_string_lossy().as_ref(),
+        &key.base,
+        &key.head,
+    ]
+    .join("\0");
     format!(
-        "{WEAK_PREFIX}\"{ENGINE_REVISION}-{}-{}\"",
-        key.base, key.head
+        "{WEAK_PREFIX}\"{ENGINE_REVISION}-{}\"",
+        content_hash(identity.as_bytes())
     )
 }
 

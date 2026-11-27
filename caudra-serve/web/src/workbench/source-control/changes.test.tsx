@@ -48,7 +48,7 @@ async function mount(status: GitStatus, refs = REFS) {
     unstage: mock(async (_paths: string[]) => undefined),
     commit: mock(async (_request: CommitRequest) => COMMAND),
     createBranch: mock(async (_name: string, _from?: string) => COMMAND),
-    abort: mock(async () => COMMAND),
+    abort: mock(async (_expected: string) => COMMAND),
   }
   return { client, ...await mountSourceControl(client, status) }
 }
@@ -372,5 +372,5 @@ test.each<[GitOperation, string, string]>([
   expect(client.abort).not.toHaveBeenCalled()
   await act(async () => document.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit())
 
-  expect(client.abort).toHaveBeenCalledTimes(1)
+  expect(client.abort.mock.calls).toEqual([[operation]])
 })

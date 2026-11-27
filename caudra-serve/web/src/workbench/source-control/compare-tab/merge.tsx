@@ -53,9 +53,9 @@ export function mergePlan(current: string | null, base: ResolvedSide, head: Reso
   return mergeable(state) && (base.kind === "branch" || base.kind === "remote") ? { kind: "switch", branch: base.name } : null
 }
 
-/** The strategy the primary button merges with: a fast-forward where it can, else a merge commit. */
+/** The strategy the primary button merges with: only a fast-forward where it can, else a merge commit. */
 export function primaryStrategy(state: Mergeable): MergeStrategy {
-  return state === "fast_forward" ? "merge" : "no_fast_forward"
+  return state === "fast_forward" ? "fast_forward_only" : "no_fast_forward"
 }
 
 /** What the confirmation says merging `plan` with `strategy` does. */
@@ -63,7 +63,7 @@ export function mergeDialog({ into, from, state }: MergeInto, strategy: MergeStr
   const conflicts = state === "conflicts" ? " Git stops on the conflicting files for you to resolve them in Merge Changes." : ""
   const moves = `${into.branch} moves up to ${from.name}. No merge commit is made.`
   const commits = `Git creates a merge commit on ${into.branch} that brings in ${from.name}.${conflicts}`
-  const description = strategy === "fast_forward_only" || (strategy === "merge" && state === "fast_forward") ? moves
+  const description = strategy === "fast_forward_only" ? moves
     : strategy === "squash" ? `Git stages the changes of ${from.name} on ${into.branch} as one change and commits nothing. Review and commit them in Changes.${conflicts}`
     : commits
   return { title: `Merge ${from.name} into ${into.branch}?`, description, action: strategy === "squash" ? STRATEGIES.squash : MERGE }

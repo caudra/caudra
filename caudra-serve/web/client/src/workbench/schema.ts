@@ -90,7 +90,7 @@ export const rangeSchema = z.strictObject(changedFiles)
 const resolvedSide = z.strictObject({ id: z.string(), name: z.string(), kind: z.enum(["head", "branch", "remote", "tag", "commit"]) })
 /** A side that is null is the working tree. `old_id` names the commit the files read against. */
 export const compareSchema = z.strictObject({
-  base: resolvedSide.nullable(), head: resolvedSide.nullable(), merge_base: z.string().nullable(), ahead: natural.nullable(), behind: natural.nullable(),
+  base: resolvedSide.nullable(), head: resolvedSide.nullable(), merge_base: z.string().nullable(), no_merge_base: z.boolean(), ahead: natural.nullable(), behind: natural.nullable(),
   commits: z.array(commitSchema), commits_truncated: z.boolean(), old_id: z.string().nullable(), ...changedFiles,
 })
 const MERGE_CONFLICT_KINDS = ["content", "add_add", "modify_delete", "delete_modify", "rename", "binary", "type"] as const
@@ -203,8 +203,8 @@ export type ResolvedSide = NonNullable<Comparison["base"]>
 export type Mergeability = z.infer<typeof mergeabilitySchema>
 /** How a merge records what it brings in: `merge` fast-forwards when it can, `squash` stages without committing. */
 export type MergeStrategy = "merge" | "no_fast_forward" | "fast_forward_only" | "squash"
-/** Merges commit `revision` into the checked-out branch, unless `HEAD` is no longer at `expected_head`. */
-export type MergeRequest = { revision: string; name?: string; expected_head: string; strategy: MergeStrategy }
+/** Merges commit `revision` into the checked-out branch, unless that is no longer `expected_branch` at the full commit id `expected_head`. */
+export type MergeRequest = { revision: string; name?: string; expected_branch: string; expected_head: string; strategy: MergeStrategy }
 /** Each side a revision spec, the working tree when absent, at a folder when its path is set. */
 export type CompareQuery = { base?: string; head?: string; base_path?: string; head_path?: string; direct?: boolean }
 /** One file of merging commit `head` into commit `base`, its sides named by the labels. */

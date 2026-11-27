@@ -108,7 +108,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
           <SyncButton sync={sync} git={git} actions={actions} remotes={refs?.remote_names ?? []} confirm={setDialog} />
         </div>
         {operation && <OperationBar operation={operation} busy={!!git.running} confirm={setDialog}
-          abort={() => git.run(abortLabel(operation), () => client.abort())} />}
+          abort={() => git.run(abortLabel(operation), () => client.abort(operation))} />}
         <CommitBox message={message} setMessage={setMessage} branch={branch} primary={primary} blocker={blocker} commit={mode => { void commit(mode) }}
           undoBlocked={git.running ? `Wait for ${git.running} to finish` : null} undo={undo} />
         {status?.remote && <RepoPullRequests key={`${status.remote.host}/${status.remote.path}`} host={status.remote.host} repo={status.remote.path} branch={branch} creation={{ client, refs, git, worktree }} />}

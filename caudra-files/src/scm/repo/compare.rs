@@ -8,27 +8,30 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::Path;
+use std::io::{self, ErrorKind, Read};
+use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
 use gix::Repository;
-use gix::bstr::{BStr, ByteSlice};
+use gix::bstr::{BStr, BString, ByteSlice};
+use gix::fs::Capabilities;
 use gix::index::entry::Mode;
 use gix::object::tree::EntryKind;
+use gix::progress::Discard;
 use gix::revision::walk::Sorting;
 use gix::status::Item as StatusItem;
+use gix::status::UntrackedFiles;
 use gix::status::tree_index::TrackRenames;
 use gix::traverse::commit::simple::CommitTimeOrder;
 use serde::Serialize;
 
+use super::merge::without_external_programs;
 use super::{
     BRANCH_PREFIX, BlobSides, COMPARE_BUDGET, Commit, CommitFiles, Comparison, MAX_DIVERGENCE,
     OPTION_PREFIX, REMOTE_PREFIX, Repo, ScmError, TAG_PREFIX, commit_of, entry_id, file_mode,
-    is_repository, optional_blob, read_error, tree_files, untracked_files,
+    is_repository, optional_blob, read_error, tree_files,
 };
 use crate::fs::confined::{self, Root};
-use crate::fs::tree::GitMark;
 
 /// The most commits a comparison lists, newest first.
 pub const COMPARE_COMMITS: usize = 250;
@@ -40,8 +43,14 @@ const MAX_REVISION_SPEC: usize = 256;
 /// What git reads as a path inside a revision (`main:src`) or as a search of
 /// commit messages (`:/fix`), neither of which names a commit to compare.
 const REVISION_PATH: char = ':';
+/// What git reads as a search of the messages of the commits a revision
+/// reaches (`main^{/fix}`), a walk of its whole history.
+const MESSAGE_SEARCH: &str = "^{/";
 const HEAD: &str = "HEAD";
 const PATH_SEPARATOR: char = '/';
+const GIT_DIR: &str = ".git";
+/// What makes a pathspec name a folder from the worktree's root as written.
+const TOP_LITERAL: &str = ":(top,literal)";
 /// How many changed paths of the working tree one comparison reads.
 const MAX_SNAPSHOT_FILES: usize = 10_000;
 /// How many bytes of changed files one comparison of the working tree reads.
@@ -54,7 +63,6 @@ const SNAPSHOT_LIMITS: SnapshotLimits = SnapshotLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RevisionKind {
-    /// `HEAD` itself.
     Head,
     Branch,
     Remote,
@@ -92,25 +100,18 @@ pub struct SideAt {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CommitRange {
     pub commits: Vec<Commit>,
-    /// Set when `commits` stops at [`COMPARE_COMMITS`].
+    /// Set when `commits` stops at [`COMPARE_COMMITS`], or lists none as
+    /// counting them read more than the budget allows.
     pub truncated: bool,
     /// Commits `head` has that `base` lacks, one past [`MAX_DIVERGENCE`] at
     /// most. `None` when counting them reads more than the budget allows.
     pub ahead: Option<usize>,
     pub behind: Option<usize>,
-    pub merge_base: Option<String>,
 }
 
 struct SnapshotLimits {
     files: usize,
     bytes: u64,
-}
-
-enum OnDisk {
-    Missing,
-    /// A folder or special file, which a tree holds no blob for.
-    Other,
-    File(EntryKind, Vec<u8>),
 }
 
 impl Repo {
@@ -160,14 +161,17 @@ impl Repo {
 
     /// Every path that differs from `old` to `new`, read at their paths, by
     /// full path: `relative` on the new side, and `from` where the old side's
-    /// path is another, as across two folders or a rename.
+    /// path is another, as across two folders or a rename. Across two
+    /// folders, an added file's `from` is where it would be on the old side,
+    /// which holds nothing there.
     pub fn compare_files(&self, old: &SideAt, new: &SideAt) -> Result<CommitFiles, ScmError> {
-        let repo = self.open()?.with_object_memory();
-        let old_tree = self.tree_of(&repo, &old.side)?;
-        let new_tree = match new.side == old.side {
-            true => old_tree,
-            false => self.tree_of(&repo, &new.side)?,
-        };
+        let repo = self.compare_repository()?;
+        let old_tree = self.tree_of(&repo, old)?;
+        let new_tree =
+            match new.side == old.side && (new.side != Side::Working || new.path == old.path) {
+                true => old_tree,
+                false => self.tree_of(&repo, new)?,
+            };
         let mut listed = tree_files(
             &repo,
             &folder_at(&repo, old_tree, &old.path)?,
@@ -179,16 +183,33 @@ impl Repo {
                 file.from.as_deref().unwrap_or(file.relative.as_str()),
             );
             file.relative = joined(&new.path, &file.relative);
-            file.from = (file.mark != GitMark::Added && before != file.relative).then_some(before);
+            file.from = (before != file.relative).then_some(before);
         }
         Ok(listed)
     }
 
     /// The commits `head` has and `base` lacks, newest first, and how far
-    /// apart the two are.
+    /// apart the two are. Listing them paints the history newest first
+    /// until every queued commit is reached from both, as counting how far
+    /// apart they are does, so they are listed only once that count stayed
+    /// within [`COMPARE_BUDGET`]; past it, none are, and the list is marked
+    /// truncated.
     pub fn compare_commits(&self, base: &str, head: &str) -> Result<CommitRange, ScmError> {
         let repo = self.open()?;
         let (base, head) = (commit_id(&repo, base)?, commit_id(&repo, head)?);
+        let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
+        let Some(apart) = Comparison::new(
+            repo.common_dir().to_owned(),
+            repo.revision_graph(commit_graph.as_ref()),
+            COMPARE_BUDGET,
+        )
+        .of(head, base)?
+        else {
+            return Ok(CommitRange {
+                truncated: true,
+                ..CommitRange::default()
+            });
+        };
         let mut commits = repo
             .rev_walk([head])
             .with_hidden([base])
@@ -200,22 +221,11 @@ impl Repo {
             .collect::<Result<Vec<_>, ScmError>>()?;
         let truncated = commits.len() > COMPARE_COMMITS;
         commits.truncate(COMPARE_COMMITS);
-        let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
-        let apart = Comparison::new(
-            repo.common_dir().to_owned(),
-            repo.revision_graph(commit_graph.as_ref()),
-            COMPARE_BUDGET,
-        )
-        .of(head, base)?;
         Ok(CommitRange {
             commits,
             truncated,
-            ahead: apart.map(|apart| apart.left.min(MAX_DIVERGENCE + 1)),
-            behind: apart.map(|apart| apart.right.min(MAX_DIVERGENCE + 1)),
-            merge_base: repo
-                .merge_base(base, head)
-                .map_err(read_error)?
-                .map(|id| id.to_string()),
+            ahead: Some(apart.left.min(MAX_DIVERGENCE + 1)),
+            behind: Some(apart.right.min(MAX_DIVERGENCE + 1)),
         })
     }
 
@@ -239,86 +249,120 @@ impl Repo {
     }
 
     fn working_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
-        relative
-            .match_indices(PATH_SEPARATOR)
-            .map(|(end, _)| &relative[..end])
-            .chain([relative])
-            .try_for_each(|prefix| self.refuse_repository(prefix))?;
         let root = Root::new(&self.workdir).map_err(read_error)?;
-        match on_disk(&root, relative).map_err(|error| confined_error(error, ScmError::TooLarge))? {
-            OnDisk::File(_, bytes) => Ok(Some(bytes)),
-            OnDisk::Missing | OnDisk::Other => Ok(None),
+        let too_large = |error| confined_error(error, ScmError::TooLarge);
+        if in_repository(&root, relative).map_err(too_large)? {
+            return Err(ScmError::NestedRepository(relative.to_owned()));
         }
+        Ok(on_disk(&root, relative)
+            .map_err(too_large)?
+            .map(|(_, bytes)| bytes))
     }
 
-    fn tree_of(&self, repo: &Repository, side: &Side) -> Result<ObjectId, ScmError> {
-        match side {
+    /// The repository a comparison reads: every object it writes kept in
+    /// memory, and no program its config names left to run, as `git status`
+    /// would run a filter's.
+    fn compare_repository(&self) -> Result<Repository, ScmError> {
+        let mut repo = self.open()?.with_object_memory();
+        without_external_programs(&mut repo)?;
+        Ok(repo)
+    }
+
+    fn tree_of(&self, repo: &Repository, at: &SideAt) -> Result<ObjectId, ScmError> {
+        match &at.side {
             Side::Commit(id) => Ok(repo
                 .find_commit(commit_id(repo, id)?)
                 .map_err(read_error)?
                 .tree_id()
                 .map_err(read_error)?
                 .detach()),
-            Side::Working => self.working_tree(repo, &SNAPSHOT_LIMITS),
+            Side::Working => self.working_tree(repo, &SNAPSHOT_LIMITS, &at.path),
         }
     }
 
-    /// The working tree as a tree in `repo`'s object memory, which must be
-    /// enabled. A nested repository keeps what `HEAD` has for it.
+    /// The working tree as a tree in the object memory of `repo`, a
+    /// [`Self::compare_repository`]: `HEAD`'s tree with every path
+    /// `git status` reports inside `folder` read from disk, each untracked
+    /// file included. Bytes pass the filters git applies on adding them,
+    /// but no filter driver, which `repo` names none of; where the filesystem keeps no
+    /// executable bit or symlink, the index's mode stands. A nested
+    /// repository, and whatever lies inside one, keeps what `HEAD` has.
     fn working_tree(
         &self,
         repo: &Repository,
         limits: &SnapshotLimits,
+        folder: &str,
     ) -> Result<ObjectId, ScmError> {
+        let walk = repo.dirwalk_options().map_err(read_error)?;
         let platform = repo
-            .status(gix::progress::Discard)
+            .status(Discard)
             .map_err(read_error)?
-            .untracked_files(untracked_files(repo))
+            .index_worktree_options_mut(|options| options.dirwalk_options = Some(walk))
+            .untracked_files(UntrackedFiles::Files)
             .index_worktree_rewrites(None)
             .index_worktree_submodules(None)
             .tree_index_track_renames(TrackRenames::Disabled);
+        let inside = (!folder.is_empty()).then(|| BString::from(format!("{TOP_LITERAL}{folder}")));
         let mut changed = BTreeSet::new();
-        for item in platform.into_iter(None).map_err(read_error)? {
+        for item in platform.into_iter(inside).map_err(read_error)? {
             let item = item.map_err(read_error)?;
             if matches!(&item, StatusItem::IndexWorktree(change) if is_repository(change)) {
                 continue;
             }
             changed.insert(item.location().to_str_lossy().into_owned());
-        }
-        if changed.len() > limits.files {
-            return Err(ScmError::TooLargeToCompare);
+            if changed.len() > limits.files {
+                return Err(ScmError::TooLargeToCompare);
+            }
         }
         let root = Root::new(&self.workdir).map_err(read_error)?;
+        let too_large = |error| confined_error(error, ScmError::TooLargeToCompare);
+        let (mut filters, index) = repo.filter_pipeline(None).map_err(read_error)?;
+        let capabilities = repo.filesystem_options().map_err(read_error)?;
         let base = repo.head_tree_id_or_empty().map_err(read_error)?.detach();
         let mut editor = repo.edit_tree(base).map_err(read_error)?;
+        let mut found = Vec::new();
         let mut bytes = 0;
         for path in &changed {
-            match on_disk(&root, path)
-                .map_err(|error| confined_error(error, ScmError::TooLargeToCompare))?
-            {
-                OnDisk::Missing => {
-                    editor.remove(path).map_err(read_error)?;
-                }
-                OnDisk::Other => {}
-                OnDisk::File(kind, content) => {
-                    bytes += content.len() as u64;
-                    if bytes > limits.bytes {
-                        return Err(ScmError::TooLargeToCompare);
-                    }
-                    let id = repo.write_blob(&content).map_err(read_error)?;
-                    editor.upsert(path, kind, id).map_err(read_error)?;
-                }
+            if in_repository(&root, path).map_err(too_large)? {
+                continue;
             }
+            let Some((kind, content)) = on_disk(&root, path).map_err(too_large)? else {
+                editor.remove(path).map_err(read_error)?;
+                continue;
+            };
+            bytes += content.len() as u64;
+            if bytes > limits.bytes {
+                return Err(ScmError::TooLargeToCompare);
+            }
+            let indexed = index.entry_by_path(BStr::new(path)).map(|entry| entry.mode);
+            let kind = recorded_kind(kind, indexed, &capabilities);
+            let content = match kind {
+                EntryKind::Link => content,
+                _ => {
+                    let mut converted = Vec::new();
+                    filters
+                        .convert_to_git(content.as_slice(), Path::new(path), &index)
+                        .map_err(read_error)?
+                        .read_to_end(&mut converted)
+                        .map_err(read_error)?;
+                    converted
+                }
+            };
+            found.push((path, kind, repo.write_blob(&content).map_err(read_error)?));
+        }
+        for (path, kind, id) in found {
+            editor.upsert(path, kind, id).map_err(read_error)?;
         }
         Ok(editor.write().map_err(read_error)?.detach())
     }
 }
 
 /// Whether `spec` may name a revision to compare: no option, whitespace or
-/// control character, and no `:`.
+/// control character, no `:`, and no search of commit messages.
 pub fn valid_revision_spec(spec: &str) -> bool {
     (1..=MAX_REVISION_SPEC).contains(&spec.len())
         && !spec.starts_with(OPTION_PREFIX)
+        && !spec.contains(MESSAGE_SEARCH)
         && !spec.chars().any(|character| {
             character.is_whitespace() || character.is_control() || character == REVISION_PATH
         })
@@ -376,16 +420,21 @@ fn joined(folder: &str, relative: &str) -> String {
     }
 }
 
-/// What is on disk at `relative`, a link read as its target.
-fn on_disk(root: &Root, relative: &str) -> Result<OnDisk, confined::Error> {
-    let metadata = match fs::symlink_metadata(root.entry_path(relative, true)?) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(OnDisk::Missing),
+/// What is on disk at `relative`, a link read as its target. `None` where
+/// nothing is there that a tree holds a blob for: no file, a folder, or a
+/// special file.
+fn on_disk(root: &Root, relative: &str) -> Result<Option<(EntryKind, Vec<u8>)>, confined::Error> {
+    let Some(path) = located(root, relative)? else {
+        return Ok(None);
+    };
+    let metadata = match fs::symlink_metadata(path) {
+        Err(error) if absent(&error) => return Ok(None),
         Err(error) => return Err(error.into()),
         Ok(metadata) => metadata,
     };
     let kind = match file_mode(&metadata) {
         Mode::SYMLINK => EntryKind::Link,
-        _ if !metadata.is_file() => return Ok(OnDisk::Other),
+        _ if !metadata.is_file() => return Ok(None),
         Mode::FILE_EXECUTABLE => EntryKind::BlobExecutable,
         _ => EntryKind::Blob,
     };
@@ -394,11 +443,52 @@ fn on_disk(root: &Root, relative: &str) -> Result<OnDisk, confined::Error> {
         _ => root.read(relative),
     };
     match bytes {
-        Ok(bytes) => Ok(OnDisk::File(kind, bytes)),
-        Err(confined::Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
-            Ok(OnDisk::Missing)
-        }
+        Ok(bytes) => Ok(Some((kind, bytes))),
+        Err(confined::Error::Io(error)) if absent(&error) => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// Whether `error` says nothing is at a path, a file standing where a
+/// folder of it would be included.
+fn absent(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// Where `relative` is on disk, its folders resolved, `None` where one of
+/// them is missing, a file, or a link to nothing.
+fn located(root: &Root, relative: &str) -> Result<Option<PathBuf>, confined::Error> {
+    match root.entry_path(relative, true) {
+        Err(confined::Error::Io(error)) if absent(&error) => Ok(None),
+        Err(confined::Error::Dangling) => Ok(None),
+        located => located.map(Some),
+    }
+}
+
+/// Whether `relative`, its folders resolved, is or lies inside another
+/// repository below the worktree.
+fn in_repository(root: &Root, relative: &str) -> Result<bool, confined::Error> {
+    let Some(resolved) = located(root, relative)? else {
+        return Ok(false);
+    };
+    Ok(resolved
+        .ancestors()
+        .take_while(|folder| *folder != root.path())
+        .any(|folder| folder.is_dir() && fs::symlink_metadata(folder.join(GIT_DIR)).is_ok()))
+}
+
+/// The kind git records for a file on disk of `kind` that the index holds
+/// with mode `indexed`: the index's executable bit, or its symlink, where
+/// the filesystem keeps none, and no executable bit for a new file then.
+fn recorded_kind(kind: EntryKind, indexed: Option<Mode>, capabilities: &Capabilities) -> EntryKind {
+    if kind == EntryKind::Link {
+        return kind;
+    }
+    match indexed {
+        Some(Mode::SYMLINK) if !capabilities.symlink => EntryKind::Link,
+        Some(Mode::FILE_EXECUTABLE) if !capabilities.executable_bit => EntryKind::BlobExecutable,
+        _ if !capabilities.executable_bit => EntryKind::Blob,
+        _ => kind,
     }
 }
 
@@ -465,7 +555,27 @@ mod tests {
     const WRONG_COMMIT: &str = "the spec resolved to another commit";
     const WRONG_FILES: &str = "the comparison lists other files than the sides differ by";
     const WRONG_REFUSAL: &str = "the comparison was not refused the way it should be";
-    const MODE_LOST: &str = "the working tree snapshot lost the executable bit";
+    const WRONG_SIDES: &str = "a listed file reads other bytes than each side holds";
+    const MODE_LOST: &str = "the working tree snapshot recorded another mode than git would";
+    const SWAP: &str = "swap";
+    const SWAP_INNER: &str = "swap/inner.txt";
+    const VENDORED: &str = "vendored";
+    const VENDORED_FILE: &str = "vendored/file.txt";
+    const ALIAS: &str = "alias";
+    const ALIAS_FILE: &str = "alias/inside.txt";
+    const ATTRIBUTES: &str = ".gitattributes";
+    const CRLF_FILTERED: &str = "*.txt text eol=crlf filter=marker\n";
+    const FILTER_CLEAN: &str = "filter.marker.clean";
+    const FILTER_RAN: &str = "filter-ran";
+    const FILTER_PROGRAM: &str = "touch filter-ran";
+    const SHOW_UNTRACKED: &str = "status.showUntrackedFiles";
+    const FILE_MODE: &str = "core.fileMode";
+    const SYMLINKS: &str = "core.symlinks";
+    const NO: &str = "no";
+    const FALSE: &str = "false";
+    const LF: &str = "\n";
+    const CRLF: &str = "\r\n";
+    const PROGRAM_RAN: &str = "a filter program the config names ran";
 
     #[derive(Clone, Copy)]
     enum Named {
@@ -570,6 +680,8 @@ mod tests {
     #[test_case("main\u{7}", false ; "control_character")]
     #[test_case("main:src", false ; "path_in_revision")]
     #[test_case(":/fix", false ; "message_search")]
+    #[test_case("main^{/fix}", false ; "message_search_from_a_revision")]
+    #[test_case("main^{commit}", true ; "peeled_to_a_commit")]
     fn a_revision_spec_is_checked_before_git_reads_it(spec: &str, valid: bool) {
         assert_eq!(valid_revision_spec(spec), valid);
     }
@@ -648,7 +760,7 @@ mod tests {
             (range.ahead, range.behind, range.truncated),
             (Some(2), Some(1), false)
         );
-        assert_eq!(range.merge_base, Some(first));
+        assert_eq!(repo.merge_base(MAIN, FEATURE).unwrap(), Some(first));
     }
 
     #[test_case((); "orphan")]
@@ -659,7 +771,7 @@ mod tests {
 
         let range = repo.compare_commits(MAIN, ORPHAN).unwrap();
 
-        assert_eq!(range.merge_base, None);
+        assert_eq!(repo.merge_base(MAIN, ORPHAN).unwrap(), None);
         assert_eq!((range.ahead, range.behind), (Some(1), Some(2)));
     }
 
@@ -704,7 +816,7 @@ mod tests {
         let files = listed(
             &repo,
             &at(Side::Commit(id.clone()), LEFT),
-            &at(Side::Commit(id), RIGHT),
+            &at(Side::Commit(id.clone()), RIGHT),
         );
 
         assert_eq!(
@@ -715,7 +827,11 @@ mod tests {
                     Some(format!("{LEFT}/{ONLY_LEFT}")),
                     GitMark::Deleted
                 ),
-                (format!("{RIGHT}/{ONLY_RIGHT}"), None, GitMark::Added),
+                (
+                    format!("{RIGHT}/{ONLY_RIGHT}"),
+                    Some(format!("{LEFT}/{ONLY_RIGHT}")),
+                    GitMark::Added
+                ),
                 (
                     format!("{RIGHT}/{SHARED}"),
                     Some(format!("{LEFT}/{SHARED}")),
@@ -723,6 +839,28 @@ mod tests {
                 ),
             ],
             "{WRONG_FILES}"
+        );
+        let sides = files
+            .into_iter()
+            .map(|(relative, from, _)| {
+                repo.compare_bytes(
+                    &at(Side::Commit(id.clone()), &from.unwrap()),
+                    &at(Side::Commit(id.clone()), &relative),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sides,
+            [
+                (Some(TEXT.as_bytes().to_vec()), None),
+                (None, Some(OTHER_TEXT.as_bytes().to_vec())),
+                (
+                    Some(TEXT.as_bytes().to_vec()),
+                    Some(EDITED.as_bytes().to_vec())
+                ),
+            ],
+            "{WRONG_SIDES}"
         );
     }
 
@@ -782,6 +920,7 @@ mod tests {
         ];
         if cfg!(unix) {
             expected.insert(3, (owned(SCRIPT), None, GitMark::Modified));
+            expected.insert(2, (owned(LINK), None, GitMark::Added));
         }
         assert_eq!(files, expected, "{WRONG_FILES}");
     }
@@ -790,9 +929,11 @@ mod tests {
     #[test_case((); "link_and_executable")]
     fn the_working_snapshot_keeps_links_and_the_executable_bit(_: ()) {
         let (_tmp, repo, _) = working();
-        let memory = repo.open().unwrap().with_object_memory();
+        let memory = repo.compare_repository().unwrap();
 
-        let id = repo.working_tree(&memory, &super::SNAPSHOT_LIMITS).unwrap();
+        let id = repo
+            .working_tree(&memory, &super::SNAPSHOT_LIMITS, "")
+            .unwrap();
 
         let mut tree = memory.find_tree(id).unwrap();
         let mut kind = |path: &str| {
@@ -825,9 +966,9 @@ mod tests {
     #[test_case(MAX_SNAPSHOT_FILES, 1 ; "too_many_bytes")]
     fn a_working_tree_past_the_bounds_is_refused(files: usize, bytes: u64) {
         let (_tmp, repo, _) = working();
-        let memory = repo.open().unwrap().with_object_memory();
+        let memory = repo.compare_repository().unwrap();
 
-        let refused = repo.working_tree(&memory, &SnapshotLimits { files, bytes });
+        let refused = repo.working_tree(&memory, &SnapshotLimits { files, bytes }, "");
 
         assert!(
             matches!(refused, Err(ScmError::TooLargeToCompare)),
@@ -849,6 +990,186 @@ mod tests {
                 Some(TEXT.as_bytes().to_vec()),
                 Some(EDITED.as_bytes().to_vec())
             )
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Setting {
+        UntrackedHidden,
+        ConvertedEndings,
+        #[cfg(unix)]
+        NoFileMode,
+        #[cfg(unix)]
+        NoSymlinks,
+    }
+
+    #[test_case(SWAP_INNER, SWAP, &[(SWAP, GitMark::Added), (SWAP_INNER, GitMark::Deleted)] ; "folder_to_file")]
+    #[test_case(SWAP, SWAP_INNER, &[(SWAP, GitMark::Deleted), (SWAP_INNER, GitMark::Added)] ; "file_to_folder")]
+    fn a_path_turned_between_file_and_folder_compares_both_sides(
+        committed: &str,
+        written: &str,
+        expected: &[(&str, GitMark)],
+    ) {
+        let (tmp, repo, _) = history();
+        let dir = tmp.path();
+        write(dir, committed, TEXT);
+        let head = commit(dir, "swap base");
+        match dir.join(SWAP).is_dir() {
+            true => fs::remove_dir_all(dir.join(SWAP)).unwrap(),
+            false => fs::remove_file(dir.join(SWAP)).unwrap(),
+        }
+        write(dir, written, OTHER_TEXT);
+
+        let files = listed(
+            &repo,
+            &at(Side::Commit(head.clone()), ""),
+            &at(Side::Working, ""),
+        );
+
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&(path, mark)| (owned(path), None, mark))
+            .collect();
+        assert_eq!(files, expected, "{WRONG_FILES}");
+        let side = |path: &str| {
+            repo.compare_bytes(
+                &at(Side::Commit(head.clone()), path),
+                &at(Side::Working, path),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            (side(committed), side(written)),
+            (
+                (Some(TEXT.as_bytes().to_vec()), None),
+                (None, Some(OTHER_TEXT.as_bytes().to_vec()))
+            ),
+            "{WRONG_SIDES}"
+        );
+    }
+
+    #[test_case(Setting::UntrackedHidden, &[(UNTRACKED, GitMark::Added)], (UNTRACKED, EntryKind::Blob) ; "untracked_files_hidden_from_status")]
+    #[test_case(Setting::ConvertedEndings, &[], (KEPT, EntryKind::Blob) ; "line_endings_a_filter_converts")]
+    #[cfg_attr(unix, test_case(Setting::NoFileMode, &[(SCRIPT, GitMark::Modified)], (SCRIPT, EntryKind::Blob) ; "no_executable_bit"))]
+    #[cfg_attr(unix, test_case(Setting::NoSymlinks, &[(LINK, GitMark::Modified)], (LINK, EntryKind::Link) ; "no_symlinks"))]
+    fn the_working_tree_reads_as_git_would_add_it(
+        setting: Setting,
+        changed: &[(&str, GitMark)],
+        (path, recorded): (&str, EntryKind),
+    ) {
+        let (tmp, repo, _) = history();
+        let dir = tmp.path();
+        let config = |key: &str, value: &str| git(dir, &["config", key, value]);
+        match setting {
+            Setting::UntrackedHidden => {
+                config(SHOW_UNTRACKED, NO);
+                write(dir, UNTRACKED, OTHER_TEXT);
+            }
+            Setting::ConvertedEndings => {
+                write(dir, ATTRIBUTES, CRLF_FILTERED);
+                commit(dir, ATTRIBUTES);
+                config(FILTER_CLEAN, FILTER_PROGRAM);
+                write(dir, KEPT, &EDITED.replace(LF, CRLF));
+            }
+            #[cfg(unix)]
+            Setting::NoFileMode => {
+                write(dir, SCRIPT, TEXT);
+                commit(dir, SCRIPT);
+                config(FILE_MODE, FALSE);
+                write(dir, SCRIPT, EDITED);
+                fs::set_permissions(dir.join(SCRIPT), fs::Permissions::from_mode(EXECUTABLE))
+                    .unwrap();
+            }
+            #[cfg(unix)]
+            Setting::NoSymlinks => {
+                symlink(KEPT, dir.join(LINK)).unwrap();
+                commit(dir, LINK);
+                config(SYMLINKS, FALSE);
+                fs::remove_file(dir.join(LINK)).unwrap();
+                write(dir, LINK, GONE);
+            }
+        }
+        let memory = repo.compare_repository().unwrap();
+
+        let files = listed(
+            &repo,
+            &at(Side::Commit(owned(HEAD)), ""),
+            &at(Side::Working, ""),
+        );
+        let snapshot = repo
+            .working_tree(&memory, &super::SNAPSHOT_LIMITS, "")
+            .unwrap();
+
+        let expected: Vec<_> = changed
+            .iter()
+            .map(|&(path, mark)| (owned(path), None, mark))
+            .collect();
+        assert_eq!(files, expected, "{WRONG_FILES}");
+        let kind = memory
+            .find_tree(snapshot)
+            .unwrap()
+            .peel_to_entry_by_path(Path::new(path))
+            .unwrap()
+            .map(|entry| entry.mode().kind());
+        assert_eq!(kind, Some(recorded), "{MODE_LOST}");
+        assert!(!dir.join(FILTER_RAN).exists(), "{PROGRAM_RAN}");
+    }
+
+    #[test_case((); "tracked_files_of_a_folder_made_a_repository")]
+    fn the_snapshot_keeps_head_inside_a_nested_repository(_: ()) {
+        let (tmp, repo, _) = history();
+        let dir = tmp.path();
+        write(dir, VENDORED_FILE, TEXT);
+        let head = commit(dir, VENDORED);
+        git(dir, &["init", "-q", VENDORED]);
+        write(dir, VENDORED_FILE, EDITED);
+
+        let files = listed(&repo, &at(Side::Commit(head), ""), &at(Side::Working, ""));
+
+        assert_eq!(files, [], "{WRONG_FILES}");
+    }
+
+    #[cfg(unix)]
+    #[test_case((); "through_a_linked_folder")]
+    fn a_working_file_reached_through_a_link_into_a_nested_repository_is_refused(_: ()) {
+        let (tmp, repo, _) = working();
+        symlink(NESTED, tmp.path().join(ALIAS)).unwrap();
+
+        let refused = repo.compare_bytes(&at(Side::Working, KEPT), &at(Side::Working, ALIAS_FILE));
+
+        assert!(
+            matches!(refused, Err(ScmError::NestedRepository(_))),
+            "{WRONG_REFUSAL}: {refused:?}"
+        );
+    }
+
+    #[test_case((); "one_change_inside_many_outside")]
+    fn a_folder_snapshot_reads_only_the_folder(_: ()) {
+        let (tmp, repo, _) = history();
+        let dir = tmp.path();
+        write(dir, &format!("{LEFT}/{SHARED}"), TEXT);
+        let head = commit(dir, LEFT);
+        write(dir, &format!("{LEFT}/{SHARED}"), EDITED);
+        write(dir, KEPT, OTHER_TEXT);
+        write(dir, UNTRACKED, OTHER_TEXT);
+        let memory = repo.compare_repository().unwrap();
+        let one_file = SnapshotLimits {
+            files: 1,
+            bytes: MAX_SNAPSHOT_BYTES,
+        };
+
+        let snapshot = repo.working_tree(&memory, &one_file, LEFT);
+        let files = listed(
+            &repo,
+            &at(Side::Commit(head), LEFT),
+            &at(Side::Working, LEFT),
+        );
+
+        assert!(snapshot.is_ok(), "{WRONG_REFUSAL}: {snapshot:?}");
+        assert_eq!(
+            files,
+            [(format!("{LEFT}/{SHARED}"), None, GitMark::Modified)],
+            "{WRONG_FILES}"
         );
     }
 }

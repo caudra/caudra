@@ -10,16 +10,24 @@
 //! The merge has no budget of its own: neither the walk to the merge bases
 //! nor the rename detection stops early (the rename limit git's config sets
 //! aside), so a caller that must answer in time waits for it elsewhere.
+//!
+//! No program the config names runs: merges use git's own drivers only, and
+//! blobs pass no filter driver. A file whose attributes pick a merge driver
+//! the config defines conflicts, as only that driver can tell how it merges;
+//! one merged into a virtual merge base merges with git's own driver.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use gix::ObjectId;
 use gix::Repository;
-use gix::bstr::{BStr, ByteSlice};
+use gix::attrs::StateRef;
+use gix::bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Mode, Stage};
 use gix::merge::blob::builtin_driver::text::Labels;
+use gix::merge::commit::Options as CommitMergeOptions;
 use gix::merge::tree::apply_index_entries::RemovalMode;
 use gix::merge::tree::{Conflict, Resolution, ResolutionFailure, TreatAsUnresolved};
+use gix::worktree::stack::state::attributes::Source as AttributeSource;
 use serde::Serialize;
 
 use super::compare::commit_id;
@@ -31,6 +39,15 @@ use crate::fs::confined::MAX_FILE_BYTES;
 pub const MERGE_CONFLICT_FILES: usize = 100;
 /// What git calls the base it merges out of several merge bases.
 const MERGED_ANCESTORS: &str = "merged common ancestors";
+/// The config sections whose subsections each define a program to run on
+/// blobs: `merge.<driver>` and `filter.<driver>`.
+const MERGE_SECTION: &str = "merge";
+const FILTER_SECTION: &str = "filter";
+/// The key of a `merge.<driver>` section that names its program.
+const DRIVER_KEY: &str = "driver";
+/// The merge driver for a file whose attributes name none.
+const DEFAULT_DRIVER_KEY: &str = "merge.default";
+const MERGE_ATTRIBUTE: &str = "merge";
 
 /// How merging `head` into `base` would go.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -109,7 +126,7 @@ impl From<ConflictKind> for MergeConflictKind {
 impl Repo {
     /// How merging commit `head` into commit `base` would go.
     pub fn mergeability(&self, base: &str, head: &str) -> Result<Mergeability, ScmError> {
-        let mut repo = self.open()?.with_object_memory();
+        let (mut repo, drivers) = self.merge_repository()?;
         let (base, head) = (commit_id(&repo, base)?, commit_id(&repo, head)?);
         let Some(merge_base) = repo.merge_base(base, head).map_err(read_error)? else {
             return Ok(Mergeability::Unrelated);
@@ -128,25 +145,29 @@ impl Repo {
             .merge_commits(base, head, Labels::default(), options.into())
             .map_err(read_error)?
             .tree_merge;
+        let driven = driven_paths(&repo, &merged.conflicts, &drivers)?;
         let unresolved = TreatAsUnresolved::git();
-        if !merged.has_unresolved_conflicts(unresolved) {
-            return Ok(Mergeability::Clean);
-        }
-        let tree = merged.tree.write().map_err(read_error)?.detach();
-        let mut index = repo.index_from_tree(&tree).map_err(read_error)?;
-        merged.index_changed_after_applying_conflicts(&mut index, unresolved, RemovalMode::Prune);
         let mut staged = BTreeMap::<String, Stages>::new();
-        for entry in index.entries() {
-            let slot = match entry.stage() {
-                Stage::Unconflicted => continue,
-                Stage::Base => 0,
-                Stage::Ours => 1,
-                Stage::Theirs => 2,
-            };
-            staged.entry(text(entry.path(&index))).or_default()[slot] = Some(StageEntry {
-                id: entry.id,
-                mode: entry.mode,
-            });
+        if merged.has_unresolved_conflicts(unresolved) {
+            let tree = merged.tree.write().map_err(read_error)?.detach();
+            let mut index = repo.index_from_tree(&tree).map_err(read_error)?;
+            merged.index_changed_after_applying_conflicts(
+                &mut index,
+                unresolved,
+                RemovalMode::Prune,
+            );
+            for entry in index.entries() {
+                let slot = match entry.stage() {
+                    Stage::Unconflicted => continue,
+                    Stage::Base => 0,
+                    Stage::Ours => 1,
+                    Stage::Theirs => 2,
+                };
+                staged.entry(text(entry.path(&index))).or_default()[slot] = Some(StageEntry {
+                    id: entry.id,
+                    mode: entry.mode,
+                });
+            }
         }
         let conflicts: Vec<&Conflict> = merged
             .conflicts
@@ -159,6 +180,17 @@ impl Repo {
             }
         }
         let mut notes = notes(&conflicts);
+        for path in driven {
+            notes
+                .entry(path.clone())
+                .or_default()
+                .kind
+                .get_or_insert(MergeConflictKind::Content);
+            staged.entry(path).or_default();
+        }
+        if staged.is_empty() {
+            return Ok(Mergeability::Clean);
+        }
         let truncated = staged.len() > MERGE_CONFLICT_FILES;
         let files = staged
             .into_iter()
@@ -179,8 +211,10 @@ impl Repo {
     }
 
     /// What merging `head` into `base` makes of one file: the merge base's,
-    /// `base`'s and `head`'s side as the merge editor reads a conflict, each
-    /// read at `path`, or at `from` on a side with nothing at `path`.
+    /// `base`'s and `head`'s side as the merge editor reads a conflict. A
+    /// file the merge leaves conflicted reads each side where the merge
+    /// found it, such as at both paths of a file renamed apart; any other
+    /// is read at `path`, or at `from` on a side with nothing at `path`.
     /// `labels.base` names the merge base, whatever the caller set.
     pub fn merge_preview(
         &self,
@@ -190,46 +224,42 @@ impl Repo {
         from: Option<&str>,
         labels: ConflictLabels,
     ) -> Result<ConflictSides, ScmError> {
-        let repo = self.open()?.with_object_memory();
+        let (repo, _) = self.merge_repository()?;
         let (base, head) = (commit_id(&repo, base)?, commit_id(&repo, head)?);
-        let bases: Vec<ObjectId> = repo
-            .merge_bases_many(base, &[head])
-            .map_err(read_error)?
-            .into_iter()
-            .map(|id| id.detach())
-            .collect();
-        let (ancestor, ancestor_label) = match bases.as_slice() {
-            [] => (None, None),
-            [only] => (Some(tree_of(&repo, *only)?), Some(short(*only))),
-            _ => {
-                let options = repo.tree_merge_options().map_err(read_error)?;
-                let virtual_base = repo
-                    .virtual_merge_base(bases, options)
-                    .map_err(read_error)?;
-                (
-                    Some(virtual_base.tree_id.detach()),
-                    Some(MERGED_ANCESTORS.to_owned()),
-                )
+        let options = repo.tree_merge_options().map_err(read_error)?;
+        let merged = repo
+            .merge_commits(
+                base,
+                head,
+                Labels::default(),
+                CommitMergeOptions::from(options).with_allow_missing_merge_base(true),
+            )
+            .map_err(read_error)?;
+        let ancestor_label = merged.merge_bases.as_ref().map(|bases| match bases.len() {
+            1 => short(*bases.first()),
+            _ => MERGED_ANCESTORS.to_owned(),
+        });
+        let stages = match conflict_stages(&merged.tree_merge.conflicts, path, from) {
+            Some(stages) => stages,
+            None => {
+                let trees = [
+                    merged.merge_base_tree_id,
+                    tree_of(&repo, base)?,
+                    tree_of(&repo, head)?,
+                ];
+                let mut stages = Stages::default();
+                for (stage, tree) in stages.iter_mut().zip(trees) {
+                    *stage = match file_at(&repo, tree, path)? {
+                        Some(file) => Some(file),
+                        None => from
+                            .map(|from| file_at(&repo, tree, from))
+                            .transpose()?
+                            .flatten(),
+                    };
+                }
+                stages
             }
         };
-        let trees = [
-            ancestor,
-            Some(tree_of(&repo, base)?),
-            Some(tree_of(&repo, head)?),
-        ];
-        let mut stages = Stages::default();
-        for (stage, tree) in stages.iter_mut().zip(trees) {
-            let Some(tree) = tree else {
-                continue;
-            };
-            *stage = match file_at(&repo, tree, path)? {
-                Some(file) => Some(file),
-                None => from
-                    .map(|from| file_at(&repo, tree, from))
-                    .transpose()?
-                    .flatten(),
-            };
-        }
         if stages.iter().all(Option::is_none) {
             return Err(ScmError::NoSuchPath(path.to_owned()));
         }
@@ -248,6 +278,110 @@ impl Repo {
             ..sides(&repo, &stages)?
         })
     }
+
+    /// The repository with every object a merge writes kept in memory and no
+    /// program its config names left to run, and the merge drivers it named.
+    fn merge_repository(&self) -> Result<(Repository, HashSet<BString>), ScmError> {
+        let mut repo = self.open()?.with_object_memory();
+        let drivers = without_external_programs(&mut repo)?;
+        Ok((repo, drivers))
+    }
+}
+
+/// Drops every merge and filter driver from `repo`'s config, so nothing read
+/// through `repo` runs a program the config names, and returns the names of
+/// the merge drivers that named one.
+pub(super) fn without_external_programs(
+    repo: &mut Repository,
+) -> Result<HashSet<BString>, ScmError> {
+    let mut config = repo.config_snapshot_mut();
+    let mut drivers = HashSet::new();
+    let mut dropped = Vec::new();
+    for name in [MERGE_SECTION, FILTER_SECTION] {
+        for (section, id) in config.sections_and_ids_by_name(name).into_iter().flatten() {
+            let Some(driver) = section.header().subsection_name() else {
+                continue;
+            };
+            if name == MERGE_SECTION && section.value(DRIVER_KEY).is_some() {
+                drivers.insert(driver.to_owned());
+            }
+            dropped.push(id);
+        }
+    }
+    for id in dropped {
+        config.remove_section_by_id(id);
+    }
+    config.commit().map_err(read_error)?;
+    Ok(drivers)
+}
+
+/// The paths among `conflicts` whose content was merged and whose attributes
+/// pick one of `drivers`, read as the merge reads them: from the checked-out
+/// index, or `HEAD` without one.
+fn driven_paths(
+    repo: &Repository,
+    conflicts: &[Conflict],
+    drivers: &HashSet<BString>,
+) -> Result<BTreeSet<String>, ScmError> {
+    let mut driven = BTreeSet::new();
+    if drivers.is_empty() {
+        return Ok(driven);
+    }
+    let index = repo
+        .index_or_load_from_head_or_empty()
+        .map_err(read_error)?;
+    let mut stack = repo
+        .attributes_only(&index, AttributeSource::IdMapping)
+        .map_err(read_error)?;
+    let mut outcome = stack.selected_attribute_matches([MERGE_ATTRIBUTE]);
+    let default = repo.config_snapshot().string(DEFAULT_DRIVER_KEY);
+    for conflict in conflicts
+        .iter()
+        .filter(|conflict| conflict.content_merge().is_some())
+    {
+        let path = conflict.ours.location();
+        stack
+            .at_entry(path, None)
+            .map_err(read_error)?
+            .matching_attributes(&mut outcome);
+        let driver = match outcome
+            .iter_selected()
+            .next()
+            .map(|found| found.assignment.state)
+        {
+            Some(StateRef::Value(name)) => Some(name.as_bstr().to_owned()),
+            Some(StateRef::Unspecified) | None => default.clone(),
+            Some(StateRef::Set | StateRef::Unset) => None,
+        };
+        if driver.is_some_and(|driver| drivers.contains(&driver)) {
+            driven.insert(text(path));
+        }
+    }
+    Ok(driven)
+}
+
+/// The stages of the unresolved conflict that names `path`, else `from`, as
+/// the merge holds them: each side where that side has the file.
+fn conflict_stages(conflicts: &[Conflict], path: &str, from: Option<&str>) -> Option<Stages> {
+    let unresolved = TreatAsUnresolved::git();
+    let staged = |wanted: &str| {
+        conflicts
+            .iter()
+            .filter(|conflict| conflict.is_unresolved(unresolved))
+            .filter(|conflict| paths(conflict).any(|named| named == BStr::new(wanted)))
+            .find_map(|conflict| {
+                let stages: Stages = conflict.entries().map(|entry| {
+                    entry
+                        .filter(|entry| !entry.mode.is_tree())
+                        .map(|entry| StageEntry {
+                            id: entry.id,
+                            mode: entry.mode.into(),
+                        })
+                });
+                stages.iter().any(Option::is_some).then_some(stages)
+            })
+    };
+    staged(path).or_else(|| from.and_then(staged))
 }
 
 fn text(path: &BStr) -> String {
@@ -384,7 +518,7 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
     use tempfile::TempDir;
@@ -426,6 +560,13 @@ mod tests {
     const WRONG_LABELS: &str = "the preview labels do not name each side of the merge";
     const NOT_CRISS_CROSS: &str = "the fixture was meant to have two merge bases";
     const WRONG_REFUSAL: &str = "the preview was not refused the way it should be";
+    const DRIVER_RAN: &str = "a merge or filter driver the config names must never run";
+    const NOT_WIRED: &str = "git itself was meant to run the filter while setting up";
+    const GIT_DIR: &str = ".git";
+    const RAN: &str = "driver-ran";
+    const ATTRIBUTES: &str = ".gitattributes";
+    const DRIVEN: &str = "*.txt merge=marker filter=marker\n";
+    const MAIN_FIRST_TEXT: &str = "main\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
 
     #[derive(Clone, Copy)]
     enum Edit {
@@ -609,6 +750,35 @@ mod tests {
         );
     }
 
+    /// The config defines a merge driver and a filter that each leave a
+    /// marker when they run, and `main`'s attributes pick both for
+    /// [`FILE`], which the sides change on lines apart.
+    fn driven(dir: &Path) {
+        let touch = format!("touch '{}'", marker(dir).display());
+        let passing = format!("{touch}; cat");
+        for (key, value) in [
+            ("merge.marker.driver", touch.as_str()),
+            ("filter.marker.clean", &passing),
+            ("filter.marker.smudge", &passing),
+            ("merge.renormalize", "true"),
+        ] {
+            git(dir, &["config", key, value]);
+        }
+        change(dir, FEATURE, &[Edit::Write(FILE, FEATURE_TEXT.as_bytes())]);
+        change(
+            dir,
+            MAIN,
+            &[
+                Edit::Write(ATTRIBUTES, DRIVEN.as_bytes()),
+                Edit::Write(FILE, MAIN_FIRST_TEXT.as_bytes()),
+            ],
+        );
+    }
+
+    fn marker(dir: &Path) -> PathBuf {
+        dir.join(GIT_DIR).join(RAN)
+    }
+
     fn too_large(dir: &Path) {
         let large = vec![b'a'; MAX_FILE_BYTES as usize + 1];
         fs::write(dir.join(LARGE), &large).unwrap();
@@ -680,6 +850,24 @@ mod tests {
         );
     }
 
+    #[test_case((); "merge_driver_and_filter")]
+    fn a_driver_the_config_names_never_runs_and_its_files_conflict(_: ()) {
+        let (tmp, repo) = scenario(driven);
+        let marker = marker(tmp.path());
+        fs::remove_file(&marker).expect(NOT_WIRED);
+
+        let found = repo.mergeability(MAIN, FEATURE).unwrap();
+        let preview = repo.merge_preview(MAIN, FEATURE, FILE, None, labels());
+
+        assert_eq!(
+            found,
+            conflicts(&[(FILE, None, MergeConflictKind::Content)]),
+            "{WRONG_STATE}"
+        );
+        assert!(preview.is_ok(), "{WRONG_SIDES}");
+        assert!(!marker.exists(), "{DRIVER_RAN}");
+    }
+
     #[test_case((); "orphan")]
     fn branches_without_shared_history_are_unrelated(_: ()) {
         let (_tmp, repo) = scenario(unrelated);
@@ -727,6 +915,8 @@ mod tests {
 
     #[test_case(content, FILE, None, [BASE_TEXT, MAIN_TEXT, FEATURE_TEXT] ; "content")]
     #[test_case(rename_edit, MOVED, Some(FILE), [BASE_TEXT, MAIN_TEXT, FEATURE_TEXT] ; "renamed_on_head")]
+    #[test_case(rename_rename, MAIN_NAME, Some(FILE), [BASE_TEXT; 3] ; "renamed_apart_at_one_name")]
+    #[test_case(rename_rename, FILE, None, [BASE_TEXT; 3] ; "renamed_apart_from_the_old_name")]
     fn a_preview_reads_each_side_of_the_merge(
         build: fn(&Path),
         path: &str,

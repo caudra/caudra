@@ -127,7 +127,7 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
     run: async () => {
       let stopped = false
       const merged = await git.run(`Merge ${plan.from.name} into ${plan.into.branch}`, () =>
-        client.merge({ revision: plan.from.id, name: plan.from.name, expected_head: plan.into.id, strategy }).catch((error: unknown) => {
+        client.merge({ revision: plan.from.id, name: plan.from.name, expected_branch: plan.into.branch, expected_head: plan.into.id, strategy }).catch((error: unknown) => {
           stopped = error instanceof WorkbenchError && error.status === CONFLICT && error.reason === MERGE_CONFLICTS
           throw error
         }))

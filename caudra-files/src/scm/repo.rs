@@ -42,7 +42,7 @@ use gix::traverse::commit::ParentIds;
 use gix::traverse::commit::simple::CommitTimeOrder;
 use gix::url::Scheme;
 use gix::worktree::stack::state::attributes::Source as AttributeSource;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::fs::confined::MAX_FILE_BYTES;
@@ -73,7 +73,7 @@ pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 pub const SEPARATE_REPOSITORY: &str =
     "is a separate git repository. Open it on its own to see or commit its changes";
 const LOG_LIMIT: usize = 200;
-const ID_LENGTH: usize = 7;
+pub(crate) const ID_LENGTH: usize = 7;
 /// How many commits one history walk reads before it stops. The view pages
 /// through what the walk found, so this bounds the work behind every page.
 pub const HISTORY_WALK_LIMIT: usize = 10_000;
@@ -153,7 +153,7 @@ pub enum ScmError {
 
 /// An operation git stopped partway through, which it either finishes or
 /// aborts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     Merge,
@@ -2154,8 +2154,8 @@ fn tree_files(
     })
 }
 
-/// Every file that differs from `old` to `new`, with `renames` tracked, and
-/// the change that reads its sides.
+/// Every file and symlink that differs from `old` to `new`, with `renames`
+/// tracked, and the change that reads its sides.
 fn changed_blobs(
     old: &gix::Tree<'_>,
     new: &gix::Tree<'_>,
@@ -2170,13 +2170,13 @@ fn changed_blobs(
         .for_each_to_obtain_tree(new, |change| {
             let relative = change.location().to_str_lossy().into_owned();
             let (mark, from) = match change {
-                TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob() => {
+                TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob_or_symlink() => {
                     (GitMark::Added, None)
                 }
-                TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob() => {
+                TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob_or_symlink() => {
                     (GitMark::Deleted, None)
                 }
-                TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob() => {
+                TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob_or_symlink() => {
                     (GitMark::Modified, None)
                 }
                 TreeChange::Rewrite {
@@ -2184,7 +2184,7 @@ fn changed_blobs(
                     entry_mode,
                     copy: false,
                     ..
-                } if entry_mode.is_blob() => (
+                } if entry_mode.is_blob_or_symlink() => (
                     GitMark::Renamed,
                     Some(source_location.to_str_lossy().into_owned()),
                 ),
@@ -2227,12 +2227,15 @@ fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
     }))
 }
 
-/// What `relative` points at in `tree`, or nothing where the path is not in it.
+/// The file or link at `relative` in `tree`, `None` where a folder or a
+/// submodule stands there instead, as one does where a file turned into one.
 fn entry_id(tree: &mut gix::Tree<'_>, relative: &str) -> Result<Option<ObjectId>, ScmError> {
     let entry = tree
         .peel_to_entry_by_path(Path::new(relative))
         .map_err(|error| ScmError::Read(error.to_string()))?;
-    Ok(entry.map(|entry| entry.id().detach()))
+    Ok(entry
+        .filter(|entry| entry.mode().is_blob_or_symlink())
+        .map(|entry| entry.id().detach()))
 }
 
 /// A side of a change, which is empty where the path did not exist yet or does

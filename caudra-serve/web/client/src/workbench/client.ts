@@ -4,7 +4,7 @@ import {
   mergeabilitySchema, originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema, uploadCheckSchema,
   type CommitOrigins, type CommitRequest, type CompareQuery, type DiffQuery, type MergePreviewQuery, type MergeRequest, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
-  type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type UploadCheck, type WorkbenchEvent,
+  type FileDiff, type GitOperation, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type UploadCheck, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { downloadTicketSchema } from "@/media/schema"
@@ -219,8 +219,8 @@ export function workbenchClient(id: string, options: Options) {
     cherryPick: (commitId: string) => command("cherry-pick", { id: commitId }),
     /** Refused with 409 and reason {@link MERGE_CONFLICTS} when the merge stopped on conflicts it left to resolve. */
     merge: (request: MergeRequest) => command("merge", request),
-    /** Aborts the merge, cherry-pick, revert or rebase that stopped partway. */
-    abort: () => command("abort"),
+    /** Aborts `expected`, the merge, cherry-pick, revert or rebase that stopped partway; refused with 409 when another is under way. */
+    abort: (expected: GitOperation) => command("abort", { expected }),
     stash: (request: StashRequest = {}) => command("stash", request),
     stashApply: (entry: StashEntry) => command("stash/apply", entry),
     stashPop: (entry: StashEntry) => command("stash/pop", entry),
