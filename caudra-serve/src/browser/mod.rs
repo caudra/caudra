@@ -117,7 +117,7 @@ impl From<ServingError> for ApiError {
     fn from(error: ServingError) -> Self {
         let status = match &error {
             ServingError::Browser(_) => StatusCode::CONFLICT,
-            ServingError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ServingError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, error)
     }
@@ -197,7 +197,7 @@ async fn status(
     Path(project): Path<String>,
 ) -> Result<Json<BrowserStatus>, ApiError> {
     known(&state, &project).await?;
-    Ok(Json(state.projects.browsers().status(&project)?))
+    Ok(Json(state.projects.browsers().status(&project).await?))
 }
 
 /// Starts the download the user agreed to in the web UI. The secret is refused: the agent holds
@@ -227,7 +227,7 @@ async fn ticket(
     Path((project, _)): Path<(String, ViewerKind)>,
 ) -> Result<StatusCode, ApiError> {
     known(&state, &project).await?;
-    state.projects.browsers().supervisor(&project)?;
+    state.projects.browsers().supervisor(&project).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -283,6 +283,8 @@ async fn devtools_asset(
     let browsers = state.projects.browsers();
     let browser = browsers
         .running(&project)
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_RUNNING))?;
     let asset = browsers
         .assets()

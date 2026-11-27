@@ -885,13 +885,20 @@ impl Sources {
                     .map(|tree| told_projects(SELF_NODE, &tree))
             }),
             terminals: terminals.then(|| told_terminals(SELF_NODE, &node.terminals().list())),
-            browsers: browsers.then(|| {
-                node.browsers()
-                    .states()
-                    .into_iter()
-                    .map(|browser| (browser.project.clone(), browser))
-                    .collect()
-            }),
+            browsers: browsers
+                .then(|| {
+                    node.browsers()
+                        .states()
+                        .inspect_err(|error| tracing::warn!(%error, "could not list the browsers"))
+                        .ok()
+                        .map(|states| {
+                            states
+                                .into_iter()
+                                .map(|browser| (browser.project.clone(), browser))
+                                .collect()
+                        })
+                })
+                .flatten(),
         });
     }
 

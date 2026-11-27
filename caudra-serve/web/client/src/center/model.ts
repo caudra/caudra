@@ -680,6 +680,11 @@ export function bindTab(layout: CenterLayout, from: TabId, created: CenterTab): 
   return renameTab(layout.tabs[id] === undefined ? layout : closeTab(layout, id), from, id, tab)
 }
 
+/** Like {@link bindTab}, but opens `created` focused when `from` is already gone. */
+export function bindOrOpenTab(layout: CenterLayout, from: TabId, created: CenterTab): CenterLayout {
+  return layout.tabs[from] === undefined ? openTab(layout, created, { focus: true }) : bindTab(layout, from, created)
+}
+
 /** Closes the tabs `drop` names and opens `add` behind the shown ones. */
 export function reconcileTabs(layout: CenterLayout, drop: (tab: CenterTab) => boolean, add: CenterTab[]): CenterLayout {
   let next = layout

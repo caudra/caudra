@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
@@ -75,6 +75,29 @@ pub struct ProjectView {
     pub tabs: Arc<dyn Fn() -> ServerMessage + Send + Sync>,
     /// The running browser that holds one of the project's tabs, by its id.
     pub holding: Arc<Holding>,
+    /// Moves whenever the tabs of any browser change, which may be the project's in a browser
+    /// other than the viewer's own.
+    pub tabs_changed: watch::Receiver<u64>,
+}
+
+impl ProjectView {
+    /// Sends the project's tabs, unless they are what `last` says was sent before.
+    pub(crate) fn send_tabs(&self, out: &mpsc::UnboundedSender<Outgoing>, last: &mut String) {
+        let Ok(text) = serde_json::to_string(&(self.tabs)()) else {
+            return;
+        };
+        if *last != text {
+            let _ = out.send(Outgoing::Text(text.clone()));
+            *last = text;
+        }
+    }
+}
+
+/// Returns once `changed` moves, and never once its sender is gone.
+pub(crate) async fn tabs_changed(changed: &mut watch::Receiver<u64>) {
+    if changed.changed().await.is_err() {
+        future::pending::<()>().await;
+    }
 }
 
 pub type Holding = dyn Fn(&str) -> Option<Arc<Browser>> + Send + Sync;
@@ -214,6 +237,8 @@ struct Viewer {
     shooting: Option<JoinHandle<ServerMessage>>,
     stats: Stats,
     out: mpsc::UnboundedSender<Outgoing>,
+    /// The tab list sent last, as sent.
+    last_tabs: String,
 }
 
 /// Serves one screencast viewer of `view`'s tabs in `supervisor`'s browser until `incoming` ends,
@@ -224,8 +249,11 @@ pub async fn run(
     mut incoming: mpsc::Receiver<ClientMessage>,
     out: mpsc::UnboundedSender<Outgoing>,
 ) {
-    let _hold: Hold = supervisor.hold();
+    let _hold: Hold = supervisor.hold(&view.project);
     let mut events = supervisor.subscribe();
+    if view.retired.is_cancelled() {
+        return;
+    }
     let browser = match supervisor.browser().await {
         Ok(browser) => browser,
         Err(error) => {
@@ -239,6 +267,7 @@ pub async fn run(
         }
     };
     let retired = view.retired.clone();
+    let mut changed = view.tabs_changed.clone();
     let mut viewer = Viewer {
         supervisor,
         browser,
@@ -259,6 +288,7 @@ pub async fn run(
         shooting: None,
         stats: Stats::default(),
         out,
+        last_tabs: String::new(),
     };
     viewer.send(&ServerMessage::Hello {
         protocol: STREAM_PROTOCOL_VERSION,
@@ -266,12 +296,13 @@ pub async fn run(
         kind: ViewerKind::Screencast,
         devtools: viewer.browser.devtools(),
     });
-    viewer.send(&(viewer.view.tabs)());
+    viewer.send_tabs();
     let mut stats = time::interval(STATS_INTERVAL);
     let mut settle = time::interval(SETTLE_CHECK);
     loop {
         tokio::select! {
             () = retired.cancelled() => break,
+            () = tabs_changed(&mut changed) => viewer.send_tabs(),
             message = incoming.recv() => match message {
                 Some(message) => {
                     viewer.handle(message).await;
@@ -287,7 +318,7 @@ pub async fn run(
             },
             event = events.recv() => match event {
                 Ok(event) => viewer.on_event(&event).await,
-                Err(broadcast::error::RecvError::Lagged(_)) => viewer.send(&(viewer.view.tabs)()),
+                Err(broadcast::error::RecvError::Lagged(_)) => viewer.send_tabs(),
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = stats.tick() => viewer.on_stats().await,
@@ -509,6 +540,10 @@ impl Viewer {
         send(&self.out, message);
     }
 
+    fn send_tabs(&mut self) {
+        self.view.send_tabs(&self.out, &mut self.last_tabs);
+    }
+
     fn tab(&self) -> Option<&str> {
         self.session.as_ref().map(ViewerSession::tab)
     }
@@ -721,7 +756,7 @@ impl Viewer {
                 return;
             }
             ServerMessage::Tabs { .. } => {
-                self.send(&(self.view.tabs)());
+                self.send_tabs();
                 if let Some(shown) = self.tab().map(str::to_owned) {
                     if !self.browser.has_tab(&shown) {
                         self.session = None;

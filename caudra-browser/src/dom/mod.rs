@@ -223,6 +223,8 @@ struct DomViewer {
     /// The screenshot under way, which the loop awaits beside its socket.
     shooting: Option<JoinHandle<ServerMessage>>,
     out: mpsc::UnboundedSender<Outgoing>,
+    /// The tab list sent last, as sent.
+    last_tabs: String,
 }
 
 /// Serves one DOM viewer of `view`'s tabs in `supervisor`'s browser until `incoming` ends, the
@@ -235,8 +237,11 @@ pub async fn run(
     out: mpsc::UnboundedSender<Outgoing>,
     resources: String,
 ) {
-    let _hold: Hold = supervisor.hold();
+    let _hold: Hold = supervisor.hold(&view.project);
     let mut events = supervisor.subscribe();
+    if view.retired.is_cancelled() {
+        return;
+    }
     let browser = match supervisor.browser().await {
         Ok(browser) => browser,
         Err(error) => {
@@ -250,6 +255,7 @@ pub async fn run(
         }
     };
     let retired = view.retired.clone();
+    let mut changed = view.tabs_changed.clone();
     let mut dom = DomViewer {
         supervisor,
         browser,
@@ -263,6 +269,7 @@ pub async fn run(
         capturing: None,
         shooting: None,
         out,
+        last_tabs: String::new(),
     };
     dom.send(&ServerMessage::Hello {
         protocol: STREAM_PROTOCOL_VERSION,
@@ -270,12 +277,13 @@ pub async fn run(
         kind: ViewerKind::Dom,
         devtools: dom.browser.devtools(),
     });
-    dom.send(&(dom.view.tabs)());
+    dom.send_tabs();
     let mut regions = time::interval(REGION_INTERVAL);
     regions.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             () = retired.cancelled() => break,
+            () = viewer::tabs_changed(&mut changed) => dom.send_tabs(),
             message = incoming.recv() => match message {
                 Some(message) => {
                     dom.handle(message).await;
@@ -291,7 +299,7 @@ pub async fn run(
             },
             event = events.recv() => match event {
                 Ok(event) => dom.on_event(&event).await,
-                Err(broadcast::error::RecvError::Lagged(_)) => dom.send(&(dom.view.tabs)()),
+                Err(broadcast::error::RecvError::Lagged(_)) => dom.send_tabs(),
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             () = until(dom.snapshot_due) => dom.on_snapshot_due(),
@@ -367,6 +375,10 @@ fn left_button(kind: &str, at: &Point, buttons: u32) -> Value {
 impl DomViewer {
     fn send(&self, message: &ServerMessage) {
         viewer::send(&self.out, message);
+    }
+
+    fn send_tabs(&mut self) {
+        self.view.send_tabs(&self.out, &mut self.last_tabs);
     }
 
     fn tab(&self) -> Option<&str> {
@@ -589,7 +601,7 @@ impl DomViewer {
                 return;
             }
             ServerMessage::Tabs { .. } => {
-                self.send(&(self.view.tabs)());
+                self.send_tabs();
                 if let Some(shown) = self.tab().map(str::to_owned) {
                     if !self.browser.has_tab(&shown) {
                         self.attached = None;

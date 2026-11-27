@@ -79,12 +79,15 @@ pub(super) async fn viewer(
         Ok(accepted) => accepted,
         Err(refusal) => return *refusal,
     };
-    let browsers = state.projects.browsers();
-    let supervisor = match browsers.viewed(&project, query.tab.as_deref()) {
-        Ok(supervisor) => supervisor,
+    let (supervisor, view) = match state
+        .projects
+        .browsers()
+        .admit(&project, query.tab.as_deref())
+        .await
+    {
+        Ok(admitted) => admitted,
         Err(error) => return ApiError::from(error).into_response(),
     };
-    let view = browsers.view(&project);
     let Some(slot) = state.sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };

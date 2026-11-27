@@ -56,6 +56,8 @@ pub enum BrowserError {
     Navigated,
     #[error("{0}")]
     Refused(String),
+    #[error("another Caudra process uses browser profile {0}; try again once its browser stops")]
+    ProfileBusy(String),
     /// An exception the page threw, in its own words: untrusted.
     #[error("the page threw: {0}")]
     Page(String),

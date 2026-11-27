@@ -29,13 +29,12 @@ impl From<ProfileError> for ApiError {
     fn from(error: ProfileError) -> Self {
         let status = match &error {
             ProfileError::Name(_) => StatusCode::BAD_REQUEST,
-            ProfileError::Exists | ProfileError::Open | ProfileError::Assigned => {
-                StatusCode::CONFLICT
-            }
+            ProfileError::Exists
+            | ProfileError::Open
+            | ProfileError::Assigned
+            | ProfileError::Busy(_) => StatusCode::CONFLICT,
             ProfileError::Missing => StatusCode::NOT_FOUND,
-            ProfileError::Storage(_) | ProfileError::Files(_) | ProfileError::Task(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            ProfileError::Store(_) | ProfileError::Files(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, error)
     }
@@ -83,5 +82,5 @@ async fn assign(
     browsers
         .assign(&project, request.profile.as_deref())
         .await?;
-    Ok(Json(browsers.status(&project)?))
+    Ok(Json(browsers.status(&project).await?))
 }

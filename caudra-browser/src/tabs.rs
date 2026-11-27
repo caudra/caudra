@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +23,7 @@ use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
 use crate::discover::Flavor;
 use crate::launch::Launched;
 use crate::origin::sources::{RECORD_STACKS, Sources};
+use crate::profile::ProfileLock;
 use crate::snapshot::Refs;
 use crate::wire::{
     ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry, Owner, Picker,
@@ -73,6 +74,8 @@ const FAVICON_SCRIPT: &str = r#"(async () => {
   } catch { return null; }
 })()"#;
 const NO_CONTEXT: &str = "Chromium made a browser context without naming it";
+const NO_DEFAULT_CONTEXT: &str = "Chromium did not name the profile's own browser context";
+const ALLOW_AND_NAME: &str = "allowAndName";
 const PICK_SCRIPT: &str = "function(index) { const select = document.activeElement; if (!(select instanceof HTMLSelectElement)) return false; select.selectedIndex = index; select.dispatchEvent(new Event('input', { bubbles: true })); select.dispatchEvent(new Event('change', { bubbles: true })); return true; }";
 
 /// The browser context a tab's cookies and storage live in.
@@ -239,9 +242,6 @@ struct Registry {
     claims: HashMap<String, Claim>,
     /// Pages [`Browser::open`] asked for that Chromium has not named yet.
     creating: usize,
-    /// The project that last opened a tab or showed one in a viewer, which a window nothing
-    /// opened joins.
-    focused: Option<String>,
 }
 
 impl Registry {
@@ -254,22 +254,19 @@ impl Registry {
     }
 
     /// The context a page of `info` is a tab in, `None` when it is no tab: hidden, or in a context
-    /// that is neither the profile's own nor a live incognito one.
+    /// that is neither the profile's own nor a live incognito one, or in one Chromium does not
+    /// name.
     fn context_of(&self, info: &Value) -> Option<TabContext> {
         if self.hidden.contains(target_id(info)) {
             return None;
         }
-        let Some(context) = info["browserContextId"].as_str() else {
-            return Some(TabContext::Default);
-        };
+        let context = info["browserContextId"].as_str()?;
         match self.contexts.get(context) {
             Some(ContextUse::Incognito { .. }) => Some(TabContext::Incognito(context.to_owned())),
             Some(_) => None,
-            None => self
-                .default_context
-                .as_deref()
-                .is_none_or(|default| default == context)
-                .then_some(TabContext::Default),
+            None => {
+                (self.default_context.as_deref() == Some(context)).then_some(TabContext::Default)
+            }
         }
     }
 
@@ -314,7 +311,6 @@ impl Registry {
     /// Gives tab `id`, which `open` created, to `project` and `owner`, now when the registry holds
     /// it, else once it adopts it.
     fn claim(&mut self, id: &str, project: &str, owner: Owner) {
-        self.focused = Some(project.to_owned());
         match self.tab_mut(id) {
             Some(tab) => {
                 tab.project = project.to_owned();
@@ -332,31 +328,17 @@ impl Registry {
         }
     }
 
-    /// Settles the tabs no project holds once no `open` is under way: each joins the project
-    /// focused last, or, with none, is answered for closing.
-    fn settle_orphans(&mut self) -> Vec<String> {
+    /// The tabs no project holds, to close, once no `open` is under way: none of them is a page
+    /// `open` created, nor a popup of a project's tab.
+    fn settle_orphans(&self) -> Vec<String> {
         if self.creating > 0 {
             return Vec::new();
         }
-        let Some(focused) = self.focused.clone() else {
-            return self
-                .tabs
-                .iter()
-                .filter(|tab| tab.project.is_empty())
-                .map(|tab| tab.id.clone())
-                .collect();
-        };
-        let mut joined = Vec::new();
-        for tab in self.tabs.iter_mut().filter(|tab| tab.project.is_empty()) {
-            tab.project = focused.clone();
-            joined.push(tab.id.clone());
-        }
-        if let Some(last) = joined.last()
-            && !self.active.contains_key(&focused)
-        {
-            self.activate(&focused, last);
-        }
-        Vec::new()
+        self.tabs
+            .iter()
+            .filter(|tab| tab.project.is_empty())
+            .map(|tab| tab.id.clone())
+            .collect()
     }
 
     /// The tabs to open again after a restart: incognito ones kept nothing worth reopening, and
@@ -404,6 +386,15 @@ impl Registry {
 pub struct Files {
     pub downloads: PathBuf,
     pub uploads: PathBuf,
+    /// One directory per incognito context for what its pages download, removed with the
+    /// context, and all of them as the browser starts.
+    pub incognito: PathBuf,
+}
+
+/// Chromium's process and the profile lock it runs under, which goes once the process is reaped.
+struct Process {
+    child: Child,
+    _lock: ProfileLock,
 }
 
 pub struct Browser {
@@ -414,7 +405,7 @@ pub struct Browser {
     adopted: watch::Sender<u64>,
     files: Files,
     flavor: Flavor,
-    child: Mutex<Option<Child>>,
+    process: Mutex<Option<Process>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -422,16 +413,15 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Browser {
+    /// Takes over Chromium as `launched` under the profile's `lock`, which goes once the process
+    /// is reaped. What incognito tabs of an earlier run downloaded goes first.
     pub(crate) async fn start(
         launched: Launched,
+        lock: ProfileLock,
         events: broadcast::Sender<Arc<ServerMessage>>,
         files: Files,
         flavor: Flavor,
     ) -> Result<Arc<Self>, BrowserError> {
-        for directory in [&files.downloads, &files.uploads] {
-            fs::create_dir_all(directory)
-                .map_err(|error| BrowserError::Launch(error.to_string()))?;
-        }
         let Launched { child, cdp } = launched;
         let browser = Arc::new(Self {
             cdp: Arc::clone(&cdp),
@@ -440,10 +430,24 @@ impl Browser {
             adopted: watch::Sender::new(0),
             files,
             flavor,
-            child: Mutex::new(Some(child)),
+            process: Mutex::new(Some(Process { child, _lock: lock })),
         });
+        if let Err(error) = browser.prepare().await {
+            browser.reap().await;
+            return Err(error);
+        }
+        Ok(browser)
+    }
+
+    async fn prepare(self: &Arc<Self>) -> Result<(), BrowserError> {
+        let failed = |error: io::Error| BrowserError::Launch(error.to_string());
+        remove_directory(&self.files.incognito).map_err(failed)?;
+        for directory in [&self.files.downloads, &self.files.uploads] {
+            fs::create_dir_all(directory).map_err(failed)?;
+        }
+        let cdp = &self.cdp;
         let mut root = cdp.subscribe(BROWSER_SESSION);
-        let watcher = Arc::clone(&browser);
+        let watcher = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(event) = root.recv().await {
                 watcher.on_browser_event(&event);
@@ -457,11 +461,14 @@ impl Browser {
             .filter(|info| is_page(info))
             .collect();
         {
-            let mut registry = locked(&browser.registry);
-            registry.default_context = first_pages
-                .iter()
-                .find_map(|info| info["browserContextId"].as_str())
-                .map(str::to_owned);
+            let mut registry = locked(&self.registry);
+            registry.default_context = Some(
+                first_pages
+                    .iter()
+                    .find_map(|info| info["browserContextId"].as_str())
+                    .ok_or_else(|| BrowserError::Launch(NO_DEFAULT_CONTEXT.to_owned()))?
+                    .to_owned(),
+            );
             registry
                 .hidden
                 .extend(first_pages.iter().map(|info| target_id(info).to_owned()));
@@ -475,14 +482,14 @@ impl Browser {
         .await?;
         cdp.call(
             "Browser.setDownloadBehavior",
-            json!({ "behavior": "allowAndName", "downloadPath": browser.files.downloads, "eventsEnabled": true }),
+            json!({ "behavior": ALLOW_AND_NAME, "downloadPath": self.files.downloads, "eventsEnabled": true }),
             None,
         )
         .await?;
         for page in first_pages {
-            browser.sync_window(page).await;
+            self.sync_window(page).await;
         }
-        Ok(browser)
+        Ok(())
     }
 
     /// Whether this browser ships Chrome's DevTools frontend.
@@ -494,25 +501,31 @@ impl Browser {
         self.cdp.closed().is_cancelled()
     }
 
-    pub(crate) fn kill(&self) {
-        if let Some(mut child) = locked(&self.child).take() {
-            let _ = child.start_kill();
+    /// Kills Chromium and waits for it to exit, which frees the profile.
+    pub(crate) async fn reap(&self) {
+        let process = locked(&self.process).take();
+        if let Some(mut process) = process {
+            let _ = process.child.start_kill();
+            let _ = process.child.wait().await;
         }
     }
 
     /// Asks Chromium to quit, so it writes its cookies and the rest of the profile to disk, and
-    /// kills it once it has not exited within [`CLOSE_WAIT`].
+    /// kills it once it has not exited within [`CLOSE_WAIT`] of the asking. The profile is free
+    /// once it returns.
     pub(crate) async fn close(&self) {
-        let Some(mut child) = locked(&self.child).take() else {
+        let process = locked(&self.process).take();
+        let Some(mut process) = process else {
             return;
         };
-        let _ = self
-            .cdp
-            .call_within("Browser.close", json!({}), None, CLOSE_WAIT)
-            .await;
-        if time::timeout(CLOSE_WAIT, child.wait()).await.is_err() {
+        let quitting = async {
+            let _ = self.cdp.call("Browser.close", json!({}), None).await;
+            process.child.wait().await
+        };
+        if time::timeout(CLOSE_WAIT, quitting).await.is_err() {
             tracing::warn!("a browser did not quit in time and was killed");
-            let _ = child.start_kill();
+            let _ = process.child.start_kill();
+            let _ = process.child.wait().await;
         }
     }
 
@@ -534,6 +547,7 @@ impl Browser {
         locked(&self.registry)
             .tabs
             .iter()
+            .filter(|tab| !tab.project.is_empty())
             .map(|tab| tab.project.clone())
             .collect()
     }
@@ -764,15 +778,19 @@ impl Browser {
         }
     }
 
-    /// The file a finished download of project `project` wrote, named by its guid.
+    /// The file a finished download of project `project` wrote, named by its guid: in the
+    /// profile's downloads, or in its incognito context's own directory.
     pub fn download(&self, guid: &str, project: &str) -> Option<(Download, PathBuf)> {
-        let download = locked(&self.registry)
+        let (download, context) = locked(&self.registry)
             .downloads
             .get(guid)
             .filter(|started| started.project == project)
-            .map(|started| started.download.clone())?;
-        (download.state == DownloadState::Completed)
-            .then(|| (download, self.files.downloads.join(guid)))
+            .map(|started| (started.download.clone(), started.context.clone()))?;
+        let directory = match context {
+            TabContext::Default => self.files.downloads.clone(),
+            TabContext::Incognito(context) => self.files.incognito.join(context),
+        };
+        (download.state == DownloadState::Completed).then(|| (download, directory.join(guid)))
     }
 
     /// Takes page `id` out of the tab list, and out of the list for good when `hide`. Its
@@ -808,7 +826,7 @@ impl Browser {
             .insert(id.to_owned(), ContextUse::Disposed);
     }
 
-    /// A new incognito context, whose pages are tabs.
+    /// A new incognito context, whose pages are tabs and download into a directory of its own.
     async fn incognito_context(&self) -> Result<String, BrowserError> {
         let created = self
             .cdp
@@ -825,42 +843,54 @@ impl Browser {
         locked(&self.registry)
             .contexts
             .insert(context.clone(), ContextUse::Incognito { pages: 0 });
+        if let Err(error) = self.download_apart(&context).await {
+            self.dispose_context(&context);
+            return Err(error);
+        }
         Ok(context)
     }
 
-    /// Disposes incognito context `id`, which closes its pages, forgets their cookies, and deletes
-    /// what they downloaded.
+    /// Sends what incognito context `context`'s pages download to its own directory.
+    async fn download_apart(&self, context: &str) -> Result<(), BrowserError> {
+        let directory = self.files.incognito.join(context);
+        fs::create_dir_all(&directory).map_err(|error| BrowserError::Launch(error.to_string()))?;
+        self.cdp
+            .call(
+                "Browser.setDownloadBehavior",
+                json!({ "behavior": ALLOW_AND_NAME, "browserContextId": context, "downloadPath": directory, "eventsEnabled": true }),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Disposes incognito context `id`, which closes its pages and forgets their cookies, then
+    /// deletes what they downloaded.
     fn dispose_context(&self, id: &str) {
-        let downloaded: Vec<String> = {
+        {
             let mut registry = locked(&self.registry);
             registry
                 .contexts
                 .insert(id.to_owned(), ContextUse::Disposed);
             let incognito = TabContext::Incognito(id.to_owned());
-            let downloaded: Vec<String> = registry
+            registry
                 .downloads
-                .iter()
-                .filter(|(_, started)| started.context == incognito)
-                .map(|(guid, _)| guid.clone())
-                .collect();
-            for guid in &downloaded {
-                registry.downloads.remove(guid);
-            }
-            downloaded
-        };
-        self.cdp.notify(
-            "Target.disposeBrowserContext",
-            json!({ "browserContextId": id }),
-            None,
-        );
-        for guid in downloaded {
-            match fs::remove_file(self.files.downloads.join(&guid)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    tracing::warn!(%error, guid, "could not delete an incognito download");
-                }
-                _ => {}
-            }
+                .retain(|_, started| started.context != incognito);
         }
+        let cdp = Arc::clone(&self.cdp);
+        let (context, directory) = (id.to_owned(), self.files.incognito.join(id));
+        tokio::spawn(async move {
+            let _ = cdp
+                .call(
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": context }),
+                    None,
+                )
+                .await;
+            if let Err(error) = remove_directory(&directory) {
+                tracing::warn!(%error, context, "could not delete what an incognito context downloaded");
+            }
+        });
     }
 
     /// The ids of the browser contexts Chromium holds besides the profile's own.
@@ -880,8 +910,36 @@ impl Browser {
             .collect())
     }
 
-    /// Makes page `info` a tab: of the project `open` claimed it for, else of its `opener`'s,
-    /// else of the project focused last. With none, it is closed.
+    /// Opens a page as a client of the browser's own would, outside [`Self::open`] and with no
+    /// opener.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn open_unowned(&self) -> Result<String, BrowserError> {
+        let created = self
+            .cdp
+            .call(
+                "Target.createTarget",
+                json!({ "url": BLANK, "newWindow": true }),
+                None,
+            )
+            .await?;
+        Ok(target_id(&created).to_owned())
+    }
+
+    /// Whether Chromium still holds page `id`, a tab or not.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn holds_page(&self, id: &str) -> Result<bool, BrowserError> {
+        let targets = self.cdp.call("Target.getTargets", json!({}), None).await?;
+        Ok(targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|info| target_id(info) == id))
+    }
+
+    /// Makes page `info` a tab: of the project `open` claimed it for, else of its `opener`'s.
+    /// Any other page is closed, at once when no `open` is under way, else once none is.
     async fn adopt(
         self: &Arc<Self>,
         info: &Value,
@@ -907,15 +965,12 @@ impl Browser {
                 .context_of(info)
                 .filter(|_| registry.tab(&id).is_none());
             let claim = registry.claims.remove(&id).or(opener);
-            let unowned = claim.is_none() && registry.creating == 0 && registry.focused.is_none();
+            let unowned = claim.is_none() && registry.creating == 0;
             let known = context.is_some();
             match context.filter(|_| !unowned) {
                 Some(context) => {
-                    let Claim { project, owner } = claim.unwrap_or_else(|| Claim {
-                        project: match registry.creating {
-                            0 => registry.focused.clone().unwrap_or_default(),
-                            _ => String::new(),
-                        },
+                    let Claim { project, owner } = claim.unwrap_or(Claim {
+                        project: String::new(),
                         owner: Owner::Unclaimed,
                     });
                     if !project.is_empty() && !registry.active.contains_key(&project) {
@@ -1389,27 +1444,43 @@ impl Browser {
         Ok(())
     }
 
-    /// Closes every tab of project `project`.
+    /// Closes every tab of project `project`, and waits up to [`CLOSE_WAIT`] for Chromium to
+    /// tell they are gone, so what lists the browser's tabs next no longer holds them.
     pub async fn close_project_tabs(&self, project: &str) {
+        let mut events = self.events.subscribe();
         let tabs: Vec<String> = locked(&self.registry)
             .project_tabs(project)
             .map(|tab| tab.id.clone())
             .collect();
-        for tab in tabs {
-            if let Err(error) = self.close_tab(&tab).await {
+        for tab in &tabs {
+            if let Err(error) = self.close_tab(tab).await {
                 tracing::warn!(%error, tab, project, "could not close a tab");
             }
+        }
+        let gone = async {
+            while tabs
+                .iter()
+                .any(|tab| locked(&self.registry).tab(tab).is_some())
+            {
+                if let Err(broadcast::error::RecvError::Closed) = events.recv().await {
+                    break;
+                }
+            }
+        };
+        if time::timeout(CLOSE_WAIT, gone).await.is_err() {
+            tracing::warn!(project, "Chromium did not close the project's tabs in time");
         }
     }
 
     pub fn set_active(&self, id: &str) {
         let changed = {
             let mut registry = locked(&self.registry);
-            match registry.tab(id).map(|tab| tab.project.clone()) {
-                Some(project) => {
-                    registry.focused = Some(project.clone());
-                    registry.activate(&project, id)
-                }
+            match registry
+                .tab(id)
+                .map(|tab| tab.project.clone())
+                .filter(|project| !project.is_empty())
+            {
+                Some(project) => registry.activate(&project, id),
                 None => false,
             }
         };
@@ -1798,6 +1869,14 @@ fn target_id(info: &Value) -> &str {
     info["targetId"].as_str().unwrap_or_default()
 }
 
+/// Removes `directory` and everything in it. Nothing there is nothing to do.
+fn remove_directory(directory: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
 fn remote_object_text(object: &Value) -> String {
     match object.get("value") {
         Some(Value::String(text)) => text.clone(),
@@ -1855,6 +1934,8 @@ mod tests {
     const PROJECT: &str = "p1";
     const PAGE: &str = "https://example.com/";
     const INCOGNITO_CONTEXT: &str = "c1";
+    const DEFAULT_CONTEXT: &str = "c0";
+    const OTHER_CONTEXT: &str = "c2";
 
     fn tab(id: &str, project: &str, context: TabContext) -> Tab {
         Tab::new(
@@ -1898,6 +1979,47 @@ mod tests {
             reopened,
             [(PROJECT.to_owned(), PAGE.to_owned(), Owner::Agent)]
         );
+    }
+
+    #[test_case(None, Some(DEFAULT_CONTEXT), None ; "before_the_default_is_known")]
+    #[test_case(Some(DEFAULT_CONTEXT), None, None ; "a_page_without_a_context")]
+    #[test_case(Some(DEFAULT_CONTEXT), Some(OTHER_CONTEXT), None ; "a_context_nobody_made")]
+    #[test_case(Some(DEFAULT_CONTEXT), Some(DEFAULT_CONTEXT), Some(TabContext::Default) ; "the_profiles_own")]
+    fn a_page_is_a_default_tab_only_in_the_known_default_context(
+        default: Option<&str>,
+        context: Option<&str>,
+        expected: Option<TabContext>,
+    ) {
+        let registry = Registry {
+            default_context: default.map(str::to_owned),
+            ..Registry::default()
+        };
+        let mut info = json!({ "targetId": "t1", "type": "page" });
+        if let Some(context) = context {
+            info["browserContextId"] = json!(context);
+        }
+
+        assert_eq!(registry.context_of(&info), expected);
+    }
+
+    #[test]
+    fn a_page_no_project_opened_closes_once_no_open_is_under_way() {
+        let mut registry = Registry {
+            tabs: vec![
+                tab("unowned", "", TabContext::Default),
+                tab("created", "", TabContext::Default),
+            ],
+            creating: 1,
+            ..Registry::default()
+        };
+
+        let while_opening = registry.settle_orphans();
+        registry.claim("created", PROJECT, Owner::Agent);
+        registry.creating -= 1;
+        let settled = registry.settle_orphans();
+
+        assert!(while_opening.is_empty(), "{while_opening:?}");
+        assert_eq!(settled, ["unowned"]);
     }
 
     #[test_case("localhost:5173", "http://localhost:5173" ; "host_and_port")]

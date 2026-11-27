@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { browserProjectKey } from "@/center/model"
+import type { BrowserNews } from "@/events/stream"
 import { signedIn } from "@/lib/api"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { usePanel } from "#web/router"
@@ -95,6 +96,7 @@ export function useBrowserDiscovery() {
   )
   const report = useApp((state) => state.reportBrowserPages)
   const asked = useRef(new Set<string>())
+  const reported = useRef(new Map<string, BrowserNews>())
   useEffect(() => {
     if (!online) asked.current.clear()
   }, [online])
@@ -104,12 +106,13 @@ export function useBrowserDiscovery() {
     projects.forEach(({ key, node, project }, index) => {
       const told = news[index]
       const watching = entry(key)
-      if (watching.open > 0) return
       if (told) {
+        if (reported.current.get(key) === told) return
+        reported.current.set(key, told)
         report(node, project, told.tabs)
         return
       }
-      if (asked.current.has(key)) return
+      if (watching.open > 0 || asked.current.has(key)) return
       asked.current.add(key)
       const generation = watching.generation
       browserFor(project, node)

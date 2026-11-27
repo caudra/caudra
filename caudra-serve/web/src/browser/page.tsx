@@ -102,6 +102,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const addAttachments = useApp((state) => state.addAttachments)
   const focusTab = useApp((state) => state.focusCenterTab)
   const bindTab = useApp((state) => state.bindCenterTab)
+  const bindOrOpenTab = useApp((state) => state.bindOrOpenCenterTab)
   const openTab = useApp((state) => state.openCenterTab)
   const openPage = (incognito: boolean) =>
     openTab({ kind: "browser-new", node, project, nonce: randomId(), ...(incognito ? { incognito: true as const } : {}) }, { focus: true })
@@ -317,7 +318,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           <ProfilePicker
             profile={status?.profile ?? null}
             client={client}
-            chosen={() => bindTab(id, { kind: "browser-new", node, project, nonce: randomId() })}
+            chosen={() => bindOrOpenTab(id, { kind: "browser-new", node, project, nonce: randomId() })}
             setError={setError}
           />
           {controlled && (

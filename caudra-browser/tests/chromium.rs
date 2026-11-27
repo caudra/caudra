@@ -32,7 +32,7 @@ use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
@@ -103,6 +103,10 @@ const PROFILE: &str = "lab";
 const OTHER_PROFILE: &str = "other";
 const PROFILES: &str = "profiles";
 const FILES: &str = "files";
+const LOCKS: &str = "locks";
+const DOWNLOADS: &str = "downloads";
+const INCOGNITO: &str = "incognito";
+const STALE_CONTEXT: &str = "stale";
 const SET_COOKIE: &str = "document.cookie = 'visit=1; max-age=3600'";
 const COOKIES: &str = "document.cookie";
 const COOKIE: &str = "visit=1";
@@ -257,6 +261,7 @@ fn project_view(supervisor: &Arc<Supervisor>, project: &str) -> ProjectView {
                 .current()
                 .filter(|browser| browser.belongs(tab, &held))
         }),
+        tabs_changed: watch::channel(0).1,
     }
 }
 
@@ -267,10 +272,12 @@ fn supervisor(executable: Found, state: &Path, name: &str) -> Arc<Supervisor> {
         profile: Profile {
             name: name.to_owned(),
             dir: state.join(PROFILES).join(name),
+            lock: state.join(LOCKS).join(name),
         },
         files: Files {
-            downloads: files.join("downloads"),
+            downloads: files.join(DOWNLOADS),
             uploads: files.join("uploads"),
+            incognito: files.join(INCOGNITO),
         },
         log: state.join(format!("{name}.log")),
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
@@ -1096,6 +1103,86 @@ async fn a_stopped_browser_keeps_the_cookies_it_just_got() {
     let again = open(&lab, LAB).await;
 
     assert_eq!(evaluate(&lab, &again, COOKIES).await, COOKIE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_another_process_runs_starts_only_once_it_stops() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let rival = supervisor(
+        lab.supervisor.executable().clone(),
+        lab.state.path(),
+        PROFILE,
+    );
+
+    let refused = rival.browser().await.map(drop);
+    lab.supervisor.stop().await;
+    let started = rival.browser().await.map(drop);
+    rival.stop().await;
+
+    assert_eq!(refused, Err(BrowserError::ProfileBusy(PROFILE.to_owned())));
+    assert_eq!(started, Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_no_project_opened_closes_and_no_project_lists_it() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let unowned = browser.open_unowned().await.unwrap();
+
+    eventually(|| async {
+        for project in [PROJECT, OTHER_PROJECT] {
+            assert!(
+                browser
+                    .summaries(project)
+                    .iter()
+                    .all(|tab| tab.id != unowned),
+                "{project} lists a page it never opened"
+            );
+        }
+        (!browser.holds_page(&unowned).await.unwrap()).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incognito_download_stays_in_its_contexts_directory_and_goes_with_it() {
+    let Some(lab) = lab() else { return };
+    let files = lab.state.path().join(FILES).join(PROFILE);
+    let stale = files.join(INCOGNITO).join(STALE_CONTEXT);
+    fs::create_dir_all(&stale).unwrap();
+    let tab = open_incognito(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let mut events = lab.supervisor.subscribe();
+
+    browser
+        .navigate(&tab, &format!("{}{DOWNLOAD}", lab.site))
+        .await
+        .ok();
+    let guid = time::timeout(DEADLINE, async {
+        loop {
+            if let ServerMessage::Download { download, .. } = &*events.recv().await.unwrap()
+                && download.state == DownloadState::Completed
+            {
+                return download.guid.clone();
+            }
+        }
+    })
+    .await
+    .expect("the download never finished");
+    let (_, path) = browser.download(&guid, PROJECT).unwrap();
+    let directory = path.parent().unwrap().to_owned();
+    let downloaded = fs::read_to_string(&path).unwrap();
+    browser.close_tab(&tab).await.unwrap();
+    eventually(|| async { (!directory.exists()).then_some(()) }).await;
+
+    assert!(!stale.exists());
+    assert_eq!(directory.parent(), Some(files.join(INCOGNITO).as_path()));
+    assert_eq!(downloaded, DOWNLOAD_BODY);
+    assert!(browser.download(&guid, PROJECT).is_none());
+    assert_eq!(fs::read_dir(files.join(DOWNLOADS)).unwrap().count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

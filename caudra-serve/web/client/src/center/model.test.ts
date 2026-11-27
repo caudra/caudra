@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
 import {
+  bindOrOpenTab,
   bindTab,
   chatTab,
   chatTabId,
@@ -311,6 +312,14 @@ test("binding a new page keeps its place and focus and drops a copy discovery op
   expect(bound.groups.main!.tabs).toEqual([HOME_TAB, tabId(PAGE)])
   expect(bound.groups.main!.active).toBe(tabId(PAGE))
   expect(bound.tabs[tabId(NEW_PAGE)]).toBeUndefined()
+})
+
+test("binding a page whose tab is gone opens a fresh one focused", () => {
+  const layout = withTerminals(1)
+  const opened = bindOrOpenTab(layout, tabId(PAGE), NEW_PAGE)
+  expect(opened.groups.main!.tabs).toContain(tabId(NEW_PAGE))
+  expect(opened.groups.main!.active).toBe(tabId(NEW_PAGE))
+  expect(bindOrOpenTab(openTab(DEFAULT_LAYOUT, PAGE), tabId(PAGE), NEW_PAGE).tabs[tabId(PAGE)]).toBeUndefined()
 })
 
 test("a browser tab keeps the session it adds to, and a new page takes its placeholder's", () => {

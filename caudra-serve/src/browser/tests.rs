@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ use caudra_browser::wire::{
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_storage::StateDir;
+use futures_lite::future::poll_once;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN};
 use http::{Method, Request, StatusCode};
@@ -109,6 +111,10 @@ const SHARED: &str = "projects that share a named profile must share its browser
 const OWN: &str = "a project with no named profile must get a browser of its own";
 const SCOPED: &str = "a project must not see or reach another project's tabs";
 const VIEWER_OUTLIVED: &str = "a viewer must end once its project switches profile";
+const SEEN_ELSEWHERE: &str = "another process must see which profile a project uses now";
+const ADMITTED_MID_SWITCH: &str = "a viewer must not be admitted while its project switches";
+const STOPPED_UNDER_A_VIEWER: &str =
+    "a switch must not stop a browser another project's viewer holds";
 const LEFT_BEHIND: &str = "left-behind";
 const GUID_FIELD: &str = "{guid}";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
@@ -543,7 +549,8 @@ fn an_agent_call_answers_why_the_sandbox_keeps_the_browser_from_starting(request
 
 #[test_case(false, Some(ROOT_REFUSAL), None ; "refused_without_opt_in")]
 #[test_case(true, None, Some(ROOT) ; "unsandboxed_by_opt_in")]
-fn status_says_how_the_sandbox_stands(
+#[tokio::test]
+async fn status_says_how_the_sandbox_stands(
     allow_unsandboxed: bool,
     refused: Option<&str>,
     unsandboxed: Option<&str>,
@@ -552,7 +559,7 @@ fn status_says_how_the_sandbox_stands(
     let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
         .sandboxed(blocked_sandbox(allow_unsandboxed));
 
-    let status = browsers.status(PROJECT_ID).unwrap();
+    let status = browsers.status(PROJECT_ID).await.unwrap();
 
     assert_eq!(
         (status.refused.as_deref(), status.unsandboxed.as_deref()),
@@ -560,21 +567,21 @@ fn status_says_how_the_sandbox_stands(
     );
 }
 
-#[test]
-fn a_project_asked_about_is_told_from_then_on() {
+#[tokio::test]
+async fn a_project_asked_about_is_told_from_then_on() {
     let state = TempDir::new().unwrap();
     let changes = NodeChanges::default();
     let mut told = changes.subscribe();
     let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned())).telling(changes);
 
-    browsers.status(PROJECT_ID).unwrap();
+    browsers.status(PROJECT_ID).await.unwrap();
     assert!(told.has_changed().unwrap());
     told.borrow_and_update();
-    browsers.status(PROJECT_ID).unwrap();
+    browsers.status(PROJECT_ID).await.unwrap();
 
     assert!(!told.has_changed().unwrap());
     assert_eq!(
-        browsers.states(),
+        browsers.states().unwrap(),
         [BrowserState {
             project: PROJECT_ID.to_owned(),
             running: false,
@@ -843,6 +850,8 @@ async fn projects_that_share_a_named_profile_share_its_browser() {
         state.path().to_owned(),
         ALLOW_UNSANDBOXED,
     );
+    let other_process = Browsers::new(&storage);
+    let before = other_process.profile_for(PROJECT_ID).await.unwrap().name;
     browsers.create_profile(WORK_PROFILE).unwrap();
     browsers
         .assign(PROJECT_ID, Some(WORK_PROFILE))
@@ -853,11 +862,10 @@ async fn projects_that_share_a_named_profile_share_its_browser() {
         .await
         .unwrap();
 
-    let first = browsers.supervisor(PROJECT_ID).unwrap();
-    let second = browsers.supervisor(OTHER_PROJECT_ID).unwrap();
+    let first = browsers.supervisor(PROJECT_ID).await.unwrap();
+    let second = browsers.supervisor(OTHER_PROJECT_ID).await.unwrap();
     browsers.assign(OTHER_PROJECT_ID, None).await.unwrap();
-    let own = browsers.supervisor(OTHER_PROJECT_ID).unwrap();
-    let reopened = Browsers::new(&storage);
+    let own = browsers.supervisor(OTHER_PROJECT_ID).await.unwrap();
 
     assert!(Arc::ptr_eq(&first, &second), "{SHARED}");
     assert_eq!(first.profile().name, WORK_PROFILE);
@@ -866,10 +874,16 @@ async fn projects_that_share_a_named_profile_share_its_browser() {
         profile::auto_name(OTHER_PROJECT_ID),
         "{OWN}"
     );
-    assert_eq!(reopened.profile_for(PROJECT_ID).unwrap().name, WORK_PROFILE);
+    assert_eq!(before, profile::auto_name(PROJECT_ID));
+    assert_eq!(
+        other_process.profile_for(PROJECT_ID).await.unwrap().name,
+        WORK_PROFILE,
+        "{SEEN_ELSEWHERE}"
+    );
     assert_eq!(
         browsers
             .states()
+            .unwrap()
             .iter()
             .map(|state| (state.project.as_str(), state.profile.as_deref()))
             .collect::<Vec<_>>(),
@@ -1120,7 +1134,7 @@ async fn a_profile_deleted_while_its_browser_starts_stops_for_good_and_comes_bac
         .assign(PROJECT_ID, Some(WORK_PROFILE))
         .await
         .unwrap();
-    let old = browsers.supervisor(PROJECT_ID).unwrap();
+    let old = browsers.supervisor(PROJECT_ID).await.unwrap();
     let directory = old.profile().dir.clone();
     fs::create_dir_all(&directory).unwrap();
     fs::write(directory.join(LEFT_BEHIND), LEFT_BEHIND).unwrap();
@@ -1137,7 +1151,7 @@ async fn a_profile_deleted_while_its_browser_starts_stops_for_good_and_comes_bac
         .assign(PROJECT_ID, Some(WORK_PROFILE))
         .await
         .unwrap();
-    let new = browsers.supervisor(PROJECT_ID).unwrap();
+    let new = browsers.supervisor(PROJECT_ID).await.unwrap();
     new.browser().await.unwrap();
 
     assert!(old.current().is_none());
@@ -1152,6 +1166,170 @@ async fn a_profile_deleted_while_its_browser_starts_stops_for_good_and_comes_bac
             .all(|entry| !entry.file_name().to_string_lossy().contains(DELETED_SUFFIX))
     );
     browsers.stop_all().await;
+}
+
+/// The browser discovery finds on this machine, `None` with the reason printed.
+fn found_browser() -> Option<Found> {
+    let probe = TempDir::new().unwrap();
+    discover::discover(&Browsers::places(None, probe.path()))
+        .inspect_err(|error| eprintln!("{SKIPPED}: {error}"))
+        .ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_process_at_a_time_runs_or_deletes_a_profile() {
+    let Some(found) = found_browser() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let storage = StateDir::from_path(state.path().to_owned());
+    let process = || {
+        Browsers::new(&storage).configured(
+            Some(found.path.clone()),
+            state.path().to_owned(),
+            ALLOW_UNSANDBOXED,
+        )
+    };
+    let (serving, linked) = (process(), process());
+    serving.create_profile(WORK_PROFILE).unwrap();
+    serving
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    serving
+        .supervisor(PROJECT_ID)
+        .await
+        .unwrap()
+        .browser()
+        .await
+        .unwrap();
+
+    let started_elsewhere = linked
+        .supervisor(PROJECT_ID)
+        .await
+        .unwrap()
+        .browser()
+        .await
+        .map(drop);
+    let deleted_elsewhere = linked
+        .delete_profile(WORK_PROFILE)
+        .await
+        .map_err(|error| error.to_string());
+    serving.assign(PROJECT_ID, None).await.unwrap();
+    let deleted_once_free = linked
+        .delete_profile(WORK_PROFILE)
+        .await
+        .map_err(|error| error.to_string());
+
+    let busy = BrowserError::ProfileBusy(WORK_PROFILE.to_owned());
+    assert_eq!(started_elsewhere, Err(busy.clone()));
+    assert_eq!(deleted_elsewhere, Err(busy.to_string()));
+    assert_eq!(deleted_once_free, Ok(()));
+    assert!(serving.profiles().unwrap().is_empty());
+    serving.stop_all().await;
+    linked.stop_all().await;
+}
+
+#[tokio::test]
+async fn a_viewer_is_admitted_around_a_switch_never_during_it() {
+    let state = TempDir::new().unwrap();
+    let browsers = Arc::new(
+        Browsers::new(&StateDir::from_path(state.path().to_owned())).configured(
+            Some(env::current_exe().unwrap()),
+            state.path().to_owned(),
+            ALLOW_UNSANDBOXED,
+        ),
+    );
+    browsers.create_profile(WORK_PROFILE).unwrap();
+
+    let (before, early) = browsers.admit(PROJECT_ID, None).await.unwrap();
+    let switch = browsers.switch(PROJECT_ID);
+    let switching = switch.write().await;
+    let mut admitting = pin!(browsers.admit(PROJECT_ID, None));
+    let during = poll_once(&mut admitting).await;
+    drop(switching);
+    admitting.await.unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let (after, late) = browsers.admit(PROJECT_ID, None).await.unwrap();
+
+    assert!(during.is_none(), "{ADMITTED_MID_SWITCH}");
+    assert_eq!(before.profile().name, profile::auto_name(PROJECT_ID));
+    assert!(early.retired.is_cancelled(), "{VIEWER_OUTLIVED}");
+    assert_eq!(after.profile().name, WORK_PROFILE);
+    assert!(!late.retired.is_cancelled());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_stops_the_old_browser_unless_another_projects_viewer_holds_it() {
+    let Some(found) = found_browser() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned())).configured(
+        Some(found.path),
+        state.path().to_owned(),
+        ALLOW_UNSANDBOXED,
+    );
+    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let work = browsers.supervisor(PROJECT_ID).await.unwrap();
+    work.browser().await.unwrap();
+    let leaving = work.hold(PROJECT_ID);
+    let other = work.hold(OTHER_PROJECT_ID);
+
+    browsers.assign(PROJECT_ID, None).await.unwrap();
+    let kept = work.current().is_some();
+    drop(other);
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    browsers.assign(PROJECT_ID, None).await.unwrap();
+
+    assert!(kept, "{STOPPED_UNDER_A_VIEWER}");
+    assert!(work.current().is_none());
+    drop(leaving);
+    browsers.stop_all().await;
+}
+
+#[test]
+fn a_viewer_lists_a_tab_its_project_opens_in_another_profile_as_it_opens() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    fixture.create_profile(WORK_PROFILE);
+    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
+    let origin = fixture.server.origin();
+    let mut socket = fixture.server.block_on(async {
+        let (mut socket, _) =
+            connect_async(fixture.viewer_request(&ticket, &origin, ViewerKind::Screencast))
+                .await
+                .unwrap();
+        until(&mut socket, |message| {
+            matches!(message, ServerMessage::Tabs { .. })
+        })
+        .await;
+        socket
+    });
+
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
+        url: PAGE.to_owned(),
+        profile: Some(WORK_PROFILE.to_owned()),
+        incognito: false,
+    })) else {
+        panic!("the agent could not open a page in a named profile");
+    };
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+
+    fixture.server.block_on(until(&mut socket, |message| {
+        matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|summary| summary.id == tab))
+    }));
 }
 
 #[test]

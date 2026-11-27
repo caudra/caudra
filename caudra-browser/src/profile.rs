@@ -1,6 +1,7 @@
 //! Browser profiles: each keeps its own cookies, storage and history in a user-data directory that
 //! one Chromium holds at a time. A project without a named profile gets one of its own.
 
+use std::fs::{self, File, TryLockError};
 use std::path::PathBuf;
 
 use crate::BrowserError;
@@ -12,11 +13,41 @@ pub const NAME_INVALID: &str = "a profile name has 1 to 64 lowercase letters, di
 pub const NAME_RESERVED: &str =
     "names that start with project- are kept for each project's own profile";
 
-/// One profile and the directory Chromium keeps it in.
+/// One profile, the directory Chromium keeps it in, and the file whose lock says which process
+/// owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub name: String,
     pub dir: PathBuf,
+    pub lock: PathBuf,
+}
+
+/// The profile's lock, held while its Chromium may run or while it is deleted: one Caudra process
+/// at a time owns a profile. The lock goes with the value.
+#[derive(Debug)]
+pub struct ProfileLock {
+    _file: File,
+}
+
+impl Profile {
+    /// Takes the profile's lock without waiting, and refuses while another holder has it.
+    pub fn lock(&self) -> Result<ProfileLock, BrowserError> {
+        let failed = |error: std::io::Error| BrowserError::Launch(error.to_string());
+        if let Some(parent) = self.lock.parent() {
+            fs::create_dir_all(parent).map_err(failed)?;
+        }
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.lock)
+            .map_err(failed)?;
+        match file.try_lock() {
+            Ok(()) => Ok(ProfileLock { _file: file }),
+            Err(TryLockError::WouldBlock) => Err(BrowserError::ProfileBusy(self.name.clone())),
+            Err(TryLockError::Error(error)) => Err(failed(error)),
+        }
+    }
 }
 
 /// The profile project `project` uses while it has no named one.
@@ -43,9 +74,30 @@ pub fn check_name(name: &str) -> Result<(), BrowserError> {
 
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{BrowserError, NAME_INVALID, NAME_RESERVED, check_name};
+    use super::{BrowserError, NAME_INVALID, NAME_RESERVED, Profile, check_name};
+
+    const NAME: &str = "work";
+    const LOCK: &str = "locks/work.lock";
+
+    #[test]
+    fn one_holder_at_a_time_owns_a_profile() {
+        let state = TempDir::new().unwrap();
+        let profile = Profile {
+            name: NAME.to_owned(),
+            dir: state.path().join(NAME),
+            lock: state.path().join(LOCK),
+        };
+
+        let held = profile.lock().unwrap();
+        let contended = profile.lock().map(drop);
+        drop(held);
+
+        assert_eq!(contended, Err(BrowserError::ProfileBusy(NAME.to_owned())));
+        assert!(profile.lock().is_ok());
+    }
 
     #[test_case("work", None ; "plain")]
     #[test_case("qa_2-eu", None ; "digits_and_separators")]

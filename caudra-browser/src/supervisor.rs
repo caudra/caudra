@@ -1,9 +1,9 @@
 //! One profile's browser over time: started on first use, started again with its tabs reopened
 //! by URL when Chromium dies, and stopped once nobody has used it for a while.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -46,7 +46,8 @@ pub struct Supervisor {
     browser: Mutex<Option<Arc<Browser>>>,
     starting: tokio::sync::Mutex<()>,
     events: broadcast::Sender<Arc<ServerMessage>>,
-    holds: AtomicUsize,
+    /// The viewers that hold the browser, counted per project.
+    holds: Mutex<HashMap<String, usize>>,
     last_used: Mutex<Instant>,
     crashes: Mutex<VecDeque<Instant>>,
     capabilities: Capabilities,
@@ -58,13 +59,23 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keeps the browser from stopping as idle while it lives, as a viewer does.
-pub struct Hold(Arc<Supervisor>);
+/// Keeps the browser from stopping as idle while it lives, as a viewer of a project does.
+pub struct Hold {
+    supervisor: Arc<Supervisor>,
+    project: String,
+}
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.0.holds.fetch_sub(1, Ordering::Relaxed);
-        self.0.touch();
+        let mut holds = locked(&self.supervisor.holds);
+        if let Some(count) = holds.get_mut(&self.project) {
+            *count -= 1;
+            if *count == 0 {
+                holds.remove(&self.project);
+            }
+        }
+        drop(holds);
+        self.supervisor.touch();
     }
 }
 
@@ -75,7 +86,7 @@ impl Supervisor {
             browser: Mutex::default(),
             starting: tokio::sync::Mutex::default(),
             events: broadcast::Sender::new(EVENT_BUFFER),
-            holds: AtomicUsize::default(),
+            holds: Mutex::default(),
             last_used: Mutex::new(Instant::now()),
             crashes: Mutex::default(),
             capabilities: Capabilities::default(),
@@ -123,13 +134,22 @@ impl Supervisor {
 
     /// Whether a viewer holds the browser.
     pub fn held(&self) -> bool {
-        self.holds.load(Ordering::Relaxed) > 0
+        !locked(&self.holds).is_empty()
     }
 
-    pub fn hold(self: &Arc<Self>) -> Hold {
-        self.holds.fetch_add(1, Ordering::Relaxed);
+    /// Whether a viewer of a project other than `project` holds the browser.
+    pub fn held_beside(&self, project: &str) -> bool {
+        locked(&self.holds).keys().any(|held| held != project)
+    }
+
+    /// Holds the browser for a viewer of project `project`.
+    pub fn hold(self: &Arc<Self>, project: &str) -> Hold {
+        *locked(&self.holds).entry(project.to_owned()).or_default() += 1;
         self.touch();
-        Hold(Arc::clone(self))
+        Hold {
+            supervisor: Arc::clone(self),
+            project: project.to_owned(),
+        }
     }
 
     fn touch(&self) {
@@ -138,9 +158,8 @@ impl Supervisor {
 
     /// Stops the browser when nothing holds it and nobody used it for `idle`.
     pub async fn stop_if_idle(&self, idle: Duration) -> bool {
-        let idle = self.holds.load(Ordering::Relaxed) == 0
-            && locked(&self.last_used).elapsed() >= idle
-            && self.current().is_some();
+        let idle =
+            !self.held() && locked(&self.last_used).elapsed() >= idle && self.current().is_some();
         if idle {
             self.stop().await;
         }
@@ -162,12 +181,14 @@ impl Supervisor {
         self.stop().await;
     }
 
-    /// Starts the browser, unless the profile is retired. The caller holds `starting`.
+    /// Starts the browser, unless the profile is retired or another process owns it. The caller
+    /// holds `starting`.
     async fn start(self: &Arc<Self>) -> Result<Arc<Browser>, BrowserError> {
         if self.retired.load(Ordering::Relaxed) {
             return Err(BrowserError::Refused(RETIRED.to_owned()));
         }
         let setup = &self.launch;
+        let lock = setup.profile.lock()?;
         let launched = launch(
             &setup.executable,
             &setup.profile.dir,
@@ -177,6 +198,7 @@ impl Supervisor {
         .await?;
         let browser = Browser::start(
             launched,
+            lock,
             self.events.clone(),
             setup.files.clone(),
             setup.executable.flavor,
@@ -210,7 +232,7 @@ impl Supervisor {
             }
             crashed
         };
-        browser.kill();
+        browser.reap().await;
         if !crashed {
             return;
         }

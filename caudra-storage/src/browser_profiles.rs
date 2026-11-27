@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{Error as SqliteError, ErrorCode, params};
+use rusqlite::{Error as SqliteError, ErrorCode, OptionalExtension, params};
 
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
 
@@ -14,6 +14,7 @@ const CREATE: &str = "INSERT INTO browser_profiles (name, created_ms) VALUES (?1
      ON CONFLICT DO NOTHING";
 const DELETE: &str = "DELETE FROM browser_profiles WHERE name = ?1";
 const ASSIGNMENTS: &str = "SELECT project_id, profile FROM browser_project_profiles";
+const ASSIGNMENT: &str = "SELECT profile FROM browser_project_profiles WHERE project_id = ?1";
 const ASSIGN: &str = "INSERT INTO browser_project_profiles (project_id, profile) VALUES (?1, ?2) \
      ON CONFLICT DO UPDATE SET profile = excluded.profile";
 const UNASSIGN: &str = "DELETE FROM browser_project_profiles WHERE project_id = ?1";
@@ -102,6 +103,15 @@ impl SessionDatabase {
         Ok(assigned)
     }
 
+    /// Project `project`'s named profile, `None` while it uses its own.
+    pub fn browser_project_profile(&self, project: &str) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .connection()
+            .prepare_cached(ASSIGNMENT)?
+            .query_row(params![project], |row| row.get(0))
+            .optional()?)
+    }
+
     /// Makes project `project` use named profile `profile`, or its own with `None`; `false` when
     /// `profile` does not exist.
     pub fn assign_browser_profile(
@@ -137,8 +147,9 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::*;
+    use super::{BrowserProfile, ProfileRemoval};
     use crate::StateDir;
+    use crate::sessions::SessionDatabase;
 
     const WORK: &str = "work";
     const QA: &str = "qa";
@@ -194,6 +205,14 @@ mod tests {
 
         database.assign_browser_profile(PROJECT, then).unwrap();
 
+        assert_eq!(
+            database
+                .browser_project_profile(PROJECT)
+                .unwrap()
+                .as_deref(),
+            expected,
+            "{ASSIGNED}"
+        );
         assert_eq!(
             database
                 .browser_project_profiles()
