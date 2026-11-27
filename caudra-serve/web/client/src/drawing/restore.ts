@@ -16,12 +16,15 @@ export interface Box {
 }
 
 const DEFAULT_STROKE_WIDTH = 2
+const DEFAULT_STROKE_COLOR = "#1e1e1e"
 const DEFAULT_FONT_SIZE = 20
 /** A sticky note is at least this wide and tall, and this tall when nothing sets its height. */
 const STICKY_NOTE_MIN_SIZE = 75
 const STICKY_NOTE_SIZE = 250
 /** Restore deletes an arrow of two points closer than this to each other either way. */
 const INVISIBLE_ARROW = 0.1
+/** A segment of an elbow arrow within this of level or upright counts as at right angles. */
+const ELBOW_TOLERANCE = 1
 const CARRIAGE_RETURN = 13
 const LINE_FEED = 10
 const TEXT = "text"
@@ -51,6 +54,28 @@ export function isFields(value: unknown): value is Fields {
 
 export function strokeWidthOf(element: Fields): number {
   return numberOf(element.strokeWidth) || DEFAULT_STROKE_WIDTH
+}
+
+/** The colour restore gives an element's strokes: its own, or the default when it has none. */
+export function strokeColorOf(element: Fields): unknown {
+  return element.strokeColor || DEFAULT_STROKE_COLOR
+}
+
+/** The id a text names as its container, as restore reads it: a `containerId` that is not empty, or null. */
+export function containerIdOf(text: Fields): string | null {
+  return typeof text.containerId === "string" && text.containerId !== "" ? text.containerId : null
+}
+
+/** The ids of the elements `element` lists as bound to it, as restore reads its list: those of a
+ * truthy `boundElementIds`, else those of its `boundElements` entries. */
+export function boundIds(element: Fields): readonly unknown[] {
+  if (element.boundElementIds) return element.boundElementIds as unknown[]
+  return Array.isArray(element.boundElements) ? (element.boundElements as Fields[]).map((entry) => entry.id) : []
+}
+
+/** Whether each segment of a path is level or upright, as the pinned version checks an elbow arrow's. */
+export function rightAngled(points: readonly Point[]): boolean {
+  return points.every((point, index) => index === 0 || Math.abs(point[0] - points[index - 1][0]) < ELBOW_TOLERANCE || Math.abs(point[1] - points[index - 1][1]) < ELBOW_TOLERANCE)
 }
 
 /** The text a text element draws: restore makes anything else empty. */
@@ -173,7 +198,8 @@ export function drawCounts(elements: readonly Fields[]): { counts: Map<Fields, n
 
 /** Whether the renderer skips `element` as a label of an element it draws. */
 function skipped(element: Fields, byId: ReadonlyMap<string, Fields>): boolean {
-  return kindOf(element) === TEXT && typeof element.containerId === "string" && element.containerId !== "" && byId.has(element.containerId)
+  const container = containerIdOf(element)
+  return kindOf(element) === TEXT && container !== null && byId.has(container)
 }
 
 /** The id of the first `text` entry in an element's bound elements, or null. */

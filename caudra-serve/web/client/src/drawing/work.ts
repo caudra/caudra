@@ -2,7 +2,7 @@ import { fontFamilyOf, HELVETICA, visitCodePoints } from "./fonts"
 import { freedrawOutline } from "./freedraw"
 import type { ImageSize } from "./image-size"
 import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
-import { boxOf, drawCounts, drawn, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
+import { boxOf, drawCounts, drawn, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, rightAngled, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
 
 const OUTLINED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "frame", "magicframe"])
 const FILLED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "line", "draw", "freedraw"])
@@ -46,8 +46,6 @@ const EMBED_LABEL_SHRINK = 30
 const FRAME_NAME_SIZE = 14
 /** More than every code point, so a font's index times it plus a code point names one glyph. */
 const CODE_POINTS = 0x110000
-/** A segment of an elbow arrow within this of level or upright counts as at right angles. */
-const ELBOW_TOLERANCE = 1
 /** How often a picture restores its drawn elements: once to see what restore keeps, once in the
  * export. An editor restores the whole file once more. */
 const PICTURE_RESTORES = 2
@@ -253,10 +251,6 @@ function restoreWork(elements: readonly Fields[]): { bindings: number; routes: n
 function pathPoints(element: Fields): number {
   const type = kindOf(element)
   return LINEAR.has(type) || type === FREEDRAW ? pointsOf(element).length : 0
-}
-
-function rightAngled(points: readonly Point[]): boolean {
-  return points.every((point, index) => index === 0 || Math.abs(point[0] - points[index - 1][0]) < ELBOW_TOLERANCE || Math.abs(point[1] - points[index - 1][1]) < ELBOW_TOLERANCE)
 }
 
 /** What a fill pattern costs: rough.js scans the shape a scene unit at a time, a step per gap when

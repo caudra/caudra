@@ -7,9 +7,11 @@ import {
   CROP,
   CROWDED,
   drawnImages,
+  ELBOW_ROUTE,
   fileBytesOf,
   FONT_SIZE,
   IMAGE_SCALE,
+  LABEL_ANGLE,
   LEGACY_FONT,
   leftOutText,
   LINE_HEIGHT,
@@ -26,11 +28,14 @@ import {
   openDrawing,
   OTHER_BINDINGS,
   OTHER_FILL,
+  ONE_SIDED_LABEL,
   OTHER_STROKE,
   OUT_OF_BOUNDS,
   RAW_VALUE,
   readOnlyReasons,
   ROUGHNESS,
+  SHARED_LABEL,
+  STICKY_COLOUR,
   STROKE_WIDTH,
   TOO_COMPLEX,
   TOO_DEEP,
@@ -82,6 +87,11 @@ const REFUSALS: Readonly<Record<string, string>> = {
   lineHeight: LINE_HEIGHT,
   noSize: NO_SIZE,
   twoLabels: TWO_LABELS,
+  sharedLabel: SHARED_LABEL,
+  oneSidedLabel: ONE_SIDED_LABEL,
+  labelAngle: LABEL_ANGLE,
+  stickyColour: STICKY_COLOUR,
+  elbowRoute: ELBOW_ROUTE,
   imageScale: IMAGE_SCALE,
   nonImageScale: NON_IMAGE_SCALE,
   fieldType: UNACCEPTED,
@@ -238,6 +248,11 @@ test("the shared limit cases refuse past every limit the gate refuses for", () =
     "legacyFont",
     "noSize",
     "twoLabels",
+    "sharedLabel",
+    "oneSidedLabel",
+    "labelAngle",
+    "stickyColour",
+    "elbowRoute",
     "imageScale",
     "nonImageScale",
     "fieldType",
@@ -372,9 +387,67 @@ test.each([
 })
 
 test("a text whose container draws no label keeps the drawing from opening, and one whose container is gone draws on its own", () => {
-  expect(opened(drawing([BOX, LABEL]))).toEqual({ refused: `element "label" ${UNDRAWN_LABEL}` })
+  expect(opened(drawing([{ ...BOX, boundElements: [{ type: "arrow", id: "label" }] }, LABEL]))).toEqual({ refused: `element "label" ${UNDRAWN_LABEL}` })
   expect(omissions(scene(drawing([{ ...BOX, isDeleted: true }, LABEL, { ...LABEL, id: "other" }])).leftOut)).toEqual([])
   expect(scene(drawing([{ ...BOX, boundElements: [{ type: "text", id: "label" }] }, LABEL])).readOnly).toEqual([])
+})
+
+const LISTS_LABEL = { boundElements: [{ type: "text", id: "label" }] }
+const NOTE = { ...BOX, id: "note", type: "stickynote", ...LISTS_LABEL }
+
+test.each([
+  ["an arrow lists as its label, while it names no container", [{ ...ARROW, ...LISTS_LABEL }, { ...LABEL, containerId: null }]],
+  ["a container lists, while it names one that is gone", [{ ...BOX, ...LISTS_LABEL }, { ...LABEL, containerId: "gone" }]],
+  ["names as its container, which does not list it", [BOX, LABEL]],
+  ["a deleted container lists, while it names none", [{ ...BOX, isDeleted: true, ...LISTS_LABEL }, { ...LABEL, containerId: null }]],
+  ["a container lists by its legacy ids, while it names none", [{ ...BOX, boundElementIds: ["label"] }, { ...LABEL, containerId: null }]]
+])("a text %s keeps the drawing from opening, as the editor links the two both ways and a picture does not", (_, elements) => {
+  expect(opened(drawing(elements))).toEqual({ refused: `element "label" ${ONE_SIDED_LABEL}` })
+})
+
+test("a text two containers list keeps the drawing from opening, as the editor binds a label to one", () => {
+  expect(opened(drawing([{ ...BOX, ...LISTS_LABEL }, { ...BOX, id: "other", ...LISTS_LABEL }, LABEL]))).toEqual({ refused: `element "label" ${SHARED_LABEL}` })
+})
+
+test.each([
+  ["a box's label at another angle than the box's", [{ ...BOX, angle: 0.5, ...LISTS_LABEL }, { ...LABEL, angle: 0.4 }]],
+  ["an arrow's label turned", [{ ...ARROW, ...LISTS_LABEL }, { ...LABEL, containerId: "arrow", angle: 0.1 }]],
+  ["a text turned whose container is gone", [{ ...LABEL, containerId: "gone", angle: 1 }]],
+  ["a text at another angle than its deleted container's", [{ ...BOX, isDeleted: true, angle: 1 }, LABEL]]
+])("%s keeps the drawing from opening, as the editor turns a label to its container's angle", (_, elements) => {
+  expect(opened(drawing(elements))).toEqual({ refused: `element "label" ${LABEL_ANGLE}` })
+})
+
+test("a label at its container's angle opens, and so does one on an arrow at none", () => {
+  expect(opened(drawing([{ ...BOX, angle: 0.5, ...LISTS_LABEL }, { ...LABEL, angle: 0.5 }]))).not.toHaveProperty("refused")
+  expect(opened(drawing([{ ...ARROW, angle: 0.5, ...LISTS_LABEL }, { ...LABEL, containerId: "arrow" }]))).not.toHaveProperty("refused")
+})
+
+test.each([
+  ["transparent", { strokeColor: "transparent" }, {}],
+  ["of another colour than its note", { strokeColor: "#e03131" }, {}],
+  ["of a named colour, even its note's", { strokeColor: "red" }, { strokeColor: "red" }]
+])("a sticky note's label %s keeps the drawing from opening, as the editor colours the two alike", (_, label, note) => {
+  expect(opened(drawing([{ ...NOTE, ...note }, { ...LABEL, containerId: "note", ...label }]))).toEqual({ refused: `element "label" ${STICKY_COLOUR}` })
+})
+
+test("a sticky note's label of its note's hex colour opens, and so does one where neither has a colour", () => {
+  expect(opened(drawing([{ ...NOTE, strokeColor: "#E03131" }, { ...LABEL, containerId: "note", strokeColor: "#E03131" }]))).not.toHaveProperty("refused")
+  expect(opened(drawing([NOTE, { ...LABEL, containerId: "note" }]))).not.toHaveProperty("refused")
+})
+
+test.each([
+  ["bound to nothing", {}],
+  ["bound only to an element that is gone", { startBinding: { elementId: "gone", mode: "orbit", fixedPoint: [0.5, 0.5] } }]
+])("an elbow arrow whose points are not at right angles, %s, keeps the drawing from opening, as the editor routes it again", (_, fields) => {
+  const arrow = { ...ARROW, elbowed: true, points: [[0, 0], [100, 1]], ...fields }
+  expect(opened(drawing([BOX, arrow]))).toEqual({ refused: `element "arrow" ${ELBOW_ROUTE}` })
+})
+
+test("an elbow arrow opens with its points at right angles, or with a binding that holds it", () => {
+  expect(opened(drawing([BOX, { ...ARROW, elbowed: true, points: [[0, 0], [100, 0.99], [100.99, 100]] }]))).not.toHaveProperty("refused")
+  const bound = { ...ARROW, elbowed: true, points: [[0, 0], [100, 100]], endBinding: { elementId: "box", mode: "orbit", fixedPoint: [0.5, 0.5] } }
+  expect(opened(drawing([BOX, bound]))).not.toHaveProperty("refused")
 })
 
 test("ids named like the fields of every object read as any other id", () => {

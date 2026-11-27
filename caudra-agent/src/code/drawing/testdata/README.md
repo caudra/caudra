@@ -67,9 +67,16 @@ A file with several problems gets the first refusal below. Keys named like a fie
    14. `nonImageScale`: any other element that has a `scale` key whose value is not two entries of 1. A `scale` of `null` counts, since restore keeps it and the editor's canvas reads it. The numbers compare by value, so `1.0` and `1e0` are 1.
    15. For a text: `legacyFont`, `fontSize` (0 or less, or over 100,000), `lineHeight` (outside 0.5 to 5), then `noSize` (a live text of `width` 0 and `height` 0 whose text is not empty).
 8. `bindings`: over 1,000 texts, deleted ones included, whose `containerId` names one id. The 1,001st in file order names it.
-9. `twoLabels`: a drawn element named as the label holder of two or more texts, through their `containerId` or the `text` entries of its `boundElements`. Then `undrawnLabel`: a drawn element the renderer never draws, such as a text whose container does not list it.
-10. `crop`: in file order, the first drawn image element whose image draws and whose `crop` leaves its pixels. A crop must have `x` and `y` of 0 or more, `width` and `height` over 0, and stay within the image.
-11. `work`: the estimate is not finite, or is over 1,500,000.
+9. Labels. The editor restores a file with its bindings repaired and the export does not, so each check below refuses what that repair changes. The repair visits elements in file order, so each check holds for every element that holds an id, deleted ones included. The checks run in this order, each only when no element fails the one before:
+   1. `twoLabels`: a drawn element named as the label holder of two or more texts, through their `containerId` or the `text` entries of its `boundElements`.
+   2. `sharedLabel`: a drawn text named as the label of two or more drawn elements, the same way.
+   3. `oneSidedLabel`: a drawn text that an element lists while the text's `containerId` is not that element's id, or whose `containerId` names a drawn element that does not list it. An element lists the ids restore reads as bound to it: those of a truthy `boundElementIds`, else the `id` of each `boundElements` entry, whatever its `type`. The editor links the two both ways.
+   4. `labelAngle`: a drawn text whose `containerId` is not empty and whose `angle` differs from the one the editor gives it for any element that holds that id: 0 on an `arrow`, else that element's `angle`. With no element holding the id, it must be 0. A missing or null angle is 0.
+   5. `stickyColour`: a drawn text whose `containerId` is the id of a `stickynote`, unless its stroke colour is `#` and 3 or 6 hex digits, and each such note's stroke colour is the same string. An element's stroke colour is its `strokeColor`, or `#1e1e1e` when that is missing, null, or empty. The editor gives a transparent label its note's colour and the note its label's.
+   6. `undrawnLabel`: a drawn element the renderer never draws, such as a text its container lists but not as its first `text` entry.
+10. `elbowRoute`: the first drawn `arrow` in file order whose `elbowed` is `true`, whose points are not at right angles, and that no binding holds. The points are at right angles when each point's `x` or `y` is less than 1 from the point before it. A `startBinding` or `endBinding` holds the arrow when it is an object whose `elementId` is the id of an element in the file, deleted ones included. The editor routes such an arrow again, and a picture draws its points as they are.
+11. `crop`: in file order, the first drawn image element whose image draws and whose `crop` leaves its pixels. A crop must have `x` and `y` of 0 or more, `width` and `height` over 0, and stay within the image.
+12. `work`: the estimate is not finite, or is over 1,500,000.
 
 ## What restore fills in
 

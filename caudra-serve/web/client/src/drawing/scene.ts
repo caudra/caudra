@@ -1,6 +1,23 @@
 import { imageSize, type ImageSize, type ImageType } from "./image-size"
 import { DRAWING_LIMITS } from "./limits"
-import { drawCounts, drawn, fontSizeOf, isFields, kindOf, labelIds, legacyFontSize, lineHeightOf, pointsOf, textOf, type Fields } from "./restore"
+import {
+  boundIds,
+  containerIdOf,
+  drawCounts,
+  drawn,
+  fontSizeOf,
+  isFields,
+  kindOf,
+  labelIds,
+  legacyFontSize,
+  lineHeightOf,
+  numberOf,
+  pointsOf,
+  rightAngled,
+  strokeColorOf,
+  textOf,
+  type Fields,
+} from "./restore"
 import { drawingWork, type FileBytes, type Frame } from "./work"
 
 /** The file format version the pinned Excalidraw reads and writes. */
@@ -57,6 +74,9 @@ const IMAGE = "image"
 const TEXT = "text"
 const ARROW = "arrow"
 const FREEDRAW = "freedraw"
+const STICKY_NOTE = "stickynote"
+/** A colour the pinned version reads as opaque whatever else it reads: `#` and 3 or 6 hex digits. */
+const OPAQUE_HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i
 const BYTE_ORDER_MARK = 0xfeff
 const QUOTE = 0x22
 const BACKSLASH = 0x5c
@@ -140,6 +160,11 @@ export const NON_IMAGE_SCALE = "is not an image but has a scale other than [1, 1
 export const CROP = "crops its image to an area outside it"
 export const TWO_LABELS = "has more than one text as its label, and a picture draws only the first"
 export const UNDRAWN_LABEL = "is a label its container does not draw"
+export const SHARED_LABEL = "is the label of more than one element, and the editor binds a label to one"
+export const ONE_SIDED_LABEL = "is a label linked to its container one way only, which the editor repairs when it opens the file and a picture does not"
+export const LABEL_ANGLE = "is a label at an angle the editor changes when it opens the file, and a picture does not"
+export const STICKY_COLOUR = "is a sticky note's label in colours the editor changes when it opens the file, and a picture does not"
+export const ELBOW_ROUTE = "is an elbow arrow bound to nothing whose points are not at right angles, which the editor routes again when it opens the file and a picture does not"
 export const TOO_COMPLEX = "it is too complex to draw, mostly because of its"
 export const UNREADABLE = "it could not be read"
 export const OTHER_BINDINGS = "its arrow bindings use the schema of another Excalidraw version"
@@ -265,7 +290,7 @@ function opened(text: string, size: number): OpenedDrawing {
   if (!Array.isArray(elements)) return { refused: notDrawing("it has no elements list") }
   if (!elements.every(isFields)) return { refused: notDrawing("an element is not a JSON object") }
   if (elements.length > DRAWING_LIMITS.elements) return { refused: TOO_MANY_ELEMENTS }
-  const problem = unknownTypes(elements) ?? firstProblem(elements) ?? crowdedContainer(elements) ?? labelProblem(elements)
+  const problem = unknownTypes(elements) ?? firstProblem(elements) ?? crowdedContainer(elements) ?? labelProblem(elements) ?? reroutedArrow(elements)
   if (problem) return { refused: problem }
   const records = isFields(files) ? files : {}
   const images = drawnImages(elements, records)
@@ -400,22 +425,94 @@ function crowdedContainer(elements: readonly Fields[]): string | null {
 }
 
 /** Why the texts a picture labels its elements with keep the drawing from opening, or null: a
- * container named by two texts draws one, and a text whose container lists another draws none. */
+ * container named by two texts draws one, a text named by two containers draws in each though the
+ * editor binds it to one, a label the editor's restore repairs draws otherwise in a picture, and a
+ * text its container does not draw as its label draws nowhere. */
 function labelProblem(elements: readonly Fields[]): string | null {
   const { counts, byId } = drawCounts(elements)
   const labels = new Map<Fields, Set<Fields>>()
+  const containers = new Map<Fields, Set<Fields>>()
   const name = (container: Fields | undefined, text: Fields | undefined) => {
     if (!container || !text || kindOf(text) !== TEXT) return
-    const named = labels.get(container) ?? new Set<Fields>()
-    labels.set(container, named.add(text))
+    labels.set(container, (labels.get(container) ?? new Set<Fields>()).add(text))
+    containers.set(text, (containers.get(text) ?? new Set<Fields>()).add(container))
   }
   for (const element of counts.keys()) {
     if (kindOf(element) === TEXT && typeof element.containerId === "string") name(byId.get(element.containerId), element)
     for (const id of labelIds(element)) name(element, byId.get(id))
   }
   for (const [container, named] of labels) if (named.size > 1) return `element ${quoted(container.id)} ${TWO_LABELS}`
+  for (const [text, named] of containers) if (named.size > 1) return `element ${quoted(text.id)} ${SHARED_LABEL}`
+  const repaired = repairedLabel(elements, [...counts.keys()].filter((element) => kindOf(element) === TEXT), byId)
+  if (repaired) return repaired
   for (const [element, draws] of counts) if (draws === 0) return `element ${quoted(element.id)} ${UNDRAWN_LABEL}`
   return null
+}
+
+/** Why a drawn text keeps the drawing from opening because the editor's restore, which repairs
+ * labels as a picture's does not, draws it otherwise, or null. The editor links a text to the first
+ * element that lists it and lists a text where its container does not, turns a label to its
+ * container's angle, and colours a sticky note and its label alike. Each check holds whatever order
+ * the repair visits the elements in, so it looks at every element that holds an id, deleted or not. */
+function repairedLabel(elements: readonly Fields[], texts: readonly Fields[], byId: ReadonlyMap<string, Fields>): string | null {
+  const holders = new Map<string, Fields[]>()
+  for (const element of elements) {
+    if (typeof element.id !== "string") continue
+    const held = holders.get(element.id)
+    if (held) held.push(element)
+    else holders.set(element.id, [element])
+  }
+  const oneSided = new Set<Fields>()
+  for (const lister of elements)
+    for (const id of boundIds(lister)) {
+      const text = byId.get(id as string)
+      const container = text && containerIdOf(text)
+      if (text && kindOf(text) === TEXT && (container === null || container !== lister.id)) oneSided.add(text)
+    }
+  for (const text of texts) {
+    const container = byId.get(containerIdOf(text) ?? "")
+    if (container && !boundIds(container).includes(text.id)) oneSided.add(text)
+  }
+  const checks: [string, (text: Fields) => boolean][] = [
+    [ONE_SIDED_LABEL, (text) => oneSided.has(text)],
+    [LABEL_ANGLE, (text) => labelAngles(text, holders).some((angle) => angle !== numberOf(text.angle))],
+    [STICKY_COLOUR, (text) => recoloured(text, holders)],
+  ]
+  for (const [reason, check] of checks) {
+    const text = texts.find(check)
+    if (text) return `element ${quoted(text.id)} ${reason}`
+  }
+  return null
+}
+
+/** The angles the editor's restore may turn a text to: for each element that holds the id its
+ * container names, 0 on an arrow and the element's own angle otherwise, and 0 when none holds it.
+ * A text without a container keeps its own. */
+function labelAngles(text: Fields, holders: ReadonlyMap<string, readonly Fields[]>): number[] {
+  const container = containerIdOf(text)
+  if (container === null) return [numberOf(text.angle)]
+  const held = holders.get(container) ?? []
+  return held.length === 0 ? [0] : held.map((holder) => (kindOf(holder) === ARROW ? 0 : numberOf(holder.angle)))
+}
+
+/** Whether the editor's restore colours a sticky note's label, or the note, otherwise than the file:
+ * it gives a transparent label the note's colour and the note its label's. A label keeps an opaque
+ * hex colour that each sticky note holding its container's id shares. */
+function recoloured(text: Fields, holders: ReadonlyMap<string, readonly Fields[]>): boolean {
+  const container = containerIdOf(text)
+  const notes = container === null ? [] : (holders.get(container) ?? []).filter((holder) => kindOf(holder) === STICKY_NOTE)
+  const colour = strokeColorOf(text)
+  return notes.length > 0 && !(typeof colour === "string" && OPAQUE_HEX.test(colour) && notes.every((note) => strokeColorOf(note) === colour))
+}
+
+/** Why an elbow arrow keeps the drawing from opening, or null: the editor's restore routes again each
+ * one whose points are not at right angles and that no binding holds, and a picture draws the points
+ * as they are. A binding holds the arrow when it names the id of an element in the file. */
+function reroutedArrow(elements: readonly Fields[]): string | null {
+  const ids = new Set(elements.map((element) => element.id).filter((id) => typeof id === "string" && id !== ""))
+  const held = (binding: unknown) => isFields(binding) && ids.has(binding.elementId)
+  const arrow = elements.find((element) => kindOf(element) === ARROW && element.elbowed === true && drawn(element) && !rightAngled(pointsOf(element)) && !BINDINGS.some((key) => held(element[key])))
+  return arrow ? `element ${quoted(arrow.id)} ${ELBOW_ROUTE}` : null
 }
 
 /** The images the drawn image elements name that a picture draws, each a `data:` URL typed as its
