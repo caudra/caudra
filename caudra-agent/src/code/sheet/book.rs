@@ -1,7 +1,7 @@
 //! One workbook in IronCalc: loaded under the bounds, edited a cell at a time, recalculated, and
 //! saved back to `.xlsx` bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 
@@ -52,6 +52,10 @@ const NOTED_MORE_END: &str = "more";
 const COPY_NOTICE: &str =
     "These formulas nest or recurse too deeply for the browser's spreadsheet engine:";
 const COPY_KEPT: &str = "Their cells show the values Caudra computed, and this copy leaves out the defined names and conditional formats among them. The file on disk is unchanged.";
+const COPY_VALUES: &str = "Leaving them out changes how other formulas read, so every cell of this copy shows the value Caudra computed, and the copy has no formulas, defined names or conditional formats. The file on disk is unchanged.";
+/// How many times the web viewer's copy is measured again, after it left out what the last
+/// measure refused, before every cell of it holds its value instead.
+const MAX_COPY_PASSES: usize = 4;
 
 /// What a call writes into one cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -182,9 +186,8 @@ fn parsed(bytes: &[u8]) -> Result<Model<'static>, SheetError> {
     Model::from_workbook(workbook, LANGUAGE).map_err(engine)
 }
 
-/// The formulas of `refused`, in `workbook`, as prose names them: the first
-/// [`MAX_NOTED_REFUSED`], then how many more.
-fn noted(refused: &[Refused], workbook: &Workbook) -> String {
+/// The formula of `refusal`, in `workbook`, as prose names it.
+fn noted(refusal: &Refused, workbook: &Workbook) -> String {
     let sheet_name = |sheet: u32| {
         workbook
             .worksheets
@@ -192,39 +195,51 @@ fn noted(refused: &[Refused], workbook: &Workbook) -> String {
             .map(|sheet| sheet.name.as_str())
             .unwrap_or_default()
     };
-    let mut named: Vec<String> = refused
-        .iter()
-        .take(MAX_NOTED_REFUSED)
-        .map(|refusal| match refusal {
-            Refused::Cell { sheet, row, column } => {
-                super::named(&qualified(sheet_name(*sheet), &Rect::cell(*row, *column)))
-            }
-            Refused::Name { name, .. } => format!("{NOTED_NAME} {}", super::named(name)),
-            Refused::Format { sheet, index } => {
-                let range = workbook.worksheets[*sheet as usize].conditional_formatting[*index]
-                    .range
-                    .as_str();
-                format!(
-                    "{NOTED_FORMAT} {}",
-                    super::named(&format!("{}!{range}", shown_sheet(sheet_name(*sheet))))
-                )
-            }
-        })
-        .collect();
-    let more = refused.len().saturating_sub(MAX_NOTED_REFUSED);
-    if more > 0 {
-        named.push(format!("{NOTED_MORE} {more} {NOTED_MORE_END}"));
+    match refusal {
+        Refused::Cell { sheet, row, column } => {
+            super::named(&qualified(sheet_name(*sheet), &Rect::cell(*row, *column)))
+        }
+        Refused::Name { name, .. } => format!("{NOTED_NAME} {}", super::named(name)),
+        Refused::Format { sheet, index } => {
+            let range = workbook.worksheets[*sheet as usize].conditional_formatting[*index]
+                .range
+                .as_str();
+            format!(
+                "{NOTED_FORMAT} {}",
+                super::named(&format!("{}!{range}", shown_sheet(sheet_name(*sheet))))
+            )
+        }
     }
-    named.join(NOTED_SEPARATOR)
 }
 
-/// Has the cell at `row` and `column` of the sheet `sheet` of `workbook`, and the cells its array
-/// formula fills, hold the values they computed, in place of the formula.
-fn keep_value(
+/// `noted`, the first [`MAX_NOTED_REFUSED`], then how many more.
+fn bounded(mut noted: Vec<String>) -> String {
+    let more = noted.len().saturating_sub(MAX_NOTED_REFUSED);
+    noted.truncate(MAX_NOTED_REFUSED);
+    if more > 0 {
+        noted.push(format!("{NOTED_MORE} {more} {NOTED_MORE_END}"));
+    }
+    noted.join(NOTED_SEPARATOR)
+}
+
+/// The formulas of `refused`, in `workbook`, as prose names them: the first
+/// [`MAX_NOTED_REFUSED`], then how many more.
+fn noted_all(refused: &[Refused], workbook: &Workbook) -> String {
+    bounded(
+        refused
+            .iter()
+            .map(|refusal| noted(refusal, workbook))
+            .collect(),
+    )
+}
+
+/// Has each cell of the sheet `sheet` of `workbook` whose formula `kept` picks by its row and
+/// column, and the cells its array formula fills, hold the values they computed, in place of the
+/// formula.
+fn keep_values(
     workbook: &mut Workbook,
     sheet: usize,
-    row: i32,
-    column: i32,
+    kept: impl Fn(i32, i32) -> bool,
 ) -> Result<(), SheetError> {
     let Workbook {
         worksheets,
@@ -234,21 +249,21 @@ fn keep_value(
     let Some(worksheet) = worksheets.get_mut(sheet) else {
         return Ok(());
     };
-    let mut kept: Vec<(i32, i32, Kept, i32)> = Vec::new();
-    for (at_row, at_column, cell) in worksheet.sheet_data.cells() {
+    let mut values: Vec<(i32, i32, Kept, i32)> = Vec::new();
+    for (row, column, cell) in worksheet.sheet_data.cells() {
         match &*cell {
             Cell::CellFormula { v, s, .. } | Cell::ArrayFormula { v, s, .. }
-                if (at_row, at_column) == (row, column) =>
+                if kept(row, column) =>
             {
-                kept.push((row, column, Kept::of_formula(v), *s));
+                values.push((row, column, Kept::of_formula(v), *s));
             }
-            Cell::SpillCell { a, v, s } if *a == (row, column) => {
-                kept.push((at_row, at_column, Kept::of_spill(v), *s));
+            Cell::SpillCell { a, v, s } if kept(a.0, a.1) => {
+                values.push((row, column, Kept::of_spill(v), *s));
             }
             _ => {}
         }
     }
-    for (row, column, value, style) in kept {
+    for (row, column, value, style) in values {
         match value {
             Kept::Number(number) => worksheet.set_cell_with_number(row, column, number, style),
             Kept::Bool(value) => worksheet.set_cell_with_boolean(row, column, value, style),
@@ -268,6 +283,54 @@ fn keep_value(
         }
         .map_err(engine)?;
     }
+    Ok(())
+}
+
+/// Takes the formulas of `refused` out of `workbook`: each such cell holds the value it computed,
+/// and such defined names and conditional formats are gone.
+fn leave_out(refused: &[Refused], workbook: &mut Workbook) -> Result<(), SheetError> {
+    let mut cells: BTreeMap<usize, HashSet<(i32, i32)>> = BTreeMap::new();
+    let mut names = HashSet::new();
+    for refusal in refused {
+        match refusal {
+            Refused::Cell { sheet, row, column } => {
+                cells
+                    .entry(*sheet as usize)
+                    .or_default()
+                    .insert((*row, *column));
+            }
+            Refused::Name { name, sheet_id } => {
+                names.insert((name.clone(), *sheet_id));
+            }
+            Refused::Format { .. } => {}
+        }
+    }
+    for (sheet, cells) in cells {
+        keep_values(workbook, sheet, |row, column| {
+            cells.contains(&(row, column))
+        })?;
+    }
+    workbook
+        .defined_names
+        .retain(|defined| !names.contains(&(defined.name.clone(), defined.sheet_id)));
+    for refusal in refused.iter().rev() {
+        if let Refused::Format { sheet, index } = refusal {
+            workbook.worksheets[*sheet as usize]
+                .conditional_formatting
+                .remove(*index);
+        }
+    }
+    Ok(())
+}
+
+/// Has every cell of `workbook` hold the value it computed, without its formula, and takes out
+/// every defined name and conditional format.
+fn keep_every_value(workbook: &mut Workbook) -> Result<(), SheetError> {
+    for sheet in 0..workbook.worksheets.len() {
+        keep_values(workbook, sheet, |_, _| true)?;
+        workbook.worksheets[sheet].conditional_formatting.clear();
+    }
+    workbook.defined_names.clear();
     Ok(())
 }
 
@@ -359,7 +422,10 @@ impl Book {
         let refused = depth::refused(&model);
         match refused.is_empty() {
             true => Ok(()),
-            false => Err(SheetError::ViewerReadOnly(noted(&refused, &model.workbook))),
+            false => Err(SheetError::ViewerReadOnly(noted_all(
+                &refused,
+                &model.workbook,
+            ))),
         }
     }
 
@@ -429,38 +495,35 @@ impl Book {
     /// The workbook as the web viewer's engine can load it, once computed, when it holds formulas
     /// past what that engine takes: a copy in the engine's encoding where each such cell holds the
     /// value it computed, without such defined names and conditional formats, and a notice that
-    /// names them. None when it holds none.
+    /// names them. None when it holds none. Leaving out a defined name changes how IronCalc reads
+    /// each formula that spells it (ironcalc_base 0.9.1 `expressions/parser/mod.rs:1005-1017`,
+    /// `parser/lambda.rs:60-80`), so the copy is measured again until it holds none; past
+    /// [`MAX_COPY_PASSES`] every cell holds its value, and the copy holds no formula.
     pub fn browser_copy(&self) -> Result<Option<BrowserCopy>, SheetError> {
-        let refused = depth::refused(&self.model);
+        let mut refused = depth::refused(&self.model);
         if refused.is_empty() {
             return Ok(None);
         }
         let mut workbook = self.model.workbook.clone();
-        for refusal in &refused {
-            match refusal {
-                Refused::Cell { sheet, row, column } => {
-                    keep_value(&mut workbook, *sheet as usize, *row, *column)?;
-                }
-                Refused::Name { name, sheet_id } => workbook
-                    .defined_names
-                    .retain(|defined| defined.name != *name || defined.sheet_id != *sheet_id),
-                Refused::Format { .. } => {}
+        let mut left_out = Vec::new();
+        for _ in 0..MAX_COPY_PASSES {
+            left_out.extend(refused.iter().map(|refusal| noted(refusal, &workbook)));
+            leave_out(&refused, &mut workbook)?;
+            replace_unnamed_formulas(&mut workbook);
+            let copied = Model::from_workbook(workbook.clone(), LANGUAGE).map_err(engine)?;
+            refused = depth::refused(&copied);
+            if refused.is_empty() {
+                return Ok(Some(BrowserCopy {
+                    encoded: bitcode::encode(&workbook),
+                    notice: format!("{COPY_NOTICE} {}. {COPY_KEPT}", bounded(left_out)),
+                }));
             }
         }
-        for refusal in refused.iter().rev() {
-            if let Refused::Format { sheet, index } = refusal {
-                workbook.worksheets[*sheet as usize]
-                    .conditional_formatting
-                    .remove(*index);
-            }
-        }
+        keep_every_value(&mut workbook)?;
         replace_unnamed_formulas(&mut workbook);
         Ok(Some(BrowserCopy {
             encoded: bitcode::encode(&workbook),
-            notice: format!(
-                "{COPY_NOTICE} {}. {COPY_KEPT}",
-                noted(&refused, &self.model.workbook)
-            ),
+            notice: format!("{COPY_NOTICE} {}. {COPY_VALUES}", bounded(left_out)),
         }))
     }
 
@@ -856,7 +919,7 @@ pub(super) fn rule_formulas(rule: &CfRule) -> Vec<&str> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use ironcalc::base::types::Cell;
+    use ironcalc::base::types::{Cell, DefinedName};
     use test_case::test_case;
 
     use super::*;
@@ -888,6 +951,9 @@ pub(super) mod tests {
     /// [`FORMULA_SHEET`]'s index, and a merge whose first cell covers the second.
     const FORMULA_SHEET_INDEX: u32 = 1;
     const MERGED: &str = "<mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells>";
+    /// A defined name that IronCalc reads in place of a LAMBDA parameter spelled the same.
+    const UNMASKED: &str = "tag";
+    const UNMASKED_MARK: &str = "x";
 
     pub fn book(cells: &[(i32, i32, &str)]) -> Book {
         let mut book = Book::create(&[SHEET.to_owned()]).unwrap();
@@ -1267,6 +1333,93 @@ pub(super) mod tests {
         assert!(book(&[(1, 1, "=SUM(1)")]).browser_copy().unwrap().is_none());
     }
 
+    /// A workbook of [`SHEET`] with the global defined names `names`, each with its formula, and
+    /// `cells` typed in, computed.
+    fn with_names(names: &[(String, String)], cells: &[(i32, i32, &str)]) -> Book {
+        let mut model = Model::new_empty(BOOK_NAME, LOCALE, TIMEZONE, LANGUAGE).unwrap();
+        model.rename_sheet_by_index(0, SHEET).unwrap();
+        let mut workbook = model.workbook.clone();
+        for (name, formula) in names {
+            workbook.defined_names.push(DefinedName {
+                name: name.clone(),
+                formula: formula.clone(),
+                sheet_id: None,
+            });
+        }
+        let mut model = Model::from_workbook(workbook, LANGUAGE).unwrap();
+        for (row, column, input) in cells {
+            model
+                .set_user_input(0, *row, *column, (*input).to_owned())
+                .unwrap();
+        }
+        let mut book = Book::of(model, Vec::new());
+        book.evaluate().unwrap();
+        book
+    }
+
+    /// `count` defined names: one that calls itself, then each taking the one before as a
+    /// parameter and calling it, which IronCalc reads as a parameter only once that name is gone.
+    fn unmasking(count: usize) -> Vec<(String, String)> {
+        let names: Vec<String> = (1..=count)
+            .map(|at| format!("{UNMASKED}_{}", UNMASKED_MARK.repeat(at)))
+            .collect();
+        names
+            .iter()
+            .enumerate()
+            .map(|(at, name)| {
+                let formula = match at {
+                    0 => format!("LAMBDA(n,IF(n=0,0,1+{name}(n-1)))"),
+                    _ => {
+                        let before = &names[at - 1];
+                        format!("LAMBDA({before},{before}({before}))")
+                    }
+                };
+                (name.clone(), formula)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_web_viewers_copy_is_measured_again_once_a_name_it_left_out_is_gone() {
+        let names = [(
+            UNMASKED.to_owned(),
+            format!("LAMBDA(n,IF(n=0,0,1+{UNMASKED}(n-1)))"),
+        )];
+        let calls =
+            format!("=LET(f,LAMBDA({UNMASKED},n,IF(n=0,0,1+{UNMASKED}({UNMASKED},n-1))),f(f,200))");
+        let book = with_names(&names, &[(1, 1, &calls)]);
+        let copy = book.browser_copy().unwrap().unwrap();
+        assert_eq!(
+            copy.notice,
+            format!("{COPY_NOTICE} the defined name {UNMASKED}, {SHEET}!A1. {COPY_KEPT}")
+        );
+        let copied = Book::from_bytes(&copy.encoded).unwrap();
+        assert_eq!(depth::refused(&copied.model), []);
+        assert_eq!(copied.model.get_cell_formula(0, 1, 1).unwrap(), None);
+    }
+
+    #[test_case(MAX_COPY_PASSES, true ; "within_the_passes")]
+    #[test_case(MAX_COPY_PASSES + 1, false ; "past_them")]
+    fn the_web_viewers_copy_keeps_every_value_past_its_passes(names: usize, formulas_kept: bool) {
+        let book = with_names(&unmasking(names), &[(1, 1, "=1+1")]);
+        let copy = book.browser_copy().unwrap().unwrap();
+        let copied = Book::from_bytes(&copy.encoded).unwrap();
+        assert_eq!(depth::refused(&copied.model), []);
+        assert_eq!(copied.model.workbook.defined_names, []);
+        assert_eq!(
+            (
+                copied.shown(0, 1, 1),
+                copied.model.get_cell_formula(0, 1, 1).unwrap().is_some()
+            ),
+            ("2".to_owned(), formulas_kept)
+        );
+        let kept = match formulas_kept {
+            true => COPY_KEPT,
+            false => COPY_VALUES,
+        };
+        assert!(copy.notice.ends_with(kept), "{}", copy.notice);
+    }
+
     #[test]
     fn a_notice_counts_the_formulas_past_the_first_it_names() {
         let refused: Vec<Refused> = (1..=MAX_NOTED_REFUSED + 2)
@@ -1277,7 +1430,7 @@ pub(super) mod tests {
             })
             .collect();
         assert_eq!(
-            noted(&refused, &book(&[]).model.workbook),
+            noted_all(&refused, &book(&[]).model.workbook),
             "Q1!A1, Q1!A2, Q1!A3, Q1!A4, Q1!A5, and 2 more"
         );
     }

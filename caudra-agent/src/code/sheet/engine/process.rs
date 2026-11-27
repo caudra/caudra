@@ -80,6 +80,9 @@ const STACK_OVERFLOWED: &[u8] = b"has overflowed its stack";
 /// does: `STATUS_STACK_BUFFER_OVERRUN`.
 #[cfg(windows)]
 const FAST_FAILED: u32 = 0xC000_0409;
+/// The status a Windows process ends with when its stack overflows.
+#[cfg(windows)]
+const STACK_OVERFLOW: u32 = 0xC000_00FD;
 const JOB_THREAD: &str = "sheet-engine";
 const CALL_INPUT: &str = "the call's input";
 const PANICKED: &str = "the spreadsheet engine failed on this workbook";
@@ -397,7 +400,7 @@ fn stopped(error: FrameError, status: ExitStatus, stderr: &[u8], limits: &Limits
     if out_of_memory(status, stderr) {
         return SheetError::MemoryLimit(limits.memory / MEBIBYTE);
     }
-    if overflowed(status, stderr) {
+    if overflowed(&error, status, stderr) {
         return SheetError::StackOverflow;
     }
     match error {
@@ -415,12 +418,32 @@ fn out_of_memory(status: ExitStatus, stderr: &[u8]) -> bool {
 }
 
 /// Whether an engine ended on running out of stack, as a formula IronCalc recurses on too deep
-/// ends it. Rust reports it on standard error first.
-fn overflowed(status: ExitStatus, stderr: &[u8]) -> bool {
-    !status.success()
+/// ends it: Rust's handler reports it on standard error and ends the process as
+/// [`ended_on_overflow`] tells, before the engine writes any frame.
+fn overflowed(error: &FrameError, status: ExitStatus, stderr: &[u8]) -> bool {
+    matches!(error, FrameError::Missing)
+        && ended_on_overflow(status)
         && stderr
             .windows(STACK_OVERFLOWED.len())
             .any(|window| window == STACK_OVERFLOWED)
+}
+
+/// Whether a process ended as Rust's stack overflow handler ends it: an abort on Linux and macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ended_on_overflow(status: ExitStatus) -> bool {
+    aborted(status)
+}
+
+/// Whether a process ended as Rust's stack overflow handler ends it: on Windows, with the stack
+/// overflow exception's status.
+#[cfg(windows)]
+fn ended_on_overflow(status: ExitStatus) -> bool {
+    status.code() == Some(STACK_OVERFLOW as i32)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn ended_on_overflow(_: ExitStatus) -> bool {
+    false
 }
 
 /// Whether Rust's abort ended an engine, which it does with `SIGABRT` on Linux and macOS.
@@ -659,15 +682,22 @@ mod tests {
         }
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[test_case(Signal::ABORT.as_raw(), STACK_OVERFLOWED, true ; "an_abort_on_a_stack_overflow")]
-        #[test_case(Signal::ABORT.as_raw(), ALLOCATION_FAILED, false ; "an_abort_on_a_failed_allocation")]
-        #[test_case(0, STACK_OVERFLOWED, false ; "a_success_that_printed_it")]
+        #[test_case(FrameError::Missing, Signal::ABORT.as_raw(), STACK_OVERFLOWED, true ; "an_abort_on_a_stack_overflow")]
+        #[test_case(FrameError::Missing, Signal::ABORT.as_raw(), ALLOCATION_FAILED, false ; "an_abort_on_a_failed_allocation")]
+        #[test_case(FrameError::Missing, 0, STACK_OVERFLOWED, false ; "a_success_that_printed_it")]
+        #[test_case(FrameError::Missing, 1 << EXIT_CODE_SHIFT, STACK_OVERFLOWED, false ; "an_exit_that_printed_it")]
+        #[test_case(FrameError::Missing, Signal::SEGV.as_raw(), STACK_OVERFLOWED, false ; "a_segmentation_fault_that_printed_it")]
+        #[test_case(FrameError::Truncated, Signal::ABORT.as_raw(), STACK_OVERFLOWED, false ; "an_abort_after_part_of_a_frame")]
         fn only_an_engine_that_ended_on_a_stack_overflow_overflowed(
+            error: FrameError,
             status: i32,
             stderr: &[u8],
             expected: bool,
         ) {
-            assert_eq!(overflowed(ExitStatus::from_raw(status), stderr), expected);
+            assert_eq!(
+                overflowed(&error, ExitStatus::from_raw(status), stderr),
+                expected
+            );
         }
     }
 
@@ -679,8 +709,6 @@ mod tests {
 
         use super::*;
 
-        /// The status a Windows process ends with when its stack overflows.
-        const STACK_OVERFLOW: u32 = 0xC000_00FD;
         /// The status a process that [`bounded_process`] ended at its deadline exits with.
         const KILLED: u32 = 1;
 
