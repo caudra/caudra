@@ -850,6 +850,10 @@ pub(crate) async fn remove_project(
     let removed = id.clone();
     change(state, move |projects| projects.remove_project(&removed)).await?;
     browsers.stop(&id).await;
+    let forgotten = spawn_blocking(move || browsers.assign(&id, None)).await;
+    if let Ok(Err(error)) = forgotten {
+        tracing::warn!(%error, "a removed project kept its browser profile");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

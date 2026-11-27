@@ -15,6 +15,7 @@ import {
   SquareIcon,
   SquareTerminalIcon,
   Undo2Icon,
+  VenetianMaskIcon,
   XIcon,
   type LucideIcon
 } from "lucide-react"
@@ -30,6 +31,7 @@ import { useQuietState } from "#web/hooks/use-quiet-state"
 import { useOpenSession } from "#web/router"
 import { useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
+import { randomId } from "@/lib/random-id"
 import type { ConnectionState } from "./connection"
 import { consoleContext, type ConsoleLine } from "./console"
 import { ConsoleButton, ConsolePanel, ConsoleSheet } from "./console-drawer"
@@ -37,8 +39,9 @@ import { Control } from "./control"
 import { fallbackText } from "./dom-messages"
 import { receiveGrab, selectionContext } from "./grab"
 import { ActionItem, BrowserMenu, type MenuAction } from "./menu"
-import { installing } from "./model"
+import { INCOGNITO, installing } from "./model"
 import { groupPorts, PortSections, useBrowserProject } from "./ports"
+import { ProfilePicker } from "./profile-picker"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { BrowserStatus, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
@@ -85,6 +88,8 @@ const SHOTS: { label: string; icon: LucideIcon; area: ShotArea | null }[] = [
 ]
 const AGENT_PICKER = "The agent is using this tab. Take over to choose."
 export const NO_PAGE = "Open a page first."
+export const NEW_INCOGNITO_TAB = "New incognito tab"
+const INCOGNITO_TITLE = "This tab shares no cookies or storage with other tabs, and forgets them when it closes"
 const BLANK_URL = "about:blank"
 
 export type BrowserTab = Extract<CenterTab, { kind: "browser" | "browser-new" }>
@@ -97,6 +102,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const addAttachments = useApp((state) => state.addAttachments)
   const focusTab = useApp((state) => state.focusCenterTab)
   const bindTab = useApp((state) => state.bindCenterTab)
+  const openTab = useApp((state) => state.openCenterTab)
+  const openPage = (incognito: boolean) =>
+    openTab({ kind: "browser-new", node, project, nonce: randomId(), ...(incognito ? { incognito: true as const } : {}) }, { focus: true })
   const openSession = useOpenSession()
   const sendTarget = useSendTarget(tab)
   const { target } = sendTarget
@@ -143,6 +151,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     project,
     node,
     tab.kind === "browser" ? tab.page : null,
+    tab.kind === "browser-new" && !!tab.incognito,
     (payload, error) => {
       if (!target) return
       const outcome = receiveGrab(payload, error, (context) => addContext(target.id, context))
@@ -261,6 +270,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     <ActionItem key={label} label={label} icon={icon} unavailable={shotBlocked} run={() => area ? screenshot(area) : selectArea(true)} />
   ))
   const menuActions: MenuAction[] = [
+    { label: NEW_INCOGNITO_TAB, icon: VenetianMaskIcon, unavailable: null, run: () => openPage(true) },
     ...(current && !controlled
       ? [
           current.owner === "user"
@@ -301,6 +311,10 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               title={OWNERS[current.owner].title}
             />
           )}
+          {current?.incognito && (
+            <StatusPill size="sm" tone="muted" label={INCOGNITO} data-testid="browser-incognito" title={INCOGNITO_TITLE} />
+          )}
+          <ProfilePicker profile={status?.profile ?? null} client={client} chosen={() => openPage(false)} setError={setError} />
           {controlled && (
             <Control unavailable={offline} onClick={() => claim("takeControl")}>
               Take over

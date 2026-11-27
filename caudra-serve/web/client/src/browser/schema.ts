@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 2
+export const STREAM_PROTOCOL_VERSION = 3
 export const FRAME_FORMAT_VERSION = 1
 
 /** The canvas, video and frame nodes one DOM viewer paints from captures: `MAX_REGIONS` in `caudra-browser/src/dom/mod.rs`. */
@@ -21,6 +21,7 @@ export const tabSchema = z.strictObject({
   loading: z.boolean(),
   favicon: z.string().nullable(),
   owner: ownerSchema,
+  incognito: z.boolean(),
   active: z.boolean(),
   canBack: z.boolean(),
   canForward: z.boolean(),
@@ -145,7 +146,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("forward") }),
   z.strictObject({ type: z.literal("reload") }),
   z.strictObject({ type: z.literal("stop") }),
-  z.strictObject({ type: z.literal("newTab"), url: z.string().nullable().optional() }),
+  z.strictObject({ type: z.literal("newTab"), url: z.string().nullable().optional(), incognito: z.boolean().optional() }),
   z.strictObject({ type: z.literal("closeTab"), id: z.string() }),
   z.strictObject({ type: z.literal("switchTab"), id: z.string() }),
   z.strictObject({ type: z.literal("grab"), on: z.boolean() }),
@@ -193,9 +194,19 @@ export const statusSchema = z.strictObject({
   unsandboxed: z.string().nullable(),
   running: z.boolean(),
   devtools: z.boolean(),
+  /** The named profile the project uses, `null` while it uses its own. */
+  profile: z.string().nullable(),
   tabs: z.array(tabSchema),
   install: installProgressSchema,
 })
+
+/** A named profile: `ProfileView` in `caudra-browser/src/wire.rs`. */
+export const profileSchema = z.strictObject({
+  name: z.string(), createdMs: natural, running: z.boolean(), projects: z.array(z.string()),
+})
+export const profilesSchema = z.array(profileSchema)
+export const createProfileSchema = z.strictObject({ name: z.string().min(1) })
+export const assignProfileSchema = z.strictObject({ profile: z.string().nullable() })
 
 export const portSchema = z.strictObject({
   port: natural, url: z.string(), status: natural, html: z.boolean(), title: z.string().nullable(),
@@ -219,6 +230,7 @@ export type ClientMessage = z.input<typeof clientMessageSchema>
 export type FrameHeader = z.infer<typeof frameHeaderSchema>
 export type BrowserStatus = z.infer<typeof statusSchema>
 export type InstallProgress = z.infer<typeof installProgressSchema>
+export type BrowserProfile = z.infer<typeof profileSchema>
 export type ListeningPort = z.infer<typeof portSchema>
 export type DevtoolsTicket = z.infer<typeof devtoolsTicketReplySchema>
 export type DomTarget = z.infer<typeof domTargetSchema>

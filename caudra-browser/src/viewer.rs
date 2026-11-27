@@ -174,6 +174,8 @@ impl Viewport {
 struct Viewer {
     supervisor: Arc<Supervisor>,
     browser: Arc<Browser>,
+    /// The project whose tabs the viewer shows.
+    project: String,
     session: Option<ViewerSession>,
     /// A JavaScript dialog held the tab while the viewer prepared it, so the viewer attaches again
     /// once the dialog closes.
@@ -195,9 +197,11 @@ struct Viewer {
     out: mpsc::UnboundedSender<Outgoing>,
 }
 
-/// Serves one screencast viewer until `incoming` ends: the socket closed.
+/// Serves one screencast viewer of project `project`'s tabs until `incoming` ends: the socket
+/// closed.
 pub async fn run(
     supervisor: Arc<Supervisor>,
+    project: String,
     mut incoming: mpsc::Receiver<ClientMessage>,
     out: mpsc::UnboundedSender<Outgoing>,
 ) {
@@ -218,6 +222,7 @@ pub async fn run(
     let mut viewer = Viewer {
         supervisor,
         browser,
+        project,
         session: None,
         held: false,
         viewport: Viewport::default(),
@@ -240,7 +245,7 @@ pub async fn run(
         kind: ViewerKind::Screencast,
         devtools: viewer.browser.devtools(),
     });
-    viewer.send(&viewer.browser.tabs_message());
+    viewer.send(&viewer.browser.tabs_message(&viewer.project));
     let mut stats = time::interval(STATS_INTERVAL);
     let mut settle = time::interval(SETTLE_CHECK);
     loop {
@@ -255,7 +260,7 @@ pub async fn run(
             },
             event = events.recv() => match event {
                 Ok(event) => viewer.on_event(&event).await,
-                Err(broadcast::error::RecvError::Lagged(_)) => viewer.send(&viewer.browser.tabs_message()),
+                Err(broadcast::error::RecvError::Lagged(_)) => viewer.send(&viewer.browser.tabs_message(&viewer.project)),
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = stats.tick() => viewer.on_stats().await,
@@ -310,9 +315,11 @@ pub(crate) fn claim(
     }
 }
 
-/// Whether a viewer showing `shown` passes `event` on: news of another tab stays back.
+/// Whether a viewer showing `shown` passes `event` on: news of another tab stays back, and the tab
+/// list goes as the viewer's own project's.
 pub(crate) fn concerns(shown: Option<&str>, event: &ServerMessage) -> bool {
     match event {
+        ServerMessage::Tabs { .. } => false,
         ServerMessage::Console { tab, .. }
         | ServerMessage::Picker { tab, .. }
         | ServerMessage::Selection { tab, .. }
@@ -321,10 +328,25 @@ pub(crate) fn concerns(shown: Option<&str>, event: &ServerMessage) -> bool {
     }
 }
 
-/// Handles what every viewer kind does alike: a message about `session`'s tab rather than how
-/// the viewer shows it. Any other message comes back.
+/// The tab a viewer of project `project` shows: `requested` when it is one of the project's, else
+/// the project's active tab.
+pub(crate) fn shown_tab(
+    browser: &Browser,
+    project: &str,
+    requested: Option<String>,
+) -> Result<Option<String>, BrowserError> {
+    match requested {
+        Some(id) if browser.belongs(&id, project) => Ok(Some(id)),
+        Some(id) => Err(BrowserError::NoTab(id)),
+        None => Ok(browser.active(project)),
+    }
+}
+
+/// Handles what every viewer kind of project `project` does alike: a message about `session`'s
+/// tab rather than how the viewer shows it. Any other message comes back.
 pub(crate) async fn control(
     browser: &Browser,
+    project: &str,
     session: Option<&ViewerSession>,
     out: &mpsc::UnboundedSender<Outgoing>,
     message: ClientMessage,
@@ -332,7 +354,10 @@ pub(crate) async fn control(
     let claimed = || claim(browser, session, out);
     match message {
         ClientMessage::Ping { t } => send(out, &ServerMessage::Pong { t }),
-        ClientMessage::CloseTab { id } => browser.close_tab(&id).await?,
+        ClientMessage::CloseTab { id } if browser.belongs(&id, project) => {
+            browser.close_tab(&id).await?
+        }
+        ClientMessage::CloseTab { id } => return Err(BrowserError::NoTab(id)),
         ClientMessage::TakeControl => {
             if let Some(session) = session {
                 browser.take_control(session.tab());
@@ -636,11 +661,14 @@ impl Viewer {
                 }
                 return;
             }
-            ServerMessage::Tabs { active, .. } => {
+            ServerMessage::Tabs { .. } => {
+                self.send(&self.browser.tabs_message(&self.project));
                 if let Some(shown) = self.tab().map(str::to_owned) {
                     if !self.browser.has_tab(&shown) {
                         self.session = None;
-                        self.send(&ServerMessage::NeedSwitch { id: active.clone() });
+                        self.send(&ServerMessage::NeedSwitch {
+                            id: self.browser.active(&self.project),
+                        });
                     } else if self.held && !self.browser.dialog_open(&shown) {
                         self.attach(Some(shown)).await;
                     }
@@ -656,8 +684,14 @@ impl Viewer {
     async fn attach(&mut self, requested: Option<String>) {
         self.session = None;
         self.held = false;
-        let Some(tab) = requested.or_else(|| self.browser.active()) else {
-            return;
+        let tab = match shown_tab(&self.browser, &self.project, requested) {
+            Ok(Some(tab)) => tab,
+            Ok(None) => return,
+            Err(error) => {
+                return self.send(&ServerMessage::Error {
+                    message: error.to_string(),
+                });
+            }
         };
         match self.browser.attach(&tab).await {
             Ok(session) => {
@@ -736,7 +770,14 @@ impl Viewer {
 
     async fn dispatch(&mut self, message: ClientMessage) -> Result<(), BrowserError> {
         let Some(message) =
-            control(&self.browser, self.session.as_ref(), &self.out, message).await?
+            control(
+                &self.browser,
+                &self.project,
+                self.session.as_ref(),
+                &self.out,
+                message,
+            )
+            .await?
         else {
             return Ok(());
         };
@@ -756,10 +797,15 @@ impl Viewer {
                 }
                 self.start_screencast().await;
             }
-            ClientMessage::NewTab { url } => {
+            ClientMessage::NewTab { url, incognito } => {
                 let id = self
                     .browser
-                    .open(url.as_deref().unwrap_or(BLANK), Owner::User)
+                    .open(
+                        url.as_deref().unwrap_or(BLANK),
+                        Owner::User,
+                        &self.project,
+                        incognito,
+                    )
                     .await?;
                 self.attach(Some(id)).await;
             }

@@ -206,6 +206,8 @@ impl RegionJob {
 struct DomViewer {
     supervisor: Arc<Supervisor>,
     browser: Arc<Browser>,
+    /// The project whose tabs the viewer shows.
+    project: String,
     /// `/api/n/<node>/browser/{project}/dom/res/`, under which the copy's resources are.
     resources: String,
     viewport: Viewport,
@@ -221,10 +223,11 @@ struct DomViewer {
     out: mpsc::UnboundedSender<Outgoing>,
 }
 
-/// Serves one DOM viewer until `incoming` ends: the socket closed. `resources` is the path its
-/// copy loads resources under.
+/// Serves one DOM viewer of project `project`'s tabs until `incoming` ends: the socket closed.
+/// `resources` is the path its copy loads resources under.
 pub async fn run(
     supervisor: Arc<Supervisor>,
+    project: String,
     mut incoming: mpsc::Receiver<ClientMessage>,
     out: mpsc::UnboundedSender<Outgoing>,
     resources: String,
@@ -246,6 +249,7 @@ pub async fn run(
     let mut dom = DomViewer {
         supervisor,
         browser,
+        project,
         resources,
         viewport: Viewport::default(),
         attached: None,
@@ -261,7 +265,7 @@ pub async fn run(
         kind: ViewerKind::Dom,
         devtools: dom.browser.devtools(),
     });
-    dom.send(&dom.browser.tabs_message());
+    dom.send(&dom.browser.tabs_message(&dom.project));
     let mut regions = time::interval(REGION_INTERVAL);
     regions.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -276,7 +280,7 @@ pub async fn run(
             },
             event = events.recv() => match event {
                 Ok(event) => dom.on_event(&event).await,
-                Err(broadcast::error::RecvError::Lagged(_)) => dom.send(&dom.browser.tabs_message()),
+                Err(broadcast::error::RecvError::Lagged(_)) => dom.send(&dom.browser.tabs_message(&dom.project)),
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             () = until(dom.snapshot_due) => dom.on_snapshot_due(),
@@ -388,8 +392,14 @@ impl DomViewer {
         self.attached = None;
         self.snapshot_due = None;
         self.held = false;
-        let Some(tab) = requested.or_else(|| self.browser.active()) else {
-            return;
+        let tab = match viewer::shown_tab(&self.browser, &self.project, requested) {
+            Ok(Some(tab)) => tab,
+            Ok(None) => return,
+            Err(error) => {
+                return self.send(&ServerMessage::Error {
+                    message: error.to_string(),
+                });
+            }
         };
         let session = match self.browser.attach(&tab).await {
             Ok(session) => session,
@@ -563,12 +573,15 @@ impl DomViewer {
                 }
                 return;
             }
-            ServerMessage::Tabs { active, .. } => {
+            ServerMessage::Tabs { .. } => {
+                self.send(&self.browser.tabs_message(&self.project));
                 if let Some(shown) = self.tab().map(str::to_owned) {
                     if !self.browser.has_tab(&shown) {
                         self.attached = None;
                         self.snapshot_due = None;
-                        self.send(&ServerMessage::NeedSwitch { id: active.clone() });
+                        self.send(&ServerMessage::NeedSwitch {
+                            id: self.browser.active(&self.project),
+                        });
                     } else if self.held && !self.browser.dialog_open(&shown) {
                         self.attach(Some(shown)).await;
                     }
@@ -632,7 +645,9 @@ impl DomViewer {
 
     async fn handle(&mut self, message: ClientMessage) {
         let session = self.attached.as_ref().map(|attached| &attached.session);
-        let handled = match viewer::control(&self.browser, session, &self.out, message).await {
+        let handled = match viewer::control(&self.browser, &self.project, session, &self.out, message)
+            .await
+        {
             Ok(Some(message)) => self.dispatch(message).await,
             other => other.map(drop),
         };
@@ -647,10 +662,15 @@ impl DomViewer {
         match message {
             ClientMessage::Attach { id } => self.attach(id).await,
             ClientMessage::SwitchTab { id } => self.attach(Some(id)).await,
-            ClientMessage::NewTab { url } => {
+            ClientMessage::NewTab { url, incognito } => {
                 let id = self
                     .browser
-                    .open(url.as_deref().unwrap_or(BLANK), Owner::User)
+                    .open(
+                        url.as_deref().unwrap_or(BLANK),
+                        Owner::User,
+                        &self.project,
+                        incognito,
+                    )
                     .await?;
                 self.attach(Some(id)).await;
             }

@@ -1,5 +1,5 @@
-//! The tabs of one running Chromium: what each shows, who controls it, its console and network
-//! rings, and which windows render. A viewer of any kind attaches to a tab through
+//! The tabs of one running Chromium: what each shows, which project it belongs to, whether it is
+//! incognito, who controls it, its console and network rings, and which windows render. A viewer of any kind attaches to a tab through
 //! [`Browser::attach`], and its input passes [`Browser::claim_for_user`] first.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -71,10 +71,37 @@ const FAVICON_SCRIPT: &str = r#"(async () => {
 })()"#;
 const PICK_SCRIPT: &str = "function(index) { const select = document.activeElement; if (!(select instanceof HTMLSelectElement)) return false; select.selectedIndex = index; select.dispatchEvent(new Event('input', { bubbles: true })); select.dispatchEvent(new Event('change', { bubbles: true })); return true; }";
 
+/// The browser context a tab's cookies and storage live in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TabContext {
+    /// The profile's own, kept on disk.
+    Default,
+    /// A throwaway context of the tab's own and its popups', disposed with the last of them.
+    Incognito(String),
+}
+
+/// What a browser context other than the profile's own is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextUse {
+    /// Its pages are no tab, such as a render's.
+    Hidden,
+    Incognito,
+}
+
+/// A tab to open again after a restart.
+pub(crate) struct Reopen {
+    pub url: String,
+    pub owner: Owner,
+    pub project: String,
+}
+
 pub(crate) struct Tab {
     pub id: String,
     /// The registry's own session, which keeps the tab's state.
     pub session: String,
+    /// The project whose viewers and agent see the tab; empty until [`Browser::open`] names it.
+    pub project: String,
+    pub context: TabContext,
     pub url: String,
     pub title: String,
     pub loading: bool,
@@ -121,6 +148,7 @@ impl Tab {
             loading: self.loading,
             favicon: self.favicon.clone(),
             owner: self.owner,
+            incognito: matches!(self.context, TabContext::Incognito(_)),
             active,
             can_back: self.can_back,
             can_forward: self.can_forward,
@@ -133,11 +161,12 @@ impl Tab {
 #[derive(Default)]
 struct Registry {
     tabs: Vec<Tab>,
-    active: Option<String>,
+    /// Each project's active tab.
+    active: HashMap<String, String>,
     /// Targets that are no tab of the user's, such as the page DevTools assets are read through.
     hidden: HashSet<String>,
-    /// Browser contexts whose pages are no tab either, such as a render's throwaway one.
-    hidden_contexts: HashSet<String>,
+    /// Browser contexts other than the profile's own, by id.
+    contexts: HashMap<String, ContextUse>,
     /// Viewers of every kind per tab: a window renders while any of its tabs has one.
     watchers: HashMap<String, usize>,
     downloads: HashMap<String, Download>,
@@ -154,18 +183,39 @@ impl Registry {
 
     fn hides(&self, info: &Value) -> bool {
         self.hidden.contains(target_id(info))
-            || info["browserContextId"]
-                .as_str()
-                .is_some_and(|context| self.hidden_contexts.contains(context))
+            || self.context_use(info) == Some(ContextUse::Hidden)
     }
 
-    fn remove(&mut self, id: &str) -> bool {
-        let before = self.tabs.len();
-        self.tabs.retain(|tab| tab.id != id);
-        if self.active.as_deref() == Some(id) {
-            self.active = self.tabs.last().map(|tab| tab.id.clone());
+    fn context_use(&self, info: &Value) -> Option<ContextUse> {
+        self.contexts
+            .get(info["browserContextId"].as_str()?)
+            .copied()
+    }
+
+    fn project_tabs<'a>(&'a self, project: &'a str) -> impl Iterator<Item = &'a Tab> {
+        self.tabs.iter().filter(move |tab| tab.project == project)
+    }
+
+    /// Removes tab `id`, and its project's active tab becomes its last one left.
+    fn remove(&mut self, id: &str) -> Option<Tab> {
+        let index = self.tabs.iter().position(|tab| tab.id == id)?;
+        let tab = self.tabs.remove(index);
+        if self.active.get(&tab.project).map(String::as_str) == Some(id) {
+            match self.project_tabs(&tab.project).last().map(|last| last.id.clone()) {
+                Some(last) => self.active.insert(tab.project.clone(), last),
+                None => self.active.remove(&tab.project),
+            };
         }
-        before != self.tabs.len()
+        Some(tab)
+    }
+
+    /// The incognito context `tab` leaves with no tab, which goes with it.
+    fn emptied_context(&mut self, tab: &Tab) -> Option<String> {
+        let TabContext::Incognito(context) = &tab.context else {
+            return None;
+        };
+        let emptied = !self.tabs.iter().any(|other| other.context == tab.context);
+        (emptied && self.contexts.remove(context).is_some()).then(|| context.clone())
     }
 }
 
@@ -219,6 +269,17 @@ impl Browser {
                 watcher.on_browser_event(&event);
             }
         });
+        let targets = cdp.call("Target.getTargets", json!({}), None).await?;
+        let first_pages: Vec<&str> = targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|info| is_page(info))
+            .map(target_id)
+            .collect();
+        locked(&browser.registry)
+            .hidden
+            .extend(first_pages.iter().map(|id| (*id).to_owned()));
         cdp.call(
             "Target.setDiscoverTargets",
             json!({ "discover": true }),
@@ -231,11 +292,8 @@ impl Browser {
             None,
         )
         .await?;
-        let targets = cdp.call("Target.getTargets", json!({}), None).await?;
-        for info in targets["targetInfos"].as_array().into_iter().flatten() {
-            if is_page(info) && !browser.has_tab(target_id(info)) {
-                browser.adopt(info, Owner::Unclaimed).await?;
-            }
+        for page in first_pages {
+            browser.sync_window(page).await;
         }
         Ok(browser)
     }
@@ -255,20 +313,21 @@ impl Browser {
         }
     }
 
-    pub fn tabs_message(&self) -> ServerMessage {
+    /// Project `project`'s tabs and its active one.
+    pub fn tabs_message(&self, project: &str) -> ServerMessage {
         let registry = locked(&self.registry);
+        let active = registry.active.get(project);
         ServerMessage::Tabs {
             tabs: registry
-                .tabs
-                .iter()
-                .map(|tab| tab.summary(registry.active.as_deref() == Some(tab.id.as_str())))
+                .project_tabs(project)
+                .map(|tab| tab.summary(active == Some(&tab.id)))
                 .collect(),
-            active: registry.active.clone(),
+            active: active.cloned(),
         }
     }
 
-    pub fn summaries(&self) -> Vec<TabSummary> {
-        match self.tabs_message() {
+    pub fn summaries(&self, project: &str) -> Vec<TabSummary> {
+        match self.tabs_message(project) {
             ServerMessage::Tabs { tabs, .. } => tabs,
             _ => Vec::new(),
         }
@@ -278,16 +337,28 @@ impl Browser {
         let _ = self.events.send(Arc::new(message));
     }
 
-    fn publish_tabs(&self) {
-        self.publish(self.tabs_message());
+    /// Tells that the tabs changed. Every project's are in it, so a viewer sends its own project's
+    /// [`Self::tabs_message`] in its place.
+    pub(crate) fn publish_tabs(&self) {
+        let tabs = locked(&self.registry)
+            .tabs
+            .iter()
+            .map(|tab| tab.summary(false))
+            .collect();
+        self.publish(ServerMessage::Tabs { tabs, active: None });
     }
 
-    /// Every tab's URL and owner, to open again after a restart.
-    pub(crate) fn reopen_list(&self) -> Vec<(String, Owner)> {
+    /// The tabs to open again after a restart: incognito ones kept nothing worth reopening.
+    pub(crate) fn reopen_list(&self) -> Vec<Reopen> {
         locked(&self.registry)
             .tabs
             .iter()
-            .map(|tab| (tab.url.clone(), tab.owner))
+            .filter(|tab| tab.context == TabContext::Default && !tab.project.is_empty())
+            .map(|tab| Reopen {
+                url: tab.url.clone(),
+                owner: tab.owner,
+                project: tab.project.clone(),
+            })
             .collect()
     }
 
@@ -299,17 +370,24 @@ impl Browser {
         locked(&self.registry).tab(id).is_some()
     }
 
-    pub fn active(&self) -> Option<String> {
-        locked(&self.registry).active.clone()
+    /// Whether tab `id` is one of project `project`'s.
+    pub fn belongs(&self, id: &str, project: &str) -> bool {
+        locked(&self.registry)
+            .tab(id)
+            .is_some_and(|tab| tab.project == project)
     }
 
-    /// `requested`, when this browser has it, or the active tab.
-    pub fn resolve(&self, requested: Option<&str>) -> Result<String, BrowserError> {
-        let registry = locked(&self.registry);
+    /// Project `project`'s active tab.
+    pub fn active(&self, project: &str) -> Option<String> {
+        locked(&self.registry).active.get(project).cloned()
+    }
+
+    /// `requested`, when it is one of project `project`'s tabs, or the project's active tab.
+    pub fn resolve(&self, project: &str, requested: Option<&str>) -> Result<String, BrowserError> {
         match requested {
-            Some(id) if registry.tab(id).is_some() => Ok(id.to_owned()),
+            Some(id) if self.belongs(id, project) => Ok(id.to_owned()),
             Some(id) => Err(BrowserError::NoTab(id.to_owned())),
-            None => registry.active.clone().ok_or(BrowserError::NoTabOpen),
+            None => self.active(project).ok_or(BrowserError::NoTabOpen),
         }
     }
 
@@ -373,14 +451,16 @@ impl Browser {
                 if !is_page(info) || self.has_tab(id) || locked(&self.registry).hides(info) {
                     return;
                 }
-                let owner = info["openerId"]
+                let (owner, project) = info["openerId"]
                     .as_str()
-                    .and_then(|opener| self.owner(opener))
-                    .unwrap_or(Owner::Unclaimed);
+                    .and_then(|opener| {
+                        self.with_tab(opener, |opener| (opener.owner, opener.project.clone()))
+                    })
+                    .unwrap_or((Owner::Unclaimed, String::new()));
                 let browser = Arc::clone(self);
                 let info = info.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = browser.adopt(&info, owner).await {
+                    if let Err(error) = browser.adopt(&info, owner, project).await {
                         tracing::warn!(%error, target = target_id(&info), "could not adopt a tab");
                     }
                 });
@@ -407,9 +487,16 @@ impl Browser {
                 }
             }
             "Target.targetDestroyed" => {
-                let removed =
-                    locked(&self.registry).remove(params["targetId"].as_str().unwrap_or_default());
-                if removed {
+                let emptied = {
+                    let mut registry = locked(&self.registry);
+                    registry
+                        .remove(params["targetId"].as_str().unwrap_or_default())
+                        .map(|tab| registry.emptied_context(&tab))
+                };
+                if let Some(emptied) = emptied {
+                    if let Some(context) = emptied {
+                        self.dispose_context(&context);
+                    }
                     self.publish_tabs();
                 }
             }
@@ -463,7 +550,7 @@ impl Browser {
         let removed = {
             let mut registry = locked(&self.registry);
             registry.hidden.insert(id.to_owned());
-            registry.remove(id)
+            registry.remove(id).is_some()
         };
         if removed {
             self.publish_tabs();
@@ -472,14 +559,68 @@ impl Browser {
 
     /// Keeps the pages of browser context `id` out of the tab list, from before the first opens.
     pub(crate) fn hide_context(&self, id: &str) {
-        locked(&self.registry).hidden_contexts.insert(id.to_owned());
+        locked(&self.registry)
+            .contexts
+            .insert(id.to_owned(), ContextUse::Hidden);
     }
 
     pub(crate) fn show_context(&self, id: &str) {
-        locked(&self.registry).hidden_contexts.remove(id);
+        locked(&self.registry).contexts.remove(id);
     }
 
-    async fn adopt(self: &Arc<Self>, info: &Value, owner: Owner) -> Result<(), BrowserError> {
+    /// A new incognito context, whose pages are tabs.
+    async fn incognito_context(&self) -> Result<String, BrowserError> {
+        let created = self
+            .cdp
+            .call(
+                "Target.createBrowserContext",
+                json!({ "disposeOnDetach": false }),
+                None,
+            )
+            .await?;
+        let context = created["browserContextId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        locked(&self.registry)
+            .contexts
+            .insert(context.clone(), ContextUse::Incognito);
+        Ok(context)
+    }
+
+    /// Disposes incognito context `id`, which closes its pages and forgets their cookies.
+    fn dispose_context(&self, id: &str) {
+        locked(&self.registry).contexts.remove(id);
+        self.cdp.notify(
+            "Target.disposeBrowserContext",
+            json!({ "browserContextId": id }),
+            None,
+        );
+    }
+
+    /// The ids of the browser contexts Chromium holds besides the profile's own.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn browser_contexts(&self) -> Result<Vec<String>, BrowserError> {
+        let reply = self
+            .cdp
+            .call("Target.getBrowserContexts", json!({}), None)
+            .await?;
+        Ok(reply["browserContextIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect())
+    }
+
+    async fn adopt(
+        self: &Arc<Self>,
+        info: &Value,
+        owner: Owner,
+        project: String,
+    ) -> Result<(), BrowserError> {
         let id = target_id(info).to_owned();
         let attached = self
             .cdp
@@ -506,9 +647,23 @@ impl Browser {
                 );
                 return Ok(());
             }
+            let context = match (registry.context_use(info), info["browserContextId"].as_str()) {
+                (Some(ContextUse::Incognito), Some(context)) => {
+                    TabContext::Incognito(context.to_owned())
+                }
+                _ => TabContext::Default,
+            };
+            if !project.is_empty() {
+                registry
+                    .active
+                    .entry(project.clone())
+                    .or_insert_with(|| id.clone());
+            }
             registry.tabs.push(Tab {
                 id: id.clone(),
                 session: session.clone(),
+                project,
+                context,
                 url: info["url"].as_str().unwrap_or_default().to_owned(),
                 title: info["title"].as_str().unwrap_or_default().to_owned(),
                 loading: false,
@@ -527,7 +682,6 @@ impl Browser {
                 captures: Arc::default(),
                 sources: Sources::default(),
             });
-            registry.active.get_or_insert_with(|| id.clone());
         }
         let watcher = Arc::clone(self);
         let tab = id.clone();
@@ -831,16 +985,50 @@ impl Browser {
         }
     }
 
-    /// Opens `url` in a new window of its own, owned by `owner`, and makes it the active tab.
-    pub async fn open(self: &Arc<Self>, url: &str, owner: Owner) -> Result<String, BrowserError> {
+    /// Opens `url` in a new window of its own, owned by `owner`, as project `project`'s active
+    /// tab. An `incognito` tab gets a context of its own, which goes when its last tab closes.
+    pub async fn open(
+        self: &Arc<Self>,
+        url: &str,
+        owner: Owner,
+        project: &str,
+        incognito: bool,
+    ) -> Result<String, BrowserError> {
+        let context = match incognito {
+            true => Some(self.incognito_context().await?),
+            false => None,
+        };
+        let opened = self.new_tab(context.as_deref()).await;
+        if let (Err(_), Some(context)) = (&opened, &context) {
+            self.dispose_context(context);
+        }
+        let id = opened?;
+        self.with_tab(&id, |tab| {
+            tab.owner = owner;
+            tab.project = project.to_owned();
+        });
+        locked(&self.registry)
+            .active
+            .insert(project.to_owned(), id.clone());
+        self.publish_tabs();
+        self.sync_window(&id).await;
+        if url != BLANK {
+            self.navigate(&id, url).await?;
+        }
+        Ok(id)
+    }
+
+    /// A blank tab in a new window, in browser context `context` or the profile's own, once the
+    /// registry holds it.
+    async fn new_tab(&self, context: Option<&str>) -> Result<String, BrowserError> {
         let mut adopted = self.adopted.subscribe();
+        let mut params = json!({ "url": BLANK, "newWindow": true });
+        if let Some(context) = context {
+            params["browserContextId"] = json!(context);
+        }
         let created = self
             .cdp
-            .call(
-                "Target.createTarget",
-                json!({ "url": BLANK, "newWindow": true }),
-                None,
-            )
+            .call("Target.createTarget", params, None)
             .await?;
         let id = target_id(&created).to_owned();
         let ready = async {
@@ -853,13 +1041,6 @@ impl Browser {
         time::timeout(READY_WAIT, ready)
             .await
             .map_err(|_| BrowserError::Launch(format!("tab {id} never became ready")))?;
-        self.set_owner(&id, owner);
-        locked(&self.registry).active = Some(id.clone());
-        self.publish_tabs();
-        self.sync_window(&id).await;
-        if url != BLANK {
-            self.navigate(&id, url).await?;
-        }
         Ok(id)
     }
 
@@ -921,11 +1102,28 @@ impl Browser {
         Ok(())
     }
 
+    /// Closes every tab of project `project`.
+    pub async fn close_project_tabs(&self, project: &str) {
+        let tabs: Vec<String> = locked(&self.registry)
+            .project_tabs(project)
+            .map(|tab| tab.id.clone())
+            .collect();
+        for tab in tabs {
+            if let Err(error) = self.close_tab(&tab).await {
+                tracing::warn!(%error, tab, project, "could not close a tab");
+            }
+        }
+    }
+
     pub fn set_active(&self, id: &str) {
         let changed = {
             let mut registry = locked(&self.registry);
-            registry.tab(id).is_some()
-                && registry.active.replace(id.to_owned()).as_deref() != Some(id)
+            match registry.tab(id).map(|tab| tab.project.clone()) {
+                Some(project) => {
+                    registry.active.insert(project, id.to_owned()).as_deref() != Some(id)
+                }
+                None => false,
+            }
         };
         if changed {
             self.publish_tabs();

@@ -2,6 +2,8 @@ import type { Project } from "@/projects/api"
 import type { BrowserStatus, ClientMessage, InstallProgress, Tab } from "@/browser/schema"
 import { within } from "@/lib/paths"
 
+export const INCOGNITO = "Incognito"
+
 const INSTALLING = new Set<InstallProgress["state"]>(["resolving", "downloading", "unpacking"])
 
 const PASSIVE_MESSAGES = new Set<ClientMessage["type"]>([

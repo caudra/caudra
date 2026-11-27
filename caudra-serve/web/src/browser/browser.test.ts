@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { z } from "zod"
 import { browserClient, decodeFrame, parseMessage } from "./client"
 import {
-  FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, clientMessageSchema, devtoolsTicketReplySchema,
+  FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, assignProfileSchema, clientMessageSchema,
+  createProfileSchema, devtoolsTicketReplySchema, profilesSchema,
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
   regionHeaderSchema, serverMessageSchema, statusSchema,
@@ -30,6 +31,9 @@ const fixtureSchema = z.strictObject({
   devtoolsTicketRequest: devtoolsTicketRequestSchema,
   devtoolsTicketReply: devtoolsTicketReplySchema,
   status: statusSchema,
+  profiles: profilesSchema,
+  createProfile: createProfileSchema,
+  assignProfile: z.array(assignProfileSchema),
   installRequest: installRequestSchema,
   install: z.array(installProgressSchema),
   ports: z.array(portSchema),
@@ -88,6 +92,29 @@ describe("browser client", () => {
       { path: "/api/n/self/browser/p%201/devtools-ticket", body: { tab: TAB } },
     ])
     expect(frontend).toBe(`${golden.devtoolsTicketReply.frontend}?wss=${HOST}${golden.devtoolsTicketReply.socket}`)
+  })
+
+  test("lists and makes profiles on the node and gives one to the project", async () => {
+    const sent: { path: string; method: string; body: unknown }[] = []
+    const [profile] = golden.profiles
+    const client = browserClient(PROJECT, async (path, init) => {
+      const method = init?.method ?? "GET"
+      sent.push({ path, method, body: init?.body ? JSON.parse(String(init.body)) : null })
+      if (method === "PUT") return Response.json(golden.status)
+      return Response.json(method === "POST" ? profile : golden.profiles)
+    }, { protocol: "https:", host: HOST })
+
+    expect(await client.profiles()).toEqual(golden.profiles)
+    expect(await client.createProfile(golden.createProfile.name)).toEqual(profile!)
+    expect(await client.useProfile(golden.createProfile.name)).toEqual(golden.status)
+    await client.useProfile(null)
+
+    expect(sent).toEqual([
+      { path: "/api/n/self/browser/profiles", method: "GET", body: null },
+      { path: "/api/n/self/browser/profiles", method: "POST", body: golden.createProfile },
+      { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[0] },
+      { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[1] },
+    ])
   })
 
   test("a download carries the user's consent", async () => {

@@ -149,7 +149,10 @@ use take_over::{Releaser, TakeOvers};
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT, PairingId, PairingState};
-pub use browser::over_socket_reach;
+pub use browser::{
+    BrowserProfileError, PROFILES_NEED_SERVE, browser_profiles, create_browser_profile,
+    delete_browser_profile, over_socket_reach, use_browser_profile,
+};
 pub use caudra_link::{CloseCode, LinkError};
 #[cfg(debug_assertions)]
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR, RELAY_UDP_ADDRESS_VAR};

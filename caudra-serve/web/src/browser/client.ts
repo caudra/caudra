@@ -2,7 +2,7 @@ import type { Send } from "@/lib/api"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import {
   FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, devtoolsTicketReplySchema, domFrameTicketReplySchema,
-  frameHeaderSchema, installProgressSchema, portSchema, regionHeaderSchema, serverMessageSchema,
+  frameHeaderSchema, installProgressSchema, portSchema, profileSchema, profilesSchema, regionHeaderSchema, serverMessageSchema,
   statusSchema, ticketReplySchema, type ClientMessage, type Flavor, type FrameHeader,
   type RegionHeader, type ServerMessage, type ViewerKind,
 } from "@/browser/schema"
@@ -72,12 +72,19 @@ export function browserClient(
 ) {
   const browser = `${nodePrefix(node)}/browser`
   const prefix = `${browser}/${encodeURIComponent(project)}/`
-  const post = (path: string, body: unknown) => send(path, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  const json = (method: string) => (path: string, body: unknown) => send(path, {
+    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   })
+  const post = json("POST")
+  const profiles = `${browser}/profiles`
 
   return {
     status: async () => statusSchema.parse(await (await send(`${prefix}status`)).json()),
+    profiles: async () => profilesSchema.parse(await (await send(profiles)).json()),
+    createProfile: async (name: string) => profileSchema.parse(await (await post(profiles, { name })).json()),
+    /** Makes the project use profile `name`, or its own for `null`, and closes its tabs in the one it used. */
+    useProfile: async (name: string | null) =>
+      statusSchema.parse(await (await json("PUT")(`${prefix}profile`, { profile: name })).json()),
     ports: async () => portSchema.array().parse(await (await send(`${browser}/ports`)).json()),
     /** Downloads Chrome for Testing. Call it only from the user's own go-ahead. */
     install: async (flavor: Flavor) =>

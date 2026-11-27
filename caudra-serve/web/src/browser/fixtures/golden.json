@@ -1,10 +1,10 @@
 {
-  "protocol": 2,
+  "protocol": 3,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 2,
+      "protocol": 3,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -19,6 +19,7 @@
           "loading": false,
           "favicon": "data:image/png;base64,iVBORw0KGgo=",
           "owner": "user",
+          "incognito": false,
           "active": true,
           "canBack": true,
           "canForward": false,
@@ -183,7 +184,7 @@
     },
     {
       "type": "hello",
-      "protocol": 2,
+      "protocol": 3,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -329,7 +330,8 @@
     },
     {
       "type": "newTab",
-      "url": null
+      "url": null,
+      "incognito": true
     },
     {
       "type": "closeTab",
@@ -878,6 +880,7 @@
     "unsandboxed": "AppArmor restricts unprivileged user namespaces",
     "running": true,
     "devtools": true,
+    "profile": "work",
     "tabs": [
       {
         "id": "8A1F",
@@ -886,6 +889,7 @@
         "loading": false,
         "favicon": "data:image/png;base64,iVBORw0KGgo=",
         "owner": "user",
+        "incognito": false,
         "active": true,
         "canBack": true,
         "canForward": false,
@@ -903,6 +907,27 @@
       "state": "idle"
     }
   },
+  "profiles": [
+    {
+      "name": "work",
+      "createdMs": 1795188198000,
+      "running": true,
+      "projects": [
+        "p1"
+      ]
+    }
+  ],
+  "createProfile": {
+    "name": "work"
+  },
+  "assignProfile": [
+    {
+      "profile": "work"
+    },
+    {
+      "profile": null
+    }
+  ],
   "installRequest": {
     "flavor": "full",
     "consent": true

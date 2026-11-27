@@ -2,7 +2,7 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { BrowserStatus, ServerMessage, Tab } from "@/browser/schema"
+import { FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, type BrowserStatus, type ClientMessage, type ServerMessage, type Tab } from "@/browser/schema"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, StoreContext } from "@/store"
 import type { ViewerEvents } from "./client"
@@ -16,11 +16,12 @@ const NOTHING = () => undefined
 const SETTLING_TELLS = 2
 
 let tell = (_message: ServerMessage) => undefined as void
+const sent: ClientMessage[] = []
 const client = {
   status: async () => STATUS,
   connect: async (_kind: string, events: ViewerEvents) => {
     tell = events.message
-    return { send: NOTHING, close: NOTHING }
+    return { send: (message: ClientMessage) => void sent.push(message), close: NOTHING }
   },
 }
 void mock.module("#web/browser/discovery", () => ({ ...discovery, browserFor: () => client, holdDiscovery: () => NOTHING }))
@@ -36,10 +37,11 @@ const mounted: Root[] = []
 
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
+  sent.length = 0
 })
 
-/** Mounts a page of the browser, and counts how often it draws. */
-async function mountPage() {
+/** Mounts a page of the browser, or the one it opens while `page` is null, and counts how often it draws. */
+async function mountPage(page: string | null = TAB.id, incognito = false) {
   const store = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -49,21 +51,29 @@ async function mountPage() {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const page = { shown: null as BrowserSession | null, renders: 0, lines: 0 }
+  const shown = { shown: null as BrowserSession | null, renders: 0, lines: 0 }
   function Lines({ feed }: { feed: BrowserSession["feed"] }) {
-    page.lines = useConsoleLines(feed, TAB.id).length
+    shown.lines = useConsoleLines(feed, TAB.id).length
     return null
   }
   function Page() {
-    page.renders++
-    page.shown = useBrowserPage(PROJECT, SELF_NODE, TAB.id, NOTHING, NOTHING, NOTHING)
-    return <Lines feed={page.shown.feed} />
+    shown.renders++
+    shown.shown = useBrowserPage(PROJECT, SELF_NODE, page, incognito, NOTHING, NOTHING, NOTHING)
+    return <Lines feed={shown.shown.feed} />
   }
   const root = createRoot(document.createElement("div"))
   mounted.push(root)
   await act(async () => root.render(<StoreContext.Provider value={store}><Page /></StoreContext.Provider>))
-  return page
+  return shown
 }
+
+test.each([false, true])("a new page asks for a tab, incognito %p", async (incognito) => {
+  await mountPage(null, incognito)
+
+  await act(async () => tell({ type: "hello", protocol: STREAM_PROTOCOL_VERSION, frameFormat: FRAME_FORMAT_VERSION, kind: "dom", devtools: false }))
+
+  expect(sent).toContainEqual({ type: "newTab", incognito })
+})
 
 const tellTabs = () => act(async () => tell({ type: "tabs", tabs: [structuredClone(TAB)], active: TAB.id }))
 

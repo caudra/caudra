@@ -2432,6 +2432,7 @@ mod tests {
         BrowserState {
             project: project.to_owned(),
             running: true,
+            profile: None,
             tabs: Vec::new(),
             install: InstallProgress::Idle,
         }
@@ -2486,6 +2487,7 @@ mod tests {
                 "node": SELF_NODE,
                 "project": PROJECT_ID,
                 "running": true,
+                "profile": null,
                 "tabs": [],
                 "install": {"state": "idle"},
             })

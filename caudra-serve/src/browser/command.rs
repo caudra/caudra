@@ -1,0 +1,111 @@
+//! `caudra browser profile`: the named browser profiles of the server of this machine, which keeps
+//! them while it runs.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use caudra_browser::wire::{AssignProfile, BrowserStatus, CreateProfile, ProfileView};
+use caudra_storage::StateDir;
+use http::Method;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use super::PROJECT_PARAMETER;
+use super::profiles::{PROFILE_PATH, PROFILES_PATH, PROJECT_PROFILE_PATH};
+use crate::ServeError;
+use crate::client::Client;
+use crate::link::local_hub;
+use crate::node::SELF_PREFIX;
+use crate::projects::project_id;
+
+const PROFILE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const NAME_PARAMETER: &str = "{name}";
+const ERROR_FIELD: &str = "error";
+pub const PROFILES_NEED_SERVE: &str =
+    "No Caudra server is running for this state directory, and it keeps the browser profiles. Start one with caudra serve";
+
+/// Why a profile command did nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum BrowserProfileError {
+    #[error("{PROFILES_NEED_SERVE}")]
+    NotServing,
+    #[error("{} is in no project", .0.display())]
+    NotAProject(PathBuf),
+    /// The server refused, for the reason it gave.
+    #[error("{0}")]
+    Refused(String),
+    #[error(transparent)]
+    Serve(ServeError),
+}
+
+impl From<ServeError> for BrowserProfileError {
+    fn from(error: ServeError) -> Self {
+        let said = match &error {
+            ServeError::Refused { said, .. } => serde_json::from_str::<Value>(said)
+                .ok()
+                .and_then(|said| said[ERROR_FIELD].as_str().map(str::to_owned)),
+            _ => None,
+        };
+        said.map_or(Self::Serve(error), Self::Refused)
+    }
+}
+
+/// The named profiles of the server of `state_dir`.
+pub fn browser_profiles(state_dir: &StateDir) -> Result<Vec<ProfileView>, BrowserProfileError> {
+    ask(state_dir, Method::GET, PROFILES_PATH, None::<&()>)
+}
+
+pub fn create_browser_profile(
+    state_dir: &StateDir,
+    name: &str,
+) -> Result<ProfileView, BrowserProfileError> {
+    let request = CreateProfile {
+        name: name.to_owned(),
+    };
+    ask(state_dir, Method::POST, PROFILES_PATH, Some(&request))
+}
+
+pub fn delete_browser_profile(state_dir: &StateDir, name: &str) -> Result<(), BrowserProfileError> {
+    let record = local_hub(state_dir)?.ok_or(BrowserProfileError::NotServing)?;
+    let path = format!(
+        "{SELF_PREFIX}{}",
+        PROFILE_PATH.replace(NAME_PARAMETER, name)
+    );
+    Ok(Client::new()?.send_empty(&record, Method::DELETE, &path, PROFILE_COMMAND_TIMEOUT)?)
+}
+
+/// Makes the project `directory` is in use named profile `profile`, or its own with `None`.
+pub fn use_browser_profile(
+    state_dir: &StateDir,
+    directory: &Path,
+    profile: Option<&str>,
+) -> Result<BrowserStatus, BrowserProfileError> {
+    let project = project_id(directory)
+        .ok_or_else(|| BrowserProfileError::NotAProject(directory.to_owned()))?;
+    let request = AssignProfile {
+        profile: profile.map(str::to_owned),
+    };
+    ask(
+        state_dir,
+        Method::PUT,
+        &PROJECT_PROFILE_PATH.replace(PROJECT_PARAMETER, &project),
+        Some(&request),
+    )
+}
+
+fn ask<T: DeserializeOwned, B: Serialize>(
+    state_dir: &StateDir,
+    method: Method,
+    path: &str,
+    body: Option<&B>,
+) -> Result<T, BrowserProfileError> {
+    let record = local_hub(state_dir)?.ok_or(BrowserProfileError::NotServing)?;
+    Ok(Client::new()?.json(
+        &record,
+        method,
+        &format!("{SELF_PREFIX}{path}"),
+        body,
+        PROFILE_COMMAND_TIMEOUT,
+    )?)
+}

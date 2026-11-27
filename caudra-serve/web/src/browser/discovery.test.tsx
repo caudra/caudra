@@ -37,6 +37,7 @@ const page = (id: string): Tab => ({
   loading: false,
   favicon: null,
   owner: "user",
+  incognito: false,
   active: false,
   canBack: false,
   canForward: false,
@@ -48,6 +49,7 @@ const news = (pages: string[]): BrowserNews => ({
   node: SELF_NODE,
   project: PROJECT,
   running: true,
+  profile: null,
   tabs: pages.map(page),
   install: { state: "idle" },
 })

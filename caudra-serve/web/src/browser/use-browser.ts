@@ -69,11 +69,13 @@ export const useAgentCursor = (feed: PageFeed, tab: string) =>
 export const usePageSelection = (feed: PageFeed) => useStore(feed, (state) => state.selection)
 
 /** One page of `project`'s browser, or, while `page` is null, the page it
- * opens once the browser can start, which `onCreated` names. */
+ * opens once the browser can start, in a private context when `incognito`,
+ * which `onCreated` names. */
 export function useBrowserPage(
   project: string,
   node: NodeId,
   page: string | null,
+  incognito: boolean,
   onGrab: (payload: unknown, error: string | null) => void,
   onScreenshot: (message: ScreenshotMessage, shown: Tab | null) => void,
   onCreated: (page: string) => void
@@ -295,7 +297,7 @@ export function useBrowserPage(
     if (connection === "live" && page) rawSend({ type: "attach", id: page })
     else if (connection === "live" && !askedForPage.current) {
       askedForPage.current = true
-      send({ type: "newTab" })
+      send({ type: "newTab", incognito })
     }
     setPicker(null)
     feed.setState({ cursor: null, selection: "" })
@@ -303,7 +305,7 @@ export function useBrowserPage(
     setSelecting(false)
     setShooting(false)
     keepGrabbing.current = false
-  }, [page, connection, rawSend, send, visible, feed])
+  }, [page, incognito, connection, rawSend, send, visible, feed])
   const screencastGrabbing = grabbing && kind === "screencast" && current?.owner === "agent"
   useEffect(() => {
     if (!screencastGrabbing) return

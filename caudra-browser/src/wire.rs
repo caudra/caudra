@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::discover::{Flavor, Found};
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 2;
+pub const STREAM_PROTOCOL_VERSION: u32 = 3;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -33,6 +33,8 @@ pub struct TabSummary {
     /// A `data:` URL, so the UI never loads it from the page's origin.
     pub favicon: Option<String>,
     pub owner: Owner,
+    /// The tab keeps its cookies and storage in a throwaway context of its own.
+    pub incognito: bool,
     pub active: bool,
     pub can_back: bool,
     pub can_forward: bool,
@@ -585,6 +587,8 @@ pub enum ClientMessage {
     NewTab {
         #[serde(default)]
         url: Option<String>,
+        #[serde(default)]
+        incognito: bool,
     },
     CloseTab {
         id: String,
@@ -686,8 +690,36 @@ pub struct BrowserStatus {
     pub unsandboxed: Option<String>,
     pub running: bool,
     pub devtools: bool,
+    /// The named profile the project uses, `None` while it uses its own.
+    pub profile: Option<String>,
     pub tabs: Vec<TabSummary>,
     pub install: InstallProgress,
+}
+
+/// A named profile, as `GET /api/n/<node>/browser/profiles` lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileView {
+    pub name: String,
+    pub created_ms: u64,
+    pub running: bool,
+    /// The projects that use it.
+    pub projects: Vec<String>,
+}
+
+/// The body of `POST /api/n/<node>/browser/profiles`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateProfile {
+    pub name: String,
+}
+
+/// The body of `PUT /api/n/<node>/browser/{project}/profile`: a named profile, or `None` for the
+/// project's own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AssignProfile {
+    pub profile: Option<String>,
 }
 
 /// The body of `POST /api/n/<node>/browser/install`: the user's own go-ahead to download Chrome for Testing.

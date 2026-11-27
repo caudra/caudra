@@ -1,5 +1,5 @@
-//! The built-in browser of `caudra serve`: one headless Chromium per project over a CDP pipe, its
-//! tabs and who controls them, the viewers that stream them, Chrome's own DevTools, and the
+//! The built-in browser of `caudra serve`: one headless Chromium per profile over a CDP pipe, its
+//! tabs, which project each belongs to and who controls them, the viewers that stream them, Chrome's own DevTools, and the
 //! operations the agent drives the same tabs with.
 
 pub mod agent;
@@ -12,6 +12,7 @@ mod fetch;
 mod launch;
 mod origin;
 pub mod ports;
+pub mod profile;
 pub mod render;
 pub mod sandbox;
 pub mod screenshot;
@@ -23,6 +24,7 @@ pub mod wire;
 
 pub use cdp::CdpError;
 pub use discover::{Flavor, Found, NotFound};
+pub use profile::Profile;
 pub use sandbox::{Sandbox, SandboxBlocker};
 pub use supervisor::{Launch, Supervisor};
 pub use tabs::Browser;

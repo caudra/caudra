@@ -52,7 +52,7 @@ export type CenterTab =
   | { kind: "pull-requests"; host?: string; repo?: string }
   | { kind: "terminal"; id: number; node: NodeId }
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
-  | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string }
+  | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string; incognito?: true }
   /** `language` names the language the user picked for the editor over the one its name suggests. */
   | ({ kind: "file"; path: string; language?: string } & WorktreeRef)
   /** A file not saved anywhere yet, its text kept in this browser, titled
@@ -699,7 +699,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("pull-requests"), host: z.string().min(1).optional(), repo: z.string().min(1).optional() }).refine(tab => !tab.repo || !!tab.host),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
-  z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),
+  z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional(), incognito: z.literal(true).optional() }),
   z.strictObject({ kind: z.literal("file"), ...worktreeFields, language: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("untitled"), nonce: z.string().min(1), number: z.number().int().positive(), language: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit", "range", "revision"]), revision: commitId.optional(), base: commitId.optional(), from: z.string().min(1).optional() }),

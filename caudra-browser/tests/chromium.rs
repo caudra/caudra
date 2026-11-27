@@ -16,7 +16,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{self, ActKind, AgentRequest, SCHEME_REFUSED, STALE_REF};
-use caudra_browser::discover::{Places, discover};
+use caudra_browser::discover::{Found, Places, discover};
 use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
@@ -26,7 +26,7 @@ use caudra_browser::wire::{
     MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary, TouchEvent, ViewerKind,
     decode_frame,
 };
-use caudra_browser::{Browser, BrowserError, CdpError, Launch, Sandbox, Supervisor};
+use caudra_browser::{Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor};
 use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -91,6 +91,15 @@ paint.fillRect(0, 0, 200, 100);
 </script>"#;
 const DOM_STYLES: &str = "#go { width: 200px; height: 60px } #pad { width: 200px; height: 100px; background: url(dot.svg) } canvas { display: block }";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8" fill="teal"/></svg>"#;
+const PROJECT: &str = "p1";
+const PROFILE: &str = "lab";
+const OTHER_PROFILE: &str = "other";
+const PROFILES: &str = "profiles";
+const FILES: &str = "files";
+const SET_COOKIE: &str = "document.cookie = 'visit=1; max-age=3600'";
+const COOKIES: &str = "document.cookie";
+const COOKIE: &str = "visit=1";
+const NO_COOKIES: &str = "";
 const RESOURCES: &str = "/f/self/browser/p1/dom/res";
 const FULL_SNAPSHOT: u64 = 2;
 const PAGE_ONLY: [&str; 4] = ["onclick", "oninput", "addEventListener", "fillRect"];
@@ -203,7 +212,35 @@ struct Lab {
     supervisor: Arc<Supervisor>,
     profile: PathBuf,
     site: String,
-    _state: TempDir,
+    state: TempDir,
+}
+
+impl Lab {
+    /// Another profile's browser beside the lab's, on the same executable.
+    fn other_profile(&self) -> Arc<Supervisor> {
+        supervisor(
+            self.supervisor.executable().clone(),
+            self.state.path(),
+            OTHER_PROFILE,
+        )
+    }
+}
+
+fn supervisor(executable: Found, state: &Path, name: &str) -> Arc<Supervisor> {
+    let files = state.join(FILES).join(name);
+    Supervisor::new(Launch {
+        executable,
+        profile: Profile {
+            name: name.to_owned(),
+            dir: state.join(PROFILES).join(name),
+        },
+        files: Files {
+            downloads: files.join("downloads"),
+            uploads: files.join("uploads"),
+        },
+        log: state.join(format!("{name}.log")),
+        sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
+    })
 }
 
 /// A browser on a fresh profile and a loopback site, or `None` with the reason printed.
@@ -216,22 +253,11 @@ fn lab() -> Option<Lab> {
             return None;
         }
     };
-    let profile = state.path().join("profile");
-    let supervisor = Supervisor::new(Launch {
-        executable: found,
-        profile: profile.clone(),
-        files: Files {
-            downloads: state.path().join("downloads"),
-            uploads: state.path().join("uploads"),
-        },
-        log: state.path().join("chromium.log"),
-        sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
-    });
     Some(Lab {
-        supervisor,
-        profile,
+        supervisor: supervisor(found, state.path(), PROFILE),
+        profile: state.path().join(PROFILES).join(PROFILE),
         site: serve_site(),
-        _state: state,
+        state,
     })
 }
 
@@ -278,7 +304,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
 }
 
 async fn run(lab: &Lab, request: AgentRequest) -> Result<Value, BrowserError> {
-    agent::run(&lab.supervisor, request).await
+    agent::run(&lab.supervisor, PROJECT, request).await
 }
 
 /// Retries `check` until it yields a value or [`DEADLINE`] passes.
@@ -313,6 +339,22 @@ async fn open(lab: &Lab, path: &str) -> String {
         lab,
         AgentRequest::Open {
             url: format!("{}{path}", lab.site),
+            profile: None,
+            incognito: false,
+        },
+    )
+    .await
+    .unwrap();
+    opened["tab"].as_str().unwrap().to_owned()
+}
+
+async fn open_incognito(lab: &Lab, path: &str) -> String {
+    let opened = run(
+        lab,
+        AgentRequest::Open {
+            url: format!("{}{path}", lab.site),
+            profile: None,
+            incognito: true,
         },
     )
     .await
@@ -341,6 +383,8 @@ async fn the_agent_reads_and_drives_a_page() {
         &lab,
         AgentRequest::Open {
             url: format!("{}{LAB}", lab.site),
+            profile: None,
+            incognito: false,
         },
     )
     .await
@@ -443,6 +487,8 @@ async fn the_agent_reads_and_drives_a_page() {
         &lab,
         AgentRequest::Open {
             url: "file:///etc/passwd".to_owned(),
+            profile: None,
+            incognito: false,
         },
     )
     .await;
@@ -460,7 +506,7 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     browser.release(&tab);
     let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
     let (out, mut outgoing) = mpsc::unbounded_channel();
-    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
+    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), PROJECT.to_owned(), incoming, out));
     to_viewer
         .send(ClientMessage::Attach {
             id: Some(tab.clone()),
@@ -519,7 +565,7 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     assert_eq!(refused, Err(BrowserError::UserControls));
 
     eventually(|| async {
-        let summaries = browser.summaries();
+        let summaries = browser.summaries(PROJECT);
         let title = summaries
             .iter()
             .find(|summary| summary.id == tab)?
@@ -579,7 +625,7 @@ impl Screencast {
         let tab = open(lab, SELECT).await;
         let (input, incoming) = mpsc::channel(INPUT_QUEUE);
         let (out, output) = mpsc::unbounded_channel();
-        tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
+        tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), PROJECT.to_owned(), incoming, out));
         let mut viewer = Self {
             input,
             output,
@@ -723,6 +769,7 @@ async fn a_crashed_browser_starts_again_with_its_tabs() {
     open(&lab, LAB).await;
     let url = format!("{}{SECOND}", lab.site);
     open(&lab, SECOND).await;
+    open_incognito(&lab, LAB).await;
     let mut events = lab.supervisor.subscribe();
     let crashed = lab.supervisor.current().unwrap();
 
@@ -740,12 +787,84 @@ async fn a_crashed_browser_starts_again_with_its_tabs() {
     assert!(crashed.is_closed());
     eventually(|| async {
         restarted
-            .summaries()
+            .summaries(PROJECT)
             .iter()
             .any(|tab| tab.url == url && tab.owner == Owner::Agent)
             .then_some(())
     })
     .await;
+    assert!(
+        restarted
+            .summaries(PROJECT)
+            .iter()
+            .all(|tab| !tab.incognito)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_profiles_keep_their_cookies_apart() {
+    let Some(lab) = lab() else { return };
+    let other = lab.other_profile();
+    let first = open(&lab, LAB).await;
+    evaluate(&lab, &first, SET_COOKIE).await;
+
+    let opened = agent::run(
+        &other,
+        PROJECT,
+        AgentRequest::Open {
+            url: format!("{}{LAB}", lab.site),
+            profile: None,
+            incognito: false,
+        },
+    )
+    .await
+    .unwrap();
+    let seen = agent::run(
+        &other,
+        PROJECT,
+        AgentRequest::Evaluate {
+            tab: opened["tab"].as_str().map(str::to_owned),
+            expression: COOKIES.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(seen["value"], NO_COOKIES);
+    assert_eq!(evaluate(&lab, &first, COOKIES).await, COOKIE);
+    other.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incognito_tab_sees_no_cookies_and_its_context_goes_when_it_closes() {
+    let Some(lab) = lab() else { return };
+    let first = open(&lab, LAB).await;
+    evaluate(&lab, &first, SET_COOKIE).await;
+
+    let incognito = open_incognito(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let listed = browser.summaries(PROJECT);
+
+    assert_eq!(evaluate(&lab, &incognito, COOKIES).await, NO_COOKIES);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|tab| (tab.id.as_str(), tab.incognito))
+            .collect::<Vec<_>>(),
+        [(first.as_str(), false), (incognito.as_str(), true)]
+    );
+    assert_eq!(browser.browser_contexts().await.unwrap().len(), 1);
+    browser.close_tab(&incognito).await.unwrap();
+    eventually(|| async {
+        browser
+            .browser_contexts()
+            .await
+            .unwrap()
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+    assert_eq!(evaluate(&lab, &first, COOKIES).await, COOKIE);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -755,6 +874,8 @@ async fn a_slow_favicon_never_brings_back_an_old_title() {
         &lab,
         AgentRequest::Open {
             url: format!("data:text/html;base64,{}", STANDARD.encode(HELD_ICON_PAGE)),
+            profile: None,
+            incognito: false,
         },
     )
     .await
@@ -763,7 +884,7 @@ async fn a_slow_favicon_never_brings_back_an_old_title() {
     let browser = lab.supervisor.current().unwrap();
     let summary = || {
         browser
-            .summaries()
+            .summaries(PROJECT)
             .into_iter()
             .find(|summary| summary.id == tab)
             .unwrap()
@@ -786,7 +907,7 @@ async fn a_capture_a_navigation_overtakes_holds_up_neither_viewer_nor_agent() {
     let browser = lab.supervisor.current().unwrap();
     let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
     let (out, mut outgoing) = mpsc::unbounded_channel();
-    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
+    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), PROJECT.to_owned(), incoming, out));
     to_viewer
         .send(ClientMessage::Attach {
             id: Some(tab.clone()),
@@ -942,6 +1063,7 @@ impl DomViewer {
         let (out, output) = mpsc::unbounded_channel();
         tokio::spawn(dom::run(
             Arc::clone(&lab.supervisor),
+            PROJECT.to_owned(),
             incoming,
             out,
             RESOURCES.to_owned(),
@@ -1183,7 +1305,7 @@ async fn a_grab_names_where_an_element_comes_from_through_source_maps() {
 async fn title_is(browser: &Browser, tab: &str, title: &str) {
     eventually(|| async {
         browser
-            .summaries()
+            .summaries(PROJECT)
             .iter()
             .any(|summary| summary.id == tab && summary.title == title)
             .then_some(())
@@ -1333,8 +1455,8 @@ async fn a_viewer_shows_a_dialog_a_loading_page_opens(kind: ViewerKind) {
     let (out, mut outgoing) = mpsc::unbounded_channel();
     let supervisor = Arc::clone(&lab.supervisor);
     match kind {
-        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, incoming, out)),
-        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, incoming, out, RESOURCES.to_owned())),
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, PROJECT.to_owned(), incoming, out)),
+        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, PROJECT.to_owned(), incoming, out, RESOURCES.to_owned())),
     };
     let mut next = async || match outgoing.recv().await.expect(VIEWER_ENDED) {
         Outgoing::Text(text) => Some(serde_json::from_str::<ServerMessage>(&text).unwrap()),
@@ -1344,6 +1466,7 @@ async fn a_viewer_shows_a_dialog_a_loading_page_opens(kind: ViewerKind) {
     to_viewer
         .send(ClientMessage::NewTab {
             url: Some(format!("{}{ALERT}", lab.site)),
+            incognito: false,
         })
         .await
         .unwrap();
@@ -1405,6 +1528,7 @@ async fn a_dom_viewer_keeps_showing_the_tab_it_opened() {
     viewer
         .send(ClientMessage::NewTab {
             url: Some(format!("{}{DOM}", lab.site)),
+            incognito: false,
         })
         .await;
 
@@ -1543,7 +1667,7 @@ async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
     let Some(lab) = lab() else { return };
     let tab = open(&lab, SECOND).await;
     let browser = lab.supervisor.current().unwrap();
-    let tab_ids = || -> Vec<String> { browser.summaries().into_iter().map(|tab| tab.id).collect() };
+    let tab_ids = || -> Vec<String> { browser.summaries(PROJECT).into_iter().map(|tab| tab.id).collect() };
     let tabs = tab_ids();
     let frame = Frame::new(
         Some(RENDER_SIDES.0),
@@ -1558,12 +1682,14 @@ async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
     assert_eq!(centre(&image), BLOCKED_COLOUR, "{RENDER_ESCAPED}");
     assert_eq!((image.width(), image.height()), RENDER_SIDES);
     assert_eq!(tab_ids(), tabs);
-    assert_eq!(browser.active(), Some(tab));
+    assert_eq!(browser.active(PROJECT), Some(tab));
 
     let unframed = run(
         &lab,
         AgentRequest::Open {
             url: format!("data:text/html;base64,{}", STANDARD.encode(CONNECTING_PAGE)),
+            profile: None,
+            incognito: false,
         },
     )
     .await

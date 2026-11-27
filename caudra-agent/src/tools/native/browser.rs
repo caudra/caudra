@@ -98,6 +98,14 @@ static PATH_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "Where screenshot saves the PNG, relative to the project unless absolute.",
 };
+static PROFILE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Named profile from status to open the tab in, for open; the project's profile when omitted.",
+};
+static INCOGNITO_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether open uses a throwaway context that shares no cookies or storage and is gone once the tab closes.",
+};
 static PROPERTIES: &[Property] = &[
     (ACTION_FIELD, &ACTION_PARAM, true, &[]),
     (TAB_FIELD, &TAB_PARAM, false, &[]),
@@ -111,6 +119,8 @@ static PROPERTIES: &[Property] = &[
     ("timeout_ms", &TIMEOUT_PARAM, false, &[]),
     ("accept", &ACCEPT_PARAM, false, &[]),
     (PATH_FIELD, &PATH_PARAM, false, &[]),
+    ("profile", &PROFILE_PARAM, false, &[]),
+    ("incognito", &INCOGNITO_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -309,6 +319,8 @@ mod tests {
     const PNG: &[u8] = b"\x89PNG fixture";
     const TAB: &str = "8A1F";
     const CALLED_AS: &str = "browser.screenshot";
+    const URL: &str = "https://example.com/";
+    const PROFILE: &str = "work";
 
     /// Every test installs its own reach in the one process-wide slot, so they take turns.
     static SLOT: Mutex<()> = Mutex::new(());
@@ -425,6 +437,27 @@ mod tests {
             fake.calls.lock().unwrap()[0].request,
             AgentRequest::Screenshot {
                 tab: Some(TAB.to_owned())
+            }
+        );
+    }
+
+    #[test]
+    fn an_open_names_its_profile_and_incognito() {
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!({"tab": TAB})));
+        let ctx = served_ctx(true);
+        let call = BrowserTool
+            .parse(&json!({"action": "open", "url": URL, "profile": PROFILE, "incognito": true}))
+            .unwrap();
+
+        let result = smol::block_on(call.execute(&ctx));
+
+        assert!(!result.is_error, "{:?}", result.output);
+        assert_eq!(
+            fake.calls.lock().unwrap()[0].request,
+            AgentRequest::Open {
+                url: URL.to_owned(),
+                profile: Some(PROFILE.to_owned()),
+                incognito: true,
             }
         );
     }

@@ -1,4 +1,4 @@
-//! One project's browser over time: started on first use, started again with its tabs reopened
+//! One profile's browser over time: started on first use, started again with its tabs reopened
 //! by URL when Chromium dies, and stopped once nobody has used it for a while.
 
 use std::collections::VecDeque;
@@ -14,9 +14,10 @@ use crate::BrowserError;
 use crate::discover::Found;
 use crate::dom::Capabilities;
 use crate::launch::launch;
+use crate::profile::Profile;
 use crate::sandbox::Sandbox;
-use crate::tabs::{Browser, Files};
-use crate::wire::{Owner, ServerMessage};
+use crate::tabs::{Browser, Files, Reopen};
+use crate::wire::ServerMessage;
 
 /// Messages a slow viewer may fall behind by before it rereads the tab list.
 const EVENT_BUFFER: usize = 1024;
@@ -24,15 +25,16 @@ const EVENT_BUFFER: usize = 1024;
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 pub const RESTARTED: &str =
-    "The browser stopped unexpectedly and started again; its tabs were reopened by URL.";
+    "The browser stopped unexpectedly and started again. Its tabs were reopened by URL, but not its incognito tabs.";
 pub const GAVE_UP: &str =
     "The browser keeps stopping, so it was not started again. Open a tab to try once more.";
 
-/// What starting this project's browser needs.
+/// What starting one profile's browser needs.
 pub struct Launch {
     pub executable: Found,
-    /// The profile directory, under Caudra's state directory and shared with nothing else.
-    pub profile: PathBuf,
+    /// The profile, whose directory is under Caudra's state directory and shared with nothing
+    /// else.
+    pub profile: Profile,
     pub files: Files,
     /// Where Chromium's stderr goes.
     pub log: PathBuf,
@@ -85,6 +87,10 @@ impl Supervisor {
 
     pub fn executable(&self) -> &Found {
         &self.launch.executable
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.launch.profile
     }
 
     /// Everything every viewer hears, across restarts.
@@ -144,7 +150,7 @@ impl Supervisor {
         let setup = &self.launch;
         let launched = launch(
             &setup.executable,
-            &setup.profile,
+            &setup.profile.dir,
             &setup.log,
             &setup.sandbox,
         )
@@ -160,7 +166,7 @@ impl Supervisor {
         tokio::spawn(Arc::clone(self).restart_when_closed(Arc::clone(&browser)));
         tracing::info!(
             executable = %setup.executable.path.display(),
-            profile = %setup.profile.display(),
+            profile = setup.profile.name,
             "browser started"
         );
         Ok(browser)
@@ -188,7 +194,7 @@ impl Supervisor {
         if !crashed {
             return;
         }
-        tracing::warn!(profile = %self.launch.profile.display(), "browser stopped unexpectedly");
+        tracing::warn!(profile = self.launch.profile.name, "browser stopped unexpectedly");
         if !self.may_restart() {
             self.publish(ServerMessage::Error {
                 message: GAVE_UP.to_owned(),
@@ -201,7 +207,7 @@ impl Supervisor {
                 self.publish(ServerMessage::Restarted {
                     reason: RESTARTED.to_owned(),
                 });
-                self.publish(restarted.tabs_message());
+                restarted.publish_tabs();
             }
             Err(error) => self.publish(ServerMessage::Error {
                 message: error.to_string(),
@@ -221,17 +227,16 @@ impl Supervisor {
     }
 }
 
-/// Opens `tabs` again, the first in the window Chromium starts with.
-async fn restore(browser: &Arc<Browser>, tabs: Vec<(String, Owner)>) {
-    let mut first = browser.active();
-    for (url, owner) in tabs {
-        let reopened = match first.take() {
-            Some(id) => browser.navigate(&id, &url).await.map(|()| id),
-            None => browser.open(&url, owner).await,
-        };
-        match reopened {
-            Ok(id) => browser.set_owner(&id, owner),
-            Err(error) => tracing::warn!(%error, %url, "could not reopen a tab"),
+/// Opens `tabs` again, each in its project.
+async fn restore(browser: &Arc<Browser>, tabs: Vec<Reopen>) {
+    for Reopen {
+        url,
+        owner,
+        project,
+    } in tabs
+    {
+        if let Err(error) = browser.open(&url, owner, &project, false).await {
+            tracing::warn!(%error, %url, project, "could not reopen a tab");
         }
     }
 }

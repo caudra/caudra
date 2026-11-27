@@ -62,6 +62,7 @@ test("an idle page asks the server nothing it is told", async ({ page }, info) =
         unsandboxed: null,
         running: false,
         devtools: false,
+        profile: null,
         tabs: [],
         install: { state: "idle" },
       },

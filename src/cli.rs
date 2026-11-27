@@ -866,6 +866,44 @@ pub enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// Manage the built-in browser of caudra serve
+    Browser {
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum BrowserAction {
+    /// List, create, delete, or pick the browser profiles that keep cookies and logins
+    Profile {
+        #[command(subcommand)]
+        action: BrowserProfileAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum BrowserProfileAction {
+    /// List the named profiles and the projects that use each
+    List {
+        /// Print each profile as a line of JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a named profile
+    Create {
+        /// Lowercase letters, digits, - and _
+        name: String,
+    },
+    /// Delete a named profile and its cookies, history, and downloads
+    Delete { name: String },
+    /// Make a project use a named profile, or its own one when no name is given
+    Use {
+        name: Option<String>,
+        /// A directory in the project; the current directory when left out
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+    },
 }
 
 impl Command {
@@ -2398,6 +2436,8 @@ mod tests {
     const MODEL_SPEC: &str = "openai/gpt-5";
     const NODE_ID: &str = "2jmj7l5rSw0yVb_vlWAYkK_YBwk";
     const COLLECTION: &str = "team";
+    const PROFILE: &str = "work";
+    const PROJECT_DIR: &str = "/work/app";
     const HUB: &str = "office";
     const PERMISSIONS_NOT_PARSED: &str = "expected permission rebind subcommand";
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
@@ -2545,6 +2585,19 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Memory { action: MemoryAction::Collections { action } }) if action == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "browser", "profile", "list", "--json"], BrowserProfileAction::List { json: true } ; "list")]
+    #[test_case(&["caudra", "browser", "profile", "create", PROFILE], BrowserProfileAction::Create { name: PROFILE.to_owned() } ; "create")]
+    #[test_case(&["caudra", "browser", "profile", "delete", PROFILE], BrowserProfileAction::Delete { name: PROFILE.to_owned() } ; "delete")]
+    #[test_case(&["caudra", "browser", "profile", "use", PROFILE, "--project", PROJECT_DIR], BrowserProfileAction::Use { name: Some(PROFILE.to_owned()), project: Some(PathBuf::from(PROJECT_DIR)) } ; "use_in_a_project")]
+    #[test_case(&["caudra", "browser", "profile", "use"], BrowserProfileAction::Use { name: None, project: None } ; "use_its_own")]
+    fn browser_profile_actions_parse(args: &[&str], expected: BrowserProfileAction) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Browser { action: BrowserAction::Profile { action } }) if action == expected
         ));
     }
 

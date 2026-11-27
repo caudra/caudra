@@ -107,7 +107,7 @@ pub(super) async fn viewer(
             tokio::select! {
                 _ = closed.cancelled() => (),
                 _ = state.stop.cancelled() => (),
-                _ = watch(socket, supervisor, kind, resources(&state.frame_prefix, &project), state.projects.roots().cloned(), policy) => (),
+                _ = watch(socket, supervisor, project.clone(), kind, resources(&state.frame_prefix, &project), state.projects.roots().cloned(), policy) => (),
             }
         }
         drop(slot);
@@ -115,13 +115,14 @@ pub(super) async fn viewer(
     accepted.response
 }
 
-/// Serves one viewer of `kind` until either side ends. A new kind is one more arm here and a
-/// module beside `caudra_browser::viewer` that takes the same channels. A DOM viewer's copy loads
-/// its resources under `resources`. Under `roots`, a page the viewer asks for that they do not
-/// hold is refused.
+/// Serves one viewer of `kind` on project `project`'s tabs until either side ends. A new kind is
+/// one more arm here and a module beside `caudra_browser::viewer` that takes the same channels. A
+/// DOM viewer's copy loads its resources under `resources`. Under `roots`, a page the viewer asks
+/// for that they do not hold is refused.
 async fn watch(
     socket: Socket,
     supervisor: Arc<Supervisor>,
+    project: String,
     kind: ViewerKind,
     resources: String,
     roots: Option<Arc<Roots>>,
@@ -130,8 +131,10 @@ async fn watch(
     let (input, incoming) = mpsc::channel(INPUT_QUEUE);
     let (output, outgoing) = mpsc::unbounded_channel();
     let viewing = match kind {
-        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, incoming, output)),
-        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, incoming, output, resources)),
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, project, incoming, output)),
+        ViewerKind::Dom => tokio::spawn(dom::run(
+            supervisor, project, incoming, output, resources,
+        )),
     };
     relay_viewer(socket, input, outgoing, roots, policy).await;
     let _ = viewing.await;
@@ -185,7 +188,7 @@ async fn relay_viewer<S: AsyncRead + AsyncWrite + Unpin>(
 /// `message`, unless it opens a page `roots` do not hold.
 fn admitted(roots: Option<&Roots>, message: ClientMessage) -> Result<ClientMessage, String> {
     let url = match &message {
-        ClientMessage::Navigate { url } | ClientMessage::NewTab { url: Some(url) } => url,
+        ClientMessage::Navigate { url } | ClientMessage::NewTab { url: Some(url), .. } => url,
         _ => return Ok(message),
     };
     match roots {

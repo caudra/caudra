@@ -1,8 +1,10 @@
-//! The built-in browser's routes: each project's Chromium, its viewer and DevTools sockets, the
-//! download the user consents to, the ports this user listens on, and the agent calls a terminal
-//! sends over the control socket.
+//! The built-in browser's routes: one Chromium per profile, which profile each project uses, its
+//! viewer and DevTools sockets, the download the user consents to, the ports this user listens
+//! on, and the agent calls a terminal sends over the control socket.
 
+mod command;
 mod dom;
+mod profiles;
 mod reach;
 mod service;
 mod sockets;
@@ -46,6 +48,10 @@ use crate::projects::project_id;
 use crate::routes::attachment;
 use crate::websocket;
 
+pub use command::{
+    BrowserProfileError, PROFILES_NEED_SERVE, browser_profiles, create_browser_profile,
+    delete_browser_profile, use_browser_profile,
+};
 pub use reach::over_socket_reach;
 pub(crate) use service::{BrowserState, Browsers};
 
@@ -128,6 +134,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route(DEVTOOLS_TICKET_PATH, post(devtools_ticket))
         .route(dom::FRAME_TICKET_PATH, post(dom::frame_ticket))
         .route(DOWNLOAD_PATH, get(download))
+        .merge(profiles::routes())
 }
 
 /// The routes only the command line's secret opens.
@@ -236,7 +243,7 @@ async fn devtools_ticket(
     if !browser.devtools() {
         return Err(ApiError::new(StatusCode::CONFLICT, NO_FRONTEND));
     }
-    if browser.owner(&request.tab).is_none() {
+    if !browser.belongs(&request.tab, &project) {
         return Err(ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_TAB));
     }
     let ticket = state

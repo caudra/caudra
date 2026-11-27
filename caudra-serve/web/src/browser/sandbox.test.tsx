@@ -14,6 +14,7 @@ const STATUS: BrowserStatus = {
   unsandboxed: null,
   running: false,
   devtools: true,
+  profile: null,
   tabs: [],
   install: { state: "idle" },
 }
