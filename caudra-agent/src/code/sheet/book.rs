@@ -64,7 +64,8 @@ const MAX_COPY_PASSES: usize = 4;
 /// `expressions/parser/mod.rs:394-403`).
 const VIEWER_DECIMAL: &str = ".";
 const LOCALE_NOTICE: &str = "This workbook uses the locale";
-const LOCALE_KEPT: &str = "The browser checks typed formulas only under a locale with a decimal point, so this copy is read-only. The file on disk is unchanged.";
+const LOCALE_READ_ONLY: &str = "The browser checks typed formulas only under a locale with a decimal point, so this copy is read-only.";
+const DISK_UNCHANGED: &str = "The file on disk is unchanged.";
 
 /// What a call writes into one cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -554,16 +555,34 @@ impl Book {
     /// each formula that spells it (ironcalc_base 0.9.1 `expressions/parser/mod.rs:1005-1017`,
     /// `parser/lambda.rs:60-80`), so the copy is measured again until it holds none; past
     /// [`MAX_COPY_PASSES`] every cell holds its value, and the copy holds no formula. A workbook
-    /// whose locale reads typed formulas otherwise than the viewer checks them is a copy as it is,
-    /// read-only, whatever it holds. The viewer opens every workbook in the language `en`.
+    /// whose locale reads typed formulas otherwise than the viewer checks them is always a
+    /// read-only copy, with the formulas the engine refuses left out all the same, as the engine
+    /// evaluates the copy when it opens it. The viewer opens every workbook in the language `en`.
     pub fn browser_copy(&self) -> Result<Option<BrowserCopy>, SheetError> {
         let locale = &self.model.workbook.settings.locale;
-        if !viewer_reads(locale) {
-            return Ok(Some(BrowserCopy {
+        let unread = (!viewer_reads(locale)).then(|| {
+            format!(
+                "{LOCALE_NOTICE} {}. {LOCALE_READ_ONLY}",
+                super::named(locale)
+            )
+        });
+        let copy = self.depth_copy()?;
+        Ok(match (unread, copy) {
+            (Some(unread), Some(copy)) => Some(BrowserCopy {
+                notice: format!("{unread} {}", copy.notice),
+                ..copy
+            }),
+            (Some(unread), None) => Some(BrowserCopy {
                 encoded: self.to_bytes(),
-                notice: format!("{LOCALE_NOTICE} {}. {LOCALE_KEPT}", super::named(locale)),
-            }));
-        }
+                notice: format!("{unread} {DISK_UNCHANGED}"),
+            }),
+            (None, copy) => copy,
+        })
+    }
+
+    /// The copy of [`Self::browser_copy`] without the formulas past what the web viewer's engine
+    /// takes, None when it holds none.
+    fn depth_copy(&self) -> Result<Option<BrowserCopy>, SheetError> {
         let mut refused = depth::refused(&self.model);
         if refused.is_empty() {
             return Ok(None);
@@ -1001,6 +1020,8 @@ pub(super) mod tests {
     const TABLE_COLUMN: &str = "T[C]";
     const DEFINED_NAME: &str = "Total";
     const UNKNOWN_LOCALE: &str = "xx";
+    /// A locale whose decimal separator is a comma.
+    const UNREAD_LOCALE: &str = "de";
     pub const LONG_TEXT_BYTES: usize = 1024 * 1024;
     const LONG_TEXT: &str = "x";
     const REPEAT_LONG_TEXT: &str = "=A1";
@@ -1405,7 +1426,7 @@ pub(super) mod tests {
     }
 
     #[test_case("en-GB", false ; "a decimal point")]
-    #[test_case("de", true ; "a decimal comma")]
+    #[test_case(UNREAD_LOCALE, true ; "a decimal comma")]
     fn a_workbook_is_a_read_only_copy_as_it_is_only_while_its_locale_reads_typed_formulas_with(
         locale: &str,
         copied: bool,
@@ -1418,10 +1439,38 @@ pub(super) mod tests {
             copied.then(|| (
                 true,
                 format!(
-                    "{LOCALE_NOTICE} {}. {LOCALE_KEPT}",
+                    "{LOCALE_NOTICE} {}. {LOCALE_READ_ONLY} {DISK_UNCHANGED}",
                     crate::code::sheet::named(locale)
                 )
             ))
+        );
+    }
+
+    /// The engine evaluates a copy as it opens it, whatever its locale, so the copy of a
+    /// workbook in a locale the viewer can't read leaves out what that engine refuses too.
+    #[test]
+    fn a_workbook_in_a_locale_the_viewer_cant_read_leaves_out_what_its_engine_refuses() {
+        let mut book = Book::load(&past_the_viewer()).unwrap();
+        book.model().workbook.settings.locale = UNREAD_LOCALE.to_owned();
+        let copy = book.browser_copy().unwrap().unwrap();
+        assert_eq!(
+            copy.notice,
+            format!(
+                "{LOCALE_NOTICE} {}. {LOCALE_READ_ONLY} {COPY_NOTICE} {PAST_THE_VIEWER}. {COPY_KEPT}",
+                crate::code::sheet::named(UNREAD_LOCALE)
+            )
+        );
+        let copied = Book::from_bytes(&copy.encoded).unwrap();
+        assert_eq!(depth::refused(&copied.model), []);
+        let workbook = &copied.model.workbook;
+        let rules: Vec<Vec<&str>> = workbook.worksheets[0]
+            .conditional_formatting
+            .iter()
+            .map(|format| rule_formulas(&format.cf_rule))
+            .collect();
+        assert_eq!(
+            (workbook.settings.locale.as_str(), rules),
+            (UNREAD_LOCALE, vec![vec![SHALLOW_RULE]])
         );
     }
 
