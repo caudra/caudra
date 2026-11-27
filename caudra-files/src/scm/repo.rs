@@ -49,10 +49,15 @@ use crate::fs::tree::GitMark;
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
 use crate::scm::remote::{NamedWebRemote, WebRemote};
 
+mod compare;
 mod conflict;
 mod hunk;
 mod templates;
 
+pub use compare::{
+    COMPARE_COMMITS, CommitRange, INVALID_REVISION, NOT_A_FOLDER, Resolved, RevisionKind, Side,
+    SideAt, TOO_LARGE_TO_COMPARE, valid_revision_spec,
+};
 pub use conflict::{
     Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
     ResolveError, STALE_CONFLICT, WorkingResult,
@@ -133,6 +138,14 @@ pub enum ScmError {
     UnknownCommit(String),
     #[error("{0} {SEPARATE_REPOSITORY}")]
     NestedRepository(String),
+    #[error("{0} {INVALID_REVISION}")]
+    InvalidRevision(String),
+    #[error("nothing is at {0} on that side")]
+    NoSuchPath(String),
+    #[error("{0} {NOT_A_FOLDER}")]
+    NotAFolder(String),
+    #[error("{TOO_LARGE_TO_COMPARE}")]
+    TooLargeToCompare,
 }
 
 /// One path the repository has something to say about. A path modified both in

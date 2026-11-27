@@ -1,5 +1,6 @@
 mod board;
 mod caudra;
+mod compare;
 mod conflict;
 mod diffs;
 mod download;
@@ -142,8 +143,11 @@ impl From<ProjectError> for ApiError {
 impl From<ScmError> for ApiError {
     fn from(error: ScmError) -> Self {
         let status = match error {
-            ScmError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) => StatusCode::NOT_FOUND,
+            ScmError::TooLarge | ScmError::TooLargeToCompare => StatusCode::PAYLOAD_TOO_LARGE,
+            ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) | ScmError::NoSuchPath(_) => {
+                StatusCode::NOT_FOUND
+            }
+            ScmError::InvalidRevision(_) | ScmError::NotAFolder(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         };
         Self::new(status, error)
@@ -320,6 +324,7 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/diff", get(git::diff))
         .route("/worktrees/{id}/git/diff/preview", post(git::preview))
         .route("/worktrees/{id}/git/range", get(git::range))
+        .route("/worktrees/{id}/git/compare", get(compare::compare))
         .route("/worktrees/{id}/git/conflict", get(conflict::conflict))
         .route("/worktrees/{id}/git/commit", get(git::commit_detail))
         .route(TEMPLATES_PATH, get(git::templates))

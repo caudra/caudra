@@ -68,6 +68,7 @@ use crate::test_server::{RawReply, Reply, TestServer, gunzip, projects_of, self_
 
 mod board;
 mod caudra;
+mod compare;
 mod conflict;
 mod hunk;
 mod intel;
@@ -392,6 +393,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 #[test_case("git/refs"; "refs")]
 #[test_case("git/stashes"; "stashes")]
 #[test_case("git/commit?id=abcd"; "commit_detail")]
+#[test_case("git/compare?base=main"; "compare")]
 #[test_case("board"; "board")]
 fn endpoints_require_a_credential(suffix: &str) {
     let fixture = Fixture::new();

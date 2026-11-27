@@ -25,7 +25,7 @@ use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
     BlobSides, BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource,
     HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo,
-    ScmError, Stash, Template, TemplatePaths, Upstream,
+    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
 };
 use caudra_storage::commit_origins::CommitOrigin;
 use caudra_storage::id::SessionId;
@@ -41,6 +41,7 @@ use serde_json::value::RawValue;
 use thiserror::Error;
 use tracing::warn;
 
+use super::compare;
 use super::diffs::StructureKey;
 use super::files::{WEAK_PREFIX, bytes_response, not_modified, preview_type};
 use super::{Access, ApiError, run};
@@ -267,6 +268,9 @@ enum DiffTarget {
     Staged,
     Commit,
     Range,
+    /// `base` against `revision`, each a commit id or, when absent, the
+    /// working tree.
+    Compare,
 }
 
 #[derive(Deserialize)]
@@ -663,7 +667,7 @@ pub(super) async fn range(
     .await
 }
 
-fn commit_files(files: Vec<CommitPath>) -> Vec<CommitFile> {
+pub(super) fn commit_files(files: Vec<CommitPath>) -> Vec<CommitFile> {
     files
         .into_iter()
         .map(|file| CommitFile {
@@ -927,6 +931,16 @@ fn side_bytes(root: &Root, query: &DiffQuery) -> Result<BlobSides, ApiError> {
             query.revision.as_deref().unwrap_or("HEAD"),
             &query.path,
             from,
+        )?,
+        DiffTarget::Compare => repo.compare_bytes(
+            &SideAt {
+                side: compare::side(query.base.as_deref())?,
+                path: before.to_owned(),
+            },
+            &SideAt {
+                side: compare::side(query.revision.as_deref())?,
+                path: query.path.clone(),
+            },
         )?,
     };
     if [&old, &new]
