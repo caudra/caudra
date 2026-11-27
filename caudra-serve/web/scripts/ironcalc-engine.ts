@@ -3,8 +3,11 @@ const ENGINE_PARAM = "engine"
  * one engine it starts: each `engine()` holds its own wasm instance, so a trap in one leaves the
  * others running. */
 export const ENGINE_QUERY = `?${ENGINE_PARAM}`
-/** The module whose `sharedEngine` guards the shared engine's free functions. */
+/** The module whose `guardedExports` guards each engine's wasm instance, and whose `sharedEngine`
+ * runs the shared engine's free functions. */
 const FAULTS_MODULE = "#web/media/sheet-faults"
+/** Where the glue takes its wasm instance's exports, which every call of it goes through. */
+const INSTANCE_EXPORTS = "wasm = instance.exports;"
 const IMPORT_LINE = /^import\s.*$/
 const EXPORTED_DECLARATION = /^export (var|let|const|class|function) (\w+)/
 const EXPORT_LIST = /^export \{([^}]*)\};?$/
@@ -55,21 +58,25 @@ function split(source: string): Glue {
 }
 
 /** The glue as a module exporting `engine()`, which runs the whole glue again on each call and
- * answers what it would have exported, its init as `default`. */
+ * answers what it would have exported, its init as `default`. Each engine calls its wasm instance
+ * through `guardedExports`, so once a call faults, even the glue's own cleanup after it never
+ * reaches the instance. */
 export function engineFactory(source: string): string {
   const { imports, body, exports } = split(source)
+  if (body.filter((line) => line.includes(INSTANCE_EXPORTS)).length !== 1) throw new Error(`The engine's glue no longer takes its instance's exports as \`${INSTANCE_EXPORTS}\``)
+  const guarded = body.map((line) => line.replace(INSTANCE_EXPORTS, "wasm = guardedExports(instance.exports);"))
   const answer = exports.map(({ name, local }) => (name === local ? name : `${name}: ${local}`)).join(", ")
-  return [...imports, "export function engine() {", ...body, `return { ${answer} };`, "}", ""].join("\n")
+  return [...imports, `import { guardedExports } from ${JSON.stringify(FAULTS_MODULE)};`, "export function engine() {", ...guarded, `return { ${answer} };`, "}", ""].join("\n")
 }
 
-/** The glue as one engine from `factory`, the module `engineFactory` made of it, exporting what
- * the glue exports, each free function guarded by `sharedEngine`, so a trap in one stops every view that
- * shares it. */
+/** The glue as the shared engine on engines from `factory`, the module `engineFactory` made of it,
+ * exporting what the glue exports: its init, each free function run by `sharedEngine`, which
+ * replaces an instance one faults, and the rest from the first engine. */
 export function sharedModule(source: string, factory: string): string {
   const { exports } = split(source)
-  const lines = [`import { engine } from ${JSON.stringify(factory)};`, `import { sharedEngine } from ${JSON.stringify(FAULTS_MODULE)};`, "const shared = engine();"]
+  const lines = [`import { engine } from ${JSON.stringify(factory)};`, `import { sharedEngine } from ${JSON.stringify(FAULTS_MODULE)};`, "const shared = sharedEngine.serve(engine);"]
   for (const { name, free } of exports) {
-    const value = free ? `sharedEngine.guarded(shared.${name})` : `shared.${name}`
+    const value = name === "default" ? "shared.init" : free ? `shared.free(${JSON.stringify(name)})` : `shared.first.${name}`
     lines.push(name === "default" ? `export default ${value};` : `export const ${name} = ${value};`)
   }
   return [...lines, ""].join("\n")

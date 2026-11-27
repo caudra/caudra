@@ -1,5 +1,7 @@
 import { saveConflict } from "@/media/sheet"
 
+import { EngineStopped } from "./sheet-faults"
+
 /** How long after the last edit its save starts. */
 export const SAVE_DELAY_MS = 1_000
 /** How often a view asks the engine for the edits made since it last asked. */
@@ -135,7 +137,8 @@ export class SheetSaver {
   }
 
   /** Saves the edits now, once the save in flight ends. Resolves once the file holds them, and
-   * rejects with why it does not. */
+   * rejects with why it does not: once the engine stopped, what it held past its last save is
+   * lost, and every save rejects until the view shows another engine. */
   save(): Promise<void> {
     this.queued ??= this.settled().then(() => {
       this.queued = null
@@ -183,6 +186,7 @@ export class SheetSaver {
 
   private send(): Promise<void> {
     const { engine, write, generation, base } = this
+    if (this.halted) return Promise.reject(new EngineStopped())
     if (engine === null || write === null) return this.last ?? Promise.resolve()
     this.poll()
     if (!this.edited) return Promise.resolve()
@@ -208,6 +212,7 @@ export class SheetSaver {
       )
       .finally(() => {
         this.flight = null
+        this.poll()
         this.publish()
       })
     this.publish()

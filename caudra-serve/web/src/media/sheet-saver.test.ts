@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, jest, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
 import { SAVE_CONFLICTS } from "@/media/sheet"
+import { EngineStopped } from "./sheet-faults"
 import { EDIT_POLL_MS, SAVE_DELAY_MS, SheetSaver, type SheetEngine, type WriteSheet } from "./sheet-saver"
 
 const LOADED = "a".repeat(64)
@@ -296,7 +297,7 @@ test("a reload drops the edits the earlier engine held, and the answer of its sa
   saver.release(reloaded)
 })
 
-test("once its engine stopped, the view says so even after the save on its way lands, and asks that engine nothing again", async () => {
+test("once its engine stopped, the view says so even after the save on its way lands, rejects a save, and asks that engine nothing again", async () => {
   edit(1)
   jest.advanceTimersByTime(SAVE_DELAY_MS)
   await settle()
@@ -307,7 +308,7 @@ test("once its engine stopped, the view says so even after the save on its way l
   calls[0].answer(FIRST_SAVE)
   await settle()
   jest.advanceTimersByTime(EDIT_POLL_MS + SAVE_DELAY_MS)
-  await saver.save()
+  await expect(saver.save()).rejects.toBeInstanceOf(EngineStopped)
 
   expect(saver.state()).toEqual({ status: "stopped" })
   expect([asked.mock.calls.length, calls.length, saver.clean(), saver.release(engine)]).toEqual([0, 1, true, null])
@@ -324,4 +325,16 @@ test("a view that shows a new engine after the old one stopped saves again", asy
 
   expect(calls.map(({ bytes, base }) => [bytes, base])).toEqual([[[3], RELOADED]])
   expect(saver.state()).toEqual({ status: "saving" })
+})
+
+test("a save that lands before the view asked the engine for an edit made during it never says saved", async () => {
+  edit(1)
+  jest.advanceTimersByTime(SAVE_DELAY_MS)
+  await settle()
+  engine.edit(2)
+
+  calls[0].answer(FIRST_SAVE)
+  await settle()
+
+  expect(saver.state()).toEqual({ status: "unsaved" })
 })

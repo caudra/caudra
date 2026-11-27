@@ -1,8 +1,46 @@
 import { expect, test } from "bun:test"
 
-import { EngineStopped, fault, SharedEngine, stopping } from "./sheet-faults"
+import { EngineStopped, fault, guardedExports, SharedEngine, stopping } from "./sheet-faults"
 
 const OUT_OF_STACK = "Maximum call stack size exceeded."
+/** The smallest wasm module: its magic number and version. */
+const MODULE = new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
+const MEMORY = new WebAssembly.Memory({ initial: 1 })
+
+/** A stand-in for one engine's glue: its free function `tokens` answers which engine it is, or
+ * traps when asked to. */
+class Glue {
+  module: unknown = null
+  readonly id: number
+  constructor(id: number) {
+    this.id = id
+  }
+  async default(input?: { module_or_path?: unknown }) {
+    this.module = input?.module_or_path ?? null
+  }
+  initSync({ module }: { module: WebAssembly.Module }) {
+    this.module = module
+  }
+  tokens(trap: boolean): number {
+    if (trap) throw new WebAssembly.RuntimeError("unreachable")
+    return this.id
+  }
+}
+
+/** A shared engine on stand-in glues, the glues it started, and what each of two views heard. */
+function served() {
+  const shared = new SharedEngine()
+  const heard = [0, 0]
+  shared.subscribe(() => heard[0]++)
+  shared.subscribe(() => heard[1]++)
+  const started: Glue[] = []
+  const glue = shared.serve(() => {
+    const next = new Glue(started.length)
+    started.push(next)
+    return next
+  })
+  return { shared, heard, started, glue, tokens: glue.free("tokens") as (trap: boolean) => number }
+}
 
 function named(name: string): Error {
   const error = new Error(OUT_OF_STACK)
@@ -46,4 +84,52 @@ test("an error that leaves the shared engine fit to call never stops it", () => 
 
   expect(call).toThrow("Invalid sheet name")
   expect(shared.stopped()).toBe(false)
+})
+
+test("once a call faults an instance, its exports never reach it again, and the glue's frees, in finally or of an object, do nothing", () => {
+  const reached: string[] = []
+  const exports = guardedExports({
+    run: (trap: boolean) => {
+      reached.push("run")
+      if (trap) throw new WebAssembly.RuntimeError("unreachable")
+    },
+    __wbindgen_free: () => reached.push("free"),
+    __wbindgen_malloc: () => reached.push("malloc"),
+    __wbg_model_free: () => reached.push("model free"),
+    memory: MEMORY,
+  } as unknown as WebAssembly.Exports)
+  const run = exports.run as (trap: boolean) => void
+  const glued = (trap: boolean) => {
+    try {
+      run(trap)
+    } finally {
+      ;(exports.__wbindgen_free as () => void)()
+    }
+  }
+
+  glued(false)
+  expect(() => glued(true)).toThrow(WebAssembly.RuntimeError)
+  ;(exports.__wbg_model_free as () => void)()
+  expect(() => (exports.__wbindgen_malloc as () => void)()).toThrow(EngineStopped)
+  expect(() => run(false)).toThrow(EngineStopped)
+  expect([reached, exports.memory]).toEqual([["run", "free", "run"], MEMORY])
+})
+
+test("a fault in a free function starts a new instance on the same wasm, and no view hears a stop", async () => {
+  const { shared, heard, started, glue, tokens } = served()
+  await glue.init({ module_or_path: MODULE })
+
+  expect(tokens(false)).toBe(0)
+  expect(() => tokens(true)).toThrow(WebAssembly.RuntimeError)
+  expect(tokens(false)).toBe(1)
+  expect([heard, shared.stopped(), started.map(({ module }) => module)]).toEqual([[0, 0], false, [MODULE, MODULE]])
+})
+
+test("with no compiled wasm to start another on, a fault in a free function stops the engine for every view", async () => {
+  const { shared, heard, glue, tokens } = served()
+  await glue.init()
+
+  expect(() => tokens(true)).toThrow(WebAssembly.RuntimeError)
+  expect(() => tokens(false)).toThrow(EngineStopped)
+  expect([heard, shared.stopped()]).toEqual([[1, 1], true])
 })

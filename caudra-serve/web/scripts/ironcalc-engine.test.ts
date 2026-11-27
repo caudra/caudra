@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import type * as Glue from "@ironcalc/wasm"
 
-import { fault, sharedEngine } from "../src/media/sheet-faults"
+import { EngineStopped, fault, sharedEngine } from "../src/media/sheet-faults"
 import { engineFactory, engineId, sharedModule } from "./ironcalc-engine"
 
 const GLUE_DIR = resolve(import.meta.dirname, "../node_modules/@ironcalc/wasm")
@@ -29,7 +29,7 @@ let module: WebAssembly.Module
  * glue, and imports it. */
 async function written<Module>(name: string, source: string): Promise<Module> {
   const path = join(dir, name)
-  writeFileSync(path, source.replace(SNIPPET_IMPORT, `$1${GLUE_DIR}/snippets/`))
+  writeFileSync(path, source.replace(SNIPPET_IMPORT, `$1${GLUE_DIR}/snippets/`).replace(FAULTS_SPECIFIER, JSON.stringify(FAULTS)))
   return import(path)
 }
 
@@ -67,14 +67,15 @@ test("each engine from the factory runs on its own wasm, so a trap in one leaves
   }
 
   expect(fault(caught)).toBe(true)
+  expect(() => trapped.columnNameFromNumber(3)).toThrow(EngineStopped)
   expect(sum(other, "=2*3")).toBe("6")
   expect(sum(await started(), "=2*3")).toBe("6")
 })
 
 test("the shared engine exports what the glue does, and its free functions run through the page's shared engine", async () => {
   const factory = join(dir, "shared-factory.mjs")
-  writeFileSync(factory, engineFactory(GLUE).replace(SNIPPET_IMPORT, `$1${GLUE_DIR}/snippets/`))
-  const shared = await written<Engine>("shared.mjs", sharedModule(GLUE, factory).replace(FAULTS_SPECIFIER, JSON.stringify(FAULTS)))
+  writeFileSync(factory, engineFactory(GLUE).replace(SNIPPET_IMPORT, `$1${GLUE_DIR}/snippets/`).replace(FAULTS_SPECIFIER, JSON.stringify(FAULTS)))
+  const shared = await written<Engine>("shared.mjs", sharedModule(GLUE, factory))
   await shared.default({ module_or_path: module })
 
   expect(Object.keys(shared).sort()).toEqual(Object.keys(engine()).sort())
@@ -85,6 +86,7 @@ test("the shared engine exports what the glue does, and its free functions run t
 test("a glue with an export the factory cannot wrap fails the build", () => {
   expect(() => engineFactory(`${GLUE}\nexport * from "./other.js";\n`)).toThrow("export * from")
   expect(() => engineFactory(GLUE.replace("__wbg_init as default", "__wbg_init"))).toThrow("default")
+  expect(() => engineFactory(GLUE.replace("wasm = instance.exports;", "wasm = instance.exports"))).toThrow("instance.exports")
 })
 
 test.each([
