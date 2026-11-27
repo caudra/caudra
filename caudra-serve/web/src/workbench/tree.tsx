@@ -1,7 +1,7 @@
 import { memo, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
 import {
-  AtSignIcon, ChevronsDownUpIcon, CopyIcon, DownloadIcon, FileArchiveIcon, FilePlusIcon, FolderPlusIcon, FolderUpIcon, MoreHorizontalIcon,
+  AtSignIcon, ChevronsDownUpIcon, CopyIcon, DownloadIcon, FileArchiveIcon, FilePlusIcon, FolderPlusIcon, FolderUpIcon, GitCompareArrowsIcon, MoreHorizontalIcon,
   PencilIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UploadIcon,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -23,6 +23,8 @@ import { within } from "@/lib/paths"
 import { usePanel } from "#web/router"
 import { downloadUrl } from "#web/media/client"
 import { useApp } from "@/store"
+import type { CompareItem } from "@/workbench/compare"
+import { COMPARE_LABELS, CompareItems, useOpenComparison } from "./compare-selection"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
 import { useFolders } from "./listings"
@@ -80,6 +82,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const { sessionId } = usePanel()
   const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd : undefined)
   const addToChat = useAddToChat()
+  const openComparison = useOpenComparison()
   const open = (path: string, keep = false) => openInTab.file(worktreeRefOf(worktree), path, { keep })
   const closeTabs = (from: string) => {
     const key = keyOf(worktree)
@@ -171,6 +174,14 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     (folder, transfer) => { void fromDrop(folder, transfer).then(set => uploads.upload(folder, set)) },
     path => { const row = rows.find(row => row.path === path); if (row && !row.expanded) toggle(row) },
   )
+  const compareTarget = (path: string, kind: CompareItem["kind"]): CompareItem => ({ worktree: worktreeRefOf(worktree), path, kind })
+  /** Two picked rows of one kind as Compare Selected takes them, the one picked first as the old side. */
+  const comparedPair = (targets: TreeRow[]): [CompareItem, CompareItem] | null => {
+    const picked = [...selection.paths]
+    const [old, next] = targets.toSorted((a, b) => picked.indexOf(a.path) - picked.indexOf(b.path))
+    if (targets.length !== 2 || !old || !next || old.kind !== next.kind || old.kind === "unknown") return null
+    return [compareTarget(old.path, compareKind(old.kind)), compareTarget(next.path, compareKind(next.kind))]
+  }
   /** The commands for `row`, or for the tree's root when null, as a right-click menu or as the dropdown of a button. */
   const menuItems = (row: TreeRow | null, kind: MenuKind) => {
     const { Item, Separator, Label: Note, CheckboxItem: Checkbox } = menuParts(kind)
@@ -192,6 +203,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         <Item onSelect={() => { void download("") }}><FileArchiveIcon />Download as .zip</Item>
         <Item onSelect={() => copy(worktree.root, "Path")}><CopyIcon />Copy full path</Item>
         <Separator />
+        <CompareItems target={compareTarget("", "folder")} kind={kind} />
+        <Separator />
         <Item onSelect={() => { void refresh() }}><RefreshCwIcon />Refresh</Item>
         <Item disabled={expanded.size === 0} onSelect={() => setExpanded(new Set())}><ChevronsDownUpIcon />Collapse all folders</Item>
         <Checkbox inset checked={includeIgnored} onCheckedChange={checked => setIncludeIgnored(checked === true)}>Show ignored files</Checkbox>
@@ -202,10 +215,12 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     if (targets.length > 1) {
       const mentions = sessionId && cwd && targets.every(target => target.kind !== "directory") ? targets.map(target => worktreeFileMention(cwd, worktree.root, target.path)) : undefined
       const outside = mentions?.includes(null)
+      const pair = comparedPair(targets)
       return <>
         <Note>{counted(targets.length, "item", "items")} selected</Note>
         {mentions !== undefined && <Item disabled={outside} onSelect={() => addToChat(...mentions.filter(mention => mention !== null))}><AtSignIcon />Add to chat</Item>}
         <Item onSelect={() => copy(targets.map(target => target.path).join("\n"), "Paths")}><CopyIcon />Copy paths</Item>
+        {pair && <Item onSelect={() => openComparison(...pair)}><GitCompareArrowsIcon />{COMPARE_LABELS.selected}</Item>}
         <Separator />
         <Item variant="destructive" disabled={drafts} onSelect={() => remove(targets)}><Trash2Icon />Delete…</Item>
         {outside && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
@@ -220,6 +235,10 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       <Item onSelect={() => copy(row.path, "Path")}><CopyIcon />Copy path</Item>
       {row.kind !== "unknown" && <Item onSelect={() => { void download(row.path) }}>{row.kind === "directory" ? <><FileArchiveIcon />Download as .zip</> : <><DownloadIcon />Download</>}</Item>}
       <Separator />
+      {row.kind !== "unknown" && <>
+        <CompareItems target={compareTarget(row.path, compareKind(row.kind))} kind={kind} revision />
+        <Separator />
+      </>}
       <Item disabled={drafts} onSelect={() => rename(row.path)}><PencilIcon />Rename…</Item>
       <Item variant="destructive" disabled={drafts} onSelect={() => remove([row])}><Trash2Icon />Delete…</Item>
       {mention === null && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
@@ -399,6 +418,8 @@ function dropShown(target: string | null, path: string): FileRowProps["drop"] {
   if (!target) return undefined
   return path === target ? "target" : within(target, path) ? "inside" : undefined
 }
+
+const compareKind = (kind: TreeRow["kind"]): CompareItem["kind"] => kind === "directory" ? "folder" : "file"
 
 /** The folders above `path`, outermost first. */
 function ancestors(path: string): string[] {

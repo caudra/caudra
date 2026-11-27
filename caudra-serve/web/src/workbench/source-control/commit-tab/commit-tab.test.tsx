@@ -15,6 +15,7 @@ import { appRouter } from "#web/router"
 import { ATTENTION_LABELS } from "@/sessions/organization"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as settledTransform, tap, type At, type Finger } from "#web/test/touch"
+import { COMPARE_TITLES } from "../../compare-selection"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "@/workbench/schema"
 import { REFS_NOUN, SHOWN_ONLY, shownNote } from "../graph/row"
@@ -262,6 +263,21 @@ test("a file opens as it is now, revealed in Files, or as its change in a diff t
   await act(async () => button(section(RENAME_TITLE), "Open Changes").click())
   const diff = { kind: "diff" as const, ...WORKTREE, path: "src/new.ts", from: "src/old.ts", target: "commit" as const, revision: ID }
   expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+})
+
+test("a file's menu selects it at the commit for compare, and compares it with a file selected at another commit", async () => {
+  const { store } = await mount()
+  const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)!
+  const fileMenu = () => act(async () => { section("a.ts").firstElementChild!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+  await fileMenu()
+  await act(async () => menuItem(COMPARE_TITLES.select).click())
+  expect(store.getState().compareSelection).toMatchObject({ rev: ID, path: "a.ts", kind: "file", label: `a.ts (${ID.slice(0, 7)})` })
+
+  await act(async () => store.getState().setCompareSelection({ worktree: WORKTREE, rev: PARENT, path: "a.ts", kind: "file" }))
+  await fileMenu()
+  await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
+
+  expect(Object.values(store.getState().center.tabs).find(tab => tab.kind === "diff")).toMatchObject({ path: "a.ts", target: "compare", base: PARENT, revision: ID })
 })
 
 test("a commit with more files than listed gives the total and says which files it shows", async () => {

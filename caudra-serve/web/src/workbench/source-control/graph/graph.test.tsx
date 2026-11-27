@@ -8,6 +8,8 @@ import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "#web/integrations/t
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { AppStore } from "@/store"
 import { WorkbenchError } from "@/workbench/client"
+import { SELECT_A_FOLDER } from "@/workbench/compare"
+import { COMPARE_TITLES } from "../../compare-selection"
 import type { CommitDetail, FetchRequest, GitGraph, GitRefs, GitStatus, GraphQuery, Tree } from "@/workbench/schema"
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
@@ -306,6 +308,50 @@ test("a commit file's menu opens the file as that commit left it", async () => {
 })
 
 const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)!
+const rightClick = (target: Element) => act(async () => { target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+const shownTab = (store: AppStore, kind: string) => Object.values(store.getState().center.tabs).find(tab => tab.kind === kind)
+const A_AT_F1 = { worktree: WORKTREE, rev: "f1", revLabel: "f1", path: "src/a.ts", kind: "file" as const }
+
+test("a commit file selected for compare opens as the old side of a diff with the file at another commit", async () => {
+  const { store } = await mount(WORKTREE_FILES, GRAPH, DETAIL, {}, {}, app => app.getState().setCompareSelection(A_AT_F1))
+  await act(async () => row(MERGE).click())
+  await rightClick(row("src/a.ts, M"))
+
+  await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
+
+  expect(shownTab(store, "diff")).toEqual({ kind: "diff", ...WORKTREE, path: "src/a.ts", target: "compare", base: "f1", revision: "c2", label: "a.ts (f1) ↔ a.ts (c2)" })
+  await rightClick(row("src/a.ts, M"))
+  await act(async () => menuItem(COMPARE_TITLES.select).click())
+  expect(store.getState().compareSelection).toMatchObject({ rev: "c2", path: "src/a.ts", kind: "file" })
+})
+
+test("a commit selected for compare opens a compare tab with the commit compared, and a file selected leaves it off", async () => {
+  const { store } = await mount()
+  await rightClick(row(FEATURE_WORK))
+  await act(async () => menuItem(COMPARE_TITLES.select).click())
+  await rightClick(row(MERGE))
+  await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
+  expect(shownTab(store, "compare")).toMatchObject({ base: { rev: "f1" }, head: { rev: "c2" } })
+
+  await act(async () => store.getState().setCompareSelection(A_AT_F1))
+  await rightClick(row(MERGE))
+  expect(menuItem(COMPARE_TITLES.withSelected).hasAttribute("data-disabled")).toBe(true)
+  expect(document.querySelector('[role="menu"]')!.textContent).toContain(SELECT_A_FOLDER)
+})
+
+test("a ref selected for compare opens a compare tab with another ref compared", async () => {
+  const { store } = await mount()
+  await act(async () => { row(FEATURE_WORK).querySelector(FEATURE_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  await act(async () => menuItem(COMPARE_TITLES.select).click())
+  expect(store.getState().compareSelection).toMatchObject({ rev: FEATURE, path: "", kind: "folder", label: FEATURE })
+
+  await act(async () => { row(MERGE).querySelector(MAIN_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  await act(async () => menuItem("main").click())
+  await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
+
+  expect(shownTab(store, "compare")).toMatchObject({ base: { rev: FEATURE }, head: { rev: "main" } })
+})
+
 const dialogButton = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(element => element.textContent === label)!
 
 test("a commit's ref labels mount no menu until one is asked for", async () => {

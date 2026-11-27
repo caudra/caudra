@@ -138,6 +138,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
     requestAnimationFrame(() => scroll.current?.querySelector<HTMLElement>(`[data-commit="${graph.head}"]`)?.focus())
   }
   const lineActions = (commit: GraphCommit) => commitActions(commit, client, git, setDialog, {
+    worktree: worktreeRefOf(worktree),
     view: () => openInTab.commit(worktreeRefOf(worktree), commit.id),
     showInGraph: () => openInTab.graph(worktreeRefOf(worktree), commit.id),
   }, { remotes: refs?.remote_names ?? [], states })

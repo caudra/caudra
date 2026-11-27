@@ -110,6 +110,7 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
     openFile: (path, intent) => openInTab.reveal(worktreeRef, path, intent),
     openChanges: ({ path, from }, intent) => openInTab.diff(worktreeRef, path, range ? "range" : "compare",
       { ...intent, from, base, revision, label, ...range ? {} : { folders: { base: tab.base.path ?? "", head: tab.head.path ?? "" } } }),
+    compareAt: path => ({ worktree: worktreeRef, path, kind: "file", ...revision === undefined ? {} : { rev: revision, revLabel: sideName(tab.head) } }),
   }
   const preview = (into: ResolvedSide, merged: ResolvedSide) => (file: { path: string; from?: string }) =>
     openInTab.mergePreview(worktreeRef, { path: file.path, ...file.from ? { from: file.from } : {}, base: into.id, head: merged.id, baseLabel: into.name, headLabel: merged.name })

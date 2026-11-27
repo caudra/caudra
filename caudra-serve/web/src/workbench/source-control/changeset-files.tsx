@@ -1,12 +1,16 @@
 import { useContext, useEffect, useLayoutEffect, useState } from "react"
-import { FileIcon, GitCompareIcon } from "lucide-react"
+import { CopyIcon, FileIcon, GitCompareIcon } from "lucide-react"
 
 import { NearRoot, useNear, useNearOf } from "#web/chat/near"
 import { useMountTurn } from "#web/diff/mount-queue"
 import { DiffPending } from "#web/diff/pending"
 import { diffHeight } from "#web/diff/sizes"
 import { FileTypeIcon } from "#web/components/file-icon"
+import { ContextMenuContent, ContextMenuItem, ContextMenuSeparator } from "#web/components/ui/context-menu"
+import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
+import { copy } from "#web/lib/clipboard"
 import { language } from "#web/workbench/language"
+import { COMPARE_TITLES, CompareItems } from "../compare-selection"
 import { DiffBody, useFileDiff } from "../diff-body"
 import type { DiffQuery, RangeFiles } from "@/workbench/schema"
 import type { Client } from "./commit-detail"
@@ -23,7 +27,7 @@ const READ_MARGIN_PX = 1500
 const CONTEXT_LINES = 6
 
 export type ChangedFile = RangeFiles["files"][number]
-export type RowCommands = Pick<FileCommands, "present" | "openFile" | "openChanges">
+export type RowCommands = Pick<FileCommands, "present" | "openFile" | "openChanges"> & Partial<Pick<FileCommands, "compareAt">>
 
 type ChangesetFilesProps = {
   files: readonly ChangedFile[]
@@ -81,18 +85,29 @@ function withinView(element: Element, root: Element | null, margin: number) {
 /** A file's header. Until it is `full`, far from the view, it leaves out its counts and buttons,
  * so a changeset of many files opens without drawing them all. */
 export function FileRow({ file, open, toggle, commands, full }: { file: ChangedFile; open: boolean; toggle: () => void; commands: RowCommands; full: boolean }) {
-  return <div className="group/row sticky top-0 z-10 flex h-8 items-center gap-1.5 border-b bg-background pr-2 pl-1 text-[13px]">
-    <button aria-expanded={open} title={changeTitle(file)} onClick={toggle} className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left">
-      <Chevron open={open} />
-      <FileTypeIcon path={file.path} />
-      <span className="min-w-0 truncate font-mono text-xs">{changeTitle(file)}</span>
-    </button>
-    <span className="shrink-0 text-xs text-muted-foreground">{STATUS_NAMES[file.status]}</span>
-    {full && <>
-      <FileStats stats={file.stats} />
-      <StatusLetter status={file.status} />
-      <Action label="Open File" reason={commands.present(file.path) ? null : NOT_IN_WORKTREE} onClick={() => commands.openFile(file.path)}><FileIcon /></Action>
-      <Action label="Open Changes" onClick={() => commands.openChanges(file, { keep: true })}><GitCompareIcon /></Action>
+  return <LazyContextMenu content={<ContextMenuContent className="w-52">
+    <ContextMenuItem onSelect={() => commands.openChanges(file, { keep: true })}><GitCompareIcon />Open Changes</ContextMenuItem>
+    <ContextMenuItem disabled={!commands.present(file.path)} onSelect={() => commands.openFile(file.path)}><FileIcon />Open File</ContextMenuItem>
+    <ContextMenuSeparator />
+    <ContextMenuItem onSelect={() => copy(file.path, "Path")}><CopyIcon />Copy Path</ContextMenuItem>
+    {commands.compareAt && file.status !== "D" && <>
+      <ContextMenuSeparator />
+      <CompareItems target={commands.compareAt(file.path)} kind="context" labels={COMPARE_TITLES} />
     </>}
-  </div>
+  </ContextMenuContent>}>
+    <div className="group/row sticky top-0 z-10 flex h-8 items-center gap-1.5 border-b bg-background pr-2 pl-1 text-[13px]">
+      <button aria-expanded={open} title={changeTitle(file)} onClick={toggle} className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left">
+        <Chevron open={open} />
+        <FileTypeIcon path={file.path} />
+        <span className="min-w-0 truncate font-mono text-xs">{changeTitle(file)}</span>
+      </button>
+      <span className="shrink-0 text-xs text-muted-foreground">{STATUS_NAMES[file.status]}</span>
+      {full && <>
+        <FileStats stats={file.stats} />
+        <StatusLetter status={file.status} />
+        <Action label="Open File" reason={commands.present(file.path) ? null : NOT_IN_WORKTREE} onClick={() => commands.openFile(file.path)}><FileIcon /></Action>
+        <Action label="Open Changes" onClick={() => commands.openChanges(file, { keep: true })}><GitCompareIcon /></Action>
+      </>}
+    </div>
+  </LazyContextMenu>
 }

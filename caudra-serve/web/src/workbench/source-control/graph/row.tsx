@@ -5,6 +5,7 @@ import {
   GitCommitHorizontalIcon, GitCommitVerticalIcon, GitGraphIcon, TagIcon, Trash2Icon, UnlinkIcon,
 } from "lucide-react"
 
+import type { WorktreeRef } from "@/center/model"
 import { BadgeStack, stackLabel } from "#web/components/badge-stack"
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
@@ -20,6 +21,7 @@ import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { useOpenChangeRequest } from "#web/integrations/change-requests/open"
 import { copy } from "#web/lib/clipboard"
 import { SHORT_HASH } from "@/workbench/model"
+import { COMPARE_TITLES, CompareItems } from "../../compare-selection"
 import { onMiddleClick, openIntent, type OpenIntent } from "../../open"
 import type { RangeFiles } from "@/workbench/schema"
 import { OpenOnHostItem } from "../commit-detail"
@@ -27,7 +29,7 @@ import { changeTitle, type ChangeRow, type Status } from "../model"
 import { Action, Chevron, ChevronSpace, FileName, Indent, ON_HOVER, StatusLetter } from "../parts"
 import type { RemoteActions } from "../use-git"
 import { NOT_IN_WORKTREE } from "../working-tree"
-import { commitMessage, type CommitActions, type FileCommands, type RefActions } from "./actions"
+import { commitMessage, rootAt, type CommitActions, type FileCommands, type RefActions } from "./actions"
 import { commitCount, isMerged, labelTitle, refLabels, relativeTime, requestName, requestTitle, type Label, type Ref, type RefStates } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphRequest } from "./requests"
@@ -167,24 +169,26 @@ const refKey = (ref: Ref) => `${ref.kind}:${ref.name}`
 function LabelItems({ label: { ref, twin }, actions, heading }: { label: Label; actions: CommitActions; heading?: boolean }) {
   return <>
     {(heading || twin) && <DropdownMenuLabel className="truncate">{ref.name}</DropdownMenuLabel>}
-    <RefItems reference={ref} actions={actions.ref(ref)} />
+    <RefItems reference={ref} actions={actions.ref(ref)} worktree={actions.worktree} />
     {twin && <>
       <DropdownMenuSeparator />
       <DropdownMenuLabel className="truncate">{twin.name}</DropdownMenuLabel>
-      <RefItems reference={twin} actions={actions.ref(twin)} />
+      <RefItems reference={twin} actions={actions.ref(twin)} worktree={actions.worktree} />
     </>}
   </>
 }
 
 const DELETE_LABEL = { head: "Delete Branch…", branch: "Delete Branch…", remote: "Delete Remote Branch…", tag: "Delete Tag…" }
 
-function RefItems({ reference, actions }: { reference: Ref; actions: RefActions }) {
+function RefItems({ reference, actions, worktree }: { reference: Ref; actions: RefActions; worktree: WorktreeRef }) {
   const { checkout, remove, fetch } = actions
   return <>
     <DropdownMenuItem onSelect={actions.copyName}><CopyIcon />Copy Name</DropdownMenuItem>
     <DropdownMenuItem disabled={!checkout} onSelect={() => checkout?.()}><GitBranchIcon />{reference.kind === "tag" ? "Checkout (Detached)…" : "Checkout"}</DropdownMenuItem>
     <DropdownMenuItem onSelect={actions.branchFrom}><GitBranchPlusIcon />Create Branch From…</DropdownMenuItem>
     {fetch && <DropdownMenuItem onSelect={fetch.run}><CloudDownloadIcon />Fetch {fetch.remote}</DropdownMenuItem>}
+    <DropdownMenuSeparator />
+    <CompareItems target={rootAt(worktree, reference.name)} kind="dropdown" labels={COMPARE_TITLES} />
     <DropdownMenuSeparator />
     <DropdownMenuItem variant="destructive" disabled={!remove} onSelect={() => remove?.()}><Trash2Icon />{DELETE_LABEL[reference.kind]}</DropdownMenuItem>
   </>
@@ -287,6 +291,8 @@ export function CommitMenuItems({ id, actions }: { id: string; actions: CommitAc
     <ContextMenuItem onSelect={actions.branch}><GitBranchPlusIcon />Create Branch…</ContextMenuItem>
     <ContextMenuItem onSelect={actions.tag}><TagIcon />Create Tag…</ContextMenuItem>
     <ContextMenuItem onSelect={actions.cherryPick}><CherryIcon />Cherry Pick…</ContextMenuItem>
+    <ContextMenuSeparator />
+    <CompareItems target={rootAt(actions.worktree, id, id.slice(0, SHORT_HASH))} kind="context" labels={COMPARE_TITLES} />
   </>
 }
 
@@ -331,6 +337,10 @@ export function CommitFileMenu({ file, commands, children }: { file: { path: str
     <ContextMenuItem disabled={file.status === "D"} onSelect={() => commands.openAt(file.path)}><FileClockIcon />Open File at {commands.revision.slice(0, SHORT_HASH)}</ContextMenuItem>
     <ContextMenuSeparator />
     <ContextMenuItem onSelect={() => copy(file.path, "Path")}><CopyIcon />Copy Path</ContextMenuItem>
+    {file.status !== "D" && <>
+      <ContextMenuSeparator />
+      <CompareItems target={commands.compareAt(file.path)} kind="context" labels={COMPARE_TITLES} />
+    </>}
   </ContextMenuContent>}>{children}</LazyContextMenu>
 }
 

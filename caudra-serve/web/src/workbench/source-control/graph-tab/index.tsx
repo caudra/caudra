@@ -172,7 +172,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} keys={keys} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={rows.select} activate={rows.activate} search={search} matches={matchSet}
-          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} more={graph.more} ref={scroller}
+          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { worktree: worktreeRef, view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} more={graph.more} ref={scroller}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>

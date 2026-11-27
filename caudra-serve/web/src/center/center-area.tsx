@@ -27,6 +27,7 @@ const FileTab = lazy(() => import("#web/workbench/file-tab"))
 const UntitledTab = lazy(() => import("#web/workbench/untitled-tab"))
 const LanguagePicker = lazy(() => import("#web/workbench/language-picker"))
 const SaveAsDialog = lazy(() => import("#web/workbench/save-as-dialog"))
+const CompareRevisionPicker = lazy(() => import("#web/workbench/compare-revision-picker"))
 const DiffTab = lazy(() => import("#web/workbench/diff-tab"))
 const GraphTab = lazy(() => import("#web/workbench/source-control/graph-tab"))
 const BoardTab = lazy(() => import("#web/board/board-tab"))
@@ -278,6 +279,7 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
   const error = useApp((state) => state.terminalError)
   const choosingLanguage = useApp((state) => state.choosingLanguage)
   const savingAs = useApp((state) => state.savingAs)
+  const comparingRevision = useApp((state) => state.comparingRevision)
   const refreshTerminals = useApp((state) => state.refreshTerminals)
   const serving = useApp((state) =>
     linkedMachines(state)
@@ -320,6 +322,11 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
       {savingAs !== null && (
         <Suspense fallback={null}>
           <SaveAsDialog key={savingAs.id} saving={savingAs} />
+        </Suspense>
+      )}
+      {comparingRevision !== null && (
+        <Suspense fallback={null}>
+          <CompareRevisionPicker target={comparingRevision} />
         </Suspense>
       )}
     </CenterContext.Provider>
