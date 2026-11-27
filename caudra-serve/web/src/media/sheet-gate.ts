@@ -1,4 +1,4 @@
-import type { Area, CfRuleInput, ClipboardCell, Model } from "@ironcalc/wasm"
+import type { Area, CfRuleInput, ClipboardCell, Link, Model } from "@ironcalc/wasm"
 
 import { tooDeep } from "@/sheet/depth"
 
@@ -9,13 +9,75 @@ export interface Refusal {
 }
 
 const FORMULA_START = "="
+/** The signs IronCalc reads a formula from too, when what follows is no number (model.rs:499-511). */
+const SIGNS = ["+", "-"]
+/** A number as IronCalc reads one after a sign (cast.rs:61-79), which leaves the text a value. */
+const NUMBER = /^\s*\d*\.?\d+(?:[eE][+-]?\d+)?\s*$/
 /** What IronCalc's dialogs read before a message they show under the formula. */
 const FORMULA_ERROR = "Formula: "
-const CSV_FIELDS = /\r?\n|\t/
+/** How IronCalc's clipboard reads CSV text (user_model/clipboard.rs:687-702): the csv crate's
+ * defaults with tabs between fields. */
+const FIELD_SEPARATOR = "\t"
+const QUOTE = '"'
+const RECORD_ENDS = new Set(["\r", "\n"])
+/** The columns a sheet can hold, each looked through for formulas when a defined name changes. */
+const LAST_COLUMN = 16_384
+/** The longest part of another formula a refused name edit names. */
+const SHOWN_CALLER = 60
+const ELLIPSIS = "…"
+
+type Definition = readonly [string, string]
+/** A defined name's place: its name in capitals and the sheet it belongs to, null for the workbook. */
+type Slot = readonly [string, number | null]
+
+/** Whether IronCalc reads `text`, typed into a cell, as a formula (model.rs:499-511): after `=`,
+ * or after a sign when the rest is no plain number. A number with a currency, a percent or a date
+ * after a sign counts as a formula here, which only checks more. */
+function isFormula(text: string): boolean {
+  if (text.startsWith(FORMULA_START)) return text.length > FORMULA_START.length
+  const sign = SIGNS.find((candidate) => text.startsWith(candidate))
+  if (sign === undefined) return false
+  const rest = text.slice(sign.length)
+  return rest.length > 0 && !NUMBER.test(rest)
+}
 
 /** The text `cells` hold that IronCalc reads as formulas. */
 function formulas(cells: Iterable<string>): string[] {
-  return [...cells].filter((text) => text.startsWith(FORMULA_START))
+  return [...cells].filter(isFormula)
+}
+
+/** The fields of `csv` as the csv crate reads them for IronCalc: a field opening with `"` runs to
+ * the next lone `"`, holding tabs and line ends, with `""` read as `"`; records end at `\r`, `\n`
+ * or both. Records whose field count differs from the first, which IronCalc skips, are read too. */
+export function csvFields(csv: string): string[] {
+  const fields: string[] = []
+  let field = ""
+  let quoted = false
+  let fresh = true
+  for (let at = 0; at < csv.length; at++) {
+    const char = csv[at]
+    if (quoted) {
+      if (char !== QUOTE) field += char
+      else if (csv[at + 1] === QUOTE) {
+        field += QUOTE
+        at++
+      } else quoted = false
+      continue
+    }
+    if (char === QUOTE && fresh) {
+      quoted = true
+      fresh = false
+    } else if (char === FIELD_SEPARATOR || RECORD_ENDS.has(char)) {
+      fields.push(field)
+      field = ""
+      fresh = true
+    } else {
+      field += char
+      fresh = false
+    }
+  }
+  fields.push(field)
+  return fields
 }
 
 /** Every text a value holds, at any depth: a conditional format's formulas among them. */
@@ -26,14 +88,56 @@ function texts(value: unknown): string[] {
   return []
 }
 
+/** Every formula `model` holds in a cell or a conditional format, on every sheet. */
+function workbookFormulas(model: Model): string[] {
+  const found: string[] = []
+  model.getWorksheetsProperties().forEach((_sheet, index) => {
+    for (let column = 1; column <= LAST_COLUMN; column++)
+      for (const row of model.getRowsWithData(index, column)) {
+        const content = model.getCellContent(index, row, column)
+        if (isFormula(content)) found.push(content)
+      }
+    found.push(...texts(model.getConditionalFormattingList(index)))
+  })
+  return found
+}
+
+/** The names among `definitions` whose formulas reach `edited`, itself among them, by a spelling
+ * in any case anywhere in their text, so a formula that names none of them is no different after
+ * the edit. */
+function reaching(edited: string, definitions: readonly Definition[]): string[] {
+  const reached = new Set([edited.toUpperCase()])
+  let grown = true
+  while (grown) {
+    grown = false
+    for (const [name, formula] of definitions) {
+      const upper = name.toUpperCase()
+      if (reached.has(upper) || ![...reached].some((target) => formula.toUpperCase().includes(target))) continue
+      reached.add(upper)
+      grown = true
+    }
+  }
+  return [...reached]
+}
+
+/** Why a change to a defined name is refused, when `caller`, a formula that reaches the name, can't
+ * run with it. */
+export const callerRefused = (caller: string, reason: string) =>
+  `with this change, ${caller.length > SHOWN_CALLER ? `${caller.slice(0, SHOWN_CALLER)}${ELLIPSIS}` : caller} can't run in the browser, because ${reason}`
+
 /** `model` with each call that hands it formula text refused, before IronCalc parses the text,
  * while the text nests deeper than the browser's engine takes or can recurse: the call throws
  * and `refused` hears what and why. A defined name's dialog shows why under its formula instead,
- * and a completion only fails. Every other call goes to `model` unchanged. Renaming a sheet and
- * autofill hand it no new formula, so they keep each formula's depth. */
+ * and a completion only fails. A change to a defined name is checked against every formula that
+ * can reach it, in cells, names and conditional formats. Every other call goes to `model`
+ * unchanged. Renaming a sheet and autofill hand it no new formula, so they keep each formula's
+ * depth. */
 export function gated(model: Model, refused: (refusal: Refusal) => void): Model {
-  const names = (replaced?: string, added?: readonly [string, string]) => {
-    const kept = model.getDefinedNameList().filter(({ name }) => name !== replaced)
+  /** The defined names, less the one at `replaced` and with `added`. */
+  const names = (replaced?: Slot, added?: Definition): Definition[] => {
+    const kept = model
+      .getDefinedNameList()
+      .filter(({ name, scope }) => replaced === undefined || name.toUpperCase() !== replaced[0] || (scope ?? null) !== replaced[1])
     return [...kept.map(({ name, formula }) => [name, formula] as const), ...(added ? [added] : [])]
   }
   /** Throws for the first of `candidates` past what the engine takes, heard by `refused` unless
@@ -46,17 +150,34 @@ export function gated(model: Model, refused: (refusal: Refusal) => void): Model 
       throw new Error(`${FORMULA_ERROR}${reason}`)
     }
   }
+  /** Throws when the name at `slot`, defined as `added` in its place or left out, or a formula
+   * that reaches either name, is past what the engine takes with the change. */
+  const checkName = (slot: Slot, added?: Definition) => {
+    const within = names(slot, added)
+    if (added !== undefined) check([added[1]], within, true)
+    const targets = [...new Set([...reaching(slot[0], within), ...(added ? reaching(added[0], within) : [])])]
+    const callers = [...workbookFormulas(model), ...within.map(([, formula]) => formula)].filter((text) =>
+      targets.some((target) => text.toUpperCase().includes(target)),
+    )
+    for (const caller of callers) {
+      const reason = tooDeep(caller, within)
+      if (reason !== null) throw new Error(`${FORMULA_ERROR}${callerRefused(caller, reason)}`)
+    }
+  }
+  const slot = (name: string, scope: number | null | undefined): Slot => [name.toUpperCase(), scope ?? null]
   const checks: Partial<Record<keyof Model, (...args: never[]) => void>> = {
     setUserInput: (_sheet: number, _row: number, _column: number, input: string) => check(formulas([input])),
     setUserArrayFormula: (_sheet: number, _row: number, _column: number, _width: number, _height: number, formula: string) => check([formula]),
+    setCellLink: (_sheet: number, _row: number, _column: number, _link: Link, label?: string | null) => check(formulas(label ? [label] : [])),
     getFormulaCompletion: (_sheet: number, _row: number, _column: number, formula: string) => check([formula], names(), true),
     pasteFromClipboard: (_sheet: number, _range: unknown, clipboard: Map<number, Map<number, ClipboardCell>>) =>
       check(formulas([...clipboard.values()].flatMap((row) => [...row.values()].map((cell) => cell.text)))),
-    pasteCsvText: (_area: Area, csv: string) => check(formulas(csv.split(CSV_FIELDS))),
-    isValidDefinedName: (name: string, _scope: number | null | undefined, formula: string) => check([formula], names(name, [name, formula]), true),
-    newDefinedName: (name: string, _scope: number | null | undefined, formula: string) => check([formula], names(undefined, [name, formula]), true),
-    updateDefinedName: (name: string, _scope: number | null | undefined, renamed: string, _renamedScope: number | null | undefined, formula: string) =>
-      check([formula], names(name, [renamed, formula]), true),
+    pasteCsvText: (_area: Area, csv: string) => check(formulas(csvFields(csv))),
+    isValidDefinedName: (name: string, scope: number | null | undefined, formula: string) => check([formula], names(slot(name, scope), [name, formula]), true),
+    newDefinedName: (name: string, scope: number | null | undefined, formula: string) => checkName(slot(name, scope), [name, formula]),
+    updateDefinedName: (name: string, scope: number | null | undefined, renamed: string, _renamedScope: number | null | undefined, formula: string) =>
+      checkName(slot(name, scope), [renamed, formula]),
+    deleteDefinedName: (name: string, scope: number | null | undefined) => checkName(slot(name, scope)),
     addConditionalFormatting: (_sheet: number, _range: string, rule: CfRuleInput) => check(texts(rule)),
     updateConditionalFormatting: (_sheet: number, _index: number, _range: string, rule: CfRuleInput) => check(texts(rule)),
   }
