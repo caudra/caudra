@@ -2,7 +2,7 @@ import { useState } from "react"
 import { cn } from "cn"
 import {
   ArchiveIcon, ArchiveRestoreIcon, ArrowDownIcon, ArrowDownUpIcon, ArrowUpIcon, CheckIcon, ChevronDownIcon, CloudDownloadIcon, CloudUploadIcon,
-  GitGraphIcon, KanbanIcon, MoreHorizontalIcon, RefreshCwIcon, Trash2Icon, TriangleAlertIcon, type LucideIcon,
+  GitCompareArrowsIcon, GitGraphIcon, KanbanIcon, MoreHorizontalIcon, RefreshCwIcon, Trash2Icon, TriangleAlertIcon, type LucideIcon,
 } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
@@ -21,6 +21,7 @@ import { SYNC_BLOCKED, syncLabel, type Sync } from "./model"
 import { useStashes, type GitRunner, type RemoteActions } from "./use-git"
 
 export const SYNC = "Sync"
+export const COMPARE_BRANCHES = "Compare Branches…"
 
 type RemoteProps = { git: GitRunner; sync: Sync; actions: RemoteActions; remotes: readonly string[]; confirm: (dialog: ActionDialog) => void }
 
@@ -117,14 +118,16 @@ type MoreMenuProps = {
   confirm: (dialog: ActionDialog) => void
   openGraph: () => void
   openBoard: () => void
+  /** Opens Compare Branches, null until the refs are read. */
+  compareBranches: (() => void) | null
   /** What connected services offer here, such as finding an issue or publishing the repository. */
   services: MenuCommand[]
 }
 
 export type MenuCommand = { label: string; icon: LucideIcon; title?: string; onSelect: () => void }
 
-/** Pull, push, fetch and stash commands, the graph tab, how the changes show, and the services' commands. */
-export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, confirm, openGraph, openBoard, services }: MoreMenuProps) {
+/** Pull, push, fetch and stash commands, the graph tab, Compare Branches, how the changes show, and the services' commands. */
+export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, confirm, openGraph, openBoard, compareBranches, services }: MoreMenuProps) {
   const [open, setOpen] = useState(false)
   const stashes = useStashes(client, open, git.generation)
   const idle = !git.running
@@ -167,6 +170,7 @@ export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, c
       </DropdownMenuSub>
       <DropdownMenuSeparator />
       <DropdownMenuItem onSelect={openGraph}><GitGraphIcon />Open Graph</DropdownMenuItem>
+      <DropdownMenuItem disabled={!compareBranches} onSelect={() => compareBranches?.()}><GitCompareArrowsIcon />{COMPARE_BRANCHES}</DropdownMenuItem>
       <DropdownMenuItem onSelect={openBoard}><KanbanIcon />Open Board</DropdownMenuItem>
       <DropdownMenuItem onSelect={() => setTree(!tree)}><ViewIcon tree={tree} />{viewLabel(tree)}</DropdownMenuItem>
       {services.length > 0 && <DropdownMenuSeparator />}

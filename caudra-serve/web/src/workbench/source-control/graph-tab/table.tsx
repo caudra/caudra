@@ -10,7 +10,7 @@ import { onMiddleClick, openIntent, type OpenIntent } from "../../open"
 import type { CommitActions } from "../graph/actions"
 import { refLabels, relativeTime, type RefStates } from "../graph/format"
 import { paint, ROW_HEIGHT, type RowGraph } from "../graph/lanes"
-import { CommitMenuItems, Lanes, RefBadges, RequestPills, SELECTED, Summary } from "../graph/row"
+import { CommitMenuItems, Lanes, RangeMenu, RefBadges, RequestPills, SELECTED, Summary } from "../graph/row"
 import { OriginChip } from "#web/sessions/origin-chip"
 import { markRoom, SessionMarks } from "../graph/session-marks"
 import { commitSessions } from "../graph/sessions"
@@ -46,6 +46,8 @@ type CommitTableProps = {
   matches: ReadonlySet<number>
   markerLabel: (item: GraphItem) => string
   actions: (commit: GraphCommit) => CommitActions
+  /** What opens the incoming or outgoing changes in a compare tab, null for a commit. */
+  compareRange: (item: GraphItem) => (() => void) | null
   states: RefStates
   /** Asks for more items, once the rows in sight near the last. */
   more: () => void
@@ -59,7 +61,7 @@ type CommitTableProps = {
 
 /** The commits as rows of columns, one selected, which the arrow keys move. */
 export function CommitTable(props: CommitTableProps) {
-  const { label, items, keys, graphs, graphWidth, columns, setColumns, selected, select, activate, search, matches, markerLabel, actions, states, more, ref, rowId, status, footer } = props
+  const { label, items, keys, graphs, graphWidth, columns, setColumns, selected, select, activate, search, matches, markerLabel, actions, compareRange, states, more, ref, rowId, status, footer } = props
   const [focused, setFocused] = useState(false)
   const [tableWidth, setTableWidth] = useState(0)
   const table = useRef<HTMLDivElement>(null)
@@ -121,7 +123,7 @@ export function CommitTable(props: CommitTableProps) {
           const item = items[virtual.index]
           if (!item) return null
           return <CommitTableRow key={virtual.key} index={virtual.index} item={item} graph={graphs[virtual.index]!} top={virtual.start} template={template} visible={visible} focused={focused && selected === virtual.index}
-            current={selected === virtual.index} select={select} activate={activate} search={matches.has(virtual.index) ? search : null} markerLabel={markerLabel} actions={actions} states={states} rowId={rowId} />
+            current={selected === virtual.index} select={select} activate={activate} search={matches.has(virtual.index) ? search : null} markerLabel={markerLabel} actions={actions} compareRange={compareRange} states={states} rowId={rowId} />
         })}
       </div>
       {footer && <div role="row"><div role="gridcell">{footer}</div></div>}
@@ -150,7 +152,7 @@ function HeaderCell({ id, side, resize }: { id: ColumnId; side: "left" | "right"
   </div>
 }
 
-type RowProps = Pick<CommitTableProps, "select" | "activate" | "markerLabel" | "actions" | "states" | "rowId"> & {
+type RowProps = Pick<CommitTableProps, "select" | "activate" | "markerLabel" | "actions" | "compareRange" | "states" | "rowId"> & {
   index: number
   item: GraphItem
   graph: RowGraph
@@ -164,7 +166,7 @@ type RowProps = Pick<CommitTableProps, "select" | "activate" | "markerLabel" | "
   search: Search | null
 }
 
-const CommitTableRow = memo(function CommitTableRow({ index, item, graph, top, template, visible, focused, current, select, activate, search, markerLabel, actions, states, rowId }: RowProps) {
+const CommitTableRow = memo(function CommitTableRow({ index, item, graph, top, template, visible, focused, current, select, activate, search, markerLabel, actions, compareRange, states, rowId }: RowProps) {
   const { commit, row } = item
   const labels = commit ? refLabels(commit.refs, states, states.requests.merged.get(commit.id)) : []
   const requests = commit ? states.requests.open.get(commit.id) : undefined
@@ -188,6 +190,9 @@ const CommitTableRow = memo(function CommitTableRow({ index, item, graph, top, t
     onClick={() => select(index)} onDoubleClick={event => activate(index, openIntent(event, false))} onAuxClick={onMiddleClick(intent => activate(index, intent))}>
     {visible.map(cell)}
   </div>
-  if (!commit) return line
+  if (!commit) {
+    const compare = compareRange(item)
+    return compare ? <RangeMenu compare={compare}>{line}</RangeMenu> : line
+  }
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><CommitMenuItems id={commit.id} actions={actions(commit)} /></ContextMenuContent>}>{line}</LazyContextMenu>
 })

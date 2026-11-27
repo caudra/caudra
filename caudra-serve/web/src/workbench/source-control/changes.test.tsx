@@ -3,12 +3,14 @@ import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
+import { HEAD } from "@/workbench/compare"
 import type { CommitRequest, GitOperation, GitRefs, GitStatus } from "@/workbench/schema"
 import { CHANGES_VIEW } from "./file-view"
 import { SPLIT_LAYOUT } from "."
 import { NESTED_REPOSITORY } from "./change-list"
 import { abortLabel } from "./operation-bar"
 import { mountSourceControl, unmountAll } from "./testing"
+import { COMPARE_BRANCHES } from "./toolbar"
 
 const STATUS: GitStatus = {
   branch: "main",
@@ -37,9 +39,9 @@ beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", {
 afterEach(() => { unmountAll(); localStorage.clear() })
 afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
-async function mount(status: GitStatus) {
+async function mount(status: GitStatus, refs = REFS) {
   const client = {
-    refs: async () => REFS,
+    refs: async () => refs,
     graph: () => new Promise(() => undefined),
     stashes: async () => ({ stashes: [] }),
     stage: mock(async (_paths: string[]) => undefined),
@@ -225,6 +227,22 @@ test("the commit menu offers tracked and amend commits, each off for its own rea
   await act(async () => items.find(item => item.textContent === "Commit Tracked (Amend)")!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })))
 
   expect(client.commit).toHaveBeenCalledWith({ message: "", amend: true, all: true })
+})
+
+const UPSTREAM = { name: "origin/main", tip: "c1", ahead: 0, behind: 0, merge_base: "c1" }
+const ON_BRANCH: GitRefs = { ...REFS, branches: [...REFS.branches, { name: BRANCH, target: "c2" }], current: BRANCH }
+
+test.each<[string, GitRefs, string, string]>([
+  ["the branch's upstream", { ...REFS, upstream: UPSTREAM }, UPSTREAM.name, "main"],
+  ["the default branch", { ...ON_BRANCH, branch_states: { default: { name: UPSTREAM.name, target: "c1" }, branches: [] } }, UPSTREAM.name, BRANCH],
+  ["another branch", ON_BRANCH, "main", BRANCH],
+  ["another branch with HEAD detached", { ...REFS, current: null }, "main", HEAD],
+])("Compare Branches compares the checked-out branch with %s", async (_, refs, base, head) => {
+  const { store } = await mount(STATUS, refs)
+  await act(async () => button("More Actions…")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
+  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === COMPARE_BRANCHES)!.click())
+
+  expect(Object.values(store.getState().center.tabs).find(tab => tab.kind === "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: base }, head: { rev: head } })
 })
 
 test("Create new branch from… picks a tag, then names the branch", async () => {

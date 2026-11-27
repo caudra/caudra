@@ -9,7 +9,7 @@ import { Button } from "#web/components/ui/button"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import { MERGE_CONFLICTS, WorkbenchError } from "@/workbench/client"
-import { compareLabel, comparesHistory, sideName } from "@/workbench/compare"
+import { choosesDirect, compareLabel, comparesHistory, sideName } from "@/workbench/compare"
 import { SHORT_HASH } from "@/workbench/model"
 import type { Comparison, DiffQuery, Mergeability, MergeStrategy, ResolvedSide } from "@/workbench/schema"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
@@ -27,6 +27,7 @@ import { Action, GitOutputPanel } from "../parts"
 import { useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { CommitToCheck, MergeBanner } from "./banner"
+import { CreateRequestAction } from "./create-request"
 import { MergeActions, mergeDialog, mergePlan, type MergeInto } from "./merge"
 import { useComparison } from "./use-compare"
 
@@ -80,7 +81,8 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
   const history = comparesHistory(tab)
-  const direct = history && !!tab.direct
+  const choosing = choosesDirect(tab)
+  const direct = choosing && !!tab.direct
   const working = tab.base.rev === undefined || tab.head.rev === undefined
   const [refreshed, setRefreshed] = useState(0)
   const reread = `${workbench.batch.moved}:${git.generation}:${refreshed}:${working ? workbench.batch.sequence : 0}`
@@ -145,12 +147,13 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
       <ArrowLeftIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
       <SidePicker role="head" side={tab.head} resolved={comparison?.head} open={() => setPicking("head")} />
       <Action label={SWAP} onClick={() => update(tab.head, tab.base, !!tab.direct)}><ArrowLeftRightIcon /></Action>
-      {history && <div role="group" aria-label="Compare from" className="flex items-center rounded-sm border">
+      {choosing && <div role="group" aria-label="Compare from" className="flex items-center rounded-sm border">
         {FROM.map(option => <button key={option.label} aria-pressed={direct === option.direct}
           className="px-2 py-0.5 text-xs aria-pressed:bg-accent aria-pressed:font-medium pointer-coarse:min-h-11" onClick={() => update(tab.base, tab.head, option.direct)}>{option.label}</button>)}
       </div>}
       {apart && <span className="px-1 text-xs text-muted-foreground">{apart}</span>}
       <span className="flex-1" />
+      {history && refs && comparison?.base && comparison.head && <CreateRequestAction hosted={hosted} git={git} refs={refs} base={comparison.base} head={comparison.head} />}
       <Action label={REFRESH} onClick={() => setRefreshed(count => count + 1)}><RefreshCwIcon /></Action>
     </div>
     {loaded.kind === "error" && <p role="alert" className="wb-error">{loaded.error}</p>}

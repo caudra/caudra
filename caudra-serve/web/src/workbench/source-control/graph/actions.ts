@@ -1,5 +1,5 @@
-import type { WorktreeRef } from "@/center/model"
-import type { CompareItem } from "@/workbench/compare"
+import type { CompareSide, WorktreeRef } from "@/center/model"
+import { HEAD, type CompareItem } from "@/workbench/compare"
 import { copy } from "#web/lib/clipboard"
 import { WorkbenchError } from "@/workbench/client"
 import type { ActionDialog } from "../../dialogs"
@@ -18,6 +18,8 @@ export type CommitActions = {
   client: Client
   /** Where Select for Compare finds the commit and its refs. */
   worktree: WorktreeRef
+  /** The checked-out branch, which a ref compares with, else null on a detached `HEAD`. */
+  current: string | null
   /** Opens the commit in a tab of its own, kept unless the intent says otherwise. */
   view: (intent?: OpenIntent) => void
   copyId: () => void
@@ -63,6 +65,15 @@ export function changesetOf({ commit, row }: GraphItem, { head, upstream }: Pick
   const base = upstream?.merge_base
   const revision = row.kind === "incoming" ? upstream?.tip : row.kind === "outgoing" ? head : null
   return base && revision ? { key: `${base}..${revision}`, revision, base } : null
+}
+
+/** The incoming or outgoing changes as a compare tab shows them: what
+ * `upstream` has that the checked-out branch lacks, or the reverse. Null for
+ * a commit, or with no upstream. */
+export function rangeComparison({ commit, row }: GraphItem, upstream: string | undefined, current: string | null): { base: CompareSide; head: CompareSide } | null {
+  if (commit || upstream === undefined || (row.kind !== "incoming" && row.kind !== "outgoing")) return null
+  const branch = { rev: current ?? HEAD }
+  return row.kind === "incoming" ? { base: branch, head: { rev: upstream } } : { base: { rev: upstream }, head: branch }
 }
 
 export function changesetFiles(client: Client, { revision, base }: Changeset): Promise<RangeFiles> {
@@ -115,6 +126,7 @@ export function commitActions(commit: GraphCommit, client: Client, git: GitRunne
   return {
     ...open,
     client,
+    current: context.states.current,
     copyId: () => copy(commit.id, "Commit ID"),
     copyMessage: () => copy(commitMessage(commit), "Message", true),
     checkout,

@@ -18,7 +18,7 @@ import { Action, Section } from "../parts"
 import { SyncMenu } from "../toolbar"
 import { remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
-import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
+import { changesetFiles, changesetOf, commitActions, fileCommands, rangeComparison, type Changeset } from "./actions"
 import { refStates } from "./format"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
 import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, Lanes, ShallowNotice, shownNote, type LaneLines } from "./row"
@@ -143,6 +143,10 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
     showInGraph: () => openInTab.graph(worktreeRefOf(worktree), commit.id),
   }, { remotes: refs?.remote_names ?? [], states })
   const markerLabel = (item: GraphItem) => item.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
+  const compareRange = (item: GraphItem) => {
+    const sides = rangeComparison(item, graph.upstream?.name, states.current)
+    return sides && (() => openInTab.compare(worktreeRefOf(worktree), sides.base, sides.head))
+  }
 
   return <Section title="Graph" open={open} toggle={toggle} className={className} actions={<>
     <Action label="Open Graph" onClick={() => openInTab.graph(worktreeRefOf(worktree))}><GitGraphIcon /></Action>
@@ -163,7 +167,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
               expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} current={line.item.commit?.id === current} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
               card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cards.cardFor(line.item.commit.id) : undefined}
               detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
-              actions={line.item.commit ? lineActions(line.item.commit) : undefined} states={states}
+              actions={line.item.commit ? lineActions(line.item.commit) : undefined} states={states} compare={compareRange(line.item)}
               cards={line.item.commit && <CommitCardLine client={client} tree={worktree} commit={line.item.commit.id} />} />
               : line.kind === "change" ? line.row.kind === "file"
                 ? <CommitFileRow row={line.row} lanes={line.lanes} tree={tree} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.changeset, present)} />

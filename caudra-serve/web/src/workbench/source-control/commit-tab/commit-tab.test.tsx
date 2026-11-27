@@ -18,7 +18,7 @@ import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as 
 import { COMPARE_TITLES } from "../../compare-selection"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "@/workbench/schema"
-import { REFS_NOUN, SHOWN_ONLY, shownNote } from "../graph/row"
+import { COMPARE_WITH_WORKING_TREE, REFS_NOUN, SHOWN_ONLY, shownNote } from "../graph/row"
 import { ACTIVE_SESSIONS, COMMIT_ACTIONS, NOT_CLONED } from "../commit-facts"
 import CommitTab from "."
 import { Listings } from "../../listings"
@@ -216,6 +216,14 @@ test("a parent opens in a commit tab of its own", async () => {
 
   const parent = { kind: "commit" as const, ...WORKTREE, id: PARENT }
   expect(store.getState().center.tabs[tabId(parent)]).toEqual(parent)
+})
+
+test("Compare with Working Tree compares what changed since the commit, directly", async () => {
+  const { store } = await mount()
+  await act(async () => button(header(), COMPARE_WITH_WORKING_TREE).click())
+
+  const compared = { kind: "compare" as const, ...WORKTREE, base: { rev: ID }, head: {}, direct: true as const }
+  expect(store.getState().center.tabs[tabId(compared)]).toEqual(compared)
 })
 
 test("a parent past a shallow clone's edge is no link and says so", async () => {

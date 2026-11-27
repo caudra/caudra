@@ -8,7 +8,7 @@ import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "#web/integrations/t
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { AppStore } from "@/store"
 import { WorkbenchError } from "@/workbench/client"
-import { SELECT_A_FOLDER } from "@/workbench/compare"
+import { HEAD, SELECT_A_FOLDER } from "@/workbench/compare"
 import { COMPARE_TITLES } from "../../compare-selection"
 import type { CommitDetail, FetchRequest, GitGraph, GitRefs, GitStatus, GraphQuery, Tree } from "@/workbench/schema"
 import { GRAPH_VIEW } from "../file-view"
@@ -17,7 +17,7 @@ import { SYNC } from "../toolbar"
 import { FETCH_MORE_COMMITS } from "../use-git"
 import { AUTO_SOURCE, GRAPH_SOURCE_KEY } from "./graph-source"
 import { originTarget } from "./origin"
-import { REFS_NOUN } from "./row"
+import { COMPARE_WITH, COMPARE_WITH_CURRENT, COMPARE_WITH_HEAD, COMPARE_WITH_WORKING_TREE, OPEN_COMPARISON, REFS_NOUN } from "./row"
 import { BRANCH_FILTER, NO_BRANCH_MATCHES } from "./source-menu"
 import { MAX_SEEK_PAGES, PAGE } from "./use-graph"
 
@@ -350,6 +350,45 @@ test("a ref selected for compare opens a compare tab with another ref compared",
   await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
 
   expect(shownTab(store, "compare")).toMatchObject({ base: { rev: FEATURE }, head: { rev: "main" } })
+})
+
+const openRefMenu = (name: string, label: string) => act(async () => { row(name).querySelector(label)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+
+test("a ref compares with the checked-out branch, which itself cannot, and Compare with asks for the base", async () => {
+  const { store } = await mount()
+  await openRefMenu(FEATURE_WORK, FEATURE_LABEL)
+  await act(async () => menuItem(COMPARE_WITH_CURRENT).click())
+  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: "main" }, head: { rev: FEATURE } })
+
+  await openRefMenu(FEATURE_WORK, FEATURE_LABEL)
+  await act(async () => menuItem(COMPARE_WITH).click())
+  expect(store.getState().comparingRevision).toEqual({ worktree: WORKTREE, rev: FEATURE, revLabel: FEATURE, path: "", kind: "folder" })
+
+  await openRefMenu(MERGE, MAIN_LABEL)
+  await act(async () => menuItem("main").click())
+  expect(menuItem(COMPARE_WITH_CURRENT).hasAttribute("data-disabled")).toBe(true)
+})
+
+test.each<[string, object]>([
+  [COMPARE_WITH_HEAD, { rev: HEAD }],
+  [COMPARE_WITH_WORKING_TREE, {}],
+])("%s on a commit compares what changed since it, directly", async (label, head) => {
+  const { store } = await mount()
+  await rightClick(row(FEATURE_WORK))
+  await act(async () => menuItem(label).click())
+
+  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: "f1" }, head, direct: true })
+})
+
+test.each<[string, object, object]>([
+  ["Outgoing Changes", { rev: UPSTREAM.name }, { rev: "main" }],
+  ["Incoming Changes (origin/main)", { rev: "main" }, { rev: UPSTREAM.name }],
+])("Open Comparison on %s compares the branch and its upstream", async (name, base, head) => {
+  const { store } = await mount()
+  await rightClick(row(name))
+  await act(async () => menuItem(OPEN_COMPARISON).click())
+
+  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base, head })
 })
 
 const dialogButton = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(element => element.textContent === label)!

@@ -34,7 +34,6 @@ import {
   pinnedCount,
   tabId,
   worktreeKey,
-  worktreeRef,
   type CenterTab,
   type CloseScope,
   type DiffTarget,
@@ -62,9 +61,8 @@ import { MINIMAP } from "#web/workbench/minimap-button"
 import { useMinimap } from "#web/workbench/minimap-setting"
 import { useIntelPreferences } from "@/intel/settings"
 import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "#web/workbench/open"
-import { compareTitle, type CompareItem } from "@/workbench/compare"
+import { compareTitle, tabCompareItem } from "@/workbench/compare"
 import { CompareItems } from "#web/workbench/compare-selection"
-import { SHORT_HASH } from "@/workbench/model"
 import type { GitStatus } from "@/workbench/schema"
 import { findWorktree, keyOf, useWorktree } from "#web/workbench/use-worktree"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
@@ -392,15 +390,9 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
         </Item>
       )}
       <Separator />
-      <CompareItems target={compareTargetOf(tab)} kind={kind} revision />
+      <CompareItems target={tabCompareItem(tab)} kind={kind} revision />
     </>
   )
-}
-
-/** The file a tab shows, as Select for Compare takes it: at the commit a diff's new side reads, else in the working tree. */
-function compareTargetOf(tab: Extract<CenterTab, { kind: "file" | "diff" | "merge" }>): CompareItem {
-  const rev = tab.kind === "diff" && tab.target !== "working" && tab.target !== "staged" ? tab.revision : undefined
-  return { worktree: worktreeRef(tab), path: tab.path, kind: "file", ...rev === undefined ? {} : { rev, revLabel: rev.slice(0, SHORT_HASH) } }
 }
 
 /** The editor settings a file's toolbar once held, which every editor shares. */

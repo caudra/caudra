@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react"
 import { cn } from "cn"
-import { ChevronLeftIcon, ChevronRightIcon, GitGraphIcon } from "lucide-react"
+import { ChevronLeftIcon, ChevronRightIcon, GitCompareArrowsIcon, GitGraphIcon } from "lucide-react"
 
 import { CommitCards } from "#web/board/named-cards"
 import type { TabId, WorktreeTab } from "@/center/model"
@@ -22,7 +22,7 @@ import { useInWorktree } from "../working-tree"
 import { fileCommands } from "../graph/actions"
 import { useGraphSource } from "../graph/graph-source"
 import { paint } from "../graph/lanes"
-import { ChangedCounts, shownNote } from "../graph/row"
+import { ChangedCounts, COMPARE_WITH_WORKING_TREE, shownNote } from "../graph/row"
 import { originTarget } from "../graph/origin"
 import { useBranchSessions } from "../graph/session-marks"
 import { commitSessions, type BranchSession } from "../graph/sessions"
@@ -85,6 +85,7 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
     <div ref={track} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={setScroller} className="min-h-0 flex-1 touch-pan-y touch-pinch-zoom overflow-auto overscroll-contain [overflow-anchor:none]">
         <CommitHeader detail={detail.value} client={client} sessions={commitSessions(detail.value.refs, branchSessions)} newer={newer} older={older} openParent={parent => openInTab.commit(worktreeRef, parent)} showInGraph={() => openInTab.graph(worktreeRef, detail.value.id)}
+          compareWithWorkingTree={() => openInTab.compare(worktreeRef, { rev: detail.value.id }, {}, { direct: true })}
           cards={<CommitCards client={client} tree={worktree} commit={detail.value.id} />} />
         <NearRoot.Provider value={scroller}>
           <PageHeld value={hold}>
@@ -106,7 +107,7 @@ function CommitPeek({ client, id, className }: { client: Client; id: string; cla
   const detail = useCommitDetail(client, id)
   return <div inert aria-hidden data-testid="commit-peek" className={cn("absolute inset-y-0 w-full overflow-hidden bg-background", className)}>
     {detail?.kind !== "ready" ? <p className="wb-empty">Loading commit…</p> : <>
-      <CommitHeader detail={detail.value} client={client} sessions={[]} newer={NOOP} older={NOOP} openParent={NOOP} showInGraph={NOOP} />
+      <CommitHeader detail={detail.value} client={client} sessions={[]} newer={NOOP} older={NOOP} openParent={NOOP} showInGraph={NOOP} compareWithWorkingTree={NOOP} />
       {detail.value.files.map(file => <section key={file.path} className="border-b">
         <FileRow file={file} open full toggle={NOOP} commands={PEEK_COMMANDS} />
         <div style={{ minHeight: placeholderHeight(file) }} />
@@ -124,11 +125,13 @@ type CommitHeaderProps = {
   older?: () => void
   openParent: (id: string) => void
   showInGraph: () => void
+  /** Opens what changed from the commit to the working tree in a compare tab. */
+  compareWithWorkingTree: () => void
   /** The board cards that name the commit, as rows of its details. */
   cards?: ReactNode
 }
 
-function CommitHeader({ detail, client, sessions, newer, older, openParent, showInGraph, cards }: CommitHeaderProps) {
+function CommitHeader({ detail, client, sessions, newer, older, openParent, showInGraph, compareWithWorkingTree, cards }: CommitHeaderProps) {
   return <header aria-label="Commit" className="space-y-3 border-b p-4 text-[13px]">
     <CommitSummary page commit={detail} color={paint("current")} actions={<CommitMenu commit={detail} webUrl={detail.web_url} verb="Open" go={openParent} />} />
     <div className="space-y-3 sm:pl-7">
@@ -144,6 +147,7 @@ function CommitHeader({ detail, client, sessions, newer, older, openParent, show
       </span>
       <ChangedCounts detail={detail} />
       <span className="flex-1" />
+      <Button variant="outline" size="xs" className="pointer-coarse:min-h-11" onClick={compareWithWorkingTree}><GitCompareArrowsIcon />{COMPARE_WITH_WORKING_TREE}</Button>
       <Button variant="outline" size="xs" className="pointer-coarse:min-h-11" onClick={showInGraph}><GitGraphIcon />Show in Graph</Button>
     </div>
   </header>

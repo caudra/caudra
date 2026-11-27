@@ -34,7 +34,7 @@ function mergeable(state: State): state is Mergeable {
 }
 
 /** The branch `side` is, when it is the checked-out one: `current` itself, or `HEAD` while on it. */
-function checkedOut(side: ResolvedSide, current: string | null): string | null {
+export function checkedOut(side: ResolvedSide, current: string | null): string | null {
   return current !== null && (side.kind === "head" || (side.kind === "branch" && side.name === current)) ? current : null
 }
 

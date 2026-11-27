@@ -14,6 +14,7 @@ import { WORKING_TREE } from "@/workbench/compare"
 import { MERGE_CONFLICTS, WorkbenchError } from "@/workbench/client"
 import { compareSchema, mergeabilitySchema, type Comparison, type CompareQuery, type DiffQuery, type GitRefs, type GitStatus, type Mergeability, type MergeRequest } from "@/workbench/schema"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
+import { CONNECTION, DESCRIPTOR, HOST, REPO } from "#web/integrations/testing"
 import { Listings } from "../../listings"
 import compareFixture from "../../fixtures/compare.json"
 import mergeFixture from "../../fixtures/merge.json"
@@ -43,6 +44,9 @@ const COMMAND = { stdout: "", stderr: "", truncated: false }
 const STALE = "HEAD moved since this merge was prepared; refresh and try again"
 const STOPPED = "The merge stopped on conflicts; resolve them in Merge Changes, then commit"
 const CONFLICTED: GitStatus = { branch: "main", conflicts: [{ path: CONFLICT_PATH, status: "!" }], staged: [], unstaged: [], untracked: [], truncated: false, operation: "merge" }
+const ON_REMOTE: GitStatus = { branch: "feature", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false, operation: null, remote: { host: HOST, path: REPO } }
+const NO_HISTORY = "No history to prefill from"
+const CREATE_REQUEST = `Create ${DESCRIPTOR.capabilities.change_request_noun}`
 const WIDTH = 400
 const FAR_BELOW = 10_000
 
@@ -99,12 +103,14 @@ function onlineStore(): AppStore {
   return store
 }
 
-type Mount = { base?: CompareSide; head?: CompareSide; direct?: boolean; comparison?: Comparison; merges?: Mergeability[]; current?: string; merge?: () => Promise<typeof COMMAND> }
+type Mount = { base?: CompareSide; head?: CompareSide; direct?: boolean; comparison?: Comparison; merges?: Mergeability[]; current?: string; merge?: () => Promise<typeof COMMAND>; remote?: boolean; connected?: boolean }
 
 /** Opens a compare tab over a client that answers `comparison`, and each
- * mergeability check with the next of `merges`, the last one from then on. */
-async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHES, merges = [MERGES.clean], current = "main", merge = async () => COMMAND }: Mount = {}) {
+ * mergeability check with the next of `merges`, the last one from then on.
+ * With `remote`, the worktree's remote is on `HOST`, which `connected` connects. */
+async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHES, merges = [MERGES.clean], current = "main", merge = async () => COMMAND, remote = false, connected = false }: Mount = {}) {
   const store = onlineStore()
+  if (connected) store.setState({ integrations: { integrations: [DESCRIPTOR], connections: [CONNECTION] } })
   store.getState().openCompare(WORKTREE, base, head, { direct })
   const tab: CompareTabState = { kind: "compare", ...WORKTREE, base, head, ...direct ? { direct: true as const } : {} }
   const client = {
@@ -116,9 +122,11 @@ async function mount({ base = MAIN, head = FEATURE, direct, comparison = BRANCHE
     status: mock(async () => CONFLICTED),
     switchBranch: mock(async (_branch: string) => COMMAND),
     diff: mock(async (query: DiffQuery) => ({ value: { path: query.path, old: "same\n", new: "same\n", binary: false, structure: null }, etag: "" })),
+    graph: mock(async () => { throw new Error(NO_HISTORY) }),
+    templates: mock(async () => ({ items: [] })),
   }
-  const workbench = { status: null, listings: new Listings({ "": { entries: [], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
-  publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
+  const workbench = { status: remote ? ON_REMOTE : null, listings: new Listings({ "": { entries: [], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo", branch: current, main: true, sessions: [] }, client, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
@@ -346,6 +354,38 @@ test("a merge refused because HEAD moved says so and opens nothing", async () =>
   expect(document.querySelector('[role="alert"]')!.textContent).toBe(STALE)
   expect(client.status).not.toHaveBeenCalled()
   expect(Object.values(store.getState().center.tabs).some(tab => tab.kind === "merge")).toBe(false)
+})
+
+test("a revision compared with the working tree can read it directly", async () => {
+  const { store, client } = await mount({ head: {}, comparison: WORKING })
+  await click(button(DIRECT))
+
+  expect(client.compare.mock.calls.map(([query]) => query)).toEqual([{ base: "main", direct: false }])
+  expect(shownCompare(store)).toEqual({ kind: "compare", ...WORKTREE, base: MAIN, head: {}, direct: true })
+})
+
+const ON_REMOTE_FEATURE: Mount = { ...ON_FEATURE, remote: true, connected: true }
+
+test.each<[string, Mount, boolean]>([
+  ["offered for the checked-out head into a base branch", ON_REMOTE_FEATURE, true],
+  ["not offered for a head that is not checked out", { remote: true, connected: true }, false],
+  ["not offered for a remote no service connects", { ...ON_FEATURE, remote: true }, false],
+  ["not offered for a worktree with no remote", { ...ON_FEATURE, connected: true }, false],
+  ["not offered into a tag", { ...ON_REMOTE_FEATURE, comparison: { ...ON_FEATURE.comparison!, base: { ...BRANCHES.base!, kind: "tag" } } }, false],
+])("Create pull request is %s", async (_, options, shown) => {
+  await mount(options)
+
+  expect(!!button(CREATE_REQUEST)).toBe(shown)
+})
+
+test("Create pull request opens the form with the compare's base as the base branch", async () => {
+  await mount(ON_REMOTE_FEATURE)
+  await click(button(CREATE_REQUEST))
+
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  expect(dialog.textContent).toContain("Propose the commits on feature for review.")
+  const field = [...dialog.querySelectorAll("label")].find(label => label.firstChild?.textContent === "Base branch")!.querySelector("input")!
+  expect(field.value).toBe("main")
 })
 
 test("Switch checks out the base to merge into", async () => {

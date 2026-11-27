@@ -1,14 +1,20 @@
+import { toast } from "sonner"
 import { GitCompareArrowsIcon, HistoryIcon, MousePointerClickIcon } from "lucide-react"
 
+import { activeTab, type WorktreeRef } from "@/center/model"
 import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
+import { errorMessage } from "@/lib/error-message"
 import { useApp } from "@/store"
-import { compareItemLabel, compareRefusal, compareSide, NOTHING_SELECTED, type CompareItem } from "@/workbench/compare"
+import { branchComparison, compareItemLabel, compareRefusal, compareSide, NOTHING_SELECTED, tabCompareItem, type CompareItem } from "@/workbench/compare"
+import type { GitRefs } from "@/workbench/schema"
 import { useOpenInTab } from "./open"
 
 /** The compare items as menus in sentence case name them. */
 export const COMPARE_LABELS = { select: "Select for compare", withSelected: "Compare with selected", withRevision: "Compare with revision…", selected: "Compare selected" }
 /** The compare items as menus in title case name them. */
 export const COMPARE_TITLES = { select: "Select for Compare", withSelected: "Compare with Selected", withRevision: "Compare with Revision…", selected: "Compare Selected" }
+/** The palette's compare actions. */
+export const COMPARE_ACTIONS = { branches: "Compare branches…", withSelected: "Compare active file with selected", withRevision: "Compare active file with revision…" }
 const MENU_NOTE = "max-w-52 text-xs font-normal text-muted-foreground"
 const PAIR = " ↔ "
 
@@ -40,6 +46,32 @@ export function useCompareWith(target: CompareItem): ComparePick {
     compareWithSelected: reason === null && selected !== null ? () => openComparison(selected, target) : null,
     reason,
   }
+}
+
+/** Opens Compare Branches in `worktree`, whose refs are `refs`. */
+export function useCompareBranches() {
+  const open = useOpenInTab()
+  return (worktree: WorktreeRef, refs: GitRefs) => {
+    const { base, head } = branchComparison(refs)
+    open.compare(worktree, base, head)
+  }
+}
+
+/** The palette's compare actions: Compare Branches in `worktree`, whose refs
+ * `readRefs` reads, and for the active tab's file, Compare with Selected where
+ * the selection allows it and Compare with Revision. */
+export function useCompareActions(worktree: WorktreeRef | null, readRefs: () => Promise<GitRefs>): { id: string; label: string; run: () => void }[] {
+  const tab = useApp(state => state.center.tabs[activeTab(state.center)])
+  const selected = useApp(state => state.compareSelection)
+  const askRevision = useApp(state => state.setComparingRevision)
+  const openComparison = useOpenComparison()
+  const compareBranches = useCompareBranches()
+  const file = tab?.kind === "file" || tab?.kind === "diff" || tab?.kind === "merge" ? tabCompareItem(tab) : null
+  return [
+    ...worktree ? [{ id: "compare-branches", label: COMPARE_ACTIONS.branches, run: () => { readRefs().then(refs => compareBranches(worktree, refs), (error: unknown) => { toast.error(errorMessage(error)) }) } }] : [],
+    ...file && selected && compareRefusal(selected, file) === null ? [{ id: "compare-with-selected", label: COMPARE_ACTIONS.withSelected, run: () => openComparison(selected, file) }] : [],
+    ...file ? [{ id: "compare-with-revision", label: COMPARE_ACTIONS.withRevision, run: () => askRevision(file) }] : [],
+  ]
 }
 
 type CompareItemsProps = { target: CompareItem; kind: MenuKind; labels?: CompareLabels; revision?: boolean }
