@@ -250,6 +250,7 @@ export default function SheetViewer({
     const previous = last.current?.key === key ? last.current : null
     const where = target()
     const book = bookFile()
+    const taken = saver.taken()
     loadWorkbook(opened, where, mediaRequest, controller.signal)
       .then(async (loaded) => {
         await settle()
@@ -263,7 +264,6 @@ export default function SheetViewer({
           setLoaded({ key, held: hash })
           return
         }
-        const taken = saver.taken()
         note(book, hash)
         await nextTask()
         if (controller.signal.aborted) return renote()

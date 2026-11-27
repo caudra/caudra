@@ -226,6 +226,7 @@ class Disk {
   readOnly = ""
   private versions = 1
   private held: Promise<void> | null = null
+  private readsHeld: Promise<void> | null = null
 
   constructor() {
     const fetch = spyOn(globalThis, "fetch").mockImplementation(((input: string, init?: RequestInit) => this.serve(input, init)) as unknown as typeof globalThis.fetch)
@@ -244,6 +245,14 @@ class Disk {
   holdSaves(): () => void {
     let answer = () => {}
     this.held = new Promise((resolve) => (answer = resolve))
+    return answer
+  }
+
+  /** Holds each read from here on until the function this answers runs, then serves what the file
+   * holds by then. */
+  holdReads(): () => void {
+    let answer = () => {}
+    this.readsHeld = new Promise((resolve) => (answer = resolve))
     return answer
   }
 
@@ -268,9 +277,10 @@ class Disk {
       return this.files.get(path)?.hash === base ? Response.json({ hash: this.write(path, bytes) }) : new Response(STALE, { status: 412 })
     }
     if (!url.pathname.endsWith("/sheet")) return new Promise(() => undefined)
-    const file = this.files.get(path)
     if (init.method !== "PUT") {
       this.reads.push(`${url.pathname}${url.search}`)
+      if (this.readsHeld) await this.readsHeld
+      const file = this.files.get(path)
       return file
         ? new Response(new Uint8Array(file.bytes), {
             headers: {
@@ -721,6 +731,22 @@ test.each<[string, string, (disk: Disk) => Promise<unknown>, number[]]>(
   expect(shownEngine.freed).toBe(0)
   await elapse(SAVE_DELAY_MS)
   expect(conflict()?.querySelector("p")?.textContent).toBe(CHANGED_ON_DISK)
+  expect(status()).toBe(NOT_SAVED)
+})
+
+test("an edit made while Reload reads the file on disk keeps the engine that holds it, which never says Saved", async () => {
+  const disk = new Disk()
+  await conflicted(disk)
+  const answer = disk.holdReads()
+  await act(async () => button(RELOAD, conflict()!).click())
+  await confirm(RELOAD)
+  shownModel()!.edit(8)
+  answer()
+  await settle()
+
+  expect([...shownModel()!.toBytes()]).toEqual([...LOADED, 7, 8])
+  expect(shownEngine.freed).toBe(0)
+  await elapse(SAVE_DELAY_MS)
   expect(status()).toBe(NOT_SAVED)
 })
 
