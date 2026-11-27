@@ -274,6 +274,7 @@ fn supervisor(executable: Found, state: &Path, name: &str) -> Arc<Supervisor> {
             dir: state.join(PROFILES).join(name),
             lock: state.join(LOCKS).join(name),
         },
+        exists: Arc::new(|| Ok(true)),
         files: Files {
             downloads: files.join(DOWNLOADS),
             uploads: files.join("uploads"),
@@ -878,6 +879,43 @@ async fn a_crashed_browser_starts_again_with_each_projects_tabs() {
         (restored == expected).then_some(())
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_racing_a_crash_gets_a_browser_with_the_tabs_reopened() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let crashed = lab.supervisor.current().unwrap();
+
+    kill_browser(&lab.profile);
+    eventually(|| async { crashed.is_closed().then_some(()) }).await;
+    let racing = lab.supervisor.browser().await;
+
+    let restarted = racing.expect("a call racing the crash failed");
+    assert!(!Arc::ptr_eq(&restarted, &crashed));
+    let lab_url = format!("{}{LAB}", lab.site);
+    eventually(|| async {
+        let restored = lab.supervisor.current()?.summaries(PROJECT);
+        restored.iter().any(|tab| tab.url == lab_url).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_page_finds_the_profiles_own_context_and_never_becomes_a_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let found = browser.probe_finds_the_default_context().await.unwrap();
+
+    assert!(found);
+    let listed: Vec<String> = browser
+        .summaries(PROJECT)
+        .into_iter()
+        .map(|summary| summary.id)
+        .collect();
+    assert_eq!(listed, [tab]);
 }
 
 #[test_case(false ; "while_it_starts")]

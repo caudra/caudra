@@ -283,8 +283,6 @@ async fn devtools_asset(
     let browsers = state.projects.browsers();
     let browser = browsers
         .running(&project)
-        .await
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_RUNNING))?;
     let asset = browsers
         .assets()

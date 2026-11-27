@@ -2,13 +2,15 @@
 //! one Chromium holds at a time. A project without a named profile gets one of its own.
 
 use std::fs::{self, File, TryLockError};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::BrowserError;
 
 /// Prefix of the profile each project gets when it has no named one.
 pub const AUTO_PREFIX: &str = "project-";
 const MAX_NAME: usize = 64;
+pub const NO_LOCKS: &str = "the file system that holds the browser profiles does not support file locks, which keep two Caudra processes off one profile; move Caudra's state directory to a local disk";
 pub const NAME_INVALID: &str = "a profile name has 1 to 64 lowercase letters, digits, - and _, and starts with a letter or digit";
 pub const NAME_RESERVED: &str =
     "names that start with project- are kept for each project's own profile";
@@ -45,9 +47,18 @@ impl Profile {
         match file.try_lock() {
             Ok(()) => Ok(ProfileLock { _file: file }),
             Err(TryLockError::WouldBlock) => Err(BrowserError::ProfileBusy(self.name.clone())),
-            Err(TryLockError::Error(error)) => Err(failed(error)),
+            Err(TryLockError::Error(error)) => Err(lock_failed(error, &self.lock)),
         }
     }
+}
+
+/// Why taking a profile's lock failed for a reason other than another holder.
+fn lock_failed(error: io::Error, lock: &Path) -> BrowserError {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOLCK) {
+        return BrowserError::Launch(format!("{NO_LOCKS}: {}", lock.display()));
+    }
+    BrowserError::Launch(format!("{}: {error}", lock.display()))
 }
 
 /// The profile project `project` uses while it has no named one.
@@ -81,6 +92,21 @@ mod tests {
 
     const NAME: &str = "work";
     const LOCK: &str = "locks/work.lock";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_system_without_locks_is_named_as_the_cause() {
+        use std::io;
+        use std::path::Path;
+
+        let failed =
+            super::lock_failed(io::Error::from_raw_os_error(libc::ENOLCK), Path::new(LOCK));
+
+        assert_eq!(
+            failed,
+            BrowserError::Launch(format!("{}: {LOCK}", super::NO_LOCKS))
+        );
+    }
 
     #[test]
     fn one_holder_at_a_time_owns_a_profile() {

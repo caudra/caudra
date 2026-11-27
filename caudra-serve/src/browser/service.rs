@@ -16,6 +16,7 @@ use caudra_browser::discover::{self, Places};
 use caudra_browser::dom::Capability;
 use caudra_browser::download::{self, CFT_INDEX};
 use caudra_browser::profile;
+use caudra_browser::supervisor::ProfileCheck;
 use caudra_browser::tabs::Files;
 use caudra_browser::viewer::ProjectView;
 use caudra_browser::wire::{
@@ -499,14 +500,11 @@ impl Browsers {
         ServerMessage::Tabs { tabs, active }
     }
 
-    /// A running browser that serves project `project`: its own profile's, else the one holding
-    /// its active tab.
-    pub(crate) async fn running(&self, project: &str) -> Result<Option<Arc<Browser>>, StoreError> {
-        let own = self.profile_for(project).await?;
-        Ok(self
-            .running_profile(&own.name)
-            .or_else(|| self.active_holder(project))
-            .and_then(|supervisor| supervisor.current()))
+    /// The running browser that holds project `project`'s active tab, found without the
+    /// database, so a DevTools frontend reading its many files reads none.
+    pub(crate) fn running(&self, project: &str) -> Option<Arc<Browser>> {
+        self.active_holder(project)
+            .and_then(|supervisor| supervisor.current())
     }
 
     /// The browser that holds project `project`'s active tab.
@@ -555,9 +553,22 @@ impl Browsers {
 
     fn launch(&self, profile: Profile, executable: Found) -> Launch {
         let files = self.files(&profile.name);
+        let exists: ProfileCheck = match profile.name.starts_with(profile::AUTO_PREFIX) {
+            true => Arc::new(|| Ok(true)),
+            false => {
+                let (storage, name) = (self.storage.clone(), profile.name.clone());
+                Arc::new(move || {
+                    let profiles = SessionDatabase::open_state(&storage)
+                        .and_then(|database| database.browser_profiles())
+                        .map_err(|error| error.to_string())?;
+                    Ok(profiles.iter().any(|profile| profile.name == name))
+                })
+            }
+        };
         Launch {
             executable,
             log: profile.dir.join(LOG_FILE),
+            exists,
             profile,
             files: Files {
                 downloads: files.join(DOWNLOADS_DIRECTORY),
@@ -763,6 +774,9 @@ impl Browsers {
             if open {
                 return Err(ProfileError::Open);
             }
+            if self.assigned(name).await? {
+                return Err(ProfileError::Assigned);
+            }
             let retired = locked(&self.supervisors).remove(name);
             if let Some(retired) = retired {
                 retired.retire().await;
@@ -844,15 +858,7 @@ impl Browsers {
         let Some(supervisor) = supervisor else {
             return Ok(());
         };
-        let wanted = name.to_owned();
-        let assigned = self
-            .stored(move |database| {
-                Ok(database
-                    .browser_project_profiles()?
-                    .values()
-                    .any(|named| *named == wanted))
-            })
-            .await?;
+        let assigned = self.assigned(name).await?;
         let open = supervisor
             .current()
             .is_some_and(|browser| !browser.tab_projects().is_empty());
@@ -862,6 +868,18 @@ impl Browsers {
         supervisor.stop().await;
         self.changes.browsers();
         Ok(())
+    }
+
+    /// Whether a project uses named profile `name`.
+    async fn assigned(&self, name: &str) -> Result<bool, StoreError> {
+        let wanted = name.to_owned();
+        self.stored(move |database| {
+            Ok(database
+                .browser_project_profiles()?
+                .values()
+                .any(|named| *named == wanted))
+        })
+        .await
     }
 
     /// Stops each browser nothing used for [`IDLE_STOP`], until `stop`.

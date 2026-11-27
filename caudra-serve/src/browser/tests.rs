@@ -1211,11 +1211,12 @@ async fn one_process_at_a_time_runs_or_deletes_a_profile() {
         .browser()
         .await
         .map(drop);
+    linked.assign(PROJECT_ID, None).await.unwrap();
     let deleted_elsewhere = linked
         .delete_profile(WORK_PROFILE)
         .await
         .map_err(|error| error.to_string());
-    serving.assign(PROJECT_ID, None).await.unwrap();
+    serving.stop_all().await;
     let deleted_once_free = linked
         .delete_profile(WORK_PROFILE)
         .await
@@ -1228,6 +1229,65 @@ async fn one_process_at_a_time_runs_or_deletes_a_profile() {
     assert!(serving.profiles().unwrap().is_empty());
     serving.stop_all().await;
     linked.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_another_process_deleted_never_starts_here() {
+    let state = TempDir::new().unwrap();
+    let storage = StateDir::from_path(state.path().to_owned());
+    let process = || {
+        Browsers::new(&storage).configured(
+            Some(env::current_exe().unwrap()),
+            state.path().to_owned(),
+            ALLOW_UNSANDBOXED,
+        )
+    };
+    let (serving, deleting) = (process(), process());
+    serving.create_profile(WORK_PROFILE).unwrap();
+    serving
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let supervisor = serving.supervisor(PROJECT_ID).await.unwrap();
+    deleting.assign(PROJECT_ID, None).await.unwrap();
+
+    deleting.delete_profile(WORK_PROFILE).await.unwrap();
+    let started = supervisor.browser().await.map(drop);
+
+    assert_eq!(
+        started,
+        Err(BrowserError::ProfileGone(WORK_PROFILE.to_owned()))
+    );
+    assert!(!supervisor.profile().dir.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_profile_a_project_uses_leaves_its_browser_running() {
+    let Some(found) = found_browser() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned())).configured(
+        Some(found.path),
+        state.path().to_owned(),
+        ALLOW_UNSANDBOXED,
+    );
+    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let work = browsers.supervisor(PROJECT_ID).await.unwrap();
+    work.browser().await.unwrap();
+
+    let refused = browsers
+        .delete_profile(WORK_PROFILE)
+        .await
+        .map_err(|error| error.to_string());
+
+    assert_eq!(refused, Err(PROFILE_ASSIGNED.to_owned()));
+    assert!(work.current().is_some());
+    browsers.stop_all().await;
 }
 
 #[tokio::test]

@@ -58,6 +58,8 @@ pub enum BrowserError {
     Refused(String),
     #[error("another Caudra process uses browser profile {0}; try again once its browser stops")]
     ProfileBusy(String),
+    #[error("browser profile {0} was deleted")]
+    ProfileGone(String),
     /// An exception the page threw, in its own words: untrusted.
     #[error("the page threw: {0}")]
     Page(String),

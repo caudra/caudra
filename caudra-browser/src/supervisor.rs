@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use tokio::sync::broadcast;
+use tokio::task;
 
 use crate::BrowserError;
 use crate::discover::Found;
@@ -29,12 +30,18 @@ pub const GAVE_UP: &str =
     "The browser keeps stopping, so it was not started again. Open a tab to try once more.";
 pub const RETIRED: &str = "This browser profile was deleted";
 
+/// Whether a profile still exists, or why that could not be told. It may block.
+pub type ProfileCheck = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
+
 /// What starting one profile's browser needs.
 pub struct Launch {
     pub executable: Found,
     /// The profile, whose directory is under Caudra's state directory and shared with nothing
     /// else.
     pub profile: Profile,
+    /// Asked under the profile's lock before Chromium starts, since another process may have
+    /// deleted the profile after this one looked it up.
+    pub exists: ProfileCheck,
     pub files: Files,
     /// Where Chromium's stderr goes.
     pub log: PathBuf,
@@ -181,14 +188,39 @@ impl Supervisor {
         self.stop().await;
     }
 
-    /// Starts the browser, unless the profile is retired or another process owns it. The caller
-    /// holds `starting`.
+    /// Starts the browser, unless the profile is retired, gone, or another process owns it. The
+    /// caller holds `starting`. A browser that crashed and is not reaped yet still holds the
+    /// profile, so it goes first, and its tabs open again in the new one.
     async fn start(self: &Arc<Self>) -> Result<Arc<Browser>, BrowserError> {
+        let crashed = locked(&self.browser).take_if(|browser| browser.is_closed());
+        if let Some(crashed) = &crashed {
+            crashed.reap().await;
+        }
+        let started = self.launch_browser().await;
+        match (&started, crashed) {
+            (Ok(browser), Some(crashed)) => self.recover(browser, &crashed).await,
+            (Err(error), Some(_)) => self.publish(ServerMessage::Error {
+                message: error.to_string(),
+            }),
+            (_, None) => {}
+        }
+        started
+    }
+
+    /// Launches Chromium on the profile once no browser holds it. The caller holds `starting`.
+    async fn launch_browser(self: &Arc<Self>) -> Result<Arc<Browser>, BrowserError> {
         if self.retired.load(Ordering::Relaxed) {
             return Err(BrowserError::Refused(RETIRED.to_owned()));
         }
         let setup = &self.launch;
         let lock = setup.profile.lock()?;
+        let exists = Arc::clone(&setup.exists);
+        match task::spawn_blocking(move || exists()).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Err(BrowserError::ProfileGone(setup.profile.name.clone())),
+            Ok(Err(error)) => return Err(BrowserError::Launch(error)),
+            Err(error) => return Err(BrowserError::Launch(error.to_string())),
+        }
         let launched = launch(
             &setup.executable,
             &setup.profile.dir,
@@ -246,18 +278,21 @@ impl Supervisor {
             });
             return;
         }
-        match self.start().await {
-            Ok(restarted) => {
-                restore(&restarted, browser.reopen_list()).await;
-                self.publish(ServerMessage::Restarted {
-                    reason: RESTARTED.to_owned(),
-                });
-                restarted.publish_tabs();
-            }
+        match self.launch_browser().await {
+            Ok(restarted) => self.recover(&restarted, &browser).await,
             Err(error) => self.publish(ServerMessage::Error {
                 message: error.to_string(),
             }),
         }
+    }
+
+    /// Opens the tabs `crashed` held in `restarted`, and tells viewers it started again.
+    async fn recover(&self, restarted: &Arc<Browser>, crashed: &Browser) {
+        restore(restarted, crashed.reopen_list()).await;
+        self.publish(ServerMessage::Restarted {
+            reason: RESTARTED.to_owned(),
+        });
+        restarted.publish_tabs();
     }
 
     fn may_restart(&self) -> bool {
@@ -283,5 +318,52 @@ async fn restore(browser: &Arc<Browser>, tabs: Vec<Reopen>) {
         if let Err(error) = browser.open(&url, owner, &project, false).await {
             tracing::warn!(%error, %url, project, "could not reopen a tab");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use super::{Launch, Supervisor};
+    use crate::BrowserError;
+    use crate::discover::{Flavor, Found, Source};
+    use crate::profile::Profile;
+    use crate::sandbox::Sandbox;
+    use crate::tabs::Files;
+
+    const NAME: &str = "work";
+
+    #[tokio::test]
+    async fn a_profile_another_process_deleted_never_starts_again() {
+        let state = TempDir::new().unwrap();
+        let profile = Profile {
+            name: NAME.to_owned(),
+            dir: state.path().join(NAME),
+            lock: state.path().join("work.lock"),
+        };
+        let supervisor = Supervisor::new(Launch {
+            executable: Found {
+                path: state.path().join("chrome"),
+                source: Source::Config,
+                flavor: Flavor::Full,
+            },
+            profile: profile.clone(),
+            exists: Arc::new(|| Ok(false)),
+            files: Files {
+                downloads: state.path().join("downloads"),
+                uploads: state.path().join("uploads"),
+                incognito: state.path().join("incognito"),
+            },
+            log: state.path().join("chrome.log"),
+            sandbox: Sandbox::of_this_machine(true),
+        });
+
+        let started = supervisor.browser().await.map(drop);
+
+        assert_eq!(started, Err(BrowserError::ProfileGone(NAME.to_owned())));
+        assert!(!profile.dir.exists());
     }
 }

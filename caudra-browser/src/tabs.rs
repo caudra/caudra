@@ -328,6 +328,17 @@ impl Registry {
         }
     }
 
+    /// Who a popup of tab `opener` belongs to: its opener's project and owner.
+    fn opener_claim(&self, opener: Option<&str>) -> Option<Claim> {
+        opener
+            .and_then(|opener| self.tab(opener))
+            .filter(|opener| !opener.project.is_empty())
+            .map(|opener| Claim {
+                project: opener.project.clone(),
+                owner: opener.owner,
+            })
+    }
+
     /// The tabs no project holds, to close, once no `open` is under way: none of them is a page
     /// `open` created, nor a popup of a project's tab.
     fn settle_orphans(&self) -> Vec<String> {
@@ -460,15 +471,16 @@ impl Browser {
             .flatten()
             .filter(|info| is_page(info))
             .collect();
+        let default_context = match first_pages
+            .iter()
+            .find_map(|info| info["browserContextId"].as_str())
+        {
+            Some(context) => context.to_owned(),
+            None => self.probe_default_context().await?,
+        };
         {
             let mut registry = locked(&self.registry);
-            registry.default_context = Some(
-                first_pages
-                    .iter()
-                    .find_map(|info| info["browserContextId"].as_str())
-                    .ok_or_else(|| BrowserError::Launch(NO_DEFAULT_CONTEXT.to_owned()))?
-                    .to_owned(),
-            );
+            registry.default_context = Some(default_context);
             registry
                 .hidden
                 .extend(first_pages.iter().map(|info| target_id(info).to_owned()));
@@ -490,6 +502,35 @@ impl Browser {
             self.sync_window(page).await;
         }
         Ok(())
+    }
+
+    /// The profile's own browser context, read off a page opened for the purpose without naming
+    /// one, for a browser that lists no page of its own yet. The page is hidden while it lives.
+    async fn probe_default_context(&self) -> Result<String, BrowserError> {
+        let created = self
+            .cdp
+            .call("Target.createTarget", json!({ "url": BLANK }), None)
+            .await?;
+        let id = target_id(&created).to_owned();
+        locked(&self.registry).hidden.insert(id.clone());
+        let info = self
+            .cdp
+            .call("Target.getTargetInfo", json!({ "targetId": id }), None)
+            .await;
+        self.cdp
+            .notify("Target.closeTarget", json!({ "targetId": id }), None);
+        info?["targetInfo"]["browserContextId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| BrowserError::Launch(NO_DEFAULT_CONTEXT.to_owned()))
+    }
+
+    /// Whether [`Self::probe_default_context`] finds the context the browser started with.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn probe_finds_the_default_context(&self) -> Result<bool, BrowserError> {
+        let probed = self.probe_default_context().await?;
+        Ok(locked(&self.registry).default_context.as_deref() == Some(probed.as_str()))
     }
 
     /// Whether this browser ships Chrome's DevTools frontend.
@@ -672,7 +713,7 @@ impl Browser {
                 if !is_page(info) {
                     return;
                 }
-                let opener = {
+                {
                     let mut registry = locked(&self.registry);
                     registry.join_context(info);
                     if registry.tab(target_id(info)).is_some()
@@ -680,19 +721,11 @@ impl Browser {
                     {
                         return;
                     }
-                    info["openerId"]
-                        .as_str()
-                        .and_then(|opener| registry.tab(opener))
-                        .filter(|opener| !opener.project.is_empty())
-                        .map(|opener| Claim {
-                            project: opener.project.clone(),
-                            owner: opener.owner,
-                        })
-                };
+                }
                 let browser = Arc::clone(self);
                 let info = info.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = browser.adopt(&info, opener).await {
+                    if let Err(error) = browser.adopt(&info).await {
                         tracing::warn!(%error, target = target_id(&info), "could not adopt a tab");
                     }
                 });
@@ -938,13 +971,10 @@ impl Browser {
             .any(|info| target_id(info) == id))
     }
 
-    /// Makes page `info` a tab: of the project `open` claimed it for, else of its `opener`'s.
+    /// Makes page `info` a tab: of the project `open` claimed it for, else of its opener's, which
+    /// is looked up once attached, so a popup a popup still being adopted opened finds it.
     /// Any other page is closed, at once when no `open` is under way, else once none is.
-    async fn adopt(
-        self: &Arc<Self>,
-        info: &Value,
-        opener: Option<Claim>,
-    ) -> Result<(), BrowserError> {
+    async fn adopt(self: &Arc<Self>, info: &Value) -> Result<(), BrowserError> {
         let id = target_id(info).to_owned();
         let attached = self
             .cdp
@@ -964,7 +994,10 @@ impl Browser {
             let context = registry
                 .context_of(info)
                 .filter(|_| registry.tab(&id).is_none());
-            let claim = registry.claims.remove(&id).or(opener);
+            let claim = registry
+                .claims
+                .remove(&id)
+                .or_else(|| registry.opener_claim(info["openerId"].as_str()));
             let unowned = claim.is_none() && registry.creating == 0;
             let known = context.is_some();
             match context.filter(|_| !unowned) {
@@ -1357,22 +1390,9 @@ impl Browser {
         if let Some(context) = context {
             params["browserContextId"] = json!(context);
         }
-        locked(&self.registry).creating += 1;
-        let created = self.cdp.call("Target.createTarget", params, None).await;
-        let orphans = {
-            let mut registry = locked(&self.registry);
-            if let Ok(created) = &created {
-                registry.claim(target_id(created), project, owner);
-            }
-            registry.creating -= 1;
-            registry.settle_orphans()
-        };
-        for orphan in orphans {
-            tracing::info!(target = orphan, "closed a window no project opened");
-            self.cdp
-                .notify("Target.closeTarget", json!({ "targetId": orphan }), None);
-        }
-        let id = target_id(&created?).to_owned();
+        let id = self
+            .create_page(params, |registry, id| registry.claim(id, project, owner))
+            .await?;
         let ready = async {
             while !self.with_tab(&id, |tab| tab.ready).unwrap_or(false) {
                 if adopted.changed().await.is_err() {
@@ -1384,6 +1404,42 @@ impl Browser {
             .await
             .map_err(|_| BrowserError::Launch(format!("tab {id} never became ready")))?;
         Ok(id)
+    }
+
+    /// A page in a background window of the profile's own context that is never a tab, such as
+    /// the one DevTools files are read through.
+    pub(crate) async fn hidden_page(&self, url: &str) -> Result<String, BrowserError> {
+        let params = json!({ "url": url, "newWindow": true, "background": true });
+        self.create_page(params, |registry, id| {
+            registry.hidden.insert(id.to_owned());
+            registry.remove(id);
+        })
+        .await
+    }
+
+    /// Creates a page with `Target.createTarget` `params`, counted as one under way until `place`
+    /// says what it is, so no page settles as unowned meanwhile. Then the pages nobody owns close.
+    async fn create_page(
+        &self,
+        params: Value,
+        place: impl FnOnce(&mut Registry, &str),
+    ) -> Result<String, BrowserError> {
+        locked(&self.registry).creating += 1;
+        let created = self.cdp.call("Target.createTarget", params, None).await;
+        let orphans = {
+            let mut registry = locked(&self.registry);
+            if let Ok(created) = &created {
+                place(&mut registry, target_id(created));
+            }
+            registry.creating -= 1;
+            registry.settle_orphans()
+        };
+        for orphan in orphans {
+            tracing::info!(target = orphan, "closed a window no project opened");
+            self.cdp
+                .notify("Target.closeTarget", json!({ "targetId": orphan }), None);
+        }
+        Ok(target_id(&created?).to_owned())
     }
 
     pub async fn navigate(&self, id: &str, url: &str) -> Result<(), BrowserError> {
@@ -2020,6 +2076,24 @@ mod tests {
 
         assert!(while_opening.is_empty(), "{while_opening:?}");
         assert_eq!(settled, ["unowned"]);
+    }
+
+    #[test_case(Some("opener"), Some(PROJECT) ; "a_projects_tab")]
+    #[test_case(Some("orphan"), None ; "a_tab_no_project_holds")]
+    #[test_case(Some("adopting"), None ; "a_page_not_adopted_yet")]
+    #[test_case(None, None ; "no_opener")]
+    fn a_popup_belongs_to_its_openers_project(opener: Option<&str>, expected: Option<&str>) {
+        let registry = Registry {
+            tabs: vec![
+                tab("opener", PROJECT, TabContext::Default),
+                tab("orphan", "", TabContext::Default),
+            ],
+            ..Registry::default()
+        };
+
+        let claim = registry.opener_claim(opener);
+
+        assert_eq!(claim.map(|claim| claim.project).as_deref(), expected);
     }
 
     #[test_case("localhost:5173", "http://localhost:5173" ; "host_and_port")]
