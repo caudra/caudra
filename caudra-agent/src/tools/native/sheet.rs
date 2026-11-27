@@ -1343,6 +1343,8 @@ try {
 } catch (error) {
   return (error as Error).message;
 }"#;
+    /// What the edit run beside a read sets `Q1!D1` to.
+    const SET_AT_ONCE: &str = "5";
     /// An edit and a read at once. The read's preflight does not inspect the workbook, so it
     /// usually takes the file's lock and leaves its version first.
     const OPEN_THEN_EDIT_AND_READ: &str = r#"const book = await sheet.open("budget.xlsx");
@@ -2306,6 +2308,8 @@ await Promise.all([
         project.created();
         let done = project.snippet(snippet, SNIPPET_SECS);
         assert!(!done.is_error, "{:?}", done.output);
+        let book = Book::load(&fs::read(project.path(BOOK)).unwrap()).unwrap();
+        assert_eq!(book.shown(0, 1, 4), SET_AT_ONCE);
         let tip = project.version();
         let restored = retraced(&transcript_of(&done), |_| Some(&done.output));
         project.commit(done);
