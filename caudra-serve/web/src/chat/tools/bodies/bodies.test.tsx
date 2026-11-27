@@ -311,7 +311,7 @@ describe("bodies", () => {
     expect(grid.getAttribute("aria-label")).toBe("Q1!A1:C3")
     expect([...grid.querySelectorAll("thead th")].map((cell) => cell.textContent)).toEqual(["", "A", "B", "C"])
     expect([...grid.querySelectorAll("tbody th")].map((cell) => cell.textContent)).toEqual(["1", "2", "3"])
-    expect(container.querySelector("figcaption span")?.textContent).toBe("budget.xlsx · Q1!A1:C3")
+    expect(container.querySelector("figcaption span")?.textContent).toBe("budget.edited.xlsx · Q1!A1:C3")
     await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
     expect(router.state.location.search).toMatchObject({ panel: ARTIFACTS_PANEL, media: output.Sheet.media.sha256 })
   })

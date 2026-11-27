@@ -49,6 +49,16 @@ describe("workbench wire contracts", () => {
     expect(golden).toEqual(schema.parse(golden))
   })
 
+  test("accepts the probe and hash replies written by Rust endpoint tests", async () => {
+    const golden = await Bun.file(new URL("./fixtures/preview.json", import.meta.url)).json()
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (_, init) =>
+      init?.method === "HEAD" ? new Response(null, { headers: golden.probe }) : Response.json(golden.hash) })
+    const stream = await client.probe(STREAMED)
+
+    expect(stream).toEqual({ contentType: golden.probe["content-type"], bytes: golden.hash.bytes, version: golden.hash.version })
+    expect(await client.hash(STREAMED, stream.version)).toEqual(golden.hash)
+  })
+
   test("rejects changes that require a client update", () => {
     expect(eventSchema.safeParse({ type: "changes", sequence: 1, paths: [], git: false }).success).toBe(false)
     expect(hashSchema.safeParse({ hash: "not-a-hash" }).success).toBe(false)

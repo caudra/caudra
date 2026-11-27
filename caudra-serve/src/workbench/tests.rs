@@ -91,6 +91,8 @@ const SOCKET_DEADLINE: Duration = Duration::from_secs(10);
 const NO_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 const EXECUTABLE: u32 = 0o755;
 const FIXTURE_PATH: &str = "web/src/workbench/fixtures/golden.json";
+/// When set, a fixture test writes its fixture rather than checking it.
+const UPDATE_FIXTURES: &str = "UPDATE_WORKBENCH_FIXTURES";
 const CLOSED_SOCKET: &str = "The workbench socket did not close";
 const REFUSED_SOCKET: &str = "The workbench socket was not refused";
 const LINK: &str = "linked.txt";
@@ -2411,7 +2413,7 @@ fn replacement_reports_stale_binary_large_and_vanished_files(_: ()) {
     let value = json!({"preview": preview, "apply": apply});
     let rendered = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(REPLACE_FIXTURE);
-    if std::env::var_os("UPDATE_WORKBENCH_FIXTURES").is_some() {
+    if std::env::var_os(UPDATE_FIXTURES).is_some() {
         fs::write(&path, &rendered).unwrap();
     }
     assert_eq!(fs::read_to_string(path).unwrap(), rendered);
@@ -3187,7 +3189,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
     });
     let rendered = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH);
-    if std::env::var_os("UPDATE_WORKBENCH_FIXTURES").is_some() {
+    if std::env::var_os(UPDATE_FIXTURES).is_some() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, &rendered).unwrap();
     }

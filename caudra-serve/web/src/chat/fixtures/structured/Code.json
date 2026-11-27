@@ -1,11 +1,122 @@
 {
   "output": {
     "Code": {
-      "code": "6 * 7",
-      "result": "42",
+      "code": "const book = await sheet.set(\"budget.xlsx\", \"Q1!C2\", \"=B2*1.2\")\nconsole.log(await github.create_issue({ title: \"Budget\" }))\nawait decisions.decide(book, [])\nreturn book",
+      "calls": [
+        {
+          "server": "sheet",
+          "tool": "set",
+          "called_as": "sheet.set",
+          "title": "set budget.xlsx",
+          "input": {
+            "path": "budget.xlsx",
+            "cells": {
+              "Q1!C2": "=B2*1.2"
+            }
+          },
+          "status": "success",
+          "duration_ms": 314,
+          "hosted": {
+            "tool": "sheet",
+            "source": "native:caudra",
+            "effect": "mutating",
+            "input": {
+              "Code": {
+                "language": "text",
+                "code": "Q1!C2 = =B2*1.2"
+              }
+            },
+            "output": {
+              "Sheet": {
+                "action": "set",
+                "path": "/project/budget.xlsx",
+                "media": {
+                  "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                  "bytes": 5
+                },
+                "before_media": {
+                  "sha256": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+                  "bytes": 5
+                },
+                "step": 1,
+                "sheets": [
+                  "Q1"
+                ],
+                "changed": [
+                  {
+                    "sheet": "Q1",
+                    "cell": "C2",
+                    "kind": "content",
+                    "input": "=B2*1.2",
+                    "value": 1440.0
+                  }
+                ],
+                "text": "Changed 1 cell in budget.xlsx."
+              }
+            },
+            "annotation": "1 cell"
+          }
+        },
+        {
+          "server": "github",
+          "tool": "create_issue",
+          "called_as": "github.create_issue",
+          "title": "Create an issue",
+          "input": {
+            "title": "Budget"
+          },
+          "status": "error",
+          "output": {
+            "blocks": [
+              {
+                "kind": "text",
+                "text": "Issues are disabled for this repository."
+              }
+            ],
+            "is_error": true
+          },
+          "error": "Issues are disabled for this repository.",
+          "failure": "other",
+          "duration_ms": 420,
+          "interactions": [
+            {
+              "message": "Which repository?",
+              "url": "https://github.example.test/authorize",
+              "action": "accept",
+              "by": "autopilot",
+              "answers": [
+                [
+                  "Repository",
+                  "caudra/caudra"
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "server": "decisions",
+          "tool": "decide",
+          "called_as": "decisions.decide",
+          "input": {
+            "questions": []
+          },
+          "status": "refused",
+          "error": "The session does not allow this call.",
+          "failure": "denied",
+          "helper": "decide"
+        }
+      ],
+      "stdout": "Issues are disabled for this repository.\n",
+      "result": "{\"path\": \"budget.xlsx\"}",
       "outcome": {
         "status": "completed"
-      }
+      },
+      "state_note": "Kept book for the next run.",
+      "printed_repeats": [
+        1
+      ],
+      "result_repeats": 0,
+      "duration_ms": 1377
     }
   }
 }

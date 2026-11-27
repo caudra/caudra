@@ -65,6 +65,9 @@ const PEER_SENDER: &str = "reviewer";
 const SCREENING_FLAG: &str = "chunk 1 of 1: 97% injection, 99% addressed to agent";
 const SETTLED_MS: u64 = 12;
 const SETTLED_TOKENS: u32 = 340;
+const STORED_HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+const EARLIER_HASH: &str = "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7";
+const SNIPPET: &str = "6 * 7";
 
 pub(crate) fn outputs() -> Vec<ToolOutput> {
     let samples = vec![
@@ -93,25 +96,72 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
         json!({"Environment": {"headline": "Local host", "summary": "Linux", "facts": [{"label": "OS", "value": "Linux"}], "commands": [{"id": "git", "available": true, "version": "2"}]}}),
         json!({"Batch": {"entries": [{"tool": "file_read", "summary": "src/main.rs", "status": "Success", "effect": "read_only", "output": {"Plain": {"text": BODY}}}], "text": BODY}}),
         json!({"Instructions": {"blocks": [{"path": "AGENTS.md", "content": "Run tests."}]}}),
-        json!({"SavedImage": {"path": "/project/image.png", "text": "Generated image"}}),
-        json!({"HtmlRender": {"media": {"sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "bytes": 5}, "title": "Preview", "bytes": 5}}),
+        json!({"SavedImage": {
+            "path": "/project/image.png", "text": "Generated image",
+            "media": {"sha256": STORED_HASH, "bytes": 5, "width": 2, "height": 1},
+            "generated": {"model": "openai/gpt-image-1", "cost": {"kind": "estimated", "usd": 0.04}}
+        }}),
+        json!({"HtmlRender": {"media": {"sha256": STORED_HASH, "bytes": 5}, "title": "Preview", "bytes": 5}}),
         json!({"Sheet": {
-            "action": "set", "path": "/project/budget.xlsx",
-            "media": {"sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "bytes": 5},
-            "before_media": {"sha256": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7", "bytes": 5},
+            "action": "set", "path": "/project/budget.edited.xlsx",
+            "media": {"sha256": STORED_HASH, "bytes": 5},
+            "before_media": {"sha256": EARLIER_HASH, "bytes": 5},
             "step": 2,
             "follows": 1,
             "sheets": ["Q1"],
-            "changed": [{"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=B2*1.2", "value": 1440.0, "before": {"input": "=B2*1.1", "shown": "1320"}}],
+            "changed": [
+                {"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=B2*1.2", "value": 1440.0, "before": {"input": "=B2*1.1", "shown": "1320"}},
+                {"sheet": "Q1", "cell": "C3", "kind": "content", "input": "=B3/B4", "value": null, "error": "#DIV/0!"}
+            ],
+            "more": 3,
             "refused": [{"sheet": "Q1", "cell": "B3", "kind": "content", "input": "310", "value": 310.0}],
+            "more_refused": 1,
+            "copied_from": "/project/budget.xlsx",
             "preview": {"sheet": "Q1", "range": "A1:C3", "rows": [["Item", "Cost", "With tax"], ["Rent", "1200", "1440"], ["Food", "310", ""]]},
-            "text": "Changed 1 cell in budget.xlsx.",
+            "text": "Changed 5 cells in budget.edited.xlsx, a copy of budget.xlsx.",
             "tells": true
         }}),
         json!({"Tasks": []}),
         json!({"Peers": {"kind": "sessions", "sessions": []}}),
         json!({"Mcp": {"blocks": [{"kind": "text", "text": BODY}, {"kind": "structured", "value": {"answer": 42}}]}}),
-        json!({"Code": {"code": "6 * 7", "result": "42", "outcome": {"status": "completed"}}}),
+        json!({"Code": {
+            "code": "const book = await sheet.set(\"budget.xlsx\", \"Q1!C2\", \"=B2*1.2\")\nconsole.log(await github.create_issue({ title: \"Budget\" }))\nawait decisions.decide(book, [])\nreturn book",
+            "calls": [
+                {
+                    "server": "sheet", "tool": "set", "called_as": "sheet.set", "title": "set budget.xlsx",
+                    "input": {"path": "budget.xlsx", "cells": {"Q1!C2": "=B2*1.2"}}, "status": "success", "duration_ms": 314,
+                    "hosted": {
+                        "tool": "sheet", "source": "native:caudra", "effect": "mutating",
+                        "input": {"Code": {"language": "text", "code": "Q1!C2 = =B2*1.2"}},
+                        "output": {"Sheet": {
+                            "action": "set", "path": "/project/budget.xlsx", "media": {"sha256": STORED_HASH, "bytes": 5},
+                            "before_media": {"sha256": EARLIER_HASH, "bytes": 5}, "step": 1, "sheets": ["Q1"],
+                            "changed": [{"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=B2*1.2", "value": 1440.0}],
+                            "text": "Changed 1 cell in budget.xlsx."
+                        }},
+                        "annotation": "1 cell"
+                    }
+                },
+                {
+                    "server": "github", "tool": "create_issue", "called_as": "github.create_issue", "title": "Create an issue",
+                    "input": {"title": "Budget"}, "status": "error",
+                    "output": {"blocks": [{"kind": "text", "text": "Issues are disabled for this repository."}], "is_error": true},
+                    "error": "Issues are disabled for this repository.", "failure": "other", "duration_ms": 420,
+                    "interactions": [{"message": "Which repository?", "url": "https://github.example.test/authorize", "action": "accept", "by": "autopilot", "answers": [["Repository", "caudra/caudra"]]}]
+                },
+                {
+                    "server": "decisions", "tool": "decide", "called_as": "decisions.decide", "input": {"questions": []},
+                    "status": "refused", "error": "The session does not allow this call.", "failure": "denied", "helper": "decide"
+                }
+            ],
+            "stdout": "Issues are disabled for this repository.\n",
+            "result": "{\"path\": \"budget.xlsx\"}",
+            "outcome": {"status": "completed"},
+            "state_note": "Kept book for the next run.",
+            "printed_repeats": [1],
+            "result_repeats": 0,
+            "duration_ms": 1377
+        }}),
     ];
     let mut outputs: Vec<ToolOutput> = samples
         .into_iter()
@@ -186,6 +236,21 @@ fn structured_output_contract(_: ()) {
             golden(wire, name, json!({"output": output}));
         }
     });
+}
+
+/// The shapes an output takes that its variant's golden leaves out: an image kept in the media
+/// store, and each way a code run ends other than completing.
+#[test_case("image-media", json!({"Image": {"source": {"type": "media", "media_type": "image/png", "sha256": STORED_HASH, "bytes": 5, "width": 2, "height": 1}, "text": "Image"}}); "stored_image")]
+#[test_case("code-running", json!({"Code": {"code": SNIPPET, "outcome": {"status": "running"}}}); "code_running")]
+#[test_case("code-cancelled", json!({"Code": {"code": SNIPPET, "outcome": {"status": "cancelled"}}}); "code_cancelled")]
+#[test_case("code-raised", json!({"Code": {"code": SNIPPET, "outcome": {"status": "raised", "kind": "TypeError", "message": "book is undefined"}}}); "code_raised")]
+#[test_case("code-rejected", json!({"Code": {"code": SNIPPET, "outcome": {"status": "rejected", "message": "Unexpected token at 1:3"}}}); "code_rejected")]
+#[test_case("code-limited", json!({"Code": {"code": SNIPPET, "outcome": {"status": "limited", "message": "The run made more than 200 calls"}}}); "code_limited")]
+#[test_case("code-unavailable", json!({"Code": {"code": SNIPPET, "outcome": {"status": "unavailable", "message": "No runtime can run JavaScript here"}}}); "code_unavailable")]
+#[test_case("code-timed_out", json!({"Code": {"code": SNIPPET, "outcome": {"status": "timed_out", "after_secs": 120}}}); "code_timed_out")]
+fn structured_output_shape_contract(name: &str, sample: Value) {
+    let output: ToolOutput = serde_json::from_value(sample).unwrap();
+    transports(|wire| golden(wire, name, json!({"output": output})));
 }
 
 #[test_case((); "every_preview_field")]
