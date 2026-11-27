@@ -20,6 +20,8 @@ const READ_LANGUAGE = "en"
 const DECIMAL_COMMA_LOCALE = "de"
 const OTHER_LANGUAGE = "es"
 const BYTE_ORDER_MARK = "\uFEFF"
+/** White space to Rust's `str::trim` that JavaScript's `\s` and `Number` leave. */
+const NEXT_LINE = "\u0085"
 const RENAMED = "Y"
 const LOWER_K = "k"
 /** The Kelvin sign, whose lower case is `k` and whose upper case is itself. */
@@ -224,6 +226,18 @@ test.each([
   const { engine, model } = open()
   expect(() => model.setUserInput(0, 1, 1, text)).toThrow()
   expect(engine.calls).toEqual([])
+})
+
+test.each<[string, string, boolean]>([
+  ["a byte order mark before it, which Rust's trim leaves, is checked as the formula IronCalc reads", `+${BYTE_ORDER_MARK}1`, true],
+  ["a byte order mark after it, which Rust's trim leaves, is checked as the formula IronCalc reads", `-1${BYTE_ORDER_MARK}`, true],
+  ["a next line before it, which Rust's trim takes off, reaches the engine as a value", `+${NEXT_LINE}1`, false],
+])("a signed number with %s", (_name, text, formula) => {
+  const { engine, model } = open()
+  engine.locale = DECIMAL_COMMA_LOCALE
+  if (formula) expect(() => model.setUserInput(0, 1, 1, text)).toThrow(`${FORMULA_ERROR}${UNREAD_SETTINGS}`)
+  else model.setUserInput(0, 1, 1, text)
+  expect(engine.calls).toEqual(formula ? [] : ["setUserInput"])
 })
 
 test.each(["-5", "+0.5", "-1e3"])("a signed number %s reaches the engine as a value", (text) => {

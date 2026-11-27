@@ -10,7 +10,10 @@ const FORMULA_START = "="
 const SIGNS = ["+", "-"]
 /** A number as IronCalc reads one after a sign (cast.rs:61-79), which leaves the text a value when
  * it is finite (number_format.rs:112-114). */
-const NUMBER = /^\s*\d*\.?\d+(?:[eE][+-]?\d+)?\s*$/
+const NUMBER = /^\d*\.?\d+(?:[eE][+-]?\d+)?$/
+/** What Rust's `str::trim` takes off each end of the text IronCalc reads a number from: the
+ * White_Space property, which leaves U+FEFF, unlike JavaScript's `\s` and `Number`. */
+const TRIMMED = /^\p{White_Space}+|\p{White_Space}+$/gu
 /** What IronCalc's dialogs read before a message they show under the formula. */
 const FORMULA_ERROR = "Formula: "
 /** How IronCalc's clipboard reads CSV text (user_model/clipboard.rs:687-702): the csv crate's
@@ -53,7 +56,8 @@ function isFormula(text: string): boolean {
   const sign = SIGNS.find((candidate) => text.startsWith(candidate))
   if (sign === undefined) return false
   const rest = text.slice(sign.length)
-  return rest.length > 0 && !(NUMBER.test(rest) && Number.isFinite(Number(rest)))
+  const number = rest.replace(TRIMMED, "")
+  return rest.length > 0 && !(NUMBER.test(number) && Number.isFinite(Number(number)))
 }
 
 /** The text `cells` hold that IronCalc reads as formulas. */
