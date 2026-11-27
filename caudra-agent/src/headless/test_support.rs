@@ -388,6 +388,9 @@ pub(super) struct ScriptedProvider {
     /// Bound by each request before it signals `started`, so swapping it
     /// afterwards never reaches a request already out.
     pub(super) responses: StdMutex<Option<Receiver<StreamResponse>>>,
+    /// Per prompt, the answers to a conversation that holds it, in place of `responses`, so
+    /// tasks that run at once each take their own.
+    pub(super) routes: StdMutex<Vec<(String, Receiver<StreamResponse>)>>,
     started: flume::Sender<()>,
     pub(super) requests: std::sync::Mutex<Vec<Vec<Message>>>,
     pub(super) models: std::sync::Mutex<Vec<String>>,
@@ -456,7 +459,14 @@ impl Provider for ScriptedProvider {
             self.systems.lock().unwrap().push(system.to_owned());
             self.tools.lock().unwrap().push(tools.clone());
             self.thinking.lock().unwrap().push(options.thinking);
-            let responses = self.responses.lock().unwrap().clone();
+            let routed = self
+                .routes
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(prompt, _)| mentions(messages, prompt) > 0)
+                .map(|(_, responses)| responses.clone());
+            let responses = routed.or_else(|| self.responses.lock().unwrap().clone());
             let _ = self.started.send(());
             if let Some(error) = self.errors.lock().unwrap().pop() {
                 return Err(error);
@@ -538,6 +548,7 @@ impl TestSession {
             provider: Arc::new(ScriptedProvider {
                 hang,
                 responses: StdMutex::new(None),
+                routes: StdMutex::default(),
                 started: started_tx,
                 requests: std::sync::Mutex::new(Vec::new()),
                 models: std::sync::Mutex::new(Vec::new()),

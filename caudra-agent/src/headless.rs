@@ -64,7 +64,7 @@ use tracing::{error, info, warn};
 use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
 use crate::agent::task_runner::{ModeResolver, TaskHostContext};
-use crate::agent::{self, History};
+use crate::agent::{self, History, SessionCallIds};
 use crate::automation::catalog::Frontend;
 use crate::automation::clock::{Clock, SystemClock};
 use crate::automation::frontend::{
@@ -2142,6 +2142,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 timeouts: params.timeouts,
                 file_tracker: FileReadTracker::fresh(),
                 path_locks: PathLocks::fresh(),
+                call_ids: SessionCallIds::stored(&store.session),
                 changes,
                 prompt_slots: Arc::new(params.prompt_slots.clone()),
                 prompt_profiles: Arc::clone(&params.prompt_profiles),

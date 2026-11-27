@@ -1,17 +1,82 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use caudra_providers::{ContentBlock, ProviderEvent, StreamResponse};
+use caudra_providers::{ContentBlock, HistoryItemKind, ProviderEvent, StreamResponse};
 use caudra_storage::id::CallId;
 use tracing::warn;
 
-/// The ids a session's tool calls go by. Results, stored outputs, the changes
+use crate::stored_session::StoredSession;
+
+/// Every call id a session tree went by: its main agent's, its subagents' and
+/// its background tasks'. One map stores all their outputs, so a child must
+/// never go by an id its parent or a sibling went by, though each one's
+/// provider numbers its calls alone, as some local OpenAI-compatible servers
+/// do (`call_0` for every conversation's first call). Shared like the path
+/// locks.
+#[derive(Default)]
+pub struct SessionCallIds(Mutex<HashSet<String>>);
+
+impl SessionCallIds {
+    /// The ids `session`'s record went by: every stored output's, and every
+    /// call its conversations and its subagents' hold.
+    pub(crate) fn stored(session: &StoredSession) -> Arc<Self> {
+        let subagents = session
+            .subagent_messages()
+            .values()
+            .flat_map(|items| items.iter());
+        let calls = session
+            .messages()
+            .iter()
+            .chain(subagents)
+            .filter_map(|item| match &item.kind {
+                HistoryItemKind::ToolCall { call_id, .. } => Some(call_id),
+                _ => None,
+            });
+        let ids = session
+            .tool_outputs()
+            .keys()
+            .chain(calls)
+            .cloned()
+            .collect();
+        Arc::new(Self(Mutex::new(ids)))
+    }
+
+    fn take<'a>(&self, taken: impl IntoIterator<Item = &'a str>) {
+        let mut ids = self.ids();
+        for id in taken {
+            if !ids.contains(id) {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+
+    /// `raw` unless it is empty or the session went by it already, else a
+    /// fresh id. The session goes by the answer from then on.
+    fn claim(&self, raw: &str) -> String {
+        let mut ids = self.ids();
+        if !raw.is_empty() && !ids.contains(raw) {
+            ids.insert(raw.to_owned());
+            return raw.to_owned();
+        }
+        let minted = CallId::generate().to_string();
+        warn!(provider_id = raw, id = %minted, "tool call id empty or already used; minted a fresh one");
+        ids.insert(minted.clone());
+        minted
+    }
+
+    fn ids(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The ids one agent's tool calls go by. Results, stored outputs, the changes
 /// list and every client's cards key a call by its id across the whole
-/// session, but a model can send none or reuse one from an earlier turn, as
-/// some local OpenAI-compatible servers do. Such a call gets a fresh id before
-/// anything sees it. Every other call keeps the id its provider gave it.
+/// session tree, but a model can send none or reuse one from an earlier turn
+/// or another conversation. Such a call gets a fresh id before anything sees
+/// it. Every other call keeps the id its provider gave it.
 #[derive(Default)]
 pub(crate) struct CallIds {
-    taken: HashSet<String>,
+    session: Arc<SessionCallIds>,
     /// Per provider id, the id each call it named goes by, in arrival order.
     /// A retried attempt that sends the same calls gets the same ids, so the
     /// results speculative dispatch kept stay claimable.
@@ -21,9 +86,15 @@ pub(crate) struct CallIds {
 }
 
 impl CallIds {
-    pub(crate) fn new<'a>(taken: impl IntoIterator<Item = &'a str>) -> Self {
+    /// The ids of an agent of `session` whose own history went by `taken`,
+    /// which the session holds from then on.
+    pub(crate) fn new<'a>(
+        taken: impl IntoIterator<Item = &'a str>,
+        session: &Arc<SessionCallIds>,
+    ) -> Self {
+        session.take(taken);
         Self {
-            taken: taken.into_iter().map(str::to_owned).collect(),
+            session: Arc::clone(session),
             ..Self::default()
         }
     }
@@ -91,14 +162,7 @@ impl CallIds {
         if let Some(id) = ids.get(nth) {
             return id.clone();
         }
-        let id = if raw.is_empty() || self.taken.contains(raw) {
-            let minted = CallId::generate().to_string();
-            warn!(provider_id = raw, id = %minted, "tool call id empty or already used; minted a fresh one");
-            minted
-        } else {
-            raw.to_owned()
-        };
-        self.taken.insert(id.clone());
+        let id = self.session.claim(raw);
         ids.push(id.clone());
         id
     }
@@ -111,12 +175,17 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::{History, ToolOutput};
 
     const EARLIER: &str = "call_0";
     const TRUNCATED_INPUT: &str = "{";
     const FRESH: &str = "toolu_fresh";
     const EMPTY: &str = "";
     const TOOL: &str = "file_write";
+    const OUTPUT: &str = "written";
+    const TASK: &str = "tsk_earlier";
+    const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
+    const CWD: &str = "/work/project";
 
     fn start(id: &str) -> ProviderEvent {
         ProviderEvent::ToolUseStart {
@@ -178,11 +247,36 @@ mod tests {
         (streamed, response)
     }
 
+    /// The ids of an agent alone in its session, whose history went by `history`.
+    fn alone<'a>(history: impl IntoIterator<Item = &'a str>) -> CallIds {
+        CallIds::new(history, &Arc::default())
+    }
+
+    /// Where a stored session's record went by an id.
+    enum Record {
+        Output,
+        Conversation,
+        Subagent,
+    }
+
+    fn recorded(record: Record) -> StoredSession {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        let call = History::new(vec![response(&[EARLIER]).message]).into_items();
+        match record {
+            Record::Output => {
+                session.insert_tool_output(EARLIER.into(), ToolOutput::Plain(OUTPUT.into()));
+            }
+            Record::Conversation => call.into_iter().for_each(|item| session.push_message(item)),
+            Record::Subagent => session.set_subagent_history(TASK.into(), call, None),
+        }
+        session
+    }
+
     #[test_case(&[], FRESH, true ; "a_new_id_is_kept")]
     #[test_case(&[EARLIER], EARLIER, false ; "an_id_an_earlier_turn_used_is_replaced")]
     #[test_case(&[], EMPTY, false ; "an_empty_id_is_replaced")]
     fn a_call_keeps_its_id_only_when_it_is_new(history: &[&str], raw: &str, kept: bool) {
-        let mut ids = CallIds::new(history.iter().copied());
+        let mut ids = alone(history.iter().copied());
         let (streamed, response) = stream(&mut ids, &[raw]);
         let stored = call_ids(&response);
         assert_eq!(stored, [streamed[0].as_str()]);
@@ -193,25 +287,48 @@ mod tests {
 
     #[test]
     fn a_repeated_id_across_turns_goes_by_distinct_ids() {
-        let mut ids = CallIds::new([]);
+        let mut ids = alone([]);
         let (_, first) = stream(&mut ids, &[EARLIER]);
-        let mut next = CallIds::new(call_ids(&first));
+        let mut next = alone(call_ids(&first));
         let (_, second) = stream(&mut next, &[EARLIER]);
         assert_eq!(call_ids(&first), [EARLIER]);
         assert_ne!(call_ids(&second), [EARLIER]);
     }
 
+    /// A parent, its child and the child's sibling, whose providers each
+    /// number their calls from `call_0`.
+    #[test]
+    fn agents_of_one_session_never_go_by_one_id() {
+        let session = Arc::default();
+        let responses: Vec<_> = (0..3)
+            .map(|_| stream(&mut CallIds::new([], &session), &[EARLIER]).1)
+            .collect();
+        let ids: HashSet<_> = responses.iter().flat_map(call_ids).collect();
+        assert_eq!(call_ids(&responses[0]), [EARLIER]);
+        assert_eq!(ids.len(), responses.len());
+    }
+
+    #[test_case(Record::Output ; "a_stored_output")]
+    #[test_case(Record::Conversation ; "a_call_of_its_conversation")]
+    #[test_case(Record::Subagent ; "a_call_of_a_subagent")]
+    fn an_id_the_stored_session_went_by_is_replaced(record: Record) {
+        let session = SessionCallIds::stored(&recorded(record));
+        let (_, response) = stream(&mut CallIds::new([], &session), &[EARLIER]);
+        assert_ne!(call_ids(&response), [EARLIER]);
+    }
+
     #[test]
     fn calls_sharing_an_id_in_one_response_go_by_distinct_ids() {
-        let mut ids = CallIds::new([]);
+        let mut ids = alone([]);
         let (_, response) = stream(&mut ids, &[EMPTY, EMPTY]);
         let stored = call_ids(&response);
         assert_ne!(stored[0], stored[1]);
     }
 
-    #[test]
-    fn a_retried_attempt_keeps_the_ids_the_first_one_streamed() {
-        let mut ids = CallIds::new([EARLIER]);
+    #[test_case(&[EARLIER] ; "an_id_it_minted")]
+    #[test_case(&[] ; "an_id_the_session_took_from_its_first_attempt")]
+    fn a_retried_attempt_keeps_the_ids_the_first_one_streamed(history: &[&str]) {
+        let mut ids = alone(history.iter().copied());
         let (first, _) = stream(&mut ids, &[EARLIER]);
         let (retried, response) = stream(&mut ids, &[EARLIER]);
         assert_eq!(first, retried);
@@ -220,7 +337,7 @@ mod tests {
 
     #[test]
     fn an_invalid_input_follows_its_renamed_call() {
-        let mut ids = CallIds::new([EARLIER]);
+        let mut ids = alone([EARLIER]);
         let mut response = response(&[EARLIER]);
         response.invalid_tool_inputs.insert(
             EARLIER.into(),
