@@ -2,12 +2,13 @@
 //! saved back to `.xlsx` bytes.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::{self, Display, Formatter};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 
 use ironcalc::base::Model;
 use ironcalc::base::cell::CellValue;
-use ironcalc::base::cf_types::{CfRule, Cfvo};
+use ironcalc::base::cf_types::{CfRule, Cfvo, ConditionalFormatting};
 use ironcalc::base::types::{
     Cell, CellType, Color, FormulaValue, HorizontalAlignment, SpillValue, Style, Workbook,
     Worksheet,
@@ -179,11 +180,17 @@ fn engine(error: impl ToString) -> SheetError {
 /// The `.xlsx` workbook in `bytes` in IronCalc, parsed but not computed, once its formulas passed
 /// Excel's nesting limit, each shared formula no cell names replaced first.
 fn parsed(bytes: &[u8]) -> Result<Model<'static>, SheetError> {
+    Model::from_workbook(checked(bytes)?, LANGUAGE).map_err(engine)
+}
+
+/// The `.xlsx` workbook in `bytes`, unparsed, once its formulas passed Excel's nesting limit, each
+/// shared formula no cell names replaced first.
+fn checked(bytes: &[u8]) -> Result<Workbook, SheetError> {
     let mut workbook = load_from_xlsx_bytes(bytes, BOOK_NAME, LOCALE, TIMEZONE)
         .map_err(|error| SheetError::Archive(error.to_string()))?;
     replace_unnamed_formulas(&mut workbook);
     check_formulas(&workbook, |formula, _| formula::check_nesting(formula))?;
-    Model::from_workbook(workbook, LANGUAGE).map_err(engine)
+    Ok(workbook)
 }
 
 /// The formula of `refusal`, in `workbook`, as prose names it.
@@ -212,25 +219,61 @@ fn noted(refusal: &Refused, workbook: &Workbook) -> String {
     }
 }
 
-/// `noted`, the first [`MAX_NOTED_REFUSED`], then how many more.
-fn bounded(mut noted: Vec<String>) -> String {
-    let more = noted.len().saturating_sub(MAX_NOTED_REFUSED);
-    noted.truncate(MAX_NOTED_REFUSED);
-    if more > 0 {
-        noted.push(format!("{NOTED_MORE} {more} {NOTED_MORE_END}"));
-    }
-    noted.join(NOTED_SEPARATOR)
+/// The formulas a notice names: the first [`MAX_NOTED_REFUSED`] as prose, and how many more,
+/// none of those put into words.
+#[derive(Default)]
+struct Noted {
+    named: Vec<String>,
+    more: usize,
 }
 
-/// The formulas of `refused`, in `workbook`, as prose names them: the first
-/// [`MAX_NOTED_REFUSED`], then how many more.
-fn noted_all(refused: &[Refused], workbook: &Workbook) -> String {
-    bounded(
-        refused
-            .iter()
-            .map(|refusal| noted(refusal, workbook))
-            .collect(),
-    )
+impl Noted {
+    /// `refused`, in `workbook`, noted after what is noted already.
+    fn add(&mut self, refused: &[Refused], workbook: &Workbook) {
+        for refusal in refused {
+            match self.named.len() < MAX_NOTED_REFUSED {
+                true => self.named.push(noted(refusal, workbook)),
+                false => self.more += 1,
+            }
+        }
+    }
+
+    fn of(refused: &[Refused], workbook: &Workbook) -> Self {
+        let mut noted = Self::default();
+        noted.add(refused, workbook);
+        noted
+    }
+}
+
+impl Display for Noted {
+    fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
+        formatter.write_str(&self.named.join(NOTED_SEPARATOR))?;
+        if self.more > 0 {
+            write!(
+                formatter,
+                "{NOTED_SEPARATOR}{NOTED_MORE} {} {NOTED_MORE_END}",
+                self.more
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// What the web viewer's engine refuses in `workbook`, measured on a model IronCalc builds without
+/// its conditional formats, so that it evaluates none of them, nor any cell they read, before
+/// they are measured (ironcalc_base 0.9.1 `model.rs` `from_workbook`).
+fn refused_unevaluated(workbook: &Workbook) -> Result<Vec<Refused>, SheetError> {
+    let mut detached = workbook.clone();
+    for sheet in &mut detached.worksheets {
+        sheet.conditional_formatting.clear();
+    }
+    let model = Model::from_workbook(detached, LANGUAGE).map_err(engine)?;
+    let formats: Vec<&[ConditionalFormatting]> = workbook
+        .worksheets
+        .iter()
+        .map(|sheet| sheet.conditional_formatting.as_slice())
+        .collect();
+    Ok(depth::refused_with_formats(&model, &formats))
 }
 
 /// Has each cell of the sheet `sheet` of `workbook` whose formula `kept` picks by its row and
@@ -418,14 +461,13 @@ impl Book {
     /// passed the bounds, while it holds a formula past what the viewer's engine takes, as the
     /// viewer showed it a read-only copy. Its formulas are parsed but not computed.
     pub fn check_replaceable_by_viewer(bytes: &[u8]) -> Result<(), SheetError> {
-        let model = parsed(bytes)?;
-        let refused = depth::refused(&model);
+        let workbook = checked(bytes)?;
+        let refused = refused_unevaluated(&workbook)?;
         match refused.is_empty() {
             true => Ok(()),
-            false => Err(SheetError::ViewerReadOnly(noted_all(
-                &refused,
-                &model.workbook,
-            ))),
+            false => Err(SheetError::ViewerReadOnly(
+                Noted::of(&refused, &workbook).to_string(),
+            )),
         }
     }
 
@@ -505,17 +547,16 @@ impl Book {
             return Ok(None);
         }
         let mut workbook = self.model.workbook.clone();
-        let mut left_out = Vec::new();
+        let mut left_out = Noted::default();
         for _ in 0..MAX_COPY_PASSES {
-            left_out.extend(refused.iter().map(|refusal| noted(refusal, &workbook)));
+            left_out.add(&refused, &workbook);
             leave_out(&refused, &mut workbook)?;
             replace_unnamed_formulas(&mut workbook);
-            let copied = Model::from_workbook(workbook.clone(), LANGUAGE).map_err(engine)?;
-            refused = depth::refused(&copied);
+            refused = refused_unevaluated(&workbook)?;
             if refused.is_empty() {
                 return Ok(Some(BrowserCopy {
                     encoded: bitcode::encode(&workbook),
-                    notice: format!("{COPY_NOTICE} {}. {COPY_KEPT}", bounded(left_out)),
+                    notice: format!("{COPY_NOTICE} {left_out}. {COPY_KEPT}"),
                 }));
             }
         }
@@ -523,7 +564,7 @@ impl Book {
         replace_unnamed_formulas(&mut workbook);
         Ok(Some(BrowserCopy {
             encoded: bitcode::encode(&workbook),
-            notice: format!("{COPY_NOTICE} {}. {COPY_VALUES}", bounded(left_out)),
+            notice: format!("{COPY_NOTICE} {left_out}. {COPY_VALUES}"),
         }))
     }
 
@@ -953,6 +994,10 @@ pub(super) mod tests {
     const MERGED: &str = "<mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells>";
     /// A defined name that IronCalc reads in place of a LAMBDA parameter spelled the same.
     const UNMASKED: &str = "tag";
+    /// A defined name that calls itself, and a rule calling it deeper than any stack holds.
+    const RECURSING: &str = "Recursing";
+    const RECURSING_FORMULA: &str = "LAMBDA(n,IF(n=0,0,1+Recursing(n-1)))";
+    const RECURSING_RULE: &str = "Recursing(1000000)>0";
     const UNMASKED_MARK: &str = "x";
 
     pub fn book(cells: &[(i32, i32, &str)]) -> Book {
@@ -1424,6 +1469,39 @@ pub(super) mod tests {
         assert!(copy.notice.ends_with(kept), "{}", copy.notice);
     }
 
+    /// Measuring a workbook evaluates none of its conditional formats: this one would end the
+    /// process.
+    #[test]
+    fn the_web_viewers_measure_evaluates_no_conditional_format() {
+        let mut workbook = book(&[]).model.workbook;
+        workbook.defined_names.push(DefinedName {
+            name: RECURSING.to_owned(),
+            formula: RECURSING_FORMULA.to_owned(),
+            sheet_id: None,
+        });
+        workbook.worksheets[0]
+            .conditional_formatting
+            .push(ConditionalFormatting {
+                range: "A1".to_owned(),
+                cf_rule: CfRule::Formula {
+                    formula: RECURSING_RULE.to_owned(),
+                    dxf_id: 0,
+                    stop_if_true: false,
+                },
+                priority: 1,
+            });
+        assert_eq!(
+            refused_unevaluated(&workbook).unwrap(),
+            [
+                Refused::Name {
+                    name: RECURSING.to_owned(),
+                    sheet_id: None,
+                },
+                Refused::Format { sheet: 0, index: 0 },
+            ]
+        );
+    }
+
     #[test]
     fn a_notice_counts_the_formulas_past_the_first_it_names() {
         let refused: Vec<Refused> = (1..=MAX_NOTED_REFUSED + 2)
@@ -1434,7 +1512,7 @@ pub(super) mod tests {
             })
             .collect();
         assert_eq!(
-            noted_all(&refused, &book(&[]).model.workbook),
+            Noted::of(&refused, &book(&[]).model.workbook).to_string(),
             "Q1!A1, Q1!A2, Q1!A3, Q1!A4, Q1!A5, and 2 more"
         );
     }

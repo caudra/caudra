@@ -14,12 +14,16 @@
 //! through a LAMBDA parameter, any other value in a lambda slot, a LET variable inside its own
 //! value, a cycle of names, and a chain of more than [`MAX_LAMBDA_NAME_CHAIN`] names.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ptr;
 use std::rc::Rc;
 
 use ironcalc::base::Model;
-use ironcalc::base::expressions::parser::stringify::to_rc_format;
+use ironcalc::base::cf_types::ConditionalFormatting;
+use ironcalc::base::expressions::lexer::LexerMode;
+use ironcalc::base::expressions::parser::stringify::{to_english_string, to_rc_format};
 use ironcalc::base::expressions::parser::{NamedVariable, Node, Parser, new_parser_english};
 use ironcalc::base::expressions::types::CellReferenceRC;
 use ironcalc::base::language::{Language, get_default_language};
@@ -47,6 +51,9 @@ const OPTIONAL_PARAMETER: [char; 2] = ['[', ']'];
 const ARGUMENT_SEPARATOR: char = ',';
 /// What IronCalc prints a LAMBDA as, up to its parameters.
 const LAMBDA_PRINTED: &str = "LAMBDA(";
+/// How many times a formula is written back and parsed again, as IronCalc does on each structural
+/// edit, before its text has to settle: past it, the formula counts as unbounded.
+const MAX_WRITE_BACKS: usize = 8;
 
 /// How deep a formula's evaluation can go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,9 +92,27 @@ pub enum Refused {
 }
 
 /// Every formula of `model` that the web viewer's engine refuses: its cells', defined names' and
-/// conditional formats'. A cell's comes as IronCalc parsed it; the others are parsed again, as
-/// IronCalc keeps their parse to itself.
+/// conditional formats'.
 pub fn refused(model: &Model) -> Vec<Refused> {
+    let formats: Vec<&[ConditionalFormatting]> = model
+        .workbook
+        .worksheets
+        .iter()
+        .map(|sheet| sheet.conditional_formatting.as_slice())
+        .collect();
+    refused_with_formats(model, &formats)
+}
+
+/// [`refused`], with the conditional formats of each sheet of `model`, by its index, taken from
+/// `formats`, for a model built without them so that IronCalc never evaluated them (ironcalc_base
+/// 0.9.1 `model.rs` `from_workbook` evaluates every conditional format). A cell's formula comes as
+/// IronCalc parsed it; the others are parsed again, as IronCalc keeps their parse to itself. Each
+/// is measured in every form IronCalc writes it back as and parses again, as it does on each
+/// structural edit (`new_empty.rs` `rename_sheet_by_index`, `reset_parsed_structures`), which can
+/// nest it deeper: the writing drops parentheses and calls a name it read as no function in
+/// lowercase, which can read as one next time (`parser/stringify.rs:918-919`,
+/// `parser/mod.rs:964-989`).
+pub fn refused_with_formats(model: &Model, formats: &[&[ConditionalFormatting]]) -> Vec<Refused> {
     let workbook = &model.workbook;
     let (mut parser, mut depths) = measuring(model);
     let mut refused = Vec::new();
@@ -108,7 +133,7 @@ pub fn refused(model: &Model) -> Vec<Refused> {
             .get(index)
             .into_iter()
             .flatten()
-            .map(|(node, _)| depths.of(node).refused())
+            .map(|(node, _)| cell_depth(&mut depths, &mut parser, node, &sheet.name).refused())
             .collect();
         for (row, column, cell) in sheet.sheet_data.cells() {
             let formula = cell
@@ -122,11 +147,17 @@ pub fn refused(model: &Model) -> Vec<Refused> {
                 });
             }
         }
-        for (format_index, format) in sheet.conditional_formatting.iter().enumerate() {
-            if rule_formulas(&format.cf_rule)
-                .into_iter()
-                .any(|text| depths.of(&parse(&mut parser, text, &sheet.name)).refused())
-            {
+        for (format_index, format) in formats
+            .get(index)
+            .copied()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            if rule_formulas(&format.cf_rule).into_iter().any(|text| {
+                let forms = written_back_english(&mut parser, text.trim(), &sheet.name);
+                depths.of_forms(forms.as_deref()).refused()
+            }) {
                 refused.push(Refused::Format {
                     sheet: sheet_index,
                     index: format_index,
@@ -138,7 +169,7 @@ pub fn refused(model: &Model) -> Vec<Refused> {
 }
 
 /// A parser for the formulas of `model`, and the depths of formulas there, its defined names
-/// parsed as IronCalc parses them, on its first sheet.
+/// parsed as IronCalc parses them, on its first sheet (`new_empty.rs` `parse_defined_names`).
 fn measuring(model: &Model) -> (Parser<'static>, Depths) {
     let workbook = &model.workbook;
     let sheets: Vec<String> = workbook
@@ -152,40 +183,89 @@ fn measuring(model: &Model) -> (Parser<'static>, Depths) {
         workbook.get_defined_names_with_scope(),
         workbook.tables.clone(),
     );
-    let names: Vec<(&str, Node)> = workbook
+    let names: Vec<(&str, Option<Vec<Node>>)> = workbook
         .defined_names
         .iter()
         .map(|defined| {
-            let node = parse(&mut parser, &defined.formula, &first);
-            (defined.name.as_str(), node)
+            let forms = written_back_english(&mut parser, &defined.formula, &first);
+            (defined.name.as_str(), forms)
         })
         .collect();
     (parser, Depths::new(names))
 }
 
-/// `formula`, with or without its leading `=`, as IronCalc parses it on the sheet `sheet`.
-fn parse(parser: &mut Parser, formula: &str, sheet: &str) -> Node {
-    let context = CellReferenceRC {
+fn context(sheet: &str) -> CellReferenceRC {
+    CellReferenceRC {
         sheet: sheet.to_owned(),
         row: 1,
         column: 1,
-    };
-    parser.parse(
+    }
+}
+
+/// `formula`, with or without its leading `=`, as IronCalc parses it on the sheet `sheet`, then
+/// each form it writes it back as in A1 and parses again, as it does a defined name's and a
+/// conditional format's. None when the text never settles.
+fn written_back_english(parser: &mut Parser, formula: &str, sheet: &str) -> Option<Vec<Node>> {
+    let context = context(sheet);
+    let first = parser.parse(
         formula.strip_prefix(FORMULA_START).unwrap_or(formula),
         &context,
-    )
+    );
+    let mut forms = written_back(parser, &first, &context, |node| {
+        to_english_string(node, &context)
+    })?;
+    forms.insert(0, first);
+    Some(forms)
+}
+
+/// Each form IronCalc's writing `write` gives `first`, parsed again on `context`, until the text
+/// settles. None when it does not within [`MAX_WRITE_BACKS`].
+fn written_back(
+    parser: &mut Parser,
+    first: &Node,
+    context: &CellReferenceRC,
+    write: impl Fn(&Node) -> String,
+) -> Option<Vec<Node>> {
+    let mut text = write(first);
+    let mut forms = Vec::new();
+    for _ in 0..MAX_WRITE_BACKS {
+        let form = parser.parse(&text, context);
+        let again = write(&form);
+        forms.push(form);
+        if again == text {
+            return Some(forms);
+        }
+        text = again;
+    }
+    None
+}
+
+/// The depth of a cell's formula IronCalc parsed as `node` on the sheet `sheet`, and of each form
+/// it writes it back as in R1C1 and parses again (`new_empty.rs` `parse_formulas`,
+/// `rename_sheet_by_index`, `model.rs` `update_defined_name`).
+fn cell_depth(depths: &mut Depths, parser: &mut Parser, node: &Node, sheet: &str) -> Depth {
+    parser.set_lexer_mode(LexerMode::R1C1);
+    let forms = written_back(parser, node, &context(sheet), to_rc_format);
+    parser.set_lexer_mode(LexerMode::A1);
+    depths.of(node).max(depths.of_forms(forms.as_deref()))
 }
 
 /// The depth of the formula of the cell at `row` and `column` of the sheet `sheet` of `model`, as
-/// IronCalc parsed it.
+/// IronCalc parsed it and parses it again.
 #[cfg(test)]
 pub fn of_cell(model: &Model, sheet: u32, row: i32, column: i32) -> Depth {
     let index = model.workbook.worksheets[sheet as usize]
         .cell(row, column)
         .and_then(|cell| cell.get_formula())
         .expect("a formula cell");
-    let (_, mut depths) = measuring(model);
-    depths.of(&model.parsed_formulas[sheet as usize][index as usize].0)
+    let (mut parser, mut depths) = measuring(model);
+    let name = &model.workbook.worksheets[sheet as usize].name;
+    cell_depth(
+        &mut depths,
+        &mut parser,
+        &model.parsed_formulas[sheet as usize][index as usize].0,
+        name,
+    )
 }
 
 /// What a name in scope is bound to.
@@ -241,12 +321,17 @@ struct Frame<'n> {
     deepest: u32,
 }
 
-/// Why a walk stopped before the end of its formula.
-enum Stop {
-    /// The formula can recurse without bound.
-    Unbounded,
-    /// It reaches the defined name at this index of the workbook's, not measured yet.
-    Needs(usize),
+/// A formula that can recurse without bound.
+struct Unbounded;
+
+/// What a walk found of the defined names its formula reaches.
+#[derive(Default)]
+struct Reached {
+    /// The longest chain of names reached.
+    chain: usize,
+    /// The definitions, by index, it reaches that are not measured yet, each counted as adding
+    /// nothing until they are.
+    needs: Vec<usize>,
 }
 
 /// A formula measured: its depth, and the longest chain of defined names it calls, itself
@@ -260,6 +345,10 @@ struct Measured {
 impl Measured {
     const NONE: Self = Self {
         depth: Depth::Bounded(0),
+        chain: 0,
+    };
+    const UNBOUNDED: Self = Self {
+        depth: Depth::Unbounded,
         chain: 0,
     };
 
@@ -294,31 +383,37 @@ enum State {
 /// it starts hold whichever formula reaches it first.
 struct Depths {
     language: &'static Language,
-    /// Each definition's parsed formula, in the workbook's order.
-    formulas: Rc<Vec<Node>>,
+    /// Each definition's formula in every form IronCalc parses it in, in the workbook's order,
+    /// none for one whose text never settles.
+    formulas: Rc<Vec<Option<Vec<Node>>>>,
     /// The indices in `formulas` of each name's definitions, by the name in lowercase. IronCalc
     /// binds a call to the one local to the calling cell's sheet, else the workbook's, so a call
     /// takes the deepest of them.
     definitions: HashMap<String, Vec<usize>>,
     states: Vec<State>,
+    /// How many walks it made.
+    #[cfg(test)]
+    walks: Cell<usize>,
 }
 
 impl Depths {
-    fn new(names: Vec<(&str, Node)>) -> Self {
+    fn new(names: Vec<(&str, Option<Vec<Node>>)>) -> Self {
         let mut definitions: HashMap<String, Vec<usize>> = HashMap::new();
         let mut formulas = Vec::with_capacity(names.len());
-        for (index, (name, node)) in names.into_iter().enumerate() {
+        for (index, (name, forms)) in names.into_iter().enumerate() {
             definitions
                 .entry(name.to_lowercase())
                 .or_default()
                 .push(index);
-            formulas.push(node);
+            formulas.push(forms);
         }
         Self {
             language: get_default_language(),
             states: vec![State::Unmeasured; formulas.len()],
             formulas: Rc::new(formulas),
             definitions,
+            #[cfg(test)]
+            walks: Cell::default(),
         }
     }
 
@@ -331,19 +426,48 @@ impl Depths {
         }
     }
 
-    /// The depth of the formula `root`, each defined name it reaches measured first.
+    /// The depth of the formula `root`, each defined name it reaches measured first: a walk that
+    /// reaches names not measured yet runs once more after they are.
     fn of(&mut self, root: &Node) -> Depth {
-        loop {
-            match self.walk(root) {
-                Ok(measured) => return measured.capped(),
-                Err(Stop::Unbounded) => return Depth::Unbounded,
-                Err(Stop::Needs(index)) => self.measure(index),
+        let mut reached = Reached::default();
+        if self.walk(root, &mut reached).is_err() {
+            return Depth::Unbounded;
+        }
+        if reached.needs.is_empty() {
+            return self.measured(root);
+        }
+        for index in reached.needs {
+            self.measure(index);
+        }
+        self.measured(root)
+    }
+
+    /// The depth of `root`, every defined name it reaches measured.
+    fn measured(&self, root: &Node) -> Depth {
+        let mut reached = Reached::default();
+        match self.walk(root, &mut reached) {
+            Ok(measured) => Measured {
+                chain: reached.chain,
+                ..measured
             }
+            .capped(),
+            Err(Unbounded) => Depth::Unbounded,
         }
     }
 
+    /// The deepest of `forms`, unbounded for none.
+    fn of_forms(&mut self, forms: Option<&[Node]>) -> Depth {
+        let Some(forms) = forms else {
+            return Depth::Unbounded;
+        };
+        forms.iter().fold(Depth::Bounded(0), |deepest, form| {
+            deepest.max(self.of(form))
+        })
+    }
+
     /// Measures the definition at `index`, and before it each definition it reaches, without
-    /// recursion: a walk that reaches one not measured yet stops, and runs again once it is.
+    /// recursion: a walk notes every definition it reaches not measured yet, and runs once more
+    /// after they are, so each definition is walked at most twice.
     fn measure(&mut self, index: usize) {
         let formulas = Rc::clone(&self.formulas);
         let mut pending = vec![index];
@@ -353,17 +477,32 @@ impl Depths {
                 continue;
             }
             self.states[at] = State::Measuring;
-            let measured = match self.walk(&formulas[at]) {
-                Ok(measured) => measured,
-                Err(Stop::Unbounded) => Measured {
-                    depth: Depth::Unbounded,
-                    chain: 0,
-                },
-                Err(Stop::Needs(needed)) => {
-                    pending.push(needed);
-                    continue;
+            let mut measured = Measured::NONE;
+            let mut needs = Vec::new();
+            for form in formulas[at].as_deref().unwrap_or_default() {
+                let mut reached = Reached::default();
+                match self.walk(form, &mut reached) {
+                    Ok(walked) => {
+                        measured = measured.max(Measured {
+                            chain: reached.chain,
+                            ..walked
+                        });
+                        needs.extend(reached.needs);
+                    }
+                    Err(Unbounded) => {
+                        measured = Measured::UNBOUNDED;
+                        needs.clear();
+                        break;
+                    }
                 }
-            };
+            }
+            if formulas[at].is_none() {
+                measured = Measured::UNBOUNDED;
+            }
+            if !needs.is_empty() {
+                pending.extend(needs);
+                continue;
+            }
             let chain = measured.chain.saturating_add(1);
             let depth = Measured { chain, ..measured }.capped();
             self.states[at] = State::Measured(Measured { depth, chain });
@@ -372,47 +511,47 @@ impl Depths {
     }
 
     /// The defined name `name`, the deepest and longest of its definitions, none for a name the
-    /// workbook lacks. A definition on the chain being measured is a cycle.
-    fn name(&self, name: &str) -> Result<Option<Measured>, Stop> {
-        let Some(indices) = self.definitions.get(&name.to_lowercase()) else {
-            return Ok(None);
-        };
+    /// workbook lacks. A definition on the chain being measured is a cycle; one not measured yet
+    /// adds nothing, noted in `reached`.
+    fn name(&self, name: &str, reached: &mut Reached) -> Option<Measured> {
+        let indices = self.definitions.get(&name.to_lowercase())?;
         let mut found = Measured::NONE;
         for &index in indices {
             found = found.max(match self.states[index] {
                 State::Measured(measured) => measured,
-                State::Measuring => Measured {
-                    depth: Depth::Unbounded,
-                    chain: 0,
-                },
-                State::Unmeasured => return Err(Stop::Needs(index)),
+                State::Measuring => Measured::UNBOUNDED,
+                State::Unmeasured => {
+                    reached.needs.push(index);
+                    Measured::NONE
+                }
             });
         }
-        Ok(Some(found))
+        Some(found)
     }
 
     /// The depth the defined name `name` adds where a formula reaches it, none for a name the
-    /// workbook lacks, its chain of names taken into `chain`.
-    fn reach(&self, name: &str, chain: &mut usize) -> Result<Option<u32>, Stop> {
-        let Some(measured) = self.name(name)? else {
+    /// workbook lacks, its chain of names taken into `reached`.
+    fn reach(&self, name: &str, reached: &mut Reached) -> Result<Option<u32>, Unbounded> {
+        let Some(measured) = self.name(name, reached) else {
             return Ok(None);
         };
-        *chain = (*chain).max(measured.chain);
+        reached.chain = reached.chain.max(measured.chain);
         match measured.depth {
             Depth::Bounded(depth) => Ok(Some(depth)),
-            Depth::Unbounded => Err(Stop::Unbounded),
+            Depth::Unbounded => Err(Unbounded),
         }
     }
 
-    /// The formula `root` measured, walked without recursion.
-    fn walk(&self, root: &Node) -> Result<Measured, Stop> {
+    /// The formula `root` measured, walked without recursion, the chain it reaches in `reached`.
+    fn walk(&self, root: &Node, reached: &mut Reached) -> Result<Measured, Unbounded> {
+        #[cfg(test)]
+        self.walks.set(self.walks.get() + 1);
         let mut lambdas: HashMap<*const Node, u32> = HashMap::new();
-        let mut chain = 0;
-        let mut stack = vec![self.enter(root, None, &lambdas, &mut chain)?];
+        let mut stack = vec![self.enter(root, None, &lambdas, reached)?];
         while let Some(frame) = stack.last_mut() {
             if let Some((child, scope)) = frame.children.get(frame.next).cloned() {
                 frame.next += 1;
-                let child = self.enter(child, scope, &lambdas, &mut chain)?;
+                let child = self.enter(child, scope, &lambdas, reached)?;
                 stack.push(child);
                 continue;
             }
@@ -426,7 +565,7 @@ impl Depths {
                 None => {
                     return Ok(Measured {
                         depth: Depth::Bounded(depth),
-                        chain,
+                        chain: 0,
                     });
                 }
             }
@@ -435,14 +574,14 @@ impl Depths {
     }
 
     /// The frame of `node`, in `scope`. `lambdas` holds the depth of each literal LAMBDA walked
-    /// so far, and `chain` the longest chain of names reached.
+    /// so far, and `reached` what the walk found of defined names.
     fn enter<'n>(
         &self,
         node: &'n Node,
         scope: Scope<'n>,
         lambdas: &HashMap<*const Node, u32>,
-        chain: &mut usize,
-    ) -> Result<Frame<'n>, Stop> {
+        reached: &mut Reached,
+    ) -> Result<Frame<'n>, Unbounded> {
         let around = |children: &mut dyn Iterator<Item = &'n Node>| -> Vec<(&'n Node, Scope<'n>)> {
             children.map(|child| (child, scope.clone())).collect()
         };
@@ -454,7 +593,7 @@ impl Depths {
                     LAMBDA => (CALL_WEIGHT, imported_lambda_children(args, &scope)),
                     slot if LAMBDA_SLOTS.contains(&slot) => {
                         let invoked = match args.last() {
-                            Some(last) => self.invoked(last, &scope, lambdas, chain)?,
+                            Some(last) => self.invoked(last, &scope, lambdas, reached)?,
                             None => 0,
                         };
                         (
@@ -474,7 +613,7 @@ impl Depths {
             }
             Node::LambdaCallKind { lambda, args } => {
                 if !literal_lambda(lambda) {
-                    return Err(Stop::Unbounded);
+                    return Err(Unbounded);
                 }
                 (
                     CALL_WEIGHT,
@@ -482,11 +621,11 @@ impl Depths {
                 )
             }
             Node::NamedFunctionKind { name, args, .. } => {
-                let called = self.called(name, &scope, lambdas, chain)?;
+                let called = self.called(name, &scope, lambdas, reached)?;
                 (CALL_WEIGHT.saturating_add(called), around(&mut args.iter()))
             }
             Node::DefinedNameKind((name, _, _)) => {
-                let depth = self.reach(name, chain)?.unwrap_or_default();
+                let depth = self.reach(name, reached)?.unwrap_or_default();
                 (NODE_WEIGHT.saturating_add(depth), Vec::new())
             }
             Node::OpRangeKind { left, right }
@@ -521,15 +660,15 @@ impl Depths {
         name: &str,
         scope: &Scope,
         lambdas: &HashMap<*const Node, u32>,
-        chain: &mut usize,
-    ) -> Result<u32, Stop> {
+        reached: &mut Reached,
+    ) -> Result<u32, Unbounded> {
         match lookup(scope, name) {
             Some(Binding::Lambda(lambda)) => lambdas
                 .get(&ptr::from_ref(lambda))
                 .copied()
-                .ok_or(Stop::Unbounded),
-            Some(Binding::Parameter | Binding::Pending | Binding::Value) => Err(Stop::Unbounded),
-            None => Ok(self.reach(name, chain)?.unwrap_or_default()),
+                .ok_or(Unbounded),
+            Some(Binding::Parameter | Binding::Pending | Binding::Value) => Err(Unbounded),
+            None => Ok(self.reach(name, reached)?.unwrap_or_default()),
         }
     }
 
@@ -541,20 +680,22 @@ impl Depths {
         slot: &Node,
         scope: &Scope,
         lambdas: &HashMap<*const Node, u32>,
-        chain: &mut usize,
-    ) -> Result<u32, Stop> {
+        reached: &mut Reached,
+    ) -> Result<u32, Unbounded> {
         match slot {
             _ if literal_lambda(slot) => Ok(0),
             Node::NamedVariableKind { name, .. } => match lookup(scope, name) {
                 Some(Binding::Lambda(lambda)) => lambdas
                     .get(&ptr::from_ref(lambda))
                     .copied()
-                    .ok_or(Stop::Unbounded),
-                Some(_) => Err(Stop::Unbounded),
+                    .ok_or(Unbounded),
+                Some(_) => Err(Unbounded),
                 None => Ok(0),
             },
-            Node::DefinedNameKind((name, _, _)) => Ok(self.reach(name, chain)?.unwrap_or_default()),
-            _ => Err(Stop::Unbounded),
+            Node::DefinedNameKind((name, _, _)) => {
+                Ok(self.reach(name, reached)?.unwrap_or_default())
+            }
+            _ => Err(Unbounded),
         }
     }
 }
@@ -568,8 +709,10 @@ fn literal_lambda(node: &Node) -> bool {
     }
 }
 
-/// The values and body of a LET with `args`, each in the scope IronCalc evaluates it in: a value
-/// with the variables before it bound, its own too, and the body with all of them. A variable is
+/// The declarations, values and body of a LET with `args`, each in the scope IronCalc evaluates
+/// it in: a value with the variables before it bound, its own too, and the body with all of them.
+/// A declaration counts as deep as it is written, since IronCalc clones every argument before it
+/// reads any (`functions/logical/let.rs:100-101`). A variable is
 /// bound by the exact name it is declared with (`fn_let` and `assign_variable_ids` in
 /// ironcalc_base 0.9.1 `functions/logical/let.rs:15-19,109-110,136-139`), the parser having
 /// taken `_xlpm.` off it as off every use (`expressions/parser/mod.rs:1016`).
@@ -581,7 +724,10 @@ fn let_children<'n>(args: &'n [Node], scope: &Scope<'n>) -> Vec<(&'n Node, Scope
     let mut children = Vec::new();
     for pair in pairs.chunks(2) {
         let (name, value) = match pair {
-            [declared, value] => (declared_name(declared), value),
+            [declared, value] => {
+                children.push((declared, scope.clone()));
+                (declared_name(declared), value)
+            }
             [value] => (None, value),
             _ => continue,
         };

@@ -299,6 +299,7 @@ mod tests {
         SubagentTask(TaskId),
         Unrecorded,
         UnsentSubagentMessage,
+        #[cfg(debug_assertions)]
         UnreadableOutput,
     }
 
@@ -370,6 +371,7 @@ mod tests {
                     }],
                 );
             }
+            #[cfg(debug_assertions)]
             Record::UnreadableOutput => session.set_unreadable_tool_outputs(vec![EARLIER.into()]),
         }
         session
@@ -422,7 +424,7 @@ mod tests {
     #[test_case(Record::SubagentTask(TaskId::Root) ; "the_root_call_of_a_subagent")]
     #[test_case(Record::Unrecorded ; "a_call_without_a_change_record")]
     #[test_case(Record::UnsentSubagentMessage ; "a_subagent_with_an_unsent_message")]
-    #[test_case(Record::UnreadableOutput ; "a_stored_output_this_build_cannot_read")]
+    #[cfg_attr(debug_assertions, test_case(Record::UnreadableOutput ; "a_stored_output_this_build_cannot_read"))]
     fn an_id_the_stored_session_went_by_is_replaced(record: Record) {
         let session = SessionCallIds::stored(&recorded(record));
         let (_, response) = stream(&mut CallIds::new([], &session), &[EARLIER]);

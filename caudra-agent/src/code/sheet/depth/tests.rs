@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use ironcalc::base::Model;
-use ironcalc::base::cf_types::{CfRule, ConditionalFormatting};
+use ironcalc::base::cf_types::{CfRule, ConditionalFormatting, ValueOperator};
 use ironcalc::base::types::DefinedName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -82,6 +82,13 @@ const ONE_MORE: &str = "+1";
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const SPLITMIX_MIXES: [(u32, u64); 2] = [(30, 0xBF58_476D_1CE4_E5B9), (27, 0x94D0_49BB_1331_11EB)];
 const SPLITMIX_LAST_SHIFT: u32 = 31;
+/// How many defined names the one measured for the count of walks calls.
+const CALLED_NAMES: usize = 50;
+/// The forms a definition is measured in: as parsed, and as written back and parsed again.
+const FORMS: usize = 2;
+/// A LET that IronCalc reads as a call of no name the workbook has, and writes back as `let(`,
+/// which it reads as LET next time: a LET variable called in its own value.
+const WRITTEN_BACK_LET: &str = "_xlpm.LET(f,LAMBDA(n,IF(n=0,0,1+f(n-1))),f(200))";
 
 #[derive(Deserialize, Serialize)]
 struct Vector {
@@ -257,6 +264,9 @@ fn nested(levels: usize, open: &str, close: &str) -> String {
 #[test_case("=LET(_xlop.f,LAMBDA(x,MAP(x,_xlop.f)),_xlop.f(1))", Depth::Unbounded ; "a_prefixed_let_variable_in_a_lambda_slot_of_its_own_value")]
 #[test_case("=LET(_xlpm._xlop.f,LAMBDA(n,IF(n=0,0,1+_xlpm._xlop.f(n-1))),_xlop.f(200))", Depth::Unbounded ; "a_let_variable_whose_xlpm_prefix_the_parser_drops")]
 #[test_case("=LET(f,LAMBDA(x,x+1),_xlop.f(1))", Depth::Bounded(17) ; "a_prefixed_call_misses_a_let_variable_declared_without_it")]
+#[test_case(&format!("=LET({},4,5)", &sum(401)[1..]), Depth::Bounded(409) ; "a_let_declaration_counts_as_deep_as_it_is_written")]
+#[test_case(&format!("=1{}", "+((((1+1)+1)+1)+1)".repeat(385)), Depth::Bounded(1926) ; "parentheses_ironcalc_drops_when_it_writes_the_formula_back")]
+#[test_case(&format!("={WRITTEN_BACK_LET}"), Depth::Unbounded ; "a_call_ironcalc_reads_as_let_once_written_back")]
 fn a_formula_weighs_what_its_evaluation_costs(text: &str, expected: Depth) {
     assert_eq!(depth_of(text, &BTreeMap::new()), expected);
 }
@@ -418,4 +428,73 @@ fn every_refused_formula_of_a_workbook_is_found() {
             },
         ]
     );
+}
+
+/// A workbook of [`typed`] `=1` with `formats` on the sheet [`DATA`], as IronCalc builds it.
+fn formatted(names: &BTreeMap<String, String>, formats: Vec<CfRule>) -> Model<'static> {
+    let mut workbook = typed("=1", names).workbook;
+    workbook.worksheets[DATA as usize]
+        .conditional_formatting
+        .extend(formats.into_iter().map(|cf_rule| ConditionalFormatting {
+            range: "D1".to_owned(),
+            cf_rule,
+            priority: 1,
+        }));
+    Model::from_workbook(workbook, "en").unwrap()
+}
+
+#[test]
+fn a_conditional_formats_operand_is_measured_trimmed_as_ironcalc_evaluates_it() {
+    let model = formatted(
+        &BTreeMap::new(),
+        vec![CfRule::CellIs {
+            operator: ValueOperator::Equal,
+            formula: format!(" {}", sum(401)),
+            formula2: None,
+            dxf_id: 0,
+            stop_if_true: false,
+        }],
+    );
+    assert_eq!(
+        refused(&model),
+        [Refused::Format {
+            sheet: DATA,
+            index: 0
+        }]
+    );
+}
+
+#[test]
+fn a_defined_name_is_measured_as_ironcalc_writes_it_back() {
+    let model = typed("=1", &names(&[("Recurses", WRITTEN_BACK_LET)]));
+    assert_eq!(
+        refused(&model),
+        [Refused::Name {
+            name: "Recurses".to_owned(),
+            sheet_id: None
+        }]
+    );
+}
+
+#[test]
+fn a_definition_is_walked_at_most_twice_however_many_names_it_calls() {
+    let mut called: Vec<(String, String)> = (0..CALLED_NAMES)
+        .map(|at| (format!("Leaf_{at}"), "=LAMBDA(x,x+1)".to_owned()))
+        .collect();
+    let calls: Vec<String> = called
+        .iter()
+        .map(|(name, _)| format!("{name}(x)"))
+        .collect();
+    called.push(("Top".to_owned(), format!("=LAMBDA(x,{})", calls.join("+"))));
+    let called: BTreeMap<String, String> = called.into_iter().collect();
+    let model = typed("=1", &called);
+    let (_, mut depths) = measuring(&model);
+    let top = model
+        .workbook
+        .defined_names
+        .iter()
+        .position(|defined| defined.name == "Top")
+        .unwrap();
+    depths.definition(top);
+    assert_eq!(depths.walks.get(), FORMS * (2 + CALLED_NAMES));
 }
