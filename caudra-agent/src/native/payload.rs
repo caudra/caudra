@@ -23,7 +23,7 @@ use super::project::Project;
 use super::unproject::FromWire;
 use crate::agent::aside::{
     AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideStep, AsideStepKind,
-    AsideToolStatus, ConversationMark,
+    AsideToolStatus, ConversationMark, Suggestion,
 };
 use crate::agent::{GoalResult, GoalVerdict};
 use crate::autopilot::{
@@ -733,6 +733,8 @@ wire_struct!(WireAsideEnd from AsideEnd {
     outcome: WireAsideOutcome,
     answer: Option<String>,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suggestion: Option<Suggestion>,
 });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

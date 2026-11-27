@@ -34,6 +34,7 @@ use crate::{AgentError, AgentInput, AgentMode, DoneReason};
 mod event;
 mod session;
 mod source;
+mod suggestion;
 mod thread;
 
 pub use event::{
@@ -41,8 +42,11 @@ pub use event::{
     AsideToolStatus,
 };
 pub use session::{
-    CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, SessionAsides, catch_up_question,
-    reads_a_prompt,
+    CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, REFINE_HEADER, REFINE_PROMPT,
+    SUMMARY_HEADER, SUMMARY_PROMPT, SessionAsides, catch_up_question, reads_a_prompt,
+};
+pub use suggestion::{
+    SUGGEST_HEADER, SuggestForm, SuggestQuestion, SuggestedAnswer, Suggestion, repair_question,
 };
 pub use source::{AsideReply, AsideSource, answer_aside};
 pub use thread::{AsideThread, ConversationMark, final_answer, message_text};

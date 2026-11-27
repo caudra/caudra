@@ -478,7 +478,7 @@ version = 8
 # minutes after it ends, `off` never. Each refresh is billed as a cache read.
 # Global config only.
 # Type: string.
-# cache_warming = "off"
+# cache_warming = "running"
 
 # What reopening a session does with work cut off when Caudra stopped (a crash,
 # a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at

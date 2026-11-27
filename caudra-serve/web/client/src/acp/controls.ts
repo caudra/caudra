@@ -28,6 +28,8 @@ export const BTW_TASKS_FEATURE = "btw/tasks"
 export const BTW_NEW_THREAD_FEATURE = "btw/newThread"
 export const BTW_CATCHUP_FEATURE = "btw/catchUp"
 export const BTW_CLARIFY_FEATURE = "btw/clarify"
+export const BTW_SUMMARIZE_FEATURE = "btw/summarize"
+export const BTW_SUGGEST_FEATURE = "btw/suggest"
 /** Listed only to a client that announced `caudra/taskQueue`, so never an initialize feature. */
 export const TASK_QUEUE_FEATURE = "task/queue"
 
@@ -159,6 +161,8 @@ export const PLAN_READY_TEXTS = {
   clearHint: "New session with only the plan",
   refine: "Refine plan",
   refineHint: "Keep editing the plan",
+  ask: "Ask about the plan",
+  askHint: "In a side question, which can suggest revisions",
   fold: "Collapse choices",
   unfold: "Expand choices",
   failed: "Could not implement the plan",

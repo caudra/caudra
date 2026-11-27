@@ -9,12 +9,16 @@ keeping provider, clock, transport, icon, and PDF dependencies injectable for of
 `WebToolGroup` is the primary composition boundary:
 
 ```rust,no_run
-use workcell_mcp_web::{WebToolGroup, WebsearchExecutionConfiguration};
+use workcell_mcp_web::{WebToolGroup, WebsearchExecutionConfiguration, specs};
 
-let web = WebToolGroup::new(WebsearchExecutionConfiguration::default());
-let catalog = web.catalog(2026);
-assert_eq!(catalog.len(), 2);
+let configuration = WebsearchExecutionConfiguration::default();
+let tools = specs(2026, &configuration);
+assert_eq!(tools.len(), 2);
+let web = WebToolGroup::new(configuration);
 ```
+
+The MCP adapter for these tools lives in `workcell-mcp` (`src/adapters/web.rs`), and so do the
+dispatch and network conformance tests.
 
 Production composition uses `WebToolGroup::new` or `WebToolGroup::production`. Tests and alternate
 hosts can use `WebToolGroup::with_dependencies` with `WebToolDependencies`.

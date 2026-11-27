@@ -4,7 +4,7 @@
   "provenance": [
     "rust/crates/mcp-files/src/read_operations/glob.rs",
     "rust/crates/mcp-files/src/model_text.rs",
-    "rust/crates/mcp-files/tests/conformance_fixtures.rs"
+    "tests/adapters/files_conformance.rs"
   ],
   "tool": "file_glob",
   "input": {

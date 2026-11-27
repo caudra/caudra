@@ -4,10 +4,11 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { PLAN_READY_DONE, PLAN_READY_PROMPT, PLAN_READY_REPLY, PLAN_READY_STEPS } from "./model"
+import { BTW_ANSWER, BTW_QUESTION, BTW_REFINE_ANSWER, PLAN_READY_DONE, PLAN_READY_PROMPT, PLAN_READY_REPLY, PLAN_READY_STEPS } from "./model"
 import { PLAN_MODE, switchMode } from "./settings"
 import { startSession } from "./actions"
 import { PLAN_READY_TEXTS } from "../client/src/acp/controls"
+import { RESULT_ACTIONS, SUMMARY_ACTIONS } from "../client/src/btw/words"
 
 /** What the session tells the model on a run in Plan. */
 const PLAN_REMINDER = "Plan mode ACTIVE"
@@ -89,6 +90,23 @@ test("a finished plan waits under Needs you, and Implement plan runs it in Build
   await expectAttention(page, info, session, "plan")
   const plan = chatOf(page, session).locator('.tool-output[data-card-kind="Markdown"]', { hasText: PLAN_READY_STEPS })
   expect(await plan.evaluate((output) => getComputedStyle(output).fontSize === getComputedStyle(output.parentElement!).fontSize)).toBe(true)
+
+  await card.getByTestId("plan-ask").click()
+  const panel = page.getByTestId("btw-panel")
+  const refine = panel.getByRole("button", { name: SUMMARY_ACTIONS.plan, exact: true })
+  await expect(refine).toBeDisabled()
+  await panel.getByTestId("btw-input").fill(BTW_QUESTION)
+  await panel.getByTestId("btw-input").press("Enter")
+  await expect(panel.getByText(BTW_ANSWER, { exact: true })).toBeVisible()
+  await refine.click()
+  await expect(panel.getByText(BTW_REFINE_ANSWER, { exact: true })).toBeVisible()
+  await panel.getByRole("button", { name: RESULT_ACTIONS.plan, exact: true }).click()
+  await expect(panel).toHaveCount(0)
+  const input = chatOf(page, session).getByTestId("prompt")
+  await expect(input).toHaveValue(BTW_REFINE_ANSWER)
+  await expect(card).toBeVisible()
+  await expectAttention(page, info, session, "plan")
+  await input.fill("")
 
   await card.getByRole("button", { name: PLAN_READY_TEXTS.fold }).click()
   await expect(card.getByTestId("plan-implement")).toBeHidden()

@@ -351,6 +351,8 @@ mod tests {
     const ALWAYS_THINKING: &str = "always_thinking";
     const TOOL_OUTPUT_LINES: &str = "tool_output_lines";
     const CACHE_WARMING: &str = "cache_warming";
+    /// The choice after `cache_warming`'s default, `running`.
+    const AFTER_DEFAULT_WARMING: &str = "idle";
     const LEARNING_TARGETS: &str = "learning_targets";
 
     #[test_case(TOP_LEVEL_FIELDS, ALWAYS_THINKING; "a_key_of_two_types")]
@@ -380,7 +382,7 @@ mod tests {
         let last = field.choices.last().copied().expect("choices");
         let written = Item::Value(Value::from(last));
         assert_eq!(next_choice(field, Some(&written)), field.choices[0]);
-        assert_eq!(next_choice(field, None), field.choices[1]);
+        assert_eq!(next_choice(field, None), AFTER_DEFAULT_WARMING);
     }
 
     #[test]

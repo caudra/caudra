@@ -367,6 +367,11 @@ pub mod key {
     pub const SANDBOX_LAST_FIELD: Bind = ctrl_bind!('l');
     /// Forgets a kept `/btw` thread. Free in every text field.
     pub const CLEAR_BTW: Bind = ctrl_bind!('l');
+    /// Asks `/btw` for the summary that fits where it was opened. Free in
+    /// every text field.
+    pub const BTW_SUMMARIZE: Bind = ctrl_bind!('s');
+    /// Uses the summary `/btw` wrote. Free in every text field.
+    pub const BTW_USE: Bind = ctrl_bind!('u');
     pub const SELECT_ALL: Bind = Bind::from_workbench(wb::SELECT_ALL);
     pub const UNDO: Bind = Bind::from_workbench(wb::UNDO);
     /// The workbench's find keys, which `/docs` steps through its search
@@ -1467,6 +1472,19 @@ pub const KEYBINDS: &[Keybind] = &[
     Keybind {
         label: KeyLabel::Single(key::CLEAR_BTW.label),
         description: "Forget the thread and start an empty one",
+        context: KeybindContext::Btw,
+    },
+    Keybind {
+        label: KeyLabel::Single(key::BTW_SUMMARIZE.label),
+        description: "Summarize the thread for where /btw was opened: a message for the main \
+            chat, suggested answers to a question form, or revisions to a plan waiting for \
+            approval",
+        context: KeybindContext::Btw,
+    },
+    Keybind {
+        label: KeyLabel::Single(key::BTW_USE.label),
+        description: "Use the summary. A message or plan revisions go in the composer \
+            unsent, and suggested answers fill the question form without submitting it",
         context: KeybindContext::Btw,
     },
     Keybind {

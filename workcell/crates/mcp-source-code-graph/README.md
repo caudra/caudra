@@ -8,8 +8,8 @@ built from a confined source tree.
 | `source_code_context` | what should I read before making this change |
 | `source_code_refs` | what calls this and from which lines, what does it call, and with `depth` what a change reaches and which tests cover it |
 
-The ranking engine lives in `workcell-source-code-graph`. This crate owns the crawl, the tool schemas, the
-result shaping, and the MCP projection.
+The ranking engine lives in `workcell-source-code-graph`. This crate owns the crawl, the tool schemas, and
+the result shaping. The MCP adapter lives in `workcell-mcp` (`src/adapters/source_code_graph.rs`).
 
 ## Confinement
 

@@ -2,10 +2,23 @@ import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import { useLayoutEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
-import { BTW_TASKS_FEATURE } from "@/acp/controls"
-import { btwCommands, btwLine, sideCommandRefusal } from "@/btw/commands"
-import { ANSWERING, ASK, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION, SIDE_THREAD } from "@/btw/words"
-import { BTW_STILL_ANSWERING, btwRunning, EMPTY_THREAD, SIDE_FAILED } from "@/btw/reducer"
+import { BTW_SUGGEST_FEATURE, BTW_SUMMARIZE_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
+import { btwCommands, btwLine, sideCommandRefusal, SUMMARIZE_COMMAND } from "@/btw/commands"
+import {
+  ANSWERING,
+  ASK,
+  filledAnswers,
+  NEW_THREAD,
+  NO_SUGGESTION,
+  NOTHING_FILLED,
+  RESULT_ACTIONS,
+  SIDE_DESCRIPTION,
+  SIDE_PLACEHOLDER,
+  SIDE_QUESTION,
+  SIDE_THREAD,
+  SUMMARY_ACTIONS,
+} from "@/btw/words"
+import { BTW_STILL_ANSWERING, btwResult, btwRunning, btwTask, EMPTY_THREAD, SIDE_FAILED, summaryRefusal } from "@/btw/reducer"
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { expandedText } from "@/composer/pastes"
 import { commandSuggestions, complete, triggerAt, type Suggestion } from "@/composer/suggestions"
@@ -21,9 +34,12 @@ import { SuggestionPopup, useSuggestionKeys } from "#web/composer/suggestion-pop
 import { useClickOutside } from "#web/hooks/use-click-outside"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
-import { btwAboutOpen } from "@/store/btw"
+import { btwAboutOpen, btwOrigin } from "@/store/btw"
 
 const NO_COMMANDS: AvailableCommand[] = []
+const CHAT = '[data-testid="chat"]'
+const COMPOSER = '[data-testid="prompt"]'
+const SUMMARIZE_LINE = `/${SUMMARIZE_COMMAND.name}`
 /** Rows keep clear of the turn rail where the list shows it. */
 const CLEAR_OF_TURNS = "lg:[&_.timeline-row]:pr-8!"
 /** A sheet holding a thread takes its full height, since the list in it sizes to the sheet. */
@@ -36,10 +52,12 @@ export const ASK_ABOUT_FORM = "Ask about the question waiting for you"
 export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const open = useApp((state) => state.btwOpen === sessionId)
   const about = useApp((state) => btwAboutOpen(state, sessionId))
+  const origin = useApp((state) => btwOrigin(state, sessionId))
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const thread = useApp((state) => state.btwThreads[sessionId] ?? EMPTY_THREAD)
   const askBtw = useApp((state) => state.askBtw)
   const stopBtw = useApp((state) => state.stopBtw)
+  const takeBtwResult = useApp((state) => state.takeBtwResult)
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const native = features.includes(BTW_TASKS_FEATURE)
   const listed = useApp((state) => state.commands[sessionId] ?? NO_COMMANDS)
@@ -76,6 +94,13 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const followed = thread.exchanges.at(-1)
   const waiting = followed?.outcome === "pending" && lastKey(followed.answer.turns) === null
   const failure = followed?.outcome === "failed" ? followed.error ?? SIDE_FAILED : ""
+  const taskId = native ? btwTask(thread) : undefined
+  const suggested = features.includes(BTW_SUGGEST_FEATURE) && about?.questions !== undefined
+  const summarizes = features.includes(BTW_SUMMARIZE_FEATURE) && (origin !== "question" || suggested)
+  const refusal = summaryRefusal(thread, origin, suggested, taskId)
+  const result = btwResult(thread, origin, about?.requestId)
+  const usable = result !== null && (result.origin !== "question" || result.suggestion !== null)
+  const unmatched = result?.origin === "question" && result.suggestion === null
 
   useLayoutEffect(() => {
     if (!open) return
@@ -104,17 +129,37 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
     })
   }
 
+  function summarize() {
+    if (origin !== "question") void askBtw(sessionId, "", taskId, undefined, { summarize: origin })
+    else if (about?.questions) void askBtw(sessionId, "", about.taskId, about.context, { suggest: about.questions, requestId: about.requestId })
+  }
+
+  function use() {
+    if (result === null) return
+    const composer = panel.current?.closest(CHAT)?.querySelector<HTMLElement>(COMPOSER)
+    const filled = takeBtwResult(sessionId)
+    if (result.origin !== "question") moveKeyboardTo(composer)
+    else {
+      if (filled !== null) toast(filled === 0 ? NOTHING_FILLED : filledAnswers(filled))
+      if (opener.current?.isConnected) moveKeyboardTo(opener.current)
+    }
+  }
+
   function ask() {
     const text = expandedText(current()).text.trim()
     if (!ready || running || !text) return
-    const line = about ? { type: "ask", question: text } as const : btwLine(text, commands, listed)
+    const line = about && text !== SUMMARIZE_LINE ? { type: "ask", question: text } as const : btwLine(text, commands, listed)
     if (line.type === "refused") {
       toast.error(sideCommandRefusal(line.name))
       return
     }
+    if (line.type === "summarize" && refusal !== null) {
+      toast.error(refusal)
+      return
+    }
     setDraft(EMPTY_DRAFT)
-    const taskId = native ? followed?.taskId : undefined
-    if (line.type === "new-thread") {
+    if (line.type === "summarize") summarize()
+    else if (line.type === "new-thread") {
       receiveBtw(sessionId, { type: "new-thread" })
       if (line.question) void askBtw(sessionId, line.question)
     } else if (line.type === "catch-up") void askBtw(sessionId, "", taskId, undefined, { catchUp: line.focus })
@@ -199,6 +244,11 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               {BTW_STILL_ANSWERING}
             </p>
           )}
+          {unmatched && (
+            <p className="text-xs text-muted-foreground" role="status" data-testid="btw-unmatched">
+              {NO_SUGGESTION}
+            </p>
+          )}
           <div className="flex flex-wrap justify-end gap-2">
             {newThreads && (
               <Button
@@ -226,6 +276,23 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
                 }
               >
                 Stop
+              </Button>
+            )}
+            {summarizes && (
+              <Button
+                type="button"
+                variant="outline"
+                className="min-h-11"
+                disabled={!ready || running || refusal !== null}
+                onClick={summarize}
+                data-testid="btw-summarize"
+              >
+                {SUMMARY_ACTIONS[origin]}
+              </Button>
+            )}
+            {usable && (
+              <Button type="button" variant="secondary" className="min-h-11" onClick={use} data-testid="btw-use">
+                {RESULT_ACTIONS[result.origin]}
               </Button>
             )}
             <Button

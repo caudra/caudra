@@ -1,31 +1,23 @@
-#![cfg(feature = "mcp")]
-
 use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
-use workcell_mcp_files::{FileToolGroup, catalog};
+use workcell_mcp::adapters::files::{catalog, dispatch};
+use workcell_mcp_files::{FileToolGroup, specs};
 
+const DRAFT_07: &str = "http://json-schema.org/draft-07/schema#";
 const FIRST_LINE_OF_TWO: &str =
     "1: visible\n[truncated: showing lines up to 1 of 2; continue with offset=2]";
 
 fn expected_tools(fixture: &str) -> Value {
     let fixture: Value = serde_json::from_str(fixture).expect("filesystem catalog fixture");
-    #[cfg(feature = "index")]
-    let expected = fixture["expected"]["tools"].clone();
-    #[cfg(not(feature = "index"))]
-    let expected = {
-        let mut expected = fixture["expected"]["tools"].clone();
-        expected.as_array_mut().expect("fixture tools").pop();
-        expected
-    };
-    expected
+    fixture["expected"]["tools"].clone()
 }
 
 #[test]
 fn exposes_exact_order_titles_schemas_annotations_and_presentations() {
     let expected = expected_tools(include_str!(
-        "../../../fixtures/mcp-conformance/catalog/v1/filesystem-tools.json"
+        "../../fixtures/mcp-conformance/catalog/v1/filesystem-tools.json"
     ));
     let actual = serde_json::to_value(catalog(true)).expect("serialize filesystem catalog");
     assert_eq!(actual, expected);
@@ -34,7 +26,7 @@ fn exposes_exact_order_titles_schemas_annotations_and_presentations() {
 #[test]
 fn read_only_catalog_omits_the_mutation_tools() {
     let expected = expected_tools(include_str!(
-        "../../../fixtures/mcp-conformance/catalog/v1/filesystem-tools-read-only.json"
+        "../../fixtures/mcp-conformance/catalog/v1/filesystem-tools-read-only.json"
     ));
     let actual = serde_json::to_value(catalog(false)).expect("serialize read-only catalog");
     assert_eq!(actual, expected);
@@ -64,8 +56,7 @@ async fn read_only_dispatch_does_not_own_mutation_names() {
         ),
     ] {
         assert!(
-            group
-                .dispatch(name, arguments, CancellationToken::new())
+            dispatch(&group, name, arguments, CancellationToken::new())
                 .await
                 .is_none(),
             "{name} must not be dispatchable without write access"
@@ -87,15 +78,15 @@ async fn mutation_dispatch_rejects_unknown_arguments() {
     let group = FileToolGroup::new(root.path(), true, None)
         .await
         .expect("group");
-    let rejected = group
-        .dispatch(
-            "file_write",
-            json!({"filePath": "new.txt", "content": "written", "dryRun": true}),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("known tool")
-        .expect("tool error, not protocol error");
+    let rejected = dispatch(
+        &group,
+        "file_write",
+        json!({"filePath": "new.txt", "content": "written", "dryRun": true}),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("known tool")
+    .expect("tool error, not protocol error");
     assert_eq!(rejected.is_error, Some(true));
     assert!(!root.path().join("new.txt").exists());
 }
@@ -107,15 +98,15 @@ async fn dispatch_routes_known_names_and_separates_rendering_from_record() {
     let group = FileToolGroup::new(root.path(), false, None)
         .await
         .expect("group");
-    let result = group
-        .dispatch(
-            "file_read",
-            json!({"filePath": "visible.txt", "limit": 1}),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("known tool")
-        .expect("protocol success");
+    let result = dispatch(
+        &group,
+        "file_read",
+        json!({"filePath": "visible.txt", "limit": 1}),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("known tool")
+    .expect("protocol success");
     assert_eq!(result.is_error, None);
     let structured = result.structured_content.expect("structured content");
     let ContentBlock::Text(content) = &result.content[0] else {
@@ -128,26 +119,29 @@ async fn dispatch_routes_known_names_and_separates_rendering_from_record() {
     assert_eq!(structured["lineStart"], json!(1));
     assert_eq!(structured.get("numberedText"), None);
 
-    let invalid = group
-        .dispatch(
-            "file_read",
-            json!({"filePath": "visible.txt", "limit": -1}),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("known tool")
-        .expect("tool error, not protocol error");
+    let invalid = dispatch(
+        &group,
+        "file_read",
+        json!({"filePath": "visible.txt", "limit": -1}),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("known tool")
+    .expect("tool error, not protocol error");
     assert_eq!(invalid.is_error, Some(true));
 
     assert!(
-        group
-            .dispatch("not_a_file_tool", json!({}), CancellationToken::new())
-            .await
-            .is_none()
+        dispatch(
+            &group,
+            "not_a_file_tool",
+            json!({}),
+            CancellationToken::new()
+        )
+        .await
+        .is_none()
     );
 }
 
-#[cfg(feature = "index")]
 #[tokio::test]
 async fn index_dispatch_returns_bare_model_text_and_complete_structured_content() {
     let root = tempdir().expect("root");
@@ -155,15 +149,15 @@ async fn index_dispatch_returns_bare_model_text_and_complete_structured_content(
     let group = FileToolGroup::new(root.path(), false, None)
         .await
         .expect("group");
-    let result = group
-        .dispatch(
-            "file_index",
-            json!({"path": "source.rs"}),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("known")
-        .expect("result");
+    let result = dispatch(
+        &group,
+        "file_index",
+        json!({"path": "source.rs"}),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("known")
+    .expect("result");
     let ContentBlock::Text(content) = &result.content[0] else {
         panic!("expected text")
     };
@@ -183,11 +177,15 @@ async fn index_dispatch_returns_bare_model_text_and_complete_structured_content(
         content.text
     );
 
-    let directory = group
-        .dispatch("file_index", json!({"path": "."}), CancellationToken::new())
-        .await
-        .expect("known")
-        .expect("result");
+    let directory = dispatch(
+        &group,
+        "file_index",
+        json!({"path": "."}),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("known")
+    .expect("result");
     let ContentBlock::Text(directory_text) = &directory.content[0] else {
         panic!("expected text")
     };
@@ -201,8 +199,7 @@ async fn index_dispatch_returns_bare_model_text_and_complete_structured_content(
         json!({"path": ""}),
         json!({"path": "source.rs", "extra": true}),
     ] {
-        let invalid = group
-            .dispatch("file_index", arguments, CancellationToken::new())
+        let invalid = dispatch(&group, "file_index", arguments, CancellationToken::new())
             .await
             .expect("known")
             .expect("tool error");
@@ -210,7 +207,6 @@ async fn index_dispatch_returns_bare_model_text_and_complete_structured_content(
     }
 }
 
-#[cfg(feature = "index")]
 #[tokio::test]
 async fn index_dispatch_fits_escape_heavy_source_into_a_successful_result() {
     let root = tempdir().expect("root");
@@ -223,15 +219,15 @@ async fn index_dispatch_fits_escape_heavy_source_into_a_successful_result() {
         .await
         .expect("group");
 
-    let result = group
-        .dispatch(
-            "file_index",
-            json!({"path": "escaped.html"}),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("known")
-        .expect("successful bounded result");
+    let result = dispatch(
+        &group,
+        "file_index",
+        json!({"path": "escaped.html"}),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("known")
+    .expect("successful bounded result");
     assert_ne!(result.is_error, Some(true));
     let ContentBlock::Text(content) = &result.content[0] else {
         panic!("expected text")
@@ -263,8 +259,7 @@ async fn dispatch_surfaces_cancellation_as_a_tool_error() {
         .expect("group");
     let token = CancellationToken::new();
     token.cancel();
-    let result = group
-        .dispatch("file_glob", json!({"pattern": "*"}), token)
+    let result = dispatch(&group, "file_glob", json!({"pattern": "*"}), token)
         .await
         .expect("known")
         .expect("tool result");
@@ -273,4 +268,57 @@ async fn dispatch_surfaces_cancellation_as_a_tool_error() {
         panic!("expected text");
     };
     assert_eq!(content.text, "Operation aborted");
+}
+
+#[test]
+fn catalog_has_compatible_order_annotations_and_metadata() {
+    let tools = catalog(true);
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>(),
+        [
+            "file_read",
+            "file_glob",
+            "file_grep",
+            "file_write",
+            "file_edit",
+            "file_apply_patch",
+            "file_index",
+        ]
+    );
+    assert_eq!(
+        tools[0].annotations.as_ref().unwrap().read_only_hint,
+        Some(true)
+    );
+    assert_eq!(
+        tools[3].annotations.as_ref().unwrap().idempotent_hint,
+        Some(true)
+    );
+    assert_eq!(
+        tools[0].meta.as_ref().unwrap().0[workcell_tool_contract::PRESENTATION_METADATA_KEY],
+        json!("file.read.v1")
+    );
+    assert_eq!(tools[0].input_schema["$schema"], json!(DRAFT_07));
+
+    for (spec, tool) in specs(true).iter().zip(&tools) {
+        assert_eq!(spec.name, tool.name);
+        assert_eq!(spec.description, tool.description.as_deref().unwrap());
+        assert_eq!(&spec.input_schema, tool.input_schema.as_ref());
+        assert_eq!(
+            spec.presentation,
+            tool.meta.as_ref().unwrap().0[workcell_tool_contract::PRESENTATION_METADATA_KEY]
+        );
+    }
+}
+
+#[test]
+fn read_only_catalog_omits_every_mutation_tool_and_keeps_order() {
+    let names = catalog(false)
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["file_read", "file_glob", "file_grep", "file_index"]);
+    assert_eq!(specs(false).len(), names.len());
 }

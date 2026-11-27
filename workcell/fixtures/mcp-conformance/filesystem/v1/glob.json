@@ -3,7 +3,7 @@
   "caseID": "filesystem.glob.recursive-markdown",
   "provenance": [
     "rust/crates/mcp-files/src/glob.rs",
-    "rust/crates/mcp-files/tests/conformance_fixtures.rs"
+    "tests/adapters/files_conformance.rs"
   ],
   "tool": "file_glob",
   "input": {

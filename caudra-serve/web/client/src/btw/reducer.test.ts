@@ -13,19 +13,25 @@ import {
   type BtwUpdate
 } from "@/acp/btw"
 import {
+  btwResult,
   btwRunning,
+  btwTask,
   CATCHUP_QUESTION,
   EMPTY_THREAD,
   reduceBtw,
+  summaryRefusal,
   TERMINAL_ASKER,
   type BtwAction,
+  type BtwOrigin,
+  type BtwResult,
   type BtwThread
 } from "@/btw/reducer"
+import { NOTHING_TO_SUMMARIZE, SUMMARY_ACTIONS, UNSUGGESTABLE } from "@/btw/words"
 
 const fixture = (name: string): unknown =>
   JSON.parse(readFileSync(new URL(`../../../src/chat/fixtures/acp/${name}`, import.meta.url), "utf8"))
 const UPDATES: BtwUpdate[] = btwUpdateSchema.array().parse(fixture("btw-update.json"))
-const [ANSWERED, CANCELLED, FAILED]: BtwEnded[] = btwEndedSchema
+const [ANSWERED, CANCELLED, FAILED, SUGGESTED]: BtwEnded[] = btwEndedSchema
   .array()
   .parse(fixture("btw-ended.json"))
 const STARTED = btwStartedSchema.parse(fixture("btw-started.json"))
@@ -221,5 +227,84 @@ describe("side question thread", () => {
     const cleared = run([...asked, { type: "ended", ended: ANSWERED }, { type: "new-thread" }])
     expect(cleared).toEqual({ exchanges: [], fresh: true })
     expect(run([{ type: "asked", key: KEY, question: QUESTION }], cleared).fresh).toBe(false)
+  })
+})
+
+describe("a summary of the thread", () => {
+  const FORM_ID = 7
+  const OTHER_FORM_ID = 8
+  const TASK = "task-1"
+  const OTHER_TASK = "task-2"
+  const requestOf = (summary: BtwOrigin) => (summary === "question" ? FORM_ID : undefined)
+  const summarized = (summary: BtwOrigin, ended: BtwEnded, early = false): BtwThread => {
+    const askedFor: BtwAction = { type: "asked", key: KEY, question: "", summary, requestId: requestOf(summary) }
+    const end: BtwAction = { type: "ended", ended }
+    return run(early ? [askedFor, end, asked[1]] : [askedFor, asked[1], end])
+  }
+  const answered = (taskId?: string, clarifying?: boolean): BtwThread =>
+    run([{ type: "asked", key: KEY, question: QUESTION, taskId, clarifying }, asked[1], { type: "ended", ended: ANSWERED }])
+  const foreignRun = (thread: BtwThread, taskId?: string, clarifying?: boolean): BtwThread =>
+    run([{ type: "ended", ended: { ...ANSWERED, asideId: "foreign", taskId, clarifying } }], thread)
+
+  test.each<[string, BtwOrigin, BtwEnded, boolean, BtwResult | null]>([
+    ["an answered chat summary offers its text", "chat", ANSWERED, false, { origin: "chat", text: ANSWERED.answer! }],
+    ["a plan revision that ended before its ask was accepted offers its text", "plan", ANSWERED, true, { origin: "plan", text: ANSWERED.answer! }],
+    ["a suggestion offers its answers", "question", SUGGESTED, false, { origin: "question", suggestion: SUGGESTED.suggestion! }],
+    ["a suggestion that ended before its ask was accepted offers its answers", "question", SUGGESTED, true, { origin: "question", suggestion: SUGGESTED.suggestion! }],
+    ["a suggestion that did not fit the form offers none", "question", ANSWERED, false, { origin: "question", suggestion: null }],
+    ["a blank chat summary offers nothing", "chat", { ...ANSWERED, answer: " \n" }, false, null],
+    ["a cancelled chat summary offers nothing", "chat", CANCELLED, false, null],
+    ["a failed suggestion offers nothing", "question", FAILED, false, null],
+  ])("%s", (_name, summary, ended, early, result) => {
+    const thread = summarized(summary, ended, early)
+    expect(thread.exchanges).toHaveLength(1)
+    expect(thread.exchanges[0].question).toBe(SUMMARY_ACTIONS[summary])
+    expect(btwResult(thread, summary, requestOf(summary))).toEqual(result)
+  })
+
+  test("another tab's summary, a later question, or one used offers nothing", () => {
+    const elsewhere = run([{ type: "started", started: STARTED }, { type: "ended", ended: ANSWERED }])
+    const later = run([{ type: "asked", key: "next", question: QUESTION }], summarized("chat", ANSWERED))
+    const used = reduceBtw(summarized("chat", ANSWERED), { type: "used" })
+    expect([elsewhere, later, used].map((thread) => btwResult(thread, "chat", undefined))).toEqual([null, null, null])
+  })
+
+  test.each<[string, BtwOrigin, BtwOrigin, number | undefined]>([
+    ["a chat summary in a panel opened from the plan", "chat", "plan", undefined],
+    ["a plan revision in a panel opened from the chat", "plan", "chat", undefined],
+    ["a chat summary in a panel opened from a form", "chat", "question", FORM_ID],
+    ["a suggestion in a panel opened from the chat", "question", "chat", undefined],
+    ["a suggestion in a panel opened from another form", "question", "question", OTHER_FORM_ID],
+  ])("%s offers nothing", (_name, summary, origin, requestId) => {
+    const ended = summary === "question" ? SUGGESTED : ANSWERED
+    expect(btwResult(summarized(summary, ended), origin, requestId)).toBeNull()
+    expect(btwResult(summarized(summary, ended, true), origin, requestId)).toBeNull()
+  })
+
+  test.each<[string, string | undefined, BtwThread]>([
+    ["an empty thread", undefined, EMPTY_THREAD],
+    ["a thread that asked here about a task", TASK, answered(TASK)],
+    ["a thread that only clarified a task's form", undefined, answered(TASK, true)],
+    ["a conversation thread another tab's task run follows", undefined, foreignRun(answered(), OTHER_TASK)],
+    ["a task thread another tab's task run follows", TASK, foreignRun(answered(TASK), OTHER_TASK)],
+    ["a task thread a clarification follows", TASK, run([{ type: "asked", key: "clarify", question: QUESTION, clarifying: true }], answered(TASK))],
+  ])("%s follows task %p", (_name, task, thread) => {
+    expect(btwTask(thread)).toBe(task)
+  })
+
+  test.each<[string, string | null, BtwThread, BtwOrigin, boolean, string | undefined]>([
+    ["an empty thread for the chat", NOTHING_TO_SUMMARIZE, EMPTY_THREAD, "chat", false, undefined],
+    ["an answered thread for the plan", null, answered(), "plan", false, undefined],
+    ["a failed thread for the chat", NOTHING_TO_SUMMARIZE, run([...asked, { type: "ended", ended: FAILED }]), "chat", false, undefined],
+    ["an answered task for the chat about it", null, answered(TASK), "chat", false, TASK],
+    ["an answered task for the chat about the conversation", NOTHING_TO_SUMMARIZE, answered(TASK), "chat", false, undefined],
+    ["only a clarification answered for the chat", NOTHING_TO_SUMMARIZE, answered(undefined, true), "chat", false, undefined],
+    ["only another tab's clarification answered for the plan", NOTHING_TO_SUMMARIZE, foreignRun(EMPTY_THREAD, undefined, true), "plan", false, undefined],
+    ["only another task's run answered for the chat", NOTHING_TO_SUMMARIZE, foreignRun(EMPTY_THREAD, OTHER_TASK), "chat", false, undefined],
+    ["another tab's answer about the conversation for the chat", null, foreignRun(EMPTY_THREAD), "chat", false, undefined],
+    ["an empty thread for a form it can fill", null, EMPTY_THREAD, "question", true, undefined],
+    ["a form it cannot fill", UNSUGGESTABLE, answered(), "question", false, undefined],
+  ])("%s is refused with %p", (_name, refusal, thread, origin, suggested, taskId) => {
+    expect(summaryRefusal(thread, origin, suggested, taskId)).toBe(refusal)
   })
 })

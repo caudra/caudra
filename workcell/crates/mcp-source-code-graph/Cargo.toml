@@ -9,15 +9,13 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
-default = []
-mcp = ["dep:rmcp"]
+default = ["git"]
 # Repository history signals. Optional for the same reason they are optional in the engine: the map
 # is complete without them.
 git = ["workcell-source-code-graph/git"]
 
 [dependencies]
 async-trait.workspace = true
-rmcp = { workspace = true, optional = true }
 schemars.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -27,7 +25,7 @@ tokio-util.workspace = true
 workcell-source-code-graph.workspace = true
 # The confined resolver. This crate never opens a path itself; every read goes through the
 # filesystem group so there is exactly one confinement implementation in the process.
-workcell-mcp-files = { workspace = true, default-features = false }
+workcell-mcp-files.workspace = true
 workcell-tool-contract.workspace = true
 workspace-hack.workspace = true
 

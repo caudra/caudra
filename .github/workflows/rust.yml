@@ -267,8 +267,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/compiler-cache
       - uses: ./.github/actions/js-guest
-      - run: make -C workcell check-native test-optional-features
-      - run: cargo test --locked -p workcell-mcp-code --no-default-features --features mcp --test execution
+      - run: make -C workcell check-native
       - run: cargo test --locked --doc --package 'workcell*'
 
   build:
@@ -419,7 +418,7 @@ jobs:
       - name: Workcell macOS native filesystem checks
         run: |
           cargo check --locked -p workcell-mcp-files --all-targets --all-features
-          cargo check --locked -p workcell --no-default-features --features files-index,snapshots
+          cargo check --locked -p workcell --no-default-features --features files,snapshots
           cargo test --locked -p workcell-mcp-files --lib staged_files_keep_exact_permission_bits
           cargo test --locked -p workcell-mcp-files --lib metadata_descriptors_refuse_unsupported_platforms
       - run: cargo test --locked -p caudra-agent directory_ancestry_respects_sticky_permissions

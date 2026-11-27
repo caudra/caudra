@@ -306,7 +306,9 @@ impl App {
             | SideAction::Submit(_)
             | SideAction::EditPaste(_)
             | SideAction::OpenImage(_)
-            | SideAction::Clear => {}
+            | SideAction::Clear
+            | SideAction::Summarize(_)
+            | SideAction::Use(_) => {}
         }
     }
 }

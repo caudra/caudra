@@ -255,7 +255,7 @@ impl ShellPermissionPolicy {
         }
     }
 
-    #[cfg(all(test, feature = "mcp"))]
+    #[cfg(test)]
     fn authorize_inner(&self, command: &str) -> Result<(), AuthorizationError> {
         let analysis = match analyze(command) {
             Ok(analysis) => analysis,
@@ -303,7 +303,7 @@ impl ShellPermissionPolicy {
     }
 }
 
-#[cfg(all(test, feature = "mcp"))]
+#[cfg(test)]
 pub(crate) fn inspect(command: &str) -> ShellCommandAnalysis {
     analyze(command).unwrap_or_else(|_| ShellCommandAnalysis {
         scopes: Vec::new(),
@@ -311,7 +311,7 @@ pub(crate) fn inspect(command: &str) -> ShellCommandAnalysis {
     })
 }
 
-#[cfg(all(test, feature = "mcp"))]
+#[cfg(test)]
 fn analyze(command: &str) -> Result<ShellCommandAnalysis, AuthorizationError> {
     analyze_with_program(command, None)
         .map(|(analysis, _)| analysis)
@@ -562,7 +562,7 @@ fn open_policy_file(path: &Path) -> Result<File, ShellPermissionPolicyError> {
     Ok(File::from(descriptor))
 }
 
-#[cfg(all(test, feature = "mcp"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use test_case::test_case;

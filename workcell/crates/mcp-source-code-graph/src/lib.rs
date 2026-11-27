@@ -20,8 +20,6 @@
 pub mod bound;
 pub mod catalog;
 pub mod crawl;
-#[cfg(feature = "mcp")]
-pub mod dispatch;
 pub mod engine;
 pub mod error;
 pub mod group;
@@ -31,8 +29,6 @@ pub mod progress;
 pub mod types;
 
 pub use bound::{RAW_RESULT_CEILING_BYTES, Shrinkable, fit};
-#[cfg(feature = "mcp")]
-pub use catalog::catalog;
 pub use catalog::specs;
 pub use crawl::{
     CrawlSkip, CrawlTruncation, Crawled, crawl, crawl_filesystem_limits, read_confined,

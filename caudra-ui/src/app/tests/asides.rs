@@ -1,6 +1,16 @@
 use super::*;
 use test_case::test_case;
 
+use super::btw::{
+    ANSWER_NOUN, DRAFT_SEPARATOR, FILLED_PREFIX, FILLED_SUFFIX, NO_SUGGESTION, NOTHING_FILLED,
+    NOTHING_TO_SUMMARIZE,
+};
+use crate::components::command::ASIDE_SUMMARIZE;
+use crate::components::counted;
+use crate::components::side_transcript::BtwResult;
+use caudra_agent::agent::aside::{SUGGEST_HEADER, SuggestedAnswer, Suggestion};
+use caudra_agent::session::control::AsideAsk;
+
 const QUESTION_BTW_INVOCATION: &str = "question-btw-invocation";
 
 const QUESTION_BTW_BACK_CONTROL: usize = 0;
@@ -2079,6 +2089,221 @@ fn the_pointer_under_btw_never_reaches_the_plan_form() {
     app.update(mouse_event(MouseEventKind::Moved, last.x, last.y));
 
     assert_eq!(app.plan_form.selected(), 0, "{PLAN_FORM_REACHED}");
+}
+
+const SUMMARY_MESSAGE: &str = "Use SQLite: it ships in the binary.";
+
+const SUGGESTED_FIRST: &str =
+    "```json\n{\"answers\": [{\"question\": 1, \"pick\": [\"First\"]}]}\n```";
+
+const NOT_JSON: &str = "First, I think.";
+
+const SUMMARY_NOT_OFFERED: &str = "a finished summary must be offered to use";
+
+const SENT_SOMETHING: &str = "using a summary must never send or submit anything";
+
+/// Clears what `btw_awaiting_follow_up` typed, so a chord reaches the window.
+fn btw_answered() -> (App, BtwScript) {
+    let (mut app, script) = btw_awaiting_follow_up();
+    while !btw_input(&app).is_empty() {
+        app.update(Msg::Key(key(KeyCode::Backspace)));
+    }
+    (app, script)
+}
+
+fn offered(app: &App) -> Option<BtwResult> {
+    app.btw.window()?.result().cloned()
+}
+
+/// Presses the summary chord and answers the run it starts with `replies`.
+fn summarize_with(app: &mut App, script: &BtwScript, replies: &[&str]) {
+    assert!(
+        app.update(Msg::Key(kb::BTW_SUMMARIZE.to_key_event()))
+            .is_empty()
+    );
+    assert!(app.btw.is_running());
+    for reply in replies {
+        script.responses.send(btw_reply(reply)).unwrap();
+    }
+    app.await_btw_run();
+}
+
+#[test]
+fn summarize_for_chat_puts_the_message_in_the_composer_unsent() {
+    let (mut app, script) = btw_answered();
+    app.input_box.set_input(COMPOSER_DRAFT.into());
+
+    summarize_with(&mut app, &script, &[SUMMARY_MESSAGE]);
+
+    assert_eq!(
+        btw_questions(&app).last(),
+        Some(&AsideAsk::summary().header)
+    );
+    assert_eq!(
+        offered(&app),
+        Some(BtwResult::Message(SUMMARY_MESSAGE.into())),
+        "{SUMMARY_NOT_OFFERED}"
+    );
+    let actions = app.update(Msg::Key(kb::BTW_USE.to_key_event()));
+    assert!(actions.is_empty(), "{SENT_SOMETHING}");
+    assert!(!app.btw.is_open());
+    assert_eq!(
+        app.input_box.buffer.value(),
+        format!("{COMPOSER_DRAFT}{DRAFT_SEPARATOR}{SUMMARY_MESSAGE}")
+    );
+}
+
+#[test]
+fn slash_summarize_in_btw_asks_what_the_chord_would() {
+    let (mut app, _script) = btw_answered();
+
+    type_into_btw(&mut app, ASIDE_SUMMARIZE);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.btw.is_running());
+    assert_eq!(
+        btw_questions(&app).last(),
+        Some(&AsideAsk::summary().header)
+    );
+}
+
+#[test]
+fn slash_summarize_before_an_answer_keeps_the_line() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, ASIDE_SUMMARIZE);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(!app.btw.is_running());
+    assert_eq!(app.status_bar.flash_text().unwrap(), NOTHING_TO_SUMMARIZE);
+    assert_eq!(btw_input(&app), ASIDE_SUMMARIZE);
+}
+
+/// A `/btw` the plan form opened, which answered one question.
+fn plan_btw_answered() -> (App, BtwScript) {
+    let mut app = plan_app();
+    let (ready, script) = btw_scripted_app();
+    btw_ready_like(&mut app, ready);
+    press_ask_btw(&mut app);
+    assert!(app.plan_form.is_visible());
+    type_into_btw(&mut app, BTW_QUESTION);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+    (app, script)
+}
+
+#[test]
+fn refine_plan_hides_the_plan_form_and_fills_the_composer() {
+    let (mut app, script) = plan_btw_answered();
+
+    summarize_with(&mut app, &script, &[SUMMARY_MESSAGE]);
+
+    assert_eq!(
+        btw_questions(&app).last(),
+        Some(&AsideAsk::refine_plan().header)
+    );
+    assert_eq!(
+        offered(&app),
+        Some(BtwResult::Plan(SUMMARY_MESSAGE.into())),
+        "{SUMMARY_NOT_OFFERED}"
+    );
+    let actions = app.update(Msg::Key(kb::BTW_USE.to_key_event()));
+    assert!(actions.is_empty(), "{SENT_SOMETHING}");
+    assert!(!app.btw.is_open());
+    assert!(!app.plan_form.is_visible());
+    assert_eq!(app.input_box.buffer.value(), SUMMARY_MESSAGE);
+}
+
+#[test]
+fn the_plan_thread_reopened_from_the_chat_summarizes_for_chat() {
+    let (mut app, script) = plan_btw_answered();
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    app.plan_form.hide();
+    press_ask_btw(&mut app);
+
+    summarize_with(&mut app, &script, &[SUMMARY_MESSAGE]);
+
+    assert_eq!(
+        btw_questions(&app).last(),
+        Some(&AsideAsk::summary().header)
+    );
+    assert_eq!(
+        offered(&app),
+        Some(BtwResult::Message(SUMMARY_MESSAGE.into()))
+    );
+}
+
+#[test_case(&[SUGGESTED_FIRST] ; "a_reply_that_matches")]
+#[test_case(&[NOT_JSON, SUGGESTED_FIRST] ; "a_repaired_reply")]
+fn suggest_an_answer_fills_the_form_unsubmitted(replies: &[&str]) {
+    let (mut app, answers, script) = question_btw_scripted();
+    press_ask_btw(&mut app);
+    assert!(app.btw.is_clarifying());
+
+    summarize_with(&mut app, &script, replies);
+
+    assert_eq!(
+        btw_questions(&app).last().map(String::as_str),
+        Some(SUGGEST_HEADER)
+    );
+    let expected = Suggestion {
+        answers: vec![SuggestedAnswer {
+            question: 1,
+            pick: vec![QUESTION_OPTION.into()],
+            custom: None,
+        }],
+        why: None,
+    };
+    assert_eq!(
+        offered(&app),
+        Some(BtwResult::Suggestion(expected)),
+        "{SUMMARY_NOT_OFFERED}"
+    );
+    let actions = app.update(Msg::Key(kb::BTW_USE.to_key_event()));
+    assert!(actions.is_empty(), "{SENT_SOMETHING}");
+    assert!(!app.btw.is_open());
+    assert!(app.question_form.is_open());
+    assert_eq!(
+        app.question_form.answers(),
+        [vec![QUESTION_OPTION.to_owned()]]
+    );
+    assert_eq!(
+        answers.try_recv(),
+        Err(TryRecvError::Empty),
+        "{SENT_SOMETHING}"
+    );
+    assert_eq!(
+        app.status_bar.flash_text().unwrap(),
+        format!("{FILLED_PREFIX}{}{FILLED_SUFFIX}", counted(1, ANSWER_NOUN))
+    );
+}
+
+#[test]
+fn a_suggestion_that_never_matches_offers_nothing_to_apply() {
+    let (mut app, _answers, script) = question_btw_scripted();
+    press_ask_btw(&mut app);
+
+    summarize_with(&mut app, &script, &[NOT_JSON, NOT_JSON]);
+
+    assert_eq!(offered(&app), None);
+    assert_eq!(app.status_bar.flash_text().unwrap(), NO_SUGGESTION);
+}
+
+#[test]
+fn a_suggestion_the_form_already_holds_says_nothing_changed() {
+    let (mut app, _answers, script) = question_btw_scripted();
+    press_ask_btw(&mut app);
+    summarize_with(&mut app, &script, &[SUGGESTED_FIRST]);
+    app.question_form.apply_suggestion(&match offered(&app) {
+        Some(BtwResult::Suggestion(suggestion)) => suggestion,
+        other => panic!("{SUMMARY_NOT_OFFERED}: {other:?}"),
+    });
+
+    app.update(Msg::Key(kb::BTW_USE.to_key_event()));
+
+    assert_eq!(app.status_bar.flash_text().unwrap(), NOTHING_FILLED);
 }
 
 #[test]

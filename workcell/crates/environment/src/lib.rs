@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Typed, sanitized execution-environment inspection with an optional MCP adapter.
+//! Typed, sanitized execution-environment inspection.
 
 use std::{
     collections::BTreeMap,
@@ -11,8 +11,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "mcp")]
-use rmcp::model::{CallToolResult, ContentBlock, MetaObject, Tool, ToolAnnotations};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -453,25 +451,6 @@ impl ExecutionEnvironmentDisclosure {
             .expect("execution-environment descriptor is serializable");
         Ok(ExecutionEnvironmentResult { output, model_text })
     }
-
-    #[cfg(feature = "mcp")]
-    pub async fn call_tool(
-        &self,
-        arguments: Value,
-        groups: ToolGroupDisclosure,
-        cancellation: CancellationToken,
-    ) -> CallToolResult {
-        if !matches!(&arguments, Value::Object(values) if values.is_empty()) {
-            return tool_error(
-                "Invalid arguments for tool execution_environment: expected an empty object",
-            );
-        }
-
-        match self.inspect(groups, cancellation).await {
-            Ok(result) => success(result),
-            Err(error) => tool_error(error.to_string()),
-        }
-    }
 }
 
 #[must_use]
@@ -500,33 +479,6 @@ pub fn spec() -> ToolSpec {
         ToolContract::new("execution-environment.snapshot.v1", "v1", "v1"),
     )
     .with_output_schema(output_schema())
-}
-
-#[cfg(feature = "mcp")]
-pub fn tool() -> Tool {
-    let spec = spec();
-    let tool = Tool::new(
-        spec.name,
-        spec.description.clone(),
-        Arc::new(spec.input_schema.clone()),
-    );
-    let tool = match spec.title {
-        Some(title) => tool.with_title(title),
-        None => tool,
-    };
-    tool.with_raw_output_schema(Arc::new(
-        spec.output_schema
-            .clone()
-            .expect("execution-environment output schema"),
-    ))
-    .with_annotations(ToolAnnotations::from_raw(
-        None,
-        spec.annotations.read_only_hint,
-        spec.annotations.destructive_hint,
-        spec.annotations.idempotent_hint,
-        spec.annotations.open_world_hint,
-    ))
-    .with_meta(MetaObject(spec.extension_metadata()))
 }
 
 fn output_schema() -> serde_json::Map<String, Value> {
@@ -709,20 +661,6 @@ fn output_schema() -> serde_json::Map<String, Value> {
         .as_object()
         .expect("execution-environment output schema is an object")
         .clone()
-}
-
-#[cfg(feature = "mcp")]
-fn success(result: ExecutionEnvironmentResult) -> CallToolResult {
-    let structured =
-        serde_json::to_value(result.output).expect("execution-environment output serializes");
-    let mut result = CallToolResult::success(vec![ContentBlock::text(result.model_text)]);
-    result.structured_content = Some(structured);
-    result
-}
-
-#[cfg(feature = "mcp")]
-fn tool_error(message: impl Into<String>) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(message.into())])
 }
 
 /// Whether this process's environment selects an outbound proxy.
@@ -1701,30 +1639,13 @@ const fn architecture() -> &'static str {
     }
 }
 
-#[cfg(all(test, feature = "mcp"))]
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use tempfile::tempdir;
 
     use super::*;
-
-    #[test]
-    fn tool_catalog_matches_conformance_fixture() {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../../../fixtures/mcp-conformance/catalog/v1/execution-environment-tool.json"
-        ))
-        .expect("execution-environment catalog fixture");
-        assert_eq!(
-            serde_json::to_value(tool()).unwrap(),
-            fixture["expected"]["tools"][0]
-        );
-        let neutral = spec();
-        let mcp = tool();
-        assert_eq!(neutral.name, mcp.name);
-        assert_eq!(neutral.input_schema, *mcp.input_schema);
-        assert_eq!(neutral.contract_id, "execution-environment.snapshot.v1");
-    }
 
     #[tokio::test]
     async fn network_access_reports_an_observed_proxy() {
@@ -1940,57 +1861,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_collects_fresh_workspace_state_and_changes_revision() {
-        let root = tempdir().unwrap();
-        let disclosure = ExecutionEnvironmentDisclosure::collect(Some(root.path())).await;
-        let groups = ToolGroupDisclosure {
-            files: true,
-            web: false,
-            shell: true,
-            code: false,
-            source_code: true,
-        };
-        let first = disclosure
-            .call_tool(json!({}), groups, CancellationToken::new())
-            .await;
-        let first = first.structured_content.unwrap();
-        assert_eq!(
-            first["workspace"]["packageManager"],
-            json!({"lockfiles": []})
-        );
-
-        tokio::fs::write(
-            root.path().join("package.json"),
-            br#"{"packageManager":"pnpm@10.1.0","name":"must-not-leak"}"#,
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(root.path().join("pnpm-lock.yaml"), b"must-not-leak")
-            .await
-            .unwrap();
-
-        let second = disclosure
-            .call_tool(json!({}), groups, CancellationToken::new())
-            .await;
-        let ContentBlock::Text(text) = &second.content[0] else {
-            panic!("expected text content");
-        };
-        let second = second.structured_content.unwrap();
-        assert_ne!(first["snapshotRevision"], second["snapshotRevision"]);
-        assert_eq!(
-            second["workspace"]["packageManager"],
-            json!({
-                "declared": {"name": "pnpm", "version": "10.1.0"},
-                "inferred": "pnpm",
-                "lockfiles": ["pnpm-lock.yaml"]
-            })
-        );
-        assert_eq!(serde_json::from_str::<Value>(&text.text).unwrap(), second);
-        assert!(!text.text.contains("must-not-leak"));
-        assert!(!text.text.contains(root.path().to_string_lossy().as_ref()));
-    }
-
-    #[tokio::test]
     async fn native_inspection_returns_typed_output_and_exact_model_text() {
         let disclosure = ExecutionEnvironmentDisclosure::collect(None).await;
         let result = disclosure
@@ -2035,28 +1905,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_rejects_arguments_and_honors_cancellation_while_queued() {
+    async fn inspection_honors_cancellation_while_queued() {
         let disclosure = ExecutionEnvironmentDisclosure::collect(None).await;
-        let invalid = disclosure
-            .call_tool(
-                json!({"refresh": true}),
-                ToolGroupDisclosure::default(),
-                CancellationToken::new(),
-            )
-            .await;
-        assert_eq!(invalid.is_error, Some(true));
-
         let _permit = disclosure.refresh_gate.acquire().await.unwrap();
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         let cancelled = disclosure
-            .call_tool(json!({}), ToolGroupDisclosure::default(), cancellation)
-            .await;
-        assert_eq!(cancelled.is_error, Some(true));
-        let ContentBlock::Text(text) = &cancelled.content[0] else {
-            panic!("expected text content");
-        };
-        assert_eq!(text.text, "Execution-environment inspection cancelled");
+            .inspect(ToolGroupDisclosure::default(), cancellation)
+            .await
+            .expect_err("a queued inspection observes its cancellation");
+        assert_eq!(
+            cancelled.to_string(),
+            "Execution-environment inspection cancelled"
+        );
     }
 
     // The output schema is hand-written beside structs that derive their own

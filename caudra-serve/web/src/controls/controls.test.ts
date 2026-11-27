@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { createElement, type ReactElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { BTW_ASK, BTW_CANCEL, BTW_ENDED } from "@/acp/btw"
+import { BTW_ASK, BTW_CANCEL, BTW_ENDED, btwAskSchema } from "@/acp/btw"
 import { itemsOf } from "@/chat/reducer"
 import { GOAL_CONTROL, LIVE_SWITCH, SESSION_REVERT } from "@/acp/controls"
 import { DENSITY_GROUP } from "#web/chat/density"
@@ -11,6 +12,7 @@ import { ENGAGE_AUTOPILOT, GOAL_CONDITION_LABEL } from "@/controls/model"
 import ControlsPanel from "#web/controls/panel"
 import { ForkWarning } from "#web/sessions/fork-button"
 import { StoreContext, type AppStore } from "@/store"
+import type { BtwAskOptions } from "@/store/btw"
 import {
   ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF,
   HEADLESS_SESSION_FEATURES_EXCLUDE_CONTROLS_ITS_GATE_REFUSES,
@@ -162,4 +164,19 @@ test("a side question about a form sends the form, and leaves a new thread to th
 
   expect(agent.requests(BTW_ASK)).toEqual([{ sessionId: SESSION, question: QUESTION, clarify: { context: FORM } }])
   expect(store.getState().btwThreads[SESSION]).toMatchObject({ fresh: true, exchanges: [{ clarifying: true }] })
+})
+
+test.each<[string, BtwAskOptions, string | undefined]>([
+  ["btw-summarize.json", { summarize: "chat" }, undefined],
+  ["btw-refine.json", { summarize: "plan" }, undefined],
+  ["btw-suggest.json", { suggest: [{ labels: ["eu", "us"], multiple: false, typed: false }], requestId: 7 }, FORM],
+])("a summary sends what %s holds, alone and never in a new thread", async (fixture, options, about) => {
+  const [store, agent] = await adopted()
+  agent.answers[BTW_ASK] = AN_ADOPTED_TASK_ASIDE_PRESERVES_ITS_TARGET_AND_FINAL_ANSWER.asked
+  const { newThread: _, ...expected } = btwAskSchema.parse(JSON.parse(readFileSync(new URL(`../chat/fixtures/acp/${fixture}`, import.meta.url), "utf8")))
+
+  store.getState().receiveBtw(SESSION, { type: "new-thread" })
+  await store.getState().askBtw(SESSION, QUESTION, undefined, about, options)
+
+  expect(agent.requests(BTW_ASK)).toEqual([{ ...expected, sessionId: SESSION }])
 })
