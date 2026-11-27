@@ -22,6 +22,7 @@ mod fetch;
 mod group;
 mod html;
 mod pdf;
+mod renderer;
 mod search;
 mod types;
 mod user_agent;
@@ -56,6 +57,7 @@ pub use html::{HtmlExtraction, extract_html_for_prompt};
 pub use pdf::{
     MAX_EXTRACTED_TEXT_BYTES, NativePdfExtractor, PdfExtraction, PdfExtractionError, PdfExtractor,
 };
+pub use renderer::{PageRenderer, RenderError, RenderRequest, RenderedPage};
 pub use types::{
     TimeRange, WebExecution, WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfAttachment,
     WebfetchPdfMode, WebsearchFallback, WebsearchInput, WebsearchOutput, WebsearchResult,

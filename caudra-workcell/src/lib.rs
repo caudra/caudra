@@ -5829,6 +5829,7 @@ mod tests {
             pdf_fallback_reason: None,
             extraction_method: None,
             extraction_low_signal: None,
+            rendered: None,
             icon_url: None,
             icon_data_url: None,
         }

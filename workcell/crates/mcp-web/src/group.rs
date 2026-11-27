@@ -9,6 +9,7 @@ use url::Url;
 use workcell_net::UrlPolicy;
 
 use crate::fetch::{self, WebfetchError};
+use crate::renderer::PageRenderer;
 use crate::search;
 use crate::types::{
     WebExecution, WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfMode, WebsearchInput,
@@ -56,6 +57,15 @@ impl PreparedWebfetch {
     #[must_use]
     pub const fn with_pdf_attachment_page_limit(mut self, pages: usize) -> Self {
         self.input.pdf_attachment_page_limit = Some(pages);
+        self
+    }
+
+    /// Renders the page in `renderer` when its HTML holds little readable text, and returns
+    /// what the rendered page says instead when that reads better. Markdown and text only:
+    /// `html` returns what the server sent. The model can neither see nor set this.
+    #[must_use]
+    pub fn with_page_renderer(mut self, renderer: Arc<dyn PageRenderer>) -> Self {
+        self.input.renderer = Some(renderer);
         self
     }
 
@@ -209,7 +219,7 @@ impl PreparedWebfetchOperation {
 /// ```
 pub enum PreparedWebOperation {
     Websearch(PreparedWebsearchOperation),
-    Webfetch(PreparedWebfetchOperation),
+    Webfetch(Box<PreparedWebfetchOperation>),
 }
 
 impl PreparedWebOperation {
@@ -463,10 +473,10 @@ impl WebToolGroup {
         input: WebfetchInput,
     ) -> Result<PreparedWebOperation, WebfetchError> {
         self.prepare_webfetch(input).map(|prepared| {
-            PreparedWebOperation::Webfetch(PreparedWebfetchOperation {
+            PreparedWebOperation::Webfetch(Box::new(PreparedWebfetchOperation {
                 prepared,
                 configuration: self.configuration.clone(),
-            })
+            }))
         })
     }
 
