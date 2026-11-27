@@ -88,8 +88,22 @@ pub enum DecisionError {
     Rejected(&'static str),
 }
 
+/// What an engine reads beside text.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Capabilities {
+    /// Images in a request, after the state.
+    pub images: bool,
+    /// Images in a question's instructions as well.
+    pub instruction_images: bool,
+}
+
 #[async_trait]
 pub trait DecisionEngine: Send + Sync {
+    /// Text only unless the engine says otherwise.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
     async fn decide(
         &self,
         request: &DecisionRequest,
@@ -117,6 +131,10 @@ pub trait DecisionEngine: Send + Sync {
 
 #[async_trait]
 impl<E: DecisionEngine + ?Sized> DecisionEngine for Arc<E> {
+    fn capabilities(&self) -> Capabilities {
+        self.as_ref().capabilities()
+    }
+
     async fn decide(
         &self,
         request: &DecisionRequest,
@@ -166,6 +184,10 @@ impl<E: DecisionEngine> CachedDecisionEngine<E> {
 
 #[async_trait]
 impl<E: DecisionEngine> DecisionEngine for CachedDecisionEngine<E> {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
     async fn decide(
         &self,
         request: &DecisionRequest,
@@ -247,6 +269,7 @@ pub(crate) fn check_deadline(deadline: Instant) -> Result<(), DecisionError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -256,12 +279,12 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Billed, CachedDecisionEngine, Deadlines, DecisionEngine, DecisionError, MAX_CACHE_BYTES,
-        MAX_CACHE_ENTRIES, Meter,
+        Billed, CachedDecisionEngine, Capabilities, Deadlines, DecisionEngine, DecisionError,
+        MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, Meter,
     };
     use crate::wire::{
-        DecisionRequest, DecisionResponse,
-        tests::{request, response},
+        DecisionImage, DecisionRequest, DecisionResponse, ImageDetail, ImageType,
+        tests::{PAGE, image, request, response},
     };
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -310,6 +333,54 @@ mod tests {
             cache.clear();
             assert!(!cache.decide(&request, deadline).await.unwrap().cache_hit);
         });
+    }
+
+    #[test_case(|image| image.bytes = b"other".as_slice().into(); "bytes")]
+    #[test_case(|image| image.id = "other".into(); "id")]
+    #[test_case(|image| image.detail = ImageDetail::High; "detail")]
+    #[test_case(|image| image.media_type = ImageType::Jpeg; "media_type")]
+    fn cache_keys_include_each_image(change: fn(&mut DecisionImage)) {
+        future::block_on(async {
+            let cache = CachedDecisionEngine::new(FakeEngine::default(), MAX_CACHE_ENTRIES);
+            let mut request = request();
+            request.images = vec![image(PAGE)];
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            assert!(!cache.decide(&request, deadline).await.unwrap().cache_hit);
+            assert!(cache.decide(&request, deadline).await.unwrap().cache_hit);
+            change(&mut request.images[0]);
+            assert!(!cache.decide(&request, deadline).await.unwrap().cache_hit);
+        });
+    }
+
+    struct Seeing;
+
+    #[async_trait]
+    impl DecisionEngine for Seeing {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                images: true,
+                instruction_images: false,
+            }
+        }
+
+        async fn decide(
+            &self,
+            _: &DecisionRequest,
+            _: Instant,
+        ) -> Result<DecisionResponse, DecisionError> {
+            Err(DecisionError::Unreachable)
+        }
+    }
+
+    #[test]
+    fn wrappers_report_the_inner_capabilities() {
+        let engine: Arc<dyn DecisionEngine> =
+            Arc::new(CachedDecisionEngine::new(Seeing, MAX_CACHE_ENTRIES));
+        assert_eq!(engine.capabilities(), Seeing.capabilities());
+        assert_eq!(
+            FakeEngine::default().capabilities(),
+            Capabilities::default()
+        );
     }
 
     #[test_case(0; "disabled")]

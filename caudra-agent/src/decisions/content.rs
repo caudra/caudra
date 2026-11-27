@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use super::admission::Lane;
 use super::state::{MAX_STATE_BYTES, redact_decision_text};
 use super::{
-    DecisionContext, DecisionFeature, DecisionReceipt, DecisionState, Decisions, PendingPhase,
-    failure_phrase, join_answered, questions,
+    DecisionContext, DecisionFeature, DecisionReceipt, DecisionState, Decisions, Input,
+    PendingPhase, failure_phrase, join_answered, questions,
 };
 
 /// The text a chunk aims to carry. Escaping can make its state outgrow
@@ -644,7 +644,7 @@ impl Decisions {
             let (outcome, settled) = self
                 .evaluate_admitted(
                     DecisionFeature::ContentScreening,
-                    &state,
+                    Input::text(&state),
                     questions,
                     context,
                     timeout_ms,

@@ -7,11 +7,17 @@ use crate::engine::{Billed, DecisionError};
 use crate::openai::Level;
 use crate::question_set::{bounded_json, rendered_text};
 use crate::wire::{
-    Answer, ChoiceAnswer, DecisionRequest, DecisionResponse, MAX_REQUEST_BYTES, MAX_STATE_CHARS,
-    NoulAnswer, Question as AskedQuestion, QuestionType, ScoreAnswer, Usage, unique_map,
+    Answer, ChoiceAnswer, DecisionImage, DecisionRequest, DecisionResponse, ImageDetail,
+    MAX_REQUEST_BYTES, MAX_STATE_CHARS, NoulAnswer, Question as AskedQuestion, QuestionType,
+    ScoreAnswer, Usage, unique_map,
 };
 
 const MIN_CHOICES: usize = 2;
+const CAPTION_BREAK: &str = "\n\n";
+const CAPTION_END: &str = "\n";
+const LOW_RESOLUTION: &str = "low";
+const HIGH_RESOLUTION: &str = "high";
+const TEXT_INSTRUCTIONS: &str = "Gemini question instructions take text only";
 const MAX_OPTION_CHARS: usize = 128;
 const MAX_OPTION_BYTES: usize = 512;
 const QUESTION_KEY_PREFIX: char = 'q';
@@ -34,8 +40,44 @@ const MISMATCHED_TYPE: &str = "answer type does not match the question";
 #[derive(Serialize)]
 struct Request<'a> {
     model: &'a str,
-    input: String,
+    input: Input,
     questions: BTreeMap<String, Question<'a>>,
+}
+
+/// Plain text, or content blocks once images follow the state.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Input {
+    Text(String),
+    Blocks(Vec<Block>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Block {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        mime_type: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resolution: Option<&'static str>,
+    },
+}
+
+impl Block {
+    fn image(image: &DecisionImage) -> Self {
+        Self::Image {
+            data: image.base64(),
+            mime_type: image.media_type.mime(),
+            resolution: match image.detail {
+                ImageDetail::Low => Some(LOW_RESOLUTION),
+                ImageDetail::High => Some(HIGH_RESOLUTION),
+                ImageDetail::Auto => None,
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -117,15 +159,47 @@ fn score_levels(question: &AskedQuestion) -> Result<Vec<String>, DecisionError> 
     question.score_levels()?.iter().map(score_level).collect()
 }
 
+/// The state as text, followed by a caption and an image block for each
+/// image. Google joins adjacent text blocks with no separator, so each
+/// caption brings its own line breaks.
+fn input(request: &DecisionRequest, state: String) -> (Input, usize) {
+    if request.images.is_empty() {
+        return (Input::Text(state), 0);
+    }
+    let mut blocks = vec![Block::Text { text: state }];
+    let mut image_bytes = 0;
+    for image in &request.images {
+        blocks.push(Block::Text {
+            text: format!("{CAPTION_BREAK}{}{CAPTION_END}", image.caption()),
+        });
+        let block = Block::image(image);
+        if let Block::Image { data, .. } = &block {
+            image_bytes += data.len();
+        }
+        blocks.push(block);
+    }
+    (Input::Blocks(blocks), image_bytes)
+}
+
+/// Text stays within [`MAX_REQUEST_BYTES`], and each image adds its base64.
+/// Google reads images in the input only, so instructions naming one are refused.
 pub(crate) fn encode(request: &DecisionRequest) -> Result<Vec<u8>, DecisionError> {
     bounded_json(request, MAX_REQUEST_BYTES)?;
-    let input = rendered_text(&request.state)?;
-    if input.is_empty() {
+    let state = rendered_text(&request.state)?;
+    if state.is_empty() {
         return Err(DecisionError::Rejected("input must not be empty"));
     }
-    if input.chars().count() > MAX_STATE_CHARS {
+    if state.chars().count() > MAX_STATE_CHARS {
         return Err(DecisionError::Rejected("input exceeds the character limit"));
     }
+    if request
+        .questions
+        .values()
+        .any(|question| question.image_references().next().is_some())
+    {
+        return Err(DecisionError::Rejected(TEXT_INSTRUCTIONS));
+    }
+    let (input, image_bytes) = input(request, state);
     let mut questions = BTreeMap::new();
     for (index, question) in request.questions.values().enumerate() {
         let kind = match question.kind {
@@ -179,7 +253,7 @@ pub(crate) fn encode(request: &DecisionRequest) -> Result<Vec<u8>, DecisionError
             input,
             questions,
         },
-        MAX_REQUEST_BYTES,
+        MAX_REQUEST_BYTES + image_bytes,
     )
 }
 
@@ -342,9 +416,12 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{INVALID_KEYS, INVALID_LEGEND, billed, decode, encode, is_refusal};
+    use super::{
+        INVALID_KEYS, INVALID_LEGEND, TEXT_INSTRUCTIONS, billed, decode, encode, is_refusal,
+    };
     use crate::engine::{Billed, DecisionError};
-    use crate::wire::{DecisionRequest, DecisionResponse, MAX_STATE_CHARS};
+    use crate::wire::tests::{IMAGE_BASE64, PAGE, image, with_images};
+    use crate::wire::{DecisionRequest, DecisionResponse, ImageDetail, MAX_STATE_CHARS};
 
     const MODEL: &str = "gemini-decision-1";
     const RESPONSE_MODEL: &str = "gemini-decision-1-001";
@@ -456,6 +533,39 @@ pub(crate) mod tests {
         let bytes = encode(&request).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), encoded());
         assert_eq!(bytes, encode(&request).unwrap());
+    }
+
+    #[test]
+    fn encodes_images_as_blocks_after_the_state() {
+        let mut request = request();
+        let mut high = image("shot");
+        high.detail = ImageDetail::High;
+        let mut auto = image("crop");
+        auto.detail = ImageDetail::Auto;
+        request.images = vec![image(PAGE), high, auto];
+        request.validate().unwrap();
+        let mut expected = encoded();
+        expected["input"] = json!([
+            {"type": "text", "text": "The screen is broken."},
+            {"type": "text", "text": "\n\nImage page:\n"},
+            {"type": "image", "data": IMAGE_BASE64, "mime_type": "image/png", "resolution": "low"},
+            {"type": "text", "text": "\n\nImage shot:\n"},
+            {"type": "image", "data": IMAGE_BASE64, "mime_type": "image/png", "resolution": "high"},
+            {"type": "text", "text": "\n\nImage crop:\n"},
+            {"type": "image", "data": IMAGE_BASE64, "mime_type": "image/png"}
+        ]);
+        let encoded: Value = serde_json::from_slice(&encode(&request).unwrap()).unwrap();
+        assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn instructions_naming_an_image_are_refused() {
+        let request = with_images(request(), "damaged");
+        request.validate().unwrap();
+        assert_eq!(
+            encode(&request),
+            Err(DecisionError::Rejected(TEXT_INSTRUCTIONS))
+        );
     }
 
     #[test_case(json!({}), None; "empty")]

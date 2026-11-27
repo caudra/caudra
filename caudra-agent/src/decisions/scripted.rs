@@ -74,6 +74,7 @@ impl Decisions {
             model: model.into(),
             state: state.value().clone(),
             questions: questions.questions().clone(),
+            images: Vec::new(),
         };
         request_wire.validate()?;
         let asked = request_wire.questions.len();

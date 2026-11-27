@@ -159,6 +159,7 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     MemoryIndex,
     SkillCandidate,
     TodoNudge,
+    Browser,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

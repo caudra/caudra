@@ -1105,6 +1105,11 @@ version = 8
 # Type: integer.
 # rerank_timeout_ms = 10000
 
+# Positive deadline in milliseconds for one decision of the `browser` feature,
+# which can carry screenshots.
+# Type: integer.
+# browser_timeout_ms = 15000
+
 # Retain bounded decision records in the local `caudra.db`.
 # Type: boolean.
 # log = false
@@ -1298,6 +1303,14 @@ version = 8
 # cites. Modes: off, shadow, advise, enforce.
 # Type: string.
 # skill_candidate = "enforce"
+
+# Let the engine drive the built-in browser, picking each step's action and
+# target on the page. `off` leaves the browser to the agent. Sends the goal,
+# the page URL and title, a redacted excerpt of its elements and text, and,
+# when the endpoint takes images, unredacted screenshots. Modes: off, shadow,
+# enforce.
+# Type: string.
+# browser = "enforce"
 
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,

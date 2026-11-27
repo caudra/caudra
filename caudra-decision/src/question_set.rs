@@ -69,18 +69,25 @@ pub(crate) fn content_hash(value: &impl Serialize) -> Result<String, DecisionErr
     let value = serde_json::from_slice(&bytes)
         .map_err(|_| DecisionError::Rejected("request cannot be serialized"))?;
     let bytes = bounded_json(&Canonical(&value), MAX_REQUEST_BYTES)?;
-    Ok(hash_bytes(&bytes))
+    Ok(hex(&Sha256::digest(&bytes)))
 }
 
+/// Covers each image by its digest, so the key never holds the image bytes.
 pub(crate) fn request_hash(request: &DecisionRequest) -> Result<String, DecisionError> {
-    Ok(hash_bytes(&bounded_json(request, MAX_REQUEST_BYTES)?))
+    let mut hasher = Sha256::new();
+    hasher.update(bounded_json(request, MAX_REQUEST_BYTES)?);
+    for image in &request.images {
+        hasher.update(bounded_json(
+            &(&image.id, image.media_type.mime(), image.detail),
+            MAX_REQUEST_BYTES,
+        )?);
+        hasher.update(Sha256::digest(&image.bytes));
+    }
+    Ok(hex(&hasher.finalize()))
 }
 
-fn hash_bytes(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(crate) fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, DecisionError> {

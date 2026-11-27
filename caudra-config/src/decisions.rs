@@ -20,6 +20,7 @@ const GOOGLE_DEFAULT_MODEL: &str = "gemini-decision-1";
 const GOOGLE_DEFAULT_API_KEY_ENV: &str = "GEMINI_API_KEY";
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_RERANK_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_BROWSER_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_LOG_RETENTION_DAYS: u32 = 90;
 const DEFAULT_FLAG_THRESHOLD: f64 = 0.85;
 const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 0.9;
@@ -351,6 +352,8 @@ features! {
         "When `[memory] index` is on, judge which rows of the project's topic index fit a new user message before recall, and add the notes of the rows judged relevant to the notes recall weighs. When the feature is off or the engine fails, the rows that share words with the request add theirs. Sends a redacted excerpt of the request and each row's topic, cue and note names.";
     skill_candidate: [Advise, Enforce] = Enforce,
         "Before a learning run or a dream proposes a skill draft in `/learn`, judge whether it holds a reusable procedure rather than a fact, a one-off fix or a status. `enforce` leaves out a draft judged no procedure at `routing_confidence`. `advise` only logs the judgement. Sends the draft's name, description, a redacted excerpt of its steps, and how many sessions it cites.";
+    browser: [Enforce] = Enforce,
+        "Let the engine drive the built-in browser, picking each step's action and target on the page. `off` leaves the browser to the agent. Sends the goal, the page URL and title, a redacted excerpt of its elements and text, and, when the endpoint takes images, unredacted screenshots.";
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -566,6 +569,7 @@ pub enum AutoRestriction {
 pub struct RawDecisionsConfig {
     pub timeout_ms: Option<u64>,
     pub rerank_timeout_ms: Option<u64>,
+    pub browser_timeout_ms: Option<u64>,
     pub log: Option<bool>,
     pub log_retention_days: Option<u32>,
     pub features: RawDecisionFeatures,
@@ -593,6 +597,7 @@ pub struct DecisionsConfig {
     pub endpoint: Option<DecisionEndpoint>,
     pub timeout_ms: u64,
     pub rerank_timeout_ms: u64,
+    pub browser_timeout_ms: u64,
     pub log: bool,
     pub log_retention_days: u32,
     pub features: DecisionFeatures,
@@ -606,6 +611,7 @@ impl Default for DecisionsConfig {
             endpoint: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             rerank_timeout_ms: DEFAULT_RERANK_TIMEOUT_MS,
+            browser_timeout_ms: DEFAULT_BROWSER_TIMEOUT_MS,
             log: false,
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
             features: DecisionFeatures::default(),
@@ -627,6 +633,7 @@ impl RawDecisionsConfig {
         replace!(
             timeout_ms,
             rerank_timeout_ms,
+            browser_timeout_ms,
             log,
             log_retention_days,
             thresholds,
@@ -658,6 +665,7 @@ impl RawDecisionsConfig {
         for (field, present) in [
             ("timeout_ms", overlay.timeout_ms.is_some()),
             ("rerank_timeout_ms", overlay.rerank_timeout_ms.is_some()),
+            ("browser_timeout_ms", overlay.browser_timeout_ms.is_some()),
             ("thresholds", overlay.thresholds.is_some()),
             ("log", overlay.log == Some(true)),
             (
@@ -757,6 +765,9 @@ impl RawDecisionsConfig {
             endpoint: None,
             timeout_ms: self.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
             rerank_timeout_ms: self.rerank_timeout_ms.unwrap_or(DEFAULT_RERANK_TIMEOUT_MS),
+            browser_timeout_ms: self
+                .browser_timeout_ms
+                .unwrap_or(DEFAULT_BROWSER_TIMEOUT_MS),
             log: self.log.unwrap_or(false),
             log_retention_days: self
                 .log_retention_days
@@ -791,6 +802,16 @@ impl DecisionsConfig {
             env: None,
             choices: &[],
             description: "Positive deadline in milliseconds for tool search and the reranking features, per 16 candidates a request judges. A request holds up to 64, so a full one waits up to four budgets. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from a `code` snippet may ask for up to the larger of the two.",
+        },
+        ConfigField {
+            name: "browser_timeout_ms",
+            ty: "integer",
+            default: ConfigValue::U64(DEFAULT_BROWSER_TIMEOUT_MS),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Positive deadline in milliseconds for one decision of the `browser` feature, which can carry screenshots.",
         },
         ConfigField {
             name: "log",
@@ -862,6 +883,9 @@ impl DecisionsConfig {
         }
         if self.rerank_timeout_ms == 0 {
             return Err(invalid("rerank_timeout_ms", "must be greater than zero"));
+        }
+        if self.browser_timeout_ms == 0 {
+            return Err(invalid("browser_timeout_ms", "must be greater than zero"));
         }
         if self.log_retention_days == 0 {
             return Err(invalid("log_retention_days", "must be greater than zero"));
@@ -1249,6 +1273,8 @@ mod tests {
             super::DEFAULT_QUESTION_TOOL_NUDGE
         );
         assert_eq!(config.rerank_timeout_ms, DEFAULT_RERANK_TIMEOUT_MS);
+        assert_eq!(config.browser_timeout_ms, super::DEFAULT_BROWSER_TIMEOUT_MS);
+        assert_eq!(config.features.browser, FeatureMode::Enforce);
         assert_eq!(config.thresholds.relevance_floor, DEFAULT_RELEVANCE_FLOOR);
         assert_eq!(config.api_key(Some(STORED_KEY.into())), Ok(None));
         assert!(
@@ -1659,6 +1685,7 @@ mod tests {
     #[test_case("output_pointers", true, false)]
     #[test_case("source_code_context", false, true)]
     #[test_case("learning_salience", true, true)]
+    #[test_case("browser", false, true)]
     fn feature_modes_are_validated(feature: &str, advise: bool, enforce: bool) {
         for (mode, allowed) in [
             ("off", true),
@@ -1700,6 +1727,7 @@ mod tests {
     #[test_case("timeout_ms = 999999", "timeout_ms")]
     #[test_case("rerank_timeout_ms = 999999", "rerank_timeout_ms")]
     #[test_case("rerank_timeout_ms = 1", "rerank_timeout_ms")]
+    #[test_case("browser_timeout_ms = 1", "browser_timeout_ms")]
     #[test_case("log = true", "log")]
     #[test_case("log_retention_days = 365", "log_retention_days")]
     #[test_case("[decisions.thresholds]\nauto_flag = 1.0", "thresholds")]
@@ -1874,6 +1902,7 @@ mod tests {
 
     #[test_case("timeout_ms = 0", "timeout_ms")]
     #[test_case("rerank_timeout_ms = 0", "rerank_timeout_ms")]
+    #[test_case("browser_timeout_ms = 0", "browser_timeout_ms")]
     #[test_case("log_retention_days = 0", "log_retention_days")]
     #[test_case("[thresholds]\nrelevance_floor = -0.1", "thresholds.relevance_floor")]
     #[test_case("[thresholds]\nrelevance_floor = 1.1", "thresholds.relevance_floor")]

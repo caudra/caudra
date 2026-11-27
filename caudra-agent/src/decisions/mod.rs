@@ -35,8 +35,8 @@ use caudra_config::decisions::{
 };
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFileError};
 use caudra_decision::{
-    Billed, CachedDecisionEngine, Deadlines, DecisionEngine, DecisionError, DecisionRequest,
-    DecisionResponse, HttpDecisionClient, QuestionSet, Usage,
+    Billed, CachedDecisionEngine, Capabilities, Deadlines, DecisionEngine, DecisionError,
+    DecisionImage, DecisionRequest, DecisionResponse, HttpDecisionClient, QuestionSet, Usage,
 };
 use caudra_providers::TokenUsage;
 use caudra_providers::decision_pricing::decision_cost;
@@ -79,6 +79,7 @@ pub use source_code_context::{
 };
 use spend::{DECISION_LINGER, MeteredCall};
 pub use spend::{DecisionSpend, Spent};
+use state::{BROWSER_BUDGET, DEFAULT_BUDGET, StateBudget};
 pub use state::{DecisionState, DecisionStateError};
 pub(crate) use state::{push_fitting, redact_decision_text, redacted_excerpt, redacted_leaves};
 
@@ -126,11 +127,12 @@ pub enum DecisionFeature {
     MemoryStillTrue,
     MemoryIndex,
     SkillCandidate,
+    Browser,
 }
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -155,6 +157,7 @@ impl DecisionFeature {
         Self::MemoryStillTrue,
         Self::MemoryIndex,
         Self::SkillCandidate,
+        Self::Browser,
         Self::Code,
     ];
 
@@ -187,6 +190,7 @@ impl DecisionFeature {
             Self::MemoryStillTrue => "memory_still_true",
             Self::MemoryIndex => "memory_index",
             Self::SkillCandidate => "skill_candidate",
+            Self::Browser => "browser",
         }
     }
 
@@ -220,6 +224,7 @@ impl DecisionFeature {
             Self::MemoryStillTrue => Some("memory_still_true"),
             Self::MemoryIndex => Some("memory_index"),
             Self::SkillCandidate => Some("skill_candidate"),
+            Self::Browser => Some("browser"),
         }
     }
 
@@ -269,6 +274,7 @@ impl DecisionFeature {
             Self::MemoryStillTrue => &features.memory_still_true,
             Self::MemoryIndex => &features.memory_index,
             Self::SkillCandidate => &features.skill_candidate,
+            Self::Browser => &features.browser,
         }
     }
 
@@ -302,6 +308,7 @@ impl DecisionFeature {
             | Self::MemoryScope
             | Self::SkillCandidate
             | Self::TodoNudge => config.timeout_ms,
+            Self::Browser => config.browser_timeout_ms,
         }
     }
 
@@ -316,6 +323,14 @@ impl DecisionFeature {
     /// The relevance probability a reranked candidate needs before the
     /// feature acts on it: the floor for enforcing surfaces, the routing
     /// confidence for advice.
+    fn state_budget(&self) -> &'static StateBudget {
+        if matches!(self, Self::Browser) {
+            &BROWSER_BUDGET
+        } else {
+            &DEFAULT_BUDGET
+        }
+    }
+
     pub fn rerank_threshold(&self, thresholds: &DecisionThresholds) -> Option<f64> {
         match self {
             Self::MemorySearch
@@ -341,7 +356,8 @@ impl DecisionFeature {
             | Self::MemoryStillTrue
             | Self::MemoryScope
             | Self::SkillCandidate
-            | Self::TodoNudge => None,
+            | Self::TodoNudge
+            | Self::Browser => None,
         }
     }
 }
@@ -450,6 +466,21 @@ pub struct DecisionContext {
 
 /// Why a session screens and approves as one that read untrusted
 /// instructions.
+/// What one request judges: the state, and the images beside it.
+struct Input<'a> {
+    state: &'a Value,
+    images: Vec<DecisionImage>,
+}
+
+impl<'a> Input<'a> {
+    fn text(state: &'a Value) -> Self {
+        Self {
+            state,
+            images: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Taint {
     /// Content screening found instructions to an agent.
@@ -740,6 +771,15 @@ impl Decisions {
         }
     }
 
+    /// What the active endpoint reads beside text: nothing without one.
+    pub fn capabilities(&self) -> Capabilities {
+        self.0
+            .engine
+            .as_ref()
+            .map(|engine| engine.capabilities())
+            .unwrap_or_default()
+    }
+
     pub async fn evaluate(
         &self,
         feature: DecisionFeature,
@@ -747,9 +787,27 @@ impl Decisions {
         questions: &QuestionSet,
         context: &DecisionContext,
     ) -> Option<DecisionOutcome> {
-        let timeout_ms = feature.timeout_ms(self.config());
-        self.evaluate_within(feature, state, questions, context, timeout_ms)
+        self.evaluate_with_images(feature, state, Vec::new(), questions, context)
             .await
+    }
+
+    /// [`Self::evaluate`] with images beside the state. The state is redacted
+    /// and the images go as they are; see [`DecisionRequest::images`] for
+    /// where each one lands. An endpoint whose [`Self::capabilities`] lack
+    /// them rejects the request.
+    pub async fn evaluate_with_images(
+        &self,
+        feature: DecisionFeature,
+        state: &Value,
+        images: Vec<DecisionImage>,
+        questions: &QuestionSet,
+        context: &DecisionContext,
+    ) -> Option<DecisionOutcome> {
+        let timeout_ms = feature.timeout_ms(self.config());
+        let input = Input { state, images };
+        self.evaluate_admitted(feature, input, questions, context, timeout_ms, None)
+            .await
+            .map(|(outcome, _)| outcome)
     }
 
     async fn evaluate_within(
@@ -760,9 +818,16 @@ impl Decisions {
         context: &DecisionContext,
         timeout_ms: u64,
     ) -> Option<DecisionOutcome> {
-        self.evaluate_admitted(feature, state, questions, context, timeout_ms, None)
-            .await
-            .map(|(outcome, _)| outcome)
+        self.evaluate_admitted(
+            feature,
+            Input::text(state),
+            questions,
+            context,
+            timeout_ms,
+            None,
+        )
+        .await
+        .map(|(outcome, _)| outcome)
     }
 
     /// Asks the engine through `admission`, which the request holds until it
@@ -770,7 +835,7 @@ impl Decisions {
     async fn evaluate_admitted(
         &self,
         feature: DecisionFeature,
-        state: &Value,
+        input: Input<'_>,
         questions: &QuestionSet,
         context: &DecisionContext,
         timeout_ms: u64,
@@ -780,10 +845,10 @@ impl Decisions {
             return None;
         }
         let started = Instant::now();
-        let Ok(bounded) = DecisionState::new(state) else {
+        let Ok(bounded) = DecisionState::within(input.state, feature.state_budget()) else {
             let latency_ms = elapsed_ms(started);
             let outcome = self
-                .refuse(feature, questions, state, latency_ms, context)
+                .refuse(feature, questions, input.state, latency_ms, context)
                 .await;
             return Some((outcome, None));
         };
@@ -791,6 +856,7 @@ impl Decisions {
             model: self.model().to_owned(),
             state: bounded.value().clone(),
             questions: questions.questions().clone(),
+            images: input.images,
         };
         Some(
             self.run(feature, questions, request, context, timeout_ms, admission)
@@ -823,6 +889,7 @@ impl Decisions {
             model: self.model().to_owned(),
             state: json!({"rejected": STATE_REJECTED, "bytes": state.to_string().len()}),
             questions: questions.questions().clone(),
+            images: Vec::new(),
         };
         self.record(&feature, questions, &request, &result, latency_ms, context)
             .await;
@@ -1298,8 +1365,8 @@ mod tests {
     };
     use caudra_decision::wire::MAX_REQUEST_BYTES;
     use caudra_decision::{
-        Answer, Billed, Deadlines, DecisionEngine, DecisionError, DecisionRequest,
-        DecisionResponse, NoulAnswer, QuestionSet, Usage,
+        Answer, Billed, Deadlines, DecisionEngine, DecisionError, DecisionImage, DecisionRequest,
+        DecisionResponse, ImageDetail, ImageType, NoulAnswer, QuestionSet, Usage,
     };
     use caudra_providers::TokenUsage;
     use caudra_storage::decision_log::{
@@ -1367,6 +1434,11 @@ mod tests {
     const TOKENS_PER_MILLION: f64 = 1_000_000.0;
     const SPEND_WAIT: Duration = Duration::from_secs(10);
     const SPEND_POLL: Duration = Duration::from_millis(5);
+    /// Past the default state budget, well within the browser's.
+    const PAGE_TEXT_REPEATS: usize = 1_000;
+    const PAGE_TEXT: &str = "Sign in ";
+    const SCREENSHOT_ID: &str = "screenshot";
+    const SCREENSHOT_BYTES: &[u8] = b"png";
     static CHOICE_SET: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
         Some(QuestionSet::new("routing", serde_json::from_value(json!({
             "tool": {"type": "choice", "instructions": {"question": "Which tool fits?"}, "criteria": {"candidate_0": "Reads files", "none": "No match"}},
@@ -2183,6 +2255,39 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_browser_step_waits_its_own_timeout() {
+        smol::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = DecisionsConfig {
+                rerank_timeout_ms: TEST_NORMAL_TIMEOUT_MS,
+                browser_timeout_ms: TEST_TIMEOUT_MS,
+                ..config(false)
+            };
+            config.features.browser = FeatureMode::Enforce;
+            let service = Decisions::with_engine(
+                config,
+                &StateDir::from_path(root.path().into()),
+                FakeEngine {
+                    requests: Arc::default(),
+                    behavior: Behavior::Pending,
+                },
+            )
+            .unwrap();
+            let outcome = service
+                .evaluate(
+                    DecisionFeature::Browser,
+                    &json!({"page": PAGE_TEXT}),
+                    &Decisions::permission_questions().unwrap(),
+                    &DecisionContext::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.result.unwrap_err(), DecisionError::Timeout);
+            assert!(outcome.latency_ms < TEST_NORMAL_TIMEOUT_MS);
+        });
+    }
+
     #[test_case(DecisionFeature::MemorySearch, Some(RELEVANCE_FLOOR); "enforcing_rerank_uses_the_floor")]
     #[test_case(DecisionFeature::SourceCodeContext, Some(RELEVANCE_FLOOR); "source_code_context_uses_the_floor")]
     #[test_case(DecisionFeature::HistorySearch, Some(RELEVANCE_FLOOR); "history_search_uses_the_floor")]
@@ -2334,6 +2439,56 @@ mod tests {
                 .result
                 .unwrap();
             assert_eq!(requests.lock().unwrap().len(), 2);
+        });
+    }
+
+    #[test_case(DecisionFeature::Browser, true; "browser_sends_a_page")]
+    #[test_case(DecisionFeature::PermissionAdvice, false; "other_features_keep_the_small_budget")]
+    fn only_the_browser_sends_a_page_sized_state_with_its_images(
+        feature: DecisionFeature,
+        sent: bool,
+    ) {
+        smol::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let mut config = config(false);
+            config.features.browser = FeatureMode::Enforce;
+            let service = Decisions::with_engine(
+                config,
+                &StateDir::from_path(root.path().into()),
+                FakeEngine {
+                    requests: requests.clone(),
+                    behavior: Behavior::Answer(0.0),
+                },
+            )
+            .unwrap();
+            let state = json!({"page": PAGE_TEXT.repeat(PAGE_TEXT_REPEATS)});
+            let screenshot = DecisionImage {
+                id: SCREENSHOT_ID.into(),
+                media_type: ImageType::Png,
+                bytes: SCREENSHOT_BYTES.into(),
+                detail: ImageDetail::Low,
+            };
+            let outcome = service
+                .evaluate_with_images(
+                    feature,
+                    &state,
+                    vec![screenshot.clone()],
+                    &Decisions::permission_questions().unwrap(),
+                    &DecisionContext::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.result.is_ok(), sent);
+            let requests = requests.lock().unwrap();
+            match sent {
+                true => {
+                    assert_eq!(requests.len(), 1);
+                    assert_eq!(requests[0].state, state);
+                    assert_eq!(requests[0].images, vec![screenshot]);
+                }
+                false => assert!(requests.is_empty()),
+            }
         });
     }
 
@@ -2569,6 +2724,7 @@ mod tests {
                                 .unwrap()
                                 .questions()
                                 .clone(),
+                            images: Vec::new(),
                         },
                         Deadlines::new(answer, answer + DECISION_LINGER),
                         ledger_cwd(&DecisionContext::default()),

@@ -8,12 +8,31 @@ use url::Url;
 use crate::permissions::review::{redact_text, secret_key};
 
 pub(super) const MAX_STATE_BYTES: usize = 1_500;
-const MAX_INPUT_STRING_BYTES: usize = 8_192;
-const MAX_STATE_NODES: usize = 128;
 const MAX_STATE_DEPTH: usize = 8;
+/// What every feature but the browser may send.
+pub(super) const DEFAULT_BUDGET: StateBudget = StateBudget {
+    bytes: MAX_STATE_BYTES,
+    nodes: 128,
+    string_bytes: 8_192,
+};
+/// A page's element table and text. Below the wire's `MAX_STATE_CHARS`, which
+/// also counts the indentation a nested state renders with.
+pub(super) const BROWSER_BUDGET: StateBudget = StateBudget {
+    bytes: 40_000,
+    nodes: 8_192,
+    string_bytes: 40_000,
+};
 const REDACTED: &str = "[redacted]";
 static URI_PATTERN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'`<>]+"#).ok());
+
+/// How much redacted state one request may carry: its compact JSON bytes,
+/// its values and keys, and the bytes of each string before redaction.
+pub(super) struct StateBudget {
+    bytes: usize,
+    nodes: usize,
+    string_bytes: usize,
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DecisionStateError {
@@ -26,17 +45,25 @@ pub struct DecisionState(Value);
 
 impl DecisionState {
     pub fn new(value: &Value) -> Result<Self, DecisionStateError> {
-        Self::bounded(value, true)
+        Self::within(value, &DEFAULT_BUDGET)
+    }
+
+    pub(super) fn within(value: &Value, budget: &StateBudget) -> Result<Self, DecisionStateError> {
+        Self::bounded(value, budget, true)
     }
 
     pub(super) fn label(value: &Value) -> Result<Self, DecisionStateError> {
-        Self::bounded(value, false)
+        Self::bounded(value, &DEFAULT_BUDGET, false)
     }
 
-    fn bounded(value: &Value, redact_fields: bool) -> Result<Self, DecisionStateError> {
-        let mut nodes = MAX_STATE_NODES;
-        let redacted = redact_value(value, 0, &mut nodes, redact_fields)?;
-        if redacted.to_string().len() > MAX_STATE_BYTES {
+    fn bounded(
+        value: &Value,
+        budget: &StateBudget,
+        redact_fields: bool,
+    ) -> Result<Self, DecisionStateError> {
+        let mut nodes = budget.nodes;
+        let redacted = redact_value(value, 0, &mut nodes, budget, redact_fields)?;
+        if redacted.to_string().len() > budget.bytes {
             return Err(DecisionStateError::TooLarge);
         }
         Ok(Self(redacted))
@@ -51,6 +78,7 @@ fn redact_value(
     value: &Value,
     depth: usize,
     nodes: &mut usize,
+    budget: &StateBudget,
     redact_fields: bool,
 ) -> Result<Value, DecisionStateError> {
     if depth >= MAX_STATE_DEPTH || *nodes == 0 {
@@ -61,7 +89,7 @@ fn redact_value(
         Value::Object(values) => {
             let mut output = Map::new();
             for (key, value) in values {
-                if key.len() > MAX_STATE_BYTES || *nodes == 0 {
+                if key.len() > budget.bytes || *nodes == 0 {
                     return Err(DecisionStateError::TooLarge);
                 }
                 *nodes -= 1;
@@ -69,7 +97,7 @@ fn redact_value(
                 let value = if redact_fields && secret_key(&key) {
                     Value::String(REDACTED.into())
                 } else {
-                    redact_value(value, depth + 1, nodes, true)?
+                    redact_value(value, depth + 1, nodes, budget, true)?
                 };
                 output.insert(key, value);
             }
@@ -77,11 +105,11 @@ fn redact_value(
         }
         Value::Array(values) => values
             .iter()
-            .map(|value| redact_value(value, depth + 1, nodes, true))
+            .map(|value| redact_value(value, depth + 1, nodes, budget, true))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
         Value::String(value) => {
-            if value.len() > MAX_INPUT_STRING_BYTES {
+            if value.len() > budget.string_bytes {
                 return Err(DecisionStateError::TooLarge);
             }
             Ok(Value::String(redact_decision_text(value)))
