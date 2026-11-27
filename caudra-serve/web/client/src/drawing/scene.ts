@@ -602,16 +602,16 @@ function spellsRawValueKey(text: string, open: number, close: number): boolean {
   }
 }
 
-/** Where the first escape of half a surrogate pair in the JSON `text` starts, or the text's length:
- * a high half that an escape of a low half does not follow at once, or a low half that does not
- * follow a high one. */
+/** Where the first escape of half a surrogate pair in the JSON `text` starts, or Infinity when it
+ * holds none: a high half that an escape of a low half does not follow at once, or a low half that
+ * does not follow a high one. */
 function loneSurrogate(text: string): number {
   const escapes = new RegExp(SURROGATE_ESCAPES)
   for (let match = escapes.exec(text); match !== null; match = escapes.exec(text)) {
     if (backslashesBefore(text, match.index) % 2 === 1) escapes.lastIndex = match.index + ESCAPE_LENGTH
     else if (match[0].length === ESCAPE_LENGTH) return match.index
   }
-  return text.length
+  return Infinity
 }
 
 /** Whether the scalar from `start` to `end` of the JSON `text` is a number a browser reads as an

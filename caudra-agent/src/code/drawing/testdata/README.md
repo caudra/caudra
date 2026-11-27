@@ -46,7 +46,7 @@ A file with several problems gets the first refusal below. Keys named like a fie
    - `rawValueKey`: an object key that reads as `$serde_json::private::RawValue` once its escapes are read, such as `"\u0024serde_json::private::RawValue"`, whether or not it is the first key of its object. With the `raw_value` feature, `serde_json::Value` reads an object whose first key is this one as the JSON its value's string holds, and fails when the value is not a string or more keys follow. The `drawing` module must refuse the key wherever it stands, with a map visitor of its own.
 
    The gate reads these from the text before it parses it. So a text that is also not JSON can get one of them where `serde_json` reports a syntax error first.
-4. Not a drawing: the text is not JSON, not an object, its `type` is not `"excalidraw"`, it has no `elements` list, or an element is not an object. No case covers these.
+4. `notDrawing`: the text is not JSON, not an object, its `type` is not `"excalidraw"`, it has no `elements` list, or an element is not an object. The cases cover a file cut short inside a string, which holds no lone surrogate however it ends.
 5. `elements`: over 20,000 elements.
 6. `unknownType`: an element whose `type` is not a type the pin knows. A `type` that is not a string counts as the type `""`. The reason names the first 5 distinct types in file order and counts the rest.
 7. The first element in file order with a problem, deleted elements included. For that element, the first of:
