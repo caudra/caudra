@@ -24,7 +24,6 @@ use crate::discover::Flavor;
 use crate::launch::Launched;
 use crate::origin::sources::{RECORD_STACKS, Sources};
 use crate::profile::ProfileLock;
-use crate::snapshot::Refs;
 use crate::wire::{
     ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry, Owner, Picker,
     ServerMessage, TabSummary, UploadFile,
@@ -139,7 +138,6 @@ pub(crate) struct Tab {
     pub network: VecDeque<Request>,
     /// The main document's loader: requests since its last navigation carry it.
     pub loader: String,
-    pub refs: Refs,
     pub dialog: Option<Dialog>,
     pub file_chooser: Option<FileChooser>,
     /// Set once every domain is enabled, so nothing navigates before the tab hears it.
@@ -191,7 +189,6 @@ impl Tab {
             console: VecDeque::new(),
             network: VecDeque::new(),
             loader: String::new(),
-            refs: Refs::default(),
             dialog: None,
             file_chooser: None,
             ready: false,
@@ -811,6 +808,16 @@ impl Browser {
         }
     }
 
+    /// Project `project`'s downloads, finished or not.
+    pub fn downloads(&self, project: &str) -> Vec<Download> {
+        locked(&self.registry)
+            .downloads
+            .values()
+            .filter(|started| started.project == project)
+            .map(|started| started.download.clone())
+            .collect()
+    }
+
     /// The file a finished download of project `project` wrote, named by its guid: in the
     /// profile's downloads, or in its incognito context's own directory.
     pub fn download(&self, guid: &str, project: &str) -> Option<(Download, PathBuf)> {
@@ -1124,7 +1131,6 @@ impl Browser {
                     }
                 }
                 "Page.frameNavigated" if params["frame"]["parentId"].is_null() => {
-                    tab.refs = Refs::default();
                     tab.favicon = None;
                     tab.loader = params["frame"]["loaderId"]
                         .as_str()

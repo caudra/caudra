@@ -15,9 +15,14 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use caudra_browser::agent::{self, ActKind, AgentRequest, SCHEME_REFUSED, STALE_REF};
+use caudra_browser::agent::{
+    self, AgentRequest, DownloadedFile, NO_DOWNLOAD, PageHtml, SCHEME_REFUSED,
+};
 use caudra_browser::discover::{Found, Places, discover};
 use caudra_browser::dom::{self, ResourceError};
+use caudra_browser::marks::PNG;
+use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
+use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
@@ -219,6 +224,50 @@ static ORIGIN_PAGE: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+const FORM: &str = "/form";
+/// A form, a scroll container, a button in a shadow root, one in a frame, one a veil covers and a
+/// link.
+const FORM_PAGE: &str = r#"<!doctype html><title>Form</title>
+<style>body { margin: 8px; font: 14px sans-serif } iframe { width: 200px; height: 40px; border: 0 }</style>
+<form onsubmit="event.preventDefault(); const f = this.elements; document.title = ['sent', f.fullname.value, f.plan.value, f.terms.checked].join(':')">
+<label>Full name <input name="fullname"></label>
+<label>Password <input name="secret" type="password" value="hunter2"></label>
+<select name="plan" aria-label="Plan"><option value="free">Free</option><option value="pro">Pro plan</option></select>
+<label><input name="terms" type="checkbox"> Terms</label>
+<button>Send</button>
+</form>
+<p>Fill the form to sign up.</p>
+<div aria-label="Log" style="height:60px;width:200px;overflow:auto"><div style="height:400px">log start</div></div>
+<span id="host"></span>
+<iframe srcdoc="<button onclick=&quot;parent.document.title='framed'&quot;>Inner</button>"></iframe>
+<div style="position:relative;width:120px"><button onclick="document.title='covered'">Hidden</button><div id="veil" style="position:absolute;inset:0;background:#fff">Veil</div></div>
+<a href="/second">Next page</a>
+<script>host.attachShadow({ mode: 'open' }).innerHTML = '<button onclick="document.title=&quot;shadow&quot;">Shadow</button>';</script>"#;
+const FRAME_BOX: &str = "(({ left, top, width, height }) => [left, top, width, height].map(Math.round))(document.querySelector('iframe').getBoundingClientRect())";
+const FORM_TEXT: &str = "Fill the form to sign up.";
+const SENT: &str = "sent:Ada:pro:true";
+const COMBO: &str = "/combo";
+/// A field whose suggestions appear a moment after each keystroke, in the list it controls.
+const COMBO_PAGE: &str = r#"<!doctype html><title>Combo</title>
+<input id="city" role="combobox" aria-label="City" aria-autocomplete="list" aria-controls="cities" aria-expanded="false">
+<ul id="cities" role="listbox"></ul>
+<script>
+city.addEventListener('input', () => setTimeout(() => {
+  cities.innerHTML = ['Paris', 'Porto', 'Prague'].filter(name => name.toLowerCase().startsWith(city.value.toLowerCase())).map(name => `<li role="option" onclick="city.value='${name}'; cities.innerHTML=''; document.title='picked:${name}'">${name}</li>`).join('');
+  city.setAttribute('aria-expanded', 'true');
+}, 30));
+</script>"#;
+const PICKED: &str = "picked:Porto";
+const MODAL: &str = "/modal";
+const MODAL_PAGE: &str = r#"<!doctype html><title>Modal</title>
+<button onclick="confirmation.showModal()">Open</button>
+<dialog id="confirmation"><p>Are you sure?</p><button onclick="confirmation.close(); document.title='confirmed'">Confirm</button></dialog>"#;
+const ARTICLE: &str = "/article";
+/// An article only the page's script writes.
+const ARTICLE_PAGE: &str = r#"<!doctype html><title>Article</title><nav><a href="/">Home</a></nav><main id="main"></main>
+<script>main.innerHTML = '<article><h1>Rendered story</h1><p>The script wrote this story.</p></article>'</script>"#;
+const ARTICLE_HEADING: &str = "<h1>Rendered story</h1>";
+
 struct Lab {
     supervisor: Arc<Supervisor>,
     profile: PathBuf,
@@ -338,6 +387,10 @@ fn page(request: &str) -> (&'static str, &'static str) {
         ALERT => (HTML, ALERT_PAGE),
         SELECT => (HTML, SELECT_PAGE),
         ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
+        FORM => (HTML, FORM_PAGE),
+        COMBO => (HTML, COMBO_PAGE),
+        MODAL => (HTML, MODAL_PAGE),
+        ARTICLE => (HTML, ARTICLE_PAGE),
         ORIGIN_SCRIPT_PATH => (JAVASCRIPT, ORIGIN_SCRIPT),
         ORIGIN_SCRIPT_MAP_PATH => (JSON, ORIGIN_SCRIPT_MAP),
         ORIGIN_STYLES_PATH => (CSS, ORIGIN_STYLES),
@@ -405,18 +458,49 @@ async fn open_incognito(lab: &Lab, path: &str) -> String {
     opened["tab"].as_str().unwrap().to_owned()
 }
 
-fn ref_of(snapshot: &Value, name: &str) -> String {
-    let text = snapshot["snapshot"].as_str().unwrap();
-    let line = text
-        .lines()
-        .find(|line| line.contains(&format!("\"{name}\"")))
-        .unwrap_or_else(|| panic!("no {name} in {text}"));
-    let start = line.find("@e").unwrap();
-    line[start..]
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '@')
-        .next()
-        .unwrap()
-        .to_owned()
+async fn observe(lab: &Lab, marks: bool, crops: &[&Element]) -> Observation {
+    let observed = run(
+        lab,
+        AgentRequest::Observe {
+            tab: None,
+            marks,
+            crops: crops.iter().map(|element| element.id.clone()).collect(),
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::from_value(observed).unwrap()
+}
+
+/// The element of `observation` labelled `label`.
+fn element(observation: &Observation, label: &str) -> Element {
+    observation
+        .elements
+        .iter()
+        .find(|element| element.label == label)
+        .unwrap_or_else(|| panic!("no {label} in {:#?}", observation.elements))
+        .clone()
+}
+
+/// Runs `op` on `element`, or on the page when `None`.
+async fn act(
+    lab: &Lab,
+    op: Op,
+    element: Option<&Element>,
+    value: Option<&str>,
+) -> Result<Outcome, BrowserError> {
+    let done = run(
+        lab,
+        AgentRequest::Perform {
+            tab: None,
+            op,
+            element: element.map(|element| element.id.clone()),
+            guard: element.map(|element| element.guard.clone()),
+            value: value.map(str::to_owned),
+        },
+    )
+    .await?;
+    Ok(serde_json::from_value(done).unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -462,31 +546,23 @@ async fn the_agent_reads_and_drives_a_page() {
         (Some(format!("{}{LAB}", lab.site).as_str()), Some(200))
     );
 
-    let snapshot = run(&lab, AgentRequest::Snapshot { tab: None })
-        .await
-        .unwrap();
-    assert_eq!(snapshot["untrusted"], true);
-    let button = ref_of(&snapshot, "Go");
-    let field = ref_of(&snapshot, "Name");
-    let again = run(&lab, AgentRequest::Snapshot { tab: None })
-        .await
-        .unwrap();
-    assert_eq!(ref_of(&again, "Go"), button);
+    let observed = observe(&lab, false, &[]).await;
+    assert!(observed.untrusted);
+    let button = element(&observed, "Go");
+    let field = element(&observed, "Name");
+    assert_eq!(
+        element(&observe(&lab, false, &[]).await, "Go").id,
+        button.id
+    );
 
-    let act = |reference: &str, kind, value: Option<&str>| AgentRequest::Act {
-        tab: None,
-        reference: reference.to_owned(),
-        kind,
-        value: value.map(str::to_owned),
-    };
-    run(&lab, act(&field, ActKind::Fill, Some(TYPED)))
+    act(&lab, Op::Type, Some(&field), Some(TYPED))
         .await
         .unwrap();
     assert_eq!(
         evaluate(&lab, &tab, "document.querySelector('input').value").await,
         TYPED
     );
-    run(&lab, act(&button, ActKind::Click, None)).await.unwrap();
+    act(&lab, Op::Click, Some(&button), None).await.unwrap();
     assert_eq!(evaluate(&lab, &tab, "document.title").await, CLICKED);
 
     let paused = run(
@@ -522,10 +598,8 @@ async fn the_agent_reads_and_drives_a_page() {
     )
     .await
     .unwrap();
-    let stale = run(&lab, act(&button, ActKind::Click, None))
-        .await
-        .unwrap_err();
-    assert!(stale.to_string().contains(STALE_REF), "{stale}");
+    let stale = act(&lab, Op::Click, Some(&button), None).await.unwrap_err();
+    assert!(stale.to_string().contains(STALE_ELEMENT), "{stale}");
     let refused = run(
         &lab,
         AgentRequest::Open {
@@ -539,6 +613,273 @@ async fn the_agent_reads_and_drives_a_page() {
         refused,
         Err(BrowserError::Refused(SCHEME_REFUSED.to_owned()))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_lists_a_forms_controls_through_shadow_roots_and_frames() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, FORM).await;
+
+    let observed = observe(&lab, false, &[]).await;
+    let again = observe(&lab, false, &[]).await;
+
+    let name = element(&observed, "Full name");
+    assert_eq!(
+        (name.role.as_str(), name.value.as_deref()),
+        ("textbox", Some(""))
+    );
+    assert_eq!(name.ops, [Op::Click, Op::Type, Op::Press]);
+    let secret = element(&observed, "Password");
+    assert_eq!(
+        (secret.sensitive, secret.value, secret.filled),
+        (true, None, Some(true))
+    );
+    let plan = element(&observed, "Plan");
+    assert_eq!(
+        (plan.role.as_str(), plan.ops.as_slice()),
+        ("combobox", [Op::Select].as_slice())
+    );
+    assert_eq!(
+        plan.options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Free", "Pro plan"]
+    );
+    assert_eq!(element(&observed, "Terms").checked, Some(false));
+    assert_eq!(element(&observed, "Log").ops, [Op::ScrollDown]);
+    assert_eq!(element(&observed, "Next page").role, "link");
+    let inner = element(&observed, "Inner");
+    let shadow = element(&observed, "Shadow");
+    assert!(inner.in_viewport && shadow.in_viewport);
+    let frame = evaluate(&lab, &tab, FRAME_BOX).await;
+    let [x, y, width, height] = inner.bbox;
+    let (left, top) = (frame[0].as_i64().unwrap(), frame[1].as_i64().unwrap());
+    assert!(
+        x >= left
+            && y >= top
+            && x + width <= left + frame[2].as_i64().unwrap()
+            && y + height <= top + frame[3].as_i64().unwrap(),
+        "the frame's button {:?} lies in the frame {frame}",
+        inner.bbox
+    );
+    assert!(observed.text.contains(FORM_TEXT), "{}", observed.text);
+    assert_eq!(observed.left_out.elements, 0);
+    assert_eq!(again.page_key, observed.page_key);
+    assert_eq!(
+        again
+            .elements
+            .iter()
+            .map(|element| (&element.id, &element.guard))
+            .collect::<Vec<_>>(),
+        observed
+            .elements
+            .iter()
+            .map(|element| (&element.id, &element.guard))
+            .collect::<Vec<_>>(),
+        "ids and guards hold while nothing changes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_fills_and_sends_a_form_and_follows_a_link() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, FORM).await;
+    let observed = observe(&lab, false, &[]).await;
+
+    let typed = act(
+        &lab,
+        Op::Type,
+        Some(&element(&observed, "Full name")),
+        Some(TYPED),
+    )
+    .await
+    .unwrap();
+    let chosen = act(
+        &lab,
+        Op::Select,
+        Some(&element(&observed, "Plan")),
+        Some("Pro plan"),
+    )
+    .await
+    .unwrap();
+    act(&lab, Op::Click, Some(&element(&observed, "Terms")), None)
+        .await
+        .unwrap();
+    act(&lab, Op::Click, Some(&element(&observed, "Send")), None)
+        .await
+        .unwrap();
+
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, SENT);
+    assert_eq!(chosen.chosen.as_deref(), Some("Pro plan"));
+    let name = element(&observe(&lab, false, &[]).await, "Full name");
+    assert_eq!(
+        typed.guard,
+        Some(name.guard),
+        "the outcome's guard is the field's new one"
+    );
+    assert_eq!(name.value.as_deref(), Some(TYPED));
+
+    let followed = act(
+        &lab,
+        Op::Click,
+        Some(&element(&observed, "Next page")),
+        None,
+    )
+    .await
+    .unwrap();
+    let navigated = followed.navigated.expect("the link navigated");
+    assert_eq!(followed.settled, Settle::Navigated);
+    assert_eq!(navigated.url, format!("{}{SECOND}", lab.site));
+    assert!(navigated.loaded);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_element_and_a_covered_one_are_refused() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, FORM).await;
+    let observed = observe(&lab, false, &[]).await;
+    evaluate(
+        &lab,
+        &tab,
+        "document.querySelector('form button').textContent = 'Delete'",
+    )
+    .await;
+
+    let stale = act(&lab, Op::Click, Some(&element(&observed, "Send")), None)
+        .await
+        .unwrap_err();
+    let covered = act(&lab, Op::Click, Some(&element(&observed, "Hidden")), None)
+        .await
+        .unwrap_err();
+
+    assert!(stale.to_string().contains(STALE_ELEMENT), "{stale}");
+    assert!(covered.to_string().contains(OCCLUDED), "{covered}");
+    assert!(covered.to_string().contains("div#veil"), "{covered}");
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, "Form");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clicks_reach_into_shadow_roots_and_frames_and_containers_scroll() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, FORM).await;
+    let observed = observe(&lab, false, &[]).await;
+
+    act(&lab, Op::Click, Some(&element(&observed, "Shadow")), None)
+        .await
+        .unwrap();
+    let shadow_title = evaluate(&lab, &tab, "document.title").await;
+    act(&lab, Op::Click, Some(&element(&observed, "Inner")), None)
+        .await
+        .unwrap();
+    let frame_title = evaluate(&lab, &tab, "document.title").await;
+    let scrolled = act(&lab, Op::ScrollDown, Some(&element(&observed, "Log")), None)
+        .await
+        .unwrap()
+        .scrolled
+        .unwrap();
+
+    assert_eq!(
+        (shadow_title, frame_title),
+        (json!("shadow"), json!("framed"))
+    );
+    assert!(scrolled.after > scrolled.before, "{scrolled:?}");
+    assert_eq!(
+        element(&observe(&lab, false, &[]).await, "Log").ops,
+        [Op::ScrollUp, Op::ScrollDown]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_in_a_combobox_waits_for_its_suggestions() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, COMBO).await;
+    let city = element(&observe(&lab, false, &[]).await, "City");
+
+    let typed = act(&lab, Op::Type, Some(&city), Some("P")).await.unwrap();
+    let suggested = observe(&lab, false, &[]).await;
+    let city = Element {
+        guard: typed.guard.clone().unwrap(),
+        ..city
+    };
+    act(&lab, Op::Select, Some(&city), Some("Porto"))
+        .await
+        .unwrap();
+    let waited = act(&lab, Op::Wait, None, Some("2000")).await.unwrap();
+
+    assert_eq!(typed.settled, Settle::Changed);
+    assert_eq!(element(&suggested, "Prague").role, "option");
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, PICKED);
+    assert_eq!(waited.settled, Settle::Quiet);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_modal_leaves_out_the_page_behind_it() {
+    let Some(lab) = lab() else { return };
+    open(&lab, MODAL).await;
+    let before = observe(&lab, false, &[]).await;
+
+    act(&lab, Op::Click, Some(&element(&before, "Open")), None)
+        .await
+        .unwrap();
+    let after = observe(&lab, false, &[]).await;
+
+    assert!(!before.left_out.behind_modal);
+    assert!(after.left_out.behind_modal);
+    assert_eq!(
+        after
+            .elements
+            .iter()
+            .map(|element| element.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Confirm"]
+    );
+    assert!(after.text.contains("Are you sure?"), "{}", after.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn marks_cover_the_viewport_and_crops_the_element() {
+    let Some(lab) = lab() else { return };
+    open(&lab, FORM).await;
+    let send = element(&observe(&lab, false, &[]).await, "Send");
+
+    let observed = observe(&lab, true, &[&send]).await;
+
+    let marks = observed.marks.unwrap();
+    let viewport = observed.viewport;
+    assert_eq!(marks.mime, PNG);
+    assert_eq!(
+        (i64::from(marks.width), i64::from(marks.height)),
+        (viewport.width, viewport.height)
+    );
+    let drawn = image::load_from_memory(&STANDARD.decode(&marks.data).unwrap()).unwrap();
+    assert_eq!(drawn.width(), marks.width);
+    let [crop] = observed.crops.as_slice() else {
+        panic!("one crop expected");
+    };
+    let [_, _, width, height] = send.bbox;
+    assert_eq!(crop.element, send.id);
+    assert!(
+        i64::from(crop.image.width) > width && i64::from(crop.image.height) > height,
+        "the crop holds the button and a margin: {crop:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_html_is_what_the_pages_scripts_left() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, ARTICLE).await;
+
+    let html: PageHtml =
+        serde_json::from_value(run(&lab, AgentRequest::Html { tab: None }).await.unwrap()).unwrap();
+
+    assert_eq!(
+        (html.tab.as_str(), html.title.as_str()),
+        (tab.as_str(), "Article")
+    );
+    assert_eq!(html.url, format!("{}{ARTICLE}", lab.site));
+    assert!(html.html.contains(ARTICLE_HEADING), "{}", html.html);
+    assert!(!html.truncated && html.untrusted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1210,7 +1551,14 @@ async fn an_incognito_download_stays_in_its_contexts_directory_and_goes_with_it(
     })
     .await
     .expect("the download never finished");
-    let (_, path) = browser.download(&guid, PROJECT).unwrap();
+    let found: DownloadedFile = serde_json::from_value(
+        run(&lab, AgentRequest::Download { guid: guid.clone() })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+    let path = found.path;
     let directory = path.parent().unwrap().to_owned();
     let downloaded = fs::read_to_string(&path).unwrap();
     browser.close_tab(&tab).await.unwrap();
@@ -1219,7 +1567,11 @@ async fn an_incognito_download_stays_in_its_contexts_directory_and_goes_with_it(
     assert!(!stale.exists());
     assert_eq!(directory.parent(), Some(files.join(INCOGNITO).as_path()));
     assert_eq!(downloaded, DOWNLOAD_BODY);
-    assert!(browser.download(&guid, PROJECT).is_none());
+    assert_eq!(status["downloads"][0]["guid"], json!(guid));
+    let gone = run(&lab, AgentRequest::Download { guid })
+        .await
+        .unwrap_err();
+    assert!(gone.to_string().contains(NO_DOWNLOAD), "{gone}");
     assert_eq!(fs::read_dir(files.join(DOWNLOADS)).unwrap().count(), 0);
 }
 

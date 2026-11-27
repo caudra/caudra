@@ -18,7 +18,8 @@ static PDF_HORIZONTAL_WHITESPACE: LazyLock<Regex> =
 static PDF_EXCESS_NEWLINES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\n{3,}").expect("PDF newline regex"));
 
-pub(super) struct TruncatedText {
+/// Model text within webfetch's line and byte bounds.
+pub struct TruncatedText {
     pub text: String,
     pub truncated: bool,
 }
@@ -31,7 +32,7 @@ pub(super) struct TruncatedText {
 /// Every MCP text block is independently line- and byte-bounded after
 /// extraction, and the notice counts inside both bounds. Structured summaries
 /// remain bounded by the response cap.
-pub(super) fn truncate_model_output(output: &str, source_cut: Option<&str>) -> TruncatedText {
+pub fn truncate_model_output(output: &str, source_cut: Option<&str>) -> TruncatedText {
     let total_lines = output.split('\n').count();
     if source_cut.is_none()
         && total_lines <= MAX_MODEL_OUTPUT_LINES
@@ -85,7 +86,8 @@ pub(super) fn truncate_summary_input(output: &str) -> String {
     utf8_prefix(output, MAX_SUMMARY_INPUT_BYTES).to_owned()
 }
 
-pub(super) fn normalize_pdf_text(input: &str) -> String {
+/// PDF text with page breaks, line endings and runs of whitespace normalized.
+pub fn normalize_pdf_text(input: &str) -> String {
     let normalized = input
         .replace('\u{000c}', "\n")
         .replace("\r\n", "\n")

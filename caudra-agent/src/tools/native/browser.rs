@@ -11,10 +11,21 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest};
+use caudra_browser::agent::{
+    AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, DownloadedFile, MAX_HTML_BYTES,
+    PageHtml,
+};
+use caudra_browser::marks::JPEG;
 use caudra_config::Feature;
-use serde_json::{Value, json};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use workcell_mcp_web::{
+    MAX_EXTRACTED_TEXT_BYTES, MAX_PDF_RESPONSE_BYTES, NativePdfExtractor, PdfExtractor,
+    extract_html_for_prompt, normalize_pdf_text, truncate_model_output,
+};
 
+use crate::scratch;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool,
     ToolEffect, ToolExecResult, ToolFailure, ToolInvocation,
@@ -24,7 +35,7 @@ use crate::tools::{DescriptionContext, ToolAudience, ToolContext};
 use crate::types::{TextOutput, ToolOutput};
 
 pub const NAME: &str = "browser";
-pub const DESCRIPTION: &str = "Drive the built-in browser of `caudra serve` through the `browser` module in the code tool: `await browser.open(url)`, then `snapshot`, `act`, `screenshot` and the rest. See `help(\"browser\")` in a snippet.";
+pub const DESCRIPTION: &str = "Drive the built-in browser of `caudra serve` through the `browser` module in the code tool: `await browser.open(url)`, then `observe`, `perform`, `read`, `screenshot` and the rest. See `help(\"browser\")` in a snippet.";
 pub const UNAVAILABLE: &str = "browser is unavailable: it needs `[experimental] serve`, and a `caudra serve` running for this state directory";
 const ACTION_FIELD: &str = "action";
 const PATH_FIELD: &str = "path";
@@ -35,20 +46,42 @@ const SCREENSHOT_ACTION: &str = "screenshot";
 const PATH_REQUIRED: &str = "screenshot needs `path`, where to save the PNG";
 const PATH_ONLY_FOR_SCREENSHOT: &str = "`path` is for screenshot only";
 const NO_IMAGE: &str = "the browser answered a screenshot without an image";
+const NO_LOCAL_SCRATCH: &str = "observe saves marks and crops to this machine's scratch directory, and this session's tools run on another machine";
+const PDF_TOO_LARGE: &str = "the download is larger than read takes";
+const NOT_A_PDF: &str = "read takes PDF downloads only";
+const PDF_UNREADABLE: &str = "the PDF text could not be extracted";
+const READ_ACTION: &str = "read";
+const IMAGES_DIRECTORY: &str = "browser";
+const MARKS_FIELD: &str = "marks";
+const CROPS_FIELD: &str = "crops";
+const DATA_FIELD: &str = "data";
+const MIME_FIELD: &str = "mime";
+const PDF_MAGIC: &[u8] = b"%PDF-";
+const MIB: usize = 1024 * 1024;
 const ACTIONS: &[&str] = &[
     "status",
     "open",
     "navigate",
-    "snapshot",
+    "observe",
+    "perform",
+    READ_ACTION,
     SCREENSHOT_ACTION,
-    "act",
     "evaluate",
     "console",
     "network",
     "wait_for",
     "dialog",
 ];
-const ACT_KINDS: &[&str] = &["click", "hover", "fill", "type", "select", "press"];
+const OPS: &[&str] = &[
+    "click",
+    "type",
+    "select",
+    "press",
+    "scroll_up",
+    "scroll_down",
+    "wait",
+];
+const FORMATS: &[&str] = &["markdown", "text"];
 
 static ACTION_PARAM: ParamSchema = ParamSchema::Enum {
     variants: ACTIONS,
@@ -62,17 +95,41 @@ static URL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "http, https, data: or about:blank URL, for open and navigate; part of the URL to wait for, for wait_for.",
 };
-static REF_PARAM: ParamSchema = ParamSchema::Primitive {
-    kind: ParamKind::String,
-    description: "Element ref from the latest snapshot, such as @e12, for act.",
+static MARKS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether observe also saves the viewport with a numbered box on each element in view.",
 };
-static KIND_PARAM: ParamSchema = ParamSchema::Enum {
-    variants: ACT_KINDS,
-    description: "What act does to the element.",
+static CROP_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "An element id.",
+};
+static CROPS_PARAM: ParamSchema = ParamSchema::Array {
+    items: &CROP_PARAM,
+    description: "Element ids observe also saves an image of, up to 8.",
+};
+static OP_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: OPS,
+    description: "What perform does.",
+};
+static ELEMENT_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Element id from the latest observe, such as e12, for perform; the page when omitted.",
+};
+static GUARD_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "The element's guard from the same observe, for perform.",
 };
 static VALUE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Text for fill and type, the option for select, the key for press.",
+    description: "For perform: the text to type, the option to select, the key to press (Enter by default), or the most milliseconds to wait.",
+};
+static FORMAT_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: FORMATS,
+    description: "What read returns: markdown when omitted, or text.",
+};
+static DOWNLOAD_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Guid of a finished PDF download from status, for read in place of a tab.",
 };
 static EXPRESSION_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -110,9 +167,14 @@ static PROPERTIES: &[Property] = &[
     (ACTION_FIELD, &ACTION_PARAM, true, &[]),
     (TAB_FIELD, &TAB_PARAM, false, &[]),
     ("url", &URL_PARAM, false, &[]),
-    ("ref", &REF_PARAM, false, &[]),
-    ("kind", &KIND_PARAM, false, &[]),
+    (MARKS_FIELD, &MARKS_PARAM, false, &[]),
+    (CROPS_FIELD, &CROPS_PARAM, false, &[]),
+    ("op", &OP_PARAM, false, &[]),
+    ("element", &ELEMENT_PARAM, false, &[]),
+    ("guard", &GUARD_PARAM, false, &[]),
     ("value", &VALUE_PARAM, false, &[]),
+    ("format", &FORMAT_PARAM, false, &[]),
+    ("download", &DOWNLOAD_PARAM, false, &[]),
     ("expression", &EXPRESSION_PARAM, false, &[]),
     ("text", &TEXT_PARAM, false, &[]),
     ("selector", &SELECTOR_PARAM, false, &[]),
@@ -194,14 +256,49 @@ impl Tool for BrowserTool {
             (false, Some(_)) => return Err(ParseError::custom(PATH_ONLY_FOR_SCREENSHOT)),
             (false, None) => None,
         };
-        let request = serde_json::from_value(Value::Object(fields))
-            .map_err(|error| ParseError::custom(error.to_string()))?;
+        let request = match fields.get(ACTION_FIELD).and_then(Value::as_str) == Some(READ_ACTION) {
+            true => {
+                fields.remove(ACTION_FIELD);
+                Request::Read(parsed(fields)?)
+            }
+            false => Request::Agent(parsed(fields)?),
+        };
         Ok(Box::new(BrowserCall { request, save_to }))
     }
 }
 
+fn parsed<T: DeserializeOwned>(fields: Map<String, Value>) -> Result<T, ParseError> {
+    serde_json::from_value(Value::Object(fields))
+        .map_err(|error| ParseError::custom(error.to_string()))
+}
+
+enum Request {
+    Agent(AgentRequest),
+    Read(Read),
+}
+
+/// A `read`: the agent extracts what the page or PDF says, after the server sent it over.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    #[serde(default)]
+    tab: Option<String>,
+    #[serde(default)]
+    format: Format,
+    #[serde(default)]
+    download: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Format {
+    #[default]
+    Markdown,
+    Text,
+}
+
 struct BrowserCall {
-    request: AgentRequest,
+    request: Request,
     /// Where a screenshot goes, and only a screenshot has one.
     save_to: Option<String>,
 }
@@ -212,7 +309,11 @@ impl ToolInvocation for BrowserCall {
     }
 
     fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
-        match self.request.is_read_only() && self.save_to.is_none() {
+        let read_only = match &self.request {
+            Request::Agent(request) => request.is_read_only() && self.save_to.is_none(),
+            Request::Read(_) => true,
+        };
+        match read_only {
             true => ToolEffect::ReadOnly,
             false => registered,
         }
@@ -229,7 +330,13 @@ impl ToolInvocation for BrowserCall {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let answer = ask(ctx, self.request).await;
+            let answer = match self.request {
+                Request::Agent(request @ AgentRequest::Observe { .. }) => {
+                    observe(ctx, request).await
+                }
+                Request::Agent(request) => ask(ctx, request).await,
+                Request::Read(read) => self::read(ctx, read).await,
+            };
             let (answer, written) = match (answer, self.save_to) {
                 (Ok(shot), Some(path)) => {
                     let saving = ctx.permissions.project_cwd().join(path);
@@ -286,10 +393,144 @@ fn save(shot: Value, path: &Path) -> Result<Value, String> {
     Ok(Value::Object(fields))
 }
 
-fn header(request: &AgentRequest) -> String {
-    let value = serde_json::to_value(request).unwrap_or_default();
+/// Observes, and saves the images the observation holds to the scratch directory, answering with
+/// where each went in place of its bytes.
+async fn observe(ctx: &ToolContext, request: AgentRequest) -> Result<Value, String> {
+    let observed = ask(ctx, request).await?;
+    if observed.get(MARKS_FIELD).is_none() && observed.get(CROPS_FIELD).is_none() {
+        return Ok(observed);
+    }
+    let directory = scratch::local_dir()
+        .ok_or(NO_LOCAL_SCRATCH)?
+        .join(IMAGES_DIRECTORY);
+    smol::unblock(move || save_images(observed, &directory)).await
+}
+
+fn save_images(mut observed: Value, directory: &Path) -> Result<Value, String> {
+    fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    let tab = file_safe(observed[TAB_FIELD].as_str().unwrap_or_default());
+    if let Some(marks) = observed.get_mut(MARKS_FIELD) {
+        save_image(marks, &directory.join(format!("{tab}-marks")))?;
+    }
+    for crop in observed
+        .get_mut(CROPS_FIELD)
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let element = file_safe(crop["element"].as_str().unwrap_or_default());
+        save_image(crop, &directory.join(format!("{tab}-{element}")))?;
+    }
+    Ok(observed)
+}
+
+/// Writes `image`'s bytes to `stem` with the extension its type takes, and puts the path in
+/// place of the bytes.
+fn save_image(image: &mut Value, stem: &Path) -> Result<(), String> {
+    let extension = match image[MIME_FIELD].as_str() == Some(JPEG) {
+        true => "jpg",
+        false => "png",
+    };
+    let Some(fields) = image.as_object_mut() else {
+        return Err(NO_IMAGE.to_owned());
+    };
+    let bytes = fields
+        .remove(DATA_FIELD)
+        .and_then(|data| data.as_str().map(|data| STANDARD.decode(data)))
+        .ok_or(NO_IMAGE)?
+        .map_err(|error| error.to_string())?;
+    let path = stem.with_extension(extension);
+    fs::write(&path, bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    fields.insert(PATH_FIELD.to_owned(), json!(path));
+    Ok(())
+}
+
+fn file_safe(name: &str) -> String {
+    name.chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+/// What the page or the PDF download `read` names says, extracted as webfetch extracts a page.
+async fn read(ctx: &ToolContext, read: Read) -> Result<Value, String> {
+    let undecodable = |error: serde_json::Error| error.to_string();
+    match read.download {
+        Some(guid) => {
+            let file: DownloadedFile =
+                serde_json::from_value(ask(ctx, AgentRequest::Download { guid }).await?)
+                    .map_err(undecodable)?;
+            smol::unblock(move || read_pdf(file)).await
+        }
+        None => {
+            let page: PageHtml =
+                serde_json::from_value(ask(ctx, AgentRequest::Html { tab: read.tab }).await?)
+                    .map_err(undecodable)?;
+            Ok(smol::unblock(move || read_page(page, read.format)).await)
+        }
+    }
+}
+
+fn read_page(page: PageHtml, format: Format) -> Value {
+    let extracted = extract_html_for_prompt(&page.html, format == Format::Markdown, &page.url);
+    let cut = page
+        .truncated
+        .then(|| format!("the first {} MiB of the page", MAX_HTML_BYTES / MIB));
+    let bounded = truncate_model_output(&extracted.output, cut.as_deref());
+    json!({
+        "tab": page.tab,
+        "url": page.url,
+        "title": extracted.title.unwrap_or(page.title),
+        "content": bounded.text,
+        "format": format,
+        "low_signal": extracted.low_signal,
+        "truncated": bounded.truncated,
+        "untrusted": true,
+    })
+}
+
+fn read_pdf(file: DownloadedFile) -> Result<Value, String> {
+    let unreadable = |error: std::io::Error| format!("{}: {error}", file.path.display());
+    let size = fs::metadata(&file.path).map_err(unreadable)?.len();
+    if size > MAX_PDF_RESPONSE_BYTES as u64 {
+        return Err(format!(
+            "{PDF_TOO_LARGE}: {} MiB at most",
+            MAX_PDF_RESPONSE_BYTES / MIB
+        ));
+    }
+    let bytes = fs::read(&file.path).map_err(unreadable)?;
+    if !bytes.starts_with(PDF_MAGIC) {
+        return Err(NOT_A_PDF.to_owned());
+    }
+    let extracted = NativePdfExtractor
+        .extract(&bytes)
+        .map_err(|_| PDF_UNREADABLE.to_owned())?;
+    let cut = extracted.truncated.then(|| {
+        format!(
+            "the first {} MiB of the PDF text",
+            MAX_EXTRACTED_TEXT_BYTES / MIB
+        )
+    });
+    let bounded = truncate_model_output(&normalize_pdf_text(&extracted.text), cut.as_deref());
+    Ok(json!({
+        "download": file.guid,
+        "name": file.name,
+        "url": file.url,
+        "title": extracted.title,
+        "content": bounded.text,
+        "format": Format::Text,
+        "pages": extracted.page_count,
+        "truncated": bounded.truncated,
+        "untrusted": true,
+    }))
+}
+
+fn header(request: &Request) -> String {
+    let value = match request {
+        Request::Agent(request) => serde_json::to_value(request).unwrap_or_default(),
+        Request::Read(read) => {
+            json!({ ACTION_FIELD: READ_ACTION, TAB_FIELD: read.tab, "download": read.download })
+        }
+    };
     let action = value[ACTION_FIELD].as_str().unwrap_or(NAME);
-    match ["url", "ref", "expression", TAB_FIELD]
+    match ["url", "element", "expression", "download", TAB_FIELD]
         .iter()
         .find_map(|field| value[*field].as_str())
     {
@@ -321,6 +562,15 @@ mod tests {
     const CALLED_AS: &str = "browser.screenshot";
     const URL: &str = "https://example.com/";
     const PROFILE: &str = "work";
+    const GUID: &str = "5d1f";
+    const PAGE_TITLE: &str = "Article";
+    /// An article as Chromium hands it over once the page's script wrote it.
+    const RENDERED_ARTICLE: &str = "<html><head><title>Article</title></head><body><nav><a href=\"/\">Home</a></nav><main><article><h1>Rendered story</h1><p>The script wrote this story once the page loaded, long after the server sent an empty main element.</p><p>Readers who fetch the raw page see nothing, while the browser sees every paragraph the script added to the article.</p><p>That is why read asks the browser for its HTML rather than fetching the address again.</p></article></main></body></html>";
+    const STORY_HEADING: &str = "# Rendered story";
+    const NAV_ONLY: &str = "<html><head><title>Menu</title></head><body><nav><a href=\"/a\">A</a> <a href=\"/b\">B</a></nav></body></html>";
+    const PDF_WORDS: &str = "Quarterly figures";
+    const PNG_BYTES: &[u8] = b"\x89PNG marks";
+    const JPEG_BYTES: &[u8] = b"\xFF\xD8 crop";
 
     /// Every test installs its own reach in the one process-wide slot, so they take turns.
     static SLOT: Mutex<()> = Mutex::new(());
@@ -386,12 +636,15 @@ mod tests {
 
     #[test_case(json!({"action": "install"}) ; "install_action")]
     #[test_case(json!({"action": "status", "flavor": "full", "consent": true}) ; "consent_fields")]
+    #[test_case(json!({"action": "html"}) ; "raw_html")]
+    #[test_case(json!({"action": "download", "guid": GUID}) ; "download_path")]
+    #[test_case(json!({"action": "read", "op": "click"}) ; "read_with_a_perform_field")]
     fn the_agent_cannot_ask_for_a_download(input: Value) {
         assert!(BrowserTool.parse(&input).is_err());
     }
 
     #[test_case(json!({"action": "screenshot"}), PATH_REQUIRED ; "screenshot_without_path")]
-    #[test_case(json!({"action": "snapshot", "path": SHOT_FILE}), PATH_ONLY_FOR_SCREENSHOT ; "path_off_screenshot")]
+    #[test_case(json!({"action": "observe", "path": SHOT_FILE}), PATH_ONLY_FOR_SCREENSHOT ; "path_off_screenshot")]
     fn only_a_screenshot_takes_a_path(input: Value, error: &str) {
         let Err(refusal) = BrowserTool.parse(&input) else {
             panic!("{input} parsed");
@@ -399,10 +652,11 @@ mod tests {
         assert!(refusal.to_string().contains(error), "{refusal}");
     }
 
-    #[test_case(json!({"action": "snapshot"}), ToolEffect::ReadOnly ; "snapshot_reads")]
+    #[test_case(json!({"action": "observe", "marks": true}), ToolEffect::ReadOnly ; "observe_reads")]
+    #[test_case(json!({"action": "read", "format": "text"}), ToolEffect::ReadOnly ; "read_reads")]
     #[test_case(json!({"action": "console"}), ToolEffect::ReadOnly ; "console_reads")]
     #[test_case(json!({"action": "evaluate", "expression": "1"}), ToolEffect::Mutating ; "evaluate_changes")]
-    #[test_case(json!({"action": "act", "ref": "@e1", "kind": "click"}), ToolEffect::Mutating ; "act_changes")]
+    #[test_case(json!({"action": "perform", "op": "click", "element": "e1", "guard": "g"}), ToolEffect::Mutating ; "perform_changes")]
     #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), ToolEffect::Mutating ; "screenshot_writes")]
     fn calls_that_change_something_ask_like_any_change(input: Value, effect: ToolEffect) {
         let call = BrowserTool.parse(&input).unwrap();
@@ -460,6 +714,150 @@ mod tests {
                 incognito: true,
             }
         );
+    }
+
+    fn page(html: &str) -> AgentReply {
+        AgentReply::Ok(json!(PageHtml {
+            tab: TAB.to_owned(),
+            url: URL.to_owned(),
+            title: PAGE_TITLE.to_owned(),
+            html: html.to_owned(),
+            truncated: false,
+            untrusted: true,
+        }))
+    }
+
+    fn read_with(reply: AgentReply, input: Value) -> (Value, Vec<AgentCall>) {
+        let (fake, _turn) = installed(None, reply);
+        let mut ctx = served_ctx(true);
+        let hosted = HostedCall::new(NAME, READ_ACTION.to_owned());
+        ctx.hosted = Some(hosted.clone());
+        let result = smol::block_on(BrowserTool.parse(&input).unwrap().execute(&ctx));
+        assert!(!result.is_error, "{:?}", result.output);
+        let calls = fake.calls.lock().unwrap().clone();
+        (hosted.take().unwrap(), calls)
+    }
+
+    #[test]
+    fn read_extracts_the_markdown_of_the_page_the_browser_rendered() {
+        let (read, calls) = read_with(
+            page(RENDERED_ARTICLE),
+            json!({"action": "read", "tab": TAB}),
+        );
+
+        assert_eq!(
+            calls[0].request,
+            AgentRequest::Html {
+                tab: Some(TAB.to_owned())
+            }
+        );
+        let content = read["content"].as_str().unwrap();
+        assert!(content.contains(STORY_HEADING), "{content}");
+        assert!(!content.contains("Home"), "{content}");
+        assert_eq!(
+            (
+                &read["format"],
+                &read["low_signal"],
+                &read["untrusted"],
+                &read["tab"]
+            ),
+            (&json!("markdown"), &json!(false), &json!(true), &json!(TAB))
+        );
+    }
+
+    #[test]
+    fn read_of_a_page_with_only_navigation_says_it_found_little() {
+        let (read, _) = read_with(page(NAV_ONLY), json!({"action": "read", "format": "text"}));
+
+        assert_eq!(
+            (&read["format"], &read["low_signal"]),
+            (&json!("text"), &json!(true))
+        );
+    }
+
+    #[test]
+    fn read_of_a_pdf_download_extracts_its_text() {
+        let downloads = TempDir::new().unwrap();
+        let path = downloads.path().join(GUID);
+        fs::write(&path, one_page_pdf(PDF_WORDS)).unwrap();
+        let file = DownloadedFile {
+            guid: GUID.to_owned(),
+            name: "figures.pdf".to_owned(),
+            url: URL.to_owned(),
+            path,
+            untrusted: true,
+        };
+
+        let (read, calls) = read_with(
+            AgentReply::Ok(json!(file)),
+            json!({"action": "read", "download": GUID}),
+        );
+
+        assert_eq!(
+            calls[0].request,
+            AgentRequest::Download {
+                guid: GUID.to_owned()
+            }
+        );
+        assert!(
+            read["content"].as_str().unwrap().contains(PDF_WORDS),
+            "{read}"
+        );
+        assert_eq!(
+            (&read["pages"], &read["download"]),
+            (&json!(1), &json!(GUID))
+        );
+    }
+
+    #[test]
+    fn observed_images_land_in_files_and_the_snippet_gets_their_paths() {
+        let directory = TempDir::new().unwrap();
+        let observed = json!({
+            "tab": TAB,
+            MARKS_FIELD: { MIME_FIELD: "image/png", "width": 2, "height": 1, DATA_FIELD: STANDARD.encode(PNG_BYTES) },
+            CROPS_FIELD: [{ "element": "e4", MIME_FIELD: JPEG, "width": 1, "height": 1, DATA_FIELD: STANDARD.encode(JPEG_BYTES) }],
+        });
+
+        let saved = save_images(observed, directory.path()).unwrap();
+
+        let marks = directory.path().join(format!("{TAB}-marks.png"));
+        let crop = directory.path().join(format!("{TAB}-e4.jpg"));
+        assert_eq!(saved[MARKS_FIELD][PATH_FIELD], json!(marks));
+        assert_eq!(saved[CROPS_FIELD][0][PATH_FIELD], json!(crop));
+        assert!(saved[MARKS_FIELD].get(DATA_FIELD).is_none());
+        assert_eq!(
+            (fs::read(marks).unwrap(), fs::read(crop).unwrap()),
+            (PNG_BYTES.to_vec(), JPEG_BYTES.to_vec())
+        );
+    }
+
+    /// A one-page PDF that shows `words`.
+    fn one_page_pdf(words: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 18 Tf 72 720 Td ({words}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        let size = objects.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
+        );
+        pdf
     }
 
     #[test]

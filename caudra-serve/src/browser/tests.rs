@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::browser::BrowserReach;
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{
-    AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
+    AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, NO_DOWNLOAD,
 };
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
@@ -537,6 +537,21 @@ fn an_agent_open_without_a_browser_never_starts_a_download() {
     assert_eq!(status.install, InstallProgress::Idle);
 }
 
+#[test]
+fn an_agent_download_names_only_the_projects_finished_ones() {
+    let fixture = Fixture::without_browser();
+    let guid = "not-a-download";
+
+    let answered = fixture.agent(&fixture.call(AgentRequest::Download {
+        guid: guid.to_owned(),
+    }));
+
+    assert_eq!(
+        answered,
+        AgentReply::Error(format!("{NO_DOWNLOAD}: {guid}"))
+    );
+}
+
 #[test_case(open(PAGE.to_owned()) ; "open")]
 #[test_case(AgentRequest::Render { page: PAGE_TITLE.to_owned(), frame: Frame::new(None, None, false, Theme::Light).unwrap() } ; "render_screenshot")]
 fn an_agent_call_answers_why_the_sandbox_keeps_the_browser_from_starting(request: AgentRequest) {
@@ -915,8 +930,10 @@ fn a_shared_profile_keeps_each_projects_tabs_to_itself() {
     };
     let reached = fixture.agent(&call_in(
         other.path(),
-        AgentRequest::Snapshot {
+        AgentRequest::Observe {
             tab: Some(tab.clone()),
+            marks: false,
+            crops: Vec::new(),
         },
     ));
 
@@ -958,8 +975,10 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it()
         panic!("the agent could not open a page in a named profile");
     };
     let tab = opened["tab"].as_str().unwrap().to_owned();
-    let snapshot = fixture.agent(&fixture.call(AgentRequest::Snapshot {
+    let observed = fixture.agent(&fixture.call(AgentRequest::Observe {
         tab: Some(tab.clone()),
+        marks: false,
+        crops: Vec::new(),
     }));
     let AgentReply::Ok(listed) = fixture.agent(&fixture.call(AgentRequest::Status)) else {
         panic!("no status for the project");
@@ -996,7 +1015,7 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it()
     )
     .unwrap();
 
-    assert!(matches!(snapshot, AgentReply::Ok(_)), "{snapshot:?}");
+    assert!(matches!(observed, AgentReply::Ok(_)), "{observed:?}");
     assert_eq!(listed["profile"], profile::auto_name(&fixture.id));
     assert_eq!(
         listed["tabs"]

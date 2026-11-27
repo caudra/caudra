@@ -26,6 +26,9 @@ const FLAGS: &[&str] = &[
     "--use-mock-keychain",
     "--hide-scrollbars",
     "--window-size=1280,800",
+    // A tab nobody watches sits in a minimized window, whose timers Chromium would otherwise hold
+    // to once a second, which keeps a page the agent drives from showing suggestions in time.
+    "--disable-background-timer-throttling",
 ];
 const FIRST_PAGE: &str = "about:blank";
 

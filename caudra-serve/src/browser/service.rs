@@ -58,6 +58,7 @@ const PROFILES_FIELD: &str = "profiles";
 const RUNNING_FIELD: &str = "running";
 const TABS_FIELD: &str = "tabs";
 const ACTIVE_FIELD: &str = "active";
+const DOWNLOADS_FIELD: &str = "downloads";
 /// Marks a deleted profile's directory, moved aside until it is removed. A profile name holds no
 /// dot, so no profile ever takes this name.
 pub(crate) const DELETED_SUFFIX: &str = ".deleted-";
@@ -638,15 +639,20 @@ impl Browsers {
     }
 
     /// Runs one agent call for project `project`: an `open` in the profile it names, else in the
-    /// project's own; a call that names a tab on the browser holding it; any other on the browser
-    /// holding the project's active tab, else the project's own. A `status` lists the project's
-    /// tabs in every browser and the named profiles. An `open` holds the project's switch and
+    /// project's own; a call that names a tab on the browser holding it; a `download` on whichever
+    /// browser holds it; any other on the browser holding the project's active tab, else the
+    /// project's own. A `status` lists the project's tabs and downloads in every browser and the
+    /// named profiles. An `open` holds the project's switch and
     /// its profile's guard, so neither a switch nor a deletion strands its tab.
     pub(crate) async fn agent(
         &self,
         project: &str,
         request: AgentRequest,
     ) -> Result<Value, String> {
+        if let AgentRequest::Download { guid } = &request {
+            return agent::downloaded(self.download(project, guid), guid)
+                .map_err(|error| error.to_string());
+        }
         let switch = self.switches.of(project);
         let _switching = match request {
             AgentRequest::Open { .. } => Some(switch.read().await),
@@ -693,6 +699,12 @@ impl Browsers {
             answer[TABS_FIELD] = json!(tabs);
             answer[ACTIVE_FIELD] = json!(active);
             answer[PROFILES_FIELD] = json!(self.names().await?);
+            answer[DOWNLOADS_FIELD] = json!(
+                self.running_browsers()
+                    .iter()
+                    .flat_map(|browser| browser.downloads(project))
+                    .collect::<Vec<_>>()
+            );
         }
         Ok(answer)
     }
