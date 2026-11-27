@@ -299,6 +299,7 @@ fn nested(levels: usize, open: &str, close: &str) -> String {
 #[test_case("=LET(_xlpm._xlop.f,LAMBDA(n,IF(n=0,0,1+_xlpm._xlop.f(n-1))),_xlop.f(200))", Depth::Unbounded ; "a_let_variable_whose_xlpm_prefix_the_parser_drops")]
 #[test_case("=LET(f,LAMBDA(x,x+1),_xlop.f(1))", Depth::Bounded(17) ; "a_prefixed_call_misses_a_let_variable_declared_without_it")]
 #[test_case(&format!("=LET({},4,5)", &sum(401)[1..]), Depth::Bounded(409) ; "a_let_declaration_counts_as_deep_as_it_is_written")]
+#[test_case(&format!("=LET(v,1,IF(FALSE,_xlfn.lambda({},0),1))", &sum(401)[1..]), Depth::Bounded(425) ; "a_declaration_a_file_lambda_cannot_bind_counts_as_deep_as_it_is_written")]
 #[test_case(&format!("=1{}", "+((((1+1)+1)+1)+1)".repeat(385)), Depth::Bounded(1926) ; "parentheses_ironcalc_drops_when_it_writes_the_formula_back")]
 #[test_case(&format!("={WRITTEN_BACK_LET}"), Depth::Unbounded ; "a_call_ironcalc_reads_as_let_once_written_back")]
 fn a_formula_weighs_what_its_evaluation_costs(text: &str, expected: Depth) {

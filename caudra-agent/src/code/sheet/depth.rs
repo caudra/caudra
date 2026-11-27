@@ -742,18 +742,23 @@ fn let_children<'n>(args: &'n [Node], scope: &Scope<'n>) -> Vec<(&'n Node, Scope
     children
 }
 
-/// The body of a LAMBDA a file wrote as a function, with its parameters bound by their names
-/// less one `_xlop.` or `_xlpm.`, as `fn_lambda` takes them (ironcalc_base 0.9.1
-/// `functions/logical/lambda.rs:131-142`).
+/// The declarations and body of a LAMBDA a file wrote as a function, with its parameters bound
+/// by their names less one `_xlop.` or `_xlpm.`, as `fn_lambda` takes them (ironcalc_base 0.9.1
+/// `functions/logical/lambda.rs:131-142`). A declaration counts as deep as it is written, even one
+/// `fn_lambda` would not bind, since a LET around it clones every argument
+/// (`functions/logical/let.rs:100-103`).
 fn imported_lambda_children<'n>(args: &'n [Node], scope: &Scope<'n>) -> Vec<(&'n Node, Scope<'n>)> {
     let Some((body, parameters)) = args.split_last() else {
         return Vec::new();
     };
     let mut inner = scope.clone();
+    let mut children = Vec::with_capacity(args.len());
     for parameter in parameters {
+        children.push((parameter, scope.clone()));
         inner = bind(&inner, imported_parameter(parameter), Binding::Parameter);
     }
-    vec![(body, inner)]
+    children.push((body, inner));
+    children
 }
 
 fn declared_name(node: &Node) -> Option<String> {
