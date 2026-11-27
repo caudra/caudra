@@ -2,17 +2,20 @@
 
 Cargo keeps every unit it compiles in `<profile>/build/<package>/<unit hash>`, and rustc keeps an
 incremental cache for each in `<profile>/incremental/<crate>-<hash>`. Neither ever removes an entry
-that later builds stopped using. Entries idle past `IDLE_SECONDS` go first. Then, until the total
-fits the limit, units that a newer build of the same package, target, profile and features
-superseded go, least recently used first, then every other entry in the same order. Anything used
-within `ACTIVE_SECONDS` stays, and a profile whose build lock a running Cargo holds is skipped.
+that later builds stopped using. Entries idle past `IDLE_SECONDS` go, then the least recently used
+until the total fits the limit. Anything used within `ACTIVE_SECONDS` stays, and a profile whose
+build lock a running Cargo holds is skipped.
+
+Nothing ranks a unit as replaced by a newer one of the same package: Cargo also builds parallel
+units that only differ outside the fingerprint, such as a member checked by clippy, whose
+`RUSTC_WORKSPACE_WRAPPER` goes into the unit hash. A replaced unit is never read again, so it ages
+out first anyway.
 
 A unit's last use is the latest change to it or read of its fingerprint files. Cargo reads those on
 every fresh build, and even a `relatime` mount records a read once a day.
 """
 
 import argparse
-import json
 import os
 import shutil
 import sys
@@ -36,7 +39,6 @@ ACTIVE_SECONDS = 60 * 60
 PROFILE_PATTERNS = ("*", "*/*")
 PROFILE_MARKER = ".cargo-lock"
 BUILD_LOCK = ".cargo-build-lock"
-UNIT_KEY_FIELDS = ("profile", "features", "target")
 
 
 @dataclass(frozen=True)
@@ -44,7 +46,6 @@ class Entry:
     path: Path
     used_at: float
     size: int
-    superseded: bool = False
 
 
 def parse_size(text: str) -> int:
@@ -83,35 +84,17 @@ def unit_used_at(unit: Path) -> float:
     return max(times)
 
 
-def unit_identity(unit: Path) -> tuple[tuple, float]:
-    for path in sorted((unit / "fingerprint").glob("*.json")):
-        try:
-            fingerprint = json.loads(path.read_text(encoding="utf-8"))
-            key = tuple(json.dumps(fingerprint[field]) for field in UNIT_KEY_FIELDS)
-        except (OSError, ValueError, KeyError):
-            break
-        return (unit.parent.name, path.name, *key), path.stat().st_mtime
-    return (str(unit),), 0.0
-
-
 def units(profile: Path) -> list[Entry]:
     found = []
-    newest: dict[tuple, tuple[float, Path]] = {}
     for unit in profile.glob("build/*/*"):
         if not unit.is_dir():
             continue
         try:
             used_at = unit_used_at(unit)
-            key, built_at = unit_identity(unit)
         except FileNotFoundError:
             continue
-        found.append((unit, used_at, key))
-        if key not in newest or newest[key][0] < built_at:
-            newest[key] = (built_at, unit)
-    return [
-        Entry(unit, used_at, tree_size(unit), newest[key][1] != unit)
-        for unit, used_at, key in found
-    ]
+        found.append(Entry(unit, used_at, tree_size(unit)))
+    return found
 
 
 def incremental_caches(profile: Path) -> list[Entry]:
@@ -152,14 +135,7 @@ def doomed(found: list[Entry], limit: int, now: float) -> list[Entry]:
     total = sum(entry.size for entry in found)
     chosen = []
     stale = [entry for entry in found if now - entry.used_at >= ACTIVE_SECONDS]
-    for entry in sorted(
-        stale,
-        key=lambda entry: (
-            now - entry.used_at < IDLE_SECONDS,
-            not entry.superseded,
-            entry.used_at,
-        ),
-    ):
+    for entry in sorted(stale, key=lambda entry: entry.used_at):
         if now - entry.used_at < IDLE_SECONDS and total <= limit:
             break
         chosen.append(entry)
