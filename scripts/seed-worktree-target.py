@@ -1,6 +1,6 @@
 # Run by githooks/post-checkout <prev> <new> <branch-flag>: seed a fresh linked worktree's target/ from the
-# main checkout. The QuickJS guest and TypeScript bundle are copied whole: their stamps hold no paths, so
-# `make js-guest` keeps them until the guest sources differ.
+# main checkout. The QuickJS guest, TypeScript bundle and tree-sitter guest are copied whole: their stamps
+# hold no paths, so `make js-guest syntax-guest` keeps them until the guest sources differ.
 # Registry crates' artifacts are relocatable, so the new checkout reuses them; path crates (workspace
 # members, vendor/) are skipped because checkout gives their sources new mtimes and Cargo rebuilds them.
 # Cargo keeps each build unit in <profile>/build/<package>/<hash>/ with fingerprint/, out/, and, for a build
@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 NULL_SHA = "0" * 40
-JS_GUEST_DIR = "js-guest"
+GUEST_DIRS = ("js-guest", "syntax-guest")
 PROFILES = ("debug",)
 UNITS = "build"
 OUTPUTS = "out"
@@ -128,11 +128,10 @@ def main() -> None:
     if main_root == here:
         return
     source, destination = main_root / "target", here / "target"
-    if (source / JS_GUEST_DIR).is_dir() and not (destination / JS_GUEST_DIR).exists():
-        shutil.copytree(
-            source / JS_GUEST_DIR, destination / JS_GUEST_DIR, symlinks=True
-        )
-        print(f"post-checkout: seeded target/{JS_GUEST_DIR} from {main_root}")
+    for guest in GUEST_DIRS:
+        if (source / guest).is_dir() and not (destination / guest).exists():
+            shutil.copytree(source / guest, destination / guest, symlinks=True)
+            print(f"post-checkout: seeded target/{guest} from {main_root}")
     local = path_crates(here)
     for profile in PROFILES:
         if not (source / profile / UNITS).is_dir() or (destination / profile).exists():

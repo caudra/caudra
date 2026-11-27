@@ -58,6 +58,7 @@ PAGE_HEADING = re.compile(r"^#{1,2}\s")
 HIGHLIGHTS = re.compile(r"^- ")
 COMPACT_MARKER = b"CAUDRA-ATTRIBUTION compact-v2\n"
 GRAPH_IDENTITY = ("name", "package", "version", "default_features")
+ATTRIBUTION_GRAPHS = {"artifact", "guest", "syntax-guest"}
 PERSISTED_FORMATS = ROOT / "scripts/persisted-formats.py"
 
 
@@ -537,9 +538,9 @@ def validate_evidence(files: dict[str, bytes], manifest: dict) -> None:
     )
     graphs = manifest.get("graphs", [])
     require(
-        len(graphs) == 2
-        and {graph["name"] for graph in graphs} == {"artifact", "guest"},
-        "Attribution must identify artifact and guest graphs",
+        len(graphs) == len(ATTRIBUTION_GRAPHS)
+        and {graph["name"] for graph in graphs} == ATTRIBUTION_GRAPHS,
+        "Attribution must identify the artifact and both guest graphs",
     )
     packages = manifest.get("packages", [])
     identities = {package["id"] for package in packages}
@@ -589,7 +590,7 @@ def validate_evidence(files: dict[str, bytes], manifest: dict) -> None:
     require(
         bool(runtime)
         and {name for entry in runtime for name in entry["graphs"]}
-        == {"artifact", "guest"},
+        == ATTRIBUTION_GRAPHS,
         "Missing Rust runtime attribution",
     )
     for entry in runtime:

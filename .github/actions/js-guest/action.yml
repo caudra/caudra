@@ -8,7 +8,7 @@ runs:
     - uses: actions/cache/restore@v6.1.0
       id: cache
       with:
-        key: js-guest-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/build-js-guest.py', 'workcell/crates/js-guest/**', '.github/actions/js-guest/action.yml') }}
+        key: js-guest-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/build-js-guest.py', 'scripts/wasm_guest_build.py', 'workcell/crates/js-guest/**', '.github/actions/js-guest/action.yml') }}
         path: target/js-guest
     - shell: bash
       run: |

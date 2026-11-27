@@ -1,0 +1,21 @@
+name: Cached tree-sitter guest
+description: Build the tree-sitter wasm guest that workcell-syntax-runtime embeds, and export WORKCELL_SYNTAX_GUEST_WASM
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: rustup target add wasm32-unknown-unknown
+    - uses: actions/cache/restore@v6.1.0
+      id: cache
+      with:
+        key: syntax-guest-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/build-syntax-guest.py', 'scripts/wasm_guest_build.py', 'workcell/crates/syntax-guest/**', 'workcell/crates/syntax-runtime/src/abi.rs', '.github/actions/syntax-guest/action.yml') }}
+        path: target/syntax-guest
+    - shell: bash
+      run: |
+        python3 scripts/build-syntax-guest.py
+        echo "WORKCELL_SYNTAX_GUEST_WASM=$GITHUB_WORKSPACE/target/syntax-guest/syntax-guest.wasm" >> "$GITHUB_ENV"
+    - uses: actions/cache/save@v6.1.0
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+        path: target/syntax-guest

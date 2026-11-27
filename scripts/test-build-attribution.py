@@ -1202,7 +1202,8 @@ class AttributionTests(unittest.TestCase):
         (self.root / "Cargo.lock").write_text("version = 4\n")
         app = self.package("app")
         guest = self.package("guest", "MPL-2.0")
-        for package, text in ((app, MIT), (guest, MPL)):
+        grammar = self.package("grammar")
+        for package, text in ((app, MIT), (guest, MPL), (grammar, MIT)):
             root = Path(package["manifest_path"]).parent
             (root / "LICENSE").write_bytes(text.encode())
             (root / "source.rs").write_bytes(SOURCE_BYTES)
@@ -1219,7 +1220,11 @@ class AttributionTests(unittest.TestCase):
                     "selected": [package],
                 },
             )
-            for label, package in (("artifact", app), ("guest", guest))
+            for label, package in (
+                ("artifact", app),
+                ("guest", guest),
+                ("syntax-guest", grammar),
+            )
         ]
         evidence = self.root / "evidence"
         evidence.mkdir()
@@ -1258,7 +1263,11 @@ class AttributionTests(unittest.TestCase):
                 (g["name"], g["package"], g["version"], g["default_features"])
                 for g in manifest["graphs"]
             ],
-            [("artifact", "app", "1.0.0", True), ("guest", "guest", "1.0.0", True)],
+            [
+                ("artifact", "app", "1.0.0", True),
+                ("guest", "guest", "1.0.0", True),
+                ("syntax-guest", "grammar", "1.0.0", True),
+            ],
         )
         self.assertEqual(
             [entry["path"] for entry in manifest["files"]],
@@ -1299,6 +1308,8 @@ class AttributionTests(unittest.TestCase):
             len([p for p in inner["packages"] if p.get("source_archive")]), 2
         )
         for package in inner["packages"]:
+            if not package.get("source_archive"):
+                continue
             with tarfile.open(
                 fileobj=io.BytesIO(original[package["source_archive"]])
             ) as archive:
@@ -1327,6 +1338,7 @@ class AttributionTests(unittest.TestCase):
         self.assertIn(b"Native source path: native/source.c", notices)
         self.assertIn(b"graphs: artifact", notices)
         self.assertIn(b"graphs: guest", notices)
+        self.assertIn(b"graphs: syntax-guest", notices)
         self.assertNotIn(b"int value = 42;", notices)
 
     def test_compact_rejects_bad_inventory_paths_hashes_and_unlisted_files(self):

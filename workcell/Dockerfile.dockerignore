@@ -12,6 +12,8 @@
 !workcell/**
 !vendor/**
 !scripts/build-js-guest.py
+!scripts/build-syntax-guest.py
+!scripts/wasm_guest_build.py
 !scripts/build-attribution.py
 !scripts/attribution-policy.json
 !docs/**

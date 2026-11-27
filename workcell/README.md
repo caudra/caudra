@@ -97,10 +97,11 @@ fails to load.
 ## Requirements
 
 - Rust 1.100 for source builds
-- Python 3.11 or later for `scripts/build-js-guest.py`, which `make -C workcell js-guest` and every
-  compiling target run
+- Python 3.11 or later for `scripts/build-js-guest.py` and `scripts/build-syntax-guest.py`, which
+  `make -C workcell js-guest`, `make -C workcell syntax-guest` and every compiling target run
 - The `wasm32-unknown-unknown` Rust target and clang with the WebAssembly backend plus `llvm-ar`, to
-  build the QuickJS guest (`apt install clang llvm`, `brew install llvm`, or `nix develop`)
+  build the QuickJS and tree-sitter guests (`apt install clang llvm`, `brew install llvm`, or
+  `nix develop`)
 - Linux is the primary production target
 - Bash is required for the shell tool in the production container
 
@@ -1169,6 +1170,11 @@ that every tool crate builds without its optional default features.
 the compiler that `make -C workcell js-guest` writes to `target/js-guest/`. Every compiling Make
 target builds them and exports both; export the same paths before running Cargo directly.
 
+Every tree-sitter parse runs in `workcell-syntax-runtime`, which embeds the tree-sitter runtime and
+grammars compiled to WebAssembly with no imports, so a grammar bug cannot reach files, the network
+or processes. Building it needs `WORKCELL_SYNTAX_GUEST_WASM` to name the module that
+`make -C workcell syntax-guest` writes to `target/syntax-guest/`.
+
 ## Development
 
 ```bash
@@ -1185,8 +1191,8 @@ Set `CARGO_PROFILE_RELEASE_STRIP=none` to keep them. `make -C workcell release-f
 `target/release-fast/workcell-mcp` at the same optimization level without LTO and with parallel,
 incremental codegen. It is for local iteration rather than distribution: the binary is larger and
 less optimized across crates, and the incremental cache under `target/release-fast` costs extra disk
-space. `make -C workcell js-guest` rebuilds the guest only when its sources, the
-toolchain, or clang change.
+space. `make -C workcell js-guest` and `make -C workcell syntax-guest` rebuild their guest only when
+its sources, the toolchain, or clang change.
 
 The conformance fixtures under `workcell/fixtures/mcp-conformance` are committed compatibility contracts for
 tool schemas and bounded behavior. Update fixtures deliberately when a public tool contract changes.
@@ -1201,6 +1207,9 @@ crates/workcell/       Protocol-neutral embedding facade for native hosts
 crates/tool-contract/  Protocol-neutral tool contracts shared by every group
 crates/js-guest/       QuickJS guest compiled to wasm32-unknown-unknown, with its own lockfile
 crates/js-runtime/     Wasmtime host for the guest: limits, replay, and the TypeScript checker
+crates/syntax-guest/   tree-sitter and its grammars compiled to wasm32-unknown-unknown, with its own lockfile
+crates/syntax-runtime/ Wasmtime host for the syntax guest: limits, deadlines, and a tree-sitter-like API
+crates/wasm-host/      Epoch ticker and precompiled-module loading the two runtimes share
 crates/mcp-files/      Filesystem tools
 crates/mcp-shell/      Shell tool and progress streaming
 crates/mcp-code/       Code execution tool on js-runtime
