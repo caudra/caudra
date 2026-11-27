@@ -286,8 +286,10 @@ function cellReference(upper: string): boolean {
 const tableName = (name: string) => TABLE_NAME.test(name) && !BOOLEANS.has(name.toUpperCase()) && !cellReference(name.toUpperCase())
 
 /** Where the digits from `at` and their exponent end, as IronCalc's lexer reads a number
- * (lexer/mod.rs:571-610). A decimal point needs no reading: no token starts with one, so the digits
- * after it read as a number of their own. */
+ * (lexer/mod.rs:571-610). Its number also takes a decimal point and the digits after it, and may
+ * start with the point (lexer/mod.rs:240-249). Here the point is skipped and the digits after it
+ * read as a number of their own, which spans the same text, or, after a point that ends the digits
+ * as in `1.E3`, reads the exponent as a name, which only counts more. */
 function numberEnd(chars: readonly string[], at: number): number {
   let position = at
   const digits = () => {
@@ -350,6 +352,13 @@ function tokenize(text: string): Token[] {
     } else at++
   }
   return tokens
+}
+
+/** Whether IronCalc's lexer reads `text`, a name IronCalc wrote back less `_xlpm.`, as that one
+ * name, where `1` reads as a number (parser/stringify.rs:975). */
+function readsAsName(text: string): boolean {
+  const [only, ...rest] = tokenize(text)
+  return rest.length === 0 && only?.kind === "ident" && only.name === text
 }
 
 /** The groups of `tokens`, and how deep they nest, without recursion. IronCalc's parser ends a
@@ -525,8 +534,10 @@ function walk(group: Group, scope: Scope, named: Named): number {
         if (!isLambda(slot)) throw new Unbounded(OPEN_SLOT)
       } else {
         const variable = variableName(name)
-        if (!namedValue(variable) || R1C1_REFERENCE.test(variable)) throw new Unbounded(OPEN_SLOT)
-        added += call(variable, scope, OPEN_SLOT) ?? reachRead(name)
+        if (!namedValue(variable) || R1C1_REFERENCE.test(variable) || !readsAsName(variable)) throw new Unbounded(OPEN_SLOT)
+        // IronCalc reads the name as spelled as a defined name before it takes `_xlpm.` off it for a
+        // variable (parser/mod.rs:1005-1017), and the estimate can't tell which it finds.
+        added += Math.max(call(variable, scope, OPEN_SLOT) ?? 0, reachRead(name))
       }
     }
     for (const arg of group.args) visit(arg, scope)
