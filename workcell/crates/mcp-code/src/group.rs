@@ -8,10 +8,6 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(feature = "mcp")]
-use rmcp::model::{CallToolResult, ContentBlock, Tool};
-#[cfg(feature = "mcp")]
-use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use workcell_js_runtime::{
@@ -19,8 +15,6 @@ use workcell_js_runtime::{
     SourceKind, State, Stop, SyncHost, Termination,
 };
 
-#[cfg(feature = "mcp")]
-use crate::catalog::{self, TOOL_NAME};
 use crate::types::{
     CodeException, CodeExecution, CodeInput, CodeOutput, MAX_CODE_BYTES, MAX_TIMEOUT_SECS, Outcome,
     PreparedCode,
@@ -42,8 +36,6 @@ const NEVER_SETTLES: &str =
     "the snippet awaits a promise nothing will settle, so it can never finish";
 const RUN_FAILED: &str = "The interpreter failed and the run was discarded. Retry once; if it repeats, simplify the snippet.";
 const NO_OUTPUT: &str = "Code executed and produced no output.";
-#[cfg(feature = "mcp")]
-const CANCELLED: &str = "Code execution cancelled";
 const BYTES_PER_MIB: usize = 1024 * 1024;
 const MILLIS_PER_SECOND: u64 = 1_000;
 
@@ -120,38 +112,6 @@ impl CodeToolGroup {
             checker,
             runs: Semaphore::new(MAX_CONCURRENT_RUNS),
         })
-    }
-
-    #[must_use]
-    #[cfg(feature = "mcp")]
-    pub fn catalog(&self) -> Vec<Tool> {
-        catalog::catalog()
-    }
-
-    #[cfg(feature = "mcp")]
-    pub async fn dispatch(
-        &self,
-        name: &str,
-        arguments: Value,
-        cancellation: CancellationToken,
-    ) -> Option<Result<CallToolResult, rmcp::ErrorData>> {
-        if name != TOOL_NAME {
-            // Returning `None` lets an application compose this group with other MCP tool groups.
-            return None;
-        }
-        let input = match serde_json::from_value::<CodeInput>(arguments) {
-            Ok(input) => input,
-            Err(error) => {
-                return Some(Ok(tool_error(format!(
-                    "Invalid arguments for tool {TOOL_NAME}: {error}"
-                ))));
-            }
-        };
-        Some(Ok(match self.execute(input, cancellation).await {
-            Ok(Some(execution)) => result_content(execution),
-            Ok(None) => tool_error(CANCELLED),
-            Err(error) => tool_error(error),
-        }))
     }
 
     /// Validates and binds one snippet without running it.
@@ -469,18 +429,6 @@ fn now_unix_ms() -> u64 {
         })
 }
 
-#[cfg(feature = "mcp")]
-fn result_content(execution: CodeExecution) -> CallToolResult {
-    let structured = serde_json::to_value(&execution.output).expect("code output serializes");
-    let content = vec![ContentBlock::text(execution.model_text)];
-    let mut result = match execution.output.outcome {
-        Outcome::Completed => CallToolResult::success(content),
-        _ => CallToolResult::error(content),
-    };
-    result.structured_content = Some(structured);
-    result
-}
-
 /// The text block restates the machine-readable envelope for clients that only render text.
 fn summary(output: &CodeOutput) -> String {
     let mut lines = Vec::new();
@@ -509,11 +457,6 @@ fn summary(output: &CodeOutput) -> String {
 fn execution(output: CodeOutput) -> CodeExecution {
     let model_text = summary(&output);
     CodeExecution { output, model_text }
-}
-
-#[cfg(feature = "mcp")]
-fn tool_error(error: impl Into<String>) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(error.into())])
 }
 
 #[cfg(test)]

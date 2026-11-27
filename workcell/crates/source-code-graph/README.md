@@ -39,7 +39,7 @@ flowchart LR
 - **`retrieve`** fuses a BM25 lexical lane with the graph lane by reciprocal rank. A lane with no
   opinion casts no vote, which is why there is no lane-weight constant to tune.
 - **`cache`** retains per-file facts by content digest under an entry and byte ceiling.
-- **`git`** (optional `git` feature) adds recency and churn signals through `gix`. The map is
+- **`git`** (`git` feature, on by default) adds recency and churn signals through `gix`. The map is
   complete without them.
 
 ## What the graph is not

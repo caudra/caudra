@@ -1078,8 +1078,8 @@ than security or authorization guarantees. Disable both surfaces with
 
 ## Embedding
 
-Workcell's tool groups are usable directly from another Rust program with no MCP transport or MCP
-dependency. MCP is one projection of the tool contracts, not their definition.
+Workcell's tool groups are usable directly from another Rust program, without going through MCP. MCP
+is one projection of the tool contracts, not their definition.
 
 The `workcell` facade is the single entry point. Each tool group is a feature, so a host compiles
 only what it uses:
@@ -1091,13 +1091,11 @@ workcell = { git = "https://github.com/caudra/caudra", branch = "main", default-
 
 | Feature | Provides |
 | --- | --- |
-| `files` | `FileToolGroup`, `PreparedFilePatch`, filesystem schemas and bounded operations |
-| `files-index` | `files` plus `file_index`, its typed output, and the feature-gated parser bundle |
+| `files` | `FileToolGroup`, `PreparedFilePatch`, filesystem schemas and bounded operations, and `file_index` with its typed output and parser bundle |
 | `web` | `WebToolGroup`, `PreparedWebsearch`, `PreparedWebfetch`, extraction and provider lowering, and `net`, the bounded HTTP client those tools share |
 | `shell` | `ShellToolGroup`, `PreparedShell`, `ShellPreparationError`, scope analysis, progress streaming, and `output_filter` |
 | `code` | `CodeToolGroup`, JavaScript execution in an embedded WebAssembly sandbox (the `code` tool) |
-| `source-code-graph` | `SourceCodeGraphToolGroup` and the two `source_code_*` tools over a confined source tree |
-| `source-code-graph-git` | `source-code-graph` plus repository recency and churn signals through `gix` |
+| `source-code-graph` | `SourceCodeGraphToolGroup` and the two `source_code_*` tools over a confined source tree, with repository recency and churn signals through `gix` |
 | `environment` | `ExecutionEnvironment` inspection |
 
 `ToolSpec` carries the protocol-neutral contract: name, description, input and output schemas,
@@ -1110,8 +1108,9 @@ as an MCP client rather than reimplementing either. Its two methods take an opti
 `GraphProgressSink`, which reports the crawl, parse, and rank phases with a running file count so a
 host can show what a multi-second call is doing. Unlike shell progress, a dropped report cannot fail
 the call.
-Enabling a group's `mcp` feature additionally projects the same spec into an MCP `Tool`, which is how
-the standalone server builds its catalog; without it, `rmcp` is not in the dependency graph at all.
+The standalone server projects the same spec into an MCP `Tool` in its own adapters
+(`workcell-mcp`, `src/adapters/`), which is how it builds its catalog. No tool crate depends on
+`rmcp`, so the facade and every host that embeds it link no MCP code.
 
 Operations separate preparation from execution. `inspect_index`, `prepare_apply_patch`,
 `ShellToolGroup::prepare`, and
@@ -1162,7 +1161,8 @@ traversal reports those entries too, so a host can always discover what a call w
 `allow_write = false` keeps that reach read-only. `ShellToolGroup::new_unconfined` relaxes workdir
 resolution while leaving permission policy fail-closed.
 
-Run `make -C workcell check-native` to verify every facade feature builds with no MCP adapter linked.
+Run `make -C workcell check-native` to verify that every facade feature builds without `rmcp` and
+that every tool crate builds without its optional default features.
 
 `CodeConfiguration` turns TypeScript checking on or off. Building `workcell-js-runtime`, and so the
 `code` feature, needs `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name the guest and
@@ -1289,7 +1289,7 @@ The optional indexer has independent defaults: 2 MiB of strict UTF-8 source, 50 
 post-parse inspection limits of 200,000 syntax nodes and depth 512, two-second admission and parser
 deadlines, and two process-wide parser slots. Source bytes and the parser deadline bound tree-sitter
 construction work; node and depth limits are checked after construction, before extraction. These
-values are host-only and never appear in model input. Native hosts enable `files-index` and pass
+values are host-only and never appear in model input. Native hosts pass
 `IndexExecutionConfiguration` to `index_with_configuration` when a call needs a different source-size
 policy.
 

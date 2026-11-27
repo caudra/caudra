@@ -8,7 +8,7 @@
   },
   "provenance": [
     "rust/crates/mcp-files/src/catalog.rs",
-    "rust/crates/mcp-files/tests/catalog_dispatch.rs"
+    "tests/adapters/files.rs"
   ],
   "configuration": {
     "allowWrite": false

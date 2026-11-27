@@ -15,6 +15,9 @@ CARGO_WRAPPER_VARIABLES := RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUS
 # Git Bash's POSIX-to-Windows path conversion.
 ifeq ($(origin SCCACHE),undefined)
 SCCACHE := $(if $(shell command -v sccache 2>/dev/null),sccache)
+ifeq ($(SCCACHE)$(MAKELEVEL),0)
+$(warning sccache not found, so every checkout compiles its dependencies from scratch. Install it with `cargo install sccache --locked`, or set SCCACHE= to build without it.)
+endif
 endif
 
 ifneq ($(SCCACHE),)

@@ -4,7 +4,7 @@
   "provenance": [
     "rust/crates/mcp-files/src/catalog.rs",
     "rust/crates/mcp-files/src/group.rs",
-    "rust/crates/mcp-files/tests/conformance_fixtures.rs"
+    "tests/adapters/files_conformance.rs"
   ],
   "tool": "file_write",
   "input": {

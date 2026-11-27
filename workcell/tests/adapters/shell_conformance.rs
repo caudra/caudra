@@ -10,8 +10,6 @@
 //! pipe-read chunk count are normalized; progress continuity and the terminal
 //! sequence are checked against the delivered chunks.
 
-#![cfg(all(unix, feature = "mcp"))]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +20,7 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
+use workcell_mcp::adapters::shell::dispatch;
 use workcell_mcp_shell::{
     ShellPermissionPolicy, ShellProgressChunk, ShellProgressSink, ShellStream, ShellToolGroup,
 };
@@ -114,16 +113,16 @@ async fn run_case(case: &str) {
         .with_output_filter(output_filter);
 
     let progress = Arc::new(RecordingProgress::default());
-    let result = group
-        .dispatch_with_progress(
-            fixture["tool"].as_str().expect("fixture tool"),
-            fixture["input"].clone(),
-            CancellationToken::new(),
-            Some(progress.clone()),
-        )
-        .await
-        .expect("known fixture tool")
-        .unwrap_or_else(|error| panic!("dispatch {case}: {error}"));
+    let result = dispatch(
+        &group,
+        fixture["tool"].as_str().expect("fixture tool"),
+        fixture["input"].clone(),
+        CancellationToken::new(),
+        Some(progress.clone()),
+    )
+    .await
+    .expect("known fixture tool")
+    .unwrap_or_else(|error| panic!("dispatch {case}: {error}"));
 
     assert_progress(case, &result, &progress.0.lock().unwrap());
     assert_result(case, &result, &fixture["expected"], temporary.path());
@@ -168,7 +167,7 @@ fn assert_progress(case: &str, result: &CallToolResult, chunks: &[ShellProgressC
 
 fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/mcp-conformance")
+        .join("fixtures/mcp-conformance")
         .canonicalize()
         .expect("canonical conformance fixture root")
 }

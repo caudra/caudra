@@ -19,17 +19,17 @@ JS_GUEST_ROOT ?= $(CARGO_TARGET_DIR)/js-guest
 export WORKCELL_JS_GUEST_WASM ?= $(JS_GUEST_ROOT)/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ ?= $(JS_GUEST_ROOT)/typescript.js.gz
 
-.PHONY: help js-guest fmt fmt-check check check-native clippy test test-optional-features build release release-fast ci install run run-web clean docker-build docker-smoke docker-run
+.PHONY: help js-guest fmt fmt-check check check-native clippy test build release release-fast ci install run run-web clean docker-build docker-smoke docker-run
 
 # Cargo wants one comma-separated `--features` value; Make can only build that from a word list.
 comma := ,
 empty :=
 space := $(empty) $(empty)
 # Tool groups exposed by the `workcell` embedding facade, each gating one optional dependency.
-NATIVE_GROUPS := files files-index web shell code source-code-graph source-code-graph-git environment scm snapshots snapshot-store
+NATIVE_GROUPS := files web shell code source-code-graph environment scm snapshots snapshot-store
 NATIVE_FEATURES := $(subst $(space),$(comma),$(NATIVE_GROUPS))
-# Tool crates that must compile with no MCP adapter, so native hosts never link a transport.
-NATIVE_CRATES := workcell-mcp-files workcell-mcp-web workcell-mcp-shell workcell-mcp-code workcell-mcp-source-code-graph workcell-environment workcell-workspace-scm workcell-workspace-snapshot workcell-snapshot-store
+# Tool crates whose default features (`index`, `git`) are optional, so each must build without them.
+OPTIONAL_FEATURE_CRATES := workcell-mcp-files workcell-mcp-source-code-graph workcell-source-code-graph
 
 help:
 	@printf '%s\n' \
@@ -38,7 +38,7 @@ help:
 		'  make fmt           Format the Rust workspace' \
 		'  make fmt-check     Verify formatting without changing files' \
 		'  make check         Type-check all Workcell targets' \
-		'  make check-native  Type-check the protocol-neutral facade without any MCP adapter' \
+		'  make check-native  Type-check every facade group, with no MCP SDK linked' \
 		'  make clippy        Run Clippy with warnings denied' \
 		'  make test          Run all Workcell tests with the root lockfile' \
 		'  make build         Build the debug server with the root lockfile' \
@@ -68,11 +68,9 @@ fmt-check:
 check: js-guest
 	$(CARGO) check --package 'workcell*' --all-targets --locked
 
-# `check` cannot cover the native path. Cargo unifies features across a workspace build, and the
-# standalone server depends on every tool crate with `features = ["mcp"]`, so `--workspace` always
-# resolves the MCP adapter in. The facade's own `default = []` then leaves it compiling empty. Both
-# effects together mean no workspace-wide command ever builds a tool crate without `rmcp`, which is
-# precisely the configuration native hosts consume. These per-package checks are that coverage.
+# The MCP adapters live in workcell-mcp, so no tool crate, and so no native host, links `rmcp`. The
+# facade checks cover each group's feature gates, and the per-crate checks keep the optional
+# default features optional.
 check-native: js-guest
 	@for group in $(NATIVE_GROUPS); do \
 		printf '%s\n' "checking facade group: $$group"; \
@@ -80,28 +78,20 @@ check-native: js-guest
 	done
 	$(CARGO) check --locked --package workcell --no-default-features \
 		--features "$(NATIVE_FEATURES)"
-	@for crate in $(NATIVE_CRATES); do \
-		printf '%s\n' "checking crate without MCP adapter: $$crate"; \
+	@for crate in $(OPTIONAL_FEATURE_CRATES); do \
+		printf '%s\n' "checking crate without default features: $$crate"; \
 		$(CARGO) check --locked --package "$$crate" --no-default-features || exit 1; \
 	done
 	$(CARGO) clippy --locked --package workcell --no-default-features \
 		--features "$(NATIVE_FEATURES)" -- -D warnings
-	@# A non-optional rmcp dependency anywhere in the tool crates would silently pull a transport
-	@# into every native host. Assert its absence rather than trusting the feature declarations.
 	@tree=$$($(CARGO) tree --locked --package workcell --no-default-features \
-		--features "$(NATIVE_FEATURES)" --prefix none) || exit 1; \
+		--features "$(NATIVE_FEATURES)" --edges normal --prefix none) || exit 1; \
 	if printf '%s\n' "$$tree" | grep -q '^rmcp '; then \
-		printf '%s\n' 'rmcp is reachable from the protocol-neutral facade; an MCP dependency is no longer optional'; \
+		printf '%s\n' 'the native facade reaches rmcp; MCP code belongs in workcell-mcp'; \
 		exit 2; \
 	fi
 	@tree=$$($(CARGO) tree --locked --package workcell --no-default-features \
 		--features files --prefix none) || exit 1; \
-	if printf '%s\n' "$$tree" | grep -Eq '^(mlua|tree-sitter)[ -]'; then \
-		printf '%s\n' 'the base files facade reaches the optional index parser bundle'; \
-		exit 2; \
-	fi
-	@tree=$$($(CARGO) tree --locked --package workcell --no-default-features \
-		--features files-index --prefix none) || exit 1; \
 	if printf '%s\n' "$$tree" | grep -q '^mlua '; then \
 		printf '%s\n' 'the native index facade reaches a Lua interpreter'; \
 		exit 2; \
@@ -109,23 +99,13 @@ check-native: js-guest
 	@test ! -e crates/mcp-files/src/index/lua.rs \
 		&& test ! -e crates/mcp-files/src/index/lua/indexer.lua \
 		|| { printf '%s\n' 'the native index contains bundled Lua implementation assets'; exit 2; }
-	@printf '%s\n' 'native facade builds for every tool group with no MCP dependency'
+	@printf '%s\n' 'every facade group builds without rmcp, and every optional default feature is optional'
 
 clippy: js-guest
 	$(CARGO) clippy --package 'workcell*' --all-targets --locked -- -D warnings
 
-test: js-guest test-optional-features
+test: js-guest
 	$(CARGO) test --package 'workcell*' --locked
-
-# Optional features are dark to `--workspace` until something in the workspace turns them on, and a
-# feature nothing exercises is a feature nothing protects. These run the crates that carry one.
-test-optional-features:
-	$(CARGO) test --locked --package workcell-source-code-graph --features git
-	$(CARGO) clippy --locked --all-targets --package workcell-source-code-graph --features git \
-		-- -D warnings
-	$(CARGO) test --locked --package workcell-mcp-source-code-graph --features git
-	$(CARGO) clippy --locked --all-targets --package workcell-mcp-source-code-graph --features git \
-		-- -D warnings
 
 build: js-guest
 	$(CARGO) build --package workcell-mcp --locked
