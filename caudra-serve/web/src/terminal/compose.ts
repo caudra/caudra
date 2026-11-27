@@ -1,5 +1,5 @@
 const LINE_BREAK = /[\r\n]/
-const ENTER = "\r"
+export const ENTER = "\r"
 
 /** What reaches the terminal: a paste, bracketed when the program asked for it, or text typed as the keyboard types. */
 export type ComposedStep = { paste: string } | { type: string }

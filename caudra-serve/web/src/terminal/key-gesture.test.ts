@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { LONG_PRESS_MS, REPEAT_MS, startKeyGesture, SWIPE_UP_PX, type KeyHold, type Schedule } from "~/terminal/key-gesture"
+import { LONG_PRESS_MS, REPEAT_MS, startKeyGesture, SWIPE_UP_PX, type KeyHold, type Schedule } from "#web/terminal/key-gesture"
 
 const PRESS = "press"
 const POPUP = "popup"
