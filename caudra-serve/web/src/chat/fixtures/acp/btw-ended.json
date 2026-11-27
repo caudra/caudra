@@ -33,5 +33,28 @@
     },
     "outcome": "failed",
     "error": "the provider is unavailable"
+  },
+  {
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
+      "label": "Firefox on macOS"
+    },
+    "outcome": "answered",
+    "answer": "Thirty seconds, doubling from one.",
+    "suggestion": {
+      "answers": [
+        {
+          "question": 1,
+          "pick": [
+            "eu"
+          ]
+        }
+      ],
+      "why": "The deploy already runs in eu."
+    }
   }
 ]

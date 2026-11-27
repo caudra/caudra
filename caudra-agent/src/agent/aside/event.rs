@@ -5,7 +5,7 @@
 use caudra_providers::{Billing, TokenUsage};
 use serde::Serialize;
 
-use super::{AsideReply, ConversationMark, final_answer};
+use super::{AsideReply, ConversationMark, Suggestion, final_answer};
 use crate::DoneReason;
 use crate::session::control::Controller;
 use crate::types::{AgentEvent, Envelope, HOST_EVENT_RUN_ID};
@@ -159,6 +159,10 @@ pub struct AsideEnd {
     pub answer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What a suggested answer's reply proposes, once it matched the form's
+    /// schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<Suggestion>,
 }
 
 impl AsideEnd {
@@ -171,9 +175,8 @@ impl AsideEnd {
         match done {
             Ok(DoneReason::Cancelled) => Self::cancelled(),
             Ok(_) => Self {
-                outcome: AsideOutcome::Answered,
                 answer: Some(final_answer(messages)),
-                error: None,
+                ..Self::bare(AsideOutcome::Answered, None)
             },
             Err(error) => Self::bare(AsideOutcome::Failed, Some(error.clone())),
         }
@@ -184,6 +187,7 @@ impl AsideEnd {
             outcome,
             answer: None,
             error,
+            suggestion: None,
         }
     }
 }

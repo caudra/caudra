@@ -94,7 +94,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::agent::aside::{AsideChange, AsideDelta, AsideStepKind, ConversationMark};
+    use crate::agent::aside::{
+        AsideChange, AsideDelta, AsideStepKind, ConversationMark, SuggestedAnswer, Suggestion,
+    };
     use crate::autopilot::AutopilotCaveat;
     use crate::code::output::CodeOutcome;
     use crate::decisions::NoteAnchor;
@@ -341,6 +343,14 @@ mod tests {
             outcome: WireAsideOutcome::Failed,
             answer: Some(TEXT.to_owned()),
             error: Some(TEXT.to_owned()),
+            suggestion: Some(Suggestion {
+                answers: vec![SuggestedAnswer {
+                    question: 1,
+                    pick: vec![TEXT.to_owned()],
+                    custom: Some(TEXT.to_owned()),
+                }],
+                why: Some(TEXT.to_owned()),
+            }),
         };
         each_reverses_to_itself::<AsideDelta>(vec![
             WireAsideDelta::Text {

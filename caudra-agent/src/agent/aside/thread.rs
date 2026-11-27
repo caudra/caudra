@@ -13,6 +13,9 @@ use crate::context::RequestPrefix;
 const CLARIFICATION_REMINDER: &str = "The user is clarifying a pending question form, not answering it. \
 The asking agent is still waiting. Explain the question or choices; do not select, submit, or change \
 answers. The following is the question currently being viewed, not a user decision:";
+const SUGGESTION_REMINDER: &str = "The user wants a suggested answer to a pending question form. \
+The asking agent is still waiting and hears nothing from this thread. The user reviews the \
+suggestion before answering the agent. The following is the form as it stands:";
 const ROUND_SEPARATOR: &str = "\n\n";
 /// Leads the first question after the thread caught up with a conversation
 /// that moved on, over the exchanges it had before. Quoting them in one
@@ -180,6 +183,14 @@ impl AsideThread {
         if changed {
             question.text = format!("{CLARIFICATION_REMINDER}\n\n{context}\n\n{}", question.text);
         }
+        self.clarification_context = Some(context);
+        self.ask(question);
+    }
+
+    /// A suggestion reads the whole form whatever the thread saw before, so
+    /// the numbers its reply answers by are the ones `context` shows.
+    pub fn ask_suggestion(&mut self, mut question: AsideQuestion, context: String) {
+        question.text = format!("{SUGGESTION_REMINDER}\n\n{context}\n\n{}", question.text);
         self.clarification_context = Some(context);
         self.ask(question);
     }

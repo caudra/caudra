@@ -16,7 +16,8 @@ use tracing::warn;
 
 use super::{
     AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideReply,
-    AsideSource, AsideStep, AsideStepKind, AsideThread, ConversationMark,
+    AsideSource, AsideStep, AsideStepKind, AsideThread, ConversationMark, SUGGEST_HEADER,
+    SuggestForm, Suggestion, final_answer, repair_question,
 };
 #[cfg(debug_assertions)]
 use crate::agent::task_runner::TaskHostContext;
@@ -60,6 +61,22 @@ that no longer matters. Don't retell the session turn by turn. Name things exact
 branches, commands, errors) rather than describing them. Keep it to about 200 words unless the \
 session really needs more. If the conversation doesn't make something clear, say so instead of \
 guessing.";
+
+pub const SUMMARY_HEADER: &str = "Summarize for chat";
+pub const SUMMARY_PROMPT: &str = "Write the message I will paste into the main conversation to \
+carry over what this side conversation settled. The main conversation never saw this side \
+conversation, so the message must make sense on its own: name the files, facts, decisions, and \
+instructions instead of pointing back to anything said here. Write it as my message to the agent \
+there, in the first person. Keep it short and plain: a sentence or two, or a few bullets. No \
+headings, no preamble, no sign-off. Reply with the message alone.";
+pub const REFINE_HEADER: &str = "Refine plan";
+pub const REFINE_PROMPT: &str = "Write the message I will send to revise the plan that is \
+waiting for my approval, drawing on this side conversation. The planning conversation never saw \
+this side conversation, so the message must make sense on its own: name the steps, files, and \
+decisions it refers to. Say what to change, add, or drop in the plan, and why when the reason is \
+not obvious. Write it as my message to the agent, in the first person. Keep it short and plain, \
+with bullets when there are several changes. No headings, no preamble, no sign-off. Reply with \
+the message alone.";
 
 /// The label a catch-up shows for the question it asks, narrowed to
 /// `focus`, and that question.
@@ -348,18 +365,29 @@ impl SessionAsides {
         prompt: AsidePrompt,
         controller: Option<Controller>,
     ) -> AsideAdmission {
-        let clarifying = matches!(prompt, AsidePrompt::Clarify { .. });
+        let clarifying = matches!(
+            prompt,
+            AsidePrompt::Clarify { .. } | AsidePrompt::Suggest { .. }
+        );
         let mut state = locked(&self.state);
         if state.run.is_some() && controller.is_some() {
             return AsideAdmission::Busy;
         }
         let new_thread = matches!(prompt, AsidePrompt::NewThread(_));
         let catching_up = matches!(prompt, AsidePrompt::CatchUp(_));
-        let (header, question, context) = match prompt {
+        let (header, question, about, suggest) = match prompt {
             AsidePrompt::Question(ask)
             | AsidePrompt::NewThread(ask)
-            | AsidePrompt::CatchUp(ask) => (ask.header, ask.question, None),
-            AsidePrompt::Clarify { ask, context } => (ask.header, ask.question, Some(context)),
+            | AsidePrompt::CatchUp(ask) => (ask.header, ask.question, None, None),
+            AsidePrompt::Clarify { ask, context } => {
+                (ask.header, ask.question, Some(context), None)
+            }
+            AsidePrompt::Suggest { context, form } => (
+                SUGGEST_HEADER.to_owned(),
+                AsideQuestion::text(form.question()),
+                Some(context),
+                Some(form),
+            ),
         };
         let key = ThreadKey {
             task_id,
@@ -424,9 +452,10 @@ impl SessionAsides {
                 entry.insert_entry(slot).into_mut()
             }
         };
-        match context {
-            Some(context) => slot.thread.ask_clarification(question, context),
-            None => slot.thread.ask(question),
+        match (about, suggest.is_some()) {
+            (Some(context), true) => slot.thread.ask_suggestion(question, context),
+            (Some(context), false) => slot.thread.ask_clarification(question, context),
+            (None, _) => slot.thread.ask(question),
         }
         let asked = slot.thread.asked();
         let prefix = Arc::clone(slot.thread.prefix());
@@ -469,6 +498,7 @@ impl SessionAsides {
             messages,
             cancel,
             question: asked,
+            suggest,
             #[cfg(debug_assertions)]
             _unwinding: unwinding,
         };
@@ -511,6 +541,8 @@ struct Run {
     messages: Vec<Message>,
     cancel: CancelToken,
     question: AsideQuestion,
+    /// The form a suggestion's reply must match.
+    suggest: Option<SuggestForm>,
     /// Held until the run has unwound, its calls off the permission broker.
     #[cfg(debug_assertions)]
     _unwinding: Sender<()>,
@@ -519,7 +551,9 @@ struct Run {
 impl Run {
     /// Answers, then files the answer in its thread and tells the session's
     /// clients how the run ended, unless it was stopped meanwhile, which
-    /// told them already.
+    /// told them already. A suggestion whose reply misses its schema is
+    /// asked once more in the same thread, with what it missed, so the
+    /// retry reads the cache the first request wrote.
     async fn answer(self) {
         let Self {
             relay,
@@ -527,31 +561,31 @@ impl Run {
             messages,
             cancel,
             question,
+            suggest,
             #[cfg(debug_assertions)]
             _unwinding,
         } = self;
-        let (events_tx, events) = flume::unbounded();
-        let source = relay.source.clone();
-        let run = source.ask(
-            &prefix,
-            messages,
-            EventSender::new(events_tx, ASIDE_RUN_ID),
-            cancel,
-            question,
-        );
-        let reply = future::or(run, async {
-            while let Ok(envelope) = events.recv_async().await {
-                relay.take(envelope.event);
-            }
-            future::pending().await
-        })
-        .await;
-        while let Ok(envelope) = events.try_recv() {
-            relay.take(envelope.event);
+        let mut reply = relay.ask(&prefix, messages, cancel.clone(), question).await;
+        let mut suggestion = None;
+        if let Some(form) = suggest.filter(|_| answered(&reply)) {
+            suggestion = match form.read(&final_answer(&reply.0)) {
+                Ok(suggestion) => Some(suggestion),
+                Err(errors) => {
+                    let repair = AsideQuestion::text(repair_question(&errors));
+                    reply = relay.ask(&prefix, reply.0, cancel, repair).await;
+                    answered(&reply)
+                        .then(|| form.read(&final_answer(&reply.0)).ok())
+                        .flatten()
+                }
+            };
         }
         relay.origin.withdraw(&relay.source, &relay.asked);
-        relay.settle(reply);
+        relay.settle(reply, suggestion);
     }
+}
+
+fn answered((_, done): &AsideReply) -> bool {
+    matches!(done, Ok(reason) if !matches!(reason, DoneReason::Cancelled))
 }
 
 /// Where a run reports: the session's stream, under the run's origin.
@@ -563,6 +597,35 @@ struct Relay {
 }
 
 impl Relay {
+    /// One request of the run, its events relayed as they come.
+    async fn ask(
+        &self,
+        prefix: &RequestPrefix,
+        messages: Vec<Message>,
+        cancel: CancelToken,
+        question: AsideQuestion,
+    ) -> AsideReply {
+        let (events_tx, events) = flume::unbounded();
+        let run = self.source.ask(
+            prefix,
+            messages,
+            EventSender::new(events_tx, ASIDE_RUN_ID),
+            cancel,
+            question,
+        );
+        let reply = future::or(run, async {
+            while let Ok(envelope) = events.recv_async().await {
+                self.take(envelope.event);
+            }
+            future::pending().await
+        })
+        .await;
+        while let Ok(envelope) = events.try_recv() {
+            self.take(envelope.event);
+        }
+        reply
+    }
+
     fn current(&self) -> bool {
         self.state
             .upgrade()
@@ -616,7 +679,7 @@ impl Relay {
         }
     }
 
-    fn settle(self, reply: AsideReply) {
+    fn settle(self, reply: AsideReply, suggestion: Option<Suggestion>) {
         let Some(state) = self.state.upgrade() else {
             return;
         };
@@ -627,7 +690,10 @@ impl Relay {
         else {
             return;
         };
-        let end = AsideEnd::of(&reply);
+        let end = AsideEnd {
+            suggestion,
+            ..AsideEnd::of(&reply)
+        };
         let answered = (end.outcome == AsideOutcome::Answered).then(|| reply.0.clone());
         self.source
             .publish(self.origin.event(AsideChange::Ended { end }));

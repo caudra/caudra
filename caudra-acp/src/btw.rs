@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId, SessionUpdate};
 use caudra_agent::agent::aside::{
-    AsideChange, AsideEvent, AsideQuestion, AsideStep, AsideStepKind,
+    AsideChange, AsideEvent, AsideQuestion, AsideStep, AsideStepKind, SuggestForm, SuggestQuestion,
 };
 use caudra_agent::command::CustomCommand;
 use caudra_agent::session::control::{
@@ -50,6 +50,13 @@ pub(crate) const CATCH_UP_WITH_QUESTION: &str =
     "a catch-up asks no question: send an empty `question` beside `catchUp`";
 pub(crate) const CATCH_UP_FOCUS_TOO_LARGE: &str = "the catch-up's focus is over 64 KiB";
 pub(crate) const CATCH_UP_ABOUT_A_FORM: &str = "a catch-up cannot be about a question form";
+pub(crate) const SUMMARIZE_ALONE: &str = "a summary asks no question: send `summarize` without \
+`question`, `catchUp`, `newThread`, `clarify`, or `suggest`";
+pub(crate) const SUGGEST_ASKS_NOTHING: &str =
+    "a suggestion asks no question: send `suggest` without `question` or `catchUp`";
+pub(crate) const SUGGEST_WITHOUT_FORM: &str =
+    "a suggestion needs the form: send `clarify` with its `questions` beside `suggest`";
+pub(crate) const QUESTIONS_TOO_LARGE: &str = "the side question's form questions are over 64 KiB";
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
 /// The `type` of a `_caudra/btw/update` that carries one of the run's `session/update`s.
 const SESSION_STEP: &str = "session";
@@ -69,13 +76,34 @@ struct Ask {
     clarify: Option<Clarify>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catch_up: Option<CatchUp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summarize: Option<Summarize>,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    suggest: bool,
 }
 
 /// The question form waiting on an answer that a side question is about, as the client shows
-/// it.
+/// it, and its questions in the order `context` numbers them, which a suggestion answers.
 #[derive(Deserialize, Serialize)]
 struct Clarify {
     context: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    questions: Vec<SuggestQuestion>,
+}
+
+/// The canned summary of the thread, as a message for `target`.
+#[derive(Deserialize, Serialize)]
+struct Summarize {
+    target: SummaryTarget,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SummaryTarget {
+    /// The main conversation.
+    Chat,
+    /// Revisions to the plan waiting for approval.
+    Plan,
 }
 
 /// The canned catch-up on the conversation, narrowed to `focus` when it names one.
@@ -138,24 +166,39 @@ struct Started<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct Btw(Arc<Mutex<Option<u64>>>);
 
-/// What an ACP client asks: a catch-up, a question, a new thread, or a question about the form
-/// `clarify` names, asked in the thread of its own a clarification keeps. A question naming one
-/// of the `custom` commands asks the command's text, headed by the line as typed, as the TUI's
-/// `/btw` asks it.
-fn asked(
-    question: String,
-    new_thread: bool,
-    clarify: Option<Clarify>,
-    catch_up: Option<CatchUp>,
-    custom: &[CustomCommand],
-) -> AsidePrompt {
+/// What an ACP client asks: a summary, a catch-up, a question, a new thread, or a question
+/// about the form `clarify` names, or a suggested answer to it, asked in the thread of its own a
+/// clarification keeps. A question naming one of the `custom` commands asks the command's text,
+/// headed by the line as typed, as the TUI's `/btw` asks it.
+fn asked(ask: Ask, custom: &[CustomCommand]) -> AsidePrompt {
+    let Ask {
+        question,
+        new_thread,
+        clarify,
+        catch_up,
+        summarize,
+        suggest,
+        ..
+    } = ask;
+    if let Some(Summarize { target }) = summarize {
+        return AsidePrompt::Question(match target {
+            SummaryTarget::Chat => AsideAsk::summary(),
+            SummaryTarget::Plan => AsideAsk::refine_plan(),
+        });
+    }
     if let Some(CatchUp { focus }) = catch_up {
         return AsidePrompt::CatchUp(AsideAsk::catch_up(focus.trim()));
     }
-    if let Some(Clarify { context }) = clarify {
-        return AsidePrompt::Clarify {
-            ask: question.into(),
-            context,
+    if let Some(Clarify { context, questions }) = clarify {
+        return match suggest {
+            true => AsidePrompt::Suggest {
+                context,
+                form: SuggestForm { questions },
+            },
+            false => AsidePrompt::Clarify {
+                ask: question.into(),
+                context,
+            },
         };
     }
     let ask = match custom_question(custom, &question) {
@@ -189,8 +232,28 @@ fn admitted(admission: Result<AsideAdmission, ControlError>) -> Result<u64, AcpE
 }
 
 fn validated(ask: &Ask) -> Result<(), AcpError> {
+    let questioned = !ask.question.trim().is_empty();
+    if ask.summarize.is_some() {
+        let beside = questioned
+            || ask.catch_up.is_some()
+            || ask.new_thread
+            || ask.clarify.is_some()
+            || ask.suggest;
+        return if beside {
+            Err(invalid_params(SUMMARIZE_ALONE))
+        } else {
+            Ok(())
+        };
+    }
+    if ask.suggest {
+        return match &ask.clarify {
+            _ if questioned || ask.catch_up.is_some() => Err(invalid_params(SUGGEST_ASKS_NOTHING)),
+            Some(clarify) if !clarify.questions.is_empty() => form_checked(clarify),
+            _ => Err(invalid_params(SUGGEST_WITHOUT_FORM)),
+        };
+    }
     if let Some(catch_up) = &ask.catch_up {
-        return if !ask.question.trim().is_empty() {
+        return if questioned {
             Err(invalid_params(CATCH_UP_WITH_QUESTION))
         } else if ask.clarify.is_some() {
             Err(invalid_params(CATCH_UP_ABOUT_A_FORM))
@@ -200,18 +263,30 @@ fn validated(ask: &Ask) -> Result<(), AcpError> {
             Ok(())
         };
     }
-    if ask.question.trim().is_empty() {
+    if !questioned {
         return Err(invalid_params(EMPTY_QUESTION));
     }
     if ask.question.len() > MAX_QUESTION_BYTES {
         return Err(invalid_params(QUESTION_TOO_LARGE));
     }
-    match ask.clarify.as_ref().map(|clarify| clarify.context.as_str()) {
-        Some(context) if context.trim().is_empty() => Err(invalid_params(CONTEXT_EMPTY)),
-        Some(context) if context.len() > MAX_QUESTION_BYTES => {
-            Err(invalid_params(CONTEXT_TOO_LARGE))
-        }
-        _ => Ok(()),
+    ask.clarify.as_ref().map_or(Ok(()), form_checked)
+}
+
+fn form_checked(clarify: &Clarify) -> Result<(), AcpError> {
+    let label_bytes: usize = clarify
+        .questions
+        .iter()
+        .flat_map(|question| &question.labels)
+        .map(String::len)
+        .sum();
+    if clarify.context.trim().is_empty() {
+        Err(invalid_params(CONTEXT_EMPTY))
+    } else if clarify.context.len() > MAX_QUESTION_BYTES {
+        Err(invalid_params(CONTEXT_TOO_LARGE))
+    } else if label_bytes > MAX_QUESTION_BYTES {
+        Err(invalid_params(QUESTIONS_TOO_LARGE))
+    } else {
+        Ok(())
     }
 }
 
@@ -457,15 +532,16 @@ impl Server {
             }
             Ok((state, ask))
         });
-        let (state, ask) = match prepared {
+        let (state, mut ask) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return self.respond(caller, Err(error)),
         };
         let controller = state.outbound.controller(caller.connection);
+        let task_id = ask.task_id.take();
         // A catch-up in a new thread drops the old one first, as the TUI's `/new` before
         // `/catchup` does; the owner takes the two in the order they are sent.
         let forgetting = (ask.new_thread && ask.catch_up.is_some()).then(|| {
-            let task_id = ask.task_id.clone();
+            let task_id = task_id.clone();
             state.owner.command(|reply| {
                 SessionCommand::Aside(AsideRequest::Forget {
                     task_id,
@@ -474,16 +550,10 @@ impl Server {
                 })
             })
         });
-        let prompt = asked(
-            ask.question,
-            ask.new_thread,
-            ask.clarify,
-            ask.catch_up,
-            &state.runtime.custom_commands,
-        );
+        let prompt = asked(ask, &state.runtime.custom_commands);
         let starting = state.owner.command(|reply| {
             SessionCommand::Aside(AsideRequest::Start {
-                task_id: ask.task_id,
+                task_id,
                 prompt,
                 controller: Some(controller),
                 reply,
@@ -536,7 +606,9 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::agent::aside::{AsideDelta, AsideEnd, AsideOutcome, AsideToolStatus};
+    use caudra_agent::agent::aside::{
+        AsideDelta, AsideEnd, AsideOutcome, AsideToolStatus, SuggestedAnswer, Suggestion,
+    };
     use caudra_agent::code::output::CodeProgressEvent;
     use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
     use caudra_agent::session::SessionEvents;
@@ -576,6 +648,9 @@ mod tests {
     const NEW_THREAD_KIND: &str = "new thread";
     const CATCH_UP_KIND: &str = "catch-up";
     const CLARIFY_KIND: &str = "clarification";
+    const SUGGEST_KIND: &str = "suggestion";
+    const REGIONS: [&str; 2] = ["eu", "us"];
+    const WHY: &str = "The deploy already runs in eu.";
     const MODEL: &str = "anthropic/claude-sonnet-5";
     const THOUGHT: &str = "Looking for the loop";
     const READ: &str = "const MAX_BACKOFF: Duration = Duration::from_secs(30);\n";
@@ -601,7 +676,12 @@ mod tests {
             outcome: AsideOutcome::Answered,
             answer: Some(ANSWER.into()),
             error: None,
+            suggestion: None,
         }
+    }
+
+    fn questions() -> Value {
+        json!([{"labels": REGIONS, "multiple": false, "typed": false}])
     }
 
     fn asker() -> Controller {
@@ -714,6 +794,14 @@ mod tests {
     #[test_case(json!({"question": "x".repeat(MAX_QUESTION_BYTES + 1)}), QUESTION_TOO_LARGE ; "too_large")]
     #[test_case(json!({"question": QUESTION, "clarify": {"context": "x".repeat(MAX_QUESTION_BYTES + 1)}}), CONTEXT_TOO_LARGE ; "form_too_large")]
     #[test_case(json!({"question": QUESTION, "clarify": {"context": " \n"}}), CONTEXT_EMPTY ; "empty_form")]
+    #[test_case(json!({"summarize": {"target": "chat"}, "question": QUESTION}), SUMMARIZE_ALONE ; "summary_with_a_question")]
+    #[test_case(json!({"summarize": {"target": "chat"}, "catchUp": {}}), SUMMARIZE_ALONE ; "summary_with_a_catch_up")]
+    #[test_case(json!({"summarize": {"target": "plan"}, "newThread": true}), SUMMARIZE_ALONE ; "summary_in_a_new_thread")]
+    #[test_case(json!({"summarize": {"target": "chat"}, "clarify": {"context": FORM}}), SUMMARIZE_ALONE ; "summary_about_a_form")]
+    #[test_case(json!({"suggest": true}), SUGGEST_WITHOUT_FORM ; "suggestion_without_a_form")]
+    #[test_case(json!({"suggest": true, "clarify": {"context": FORM}}), SUGGEST_WITHOUT_FORM ; "suggestion_without_questions")]
+    #[test_case(json!({"suggest": true, "question": QUESTION, "clarify": {"context": FORM, "questions": questions()}}), SUGGEST_ASKS_NOTHING ; "suggestion_with_a_question")]
+    #[test_case(json!({"suggest": true, "clarify": {"context": FORM, "questions": [{"labels": ["x".repeat(MAX_QUESTION_BYTES + 1)]}]}}), QUESTIONS_TOO_LARGE ; "suggestion_with_oversized_labels")]
     fn a_question_the_server_cannot_put_is_refused(params: Value, reason: &str) {
         assert_eq!(ask(params)["error"]["data"], json!(reason));
     }
@@ -750,10 +838,7 @@ mod tests {
         extend(&mut params, &extra);
         let ask: Ask = serde_json::from_value(params).unwrap();
         let new_thread = ask.new_thread;
-        match (
-            asked(ask.question, new_thread, ask.clarify, ask.catch_up, &[]),
-            clarifies,
-        ) {
+        match (asked(ask, &[]), clarifies) {
             (AsidePrompt::Clarify { ask, context }, Some(form)) => {
                 assert_eq!(context, form);
                 assert_eq!(ask.question.text, QUESTION);
@@ -771,8 +856,20 @@ mod tests {
             AsidePrompt::NewThread(ask) => (NEW_THREAD_KIND, ask),
             AsidePrompt::CatchUp(ask) => (CATCH_UP_KIND, ask),
             AsidePrompt::Clarify { ask, .. } => (CLARIFY_KIND, ask),
+            AsidePrompt::Suggest { context, form } => {
+                let labels = form
+                    .questions
+                    .iter()
+                    .flat_map(|question| question.labels.iter().map(String::as_str))
+                    .collect();
+                return (SUGGEST_KIND, context, labels);
+            }
         };
         (kind, ask.header, ask.question.text)
+    }
+
+    fn canned(ask: AsideAsk) -> (&'static str, String, String) {
+        shown(AsidePrompt::Question(ask))
     }
 
     fn catch_up(focus: &str) -> (&'static str, String, String) {
@@ -797,17 +894,14 @@ mod tests {
     #[test_case(json!({"question": custom_line()}) => typed(QUESTION_KIND, &custom_line(), CUSTOM_RENDERED) ; "custom_command")]
     #[test_case(json!({"question": custom_line(), "newThread": true}) => typed(NEW_THREAD_KIND, &custom_line(), CUSTOM_RENDERED) ; "custom_command_in_a_new_thread")]
     #[test_case(json!({"question": custom_line(), "clarify": {"context": FORM}}) => typed(CLARIFY_KIND, &custom_line(), &custom_line()) ; "custom_command_about_a_form")]
+    #[test_case(json!({"summarize": {"target": "chat"}}) => canned(AsideAsk::summary()) ; "summary_for_the_chat")]
+    #[test_case(json!({"summarize": {"target": "plan"}}) => canned(AsideAsk::refine_plan()) ; "plan_revisions")]
+    #[test_case(json!({"suggest": true, "clarify": {"context": FORM, "questions": questions()}}) => typed(SUGGEST_KIND, FORM, &REGIONS.concat()) ; "suggestion")]
     fn an_acp_ask_asks_what_it_names(extra: Value) -> (&'static str, String, String) {
         let mut params = json!({"sessionId": SID});
         extend(&mut params, &extra);
         let ask: Ask = serde_json::from_value(params).unwrap();
-        shown(asked(
-            ask.question,
-            ask.new_thread,
-            ask.clarify,
-            ask.catch_up,
-            &[custom_command()],
-        ))
+        shown(asked(ask, &[custom_command()]))
     }
 
     #[test_case(Ok(AsideAdmission::Refused(AsideRefusal::NothingToCatchUp)), NOTHING_TO_CATCH_UP ; "nothing_to_catch_up")]
@@ -1115,20 +1209,28 @@ mod tests {
     #[test]
     fn the_payloads_match_the_web_fixtures() {
         let sid = SessionId::new(SID);
-        let ask = |question: &str, clarify: Option<Clarify>, catch_up: Option<CatchUp>| Ask {
+        let ask = |question: &str| Ask {
             session_id: sid.clone(),
             question: question.into(),
             task_id: None,
             new_thread: false,
-            clarify,
-            catch_up,
+            clarify: None,
+            catch_up: None,
+            summarize: None,
+            suggest: false,
         };
-        let clarify = Some(Clarify {
-            context: FORM.into(),
-        });
-        let catch_up = Some(CatchUp {
-            focus: FOCUS.into(),
-        });
+        let clarify = |questions| {
+            Some(Clarify {
+                context: FORM.into(),
+                questions,
+            })
+        };
+        let summarize = |target| Some(Summarize { target });
+        let region = SuggestQuestion {
+            labels: REGIONS.map(str::to_owned).to_vec(),
+            multiple: false,
+            typed: false,
+        };
         let updates = [
             AsideDelta::Thinking {
                 text: THOUGHT.into(),
@@ -1152,6 +1254,18 @@ mod tests {
                 outcome: AsideOutcome::Failed,
                 answer: None,
                 error: Some(PROVIDER_DOWN.into()),
+                suggestion: None,
+            },
+            AsideEnd {
+                suggestion: Some(Suggestion {
+                    answers: vec![SuggestedAnswer {
+                        question: 1,
+                        pick: vec![REGIONS[0].into()],
+                        custom: None,
+                    }],
+                    why: Some(WHY.into()),
+                }),
+                ..answered()
             },
         ]
         .map(|end| spawned_params(&sid, AsideChange::Ended { end }));
@@ -1210,9 +1324,45 @@ mod tests {
             })
             .collect();
 
-        chat_fixture("btw-ask", &json!(ask(QUESTION, None, None)));
-        chat_fixture("btw-clarify", &json!(ask(QUESTION, clarify, None)));
-        chat_fixture("btw-catchup", &json!(ask("", None, catch_up)));
+        chat_fixture("btw-ask", &json!(ask(QUESTION)));
+        chat_fixture(
+            "btw-clarify",
+            &json!(Ask {
+                clarify: clarify(Vec::new()),
+                ..ask(QUESTION)
+            }),
+        );
+        chat_fixture(
+            "btw-catchup",
+            &json!(Ask {
+                catch_up: Some(CatchUp {
+                    focus: FOCUS.into(),
+                }),
+                ..ask("")
+            }),
+        );
+        chat_fixture(
+            "btw-summarize",
+            &json!(Ask {
+                summarize: summarize(SummaryTarget::Chat),
+                ..ask("")
+            }),
+        );
+        chat_fixture(
+            "btw-refine",
+            &json!(Ask {
+                summarize: summarize(SummaryTarget::Plan),
+                ..ask("")
+            }),
+        );
+        chat_fixture(
+            "btw-suggest",
+            &json!(Ask {
+                clarify: clarify(vec![region]),
+                suggest: true,
+                ..ask("")
+            }),
+        );
         chat_fixture("btw-session", &json!(steps));
         chat_fixture(
             "btw-asked",

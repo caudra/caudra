@@ -12,6 +12,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
+use caudra_agent::agent::aside::SuggestForm;
 use caudra_agent::headless::{GuideError, RewindError, TitleError};
 use caudra_agent::native::{
     Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WirePeerAnswer,
@@ -704,6 +705,12 @@ pub enum WireAsideKind {
     /// A question about the question form waiting on an answer, with the form as `context`.
     Clarify {
         context: String,
+    },
+    /// A suggested answer to the form `context` shows, whose reply must match the schema
+    /// `form` gives.
+    Suggest {
+        context: String,
+        form: SuggestForm,
     },
 }
 

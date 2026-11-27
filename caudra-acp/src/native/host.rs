@@ -747,6 +747,9 @@ impl HostRpc {
                     WireAsideKind::NewThread => AsidePrompt::NewThread(ask),
                     WireAsideKind::CatchUp => AsidePrompt::CatchUp(ask),
                     WireAsideKind::Clarify { context } => AsidePrompt::Clarify { ask, context },
+                    WireAsideKind::Suggest { context, form } => {
+                        AsidePrompt::Suggest { context, form }
+                    }
                 };
                 let controller = self.stamped();
                 self.ask(

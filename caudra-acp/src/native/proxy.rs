@@ -6,18 +6,20 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use caudra_agent::agent::aside::SUGGEST_HEADER;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{CopiedQueue, Project, QueueAsk, TaskAsk, WirePeerCommand};
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{
-    AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
-    AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
-    ControllerHold, ForkDraft, GoalRequest, HoldChange, HostFork, HostForking, HostImplemented,
-    HostImplementing, LiveCommand, ModeModel, ModeSelected, PlanImplementation, QueueAdmission,
-    QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal, QueuedMessage,
-    Restored, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
-    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition,
-    TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest, WorkspaceRebindTarget,
+    AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture,
+    AutopilotReceipt, AutopilotRequest, CancelTarget, ControlCapabilities, ControlError,
+    ControlReply, ControllerHold, ForkDraft, GoalRequest, HoldChange, HostFork, HostForking,
+    HostImplemented, HostImplementing, LiveCommand, ModeModel, ModeSelected, PlanImplementation,
+    QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal,
+    QueuedMessage, Restored, RunControl, SessionCommand, SessionControl, SessionModel,
+    SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
+    Transition, TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::session::{ModelSlot, SessionEvents};
@@ -438,6 +440,10 @@ impl RemoteControl {
                     AsidePrompt::Clarify { ask, context } => {
                         (WireAsideKind::Clarify { context }, ask)
                     }
+                    AsidePrompt::Suggest { context, form } => (
+                        WireAsideKind::Suggest { context, form },
+                        AsideAsk::from(SUGGEST_HEADER),
+                    ),
                 };
                 let question = ask.question;
                 let prompt = WirePrompt {
