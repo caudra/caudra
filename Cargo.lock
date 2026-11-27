@@ -11511,12 +11511,12 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tree-sitter",
  "uuid",
  "winapi-util",
  "windows-sys 0.61.2",
  "workcell-host-contract",
  "workcell-source-languages",
+ "workcell-syntax-runtime",
  "workcell-tool-contract",
  "workspace-hack",
 ]

@@ -1,6 +1,9 @@
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
-use super::common::{ExtractResult, LanguageSpec, split_path};
+use super::{
+    OPERAND_FIELD, OPERATOR_FIELD, TARGET_FIELD,
+    common::{ExtractResult, LanguageSpec, split_path},
+};
 use crate::index::{
     model::{Entry, Section},
     render::{compact_whitespace, ranged},
@@ -45,7 +48,7 @@ fn extract_nodes(
 
 fn call_target<'a>(node: Node<'_>, context: &'a Context<'_>) -> Option<&'a str> {
     (node.kind() == "call")
-        .then(|| node.child_by_field_name("target"))
+        .then(|| node.child_by_field_name(TARGET_FIELD))
         .flatten()
         .map(|target| context.text(target))
 }
@@ -106,12 +109,12 @@ fn extract_function(node: Node<'_>, context: &Context<'_>) -> ExtractResult<Opti
 fn attribute_name<'a>(node: Node<'_>, context: &'a Context<'_>) -> Option<&'a str> {
     if node.kind() != "unary_operator"
         || node
-            .child_by_field_name("operator")
+            .child_by_field_name(OPERATOR_FIELD)
             .is_none_or(|operator| context.text(operator) != "@")
     {
         return None;
     }
-    let operand = node.child_by_field_name("operand")?;
+    let operand = node.child_by_field_name(OPERAND_FIELD)?;
     match operand.kind() {
         "identifier" | "alias" => Some(context.text(operand)),
         "call" => call_target(operand, context),

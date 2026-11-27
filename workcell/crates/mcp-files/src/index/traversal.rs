@@ -1,11 +1,11 @@
 use std::time::Instant;
 
 use tokio_util::sync::CancellationToken;
-use tree_sitter::{Node, Tree};
+use workcell_syntax_runtime::{Cancel, Node, SyntaxError, SyntaxTree, abi::Status};
 
 use crate::FilesystemError;
 
-use super::{IndexLimits, model::LineRange};
+use super::model::LineRange;
 
 #[derive(Debug)]
 pub(super) enum ParseFailure {
@@ -13,7 +13,19 @@ pub(super) enum ParseFailure {
     Deadline,
     NodeLimit,
     DepthLimit,
-    Parser,
+    /// The syntax guest trapped, returned invalid output, refused the source, or could not start.
+    Guest(SyntaxError),
+}
+
+impl From<SyntaxError> for ParseFailure {
+    fn from(error: SyntaxError) -> Self {
+        match error {
+            SyntaxError::Cancelled => Self::Cancelled,
+            SyntaxError::Deadline => Self::Deadline,
+            SyntaxError::Refused(Status::TooManyNodes) => Self::NodeLimit,
+            error => Self::Guest(error),
+        }
+    }
 }
 
 impl ParseFailure {
@@ -23,7 +35,7 @@ impl ParseFailure {
             Self::Deadline => FilesystemError::message("Index parser deadline exceeded"),
             Self::NodeLimit => FilesystemError::invalid("Index post-parse node limit exceeded"),
             Self::DepthLimit => FilesystemError::invalid("Index post-parse depth limit exceeded"),
-            Self::Parser => FilesystemError::message("Index parser failed"),
+            Self::Guest(error) => FilesystemError::message(format!("Index parser failed: {error}")),
         }
     }
 }
@@ -41,8 +53,14 @@ impl ExtractionGuard {
         }
     }
 
-    pub(super) fn interrupted(&self) -> bool {
-        self.cancellation.is_cancelled() || Instant::now() >= self.deadline
+    pub(super) const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// The cancellation the syntax guest polls on every epoch tick.
+    pub(super) fn cancel(&self) -> Cancel {
+        let cancellation = self.cancellation.clone();
+        Cancel::new(move || cancellation.is_cancelled())
     }
 
     pub(super) fn check(&self) -> Result<(), ParseFailure> {
@@ -55,13 +73,13 @@ impl ExtractionGuard {
         }
     }
 
-    pub(super) fn failure(&self) -> ParseFailure {
+    /// Why a parse stopped once its permit was revoked, which only cancellation or the deadline
+    /// does.
+    pub(super) fn interruption(&self) -> ParseFailure {
         if self.cancellation.is_cancelled() {
             ParseFailure::Cancelled
-        } else if Instant::now() >= self.deadline {
-            ParseFailure::Deadline
         } else {
-            ParseFailure::Parser
+            ParseFailure::Deadline
         }
     }
 }
@@ -153,33 +171,26 @@ impl<'a> Context<'a> {
     }
 }
 
+/// Refuses a tree deeper than `max_depth`, the root at depth 1. The guest already refused one with
+/// more nodes than the limit.
 pub(super) fn inspect_tree(
-    tree: &Tree,
-    limits: IndexLimits,
+    tree: &SyntaxTree,
+    max_depth: usize,
     guard: &ExtractionGuard,
 ) -> Result<(), ParseFailure> {
-    let mut count = 0usize;
-    let mut stack = vec![(tree.root_node(), 1usize)];
-    while let Some((node, depth)) = stack.pop() {
+    let mut cursor = tree.walk();
+    loop {
         guard.check()?;
-        count += 1;
-        if count > limits.max_nodes {
-            return Err(ParseFailure::NodeLimit);
-        }
-        if depth > limits.max_depth {
-            return Err(ParseFailure::DepthLimit);
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            guard.check()?;
-            if depth + 1 > limits.max_depth {
+        if cursor.goto_first_child() {
+            if usize::try_from(cursor.depth()).map_or(true, |depth| depth >= max_depth) {
                 return Err(ParseFailure::DepthLimit);
             }
-            if count.saturating_add(stack.len()) >= limits.max_nodes {
-                return Err(ParseFailure::NodeLimit);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Ok(());
             }
-            stack.push((child, depth + 1));
         }
     }
-    Ok(())
 }

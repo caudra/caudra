@@ -1,4 +1,4 @@
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
 use crate::index::{
     model::{Child, Entry, LineRange, ParsedSkeleton},

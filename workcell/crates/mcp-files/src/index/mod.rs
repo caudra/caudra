@@ -7,7 +7,6 @@ mod types;
 use std::{
     cmp::Ordering,
     fs::Metadata,
-    ops::ControlFlow,
     path::{Path, PathBuf},
     str,
     sync::{Arc, Mutex},
@@ -19,8 +18,8 @@ use tokio::{
     sync::{Semaphore, SemaphorePermit},
 };
 use tokio_util::sync::CancellationToken;
-use tree_sitter::{ParseOptions, Parser};
 use workcell_source_languages::Language;
+use workcell_syntax_runtime::{Limits, ParseOptions, SyntaxRuntime};
 
 use crate::{
     FileResource, FileResourceAccess, FilesystemError,
@@ -31,6 +30,7 @@ use crate::{
 pub use types::*;
 
 use self::{
+    languages::LOOKED_UP_FIELDS,
     model::ParsedSkeleton,
     traversal::{Context, ExtractionGuard, ParseFailure, inspect_tree},
 };
@@ -39,35 +39,30 @@ const TRUNCATED: &str = "[truncated]";
 static PARSER_SEMAPHORE: Semaphore = Semaphore::const_new(INDEX_PARSER_CONCURRENCY);
 
 fn parse_skeleton(
-    source: String,
+    runtime: &SyntaxRuntime,
+    source: &str,
     language: Language,
     limits: IndexLimits,
-    guard: ExtractionGuard,
+    guard: &ExtractionGuard,
 ) -> Result<ParsedSkeleton, ParseFailure> {
     guard.check()?;
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language.grammar())
-        .map_err(|_| ParseFailure::Parser)?;
-    let mut progress = |_: &tree_sitter::ParseState| {
-        if guard.interrupted() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+    let options = ParseOptions {
+        deadline: Some(guard.deadline()),
+        cancel: Some(guard.cancel()),
+        limits: Limits {
+            max_nodes: u32::try_from(limits.max_nodes).unwrap_or(u32::MAX),
+            ..Limits::MAX
+        },
+        fields: Some(LOOKED_UP_FIELDS),
+        ..ParseOptions::default()
     };
-    let options = ParseOptions::new().progress_callback(&mut progress);
-    let bytes = source.as_bytes();
-    let mut input = |offset: usize, _| bytes.get(offset..).unwrap_or_default();
-    let tree = parser
-        .parse_with_options(&mut input, None, Some(options))
-        .ok_or_else(|| guard.failure())?;
-    inspect_tree(&tree, limits, &guard)?;
-    let parse_error = tree.root_node().has_error();
-    let context = Context::new(&source, &guard);
-    let mut output = languages::extract(language, tree.root_node(), &context)?;
+    let tree = runtime.parse(language.syntax_grammar(), source.as_bytes(), &options)?;
+    inspect_tree(&tree, limits.max_depth, guard)?;
+    let root = tree.root_node();
+    let context = Context::new(source, guard);
+    let mut output = languages::extract(language, root, &context)?;
     guard.check()?;
-    output.parse_error = parse_error;
+    output.parse_error = root.has_error();
     Ok(output)
 }
 
@@ -87,11 +82,13 @@ async fn run_parser(
         guard.check()?;
         let permit = worker_permit
             .lock()
-            .map_err(|_| ParseFailure::Parser)?
-            .take()
-            .ok_or_else(|| guard.failure())?;
-        let _permit = permit;
-        parse_skeleton(source, language, limits, guard)
+            .ok()
+            .and_then(|mut permit| permit.take());
+        let Some(_permit) = permit else {
+            return Err(guard.interruption());
+        };
+        let runtime = SyntaxRuntime::shared()?;
+        parse_skeleton(&runtime, &source, language, limits, &guard)
     });
     let timer = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
     tokio::pin!(timer);
@@ -548,19 +545,35 @@ fn path_string(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, sync::mpsc, time::Duration};
+    use std::{
+        fs,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
 
     use tokio::sync::{Mutex as AsyncMutex, Semaphore};
     use tokio_util::sync::CancellationToken;
+    use workcell_syntax_runtime::{RuntimeOptions, SyntaxError, SyntaxRuntime, TrapKind};
 
     use super::{
-        IndexExecutionConfiguration, IndexInput, IndexLimits, Language, PARSER_SEMAPHORE,
-        bound_model_text, parse_range, run_parser,
+        ExtractionGuard, IndexExecutionConfiguration, IndexInput, IndexLimits, Language,
+        PARSER_SEMAPHORE, ParseFailure, bound_model_text, parse_range, parse_skeleton, run_parser,
     };
     use crate::{FilesystemError, operations::FilesystemCore};
 
     static PARSER_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
     static QUEUED_TEST_SEMAPHORE: Semaphore = Semaphore::const_new(1);
+
+    /// Room for a fresh guest instance and a small parse, not for parsing [`HUGE_FUNCTION`]
+    /// [`HUGE_FUNCTIONS`] times, which runs the guest out of memory.
+    const TRAPPING_MEMORY_LIMIT_BYTES: usize = 80 << 20;
+    const HUGE_FUNCTION: &str = "fn a() {}\n";
+    const HUGE_FUNCTIONS: usize = 100_000;
+    /// More nodes than [`HUGE_FUNCTIONS`] parse into, so only memory stops the parse.
+    const HUGE_MAX_NODES: usize = 1 << 20;
+    const SMALL_SOURCE: &str = "fn small() {}\n";
+    const SMALL_SKELETON: &str = "small() [1]";
+    const TEST_DEADLINE: Duration = Duration::from_secs(60);
 
     #[test]
     fn utf8_output_bounds_keep_valid_character_boundaries() {
@@ -742,5 +755,44 @@ mod tests {
             assert!(matches!(output, super::IndexOutput::File { .. }));
             drop(held_permit);
         });
+    }
+
+    #[test]
+    fn a_source_that_traps_the_guest_fails_alone_while_the_next_ones_index() {
+        let runtime = SyntaxRuntime::new(RuntimeOptions {
+            memory_limit_bytes: TRAPPING_MEMORY_LIMIT_BYTES,
+            ..RuntimeOptions::default()
+        })
+        .expect("the runtime starts");
+        let limits = IndexLimits {
+            max_nodes: HUGE_MAX_NODES,
+            ..IndexLimits::default()
+        };
+        let huge = HUGE_FUNCTION.repeat(HUGE_FUNCTIONS);
+        let parsed = [SMALL_SOURCE, &huge, SMALL_SOURCE].map(|source| {
+            let guard =
+                ExtractionGuard::new(CancellationToken::new(), Instant::now() + TEST_DEADLINE);
+            parse_skeleton(&runtime, source, Language::Rust, limits, &guard)
+        });
+        let [first, trapped, last] = parsed;
+        assert!(
+            matches!(
+                trapped,
+                Err(ParseFailure::Guest(SyntaxError::Trapped {
+                    kind: TrapKind::OutOfMemory
+                }))
+            ),
+            "{:?}",
+            trapped.as_ref().err()
+        );
+        for parsed in [first, last] {
+            let parsed = parsed.expect("indexes");
+            assert!(
+                parsed.skeleton.contains(SMALL_SKELETON),
+                "{}",
+                parsed.skeleton
+            );
+            assert!(!parsed.parse_error);
+        }
     }
 }
