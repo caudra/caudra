@@ -20,6 +20,7 @@ use rusqlite::{Error as SqliteError, ErrorCode};
 use tracing::warn;
 
 use crate::autopilot::StoredAutopilot;
+use crate::background::TaskRecord;
 use crate::goal_log::StoredGoalCursor;
 use crate::id::OutputId;
 use crate::id::{ItemId, MessageId, SessionId};
@@ -893,6 +894,10 @@ pub struct Session<M, U, T> {
     /// stores the fork copies them in its own transaction.
     #[serde(skip)]
     forked_outputs: Option<Arc<ForkedOutputs>>,
+    /// The fork's records of the source's background tasks it keeps, stored
+    /// by the same save with each one's transcript and receipts.
+    #[serde(skip)]
+    forked_tasks: Option<Arc<ForkedTasks>>,
 }
 
 /// Removing a tool output or stream stamps it too: one re-added under the same
@@ -908,6 +913,12 @@ struct RewriteStamps {
 struct ForkedOutputs {
     source: SessionId,
     ids: Vec<OutputId>,
+}
+
+#[derive(Debug)]
+struct ForkedTasks {
+    source: SessionId,
+    records: Vec<TaskRecord>,
 }
 
 impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
@@ -944,6 +955,7 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             base_write_version: AtomicI64::new(write_version),
             write_version: Arc::clone(&self.write_version),
             forked_outputs: self.forked_outputs.clone(),
+            forked_tasks: self.forked_tasks.clone(),
         }
     }
 }
@@ -1595,6 +1607,7 @@ where
             base_write_version: AtomicI64::new(-1),
             write_version: new_write_version(),
             forked_outputs: None,
+            forked_tasks: None,
         }
     }
 
@@ -1889,6 +1902,14 @@ where
     /// the outputs its history references.
     pub fn copy_saved_outputs_from(&mut self, source: SessionId, ids: Vec<OutputId>) {
         self.forked_outputs = (!ids.is_empty()).then(|| Arc::new(ForkedOutputs { source, ids }));
+    }
+
+    /// Has the save that first stores this session store `records`, its
+    /// versions of `source`'s background task records, with the transcript,
+    /// receipts and result output `source` holds for each.
+    pub fn copy_background_tasks_from(&mut self, source: SessionId, records: Vec<TaskRecord>) {
+        self.forked_tasks =
+            (!records.is_empty()).then(|| Arc::new(ForkedTasks { source, records }));
     }
 
     /// A change under an existing id is not expressible as an append, so it
