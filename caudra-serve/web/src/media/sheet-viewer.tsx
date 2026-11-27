@@ -36,6 +36,7 @@ import { gated, type Refusal } from "./sheet-gate"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
 import { ViewEngine } from "./sheet-instance"
+import { forgetStop, rememberStop, stoppedBefore } from "./sheet-stops"
 import { keptEdits, SheetSaver, type SaveState, type Unsaved, type WriteSheet } from "./sheet-saver"
 import {
   AGENT_EDITING,
@@ -54,9 +55,11 @@ import {
   KEPT_NOT_SAVED,
   LOADING_WORKBOOK,
   NOT_ATTACHED,
+  NOT_OPENED,
   NOT_SAVED,
   ON_A_PHONE,
   OPEN,
+  OPEN_ANYWAY,
   READ_ONLY,
   READ_ONLY_COPY,
   RELOAD,
@@ -75,6 +78,7 @@ import {
   SHOWN_WITHOUT,
   STOP,
   STOPPED,
+  STOPPED_BEFORE,
   STOPPED_DESCRIPTION,
   STOPPED_LOST,
   STOPPED_PAGE,
@@ -97,7 +101,9 @@ const NO_PATHS: ReadonlySet<string> = new Set()
 const Engine = memo(IronCalc)
 
 type Shown = { key: string; serial: number; model: Model; hash: string; dropped: string; saveRefused: string; readOnly: string }
-type Loaded = Shown | { key: string; error: string }
+/** A version of the workbook the view did not open, as it stopped an engine before. */
+type Held = { key: string; held: string }
+type Loaded = Shown | Held | { key: string; error: string }
 
 let loads = 0
 /** Numbers the holds that going views put on prompts, so a view's second hold never replaces its
@@ -120,7 +126,9 @@ const pageSaves = new Set<(file: string, hash: string) => void>()
  *
  * The view runs IronCalc on an engine of its own. Once that engine stops, as when a formula runs it
  * out of stack, the view says so in place of the grid and offers to load the file again on a new
- * one, while every other view goes on. Once the engine every view shares stops, all of them say so. */
+ * one, while every other view goes on. Once the engine every view shares stops, all of them say so.
+ * The page remembers the version of the workbook that stopped the view's engine, and a view that
+ * loads it again, as when the page restores the tab after a reload, opens it only once asked. */
 export default function SheetViewer({
   item,
   live = null,
@@ -170,6 +178,8 @@ export default function SheetViewer({
   const [stopped, setStopped] = useState(false)
   const sharedStopped = useSyncExternalStore(sharedEngine.subscribe, sharedEngine.stopped)
   const engine = useRef<Promise<ViewEngine> | null>(null)
+  /** The workbook the view last handed its engine, by file and version. */
+  const opening = useRef<{ file: string; hash: string } | null>(null)
   const last = useRef<Shown | null>(null)
   const forced = useRef(false)
   const delay = useRef<ReturnType<typeof setTimeout>>(undefined)
@@ -183,11 +193,14 @@ export default function SheetViewer({
   const editable = editing && !locked
   const disk = model === null ? null : (live?.hash ?? null)
   const target = (): SheetTarget => ({ tree: worktree(), node, instance, session })
+  /** The workbook the view shows, as the page remembers the ones that stopped an engine. */
+  const bookFile = () => (live ? pageKey(live) : (item.path ?? item.title))
 
   /** Stops the view on its engine's fault. The fault can come while IronCalc draws, when React takes
    * no update to another component, and no save or poll runs before the next microtask. */
   const halt = useCallback(() => {
     queueMicrotask(() => {
+      if (opening.current) rememberStop(opening.current.file, opening.current.hash)
       saver.halt()
       setStopped(true)
     })
@@ -207,11 +220,18 @@ export default function SheetViewer({
     const controller = new AbortController()
     const previous = last.current?.key === key ? last.current : null
     const where = target()
-    Promise.all([startEngine(), loadWorkbook(opened, where, mediaRequest, controller.signal)])
-      .then(([started, { bytes, hash, dropped, saveRefused, readOnly }]) => {
+    const book = bookFile()
+    loadWorkbook(opened, where, mediaRequest, controller.signal)
+      .then(async (loaded) => ({ loaded, started: stoppedBefore(book, loaded.hash) ? null : await startEngine() }))
+      .then(({ loaded: { bytes, hash, dropped, saveRefused, readOnly }, started }) => {
         if (controller.signal.aborted) return
         if (previous !== null && !forced.current && (!saver.clean() || hash === saver.version)) return
         forced.current = false
+        if (started === null) {
+          setLoaded({ key, held: hash })
+          return
+        }
+        opening.current = { file: book, hash }
         const next = gated(started.open(bytes, LANGUAGE), setRefusal)
         if (previous !== null) keepView(next, previous.model.getSelectedView())
         if (live) saver.adopt(next, hash, liveWrite(live, where, saver))
@@ -284,8 +304,14 @@ export default function SheetViewer({
     forced.current = true
     setReloads((count) => count + 1)
   }
+  /** Loads the version `hash` of the workbook though it stopped an engine before. */
+  const openAnyway = (hash: string) => {
+    forgetStop(bookFile(), hash)
+    reloadNow()
+  }
   /** Loads the file again on a new engine, in place of the one that stopped. */
   const restart = () => {
+    if (opening.current) forgetStop(opening.current.file, opening.current.hash)
     engine.current = null
     last.current = null
     setLoaded(null)
@@ -433,6 +459,8 @@ export default function SheetViewer({
     ? STOPPED
     : current === null
       ? LOADING_WORKBOOK
+      : "held" in current
+        ? NOT_OPENED
       : "error" in current
         ? current.error
         : current.readOnly
@@ -531,6 +559,13 @@ export default function SheetViewer({
                 {RELOAD}
               </button>
             )}
+          </div>
+        ) : current !== null && "held" in current ? (
+          <div role="alert" className="media-placeholder flex flex-1 flex-col items-center justify-center gap-2 text-center" data-testid="sheet-held">
+            <p>{STOPPED_BEFORE}</p>
+            <button className="media-action" onClick={() => openAnyway(current.held)}>
+              {OPEN_ANYWAY}
+            </button>
           </div>
         ) : workbook ? (
           <div ref={setRoot} className="relative min-h-0 min-w-0 flex-1 overflow-hidden">

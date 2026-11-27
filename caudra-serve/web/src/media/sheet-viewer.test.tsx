@@ -30,6 +30,7 @@ import { EVERY_SESSION, createSendGate, type Flush, type GateScope } from "@/sto
 import { WorkbenchError } from "@/workbench/client"
 import { sharedEngine } from "./sheet-faults"
 import type { NotesHost } from "./sheet-notes"
+import { ENGINE_STOPS_KEY } from "./sheet-stops"
 import { EDIT_POLL_MS, keptEdits, SAVE_DELAY_MS } from "./sheet-saver"
 import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
 import {
@@ -47,10 +48,12 @@ import {
   KEPT_HINT,
   LOADING_WORKBOOK,
   NOT_ATTACHED,
+  NOT_OPENED,
   NOT_SAVED,
   NOTES_STALE,
   ON_A_PHONE,
   OPEN,
+  OPEN_ANYWAY,
   READ_ONLY,
   READ_ONLY_COPY,
   RELOAD,
@@ -165,6 +168,7 @@ afterEach(async () => {
   shownEngine.models.length = 0
   shownEngine.freed = 0
   shownEngine.escapes = 0
+  localStorage.removeItem(ENGINE_STOPS_KEY)
   setTheme("system")
 })
 
@@ -312,6 +316,7 @@ const formulaRefused = () => document.querySelector('[data-testid="sheet-formula
 const readOnlyNotice = () => document.querySelector('[data-testid="sheet-read-only"]')?.textContent
 const statuses = () => [...document.querySelectorAll('[data-testid="sheet-viewer"] [role="status"]')].map((shown) => shown.textContent)
 const stoppedPanel = () => document.querySelector<HTMLElement>('[data-testid="sheet-stopped"]')
+const heldNotice = () => document.querySelector('[data-testid="sheet-held"]')
 const stoppedText = () => stoppedPanel()?.querySelector("p")?.textContent
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
@@ -843,6 +848,38 @@ test("an engine that traps while IronCalc draws stops its view, and the page goe
   await act(async () => setTheme("dark"))
 
   expect([status(), stoppedText()?.endsWith(STOPPED_RELOAD)]).toEqual([STOPPED, true])
+})
+
+/** Opens the worktree's workbook, has its engine trap, and closes the view, as a page reload does. */
+async function trappedAndClosed(disk: Disk) {
+  await opened(disk)
+  await trapIn(0)
+  await settle()
+  act(() => mounted.pop()!.unmount())
+}
+
+test("a version of the workbook that stopped its engine opens next time to a notice, and Open anyway opens it", async () => {
+  const disk = new Disk()
+  await trappedAndClosed(disk)
+  const [starts, models] = [shownEngine.started, shownEngine.models.length]
+
+  mountLive(disk.hash())
+  await settled(() => heldNotice() !== null)
+  expect([status(), engine(), shownEngine.started, shownEngine.models.length]).toEqual([NOT_OPENED, null, starts, models])
+
+  await act(async () => button(OPEN_ANYWAY).click())
+  await settled(() => engine() !== null)
+  expect([status(), heldNotice(), shownEngine.started]).toEqual([SAVED, null, starts + 1])
+})
+
+test("a workbook that stopped its engine opens as usual once the file changes", async () => {
+  const disk = new Disk()
+  await trappedAndClosed(disk)
+  disk.write(BOOK, OUTSIDE_EDIT)
+
+  mountLive(disk.hash())
+  await settled(() => engine() !== null)
+  expect([status(), heldNotice(), shownModel()?.bytes]).toEqual([SAVED, null, new Uint8Array(OUTSIDE_EDIT)])
 })
 
 test("once the engine every view shares stops, every view says so and only a page reload helps", async () => {
