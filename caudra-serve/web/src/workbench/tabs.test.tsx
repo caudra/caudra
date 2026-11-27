@@ -204,6 +204,43 @@ test("the next changed file takes the diff's place and stays a preview", async (
   expect(main.preview).toBe(tabId(WORKING))
 })
 
+const COMPARE_BASE = "a".repeat(40)
+const COMPARE_HEAD = "b".repeat(40)
+const COMPARE_LABEL = "feature vs main"
+const COMPARED: Extract<WorktreeTab, { kind: "diff" }> = { kind: "diff", ...WORKTREE, path: "right/a.ts", from: "left/a.ts", target: "compare", base: COMPARE_BASE, revision: COMPARE_HEAD, label: COMPARE_LABEL }
+
+/** Shows `tab` over a client whose comparison lists two files. */
+async function mountCompared(tab: Extract<WorktreeTab, { kind: "diff" }>) {
+  const store = onlineStore()
+  store.getState().openCenterTab(tab, { focus: true, preview: true })
+  const diff = mock((_query: object) => new Promise(() => undefined))
+  const compare = mock(async (_query: object) => ({ files: [{ path: "right/a.ts", from: "left/a.ts" }, { path: "right/b.ts", from: "left/b.ts" }] }))
+  const workbench = { documents: {}, status: null, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  publishWorkbench(KEY, { worktree: {}, client: { worktreeId: WORKTREE.worktree, diff, compare }, workbench } as unknown as HostedWorkbench)
+  await mount(store, <DiffTab id={tabId(tab)} tab={tab} />)
+  return { store, diff, compare }
+}
+
+test("a diff opened from a folder compare reads the compare, and steps through its folders' files", async () => {
+  const { store, diff, compare } = await mountCompared({ ...COMPARED, folders: { base: "left", head: "right" } })
+
+  expect(diff.mock.calls[0]![0]).toEqual({ path: "right/a.ts", from: "left/a.ts", target: "compare", base: COMPARE_BASE, revision: COMPARE_HEAD })
+  expect(compare.mock.calls[0]![0]).toEqual({ base: COMPARE_BASE, head: COMPARE_HEAD, base_path: "left", head_path: "right", direct: true })
+  expect(document.body.textContent).toContain(COMPARE_LABEL)
+  await act(async () => document.querySelector<HTMLButtonElement>(NEXT)!.click())
+
+  const next = { ...COMPARED, path: "right/b.ts", from: "left/b.ts", folders: { base: "left", head: "right" } }
+  expect(store.getState().center.tabs[tabId(next)]).toEqual(next)
+})
+
+test("a compare diff without a file list reads its file alone, with nowhere to step", async () => {
+  const { compare } = await mountCompared(COMPARED)
+
+  expect(compare).not.toHaveBeenCalled()
+  expect(document.querySelector<HTMLButtonElement>(PREVIOUS)!.disabled).toBe(true)
+  expect(document.querySelector<HTMLButtonElement>(NEXT)!.disabled).toBe(true)
+})
+
 /** "café" in Windows-1252, which is not UTF-8. */
 const LATIN1 = new Uint8Array([0x63, 0x61, 0x66, 0xe9])
 const BINARY_PATH = "latin.bin"

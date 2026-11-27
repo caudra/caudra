@@ -1,9 +1,9 @@
 import { z } from "zod"
 import {
-  caudraMountsSchema, commandSchema, commitDetailSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
+  caudraMountsSchema, commandSchema, commitDetailSchema, compareSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  mergeabilitySchema, originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema, uploadCheckSchema,
-  type CommitOrigins, type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
+  type CommitOrigins, type CommitRequest, type CompareQuery, type DiffQuery, type MergePreviewQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
   type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type UploadCheck, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
@@ -122,6 +122,10 @@ export function workbenchClient(id: string, options: Options) {
       return detail.origin ? detail : { ...detail, origin: (await hubOrigins([detail.id]))[detail.id] ?? null }
     },
     range: (base: string, head: string) => get(rangeSchema, "git/range", { base, head }),
+    compare: ({ direct, ...query }: CompareQuery) => get(compareSchema, "git/compare", { ...query, direct: direct || undefined }),
+    /** How merging commit `head` into commit `base` goes, or `checking` while the server still works it out. */
+    mergeability: (base: string, head: string) => get(mergeabilitySchema, "git/mergeability", { base, head }),
+    compareConflict: (query: MergePreviewQuery) => get(conflictSchema, "git/compare/conflict", query),
     stashes: () => get(stashesSchema, "git/stashes"),
     async diff(query: DiffQuery, cached?: CachedDiff): Promise<CachedDiff> {
       const response = await request(path("git/diff", { ...query }), { headers: cached ? { "If-None-Match": cached.etag } : {} })

@@ -61,6 +61,7 @@ import { MINIMAP } from "#web/workbench/minimap-button"
 import { useMinimap } from "#web/workbench/minimap-setting"
 import { useIntelPreferences } from "@/intel/settings"
 import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "#web/workbench/open"
+import { compareTitle } from "@/workbench/compare"
 import type { GitStatus } from "@/workbench/schema"
 import { findWorktree, keyOf, useWorktree } from "#web/workbench/use-worktree"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
@@ -130,7 +131,8 @@ function tabCopies(state: AppState, tab: CenterTab): TabCopy[] {
   switch (tab.kind) {
     case "file":
     case "diff":
-    case "merge": {
+    case "merge":
+    case "merge-preview": {
       const root = hostedWorkbench(worktreeKey(tab))?.worktree.root ?? findWorktree(state, tab)?.root
       return [
         { label: COPY_PATH, what: "Path", text: root === undefined ? null : `${root}/${tab.path}`, keys: TAB_KEYS.copyPath },
@@ -145,6 +147,8 @@ function tabCopies(state: AppState, tab: CenterTab): TabCopy[] {
     }
     case "commit":
       return [{ label: "Copy commit ID", what: "Commit ID", text: tab.id }]
+    case "compare":
+      return [{ label: "Copy comparison", what: "Comparison", text: compareTitle(tab) }]
     default:
       return []
   }

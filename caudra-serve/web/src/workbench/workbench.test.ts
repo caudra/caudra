@@ -4,8 +4,8 @@ import { sourceUrl } from "@/media/source"
 import { workbenchBinarySource } from "./binary-source"
 import { workbenchClient, WorkbenchError } from "@/workbench/client"
 import {
-  caudraMountsSchema, commandSchema, commitDetailSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  originsSchema, quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
+  caudraMountsSchema, commandSchema, commitDetailSchema, compareSchema, conflictSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  mergeabilitySchema, originsSchema, quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
   undoCommitSchema, type GraphQuery,
 } from "@/workbench/schema"
 
@@ -37,6 +37,37 @@ describe("workbench wire contracts", () => {
   test("accepts the Rust golden fixture without dropping fields", async () => {
     const golden: unknown = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
     expect(golden).toEqual(fixtureSchema.parse(golden))
+  })
+
+  test("accepts the compare replies written by Rust endpoint tests", async () => {
+    const golden: unknown = await Bun.file(new URL("./fixtures/compare.json", import.meta.url)).json()
+    const schema = z.strictObject({ branches: compareSchema, working: compareSchema })
+    expect(golden).toEqual(schema.parse(golden))
+  })
+
+  test("accepts the mergeability and merge preview replies written by Rust endpoint tests", async () => {
+    const golden: unknown = await Bun.file(new URL("./fixtures/merge.json", import.meta.url)).json()
+    const schema = z.strictObject({ mergeability: z.record(z.string(), mergeabilitySchema), preview: conflictSchema })
+    expect(golden).toEqual(schema.parse(golden))
+  })
+
+  test("asks for a compare by its sides, and a merge preview by its commits", async () => {
+    const golden = await Bun.file(new URL("./fixtures/compare.json", import.meta.url)).json()
+    const merge = await Bun.file(new URL("./fixtures/merge.json", import.meta.url)).json()
+    const paths: string[] = []
+    const replies = [golden.working, golden.branches, merge.mergeability.clean, merge.preview]
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async path => { paths.push(path); return Response.json(replies[paths.length - 1]) } })
+
+    await client.compare({ head: "HEAD", head_path: "src", direct: false })
+    await client.compare({ base: "main", head: "feature", direct: true })
+    expect(await client.mergeability("a1", "b2")).toEqual({ state: "clean" })
+    await client.compareConflict({ base: "a1", head: "b2", path: "new.ts", from: "old.ts", base_label: "main", head_label: "feature" })
+    expect(paths.map(path => path.split("/id/")[1])).toEqual([
+      "git/compare?head=HEAD&head_path=src",
+      "git/compare?base=main&head=feature&direct=true",
+      "git/mergeability?base=a1&head=b2",
+      "git/compare/conflict?base=a1&head=b2&path=new.ts&from=old.ts&base_label=main&head_label=feature",
+    ])
   })
 
   test("accepts replacement responses written by Rust endpoint tests", async () => {

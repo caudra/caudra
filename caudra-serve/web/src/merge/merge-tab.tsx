@@ -6,6 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { baseName } from "@/lib/paths"
 import { useApp } from "@/store"
 import { WorkbenchError } from "@/workbench/client"
+import { mergePreviewNote } from "@/workbench/compare"
 import type { HostedWorkbench } from "#web/workbench/editors"
 import { HostedTab } from "#web/workbench/hosted-tab"
 import { errorMessage } from "@/lib/error-message"
@@ -24,6 +25,10 @@ const CHOICE_TEXT: Record<FileConflict["kind"], string> = {
   text: "Pick the side to keep.",
   added_by_both: "Pick the side to keep.",
 }
+
+/** The kinds whose only text says to pick a side. */
+const SIDE_CHOICES: ReadonlySet<FileConflict["kind"]> = new Set(["text", "added_by_both"])
+export const PREVIEW_PICK = "This file does not merge line by line, so the merge would stop for you to pick a side."
 
 type Choice = Extract<ResolveRequest, { choice: unknown }>["choice"]
 type Resolution = { contents: string } | { choice: Choice }
@@ -97,9 +102,40 @@ function Merge({ id, tab, shown, focused, hosted: { workbench, client } }: Merge
     {notice}
     {document?.error && <p role="alert" className="wb-error">{document.error}</p>}
     {document?.snapshot?.kind === "text"
-      ? <MergeEditor path={path} conflict={conflict} draft={document.draft} onDisk={document.draft === document.snapshot.contents} focused={focused} reveal={reveal} busy={busy}
-        update={draft => workbench.update(path, current => ({ ...current, draft }))} complete={contents => resolve(conflict, { contents })} />
+      ? <MergeEditor path={path} conflict={conflict} focused={focused} reveal={reveal} editing={{
+        draft: document.draft, onDisk: document.draft === document.snapshot.contents, busy,
+        update: draft => workbench.update(path, current => ({ ...current, draft })), complete: contents => resolve(conflict, { contents }),
+      }} />
       : !document?.error && <p className="wb-empty">Loading file…</p>}
+  </>
+}
+
+type MergePreviewTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "merge-preview" }>; focused: boolean }
+
+/** One file as merging a commit into another would leave it, read-only: the merge's own Result, and
+ * for a conflict that does not merge as text, what it would ask. */
+export function MergePreviewTab(props: MergePreviewTabProps) {
+  return <HostedTab id={props.id} tab={props.tab}>{hosted => <MergePreview {...props} client={hosted.client} />}</HostedTab>
+}
+
+function MergePreview({ tab, focused, client }: MergePreviewTabProps & { client: HostedWorkbench["client"] }) {
+  const { path, from, base, head, baseLabel, headLabel } = tab
+  const [load, setLoad] = useState<Loaded>({ kind: "loading" })
+  useEffect(() => {
+    let disposed = false
+    setLoad({ kind: "loading" })
+    client.compareConflict({ base, head, path, from, base_label: baseLabel, head_label: headLabel }).then(
+      conflict => { if (!disposed) setLoad({ kind: "ready", conflict }) },
+      (error: unknown) => { if (!disposed) setLoad({ kind: "error", message: errorMessage(error), resolved: false }) },
+    )
+    return () => { disposed = true }
+  }, [client, base, head, path, from, baseLabel, headLabel])
+  return <>
+    <p role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">{mergePreviewNote(headLabel, baseLabel)}</p>
+    {load.kind === "loading" ? <p className="wb-empty">Loading conflict…</p>
+      : load.kind === "error" ? <p role="alert" className="wb-error">{load.message}</p>
+      : load.conflict.auto_result === null ? <p className="wb-empty">{SIDE_CHOICES.has(load.conflict.kind) ? "" : `${CHOICE_TEXT[load.conflict.kind]} `}{PREVIEW_PICK}</p>
+      : <MergeEditor path={path} conflict={load.conflict} focused={focused} reveal={undefined} />}
   </>
 }
 

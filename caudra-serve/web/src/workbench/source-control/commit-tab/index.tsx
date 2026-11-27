@@ -1,32 +1,25 @@
-import { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useState, type ReactNode } from "react"
+import { useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react"
 import { cn } from "cn"
-import { ChevronLeftIcon, ChevronRightIcon, FileIcon, GitCompareIcon, GitGraphIcon } from "lucide-react"
+import { ChevronLeftIcon, ChevronRightIcon, GitGraphIcon } from "lucide-react"
 
 import { CommitCards } from "#web/board/named-cards"
 import type { TabId, WorktreeTab } from "@/center/model"
-import { NearRoot, useNear, useNearOf } from "#web/chat/near"
-import { useMountTurn } from "#web/diff/mount-queue"
+import { NearRoot } from "#web/chat/near"
 import { PageHeld } from "#web/diff/anchor"
-import { DiffPending } from "#web/diff/pending"
-import { diffHeight } from "#web/diff/sizes"
-import { FileTypeIcon } from "#web/components/file-icon"
 import { DetailSection } from "#web/components/surfaces/details"
 import { Button } from "#web/components/ui/button"
 import { dispatchKey, keyContext, shellContext } from "#web/lib/keybindings"
 import { useSwipePager } from "#web/lib/swipe-pager"
-import { language } from "#web/workbench/language"
 import { useApp } from "@/store"
-import { DiffBody, useFileDiff } from "../../diff-body"
 import type { HostedWorkbench } from "../../editors"
 import { HostedTab } from "../../hosted-tab"
 import { useOpenInTab } from "../../open"
-import type { CommitDetail, DiffQuery } from "@/workbench/schema"
+import type { CommitDetail } from "@/workbench/schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { commitDetail, useCommitDetail, type Client } from "../commit-detail"
-import { changeTitle, STATUS_NAMES, toggled } from "../model"
-import { Action, Chevron, StatusLetter } from "../parts"
-import { NOT_IN_WORKTREE, useInWorktree } from "../working-tree"
-import { fileCommands, type FileCommands } from "../graph/actions"
+import { Action } from "../parts"
+import { useInWorktree } from "../working-tree"
+import { fileCommands } from "../graph/actions"
 import { useGraphSource } from "../graph/graph-source"
 import { paint } from "../graph/lanes"
 import { ChangedCounts, shownNote } from "../graph/row"
@@ -34,24 +27,17 @@ import { originTarget } from "../graph/origin"
 import { useBranchSessions } from "../graph/session-marks"
 import { commitSessions, type BranchSession } from "../graph/sessions"
 import { CommitFacts, CommitMenu, CommitSummary, Linked } from "../commit-facts"
-import { FileStats } from "../graph-tab/detail"
+import { ChangesetFiles, FileRow, placeholderHeight, type RowCommands } from "../changeset-files"
 import { PageHold } from "./hold"
 import { useCommitNeighbours } from "./history"
 
-/** How far outside the view, in pixels, a file's diff and syntax start loading and its header
- * draws its counts and buttons, ahead of `NEAR_MARGIN`, where its diff draws. */
-const READ_MARGIN_PX = 1500
-/** Lines of context a diff shows around its changes. */
-const CONTEXT_LINES = 6
 const NEWER_KEY = "arrowleft"
 const OLDER_KEY = "arrowright"
 const NOOP = () => undefined
 /** A peeking page's file rows: they look as they will and do nothing. */
 const PEEK_COMMANDS: RowCommands = { present: () => true, openFile: NOOP, openChanges: NOOP }
 
-type CommitFile = CommitDetail["files"][number]
 type CommitTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "commit" }>; shown: boolean; focused: boolean }
-type RowCommands = Pick<FileCommands, "present" | "openFile" | "openChanges">
 
 /** One commit in a tab: its message, author, parents and refs, then every changed file's diff. */
 export default function CommitTab({ id, tab, shown, focused }: CommitTabProps) {
@@ -69,7 +55,6 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   const replace = useApp(state => state.replaceCenterTab)
   const openInTab = useOpenInTab()
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
-  const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const files = detail?.kind === "ready" ? detail.value.files : []
   const present = useInWorktree(workbench, useMemo(() => files.map(file => file.path), [files]))
   const step = (target: string | null | undefined) => target ? () => replace(id, { ...tab, id: target }) : undefined
@@ -96,7 +81,6 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   }, [client, shown, neighbours?.newer, neighbours?.older])
   if (detail?.kind !== "ready") return detail?.kind === "error" ? <p role="alert" className="wb-error">{detail.error}</p> : <p className="wb-empty">Loading commit…</p>
   const commands = fileCommands(openInTab, worktreeRef, { key: commit, revision: detail.value.id }, present)
-  const toggle = (path: string) => setClosed(previous => toggled(previous, path))
   return <div {...surface} data-testid="commit-pager" className="relative flex min-h-0 min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-hidden">
     <div ref={track} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={setScroller} className="min-h-0 flex-1 touch-pan-y touch-pinch-zoom overflow-auto overscroll-contain [overflow-anchor:none]">
@@ -104,7 +88,7 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
           cards={<CommitCards client={client} tree={worktree} commit={detail.value.id} />} />
         <NearRoot.Provider value={scroller}>
           <PageHeld value={hold}>
-            {files.map(file => <FileSection key={file.path} file={file} client={client} commands={commands} open={!closed.has(file.path)} toggle={() => toggle(file.path)} />)}
+            <ChangesetFiles files={files} client={client} commands={commands} query={file => ({ path: file.path, from: file.from, target: "commit", revision: commands.revision })} />
           </PageHeld>
         </NearRoot.Provider>
         {files.length === 0 && <p className="wb-empty">No files changed.</p>}
@@ -163,61 +147,4 @@ function CommitHeader({ detail, client, sessions, newer, older, openParent, show
       <Button variant="outline" size="xs" className="pointer-coarse:min-h-11" onClick={showInGraph}><GitGraphIcon />Show in Graph</Button>
     </div>
   </header>
-}
-
-type FileSectionProps = { file: CommitFile; client: Client; commands: FileCommands; open: boolean; toggle: () => void }
-
-/** The height a file's diff holds until it draws: its changed lines and their context. */
-const placeholderHeight = (file: CommitFile) => diffHeight((file.stats?.additions ?? 0) + (file.stats?.deletions ?? 0) + 2 * CONTEXT_LINES)
-
-/** A changed file under a header that folds it away. Its diff is read once
- * it nears the view and drawn once nearer, in its turn among the files
- * that came near together, and stays drawn. */
-function FileSection({ file, client, commands, open, toggle }: FileSectionProps) {
-  const { ref, element, near: approaching } = useNear<HTMLElement>(`${READ_MARGIN_PX}px`)
-  const near = useNearOf(element)
-  const root = useContext(NearRoot)
-  const [approached, setApproached] = useState(false)
-  const [seen, setSeen] = useState(false)
-  if (approaching && !approached) setApproached(true)
-  useLayoutEffect(() => { if (element && withinView(element, root, READ_MARGIN_PX)) setApproached(true) }, [element, root])
-  if (near && !seen) setSeen(true)
-  const read = approached && open
-  const query: DiffQuery = { path: file.path, from: file.from, target: "commit", revision: commands.revision }
-  const diff = useFileDiff(client, read ? query : null)
-  useEffect(() => { if (read) void language(file.path) }, [read, file.path])
-  const drawn = useMountTurn(element, seen && open && diff.kind !== "loading")
-  const reserve = placeholderHeight(file)
-  return <section ref={ref} aria-label={changeTitle(file)} className="border-b">
-    <FileRow file={file} open={open} toggle={toggle} commands={commands} full={approached} />
-    {open && <div className="flex flex-col [content-visibility:auto]" style={{ containIntrinsicHeight: `auto ${reserve}px`, minHeight: drawn ? undefined : reserve }}>
-      {drawn ? <DiffBody path={file.path} diff={diff} origin={{ client, query }} fit reserve={reserve} /> : seen && <DiffPending reserve={reserve} />}
-    </div>}
-  </section>
-}
-
-/** Whether `element` lies within `margin` pixels of the part of `root`, or of the window, in view. */
-function withinView(element: Element, root: Element | null, margin: number) {
-  const box = element.getBoundingClientRect()
-  const view = root?.getBoundingClientRect() ?? { top: 0, bottom: innerHeight }
-  return box.bottom >= view.top - margin && box.top <= view.bottom + margin
-}
-
-/** A file's header. Until it is `full`, far from the view, it leaves out its counts and buttons,
- * so a commit of many files opens without drawing them all. */
-function FileRow({ file, open, toggle, commands, full }: { file: CommitFile; open: boolean; toggle: () => void; commands: RowCommands; full: boolean }) {
-  return <div className="group/row sticky top-0 z-10 flex h-8 items-center gap-1.5 border-b bg-background pr-2 pl-1 text-[13px]">
-    <button aria-expanded={open} title={changeTitle(file)} onClick={toggle} className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left">
-      <Chevron open={open} />
-      <FileTypeIcon path={file.path} />
-      <span className="min-w-0 truncate font-mono text-xs">{changeTitle(file)}</span>
-    </button>
-    <span className="shrink-0 text-xs text-muted-foreground">{STATUS_NAMES[file.status]}</span>
-    {full && <>
-      <FileStats stats={file.stats} />
-      <StatusLetter status={file.status} />
-      <Action label="Open File" reason={commands.present(file.path) ? null : NOT_IN_WORKTREE} onClick={() => commands.openFile(file.path)}><FileIcon /></Action>
-      <Action label="Open Changes" onClick={() => commands.openChanges(file, { keep: true })}><GitCompareIcon /></Action>
-    </>}
-  </div>
 }
