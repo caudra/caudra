@@ -24,6 +24,8 @@ const RENAMED = "Y"
 const LOWER_K = "k"
 /** The Kelvin sign, whose lower case is `k` and whose upper case is itself. */
 const KELVIN = "\u212A"
+/** A name whose capitals, `MASS`, read in lowercase as another name. */
+const ESZETT_NAME = "Maß"
 const DEEP_CALLER = `${SHALLOW}${"+A1".repeat(BROWSER_FORMULA_DEPTH / 2)}`
 /** How long the stand-in engine takes to read a row. */
 const ROW_READ = 1
@@ -202,6 +204,13 @@ test("a defined name whose new formula calls the name is kept from the engine", 
   expect(engine.calls).toEqual([])
 })
 
+test.each(["+1e999", "-1e999"])("a signed number past what IronCalc holds, %s, is checked as the formula IronCalc reads it as", (text) => {
+  const { engine, model } = open()
+  engine.locale = DECIMAL_COMMA_LOCALE
+  expect(() => model.setUserInput(0, 1, 1, text)).toThrow(`${FORMULA_ERROR}${UNREAD_SETTINGS}`)
+  expect(engine.calls).toEqual([])
+})
+
 test("a value that is no formula reaches the engine whatever it holds", () => {
   const { engine, model } = open()
   model.setUserInput(0, 1, 1, DEEP.slice(1))
@@ -245,6 +254,16 @@ test("a rename that has a cell hand the new definition to a lambda slot by the o
   const caller = `${SHALLOW}${"+A1".repeat(BROWSER_FORMULA_DEPTH / 2)}+SUM(MAP(A1:A2,${NAME}))`
   const { engine, model } = open([{ name: NAME, formula: SHALLOW_LAMBDA }], [[1, 1, caller]])
   expect(() => model.updateDefinedName(NAME, null, RENAMED, null, edited)).toThrow(`${FORMULA_ERROR}${callerRefused(caller, tooDeep(caller, [[NAME, edited]])!)}`)
+  expect(engine.calls).toEqual([])
+})
+
+test("a rename measures a cell with the new definition under the old name as spelled, which IronCalc compares in lowercase", () => {
+  const edited = `=LAMBDA(n,n${"+1".repeat(BROWSER_FORMULA_DEPTH / 2)})`
+  const caller = `${SHALLOW}${"+A1".repeat(BROWSER_FORMULA_DEPTH / 2)}+SUM(MAP(A1:A2,${ESZETT_NAME}))`
+  const { engine, model } = open([{ name: ESZETT_NAME, formula: SHALLOW_LAMBDA }], [[1, 1, caller]])
+  expect(() => model.updateDefinedName(ESZETT_NAME, null, RENAMED, null, edited)).toThrow(
+    `${FORMULA_ERROR}${callerRefused(caller, tooDeep(caller, [[ESZETT_NAME, edited]])!)}`,
+  )
   expect(engine.calls).toEqual([])
 })
 

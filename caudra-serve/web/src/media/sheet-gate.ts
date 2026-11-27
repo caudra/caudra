@@ -8,7 +8,8 @@ export type Refusal = { text: string; reason: string } | { setting: string }
 const FORMULA_START = "="
 /** The signs IronCalc reads a formula from too, when what follows is no number (model.rs:499-511). */
 const SIGNS = ["+", "-"]
-/** A number as IronCalc reads one after a sign (cast.rs:61-79), which leaves the text a value. */
+/** A number as IronCalc reads one after a sign (cast.rs:61-79), which leaves the text a value when
+ * it is finite (number_format.rs:112-114). */
 const NUMBER = /^\s*\d*\.?\d+(?:[eE][+-]?\d+)?\s*$/
 /** What IronCalc's dialogs read before a message they show under the formula. */
 const FORMULA_ERROR = "Formula: "
@@ -40,7 +41,8 @@ export const READ_LANGUAGES: ReadonlySet<string> = new Set(["en"])
 export const UNREAD_SETTINGS = "the viewer checks formulas only under English settings with a decimal point"
 
 type Definition = readonly [string, string]
-/** A defined name's place: its name in capitals and the sheet it belongs to, null for the workbook. */
+/** A defined name's place: its name in capitals, as IronCalc finds it (model.rs:3749-3752), and the
+ * sheet it belongs to, null for the workbook. */
 type Slot = readonly [string, number | null]
 
 /** Whether IronCalc reads `text`, typed into a cell, as a formula (model.rs:499-511): after `=`,
@@ -51,7 +53,7 @@ function isFormula(text: string): boolean {
   const sign = SIGNS.find((candidate) => text.startsWith(candidate))
   if (sign === undefined) return false
   const rest = text.slice(sign.length)
-  return rest.length > 0 && !NUMBER.test(rest)
+  return rest.length > 0 && !(NUMBER.test(rest) && Number.isFinite(Number(rest)))
 }
 
 /** The text `cells` hold that IronCalc reads as formulas. */
@@ -208,17 +210,18 @@ export function gated(model: Model, refused: (refusal: Refusal) => void): Model 
       throw new Error(`${FORMULA_ERROR}${reason}`)
     }
   }
-  /** Throws when the name at `slot`, defined as `added` in its place or left out, or a formula
-   * that reaches either name, is past what the engine takes with the change. A rename writes the
-   * new name where a cell formula names the old one alone, as in a lambda slot, though neither in
-   * a call of it nor in names and conditional formats (model.rs:3759-3778, stringify.rs:1306-1409),
-   * so a cell is measured with the new definition under either name. */
-  const checkName = (slot: Slot, added?: Definition) => {
+  /** Throws when the name `name` of `scope`, defined as `added` in its place or left out, or a
+   * formula that reaches either name, is past what the engine takes with the change. A rename
+   * writes the new name where a cell formula names the old one alone, as in a lambda slot, though
+   * neither in a call of it nor in names and conditional formats (model.rs:3759-3778,
+   * stringify.rs:1306-1409), so a cell is measured with the new definition under either name, the
+   * old one as spelled here, which IronCalc compares in lowercase. */
+  const checkName = (name: string, scope: number | null | undefined, added?: Definition) => {
     if (!readable()) throw new Error(`${FORMULA_ERROR}${UNREAD_SETTINGS}`)
-    const within = names(slot, added)
+    const within = names(slot(name, scope), added)
     if (added !== undefined) check([added[1]], within, true)
-    const inCells: Definition[] = added ? [...within, [slot[0], added[1]]] : within
-    const targets = [...reaching(slot[0], within), ...(added ? reaching(added[0], within) : [])]
+    const inCells: Definition[] = added ? [...within, [name, added[1]]] : within
+    const targets = [...reaching(name, within), ...(added ? reaching(added[0], within) : [])]
     const measure = (callers: string[], definitions: readonly Definition[]) => {
       for (const caller of callers) {
         if (!targets.some((target) => mentions(caller, target))) continue
@@ -245,10 +248,10 @@ export function gated(model: Model, refused: (refusal: Refusal) => void): Model 
       check(formulas([...clipboard.values()].flatMap((row) => [...row.values()].map((cell) => cell.text)))),
     pasteCsvText: (_area: Area, csv: string) => check(formulas(csvFields(csv))),
     isValidDefinedName: (name: string, scope: number | null | undefined, formula: string) => check([formula], names(slot(name, scope), [name, formula]), true),
-    newDefinedName: (name: string, scope: number | null | undefined, formula: string) => checkName(slot(name, scope), [name, formula]),
+    newDefinedName: (name: string, scope: number | null | undefined, formula: string) => checkName(name, scope, [name, formula]),
     updateDefinedName: (name: string, scope: number | null | undefined, renamed: string, _renamedScope: number | null | undefined, formula: string) =>
-      checkName(slot(name, scope), [renamed, formula]),
-    deleteDefinedName: (name: string, scope: number | null | undefined) => checkName(slot(name, scope)),
+      checkName(name, scope, [renamed, formula]),
+    deleteDefinedName: (name: string, scope: number | null | undefined) => checkName(name, scope),
     addConditionalFormatting: (_sheet: number, _range: string, rule: CfRuleInput) => check(texts(rule)),
     updateConditionalFormatting: (_sheet: number, _index: number, _range: string, rule: CfRuleInput) => check(texts(rule)),
     setLocale: (locale: string) => keepSettings(READ_LOCALES, locale),
