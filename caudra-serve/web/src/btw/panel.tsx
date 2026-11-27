@@ -18,7 +18,7 @@ import {
   SIDE_THREAD,
   SUMMARY_ACTIONS,
 } from "@/btw/words"
-import { BTW_STILL_ANSWERING, btwResult, btwRunning, EMPTY_THREAD, SIDE_FAILED, summaryRefusal, type BtwOrigin } from "@/btw/reducer"
+import { BTW_STILL_ANSWERING, btwResult, btwRunning, btwTask, EMPTY_THREAD, SIDE_FAILED, summaryRefusal } from "@/btw/reducer"
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { expandedText } from "@/composer/pastes"
 import { commandSuggestions, complete, triggerAt, type Suggestion } from "@/composer/suggestions"
@@ -33,9 +33,8 @@ import { Highlights, useChipField, useLocalDraft, withChips } from "#web/compose
 import { SuggestionPopup, useSuggestionKeys } from "#web/composer/suggestion-popup"
 import { useClickOutside } from "#web/hooks/use-click-outside"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
-import { sessionAttention } from "@/sessions/organization"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
-import { ABOUT_PLAN, btwAboutOpen } from "@/store/btw"
+import { btwAboutOpen, btwOrigin } from "@/store/btw"
 
 const NO_COMMANDS: AvailableCommand[] = []
 const CHAT = '[data-testid="chat"]'
@@ -53,7 +52,7 @@ export const ASK_ABOUT_FORM = "Ask about the question waiting for you"
 export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const open = useApp((state) => state.btwOpen === sessionId)
   const about = useApp((state) => btwAboutOpen(state, sessionId))
-  const aboutPlan = useApp((state) => state.btwAbout === ABOUT_PLAN && sessionAttention(state, sessionId) === "plan")
+  const origin = useApp((state) => btwOrigin(state, sessionId))
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const thread = useApp((state) => state.btwThreads[sessionId] ?? EMPTY_THREAD)
   const askBtw = useApp((state) => state.askBtw)
@@ -95,13 +94,12 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const followed = thread.exchanges.at(-1)
   const waiting = followed?.outcome === "pending" && lastKey(followed.answer.turns) === null
   const failure = followed?.outcome === "failed" ? followed.error ?? SIDE_FAILED : ""
-  const taskId = native ? followed?.taskId : undefined
-  const origin: BtwOrigin = about ? "question" : aboutPlan ? "plan" : "chat"
+  const taskId = native ? btwTask(thread) : undefined
   const suggested = features.includes(BTW_SUGGEST_FEATURE) && about?.questions !== undefined
   const summarizes = features.includes(BTW_SUMMARIZE_FEATURE) && (origin !== "question" || suggested)
-  const refusal = summaryRefusal(thread, origin, suggested)
-  const result = btwResult(thread)
-  const usable = result !== null && (result.origin !== "question" || (about !== undefined && result.suggestion !== null))
+  const refusal = summaryRefusal(thread, origin, suggested, taskId)
+  const result = btwResult(thread, origin, about?.requestId)
+  const usable = result !== null && (result.origin !== "question" || result.suggestion !== null)
   const unmatched = result?.origin === "question" && result.suggestion === null
 
   useLayoutEffect(() => {
@@ -133,7 +131,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
 
   function summarize() {
     if (origin !== "question") void askBtw(sessionId, "", taskId, undefined, { summarize: origin })
-    else if (about?.questions) void askBtw(sessionId, "", about.taskId, about.context, { suggest: about.questions })
+    else if (about?.questions) void askBtw(sessionId, "", about.taskId, about.context, { suggest: about.questions, requestId: about.requestId })
   }
 
   function use() {

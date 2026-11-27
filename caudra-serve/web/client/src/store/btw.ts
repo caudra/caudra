@@ -1,12 +1,13 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import type { BtwPurpose, SuggestQuestion, SummaryTarget } from "@/acp/btw"
-import { btwResult, btwRunId, EMPTY_THREAD, reduceBtw, type BtwAction, type BtwThread } from "@/btw/reducer"
+import { btwResult, btwRunId, EMPTY_THREAD, reduceBtw, type BtwAction, type BtwOrigin, type BtwThread } from "@/btw/reducer"
 import { applySuggestion } from "@/btw/suggestion"
 import { askDraftKey, freshAskDraft } from "@/chat/question"
 import type { RequestId } from "@/chat/types"
 import type { Draft } from "@/composer/draft"
 import { randomId } from "@/lib/random-id"
+import { sessionAttention } from "@/sessions/organization"
 import type { AppState } from "@/store"
 
 /** Between a draft the message box already held and a summary put after it. */
@@ -26,8 +27,11 @@ export interface BtwAbout {
 }
 
 /** What an ask asks besides a typed question: a catch-up with its focus, a summary for its
- * target, or answers to the form's questions. */
-export type BtwAskOptions = { catchUp: string } | { summarize: SummaryTarget } | { suggest: SuggestQuestion[] }
+ * target, or answers to the questions of the form `requestId` names. */
+export type BtwAskOptions =
+  | { catchUp: string }
+  | { summarize: SummaryTarget }
+  | { suggest: SuggestQuestion[]; requestId: RequestId }
 
 export interface BtwState {
   btwThreads: Record<string, BtwThread>
@@ -55,12 +59,19 @@ export function btwAboutOpen(state: AppState, sessionId: string): BtwAbout | und
   return state.sessions[sessionId]?.asks.some((ask) => ask.requestId === about.requestId) ? about : undefined
 }
 
+/** Where the open panel of `sessionId` opened, while what it opened from still waits. */
+export function btwOrigin(state: AppState, sessionId: string): BtwOrigin {
+  if (btwAboutOpen(state, sessionId)) return "question"
+  return state.btwAbout === ABOUT_PLAN && sessionAttention(state, sessionId) === "plan" ? "plan" : "chat"
+}
+
 function withSummary(draft: Draft, text: string): Draft {
   return { ...draft, text: draft.text.trim() === "" ? text : `${draft.text}${DRAFT_SEPARATOR}${text}` }
 }
 
 function purposeOf(options: BtwAskOptions | undefined): BtwPurpose | undefined {
-  if (options === undefined || "suggest" in options) return options
+  if (options === undefined) return undefined
+  if ("suggest" in options) return { suggest: options.suggest }
   return "catchUp" in options ? { catchUp: { focus: options.catchUp || undefined } } : { summarize: { target: options.summarize } }
 }
 
@@ -84,9 +95,10 @@ export function createBtwSlice(): StateCreator<AppState, [], [], BtwState> {
       const clarifying = about !== undefined
       const summary = options && ("summarize" in options ? options.summarize : "suggest" in options ? "question" : undefined)
       const catchUp = options !== undefined && "catchUp" in options
+      const requestId = options && "suggest" in options ? options.requestId : undefined
       const fresh = !clarifying && !summary && (get().btwThreads[sessionId]?.fresh ?? false)
       const key = randomId()
-      receiveBtw(sessionId, { type: "asked", key, question, taskId, clarifying, catchUp, summary })
+      receiveBtw(sessionId, { type: "asked", key, question, taskId, clarifying, catchUp, summary, requestId })
       try {
         const { asideId, runId } = await btwAsk(sessionId, options ? "" : question, fresh, taskId, about, purposeOf(options))
         receiveBtw(sessionId, { type: "accepted", key, asideId, runId })
@@ -102,11 +114,11 @@ export function createBtwSlice(): StateCreator<AppState, [], [], BtwState> {
       get().btwCancel(sessionId, btwRunId(get().btwThreads[sessionId] ?? EMPTY_THREAD)),
     takeBtwResult: (sessionId) => {
       const state = get()
-      const result = btwResult(state.btwThreads[sessionId] ?? EMPTY_THREAD)
+      const about = btwAboutOpen(state, sessionId)
+      const result = btwResult(state.btwThreads[sessionId] ?? EMPTY_THREAD, btwOrigin(state, sessionId), about?.requestId)
       if (result === null) return null
       let filled: number | null = null
       if (result.origin === "question") {
-        const about = btwAboutOpen(state, sessionId)
         const ask = state.sessions[sessionId]?.asks.find((ask) => ask.requestId === about?.requestId)
         if (result.suggestion === null || ask?.kind !== "question") return null
         const key = askDraftKey(ask)

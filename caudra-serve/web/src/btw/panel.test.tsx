@@ -8,7 +8,7 @@ import { btwEndedSchema, type BtwEnded, type SuggestQuestion } from "@/acp/btw"
 import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_SUGGEST_FEATURE, BTW_SUMMARIZE_FEATURE, BTW_TASKS_FEATURE, type AskedQuestion } from "@/acp/controls"
 import BtwPanel, { ASK_ABOUT_FORM } from "#web/btw/panel"
 import { sideCommandRefusal } from "@/btw/commands"
-import { BTW_STILL_ANSWERING, EMPTY_THREAD, reduceBtw, type BtwOrigin } from "@/btw/reducer"
+import { BTW_STILL_ANSWERING, EMPTY_THREAD, reduceBtw, type BtwAction, type BtwOrigin } from "@/btw/reducer"
 import {
   ANSWERING,
   ASK,
@@ -61,9 +61,26 @@ const QUESTIONS: SuggestQuestion[] = [{ labels: ["eu", "us"], multiple: false, t
 const WAITING: Ask = { kind: "question", requestId: 7, nativeId: "q", message: "", questions: [REGION], source: null, subagentId: TASK }
 const SUMMARIZING = [BTW_TASKS_FEATURE, BTW_SUMMARIZE_FEATURE, BTW_SUGGEST_FEATURE]
 const SUMMARY = "summary"
+const USE = '[data-testid="btw-use"]'
+const NEXT_FORM: Ask = { ...WAITING, requestId: 8, nativeId: "q2" }
+const OTHER_TASK = "task-2"
+const TASK_ASIDE = "task-aside"
+const FOREIGN_ASIDE = "foreign"
+const CLARIFY_ASIDE = "clarify"
 const [ANSWERED, , , SUGGESTED]: BtwEnded[] = btwEndedSchema
   .array()
   .parse(JSON.parse(readFileSync(new URL("../chat/fixtures/acp/btw-ended.json", import.meta.url), "utf8")))
+const ASKED_ABOUT_TASK: BtwAction[] = [
+  { type: "asked", key: TASK_ASIDE, question: NEXT, taskId: TASK },
+  { type: "accepted", key: TASK_ASIDE, asideId: TASK_ASIDE },
+  { type: "ended", ended: { ...ANSWERED, asideId: TASK_ASIDE, taskId: TASK } },
+]
+const FOREIGN_TASK_RUN: BtwAction = { type: "ended", ended: { ...ANSWERED, asideId: FOREIGN_ASIDE, taskId: OTHER_TASK } }
+const CLARIFIED: BtwAction[] = [
+  { type: "asked", key: CLARIFY_ASIDE, question: NEXT, taskId: OTHER_TASK, clarifying: true },
+  { type: "accepted", key: CLARIFY_ASIDE, asideId: CLARIFY_ASIDE },
+  { type: "ended", ended: { ...ANSWERED, asideId: CLARIFY_ASIDE, taskId: OTHER_TASK, clarifying: true } },
+]
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -378,11 +395,13 @@ function planWaits(store: AppStore) {
   })
 }
 
-/** A summary for `summary` this tab asked for, which ended as `ended` does. */
+/** A summary for `summary` this tab asked for, for `WAITING`'s form if a question's, which
+ * ended as `ended` does. */
 function summarized(store: AppStore, summary: BtwOrigin, ended: BtwEnded) {
   const { receiveBtw } = store.getState()
+  const requestId = summary === "question" ? WAITING.requestId : undefined
   act(() => {
-    receiveBtw(SESSION, { type: "asked", key: SUMMARY, question: "", summary })
+    receiveBtw(SESSION, { type: "asked", key: SUMMARY, question: "", summary, requestId })
     receiveBtw(SESSION, { type: "accepted", key: SUMMARY, asideId: OTHER_ASIDE })
     receiveBtw(SESSION, { type: "ended", ended: { ...ended, asideId: OTHER_ASIDE } })
   })
@@ -391,7 +410,7 @@ function summarized(store: AppStore, summary: BtwOrigin, ended: BtwEnded) {
 test.each<[string, (store: AppStore) => void, string, Parameters<AppState["askBtw"]>]>([
   ["the chat", () => undefined, SUMMARY_ACTIONS.chat, [SESSION, "", undefined, undefined, { summarize: "chat" }]],
   ["the waiting plan", planWaits, SUMMARY_ACTIONS.plan, [SESSION, "", undefined, undefined, { summarize: "plan" }]],
-  ["a question form", (store) => openedAbout(store, false, QUESTIONS, SUMMARIZING), SUMMARY_ACTIONS.question, [SESSION, "", TASK, FORM, { suggest: QUESTIONS }]],
+  ["a question form", (store) => openedAbout(store, false, QUESTIONS, SUMMARIZING), SUMMARY_ACTIONS.question, [SESSION, "", TASK, FORM, { suggest: QUESTIONS, requestId: WAITING.requestId }]],
 ])("a panel opened from %s offers its summary, as a button and as /summarize", (_name, open, label, call) => {
   const ask = mock<AppState["askBtw"]>(async () => undefined)
   const [store, input] = idle(ask)
@@ -421,6 +440,10 @@ test.each<[string, string[], (store: AppStore) => void]>([
 test.each<[string, (store: AppStore) => void, string]>([
   ["a thread with nothing answered", (store) => act(() => store.getState().receiveBtw(SESSION, { type: "new-thread" })), NOTHING_TO_SUMMARIZE],
   ["a server's form", (store) => openedAbout(store, false, undefined, SUMMARIZING), UNSUGGESTABLE],
+  ["a thread that only clarified a form", (store) => act(() => {
+    store.getState().receiveBtw(SESSION, { type: "new-thread" })
+    for (const action of CLARIFIED) store.getState().receiveBtw(SESSION, action)
+  }), NOTHING_TO_SUMMARIZE],
 ])("/summarize in %s says why it cannot, keeping the line", (_name, open, refusal) => {
   const ask = mock<AppState["askBtw"]>(async () => undefined)
   const [store, input] = idle(ask)
@@ -445,6 +468,7 @@ test("the summary waits while an answer streams", () => {
 
 test.each<BtwOrigin>(["chat", "plan"])("a summary for the %s goes after the message box's draft, unsent, and closes the panel", (origin) => {
   const [store, input] = idle(mock(async () => undefined))
+  if (origin === "plan") planWaits(store)
   summarized(store, origin, ANSWERED)
   const session = store.getState().sessions[SESSION]
 
@@ -483,7 +507,63 @@ test("an answer that did not fit the form offers no Apply and says to copy it", 
 test("a summary another tab asked for offers no Use", () => {
   const store = answering(mock(async () => undefined))
   act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...ANSWERED, asideId: OTHER_ASIDE } }))
-  expect(render(store).querySelector('[data-testid="btw-use"]')).toBeNull()
+  expect(render(store).querySelector(USE)).toBeNull()
+})
+
+test.each([true, false])("a suggestion for a form settled meanwhile never fills the next form (answered before the switch: %p)", (early) => {
+  const store = answering(mock(async () => undefined))
+  openedAbout(store, false, QUESTIONS, SUMMARIZING)
+  const { receiveBtw } = store.getState()
+  const end = () => act(() => receiveBtw(SESSION, { type: "ended", ended: { ...SUGGESTED, asideId: OTHER_ASIDE } }))
+  act(() => {
+    receiveBtw(SESSION, { type: "asked", key: SUMMARY, question: "", summary: "question", requestId: WAITING.requestId })
+    receiveBtw(SESSION, { type: "accepted", key: SUMMARY, asideId: OTHER_ASIDE })
+  })
+  if (early) end()
+  act(() => {
+    store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION]!, asks: [NEXT_FORM] } } })
+    store.getState().setBtwOpen(SESSION, { requestId: NEXT_FORM.requestId, context: FORM, taskId: TASK, questions: QUESTIONS })
+  })
+  if (!early) end()
+  const container = render(store)
+
+  expect(container.querySelector(USE)).toBeNull()
+  expect(container.querySelector('[data-testid="btw-unmatched"]')).toBeNull()
+  expect(store.getState().takeBtwResult(SESSION)).toBeNull()
+  expect(store.getState().askDrafts[SESSION]?.[String(NEXT_FORM.requestId)]).toBeUndefined()
+})
+
+test.each<[string, BtwOrigin, (store: AppStore) => void]>([
+  ["a chat summary in a panel opened from the waiting plan", "chat", planWaits],
+  ["a plan revision in a panel opened from the chat", "plan", (store) => act(() => store.getState().setBtwOpen(SESSION))],
+  ["a chat summary in a panel opened from a form", "chat", (store) => openedAbout(store, false, QUESTIONS, SUMMARIZING)],
+])("%s offers no Use", (_name, origin, reopen) => {
+  const [store, input] = idle(mock(async () => undefined))
+  if (origin === "plan") planWaits(store)
+  summarized(store, origin, ANSWERED)
+  reopen(store)
+
+  expect(input.closest("aside")!.querySelector(USE)).toBeNull()
+  expect(store.getState().takeBtwResult(SESSION)).toBeNull()
+  expect(store.getState().drafts[SESSION]).toEqual(MAIN)
+})
+
+test.each<[string, BtwAction[], string | undefined]>([
+  ["another tab's run about a task", [FOREIGN_TASK_RUN], undefined],
+  ["a clarification of a task's form", CLARIFIED, undefined],
+  ["a task asked about here, then another tab's run about another task", [...ASKED_ABOUT_TASK, FOREIGN_TASK_RUN], TASK],
+  ["a task asked about here, then a clarification", [...ASKED_ABOUT_TASK, ...CLARIFIED], TASK],
+])("a chat summary after %s summarizes the side conversation this tab follows", (_name, actions, taskId) => {
+  const ask = mock<AppState["askBtw"]>(async () => undefined)
+  const [store, input] = idle(ask)
+  act(() => {
+    store.getState().patchControls(SESSION, { features: SUMMARIZING })
+    for (const action of actions) store.getState().receiveBtw(SESSION, action)
+  })
+
+  act(() => button(input.closest("aside")!, SUMMARY_ACTIONS.chat)!.click())
+
+  expect(ask.mock.calls).toEqual([[SESSION, "", taskId, undefined, { summarize: "chat" }]])
 })
 
 test("saving a chip edited in the side question leaves the main composer's draft alone", async () => {

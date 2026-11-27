@@ -169,7 +169,7 @@ test("a side question about a form sends the form, and leaves a new thread to th
 test.each<[string, BtwAskOptions, string | undefined]>([
   ["btw-summarize.json", { summarize: "chat" }, undefined],
   ["btw-refine.json", { summarize: "plan" }, undefined],
-  ["btw-suggest.json", { suggest: [{ labels: ["eu", "us"], multiple: false, typed: false }] }, FORM],
+  ["btw-suggest.json", { suggest: [{ labels: ["eu", "us"], multiple: false, typed: false }], requestId: 7 }, FORM],
 ])("a summary sends what %s holds, alone and never in a new thread", async (fixture, options, about) => {
   const [store, agent] = await adopted()
   agent.answers[BTW_ASK] = AN_ADOPTED_TASK_ASIDE_PRESERVES_ITS_TARGET_AND_FINAL_ANSWER.asked

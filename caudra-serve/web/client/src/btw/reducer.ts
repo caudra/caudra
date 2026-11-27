@@ -1,7 +1,7 @@
 import type { BtwEnded, BtwStarted, BtwUpdate, Suggestion } from "@/acp/btw"
 import { NOTHING_TO_SUMMARIZE, SUMMARY_ACTIONS, UNSUGGESTABLE } from "@/btw/words"
 import { emptySession, reduce } from "@/chat/reducer"
-import type { ChatEvent, ChatSession } from "@/chat/types"
+import type { ChatEvent, ChatSession, RequestId } from "@/chat/types"
 
 /** Where the panel opened, which says what its summary is for: a message for the chat, answers
  * for the waiting question form, or revisions to the plan waiting for approval. */
@@ -25,6 +25,8 @@ export interface BtwExchange {
   catchUp?: boolean
   /** This tab asked it for the summary that fits `summary`, until that summary is used. */
   summary?: BtwOrigin
+  /** The waiting form whose answers it suggests. */
+  requestId?: RequestId
   answer: ChatSession
   outcome: "pending" | BtwEnded["outcome"]
   error?: string
@@ -39,7 +41,7 @@ export interface BtwThread {
 }
 
 export type BtwAction =
-  | { type: "asked"; key: string; question: string; taskId?: string; clarifying?: boolean; catchUp?: boolean; summary?: BtwOrigin }
+  | { type: "asked"; key: string; question: string; taskId?: string; clarifying?: boolean; catchUp?: boolean; summary?: BtwOrigin; requestId?: RequestId }
   | { type: "accepted"; key: string; asideId: string; runId?: number }
   | { type: "refused"; key: string; error: string }
   | { type: "started"; started: BtwStarted }
@@ -75,20 +77,29 @@ export type BtwResult =
   | { origin: "question"; suggestion: Suggestion | null }
 
 /** What the last question offers to use where the panel opened, once it answered, where this
- * tab asked it for a summary: the text for the message box, or the answers for the form. */
-export function btwResult(thread: BtwThread): BtwResult | null {
+ * tab asked it for the summary `origin` takes, for the form `requestId` names if any: the text
+ * for the message box, or the answers for the form. */
+export function btwResult(thread: BtwThread, origin: BtwOrigin, requestId: RequestId | undefined): BtwResult | null {
   const last = thread.exchanges.at(-1)
-  if (last?.summary === undefined || last.ended === undefined) return null
+  if (last?.summary !== origin || last.requestId !== requestId || last.ended === undefined) return null
   if (last.summary === "question") return { origin: "question", suggestion: last.ended.suggestion ?? null }
   const text = last.ended.answer?.trim()
   return text ? { origin: last.summary, text } : null
 }
 
+/** The task the side conversation this tab follows reads: the one it last asked about outside
+ * a form, or none for the conversation. */
+export function btwTask(thread: BtwThread): string | undefined {
+  return thread.exchanges.findLast((exchange) => exchange.from === undefined && !exchange.clarifying)?.taskId
+}
+
 /** Why the summary `origin` takes cannot be asked, or null: a form whose answers cannot be
- * `suggested`, or, for the others, no answer yet to summarize. */
-export function summaryRefusal(thread: BtwThread, origin: BtwOrigin, suggested: boolean): string | null {
+ * `suggested`, or, for the others, no answer yet in the side conversation about `taskId`. */
+export function summaryRefusal(thread: BtwThread, origin: BtwOrigin, suggested: boolean, taskId: string | undefined): string | null {
   if (origin === "question") return suggested ? null : UNSUGGESTABLE
-  return thread.exchanges.some((exchange) => exchange.outcome === "answered") ? null : NOTHING_TO_SUMMARIZE
+  const answered = thread.exchanges.some((exchange) =>
+    exchange.outcome === "answered" && !exchange.clarifying && exchange.taskId === taskId)
+  return answered ? null : NOTHING_TO_SUMMARIZE
 }
 
 type Notice = BtwStarted | BtwUpdate | BtwEnded
@@ -161,6 +172,7 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
             question: action.catchUp ? CATCHUP_QUESTION : action.summary ? SUMMARY_ACTIONS[action.summary] : action.question,
             ...(action.catchUp && { catchUp: true }),
             ...(action.summary && { summary: action.summary }),
+            ...(action.requestId !== undefined && { requestId: action.requestId }),
             asideId: null,
             ...(action.taskId === undefined ? {} : { taskId: action.taskId }),
             ...(action.clarifying && { clarifying: true }),
