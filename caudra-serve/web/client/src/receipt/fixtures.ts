@@ -18,7 +18,7 @@ export function receiptFixture(scenario: Scenario) {
   })
   const path = "src/main.rs"
   const local: Checkout = { branch: row.headRefName, head: scenario === "local behind" ? "b".repeat(40) : row.headRefOid, remotes: scenario === "no remote" ? [] : ["origin"], upstream: { name: "origin/feature", ahead: 1, behind: 2, merge_base: null, tip: null }, status: {
-    branch: row.headRefName, staged: [], conflicts: [], untracked: [], truncated: false, unstaged: scenario === "dirty" || scenario === "no remote" ? [{ path, status: "M" }] : [],
+    branch: row.headRefName, staged: [], conflicts: [], untracked: [], truncated: false, operation: null, unstaged: scenario === "dirty" || scenario === "no remote" ? [{ path, status: "M" }] : [],
     remote: scenario === "no remote" ? null : { host: new URL(row.url).host, path: "octo/hello" },
   } }
   const reads: string[] = []

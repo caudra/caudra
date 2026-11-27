@@ -16,16 +16,16 @@ use caudra_diff::{ENGINE_REVISION, Effort};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::ops::{
-    self, BranchRequest, CommitRequest, DeleteBranchRequest, DeleteRemoteBranchRequest,
-    DeleteTagRequest, FetchRequest, GitOutput, OpsError, PublishRequest, Published, PullRequest,
-    PushRequest, Ran, RevisionRequest, Runner, StashAction, StashEntryRequest, StashRequest,
-    SwitchRequest, TagRequest, Undone,
+    self, AbortRequest, BranchRequest, CommitRequest, DeleteBranchRequest,
+    DeleteRemoteBranchRequest, DeleteTagRequest, FetchRequest, GitOutput, MergeRequest, OpsError,
+    PublishRequest, Published, PullRequest, PushRequest, Ran, RevisionRequest, Runner, StashAction,
+    StashEntryRequest, StashRequest, SwitchRequest, TagRequest, Undone,
 };
 use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
     BlobSides, BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource,
-    HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo,
-    ScmError, Stash, Template, TemplatePaths, Upstream,
+    HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Operation, Ref, RefKind,
+    Refs, Repo, ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
 };
 use caudra_storage::commit_origins::CommitOrigin;
 use caudra_storage::id::SessionId;
@@ -41,6 +41,7 @@ use serde_json::value::RawValue;
 use thiserror::Error;
 use tracing::warn;
 
+use super::compare;
 use super::diffs::StructureKey;
 use super::files::{WEAK_PREFIX, bytes_response, not_modified, preview_type};
 use super::{Access, ApiError, run};
@@ -118,6 +119,9 @@ pub(super) struct StatusReply {
     pub unstaged: Vec<StatusEntry>,
     pub untracked: Vec<StatusEntry>,
     pub truncated: bool,
+    /// The merge, cherry-pick, revert or rebase that stopped partway, which
+    /// the view offers to abort.
+    pub operation: Option<Operation>,
 }
 
 #[derive(Deserialize, Default)]
@@ -267,6 +271,9 @@ enum DiffTarget {
     Staged,
     Commit,
     Range,
+    /// `base` against `revision`, each a commit id or, when absent, the
+    /// working tree.
+    Compare,
 }
 
 #[derive(Deserialize)]
@@ -467,6 +474,7 @@ pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
         unstaged: Vec::new(),
         untracked: Vec::new(),
         truncated: changes.len() > MAX_STATUS,
+        operation: repo.operation()?,
     };
     for change in changes.into_iter().take(MAX_STATUS) {
         if confined::validate(&change.relative).is_err()
@@ -663,7 +671,7 @@ pub(super) async fn range(
     .await
 }
 
-fn commit_files(files: Vec<CommitPath>) -> Vec<CommitFile> {
+pub(super) fn commit_files(files: Vec<CommitPath>) -> Vec<CommitFile> {
     files
         .into_iter()
         .map(|file| CommitFile {
@@ -927,6 +935,16 @@ fn side_bytes(root: &Root, query: &DiffQuery) -> Result<BlobSides, ApiError> {
             query.revision.as_deref().unwrap_or("HEAD"),
             &query.path,
             from,
+        )?,
+        DiffTarget::Compare => repo.compare_bytes(
+            &SideAt {
+                side: compare::side(query.base.as_deref())?,
+                path: before.to_owned(),
+            },
+            &SideAt {
+                side: compare::side(query.revision.as_deref())?,
+                path: query.path.clone(),
+            },
         )?,
     };
     if [&old, &new]
@@ -1305,6 +1323,30 @@ pub(super) async fn cherry_pick(
 ) -> Result<Json<GitOutput>, ApiError> {
     git_command(state, lifetime, id, move |repo, runner| {
         ops::cherry_pick(repo, runner, request)
+    })
+    .await
+}
+
+pub(super) async fn merge(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Path(id): Path<String>,
+    Json(request): Json<MergeRequest>,
+) -> Result<Json<GitOutput>, ApiError> {
+    git_command(state, lifetime, id, move |repo, runner| {
+        ops::merge(repo, runner, request)
+    })
+    .await
+}
+
+pub(super) async fn abort(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Path(id): Path<String>,
+    Json(request): Json<AbortRequest>,
+) -> Result<Json<GitOutput>, ApiError> {
+    git_command(state, lifetime, id, move |repo, runner| {
+        ops::abort(repo, runner, request)
     })
     .await
 }

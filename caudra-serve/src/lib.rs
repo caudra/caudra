@@ -797,6 +797,7 @@ impl Server {
             frame_prefix: SELF_FRAME_PREFIX.to_owned(),
             policy: None,
             diffs: Arc::default(),
+            merges: Arc::default(),
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());

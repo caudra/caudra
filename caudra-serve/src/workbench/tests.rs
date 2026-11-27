@@ -15,15 +15,17 @@ use caudra_diff::wire::Structure;
 use caudra_files::fs::confined::{self, EntryKind, MAX_FILE_BYTES};
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
 use caudra_files::scm::ops::{
-    BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, FETCH_ALL_EXCLUSIVE, GitOutput,
-    INVALID_BRANCH, INVALID_ID, INVALID_REFSPEC, INVALID_REMOTE, INVALID_TAG, INVALID_URL,
-    MESSAGE_REQUIRED, NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOT_SHALLOW, NOTHING_STAGED,
-    NOTHING_TRACKED, REMOTE_TAKEN, ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE, UNCOMMITTED_AFTER,
-    UNCOMMITTED_BEFORE, UNMERGED, UNRESOLVED, Undone,
+    BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, FETCH_ALL_EXCLUSIVE,
+    FULL_HEAD_REQUIRED, GitOutput, IN_PROGRESS, INVALID_BRANCH, INVALID_ID, INVALID_MERGE_NAME,
+    INVALID_REFSPEC, INVALID_REMOTE, INVALID_TAG, INVALID_URL, MERGE_CONFLICTS, MESSAGE_REQUIRED,
+    NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOT_SHALLOW, NOTHING_IN_PROGRESS, NOTHING_STAGED,
+    NOTHING_TRACKED, OTHER_IN_PROGRESS, REMOTE_TAKEN, ROOT_COMMIT, STALE_HEAD, STASH_CHANGED,
+    STASH_EXCLUSIVE, UNCOMMITTED_AFTER, UNCOMMITTED_BEFORE, UNMERGED, UNRESOLVED, Undone,
 };
 use caudra_files::scm::repo::{
     BaseState, BranchState, BranchStates, Commit, Divergence, GraphPage, HistoryCommit,
-    HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, SEPARATE_REPOSITORY, Stash, Upstream,
+    HistoryPage, LineStats, Operation, Ref, RefKind, RefTarget, Refs, SEPARATE_REPOSITORY, Stash,
+    Upstream,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::origin_spool::{OriginSpool, SpoolEvent};
@@ -45,7 +47,6 @@ use tokio_tungstenite::tungstenite::{Error as SocketError, Message, client::Into
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use url::form_urlencoded;
 
-use super::ErrorReply;
 use super::caudra::{Kind, Mount, MountsReply};
 use super::files::{DIRECTORY_CONTENTS, HashReply, TreeEntry, TreeReply, WEAK_PREFIX, hash};
 use super::git::{
@@ -56,7 +57,7 @@ use super::git::{
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
-use super::NOT_FOUND;
+use super::{ErrorReply, MERGE_CONFLICTS_REASON, NOT_FOUND};
 use crate::SERVE_LIMITS;
 use crate::compression::COMPRESSIBLE_ROUTE;
 use crate::media::{self, PLAYBACK_CACHE};
@@ -69,9 +70,11 @@ use crate::test_server::{RawReply, Reply, TestServer, gunzip, projects_of, self_
 
 mod board;
 mod caudra;
+mod compare;
 mod conflict;
 mod hunk;
 mod intel;
+mod merge;
 mod overview;
 mod upload;
 
@@ -180,6 +183,8 @@ const MANY_LISTED: usize = 40;
 /// Bytes of a file well past that kibibyte.
 const LARGE_FILE_BYTES: usize = 4096;
 const STYLED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect style=\"stroke:blue\" width=\"4\" height=\"4\"/></svg>";
+const MERGE_OPERATION: &str = "merge";
+const PICK_OPERATION: &str = "cherry_pick";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -393,12 +398,27 @@ fn git(root: &Path, args: &[&str]) -> String {
 #[test_case("git/refs"; "refs")]
 #[test_case("git/stashes"; "stashes")]
 #[test_case("git/commit?id=abcd"; "commit_detail")]
+#[test_case("git/compare?base=main"; "compare")]
+#[test_case("git/mergeability?base=abcd&head=abcd"; "mergeability")]
+#[test_case("git/compare/conflict?base=abcd&head=abcd&path=hello.txt"; "compare_conflict")]
 #[test_case("board"; "board")]
 fn endpoints_require_a_credential(suffix: &str) {
     let fixture = Fixture::new();
     let reply = fixture
         .server
         .send(Method::GET, &fixture.url(suffix), |request| request);
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+#[test_case("git/merge"; "merge")]
+#[test_case("git/abort"; "abort")]
+fn git_commands_require_a_credential(suffix: &str) {
+    let fixture = Fixture::new();
+    let reply = fixture
+        .server
+        .send(Method::POST, &fixture.url(suffix), |request| {
+            request.json(&json!({}))
+        });
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -1845,6 +1865,104 @@ fn branches_tags_detached_heads_and_picks(_: ()) {
     );
 }
 
+#[test_case((); "merge_and_abort")]
+fn merges_fast_forward_stop_on_conflicts_and_abort(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let initial = fixture.head();
+    git(root, &["switch", "-qc", FEATURE]);
+    let feature = fixture.commit_file(CHANGED, SECOND);
+    git(root, &["switch", "-q", MAIN]);
+    let merging = |expected_head: &str, strategy: &str| json!({"revision": feature, "name": FEATURE, "expected_branch": MAIN, "expected_head": expected_head, "strategy": strategy});
+
+    fixture.refused(
+        "git/merge",
+        merging(&initial[..SHORT_ID], "fast_forward_only"),
+        StatusCode::BAD_REQUEST,
+        FULL_HEAD_REQUIRED,
+    );
+    fixture.refused(
+        "git/merge",
+        json!({"revision": feature, "expected_branch": FEATURE, "expected_head": initial}),
+        StatusCode::CONFLICT,
+        STALE_HEAD,
+    );
+    fixture.ok("git/merge", merging(&initial, "fast_forward_only"));
+    assert_eq!(fixture.head(), feature);
+    git(root, &["reset", "-q", "--hard", &initial]);
+    let main = fixture.commit_file(THEIRS, AMENDED);
+    fixture.refused(
+        "git/merge",
+        merging(&initial, "merge"),
+        StatusCode::CONFLICT,
+        STALE_HEAD,
+    );
+
+    let reply = fixture.post("git/merge", merging(&main, "no_fast_forward"));
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply.body).unwrap(),
+        json!({"error": MERGE_CONFLICTS, "reason": MERGE_CONFLICTS_REASON})
+    );
+    let status = fixture.json("git/status");
+    assert_eq!(status["operation"], "merge");
+    assert_eq!(status["conflicts"][0]["path"], FILE);
+    fixture.refused(
+        "git/merge",
+        merging(&main, "merge"),
+        StatusCode::CONFLICT,
+        IN_PROGRESS,
+    );
+
+    fixture.refused(
+        "git/abort",
+        json!({"expected": "rebase"}),
+        StatusCode::CONFLICT,
+        OTHER_IN_PROGRESS,
+    );
+    assert_eq!(fixture.json("git/status")["operation"], "merge");
+    fixture.ok("git/abort", json!({"expected": "merge"}));
+    assert_eq!(fixture.json("git/status")["operation"], Value::Null);
+    assert_eq!(fixture.head(), main);
+    assert_eq!(fixture.read_file(), THEIRS);
+    fixture.refused(
+        "git/abort",
+        json!({"expected": "merge"}),
+        StatusCode::CONFLICT,
+        NOTHING_IN_PROGRESS,
+    );
+}
+
+#[test_case((); "conflicting_pick")]
+fn an_abort_names_the_operation_status_reports(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    git(root, &["switch", "-qc", FEATURE]);
+    let picked = fixture.commit_file(CHANGED, SECOND);
+    git(root, &["switch", "-q", MAIN]);
+    let main = fixture.commit_file(THEIRS, AMENDED);
+
+    let pick = fixture.post("git/cherry-pick", json!({"id": picked}));
+
+    assert_eq!(
+        pick.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        pick.body
+    );
+    assert_eq!(fixture.json("git/status")["operation"], PICK_OPERATION);
+    fixture.refused(
+        "git/abort",
+        json!({"expected": MERGE_OPERATION}),
+        StatusCode::CONFLICT,
+        OTHER_IN_PROGRESS,
+    );
+    fixture.ok("git/abort", json!({"expected": PICK_OPERATION}));
+    assert_eq!(fixture.json("git/status")["operation"], Value::Null);
+    assert_eq!(fixture.head(), main);
+    assert_eq!(fixture.read_file(), THEIRS);
+}
+
 #[test_case((); "delete_refs")]
 fn branches_and_tags_delete_unless_checked_out_or_unmerged(_: ()) {
     let fixture = Fixture::new();
@@ -1939,6 +2057,8 @@ fn stash_pushes_lists_applies_pops_and_drops(_: ()) {
 #[test_case("git/tag", json!({"name": "v1", "id": "HEAD"}), INVALID_ID; "tag_symbolic_id")]
 #[test_case("git/checkout-detached", json!({"id": "abc"}), INVALID_ID; "short_id")]
 #[test_case("git/cherry-pick", json!({"id": "-n"}), INVALID_ID; "id_option")]
+#[test_case("git/merge", json!({"revision": "-n", "expected_branch": "main", "expected_head": "abcd"}), INVALID_ID; "merge_option")]
+#[test_case("git/merge", json!({"revision": "abcd", "expected_branch": "main", "expected_head": "abcd", "name": "a\nb"}), INVALID_MERGE_NAME; "merge_name_control")]
 #[test_case("git/stash", json!({"staged_only": true, "include_untracked": true}), STASH_EXCLUSIVE; "stash_exclusive")]
 #[test_case("git/fetch", json!({"refspec": "+refs/pull/1/head:refs/heads/main"}), INVALID_REFSPEC; "forced_refspec")]
 #[test_case("git/fetch", json!({"refspec": "refs/pull/1/head:refs/tags/v1"}), INVALID_REFSPEC; "refspec_into_a_tag")]
@@ -2998,7 +3118,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "caudra": MountsReply { mounts: vec![Mount { kind: Kind::Plans, id: format!("caudra.plans.{UNKNOWN_ID}"), root: "/state/projects/repo/plans".to_owned() }] },
         "hash": HashReply { hash: hash(ORIGINAL.as_bytes()) },
         "quick": vec![FILE.to_owned()],
-        "status": StatusReply { branch: Some(MAIN.to_owned()), remote: Some(RemoteRef { host: HOSTED_HOST.to_owned(), path: HOSTED_PATH.to_owned() }), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned(), repository: false }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned(), repository: false }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), repository: false }], unstaged: vec![], untracked: vec![], truncated: false },
+        "status": StatusReply { branch: Some(MAIN.to_owned()), remote: Some(RemoteRef { host: HOSTED_HOST.to_owned(), path: HOSTED_PATH.to_owned() }), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned(), repository: false }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned(), repository: false }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), repository: false }], unstaged: vec![], untracked: vec![], truncated: false, operation: Some(Operation::Merge) },
         "graph": GraphReply { page: GraphPage {
             history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }], boundary: true, remote_only: true }], next: Some(1), head: Some(commit.id.clone()), shallow: true },
             layout: GraphLayout { rows: vec![
@@ -3020,13 +3140,14 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "binaryDiff": DiffReply { path: IMAGE.to_owned(), from: None, old: String::new(), new: String::new(), binary: true, structure: None, sides: Some(BinarySides { old: Some(BinarySide { size: PNG.len() as u64, kind: PNG_TYPE, hash: hash(PNG) }), new: None, first_difference: None }) },
         "command": GitOutput { stdout: "committed".to_owned(), stderr: String::new(), truncated: false },
         "undo": Undone { output: GitOutput { stdout: String::new(), stderr: String::new(), truncated: false }, commit, pushed: true },
-        "error": ErrorReply { error: HOOK_MESSAGE.to_owned() },
+        "error": ErrorReply { error: HOOK_MESSAGE.to_owned(), reason: None },
+        "mergeConflicts": ErrorReply { error: MERGE_CONFLICTS.to_owned(), reason: Some(MERGE_CONFLICTS_REASON) },
         "events": [
             Output::Ready,
             Output::Hit { id: 1, path: FILE.to_owned(), line: 1, text: ORIGINAL.to_owned(), start: 6, end: 15 },
             Output::Done { id: 1, truncated: false, cancelled: false },
             Output::Changes { sequence: 1, paths: vec![FILE.to_owned()], structural: false, git: true, resync: false },
-            Output::Git { status: StatusReply { branch: Some(MAIN.to_owned()), remote: None, conflicts: vec![], staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned(), repository: false }], untracked: vec![], truncated: false } },
+            Output::Git { status: StatusReply { branch: Some(MAIN.to_owned()), remote: None, conflicts: vec![], staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned(), repository: false }], untracked: vec![], truncated: false, operation: None } },
             Output::Error { error: HOOK_MESSAGE.to_owned() },
         ]
     });

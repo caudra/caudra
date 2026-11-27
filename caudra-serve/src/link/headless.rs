@@ -340,6 +340,7 @@ impl LinkedProcess {
             frame_prefix: format!("{FRAMES_PREFIX}{}", node_id(&identity)),
             policy: Some(policy.clone()),
             diffs: Arc::default(),
+            merges: Arc::default(),
         }));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),

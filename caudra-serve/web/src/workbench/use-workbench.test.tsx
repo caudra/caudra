@@ -8,7 +8,7 @@ import type { GitStatus, WorkbenchEvent } from "@/workbench/schema"
 import { useWorkbench, WATCH_COALESCE, type Workbench } from "./use-workbench"
 
 const KEY = "self:w1"
-const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false }
+const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false, operation: null }
 const STATUS_READ = "git/status"
 const DRAFT_PATH = "a.ts"
 const SAVED = "saved\n"

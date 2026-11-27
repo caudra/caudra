@@ -455,6 +455,7 @@ impl TestNode {
                 frame_prefix: prefix,
                 policy: None,
                 diffs: Arc::default(),
+                merges: Arc::default(),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (

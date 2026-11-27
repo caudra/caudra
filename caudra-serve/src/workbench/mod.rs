@@ -1,11 +1,13 @@
 mod board;
 mod caudra;
+mod compare;
 mod conflict;
 mod diffs;
 mod download;
 mod files;
 mod git;
 pub(crate) mod intel;
+mod merges;
 mod overview;
 mod replace;
 mod streams;
@@ -44,6 +46,7 @@ pub(crate) use caudra::CaudraDirs;
 pub(crate) use diffs::Diffs;
 pub(crate) use files::{BINARY_HEADER, HASH_HEADER};
 pub(crate) use git::RemoteRef;
+pub(crate) use merges::Merges;
 #[cfg(test)]
 pub(crate) use streams::PROTOCOL;
 
@@ -63,16 +66,23 @@ const BUSY: &str = "This worktree is busy or being removed; retry after the oper
 const STOPPING: &str = "The server is stopping";
 const NOT_FOUND: &str = "No file or folder is at this path";
 const BODY_LIMIT: usize = MAX_FILE_BYTES as usize * 2;
+/// The reason a merge refused with 409 gives when it stopped on conflicts.
+const MERGE_CONFLICTS_REASON: &str = "conflicts";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ApiError {
     status: StatusCode,
     message: String,
+    reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
 struct ErrorReply {
     error: String,
+    /// What kind of refusal it is, for a client that acts on it rather than
+    /// only showing the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 impl ApiError {
@@ -80,6 +90,7 @@ impl ApiError {
         Self {
             status,
             message: message.to_string(),
+            reason: None,
         }
     }
 
@@ -94,6 +105,7 @@ impl IntoResponse for ApiError {
             self.status,
             Json(ErrorReply {
                 error: self.message,
+                reason: self.reason,
             }),
         )
             .into_response()
@@ -146,8 +158,11 @@ impl From<ProjectError> for ApiError {
 impl From<ScmError> for ApiError {
     fn from(error: ScmError) -> Self {
         let status = match error {
-            ScmError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) => StatusCode::NOT_FOUND,
+            ScmError::TooLarge | ScmError::TooLargeToCompare => StatusCode::PAYLOAD_TOO_LARGE,
+            ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) | ScmError::NoSuchPath(_) => {
+                StatusCode::NOT_FOUND
+            }
+            ScmError::InvalidRevision(_) | ScmError::NotAFolder(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         };
         Self::new(status, error)
@@ -164,6 +179,10 @@ impl From<OpsError> for ApiError {
         };
         match error {
             OpsError::Scm(error) => error.into(),
+            OpsError::MergeConflicts => Self {
+                reason: Some(MERGE_CONFLICTS_REASON),
+                ..Self::new(status, error)
+            },
             error => Self::new(status, error),
         }
     }
@@ -324,6 +343,15 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/diff", get(git::diff))
         .route("/worktrees/{id}/git/diff/preview", post(git::preview))
         .route("/worktrees/{id}/git/range", get(git::range))
+        .route("/worktrees/{id}/git/compare", get(compare::compare))
+        .route(
+            "/worktrees/{id}/git/compare/conflict",
+            get(compare::conflict_preview),
+        )
+        .route(
+            "/worktrees/{id}/git/mergeability",
+            get(compare::mergeability),
+        )
         .route("/worktrees/{id}/git/conflict", get(conflict::conflict))
         .route("/worktrees/{id}/git/commit", get(git::commit_detail))
         .route(TEMPLATES_PATH, get(git::templates))
@@ -369,6 +397,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         )
         .route("/worktrees/{id}/git/tag", post(git::tag))
         .route("/worktrees/{id}/git/cherry-pick", post(git::cherry_pick))
+        .route("/worktrees/{id}/git/merge", post(git::merge))
+        .route("/worktrees/{id}/git/abort", post(git::abort))
         .route("/worktrees/{id}/git/stash", post(git::stash))
         .route("/worktrees/{id}/git/stash/apply", post(git::stash_apply))
         .route("/worktrees/{id}/git/stash/pop", post(git::stash_pop))

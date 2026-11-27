@@ -10,6 +10,7 @@ import { issueConnections } from "@/integrations/connection"
 import { publishConnections } from "#web/integrations/repositories/model"
 import { PublishForm, type Destination } from "#web/integrations/repositories/publish"
 import { useIntegrations } from "#web/integrations/use-integrations"
+import { useCompareBranches } from "../compare-selection"
 import { WorkbenchDialog, type ActionDialog } from "../dialogs"
 import type { HostedWorkbench } from "../editors"
 import { dirty } from "@/workbench/model"
@@ -23,6 +24,7 @@ import { CHANGES_VIEW, useFileView } from "./file-view"
 import { WorktreeActivity } from "./graph/session-marks"
 import { commitBlocker, commitLabel, primaryCommit, syncState, type CommitMode } from "./model"
 import { Action, GitOutputPanel, Section } from "./parts"
+import { abortLabel, OperationBar } from "./operation-bar"
 import { MoreMenu, SyncButton, type MenuCommand } from "./toolbar"
 import { joined, remoteActions, type GitRunner } from "./use-git"
 
@@ -38,6 +40,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   const { worktree, workbench, client } = hosted
   const status = workbench.status
   const openInTab = useOpenInTab()
+  const compareBranches = useCompareBranches()
   const [message, setMessage] = useState("")
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const [picking, setPicking] = useState(false)
@@ -46,6 +49,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   const actions = remoteActions(client, git.run, sync)
   const branch = refs?.current ?? status?.branch ?? null
   const primary = primaryCommit(status)
+  const operation = status?.operation ?? null
   const blocker = (mode: CommitMode) => commitBlocker(status, message, git.running, mode)
   const mutate = (label: string, operation: Operation, paths: string[]) => git.run(label, async () => {
     for (let offset = 0; offset < paths.length; offset += MAX_PATHS) await client[operation](paths.slice(offset, offset + MAX_PATHS))
@@ -89,7 +93,8 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   return <Section title="Changes" open={open} toggle={toggle} className={className} actions={<>
     <Action label={commitLabel(primary)} reason={blocker(primary)} onClick={() => { void commit(primary) }}><CheckIcon /></Action>
     <Action label="Refresh" disabled={!!git.running} onClick={() => { void git.run("Refresh", async () => { await workbench.refresh() }) }}><RefreshCwIcon /></Action>
-    <MoreMenu client={client} git={git} sync={sync} actions={actions} remotes={refs?.remote_names ?? []} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} openBoard={() => openInTab.board(worktreeRefOf(worktree))} services={services} />
+    <MoreMenu client={client} git={git} sync={sync} actions={actions} remotes={refs?.remote_names ?? []} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} openBoard={() => openInTab.board(worktreeRefOf(worktree))}
+      compareBranches={refs && (() => compareBranches(worktreeRefOf(worktree), refs))} services={services} />
   </>}>
     <ChangeList status={status} tree={tree} busy={!!git.running} worktree={worktreeRefOf(worktree)} discard={discard}
       stage={(group, paths) => { void mutate(group === "staged" ? "Unstage" : "Stage", group === "staged" ? "unstage" : "stage", paths) }} head={<>
@@ -102,6 +107,8 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
           {git.running && <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>}
           <SyncButton sync={sync} git={git} actions={actions} remotes={refs?.remote_names ?? []} confirm={setDialog} />
         </div>
+        {operation && <OperationBar operation={operation} busy={!!git.running} confirm={setDialog}
+          abort={() => git.run(abortLabel(operation), () => client.abort(operation))} />}
         <CommitBox message={message} setMessage={setMessage} branch={branch} primary={primary} blocker={blocker} commit={mode => { void commit(mode) }}
           undoBlocked={git.running ? `Wait for ${git.running} to finish` : null} undo={undo} />
         {status?.remote && <RepoPullRequests key={`${status.remote.host}/${status.remote.path}`} host={status.remote.host} repo={status.remote.path} branch={branch} creation={{ client, refs, git, worktree }} />}

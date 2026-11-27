@@ -1,10 +1,10 @@
 import { z } from "zod"
 import {
-  caudraMountsSchema, commandSchema, commitDetailSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
+  caudraMountsSchema, commandSchema, commitDetailSchema, compareSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  mergeabilitySchema, originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema, uploadCheckSchema,
-  type CommitOrigins, type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
-  type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type UploadCheck, type WorkbenchEvent,
+  type CommitOrigins, type CommitRequest, type CompareQuery, type DiffQuery, type MergePreviewQuery, type MergeRequest, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
+  type FileDiff, type GitOperation, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type UploadCheck, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { downloadTicketSchema } from "@/media/schema"
@@ -18,11 +18,19 @@ const UPLOAD_CHECK_LIMIT = 10_000
 /** The `read` reply header that says whether the file holds binary bytes. */
 export const BINARY_HEADER = "x-caudra-binary"
 
+/** The reason a merge refused with 409 gives when it stopped on conflicts. */
+export const MERGE_CONFLICTS = "conflicts"
+
 export class WorkbenchError extends Error {
   readonly status: number
   /** The refusal's JSON body, for a caller that needs more than its message. */
   readonly body: unknown
   constructor(status: number, message: string, body?: unknown) { super(message); this.status = status; this.body = body }
+  /** The refusal's reason, when its body names one. */
+  get reason(): string | undefined {
+    const parsed = errorSchema.safeParse(this.body)
+    return parsed.success ? parsed.data.reason : undefined
+  }
 }
 
 export type FileRead = { status: 304; hash: string } | {
@@ -122,6 +130,10 @@ export function workbenchClient(id: string, options: Options) {
       return detail.origin ? detail : { ...detail, origin: (await hubOrigins([detail.id]))[detail.id] ?? null }
     },
     range: (base: string, head: string) => get(rangeSchema, "git/range", { base, head }),
+    compare: ({ direct, files_only, ...query }: CompareQuery) => get(compareSchema, "git/compare", { ...query, direct: direct || undefined, files_only: files_only || undefined }),
+    /** How merging commit `head` into commit `base` goes, or `checking` while the server still works it out. */
+    mergeability: (base: string, head: string) => get(mergeabilitySchema, "git/mergeability", { base, head }),
+    compareConflict: (query: MergePreviewQuery) => get(conflictSchema, "git/compare/conflict", query),
     stashes: () => get(stashesSchema, "git/stashes"),
     async diff(query: DiffQuery, cached?: CachedDiff): Promise<CachedDiff> {
       const response = await request(path("git/diff", { ...query }), { headers: cached ? { "If-None-Match": cached.etag } : {} })
@@ -205,6 +217,10 @@ export function workbenchClient(id: string, options: Options) {
     checkoutDetached: (commitId: string) => command("checkout-detached", { id: commitId }),
     tag: (request: TagRequest) => command("tag", request),
     cherryPick: (commitId: string) => command("cherry-pick", { id: commitId }),
+    /** Refused with 409 and reason {@link MERGE_CONFLICTS} when the merge stopped on conflicts it left to resolve. */
+    merge: (request: MergeRequest) => command("merge", request),
+    /** Aborts `expected`, the merge, cherry-pick, revert or rebase that stopped partway; refused with 409 when another is under way. */
+    abort: (expected: GitOperation) => command("abort", { expected }),
     stash: (request: StashRequest = {}) => command("stash", request),
     stashApply: (entry: StashEntry) => command("stash/apply", entry),
     stashPop: (entry: StashEntry) => command("stash/pop", entry),

@@ -145,12 +145,13 @@ enum Operation {
 
 /// One stage of a conflicted path.
 #[derive(Clone, Copy)]
-struct StageEntry {
-    id: ObjectId,
-    mode: Mode,
+pub(super) struct StageEntry {
+    pub id: ObjectId,
+    pub mode: Mode,
 }
 
-type Stages = [Option<StageEntry>; 3];
+/// Base, current and incoming, in that order.
+pub(super) type Stages = [Option<StageEntry>; 3];
 
 impl Repo {
     /// What each stage of a conflicted path holds, or `None` when the path is
@@ -161,31 +162,10 @@ impl Repo {
         if stages.iter().all(Option::is_none) {
             return Ok(None);
         }
-        let mut texts: [Option<String>; 3] = Default::default();
-        for (text, stage) in texts.iter_mut().zip(stages) {
-            if let Some(stage) = stage {
-                *text = stage_text(&repo, stage)?;
-            }
-        }
-        let not_text = stages
-            .iter()
-            .zip(&texts)
-            .any(|(stage, text)| stage.is_some() && text.is_none());
-        let kind = match stages {
-            [_, None, _] => ConflictKind::DeletedByUs,
-            [_, _, None] => ConflictKind::DeletedByThem,
-            _ if not_text => ConflictKind::Binary,
-            [None, ..] => ConflictKind::AddedByBoth,
-            _ => ConflictKind::Text,
-        };
-        let [base, current, incoming] = texts;
         Ok(Some(ConflictSides {
-            kind,
-            base,
-            current,
-            incoming,
             stages: stage_ids(&stages),
             labels: labels(&repo),
+            ..sides(&repo, &stages)?
         }))
     }
 
@@ -305,6 +285,37 @@ fn stages(repo: &Repository, relative: &str) -> Result<Stages, ScmError> {
                 mode: entry.mode,
             })
     }))
+}
+
+/// What `stages` hold as text and how they conflict, with no stage ids and
+/// no labels.
+pub(super) fn sides(repo: &Repository, stages: &Stages) -> Result<ConflictSides, ScmError> {
+    let mut texts: [Option<String>; 3] = Default::default();
+    for (text, stage) in texts.iter_mut().zip(stages) {
+        if let Some(stage) = stage {
+            *text = stage_text(repo, *stage)?;
+        }
+    }
+    let not_text = stages
+        .iter()
+        .zip(&texts)
+        .any(|(stage, text)| stage.is_some() && text.is_none());
+    let kind = match stages {
+        [_, None, _] => ConflictKind::DeletedByUs,
+        [_, _, None] => ConflictKind::DeletedByThem,
+        _ if not_text => ConflictKind::Binary,
+        [None, ..] => ConflictKind::AddedByBoth,
+        _ => ConflictKind::Text,
+    };
+    let [base, current, incoming] = texts;
+    Ok(ConflictSides {
+        kind,
+        base,
+        current,
+        incoming,
+        stages: ConflictStages::default(),
+        labels: ConflictLabels::default(),
+    })
 }
 
 fn stage_ids(stages: &Stages) -> ConflictStages {
@@ -457,7 +468,7 @@ fn commit_label(repo: &Repository, id: ObjectId) -> String {
         .unwrap_or_else(|| short(id))
 }
 
-fn short(id: ObjectId) -> String {
+pub(super) fn short(id: ObjectId) -> String {
     id.to_hex_with_len(ID_LENGTH).to_string()
 }
 

@@ -49,7 +49,7 @@ use crate::terminal::{
     TERMINALS_PATH, Terminals,
 };
 use crate::websocket;
-use crate::workbench::{self, Diffs};
+use crate::workbench::{self, Diffs, Merges};
 use crate::{browser, media};
 
 /// The node `caudra serve` holds in its own process.
@@ -402,6 +402,7 @@ pub(crate) struct NodeState {
     /// What a hub across a link may use besides sessions, `None` for all.
     pub policy: Option<LiveNodePolicy>,
     pub diffs: Arc<Diffs>,
+    pub merges: Arc<Merges>,
 }
 
 impl NodeState {

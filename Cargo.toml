@@ -282,6 +282,7 @@ gix = { version = "0.90", default-features = false, features = [
     "index",
     "revision",
     "blob-diff",
+    "merge",
     "max-performance",
 ] }
 globset = "0.4"

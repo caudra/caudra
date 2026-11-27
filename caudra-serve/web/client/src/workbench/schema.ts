@@ -27,6 +27,8 @@ export const statusSchema = z.strictObject({
   unstaged: z.array(statusEntry),
   untracked: z.array(statusEntry),
   truncated: z.boolean(),
+  /** The merge, cherry-pick, revert or rebase that stopped partway, absent on older nodes. */
+  operation: z.enum(["merge", "cherry_pick", "revert", "rebase"]).nullable().default(null),
 })
 const commitFields = {
   id: z.string(), summary: z.string(), body: z.string().nullable(),
@@ -85,6 +87,21 @@ const changedFiles = {
 }
 export const commitDetailSchema = z.strictObject({ ...commitFields, refs: z.array(refSchema), ...changedFiles, web_url: z.string().nullable(), boundary: z.boolean(), origin: originSchema.nullable().default(null) })
 export const rangeSchema = z.strictObject(changedFiles)
+const resolvedSide = z.strictObject({ id: z.string(), name: z.string(), kind: z.enum(["head", "branch", "remote", "tag", "commit"]) })
+/** A side that is null is the working tree. `old_id` names the commit the files read against. */
+export const compareSchema = z.strictObject({
+  base: resolvedSide.nullable(), head: resolvedSide.nullable(), merge_base: z.string().nullable(), no_merge_base: z.boolean(), ahead: natural.nullable(), behind: natural.nullable(),
+  commits: z.array(commitSchema), commits_truncated: z.boolean(), old_id: z.string().nullable(), ...changedFiles,
+})
+const MERGE_CONFLICT_KINDS = ["content", "add_add", "modify_delete", "delete_modify", "rename", "binary", "type"] as const
+export const mergeabilitySchema = z.discriminatedUnion("state", [
+  z.strictObject({ state: z.enum(["up_to_date", "fast_forward", "unrelated", "clean", "checking"]) }),
+  z.strictObject({
+    state: z.literal("conflicts"),
+    files: z.array(z.strictObject({ path: z.string(), from: z.string().optional(), kind: z.enum(MERGE_CONFLICT_KINDS) })),
+    truncated: z.boolean(),
+  }),
+])
 export const stashesSchema = z.strictObject({
   stashes: z.array(z.strictObject({
     index: natural, id: z.string(), message: z.string(), branch: z.string().nullable(), committed: z.number().int(),
@@ -119,7 +136,8 @@ const commandFields = { stdout: z.string(), stderr: z.string(), truncated: z.boo
 export const commandSchema = z.strictObject(commandFields)
 export const undoCommitSchema = z.strictObject({ ...commandFields, commit: commitSchema, pushed: z.boolean() })
 export const ticketSchema = z.strictObject({ ticket: z.string().min(1) })
-export const errorSchema = z.strictObject({ error: z.string() })
+/** `reason` names a refusal a client acts on, such as a merge that stopped on `conflicts`. */
+export const errorSchema = z.strictObject({ error: z.string(), reason: z.string().optional() })
 /** Which of the paths an upload names hold a file it would replace, and which it can never write. */
 export const uploadCheckSchema = z.strictObject({
   existing: z.array(z.string()),
@@ -168,6 +186,7 @@ export type TreeEntry = Tree["entries"][number]
 export type CaudraKind = (typeof CAUDRA_KINDS)[number]
 export type CaudraMount = z.infer<typeof caudraMountsSchema>["mounts"][number]
 export type GitStatus = z.infer<typeof statusSchema>
+export type GitOperation = NonNullable<GitStatus["operation"]>
 export type GitEntry = GitStatus["staged"][number]
 export type FileDiff = z.infer<typeof diffSchema>
 export type BinarySides = z.infer<typeof binarySidesSchema>
@@ -179,6 +198,17 @@ export type CommitOrigin = z.infer<typeof originSchema>
 /** The session that made each commit a session made, by commit ID. */
 export type CommitOrigins = Record<string, CommitOrigin>
 export type RangeFiles = z.infer<typeof rangeSchema>
+export type Comparison = z.infer<typeof compareSchema>
+export type ResolvedSide = NonNullable<Comparison["base"]>
+export type Mergeability = z.infer<typeof mergeabilitySchema>
+/** How a merge records what it brings in: `merge` fast-forwards when it can, `squash` stages without committing. */
+export type MergeStrategy = "merge" | "no_fast_forward" | "fast_forward_only" | "squash"
+/** Merges commit `revision` into the checked-out branch, unless that is no longer `expected_branch` at the full commit id `expected_head`. */
+export type MergeRequest = { revision: string; name?: string; expected_branch: string; expected_head: string; strategy: MergeStrategy }
+/** Each side a revision spec, the working tree when absent, at a folder when its path is set. With `files_only`, leaves out the commits and how far the sides went apart. */
+export type CompareQuery = { base?: string; head?: string; base_path?: string; head_path?: string; direct?: boolean; files_only?: boolean }
+/** One file of merging commit `head` into commit `base`, its sides named by the labels. */
+export type MergePreviewQuery = { base: string; head: string; path: string; from?: string; base_label?: string; head_label?: string }
 export type Stash = z.infer<typeof stashesSchema>["stashes"][number]
 /** The tips a graph walks from, as the graph route takes them. */
 export const graphSourceSchema = z.discriminatedUnion("source", [
@@ -231,7 +261,7 @@ export type HunkRequest = {
   old_hash: string
   new_hash: string
 }
-export type DiffTarget = "working" | "staged" | "commit" | "range"
+export type DiffTarget = "working" | "staged" | "commit" | "range" | "compare"
 export type DiffQuery = {
   path: string
   /** Where a rename moved the file from, which is where its old side is read. */
@@ -240,4 +270,6 @@ export type DiffQuery = {
   | { target?: "working" | "staged" }
   | { target: "commit"; revision: string }
   | { target: "range"; base: string; revision: string }
+  /** Each side a commit id, the working tree when absent. */
+  | { target: "compare"; base?: string; revision?: string }
 )

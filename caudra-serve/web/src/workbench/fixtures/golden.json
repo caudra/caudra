@@ -52,7 +52,8 @@
     ],
     "unstaged": [],
     "untracked": [],
-    "truncated": false
+    "truncated": false,
+    "operation": "merge"
   },
   "graph": {
     "commits": [
@@ -369,6 +370,10 @@
   "error": {
     "error": "hook rejected this commit"
   },
+  "mergeConflicts": {
+    "error": "The merge stopped on conflicts; resolve them in Merge Changes, then commit",
+    "reason": "conflicts"
+  },
   "events": [
     {
       "type": "ready"
@@ -412,7 +417,8 @@
           }
         ],
         "untracked": [],
-        "truncated": false
+        "truncated": false,
+        "operation": null
       }
     },
     {
