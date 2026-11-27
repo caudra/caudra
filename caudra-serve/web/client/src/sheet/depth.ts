@@ -16,6 +16,12 @@
  * - Each operator character counts one level, so a run never counts less than its tree.
  * - A group counts its weight, a function's or a call's or plain parentheses', plus the largest of
  *   its arguments: the operators in one plus its largest group, at least a leaf.
+ * - IronCalc writes a formula back, and parses that text again, on every structural edit
+ *   (`new_empty.rs` `rename_sheet_by_index`, `reset_parsed_structures`). The writing drops
+ *   parentheses (`parser/stringify.rs:726-822`), so a run also counts the operators of every plain
+ *   group in it, and calls a name it read as no function in lowercase less `_xlpm.`, which can read
+ *   as a function next time (`parser/stringify.rs:918-919`, `parser/mod.rs:964-989`), so each such
+ *   reading is measured too.
  * - A formula that holds LAMBDA, or calls a defined name or a LET variable's LAMBDA, takes the sum
  *   of every weight in it plus each call's own bound instead: without recursion no text is
  *   evaluated twice on one path more often than it is called.
@@ -48,6 +54,9 @@ const SHEET_QUOTE = "'"
 const BRACKET_OPEN = "["
 const BRACKET_CLOSE = "]"
 const ARRAY_OPEN = "{"
+/** The most times a name a call spells is read again, as IronCalc writes it back and parses it,
+ * before it has to settle: `MAX_WRITE_BACKS` in depth.rs. */
+const MAX_WRITE_BACKS = 8
 const SEPARATORS = new Set([",", ";"])
 const OPENS = new Set(["(", ARRAY_OPEN])
 const CLOSES = new Set([")", "}"])
@@ -72,6 +81,8 @@ const BOOLEANS = new Set(["TRUE", "FALSE"])
 /** The prefixes IronCalc's parser takes off a function's name before it looks it up, each tried alone. */
 const FUNCTION_PREFIXES = ["_xlfn._xlws.", "_xlfn."]
 const VARIABLE_PREFIX = "_xlpm."
+/** What IronCalc's lexer reads a name holding as a reference rather than a name (lexer/mod.rs:345-352). */
+const REFERENCE_MARKS = ["$", "!"]
 const OPTIONAL_PREFIX = "_xlop."
 /** The one name IronCalc's parser reads as a LAMBDA it parses itself, with its parameters and body. */
 const LAMBDA_FILE_NAME = "_xlfn.LAMBDA"
@@ -91,7 +102,7 @@ const OPEN_SLOT = "a function in it takes something other than a written or name
 export const OWN_VALUE = "it uses a LET variable in that variable's own value"
 const NAME_CYCLE = `its defined names call one another in a cycle, or in a chain of more than ${MAX_NAME_CHAIN}`
 
-type Token = { kind: "op" | "close" | "sep" | "leaf" } | { kind: "ident"; name: string } | { kind: "open"; fn: string }
+type Token = { kind: "op" | "close" | "sep" | "leaf" } | { kind: "ident"; name: string } | { kind: "open"; fn: string; called: boolean }
 type Item = Token | Group
 interface Group {
   fn: string
@@ -119,6 +130,9 @@ export interface Estimate {
 
 class Unbounded extends Error {}
 
+/** How IronCalc compares defined names: in lowercase (model.rs:777-785). */
+const nameKey = (name: string) => name.toLowerCase()
+
 const trimAll = (text: string, prefix: string) => {
   let trimmed = text
   while (trimmed.startsWith(prefix)) trimmed = trimmed.slice(prefix.length)
@@ -133,23 +147,43 @@ const variableName = (raw: string) => trimAll(raw, VARIABLE_PREFIX)
  * parser/mod.rs:986), which is what the browser's engine reads after a save. */
 const callNames = (raw: string) => [variableName(raw), variableName(variableName(raw).toLowerCase())]
 
-/** The function `raw` names, as IronCalc's parser looks it up, or null for none this cares about.
- * A name its prefixes take off only in lowercase, as `_XLFN.LET`, names it once IronCalc wrote
- * the call back in lowercase (parser/stringify.rs:918-919). */
+/** The function `raw` names, as IronCalc's parser looks it up (parser/mod.rs:964-984,
+ * functions/mod.rs:568-576), or null for none this cares about. */
 function builtin(raw: string): string | null {
-  for (const spelled of [raw, raw.toLowerCase()])
-    for (const prefix of FUNCTION_PREFIXES) {
-      const name = trimAll(spelled, prefix).toUpperCase()
-      if (name === LAMBDA || name === LET || LAMBDA_SLOT.has(name)) return name
-    }
+  for (const prefix of FUNCTION_PREFIXES) {
+    const name = trimAll(raw, prefix).toUpperCase()
+    if (name === LAMBDA || name === LET || LAMBDA_SLOT.has(name)) return name
+  }
   return null
+}
+
+/** Whether IronCalc's parser reads a call spelled `raw` as a LAMBDA it parses itself. */
+const parsedLambda = (raw: string) => raw === LAMBDA_FILE_NAME || raw.toUpperCase() === LAMBDA
+
+/** How IronCalc reads a call spelled `raw` each time it writes the formula back and parses it
+ * again, first as typed, until the text settles: a function it knows is written by its own name,
+ * and a LAMBDA a file wrote as one as the LAMBDA it parses itself; any other name is written in
+ * lowercase less `_xlpm.` (parser/mod.rs:985-988, parser/stringify.rs:918-929). Past
+ * [`MAX_WRITE_BACKS`] the last reading stands. */
+function readings(raw: string): string[] {
+  const read = [raw]
+  for (let written = 0; written < MAX_WRITE_BACKS; written++) {
+    const spelled = read[read.length - 1]
+    if (parsedLambda(spelled)) break
+    const known = builtin(spelled)
+    const next = known ?? trimAll(spelled, VARIABLE_PREFIX).toLowerCase()
+    if (next === spelled) break
+    read.push(next)
+    if (known !== null && known !== LAMBDA) break
+  }
+  return read
 }
 
 function kindOf(group: Group): Kind {
   const { fn } = group
   if (group.root || fn === PARENTHESES) return "parentheses"
   if (fn === CALL_ON_GROUP) return "call-on-group"
-  if (fn === LAMBDA_FILE_NAME || fn.toUpperCase() === LAMBDA) return "lambda"
+  if (parsedLambda(fn)) return "lambda"
   switch (builtin(fn)) {
     case LAMBDA:
       return "file-lambda"
@@ -171,18 +205,21 @@ function parameterName(raw: string, kind: Kind): string {
   return name
 }
 
+/** Whether `chars`, a formula's characters, hold `token` from `at`. */
+const holds = (chars: readonly string[], token: string, at: number) => [...token].every((char, offset) => chars[at + offset] === char)
+
 /** Where the column reference IronCalc's lexer reads from `at` ends, or null where it fails
  * (lexer/structured_references.rs:52-91). */
-function columnEnd(text: string, at: number): number | null {
+function columnEnd(chars: readonly string[], at: number): number | null {
   let position = at
-  while (position < text.length && WHITESPACE.test(text[position])) position++
-  const bracketed = text[position] === BRACKET_OPEN
+  while (position < chars.length && WHITESPACE.test(chars[position])) position++
+  const bracketed = chars[position] === BRACKET_OPEN
   if (bracketed) position++
   const end = bracketed ? BRACKET_CLOSE : UNBRACKETED_COLUMN_END
-  while (position < text.length && text[position] !== end) {
+  while (position < chars.length && chars[position] !== end) {
     position++
-    if (text[position - 1] === COLUMN_ESCAPE) {
-      if (position === text.length) return null
+    if (chars[position - 1] === COLUMN_ESCAPE) {
+      if (position === chars.length) return null
       position++
     }
   }
@@ -191,39 +228,39 @@ function columnEnd(text: string, at: number): number | null {
 
 /** Where `token`, skipping whitespace from `at` as IronCalc's lexer does, ends, or null where the
  * text holds no such token there. */
-function tokenEnd(text: string, at: number, token: string): number | null {
+function tokenEnd(chars: readonly string[], at: number, token: string): number | null {
   let position = at
-  while (position < text.length && WHITESPACE.test(text[position])) position++
-  return text.startsWith(token, position) ? position + token.length : null
+  while (position < chars.length && WHITESPACE.test(chars[position])) position++
+  return holds(chars, token, position) ? position + token.length : null
 }
 
 /** Where the structured reference opened by the `[` at `at`, right after a table's name, ends as
  * IronCalc's lexer reads it (lexer/structured_references.rs:117-187), or null where it reads none. */
-function structuredEnd(text: string, at: number): number | null {
-  const specifier = (position: number) => TABLE_SPECIFIERS.find((name) => text.startsWith(name, position))
-  const next = text[at + 1]
-  if (text.startsWith(WHOLE_TABLE, at)) return at + WHOLE_TABLE.length
+function structuredEnd(chars: readonly string[], at: number): number | null {
+  const specifier = (position: number) => TABLE_SPECIFIERS.find((name) => holds(chars, name, position))
+  const next = chars[at + 1]
+  if (holds(chars, WHOLE_TABLE, at)) return at + WHOLE_TABLE.length
   if (next === SPECIFIER_START) {
     const found = specifier(at + 1)
     return found === undefined ? null : at + 1 + found.length
   }
-  if (next !== BRACKET_OPEN) return columnEnd(text, at)
+  if (next !== BRACKET_OPEN) return columnEnd(chars, at)
   let position = at + 2
-  if (text[position] === SPECIFIER_START) {
+  if (chars[position] === SPECIFIER_START) {
     const found = specifier(position)
     if (found === undefined) return null
     position += found.length
-    const comma = tokenEnd(text, position, SEPARATORS.values().next().value!)
+    const comma = tokenEnd(chars, position, SEPARATORS.values().next().value!)
     if (comma !== null) {
-      const opened = tokenEnd(text, comma, BRACKET_OPEN)
+      const opened = tokenEnd(chars, comma, BRACKET_OPEN)
       if (opened === null) return null
       position = opened
-    } else if (tokenEnd(text, position, BRACKET_CLOSE) !== null) return position
+    } else if (tokenEnd(chars, position, BRACKET_CLOSE) !== null) return position
   }
-  let end = columnEnd(text, position - 1)
+  let end = columnEnd(chars, position - 1)
   if (end === null) return null
-  if (text[end] === COLUMN_RANGE) end = columnEnd(text, end + 1)
-  return end === null ? null : tokenEnd(text, end, BRACKET_CLOSE)
+  if (chars[end] === COLUMN_RANGE) end = columnEnd(chars, end + 1)
+  return end === null ? null : tokenEnd(chars, end, BRACKET_CLOSE)
 }
 
 /** Whether `upper`, a name in capitals, is a cell IronCalc's lexer reads as a reference
@@ -240,16 +277,19 @@ function cellReference(upper: string): boolean {
  * (lexer/mod.rs:353-415): what it reads as a boolean or a cell is no table. */
 const tableName = (name: string) => TABLE_NAME.test(name) && !BOOLEANS.has(name.toUpperCase()) && !cellReference(name.toUpperCase())
 
+/** The tokens of `text`, read a code point at a time as IronCalc's lexer reads its characters
+ * (lexer/mod.rs:327-360), so a name may hold any letter. */
 function tokenize(text: string): Token[] {
+  const chars = [...text]
   const tokens: Token[] = []
-  let at = text.startsWith(FORMULA_START) ? 1 : 0
+  let at = chars[0] === FORMULA_START ? 1 : 0
   const skipQuoted = (quote: string) => {
     at++
-    while (at < text.length && !(text[at] === quote && text[at + 1] !== quote)) at += text[at] === quote ? 2 : 1
+    while (at < chars.length && !(chars[at] === quote && chars[at + 1] !== quote)) at += chars[at] === quote ? 2 : 1
     at++
   }
-  while (at < text.length) {
-    const char = text[at]
+  while (at < chars.length) {
+    const char = chars[at]
     if (char === STRING_QUOTE || char === SHEET_QUOTE) {
       skipQuoted(char)
       tokens.push({ kind: "leaf" })
@@ -258,7 +298,7 @@ function tokenize(text: string): Token[] {
       const called = char !== ARRAY_OPEN && previous?.kind === "ident"
       if (called) tokens.pop()
       const fn = called ? previous.name : char !== ARRAY_OPEN && previous?.kind === "close" ? CALL_ON_GROUP : PARENTHESES
-      tokens.push({ kind: "open", fn })
+      tokens.push({ kind: "open", fn, called })
       at++
     } else if (CLOSES.has(char)) {
       tokens.push({ kind: "close" })
@@ -271,9 +311,9 @@ function tokenize(text: string): Token[] {
       at++
     } else if (IDENTIFIER_START.test(char)) {
       const start = at
-      while (at < text.length && IDENTIFIER.test(text[at])) at++
-      const name = text.slice(start, at)
-      const table = text[at] === BRACKET_OPEN && tableName(name) ? structuredEnd(text, at) : null
+      while (at < chars.length && IDENTIFIER.test(chars[at])) at++
+      const name = chars.slice(start, at).join("")
+      const table = chars[at] === BRACKET_OPEN && tableName(name) ? structuredEnd(chars, at) : null
       if (table === null) tokens.push({ kind: "ident", name })
       else {
         tokens.push(table === at + WHOLE_TABLE.length ? { kind: "ident", name } : { kind: "leaf" })
@@ -308,6 +348,9 @@ function parse(tokens: Token[]): { root: Group; nesting: number } {
 }
 
 const isGroup = (item: Item): item is Group => "args" in item
+/** Whether IronCalc's parser reads the name `raw` as a variable or a defined name, rather than a
+ * reference or a boolean (lexer/mod.rs:345-415, parser/mod.rs:1005-1017). */
+const namedValue = (raw: string) => !REFERENCE_MARKS.some((mark) => raw.includes(mark)) && !BOOLEANS.has(raw.toUpperCase()) && !cellReference(raw.toUpperCase())
 const weight = (group: Group) => (group.fn === PARENTHESES ? PARENTHESES_WEIGHT : CALL_WEIGHT)
 const loneName = (arg: Item[]) => {
   const [only] = arg
@@ -331,6 +374,43 @@ function deepest(group: Group): number {
         previous = value
       } else if (item.kind === "op") operators += OPERATOR_WEIGHT
     }
+    best = Math.max(best, operators + Math.max(child, LEAF_WEIGHT))
+  }
+  return best
+}
+
+/** The operators of `arg` with those of each plain group in it, at any depth, and its deepest
+ * other group, as IronCalc parses `arg` once it wrote it back without those parentheses. */
+function run(arg: Item[]): { operators: number; child: number } {
+  let operators = 0
+  let child = 0
+  let previous = 0
+  for (const item of arg) {
+    if (!isGroup(item)) {
+      if (item.kind === "op") operators += OPERATOR_WEIGHT
+      continue
+    }
+    if (item.fn === PARENTHESES) {
+      let inside = 0
+      for (const inner of item.args.map(run)) {
+        operators += inner.operators
+        child = Math.max(child, inner.child)
+        inside = Math.max(inside, inner.operators + Math.max(inner.child, LEAF_WEIGHT))
+      }
+      previous = PARENTHESES_WEIGHT + inside
+      continue
+    }
+    previous = weight(item) + flattened(item) + (item.fn === CALL_ON_GROUP ? previous : 0)
+    child = Math.max(child, previous)
+  }
+  return { operators, child }
+}
+
+/** [`deepest`], once IronCalc wrote the formula back without its plain parentheses. */
+function flattened(group: Group): number {
+  let best = 0
+  for (const arg of group.args) {
+    const { operators, child } = run(arg)
     best = Math.max(best, operators + Math.max(child, LEAF_WEIGHT))
   }
   return best
@@ -392,6 +472,7 @@ function walk(group: Group, scope: Scope, named: Named): number {
     const inner = new Map(scope)
     for (let index = 0; index < last; index += 2) {
       const declared = loneName(group.args[index])
+      if (declared === null) visit(group.args[index], inner)
       const name = declared === null ? null : variableName(declared)
       const value = group.args[index + 1] ?? []
       const before = added
@@ -406,7 +487,7 @@ function walk(group: Group, scope: Scope, named: Named): number {
     if (kind === "slot") {
       const slot = group.args[last]
       const name = loneName(slot)
-      if (name !== null) added += call(variableName(name), scope, OPEN_SLOT) ?? 0
+      if (name !== null && namedValue(name)) added += call(variableName(name), scope, OPEN_SLOT) ?? reach(name)
       else if (!isLambda(slot)) throw new Unbounded(OPEN_SLOT)
     }
     for (const arg of group.args) visit(arg, scope)
@@ -419,13 +500,13 @@ function walk(group: Group, scope: Scope, named: Named): number {
  * the deepest of its formulas. */
 export function estimate(text: string, names: Iterable<readonly [string, string]> = []): Estimate {
   const formulas = new Map<string, string[]>()
-  for (const [name, formula] of names) formulas.set(name.toUpperCase(), [...(formulas.get(name.toUpperCase()) ?? []), formula])
+  for (const [name, formula] of names) formulas.set(nameKey(name), [...(formulas.get(nameKey(name)) ?? []), formula])
   const measured = new Map<string, { bound: number; chain: number }>()
   const visiting = new Set<string>()
   /** The longest chain of names each formula being measured reached, innermost last. */
   const chains: number[] = []
   const named = (name: string): number | null => {
-    const key = name.toUpperCase()
+    const key = nameKey(name)
     const held = formulas.get(key)
     if (held === undefined) return null
     if (visiting.has(key) || visiting.size > MAX_NAME_CHAIN) return Infinity
@@ -448,17 +529,35 @@ export function estimate(text: string, names: Iterable<readonly [string, string]
     if (found.unbounded === null && chain > MAX_NAME_CHAIN) return { depth: Infinity, unbounded: NAME_CYCLE, chain }
     return { ...found, chain }
   }
-  const measure = (formula: string): Estimate => {
-    const { root, nesting } = parse(tokenize(formula))
+  const measureTokens = (tokens: Token[]): Estimate => {
+    const { root, nesting } = parse(tokens)
     if (nesting > MAX_NESTING) return { depth: Infinity, unbounded: NESTED_PAST }
     try {
       const added = walk(root, new Map(), named)
       const summed = holdsLambda(root) || added > 0
-      return { depth: summed ? Math.max(deepest(root), total(root) + added) : deepest(root), unbounded: null }
+      const plain = Math.max(deepest(root), flattened(root))
+      return { depth: summed ? Math.max(plain, total(root) + added) : plain, unbounded: null }
     } catch (error) {
       if (!(error instanceof Unbounded)) throw error
       return { depth: Infinity, unbounded: error.message }
     }
+  }
+  /** The deepest of `formula` as typed and as each time IronCalc writes it back reads its calls. */
+  const measure = (formula: string): Estimate => {
+    const tokens = tokenize(formula)
+    const spellings = tokens.map((token) => (token.kind === "open" && token.called ? readings(token.fn) : null))
+    const forms = Math.max(1, ...spellings.map((read) => read?.length ?? 1))
+    let deepestFound: Estimate = { depth: 0, unbounded: null }
+    for (let form = 0; form < forms; form++) {
+      const written = tokens.map((token, index) => {
+        const read = spellings[index]
+        return read === null || token.kind !== "open" ? token : { ...token, fn: read[Math.min(form, read.length - 1)] }
+      })
+      const found = measureTokens(written)
+      if (found.unbounded !== null) return found
+      if (found.depth > deepestFound.depth) deepestFound = found
+    }
+    return deepestFound
   }
   const { depth, unbounded } = run(text)
   return { depth, unbounded }

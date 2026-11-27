@@ -30,17 +30,27 @@ const COLUMN: i32 = 4;
 const GENERATED: &str = include_str!("../../../../testdata/formula-depth-generated.json");
 const GENERATED_PATH: &str = "testdata/formula-depth-generated.json";
 const GENERATED_SEED: u64 = 0x005E_ED0F_DE97;
-const GENERATED_COUNT: usize = 300;
+const GENERATED_COUNT: usize = 600;
 const LONGEST_GENERATED_SUM: u64 = 220;
-const LETS: [&str; 5] = ["LET", "let", "_xlfn.LET", "_xlfn._xlws.LET", "_XLFN.Let"];
-const LAMBDAS: [&str; 5] = [
+const LETS: [&str; 7] = [
+    "LET",
+    "let",
+    "_xlfn.LET",
+    "_xlfn._xlws.LET",
+    "_XLFN.Let",
+    "_xlpm.LET",
+    "_XLPM.let",
+];
+const LAMBDAS: [&str; 6] = [
     "LAMBDA",
     "Lambda",
     "_xlfn.LAMBDA",
     "_xlfn._xlws.LAMBDA",
     "_xlfn.lambda",
+    "_xlpm.Lambda",
 ];
-const VARIABLES: [&str; 7] = [
+const VARIABLES: [&str; 8] = [
+    "\u{1D453}",
     "f",
     "F",
     "_xlpm.f",
@@ -61,9 +71,13 @@ const PARAMETERS: [&str; 7] = [
 ];
 const PARAMETER_USES: [&str; 4] = ["k", "K", "_xlpm.k", "_xlop.k"];
 const SPACES: [&str; 3] = ["", " ", "\n"];
-/// Bodies of the generated LAMBDA, where `{n}` uses its parameter, `{f}` the LET variable, and
-/// `{sum}` adds ones.
-const BODIES: [&str; 9] = [
+/// Bodies of the generated LAMBDA, where `{n}` uses its parameter, `{f}` the LET variable,
+/// `{sum}` adds ones, and `{groups}` adds parenthesized sums IronCalc writes back without their
+/// parentheses.
+const BODIES: [&str; 12] = [
+    "{n}{groups}",
+    "MAP({n},A2)",
+    "_xlpm.MAP({n},{f})",
     "IF({n}=0,0,1+{f}({n}-1))",
     "{n}{sum}",
     "MAP({n},{f})",
@@ -74,11 +88,22 @@ const BODIES: [&str; 9] = [
     "{n}({n})",
     "Q[{n}]{sum}",
 ];
-const CALLS: [&str; 4] = ["{f}(1)", "{f}({f}(1))", "{f} (2)", "MAP(A1:A3,{f})"];
+const CALLS: [&str; 6] = [
+    "{f}(1)",
+    "{f}({f}(1))",
+    "{f} (2)",
+    "MAP(A1:A3,{f})",
+    "{f}(1){groups}",
+    "_xlpm.MAP(A1:A3,{f})",
+];
 const PARAMETER_MARK: &str = "{n}";
 const VARIABLE_MARK: &str = "{f}";
 const SUM_MARK: &str = "{sum}";
 const ONE_MORE: &str = "+1";
+const GROUPS_MARK: &str = "{groups}";
+const GROUP: &str = "+((((1+1)+1)+1)+1)";
+/// How many terms of a generated sum one [`GROUP`] stands for.
+const TERMS_PER_GROUP: usize = 2;
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const SPLITMIX_MIXES: [(u32, u64); 2] = [(30, 0xBF58_476D_1CE4_E5B9), (27, 0x94D0_49BB_1331_11EB)];
 const SPLITMIX_LAST_SHIFT: u32 = 31;
@@ -124,17 +149,31 @@ fn typed<'a>(
     text: &str,
     names: impl IntoIterator<Item = (&'a String, &'a String)>,
 ) -> Model<'static> {
+    typed_with_local(text, names, [])
+}
+
+/// [`typed`], with `local` defined for the sheet [`DATA`] alone.
+fn typed_with_local<'a>(
+    text: &str,
+    names: impl IntoIterator<Item = (&'a String, &'a String)>,
+    local: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Model<'static> {
     let mut model = Model::new_empty("depth", "en", "UTC", "en").unwrap();
     model.rename_sheet_by_index(0, SHEETS[0]).unwrap();
     for sheet in &SHEETS[1..] {
         model.add_sheet(sheet).unwrap();
     }
     let mut workbook = model.workbook.clone();
-    for (name, formula) in names {
+    let local_id = workbook.worksheets[DATA as usize].sheet_id;
+    let scoped = names
+        .into_iter()
+        .map(|named| (named, None))
+        .chain(local.into_iter().map(|named| (named, Some(local_id))));
+    for ((name, formula), sheet_id) in scoped {
         workbook.defined_names.push(DefinedName {
             name: name.clone(),
             formula: formula.trim_start_matches(FORMULA_START).to_owned(),
-            sheet_id: None,
+            sheet_id,
         });
     }
     let mut model = Model::from_workbook(workbook, "en").unwrap();
@@ -148,18 +187,10 @@ fn depth_of(text: &str, names: &BTreeMap<String, String>) -> Depth {
     of_cell(&typed(text, names), DATA, ROW, COLUMN)
 }
 
-/// The depth of `vector`, its local names defined for the sheet it is typed in.
+/// The depth of `vector` as typed, and as IronCalc writes it back and parses it again, its local
+/// names defined for the sheet it is typed in.
 fn vector_depth(vector: &Vector) -> Value {
-    let mut workbook = typed(&vector.text, &vector.names).workbook;
-    let sheet_id = workbook.worksheets[DATA as usize].sheet_id;
-    workbook
-        .defined_names
-        .extend(vector.local.iter().map(|(name, formula)| DefinedName {
-            name: name.clone(),
-            formula: formula.trim_start_matches(FORMULA_START).to_owned(),
-            sheet_id: Some(sheet_id),
-        }));
-    let model = Model::from_workbook(workbook, "en").unwrap();
+    let model = typed_with_local(&vector.text, &vector.names, &vector.local);
     let formula = model.workbook.worksheets[DATA as usize]
         .cell(ROW, COLUMN)
         .and_then(|cell| cell.get_formula())
@@ -199,7 +230,8 @@ fn check_vectors(mut vectors: Vec<Vector>, stored: &str, path: &str) {
 }
 
 /// A LET binding a LAMBDA and calling it, spelled each time with other prefixes, case, spaces,
-/// brackets and bodies, from [`GENERATED_SEED`].
+/// brackets, names past the Basic Multilingual Plane, parentheses IronCalc drops when it writes
+/// the formula back, and bodies, from [`GENERATED_SEED`].
 fn generated() -> Vec<Vector> {
     let mut seeded = Seeded(GENERATED_SEED);
     (0..GENERATED_COUNT)
@@ -212,10 +244,12 @@ fn generated() -> Vec<Vector> {
                 .pick(&BODIES)
                 .replace(PARAMETER_MARK, parameter_use)
                 .replace(VARIABLE_MARK, used)
-                .replace(SUM_MARK, &ONE_MORE.repeat(terms));
+                .replace(SUM_MARK, &ONE_MORE.repeat(terms))
+                .replace(GROUPS_MARK, &GROUP.repeat(terms / TERMS_PER_GROUP));
             let call = seeded
                 .pick(&CALLS)
-                .replace(VARIABLE_MARK, seeded.pick(&VARIABLES));
+                .replace(VARIABLE_MARK, seeded.pick(&VARIABLES))
+                .replace(GROUPS_MARK, &GROUP.repeat(terms / TERMS_PER_GROUP));
             let [a, b, c, d] = [(); 4].map(|()| seeded.pick(&SPACES));
             let text = format!(
                 "={}({a}{variable}{b},{c}{}({a}{}{b},{c}{body}{d}){d},{a}{call}{b})",

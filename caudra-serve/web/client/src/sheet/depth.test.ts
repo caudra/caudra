@@ -51,6 +51,8 @@ describe("estimate", () => {
     ["MAKEARRAY calling its own variable", "=LET(f,LAMBDA(r,c,IF(r=0,0,1+MAKEARRAY(r-1,1,f))),f(100,1))"],
     ["a call of a parenthesized parameter", "=LET(f,LAMBDA(h,n,IF(n=0,0,1+(h)(h,n-1))),f(f,5))"],
     ["parentheses nested past Excel's limit", `=${"(".repeat(MAX_NESTING + 1)}1${")".repeat(MAX_NESTING + 1)}`],
+    ["a call IronCalc reads as LET once it wrote the formula back", "=_xlpm.LET(f,LAMBDA(n,IF(n=0,0,1+f(n-1))),f(200))"],
+    ["MAP calling a reference", "=MAP(A1,A2)"],
   ])("finds no bound for %s", (_name, text) => {
     expect(estimate(text).depth).toBe(Infinity)
   })
@@ -75,6 +77,14 @@ describe("estimate", () => {
     ["a sum a term short of the bound, which a leaf's weight of two takes to it", sum(BROWSER_FORMULA_DEPTH - 1)],
   ])("lets %s in", (_name, text) => {
     expect(tooDeep(text)).toBeNull()
+  })
+
+  test("refuses a sum that IronCalc writes back past the bound without its parentheses", () => {
+    expect(tooDeep(`=1${"+((((1+1)+1)+1)+1)".repeat(BROWSER_FORMULA_DEPTH / 4)}`)).not.toBeNull()
+  })
+
+  test("reads a name past the Basic Multilingual Plane as one name", () => {
+    expect(estimate("=\u{1D453}(1)").depth).toBeGreaterThanOrEqual(estimate("=f(1)").depth)
   })
 
   test("refuses a sum one term past the bound", () => {
