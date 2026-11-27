@@ -1,6 +1,7 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { ArchiveIcon, ArchiveRestoreIcon, ClipboardCopyIcon, Trash2Icon, XIcon } from "lucide-react"
 
+import { CHANGES_LOST, DONT_SAVE, SAVE } from "#web/center/close-tabs"
 import { Markdown } from "#web/chat/markdown"
 import { RowMenu } from "#web/components/surfaces/list-card"
 import { Button } from "#web/components/ui/button"
@@ -8,7 +9,6 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
-import { Textarea } from "#web/components/ui/textarea"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { copy } from "#web/lib/clipboard"
 import { errorMessage } from "@/lib/error-message"
@@ -16,18 +16,30 @@ import type { Worktree } from "@/projects/api"
 import type { workbenchClient } from "@/workbench/client"
 import { staleCard, type Board, type BoardApi, type BoardCard } from "@/board/api"
 import { CardLinks, useCardCommits } from "./card-links"
+import { collapseCursors, DescriptionEditor } from "./description-editor"
 import { LabelInput } from "./label-input"
 import { LabelChip } from "./lane"
 import { cardMarkdown, COPIED_CARD, COPY_SOURCE } from "./markdown"
 import { labelSuggestions, withLabel } from "./model"
 
+export const SAVE_CHANGES = "Save changes to this card?"
+
 type Draft = { title: string; description: string; labels: string[]; lane: string }
 /** What a conflict holds back until the user picks a version: saving the
  * draft, or archiving or restoring the card. */
 type Pending = { kind: "save" } | { kind: "archive"; archived: boolean }
+/** What runs once the card closes, given the board a save answered, if it saved. */
+type Leave = (saved: Board | null) => void
 
 function draftOf(card: BoardCard): Draft {
   return { title: card.title, description: card.description, labels: card.labels, lane: card.lane }
+}
+
+/** Whether saving `draft`, with `label` still being typed, would change `card`. */
+function unsaved(draft: Draft, label: string, card: BoardCard): boolean {
+  const labels = withLabel(draft.labels, label)
+  return draft.title !== card.title || draft.description !== card.description || draft.lane !== card.lane
+    || labels.length !== card.labels.length || labels.some((item, index) => item !== card.labels[index])
 }
 
 type CardDialogProps = {
@@ -45,20 +57,34 @@ type CardDialogProps = {
 
 /** Edits a card. A change refused because the card changed meanwhile keeps
  * the draft and shows the newer card, to take theirs or make the change
- * again over it. Links apply at once, apart from the draft. */
+ * again over it. Links apply at once, apart from the draft. Leaving the card
+ * with unsaved changes, by closing it or opening something from it, asks
+ * first whether to save them, and so does leaving the page. */
 export function CardDialog({ card, board, api, client, tree, apply, remove, start, close }: CardDialogProps) {
   const [base, setBase] = useState(card)
   const [draft, setDraft] = useState(() => draftOf(card))
   const [conflict, setConflict] = useState<{ newer: BoardCard; pending: Pending } | null>(null)
+  const [leaving, setLeaving] = useState<{ then: Leave } | null>(null)
   const [label, setLabel] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const returnFocus = useFocusReturn(true)
   const commits = useCardCommits(api, card.id, board.clock, tree)
   const archived = base.archivedAt !== null
+  const dirty = unsaved(draft, label, base)
+  useEffect(() => {
+    if (!dirty) return
+    const ask = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ""
+    }
+    window.addEventListener("beforeunload", ask)
+    return () => window.removeEventListener("beforeunload", ask)
+  }, [dirty])
   const edit = (fields: Partial<Draft>) => setDraft(current => ({ ...current, ...fields }))
-  /** Makes `pending` against `against`, the card as last read. */
-  const run = (pending: Pending, against: BoardCard, mine: Draft = draft) => {
+  /** Makes `pending` against `against`, the card as last read, and on
+   * success closes the card and runs `after`. */
+  const run = (pending: Pending, against: BoardCard, mine: Draft = draft, after?: Leave) => {
     if (busy) return
     setBusy(true)
     setError(null)
@@ -68,7 +94,7 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
         title: mine.title, description: mine.description, labels: withLabel(mine.labels, label),
         lane: mine.lane === against.lane ? undefined : mine.lane,
       })
-    change.then(board => { apply(board); close() }, (failure: unknown) => {
+    change.then(board => { apply(board); close(); after?.(board) }, (failure: unknown) => {
       const newer = staleCard(failure)
       if (newer) setConflict({ newer, pending })
       else setError(errorMessage(failure))
@@ -84,12 +110,23 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
     setConflict(null)
     run(pending, newer, mine)
   }
+  /** Closes the card and runs `then`, asking first while changes are unsaved. */
+  const leave = (then: Leave = () => undefined) => {
+    if (busy) return
+    if (dirty) return setLeaving({ then })
+    close()
+    then(null)
+  }
+  const discard = (then: Leave) => { setLeaving(null); close(); then(null) }
+  const saveAndLeave = (then: Leave) => { setLeaving(null); run({ kind: "save" }, base, draft, then) }
   const addLabel = (added: string) => { edit({ labels: withLabel(draft.labels, added) }); setLabel("") }
   const copyCard = () => copy(cardMarkdown({ ...card, ...draft }, board.lanes, commits ?? []), COPIED_CARD, true, COPY_SOURCE)
 
-  return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
+  return <Dialog open onOpenChange={open => { if (!open) leave() }}>
     <DialogContent className="sm:max-w-xl" onCloseAutoFocus={returnFocus}
-      onEscapeKeyDown={event => { if (event.target instanceof Element && event.target.getAttribute("aria-expanded") === "true") event.preventDefault() }}>
+      onEscapeKeyDown={event => {
+        if (collapseCursors(event.target) || (event.target instanceof Element && event.target.getAttribute("aria-expanded") === "true")) event.preventDefault()
+      }}>
       <DialogForm onSubmit={event => { event.preventDefault(); run({ kind: "save" }, base) }}>
         <DialogHeader>
           <div className="flex items-center gap-1">
@@ -136,22 +173,35 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
               <TabsTrigger value="edit">Edit</TabsTrigger>
               <TabsTrigger value="preview">Preview</TabsTrigger>
             </TabsList>
-            <TabsContent value="edit">
-              <Textarea aria-label="Description" placeholder="Describe the work in Markdown" value={draft.description} disabled={busy} className="min-h-40 text-sm"
-                onChange={event => edit({ description: event.target.value })} />
+            <TabsContent value="edit" forceMount className="data-[state=inactive]:hidden">
+              <DescriptionEditor value={draft.description} disabled={busy} onChange={description => edit({ description })} />
             </TabsContent>
             <TabsContent value="preview" className="min-h-40 rounded-md border p-3" data-testid="card-preview">
               {draft.description.trim() ? <Markdown text={draft.description} density="document" /> : <p className="text-sm text-muted-foreground">Nothing to preview.</p>}
             </TabsContent>
           </Tabs>
-          <CardLinks card={card} commits={commits} api={api} client={client} tree={tree} apply={apply} start={() => start(card)} close={close} />
+          <CardLinks card={card} commits={commits} api={api} client={client} tree={tree} apply={apply} leave={leave}
+            start={() => leave(saved => start(saved?.cards.find(item => item.id === card.id) ?? card))} />
           {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
         </DialogBody>
         <DialogFooter className="gap-2">
-          <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" disabled={busy} onClick={close}>Cancel</Button>
-          <Button type="submit" className="min-h-11 sm:min-h-9" disabled={busy || !draft.title.trim()}>{busy ? "Saving…" : "Save"}</Button>
+          <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" disabled={busy} onClick={() => leave()}>Cancel</Button>
+          <Button type="submit" className="min-h-11 sm:min-h-9" disabled={busy || !draft.title.trim()}>{busy ? "Saving…" : SAVE}</Button>
         </DialogFooter>
       </DialogForm>
     </DialogContent>
+    {leaving && <Dialog open onOpenChange={open => { if (!open) setLeaving(null) }}>
+      <DialogContent showCloseButton={false}>
+        <DialogHeader>
+          <DialogTitle>{SAVE_CHANGES}</DialogTitle>
+          <DialogDescription>{CHANGES_LOST}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter className="gap-2">
+          <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" onClick={() => setLeaving(null)}>Cancel</Button>
+          <Button type="button" variant="destructive" className="min-h-11 sm:min-h-9" onClick={() => discard(leaving.then)}>{DONT_SAVE}</Button>
+          <Button type="button" autoFocus className="min-h-11 sm:min-h-9" disabled={!draft.title.trim()} onClick={() => saveAndLeave(leaving.then)}>{SAVE}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>}
   </Dialog>
 }

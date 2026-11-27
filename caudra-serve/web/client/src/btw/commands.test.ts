@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs"
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 
 import { BTW_FEATURE } from "@/acp/btw"
-import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
-import { btwCommands, btwLine, composerCommands, sidePrompt } from "@/btw/commands"
+import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_SUMMARIZE_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
+import { btwCommands, btwLine, composerCommands, sidePrompt, SUMMARIZE_COMMAND } from "@/btw/commands"
 
 const { availableCommands: listed }: { availableCommands: AvailableCommand[] } = JSON.parse(
   readFileSync(new URL("../../../src/chat/fixtures/acp/available-commands-custom.json", import.meta.url), "utf8")
@@ -32,6 +32,15 @@ test("only side commands and session custom commands are offered", () => {
   expect(commands[1].input?.hint).toBe("focus")
   expect(btwCommands([BTW_TASKS_FEATURE], listed)).toEqual([custom])
   expect(btwCommands([], []).map((cmd) => cmd.name)).toEqual(["new"])
+})
+
+test("/summarize is offered and parsed only where the session lists btw/summarize", () => {
+  const line = `/${SUMMARIZE_COMMAND.name}`
+  const summarizing = btwCommands([BTW_SUMMARIZE_FEATURE], [])
+  expect(summarizing.map((cmd) => cmd.name)).toEqual(["new", SUMMARIZE_COMMAND.name])
+  expect(btwLine(line, summarizing, [])).toEqual({ type: "summarize" })
+  expect(btwLine(`${line} the plan`, summarizing, [])).toEqual({ type: "ask", question: `${line} the plan` })
+  expect(btwLine(line, commands, listed)).toEqual({ type: "ask", question: line })
 })
 
 test.each([

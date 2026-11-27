@@ -12546,3 +12546,342 @@ mod code_intel_tool_tests {
         assert!(result.is_error);
     }
 }
+
+/// A learner or dreamer reads text anyone may have planted and nobody watches
+/// it, so its reads stay inside the session's read roots under every
+/// permission mode and rule.
+#[cfg(all(test, unix))]
+mod background_read_tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Arc;
+
+    use caudra_agent::agent::task_runner::TaskHostContext;
+    use caudra_agent::agent::tool_dispatch::{self, Emit};
+    use caudra_agent::cancel::{CancelMap, CancelToken};
+    use caudra_agent::learning::runner::{OUTSIDE_READ_ROOTS, learner_host};
+    use caudra_agent::learning::targets::canonical_root;
+    use caudra_agent::permissions::PermissionManager;
+    use caudra_agent::tools::{
+        FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME,
+        FileReadTracker, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME, ToolContext,
+        ToolRegistry, standalone_tool_ctx,
+    };
+    use caudra_agent::{AgentMode, EventSender, ToolDoneEvent, ToolFilter};
+    use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::WorkcellHost;
+    use super::tests::host_and_registry;
+
+    const CALL_ID: &str = "learn:1";
+    const PROJECT_DIR: &str = "project";
+    const OUTSIDE_DIR: &str = "outside";
+    const INSIDE_FILE: &str = "inside.md";
+    const INSIDE_TEXT: &str = "inside the project";
+    const SECRET_FILE: &str = "id_ed25519";
+    const SECRET: &str = "PLANTED_SECRET";
+    const LINKED_FILE: &str = "escape.md";
+    const LINKED_DIR: &str = "escape";
+    const DOT_DOT_SECRET: &str = "../outside/id_ed25519";
+    const DOT_DOT_DIR: &str = "../outside";
+    const ENV_FILE: &str = ".env";
+    const ENV_VALUE: &str = "token-from-dotenv";
+    const GIT: &str = "git";
+    const LINKED_CHECKOUT: &str = "linked";
+    const SUBDIR: &str = "notes";
+    const MAIN_ONLY_FILE: &str = "main-only.md";
+    const MAIN_ONLY_TEXT: &str = "only in the main checkout";
+    const NOTES_GLOB: &str = "*.md";
+
+    /// A project with a file of its own and a protected one, a secret beside
+    /// it, and links from inside the project to the secret and to the
+    /// directory holding it.
+    struct Background {
+        _root: TempDir,
+        _host: WorkcellHost,
+        registry: Arc<ToolRegistry>,
+        ctx: ToolContext,
+        outside: PathBuf,
+    }
+
+    impl Background {
+        fn new(permissions: PermissionsConfig) -> Self {
+            let root = TempDir::new().expect("tempdir");
+            let project = root.path().join(PROJECT_DIR);
+            let outside = root.path().join(OUTSIDE_DIR);
+            fs::create_dir_all(&project).expect("project");
+            fs::create_dir_all(&outside).expect("outside");
+            fs::write(project.join(INSIDE_FILE), INSIDE_TEXT).expect("inside file");
+            fs::write(project.join(ENV_FILE), format!("{SECRET}={ENV_VALUE}")).expect("env file");
+            fs::write(outside.join(SECRET_FILE), SECRET).expect("secret");
+            symlink(outside.join(SECRET_FILE), project.join(LINKED_FILE)).expect("file link");
+            symlink(&outside, project.join(LINKED_DIR)).expect("directory link");
+            let (host, registry, ctx) = learner_at(&project, permissions);
+            Self {
+                _root: root,
+                _host: host,
+                registry,
+                ctx,
+                outside,
+            }
+        }
+
+        fn dispatch(&self, tool: &str, input: Value) -> ToolDoneEvent {
+            dispatch(&self.registry, &self.ctx, tool, input)
+        }
+
+        fn secret(&self) -> String {
+            self.outside.join(SECRET_FILE).display().to_string()
+        }
+
+        fn outside_dir(&self) -> String {
+            self.outside.display().to_string()
+        }
+    }
+
+    /// The context a learner's launched agent dispatches in, for a session
+    /// working in `cwd`.
+    fn learner_at(
+        cwd: &Path,
+        permissions: PermissionsConfig,
+    ) -> (WorkcellHost, Arc<ToolRegistry>, ToolContext) {
+        let (host, registry) = host_and_registry(cwd);
+        let manager =
+            PermissionManager::new_nonpersistent(permissions, cwd.to_path_buf(), Arc::default());
+        let base = standalone_tool_ctx(
+            &AgentMode::Build,
+            &EventSender::new(flume::unbounded().0, 0),
+            CancelToken::none(),
+            Arc::new(manager),
+            Arc::new(FileReadTracker::new()),
+            None,
+            Arc::clone(&registry),
+        );
+        let (provider, model) = (Arc::clone(&base.provider), Arc::clone(&base.model));
+        let learner = learner_host(
+            TaskHostContext::from_tool_context(
+                &base,
+                Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
+                Arc::new(|| AgentMode::Build),
+                Arc::new(CancelMap::new()),
+            ),
+            &canonical_root(cwd),
+        );
+        let mut ctx = learner.chat_context(
+            CancelToken::none(),
+            EventSender::new(flume::unbounded().0, 0),
+            CALL_ID,
+        );
+        ctx.tool_filter =
+            ToolFilter::from_config(&ctx.config, &ctx.model, &[]).intersect(&learner.tool_ceiling);
+        (host, registry, ctx)
+    }
+
+    fn dispatch(
+        registry: &ToolRegistry,
+        ctx: &ToolContext,
+        tool: &str,
+        input: Value,
+    ) -> ToolDoneEvent {
+        smol::block_on(tool_dispatch::run(
+            registry,
+            None,
+            CALL_ID.to_owned(),
+            tool,
+            &input,
+            ctx,
+            Emit::Silent,
+        ))
+    }
+
+    fn asks() -> PermissionsConfig {
+        PermissionsConfig {
+            default: DefaultEffect::Prompt,
+            ..PermissionsConfig::default()
+        }
+    }
+
+    fn yolo() -> PermissionsConfig {
+        PermissionsConfig {
+            yolo: true,
+            ..PermissionsConfig::default()
+        }
+    }
+
+    fn allows_by_default() -> PermissionsConfig {
+        PermissionsConfig {
+            default: DefaultEffect::Allow,
+            ..PermissionsConfig::default()
+        }
+    }
+
+    fn saved_allow() -> PermissionsConfig {
+        PermissionsConfig {
+            rules: vec![PermissionRule {
+                tool: ToolKey::Wildcard,
+                scope: Some("*".into()),
+                effect: Effect::Allow,
+            }],
+            ..PermissionsConfig::default()
+        }
+    }
+
+    fn absolute(background: &Background) -> Value {
+        json!({ "filePath": background.secret() })
+    }
+
+    fn dot_dot(_: &Background) -> Value {
+        json!({ "filePath": DOT_DOT_SECRET })
+    }
+
+    fn linked(_: &Background) -> Value {
+        json!({ "filePath": LINKED_FILE })
+    }
+
+    #[test_case(asks, absolute ; "asks_an_absolute_path")]
+    #[test_case(asks, dot_dot ; "asks_a_dot_dot_escape")]
+    #[test_case(asks, linked ; "asks_a_link_out")]
+    #[test_case(yolo, absolute ; "yolo_an_absolute_path")]
+    #[test_case(yolo, dot_dot ; "yolo_a_dot_dot_escape")]
+    #[test_case(yolo, linked ; "yolo_a_link_out")]
+    #[test_case(allows_by_default, absolute ; "allowed_by_default_an_absolute_path")]
+    #[test_case(allows_by_default, dot_dot ; "allowed_by_default_a_dot_dot_escape")]
+    #[test_case(allows_by_default, linked ; "allowed_by_default_a_link_out")]
+    #[test_case(saved_allow, absolute ; "a_saved_allow_an_absolute_path")]
+    #[test_case(saved_allow, dot_dot ; "a_saved_allow_a_dot_dot_escape")]
+    #[test_case(saved_allow, linked ; "a_saved_allow_a_link_out")]
+    fn a_background_run_reads_nothing_outside_the_project_and_goes_on(
+        permissions: fn() -> PermissionsConfig,
+        input: fn(&Background) -> Value,
+    ) {
+        let background = Background::new(permissions());
+
+        let refused = background.dispatch(FILE_READ_TOOL_NAME, input(&background));
+        let inside = background.dispatch(FILE_READ_TOOL_NAME, json!({ "filePath": INSIDE_FILE }));
+
+        assert!(refused.is_error);
+        assert_eq!(refused.output.as_text(), OUTSIDE_READ_ROOTS);
+        assert!(!inside.is_error, "{}", inside.output.as_text());
+        assert!(inside.output.as_text().contains(INSIDE_TEXT));
+    }
+
+    #[test_case(FILE_GREP_TOOL_NAME, |b| json!({ "pattern": SECRET, "path": b.outside_dir() }) ; "grep_an_absolute_directory")]
+    #[test_case(FILE_GREP_TOOL_NAME, |_| json!({ "pattern": SECRET, "path": LINKED_DIR }) ; "grep_a_linked_directory")]
+    #[test_case(FILE_GLOB_TOOL_NAME, |_| json!({ "pattern": "*", "path": DOT_DOT_DIR }) ; "glob_a_dot_dot_escape")]
+    #[test_case(FILE_INDEX_TOOL_NAME, |b| json!({ "path": b.secret() }) ; "index_an_absolute_file")]
+    #[test_case(FILE_INDEX_TOOL_NAME, |_| json!({ "path": LINKED_FILE }) ; "index_a_linked_file")]
+    #[test_case(SOURCE_CODE_CONTEXT_TOOL_NAME, |_| json!({ "task": SECRET, "path": DOT_DOT_DIR }) ; "source_code_context_a_dot_dot_escape")]
+    #[test_case(SOURCE_CODE_REFS_TOOL_NAME, |_| json!({ "symbol": SECRET, "path": LINKED_DIR }) ; "source_code_refs_a_linked_directory")]
+    #[test_case(FILE_READ_TOOL_NAME, |_| json!({ "filePath": ENV_FILE }) ; "read_a_protected_file_inside")]
+    fn every_read_tool_stays_inside_under_yolo(tool: &str, input: fn(&Background) -> Value) {
+        let background = Background::new(yolo());
+
+        let refused = background.dispatch(tool, input(&background));
+
+        assert!(refused.is_error);
+        assert_eq!(refused.output.as_text(), OUTSIDE_READ_ROOTS);
+    }
+
+    #[test_case(FILE_READ_TOOL_NAME, json!({ "filePath": INSIDE_FILE }), INSIDE_TEXT ; "read")]
+    #[test_case(FILE_GLOB_TOOL_NAME, json!({ "pattern": NOTES_GLOB }), INSIDE_FILE ; "glob")]
+    #[test_case(FILE_GREP_TOOL_NAME, json!({ "pattern": INSIDE_TEXT }), INSIDE_FILE ; "grep")]
+    fn a_background_run_reads_a_folder_that_is_no_repository(
+        tool: &str,
+        input: Value,
+        found: &str,
+    ) {
+        let background = Background::new(asks());
+
+        let read = background.dispatch(tool, input);
+
+        let text = read.output.as_text();
+        assert!(!read.is_error, "{text}");
+        assert!(text.contains(found), "{text}");
+    }
+
+    #[test]
+    fn a_search_of_the_project_never_follows_a_link_out_or_opens_a_protected_file() {
+        let background = Background::new(yolo());
+
+        let searched = background.dispatch(
+            FILE_GREP_TOOL_NAME,
+            json!({ "pattern": SECRET, "path": "." }),
+        );
+
+        let text = searched.output.as_text();
+        assert!(!searched.is_error, "{text}");
+        assert!(!text.contains(SECRET_FILE), "{text}");
+        assert!(!text.contains(ENV_VALUE), "{text}");
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new(GIT)
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A main checkout with a file of its own that its linked worktree lacks,
+    /// and a subdirectory both have. Returns the linked worktree.
+    fn checkouts(root: &Path) -> PathBuf {
+        let main = root.join(PROJECT_DIR);
+        let linked = root.join(LINKED_CHECKOUT);
+        fs::create_dir_all(main.join(SUBDIR)).expect("main");
+        fs::write(main.join(SUBDIR).join(INSIDE_FILE), INSIDE_TEXT).expect("tracked file");
+        git(&main, &["init", "--quiet"]);
+        git(&main, &["add", SUBDIR]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=Caudra",
+                "-c",
+                "user.email=caudra@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--message",
+                INSIDE_FILE,
+            ],
+        );
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &linked.display().to_string(),
+            ],
+        );
+        fs::write(main.join(MAIN_ONLY_FILE), MAIN_ONLY_TEXT).expect("main only file");
+        linked
+    }
+
+    #[test_case(|linked| linked.to_path_buf() ; "a_linked_worktree")]
+    #[test_case(|linked| linked.join(SUBDIR) ; "a_subdirectory_of_a_linked_worktree")]
+    fn a_background_run_reads_the_main_checkout(session: fn(&Path) -> PathBuf) {
+        let temp = TempDir::new().expect("tempdir");
+        let linked = checkouts(&temp.path().canonicalize().expect("canonical tempdir"));
+        let (_host, registry, ctx) = learner_at(&session(&linked), allows_by_default());
+
+        let read = dispatch(
+            &registry,
+            &ctx,
+            FILE_READ_TOOL_NAME,
+            json!({ "filePath": MAIN_ONLY_FILE }),
+        );
+
+        assert!(!read.is_error, "{}", read.output.as_text());
+        assert!(read.output.as_text().contains(MAIN_ONLY_TEXT));
+    }
+}

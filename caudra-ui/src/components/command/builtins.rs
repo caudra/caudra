@@ -10,6 +10,7 @@ use super::words;
 pub(crate) const SEARCH_COMMAND: &str = "/search";
 pub(crate) const ASIDE_NEW: &str = "/new";
 pub(crate) const ASIDE_CATCHUP: &str = "/catchup";
+pub(crate) const ASIDE_SUMMARIZE: &str = "/summarize";
 const LEAF: Node = Node::args(&[]);
 
 pub struct BuiltinCommand {
@@ -470,6 +471,11 @@ pub(crate) const ASIDE_COMMANDS: &[BuiltinCommand] = &[
         "Ask for a summary of the conversation /btw reads",
         Node::args(&[Arg::text("focus", "What to narrow the summary to", None)]),
     ),
+    BuiltinCommand::new(
+        ASIDE_SUMMARIZE,
+        "Summarize this side conversation for the chat, plan, or form /btw opened from",
+        LEAF,
+    ),
 ];
 
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
@@ -706,6 +712,11 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/fast", "Toggle fast mode (models that sell a fast tier)", LEAF),
     BuiltinCommand::new("/exit", "Exit the application", LEAF),
     BuiltinCommand::new("/reload", "Reload plugins and config", LEAF),
+    BuiltinCommand::new(
+        "/restart",
+        "Start Caudra again on these sessions with the same flags, such as on a new build",
+        LEAF,
+    ),
     BuiltinCommand::new(
         "/workbench",
         "Open the file explorer, editor and source control view",

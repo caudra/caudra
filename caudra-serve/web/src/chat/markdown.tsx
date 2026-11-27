@@ -31,6 +31,7 @@ import { Streaming } from "@/chat/streaming"
 import { More } from "#web/chat/show-more"
 import { holdMarkdownSource, MARKDOWN_SOURCE } from "#web/chat/selection-markdown"
 import { rehypeSourceSpans, SOURCE_START, sourceAttributes } from "@/chat/source-spans"
+import { rehypeStreamReveal } from "@/chat/stream-reveal"
 import { rehypeTaskStates } from "#web/chat/task-states"
 import { cn } from "#web/lib/utils"
 import { useMediaCwd, useMediaTarget } from "#web/media/context"
@@ -228,12 +229,12 @@ const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false }: 
   const key = streaming || extraPlugins !== NO_PLUGINS ? null : blockKey(text, base, prefix, skipHtml)
   const parsed = useMemo(() => (key === null ? undefined : parsedBlocks.get(key)) ?? ReactMarkdown({
     remarkPlugins: REMARK_PLUGINS,
-    rehypePlugins: [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }]],
+    rehypePlugins: [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }], ...(streaming ? [rehypeStreamReveal] : [])],
     remarkRehypeOptions: { clobberPrefix: prefix },
     components: COMPONENTS,
     skipHtml,
     children: text,
-  }), [key, extraPlugins, base, prefix, skipHtml, text])
+  }), [key, extraPlugins, base, prefix, skipHtml, text, streaming])
   useEffect(() => { if (key !== null) rememberBlock(key, parsed) }, [key, parsed])
   return parsed
 })

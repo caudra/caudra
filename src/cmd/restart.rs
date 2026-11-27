@@ -1,19 +1,28 @@
-//! Starting the binary an update installed on the sessions this process ran,
+//! Starting Caudra again in place of this process: the binary an update
+//! installed, or the one this process started from, on the sessions it ran
 //! with the run-wide flags it was started with.
 
+use std::env;
 use std::ffi::OsString;
-use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::fmt::Display;
+use std::path::{self, Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
 
 use caudra_ui::SessionAddress;
 use clap::CommandFactory;
 use clap::parser::ValueSource;
+use wait_timeout::ChildExt;
 
 use crate::cli::Cli;
 
 const CONTINUE: &str = "--continue";
 const RESTART_FAILED: &str = "Could not start the updated Caudra";
 const RESUME_HINT: &str = "Run `caudra --continue` to reopen your sessions.";
+const RELAUNCH_FAILED: &str = "Could not start Caudra again";
+const VERSION_FLAG: &str = "--version";
+/// How long the binary a restart starts has to print its version.
+const CHECK_BUDGET: Duration = Duration::from_secs(5);
 const SERVE_RESTART_FAILED: &str = "Could not restart the Caudra server";
 const SERVE_HINT: &str = "Run `caudra serve` to start it again.";
 /// The binary this process runs from, even once replaced or removed on disk.
@@ -114,24 +123,84 @@ impl Restart {
         }
     }
 
-    /// `caudra serve` again from `binary` with `args`. On Linux, when that
-    /// binary does not start, this process's own binary, which a rebuild
-    /// may have replaced on disk but which the kernel still holds.
+    /// This Caudra again from `binary` on its sessions, with the forwarded
+    /// flags of `argv`, the arguments this process was started with.
+    pub(super) fn relaunching(
+        binary: &Path,
+        argv: impl IntoIterator<Item = OsString>,
+        attached: &[SessionAddress],
+    ) -> Result<Self, clap::Error> {
+        Ok(Self {
+            commands: falling_back(binary, &resumed_args(argv, attached)?),
+            failed: RELAUNCH_FAILED,
+            hint: RESUME_HINT,
+        })
+    }
+
+    /// `caudra serve` again from `binary` with `args`.
     pub(super) fn serving(binary: &Path, args: &[OsString]) -> Self {
-        let command = |program: &Path| {
-            let mut command = Command::new(program);
-            command.args(args);
-            command
-        };
-        let mut commands = vec![command(binary)];
-        if cfg!(target_os = "linux") {
-            commands.push(command(Path::new(OWN_BINARY)));
-        }
         Self {
-            commands,
+            commands: falling_back(binary, args),
             failed: SERVE_RESTART_FAILED,
             hint: SERVE_HINT,
         }
+    }
+}
+
+/// `binary` with `args`, then on Linux this process's own binary, which a
+/// rebuild may have replaced on disk but which the kernel still holds, for
+/// when `binary` does not start.
+fn falling_back(binary: &Path, args: &[OsString]) -> Vec<Command> {
+    let command = |program: &Path| {
+        let mut command = Command::new(program);
+        command.args(args);
+        command
+    };
+    let mut commands = vec![command(binary)];
+    if cfg!(target_os = "linux") {
+        commands.push(command(Path::new(OWN_BINARY)));
+    }
+    commands
+}
+
+/// The program this process was started as: absolute when it was started by
+/// a path, so a binary rebuilt or updated there runs, and the bare name when
+/// it was found on `PATH`, which the restart searches again. Read it before
+/// the process changes directory.
+pub(super) fn invoked_binary() -> Option<PathBuf> {
+    let invoked = PathBuf::from(env::args_os().next()?);
+    if invoked.components().count() > 1 {
+        path::absolute(&invoked).ok()
+    } else {
+        Some(invoked)
+    }
+}
+
+/// Whether `binary` prints its version within [`CHECK_BUDGET`], and if not,
+/// why Caudra does not restart on it.
+pub(super) fn binary_runs(binary: &Path) -> Result<(), String> {
+    let refused = |why: &dyn Display| {
+        format!(
+            "Not restarting: {} {VERSION_FLAG} failed ({why}).",
+            binary.display()
+        )
+    };
+    let mut child = Command::new(binary)
+        .arg(VERSION_FLAG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| refused(&error))?;
+    match child.wait_timeout(CHECK_BUDGET) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(refused(&status)),
+        Ok(None) => {
+            child.kill().ok();
+            child.wait().ok();
+            Err(refused(&format_args!("no answer within {CHECK_BUDGET:?}")))
+        }
+        Err(error) => Err(refused(&error)),
     }
 }
 
@@ -149,9 +218,21 @@ pub(super) fn restart_command(
     attached: &[SessionAddress],
 ) -> Result<Command, clap::Error> {
     let mut command = Command::new(binary);
-    command.args(forwarded_args(argv)?);
-    command.args(attached.iter().map(|address| format!("--attach={address}")));
+    command.args(resumed_args(argv, attached)?);
     Ok(command)
+}
+
+fn resumed_args(
+    argv: impl IntoIterator<Item = OsString>,
+    attached: &[SessionAddress],
+) -> Result<Vec<OsString>, clap::Error> {
+    let mut args = forwarded_args(argv)?;
+    args.extend(
+        attached
+            .iter()
+            .map(|address| format!("--attach={address}").into()),
+    );
+    Ok(args)
 }
 
 fn forwarded_args(argv: impl IntoIterator<Item = OsString>) -> Result<Vec<OsString>, clap::Error> {
@@ -212,17 +293,20 @@ pub fn restart(restart: Restart) -> ExitCode {
 mod tests {
     use std::collections::HashSet;
     use std::ffi::OsString;
+    use std::path::Path;
 
     use clap::CommandFactory;
     use clap::builder::ArgAction;
     use test_case::test_case;
 
-    use super::{CONTINUE, DROPPED, FORWARDED, forwarded_args};
+    use super::{CONTINUE, DROPPED, FORWARDED, binary_runs, forwarded_args};
     use crate::cli::Cli;
 
     const UNCLASSIFIED: &str = "every flag is either forwarded on restart or dropped";
     const NO_LONG: &str = "a forwarded flag needs a long name to be repeated";
     const UNSUPPORTED_ACTION: &str = "a forwarded flag is a switch or takes values";
+    const RUNS: &str = "true";
+    const MISSING: &str = "/nonexistent/caudra";
 
     fn args(argv: &[&str]) -> Vec<String> {
         forwarded_args(
@@ -272,5 +356,11 @@ mod tests {
     #[test_case(&["--dangerously-skip-permissions"], &[CONTINUE, "--yolo"]; "aliases_forward_by_their_name")]
     fn restart_keeps_run_wide_flags(argv: &[&str], expected: &[&str]) {
         assert_eq!(args(argv), expected);
+    }
+
+    #[test_case(RUNS, true ; "a_binary_that_runs")]
+    #[test_case(MISSING, false ; "a_missing_binary")]
+    fn only_a_binary_that_runs_is_restarted_on(binary: &str, runs: bool) {
+        assert_eq!(binary_runs(Path::new(binary)).is_ok(), runs);
     }
 }

@@ -1,0 +1,19 @@
+{
+  "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+  "question": "",
+  "newThread": false,
+  "clarify": {
+    "context": "About: 1/1 · Region\nWhich region?\n(single answer)\n- eu\n- us",
+    "questions": [
+      {
+        "labels": [
+          "eu",
+          "us"
+        ],
+        "multiple": false,
+        "typed": false
+      }
+    ]
+  },
+  "suggest": true
+}

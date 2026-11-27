@@ -66,6 +66,13 @@ pub(crate) const BTW_CLARIFY_FEATURE: &str = "btw/clarify";
 /// A side question may be the canned catch-up, with `catchUp`, and a session lists custom
 /// commands a side question runs as their text.
 const BTW_CATCH_UP_FEATURE: &str = "btw/catchUp";
+/// A side question may be the canned summary of its thread, with `summarize`, written for the
+/// main conversation or as revisions to the plan waiting for approval.
+const BTW_SUMMARIZE_FEATURE: &str = "btw/summarize";
+/// A side question may ask for a suggested answer to the waiting question form, with `suggest`
+/// beside a `clarify` that lists its questions, and its end carries the `suggestion`. Offered
+/// where `btw/clarify` is.
+const BTW_SUGGEST_FEATURE: &str = "btw/suggest";
 /// A client that announced `caudra/planChoice` has a prompt needing a Plan choice refused until
 /// it carries `_meta.caudra.planChoice`.
 pub(crate) const PLAN_CHOICE_FEATURE: &str = "prompt/planChoice";
@@ -172,6 +179,8 @@ fn session_features(
             BTW_NEW_THREAD_FEATURE,
             BTW_CLARIFY_FEATURE,
             BTW_CATCH_UP_FEATURE,
+            BTW_SUMMARIZE_FEATURE,
+            BTW_SUGGEST_FEATURE,
         ])
         .chain(client.task_queue.then_some(TASK_QUEUE_FEATURE))
         .chain(client.structured.then_some(REVERT_AT_FEATURE))
@@ -203,13 +212,17 @@ fn session_features(
                 "session/retryNow" => &[UnsupportedControl::RetryNow],
                 "session/compact" => &[UnsupportedControl::Compact],
                 "session/cancel" => &[UnsupportedControl::CancelAll],
-                BTW_CLARIFY_FEATURE if !state.asks_natively() => return false,
+                BTW_CLARIFY_FEATURE | BTW_SUGGEST_FEATURE if !state.asks_natively() => {
+                    return false;
+                }
                 "btw"
                 | "btw/shared"
                 | "btw/tasks"
                 | BTW_NEW_THREAD_FEATURE
                 | BTW_CLARIFY_FEATURE
-                | BTW_CATCH_UP_FEATURE => &[UnsupportedControl::AsideThreads],
+                | BTW_CATCH_UP_FEATURE
+                | BTW_SUMMARIZE_FEATURE
+                | BTW_SUGGEST_FEATURE => &[UnsupportedControl::AsideThreads],
                 PLAN_CHOICE_FEATURE => &[UnsupportedControl::PlanChoice],
                 IMPLEMENT_PLAN_FEATURE => &[UnsupportedControl::Queue],
                 "task/transcript"
@@ -696,8 +709,10 @@ mod tests {
             aside_threads || *capability != UnsupportedControl::AsideThreads
         });
 
-        session_features(test.session(), &capabilities, &ClientProfile::default())
-            .contains(&BTW_CLARIFY_FEATURE)
+        let features = session_features(test.session(), &capabilities, &ClientProfile::default());
+        let clarify = features.contains(&BTW_CLARIFY_FEATURE);
+        assert_eq!(features.contains(&BTW_SUGGEST_FEATURE), clarify);
+        clarify
     }
 
     #[test]
@@ -734,6 +749,8 @@ mod tests {
             BTW_NEW_THREAD_FEATURE,
             BTW_CLARIFY_FEATURE,
             BTW_CATCH_UP_FEATURE,
+            BTW_SUMMARIZE_FEATURE,
+            BTW_SUGGEST_FEATURE,
             "automation",
         ] {
             assert!(!features.contains(&feature), "{feature}");

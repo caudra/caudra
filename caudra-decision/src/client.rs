@@ -169,8 +169,10 @@ impl HttpDecisionClient {
                 })?;
             let status = response.status();
             if !status.is_success() {
+                let asked = server_delay(response.headers(), SystemTime::now());
                 let failure = DecisionError::Http {
                     status: status.as_u16(),
+                    retry_after: asked.flatten(),
                 };
                 if matches!(self.protocol, Protocol::Gemini) && status == StatusCode::BAD_REQUEST {
                     let refused = read_body(response, deadline)
@@ -185,15 +187,10 @@ impl HttpDecisionClient {
                 if retries == MAX_RETRIES || !is_retryable(status) {
                     return Err(failure);
                 }
-                let retry_at = retry_delay(
-                    response.headers(),
-                    retries,
-                    SystemTime::now(),
-                    fastrand::f64(),
-                )
-                .and_then(|delay| Instant::now().checked_add(delay))
-                .filter(|at| *at < deadline)
-                .ok_or(failure)?;
+                let retry_at = retry_delay(asked, retries, fastrand::f64())
+                    .and_then(|delay| Instant::now().checked_add(delay))
+                    .filter(|at| *at < deadline)
+                    .ok_or(failure)?;
                 drop(response);
                 Timer::at(retry_at).await;
                 retries += 1;
@@ -279,27 +276,36 @@ fn is_retryable(status: StatusCode) -> bool {
 
 /// Server retry headers win over backoff. One that cannot be read ends the
 /// retries rather than risk retrying sooner than the server asked.
-fn retry_delay(
-    headers: &HeaderMap,
-    retries: u32,
-    now: SystemTime,
-    jitter: f64,
-) -> Option<Duration> {
+fn retry_delay(asked: Option<Option<Duration>>, retries: u32, jitter: f64) -> Option<Duration> {
+    asked.unwrap_or_else(|| Some(backoff(retries, jitter)))
+}
+
+/// The wait the server's retry headers ask for: `None` without one, and
+/// `Some(None)` for one that cannot be read.
+fn server_delay(headers: &HeaderMap, now: SystemTime) -> Option<Option<Duration>> {
     if let Some(value) = headers.get(RETRY_AFTER_MS) {
-        let millis: f64 = value.to_str().ok()?.trim().parse().ok()?;
-        return Duration::try_from_secs_f64(millis / MILLIS_PER_SECOND).ok();
+        let millis = value
+            .to_str()
+            .ok()
+            .and_then(|value| value.trim().parse::<f64>().ok());
+        return Some(
+            millis.and_then(|millis| Duration::try_from_secs_f64(millis / MILLIS_PER_SECOND).ok()),
+        );
     }
-    let Some(value) = headers.get(header::RETRY_AFTER) else {
-        return Some(backoff(retries, jitter));
-    };
-    let value = value.to_str().ok()?.trim();
-    match value.parse() {
-        Ok(seconds) => Duration::try_from_secs_f64(seconds).ok(),
-        Err(_) => {
-            let retry_at = SystemTime::from(HTTP_DATE.parse_timestamp(value).ok()?);
-            Some(retry_at.duration_since(now).unwrap_or_default())
-        }
-    }
+    let value = headers.get(header::RETRY_AFTER)?;
+    Some(
+        value
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .and_then(|value| match value.parse() {
+                Ok(seconds) => Duration::try_from_secs_f64(seconds).ok(),
+                Err(_) => {
+                    let retry_at = SystemTime::from(HTTP_DATE.parse_timestamp(value).ok()?);
+                    Some(retry_at.duration_since(now).unwrap_or_default())
+                }
+            }),
+    )
 }
 
 fn backoff(retries: u32, jitter: f64) -> Duration {
@@ -353,7 +359,9 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{BACKOFF_INITIAL, BACKOFF_MAX, HttpDecisionClient, backoff, retry_delay};
+    use super::{
+        BACKOFF_INITIAL, BACKOFF_MAX, HttpDecisionClient, backoff, retry_delay, server_delay,
+    };
     use crate::engine::{
         Billed, CachedDecisionEngine, Deadlines, DecisionEngine, DecisionError, Meter,
     };
@@ -581,8 +589,8 @@ mod tests {
     }
 
     #[test_case(SAFETY_BLOCK, DecisionError::Refused; "safety_block")]
-    #[test_case(r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#, DecisionError::Http { status: STATUS_BAD_REQUEST }; "invalid_argument")]
-    #[test_case("not json", DecisionError::Http { status: STATUS_BAD_REQUEST }; "unreadable")]
+    #[test_case(r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#, DecisionError::Http { status: STATUS_BAD_REQUEST, retry_after: Some(Duration::ZERO) }; "invalid_argument")]
+    #[test_case("not json", DecisionError::Http { status: STATUS_BAD_REQUEST, retry_after: Some(Duration::ZERO) }; "unreadable")]
     fn gemini_bad_request_is_a_refusal_only_when_blocked(body: &str, expected: DecisionError) {
         let (result, requests) =
             gemini_decide(vec![http_response(STATUS_BAD_REQUEST, body, RETRY_NOW)]);
@@ -601,7 +609,8 @@ mod tests {
         assert_eq!(
             result,
             Err(DecisionError::Http {
-                status: STATUS_BAD_REQUEST
+                status: STATUS_BAD_REQUEST,
+                retry_after: None,
             })
         );
     }
@@ -651,7 +660,13 @@ mod tests {
                 .decide(&openai_fixture::request(), Instant::now() + TEST_TIMEOUT),
         );
         server.task.join().unwrap();
-        assert_eq!(result, Err(DecisionError::Http { status }));
+        assert_eq!(
+            result,
+            Err(DecisionError::Http {
+                status,
+                retry_after: Some(Duration::ZERO),
+            })
+        );
         assert_eq!(server.requests.lock().unwrap().len(), attempts);
     }
 
@@ -799,7 +814,13 @@ mod tests {
     #[test_case(422; "unprocessable")]
     fn client_errors_are_not_retried(status: u16) {
         let (result, attempts) = decide_with(vec![http_response(status, "", RETRY_NOW)]);
-        assert_eq!(result, Err(DecisionError::Http { status }));
+        assert_eq!(
+            result,
+            Err(DecisionError::Http {
+                status,
+                retry_after: Some(Duration::ZERO),
+            })
+        );
         assert_eq!(attempts, 1);
     }
 
@@ -810,20 +831,25 @@ mod tests {
         assert_eq!(
             result,
             Err(DecisionError::Http {
-                status: STATUS_UNAVAILABLE
+                status: STATUS_UNAVAILABLE,
+                retry_after: Some(Duration::ZERO),
             })
         );
         assert_eq!(attempts, 3);
     }
 
-    #[test_case("Retry-After: 3600\r\n"; "beyond_deadline")]
-    #[test_case("Retry-After: soon\r\n"; "unreadable_delay")]
-    fn retry_the_server_does_not_allow_returns_its_status(headers: &str) {
+    #[test_case("Retry-After: 3600\r\n", Some(Duration::from_secs(3600)); "beyond_deadline")]
+    #[test_case("Retry-After: soon\r\n", None; "unreadable_delay")]
+    fn retry_the_server_does_not_allow_returns_its_status_and_delay(
+        headers: &str,
+        retry_after: Option<Duration>,
+    ) {
         let (result, attempts) = decide_with(vec![http_response(STATUS_UNAVAILABLE, "", headers)]);
         assert_eq!(
             result,
             Err(DecisionError::Http {
-                status: STATUS_UNAVAILABLE
+                status: STATUS_UNAVAILABLE,
+                retry_after,
             })
         );
         assert_eq!(attempts, 1);
@@ -860,7 +886,7 @@ mod tests {
             );
         }
         let now = UNIX_EPOCH + Duration::from_secs(NOW_UNIX_SECS);
-        assert_eq!(retry_delay(&headers, 0, now, 0.0), expected);
+        assert_eq!(retry_delay(server_delay(&headers, now), 0, 0.0), expected);
     }
 
     #[test_case(0, 0.0, Duration::from_millis(500); "initial")]
@@ -890,7 +916,8 @@ mod tests {
         assert_eq!(
             result,
             Err(DecisionError::Http {
-                status: STATUS_REDIRECT
+                status: STATUS_REDIRECT,
+                retry_after: None,
             })
         );
         assert!(target.accept().is_err());
@@ -907,7 +934,8 @@ mod tests {
         assert_eq!(
             error,
             DecisionError::Http {
-                status: STATUS_UNAUTHORIZED
+                status: STATUS_UNAUTHORIZED,
+                retry_after: None,
             }
         );
         assert!(!format!("{error:?} {error}").contains(TEST_TOKEN));
@@ -1042,7 +1070,8 @@ mod tests {
         assert_eq!(
             result,
             Err(DecisionError::Http {
-                status: STATUS_UNAVAILABLE
+                status: STATUS_UNAVAILABLE,
+                retry_after: Some(Duration::from_secs(1)),
             })
         );
         assert_eq!(server.requests.lock().unwrap().len(), 1);

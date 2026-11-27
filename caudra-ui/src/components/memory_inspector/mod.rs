@@ -37,7 +37,7 @@ use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::components::docs_link::DocsTopic;
 use crate::components::document_view::COPIED_SELECTION;
 use crate::components::gauge::{self, CELL_EIGHTHS, GAUGE_CLOSE, GAUGE_OPEN};
-use crate::components::modal::{ESC_LABEL, FooterHits, FooterLine, Modal};
+use crate::components::modal::{ESC_LABEL, FooterHits, FooterLine, Modal, Panes};
 use crate::components::projection_modal::UNPREPARED;
 use crate::components::scrollbar::{ScrollHint, Scrollbar, ScrollbarMouse};
 use crate::components::{
@@ -54,14 +54,13 @@ pub(crate) const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 const TITLE: &str = " Memory";
 const WIDTH_PERCENT: u16 = 90;
 const MAX_HEIGHT_PERCENT: u16 = 85;
-const OUTLINE_PERCENT: u16 = 60;
-const PANE_GAP: u16 = 1;
-const OUTLINE_MIN_COLS: u16 = 44;
-const DETAIL_MIN_COLS: u16 = 36;
-/// Narrower than this the detail docks under the outline.
-const SPLIT_MIN_COLS: u16 = OUTLINE_MIN_COLS + PANE_GAP + DETAIL_MIN_COLS;
-/// The share of the rows a docked detail takes.
-const DOCKED_PERCENT: u16 = 45;
+/// The outline beside the detail, or over it on a narrow terminal.
+const PANES: Panes = Panes {
+    first_percent: 60,
+    first_min_cols: 44,
+    second_min_cols: 36,
+    stacked_percent: 45,
+};
 const H_PAD: u16 = 1;
 /// The header and the blank row under it.
 const HEADER_ROWS: u16 = 2;
@@ -1106,7 +1105,7 @@ impl MemoryInspector {
         ])
         .areas(padded);
         frame.render_widget(Paragraph::new(self.header_line()), header);
-        let (outline, detail) = panes_of(panes);
+        let (outline, detail) = PANES.split(panes);
         self.reveal_cursor |= outline.height != self.outline_area.height;
         self.outline_area = outline;
         self.detail_area = detail;
@@ -1604,27 +1603,6 @@ impl Overlay for MemoryInspector {
             Cadence::when(self.polls(), Cadence::polling(RELOAD_INTERVAL)),
         ])
     }
-}
-
-/// The outline over the detail when the panes are too narrow to sit side by
-/// side, else side by side.
-fn panes_of(area: Rect) -> (Rect, Rect) {
-    if area.width >= SPLIT_MIN_COLS {
-        let [outline, _, detail] = Layout::horizontal([
-            Constraint::Length(area.width * OUTLINE_PERCENT / 100),
-            Constraint::Length(PANE_GAP),
-            Constraint::Fill(1),
-        ])
-        .areas(area);
-        return (outline, detail);
-    }
-    let [outline, _, detail] = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Length(PANE_GAP),
-        Constraint::Length(area.height * DOCKED_PERCENT / 100),
-    ])
-    .areas(area);
-    (outline, detail)
 }
 
 impl MemoryInspector {

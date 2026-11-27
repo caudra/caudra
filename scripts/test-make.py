@@ -53,6 +53,7 @@ SCCACHE_DEFAULTS = {
 }
 UNCACHED = dict.fromkeys(SCCACHE_DEFAULTS)
 SCCACHE_RAN = "sccache-ran"
+MISSING_SCCACHE = "sccache not found"
 SWEEP = "sweep"
 WEB_UI = ["--features", "caudra-serve/web-ui"]
 NEXTEST_RUN = ["nextest", "run", "--workspace"]
@@ -65,7 +66,7 @@ kind, *args = sys.argv[1:]
 guest = os.environ.get('WORKCELL_JS_GUEST_WASM')
 is_guest = kind == 'python' and args == ['scripts/build-js-guest.py']
 is_guest_lint = kind == 'python' and args == ['scripts/build-js-guest.py', '--lint']
-is_sweep = kind == 'python' and args == ['scripts/sweep-incremental.py']
+is_sweep = kind == 'python' and args == ['scripts/sweep-target.py']
 is_jobserver = kind == 'python' and args == ['scripts/host-jobserver.py', 'ensure']
 with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
         dir=os.environ['TEST_RECORDS'], suffix='.json', delete=False) as record:
@@ -210,7 +211,7 @@ class MakeTests(unittest.TestCase):
                         self.root / "target/js-guest/js-guest.wasm",
                     )
 
-    def test_compiling_targets_sweep_incremental_caches_once(self):
+    def test_compiling_targets_sweep_the_target_once(self):
         result = self.run_make("-j4", "build", "check", "test-all", "workcell-build")
         self.assertEqual(result.returncode, 0, result.stderr)
         sweeps = [r for r in self.all_records() if r["kind"] == SWEEP]
@@ -484,6 +485,8 @@ class MakeTests(unittest.TestCase):
         if not shutil.which("bash", path=self.env["PATH"]):
             self.skipTest("sccache shares a directory with bash")
         self.assertEqual(self.cache_environments("build"), [UNCACHED] * 2)
+        self.assertEqual(self.run_make("build").stderr.count(MISSING_SCCACHE), 1)
+        self.assertNotIn(MISSING_SCCACHE, self.run_make("build", "SCCACHE=").stderr)
 
     def test_sccache_selection_and_settings_can_be_overridden(self):
         self.env["PATH"] = self.path_with_sccache

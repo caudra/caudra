@@ -3,15 +3,18 @@
 //! note changes that applies whole or not at all, journaled as the run's.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use caudra_config::LearningTarget;
 use caudra_storage::learning::LearningEdit;
 use caudra_storage::memory_groups::{BodyChange, Expected, Holds, NoteChange};
 use caudra_storage::memory_journal::EntryOrigin;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::anchors::{LINE_SUFFIX, git_status, volatile};
 use super::index::{PlannedIndex, is_index};
 use super::{MARKDOWN_SUFFIX, Place, ShownNote};
 use crate::learning::apply::{
@@ -19,6 +22,7 @@ use crate::learning::apply::{
 };
 use crate::learning::problem;
 use crate::learning::skills::{self, SkillItem, SkillRemoval};
+use crate::memory::search::{significant_words, stems};
 use crate::memory::store::note_name;
 use crate::permissions::review::redact_text;
 
@@ -45,6 +49,29 @@ pub const JUDGED_DISTINCT: &str = "merges a note judged no duplicate of the rest
 pub const UNSETTLED: &str = "changes a note the dream left unresolved";
 /// What a merge's provenance records the cluster it came from as.
 pub const CLUSTER_PREFIX: &str = "duplicates: ";
+/// How a report cites a file of the project, as `file:<path>` or
+/// `file:<path>:<line>`, which supports a revision or a confirmation but
+/// never a retirement.
+pub const FILE_PREFIX: &str = "file:";
+/// Why a revision or merge waits for the user instead of applying.
+pub const LOSSY: &str = "held for review: drops much of what the notes said";
+/// Why a revision that only files back waits for the user: it changes where
+/// the note says work stands in git, which only history or a check of git
+/// settles.
+pub const STATUS_FROM_FILES: &str =
+    "held for review: changes a git status that files cannot settle";
+/// The share of what a note said, in significant word stems, that a
+/// revision or merge may drop and still apply on its own.
+const LOSSY_SHARE: f64 = 0.25;
+/// Fewer stems dropped than this never make a change lossy, so a small
+/// note may lose a line.
+const MIN_DROPPED_STEMS: usize = 12;
+
+const SENTENCE_ENDS: &[char] = &['.', ';'];
+
+/// Where one sentence of a note ends and the next starts.
+static SENTENCE_BREAK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[.;]\s+|\n").expect("sentence break regex"));
 
 /// The shape a dreaming run reports in, given to it as its `output_schema`.
 pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -168,8 +195,22 @@ impl Op {
     }
 }
 
+/// The path a file reference names, from the project's root, when it is one:
+/// relative, and with no `.` or `..` in it.
+pub fn file_reference(reference: &str) -> Option<&str> {
+    let rest = reference.strip_prefix(FILE_PREFIX)?;
+    let path = LINE_SUFFIX
+        .find(rest)
+        .map_or(rest, |suffix| &rest[..suffix.start()]);
+    let normal = !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    normal.then_some(path)
+}
+
 impl DreamReport {
-    /// Every history reference the report cites, for [`Evidence`] to resolve.
+    /// Every reference the report cites, for [`Evidence`] to resolve.
     pub fn cited(&self) -> HashSet<String> {
         let skills = self.skills.iter().flat_map(|skill| skill.evidence.clone());
         let removals = self
@@ -228,6 +269,7 @@ pub fn validate(
     shown: &HashMap<String, ShownNote>,
     exists: &HashSet<String>,
     evidence: &Evidence,
+    files: &HashSet<String>,
 ) -> DreamPlan {
     let mut plan = DreamPlan::default();
     let unresolved: HashSet<&str> = report
@@ -248,22 +290,32 @@ pub fn validate(
                 continue;
             }
         };
-        let checked = match plan.ops.len() >= MAX_OPS {
-            true => Err(OVER_CAP),
-            false => {
-                check(&op, shown, exists, evidence, &touched).and_then(|planned| {
+        let checked =
+            match plan.ops.len() >= MAX_OPS {
+                true => Err(OVER_CAP),
+                false => check(&op, shown, exists, evidence, files, &touched).and_then(|planned| {
                     match planned.changes.iter().any(|change| {
                         unresolved.contains(planned.place.address(&change.name).as_str())
                     }) {
                         true => Err(UNSETTLED),
                         false => Ok(planned),
                     }
-                })
-            }
-        };
+                }),
+            };
         match checked {
             Ok(mut planned) => {
-                planned.proposal = matches!(
+                let lossy = matches!(planned.kind, OpKind::Revise | OpKind::Merge)
+                    && drops_much(&planned.edits);
+                if lossy {
+                    planned.evidence.push(LOSSY.to_owned());
+                }
+                let status_from_files = planned.kind == OpKind::Revise
+                    && files_only(&planned.evidence)
+                    && changes_status(&planned.edits);
+                if status_from_files {
+                    planned.evidence.push(STATUS_FROM_FILES.to_owned());
+                }
+                let foreign = matches!(
                     planned.kind,
                     OpKind::Revise | OpKind::Merge | OpKind::Retire
                 ) && planned.changes.iter().any(|change| {
@@ -278,6 +330,7 @@ pub fn validate(
                             )
                         })
                 });
+                planned.proposal = lossy || foreign || status_from_files;
                 touched.extend(planned.edits.iter().map(|edit| edit.path.clone()));
                 touched.extend(
                     planned
@@ -293,6 +346,50 @@ pub fn validate(
     plan
 }
 
+/// Whether the note `edits` write drops much of what the notes they replace
+/// said: more than [`LOSSY_SHARE`] of their significant word stems, and at
+/// least [`MIN_DROPPED_STEMS`]. Rewording keeps most stems. A sentence that
+/// records a status, which a dream is asked to drop, never counts.
+fn drops_much(edits: &[LearningEdit]) -> bool {
+    let Some(written) = edits.first().and_then(|edit| edit.after.as_deref()) else {
+        return false;
+    };
+    let kept = stems(&significant_words(written));
+    let said: BTreeSet<String> = edits
+        .iter()
+        .filter_map(|edit| edit.before.as_deref())
+        .flat_map(|before| SENTENCE_BREAK.split(before))
+        .filter(|sentence| !volatile(sentence))
+        .flat_map(|sentence| stems(&significant_words(sentence)))
+        .collect();
+    let dropped = said.difference(&kept).count();
+    dropped >= MIN_DROPPED_STEMS && dropped as f64 > LOSSY_SHARE * said.len() as f64
+}
+
+/// Whether `evidence` cites files and nothing else.
+fn files_only(evidence: &[String]) -> bool {
+    !evidence.is_empty()
+        && evidence
+            .iter()
+            .all(|reference| file_reference(reference).is_some())
+}
+
+/// Whether `edits` add, drop or reword a sentence that says where work
+/// stands in git.
+fn changes_status(edits: &[LearningEdit]) -> bool {
+    edits
+        .iter()
+        .any(|edit| status_claims(edit.before.as_deref()) != status_claims(edit.after.as_deref()))
+}
+
+fn status_claims(text: Option<&str>) -> BTreeSet<&str> {
+    text.into_iter()
+        .flat_map(|text| SENTENCE_BREAK.split(text))
+        .map(|sentence| sentence.trim().trim_end_matches(SENTENCE_ENDS))
+        .filter(|sentence| git_status(sentence))
+        .collect()
+}
+
 fn dropped(item: &str, reason: &str) -> Dropped {
     Dropped {
         target: LearningTarget::Memory.as_str().to_owned(),
@@ -301,11 +398,15 @@ fn dropped(item: &str, reason: &str) -> Dropped {
     }
 }
 
+/// Checks one operation. `files` holds the file references the report cites
+/// that [`citable`](super::anchors::citable) admits, which back a `revise` or
+/// `confirm` as history does.
 fn check(
     op: &Op,
     shown: &HashMap<String, ShownNote>,
     exists: &HashSet<String>,
     evidence: &Evidence,
+    files: &HashSet<String>,
     touched: &HashSet<String>,
 ) -> Result<PlannedOp, &'static str> {
     let note = |address: &String| -> Result<&ShownNote, &'static str> {
@@ -315,6 +416,16 @@ fn check(
         shown.get(address).ok_or(NOT_SHOWN)
     };
     let cited = |cited: &[String]| evidence.sessions(cited).1;
+    let cited_or_read = |references: &[String]| {
+        let mut supported = cited(references);
+        supported.extend(
+            references
+                .iter()
+                .filter(|reference| files.contains(*reference))
+                .cloned(),
+        );
+        supported
+    };
     match op {
         Op::Revise {
             name,
@@ -323,7 +434,7 @@ fn check(
         } => {
             let note = note(name)?;
             let content = checked_content(content)?;
-            let cited = cited(evidence);
+            let cited = cited_or_read(evidence);
             if cited.is_empty() && !note.failed_check {
                 return Err(NO_EVIDENCE);
             }
@@ -422,7 +533,7 @@ fn check(
         }
         Op::Confirm { name, evidence } => {
             let note = note(name)?;
-            let cited = cited(evidence);
+            let cited = cited_or_read(evidence);
             if cited.is_empty() {
                 return Err(NO_EVIDENCE);
             }
@@ -557,4 +668,23 @@ pub fn cues_json(cues: &[String]) -> String {
 
 fn evidence_json(cited: &[String]) -> String {
     serde_json::to_string(cited).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case("file:src/writer.rs", Some("src/writer.rs") ; "a_path")]
+    #[test_case("file:src/writer.rs:12", Some("src/writer.rs") ; "a_line")]
+    #[test_case("file:src/writer.rs:12-20", Some("src/writer.rs") ; "a_range")]
+    #[test_case("file:../outside.rs", None ; "a_parent")]
+    #[test_case("file:/etc/passwd", None ; "an_absolute_path")]
+    #[test_case("file:./src/writer.rs", None ; "a_current_directory")]
+    #[test_case("file:", None ; "nothing")]
+    #[test_case("src/writer.rs", None ; "no_prefix")]
+    fn file_references(reference: &str, expected: Option<&str>) {
+        assert_eq!(file_reference(reference), expected);
+    }
 }

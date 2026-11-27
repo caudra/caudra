@@ -1,5 +1,3 @@
-#![cfg(all(unix, feature = "mcp"))]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +5,7 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
+use workcell_mcp::adapters::files::{catalog, dispatch};
 use workcell_mcp_files::{FileToolGroup, FilesystemLimits};
 
 const CASES: &[&str] = &[
@@ -25,7 +24,6 @@ const CASES: &[&str] = &[
     "write-without-write-access.json",
     "edit.json",
     "apply-patch.json",
-    #[cfg(feature = "index")]
     "index.json",
 ];
 
@@ -67,7 +65,7 @@ async fn run_case(case: &str) {
         .unwrap_or_else(|error| panic!("initialize {case}: {error}"));
     let input = resolve_assets(fixture["input"].clone(), &fixture_root);
     let tool = fixture["tool"].as_str().expect("fixture tool");
-    let dispatched = group.dispatch(tool, input, CancellationToken::new()).await;
+    let dispatched = dispatch(&group, tool, input, CancellationToken::new()).await;
 
     // A case may assert that the configuration removes the tool entirely. The
     // group must then neither advertise nor answer for the name.
@@ -77,7 +75,9 @@ async fn run_case(case: &str) {
             "{case}: {tool} must not be dispatchable"
         );
         assert!(
-            !group.catalog().iter().any(|listed| listed.name == tool),
+            !catalog(group.allow_write())
+                .iter()
+                .any(|listed| listed.name == tool),
             "{case}: {tool} must not be advertised"
         );
     } else {
@@ -109,7 +109,7 @@ fn case_limits(configured: &Value, case: &str) -> Option<FilesystemLimits> {
 
 fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/mcp-conformance")
+        .join("fixtures/mcp-conformance")
         .canonicalize()
         .expect("canonical conformance fixture root")
 }

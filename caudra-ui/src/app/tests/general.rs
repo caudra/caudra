@@ -775,6 +775,25 @@ fn pattern_suggestion_late_replies_cannot_cross_lifecycle(shutdown: bool) {
     assert!(reply.is_disconnected());
 }
 
+#[test_case(false, ExitRequest::Restart, None; "stops_every_session_to_start_again")]
+#[test_case(true, ExitRequest::None, Some(EPHEMERAL_NO_RESTART); "an_ephemeral_run_refuses")]
+fn restart_command(ephemeral: bool, exit: ExitRequest, flash: Option<&str>) {
+    let mut app = test_app();
+    if ephemeral {
+        app.storage = StateDir::split(
+            app.storage.path().join("volatile"),
+            app.storage.path().into(),
+        );
+    }
+    let actions = app.execute_command(cmd("/restart"), 0);
+    assert_eq!(app.exit_request, exit);
+    assert_eq!(
+        matches!(actions.as_slice(), [Action::ManualExit]),
+        !ephemeral
+    );
+    assert_eq!(app.status_bar.flash_text(), flash);
+}
+
 #[test_case(false; "remote_sessions_do_not_request_local_history")]
 #[test_case(true; "ephemeral_sessions_do_not_request_persistent_history")]
 fn pattern_suggestion_lifecycle_respects_privacy(ephemeral: bool) {

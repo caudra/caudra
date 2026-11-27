@@ -1,3 +1,4 @@
+import { askSummary } from "@/chat/question"
 import type { ChatSession } from "@/chat/types"
 import type { ListedSession } from "@/sessions/api"
 import { age, needsUser, shownOrder, type Attention, type Organized } from "@/sessions/organization"
@@ -89,9 +90,7 @@ export function nextBlocked(needs: ListedSession[], current: string): ListedSess
 /** What the session's first ask asks, where the page has it open. */
 export function blockerDetail(session: ChatSession | undefined): string | null {
   const ask = session?.asks[0]
-  if (ask === undefined) return null
-  const text = ask.kind === "permission" ? ask.toolCall.title : ask.message
-  return text?.replace(/\s+/g, " ").trim() || null
+  return ask === undefined ? null : askSummary(ask)
 }
 
 export interface RowGroup {

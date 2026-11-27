@@ -35,11 +35,18 @@ const MAX_NAMED_FLAGS: usize = 3;
 /// How long a chunk waits for one of the engine's screening slots.
 const ADMISSION_WAIT: Duration = Duration::from_secs(30);
 /// How long screening one result may take in all: waits, calls and retries.
-const SCREENING_BUDGET: Duration = Duration::from_secs(120);
+pub(super) const SCREENING_BUDGET: Duration = Duration::from_secs(120);
 /// Calls per chunk: a call that timed out or found the engine unreachable is
 /// asked once more, on the same text.
 const MAX_ATTEMPTS: usize = 2;
 const RETRY_BACKOFF: Duration = Duration::from_millis(500);
+/// Calls per chunk while the engine answers that it is rate limited or
+/// unavailable, each after the wait it names or else a doubling backoff,
+/// all within [`SCREENING_BUDGET`]. Its client retries only for as long as
+/// one call may take, which a rate limit window outlasts.
+pub(super) const MAX_THROTTLED_ATTEMPTS: usize = 4;
+const THROTTLED_BACKOFF: Duration = Duration::from_secs(5);
+const THROTTLED_STATUSES: [u16; 2] = [429, 503];
 /// The share of [`RETRY_BACKOFF`] a retry may come early by, so chunks that
 /// failed together do not retry together.
 const RETRY_JITTER: f64 = 0.25;
@@ -561,9 +568,9 @@ impl Decisions {
     }
 
     /// Asks the engine about one chunk through a screening slot, once more
-    /// after a timeout or an unreachable engine, but only once the first
-    /// request is over, so the same chunk is never in flight twice. `None`
-    /// when the feature turned off.
+    /// after a timeout or an unreachable engine and a few times more while it
+    /// is rate limited, but only once the request before is over, so the same
+    /// chunk is never in flight twice. `None` when the feature turned off.
     async fn screen_chunk(
         &self,
         chunk: &Chunk,
@@ -658,9 +665,25 @@ impl Decisions {
                 unscreened: Unscreened::engine(&error, outcome.latency_ms),
                 fresh,
             };
-            if trace.attempts == MAX_ATTEMPTS
-                || !matches!(error, DecisionError::Timeout | DecisionError::Unreachable)
-            {
+            let wait = match error {
+                DecisionError::Timeout | DecisionError::Unreachable
+                    if trace.attempts < MAX_ATTEMPTS =>
+                {
+                    jittered(RETRY_BACKOFF)
+                }
+                DecisionError::Http {
+                    status,
+                    retry_after,
+                } if THROTTLED_STATUSES.contains(&status)
+                    && trace.attempts < MAX_THROTTLED_ATTEMPTS =>
+                {
+                    retry_after.unwrap_or_else(|| {
+                        jittered(THROTTLED_BACKOFF.saturating_mul(1 << (trace.attempts - 1)))
+                    })
+                }
+                _ => return Some(failed),
+            };
+            if Instant::now() + wait >= budget {
                 return Some(failed);
             }
             progress.update(|waits| waits.retrying = true);
@@ -680,8 +703,7 @@ impl Decisions {
                 }
                 None => true,
             };
-            let retry_at =
-                Instant::now() + RETRY_BACKOFF.mul_f64(1.0 - RETRY_JITTER * fastrand::f64());
+            let retry_at = Instant::now() + wait;
             if !over || retry_at >= budget {
                 return Some(failed);
             }
@@ -699,6 +721,11 @@ struct ChunkTrace {
 
 fn elapsed_ms(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// `wait`, up to [`RETRY_JITTER`] of it early.
+fn jittered(wait: Duration) -> Duration {
+    wait.mul_f64(1.0 - RETRY_JITTER * fastrand::f64())
 }
 
 /// A limit of screening's own, which the session hears about every time.

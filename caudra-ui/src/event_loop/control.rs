@@ -7880,6 +7880,19 @@ mod tests {
                             "_caudra/btw/ask",
                             json!({"catchUp": {"focus": FEATURE_TITLE}}),
                         ),
+                        "btw/summarize" => {
+                            ("_caudra/btw/ask", json!({"summarize": {"target": "plan"}}))
+                        }
+                        "btw/suggest" => (
+                            "_caudra/btw/ask",
+                            json!({
+                                "clarify": {
+                                    "context": FEATURE_TITLE,
+                                    "questions": [{"labels": [MARKER], "multiple": false, "typed": false}],
+                                },
+                                "suggest": true,
+                            }),
+                        ),
                         "session/changes" => ("_caudra/session/changes", json!({})),
                         "diff" => (
                             "_caudra/diff",

@@ -34,6 +34,7 @@ use crate::{AgentError, AgentInput, AgentMode, DoneReason};
 mod event;
 mod session;
 mod source;
+mod suggestion;
 mod thread;
 
 pub use event::{
@@ -41,8 +42,11 @@ pub use event::{
     AsideToolStatus,
 };
 pub use session::{
-    CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, SessionAsides, catch_up_question,
-    reads_a_prompt,
+    CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, REFINE_HEADER, REFINE_PROMPT,
+    SUMMARY_HEADER, SUMMARY_PROMPT, SessionAsides, catch_up_question, reads_a_prompt,
+};
+pub use suggestion::{
+    SUGGEST_HEADER, SuggestForm, SuggestQuestion, SuggestedAnswer, Suggestion, repair_question,
 };
 pub use source::{AsideReply, AsideSource, answer_aside};
 pub use thread::{AsideThread, ConversationMark, final_answer, message_text};
@@ -242,10 +246,10 @@ pub async fn run_aside(
 /// The allowlist, narrowed by the configuration and the session's ceiling,
 /// and held to calls that only read.
 fn aside_filter(ctx: &ToolContext, model: &Model) -> ToolFilter {
-    ToolFilter::Only(ASIDE_TOOLS.iter().map(|name| (*name).to_owned()).collect())
-        .intersect(&ToolFilter::from_config(&ctx.config, model, &[]))
-        .intersect(&ctx.tool_ceiling)
-        .reads_only()
+    ToolFilter::reads_among(
+        ASIDE_TOOLS,
+        &ToolFilter::from_config(&ctx.config, model, &[]).intersect(&ctx.tool_ceiling),
+    )
 }
 
 /// Relays the run's events, settling each request's spend on the way. Once

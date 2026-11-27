@@ -219,16 +219,16 @@ caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
 caudra-workspace = { path = "caudra-workspace" }
 workcell = { path = "workcell/crates/workcell", default-features = false }
-workcell-source-code-graph = { path = "workcell/crates/source-code-graph", default-features = false }
+workcell-source-code-graph = { path = "workcell/crates/source-code-graph" }
 workcell-code-intel = { path = "workcell/crates/code-intel" }
-workcell-environment = { path = "workcell/crates/environment", default-features = false }
+workcell-environment = { path = "workcell/crates/environment" }
 workcell-host-contract = { path = "workcell/crates/workcell-host-contract" }
 workcell-js-runtime = { path = "workcell/crates/js-runtime" }
-workcell-mcp-code = { path = "workcell/crates/mcp-code", default-features = false }
-workcell-mcp-source-code-graph = { path = "workcell/crates/mcp-source-code-graph", default-features = false }
-workcell-mcp-files = { path = "workcell/crates/mcp-files", default-features = false }
-workcell-mcp-shell = { path = "workcell/crates/mcp-shell", default-features = false }
-workcell-mcp-web = { path = "workcell/crates/mcp-web", default-features = false }
+workcell-mcp-code = { path = "workcell/crates/mcp-code" }
+workcell-mcp-source-code-graph = { path = "workcell/crates/mcp-source-code-graph" }
+workcell-mcp-files = { path = "workcell/crates/mcp-files" }
+workcell-mcp-shell = { path = "workcell/crates/mcp-shell" }
+workcell-mcp-web = { path = "workcell/crates/mcp-web" }
 workcell-net = { path = "workcell/crates/net" }
 workcell-output-filter = { path = "workcell/crates/output-filter" }
 workcell-snapshot-store = { path = "workcell/crates/snapshot-store" }
@@ -241,7 +241,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_path_to_error = "0.1"
 semver = "1.0.28"
-rusqlite = { version = "0.41", default-features = false, features = ["backup", "bundled", "cache", "limits"] }
+rusqlite = { version = "0.41", default-features = false, features = ["backup", "bundled", "cache", "hooks", "limits"] }
 bs58 = "0.5"
 uuid = { version = "1", default-features = false, features = ["std", "v7"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
@@ -471,11 +471,14 @@ strip = "none"
 # sets CARGO_PROFILE_DEV_DEBUG=2. Unpacked split debuginfo leaves those tables in the object
 # files instead of copying them into every multi-hundred-MiB test binary at link time.
 # Incremental compilation only applies to workspace crates, so dependencies still go through
-# sccache; `scripts/sweep-incremental.py` bounds its cache on disk.
+# sccache; `scripts/sweep-target.py` bounds the target directory on disk.
+#
+# `lto` stays at its default. With `lto = "off"`, Cargo hashes a crate that build scripts share
+# with runtime code differently depending on which packages a command selects, so switching
+# between `-p` and `--workspace` builds rebuilt the whole workspace into new directories.
 [profile.dev]
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
-lto = "off"
 
 # The 600+ dependencies need no debug info at all. They rarely change and sccache serves them,
 # so optimizing them costs little and speeds up tests and debug runs.

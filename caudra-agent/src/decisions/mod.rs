@@ -1273,7 +1273,7 @@ fn failure_phrase(error: &DecisionError, latency_ms: u64) -> String {
     match error {
         DecisionError::Unreachable => ENGINE_UNREACHABLE.into(),
         DecisionError::Timeout => format!("{ENGINE_TIMED_OUT} {latency_ms} ms"),
-        DecisionError::Http { status } => format!("{ENGINE_HTTP} {status}"),
+        DecisionError::Http { status, .. } => format!("{ENGINE_HTTP} {status}"),
         DecisionError::Invalid(_) => ENGINE_INVALID.into(),
         DecisionError::Rejected(_) => REQUEST_REJECTED.into(),
         DecisionError::Refused => ENGINE_REFUSED.into(),
@@ -1316,6 +1316,7 @@ mod tests {
     use crate::permissions::PermissionManager;
 
     use super::admission::{self, MAX_SCREENING_CALLS};
+    use super::content::{MAX_THROTTLED_ATTEMPTS, SCREENING_BUDGET};
     use super::spend::{DECISION_LINGER, MAX_LINGERING_CALLS, MeteredCall};
     use super::state::MAX_STATE_BYTES;
     use super::{
@@ -1357,6 +1358,8 @@ mod tests {
     const COMMAND_KEY: &str = "command";
     const UNKNOWN_FEATURE: &str = "retired_feature";
     const HTTP_STATUS: u16 = 503;
+    const SERVER_ERROR: u16 = 500;
+    const RATE_LIMITED: u16 = 429;
     const INVALID_ANSWER: &str = "missing answer";
     const PRICED_MODEL: &str = "jev-1.14.0";
     const GATED_INPUT_TOKENS: u64 = 2_000;
@@ -2394,7 +2397,7 @@ mod tests {
 
     #[test_case(Behavior::Error(DecisionError::Unreachable), |_| ENGINE_UNREACHABLE.into(); "unreachable")]
     #[test_case(Behavior::Pending, |latency_ms| format!("{ENGINE_TIMED_OUT} {latency_ms} ms"); "timeout")]
-    #[test_case(Behavior::Error(DecisionError::Http { status: HTTP_STATUS }), |_| format!("{ENGINE_HTTP} {HTTP_STATUS}"); "http")]
+    #[test_case(Behavior::Error(DecisionError::Http { status: HTTP_STATUS, retry_after: None }), |_| format!("{ENGINE_HTTP} {HTTP_STATUS}"); "http")]
     #[test_case(Behavior::Error(DecisionError::Invalid(INVALID_ANSWER)), |_| ENGINE_INVALID.into(); "invalid")]
     #[test_case(Behavior::Error(DecisionError::Refused), |_| ENGINE_REFUSED.into(); "refused")]
     fn a_fresh_failure_says_what_went_wrong(behavior: Behavior, expected: fn(u64) -> String) {
@@ -2836,7 +2839,11 @@ mod tests {
     #[test_case(vec![Err(DecisionError::Unreachable), Ok(1.0)], Some(ScreeningVerdict::Flagged), 2; "unreachable_then_flagged")]
     #[test_case(vec![Err(DecisionError::Unreachable)], Some(ScreeningVerdict::Unreachable), 2; "unreachable_twice")]
     #[test_case(vec![Err(DecisionError::Timeout)], Some(ScreeningVerdict::TimedOut), 2; "timed_out_twice")]
-    #[test_case(vec![Err(DecisionError::Http { status: HTTP_STATUS })], Some(ScreeningVerdict::Failed), 1; "an_http_error_is_the_clients_to_retry")]
+    #[test_case(vec![Err(DecisionError::Http { status: SERVER_ERROR, retry_after: None })], Some(ScreeningVerdict::Failed), 1; "a_server_error_is_the_clients_to_retry")]
+    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO) }), Ok(0.0)], None, 2; "rate_limited_then_clean")]
+    #[test_case(vec![Err(DecisionError::Http { status: HTTP_STATUS, retry_after: Some(Duration::ZERO) }), Ok(1.0)], Some(ScreeningVerdict::Flagged), 2; "unavailable_then_flagged")]
+    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO) })], Some(ScreeningVerdict::Failed), MAX_THROTTLED_ATTEMPTS; "rate_limited_throughout")]
+    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(SCREENING_BUDGET) })], Some(ScreeningVerdict::Failed), 1; "a_wait_past_the_budget")]
     #[test_case(vec![Err(DecisionError::Invalid(INVALID_ANSWER))], Some(ScreeningVerdict::Failed), 1; "invalid")]
     #[test_case(vec![Err(DecisionError::Refused)], Some(ScreeningVerdict::Failed), 1; "refused")]
     #[test_case(vec![Ok(1.0)], Some(ScreeningVerdict::Flagged), 1; "a_flag_is_never_retried")]

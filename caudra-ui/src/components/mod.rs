@@ -1297,12 +1297,17 @@ pub enum ExitRequest {
     /// Stops every session so the release the banner names can be installed
     /// from this channel.
     Update(UpdateChannel),
+    /// Stops every session so this Caudra starts again on them, with the
+    /// flags it was started with.
+    Restart,
 }
 
 impl ExitRequest {
     pub fn code(&self) -> ExitCode {
         match self {
-            Self::None | Self::Success | Self::Reload | Self::Update(_) => ExitCode::SUCCESS,
+            Self::None | Self::Success | Self::Reload | Self::Update(_) | Self::Restart => {
+                ExitCode::SUCCESS
+            }
             Self::Error => ExitCode::FAILURE,
         }
     }

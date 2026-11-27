@@ -36,7 +36,9 @@ pub(crate) mod grammar;
 pub(crate) mod suggest;
 pub(crate) mod words;
 
-pub(crate) use builtins::{ASIDE_CATCHUP, ASIDE_COMMANDS, ASIDE_NEW, SEARCH_COMMAND};
+pub(crate) use builtins::{
+    ASIDE_CATCHUP, ASIDE_COMMANDS, ASIDE_NEW, ASIDE_SUMMARIZE, SEARCH_COMMAND,
+};
 pub use builtins::{BUILTIN_COMMANDS, BuiltinCommand, disabled_feature};
 use grammar::{Arg, Node, SIGNATURE_WIDTH, Source, Subcommand, truncate};
 pub(crate) use suggest::SourceValue;

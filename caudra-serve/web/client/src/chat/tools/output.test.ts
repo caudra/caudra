@@ -8,6 +8,7 @@ const NOTHING: ToolPreview = { preview: null, size: null, body: null, roster: nu
 const ENTRY: BatchEntry = { tool: "shell", effect: "mutating", summary: "cargo build", status: "Running" }
 const BODY = "return 1"
 const PLAIN = { Plain: { text: "done" } }
+const MARKDOWN_CARD = { collapsed: false, compact: false, write: true, row: false, live: "markdown", label: "Plan" } as const
 
 test.each<[string, StructuredTool | undefined, "command" | "snippet" | undefined, Shown]>([
   ["no structure", undefined, undefined, null],
@@ -16,6 +17,7 @@ test.each<[string, StructuredTool | undefined, "command" | "snippet" | undefined
   ["a snippet being written", { preview: { ...NOTHING, body: BODY } }, "snippet", { kind: "output", output: { Code: { code: BODY, outcome: { status: "running" } } }, proposed: true }],
   ["a command being written", { preview: { ...NOTHING, body: BODY } }, "command", null],
   ["a script being written", { preview: { ...NOTHING, body: BODY } }, undefined, { kind: "script", text: BODY }],
+  ["a Markdown draft", { preview: { ...NOTHING, body: BODY }, card: MARKDOWN_CARD }, undefined, { kind: "output", output: { Markdown: { text: BODY } }, proposed: true }],
 ])("%s shows as its output would", (_, structured, drafts, shown) => {
   expect(shownOf(structured, drafts)).toEqual(shown)
 })

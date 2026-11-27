@@ -3,11 +3,13 @@ import { readFileSync } from "node:fs"
 
 import { btwAskSchema } from "@/acp/btw"
 import type { AskedQuestion } from "@/acp/controls"
-import { clarification, clarifiedTask } from "#web/chat/clarify"
+import { clarification, clarifiedTask, suggestable } from "#web/chat/clarify"
 import type { QuestionAsk } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 
-const FIXTURE = btwAskSchema.parse(JSON.parse(readFileSync(new URL("fixtures/acp/btw-clarify.json", import.meta.url), "utf8")))
+const fixture = (name: string) => btwAskSchema.parse(JSON.parse(readFileSync(new URL(`fixtures/acp/${name}`, import.meta.url), "utf8")))
+const FIXTURE = fixture("btw-clarify.json")
+const SUGGEST = fixture("btw-suggest.json")
 const REGION: AskedQuestion = {
   question: "Which region?",
   header: "Region",
@@ -49,6 +51,7 @@ const SERVER_FORM: Ask = {
 
 test("a native question reads as the terminal words it", () => {
   expect(clarification(native([REGION]))).toBe(FIXTURE.clarify!.context)
+  expect(clarification(native([REGION]))).toBe(SUGGEST.clarify!.context)
 })
 
 test("every question of a form is numbered, with its kind, whether it may be skipped, and its options' descriptions", () => {
@@ -116,4 +119,23 @@ test.each<[string, Ask]>([
   ["a permission", { kind: "permission", requestId: 3, toolCall: { toolCallId: "c", title: "Run rm" }, options: [] }],
 ])("%s has nothing to ask about", (_name, ask) => {
   expect(clarification(ask)).toBeNull()
+})
+
+test("a suggestion may fill every question of the agent's form, as the suggest fixture lists them", () => {
+  const typed: AskedQuestion = { ...REGION, options: [], answer: { kind: "text" } }
+  expect(suggestable(native([REGION]))).toEqual(SUGGEST.clarify!.questions!)
+  expect(suggestable(native([REGION, NOTES, typed]))).toEqual([
+    ...SUGGEST.clarify!.questions!,
+    { labels: ["canary"], multiple: true, typed: false },
+    { labels: [], multiple: false, typed: true },
+  ])
+})
+
+test.each<[string, Ask]>([
+  ["a secret", native([SECRET])],
+  ["a server's question", { ...native([REGION]), source: { source: "mcp", server: "deploy", message: "Pick" } }],
+  ["a server's form", SERVER_FORM],
+  ["a form too long to show", { ...native([REGION]), replaced: true }],
+])("%s takes no suggested answer", (_name, ask) => {
+  expect(suggestable(ask)).toBeNull()
 })

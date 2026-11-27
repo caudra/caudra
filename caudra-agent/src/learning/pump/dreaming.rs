@@ -1,10 +1,13 @@
 //! When a dream runs, and the run itself. A project looks for a dream after a
-//! learner run that changed memory, and otherwise at most every
-//! [`MIN_INTERVAL`]. While the worklist holds more notes than one dream
-//! rereads, dreams follow each other until it is empty, a dream fails,
-//! rereads nothing or cannot record what it reread, or the day's dreams are
-//! spent. An empty worklist makes no run and no model call unless the index
-//! alone is due, at most once a day.
+//! learner run that changed memory, when the user asks, and otherwise at most
+//! every [`MIN_INTERVAL`]. While the worklist holds more notes than one dream
+//! rereads, dreams follow each other until it is empty, a dream fails, is
+//! deferred, rereads nothing or cannot record what it reread, or the day's
+//! dreams are spent. A deferred dream holds the next one off for
+//! [`DEFERRED_BACKOFF`] unless the user asks. An empty worklist makes no run
+//! and no model call unless the index
+//! alone is due, at most once a day. Asked for, it records a run that made no
+//! model call.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -22,14 +25,14 @@ use smol::Timer;
 use tracing::{debug, info, warn};
 
 use super::{
-    BOOTSTRAP_WINDOW, CONFLICT, DAY, FAILED, LEARNED, LEASE, LEASE_LOST, LearnError, MIN_INTERVAL,
-    PAUSED, SKIPPED, STOP_GRACE, Shared, TIMED_OUT, day_cap, millis,
+    BOOTSTRAP_WINDOW, CONFLICT, DAY, DEFERRED, FAILED, LEARNED, LEASE, LEASE_LOST, LearnError,
+    MIN_INTERVAL, PAUSED, SKIPPED, STOP_GRACE, Shared, TIMED_OUT, day_cap, millis,
 };
 use crate::decisions::memory_dream::{Bearing, NoteText, Relation};
 use crate::decisions::{DecisionFeature, Decisions};
 use crate::history::HistoryStore;
 use crate::learning::apply::{Contradiction, Dropped, RunCounts};
-use crate::learning::dream::anchors::Anchors;
+use crate::learning::dream::anchors::{self, Anchors};
 use crate::learning::dream::index::IndexGround;
 use crate::learning::dream::report::{self, DreamReport};
 use crate::learning::dream::worklist::{self, Candidate, Inputs, Note, Source};
@@ -37,7 +40,7 @@ use crate::learning::dream::{
     self, COLLECTION_DREAM_EVERY_MS, Cluster, Dreamer, Place, Reach, ShownNote,
 };
 use crate::learning::problem;
-use crate::learning::runner::{self, RUN_TIMEOUT};
+use crate::learning::runner::{self, RUN_TIMEOUT, Tally};
 use crate::learning::{LearnedNotice, LearnerStep};
 use crate::memory::baseline::project_room;
 use crate::memory::global::GlobalMemory;
@@ -48,6 +51,9 @@ use crate::types::AgentEvent;
 
 /// Dreams one project may run a day, however far behind its worklist is.
 pub const MAX_DREAMS_PER_DAY: usize = 128;
+/// How long after a deferred dream the next may start, unless the user asks
+/// for one, so a history that cannot be read is not hammered.
+pub const DEFERRED_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// How far back a dream looks for the learner runs that contradicted notes.
 const FIRST_LOOKBACK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Notes read since the last dream that the still-true check asks about.
@@ -57,6 +63,8 @@ const MAX_VOLATILITY: usize = 12;
 /// What a dream files a question it could not settle under.
 const UNRESOLVED: &str = "unresolved";
 const DREAMS_SPENT: &str = "the day's dreams are spent";
+const BACKING_OFF: &str = "the last dream was deferred";
+pub const NOTHING_TO_DREAM: &str = "the worklist is empty";
 /// Only what a person said bears on whether a note still holds: a tool result
 /// may hold text fetched from anywhere.
 const HISTORY_KINDS: [HistoryKind; 1] = [HistoryKind::User];
@@ -76,16 +84,27 @@ struct Ground {
     index_room: usize,
 }
 
+/// What prompts the pump to look for a dream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DreamCue {
+    /// Only once [`MIN_INTERVAL`] passed since the last look.
+    Spaced,
+    /// The learner run before changed memory, or the dream before left notes
+    /// on the worklist.
+    AtOnce,
+    /// The user asked. An empty worklist still records a run, so `/learn`
+    /// shows the answer.
+    Asked,
+}
+
 impl Shared {
-    /// Dreams when one is due and the worklist has notes on it. `at_once`
-    /// says the learner run before it changed memory, or the dream before it
-    /// left notes on the worklist, which makes a dream worth checking for at
-    /// once. True when the next dream should follow right away.
-    pub(super) async fn dream(&self, at_once: bool) -> Result<bool, LearnError> {
+    /// Dreams when one is due and the worklist has notes on it. True when the
+    /// next dream should follow right away.
+    pub(super) async fn dream(&self, cue: DreamCue) -> Result<bool, LearnError> {
         let Some(memory) = self.memory() else {
             return Ok(false);
         };
-        if !at_once && !self.dream_check_due() {
+        if cue == DreamCue::Spaced && !self.dream_check_due() {
             return Ok(false);
         }
         let project = self.project.label.clone();
@@ -107,6 +126,9 @@ impl Shared {
         let waiting = match () {
             _ if state.is_some_and(|state| state.paused) => Some(PAUSED),
             _ if dreams_today >= MAX_DREAMS_PER_DAY => Some(DREAMS_SPENT),
+            _ if cue != DreamCue::Asked && backing_off(last_dream.as_ref(), now) => {
+                Some(BACKING_OFF)
+            }
             _ => None,
         };
         if let Some(reason) = waiting {
@@ -152,7 +174,7 @@ impl Shared {
             })
             .await?
         };
-        self.pick_and_dream(ground).await
+        self.pick_and_dream(ground, cue).await
     }
 
     /// Whether enough time passed since a dream last ran or the worklist was
@@ -173,14 +195,14 @@ impl Shared {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    async fn pick_and_dream(&self, mut ground: Ground) -> Result<bool, LearnError> {
+    async fn pick_and_dream(&self, mut ground: Ground, cue: DreamCue) -> Result<bool, LearnError> {
         let project = self.project.label.clone();
         let decisions = self.dream_decisions();
         let since = ground.last_dream.as_ref().map(|run| run.started_ms);
         if let Some(decisions) = &decisions {
             self.still_true(decisions, &mut ground, since).await;
         }
-        let root = self.root.clone();
+        let root = self.canonical_root.clone();
         let (candidates, ground) = smol::unblock(move || {
             let anchors = Anchors::new(&root);
             let candidates = worklist::candidates(&Inputs {
@@ -198,16 +220,25 @@ impl Shared {
             Some(decisions) => self.judge_volatile(decisions, candidates, &ground).await,
             None => candidates,
         };
-        let mut picked = worklist::pick(&candidates, &ground.held);
+        let mut picked = self
+            .with_code_facts(worklist::pick(&candidates, &ground.held), &ground.notes)
+            .await;
         if let Some(decisions) = &decisions {
             self.relate(decisions, &mut picked, &ground).await;
             self.file_decision_spend(decisions).await;
         }
         let now = now_ms();
         let index_due = index_alone_due(ground.index.as_ref(), since, now);
-        if picked.is_empty() && !index_due {
-            debug!(%project, notes = ground.notes.len(), "dream worklist empty");
-            return Ok(false);
+        let empty = picked.is_empty() && !index_due;
+        match (empty, cue) {
+            (true, DreamCue::Asked) => {
+                info!(%project, notes = ground.notes.len(), "dream asked for with an empty worklist");
+            }
+            (true, _) => {
+                debug!(%project, notes = ground.notes.len(), "dream worklist empty");
+                return Ok(false);
+            }
+            (false, _) => {}
         }
         let left = candidates.len() > picked.len();
         let store = self.store().await?;
@@ -234,28 +265,37 @@ impl Shared {
         };
         let sources: Vec<&str> = picked.iter().map(|picked| picked.source.as_str()).collect();
         info!(%project, run = begun.id, notes = picked.len(), ?sources, "dream started");
-        let claimed = match enter(&ground, &picked, begun.id).await {
-            Ok(()) => claim(&ground.reach.places, &picked, begun.id, now).await,
-            Err(error) => Err(error),
+        let claimed = match empty {
+            true => Ok(HashMap::new()),
+            false => match enter(&ground, &picked, begun.id).await {
+                Ok(()) => claim(&ground.reach.places, &picked, begun.id, now).await,
+                Err(error) => Err(error),
+            },
         };
-        let (reread, rested, finished) = match claimed {
+        let (notes_shown, ran) = match claimed {
             Ok(shown) if !shown.is_empty() || index_due => {
                 let index = self.shown_index(&ground, &shown).await;
-                let reread = shown.len();
-                let (finished, rested) = self
+                let notes_shown = shown.len();
+                let ran = self
                     .dream_run(begun.id, &picked, shown, &ground, index.as_ref())
                     .await;
-                (reread, rested, finished)
+                (notes_shown, ran)
             }
-            Ok(_) => (0, false, idle_dream()),
+            Ok(_) if empty => (0, DreamRan::ended(idle_dream(NOTHING_TO_DREAM))),
+            Ok(_) => (0, DreamRan::ended(idle_dream(""))),
             Err(error) => (
                 0,
-                false,
-                failed_dream(error.to_string(), String::new(), 0, None),
+                DreamRan::ended(failed_dream(error.to_string(), String::new(), 0, None)),
             ),
         };
+        let DreamRan {
+            finished,
+            rested,
+            tally,
+            stopped,
+        } = ran;
         *self.dream_checked() = Some(Instant::now());
-        let more = rested && catches_up(&finished.outcome, reread, left);
+        let more = rested && catches_up(&finished.outcome, notes_shown, left);
         let places = ground.reach.places.clone();
         let released = smol::unblock(move || {
             places
@@ -277,7 +317,23 @@ impl Shared {
         let (project_key, owner) = (project.clone(), self.owner.clone());
         smol::unblock(move || store.finish(&project_key, &owner, begun.id, now_ms(), &finished))
             .await?;
-        info!(%project, run = begun.id, outcome, applied, reread, more, "dream finished");
+        info!(
+            %project,
+            run = begun.id,
+            outcome,
+            applied,
+            notes_shown,
+            more,
+            fresh_tokens = tally.fresh_tokens,
+            tool_calls = tally.calls,
+            history_calls = tally.host_calls,
+            history_lookups = tally.history_lookups,
+            history_errors = tally.history_errors,
+            file_reads = tally.file_reads,
+            refused_calls = tally.refused,
+            stopped,
+            "dream finished"
+        );
         self.announce(begun.id, LearnerStep::Finished { outcome });
         if applied > 0 {
             self.deps
@@ -293,6 +349,59 @@ impl Shared {
                 })));
         }
         Ok(more)
+    }
+
+    /// The file references `report` cites that
+    /// [`citable`](anchors::citable) admits.
+    async fn cited_files(&self, report: &DreamReport) -> HashSet<String> {
+        let cited: Vec<String> = report
+            .cited()
+            .into_iter()
+            .filter(|reference| report::file_reference(reference).is_some())
+            .collect();
+        if cited.is_empty() {
+            return HashSet::new();
+        }
+        let root = self.canonical_root.clone();
+        smol::unblock(move || {
+            let paths: Vec<&str> = cited
+                .iter()
+                .filter_map(|reference| report::file_reference(reference))
+                .collect();
+            let citable = anchors::citable(&root, &paths);
+            cited
+                .iter()
+                .filter(|reference| {
+                    report::file_reference(reference).is_some_and(|path| citable.contains(path))
+                })
+                .cloned()
+                .collect()
+        })
+        .await
+    }
+
+    /// `picked` with what the project's tracked files say of the code each
+    /// note whose check failed names.
+    async fn with_code_facts(&self, mut picked: Vec<Candidate>, notes: &[Note]) -> Vec<Candidate> {
+        let bodies: HashMap<String, String> = notes
+            .iter()
+            .map(|note| (note.address(), note))
+            .filter(|(address, _)| {
+                picked.iter().any(|candidate| {
+                    candidate.source == Source::FailedCheck && candidate.address == *address
+                })
+            })
+            .map(|(address, note)| (address, note.entry.body.clone()))
+            .collect();
+        if bodies.is_empty() {
+            return picked;
+        }
+        let root = self.canonical_root.clone();
+        smol::unblock(move || {
+            worklist::add_code_facts(&mut picked, &bodies, &root);
+            picked
+        })
+        .await
     }
 
     /// The project's index as the dream is shown it, read again now that
@@ -334,7 +443,7 @@ impl Shared {
         shown: HashMap<String, ShownNote>,
         ground: &Ground,
         index: Option<&IndexGround>,
-    ) -> (FinishedRun, bool) {
+    ) -> DreamRan {
         let nonce = dream::prompt::nonce();
         let mut prompt = dream::prompt::prompt(picked, &shown, &nonce);
         if let Some(index) = index {
@@ -350,6 +459,12 @@ impl Shared {
                 prompt: prompt.clone(),
             },
         );
+        let look_up: HashSet<String> = picked
+            .iter()
+            .filter(|candidate| matches!(candidate.source, Source::Volatile | Source::New))
+            .filter(|candidate| shown.contains_key(&candidate.address))
+            .map(|candidate| candidate.address.clone())
+            .collect();
         let ran = future::or(
             async {
                 Some(
@@ -358,6 +473,7 @@ impl Shared {
                         &runner::DREAM,
                         run_id,
                         prompt,
+                        &look_up,
                         &self.deps.spend,
                     )
                     .await,
@@ -374,36 +490,33 @@ impl Shared {
             model,
             tokens,
             transcript,
-            ..
+            stopped,
+            tally,
         }) = ran
         else {
-            return (
-                failed_dream(TIMED_OUT.to_owned(), String::new(), 0, None),
-                false,
-            );
+            return DreamRan::ended(failed_dream(TIMED_OUT.to_owned(), String::new(), 0, None));
+        };
+        let failed = |summary: String, model: String, transcript: Option<String>| DreamRan {
+            finished: failed_dream(summary, model, tokens, transcript),
+            rested: false,
+            tally,
+            stopped,
         };
         let report = match report {
             Ok(report) => report,
-            Err(error) => return (failed_dream(error, model, tokens, transcript), false),
+            Err(error) => return failed(error, model, transcript),
         };
         if !self.holds_lease().await {
-            return (
-                failed_dream(LEASE_LOST.to_owned(), model, tokens, transcript),
-                false,
-            );
+            return failed(LEASE_LOST.to_owned(), model, transcript);
         }
         let scope = HistoryScope::Project(self.project.scope.clone());
         let evidence = match self.evidence(report.cited(), &scope).await {
             Ok(evidence) => evidence,
-            Err(error) => {
-                return (
-                    failed_dream(error.to_string(), model, tokens, transcript),
-                    false,
-                );
-            }
+            Err(error) => return failed(error.to_string(), model, transcript),
         };
+        let files = self.cited_files(&report).await;
         let exists: HashSet<String> = ground.notes.iter().map(Note::address).collect();
-        let mut plan = report::validate(&report, &shown, &exists, &evidence);
+        let mut plan = report::validate(&report, &shown, &exists, &evidence, &files);
         let (index, index_dropped) = dream::index::validate(&report, index);
         plan.index = index;
         let stores: HashMap<Place, Arc<MemoryStore>> =
@@ -416,6 +529,11 @@ impl Shared {
             reason: unresolved.reason.clone(),
         }));
         let first_skill_op = plan.ops.len();
+        let deferred = tally.history_errors > 0 && !report.unresolved.is_empty();
+        let reread = match deferred {
+            true => without_unresolved(shown, &report),
+            false => shown,
+        };
         let (mut counts, moved, rested) = {
             let (model, owner) = (model.clone(), self.owner.clone());
             smol::unblock(move || {
@@ -428,7 +546,7 @@ impl Shared {
                 let moved = plan.index.as_ref().map_or_else(Vec::new, |index| {
                     dream::apply_index(index, &stores, &dreamer, &mut counts)
                 });
-                let rested = dream::mark_dreamed(&shown, &stores, run_id, now_ms());
+                let rested = dream::mark_dreamed(&reread, &stores, run_id, now_ms());
                 (counts, moved, rested)
             })
             .await
@@ -449,9 +567,10 @@ impl Shared {
             dropped.extend(refused);
         }
         let finished = FinishedRun {
-            outcome: match counts.conflicted + counts.failed {
-                0 => LEARNED,
-                _ => CONFLICT,
+            outcome: match (deferred, counts.conflicted + counts.failed) {
+                (true, _) => DEFERRED,
+                (false, 0) => LEARNED,
+                (false, _) => CONFLICT,
             }
             .to_owned(),
             model,
@@ -464,7 +583,12 @@ impl Shared {
             edits: Vec::new(),
             transcript,
         };
-        (finished, rested)
+        DreamRan {
+            finished,
+            rested,
+            tally,
+            stopped,
+        }
     }
 
     /// The decision service apart from the session's, when any dream
@@ -669,6 +793,26 @@ fn catches_up(outcome: &str, reread: usize, left: bool) -> bool {
     left && reread > 0 && [LEARNED, CONFLICT].contains(&outcome)
 }
 
+/// `shown` but the notes `report` left unresolved, which stay on the worklist.
+fn without_unresolved(
+    mut shown: HashMap<String, ShownNote>,
+    report: &DreamReport,
+) -> HashMap<String, ShownNote> {
+    for unresolved in &report.unresolved {
+        shown.remove(&unresolved.name);
+    }
+    shown
+}
+
+/// Whether `last`, the project's last dream, was deferred less than
+/// [`DEFERRED_BACKOFF`] before `now`.
+fn backing_off(last: Option<&LearningRun>, now: i64) -> bool {
+    last.is_some_and(|run| {
+        run.outcome == DEFERRED
+            && now - run.finished_ms.unwrap_or(run.started_ms) < millis(DEFERRED_BACKOFF)
+    })
+}
+
 /// Whether the index alone makes a dream worth running: it is due, and no
 /// dream started within a day of `now`, so an index a dream leaves as it was
 /// waits a day rather than starting one dream after another.
@@ -852,8 +996,29 @@ async fn claim(
     .await
 }
 
-fn idle_dream() -> FinishedRun {
-    finished(SKIPPED, String::new(), String::new(), 0, None)
+/// How a dream went: the run to record, whether the notes it reread now
+/// rest, what its child run spent, and the cap that stopped it, if any.
+struct DreamRan {
+    finished: FinishedRun,
+    rested: bool,
+    tally: Tally,
+    stopped: Option<&'static str>,
+}
+
+impl DreamRan {
+    /// A dream that ended before its child run reported.
+    fn ended(finished: FinishedRun) -> Self {
+        Self {
+            finished,
+            rested: false,
+            tally: Tally::default(),
+            stopped: None,
+        }
+    }
+}
+
+fn idle_dream(summary: &str) -> FinishedRun {
+    finished(SKIPPED, summary.to_owned(), String::new(), 0, None)
 }
 
 fn failed_dream(
@@ -930,7 +1095,8 @@ mod tests {
 
     const ONE_DREAM: usize = worklist::MAX_NOTES;
     const NOW_MS: i64 = 100 * 24 * 60 * 60 * 1000;
-    const HOUR_MS: i64 = 60 * 60 * 1000;
+    const MINUTE_MS: i64 = 60 * 1000;
+    const HOUR_MS: i64 = 60 * MINUTE_MS;
     const FOUND_MS: i64 = NOW_MS - 10 * HOUR_MS;
     const PORTS: &str = "ports.md";
     const REASON: &str = "the server moved to port 5000";
@@ -944,8 +1110,35 @@ mod tests {
     #[test_case(FAILED, ONE_DREAM, true => false ; "a_failed_dream_backs_off")]
     #[test_case(SKIPPED, 0, true => false ; "a_dream_that_got_no_notes_backs_off")]
     #[test_case(LEARNED, 0, true => false ; "an_index_dream_backs_off")]
+    #[test_case(DEFERRED, ONE_DREAM, true => false ; "a_deferred_dream_backs_off")]
     fn when_dreams_catch_up(outcome: &str, reread: usize, left: bool) -> bool {
         catches_up(outcome, reread, left)
+    }
+
+    fn last_dream(outcome: &str, finished_ms: i64) -> LearningRun {
+        LearningRun {
+            id: 1,
+            started_ms: finished_ms - HOUR_MS,
+            finished_ms: Some(finished_ms),
+            from_ms: 0,
+            through_ms: 0,
+            outcome: outcome.to_owned(),
+            model: String::new(),
+            tokens: 0,
+            summary: String::new(),
+            dropped: String::new(),
+            counts: String::new(),
+            contradicted: String::new(),
+            kind: DREAM.to_owned(),
+        }
+    }
+
+    #[test_case(Some(last_dream(DEFERRED, NOW_MS - MINUTE_MS)) => true ; "a_dream_deferred_a_minute_ago")]
+    #[test_case(Some(last_dream(DEFERRED, NOW_MS - millis(DEFERRED_BACKOFF))) => false ; "a_dream_deferred_a_backoff_ago")]
+    #[test_case(Some(last_dream(LEARNED, NOW_MS - MINUTE_MS)) => false ; "a_dream_that_learned")]
+    #[test_case(None => false ; "no_dream_yet")]
+    fn the_next_dream_waits_out_a_deferral(last: Option<LearningRun>) -> bool {
+        backing_off(last.as_ref(), NOW_MS)
     }
 
     fn stale_index() -> IndexGround {

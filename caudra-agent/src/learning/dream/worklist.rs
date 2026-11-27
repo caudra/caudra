@@ -7,12 +7,13 @@
 //! means no dream runs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_storage::memory_journal::{Access, Entry, EntryOrigin, body_hash};
 use serde::Serialize;
 
-use super::anchors::{Anchors, volatile};
+use super::anchors::{Anchors, code_facts, volatile};
 use super::{Place, ShownNote};
 use crate::memory::search::{name_words, significant_words, stems};
 use crate::memory::store::{MemoryError, MemoryStore};
@@ -228,6 +229,24 @@ pub fn candidates(inputs: &Inputs<'_>) -> Vec<Candidate> {
         ordered.extend(rest.iter_mut().filter_map(VecDeque::pop_front));
     }
     ordered
+}
+
+/// Adds to the finding of each picked note whose check failed what the files
+/// git tracks in `root` say of the code it names, from its body in `bodies`
+/// by address.
+pub fn add_code_facts(picked: &mut [Candidate], bodies: &HashMap<String, String>, root: &Path) {
+    for candidate in picked
+        .iter_mut()
+        .filter(|candidate| candidate.source == Source::FailedCheck)
+    {
+        let Some(body) = bodies.get(&candidate.address) else {
+            continue;
+        };
+        for fact in code_facts(root, body) {
+            candidate.detail.push('\n');
+            candidate.detail.push_str(&fact);
+        }
+    }
 }
 
 /// The live notes of every place, with their access counts and cue words.

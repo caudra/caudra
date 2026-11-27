@@ -3,7 +3,8 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native"
 
 import { BTW_FEATURE } from "@/acp/btw"
 import { FORK_FEATURE } from "@/acp/composer"
-import { BTW_CATCHUP_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE } from "@/acp/controls"
+import { BTW_CATCHUP_FEATURE, BTW_SUMMARIZE_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE } from "@/acp/controls"
+import { SUMMARIZE_COMMAND } from "@/btw/commands"
 import { CATCHUP_QUESTION } from "@/btw/reducer"
 import { ASK, NEW_THREAD } from "@/btw/words"
 import { CITE_LABEL, CITE_REPLY } from "@/chat/cite-words"
@@ -20,6 +21,7 @@ const ASIDE = "aside-1"
 const QUESTION = "Which file changed?"
 const ANSWER = "The settings file changed."
 const FEATURES = [BTW_FEATURE, BTW_CATCHUP_FEATURE]
+const SUMMARIZE = `/${SUMMARIZE_COMMAND.name}`
 const notice = { sessionId: SESSION, asideId: ASIDE }
 const SESSION_ACTIONS = /^row-(edit|retry|forkBefore|fork|revert|undo)$/
 
@@ -107,21 +109,29 @@ test("choosing /catchup asks for a summary without sending a main prompt", async
   await fireEvent.changeText(screen.getByTestId("prompt"), "/ca")
   await fireEvent.press(screen.getByRole("button", { name: "/catchup" }))
   expect(screen.getByTestId("btw-sheet")).toHaveTextContent(CATCHUP_QUESTION, { exact: false })
-  expect(btwAsk).toHaveBeenCalledWith(SESSION, "", false, undefined, undefined, {})
+  expect(btwAsk).toHaveBeenCalledWith(SESSION, "", false, undefined, undefined, { catchUp: {} })
   expect(submitDraft).not.toHaveBeenCalled()
+})
+
+test("the sheet has nowhere to use a summary, so /summarize asks as typed", async () => {
+  const { store, btwAsk } = await chat([...FEATURES, BTW_SUMMARIZE_FEATURE])
+  await act(() => store.getState().setBtwOpen(SESSION))
+  await fireEvent.changeText(screen.getByTestId("btw-input"), SUMMARIZE)
+  await fireEvent.press(screen.getByRole("button", { name: ASK }))
+  expect(btwAsk).toHaveBeenCalledWith(SESSION, SUMMARIZE, false, undefined, undefined, undefined)
 })
 
 test("New thread starts the next catch-up fresh, and Forget clears and closes the thread", async () => {
   const { store, btwAsk, submitDraft } = await chat()
   await fireEvent.press(screen.getByRole("button", { name: CATCHUP_QUESTION }))
-  expect(btwAsk).toHaveBeenLastCalledWith(SESSION, "", false, undefined, undefined, {})
+  expect(btwAsk).toHaveBeenLastCalledWith(SESSION, "", false, undefined, undefined, { catchUp: {} })
   const finish = () => act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...notice, outcome: "answered", answer: ANSWER } }))
   await finish()
   await fireEvent.press(screen.getByRole("button", { name: NEW_THREAD }))
   expect(screen.queryByText(ANSWER)).toBeNull()
   await fireEvent.changeText(screen.getByTestId("btw-input"), "/catchup tests")
   await fireEvent.press(screen.getByRole("button", { name: ASK }))
-  expect(btwAsk).toHaveBeenLastCalledWith(SESSION, "", true, undefined, undefined, { focus: "tests" })
+  expect(btwAsk).toHaveBeenLastCalledWith(SESSION, "", true, undefined, undefined, { catchUp: { focus: "tests" } })
   await finish()
   await fireEvent.press(screen.getByRole("button", { name: "Forget" }))
   expect(screen.queryByTestId("btw-sheet")).toBeNull()

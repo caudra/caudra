@@ -35,6 +35,7 @@ use caudra_storage::{
     tool_outputs::ToolOutputStore,
 };
 
+use super::budget::CallAllowance;
 use super::cache_warming::{CacheWarmer, WarmerContext, subagent_mode};
 use super::favorites;
 use super::live_switch::{ConversationControl, SettingsChange};
@@ -567,6 +568,9 @@ pub struct Subagent {
     /// Recalled from on every prompt, with no memory view in its prompt.
     memory_store: Option<Arc<MemoryStore>>,
     recall_collections: Vec<GlobalStore>,
+    /// The launching context's, so a run held to a number of calls holds
+    /// its launched agent to them too.
+    call_allowance: CallAllowance,
 }
 
 impl Subagent {
@@ -971,6 +975,7 @@ impl Subagent {
             },
         )
         .with_answers(Arc::clone(&self.answer_rx))
+        .with_call_allowance(self.call_allowance.clone())
         .with_interrupt_source(interrupt_source)
         .with_cancel(cancel)
         .with_mcp(self.mcp.clone())
@@ -1328,7 +1333,10 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         SubagentTaskMode::Plan => (
             AgentMode::ReadOnly,
             PromptId::Research,
-            crate::prompt::TASK_PLAN_CONTRACT,
+            match ctx.config.background_run {
+                true => crate::prompt::TASK_BACKGROUND_CONTRACT,
+                false => crate::prompt::TASK_PLAN_CONTRACT,
+            },
             ToolAudience::RESEARCH_SUB,
         ),
         SubagentTaskMode::Build => (
@@ -2148,6 +2156,7 @@ fn build(
         closed: false,
         memory_store,
         recall_collections,
+        call_allowance: ctx.call_allowance.clone(),
     })
 }
 
@@ -3116,11 +3125,17 @@ mod tests {
 
     /// The mode is the one thing a subagent must not be able to talk itself out
     /// of, so it arrives the same way the main agent's does.
-    #[test_case(SubagentTaskMode::Plan, crate::prompt::TASK_PLAN_CONTRACT ; "plan")]
-    #[test_case(SubagentTaskMode::Build, crate::prompt::TASK_BUILD_CONTRACT ; "build")]
-    fn a_task_is_told_the_mode_it_was_granted(mode: SubagentTaskMode, expected: &str) {
+    #[test_case(SubagentTaskMode::Plan, false, crate::prompt::TASK_PLAN_CONTRACT ; "plan")]
+    #[test_case(SubagentTaskMode::Build, false, crate::prompt::TASK_BUILD_CONTRACT ; "build")]
+    #[test_case(SubagentTaskMode::Plan, true, crate::prompt::TASK_BACKGROUND_CONTRACT ; "background")]
+    fn a_task_is_told_the_mode_it_was_granted(
+        mode: SubagentTaskMode,
+        background: bool,
+        expected: &str,
+    ) {
         smol::block_on(async {
-            let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            ctx.config.background_run = background;
             let mut subagent = open_task(&ctx, task_options(Some(mode))).await.unwrap();
 
             assert_eq!(subagent.mode_notice.as_deref(), Some(expected));

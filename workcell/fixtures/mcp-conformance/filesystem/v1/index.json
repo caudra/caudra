@@ -3,7 +3,7 @@
   "caseID": "filesystem.index.rust-skeleton",
   "provenance": [
     "rust/crates/mcp-files/src/index",
-    "rust/crates/mcp-files/tests/conformance_fixtures.rs"
+    "tests/adapters/files_conformance.rs"
   ],
   "tool": "file_index",
   "input": {

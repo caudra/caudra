@@ -55,7 +55,7 @@ use crate::code::hosted::HostedCall;
 use crate::context::ContextPublisher;
 use crate::decisions::{DecisionFeature, Decisions, NoteAnchor, NoteDraft, NoteSink, PendingNote};
 use crate::mcp::{McpSession, SEPARATOR as MCP_SEPARATOR};
-use crate::permissions::PermissionManager;
+use crate::permissions::{PermissionManager, PermissionResourceKind};
 use crate::secrets::SessionSecrets;
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
@@ -131,6 +131,14 @@ impl ToolFilter {
             Self::AllExcept(blocked) => !blocked.iter().any(|n| n == name),
             Self::ReadOnly(inner) | Self::Reads(inner) => inner.matches(name),
         }
+    }
+
+    /// Only the tools of `names` that `ceiling` admits, each call held to
+    /// [`Self::Reads`].
+    pub fn reads_among(names: &[&str], ceiling: &Self) -> Self {
+        Self::Only(names.iter().map(|name| (*name).to_owned()).collect())
+            .intersect(ceiling)
+            .reads_only()
     }
 
     pub fn reads_only(self) -> Self {
@@ -683,6 +691,24 @@ impl ToolContext {
         } else {
             ToolFailure::Other
         }
+    }
+
+    /// Why a call is refused because one of the files or directories it
+    /// names lies outside the session's read roots, when its run is held to
+    /// them. A link counts by where it resolves.
+    pub fn outside_read_roots(&self, intent: &PermissionIntent) -> Option<&'static str> {
+        let refusal = self.call_allowance.outside_refusal()?;
+        let roots = self.permissions.read_roots();
+        intent
+            .resources
+            .iter()
+            .any(|resource| {
+                matches!(
+                    resource.kind,
+                    PermissionResourceKind::File | PermissionResourceKind::Directory
+                ) && !roots.admits(Path::new(&resource.value))
+            })
+            .then_some(refusal)
     }
 
     pub fn job_scope(&self) -> Option<JobScope> {

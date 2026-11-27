@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Typed web search and content fetching with an optional MCP adapter.
+//! Typed web search and content fetching.
 //!
 //! The production path composes `workcell-net` public/redirect policy with
 //! `workcell-source-icons`. Search transport, icon resolution, time, and PDF
@@ -26,8 +26,6 @@ mod search;
 mod types;
 mod user_agent;
 
-#[cfg(feature = "mcp")]
-pub use catalog::catalog;
 pub use catalog::specs;
 pub use config::{
     SerpApiEngine, WebsearchBackend, WebsearchConfigurationIssue, WebsearchExecutionConfiguration,

@@ -4,7 +4,7 @@
   "provenance": [
     "rust/crates/mcp-web/src/fetch.rs",
     "rust/crates/mcp-web/src/html.rs",
-    "rust/crates/mcp-web/tests/web_tools.rs"
+    "tests/adapters/web.rs"
   ],
   "tool": "webfetch",
   "input": {

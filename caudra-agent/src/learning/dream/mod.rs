@@ -641,11 +641,11 @@ mod tests {
     use test_case::test_case;
 
     use super::report::{
-        CLUSTER_PREFIX, DreamReport, JUDGED_DISTINCT, NOT_DUPLICATES, UNSETTLED, UNSUPPORTED,
-        Unresolved, validate,
+        CLUSTER_PREFIX, DreamReport, JUDGED_DISTINCT, LOSSY, NOT_DUPLICATES, STATUS_FROM_FILES,
+        UNSETTLED, UNSUPPORTED, Unresolved, validate,
     };
     use super::*;
-    use crate::learning::apply::Evidence;
+    use crate::learning::apply::{Evidence, NO_EVIDENCE};
     use crate::learning::problem;
     use crate::learning::pump::LEARNED;
     use crate::memory::global::tests::rules;
@@ -678,6 +678,22 @@ mod tests {
     const INDEX_TOPIC: &str = "build";
     const INDEX_CUE: &str = "compile before a commit";
     const BROKEN_PROBLEM: &str = "# Problem: the build is slow\nNobody knows why.";
+    const DETAILED_BODY: &str = "# Build\nRun make check before every commit because the guest wasm must rebuild first.\nWhy: the linker rejects stale wasm artifacts after switching between worktrees.\nGotcha: sccache hides the failure until a second clean build reruns everything.\n";
+    const STATUS_LINE: &str = "The release pipeline rework sits unpushed awaiting reviewers, approvals, benchmarks, signatures and packaging fixes.\n";
+    const REWORDED_BODY: &str = "# Build\nBecause the guest wasm must rebuild first, run make check before every commit.\nWhy: after switching between worktrees the linker rejects stale wasm artifacts.\nGotcha: until a second clean build reruns everything, sccache hides the failure.\n";
+    const READ_FILE: &str = "file:src/build.rs:3";
+    const UNREAD_FILE: &str = "file:src/gone.rs";
+    const STATUS_DROPPED: &str = "# WIP\nThe fix for the build lives in src/build.rs.";
+    const STATUS_REWORDED: &str = "# WIP\nCommit abc123 is merged.";
+    const STATUS_KEPT: &str = "# WIP\nCommit abc123 is unpushed.\nRun make check first.";
+
+    /// What a revision cites.
+    enum Backing {
+        Files,
+        History,
+        HistoryAndFiles,
+        FailedCheck,
+    }
 
     fn session_origin() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
@@ -760,7 +776,8 @@ mod tests {
                 ..DreamReport::default()
             };
             let exists: HashSet<String> = shown.keys().cloned().collect();
-            validate(&report, shown, &exists, &self.evidence)
+            let files = HashSet::from([READ_FILE.to_owned()]);
+            validate(&report, shown, &exists, &self.evidence, &files)
         }
 
         fn body(&self, name: &str) -> Option<String> {
@@ -801,7 +818,13 @@ mod tests {
                 ..DreamReport::default()
             };
             let exists: HashSet<String> = self.shown().into_keys().collect();
-            let plan = validate(&report, &self.shown(), &exists, &self.evidence);
+            let plan = validate(
+                &report,
+                &self.shown(),
+                &exists,
+                &self.evidence,
+                &HashSet::new(),
+            );
             assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
             let stores = HashMap::from([(Place::Project, self.memory.clone())]);
             let dreamer = Dreamer {
@@ -1050,6 +1073,81 @@ mod tests {
         (counts.applied, counts.awaiting)
     }
 
+    #[test_case(MERGED_BODY => (0, 1) ; "a_summary_that_drops_the_why")]
+    #[test_case(REWORDED_BODY => (1, 0) ; "a_rewording")]
+    #[test_case(DETAILED_BODY => (1, 0) ; "dropping_only_a_status_line")]
+    fn which_revisions_drop_too_much_to_apply(content: &str) -> (usize, usize) {
+        let fixture = Fixture::new();
+        fixture
+            .memory
+            .write(
+                KEPT,
+                &format!("{DETAILED_BODY}{STATUS_LINE}"),
+                &session_origin(),
+            )
+            .unwrap();
+        let revise = json!({"op": "revise", "name": KEPT, "content": content,
+            "evidence": fixture.cited});
+        let planned = &fixture.plan(revise.clone(), &fixture.shown(), &[]).ops[0];
+        assert_eq!(
+            planned.proposal,
+            planned.evidence.contains(&LOSSY.to_owned())
+        );
+
+        let (_, counts) = fixture.dream(vec![revise]);
+
+        (counts.applied, counts.awaiting)
+    }
+
+    #[test_case(Backing::Files, STATUS_DROPPED => true ; "files_alone_drop_a_status")]
+    #[test_case(Backing::Files, STATUS_REWORDED => true ; "files_alone_reword_a_status")]
+    #[test_case(Backing::Files, STATUS_KEPT => false ; "files_alone_keep_the_status")]
+    #[test_case(Backing::History, STATUS_DROPPED => false ; "history")]
+    #[test_case(Backing::HistoryAndFiles, STATUS_DROPPED => false ; "history_and_files")]
+    #[test_case(Backing::FailedCheck, STATUS_DROPPED => false ; "a_failed_check")]
+    fn a_status_change_only_files_back_waits_for_review(backing: Backing, content: &str) -> bool {
+        let fixture = Fixture::new();
+        let mut shown = fixture.shown();
+        let evidence = match backing {
+            Backing::Files => vec![READ_FILE.to_owned()],
+            Backing::History => fixture.cited.clone(),
+            Backing::HistoryAndFiles => {
+                [fixture.cited.clone(), vec![READ_FILE.to_owned()]].concat()
+            }
+            Backing::FailedCheck => {
+                shown.get_mut(STALE).unwrap().failed_check = true;
+                Vec::new()
+            }
+        };
+
+        let plan = fixture.plan(
+            json!({"op": "revise", "name": STALE, "content": content, "evidence": evidence}),
+            &shown,
+            &[],
+        );
+
+        let planned = &plan.ops[0];
+        assert_eq!(
+            planned.proposal,
+            planned.evidence.contains(&STATUS_FROM_FILES.to_owned())
+        );
+        planned.proposal
+    }
+
+    #[test]
+    fn a_merge_that_drops_one_notes_detail_waits_to_be_accepted() {
+        let fixture = Fixture::new();
+        fixture
+            .memory
+            .write(DUPLICATE, DETAILED_BODY, &session_origin())
+            .unwrap();
+
+        let (_, counts) = fixture.dream(vec![fixture.merge()]);
+
+        assert_eq!((counts.applied, counts.awaiting), (0, 1));
+        assert_eq!(fixture.body(DUPLICATE).as_deref(), Some(DETAILED_BODY));
+    }
+
     #[test]
     fn a_proposal_whose_note_moved_or_was_rejected_never_applies() {
         let fixture = Fixture::new();
@@ -1138,6 +1236,31 @@ mod tests {
 
         assert!(plan.ops.is_empty());
         assert_eq!(plan.dropped[0].reason, problem::MALFORMED_PROBLEM);
+    }
+
+    #[test_case("revise", READ_FILE, None ; "a_revision")]
+    #[test_case("confirm", READ_FILE, None ; "a_confirmation")]
+    #[test_case("retire", READ_FILE, Some(UNSUPPORTED) ; "never_a_retirement")]
+    #[test_case("revise", UNREAD_FILE, Some(NO_EVIDENCE) ; "not_a_file_git_does_not_track")]
+    fn a_tracked_file_backs_a_revision_or_a_confirmation(
+        op: &str,
+        file: &str,
+        dropped: Option<&str>,
+    ) {
+        let fixture = Fixture::new();
+
+        let plan = fixture.plan(
+            json!({"op": op, "name": KEPT, "content": REVISED_BODY, "evidence": [file]}),
+            &fixture.shown(),
+            &[],
+        );
+
+        let reasons: Vec<&str> = plan
+            .dropped
+            .iter()
+            .map(|dropped| dropped.reason.as_str())
+            .collect();
+        assert_eq!(reasons, Vec::from_iter(dropped));
     }
 
     #[test]
@@ -1259,7 +1382,7 @@ mod tests {
             ..DreamReport::default()
         };
         let exists: HashSet<String> = shown.keys().cloned().collect();
-        let plan = validate(&report, &shown, &exists, &fixture.evidence);
+        let plan = validate(&report, &shown, &exists, &fixture.evidence, &HashSet::new());
         let group = ChangeGroup {
             changes: plan.ops[0].changes.clone(),
             origin: EntryOrigin::Dream(1),

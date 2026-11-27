@@ -3,7 +3,6 @@ import { useMemo } from "react"
 import { isOpen, isUnstarted } from "@/chat/calls"
 import { CodeBlock } from "#web/chat/code-block"
 import { DeferredBody } from "#web/chat/deferred-output"
-import { Markdown } from "#web/chat/markdown"
 import { Streaming } from "@/chat/streaming"
 import { ToolContent } from "#web/chat/tool-content"
 import { LiveOutput, NotApplied, Unstarted } from "#web/chat/tools/bodies/kit"
@@ -47,8 +46,6 @@ export function CallBody({ item, tier }: { item: ToolItem; tier: Tier }) {
               </Unstarted>
             </NotApplied>
           </LiveOutput>
-        ) : shown?.kind === "markdown" ? (
-          <Markdown text={shown.text} streaming={drafting} />
         ) : shown?.kind === "script" ? (
           <Streaming value={drafting}>
             <CodeBlock text={shown.text} language={SCRIPT_LANGUAGES[call.toolName ?? ""] ?? PLAIN} />

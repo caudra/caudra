@@ -1,10 +1,11 @@
 import { CheckIcon, CircleIcon } from "lucide-react"
-import { useMemo } from "react"
+import { useContext, useMemo } from "react"
 
 import { answerSheet } from "@/chat/answered"
 import { NO_ANSWER } from "@/chat/ask-words"
 import { AUTOPILOT, commandLine, memorySearch, NOT_PICKED, NOTE, noteTitle, PICKED } from "@/chat/tools/bodies"
 import { Markdown } from "#web/chat/markdown"
+import { Streaming } from "@/chat/streaming"
 import { FileLink } from "#web/chat/file-link"
 import { BoundedText } from "#web/chat/show-more"
 import { Details, Entries, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
@@ -15,7 +16,7 @@ export function PlainBody({ value }: BodyProps<OutputOf<"Plain" | "ReadDir">>) {
 }
 
 export function MarkdownBody({ value }: BodyProps<OutputOf<"Markdown">>) {
-  return <Markdown text={value.text} />
+  return <Markdown text={value.text} streaming={useContext(Streaming)} />
 }
 
 export function SkillBody({ value }: BodyProps<OutputOf<"Skill">>) {

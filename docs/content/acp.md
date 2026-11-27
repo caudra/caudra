@@ -137,7 +137,7 @@ A side question asks about a session's conversation without adding to it, as `/b
 
 | Method | What it does |
 | --- | --- |
-| `_caudra/btw/ask` | Takes `sessionId`, `question`, and optionally `newThread`, `clarify`, or `catchUp`. Answers `{"asideId", "runId"}` at once, then streams the answer as notifications. A follow-up continues the earlier questions and answers while the conversation has not moved. Once it has moved, the side conversation starts again from the conversation as it stands and quotes the earlier side questions, as the TUI does. `newThread: true` starts it again without them |
+| `_caudra/btw/ask` | Takes `sessionId`, `question`, and optionally `newThread`, `clarify`, `catchUp`, `summarize`, or `suggest`. Answers `{"asideId", "runId"}` at once, then streams the answer as notifications. A follow-up continues the earlier questions and answers while the conversation has not moved. Once it has moved, the side conversation starts again from the conversation as it stands and quotes the earlier side questions, as the TUI does. `newThread: true` starts it again without them |
 | `_caudra/btw/cancel` | Takes `sessionId`, and optionally `runId`. Stops the side question being answered and answers `{"cancelled": true}`, or `{"cancelled": false}` when none was running. With `runId`, it stops only that run |
 
 Every connection attached to the session gets each notification, whichever connection asked. Each one carries `sessionId`, `asideId`, and:
@@ -146,7 +146,7 @@ Every connection attached to the session gets each notification, whichever conne
 - `threadId`, the side conversation the question continues. Starting the side conversation again gives it a new id.
 - `controller`, the `{id, label}` of the connection that asked. The label is the name the server gives that connection. In [`caudra serve`](/docs/serve/), it is the name the signed-in device has under Devices. A client that connects to `caudra acp` directly is `ACP` and its connection number. Caudra keeps it in memory only.
 
-`_caudra/btw/started` also carries the `question`. Then `_caudra/btw/update` carries one step of the answer: `{"type": "text", "text"}`, `{"type": "thinking", "text"}`, or `{"type": "tool", "toolCallId", "tool", "status", "summary"}`, where `status` is `running`, `completed`, or `failed`. Beside those steps, `_caudra/btw/update` also carries `{"type": "session", "update"}`, where `update` is the `session/update` a turn would send for the same step: an `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, or `tool_call_update`, with its `messageId` and `_meta.caudra` fields. A client can draw the answer with the same code it uses for a turn. A large tool output in it is [paged](#bounded-output-pages) with the session's `sessionId` and the call's `toolCallId`. The answer ends with `_caudra/btw/ended`, which also carries `outcome` (`answered`, `cancelled`, or `failed`), the `answer` text when answered, and the `error` when failed. A tool call that needs approval asks through `session/request_permission`, as a turn's calls do. The session's usage counts the side question's requests.
+`_caudra/btw/started` also carries the `question`. Then `_caudra/btw/update` carries one step of the answer: `{"type": "text", "text"}`, `{"type": "thinking", "text"}`, or `{"type": "tool", "toolCallId", "tool", "status", "summary"}`, where `status` is `running`, `completed`, or `failed`. Beside those steps, `_caudra/btw/update` also carries `{"type": "session", "update"}`, where `update` is the `session/update` a turn would send for the same step: an `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, or `tool_call_update`, with its `messageId` and `_meta.caudra` fields. A client can draw the answer with the same code it uses for a turn. A large tool output in it is [paged](#bounded-output-pages) with the session's `sessionId` and the call's `toolCallId`. The answer ends with `_caudra/btw/ended`, which also carries `outcome` (`answered`, `cancelled`, or `failed`), the `answer` text when answered, the `error` when failed, and the [`suggestion`](#suggested-answers) when a `suggest` ask got one. A tool call that needs approval asks through `session/request_permission`, as a turn's calls do. The session's usage counts the side question's requests.
 
 For live tool output, annotations, batch and code progress, and decisions, `_caudra/btw/update` carries `{"type": "event", "notification"}`. `notification` has the same fields as the params of `_caudra/event`. Its `runId` names the side question's run, not a turn in the main chat. Apply it only to the answer named by `asideId`. Clients ignore steps with a `type` they do not know.
 
@@ -157,6 +157,18 @@ A `question` that starts with the name of a [custom command](#slash-commands), s
 `catchUp: {"focus"}` asks for a summary of the conversation so far, as `/catchup` does in the TUI. `focus` is optional and narrows the summary to a topic. Send it with an empty `question`. With `newThread: true`, the side conversation starts again before the catch-up runs. A non-empty `question`, `clarify` beside `catchUp`, or a `focus` over 64 KiB fails with `invalid_params`. A session with nothing to catch up on yet fails with `invalid_request`: `there is nothing to catch up on yet`. Sessions that take it list `btw/catchUp` in their features.
 
 `clarify: {"context"}` asks about a question form that waits for an answer, as **Ask about this** does in the [web UI](/docs/serve/#chat). `context` is the form as the client shows it, with its questions and choices. The model answers with that form in view, and the notifications carry `clarifying: true`. Each ask with `clarify` continues one clarifying thread per conversation, kept apart from the other side questions. `newThread` has no effect beside `clarify`, so a client cannot start a fresh clarifying thread. An empty `context`, one over 64 KiB, or `clarify` in a session that does not list `btw/clarify` fails with `invalid_params`. Sessions list `btw/clarify` in their features only when they send their questions as `_caudra/question`. A session a TUI tab holds does, and so does a session started by a client that sets [`caudra/nativeQuestions`](#permissions-and-questions).
+
+`summarize: {"target"}` asks the side conversation for a summary, as `Ctrl+S` does in the TUI's `/btw` window. With `target: "chat"`, the answer is a message that stands on its own, worded as the user's message to the agent. With `target: "plan"`, it is instructions for revising the plan that waits for approval. Send it with an empty `question`. A `question`, `catchUp`, `clarify`, `suggest`, or `newThread: true` beside it fails with `invalid_params`. Sessions that take it list `btw/summarize` in their features.
+
+#### Suggested answers
+
+`suggest: true` beside `clarify` asks for answers to the waiting question form, in the clarifying thread. `clarify.questions` lists the form's questions in the order `context` numbers them, each as `{"labels", "multiple", "typed"}`: the option labels in the form's order, whether more than one may be picked, and whether the question takes a typed answer. Caudra checks the reply against those questions. When it does not match, Caudra asks once more in the same thread and says what was wrong. A reply that matches ends with `_caudra/btw/ended` carrying `suggestion`:
+
+```json
+{"answers": [{"question": 1, "pick": ["eu"]}], "why": "The deploy already runs in eu."}
+```
+
+In each answer, `question` is the question's number, counting from 1. `pick` holds offered labels, and `custom` holds a typed answer. `why` is optional. A reply that never matches ends `answered` without `suggestion`, and its `answer` text is still there to show or copy. Send `suggest` with an empty `question` and without `catchUp`. `suggest` without `clarify.questions` fails with `invalid_params`, and so does a form with over 64 questions, over 64 options to one question, or over 64 KiB of labels. Sessions list `btw/suggest` wherever they list `btw/clarify`.
 
 ### Token estimates (experimental)
 
@@ -231,7 +243,7 @@ Every request below takes `sessionId`. A `?` marks an optional field. Automation
 | `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. At least one setting is required. Without `taskId`, it targets the main conversation. A running task takes the change at its next request, and a stopped task keeps it for its next continuation |
 | `_caudra/session/retryNow` | `taskId?` | `{}`. Wakes the target conversation's current retry delay, rather than sending its last prompt again |
 | `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | `_meta.caudra.cancel` is `{status: "cancelled", runId}`, `{status: "stale", currentRunId}`, `{status: "notIssued"}`, or `{status: "idle"}`. A stale id never cancels a later run. An id the owner has handed out but not started yet is answered `cancelled`, and that run starts cancelled. An id the owner has not handed out is answered `notIssued` and cancels nothing, so it never stops the run that takes that id later |
-| `_caudra/btw/ask` | `question`, `taskId?`, `newThread?`, `clarify?`, `catchUp?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
+| `_caudra/btw/ask` | `question`, `taskId?`, `newThread?`, `clarify?`, `catchUp?`, `summarize?`, `suggest?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
 | `_caudra/btw/cancel` | `runId?` | `{cancelled}`. With `runId`, it stops only that run, so a late stop cannot cancel its replacement. Without it, it stops the last side question a client asked in the session |
 
 A plan waits from the end of the run that wrote it in Plan until the next prompt, a switch out of Plan, its implementation, a revert, or a move to another directory or prompt profile. A `clearContext` request that fails leaves the session in Plan with its plan waiting. ACP sends no update for the wait. `caudra serve` reports it as the `{"blocked": "plan"}` [session status](/docs/serve/#session-status). A restart of the host forgets it.
@@ -566,6 +578,8 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `btw/newThread` | `newThread: true` on `_caudra/btw/ask`. Only sessions started by ACP list it |
 | `btw/clarify` | `clarify` on `_caudra/btw/ask`, in a session that sends its questions as `_caudra/question` |
 | `btw/catchUp` | `catchUp` on `_caudra/btw/ask`, and custom commands asked as side questions |
+| `btw/summarize` | `summarize` on `_caudra/btw/ask` |
+| `btw/suggest` | `suggest` and `clarify.questions` on `_caudra/btw/ask`, and `suggestion` on `_caudra/btw/ended`. Listed wherever `btw/clarify` is |
 
 ### Bounded output pages
 

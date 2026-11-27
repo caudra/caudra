@@ -19,7 +19,7 @@ import {
   TIP_STOP,
 } from "@/chat/ask-words"
 import { actionKey, ASK_KEYS, NOTE_BOX, type AskAction } from "#web/chat/attention"
-import { clarification, clarifiedTask } from "#web/chat/clarify"
+import { clarification, clarifiedTask, suggestable } from "#web/chat/clarify"
 import type { AskDraft } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
@@ -75,7 +75,9 @@ function useAskAbout(sessionId: string, ask: Ask): (() => void) | null {
   const context = offered ? clarification(ask) : null
   if (context === null) return null
   const taskId = tasks ? clarifiedTask(ask) : undefined
-  return () => setBtwOpen(sessionId, { requestId: ask.requestId, context, ...(taskId !== undefined && { taskId }) })
+  const questions = suggestable(ask)
+  return () =>
+    setBtwOpen(sessionId, { requestId: ask.requestId, context, ...(taskId !== undefined && { taskId }), ...(questions !== null && { questions }) })
 }
 
 interface MenuAction {

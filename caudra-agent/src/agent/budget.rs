@@ -3,13 +3,14 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use caudra_providers::TokenUsage;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 use thiserror::Error;
 use tracing::warn;
 
+use super::aside::ASIDE_TOOLS_SPENT;
 use crate::memory::compactor::Ledger;
 use crate::types::{AgentEvent, EventSender, TurnCompleteEvent};
 
@@ -31,6 +32,16 @@ pub struct RunBudget {
     /// The `code` calls' host calls seen so far, by call id and index, when
     /// they count as tool calls of their own.
     hosted: Option<BTreeSet<(String, usize)>>,
+    /// Tools whose calls count against a cap of their own instead.
+    reads: Option<Reads>,
+}
+
+/// Calls of some tools, counted apart from the rest.
+#[derive(Debug, Clone)]
+struct Reads {
+    tools: &'static [&'static str],
+    max: usize,
+    calls: usize,
 }
 
 /// The cap a run went past.
@@ -65,12 +76,27 @@ impl RunBudget {
             tokens: 0,
             requests: 0,
             hosted,
+            reads: None,
         }
+    }
+
+    /// This budget with the calls of `tools` counted apart, against `max`, so
+    /// neither cap spends the other.
+    pub const fn with_reads(mut self, tools: &'static [&'static str], max: usize) -> Self {
+        self.reads = Some(Reads {
+            tools,
+            max,
+            calls: 0,
+        });
+        self
     }
 
     pub fn observe(&mut self, event: &AgentEvent) {
         match event {
-            AgentEvent::ToolStart(_) => self.calls += 1,
+            AgentEvent::ToolStart(start) => match &mut self.reads {
+                Some(reads) if reads.tools.contains(&&*start.tool) => reads.calls += 1,
+                _ => self.calls += 1,
+            },
             AgentEvent::CodeProgress(progress) => {
                 if let Some(hosted) = &mut self.hosted
                     && hosted.insert((progress.id.clone(), progress.index))
@@ -95,7 +121,11 @@ impl RunBudget {
     }
 
     pub fn overrun(&self) -> Option<Overrun> {
-        if self.calls > self.max_tool_calls {
+        let reads_over = self
+            .reads
+            .as_ref()
+            .is_some_and(|reads| reads.calls > reads.max);
+        if self.calls > self.max_tool_calls || reads_over {
             Some(Overrun::ToolCalls)
         } else if self.tokens > self.max_tokens {
             Some(Overrun::Tokens)
@@ -108,24 +138,121 @@ impl RunBudget {
         self.tokens
     }
 
-    /// Whether the run has made every tool call it may.
+    /// The calls made so far outside the separately counted tools.
+    pub fn calls(&self) -> usize {
+        self.calls
+    }
+
+    /// The calls `code` snippets made on the host so far, when counted.
+    pub fn host_calls(&self) -> usize {
+        self.hosted.as_ref().map_or(0, BTreeSet::len)
+    }
+
+    /// The calls of the separately counted tools made so far.
+    pub fn read_calls(&self) -> usize {
+        self.reads.as_ref().map_or(0, |reads| reads.calls)
+    }
+
+    /// Whether the run has made every tool call it may, outside the
+    /// separately counted tools.
     pub fn calls_spent(&self) -> bool {
         self.calls >= self.max_tool_calls
     }
+
+    /// Whether the run has made every call of the separately counted tools
+    /// it may.
+    pub fn reads_spent(&self) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.calls >= reads.max)
+    }
 }
 
-/// Whether a run has used its tool calls, shared between whoever counts them
-/// and the dispatch that refuses calls once it has. A fresh one is never spent.
-#[derive(Clone, Debug, Default)]
-pub struct CallAllowance(Arc<AtomicBool>);
+/// Which tool calls a run may still make, shared between whoever counts them
+/// and the dispatch that refuses calls once they are spent. The calls of its
+/// read tools are spent apart from the rest. One may also hold every call to
+/// the session's read roots. A fresh one refuses nothing.
+#[derive(Clone, Debug)]
+pub struct CallAllowance(Arc<Allowance>);
+
+#[derive(Debug)]
+struct Allowance {
+    spent: AtomicBool,
+    reads_spent: AtomicBool,
+    reads: &'static [&'static str],
+    refusal: &'static str,
+    reads_refusal: &'static str,
+    /// Refuses, whatever the permission rules or mode say, a call that
+    /// reaches a file outside the session's read roots.
+    outside_refusal: Option<&'static str>,
+    refused: AtomicUsize,
+}
+
+impl Default for CallAllowance {
+    fn default() -> Self {
+        Self::new(ASIDE_TOOLS_SPENT, &[], ASIDE_TOOLS_SPENT, None)
+    }
+}
 
 impl CallAllowance {
-    pub fn spend(&self) {
-        self.0.store(true, Ordering::Relaxed);
+    /// An allowance that refuses a call with `refusal` once spent, a call of
+    /// one of `reads` with `reads_refusal` once those are spent, and, with
+    /// `outside_refusal`, any call reaching outside the read roots.
+    pub fn new(
+        refusal: &'static str,
+        reads: &'static [&'static str],
+        reads_refusal: &'static str,
+        outside_refusal: Option<&'static str>,
+    ) -> Self {
+        Self(Arc::new(Allowance {
+            spent: AtomicBool::new(false),
+            reads_spent: AtomicBool::new(false),
+            reads,
+            refusal,
+            reads_refusal,
+            outside_refusal,
+            refused: AtomicUsize::new(0),
+        }))
     }
 
+    /// Why a call reaching outside the read roots is refused, when it is.
+    pub fn outside_refusal(&self) -> Option<&'static str> {
+        self.0.outside_refusal
+    }
+
+    pub fn spend(&self) {
+        self.0.spent.store(true, Ordering::Relaxed);
+    }
+
+    pub fn spend_reads(&self) {
+        self.0.reads_spent.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the calls outside the read tools are spent.
     pub fn is_spent(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.spent.load(Ordering::Relaxed)
+    }
+
+    /// Why a call of `tool` is refused, counted as refused, or `None` while
+    /// the run may still make it.
+    pub fn refusal(&self, tool: &str) -> Option<&'static str> {
+        let refusal = match self.0.reads.contains(&tool) {
+            true => self
+                .0
+                .reads_spent
+                .load(Ordering::Relaxed)
+                .then_some(self.0.reads_refusal),
+            false => self.is_spent().then_some(self.0.refusal),
+        };
+        if refusal.is_some() {
+            self.0.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        refusal
+    }
+
+    /// The calls refused so far.
+    pub fn refused(&self) -> usize {
+        self.0.refused.load(Ordering::Relaxed)
     }
 }
 
@@ -229,6 +356,11 @@ mod tests {
     const OVER_TOKENS: u64 = 70;
     const PAST_CAP: u64 = 150;
     const CODE_CALL: &str = "code-1";
+    const READ_TOOL: &str = "file_read";
+    const OTHER_TOOL: &str = "memory";
+    const READS: &[&str] = &[READ_TOOL];
+    const REFUSAL: &str = "calls spent";
+    const READS_REFUSAL: &str = "reads spent";
 
     fn usage(input: u64, output: u64) -> TokenUsage {
         TokenUsage {
@@ -269,9 +401,13 @@ mod tests {
     }
 
     fn tool_start() -> AgentEvent {
+        tool_start_of(OTHER_TOOL)
+    }
+
+    fn tool_start_of(tool: &str) -> AgentEvent {
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
             id: String::new(),
-            tool: Arc::from(""),
+            tool: Arc::from(tool),
             effect: ToolEffect::ReadOnly,
             summary: String::new(),
             render_header: None,
@@ -318,5 +454,44 @@ mod tests {
             budget.observe(&event);
         }
         assert_eq!(budget.overrun(), expected);
+    }
+
+    #[test_case(&[READ_TOOL, READ_TOOL], true, false ; "reads_spend_only_reads")]
+    #[test_case(&[OTHER_TOOL, OTHER_TOOL], false, true ; "other_calls_spend_only_calls")]
+    fn reads_are_counted_apart(tools: &[&str], reads_spent: bool, calls_spent: bool) {
+        let mut budget = RunBudget::new(MAX_CALLS, MAX_TOKENS).with_reads(READS, MAX_CALLS);
+        for tool in tools {
+            budget.observe(&tool_start_of(tool));
+        }
+        assert_eq!(
+            (budget.reads_spent(), budget.calls_spent(), budget.overrun()),
+            (reads_spent, calls_spent, None)
+        );
+    }
+
+    #[test_case(false, false, None, None ; "fresh")]
+    #[test_case(true, false, None, Some(REFUSAL) ; "calls_spent")]
+    #[test_case(false, true, Some(READS_REFUSAL), None ; "reads_spent")]
+    fn an_allowance_refuses_each_kind_apart(
+        spend: bool,
+        spend_reads: bool,
+        read: Option<&str>,
+        other: Option<&str>,
+    ) {
+        let allowance = CallAllowance::new(REFUSAL, READS, READS_REFUSAL, None);
+        if spend {
+            allowance.spend();
+        }
+        if spend_reads {
+            allowance.spend_reads();
+        }
+        assert_eq!(
+            (allowance.refusal(READ_TOOL), allowance.refusal(OTHER_TOOL)),
+            (read, other)
+        );
+        assert_eq!(
+            allowance.refused(),
+            usize::from(read.is_some()) + usize::from(other.is_some())
+        );
     }
 }

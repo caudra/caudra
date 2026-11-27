@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 use strum::EnumDiscriminants;
 use strum::{EnumIter, IntoEnumIterator};
 
-use crate::agent::aside::{AsideQuestion, AsideReply, catch_up_question};
+use crate::agent::aside::{
+    AsideQuestion, AsideReply, REFINE_HEADER, REFINE_PROMPT, SUMMARY_HEADER, SUMMARY_PROMPT,
+    SuggestForm, catch_up_question,
+};
 use crate::automation::handle::AutomationHandle;
 use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
@@ -291,6 +294,9 @@ pub trait LiveControl: Send + Sync {
 pub trait LearnerControl: Send + Sync {
     /// Bypasses the spacing between runs. False once the learner is gone.
     fn run_now(&self) -> bool;
+    /// Dreams without a learner run first, bypassing the spacing between
+    /// dreams. False once the learner is gone.
+    fn dream_now(&self) -> bool;
 }
 
 impl LiveControl for ConversationControl {
@@ -582,6 +588,25 @@ impl AsideAsk {
             question: AsideQuestion::text(question),
         }
     }
+
+    /// The canned request for a message that carries the thread over to the
+    /// conversation it reads.
+    pub fn summary() -> Self {
+        Self::canned(SUMMARY_HEADER, SUMMARY_PROMPT)
+    }
+
+    /// The canned request for instructions that revise the plan waiting for
+    /// approval.
+    pub fn refine_plan() -> Self {
+        Self::canned(REFINE_HEADER, REFINE_PROMPT)
+    }
+
+    fn canned(header: &str, question: &str) -> Self {
+        Self {
+            header: header.to_owned(),
+            question: AsideQuestion::text(question),
+        }
+    }
 }
 
 pub enum AsidePrompt {
@@ -601,6 +626,12 @@ pub enum AsidePrompt {
     Clarify {
         ask: AsideAsk,
         context: String,
+    },
+    /// A suggested answer to the question form `context` shows, in the
+    /// clarifying thread, whose reply must match the schema `form` gives.
+    Suggest {
+        context: String,
+        form: SuggestForm,
     },
 }
 

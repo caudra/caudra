@@ -1609,8 +1609,8 @@ pub enum ShellNativeRedirect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheWarmingMode {
-    #[default]
     Off,
+    #[default]
     Running,
     Idle,
 }
@@ -3291,9 +3291,9 @@ pub struct AgentConfig {
     pub memory: MemoryConfig,
 
     #[config(
-        default = CacheWarmingMode::Off,
+        default = CacheWarmingMode::Running,
         ty = "string",
-        default_doc = "off",
+        default_doc = "running",
         desc = "Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read. Global config only",
         choices = ["off", "running", "idle"],
     )]
@@ -3339,6 +3339,11 @@ pub struct AgentConfig {
     /// not be steered by a recall of them.
     #[config(skip, default = false)]
     pub no_memory_recall: bool,
+
+    /// Set on the learner's own runs, whose read-only tasks are told they run
+    /// in the background rather than in plan mode.
+    #[config(skip, default = false)]
+    pub background_run: bool,
 
     /// Set on runs that write a project's `AGENTS.md`, which must never read
     /// a global note: the memory tool refuses the global scope and recall
@@ -3459,6 +3464,7 @@ impl AgentConfig {
                 .unwrap_or_else(|| LearningTarget::ALL.to_vec()),
             history_project_only: false,
             no_memory_recall: false,
+            background_run: false,
             no_global_memory: false,
             max_turns: None,
             allowed_tools: Vec::new(),
@@ -5883,7 +5889,8 @@ mod tests {
         }
     }
 
-    #[test_case("", CacheWarmingMode::Off; "default_off")]
+    #[test_case("", CacheWarmingMode::Running; "default_running")]
+    #[test_case("cache_warming = 'off'", CacheWarmingMode::Off; "off")]
     #[test_case("cache_warming = 'running'", CacheWarmingMode::Running; "running")]
     #[test_case("cache_warming = 'idle'", CacheWarmingMode::Idle; "idle")]
     fn global_layers_set_cache_warming(option: &str, expected: CacheWarmingMode) {

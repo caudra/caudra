@@ -1,14 +1,16 @@
-import { ClipboardListIcon } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { ChevronDownIcon, ChevronUpIcon, ClipboardListIcon } from "lucide-react"
+import { useEffect, useId, useRef, useState } from "react"
 import { toast } from "sonner"
 
+import { BTW_FEATURE } from "@/acp/btw"
 import { IMPLEMENT_PLAN_FEATURE, PLAN_READY_TEXTS } from "@/acp/controls"
 import { Button } from "#web/components/ui/button"
-import { Card, CardFooter, CardHeader, CardTitle } from "#web/components/ui/card"
+import { Card, CardAction, CardFooter, CardHeader, CardTitle } from "#web/components/ui/card"
 import "#web/chat/attention-seat.css"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { sessionAttention } from "@/sessions/organization"
 import { useApp } from "@/store"
+import { ABOUT_PLAN } from "@/store/btw"
 import { sessionFeatures } from "@/store/chat"
 
 const COMPOSER = '[data-testid="prompt"]'
@@ -16,16 +18,22 @@ const CHAT = '[data-testid="chat"]'
 
 /** Offers what to do with the plan the session finished in Plan, while it waits on nothing else.
  * Refine hides it on this page until the plan stops waiting, and leaves the person in the
- * message box. */
+ * message box. A side question about the plan leaves it waiting. */
 export function PlanReady({ sessionId }: { sessionId: string }) {
   const waiting = useApp((state) => sessionAttention(state, sessionId) === "plan")
   const offered = useApp((state) => sessionFeatures(state, sessionId).includes(IMPLEMENT_PLAN_FEATURE))
+  const asks = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_FEATURE))
   const implementPlan = useApp((state) => state.implementPlan)
+  const setBtwOpen = useApp((state) => state.setBtwOpen)
   const [refining, setRefining] = useState(false)
   const [implementing, setImplementing] = useState(false)
+  const [folded, setFolded] = useState(false)
   const card = useRef<HTMLDivElement>(null)
+  const choicesId = useId()
   useEffect(() => {
-    if (!waiting) setRefining(false)
+    if (waiting) return
+    setRefining(false)
+    setFolded(false)
   }, [waiting])
   if (!waiting || !offered || refining) return null
 
@@ -51,6 +59,7 @@ export function PlanReady({ sessionId }: { sessionId: string }) {
     { label: PLAN_READY_TEXTS.implement, hint: PLAN_READY_TEXTS.implementHint, choose: () => void implement(false), testId: "plan-implement" },
     { label: PLAN_READY_TEXTS.clear, hint: PLAN_READY_TEXTS.clearHint, choose: () => void implement(true), testId: "plan-clear-implement" },
     { label: PLAN_READY_TEXTS.refine, hint: PLAN_READY_TEXTS.refineHint, choose: refine, testId: "plan-refine" },
+    ...(asks ? [{ label: PLAN_READY_TEXTS.ask, hint: PLAN_READY_TEXTS.askHint, choose: () => setBtwOpen(sessionId, ABOUT_PLAN), testId: "plan-ask" }] : []),
   ]
   return (
     <Card ref={card} size="sm" className="attention-card" data-tone="plan" data-testid="plan-ready">
@@ -59,8 +68,23 @@ export function PlanReady({ sessionId }: { sessionId: string }) {
           <ClipboardListIcon aria-hidden className="size-4" />
           {PLAN_READY_TEXTS.title}
         </CardTitle>
+        <CardAction>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className="pointer-coarse:size-11"
+            aria-label={folded ? PLAN_READY_TEXTS.unfold : PLAN_READY_TEXTS.fold}
+            aria-expanded={!folded}
+            aria-controls={choicesId}
+            onClick={() => setFolded(!folded)}
+            data-testid="plan-fold"
+          >
+            {folded ? <ChevronUpIcon /> : <ChevronDownIcon />}
+          </Button>
+        </CardAction>
       </CardHeader>
-      <CardFooter className="flex flex-col items-stretch gap-2">
+      <CardFooter id={choicesId} hidden={folded} className="flex flex-col items-stretch gap-2">
         {choices.map(({ label, hint, choose, testId }, index) => (
           <Button
             key={label}

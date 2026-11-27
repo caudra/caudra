@@ -55,7 +55,7 @@ import { SHELL_BACKGROUND, SHELL_STOP, shellBackgroundResultSchema, shellStopRes
 import { TASK_METHODS, TASK_OUTPUT, taskOutputSchema, taskReportSchema, type TaskOutput, type TaskOutputTarget, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
 import { taskBackgroundResultSchema, taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
-import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwStartedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwStarted, type BtwUpdate } from "@/acp/btw"
+import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwStartedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwPurpose, type BtwStarted, type BtwUpdate } from "@/acp/btw"
 import { DIFF, SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changeViewSchema, changesPageSchema, type ChangeDiff, type ChangeView, type ChangesPage, type ChangesRequest, type EditRequest } from "@/acp/changes"
 import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
 import { TOKENS_ESTIMATE, tokenEstimateSchema, type TokenEstimate } from "@/acp/tokens"
@@ -196,8 +196,8 @@ export interface AcpChannel {
   /** Cancels run `runId`, or the current run without one. */
   cancelRun: (sessionId: string, runId: number | null) => Promise<CancelOutcome | null>
   /** Asks a side question about the conversation, about task `taskId`, or
-   * about the question form `clarify` describes. */
-  btwAsk: (sessionId: string, question: string, newThread: boolean, taskId?: string, clarify?: string, catchUp?: { focus?: string }) => Promise<BtwAsked>
+   * about the question form `clarify` describes, for what `purpose` names. */
+  btwAsk: (sessionId: string, question: string, newThread: boolean, taskId?: string, clarify?: string, purpose?: BtwPurpose) => Promise<BtwAsked>
   btwCancel: (sessionId: string, runId?: number) => Promise<boolean>
   composeChangeRequest: (request: ComposeRequest, signal: AbortSignal) => Promise<{ title: string; body: string }>
   sessionChanges: (sessionId: string, request: ChangesRequest) => Promise<ChangesPage>
@@ -455,15 +455,15 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     control: (sessionId, method, params) => agent.request(method, { sessionId, ...params }),
     cancelRun: async (sessionId, runId) =>
       cancelOutcome(await agent.request(SESSION_CANCEL, { sessionId, ...(runId === null ? {} : { _meta: { caudra: { runId } } }) })),
-    btwAsk: async (sessionId, question, newThread, taskId, clarify, catchUp) =>
+    btwAsk: async (sessionId, question, newThread, taskId, clarify, purpose) =>
       btwAskedSchema.parse(
         await agent.request(BTW_ASK, {
           sessionId,
           question,
           ...(newThread ? { newThread } : {}),
           ...(taskId === undefined ? {} : { taskId }),
-          ...(clarify === undefined ? {} : { clarify: { context: clarify } }),
-          ...(catchUp && { catchUp }),
+          ...(clarify === undefined ? {} : { clarify: { context: clarify, ...(purpose && "suggest" in purpose && { questions: purpose.suggest }) } }),
+          ...(purpose && ("suggest" in purpose ? { suggest: true } : purpose)),
         }),
       ),
     btwCancel: async (sessionId, runId) =>

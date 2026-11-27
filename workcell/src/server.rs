@@ -66,7 +66,7 @@ use workcell_mcp_files::{
 };
 use workcell_mcp_shell::{
     ShellEnvironment, ShellInput, ShellPermissionPolicy, ShellProgressChunk, ShellProgressSink,
-    ShellToolGroup, mcp_progress_sink,
+    ShellToolGroup, TOOL_NAME as SHELL_TOOL,
 };
 use workcell_mcp_source_code_graph::{
     GraphProgress, GraphProgressSink, ModelText as GraphModelText, SelectorRefusal, Shrinkable,
@@ -86,11 +86,11 @@ use workcell_workspace_snapshot::{PreparedRevert, SnapshotError, SnapshotManager
 mod reviewed_host;
 
 use crate::{
+    adapters,
     cli::ToolGroup,
     execution_environment::{
         ExecutionEnvironmentDisclosure, TOOL_NAME as EXECUTION_ENVIRONMENT_TOOL,
         ToolGroupDisclosure, spec as execution_environment_spec,
-        tool as execution_environment_tool,
     },
     remote_host::{
         BeginExecution, CANCEL_METHOD, CancelRequest, DISCOVER_PROJECT_ASSETS_METHOD,
@@ -127,7 +127,6 @@ const SHELL_COMMAND_REFUSED_CODE: &str = "shell_command_refused";
 const CODE_PREPARATION_FAILED_CODE: &str = "code_preparation_failed";
 const PREPARATION_INTERNAL_CODE: &str = "preparation_internal_error";
 const INVALID_SHELL_ENVIRONMENT_CODE: &str = "invalid_shell_environment";
-const SHELL_TOOL: &str = "shell";
 /// A holder's stack of pending reverts, which a revert extends and an unrevert settles.
 const CHANGES_HOLDER_RESOURCE_PREFIX: &str = "workspace-changes:holder:";
 static PROCESS_INSTANCE_ID: OnceLock<Arc<str>> = OnceLock::new();
@@ -385,18 +384,22 @@ impl WorkcellServer {
         .map_err(|_| ServerBuildError::CatalogSerialization)?;
         let catalog_revision = manifest.revision.clone();
         let catalog = compose_catalog([
-            files.as_ref().map_or_else(Vec::new, FileToolGroup::catalog),
+            files.as_ref().map_or_else(Vec::new, |group| {
+                adapters::files::catalog(group.allow_write())
+            }),
             source_code
                 .as_ref()
-                .map_or_else(Vec::new, |_| workcell_mcp_source_code_graph::catalog()),
-            web.as_ref()
-                .map_or_else(Vec::new, |group| group.catalog(current_year)),
+                .map_or_else(Vec::new, |_| adapters::source_code_graph::catalog()),
+            web.as_ref().map_or_else(Vec::new, |group| {
+                adapters::web::catalog(current_year, &group.snapshot().configuration)
+            }),
             shell
                 .as_ref()
-                .map_or_else(Vec::new, ShellToolGroup::catalog),
-            code.as_ref().map_or_else(Vec::new, |group| group.catalog()),
+                .map_or_else(Vec::new, |_| adapters::shell::catalog()),
+            code.as_ref()
+                .map_or_else(Vec::new, |_| adapters::code::catalog()),
             if behavior.expose_execution_environment {
-                vec![execution_environment_tool()]
+                vec![adapters::environment::tool()]
             } else {
                 Vec::new()
             },
@@ -886,49 +889,55 @@ impl WorkcellServer {
         progress: Option<ToolProgressContext>,
     ) -> Result<CallToolResult, ErrorData> {
         if let Some(files) = &self.files
-            && let Some(result) = files
-                .dispatch(name, arguments.clone(), cancellation.clone())
-                .await
+            && let Some(result) =
+                adapters::files::dispatch(files, name, arguments.clone(), cancellation.clone())
+                    .await
         {
             return result;
         }
         if let Some(source_code) = &self.source_code
-            && let Some(result) = source_code
-                .dispatch(name, arguments.clone(), cancellation.clone())
-                .await
+            && let Some(result) = adapters::source_code_graph::dispatch(
+                source_code,
+                name,
+                arguments.clone(),
+                cancellation.clone(),
+            )
+            .await
         {
             return result;
         }
         if let Some(web) = &self.web
-            && let Some(result) = web
-                .dispatch(name, arguments.clone(), cancellation.clone())
-                .await
+            && let Some(result) =
+                adapters::web::dispatch(web, name, arguments.clone(), cancellation.clone()).await
         {
             return result;
         }
         if let Some(code) = &self.code
-            && let Some(result) = code
-                .dispatch(name, arguments.clone(), cancellation.clone())
-                .await
+            && let Some(result) =
+                adapters::code::dispatch(code, name, arguments.clone(), cancellation.clone()).await
         {
             return result;
         }
         if name == EXECUTION_ENVIRONMENT_TOOL
             && let Some(execution_environment) = &self.execution_environment
         {
-            return Ok(execution_environment
-                .call_tool(arguments, self.tool_group_disclosure(), cancellation)
-                .await);
+            return Ok(adapters::environment::call_tool(
+                execution_environment,
+                arguments,
+                self.tool_group_disclosure(),
+                cancellation,
+            )
+            .await);
         }
         if let Some(shell) = &self.shell
-            && let Some(result) = shell
-                .dispatch_with_progress(
-                    name,
-                    arguments,
-                    cancellation,
-                    progress.map(ToolProgressContext::into_sink),
-                )
-                .await
+            && let Some(result) = adapters::shell::dispatch(
+                shell,
+                name,
+                arguments,
+                cancellation,
+                progress.map(ToolProgressContext::into_sink),
+            )
+            .await
         {
             return result;
         }
@@ -2823,7 +2832,9 @@ struct ToolProgressContext {
 impl ToolProgressContext {
     fn into_sink(self) -> Arc<dyn ShellProgressSink> {
         Arc::new(CombinedShellProgressSink {
-            mcp: self.mcp.map(|(peer, token)| mcp_progress_sink(peer, token)),
+            mcp: self
+                .mcp
+                .map(|(peer, token)| adapters::shell::progress_sink(peer, token)),
             remote: self.remote,
         })
     }
@@ -3680,10 +3691,8 @@ mod tests {
         RecordScope,
     };
     use workcell_host_contract::{RevertCounts, SnapshotLimit};
-    use workcell_mcp_files::{
-        WorkspaceWatchErrorKind, WorkspaceWatchPhase, catalog as file_catalog,
-    };
-    use workcell_mcp_web::{WebsearchExecutionConfiguration, catalog as web_catalog};
+    use workcell_mcp_files::{WorkspaceWatchErrorKind, WorkspaceWatchPhase};
+    use workcell_mcp_web::WebsearchExecutionConfiguration;
 
     use super::*;
     use serde_json::json;
@@ -4150,12 +4159,12 @@ mod tests {
     #[test]
     fn composed_catalog_is_exact_and_ordered() {
         let catalog = compose_catalog([
-            file_catalog(true),
-            workcell_mcp_source_code_graph::catalog(),
-            web_catalog(2026, &WebsearchExecutionConfiguration::unconfigured()),
-            workcell_mcp_shell::catalog(),
-            workcell_mcp_code::catalog(),
-            vec![execution_environment_tool()],
+            adapters::files::catalog(true),
+            adapters::source_code_graph::catalog(),
+            adapters::web::catalog(2026, &WebsearchExecutionConfiguration::unconfigured()),
+            adapters::shell::catalog(),
+            adapters::code::catalog(),
+            vec![adapters::environment::tool()],
         ])
         .unwrap();
         for tool in &catalog {

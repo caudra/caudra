@@ -3,7 +3,7 @@
   "caseID": "network.websearch.exa-normalization",
   "provenance": [
     "rust/crates/mcp-web/src/search/exa.rs",
-    "rust/crates/mcp-web/tests/web_tools.rs"
+    "tests/adapters/web.rs"
   ],
   "tool": "websearch",
   "input": {

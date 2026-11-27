@@ -3976,7 +3976,7 @@ mod tests {
 
     use crate::agent::aside::{
         AsideChange, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideReply, AsideStep,
-        AsideStepKind, ConversationMark,
+        AsideStepKind, ConversationMark, SuggestForm, SuggestQuestion,
     };
     use crate::agent::change_recording::RecorderSlot;
     use crate::agent::change_recording::fixture::FakeChanges;
@@ -10947,6 +10947,53 @@ mod tests {
             assert!(!back.clarifying);
             assert_eq!(back.thread_id, main.thread_id);
         });
+    }
+
+    const SUGGEST_KEEP: &str = "Keep";
+
+    const SUGGEST_DROP: &str = "Drop";
+
+    const SUGGESTED: &str =
+        "```json\n{\"answers\": [{\"question\": 1, \"pick\": [\"Keep\"]}]}\n```";
+
+    /// A suggestion's reply that misses the form's schema is asked for once
+    /// more in the same thread, and a second miss ends answered without one.
+    #[test_case(&[SUGGESTED] => (1, true) ; "a_reply_that_matches")]
+    #[test_case(&[ANSWER, SUGGESTED] => (2, true) ; "a_repaired_reply")]
+    #[test_case(&[ANSWER, ANSWER] => (2, false) ; "two_replies_that_miss")]
+    fn a_suggestion_is_repaired_once(replies: &[&str]) -> (usize, bool) {
+        smol::block_on(async {
+            let session = TestSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let (responses, rx) = flume::unbounded();
+            for reply in replies {
+                let mut response = text_answer();
+                response.message.content = vec![ContentBlock::Text {
+                    text: (*reply).into(),
+                }];
+                responses.send(response).unwrap();
+            }
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let asked_before = session.provider.requests.lock().unwrap().len();
+            let suggest = AsidePrompt::Suggest {
+                context: ASIDE_FORM.into(),
+                form: SuggestForm {
+                    questions: vec![SuggestQuestion {
+                        labels: vec![SUGGEST_KEEP.into(), SUGGEST_DROP.into()],
+                        ..SuggestQuestion::default()
+                    }],
+                },
+            };
+            let ended = answered_aside(&handle, None, suggest).await;
+            let asked = session.provider.requests.lock().unwrap().len() - asked_before;
+            shutdown_interactive(handle).await;
+
+            let AsideChange::Ended { end } = &ended.change else {
+                panic!("{ASIDE_UNANSWERED}");
+            };
+            assert!(ended.clarifying);
+            (asked, end.suggestion.is_some())
+        })
     }
 
     #[test]
