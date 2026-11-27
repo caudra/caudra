@@ -115,6 +115,7 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await labels.press("Enter")
   await expect(removeLabel).toBeVisible()
   await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(DESCRIPTION)
+  await expect(dialog.getByTestId("card-description").locator(".cm-editor")).toBeVisible()
   await dialog.getByRole("tab", { name: "Preview", exact: true }).click()
   await expect(dialog.getByTestId("card-preview").locator("strong")).toHaveText("cookie")
   await dialog.getByRole("button", { name: "Save", exact: true }).click()

@@ -8,7 +8,6 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
-import { Textarea } from "#web/components/ui/textarea"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { copy } from "#web/lib/clipboard"
 import { errorMessage } from "@/lib/error-message"
@@ -16,6 +15,7 @@ import type { Worktree } from "@/projects/api"
 import type { workbenchClient } from "@/workbench/client"
 import { staleCard, type Board, type BoardApi, type BoardCard } from "@/board/api"
 import { CardLinks, useCardCommits } from "./card-links"
+import { DescriptionEditor } from "./description-editor"
 import { LabelInput } from "./label-input"
 import { LabelChip } from "./lane"
 import { cardMarkdown, COPIED_CARD, COPY_SOURCE } from "./markdown"
@@ -136,9 +136,8 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
               <TabsTrigger value="edit">Edit</TabsTrigger>
               <TabsTrigger value="preview">Preview</TabsTrigger>
             </TabsList>
-            <TabsContent value="edit">
-              <Textarea aria-label="Description" placeholder="Describe the work in Markdown" value={draft.description} disabled={busy} className="min-h-40 text-sm"
-                onChange={event => edit({ description: event.target.value })} />
+            <TabsContent value="edit" forceMount className="data-[state=inactive]:hidden">
+              <DescriptionEditor value={draft.description} disabled={busy} onChange={description => edit({ description })} />
             </TabsContent>
             <TabsContent value="preview" className="min-h-40 rounded-md border p-3" data-testid="card-preview">
               {draft.description.trim() ? <Markdown text={draft.description} density="document" /> : <p className="text-sm text-muted-foreground">Nothing to preview.</p>}
