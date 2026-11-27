@@ -651,7 +651,6 @@ pub(crate) mod tests {
     fn rendered_input_obeys_character_limit() {
         let mut request = request();
         request.state = json!(vec![0; MAX_STATE_CHARS / 3]);
-        request.validate().unwrap();
         assert!(matches!(encode(&request), Err(DecisionError::Rejected(_))));
     }
 

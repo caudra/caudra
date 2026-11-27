@@ -413,6 +413,9 @@ fn fake_browser() {
         let reply = json!({"id":request["id"],"result":result});
         write!(output, "{reply}\0").unwrap();
         output.flush().unwrap();
+        if request["method"] == "Browser.close" {
+            return;
+        }
         frame.clear();
     }
 }

@@ -1100,6 +1100,12 @@ impl DecisionEndpoint {
         }
     }
 
+    /// Whether the endpoint may receive images: never over TypeSafe, else
+    /// unless its `images` switch is off.
+    pub fn takes_images(&self) -> bool {
+        self.protocol != DecisionProtocol::TypeSafe && self.images.unwrap_or(true)
+    }
+
     pub fn endpoint(&self) -> Url {
         let mut endpoint = self.base_url.clone();
         endpoint.set_path(&format!(
@@ -1361,21 +1367,24 @@ mod tests {
         assert_eq!(resolved.api_key_env.as_deref(), Some(CUSTOM_API_KEY_ENV));
     }
 
-    #[test_case("openai", "", Ok(None); "openai_default")]
-    #[test_case("openai", "images = false", Ok(Some(false)); "openai_text_only")]
-    #[test_case("google", "images = true", Ok(Some(true)); "google_images")]
-    #[test_case("typesafe", "images = false", Ok(Some(false)); "typesafe_text_only")]
+    #[test_case("openai", "", Ok((None, true)); "openai_default")]
+    #[test_case("openai", "images = false", Ok((Some(false), false)); "openai_text_only")]
+    #[test_case("google", "images = true", Ok((Some(true), true)); "google_images")]
+    #[test_case("typesafe", "", Ok((None, false)); "typesafe_default")]
+    #[test_case("typesafe", "images = false", Ok((Some(false), false)); "typesafe_text_only")]
     #[test_case("typesafe", "images = true", Err(IMAGES_FIELD); "typesafe_refuses_images")]
     fn endpoint_images_switch(
         protocol: &str,
         images: &str,
-        expected: Result<Option<bool>, &'static str>,
+        expected: Result<(Option<bool>, bool), &'static str>,
     ) {
         let parsed: DecisionEndpointDef = toml::from_str(&format!(
             "protocol = '{protocol}'\nbase_url = '{REMOTE_BASE_URL}'\n{images}"
         ))
         .unwrap();
-        let resolved = parsed.resolve(NAME).map(|endpoint| endpoint.images);
+        let resolved = parsed
+            .resolve(NAME)
+            .map(|endpoint| (endpoint.images, endpoint.takes_images()));
         assert_eq!(
             resolved.map_err(|error| invalid_field(error).unwrap()),
             expected

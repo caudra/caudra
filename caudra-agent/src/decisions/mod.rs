@@ -34,10 +34,11 @@ use caudra_config::decisions::{
     DecisionProtocol, DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
 };
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFileError};
-use caudra_decision::wire::TEXT_ONLY;
+use caudra_decision::wire::{TEXT_ONLY, validate_images};
 use caudra_decision::{
     Billed, CachedDecisionEngine, Capabilities, Deadlines, DecisionEngine, DecisionError,
-    DecisionImage, DecisionRequest, DecisionResponse, HttpDecisionClient, QuestionSet, Usage,
+    DecisionImage, DecisionRequest, DecisionResponse, HttpDecisionClient, QuestionSet, Questions,
+    Usage,
 };
 use caudra_providers::TokenUsage;
 use caudra_providers::decision_pricing::decision_cost;
@@ -91,6 +92,10 @@ const UNKNOWN_USAGE_PROVIDER: &str = "decision";
 const EFFECT_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
 const PROTOCOL_META: &str = "protocol";
 const IMAGES_META: &str = "images";
+/// How much of an image's id and digest a decision row keeps, so the most
+/// images a request carries leave the caller's context room in the row.
+const LOGGED_IMAGE_ID_CHARS: usize = 16;
+const LOGGED_IMAGE_DIGEST_CHARS: usize = 16;
 const ENDPOINT_META: &str = "endpoint";
 pub(crate) const ENGINE_UNREACHABLE: &str = "engine unreachable";
 const ENGINE_TIMED_OUT: &str = "engine timed out after";
@@ -534,6 +539,21 @@ struct Inner {
     failing: Mutex<HashSet<DecisionFeature>>,
 }
 
+/// What a request judges: the state, then any images after it.
+struct DecisionInput<'a> {
+    state: &'a Value,
+    images: Vec<DecisionImage>,
+}
+
+impl<'a> DecisionInput<'a> {
+    fn text(state: &'a Value) -> Self {
+        Self {
+            state,
+            images: Vec::new(),
+        }
+    }
+}
+
 impl Decisions {
     /// Builds a fresh engine and cache for `config.endpoint`, so a switch to
     /// another endpoint never answers from the previous one's cache. No
@@ -557,7 +577,7 @@ impl Decisions {
                         HttpDecisionClient::gemini(url.as_str(), key, &proxy)
                     }
                 }?
-                .with_images(endpoint.images.unwrap_or(true));
+                .with_images(endpoint.takes_images());
                 (
                     Some(Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
                         as Arc<dyn DecisionEngine>),
@@ -759,13 +779,15 @@ impl Decisions {
         }
     }
 
-    /// What the active endpoint reads beside text: nothing without one.
+    /// What the active endpoint reads beside text: what both its engine and
+    /// its configuration allow, and nothing without one.
     pub fn capabilities(&self) -> Capabilities {
-        self.0
-            .engine
-            .as_ref()
-            .map(|engine| engine.capabilities())
-            .unwrap_or_default()
+        match (&self.0.engine, self.endpoint()) {
+            (Some(engine), Some(endpoint)) => Capabilities {
+                images: endpoint.takes_images() && engine.capabilities().images,
+            },
+            _ => Capabilities::default(),
+        }
     }
 
     pub async fn evaluate(
@@ -794,7 +816,8 @@ impl Decisions {
         context: &DecisionContext,
     ) -> Option<DecisionOutcome> {
         let timeout_ms = feature.timeout_ms(self.config());
-        self.evaluate_admitted(feature, state, images, questions, context, timeout_ms, None)
+        let input = DecisionInput { state, images };
+        self.evaluate_admitted(feature, input, questions, context, timeout_ms, None)
             .await
             .map(|(outcome, _)| outcome)
     }
@@ -807,27 +830,18 @@ impl Decisions {
         context: &DecisionContext,
         timeout_ms: u64,
     ) -> Option<DecisionOutcome> {
-        self.evaluate_admitted(
-            feature,
-            state,
-            Vec::new(),
-            questions,
-            context,
-            timeout_ms,
-            None,
-        )
-        .await
-        .map(|(outcome, _)| outcome)
+        let input = DecisionInput::text(state);
+        self.evaluate_admitted(feature, input, questions, context, timeout_ms, None)
+            .await
+            .map(|(outcome, _)| outcome)
     }
 
     /// Asks the engine through `admission`, which the request holds until it
     /// is over, and says when that is: `None` when no request was sent.
-    #[expect(clippy::too_many_arguments, reason = "one request's parts")]
     async fn evaluate_admitted(
         &self,
         feature: DecisionFeature,
-        state: &Value,
-        images: Vec<DecisionImage>,
+        input: DecisionInput<'_>,
         questions: &QuestionSet,
         context: &DecisionContext,
         timeout_ms: u64,
@@ -837,21 +851,22 @@ impl Decisions {
             return None;
         }
         let started = Instant::now();
-        let Ok(bounded) = DecisionState::within(state, feature.state_budget()) else {
+        let asked = match feature {
+            DecisionFeature::Browser => redacted_questions(questions.questions()),
+            _ => questions.questions().clone(),
+        };
+        let Ok(bounded) = DecisionState::within(input.state, feature.state_budget()) else {
             let latency_ms = elapsed_ms(started);
             let outcome = self
-                .refuse(feature, questions, state, latency_ms, context)
+                .refuse(feature, questions, asked, input.state, latency_ms, context)
                 .await;
             return Some((outcome, None));
         };
         let request = DecisionRequest {
             model: self.model().to_owned(),
             state: bounded.value().clone(),
-            questions: match feature {
-                DecisionFeature::Browser => redacted_questions(questions.questions()),
-                _ => questions.questions().clone(),
-            },
-            images,
+            questions: asked,
+            images: input.images,
         };
         Some(
             self.run(feature, questions, request, context, timeout_ms, admission)
@@ -862,12 +877,13 @@ impl Decisions {
     /// A state over the bound is never sent, but a logged session still gets a
     /// row for it, so a feature that outgrows the bound shows in `caudra
     /// decisions stats` and not only in telemetry. The row keeps the state's
-    /// size, never its content, and no receipt comes back because there is no
-    /// answer to label.
+    /// size, never its content, and the questions as they would have been
+    /// sent. No receipt comes back because there is no answer to label.
     async fn refuse(
         &self,
         feature: DecisionFeature,
         questions: &QuestionSet,
+        asked: Questions,
         state: &Value,
         latency_ms: u64,
         context: &DecisionContext,
@@ -883,7 +899,7 @@ impl Decisions {
         let request = DecisionRequest {
             model: self.model().to_owned(),
             state: json!({"rejected": STATE_REJECTED, "bytes": state.to_string().len()}),
-            questions: questions.questions().clone(),
+            questions: asked,
             images: Vec::new(),
         };
         self.record(&feature, questions, &request, &result, latency_ms, context)
@@ -1022,7 +1038,7 @@ impl Decisions {
             return Err(DecisionError::Timeout);
         }
         let engine = self.0.engine.clone().ok_or(DecisionError::Unreachable)?;
-        if !request.images.is_empty() && !engine.capabilities().images {
+        if !request.images.is_empty() && !self.capabilities().images {
             return Err(DecisionError::Rejected(TEXT_ONLY));
         }
         Ok((deadline, engine))
@@ -1272,8 +1288,8 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The endpoint, each image's id, type, size and digest but never its bytes,
-/// and as much of the caller's redacted `context` as fits the state bound.
+/// The endpoint, what [`image_meta`] keeps of the images, and as much of the
+/// caller's redacted `context` as fits the state bound.
 fn record_meta(
     context: &Value,
     endpoint: Option<&DecisionEndpoint>,
@@ -1286,18 +1302,7 @@ fn record_meta(
         ]
     }));
     if !images.is_empty() {
-        let images = images
-            .iter()
-            .map(|image| {
-                json!({
-                    "id": image.id,
-                    "media_type": image.media_type.mime(),
-                    "bytes": image.bytes.len(),
-                    "sha256": image.sha256(),
-                })
-            })
-            .collect();
-        meta.insert(IMAGES_META.into(), Value::Array(images));
+        meta.insert(IMAGES_META.into(), image_meta(images));
     }
     let Ok(context) = DecisionState::new(context) else {
         return Value::Object(meta);
@@ -1319,6 +1324,27 @@ fn record_meta(
         }
     }
     Value::Object(meta)
+}
+
+/// Each image's type and size, and the start of its id and digest, never its
+/// bytes. Images that fail validation leave only their count and why, since
+/// an id nobody checked may carry anything.
+fn image_meta(images: &[DecisionImage]) -> Value {
+    if let Err(error) = validate_images(images) {
+        return json!({"count": images.len(), "rejected": error.to_string()});
+    }
+    images
+        .iter()
+        .map(|image| {
+            let digest = image.sha256();
+            json!({
+                "id": image.id.get(..LOGGED_IMAGE_ID_CHARS).unwrap_or(&image.id),
+                "media_type": image.media_type.mime(),
+                "bytes": image.bytes.len(),
+                "sha256_prefix": digest.get(..LOGGED_IMAGE_DIGEST_CHARS).unwrap_or(&digest),
+            })
+        })
+        .collect()
 }
 
 fn mode_name(mode: &FeatureMode) -> &'static str {
@@ -1381,14 +1407,17 @@ mod tests {
         DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionThresholds, DecisionsConfig,
         FeatureMode, RawDecisionsConfig,
     };
-    use caudra_decision::wire::{MAX_REQUEST_BYTES, TEXT_ONLY};
+    use caudra_decision::wire::{
+        MAX_IMAGE_BYTES, MAX_IMAGE_ID_CHARS, MAX_IMAGES, MAX_REQUEST_BYTES, MAX_STATE_CHARS,
+        TEXT_ONLY,
+    };
     use caudra_decision::{
         Answer, Billed, Capabilities, Deadlines, DecisionEngine, DecisionError, DecisionImage,
         DecisionRequest, DecisionResponse, ImageDetail, ImageType, NoulAnswer, QuestionSet, Usage,
     };
     use caudra_providers::TokenUsage;
     use caudra_storage::decision_log::{
-        DecisionEffect, DecisionFilter, DecisionLabel, DecisionLog, StatsThresholds,
+        DecisionEffect, DecisionFilter, DecisionLabel, DecisionLog, DecisionRecord, StatsThresholds,
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -1458,8 +1487,9 @@ mod tests {
     const SCREENSHOT_ID: &str = "screenshot";
     const SCREENSHOT_BYTES: &[u8] = b"png";
     const SCREENSHOT_BASE64: &str = "cG5n";
-    const SCREENSHOT_SHA256: &str =
-        "8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c";
+    const SCREENSHOT_SHA256_PREFIX: &str = "8f8cbb7dcf46e0bc";
+    /// A caller's context field that must survive beside the most images.
+    const CONTEXT_FIELD_BYTES: usize = 256;
     const BAD_REQUEST: u16 = 400;
     const IMAGES_REFUSED: &str = r#"{"error":{"message":"image input is not supported"}}"#;
     static CHOICE_SET: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
@@ -2492,10 +2522,54 @@ mod tests {
         }
     }
 
-    fn browser_service(root: &Path, engine: impl DecisionEngine + 'static) -> Decisions {
+    fn browser_endpoint(
+        root: &Path,
+        protocol: DecisionProtocol,
+        images: Option<bool>,
+        engine: impl DecisionEngine + 'static,
+    ) -> Decisions {
         let mut config = config(true);
+        let mut endpoint =
+            DecisionEndpoint::new(ENDPOINT_NAME, protocol, BASE_URL.parse().unwrap());
+        endpoint.images = images;
+        config.endpoint = Some(endpoint);
         config.features.browser = FeatureMode::Enforce;
         Decisions::with_engine(config, &StateDir::from_path(root.into()), engine).unwrap()
+    }
+
+    fn browser_service(root: &Path, engine: impl DecisionEngine + 'static) -> Decisions {
+        browser_endpoint(root, DecisionProtocol::OpenAI, None, engine)
+    }
+
+    fn seeing(requests: &Arc<Mutex<Vec<DecisionRequest>>>) -> Seeing {
+        Seeing(FakeEngine {
+            requests: requests.clone(),
+            behavior: Behavior::Answer(0.0),
+        })
+    }
+
+    fn latest_record(root: &Path) -> DecisionRecord {
+        let log = DecisionLog::open_read_only(&StateDir::from_path(root.into()))
+            .unwrap()
+            .unwrap();
+        log.recent(&DecisionFilter::default(), 1).unwrap()[0]
+            .record
+            .clone()
+    }
+
+    fn browser_questions(description: &str) -> QuestionSet {
+        QuestionSet::new(
+            "browser",
+            serde_json::from_value(json!({
+                "target": {
+                    "type": "choice",
+                    "instructions": format!("Which element signs in? See image {SCREENSHOT_ID}."),
+                    "criteria": {"e0001": description, "none": null}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap()
     }
 
     #[test_case(DecisionFeature::Browser, true; "browser_sends_a_page")]
@@ -2507,13 +2581,7 @@ mod tests {
         smol::block_on(async {
             let root = tempfile::tempdir().unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
-            let service = browser_service(
-                root.path(),
-                Seeing(FakeEngine {
-                    requests: requests.clone(),
-                    behavior: Behavior::Answer(0.0),
-                }),
-            );
+            let service = browser_service(root.path(), seeing(&requests));
             assert!(service.capabilities().images);
             let state = json!({"page": PAGE_TEXT.repeat(PAGE_TEXT_REPEATS)});
             let outcome = service
@@ -2565,6 +2633,117 @@ mod tests {
             assert_eq!(outcome.result, Err(DecisionError::Rejected(TEXT_ONLY)));
             assert!(requests.lock().unwrap().is_empty());
         });
+    }
+
+    #[test_case(DecisionProtocol::OpenAI, None, true; "openai_by_default")]
+    #[test_case(DecisionProtocol::Google, None, true; "google_by_default")]
+    #[test_case(DecisionProtocol::OpenAI, Some(false), false; "openai_switched_off")]
+    #[test_case(DecisionProtocol::Google, Some(false), false; "google_switched_off")]
+    #[test_case(DecisionProtocol::TypeSafe, None, false; "typesafe")]
+    fn a_seeing_engine_gets_images_only_where_the_endpoint_allows_them(
+        protocol: DecisionProtocol,
+        images: Option<bool>,
+        sent: bool,
+    ) {
+        smol::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let service = browser_endpoint(root.path(), protocol, images, seeing(&requests));
+            assert_eq!(service.capabilities().images, sent);
+            let outcome = service
+                .evaluate_with_images(
+                    DecisionFeature::Browser,
+                    &json!({"page": PAGE_TEXT}),
+                    vec![screenshot()],
+                    &Decisions::permission_questions().unwrap(),
+                    &DecisionContext::default(),
+                )
+                .await
+                .unwrap();
+            if sent {
+                assert!(outcome.result.is_ok());
+            } else {
+                assert_eq!(outcome.result, Err(DecisionError::Rejected(TEXT_ONLY)));
+            }
+            assert_eq!(requests.lock().unwrap().len(), usize::from(sent));
+        });
+    }
+
+    #[test]
+    fn an_oversized_browser_state_logs_its_questions_redacted() {
+        smol::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let service = browser_service(root.path(), seeing(&requests));
+            let outcome = service
+                .evaluate_with_images(
+                    DecisionFeature::Browser,
+                    &json!({"page": PAGE_TEXT.repeat(MAX_STATE_CHARS)}),
+                    vec![screenshot()],
+                    &browser_questions(&format!("Sign in, TOKEN={SECRET}")),
+                    &DecisionContext::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.result, Err(DecisionError::Rejected(STATE_REJECTED)));
+            assert!(requests.lock().unwrap().is_empty());
+            let record = latest_record(root.path());
+            assert_eq!(record.error.as_deref(), Some("rejected"));
+            assert!(!record.questions.to_string().contains(SECRET));
+        });
+    }
+
+    #[test]
+    fn a_rejected_image_leaves_only_its_count_in_the_log() {
+        smol::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let service = browser_service(root.path(), seeing(&requests));
+            let image = DecisionImage {
+                id: format!("token={SECRET}"),
+                ..screenshot()
+            };
+            let outcome = service
+                .evaluate_with_images(
+                    DecisionFeature::Browser,
+                    &json!({"page": PAGE_TEXT}),
+                    vec![image],
+                    &browser_questions("Sign in"),
+                    &DecisionContext::default(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(outcome.result, Err(DecisionError::Rejected(_))));
+            assert!(requests.lock().unwrap().is_empty());
+            let meta = latest_record(root.path()).meta;
+            assert_eq!(meta[IMAGES_META]["count"], 1);
+            assert!(meta[IMAGES_META]["rejected"].is_string());
+            assert!(!meta.to_string().contains(SECRET));
+            assert!(!meta.to_string().contains(SCREENSHOT_SHA256_PREFIX));
+        });
+    }
+
+    #[test]
+    fn the_most_images_leave_room_for_the_callers_context() {
+        let endpoint = DecisionEndpoint::new(
+            ENDPOINT_NAME,
+            DecisionProtocol::OpenAI,
+            BASE_URL.parse().unwrap(),
+        );
+        let bytes: Arc<[u8]> = vec![0; MAX_IMAGE_BYTES].into();
+        let images: Vec<_> = (0..MAX_IMAGES)
+            .map(|index| DecisionImage {
+                id: format!("{index}{}", "x".repeat(MAX_IMAGE_ID_CHARS - 1)),
+                media_type: ImageType::Jpeg,
+                bytes: bytes.clone(),
+                detail: ImageDetail::Low,
+            })
+            .collect();
+        let context = json!({"step": "x".repeat(CONTEXT_FIELD_BYTES)});
+        let meta = record_meta(&context, Some(&endpoint), &images);
+        assert_eq!(meta["step"], context["step"]);
+        assert_eq!(meta[IMAGES_META].as_array().unwrap().len(), MAX_IMAGES);
+        assert!(DecisionState::new(&meta).is_ok());
     }
 
     /// Reads one request and answers it `400 Bad Request`, as an endpoint
@@ -2668,7 +2847,7 @@ mod tests {
                         "id": SCREENSHOT_ID,
                         "media_type": "image/png",
                         "bytes": SCREENSHOT_BYTES.len(),
-                        "sha256": SCREENSHOT_SHA256,
+                        "sha256_prefix": SCREENSHOT_SHA256_PREFIX,
                     }])
                 );
             },

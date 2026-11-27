@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::engine::DecisionError;
-use crate::question_set::{bounded_json, hex, rendered_text};
+use crate::question_set::{hex, rendered_text};
 
 pub const MAX_QUESTIONS: usize = 64;
 pub const MAX_CHOICE_OPTIONS: usize = 255;
@@ -24,7 +24,7 @@ pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_IMAGE_ID_CHARS: usize = 64;
+pub const MAX_IMAGE_ID_CHARS: usize = 64;
 const IMAGE_CAPTION: &str = "Image ";
 /// Why a request with images to an endpoint that takes text only never leaves.
 pub const TEXT_ONLY: &str = "this decision endpoint takes text only";
@@ -204,6 +204,32 @@ fn is_image_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+/// Checks the images a request may carry: how many, their ids and sizes.
+pub fn validate_images(images: &[DecisionImage]) -> Result<(), DecisionError> {
+    if images.len() > MAX_IMAGES {
+        return Err(DecisionError::Rejected(
+            "the request carries more images than the supported limit",
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for image in images {
+        if !is_image_id(&image.id) {
+            return Err(DecisionError::Rejected(
+                "image ids must be 1 to 64 ASCII letters, digits, `_` or `-`",
+            ));
+        }
+        if !ids.insert(image.id.as_str()) {
+            return Err(DecisionError::Rejected("image ids must be unique"));
+        }
+        if image.bytes.is_empty() || image.bytes.len() > MAX_IMAGE_BYTES {
+            return Err(DecisionError::Rejected(
+                "an image is empty or exceeds the byte limit",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_questions(questions: &Questions) -> Result<(), DecisionError> {
     if questions.is_empty() || questions.len() > MAX_QUESTIONS {
         return Err(DecisionError::Rejected(
@@ -239,61 +265,28 @@ pub struct DecisionRequest {
 }
 
 impl DecisionRequest {
-    fn validate_images(&self) -> Result<(), DecisionError> {
-        if self.images.len() > MAX_IMAGES {
-            return Err(DecisionError::Rejected(
-                "the request carries more images than the supported limit",
-            ));
-        }
-        let mut ids = BTreeSet::new();
-        for image in &self.images {
-            if !is_image_id(&image.id) {
-                return Err(DecisionError::Rejected(
-                    "image ids must be 1 to 64 ASCII letters, digits, `_` or `-`",
-                ));
-            }
-            if !ids.insert(image.id.as_str()) {
-                return Err(DecisionError::Rejected("image ids must be unique"));
-            }
-            if image.bytes.is_empty() || image.bytes.len() > MAX_IMAGE_BYTES {
-                return Err(DecisionError::Rejected(
-                    "an image is empty or exceeds the byte limit",
-                ));
-            }
-        }
-        Ok(())
-    }
-
+    /// Holds every protocol's state to [`MAX_STATE_CHARS`] of [`state_chars`],
+    /// so a state one endpoint takes no other refuses.
     pub fn validate(&self) -> Result<(), DecisionError> {
         if self.model.trim().is_empty() {
             return Err(DecisionError::Rejected("model must not be empty"));
         }
-        let state_len = match &self.state {
-            Value::String(state) => state.chars().count(),
-            Value::Array(_) | Value::Object(_) => {
-                let bytes = bounded_json(&self.state, MAX_REQUEST_BYTES)?;
-                String::from_utf8(bytes)
-                    .map_err(|_| DecisionError::Rejected("state is not UTF-8"))?
-                    .chars()
-                    .count()
-            }
-            _ => {
-                return Err(DecisionError::Rejected(
-                    "state must be a string, object, or array",
-                ));
-            }
-        };
-        if state_len > MAX_STATE_CHARS {
+        if !is_content(&self.state) {
+            return Err(DecisionError::Rejected(
+                "state must be a string, object, or array",
+            ));
+        }
+        if state_chars(&self.state)? > MAX_STATE_CHARS {
             return Err(DecisionError::Rejected("state exceeds the character limit"));
         }
         validate_questions(&self.questions)?;
-        self.validate_images()
+        validate_images(&self.images)
     }
 }
 
 /// How many characters `state` takes in the input of the OpenAI and Google
-/// protocols, which render a structured state indented. That is the widest
-/// form any protocol holds to [`MAX_STATE_CHARS`].
+/// protocols, which render a structured state indented. Every request's state
+/// is held to [`MAX_STATE_CHARS`] of this widest form.
 pub fn state_chars(state: &Value) -> Result<usize, DecisionError> {
     Ok(rendered_text(state)?.chars().count())
 }
@@ -821,7 +814,7 @@ pub(crate) mod tests {
         if accepted {
             assert_eq!((typesafe, openai, gemini), (Ok(()), Ok(()), Ok(())));
         } else {
-            assert!(openai.is_err() && gemini.is_err());
+            assert!(typesafe.is_err() && openai.is_err() && gemini.is_err());
         }
     }
 
