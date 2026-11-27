@@ -7,14 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[features]
-default = ["mcp"]
-mcp = ["dep:rmcp"]
-
 [dependencies]
 async-trait.workspace = true
 dunce.workspace = true
-rmcp = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["fs", "std"] }
 schemars.workspace = true
 serde.workspace = true

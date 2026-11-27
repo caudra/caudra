@@ -1,27 +1,29 @@
 # workcell-mcp-files
 
 `workcell-mcp-files` implements the six base filesystem tools and the optional `index` tool. It owns
-filesystem behavior, the reviewed MCP catalog projection, structured results, bounded previews, and
-tool dispatch. It does not own transport, process configuration, or host permission decisions.
+filesystem behavior, the protocol-neutral tool specs, structured results, bounded previews, and the
+fitting of search and index results to the MCP result ceiling. It does not own transport, process
+configuration, host permission decisions, or the MCP adapter, which lives in `workcell-mcp`
+(`src/adapters/files.rs`).
 
 ## Public API
 
 The primary composition type is `FileToolGroup`:
 
 ```rust,no_run
-use workcell_mcp_files::FileToolGroup;
+use workcell_mcp_files::{FileToolGroup, specs};
 
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 let files = FileToolGroup::new(".", false, None).await?;
-let catalog = files.catalog();
-assert_eq!(catalog.len(), 6);
+let tools = specs(files.allow_write());
+assert_eq!(tools[0].name, "file_read");
 # Ok(())
 # }
 ```
 
 `FileToolGroup::new` accepts a root, an `allow_write` flag, and optional `FilesystemLimits`. The group
-is cloneable; clones share immutable root policy and a per-service mutation lock. Typed operation
-methods are available alongside JSON MCP dispatch. Every canonical file tool also has a typed
+is cloneable; clones share immutable root policy and a per-service mutation lock. Hosts call its
+typed operation methods directly. Every canonical file tool also has a typed
 `prepare_*` and consuming `execute_prepared_*` pair. Prepared values expose canonical resources and
 captured root-relative display paths, retain validated options and mutation preconditions, and are
 intentionally non-cloneable.
@@ -74,7 +76,7 @@ backtracking controlled by model input.
 - Index directory `totalCount` is exact for complete scans and a lower bound on processed visible entries
   when `truncated` is true.
 - Write authority is a constructor argument, never tool input. Without it the mutation tools are
-  absent from the catalog, `dispatch` does not own their names, and direct native calls are denied.
+  absent from `specs`, the MCP adapter does not own their names, and direct native calls are denied.
 - Mutation inputs reject unknown fields, so a stale or misspelled argument cannot be dropped into an
   unintended write.
 - Preparation performs validation, canonical resolution, matcher compilation, and mutation planning
@@ -138,6 +140,9 @@ which is disclosed in the catalog and tested independently from the legacy JavaS
 
 ```bash
 cargo fmt --all --check
-cargo clippy -p workcell-mcp-files --all-targets --features index,mcp -- -D warnings
-cargo test -p workcell-mcp-files --features index,mcp
+cargo clippy -p workcell-mcp-files --all-targets -- -D warnings
+cargo test -p workcell-mcp-files
 ```
+
+The catalog, dispatch, and conformance fixture tests run against the MCP adapter, so they live in
+`workcell-mcp`: `cargo test -p workcell-mcp --test adapters`.

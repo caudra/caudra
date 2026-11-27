@@ -28,8 +28,8 @@ space := $(empty) $(empty)
 # Tool groups exposed by the `workcell` embedding facade, each gating one optional dependency.
 NATIVE_GROUPS := files web shell code source-code-graph environment scm snapshots snapshot-store
 NATIVE_FEATURES := $(subst $(space),$(comma),$(NATIVE_GROUPS))
-# Tool crates that must compile with no MCP adapter, so native hosts never link a transport.
-NATIVE_CRATES := workcell-mcp-files workcell-mcp-web workcell-mcp-shell workcell-mcp-code workcell-mcp-source-code-graph workcell-environment workcell-workspace-scm workcell-workspace-snapshot workcell-snapshot-store
+# Tool crates whose default features (`index`, `git`) are optional, so each must build without them.
+OPTIONAL_FEATURE_CRATES := workcell-mcp-files workcell-mcp-source-code-graph workcell-source-code-graph
 
 help:
 	@printf '%s\n' \
@@ -38,7 +38,7 @@ help:
 		'  make fmt           Format the Rust workspace' \
 		'  make fmt-check     Verify formatting without changing files' \
 		'  make check         Type-check all Workcell targets' \
-		'  make check-native  Type-check the protocol-neutral facade without any MCP adapter' \
+		'  make check-native  Type-check every facade group, with no MCP SDK linked' \
 		'  make clippy        Run Clippy with warnings denied' \
 		'  make test          Run all Workcell tests with the root lockfile' \
 		'  make build         Build the debug server with the root lockfile' \
@@ -68,10 +68,9 @@ fmt-check:
 check: js-guest
 	$(CARGO) check --package 'workcell*' --all-targets --locked
 
-# Every tool crate turns its MCP adapter on by default, so `check` never builds one without `rmcp`.
-# The per-crate `--no-default-features` checks keep that configuration compiling, and the facade
-# checks cover each group's feature gates. The facade itself still links `rmcp`, through the tool
-# crates' defaults.
+# The MCP adapters live in workcell-mcp, so no tool crate, and so no native host, links `rmcp`. The
+# facade checks cover each group's feature gates, and the per-crate checks keep the optional
+# default features optional.
 check-native: js-guest
 	@for group in $(NATIVE_GROUPS); do \
 		printf '%s\n' "checking facade group: $$group"; \
@@ -79,12 +78,18 @@ check-native: js-guest
 	done
 	$(CARGO) check --locked --package workcell --no-default-features \
 		--features "$(NATIVE_FEATURES)"
-	@for crate in $(NATIVE_CRATES); do \
-		printf '%s\n' "checking crate without MCP adapter: $$crate"; \
+	@for crate in $(OPTIONAL_FEATURE_CRATES); do \
+		printf '%s\n' "checking crate without default features: $$crate"; \
 		$(CARGO) check --locked --package "$$crate" --no-default-features || exit 1; \
 	done
 	$(CARGO) clippy --locked --package workcell --no-default-features \
 		--features "$(NATIVE_FEATURES)" -- -D warnings
+	@tree=$$($(CARGO) tree --locked --package workcell --no-default-features \
+		--features "$(NATIVE_FEATURES)" --edges normal --prefix none) || exit 1; \
+	if printf '%s\n' "$$tree" | grep -q '^rmcp '; then \
+		printf '%s\n' 'the native facade reaches rmcp; MCP code belongs in workcell-mcp'; \
+		exit 2; \
+	fi
 	@tree=$$($(CARGO) tree --locked --package workcell --no-default-features \
 		--features files --prefix none) || exit 1; \
 	if printf '%s\n' "$$tree" | grep -q '^mlua '; then \
@@ -94,7 +99,7 @@ check-native: js-guest
 	@test ! -e crates/mcp-files/src/index/lua.rs \
 		&& test ! -e crates/mcp-files/src/index/lua/indexer.lua \
 		|| { printf '%s\n' 'the native index contains bundled Lua implementation assets'; exit 2; }
-	@printf '%s\n' 'every facade group builds, and every tool crate builds without its MCP adapter'
+	@printf '%s\n' 'every facade group builds without rmcp, and every optional default feature is optional'
 
 clippy: js-guest
 	$(CARGO) clippy --package 'workcell*' --all-targets --locked -- -D warnings

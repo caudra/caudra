@@ -1,10 +1,8 @@
-//! The neutral tool specs and their MCP projection.
+//! The neutral tool specs.
 //!
-//! `specs` is the source of truth. `catalog` is a lowering of it, not a second table, so a native
-//! host and an MCP client are answering to the same contract by construction.
+//! `specs` is the source of truth. The MCP catalog in `workcell-mcp` is a lowering of it, not a
+//! second table, so a native host and an MCP client answer to the same contract by construction.
 
-#[cfg(feature = "mcp")]
-use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Map, Value, json};
 use workcell_tool_contract::{ToolAnnotations as NeutralAnnotations, ToolContract, ToolSpec};
@@ -60,13 +58,6 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
-/// Returns fresh values so a composing server may augment its own copy.
-#[cfg(feature = "mcp")]
-#[must_use]
-pub fn catalog() -> Vec<Tool> {
-    specs().iter().map(to_mcp_tool).collect()
-}
-
 fn spec(
     name: &'static str,
     title: &'static str,
@@ -99,32 +90,6 @@ fn read_annotations() -> NeutralAnnotations {
         idempotent_hint: Some(true),
         open_world_hint: Some(false),
     }
-}
-
-#[cfg(feature = "mcp")]
-fn to_mcp_tool(spec: &ToolSpec) -> Tool {
-    let tool = Tool::new(
-        spec.name,
-        spec.description.clone(),
-        std::sync::Arc::new(spec.input_schema.clone()),
-    );
-    let tool = match spec.title {
-        Some(title) => tool.with_title(title),
-        None => tool,
-    };
-    let tool = tool.with_raw_output_schema(std::sync::Arc::new(
-        spec.output_schema
-            .clone()
-            .expect("source-code-graph output schema"),
-    ));
-    tool.with_annotations(ToolAnnotations::from_raw(
-        None,
-        spec.annotations.read_only_hint,
-        spec.annotations.destructive_hint,
-        spec.annotations.idempotent_hint,
-        spec.annotations.open_world_hint,
-    ))
-    .with_meta(MetaObject(spec.extension_metadata()))
 }
 
 fn output_schema<T: JsonSchema>() -> Map<String, Value> {

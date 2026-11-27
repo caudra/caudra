@@ -29,8 +29,8 @@ only their syntax is checked before they run.
 ## Verification
 
 ```bash
-cargo clippy -p workcell-mcp-code --all-targets --features mcp -- -D warnings
-cargo nextest run -p workcell-mcp-code --features mcp
+cargo clippy -p workcell-mcp-code --all-targets -- -D warnings
+cargo nextest run -p workcell-mcp-code
 ```
 
 Building needs the guest artifacts: run `make js-guest` at the repository root once. Make targets

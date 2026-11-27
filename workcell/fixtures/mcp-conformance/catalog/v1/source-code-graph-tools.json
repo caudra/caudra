@@ -9,7 +9,7 @@
   "provenance": [
     "rust/crates/mcp-source-code-graph/src/catalog.rs",
     "rust/crates/mcp-source-code-graph/src/group.rs",
-    "rust/crates/mcp-source-code-graph/src/dispatch.rs"
+    "src/adapters/source_code_graph.rs"
   ],
   "expected": {
     "tools": [

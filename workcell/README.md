@@ -1108,10 +1108,9 @@ as an MCP client rather than reimplementing either. Its two methods take an opti
 `GraphProgressSink`, which reports the crawl, parse, and rank phases with a running file count so a
 host can show what a multi-second call is doing. Unlike shell progress, a dropped report cannot fail
 the call.
-Each tool crate's `mcp` feature, on by default, also projects the same spec into an MCP `Tool`, which
-is how the standalone server builds its catalog. The facade takes the tool crates with their default
-features, so `-p` and `--workspace` builds compile each tool crate the same way. A tool crate built
-with `--no-default-features` has no `rmcp` in its dependency graph.
+The standalone server projects the same spec into an MCP `Tool` in its own adapters
+(`workcell-mcp`, `src/adapters/`), which is how it builds its catalog. No tool crate depends on
+`rmcp`, so the facade and every host that embeds it link no MCP code.
 
 Operations separate preparation from execution. `inspect_index`, `prepare_apply_patch`,
 `ShellToolGroup::prepare`, and
@@ -1162,8 +1161,8 @@ traversal reports those entries too, so a host can always discover what a call w
 `allow_write = false` keeps that reach read-only. `ShellToolGroup::new_unconfined` relaxes workdir
 resolution while leaving permission policy fail-closed.
 
-Run `make -C workcell check-native` to verify that every facade feature builds and that every tool
-crate builds without its MCP adapter.
+Run `make -C workcell check-native` to verify that every facade feature builds without `rmcp` and
+that every tool crate builds without its optional default features.
 
 `CodeConfiguration` turns TypeScript checking on or off. Building `workcell-js-runtime`, and so the
 `code` feature, needs `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name the guest and

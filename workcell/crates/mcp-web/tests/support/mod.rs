@@ -1,3 +1,6 @@
+// Two test binaries share this module, and each uses only part of it.
+#![allow(dead_code)]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,14 +10,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use http::{HeaderMap, HeaderValue, StatusCode};
-use rmcp::model::{CallToolResult, ContentBlock};
-use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 use url::Url;
 use workcell_mcp_web::{
     Clock, IconProvider, IconRequest, PdfExtraction, PdfExtractionError, PdfExtractor,
     SharedWebToolUserAgent, WebHttpError, WebHttpRequest, WebHttpResponse, WebHttpTransport,
-    WebToolDependencies, WebToolGroup, WebToolUserAgent,
+    WebToolDependencies, WebToolUserAgent,
 };
 use workcell_source_icons::{
     ResolvedSourceIcon, SourceIconCacheInfo, SourceIconError, SourceIconSource,
@@ -22,6 +22,12 @@ use workcell_source_icons::{
 
 /// The agent conformance fixtures expect, so they do not change with each release.
 pub(crate) const FIXTURE_USER_AGENT: &str = "workcell-conformance/1";
+
+pub(crate) const IDENTITY_AGENT: &str = "caudra/0.2.0 (linux; x86_64)";
+pub(crate) const CUSTOM_AGENT: &str = "my-agent/1.0";
+pub(crate) const BROWSER_AGENT_PREFIX: &str = "Mozilla/5.0 ";
+pub(crate) const CF_MITIGATED: &str = "cf-mitigated";
+pub(crate) const CF_CHALLENGE: &str = "challenge";
 
 pub(crate) const PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
@@ -180,17 +186,14 @@ pub(crate) fn default_pdf() -> Arc<dyn PdfExtractor> {
     })
 }
 
-pub(crate) async fn call(group: &WebToolGroup, name: &str, input: Value) -> CallToolResult {
-    group
-        .dispatch(name, input, CancellationToken::new())
-        .await
-        .expect("known tool")
-        .expect("protocol result")
-}
-
-pub(crate) fn text(result: &CallToolResult) -> &str {
-    let ContentBlock::Text(content) = &result.content[0] else {
-        panic!("expected text content")
-    };
-    &content.text
+pub(crate) fn sent_agents(http: &FakeHttp) -> Vec<String> {
+    http.requests()
+        .iter()
+        .map(|request| {
+            request.headers[http::header::USER_AGENT]
+                .to_str()
+                .expect("user agent")
+                .to_owned()
+        })
+        .collect()
 }

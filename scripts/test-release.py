@@ -1252,7 +1252,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(rust["test"].count("name: Run make gen-docs-check"), 1)
         self.assertIn("make check build workcell-build ARGS=--locked", rust["build"])
         self.assertIn("make -C workcell check-native", rust["workcell-native"])
-        self.assertIn("--features mcp --test execution", rust["workcell-native"])
         for body in rust.values():
             for command in re.findall(
                 r"cargo (?:clippy|check|test|run|build) [^\n]+", body

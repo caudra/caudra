@@ -4,7 +4,7 @@
   "provenance": [
     "rust/crates/mcp-shell/src/group.rs",
     "rust/crates/output-filter/src/pipeline.rs",
-    "rust/crates/mcp-shell/tests/conformance_fixtures.rs"
+    "tests/adapters/shell_conformance.rs"
   ],
   "tool": "shell",
   "input": {

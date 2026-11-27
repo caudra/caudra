@@ -1,4 +1,4 @@
-//! Typed isolated JavaScript execution with an optional MCP adapter.
+//! Typed isolated JavaScript execution.
 //!
 //! Each call runs in a fresh QuickJS guest under wasmtime (`workcell-js-runtime`). The guest has
 //! no host functions besides `console`, so a snippet can reach no file, socket, or environment
@@ -11,9 +11,7 @@ mod catalog;
 mod group;
 mod types;
 
-#[cfg(feature = "mcp")]
-pub use catalog::catalog;
-pub use catalog::specs;
+pub use catalog::{TOOL_NAME, specs};
 pub use group::{CodeBuildError, CodeConfiguration, CodeToolGroup};
 // These limits are public because hosts may need to describe the same contract outside MCP.
 pub use types::{

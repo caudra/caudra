@@ -41,10 +41,17 @@ workcell-mcp-web.workspace = true
 workspace-hack.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+encoding_rs.workspace = true
+http.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true
 test-case.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+workcell-net.workspace = true
+workcell-source-icons.workspace = true
 
 [lints]
 workspace = true

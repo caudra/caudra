@@ -8,10 +8,6 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[features]
-default = ["mcp"]
-mcp = ["dep:rmcp"]
-
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
@@ -28,7 +24,6 @@ workcell-source-icons.workspace = true
 pdf_oxide.workspace = true
 regex = { workspace = true, default-features = true }
 reqwest.workspace = true
-rmcp = { workspace = true, optional = true }
 roxmltree.workspace = true
 schemars.workspace = true
 serde.workspace = true

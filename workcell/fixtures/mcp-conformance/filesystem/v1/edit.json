@@ -3,7 +3,7 @@
   "caseID": "filesystem.edit.unique-match",
   "provenance": [
     "rust/crates/mcp-files/src/mutation_operations.rs",
-    "rust/crates/mcp-files/tests/conformance_fixtures.rs"
+    "tests/adapters/files_conformance.rs"
   ],
   "tool": "file_edit",
   "input": {

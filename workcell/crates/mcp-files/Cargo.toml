@@ -9,12 +9,11 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
-default = ["index", "mcp"]
+default = ["index"]
 index = [
   "dep:tree-sitter",
   "dep:workcell-source-languages",
 ]
-mcp = ["dep:rmcp"]
 
 [dependencies]
 dunce.workspace = true
@@ -22,7 +21,6 @@ file-format.workspace = true
 notify-8.workspace = true
 regex = { workspace = true, default-features = true }
 rustix = { workspace = true, features = ["fs", "std"] }
-rmcp = { workspace = true, optional = true }
 schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }

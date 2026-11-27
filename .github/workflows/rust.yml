@@ -268,7 +268,6 @@ jobs:
       - uses: ./.github/actions/compiler-cache
       - uses: ./.github/actions/js-guest
       - run: make -C workcell check-native
-      - run: cargo test --locked -p workcell-mcp-code --no-default-features --features mcp --test execution
       - run: cargo test --locked --doc --package 'workcell*'
 
   build:
