@@ -96,3 +96,6 @@ export type BtwAsked = z.infer<typeof btwAskedSchema>
 export type SuggestQuestion = z.infer<typeof suggestQuestionSchema>
 export type SummaryTarget = z.infer<typeof summaryTargetSchema>
 export type Suggestion = z.infer<typeof suggestionSchema>
+/** What an ask asks besides a typed question: the canned catch-up, a summary of the thread,
+ * or answers suggested to these questions of the form its `clarify` describes. */
+export type BtwPurpose = { catchUp: { focus?: string } } | { summarize: { target: SummaryTarget } } | { suggest: SuggestQuestion[] }

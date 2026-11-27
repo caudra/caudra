@@ -2,10 +2,12 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { BTW_FEATURE } from "@/acp/btw"
 import { IMPLEMENT_PLAN_FEATURE, PLAN_READY_TEXTS, SESSION_IMPLEMENT_PLAN } from "@/acp/controls"
 import { PlanReady } from "#web/chat/plan-ready"
 import type { PaneState } from "@/events/stream"
 import { StoreContext, type AppStore } from "@/store"
+import { ABOUT_PLAN } from "@/store/btw"
 import { listing, opened, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
 
 const CARD = '[data-testid="plan-ready"]'
@@ -120,6 +122,16 @@ test("folding hides the choices under the card's title until unfolded, and the n
   told(store, "working")
   told(store, PLAN_WAITS)
   expect(choices().hidden).toBe(false)
+})
+
+test("asking about the plan opens a side question from the plan, which keeps waiting", async () => {
+  const [store, agent] = await shown([IMPLEMENT_PLAN_FEATURE, BTW_FEATURE])
+
+  act(() => choice(PLAN_READY_TEXTS.ask).click())
+
+  expect({ open: store.getState().btwOpen, about: store.getState().btwAbout }).toEqual({ open: SESSION, about: ABOUT_PLAN })
+  expect(document.querySelector(CARD)).not.toBeNull()
+  expect(agent.requests(SESSION_IMPLEMENT_PLAN)).toEqual([])
 })
 
 test("refining hides the card for the message box until the plan stops waiting", async () => {

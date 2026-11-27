@@ -6,12 +6,14 @@ import { promisify } from "node:util"
 
 import {
   BTW_ANSWER, BTW_CATCHUP_ANSWER, BTW_CATCHUP_FOCUS, BTW_COMMAND, BTW_COMMAND_ANSWER, BTW_COMMAND_ARGUMENTS, BTW_COMMAND_TEMPLATE, BTW_FOLLOWUP,
-  BTW_FOLLOWUP_ANSWER, BTW_HOLD, BTW_HOLD_TEXT, BTW_QUESTION, BTW_THOUGHT_BODY, BTW_THOUGHT_TITLE, BTW_TOOL_ANSWER, BTW_TOOL_QUESTION,
+  BTW_FOLLOWUP_ANSWER, BTW_HOLD, BTW_HOLD_TEXT, BTW_QUESTION, BTW_SUMMARY_ANSWER, BTW_THOUGHT_BODY, BTW_THOUGHT_TITLE, BTW_TOOL_ANSWER,
+  BTW_TOOL_QUESTION,
   W8D_PROMPT, W8D_REPLY, W8D_SHELL_PROMPT, W8D_SHELL_REPLY,
 } from "./model"
 import { chatAction, clickOutside } from "./menus"
 import { sideCommandRefusal } from "../client/src/btw/commands"
 import { BTW_STOPPED, CATCHUP_QUESTION } from "../client/src/btw/reducer"
+import { RESULT_ACTIONS, SUMMARY_ACTIONS } from "../client/src/btw/words"
 import { thoughtHeader } from "../client/src/chat/reasoning-summary"
 import { ABOUT_CHANGES, unreportedEditsExplanation } from "../src/changes/tree"
 import { startSession } from "./actions"
@@ -44,7 +46,7 @@ async function start(page: Page, info: TestInfo, name: string, files: Record<str
     target.on("request", (request) => { if (!/^(data|blob):/.test(request.url()) && new URL(request.url()).origin !== origin) errors.push(`external request ${request.url()}`) })
   }
   watch(page)
-  const sent: { method?: string; params?: { question?: string; newThread?: boolean; catchUp?: { focus: string } } }[] = []
+  const sent: { method?: string; params?: { question?: string; newThread?: boolean; catchUp?: { focus: string }; summarize?: { target: string } } }[] = []
   page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => { sent.push(JSON.parse(payload.toString())) }))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -161,6 +163,8 @@ test("side questions show their tool calls and take the panel's commands", async
   }
 
   await prompt(page, W8D_SHELL_PROMPT, W8D_SHELL_REPLY)
+  const input = page.getByTestId("prompt")
+  await input.fill(W8D_PROMPT)
   await openSidePanel(page, phone)
   await ask(BTW_TOOL_QUESTION, BTW_TOOL_ANSWER)
   await expect(panel.locator('[data-testid="tool-card"][data-tool="file_read"]')).toBeVisible()
@@ -184,13 +188,24 @@ test("side questions show their tool calls and take the panel's commands", async
   await expect(side).toHaveValue("/compact")
   await expect(exchanges).toHaveCount(3)
 
+  await panel.getByRole("button", { name: SUMMARY_ACTIONS.chat, exact: true }).click()
+  await expect(panel.getByText(BTW_SUMMARY_ANSWER, { exact: true })).toBeVisible()
+  await expect(exchanges.last()).toHaveAttribute("data-outcome", "answered")
+  await panel.getByRole("button", { name: RESULT_ACTIONS.chat, exact: true }).click()
+  await expect(panel).toHaveCount(0)
+  await expect(input).toHaveValue(`${W8D_PROMPT}\n\n${BTW_SUMMARY_ANSWER}`)
+  if (!phone) await expect(input).toBeFocused()
+  await input.fill("")
+  await openSidePanel(page, phone)
+  await expect(exchanges).toHaveCount(4)
+
   await side.fill("/ne")
   await side.press("Enter")
   await expect(side).toHaveValue("/new ")
   await side.press("Enter")
   await expect(exchanges).toHaveCount(0)
-  expect(sent.filter((frame) => frame.method === "_caudra/btw/ask").map(({ params }) => [params?.question ?? "", params?.catchUp ?? null])).toEqual([
-    [BTW_TOOL_QUESTION, null], ["", { focus: BTW_CATCHUP_FOCUS }], [`/project:${BTW_COMMAND} ${BTW_COMMAND_ARGUMENTS}`, null],
+  expect(sent.filter((frame) => frame.method === "_caudra/btw/ask").map(({ params }) => [params?.question ?? "", params?.catchUp ?? params?.summarize ?? null])).toEqual([
+    [BTW_TOOL_QUESTION, null], ["", { focus: BTW_CATCHUP_FOCUS }], [`/project:${BTW_COMMAND} ${BTW_COMMAND_ARGUMENTS}`, null], ["", { target: "chat" }],
   ])
   await expect(page.getByTestId("user-message")).toHaveCount(1)
   expect(errors).toEqual([])

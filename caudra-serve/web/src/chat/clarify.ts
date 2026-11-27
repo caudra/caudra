@@ -1,6 +1,7 @@
+import type { SuggestQuestion } from "@/acp/btw"
 import type { AskedQuestion } from "@/acp/controls"
 import { fieldsOf, type Field } from "@/chat/form"
-import { secretQuestion } from "@/chat/question"
+import { isTyped, secretQuestion } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 
 const SINGLE_ANSWER = "single answer"
@@ -141,6 +142,18 @@ export function clarification(ask: Ask): string | null {
       ].join("\n"),
     )
     .join(QUESTION_BREAK)
+}
+
+/** What a suggested answer to `ask` may fill, question by question, numbered as
+ * `clarification` numbers them; null for a form it cannot fill: an MCP server's
+ * form, or a secret. */
+export function suggestable(ask: Ask): SuggestQuestion[] | null {
+  if (ask.kind !== "question" || ask.replaced || ask.source !== null || ask.questions.length === 0 || secretQuestion(ask.questions) !== null) return null
+  return ask.questions.map((question) => ({
+    labels: question.options.map((option) => option.label),
+    multiple: question.multiple,
+    typed: isTyped(question),
+  }))
 }
 
 /** The task whose conversation a side question about `ask` reads, as the

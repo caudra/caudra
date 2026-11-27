@@ -382,7 +382,12 @@ describe("a question's footer", () => {
     keyed(composer, "F2")
 
     expect(store.getState().btwOpen).toBe(SEAT_SESSION)
-    expect(store.getState().btwAbout).toEqual({ requestId: ask.requestId, context: clarification(ask)!, ...(taskId !== undefined && { taskId }) })
+    expect(store.getState().btwAbout).toEqual({
+      requestId: ask.requestId,
+      context: clarification(ask)!,
+      ...(taskId !== undefined && { taskId }),
+      questions: [{ labels: REGION.options.map((option) => option.label), multiple: false, typed: false }],
+    })
   })
 
   test("offers Stop agent only while the run goes on", () => {

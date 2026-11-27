@@ -13,19 +13,24 @@ import {
   type BtwUpdate
 } from "@/acp/btw"
 import {
+  btwResult,
   btwRunning,
   CATCHUP_QUESTION,
   EMPTY_THREAD,
   reduceBtw,
+  summaryRefusal,
   TERMINAL_ASKER,
   type BtwAction,
+  type BtwOrigin,
+  type BtwResult,
   type BtwThread
 } from "@/btw/reducer"
+import { NOTHING_TO_SUMMARIZE, SUMMARY_ACTIONS, UNSUGGESTABLE } from "@/btw/words"
 
 const fixture = (name: string): unknown =>
   JSON.parse(readFileSync(new URL(`../../../src/chat/fixtures/acp/${name}`, import.meta.url), "utf8"))
 const UPDATES: BtwUpdate[] = btwUpdateSchema.array().parse(fixture("btw-update.json"))
-const [ANSWERED, CANCELLED, FAILED]: BtwEnded[] = btwEndedSchema
+const [ANSWERED, CANCELLED, FAILED, SUGGESTED]: BtwEnded[] = btwEndedSchema
   .array()
   .parse(fixture("btw-ended.json"))
 const STARTED = btwStartedSchema.parse(fixture("btw-started.json"))
@@ -221,5 +226,45 @@ describe("side question thread", () => {
     const cleared = run([...asked, { type: "ended", ended: ANSWERED }, { type: "new-thread" }])
     expect(cleared).toEqual({ exchanges: [], fresh: true })
     expect(run([{ type: "asked", key: KEY, question: QUESTION }], cleared).fresh).toBe(false)
+  })
+})
+
+describe("a summary of the thread", () => {
+  const summarized = (summary: BtwOrigin, ended: BtwEnded, early = false): BtwThread => {
+    const askedFor: BtwAction = { type: "asked", key: KEY, question: "", summary }
+    const end: BtwAction = { type: "ended", ended }
+    return run(early ? [askedFor, end, asked[1]] : [askedFor, asked[1], end])
+  }
+
+  test.each<[BtwOrigin, BtwEnded, boolean, BtwResult | null]>([
+    ["chat", ANSWERED, false, { origin: "chat", text: ANSWERED.answer! }],
+    ["plan", ANSWERED, true, { origin: "plan", text: ANSWERED.answer! }],
+    ["question", SUGGESTED, false, { origin: "question", suggestion: SUGGESTED.suggestion! }],
+    ["question", SUGGESTED, true, { origin: "question", suggestion: SUGGESTED.suggestion! }],
+    ["question", ANSWERED, false, { origin: "question", suggestion: null }],
+    ["chat", CANCELLED, false, null],
+    ["question", FAILED, false, null],
+  ])("asked for %s and ended as in the fixture offers its result (ended first: %p)", (summary, ended, early, result) => {
+    const thread = summarized(summary, ended, early)
+    expect(thread.exchanges).toHaveLength(1)
+    expect(thread.exchanges[0].question).toBe(SUMMARY_ACTIONS[summary])
+    expect(btwResult(thread)).toEqual(result)
+  })
+
+  test("another tab's summary, a later question, or one used offers nothing", () => {
+    const elsewhere = run([{ type: "started", started: STARTED }, { type: "ended", ended: ANSWERED }])
+    const later = run([{ type: "asked", key: "next", question: QUESTION }], summarized("chat", ANSWERED))
+    const used = reduceBtw(summarized("chat", ANSWERED), { type: "used" })
+    expect([elsewhere, later, used].map(btwResult)).toEqual([null, null, null])
+  })
+
+  test.each<[string, BtwThread, BtwOrigin, boolean, string | null]>([
+    ["an empty thread for the chat", EMPTY_THREAD, "chat", false, NOTHING_TO_SUMMARIZE],
+    ["an answered thread for the plan", run([...asked, { type: "ended", ended: ANSWERED }]), "plan", false, null],
+    ["a failed thread for the chat", run([...asked, { type: "ended", ended: FAILED }]), "chat", false, NOTHING_TO_SUMMARIZE],
+    ["an empty thread for a form it can fill", EMPTY_THREAD, "question", true, null],
+    ["a form it cannot fill", run([...asked, { type: "ended", ended: ANSWERED }]), "question", false, UNSUGGESTABLE],
+  ])("%s is refused with %p", (_name, thread, origin, suggested, refusal) => {
+    expect(summaryRefusal(thread, origin, suggested)).toBe(refusal)
   })
 })

@@ -4,12 +4,23 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { toast } from "sonner"
 
-import { btwEndedSchema, type BtwEnded } from "@/acp/btw"
-import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
+import { btwEndedSchema, type BtwEnded, type SuggestQuestion } from "@/acp/btw"
+import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_SUGGEST_FEATURE, BTW_SUMMARIZE_FEATURE, BTW_TASKS_FEATURE, type AskedQuestion } from "@/acp/controls"
 import BtwPanel, { ASK_ABOUT_FORM } from "#web/btw/panel"
 import { sideCommandRefusal } from "@/btw/commands"
-import { BTW_STILL_ANSWERING, EMPTY_THREAD, reduceBtw } from "@/btw/reducer"
-import { ANSWERING, askedFrom, SIDE_THREAD } from "@/btw/words"
+import { BTW_STILL_ANSWERING, EMPTY_THREAD, reduceBtw, type BtwOrigin } from "@/btw/reducer"
+import {
+  ANSWERING,
+  ASK,
+  askedFrom,
+  filledAnswers,
+  NO_SUGGESTION,
+  NOTHING_TO_SUMMARIZE,
+  RESULT_ACTIONS,
+  SIDE_THREAD,
+  SUMMARY_ACTIONS,
+  UNSUGGESTABLE,
+} from "@/btw/words"
 import { emptySession } from "@/chat/reducer"
 import type { Ask } from "@/chat/types"
 import type { Draft } from "@/composer/draft"
@@ -17,6 +28,7 @@ import { pasteLabel } from "@/composer/pastes"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { SAVE } from "#web/composer/paste-editor-dialog"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
+import { ABOUT_PLAN } from "@/store/btw"
 import { clickButton, openChip, paste, pasteEditor, settled, typeInEditor } from "#web/test/paste-chips"
 
 declare global {
@@ -37,8 +49,19 @@ const BUSY = '[data-testid="btw-busy"]'
 const NEW_THREAD = "New thread"
 const FORM = "About: 1/1 · Region\nWhich region?\n(single answer)\n- eu\n- us"
 const TASK = "task-1"
-const WAITING: Ask = { kind: "question", requestId: 7, nativeId: "q", message: "", questions: [], source: null, subagentId: TASK }
-const [ANSWERED]: BtwEnded[] = btwEndedSchema
+const REGION: AskedQuestion = {
+  question: "Which region?",
+  header: "Region",
+  options: ["eu", "us"].map((label) => ({ label, description: "" })),
+  multiple: false,
+  optional: false,
+  default: [],
+}
+const QUESTIONS: SuggestQuestion[] = [{ labels: ["eu", "us"], multiple: false, typed: false }]
+const WAITING: Ask = { kind: "question", requestId: 7, nativeId: "q", message: "", questions: [REGION], source: null, subagentId: TASK }
+const SUMMARIZING = [BTW_TASKS_FEATURE, BTW_SUMMARIZE_FEATURE, BTW_SUGGEST_FEATURE]
+const SUMMARY = "summary"
+const [ANSWERED, , , SUGGESTED]: BtwEnded[] = btwEndedSchema
   .array()
   .parse(JSON.parse(readFileSync(new URL("../chat/fixtures/acp/btw-ended.json", import.meta.url), "utf8")))
 const mounted: Root[] = []
@@ -123,14 +146,15 @@ test("a question typed while the last one is answered says why it waits, then as
   expect(askBtw.mock.calls).toEqual([[SESSION, NEXT, undefined]])
 })
 
-/** The panel of `store`'s session opened about `WAITING`, which `settled` takes away again. */
-function openedAbout(store: AppStore, settled: boolean) {
+/** The panel of `store`'s session opened about `WAITING`, which `settled` takes away again,
+ * where a suggestion may fill `questions`. */
+function openedAbout(store: AppStore, settled: boolean, questions?: SuggestQuestion[], features = [BTW_TASKS_FEATURE]) {
   const session = store.getState().sessions[SESSION]!
   act(() => {
-    store.getState().patchControls(SESSION, { features: [BTW_TASKS_FEATURE] })
+    store.getState().patchControls(SESSION, { features })
     store.getState().receiveBtw(SESSION, { type: "ended", ended: ANSWERED })
     store.setState({ sessions: { [SESSION]: { ...session, asks: [WAITING] } } })
-    store.getState().setBtwOpen(SESSION, { requestId: WAITING.requestId, context: FORM, taskId: TASK })
+    store.getState().setBtwOpen(SESSION, { requestId: WAITING.requestId, context: FORM, taskId: TASK, ...(questions && { questions }) })
   })
   if (settled) act(() => store.setState({ sessions: { [SESSION]: session } }))
 }
@@ -341,6 +365,125 @@ test("a long paste folds into a chip in the side question, which asks with the t
 
   expect(folded).toBe(pasteLabel({ id: 1, text: PASTED }))
   expect(askBtw.mock.calls).toEqual([[SESSION, PASTED, undefined]])
+})
+
+function button(container: ParentNode, label: string): HTMLButtonElement | undefined {
+  return [...container.querySelectorAll<HTMLButtonElement>("button")].find((each) => each.textContent === label)
+}
+
+function planWaits(store: AppStore) {
+  act(() => {
+    store.setState({ statuses: { [SESSION]: { session: SESSION, state: { blocked: "plan" }, holder: "server", subagents: [], more: 0 } } })
+    store.getState().setBtwOpen(SESSION, ABOUT_PLAN)
+  })
+}
+
+/** A summary for `summary` this tab asked for, which ended as `ended` does. */
+function summarized(store: AppStore, summary: BtwOrigin, ended: BtwEnded) {
+  const { receiveBtw } = store.getState()
+  act(() => {
+    receiveBtw(SESSION, { type: "asked", key: SUMMARY, question: "", summary })
+    receiveBtw(SESSION, { type: "accepted", key: SUMMARY, asideId: OTHER_ASIDE })
+    receiveBtw(SESSION, { type: "ended", ended: { ...ended, asideId: OTHER_ASIDE } })
+  })
+}
+
+test.each<[string, (store: AppStore) => void, string, Parameters<AppState["askBtw"]>]>([
+  ["the chat", () => undefined, SUMMARY_ACTIONS.chat, [SESSION, "", undefined, undefined, { summarize: "chat" }]],
+  ["the waiting plan", planWaits, SUMMARY_ACTIONS.plan, [SESSION, "", undefined, undefined, { summarize: "plan" }]],
+  ["a question form", (store) => openedAbout(store, false, QUESTIONS, SUMMARIZING), SUMMARY_ACTIONS.question, [SESSION, "", TASK, FORM, { suggest: QUESTIONS }]],
+])("a panel opened from %s offers its summary, as a button and as /summarize", (_name, open, label, call) => {
+  const ask = mock<AppState["askBtw"]>(async () => undefined)
+  const [store, input] = idle(ask)
+  act(() => store.getState().patchControls(SESSION, { features: SUMMARIZING }))
+  open(store)
+  const panel = input.closest<HTMLElement>("aside")!
+
+  act(() => button(panel, label)!.click())
+  type(panel, "/summarize")
+  act(() => button(panel, ASK)!.click())
+
+  expect(ask.mock.calls).toEqual([call, call])
+  expect(input.value).toBe("")
+})
+
+test.each<[string, string[], (store: AppStore) => void]>([
+  ["a session that lists no summary", [BTW_TASKS_FEATURE], () => undefined],
+  ["a form where the session suggests no answer", [BTW_TASKS_FEATURE, BTW_SUMMARIZE_FEATURE], (store) => openedAbout(store, false, QUESTIONS, [BTW_TASKS_FEATURE, BTW_SUMMARIZE_FEATURE])],
+  ["a server's form", SUMMARIZING, (store) => openedAbout(store, false, undefined, SUMMARIZING)],
+])("%s offers no summary", (_name, features, open) => {
+  const [store, input] = idle(mock(async () => undefined))
+  act(() => store.getState().patchControls(SESSION, { features }))
+  open(store)
+  expect(input.closest("aside")!.querySelector('[data-testid="btw-summarize"]')).toBeNull()
+})
+
+test.each<[string, (store: AppStore) => void, string]>([
+  ["a thread with nothing answered", (store) => act(() => store.getState().receiveBtw(SESSION, { type: "new-thread" })), NOTHING_TO_SUMMARIZE],
+  ["a server's form", (store) => openedAbout(store, false, undefined, SUMMARIZING), UNSUGGESTABLE],
+])("/summarize in %s says why it cannot, keeping the line", (_name, open, refusal) => {
+  const ask = mock<AppState["askBtw"]>(async () => undefined)
+  const [store, input] = idle(ask)
+  act(() => store.getState().patchControls(SESSION, { features: SUMMARIZING }))
+  open(store)
+  const panel = input.closest<HTMLElement>("aside")!
+  const before = toast.getHistory().length
+
+  type(panel, "/summarize")
+  act(() => button(panel, ASK)!.click())
+
+  expect(ask).not.toHaveBeenCalled()
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: refusal }])
+  expect(input.value).toBe("/summarize")
+})
+
+test("the summary waits while an answer streams", () => {
+  const store = answering(mock(async () => undefined))
+  act(() => store.getState().patchControls(SESSION, { features: SUMMARIZING }))
+  expect(button(render(store), SUMMARY_ACTIONS.chat)?.disabled).toBe(true)
+})
+
+test.each<BtwOrigin>(["chat", "plan"])("a summary for the %s goes after the message box's draft, unsent, and closes the panel", (origin) => {
+  const [store, input] = idle(mock(async () => undefined))
+  summarized(store, origin, ANSWERED)
+  const session = store.getState().sessions[SESSION]
+
+  act(() => button(input.closest("aside")!, RESULT_ACTIONS[origin])!.click())
+
+  expect(store.getState().drafts[SESSION]).toEqual({ ...MAIN, text: `${MAIN.text}\n\n${ANSWERED.answer}` })
+  expect(store.getState().btwOpen).toBeNull()
+  expect(store.getState().sessions[SESSION]).toBe(session)
+})
+
+test("a suggestion fills the waiting form, unsubmitted, and returns to it", () => {
+  const store = answering(mock(async () => undefined))
+  openedAbout(store, false, QUESTIONS, SUMMARIZING)
+  summarized(store, "question", SUGGESTED)
+  const container = render(store)
+  const before = toast.getHistory().length
+
+  act(() => button(container, RESULT_ACTIONS.question)!.click())
+
+  expect(store.getState().askDrafts[SESSION]?.[String(WAITING.requestId)]?.answers).toEqual([{ picked: ["eu"], typed: "" }])
+  expect(store.getState().sessions[SESSION]?.asks).toEqual([WAITING])
+  expect(store.getState().btwOpen).toBeNull()
+  expect(toast.getHistory().slice(before)).toMatchObject([{ title: filledAnswers(1) }])
+})
+
+test("an answer that did not fit the form offers no Apply and says to copy it", () => {
+  const store = answering(mock(async () => undefined))
+  openedAbout(store, false, QUESTIONS, SUMMARIZING)
+  summarized(store, "question", ANSWERED)
+  const container = render(store)
+
+  expect(button(container, RESULT_ACTIONS.question)).toBeUndefined()
+  expect(container.querySelector('[data-testid="btw-unmatched"]')?.textContent).toBe(NO_SUGGESTION)
+})
+
+test("a summary another tab asked for offers no Use", () => {
+  const store = answering(mock(async () => undefined))
+  act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...ANSWERED, asideId: OTHER_ASIDE } }))
+  expect(render(store).querySelector('[data-testid="btw-use"]')).toBeNull()
 })
 
 test("saving a chip edited in the side question leaves the main composer's draft alone", async () => {

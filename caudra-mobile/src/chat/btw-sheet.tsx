@@ -63,6 +63,7 @@ function OpenThread({ sessionId, ready }: { sessionId: string; ready: boolean })
       reset()
       if (line.question) void askBtw(sessionId, line.question)
     } else if (line.type === "catch-up") void askBtw(sessionId, "", taskId, undefined, { catchUp: line.focus })
+    else if (line.type === "summarize") void askBtw(sessionId, "", taskId, undefined, { summarize: "chat" })
     else void askBtw(sessionId, line.question, taskId)
   }
 
