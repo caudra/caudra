@@ -87,8 +87,10 @@ export const DRAWING_COSTS = {
    * them: a corner of perfect-freehand's adds 28. */
   outlinePoint: 2.6,
   /** The square of an outline's points, and its points times the pixels of its outline: the rows of
-   * pixels the outline's edges cross hold more edges the more it has, even when it is too small to see. */
-  outlineSquared: 0.000024,
+   * pixels the outline's edges cross hold more edges the more it has, even when it is too small to see.
+   * The square is priced for a stroke whose corners all stand in one place, such as a comb whose teeth
+   * retrace one line, which the laser pointer outlines slowest. */
+  outlineSquared: 0.00025,
   outlineCrossing: 0.000003,
   /** One segment the laser pointer measures as it adds a point of a stroke of constant width. */
   tailMeasure: 0.017,

@@ -218,11 +218,11 @@ The gate runs the simulation on every point of every drawn freehand stroke befor
 
 | File the gate admits | Points | Chromium | Firefox |
 | --- | --- | --- | --- |
-| 719 straight strokes of 1,000 points, 20 wide, 5.95 MB | 719,000 | 56 ms | 70 ms |
-| 392 straight strokes of 1,000 points, 1 wide | 392,000 | 31 ms | 42 ms |
-| 1,801 smooth strokes of 200 points, 40 wide | 360,200 | 40 ms | 41 ms |
-| 34 smooth strokes of 10,000 points | 340,000 | 72 ms | 48 ms |
-| 28 constant strokes of 2,000 points within 40 units, 56 million measures | 56,000 | 16 ms | 9 ms |
+| 718 straight strokes of 1,000 points, 20 wide, 5.94 MB | 718,000 | 56 ms | 83 ms |
+| 380 straight strokes of 1,000 points, 1 wide | 380,000 | 34 ms | 41 ms |
+| 1,799 smooth strokes of 200 points, 40 wide | 359,800 | 43 ms | 41 ms |
+| 27 smooth strokes of 10,000 points | 270,000 | 70 ms | 42 ms |
+| 26 constant strokes of 2,000 points within 40 units, 52 million measures | 52,000 | 15 ms | 8 ms |
 
 ## JSON and JavaScript values
 
