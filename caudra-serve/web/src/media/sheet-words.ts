@@ -3,6 +3,10 @@
 export const LOADING_WORKBOOK = "Loading workbook…"
 export const READ_ONLY = "Read-only"
 export const READ_ONLY_COPY = "Read-only copy"
+/** What the view says, before the reason, of a formula it kept from the engine. */
+export const FORMULA_REFUSED = "The viewer did not enter this formula because"
+export const COPY_FORMULA = "Copy formula"
+export const DISMISS = "Dismiss"
 export const STORED_VERSION = "Read-only: a stored version"
 export const ON_A_PHONE = "Read-only on a phone"
 export const SHOWN_WITHOUT = "Shown without"

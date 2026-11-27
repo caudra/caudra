@@ -23,6 +23,7 @@ import type { FileSource, SheetMedia } from "@/media/model"
 import type { SheetCell, SheetOutput } from "@/media/schema"
 import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER, type LiveSheet } from "@/media/sheet"
 import { DATA_NOTE } from "@/sheet/ask"
+import { BROWSER_FORMULA_DEPTH } from "@/sheet/depth"
 import type { RevertBlock } from "@/sheet/revert"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { EVERY_SESSION, createSendGate, type Flush, type GateScope } from "@/store/send-gate"
@@ -38,6 +39,8 @@ import {
   CHANGES,
   DISCARD,
   DISCARD_TITLE,
+  DISMISS,
+  FORMULA_REFUSED,
   KEPT_CHANGED,
   KEPT_COPY_DESCRIPTION,
   KEPT_HINT,
@@ -79,6 +82,7 @@ const EXISTS = "A file is already there."
 /** Why the server refuses to save the workbook while it holds a formula too long to save. */
 const SAVE_REFUSAL = "the formula in Q1!A1 is 9359 characters as a save writes it, longer than 8192, Excel's limit for one formula"
 const PAYLOAD_TOO_LARGE = 413
+const DEEP_FORMULA = `=${Array.from({ length: BROWSER_FORMULA_DEPTH + 1 }, (_, index) => `A${index + 1}`).join("+")}`
 const READ_ONLY_NOTICE = "These formulas nest or recurse too deeply for the browser's spreadsheet engine: Q1!A1."
 const SETTLE_ROUNDS = 50
 const SESSION = "s"
@@ -299,6 +303,7 @@ const grid = () => document.querySelector('[data-testid="sheet-grid"]')
 const conflict = () => document.querySelector('[data-testid="sheet-conflict"]')
 const kept = () => document.querySelector('[data-testid="sheet-kept"]')
 const refusedSave = () => document.querySelector('[data-testid="sheet-save-refused"]')?.textContent
+const formulaRefused = () => document.querySelector('[data-testid="sheet-formula-refused"] p')?.textContent
 const readOnlyNotice = () => document.querySelector('[data-testid="sheet-read-only"]')?.textContent
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
@@ -765,6 +770,17 @@ test("a read-only copy of a workbook past the browser's engine says why in place
 
   expect([status(), readOnlyNotice(), refusedSave(), canEdit()]).toEqual([READ_ONLY_COPY, READ_ONLY_NOTICE, undefined, false])
   expect(disk.saves).toEqual([])
+})
+
+test("a formula past what the browser's engine takes never reaches it, and the view says why until dismissed", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  act(() => expect(() => shownModel()!.setUserInput(0, 1, 1, DEEP_FORMULA)).toThrow())
+
+  expect(formulaRefused()).toStartWith(FORMULA_REFUSED)
+  expect(shownModel()!.getCellContent(0, 1, 1)).toBe("")
+  await act(async () => button(DISMISS).click())
+  expect(formulaRefused()).toBeUndefined()
 })
 
 test.each<[string, (disk: Disk) => void, string]>([

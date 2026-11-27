@@ -9,6 +9,7 @@ import { sessionTitle } from "#web/chat/chat-pane"
 import { useResolvedTheme } from "#web/components/theme"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useSnippetParser } from "#web/hooks/use-snippet-parser"
+import { copyText } from "#web/lib/clipboard"
 import { usePanel } from "#web/router"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
 import { useAddToChat } from "#web/workbench/open"
@@ -30,6 +31,7 @@ import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { SheetChanges } from "./sheet-changes"
 import { remeasure, reveal, selection, sheetCells } from "./sheet-engine"
+import { gated, type Refusal } from "./sheet-gate"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
 import { keptEdits, SheetSaver, type SaveState, type Unsaved, type WriteSheet } from "./sheet-saver"
@@ -38,9 +40,12 @@ import {
   ASK_ABOUT_SELECTION,
   CHANGED_ON_DISK,
   COPY_DESCRIPTION,
+  COPY_FORMULA,
   DISCARD,
   DISCARD_DESCRIPTION,
   DISCARD_TITLE,
+  DISMISS,
+  FORMULA_REFUSED,
   KEPT_CHANGED,
   KEPT_COPY_DESCRIPTION,
   KEPT_HINT,
@@ -160,6 +165,7 @@ export default function SheetViewer({
   const [loaded, setLoaded] = useState<Loaded | null>(null)
   const [root, setRoot] = useState<HTMLDivElement | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
+  const [refusal, setRefusal] = useState<Refusal | null>(null)
   const last = useRef<Shown | null>(null)
   const forced = useRef(false)
   const delay = useRef<ReturnType<typeof setTimeout>>(undefined)
@@ -182,7 +188,7 @@ export default function SheetViewer({
         if (controller.signal.aborted) return
         if (previous !== null && !forced.current && (!saver.clean() || hash === saver.version)) return
         forced.current = false
-        const next = Model.fromBytes(bytes, LANGUAGE)
+        const next = gated(Model.fromBytes(bytes, LANGUAGE), setRefusal)
         if (previous !== null) keepView(next, previous.model.getSelectedView())
         if (live) saver.adopt(next, hash, liveWrite(live, where, saver))
         setLoaded({ key, serial: ++loads, model: next, hash, dropped, saveRefused, readOnly })
@@ -444,6 +450,19 @@ export default function SheetViewer({
         <p role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-read-only">
           {workbook.readOnly}
         </p>
+      )}
+      {refusal && (
+        <div role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-formula-refused">
+          <p>{`${FORMULA_REFUSED} ${refusal.reason}.`}</p>
+          <div className="flex flex-wrap">
+            <button className="media-action" onClick={() => void copyText(refusal.text).catch((error: unknown) => toast.error(mediaError(error)))}>
+              {COPY_FORMULA}
+            </button>
+            <button className="media-action" onClick={() => setRefusal(null)}>
+              {DISMISS}
+            </button>
+          </div>
+        </div>
       )}
       {saveRefused && (
         <p role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid="sheet-save-refused">

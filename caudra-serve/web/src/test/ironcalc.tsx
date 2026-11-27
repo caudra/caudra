@@ -45,6 +45,15 @@ export class StandInModel {
     this.cells.set(`${sheet}:${row}:${column}`, { input, shown })
   }
 
+  /** What a person entering `input` in a cell does: the cell holds it, uncomputed. */
+  setUserInput(sheet: number, row: number, column: number, input: string) {
+    this.fill(sheet, row, column, input)
+  }
+
+  getDefinedNameList() {
+    return []
+  }
+
   getCellContent(sheet: number, row: number, column: number) {
     return this.cells.get(`${sheet}:${row}:${column}`)?.input ?? ""
   }
