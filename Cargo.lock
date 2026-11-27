@@ -11652,8 +11652,8 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "test-case",
- "tree-sitter",
  "workcell-source-languages",
+ "workcell-syntax-runtime",
  "workspace-hack",
 ]
 
@@ -11722,6 +11722,7 @@ dependencies = [
  "tree-sitter-xml",
  "tree-sitter-yaml",
  "tree-sitter-zig",
+ "workcell-syntax-runtime",
  "workspace-hack",
 ]
 

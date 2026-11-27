@@ -34,10 +34,11 @@ pub extern "C" fn parse(
     grammar: u32,
     old_tree: u32,
     range_count: u32,
+    field_count: u32,
     max_nodes: u32,
     keep: u32,
 ) -> u32 {
-    call(|guest| guest.parse(grammar, old_tree, range_count, max_nodes, keep))
+    call(|guest| guest.parse(grammar, old_tree, range_count, field_count, max_nodes, keep))
 }
 
 #[unsafe(no_mangle)]

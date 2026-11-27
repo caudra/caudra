@@ -160,14 +160,38 @@ pub struct SyntaxTree {
     language: Language,
     rows: Vec<NodeRow>,
     overrides: Vec<Override>,
+    /// The field ids, sorted, whose lookups the guest checked, or `None` for every field.
+    fields: Option<Vec<u16>>,
 }
 
 impl SyntaxTree {
-    pub(crate) fn new(language: Language, output: ParseOutput) -> Self {
+    pub(crate) fn new(language: Language, output: ParseOutput, fields: Option<Vec<u16>>) -> Self {
         Self {
             language,
             rows: output.rows,
             overrides: output.overrides,
+            fields,
+        }
+    }
+
+    /// Flags a lookup of a field the tree was parsed without, which can miss native
+    /// tree-sitter's answer.
+    fn check_field(&self, field: u16) {
+        let checked = self
+            .fields
+            .as_ref()
+            .is_none_or(|fields| fields.binary_search(&field).is_ok());
+        debug_assert!(
+            checked,
+            "field {field} of {} is not in the ParseOptions::fields this tree was parsed with",
+            self.language.grammar.name()
+        );
+        if !checked {
+            tracing::error!(
+                grammar = self.language.grammar.name(),
+                field = self.language.field_name_for_id(field),
+                "a syntax tree was asked for a field it was parsed without"
+            );
         }
     }
 
@@ -423,6 +447,7 @@ impl<'tree> Node<'tree> {
         if field_id == 0 {
             return None;
         }
+        self.tree.check_field(field_id);
         self.tree
             .navigate(self.index, Navigation::ChildByField, field_id)
     }

@@ -20,6 +20,7 @@ use std::{
 
 pub use roles::{CaptureRole, ReferenceKind, SymbolKind};
 use tree_sitter::Query;
+use workcell_syntax_runtime::{Grammar, Query as SyntaxQuery, SyntaxError, SyntaxRuntime};
 
 /// A language Workcell can parse.
 ///
@@ -343,6 +344,51 @@ impl Language {
         }
     }
 
+    /// The syntax guest's grammar for this language, the one [`Language::grammar`] names.
+    #[must_use]
+    pub const fn syntax_grammar(self) -> Grammar {
+        match self {
+            Self::Rust => Grammar::Rust,
+            Self::Python => Grammar::Python,
+            Self::TypeScript => Grammar::TypeScript,
+            Self::Tsx | Self::JavaScript => Grammar::Tsx,
+            Self::Gleam => Grammar::Gleam,
+            Self::Go => Grammar::Go,
+            Self::Html => Grammar::Html,
+            Self::Java => Grammar::Java,
+            Self::C => Grammar::C,
+            Self::Cpp => Grammar::Cpp,
+            Self::CSharp => Grammar::CSharp,
+            Self::Ruby => Grammar::Ruby,
+            Self::Php => Grammar::Php,
+            Self::Swift => Grammar::Swift,
+            Self::Kotlin => Grammar::Kotlin,
+            Self::Scala => Grammar::Scala,
+            Self::Bash => Grammar::Bash,
+            Self::Lua => Grammar::Lua,
+            Self::Elixir => Grammar::Elixir,
+            Self::Markdown => Grammar::Markdown,
+            Self::BazelBuild | Self::BazelModule | Self::BazelBzl => Grammar::Starlark,
+            Self::Zig => Grammar::Zig,
+            Self::Nix => Grammar::Nix,
+            Self::Dart => Grammar::Dart,
+            Self::Toml => Grammar::Toml,
+            Self::Yaml => Grammar::Yaml,
+            Self::Sql => Grammar::Sql,
+            Self::Css => Grammar::Css,
+            Self::Json => Grammar::Json,
+            Self::Hcl => Grammar::Hcl,
+            Self::Containerfile => Grammar::Containerfile,
+            Self::Make => Grammar::Make,
+            Self::Cuda => Grammar::Cuda,
+            Self::ObjC => Grammar::ObjectiveC,
+            Self::CMake => Grammar::Cmake,
+            Self::Protobuf => Grammar::Proto,
+            Self::Xml => Grammar::Xml,
+            Self::TlaPlus => Grammar::TlaPlus,
+        }
+    }
+
     /// Whether this language contributes call edges, config sections, or prose sections.
     #[must_use]
     pub const fn family(self) -> LanguageFamily {
@@ -454,6 +500,28 @@ impl Language {
         guard[index] = Some(compiled);
         compiled
     }
+
+    /// The tags query compiled against [`Language::syntax_grammar`], once per language for the life
+    /// of the process. Each guest instance compiles it again from its source on first use, so the
+    /// query serves every runtime.
+    ///
+    /// A failure is returned rather than kept, so a runtime that could not compile it is asked
+    /// again next time.
+    pub fn syntax_tags_query(self, runtime: &SyntaxRuntime) -> Result<SyntaxQuery, SyntaxError> {
+        static COMPILED: OnceLock<Mutex<Vec<Option<SyntaxQuery>>>> = OnceLock::new();
+        let cache = COMPILED.get_or_init(|| Mutex::new(vec![None; ALL.len()]));
+        let lock = || {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        let index = self as usize;
+        if let Some(query) = &lock()[index] {
+            return Ok(query.clone());
+        }
+        let compiled = runtime.query(self.syntax_grammar(), self.tags_source())?;
+        Ok(lock()[index].get_or_insert(compiled).clone())
+    }
 }
 
 #[cfg(test)]
@@ -469,6 +537,16 @@ mod tests {
         // nothing from every file of that language.
         for &language in ALL {
             let _ = language.tags_query();
+        }
+    }
+
+    #[test]
+    fn every_query_compiles_against_its_guest_grammar() {
+        let runtime = SyntaxRuntime::shared().expect("the syntax runtime starts");
+        for &language in ALL {
+            if let Err(error) = language.syntax_tags_query(&runtime) {
+                panic!("{} tags query: {error}", language.name());
+            }
         }
     }
 

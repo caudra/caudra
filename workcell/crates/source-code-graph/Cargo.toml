@@ -18,8 +18,8 @@ git = ["dep:gix"]
 gix = { workspace = true, optional = true }
 lru.workspace = true
 sha2 = { workspace = true, default-features = true }
-tree-sitter.workspace = true
 workcell-source-languages.workspace = true
+workcell-syntax-runtime.workspace = true
 workspace-hack.workspace = true
 
 [dev-dependencies]

@@ -20,6 +20,6 @@ pub use error::{InvalidOutput, SyntaxError, TrapKind};
 pub use query::{Query, QueryCapture, QueryMatch, QueryMatches, QueryOptions};
 pub use runtime::{
     CALL_CEILING, Cancel, DEFAULT_MEMORY_LIMIT_BYTES, MAX_CALLS_PER_INSTANCE, ParseOptions,
-    RECYCLE_MEMORY_BYTES, RuntimeOptions, SyntaxRuntime, warm,
+    RECYCLE_HEADROOM_BYTES, RuntimeOptions, SyntaxRuntime, warm,
 };
 pub use tree::{Children, InputEdit, Language, Node, Point, Range, SyntaxTree, TreeCursor};

@@ -237,6 +237,7 @@ workcell-output-filter = { path = "workcell/crates/output-filter" }
 workcell-snapshot-store = { path = "workcell/crates/snapshot-store" }
 workcell-source-icons = { path = "workcell/crates/source-icons" }
 workcell-source-languages = { path = "workcell/crates/source-languages" }
+workcell-syntax-runtime = { path = "workcell/crates/syntax-runtime" }
 workcell-tool-contract = { path = "workcell/crates/tool-contract" }
 workcell-wasm-host = { path = "workcell/crates/wasm-host" }
 workcell-workspace-scm = { path = "workcell/crates/workspace-scm" }

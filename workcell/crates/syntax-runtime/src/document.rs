@@ -28,6 +28,7 @@ pub struct Document {
     source: Vec<u8>,
     ranges: Vec<abi::Range>,
     limits: abi::Limits,
+    fields: Option<Vec<u16>>,
     tree: SyntaxTree,
     guest: Mutex<Option<GuestTree>>,
 }
@@ -41,6 +42,7 @@ impl Document {
     ) -> Result<Self, SyntaxError> {
         let source = source.into();
         let ranges = options.wire_ranges()?;
+        let fields = options.field_ids(language);
         let (tree, guest) = runtime.guard(language.grammar(), &source, || {
             let mut lease = runtime.lease(None)?;
             let request = ParseRequest {
@@ -48,6 +50,7 @@ impl Document {
                 source: &source,
                 ranges: &ranges,
                 limits: &options.limits,
+                fields: fields.as_deref(),
             };
             let output = lease.guarded(&options.call(), |instance| {
                 instance.parse(&request, 0, true)
@@ -56,13 +59,17 @@ impl Document {
                 instance: lease.id,
                 handle: output.tree,
             };
-            Ok((SyntaxTree::new(language.clone(), output), guest))
+            Ok((
+                SyntaxTree::new(language.clone(), output, fields.clone()),
+                guest,
+            ))
         })?;
         Ok(Self {
             runtime: runtime.clone(),
             source,
             ranges,
             limits: options.limits.clone(),
+            fields,
             tree,
             guest: Mutex::new(Some(guest)),
         })
@@ -102,6 +109,7 @@ impl Document {
             .take();
         let runtime = &self.runtime;
         let language = self.tree.language().clone();
+        let fields = options.field_ids(&language);
         let mut edited = false;
         let parsed = runtime.guard(language.grammar(), &source, || {
             let mut lease = runtime.lease(previous.map(|guest| guest.instance))?;
@@ -112,6 +120,7 @@ impl Document {
                 source: &source,
                 ranges: &ranges,
                 limits: &options.limits,
+                fields: fields.as_deref(),
             };
             let output = lease.guarded(&options.call(), |instance| {
                 let old_tree = match old {
@@ -138,7 +147,10 @@ impl Document {
                 instance: lease.id,
                 handle: output.tree,
             };
-            Ok((SyntaxTree::new(language.clone(), output), guest))
+            Ok((
+                SyntaxTree::new(language.clone(), output, fields.clone()),
+                guest,
+            ))
         });
         let untouched = previous.filter(|_| !edited);
         let (tree, guest) = match parsed {
@@ -154,6 +166,7 @@ impl Document {
         self.source = source;
         self.ranges = ranges;
         self.limits = options.limits.clone();
+        self.fields = fields;
         self.tree = tree;
         *self.guest.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(guest);
         Ok(())
@@ -279,6 +292,7 @@ impl Document {
             source: &self.source,
             ranges: &self.ranges,
             limits: &self.limits,
+            fields: self.fields.as_deref(),
         };
         let output = instance.guarded(bounds, |instance| instance.parse(&request, 0, true))?;
         if same_nodes(&output.rows, self.tree.rows()) {

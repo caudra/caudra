@@ -8,9 +8,8 @@ use std::{
 use thiserror::Error;
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 use workcell_source_code_graph::{
-    IngestLimits, SkipReason, SourceInput,
+    IngestLimits, SkipReason, SourceInput, extract,
     extract::{ExtractItem, extract_batch, worker_threads},
-    extract_from_tree,
 };
 use workcell_source_languages::Language;
 
@@ -196,10 +195,13 @@ impl Index {
         drop(items);
         for ((position, input, language), facts) in pending.into_iter().zip(extracted) {
             changed = true;
-            let Some(facts) = facts else {
-                self.record_skip(&input.path, Skip::Reason(SkipReason::ParserTimeout));
-                outcomes[position] = Upsert::Skipped(SkipReason::ParserTimeout);
-                continue;
+            let facts = match facts {
+                Ok(facts) => facts,
+                Err(reason) => {
+                    self.record_skip(&input.path, Skip::Reason(reason));
+                    outcomes[position] = Upsert::Skipped(reason);
+                    continue;
+                }
             };
             self.skipped.remove(&input.path);
             let view = FileView::new(&input.path, language, Arc::from(input.source), facts, None);
@@ -238,8 +240,8 @@ impl Index {
         revision: u64,
     ) -> Result<(), IndexError> {
         let language = self.admit(path, text)?;
+        let facts = extract(text, language, self.limits.extract).map_err(|_| unparseable(path))?;
         let tree = parse(path, text, language, None)?;
-        let facts = extract_from_tree(&tree, text, language, self.limits.extract);
         let view = FileView::new(path, language, Arc::from(text), facts, Some(revision));
         self.overlays
             .entry(owner.clone())
@@ -274,9 +276,9 @@ impl Index {
                 received: revision,
             });
         }
+        let facts = extract(text, language, self.limits.extract).map_err(|_| unparseable(path))?;
         document.tree.edit(&input_edit(&document.view.text, text));
         let tree = parse(path, text, language, Some(&document.tree))?;
-        let facts = extract_from_tree(&tree, text, language, self.limits.extract);
         *document = Document {
             view: FileView::new(path, language, Arc::from(text), facts, Some(revision)),
             tree,
@@ -425,14 +427,19 @@ fn parse(
     language: Language,
     previous: Option<&Tree>,
 ) -> Result<Tree, IndexError> {
-    let unparseable = || IndexError::Unparseable {
-        path: path.to_owned(),
-    };
     let mut parser = Parser::new();
     parser
         .set_language(&language.grammar())
-        .map_err(|_| unparseable())?;
-    parser.parse(text, previous).ok_or_else(unparseable)
+        .map_err(|_| unparseable(path))?;
+    parser
+        .parse(text, previous)
+        .ok_or_else(|| unparseable(path))
+}
+
+fn unparseable(path: &str) -> IndexError {
+    IndexError::Unparseable {
+        path: path.to_owned(),
+    }
 }
 
 /// The single edit that turns `old` into `new`: everything between their common prefix and suffix.

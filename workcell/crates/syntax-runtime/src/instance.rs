@@ -133,7 +133,7 @@ struct Exports {
     output_ptr: TypedFunc<(), u32>,
     output_len: TypedFunc<(), u32>,
     language_info: TypedFunc<u32, u32>,
-    parse: TypedFunc<(u32, u32, u32, u32, u32), u32>,
+    parse: TypedFunc<(u32, u32, u32, u32, u32, u32), u32>,
     edit: TypedFunc<Words10, u32>,
     sexp: TypedFunc<(u32, u32), u32>,
     query_new: TypedFunc<u32, u32>,
@@ -167,6 +167,8 @@ pub(crate) struct Instance {
     pub(crate) id: u64,
     store: Store<State>,
     memory: Memory,
+    /// The linear memory's size at instantiation, which [`Instance::grown_bytes`] counts from.
+    initial_memory_bytes: usize,
     exports: Exports,
     pub(crate) calls: u32,
     /// Set by any error that leaves the guest suspect; the pool discards the instance.
@@ -262,6 +264,7 @@ impl Instance {
         }
         Ok(Self {
             id,
+            initial_memory_bytes: memory.data_size(&store),
             store,
             memory,
             exports,
@@ -271,9 +274,12 @@ impl Instance {
         })
     }
 
-    /// The guest's linear memory, which only grows while the instance lives.
-    pub(crate) fn memory_bytes(&self) -> usize {
-        self.memory.data_size(&self.store)
+    /// How far the guest's linear memory, which never shrinks, grew past its size at
+    /// instantiation.
+    pub(crate) fn grown_bytes(&self) -> usize {
+        self.memory
+            .data_size(&self.store)
+            .saturating_sub(self.initial_memory_bytes)
     }
 
     /// Runs `operation` under `call`'s deadline and cancellation, marking the instance poisoned
@@ -379,13 +385,21 @@ impl Instance {
     ) -> Result<ParseOutput, SyntaxError> {
         let mut ranges = Vec::new();
         abi::encode_ranges(request.ranges, &mut ranges);
-        self.write_input(&[&ranges, request.source])?;
+        let mut fields = Vec::new();
+        abi::encode_fields(request.fields.unwrap_or_default(), &mut fields);
+        self.write_input(&[&ranges, &fields, request.source])?;
         let range_count = u32::try_from(request.ranges.len())
             .map_err(|_| SyntaxError::Refused(Status::InvalidRanges))?;
+        let field_count = match request.fields {
+            Some(fields) => u32::try_from(fields.len())
+                .map_err(|_| SyntaxError::Refused(Status::InvalidInput))?,
+            None => abi::ALL_FIELDS,
+        };
         let params = (
             request.language.grammar().id(),
             old_tree,
             range_count,
+            field_count,
             request.limits.max_nodes,
             if keep { KEEP } else { DISCARD },
         );
@@ -496,4 +510,6 @@ pub(crate) struct ParseRequest<'a> {
     pub(crate) source: &'a [u8],
     pub(crate) ranges: &'a [abi::Range],
     pub(crate) limits: &'a Limits,
+    /// The fields the guest checks lookups of, or `None` for every field.
+    pub(crate) fields: Option<&'a [u16]>,
 }

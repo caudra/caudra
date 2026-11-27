@@ -243,12 +243,13 @@ impl Guest {
         grammar_id: u32,
         old_tree: u32,
         range_count: u32,
+        field_count: u32,
         max_nodes: u32,
         keep: u32,
     ) -> Result<(), Status> {
         let grammar = grammar(grammar_id)?;
-        let (ranges, source) =
-            decode_parse_input(&self.input, range_count).map_err(|error| match error {
+        let (ranges, fields, source) = decode_parse_input(&self.input, range_count, field_count)
+            .map_err(|error| match error {
                 DecodeError::Limit(Limit::Source) => Status::SourceTooLarge,
                 _ => Status::InvalidInput,
             })?;
@@ -293,9 +294,9 @@ impl Guest {
             return Err(Status::TooManyNodes);
         }
         let table = Table::flatten(&tree, node_count);
-        let field_count =
+        let grammar_fields =
             u16::try_from(tree.language().field_count()).map_err(|_| Status::OutputLimit)?;
-        let overrides = table.overrides(field_count);
+        let overrides = table.overrides(grammar_fields, fields);
         let Table {
             rows,
             nodes,
@@ -543,15 +544,25 @@ impl<'tree> Table<'tree> {
         }
     }
 
-    /// Native answers that differ from the table's rules. Field lookups are checked for every
-    /// field of every node with children, since a field inherited through a child that aliases a
-    /// hidden rule finds a node below that child, which no child reports; native tree-sitter
-    /// answers a field its node's production lacks without looking at the children. Sibling calls
-    /// are checked only among children where native tree-sitter's position-based walk can differ
-    /// from the sibling chain: next to a zero-width child, or an anonymous child holding named
-    /// nodes, which named lookups descend into.
-    fn overrides(&self, field_count: u16) -> Vec<Override> {
+    /// Native answers that differ from the table's rules. Field lookups are checked for each of
+    /// `fields`, or every field of the grammar when `None`, on every node with children, since a
+    /// field inherited through a child that aliases a hidden rule finds a node below that child,
+    /// which no child reports; native tree-sitter answers a field its node's production lacks
+    /// without looking at the children. Sibling calls are checked only among children where
+    /// native tree-sitter's position-based walk can differ from the sibling chain: next to a
+    /// zero-width child, or an anonymous child holding named nodes, which named lookups descend
+    /// into.
+    fn overrides(&self, field_count: u16, fields: Option<Vec<u16>>) -> Vec<Override> {
         let rows = self.rows.as_slice();
+        let checked = match fields {
+            Some(mut fields) => {
+                fields.retain(|&field| field <= field_count);
+                fields.sort_unstable();
+                fields.dedup();
+                fields
+            }
+            None => (1..=field_count).collect(),
+        };
         let mut overrides = Vec::new();
         let mut first_in_field = vec![NONE; usize::from(field_count) + 1];
         let mut filled = Vec::new();
@@ -569,7 +580,11 @@ impl<'tree> Table<'tree> {
                     filled.push(field);
                 }
             }
-            for (field, &table) in (1..=field_count).zip(first_in_field.iter().skip(1)) {
+            for &field in &checked {
+                let table = first_in_field
+                    .get(usize::from(field))
+                    .copied()
+                    .unwrap_or(NONE);
                 if let Some(target) = self.index(native.child_by_field_id(field))
                     && target != table
                 {

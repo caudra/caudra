@@ -62,7 +62,7 @@ impl FileView {
         if text.len() > limits.max_source_bytes {
             return None;
         }
-        let facts = extract(&text, language, limits)?;
+        let facts = extract(&text, language, limits).ok()?;
         Some(Self::new(path, language, Arc::from(text), facts, None))
     }
 }

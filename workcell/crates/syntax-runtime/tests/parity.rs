@@ -26,6 +26,12 @@ const MAX_REPORTED: usize = 20;
 const EDIT_INSERTION: &str = "(]{ x";
 const REPOSITORY_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const ASTRO_EXTENSION: &str = "astro";
+/// Lua's `variable_declaration` takes its `operator` field from the `assignment_statement` it
+/// aliases, so native tree-sitter answers a grandchild for it.
+const LUA_DECLARATION: &str = "local x = 1\n";
+const LUA_FUNCTION: &str = "function f() return 1 end\n";
+const LUA_OPERATOR_FIELD: &str = "operator";
+const LUA_BODY_FIELD: &str = "body";
 /// Grammars whose external scanner reads state it never initialized, so a tree with errors
 /// depends on what the allocator handed out: zeroed memory in the guest, reused memory natively.
 const UNINITIALIZED_SCANNER_STATE: &[Grammar] = &[Grammar::Cmake];
@@ -35,58 +41,12 @@ const SAMPLES: &[(Grammar, &str)] = &[(
     "---\nconst title = 'x';\n---\n<html><body><h1 class=\"a\">{title}</h1>\n<script>let a = 1;</script>\n<style>h1 { color: red; }</style></body></html>\n",
 )];
 
-/// The grammar `workcell-source-languages` parses a language with, whose tags query it compiles.
-fn tags_grammar(language: SourceLanguage) -> Grammar {
-    match language {
-        SourceLanguage::Rust => Grammar::Rust,
-        SourceLanguage::Python => Grammar::Python,
-        SourceLanguage::TypeScript => Grammar::TypeScript,
-        SourceLanguage::Tsx | SourceLanguage::JavaScript => Grammar::Tsx,
-        SourceLanguage::Gleam => Grammar::Gleam,
-        SourceLanguage::Go => Grammar::Go,
-        SourceLanguage::Html => Grammar::Html,
-        SourceLanguage::Java => Grammar::Java,
-        SourceLanguage::C => Grammar::C,
-        SourceLanguage::Cpp => Grammar::Cpp,
-        SourceLanguage::CSharp => Grammar::CSharp,
-        SourceLanguage::Ruby => Grammar::Ruby,
-        SourceLanguage::Php => Grammar::Php,
-        SourceLanguage::Swift => Grammar::Swift,
-        SourceLanguage::Kotlin => Grammar::Kotlin,
-        SourceLanguage::Scala => Grammar::Scala,
-        SourceLanguage::Bash => Grammar::Bash,
-        SourceLanguage::Lua => Grammar::Lua,
-        SourceLanguage::Elixir => Grammar::Elixir,
-        SourceLanguage::Markdown => Grammar::Markdown,
-        SourceLanguage::BazelBuild | SourceLanguage::BazelModule | SourceLanguage::BazelBzl => {
-            Grammar::Starlark
-        }
-        SourceLanguage::Zig => Grammar::Zig,
-        SourceLanguage::Nix => Grammar::Nix,
-        SourceLanguage::Dart => Grammar::Dart,
-        SourceLanguage::Toml => Grammar::Toml,
-        SourceLanguage::Yaml => Grammar::Yaml,
-        SourceLanguage::Sql => Grammar::Sql,
-        SourceLanguage::Css => Grammar::Css,
-        SourceLanguage::Json => Grammar::Json,
-        SourceLanguage::Hcl => Grammar::Hcl,
-        SourceLanguage::Containerfile => Grammar::Containerfile,
-        SourceLanguage::Make => Grammar::Make,
-        SourceLanguage::Cuda => Grammar::Cuda,
-        SourceLanguage::ObjC => Grammar::ObjectiveC,
-        SourceLanguage::CMake => Grammar::Cmake,
-        SourceLanguage::Protobuf => Grammar::Proto,
-        SourceLanguage::Xml => Grammar::Xml,
-        SourceLanguage::TlaPlus => Grammar::TlaPlus,
-    }
-}
-
 /// The grammar this test parses a file with: JavaScript gets its own, which only the guest
 /// carries besides TSX.
 fn node_grammar(language: SourceLanguage) -> Grammar {
     match language {
         SourceLanguage::JavaScript => Grammar::JavaScript,
-        other => tags_grammar(other),
+        other => other.syntax_grammar(),
     }
 }
 
@@ -914,7 +874,7 @@ fn the_guest_answers_like_native_tree_sitter(grammar: Grammar) {
         .iter()
         .filter_map(|path| {
             let language = SourceLanguage::from_path(path)?;
-            (tags_grammar(language) == grammar && node_grammar(language) != grammar)
+            (language.syntax_grammar() == grammar && node_grammar(language) != grammar)
                 .then(|| read_sample(path, Some(language)))
                 .flatten()
         })
@@ -943,7 +903,7 @@ fn the_guest_answers_like_native_tree_sitter(grammar: Grammar) {
         );
         if let Some(source_language) = sample
             .language
-            .filter(|language| tags_grammar(*language) == grammar)
+            .filter(|language| language.syntax_grammar() == grammar)
         {
             compare_tags(
                 &mut report_for,
@@ -1023,4 +983,58 @@ fn the_guest_answers_like_native_tree_sitter(grammar: Grammar) {
         report.hidden
     );
     assert!(report.found.is_empty(), "{}", report.found.join("\n"));
+}
+
+#[test]
+fn a_listed_field_answers_like_native_tree_sitter_through_an_aliased_child() {
+    let runtime = SyntaxRuntime::shared().expect("the syntax runtime loads");
+    let native = native_parse(Grammar::Lua, LUA_DECLARATION.as_bytes(), &[]);
+    let options = ParseOptions {
+        fields: Some(&[LUA_OPERATOR_FIELD]),
+        ..ParseOptions::default()
+    };
+    let tree = runtime
+        .parse(Grammar::Lua, LUA_DECLARATION.as_bytes(), &options)
+        .expect("the guest parses");
+    let nodes = native_nodes(&native);
+    let index = Index(
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(position, node)| (node.id(), position))
+            .collect(),
+    );
+    let inherited = nodes.iter().find_map(|node| {
+        node.child_by_field_name(LUA_OPERATOR_FIELD)
+            .filter(|operator| operator.parent() != Some(*node))
+            .map(|_| *node)
+    });
+    assert!(
+        inherited.is_some(),
+        "no node of {LUA_DECLARATION:?} inherits {LUA_OPERATOR_FIELD} from a child"
+    );
+    for (position, expected) in nodes.iter().enumerate() {
+        let node = tree.node(position).expect("the guest has every node");
+        assert_eq!(
+            ours(node.child_by_field_name(LUA_OPERATOR_FIELD)),
+            index.of(expected.child_by_field_name(LUA_OPERATOR_FIELD)),
+            "node {position} ({})",
+            expected.kind()
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "is not in the ParseOptions::fields")]
+fn looking_up_a_field_the_tree_was_parsed_without_panics_in_debug_builds() {
+    let runtime = SyntaxRuntime::shared().expect("the syntax runtime loads");
+    let options = ParseOptions {
+        fields: Some(&[LUA_OPERATOR_FIELD]),
+        ..ParseOptions::default()
+    };
+    let tree = runtime
+        .parse(Grammar::Lua, LUA_FUNCTION.as_bytes(), &options)
+        .expect("the guest parses");
+    let _ = tree.root_node().child_by_field_name(LUA_BODY_FIELD);
 }

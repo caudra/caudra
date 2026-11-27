@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -36,9 +36,11 @@ pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 << 20;
 /// Calls an instance serves before the pool replaces it, so guest heap fragmentation and caches
 /// cannot grow without end.
 pub const MAX_CALLS_PER_INSTANCE: u32 = 4096;
-/// Linear memory past which an instance returned to the pool is replaced, since wasm memory never
-/// shrinks. A fresh instance starts at about 53 MiB, most of it grammar tables.
-pub const RECYCLE_MEMORY_BYTES: usize = 128 << 20;
+/// How far an instance's linear memory may grow past its size at instantiation (about 53 MiB, most
+/// of it grammar tables) before the pool replaces it on return, since wasm memory never shrinks.
+/// A replacement compiles again every query it meets, about 0.15 s of CPU per replacement in a
+/// repository crawl, so less headroom trades crawl time for resident memory.
+pub const RECYCLE_HEADROOM_BYTES: usize = 32 << 20;
 /// The deadline of a call whose caller sets none, so no guest call runs unbounded.
 pub const CALL_CEILING: Duration = Duration::from_secs(60);
 
@@ -84,7 +86,7 @@ impl fmt::Debug for Cancel {
     }
 }
 
-/// One parse's included ranges, deadline, cancellation and output bounds.
+/// One parse's included ranges, deadline, cancellation, output bounds and looked-up fields.
 #[derive(Debug, Clone, Default)]
 pub struct ParseOptions {
     /// tree-sitter's `set_included_ranges`; empty parses the whole source. Their points must
@@ -93,11 +95,36 @@ pub struct ParseOptions {
     pub deadline: Option<Instant>,
     pub cancel: Option<Cancel>,
     pub limits: Limits,
+    /// The fields [`Node::child_by_field_name`] and [`Node::child_by_field_id`] look up on the
+    /// tree, or `None` for every field of the grammar. The guest checks each listed field against
+    /// native tree-sitter on every node with children, so a caller that names the few it uses
+    /// parses faster.
+    ///
+    /// Looking up another field is a bug: debug builds panic, and release builds log an error
+    /// and answer from the node table without native tree-sitter's corrections for that field.
+    ///
+    /// [`Node::child_by_field_name`]: crate::Node::child_by_field_name
+    /// [`Node::child_by_field_id`]: crate::Node::child_by_field_id
+    pub fields: Option<&'static [&'static str]>,
 }
 
 impl ParseOptions {
     pub(crate) fn call(&self) -> Call {
         call(self.deadline, self.cancel.clone())
+    }
+
+    /// [`ParseOptions::fields`] as the grammar's field ids, sorted, without the names it lacks.
+    pub(crate) fn field_ids(&self, language: &Language) -> Option<Vec<u16>> {
+        self.fields.map(|names| {
+            let mut ids: Vec<u16> = names
+                .iter()
+                .filter_map(|name| language.field_id_for_name(name))
+                .map(NonZeroU16::get)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
     }
 
     pub(crate) fn wire_ranges(&self) -> Result<Vec<abi::Range>, SyntaxError> {
@@ -123,7 +150,7 @@ pub struct RuntimeOptions {
     /// Instances alive at once; a call waits for one when all are busy.
     pub max_instances: usize,
     pub max_calls_per_instance: u32,
-    pub recycle_memory_bytes: usize,
+    pub recycle_headroom_bytes: usize,
 }
 
 impl Default for RuntimeOptions {
@@ -132,7 +159,7 @@ impl Default for RuntimeOptions {
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             max_instances: thread::available_parallelism().map_or(1, NonZeroUsize::get),
             max_calls_per_instance: MAX_CALLS_PER_INSTANCE,
-            recycle_memory_bytes: RECYCLE_MEMORY_BYTES,
+            recycle_headroom_bytes: RECYCLE_HEADROOM_BYTES,
         }
     }
 }
@@ -261,6 +288,7 @@ impl SyntaxRuntime {
     ) -> Result<SyntaxTree, SyntaxError> {
         let language = self.language(grammar)?;
         let ranges = options.wire_ranges()?;
+        let fields = options.field_ids(&language);
         self.guard(grammar, source, || {
             let mut lease = self.lease(None)?;
             let request = ParseRequest {
@@ -268,11 +296,12 @@ impl SyntaxRuntime {
                 source,
                 ranges: &ranges,
                 limits: &options.limits,
+                fields: fields.as_deref(),
             };
             let output = lease.guarded(&options.call(), |instance| {
                 instance.parse(&request, 0, false)
             })?;
-            Ok(SyntaxTree::new(language.clone(), output))
+            Ok(SyntaxTree::new(language.clone(), output, fields.clone()))
         })
     }
 
@@ -396,7 +425,7 @@ impl Inner {
     fn retires(&self, instance: &Instance) -> bool {
         instance.poisoned
             || instance.calls >= self.options.max_calls_per_instance
-            || instance.memory_bytes() > self.options.recycle_memory_bytes
+            || instance.grown_bytes() > self.options.recycle_headroom_bytes
     }
 }
 
@@ -510,6 +539,8 @@ mod tests {
     const MEMORY_LIMIT_BYTES: usize = 4 << 20;
     /// More pages than [`MEMORY_LIMIT_BYTES`] allows.
     const GROW_PAGES: i32 = 128;
+    const WASM_PAGE_BYTES: usize = 64 << 10;
+    const HEADROOM_PAGES: i32 = 2;
     const UNKNOWN_STATUS: u32 = 999;
     const TRAPPING_BYTE: u8 = b'x';
     const TRAPPING_SOURCE: &[u8] = b"x";
@@ -525,6 +556,8 @@ mod tests {
     enum Parse {
         Loop,
         Grow,
+        /// Grows memory by this many pages, then refuses the source.
+        GrowAndRefuse(i32),
         Unreachable,
         /// Traps when the source starts with [`TRAPPING_BYTE`], else refuses it.
         TrapOn,
@@ -563,6 +596,12 @@ mod tests {
                     .memory_grow(0)
                     .drop()
                     .i32_const(0);
+            }
+            Parse::GrowAndRefuse(pages) => {
+                sink.i32_const(pages)
+                    .memory_grow(0)
+                    .drop()
+                    .i32_const(status(Status::ParseFailed));
             }
             Parse::Unreachable => {
                 sink.unreachable();
@@ -633,7 +672,7 @@ mod tests {
             ),
             (
                 abi::export::PARSE,
-                5,
+                6,
                 Box::new(move |sink| parse_body(behaviour, sink)),
             ),
             (
@@ -768,6 +807,26 @@ mod tests {
             expected
         );
         assert_eq!(runtime.live_instances(), 0);
+    }
+
+    #[test_case(HEADROOM_PAGES, 1 ; "within_its_headroom_stays_pooled")]
+    #[test_case(HEADROOM_PAGES + 1, 0 ; "past_its_headroom_is_replaced")]
+    fn an_instance_that_grew(pages: i32, live: usize) {
+        let headroom = usize::try_from(HEADROOM_PAGES).expect("small") * WASM_PAGE_BYTES;
+        let runtime = SyntaxRuntime::from_wasm(
+            &hostile(Parse::GrowAndRefuse(pages), VERSION, false),
+            RuntimeOptions {
+                memory_limit_bytes: MEMORY_LIMIT_BYTES,
+                recycle_headroom_bytes: headroom,
+                ..RuntimeOptions::default()
+            },
+        )
+        .expect("the hostile guest loads");
+        assert_eq!(
+            parse(&runtime, CLEAN_SOURCE, &ParseOptions::default()),
+            SyntaxError::Refused(Status::ParseFailed)
+        );
+        assert_eq!(runtime.live_instances(), live);
     }
 
     #[test]

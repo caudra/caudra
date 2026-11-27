@@ -37,9 +37,11 @@ use std::fmt;
 use std::ops::Range as StdRange;
 
 /// Raised when any layout or export changes; the host refuses a guest that reports another.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub const NONE: u32 = u32::MAX;
+/// [`export::PARSE`]'s `field_count` that checks every field of the grammar.
+pub const ALL_FIELDS: u32 = u32::MAX;
 /// tree-sitter's `ts_builtin_sym_error`, the kind id of every `ERROR` node.
 pub const ERROR_SYMBOL: u16 = u16::MAX;
 pub const ERROR_KIND: &str = "ERROR";
@@ -49,7 +51,8 @@ pub const ERROR_REPEAT_KIND: &str = "_ERROR";
 pub const MAX_SOURCE_BYTES: u32 = 16 * 1024 * 1024;
 pub const MAX_RANGES: u32 = 4096;
 pub const MAX_QUERY_BYTES: u32 = 1024 * 1024;
-pub const MAX_INPUT_BYTES: u32 = MAX_SOURCE_BYTES + MAX_RANGES * RANGE_BYTES;
+pub const MAX_INPUT_BYTES: u32 =
+    MAX_SOURCE_BYTES + MAX_RANGES * RANGE_BYTES + MAX_FIELDS * WORD as u32;
 pub const MAX_NODES: u32 = 1 << 20;
 pub const MAX_DEPTH: u32 = 1 << 16;
 pub const MAX_CAPTURES: u32 = 1 << 20;
@@ -110,11 +113,14 @@ pub mod export {
     pub const OUTPUT_LEN: &str = "output_len";
     /// `(grammar) -> status`, output [`super::LanguageInfo`].
     pub const LANGUAGE_INFO: &str = "language_info";
-    /// `(grammar, old_tree, range_count, max_nodes, keep) -> status`, output what
+    /// `(grammar, old_tree, range_count, field_count, max_nodes, keep) -> status`, output what
     /// [`super::decode_parse`] reads: the tree handle, `0` unless `keep` is `1`, then the node
     /// table, then the [`super::Override`]s.
     ///
-    /// Input is `range_count` ranges then the source. No ranges parses the whole source.
+    /// Input is `range_count` ranges, then `field_count` field ids unless it is
+    /// [`super::ALL_FIELDS`], then the source. No ranges parses the whole source. Field lookups
+    /// get overrides for the listed fields only, or for every field under
+    /// [`super::ALL_FIELDS`].
     /// `old_tree` is `0`, or an edited tree of the same grammar to reparse incrementally against;
     /// it stays alive. Fails with [`super::Status::TooManyNodes`] past `max_nodes` or
     /// [`super::MAX_NODES`].
@@ -977,16 +983,33 @@ pub fn encode_ranges(ranges: &[Range], out: &mut Vec<u8>) {
     }
 }
 
-/// Splits [`export::PARSE`] input into its ranges and source.
+/// Writes the field ids [`export::PARSE`] reads after the ranges.
+pub fn encode_fields(fields: &[u16], out: &mut Vec<u8>) {
+    for &field in fields {
+        put(out, u32::from(field));
+    }
+}
+
+/// [`export::PARSE`] input: its ranges, the fields whose lookups it checks (`None` for every
+/// field), and the source.
+pub type ParseInput<'a> = (Vec<Range>, Option<Vec<u16>>, &'a [u8]);
+
+/// Splits [`export::PARSE`] input into its ranges, fields and source.
 pub fn decode_parse_input(
     input: &[u8],
     range_count: u32,
-) -> Result<(Vec<Range>, &[u8]), DecodeError> {
+    field_count: u32,
+) -> Result<ParseInput<'_>, DecodeError> {
     if range_count > MAX_RANGES {
         return Err(DecodeError::Limit(Limit::Ranges));
     }
+    let listed = (field_count != ALL_FIELDS).then_some(field_count);
+    if listed.is_some_and(|count| count > MAX_FIELDS) {
+        return Err(DecodeError::Limit(Limit::Fields));
+    }
     let count = range_count as usize;
-    if count * RANGE_BYTES as usize > input.len() {
+    let words = count * RANGE_WORDS as usize + listed.unwrap_or(0) as usize;
+    if words * WORD > input.len() {
         return Err(DecodeError::Truncated);
     }
     let mut reader = Reader::new(input);
@@ -999,11 +1022,23 @@ pub fn decode_parse_input(
             end: reader.point()?,
         });
     }
+    let fields = listed
+        .map(|count| {
+            (0..count)
+                .map(|_| {
+                    u16::try_from(reader.u32()?)
+                        .ok()
+                        .filter(|&field| field != 0)
+                        .ok_or(DecodeError::Invalid(Violation::Field))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
     let source = reader.rest();
     if source.len() > MAX_SOURCE_BYTES as usize {
         return Err(DecodeError::Limit(Limit::Source));
     }
-    Ok((ranges, source))
+    Ok((ranges, fields, source))
 }
 
 /// The host's bounds on one decoded result, clamped to the ABI's own.
@@ -1787,17 +1822,19 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Capture, CaptureEvent, DecodeError, ERROR_SYMBOL, Edit, Grammar, LanguageInfo, Limit,
-        Limits, MAX_NODES, MAX_RANGES, MAX_STRING_BYTES, Match, NODE_ERROR, NODE_NAMED, NONE,
-        Navigation, NodeRow, OVERRIDE_BYTES, Override, ParseOutput, Pattern, Point, Predicate,
-        PredicateArg, Property, Quantifier, QueryError, QueryErrorKind, QueryInfo, Range, Rows,
-        SYMBOL_NAMED, SYMBOL_VISIBLE, Status, Symbol, Violation, begin_rows, child_by_field,
-        children, decode_captures, decode_language_info, decode_matches, decode_nodes,
-        decode_parse, decode_parse_input, decode_query_error, decode_query_info, decode_text,
-        encode_parse, encode_ranges, end_rows, next_sibling, prev_sibling,
+        ALL_FIELDS, Capture, CaptureEvent, DecodeError, ERROR_SYMBOL, Edit, Grammar, LanguageInfo,
+        Limit, Limits, MAX_FIELDS, MAX_NODES, MAX_RANGES, MAX_STRING_BYTES, Match, NODE_ERROR,
+        NODE_NAMED, NONE, Navigation, NodeRow, OVERRIDE_BYTES, Override, ParseOutput, Pattern,
+        Point, Predicate, PredicateArg, Property, Quantifier, QueryError, QueryErrorKind,
+        QueryInfo, Range, Rows, SYMBOL_NAMED, SYMBOL_VISIBLE, Status, Symbol, Violation,
+        begin_rows, child_by_field, children, decode_captures, decode_language_info,
+        decode_matches, decode_nodes, decode_parse, decode_parse_input, decode_query_error,
+        decode_query_info, decode_text, encode_fields, encode_parse, encode_ranges, end_rows,
+        next_sibling, prev_sibling, put,
     };
 
     const SOURCE: &[u8] = b"ab\ncd";
+    const FIELDS: [u16; 2] = [1, 3];
     const MAX_FUZZ_BYTES: usize = 512;
     const FUZZ_CASES: u32 = 2048;
     const QUERY_SOURCE_LEN: usize = 40;
@@ -2310,14 +2347,41 @@ mod tests {
         let mut input = Vec::new();
         encode_ranges(&ranges, &mut input);
         input.extend_from_slice(SOURCE);
-        assert_eq!(decode_parse_input(&input, 1), Ok((ranges, SOURCE)));
         assert_eq!(
-            decode_parse_input(&input[..8], 1),
+            decode_parse_input(&input, 1, ALL_FIELDS),
+            Ok((ranges.clone(), None, SOURCE))
+        );
+        assert_eq!(
+            decode_parse_input(&input[..8], 1, ALL_FIELDS),
             Err(DecodeError::Truncated)
         );
         assert_eq!(
-            decode_parse_input(&input, MAX_RANGES + 1),
+            decode_parse_input(&input, MAX_RANGES + 1, ALL_FIELDS),
             Err(DecodeError::Limit(Limit::Ranges))
+        );
+        let mut listed = Vec::new();
+        encode_ranges(&ranges, &mut listed);
+        encode_fields(&FIELDS, &mut listed);
+        listed.extend_from_slice(SOURCE);
+        let field_count = u32::try_from(FIELDS.len()).expect("small");
+        assert_eq!(
+            decode_parse_input(&listed, 1, field_count),
+            Ok((ranges, Some(FIELDS.to_vec()), SOURCE))
+        );
+        assert_eq!(
+            decode_parse_input(&listed, 1, MAX_FIELDS + 1),
+            Err(DecodeError::Limit(Limit::Fields))
+        );
+    }
+
+    #[test_case(0 ; "the absent field")]
+    #[test_case(u32::from(u16::MAX) + 1 ; "past the field ids")]
+    fn parse_input_refuses_a_field_no_grammar_has(field: u32) {
+        let mut input = Vec::new();
+        put(&mut input, field);
+        assert_eq!(
+            decode_parse_input(&input, 0, 1),
+            Err(DecodeError::Invalid(Violation::Field))
         );
     }
 
@@ -2351,7 +2415,8 @@ mod tests {
         let _ = decode_matches(bytes, &query, rows().len(), &limits);
         let _ = decode_captures(bytes, &query, rows().len(), &limits);
         let _ = decode_text(bytes, MAX_FUZZ_BYTES);
-        let _ = decode_parse_input(bytes, 1);
+        let _ = decode_parse_input(bytes, 1, ALL_FIELDS);
+        let _ = decode_parse_input(bytes, 1, 2);
         match decode_parse(bytes, SOURCE, &language, &limits) {
             Ok(output) => {
                 let mut out = Vec::new();

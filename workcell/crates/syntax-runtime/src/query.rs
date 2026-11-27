@@ -263,6 +263,7 @@ impl SyntaxRuntime {
         let grammar = query.grammar();
         let language = self.language(grammar)?;
         let ranges = options.wire_ranges()?;
+        let fields = options.field_ids(&language);
         let range = query_options.range();
         let limits = query_options.limits();
         self.guard(grammar, source, || {
@@ -272,6 +273,7 @@ impl SyntaxRuntime {
                 source,
                 ranges: &ranges,
                 limits: &options.limits,
+                fields: fields.as_deref(),
             };
             let (output, rows) = lease.guarded(&options.call(), |instance| {
                 let (handle, _) = instance.query(query.key())?;
@@ -293,7 +295,7 @@ impl SyntaxRuntime {
                 return Err(SyntaxError::Refused(Status::InvalidInput));
             };
             Ok(QueryMatches {
-                tree: SyntaxTree::new(language.clone(), output),
+                tree: SyntaxTree::new(language.clone(), output, fields.clone()),
                 matches,
             })
         })
