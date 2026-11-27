@@ -4,6 +4,7 @@
 pub mod address;
 pub mod archive;
 pub mod book;
+pub mod depth;
 pub mod diff;
 pub mod edit;
 pub mod engine;
