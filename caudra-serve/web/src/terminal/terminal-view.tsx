@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css"
 
-import { ClipboardPasteIcon, CopyIcon, KeyboardIcon, KeyboardOffIcon, TextSelectIcon } from "lucide-react"
+import { ClipboardPasteIcon, CopyIcon, TextSelectIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
@@ -17,11 +17,9 @@ import {
 } from "#web/components/ui/context-menu"
 import { copiedLabel, copy, copyText, sayCopied, sizeOf } from "#web/lib/clipboard"
 import type { NodeId } from "@/lib/node"
-import { pressedWithoutPointer } from "#web/lib/drag"
 import { COARSE_POINTER, moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { terminalTab, useApp } from "@/store"
 import { COPY, PASTE, SELECT_ALL, onMac, opensMenu, pasteHint, pasteKeys, pasteRefused, pastesOnKey } from "#web/terminal/clipboard"
-import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD } from "#web/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
 import { refusedText } from "@/terminal/open"
 import { useTerminalDrop } from "#web/terminal/use-terminal-drop"
@@ -30,6 +28,7 @@ import type { TerminalNotification } from "#web/terminal/osc"
 import { PasteField } from "#web/terminal/paste-field"
 import { SelectionOverlay } from "#web/terminal/selection-overlay"
 import { openTerminalSession, type TerminalSession } from "#web/terminal/session"
+import { NOTHING_HELD, TerminalKeys, withHeld } from "#web/terminal/terminal-keys"
 
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"], dialog[open]'
 const VISIBLE = "visible"
@@ -93,7 +92,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const field = useRef<HTMLTextAreaElement | null>(null)
   const visible = useRef(shown)
   const linked = useRef<TerminalLink | null>(null)
-  const [controlHeld, setControlHeld] = useState(false)
+  const [held, setHeld] = useState(NOTHING_HELD)
   // Whether the terminal has the focus. Android's back key lowers the keyboard and keeps the focus,
   // so after it the toggle offers to hide the keyboard once more.
   const [typing, setTyping] = useState(false)
@@ -105,6 +104,9 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const [screenSession, setScreenSession] = useState<TerminalSession | null>(null)
   const [pasting, setPasting] = useState(false)
   const pasteField = useRef<HTMLTextAreaElement>(null)
+  const [composing, setComposing] = useState(false)
+  const [draft, setDraft] = useState("")
+  const composeField = useRef<HTMLTextAreaElement>(null)
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const updateStatus = useApp((state) => state.updateTerminalStatus)
@@ -155,7 +157,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       rtt: () => linked.current?.rtt?.srtt ?? null,
       resize: (size) => resizeTerminal(id, size, node),
       fontSizeSettled: setFontSize,
-      controlHeld: setControlHeld,
+      controlHeld: (down, locked) => setHeld((latches) => withHeld(latches, "Control", down, locked)),
+      altHeld: (down, locked) => setHeld((latches) => withHeld(latches, "Alt", down, locked)),
       openUrl: (url, target, features) => window.open(url, target, features),
       openFile: (file) => void openClickedFile(id, node, file).then(sayRefusal),
       title: (next) => {
@@ -273,6 +276,11 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     moveKeyboardTo(field.current, SCROLL_KEPT)
     setPasting(false)
   }
+  // As with the paste field, the keyboard up for the compose field stays up for the terminal.
+  const compose = (open: boolean) => {
+    if (!open && document.activeElement === composeField.current) moveKeyboardTo(field.current, SCROLL_KEPT)
+    setComposing(open)
+  }
   return (
     <>
       <ContextMenu onOpenChange={(open) => open && setSelected(terminal.current?.xterm.hasSelection() ?? false)}>
@@ -343,39 +351,19 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       )}
       {dropParts}
       {touch && (
-        <div
-          role="group"
-          aria-label="Terminal keys"
-          className="flex shrink-0 overflow-x-auto border-t bg-background"
-          data-keeps-keyboard
-        >
-          {KEY_ROW.map(({ key, label, name }) => (
-            <button
-              key={key}
-              type="button"
-              aria-label={name}
-              aria-pressed={key === "Control" ? controlHeld : undefined}
-              className="min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-accent aria-pressed:text-accent-foreground"
-              onClick={(event) => {
-                terminal.current?.press(key)
-                if (pressedWithoutPointer(event)) field.current?.focus(SCROLL_KEPT)
-                else moveKeyboardTo(field.current, SCROLL_KEPT)
-              }}
-            >
-              {label}
-            </button>
-          ))}
-          <button
-            type="button"
-            aria-label={typing ? HIDE_KEYBOARD : SHOW_KEYBOARD}
-            title={typing ? HIDE_KEYBOARD : SHOW_KEYBOARD}
-            data-testid="terminal-keyboard"
-            className="ml-auto flex min-h-11 min-w-11 shrink-0 items-center justify-center px-3 hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring [&_svg]:size-4"
-            onClick={() => (typing ? field.current?.blur() : field.current?.focus(SCROLL_KEPT))}
-          >
-            {typing ? <KeyboardOffIcon /> : <KeyboardIcon />}
-          </button>
-        </div>
+        <TerminalKeys
+          session={screenSession}
+          held={held}
+          keyboardShown={typing}
+          onKeyboard={() => (typing ? field.current?.blur() : field.current?.focus(SCROLL_KEPT))}
+          onPaste={paste}
+          composing={composing}
+          onCompose={compose}
+          composeField={composeField}
+          draft={draft}
+          onDraft={setDraft}
+          onPointerless={() => field.current?.focus(SCROLL_KEPT)}
+        />
       )}
     </>
   )
