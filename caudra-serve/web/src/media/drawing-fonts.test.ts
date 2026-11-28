@@ -12,6 +12,8 @@ const SHARED = new URL("../../caudra-agent/src/code/drawing/testdata/drawing-fon
 
 /** The descriptors a face may set besides its range, none of which narrows the code points it draws. */
 const STYLE_DESCRIPTORS: ReadonlySet<string> = new Set(["weight", "style", "display"])
+/** One face of a list, whole: its file, then its descriptors when it sets any, then the separator. */
+const FACE = /\s*\{\s*uri: (\w+)(?:,\s*descriptors: \{([^{}]*)\})?\s*\}\s*(?:,|$)/y
 
 type Runs = [number, number][]
 
@@ -23,9 +25,10 @@ const common = readFileSync(COMMON, "utf8")
 
 /** The block of the pin's source that declares `name` as a constant, its body between the brackets. */
 function declared(source: string, name: string, open: string, close: string): string {
-  const start = source.indexOf(`var ${name} = ${open}`)
+  const opening = `var ${name} = ${open}`
+  const start = source.indexOf(opening)
   if (start < 0) throw new Error(`the pin declares no ${name}`)
-  return source.slice(start, source.indexOf(`\n${close}`, start))
+  return source.slice(start + opening.length, source.indexOf(`\n${close}`, start))
 }
 
 const fontFiles = new Map([...excalidraw.matchAll(/var (\w+) = "\.\/fonts\/([^/"]+)\/([^/"]+\.woff2)";/g)].map(([, name, folder, file]) => [name, { folder, file }]))
@@ -62,10 +65,17 @@ function servedCodes(family: string): Set<number> | null {
   return codes
 }
 
-/** The file and descriptors of each face in the `body` of `family`'s list. */
+/** The file and descriptors of each face in the `body` of `family`'s list. Throws unless the faces it
+ * reads, each a whole declaration, make up the whole body. */
 function faces(family: string, body: string): [string, string][] {
-  const read = [...body.matchAll(/uri: (\w+)(?:,\s*descriptors: \{([^}]*)\})?/g)].map(([, uri, descriptors = ""]): [string, string] => [uri, descriptors.trim()])
-  if (read.length !== body.split("uri:").length - 1) throw new Error(`a face of ${family} is not one the test reads`)
+  const read: [string, string][] = []
+  for (let at = 0; at < body.length; at = FACE.lastIndex) {
+    FACE.lastIndex = at
+    const face = FACE.exec(body)
+    if (face === null) throw new Error(`a face of ${family} is not one the test reads: ${body.slice(at)}`)
+    const [, uri, descriptors = ""] = face
+    read.push([uri, descriptors.trim()])
+  }
   return read
 }
 
@@ -122,7 +132,17 @@ test.each([
   expect(() => unicodeRange("Nunito", descriptors)).toThrow()
 })
 
-test("a face the test cannot read fails it", () => {
-  expect(faces("Nunito", "{ uri: A }, { uri: B, descriptors: { weight: \"500\" } }")).toEqual([["A", ""], ["B", 'weight: "500"']])
-  expect(() => faces("Nunito", "{ uri: A }, { uri: `b` }")).toThrow()
+test("the test reads each face of a list whole", () => {
+  expect(faces("Nunito", "\n  {\n    uri: A\n  },\n  { uri: B, descriptors: { weight: \"500\" } }\n")).toEqual([["A", ""], ["B", 'weight: "500"']])
+})
+
+test.each([
+  ["a file it cannot name", "{ uri: A }, { uri: `b` }"],
+  ["descriptors held in a constant", "{ uri: A, descriptors: SOME_DESCRIPTOR }"],
+  ["a key besides the file and descriptors", "{ uri: A, weight: \"500\" }"],
+  ["nested descriptors", "{ uri: A, descriptors: { unicodeRange: { latin: true } } }"],
+  ["a face it cannot find the end of", "{ uri: A"],
+  ["text between faces", "{ uri: A }, spread, { uri: B }"],
+])("a face list with %s fails the test", (_, body) => {
+  expect(() => faces("Nunito", body)).toThrow()
 })
