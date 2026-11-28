@@ -218,6 +218,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-persisted-formats.py
 	$(PYTHON) scripts/test-feature-parity.py
 	$(PYTHON) scripts/test-check-syntax-locks.py
+	$(PYTHON) scripts/test-fuzz-grammars.py
 	$(PYTHON) scripts/test-web-ui-stamp.py
 	$(PYTHON) scripts/test-githooks.py
 

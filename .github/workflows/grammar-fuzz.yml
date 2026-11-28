@@ -12,6 +12,9 @@ on:
     - cron: "17 3 * * 1"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   PR_SECONDS: 30
   SCHEDULED_SECONDS: 600
@@ -23,6 +26,8 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - shell: bash
         run: |
           sudo apt-get update

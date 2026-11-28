@@ -34,6 +34,7 @@ CORPUS_HEADER = re.compile(r"={3,}\S*\s*")
 CORPUS_DIVIDER = re.compile(r"-{3,}\S*\s*")
 EXECUTIONS = re.compile(r"stat::number_of_executed_units:\s*(\d+)")
 ABI_MARKER = "grammar-fuzz: unsupported ABI"
+NO_GRAMMARS = "found no grammars to fuzz"
 ARTIFACT_KINDS = ("crash", "timeout", "leak", "oom")
 FUZZER_FLAGS = ("-timeout=5", "-rss_limit_mb=2048", "-print_final_stats=1")
 SEED_LIMIT = 64
@@ -92,10 +93,13 @@ def metadata(manifest: Path) -> dict:
     return json.loads(output)
 
 
-def resolved_packages(manifest: Path) -> list[dict]:
-    data = metadata(manifest)
-    resolved = {node["id"] for node in data["resolve"]["nodes"]}
-    return [package for package in data["packages"] if package["id"] in resolved]
+def direct_dependencies(data: dict) -> list[dict]:
+    """The packages the manifest's own package depends on, which are the runtime and the
+    grammars the guest ships, leaving out what those depend on in turn."""
+    packages = {package["id"]: package for package in data["packages"]}
+    root = data["resolve"]["root"]
+    node = next(node for node in data["resolve"]["nodes"] if node["id"] == root)
+    return [packages[dependency] for dependency in node["dependencies"]]
 
 
 def runtime_directory(packages: list[dict]) -> Path:
@@ -132,13 +136,24 @@ def grammars_in(package: Path) -> list[tuple[str, int, Path]]:
 
 
 def discover(packages: list[Path]) -> list[Grammar]:
+    """Every grammar in `packages`, refusing a package that holds none, and no packages, so a
+    grammar packaged in a layout this script does not read fails the run instead of going
+    unfuzzed."""
     grammars: list[Grammar] = []
     names: set[str] = set()
     for package in packages:
-        for symbol, abi, src in grammars_in(package):
+        found = grammars_in(package)
+        if not found:
+            raise SystemExit(
+                f"{package} holds no grammar this script recognises: a src/parser.c "
+                "defining tree_sitter_<name>() and LANGUAGE_VERSION"
+            )
+        for symbol, abi, src in found:
             name = symbol if symbol not in names else f"{symbol}@{package.name}"
             names.add(name)
             grammars.append(Grammar(name, symbol, abi, src, package))
+    if not grammars:
+        raise SystemExit(NO_GRAMMARS)
     return grammars
 
 
@@ -392,7 +407,7 @@ def main() -> None:
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
 
-    packages = resolved_packages(args.manifest_path.resolve())
+    packages = direct_dependencies(metadata(args.manifest_path.resolve()))
     runtime = runtime_directory(packages)
     candidates = [
         Path(package["manifest_path"]).parent
