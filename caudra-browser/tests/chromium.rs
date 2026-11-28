@@ -281,7 +281,8 @@ const FRAME_BOX: &str = "(({ left, top, width, height }) => [left, top, width, h
 const FORM_TEXT: &str = "Fill the form to sign up.";
 const SENT: &str = "sent:Ada:pro:true";
 const COMBO: &str = "/combo";
-/// A field whose suggestions appear a moment after each keystroke, in the list it controls.
+/// A field whose suggestions appear in the list it controls in a task after each keystroke, often
+/// before the settle that follows the typing starts.
 const COMBO_PAGE: &str = r#"<!doctype html><title>Combo</title>
 <input id="city" role="combobox" aria-label="City" aria-autocomplete="list" aria-controls="cities" aria-expanded="false">
 <ul id="cities" role="listbox"></ul>
@@ -289,7 +290,7 @@ const COMBO_PAGE: &str = r#"<!doctype html><title>Combo</title>
 city.addEventListener('input', () => setTimeout(() => {
   cities.innerHTML = ['Paris', 'Porto', 'Prague'].filter(name => name.toLowerCase().startsWith(city.value.toLowerCase())).map(name => `<li role="option" onclick="city.value='${name}'; cities.innerHTML=''; document.title='picked:${name}'">${name}</li>`).join('');
   city.setAttribute('aria-expanded', 'true');
-}, 30));
+}));
 </script>"#;
 const PICKED: &str = "picked:Porto";
 const MODAL: &str = "/modal";
@@ -3005,6 +3006,33 @@ async fn a_prerender_follows_a_redirect_only_where_the_rules_let_it(listed: bool
         "{reached:?}"
     );
     assert_eq!(reached.is_empty(), !listed, "{reached:?}");
+}
+
+/// Renders and prerenders answer requests in sessions of their own, which the profile's filters
+/// never see: a render's page still draws, and a prerendered page loads what the lists block.
+#[tokio::test(flavor = "multi_thread")]
+async fn renders_and_prerenders_run_outside_the_profiles_filters() {
+    let Some(lab) = lab() else { return };
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+    let site = Recorder::new(vec![
+        (ADS, html(ADS_PAGE)),
+        (BANNER_PATH, html(BANNER_SCRIPT)),
+    ]);
+    let frame = Frame::new(
+        Some(RENDER_SIDES.0),
+        Some(RENDER_SIDES.1),
+        false,
+        Theme::Light,
+    )
+    .unwrap();
+
+    let image = render(&lab, &themed_page(TALL_PAGE), frame).await;
+    let page = prerender(&lab, format!("{}{ADS}", site.site), admitting(&[&site])).await;
+
+    assert_eq!(centre(&image), LIGHT_COLOUR);
+    assert!(page.is_ok(), "{page:?}");
+    let reached = site.paths();
+    assert!(reached.iter().any(|path| path == BANNER_PATH), "{reached:?}");
 }
 
 #[test_case(true, REACHED ; "a_listed_port")]

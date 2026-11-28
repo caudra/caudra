@@ -138,19 +138,28 @@ fn branded(path: &Path) -> Option<&'static str> {
         .map(|(_, product)| *product)
 }
 
-/// Checks that `executable` can load `extensions` and that each still holds a manifest it runs,
-/// before the browser starts.
-pub(crate) fn usable(executable: &Found, extensions: &[PathBuf]) -> Result<(), BrowserError> {
+/// The `extensions` the browser starts with, refused when `executable` loads none. A directory
+/// that no longer holds a manifest it runs is left out, and the profile's list shows why.
+pub(crate) fn usable(
+    executable: &Found,
+    extensions: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>, BrowserError> {
     if extensions.is_empty() {
-        return Ok(());
+        return Ok(extensions);
     }
     if let Some(reason) = unsupported(executable) {
         return Err(BrowserError::Refused(reason));
     }
-    extensions
-        .iter()
-        .try_for_each(|path| check(path))
-        .map_err(|error| BrowserError::Refused(error.to_string()))
+    Ok(extensions
+        .into_iter()
+        .filter(|path| match check(path) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "the browser starts without an extension");
+                false
+            }
+        })
+        .collect())
 }
 
 /// The flags Chromium starts with to load `extensions`.
@@ -281,7 +290,7 @@ mod tests {
     fn the_headless_shell_is_refused_before_any_manifest_is_read() {
         let shell = found("/cache/chrome-headless-shell", Flavor::HeadlessShell);
 
-        let refused = usable(&shell, &[PathBuf::from("/nowhere")]).unwrap_err();
+        let refused = usable(&shell, vec![PathBuf::from("/nowhere")]).unwrap_err();
 
         assert!(
             matches!(&refused, BrowserError::Refused(reason) if reason.starts_with(HEADLESS_SHELL)),
@@ -291,7 +300,18 @@ mod tests {
             unsupported(&found("/cache/chrome-linux64/chrome", Flavor::Full)),
             None
         );
-        assert_eq!(usable(&shell, &[]), Ok(()));
+        assert_eq!(usable(&shell, Vec::new()), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_directory_that_went_bad_is_left_out_of_the_launch() {
+        let good = extension(Some(VALID));
+        let old = extension(Some(OLD));
+        let full = found("/cache/chrome-linux64/chrome", Flavor::Full);
+
+        let loaded = usable(&full, vec![old.path().to_owned(), good.path().to_owned()]);
+
+        assert_eq!(loaded, Ok(vec![good.path().to_owned()]));
     }
 
     #[test_case(r"C:\Program Files\Google\Chrome\Application\chrome.exe", Some("Google Chrome") ; "branded_chrome")]

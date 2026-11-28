@@ -219,12 +219,12 @@ pub(crate) async fn perform(
             if target.date {
                 agent_step(browser, tab, "setValue", json!([element, text])).await?;
             } else {
-                agent_step(browser, tab, "focusForTyping", json!([element])).await?;
+                suggests = target.suggests;
+                agent_step(browser, tab, "focusForTyping", json!([element, suggests])).await?;
                 inputs = match text.is_empty() {
                     true => key_events(CLEAR_KEY).to_vec(),
                     false => vec![("Input.insertText", json!({ "text": text }))],
                 };
-                suggests = target.suggests;
                 settle_within = match suggests {
                     true => SUGGESTION_SETTLE,
                     false => INPUT_SETTLE,

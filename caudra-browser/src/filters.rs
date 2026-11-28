@@ -635,7 +635,18 @@ news.example##.sponsored
     fn a_local_list_is_never_downloaded_and_is_due_once_it_changes() {
         let fixture = Fixture::new();
         let path = fixture.state.path().join("mine.txt");
-        fs::write(&path, LIST).unwrap();
+        let now = *fixture.now.lock().unwrap();
+        let tick = Duration::from_secs(1);
+        let dated = |text: &str, modified: SystemTime| {
+            fs::write(&path, text).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        dated(LIST, now - tick);
         let lists = fixture.lists();
         let local = [FilterList::File(path.clone())];
 
@@ -643,13 +654,7 @@ news.example##.sponsored
         assert_eq!(fixture.fetched(), 0);
         assert!(!lists.due(&local, Some(&engine)));
 
-        fs::write(&path, OTHER_LIST).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(*fixture.now.lock().unwrap() + Duration::from_secs(1))
-            .unwrap();
+        dated(OTHER_LIST, now + tick);
         assert!(lists.due(&local, Some(&engine)));
     }
 

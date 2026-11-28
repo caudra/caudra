@@ -5,9 +5,11 @@
 use std::borrow::Cow;
 use std::fs;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -19,6 +21,7 @@ use caudra_browser::agent::{
 use caudra_browser::marks::JPEG;
 use caudra_browser::prerender::NetworkRules;
 use caudra_config::Feature;
+use futures_lite::future;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -55,6 +58,9 @@ const NO_LOCAL_SCRATCH: &str = "observe saves marks and crops to this machine's 
 const PDF_TOO_LARGE: &str = "the download is larger than read takes";
 const NOT_A_PDF: &str = "read takes PDF downloads only";
 const PDF_UNREADABLE: &str = "the PDF text could not be extracted";
+const PDF_TOO_SLOW: &str = "the PDF text was not extracted";
+/// Webfetch's default deadline for a whole fetch.
+const PDF_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_ACTION: &str = "read";
 const RUN_ACTION: &str = "run";
 const STEP_ACTION: &str = "step";
@@ -518,7 +524,7 @@ async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, St
                 events.try_send(AgentEvent::ToolAnnotation { id, annotation });
             }
         }),
-        configured: ctx.config.browser.driver,
+        configured: ctx.config.browser.driver.unwrap_or_default(),
         session: ctx.session_id.as_ref().map(ToString::to_string),
         clock: Arc::new(Sleep),
     };
@@ -610,7 +616,14 @@ async fn read(ctx: &ToolContext, read: Read) -> Result<Value, String> {
             let file: DownloadedFile =
                 serde_json::from_value(ask(ctx, AgentRequest::Download { guid }).await?)
                     .map_err(undecodable)?;
-            smol::unblock(move || read_pdf(file)).await
+            let deadline = async {
+                smol::Timer::after(PDF_READ_TIMEOUT).await;
+                Err(format!(
+                    "{PDF_TOO_SLOW} in {} seconds",
+                    PDF_READ_TIMEOUT.as_secs()
+                ))
+            };
+            future::or(smol::unblock(move || read_pdf(file)), deadline).await
         }
         None => {
             let page: PageHtml =
@@ -652,9 +665,10 @@ fn read_pdf(file: DownloadedFile) -> Result<Value, String> {
     if !bytes.starts_with(PDF_MAGIC) {
         return Err(NOT_A_PDF.to_owned());
     }
-    let extracted = NativePdfExtractor
-        .extract(&bytes)
-        .map_err(|_| PDF_UNREADABLE.to_owned())?;
+    let extracted = catch_unwind(AssertUnwindSafe(|| NativePdfExtractor.extract(&bytes)))
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(PDF_UNREADABLE)?;
     let cut = extracted.truncated.then(|| {
         format!(
             "the first {} MiB of the PDF text",

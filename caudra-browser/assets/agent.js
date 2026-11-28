@@ -6,6 +6,9 @@
   const ids = new WeakMap();
   const elements = new Map();
   let next = 0;
+  // Notes the page changing outside the field being typed into from before the typing, so
+  // suggestions that appear before `settle` starts still count.
+  let typing = null;
 
   const INPUT_ROLES = { checkbox: 'checkbox', radio: 'radio', range: 'slider', number: 'spinbutton', search: 'searchbox', button: 'button', submit: 'button', reset: 'button', image: 'button', file: 'button', color: 'button' };
   const VALUELESS = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'color']);
@@ -28,6 +31,7 @@
   const SCROLL_SHARE = 0.8;
   const MIN_SCROLL = 40;
   const SETTLE_CAP = 10000;
+  const CHANGES = { subtree: true, childList: true, attributes: true, characterData: true };
 
   const squash = (text, max) => {
     const flat = (text ?? '').replace(/\s+/g, ' ').trim();
@@ -381,8 +385,9 @@
     };
   }
 
-  // Focuses element `id` and selects what it holds, so typed text replaces it.
-  function focusForTyping(id) {
+  // Focuses element `id` and selects what it holds, so typed text replaces it. With `watch`, the
+  // next `settle` counts changes outside it from now on.
+  function focusForTyping(id, watch) {
     const element = find(id);
     if (!element) return false;
     element.focus();
@@ -394,6 +399,19 @@
       const selection = element.ownerDocument.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
+    }
+    typing?.observer.disconnect();
+    typing = null;
+    if (watch) {
+      const watched = { changed: false };
+      watched.observer = new MutationObserver((records) => {
+        if (records.some((record) => !element.contains(record.target))) {
+          watched.changed = true;
+          watched.observer.disconnect();
+        }
+      });
+      watched.observer.observe(document, CHANGES);
+      typing = watched;
     }
     return true;
   }
@@ -459,6 +477,10 @@
   // `changed` once the page changed when `change` asks for that, as when suggestions appear under
   // a field, `quiet` once it was still for `quiet` ms, or `timeout` after `limit` ms.
   function settle(limit, change, quiet) {
+    const typed = typing;
+    typing?.observer.disconnect();
+    typing = null;
+    if (change && typed?.changed) return Promise.resolve('changed');
     return new Promise((resolve) => {
       let observer = null;
       let still = null;
@@ -476,7 +498,7 @@
           clearTimeout(still);
           calm();
         });
-        observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+        observer.observe(document, CHANGES);
         if (quiet) calm();
         return;
       }

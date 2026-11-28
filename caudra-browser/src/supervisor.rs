@@ -273,8 +273,7 @@ impl Supervisor {
             let extensions = read()
                 .map_err(BrowserError::Launch)?
                 .ok_or(BrowserError::ProfileGone(name))?;
-            extensions::usable(&executable, &extensions)?;
-            Ok::<_, BrowserError>(extensions)
+            extensions::usable(&executable, extensions)
         })
         .await
         .map_err(|error| BrowserError::Launch(error.to_string()))??;

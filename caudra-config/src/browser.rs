@@ -120,14 +120,15 @@ pub struct BrowserConfig {
         desc = "Start the built-in browser without Chromium's sandbox when the sandbox cannot run here: as root, or where AppArmor or a container forbids unprivileged user namespaces. A page that exploits the browser then runs with the server user's rights"
     )]
     pub allow_unsandboxed: bool,
+    #[serde(default)]
     #[config(
-        default = BrowserDriver::Auto,
+        default = Some(BrowserDriver::Auto),
         ty = "string",
         default_doc = "auto",
         desc = "Who drives `browser.run` and `browser.step` when the call names no `driver`: `decisions` has the decision engine pick each action, `agent` hands the page back to the calling agent, and `auto` uses the engine while a decision endpoint is active",
         choices = ["auto", "decisions", "agent"]
     )]
-    pub driver: BrowserDriver,
+    pub driver: Option<BrowserDriver>,
     #[config(
         default = Vec::new(),
         ty = "string[]",
@@ -145,14 +146,17 @@ pub struct BrowserConfig {
 }
 
 impl BrowserConfig {
+    pub(crate) fn from_file(mut file: Self) -> Self {
+        file.driver.get_or_insert_default();
+        file
+    }
+
     pub(crate) fn merge(&mut self, overlay: Self) {
         if overlay.executable.is_some() {
             self.executable = overlay.executable;
         }
         self.allow_unsandboxed |= overlay.allow_unsandboxed;
-        if overlay.driver != BrowserDriver::default() {
-            self.driver = overlay.driver;
-        }
+        self.driver = overlay.driver.or(self.driver);
         if !overlay.filter_lists.is_empty() {
             self.filter_lists = overlay.filter_lists;
         }
@@ -169,7 +173,7 @@ mod tests {
     use test_case::test_case;
     use url::Url;
 
-    use super::{BrowserConfig, FILTER_LIST_INVALID, FilterList, FilterListError};
+    use super::{BrowserConfig, BrowserDriver, FILTER_LIST_INVALID, FilterList, FilterListError};
 
     const LIST_URL: &str = "https://lists.example/ads.txt";
     #[cfg(unix)]
@@ -217,5 +221,26 @@ mod tests {
                 FilterList::Url(Url::parse(LIST_URL).unwrap())
             ]
         );
+    }
+
+    #[test_case("driver = \"auto\"", Some(BrowserDriver::Auto) ; "named_default_wins")]
+    #[test_case("", Some(BrowserDriver::Decisions) ; "unnamed_keeps_the_earlier")]
+    fn a_later_layer_sets_the_driver_only_when_it_names_one(
+        overlay: &str,
+        expected: Option<BrowserDriver>,
+    ) {
+        let mut config: BrowserConfig = toml::from_str("driver = \"decisions\"").unwrap();
+
+        config.merge(toml::from_str(overlay).unwrap());
+
+        assert_eq!(config.driver, expected);
+    }
+
+    #[test]
+    fn a_table_naming_no_driver_leaves_it_to_earlier_layers() {
+        let config: BrowserConfig = toml::from_str("").unwrap();
+
+        assert_eq!(config.driver, None);
+        assert_eq!(BrowserConfig::default().driver, Some(BrowserDriver::Auto));
     }
 }

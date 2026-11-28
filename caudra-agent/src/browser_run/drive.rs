@@ -34,8 +34,8 @@ const MAX_STALE_RETRIES: usize = 3;
 const MAX_FAILED_ACTIONS: usize = 3;
 /// Actions in a row the user's input may hold back once the run saw them idle.
 const MAX_HELD_ACTIONS: usize = 10;
-/// How long a run waits for the user to resume it or stop using the tab before it stops for them.
-/// It fits well within the `code` call that runs it.
+/// How long one call of a run waits in all for the user to resume it or stop using the tab before
+/// it stops for them. It fits well within the `code` call that runs it.
 pub(super) const HOLD_WAIT: Duration = Duration::from_secs(30);
 /// How often a held run looks again.
 pub(super) const HOLD_POLL: Duration = Duration::from_millis(250);
@@ -106,6 +106,8 @@ pub(super) struct Drive<'a> {
     made: usize,
     /// What the user steered the run with last, until an action follows it.
     steered: Option<String>,
+    /// How long this call waited for the user, out of [`HOLD_WAIT`].
+    waited: Duration,
     context: DecisionContext,
 }
 
@@ -124,6 +126,7 @@ impl<'a> Drive<'a> {
             acted: 0,
             made: 0,
             steered: None,
+            waited: Duration::ZERO,
             context: DecisionContext {
                 project: Some(driver.directory.to_string_lossy().into_owned()),
                 ..DecisionContext::default()
@@ -219,19 +222,20 @@ impl<'a> Drive<'a> {
     }
 
     /// The page once the user lets the run act: after their input stops and out of their pause,
-    /// waiting up to [`HOLD_WAIT`] for both.
+    /// waiting for both while the call's [`HOLD_WAIT`] lasts.
     async fn ready(&mut self, screen: bool) -> Result<Observation, Halt> {
         let mut observation = self.observe(screen, Vec::new()).await?;
-        let mut waited = Duration::ZERO;
+        let mut held_back = false;
         while let Some(reason) = held(&observation) {
-            if waited >= HOLD_WAIT {
+            if self.waited >= HOLD_WAIT {
                 return Err(Ending::needs(Need::User, reason).into());
             }
             self.driver.clock.sleep(HOLD_POLL).await;
-            waited += HOLD_POLL;
+            self.waited += HOLD_POLL;
+            held_back = true;
             observation = self.observe(false, Vec::new()).await?;
         }
-        if screen && !waited.is_zero() {
+        if screen && held_back {
             observation = self.observe(true, Vec::new()).await?;
         }
         Ok(observation)

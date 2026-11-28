@@ -81,14 +81,21 @@ export function RunBar({
 
 const percent = (part: number, whole: number) => `${(part / whole) * PERCENT}%`
 
-/** The element the run is about to act on, and the likeliest actions it weighed, over the page. */
+/** The element the run is about to act on, and the likeliest actions it weighed, over the page.
+ * It takes the box the screencast canvas takes, so the target stays on its element while the page
+ * fills less than the stage. */
 export function RunStepOverlay({ feed, tab, run }: { feed: PageFeed; tab: string; run: string }) {
   const step = useRunStep(feed, tab, run)
   const size = usePageSize(feed)
   if (!step) return null
   const target = step.status === "acting" ? step.target : null
   return (
-    <div className="browser-run-overlay" data-testid="browser-run-step" data-status={step.status}>
+    <div
+      className="browser-run-overlay"
+      data-testid="browser-run-step"
+      data-status={step.status}
+      style={size ? { aspectRatio: `${size.width} / ${size.height}` } : { height: "100%" }}
+    >
       {target && size && (
         <div
           className="browser-run-target"

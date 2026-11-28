@@ -96,9 +96,11 @@ test("a step about to act boxes its target in the page and lists the likeliest a
   feed.setState({ step: STEP, viewport: PAGE })
   await render(<RunStepOverlay feed={feed} tab={TAB} run={RUN} />)
 
+  const overlay = document.querySelector<HTMLElement>('[data-testid="browser-run-step"]')!.style
   const box = document.querySelector<HTMLElement>('[data-testid="browser-run-target"]')!.style
   const likely = [...document.querySelectorAll("li")].map((item) => item.textContent)
 
+  expect(overlay.aspectRatio).toBe("1000 / 500")
   expect([box.left, box.top, box.width, box.height]).toEqual(["10%", "10%", "20%", "5%"])
   expect(likely).toEqual(['click "Subscribe"82%', "scroll_down page8%"])
 })

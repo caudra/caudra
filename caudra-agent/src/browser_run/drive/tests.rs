@@ -59,6 +59,8 @@ struct Form {
     steps: usize,
     /// Observations that show the user active.
     active: usize,
+    /// Observations after each action that show the user active again.
+    active_after: usize,
     /// Performs the user's input holds back, though the observation before showed them idle.
     hold: usize,
     /// What the user steered the run with, which the next observation carries.
@@ -143,6 +145,7 @@ impl Page {
                     form.steps -= 1;
                 }
                 form.performs.push((op, value.clone()));
+                form.active = form.active_after;
                 match (op, element.as_deref()) {
                     (Op::Type, Some("e1")) => form.email = value,
                     (Op::Click, Some("e2")) => form.sent = true,
@@ -764,6 +767,22 @@ fn a_run_waits_while_the_user_is_active() {
 
     assert_eq!(result["status"], "done", "{result}");
     assert_eq!(slept(&harness), HOLD_POLL * 2);
+}
+
+#[test]
+fn the_waits_of_one_call_share_one_budget() {
+    let polls = HOLD_WAIT.div_duration_f64(HOLD_POLL) as usize;
+    let form = Form {
+        active_after: polls * 2 / 3,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
+
+    assert_eq!(result["reason"], USER_BUSY, "{result}");
+    assert_eq!(slept(&harness), HOLD_WAIT);
+    assert_eq!(ops(&result), ["type", "click"]);
 }
 
 #[test]
