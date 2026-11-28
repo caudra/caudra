@@ -2,6 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { z } from "zod"
 
 import {
+  bindOrOpenTab,
   bindTab,
   CENTER_LAYOUT_KEY,
   CENTER_LAYOUTS_KEY,
@@ -206,6 +207,8 @@ export interface CenterState {
   /** When the layout of `scope` was shown last, if this browser keeps one. */
   scopeShownAt: (scope: SessionGroup | null) => number | undefined
   bindCenterTab: (from: TabId, tab: CenterTab) => void
+  /** Binds `from` to `tab`, or opens `tab` when `from` is already gone. */
+  bindOrOpenCenterTab: (from: TabId, tab: CenterTab) => void
   /** The session a browser tab adds to; null follows the open chat. */
   setBrowserTarget: (id: TabId, sessionId: string | null) => void
 }
@@ -466,6 +469,7 @@ export function createCenterSlice(
       },
       scopeShownAt: (other) => savedLayouts()[scopeKey(other)]?.used,
       bindCenterTab: (from, tab) => update((layout) => bindTab(layout, from, tab)),
+      bindOrOpenCenterTab: (from, tab) => update((layout) => bindOrOpenTab(layout, from, tab)),
       setBrowserTarget: (id, sessionId) => update((layout) => targetTab(layout, id, sessionId)),
     }
   }

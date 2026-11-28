@@ -141,15 +141,8 @@ impl Assets {
             return Ok(session.clone());
         }
         let cdp = &browser.cdp;
-        let created = cdp
-            .call(
-                "Target.createTarget",
-                json!({ "url": READER_PAGE, "newWindow": true, "background": true }),
-                None,
-            )
-            .await?;
-        let target = created["targetId"].as_str().unwrap_or_default();
-        browser.sync_window(target).await;
+        let target = browser.hidden_page(READER_PAGE).await?;
+        browser.sync_window(&target).await;
         let attached = cdp
             .call(
                 "Target.attachToTarget",

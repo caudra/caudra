@@ -1233,7 +1233,11 @@ impl RawConfig {
             agent: AgentConfig {
                 images: self.images.take().unwrap_or_default(),
                 memory: MemoryConfig::from_file(self.memory.take().unwrap_or_default())?,
-                browser: self.browser.take().unwrap_or_default(),
+                browser: self
+                    .browser
+                    .take()
+                    .map(BrowserConfig::from_file)
+                    .unwrap_or_default(),
                 code_intel: CodeIntelConfig::from_file(mem::take(&mut self.code_intel))?,
                 ..AgentConfig::from_file(
                     self.agent,
@@ -5721,6 +5725,7 @@ mod tests {
                 }],
                 allow_private_networks: vec![WebNetwork::Loopback],
                 user_agent: WebUserAgent::Auto,
+                render_fallback: false,
             }
         );
     }

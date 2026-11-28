@@ -53,6 +53,7 @@ use std::fmt::Write;
 use std::future::Future;
 use std::mem;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,7 @@ use caudra_agent::permissions::{
     filesystem_permission_resource, prepared_command_binding, shell_permission_scope,
 };
 use caudra_agent::secrets::redact::Redactor;
+use caudra_agent::tools::native::browser;
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
     LockKey, PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
@@ -237,12 +239,6 @@ const ALLOW_WRITE: bool = true;
 /// Source icons are a second fetch per result for decoration the TUI does not
 /// render.
 const SOURCE_ICONS_ENABLED: bool = false;
-/// Read in this order, first value wins, matching what every other HTTP client
-/// on the machine already does.
-const PROXY_ALL_VARS: &[&str] = &["ALL_PROXY", "all_proxy"];
-const PROXY_HTTP_VARS: &[&str] = &["HTTP_PROXY", "http_proxy"];
-const PROXY_HTTPS_VARS: &[&str] = &["HTTPS_PROXY", "https_proxy"];
-const PROXY_BYPASS_VARS: &[&str] = &["NO_PROXY", "no_proxy"];
 /// Where a remote webfetch result carries an attached PDF, as Workcell
 /// serializes it.
 const PDF_ATTACHMENT_FIELD: &str = "pdfAttachment";
@@ -281,6 +277,8 @@ static PRIVATE_WEB_TARGETS: LazyLock<SharedAllowlist> = LazyLock::new(SharedAllo
 /// shared the same way.
 static WEB_USER_AGENT: LazyLock<SharedWebToolUserAgent> =
     LazyLock::new(|| SharedWebToolUserAgent::new(web_tool_user_agent(&WebUserAgent::Auto)));
+/// `[web] render_fallback`: whether `webfetch` renders a low-signal page in the built-in browser.
+static RENDER_FALLBACK: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -1017,17 +1015,7 @@ impl<T: Tool> Tool for PresentedLocalTool<T> {
 /// affects outbound requests, so callers degrade to a direct dial and say so.
 /// The error never carries the value: a proxy URL may hold credentials.
 fn ambient_proxy() -> Result<ProxyConfiguration, ProxyConfigurationError> {
-    let first = |names: &[&str]| {
-        names
-            .iter()
-            .find_map(|name| caudra_config::global_env_value(name).ok().flatten())
-    };
-    ProxyConfiguration::from_values(
-        first(PROXY_HTTP_VARS).as_deref(),
-        first(PROXY_HTTPS_VARS).as_deref(),
-        first(PROXY_ALL_VARS).as_deref(),
-        first(PROXY_BYPASS_VARS).as_deref(),
-    )
+    ProxyConfiguration::from_lookup(|name| caudra_config::global_env_value(name).ok().flatten())
 }
 
 /// Applies `[web]` to every local host's `webfetch`. A fetch already running
@@ -1035,6 +1023,7 @@ fn ambient_proxy() -> Result<ProxyConfiguration, ProxyConfigurationError> {
 pub fn configure_web(config: &WebConfig) {
     PRIVATE_WEB_TARGETS.replace(private_allowlist(config));
     WEB_USER_AGENT.replace(web_tool_user_agent(&config.user_agent));
+    RENDER_FALLBACK.store(config.render_fallback, Ordering::Relaxed);
 }
 
 /// `auto` retries a bot challenge as Caudra. A value the config already
@@ -1159,7 +1148,7 @@ enum PreparedExecution {
     Index(FileToolGroup, FileResource),
     FilePatch(FileToolGroup, PreparedFilePatch),
     Websearch(PreparedWebsearch),
-    Webfetch(PreparedWebfetch),
+    Webfetch(Box<PreparedWebfetch>),
     Shell(ShellToolGroup, Box<PreparedShell>),
     SourceCodeGraph(Arc<SourceCodeGraphToolGroup>),
     Environment(Arc<ExecutionEnvironment>),
@@ -1419,13 +1408,21 @@ impl WorkcellInvocation {
                     .prepare_webfetch(input.clone())
                     .map_err(webfetch_error)?
                     .with_pdf_attachment_page_limit(ctx.model.pdf_page_budget());
+                let renderer = RENDER_FALLBACK
+                    .load(Ordering::Relaxed)
+                    .then(|| browser::page_renderer(ctx))
+                    .flatten();
+                let prepared = match renderer {
+                    Some(renderer) => prepared.with_page_renderer(renderer),
+                    None => prepared,
+                };
                 let intent = editor_adapter::web_intent(
                     PermissionResourceKind::Url,
                     prepared.permission_url.clone(),
                 );
                 PreparedInvocation {
                     intent,
-                    execution: PreparedExecution::Webfetch(prepared),
+                    execution: PreparedExecution::Webfetch(Box::new(prepared)),
                     mutation_targets: Vec::new(),
                     read_targets: Vec::new(),
                 }
@@ -3327,7 +3324,7 @@ impl WorkcellInvocation {
                     .run(ctx, {
                         let web = self.host.web.clone();
                         move |token| async move {
-                            web.execute_webfetch(prepared, token)
+                            web.execute_webfetch(*prepared, token)
                                 .await
                                 .map_err(webfetch_error)
                         }
@@ -5849,6 +5846,7 @@ mod tests {
             pdf_fallback_reason: None,
             extraction_method: None,
             extraction_low_signal: None,
+            rendered: None,
             icon_url: None,
             icon_data_url: None,
         }

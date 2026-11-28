@@ -11,7 +11,7 @@ import { chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
 import { startSession } from "./actions"
 
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
-const AGENT_PROTOCOL_VERSION = 2
+const AGENT_PROTOCOL_VERSION = 7
 const UNSANDBOXED = "Running without Chromium's sandbox:"
 const SELECT_PATH = "/select"
 const SELECT_LINE = "alpha bravo charlie delta"
@@ -29,6 +29,15 @@ const DRAG_STEPS = 5
 const TOOLBAR_HEIGHT_LIMIT = 56
 /** `NO_PAGE` in src/browser/page.tsx. */
 const NO_PAGE = "Open a page first."
+const COOKIE_SET_PATH = "/cookie-set"
+const COOKIE_PATH = "/cookie"
+const COOKIE = "seen=1"
+const COOKIE_SET = "Cookie set"
+const COOKIE_TITLE = "Cookie: "
+const NO_COOKIE = "none"
+const SHARED_PROFILE = "e2e-shared"
+/** `PROJECT_PROFILE` in src/browser/profile-picker.tsx. */
+const PROJECT_PROFILE = "Project profile"
 
 interface Runtime {
   binary: string
@@ -90,6 +99,12 @@ async function fixture() {
         <style>body{margin:0}p{margin:0 0 0 ${SELECT_LINE_INDENT}px;width:${SELECT_LINE_WIDTH}px;font:20px/${SELECT_LINE_HEIGHT}px monospace;white-space:nowrap}</style>
         <p>${SELECT_LINE}</p>
         <script>let pending=Promise.resolve();document.addEventListener('selectionchange',()=>{const selected=String(getSelection());pending=pending.then(()=>fetch('/event',{method:'POST',body:JSON.stringify({selected})}))})</script>`)
+    } else if (request.url === COOKIE_SET_PATH) {
+      response.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": `${COOKIE}; Max-Age=3600` })
+      response.end(`<!doctype html><title>${COOKIE_SET}</title>`)
+    } else if (request.url === COOKIE_PATH) {
+      response.writeHead(200, { "Content-Type": "text/html" })
+      response.end(`<!doctype html><title>${COOKIE_TITLE}${request.headers.cookie ?? NO_COOKIE}</title>`)
     } else if (request.url === "/download") {
       response.writeHead(200, {
         "Content-Disposition": 'attachment; filename="browser-test.txt"',
@@ -415,6 +430,52 @@ test("the screencast selects page text with the mouse and copies it", async ({ p
   }
 })
 
+test("an incognito tab and another profile keep their own cookies", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "the profile picker and incognito tabs draw alike on every viewport")
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const app = await fixture()
+  const address = page.getByRole("textbox", { name: "Browser address" })
+  const picker = page.getByTestId("browser-profile")
+  const cookieTitle = (cookie: string) => `${COOKIE_TITLE}${cookie}`
+  const visit = async (path: string, title: string) => {
+    await expect(address).toBeEnabled()
+    await address.fill(`${app.url}${path}`)
+    await address.press("Enter")
+    await expect(page.getByRole("tab", { name: title, selected: true })).toBeVisible()
+  }
+  try {
+    await signIn(page, runtime)
+    await newBrowserTab(page, false)
+    await expect(picker).toContainText(PROJECT_PROFILE)
+    await visit(COOKIE_SET_PATH, COOKIE_SET)
+    await visit(COOKIE_PATH, cookieTitle(COOKIE))
+
+    await (await openBrowserMenu(page)).getByRole("menuitem", { name: "New incognito tab", exact: true }).click()
+    await expect(page.getByTestId("browser-incognito")).toHaveText("Incognito")
+    await visit(COOKIE_PATH, cookieTitle(NO_COOKIE))
+    await expect(page.getByRole("tab", { name: cookieTitle(NO_COOKIE) }).getByRole("img", { name: "Incognito" })).toBeVisible()
+
+    await picker.click()
+    await page.getByRole("menuitem", { name: "New profile…", exact: true }).click()
+    await page.getByRole("textbox", { name: "Profile name", exact: true }).fill(SHARED_PROFILE)
+    await page.getByRole("button", { name: "Create and use", exact: true }).click()
+    await expect(picker).toContainText(SHARED_PROFILE)
+    await expect(page.getByRole("tab", { name: COOKIE_TITLE })).toHaveCount(0)
+    expect((await agent(runtime, { action: "status" })).profiles).toContain(SHARED_PROFILE)
+    await visit(COOKIE_PATH, cookieTitle(NO_COOKIE))
+
+    await picker.click()
+    await page.getByRole("menuitemradio", { name: PROJECT_PROFILE, exact: true }).click()
+    await expect(picker).toContainText(PROJECT_PROFILE)
+    await visit(COOKIE_PATH, cookieTitle(COOKIE))
+
+    await page.getByRole("button", { name: `Close ${cookieTitle(COOKIE)}`, exact: true }).click()
+    await expect(page.getByRole("tab", { name: COOKIE_TITLE })).toHaveCount(0)
+  } finally {
+    await app.close()
+  }
+})
+
 test("full browser DevTools loads inside its opaque sandbox", async ({ page }, info) => {
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   await signIn(page, runtime)
@@ -487,7 +548,7 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
     if (message.type() === "error" && /Content Security Policy|violates.*directive|CSP violation/i.test(message.text())) errors.push(message.text())
   })
   page.on("websocket", (socket) => {
-    if (!socket.url().endsWith("/viewer/dom/connect")) return
+    if (!new URL(socket.url()).pathname.endsWith("/viewer/dom/connect")) return
     socket.on("framesent", (frame) => {
       if (typeof frame.payload !== "string") return
       const message = JSON.parse(frame.payload)
@@ -580,6 +641,9 @@ test("browser download asks for consent and shows progress without downloading",
         unsandboxed: null,
         running: false,
         devtools: false,
+        profile: null,
+        filterLists: [],
+        extensions: [],
         tabs: [],
         install: installed
           ? { state: "downloading", version: "test", received: 10485760, total: 104857600 }

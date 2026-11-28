@@ -10,6 +10,7 @@ use crate::{ConfigField, ConfigValue};
 pub const ALLOW_PRIVATE_HOSTS_FIELD: &str = "allow_private_hosts";
 pub const ALLOW_PRIVATE_NETWORKS_FIELD: &str = "allow_private_networks";
 pub const USER_AGENT_FIELD: &str = "user_agent";
+pub const RENDER_FALLBACK_FIELD: &str = "render_fallback";
 pub const AUTO_USER_AGENT: &str = "auto";
 const LOOPBACK_CLASS: &str = "loopback";
 const PRIVATE_CLASS: &str = "private";
@@ -37,6 +38,7 @@ pub struct WebFileConfig {
     pub allow_private_hosts: Option<Vec<String>>,
     pub allow_private_networks: Option<Vec<String>>,
     pub user_agent: Option<String>,
+    pub render_fallback: Option<bool>,
 }
 
 impl WebFileConfig {
@@ -50,6 +52,9 @@ impl WebFileConfig {
         if overlay.user_agent.is_some() {
             self.user_agent = overlay.user_agent;
         }
+        if overlay.render_fallback.is_some() {
+            self.render_fallback = overlay.render_fallback;
+        }
     }
 }
 
@@ -60,6 +65,7 @@ pub struct WebConfig {
     pub allow_private_hosts: Vec<WebHost>,
     pub allow_private_networks: Vec<WebNetwork>,
     pub user_agent: WebUserAgent,
+    pub render_fallback: bool,
 }
 
 /// The `User-Agent` `webfetch` sends.
@@ -129,6 +135,16 @@ impl WebConfig {
             choices: &[],
             description: "The `User-Agent` header `webfetch` and `websearch` send. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires",
         },
+        ConfigField {
+            name: RENDER_FALLBACK_FIELD,
+            ty: "boolean",
+            default: ConfigValue::Bool(false),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Lets `webfetch` load a page with little readable text again in the built-in browser, which may start the project's browser. Off by default: the page's WebRTC traffic leaves the browser directly, outside these network rules",
+        },
     ];
 
     pub(crate) fn from_file(file: WebFileConfig) -> Result<Self, WebConfigError> {
@@ -154,6 +170,7 @@ impl WebConfig {
                 })
                 .transpose()?
                 .unwrap_or_default(),
+            render_fallback: file.render_fallback.unwrap_or_default(),
         })
     }
 }
@@ -372,7 +389,7 @@ mod tests {
         let config = WebConfig::from_file(WebFileConfig {
             allow_private_hosts: Some(vec!["localhost:3000".into(), "LOCALHOST:3000".into()]),
             allow_private_networks: Some(vec!["10.1.2.3/8".into(), "10.0.0.0/8".into()]),
-            user_agent: None,
+            ..WebFileConfig::default()
         })
         .unwrap();
         assert_eq!(config.allow_private_hosts.len(), 1);

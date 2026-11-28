@@ -2,7 +2,11 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,25 +14,36 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::browser::BrowserReach;
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
-use caudra_browser::NAVIGATED;
 use caudra_browser::agent::{
-    AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
+    AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, NO_DOWNLOAD,
 };
+use caudra_browser::codrive::{BLANK_STEERS, Driving, Likely, StepStatus};
+use caudra_browser::cookies::NO_DOMAINS;
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
 use caudra_browser::dom::GRAB_CHANGED;
+use caudra_browser::extensions::Extension;
+#[cfg(unix)]
+use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::ports::ListeningPort;
+use caudra_browser::profile::{self, NAME_INVALID, NAME_RESERVED};
 use caudra_browser::render::{Frame, Theme};
 use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
+use caudra_browser::supervisor::RETIRED;
 use caudra_browser::wire::{
-    BrowserStatus, ClientMessage, ConsoleEntry, DevtoolsTicketReply, DevtoolsTicketRequest, Dialog,
-    DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest, DomInputError, DomInputKind,
-    DomTarget, DomTouchPoint, Download, DownloadState, FRAME_FORMAT_VERSION, FileChooser,
-    FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton, MouseEvent,
-    Owner, Picker, PickerOption, RegionHeader, STREAM_PROTOCOL_VERSION, ServerMessage, Shot,
-    ShotArea, TabSummary, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
+    AssignProfile, BrowserStatus, ClientMessage, ConsoleEntry, CookieFormat, CookieImport,
+    CookieReport, CreateProfile, DevtoolsTicketReply, DomainCookies,
+    DevtoolsTicketRequest, Dialog, DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest,
+    DomInputError, DomInputKind, DomTarget, DomTouchPoint, Download, DownloadState,
+    FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent,
+    KeyInput, MouseButton, MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader,
+    STREAM_PROTOCOL_VERSION, ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea,
+    TabSummary, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
+use caudra_browser::{BrowserError, NAVIGATED};
+use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
+use futures_lite::future::poll_once;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN};
 use http::{Method, Request, StatusCode};
@@ -40,21 +55,34 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use url::Url;
 
 use super::dom::{
     CROSS_ORIGIN, CROSS_ORIGIN_RESOURCE_POLICY, REPLAYER_SCRIPT, RESOURCE_CSP, frame_policy,
     resources,
 };
+use super::profiles::{
+    COOKIES_OUTSIDE_ROOTS, EXTENSIONS_OUTSIDE_ROOTS, FILTER_FILES_OUTSIDE_ROOTS,
+    PROFILE_COOKIES_PATH, PROFILE_COOKIES_PREVIEW_PATH, PROFILE_EXTENSIONS_PATH,
+    PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_COOKIES_PATH,
+    PROJECT_COOKIES_PREVIEW_PATH, PROJECT_PROFILE_PATH,
+};
 use super::reach::{NOT_SERVING, OverSocket};
+use super::service::{
+    DELETED_SUFFIX, NO_SUCH_PROFILE, OWN_EXTENSIONS, OWN_FILTER_LISTS, PROFILE_ASSIGNED,
+    PROFILE_EXISTS, PROFILE_OPEN,
+};
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
     AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, BrowserState, Browsers, CONSENT_REQUIRED,
-    DEVICE_ONLY, DEVTOOLS_CSP, NOT_A_PROJECT,
+    DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH, NOT_A_PROJECT, PROFILES_NEED_SERVE, browser_profiles,
+    delete_browser_profile,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::auth::{Principal, SocketScope};
 use crate::node::{NodeChanges, SELF_FRAME_PREFIX, SELF_PREFIX};
-use crate::projects::PROJECTS_PATH;
+use crate::projects::{PROJECT_PATH, PROJECTS_PATH};
+use crate::roots::Roots;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
 use crate::{Limits, SERVE_LIMITS};
 
@@ -62,6 +90,24 @@ const NO_BROWSER: &str = "no-chrome";
 const FOREIGN_ORIGIN: &str = "http://evil.example";
 const NULL_ORIGIN: &str = "null";
 const BOGUS_TICKET: &str = "not-a-ticket";
+const LIST_URL: &str = "https://lists.example/ads.txt";
+const MANIFEST_FILE: &str = "manifest.json";
+const MARKER_NAME: &str = "Marker";
+const MARKER_VERSION: &str = "1.2";
+const MARKER_MANIFEST: &str = r#"{ "manifest_version": 3, "name": "Marker", "version": "1.2" }"#;
+const OLD_MANIFEST: &str = r#"{ "manifest_version": 2, "name": "Old", "version": "1" }"#;
+#[cfg(unix)]
+const HEADLESS_SHELL_FILE: &str = "chrome-headless-shell";
+#[cfg(unix)]
+const EXECUTABLE_MODE: u32 = 0o755;
+const COOKIES_TXT: &str = "cookies.txt";
+const COOKIE_DOMAIN: &str = "example.com";
+const OTHER_COOKIE_DOMAIN: &str = "example.org";
+const COOKIE_VALUE: &str = "never-shown";
+const COOKIES_FILE: &str = ".example.com\tTRUE\t/\tTRUE\t0\tsid\tnever-shown\n\
+    example.org\tFALSE\t/\tFALSE\t0\tother\tnever-shown\n";
+const GOLDEN_EXTENSION: &str = "/home/me/extensions/marker";
+const GOLDEN_GONE_EXTENSION: &str = "/home/me/extensions/gone";
 const PAGE: &str = "data:text/html,<title>Fixture</title><button>Go</button>";
 const PAGE_TITLE: &str = "Fixture";
 const GRAB_PAGE: &str =
@@ -92,6 +138,20 @@ const SKIPPED: &str = "skipped: no Chrome or Chromium on this machine";
 const CAPABILITY: &str = "c00112233445566778899aabbccddeeff";
 const DOC: &str = "d1";
 const PROJECT_ID: &str = "p1";
+const OTHER_PROJECT_ID: &str = "p2";
+const WORK_PROFILE: &str = "work";
+const QA_PROFILE: &str = "qa";
+const PROFILE_NAME_FIELD: &str = "{name}";
+const SHARED: &str = "projects that share a named profile must share its browser";
+const OWN: &str = "a project with no named profile must get a browser of its own";
+const SCOPED: &str = "a project must not see or reach another project's tabs";
+const VIEWER_OUTLIVED: &str = "a viewer must end once its project switches profile";
+const SEEN_ELSEWHERE: &str = "another process must see which profile a project uses now";
+const ADMITTED_MID_SWITCH: &str = "a viewer must not be admitted while its project switches";
+const STOPPED_UNDER_A_VIEWER: &str =
+    "a switch must not stop a browser another project's viewer holds";
+const LEFT_BEHIND: &str = "left-behind";
+const GUID_FIELD: &str = "{guid}";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
 const SVG: &str = "image/svg+xml";
 const HTML: &str = "text/html";
@@ -129,11 +189,35 @@ impl Fixture {
         limits: Limits,
         browsers: impl FnOnce(&StateDir, &Path) -> Browsers,
     ) -> Self {
+        Self::starting(limits, false, browsers)
+    }
+
+    /// No browser, on a hub held to [link] roots that hold only the project.
+    fn rooted() -> Self {
+        Self::starting(SERVE_LIMITS, true, |state, cache| {
+            Browsers::new(state).configured(
+                Some(cache.join(NO_BROWSER)),
+                cache.to_owned(),
+                ALLOW_UNSANDBOXED,
+            )
+        })
+    }
+
+    fn starting(
+        limits: Limits,
+        rooted: bool,
+        browsers: impl FnOnce(&StateDir, &Path) -> Browsers,
+    ) -> Self {
         let project = TempDir::new().unwrap();
         let cache = TempDir::new().unwrap();
         let cache_path = cache.path().to_owned();
+        let root = project.path().to_owned();
         let server = TestServer::start_with_projects(limits, move |state| {
-            projects_of(state).with_browsers(browsers(state, &cache_path))
+            let projects = projects_of(state).with_browsers(browsers(state, &cache_path));
+            match rooted {
+                true => projects.within(Arc::new(Roots::new(&[root]).unwrap())),
+                false => projects,
+            }
         });
         let token = server.device_token();
         let reply = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
@@ -221,11 +305,70 @@ impl Fixture {
     }
 
     fn call(&self, request: AgentRequest) -> AgentCall {
-        AgentCall {
-            version: AGENT_PROTOCOL_VERSION,
-            directory: self.project.path().to_owned(),
-            request,
-        }
+        call_in(self.project.path(), request)
+    }
+
+    /// Another project on the same server, and its id.
+    fn another_project(&self) -> (TempDir, String) {
+        let project = TempDir::new().unwrap();
+        let reply = self.device(
+            Method::POST,
+            &self_path(PROJECTS_PATH),
+            Some(json!({"path": project.path()})),
+        );
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        let id = body(&reply)["id"].as_str().unwrap().to_owned();
+        (project, id)
+    }
+
+    fn create_profile(&self, name: &str) -> Reply {
+        self.device(
+            Method::POST,
+            &self_path(PROFILES_PATH),
+            Some(json!(CreateProfile {
+                name: name.to_owned()
+            })),
+        )
+    }
+
+    fn delete_profile(&self, name: &str) -> Reply {
+        self.device(
+            Method::DELETE,
+            &self_path(&PROFILE_PATH.replace(PROFILE_NAME_FIELD, name)),
+            None,
+        )
+    }
+
+    fn assign_profile(&self, project: &str, profile: Option<&str>) -> Reply {
+        self.device(
+            Method::PUT,
+            &self_path(&PROJECT_PROFILE_PATH.replace(super::PROJECT_PARAMETER, project)),
+            Some(json!(AssignProfile {
+                profile: profile.map(str::to_owned)
+            })),
+        )
+    }
+
+    fn set_filter_lists(&self, name: &str, filter_lists: Vec<FilterList>) -> Reply {
+        self.device(
+            Method::PUT,
+            &self_path(&PROFILE_FILTERS_PATH.replace(PROFILE_NAME_FIELD, name)),
+            Some(json!(SetFilterLists { filter_lists })),
+        )
+    }
+
+    fn set_extensions(&self, name: &str, extensions: Vec<PathBuf>) -> Reply {
+        self.device(
+            Method::PUT,
+            &self_path(&PROFILE_EXTENSIONS_PATH.replace(PROFILE_NAME_FIELD, name)),
+            Some(json!(SetExtensions { extensions })),
+        )
+    }
+
+    fn profiles(&self) -> Vec<ProfileView> {
+        let reply = self.device(Method::GET, &self_path(PROFILES_PATH), None);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
     }
 
     fn viewer_path(&self, kind: ViewerKind, end: &str) -> String {
@@ -251,6 +394,21 @@ impl Fixture {
         request
     }
 
+    /// A viewer request for `tab`'s browser, from this server's own origin.
+    fn viewer_request_on(&self, ticket: &str, kind: ViewerKind, tab: Option<&str>) -> Request<()> {
+        let path = self.viewer_path(kind, "connect");
+        self.socket_request(
+            &match tab {
+                Some(tab) => format!("{path}?tab={tab}"),
+                None => path,
+            },
+            &self.server.origin(),
+            Some(format!(
+                "{VIEWER_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"
+            )),
+        )
+    }
+
     fn viewer_request(&self, ticket: &str, origin: &str, kind: ViewerKind) -> Request<()> {
         self.socket_request(
             &self.viewer_path(kind, "connect"),
@@ -266,6 +424,22 @@ fn blocked_sandbox(allow_unsandboxed: bool) -> Sandbox {
     Sandbox {
         blocker: Some(SandboxBlocker::Root),
         allow_unsandboxed,
+    }
+}
+
+fn call_in(directory: &Path, request: AgentRequest) -> AgentCall {
+    AgentCall {
+        version: AGENT_PROTOCOL_VERSION,
+        directory: directory.to_owned(),
+        request,
+    }
+}
+
+fn open(url: String) -> AgentRequest {
+    AgentRequest::Open {
+        url,
+        profile: None,
+        incognito: false,
     }
 }
 
@@ -424,9 +598,7 @@ fn only_the_command_line_reaches_the_agent_route() {
 fn an_agent_open_without_a_browser_never_starts_a_download() {
     let fixture = Fixture::without_browser();
 
-    let AgentReply::Error(why) = fixture.agent(&fixture.call(AgentRequest::Open {
-        url: PAGE.to_owned(),
-    })) else {
+    let AgentReply::Error(why) = fixture.agent(&fixture.call(open(PAGE.to_owned()))) else {
         panic!("an open with no browser answered");
     };
     let status: BrowserStatus = serde_json::from_str(
@@ -440,7 +612,22 @@ fn an_agent_open_without_a_browser_never_starts_a_download() {
     assert_eq!(status.install, InstallProgress::Idle);
 }
 
-#[test_case(AgentRequest::Open { url: PAGE.to_owned() } ; "open")]
+#[test]
+fn an_agent_download_names_only_the_projects_finished_ones() {
+    let fixture = Fixture::without_browser();
+    let guid = "not-a-download";
+
+    let answered = fixture.agent(&fixture.call(AgentRequest::Download {
+        guid: guid.to_owned(),
+    }));
+
+    assert_eq!(
+        answered,
+        AgentReply::Error(format!("{NO_DOWNLOAD}: {guid}"))
+    );
+}
+
+#[test_case(open(PAGE.to_owned()) ; "open")]
 #[test_case(AgentRequest::Render { page: PAGE_TITLE.to_owned(), frame: Frame::new(None, None, false, Theme::Light).unwrap() } ; "render_screenshot")]
 fn an_agent_call_answers_why_the_sandbox_keeps_the_browser_from_starting(request: AgentRequest) {
     let fixture = Fixture::refusing_to_start();
@@ -452,7 +639,8 @@ fn an_agent_call_answers_why_the_sandbox_keeps_the_browser_from_starting(request
 
 #[test_case(false, Some(ROOT_REFUSAL), None ; "refused_without_opt_in")]
 #[test_case(true, None, Some(ROOT) ; "unsandboxed_by_opt_in")]
-fn status_says_how_the_sandbox_stands(
+#[tokio::test]
+async fn status_says_how_the_sandbox_stands(
     allow_unsandboxed: bool,
     refused: Option<&str>,
     unsandboxed: Option<&str>,
@@ -461,7 +649,7 @@ fn status_says_how_the_sandbox_stands(
     let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
         .sandboxed(blocked_sandbox(allow_unsandboxed));
 
-    let status = browsers.status(PROJECT_ID);
+    let status = browsers.status(PROJECT_ID).await.unwrap();
 
     assert_eq!(
         (status.refused.as_deref(), status.unsandboxed.as_deref()),
@@ -469,24 +657,48 @@ fn status_says_how_the_sandbox_stands(
     );
 }
 
-#[test]
-fn a_project_asked_about_is_told_from_then_on() {
+#[tokio::test]
+async fn the_configured_filter_lists_filter_a_projects_own_profile_and_seed_new_named_ones() {
+    let state = TempDir::new().unwrap();
+    let configured = vec![
+        FilterList::EasyPrivacy,
+        FilterList::Url(Url::parse(LIST_URL).unwrap()),
+    ];
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
+        .filtering(configured.clone());
+
+    let own = browsers.status(PROJECT_ID).await.unwrap();
+    let created = browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .set_filter_lists(WORK_PROFILE, vec![FilterList::EasyList])
+        .unwrap();
+    browsers.assign(PROJECT_ID, Some(WORK_PROFILE)).await.unwrap();
+    let named = browsers.status(PROJECT_ID).await.unwrap();
+
+    assert_eq!(own.filter_lists, configured);
+    assert_eq!(created.filter_lists, configured);
+    assert_eq!(named.filter_lists, [FilterList::EasyList]);
+}
+
+#[tokio::test]
+async fn a_project_asked_about_is_told_from_then_on() {
     let state = TempDir::new().unwrap();
     let changes = NodeChanges::default();
     let mut told = changes.subscribe();
     let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned())).telling(changes);
 
-    browsers.status(PROJECT_ID);
+    browsers.status(PROJECT_ID).await.unwrap();
     assert!(told.has_changed().unwrap());
     told.borrow_and_update();
-    browsers.status(PROJECT_ID);
+    browsers.status(PROJECT_ID).await.unwrap();
 
     assert!(!told.has_changed().unwrap());
     assert_eq!(
-        browsers.states(),
+        browsers.states().unwrap(),
         [BrowserState {
             project: PROJECT_ID.to_owned(),
             running: false,
+            profile: None,
             tabs: Vec::new(),
             install: InstallProgress::Idle,
         }]
@@ -639,14 +851,1054 @@ fn a_terminal_without_a_server_is_told_to_start_one() {
 }
 
 #[test]
+fn a_profile_command_without_a_server_says_to_start_one() {
+    let state = TempDir::new().unwrap();
+
+    let listed = browser_profiles(&StateDir::from_path(state.path().to_owned()));
+
+    assert_eq!(
+        listed.map_err(|error| error.to_string()),
+        Err(PROFILES_NEED_SERVE.to_owned())
+    );
+}
+
+#[test]
+fn a_profile_command_checks_the_name_before_it_asks_the_server() {
+    let state = TempDir::new().unwrap();
+
+    let deleted = delete_browser_profile(&StateDir::from_path(state.path().to_owned()), "../work");
+
+    assert_eq!(
+        deleted.map_err(|error| error.to_string()),
+        Err(NAME_INVALID.to_owned())
+    );
+}
+
+#[test]
+fn a_named_profile_is_made_once_given_to_a_project_and_removed_once_unused() {
+    let fixture = Fixture::without_browser();
+
+    let created = fixture.create_profile(WORK_PROFILE);
+    let again = fixture.create_profile(WORK_PROFILE);
+    let assigned = fixture.assign_profile(&fixture.id, Some(WORK_PROFILE));
+    let in_use = fixture.delete_profile(WORK_PROFILE);
+    let listed = fixture.profiles();
+    let back = fixture.assign_profile(&fixture.id, None);
+    let deleted = fixture.delete_profile(WORK_PROFILE);
+    let gone = fixture.delete_profile(WORK_PROFILE);
+
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(
+        (again.status, error_of(&again)),
+        (StatusCode::CONFLICT, PROFILE_EXISTS.to_owned())
+    );
+    assert_eq!(assigned.status, StatusCode::OK, "{}", assigned.body);
+    assert_eq!(body(&assigned)["profile"], WORK_PROFILE);
+    assert_eq!(
+        (in_use.status, error_of(&in_use)),
+        (StatusCode::CONFLICT, PROFILE_ASSIGNED.to_owned())
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .map(|profile| (
+                profile.name.as_str(),
+                profile.projects.clone(),
+                profile.running
+            ))
+            .collect::<Vec<_>>(),
+        [(WORK_PROFILE, vec![fixture.id.clone()], false)]
+    );
+    assert_eq!(back.status, StatusCode::OK, "{}", back.body);
+    assert_eq!(body(&back)["profile"], Value::Null);
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(
+        (gone.status, error_of(&gone)),
+        (StatusCode::NOT_FOUND, NO_SUCH_PROFILE.to_owned())
+    );
+}
+
+#[test_case("Work", NAME_INVALID ; "upper_case")]
+#[test_case("../work", NAME_INVALID ; "a_path")]
+#[test_case("project-p1", NAME_RESERVED ; "a_projects_own")]
+fn a_profile_name_is_a_safe_name_of_its_own(name: &str, why: &str) {
+    let fixture = Fixture::without_browser();
+
+    let created = fixture.create_profile(name);
+
+    assert_eq!(
+        (created.status, error_of(&created)),
+        (StatusCode::BAD_REQUEST, why.to_owned())
+    );
+}
+
+#[test]
+fn a_named_profile_keeps_the_filter_lists_it_is_given_each_once() {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let custom = FilterList::Url(Url::parse(LIST_URL).unwrap());
+
+    let set = fixture.set_filter_lists(
+        WORK_PROFILE,
+        vec![FilterList::EasyList, custom.clone(), FilterList::EasyList],
+    );
+    let listed = fixture.profiles();
+    let cleared = fixture.set_filter_lists(WORK_PROFILE, Vec::new());
+
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let expected = vec![FilterList::EasyList, custom];
+    assert_eq!(
+        serde_json::from_str::<ProfileView>(&set.body)
+            .unwrap()
+            .filter_lists,
+        expected
+    );
+    assert_eq!(listed[0].filter_lists, expected);
+    assert_eq!(
+        serde_json::from_str::<ProfileView>(&cleared.body)
+            .unwrap()
+            .filter_lists,
+        Vec::<FilterList>::new()
+    );
+}
+
+#[test_case(WORK_PROFILE, StatusCode::NOT_FOUND, NO_SUCH_PROFILE ; "a_missing_profile")]
+#[test_case("project-p1", StatusCode::CONFLICT, OWN_FILTER_LISTS ; "a_projects_own_profile")]
+#[test_case("Work", StatusCode::BAD_REQUEST, NAME_INVALID ; "an_invalid_name")]
+fn filter_lists_go_only_to_a_named_profile_that_exists(
+    name: &str,
+    status: StatusCode,
+    why: &str,
+) {
+    let fixture = Fixture::without_browser();
+
+    let set = fixture.set_filter_lists(name, vec![FilterList::EasyPrivacy]);
+
+    assert_eq!((set.status, error_of(&set)), (status, why.to_owned()));
+}
+
+#[test]
+fn a_filter_list_that_is_neither_a_preset_a_url_nor_a_path_is_refused() {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+
+    let set = fixture.device(
+        Method::PUT,
+        &self_path(&PROFILE_FILTERS_PATH.replace(PROFILE_NAME_FIELD, WORK_PROFILE)),
+        Some(json!({ "filterLists": ["ftp://lists.example/ads.txt"] })),
+    );
+
+    assert_eq!(set.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", set.body);
+    assert!(fixture.profiles()[0].filter_lists.is_empty());
+}
+
+/// A directory holding an unpacked extension whose manifest reads `manifest`.
+fn extension_directory(manifest: &str) -> TempDir {
+    let directory = TempDir::new().unwrap();
+    fs::write(directory.path().join(MANIFEST_FILE), manifest).unwrap();
+    directory
+}
+
+fn extensions_of(reply: &Reply) -> Vec<Extension> {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str::<ProfileView>(&reply.body)
+        .unwrap()
+        .extensions
+}
+
+#[test]
+fn a_named_profile_keeps_the_extensions_it_is_given_each_once() {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let extension = extension_directory(MARKER_MANIFEST);
+    let path = extension.path().to_owned();
+
+    let set = fixture.set_extensions(WORK_PROFILE, vec![path.clone(), path.clone()]);
+    let listed = fixture.profiles();
+    let cleared = fixture.set_extensions(WORK_PROFILE, Vec::new());
+
+    let expected = vec![Extension {
+        path,
+        name: Some(MARKER_NAME.to_owned()),
+        version: Some(MARKER_VERSION.to_owned()),
+        error: None,
+    }];
+    assert_eq!(extensions_of(&set), expected);
+    assert_eq!(listed[0].extensions, expected);
+    assert_eq!(extensions_of(&cleared), Vec::new());
+}
+
+#[test_case(WORK_PROFILE, StatusCode::NOT_FOUND, NO_SUCH_PROFILE ; "a_missing_profile")]
+#[test_case("project-p1", StatusCode::CONFLICT, OWN_EXTENSIONS ; "a_projects_own_profile")]
+#[test_case("Work", StatusCode::BAD_REQUEST, NAME_INVALID ; "an_invalid_name")]
+fn extensions_go_only_to_a_named_profile_that_exists(name: &str, status: StatusCode, why: &str) {
+    let fixture = Fixture::without_browser();
+    let extension = extension_directory(MARKER_MANIFEST);
+
+    let set = fixture.set_extensions(name, vec![extension.path().to_owned()]);
+
+    assert_eq!((set.status, error_of(&set)), (status, why.to_owned()));
+}
+
+#[test_case(OLD_MANIFEST, "Manifest V2" ; "manifest_v2")]
+#[test_case("{", "is not valid" ; "bad_json")]
+fn an_extension_the_browser_cannot_run_is_refused_before_it_is_kept(manifest: &str, why: &str) {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let extension = extension_directory(manifest);
+
+    let set = fixture.set_extensions(WORK_PROFILE, vec![extension.path().to_owned()]);
+
+    assert_eq!(set.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", set.body);
+    assert!(error_of(&set).contains(why), "{}", set.body);
+    assert!(fixture.profiles()[0].extensions.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_headless_shell_takes_no_extensions() {
+    let fixture = Fixture::browsing(|state, cache| {
+        let shell = cache.join(HEADLESS_SHELL_FILE);
+        fs::write(&shell, b"").unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
+        Browsers::new(state).configured(Some(shell), cache.to_owned(), ALLOW_UNSANDBOXED)
+    });
+    fixture.create_profile(WORK_PROFILE);
+    let extension = extension_directory(MARKER_MANIFEST);
+
+    let set = fixture.set_extensions(WORK_PROFILE, vec![extension.path().to_owned()]);
+
+    assert_eq!(set.status, StatusCode::CONFLICT, "{}", set.body);
+    assert!(error_of(&set).starts_with(HEADLESS_SHELL), "{}", set.body);
+}
+
+#[tokio::test]
+async fn the_configured_extensions_load_in_a_projects_own_profile_and_seed_new_named_ones() {
+    let state = TempDir::new().unwrap();
+    let extension = extension_directory(MARKER_MANIFEST);
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
+        .extending(vec![extension.path().to_owned()]);
+
+    let own = browsers.status(PROJECT_ID).await.unwrap();
+    let created = browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .set_extensions(WORK_PROFILE, Vec::new())
+        .await
+        .unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let named = browsers.status(PROJECT_ID).await.unwrap();
+
+    let configured = [Extension::read(extension.path())];
+    assert_eq!(own.extensions, configured);
+    assert_eq!(created.extensions, configured);
+    assert!(named.extensions.is_empty());
+}
+
+/// A cookies.txt with a cookie for each of [`COOKIE_DOMAIN`] and [`OTHER_COOKIE_DOMAIN`], and
+/// a request to import `domains` from it.
+fn cookie_source(domains: &[&str]) -> (TempDir, CookieImport) {
+    let directory = TempDir::new().unwrap();
+    let from = directory.path().join(COOKIES_TXT);
+    fs::write(&from, COOKIES_FILE).unwrap();
+    let domains = domains.iter().map(|domain| (*domain).to_owned()).collect();
+    (
+        directory,
+        CookieImport {
+            from,
+            domains,
+            declined: Vec::new(),
+        },
+    )
+}
+
+/// What a request asks a hub to read off its own disk.
+#[derive(Clone, Copy)]
+enum AnyFile {
+    FilterList,
+    Extension,
+    Cookies,
+}
+
+#[test_case(AnyFile::FilterList, FILTER_FILES_OUTSIDE_ROOTS ; "a_filter_list_file")]
+#[test_case(AnyFile::Extension, EXTENSIONS_OUTSIDE_ROOTS ; "an_extension")]
+#[test_case(AnyFile::Cookies, COOKIES_OUTSIDE_ROOTS ; "a_cookie_import")]
+fn a_rooted_hub_refuses_what_reads_any_file(asked: AnyFile, reason: &str) {
+    let fixture = Fixture::rooted();
+    assert_eq!(
+        fixture.create_profile(WORK_PROFILE).status,
+        StatusCode::CREATED
+    );
+    let (source, request) = cookie_source(&[COOKIE_DOMAIN]);
+
+    let reply = match asked {
+        AnyFile::FilterList => fixture.set_filter_lists(
+            WORK_PROFILE,
+            vec![FilterList::File(source.path().join(COOKIES_TXT))],
+        ),
+        AnyFile::Extension => {
+            fixture.set_extensions(WORK_PROFILE, vec![PathBuf::from(GOLDEN_EXTENSION)])
+        }
+        AnyFile::Cookies => fixture.device(
+            Method::POST,
+            &self_path(&PROFILE_COOKIES_PREVIEW_PATH.replace(PROFILE_NAME_FIELD, WORK_PROFILE)),
+            Some(json!(request)),
+        ),
+    };
+
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert!(reply.body.contains(reason), "{}", reply.body);
+}
+
+#[test]
+fn a_rooted_hub_still_takes_presets_and_no_extensions() {
+    let fixture = Fixture::rooted();
+    assert_eq!(
+        fixture.create_profile(WORK_PROFILE).status,
+        StatusCode::CREATED
+    );
+
+    let filtered = fixture.set_filter_lists(WORK_PROFILE, vec![FilterList::EasyList]);
+    let unloaded = fixture.set_extensions(WORK_PROFILE, Vec::new());
+
+    assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.body);
+    assert_eq!(unloaded.status, StatusCode::OK, "{}", unloaded.body);
+}
+
+fn report_of(reply: &Reply) -> CookieReport {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(!reply.body.contains(COOKIE_VALUE), "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+fn one_cookie_for(domain: &str) -> Vec<DomainCookies> {
+    vec![DomainCookies {
+        domain: domain.to_owned(),
+        cookies: 1,
+        ..DomainCookies::default()
+    }]
+}
+
+#[test_case(true ; "a_named_profile")]
+#[test_case(false ; "a_projects_profile")]
+fn a_cookie_preview_counts_the_domains_asked_for_without_their_values(named: bool) {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let (_source, request) = cookie_source(&[COOKIE_DOMAIN]);
+    let path = match named {
+        true => PROFILE_COOKIES_PREVIEW_PATH.replace(PROFILE_NAME_FIELD, WORK_PROFILE),
+        false => PROJECT_COOKIES_PREVIEW_PATH.replace(super::PROJECT_PARAMETER, &fixture.id),
+    };
+
+    let reply = fixture.device(Method::POST, &self_path(&path), Some(json!(request)));
+
+    let report = report_of(&reply);
+    assert_eq!(report.format, CookieFormat::Netscape);
+    assert_eq!(report.domains, one_cookie_for(COOKIE_DOMAIN));
+}
+
+#[test_case(WORK_PROFILE, &[], StatusCode::BAD_REQUEST, NO_DOMAINS ; "without_a_domain")]
+#[test_case(QA_PROFILE, &[COOKIE_DOMAIN], StatusCode::NOT_FOUND, NO_SUCH_PROFILE ; "into_a_missing_profile")]
+#[test_case("project-p1", &[COOKIE_DOMAIN], StatusCode::BAD_REQUEST, NAME_RESERVED ; "into_a_projects_profile_by_name")]
+fn a_cookie_preview_is_refused(name: &str, domains: &[&str], status: StatusCode, why: &str) {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let (_source, request) = cookie_source(domains);
+
+    let reply = fixture.device(
+        Method::POST,
+        &self_path(&PROFILE_COOKIES_PREVIEW_PATH.replace(PROFILE_NAME_FIELD, name)),
+        Some(json!(request)),
+    );
+
+    assert_eq!((reply.status, error_of(&reply)), (status, why.to_owned()));
+}
+
+#[test]
+fn a_cookie_source_that_is_not_there_is_named() {
+    let fixture = Fixture::without_browser();
+    let (source, mut request) = cookie_source(&[COOKIE_DOMAIN]);
+    request.from = source.path().join(NO_BROWSER);
+
+    let reply = fixture.device(
+        Method::POST,
+        &self_path(&PROJECT_COOKIES_PREVIEW_PATH.replace(super::PROJECT_PARAMETER, &fixture.id)),
+        Some(json!(request)),
+    );
+
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", reply.body);
+    assert!(error_of(&reply).contains(NO_BROWSER), "{}", reply.body);
+}
+
+#[test]
+fn a_cookie_import_without_a_browser_says_so() {
+    let fixture = Fixture::without_browser();
+    let (_source, request) = cookie_source(&[COOKIE_DOMAIN]);
+
+    let reply = fixture.device(
+        Method::POST,
+        &self_path(&PROJECT_COOKIES_PATH.replace(super::PROJECT_PARAMETER, &fixture.id)),
+        Some(json!(request)),
+    );
+
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.body);
+}
+
+#[test]
+fn a_cookie_import_writes_the_confirmed_domains_into_the_profiles_browser() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    fixture.create_profile(WORK_PROFILE);
+    let (_source, request) = cookie_source(&[OTHER_COOKIE_DOMAIN]);
+
+    let reply = fixture.device(
+        Method::POST,
+        &self_path(&PROFILE_COOKIES_PATH.replace(PROFILE_NAME_FIELD, WORK_PROFILE)),
+        Some(json!(request)),
+    );
+
+    assert_eq!(report_of(&reply).domains, one_cookie_for(OTHER_COOKIE_DOMAIN));
+    assert!(fixture.profiles()[0].running);
+}
+
+#[test]
+fn only_a_profile_that_exists_is_given_or_opened_in() {
+    let fixture = Fixture::without_browser();
+
+    let unknown = fixture.assign_profile(&fixture.id, Some(QA_PROFILE));
+    fixture.create_profile(QA_PROFILE);
+    let nowhere = fixture.assign_profile(OTHER_PROJECT_ID, Some(QA_PROFILE));
+    let opened = fixture.agent(&fixture.call(AgentRequest::Open {
+        url: PAGE.to_owned(),
+        profile: Some(WORK_PROFILE.to_owned()),
+        incognito: false,
+    }));
+
+    assert_eq!(
+        (unknown.status, error_of(&unknown)),
+        (StatusCode::NOT_FOUND, NO_SUCH_PROFILE.to_owned())
+    );
+    assert_eq!(nowhere.status, StatusCode::NOT_FOUND, "{}", nowhere.body);
+    assert_eq!(opened, AgentReply::Error(NO_SUCH_PROFILE.to_owned()));
+}
+
+#[tokio::test]
+async fn projects_that_share_a_named_profile_share_its_browser() {
+    let state = TempDir::new().unwrap();
+    let storage = StateDir::from_path(state.path().to_owned());
+    let executable = env::current_exe().unwrap();
+    let browsers = Browsers::new(&storage).configured(
+        Some(executable),
+        state.path().to_owned(),
+        ALLOW_UNSANDBOXED,
+    );
+    let other_process = Browsers::new(&storage);
+    let before = other_process.profile_for(PROJECT_ID).await.unwrap().name;
+    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    browsers
+        .assign(OTHER_PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+
+    let first = browsers.supervisor(PROJECT_ID).await.unwrap();
+    let second = browsers.supervisor(OTHER_PROJECT_ID).await.unwrap();
+    browsers.assign(OTHER_PROJECT_ID, None).await.unwrap();
+    let own = browsers.supervisor(OTHER_PROJECT_ID).await.unwrap();
+
+    assert!(Arc::ptr_eq(&first, &second), "{SHARED}");
+    assert_eq!(first.profile().name, WORK_PROFILE);
+    assert_eq!(
+        own.profile().name,
+        profile::auto_name(OTHER_PROJECT_ID),
+        "{OWN}"
+    );
+    assert_eq!(before, profile::auto_name(PROJECT_ID));
+    assert_eq!(
+        other_process.profile_for(PROJECT_ID).await.unwrap().name,
+        WORK_PROFILE,
+        "{SEEN_ELSEWHERE}"
+    );
+    assert_eq!(
+        browsers
+            .states()
+            .unwrap()
+            .iter()
+            .map(|state| (state.project.as_str(), state.profile.as_deref()))
+            .collect::<Vec<_>>(),
+        [(PROJECT_ID, Some(WORK_PROFILE)), (OTHER_PROJECT_ID, None)]
+    );
+}
+
+#[test]
+fn a_shared_profile_keeps_each_projects_tabs_to_itself() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let (other, other_id) = fixture.another_project();
+    fixture.create_profile(WORK_PROFILE);
+    for project in [&fixture.id, &other_id] {
+        let assigned = fixture.assign_profile(project, Some(WORK_PROFILE));
+        assert_eq!(assigned.status, StatusCode::OK, "{}", assigned.body);
+    }
+
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(open(PAGE.to_owned()))) else {
+        panic!("the agent could not open a page");
+    };
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    let AgentReply::Ok(own) = fixture.agent(&fixture.call(AgentRequest::Status)) else {
+        panic!("no status for the project that opened the tab");
+    };
+    let AgentReply::Ok(theirs) = fixture.agent(&call_in(other.path(), AgentRequest::Status)) else {
+        panic!("no status for the other project");
+    };
+    let reached = fixture.agent(&call_in(
+        other.path(),
+        AgentRequest::Observe {
+            tab: Some(tab.clone()),
+            marks: false,
+            crops: Vec::new(),
+            run: None,
+        },
+    ));
+
+    assert_eq!(
+        (&own["profile"], &theirs["profile"]),
+        (&json!(WORK_PROFILE), &json!(WORK_PROFILE))
+    );
+    assert_eq!(own["profiles"], json!([WORK_PROFILE]));
+    assert_eq!(
+        own["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|summary| summary["id"].clone())
+            .collect::<Vec<_>>(),
+        [json!(tab)]
+    );
+    assert_eq!(theirs["running"], true, "{SHARED}");
+    assert_eq!(theirs["tabs"], json!([]), "{SCOPED}");
+    assert_eq!(
+        reached,
+        AgentReply::Error(BrowserError::NoTab(tab).to_string()),
+        "{SCOPED}"
+    );
+}
+
+#[test]
+fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    fixture.create_profile(WORK_PROFILE);
+
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
+        url: PAGE.to_owned(),
+        profile: Some(WORK_PROFILE.to_owned()),
+        incognito: false,
+    })) else {
+        panic!("the agent could not open a page in a named profile");
+    };
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    let observed = fixture.agent(&fixture.call(AgentRequest::Observe {
+        tab: Some(tab.clone()),
+        marks: false,
+        crops: Vec::new(),
+        run: None,
+    }));
+    let AgentReply::Ok(listed) = fixture.agent(&fixture.call(AgentRequest::Status)) else {
+        panic!("no status for the project");
+    };
+    let deleted = fixture.delete_profile(WORK_PROFILE);
+    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
+    let taken = fixture.server.block_on(async {
+        let (mut socket, _) = connect_async(fixture.viewer_request_on(
+            &ticket,
+            ViewerKind::Screencast,
+            Some(&tab),
+        ))
+        .await
+        .unwrap();
+        until(&mut socket, |message| matches!(message, ServerMessage::Hello { .. })).await;
+        for message in [
+            ClientMessage::Attach {
+                id: Some(tab.clone()),
+            },
+            ClientMessage::TakeControl,
+        ] {
+            let text = serde_json::to_string(&message).unwrap();
+            socket.send(Message::Text(text.into())).await.unwrap();
+        }
+        until(&mut socket, |message| {
+            matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|summary| summary.id == tab && summary.owner == Owner::User))
+        })
+        .await
+    });
+    let status: BrowserStatus = serde_json::from_str(
+        &fixture
+            .device(Method::GET, &fixture.path("status"), None)
+            .body,
+    )
+    .unwrap();
+
+    assert!(matches!(observed, AgentReply::Ok(_)), "{observed:?}");
+    assert_eq!(listed["profile"], profile::auto_name(&fixture.id));
+    assert_eq!(
+        listed["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|summary| summary["id"].clone())
+            .collect::<Vec<_>>(),
+        [json!(tab)]
+    );
+    assert_eq!(
+        (deleted.status, error_of(&deleted)),
+        (StatusCode::CONFLICT, PROFILE_OPEN.to_owned())
+    );
+    assert!(matches!(taken, ServerMessage::Tabs { .. }));
+    assert_eq!(status.profile, None);
+    assert!(status.running);
+    assert_eq!(
+        status
+            .tabs
+            .iter()
+            .map(|summary| (summary.id.as_str(), summary.owner))
+            .collect::<Vec<_>>(),
+        [(tab.as_str(), Owner::User)]
+    );
+}
+
+#[test]
+fn switching_profile_closes_the_old_tabs_and_ends_the_viewers() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    fixture.create_profile(WORK_PROFILE);
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(open(PAGE.to_owned()))) else {
+        panic!("the agent could not open a page");
+    };
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
+    let origin = fixture.server.origin();
+
+    let mut socket = fixture.server.block_on(async {
+        let (mut socket, _) =
+            connect_async(fixture.viewer_request(&ticket, &origin, ViewerKind::Screencast))
+                .await
+                .unwrap();
+        until(&mut socket, |message| {
+            matches!(message, ServerMessage::Hello { .. })
+        })
+        .await;
+        socket
+    });
+
+    let assigned = fixture.assign_profile(&fixture.id, Some(WORK_PROFILE));
+    let ended = fixture.server.block_on(async {
+        timeout(SOCKET_DEADLINE, async {
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+    });
+
+    assert_eq!(assigned.status, StatusCode::OK, "{}", assigned.body);
+    let status: BrowserStatus = serde_json::from_str(&assigned.body).unwrap();
+    assert_eq!(status.profile.as_deref(), Some(WORK_PROFILE));
+    assert!(
+        status.tabs.iter().all(|summary| summary.id != tab),
+        "{status:?}"
+    );
+    assert!(ended.is_ok(), "{VIEWER_OUTLIVED}");
+}
+
+#[test]
+fn removing_a_project_leaves_the_others_tabs_in_a_shared_profile() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let (other, other_id) = fixture.another_project();
+    fixture.create_profile(WORK_PROFILE);
+    for project in [&fixture.id, &other_id] {
+        let assigned = fixture.assign_profile(project, Some(WORK_PROFILE));
+        assert_eq!(assigned.status, StatusCode::OK, "{}", assigned.body);
+    }
+    let AgentReply::Ok(theirs) = fixture.agent(&call_in(other.path(), open(PAGE.to_owned())))
+    else {
+        panic!("the other project could not open a page");
+    };
+    let AgentReply::Ok(_) = fixture.agent(&fixture.call(open(PAGE.to_owned()))) else {
+        panic!("the agent could not open a page");
+    };
+
+    let removed = fixture.device(
+        Method::DELETE,
+        &self_path(&PROJECT_PATH.replace("{id}", &fixture.id)),
+        None,
+    );
+    let AgentReply::Ok(status) = fixture.agent(&call_in(other.path(), AgentRequest::Status)) else {
+        panic!("no status for the other project");
+    };
+
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert_eq!(status["running"], true);
+    assert_eq!(
+        status["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|summary| summary["id"].clone())
+            .collect::<Vec<_>>(),
+        [theirs["tab"].clone()]
+    );
+    assert_eq!(fixture.profiles()[0].projects, [other_id]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_deleted_while_its_browser_starts_stops_for_good_and_comes_back_empty() {
+    let probe = TempDir::new().unwrap();
+    let found = match discover::discover(&Browsers::places(None, probe.path())) {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!("{SKIPPED}: {error}");
+            return;
+        }
+    };
+    let state = TempDir::new().unwrap();
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned())).configured(
+        Some(found.path),
+        state.path().to_owned(),
+        ALLOW_UNSANDBOXED,
+    );
+    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let old = browsers.supervisor(PROJECT_ID).await.unwrap();
+    let directory = old.profile().dir.clone();
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join(LEFT_BEHIND), LEFT_BEHIND).unwrap();
+    browsers.assign(PROJECT_ID, None).await.unwrap();
+
+    let starting = tokio::spawn({
+        let old = Arc::clone(&old);
+        async move { old.browser().await.map(drop) }
+    });
+    browsers.delete_profile(WORK_PROFILE).await.unwrap();
+    let _ = starting.await.unwrap();
+    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let new = browsers.supervisor(PROJECT_ID).await.unwrap();
+    new.browser().await.unwrap();
+
+    assert!(old.current().is_none());
+    assert!(matches!(old.browser().await, Err(BrowserError::Refused(reason)) if reason == RETIRED));
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert_eq!(new.profile().dir, directory);
+    assert!(!directory.join(LEFT_BEHIND).exists());
+    assert!(
+        fs::read_dir(directory.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().contains(DELETED_SUFFIX))
+    );
+    browsers.stop_all().await;
+}
+
+/// The browser discovery finds on this machine, `None` with the reason printed.
+fn found_browser() -> Option<Found> {
+    let probe = TempDir::new().unwrap();
+    discover::discover(&Browsers::places(None, probe.path()))
+        .inspect_err(|error| eprintln!("{SKIPPED}: {error}"))
+        .ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_process_at_a_time_runs_or_deletes_a_profile() {
+    let Some(found) = found_browser() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let storage = StateDir::from_path(state.path().to_owned());
+    let process = || {
+        Browsers::new(&storage).configured(
+            Some(found.path.clone()),
+            state.path().to_owned(),
+            ALLOW_UNSANDBOXED,
+        )
+    };
+    let (serving, linked) = (process(), process());
+    serving.create_profile(WORK_PROFILE).unwrap();
+    serving
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    serving
+        .supervisor(PROJECT_ID)
+        .await
+        .unwrap()
+        .browser()
+        .await
+        .unwrap();
+
+    let started_elsewhere = linked
+        .supervisor(PROJECT_ID)
+        .await
+        .unwrap()
+        .browser()
+        .await
+        .map(drop);
+    linked.assign(PROJECT_ID, None).await.unwrap();
+    let deleted_elsewhere = linked
+        .delete_profile(WORK_PROFILE)
+        .await
+        .map_err(|error| error.to_string());
+    serving.stop_all().await;
+    let deleted_once_free = linked
+        .delete_profile(WORK_PROFILE)
+        .await
+        .map_err(|error| error.to_string());
+
+    let busy = BrowserError::ProfileBusy(WORK_PROFILE.to_owned());
+    assert_eq!(started_elsewhere, Err(busy.clone()));
+    assert_eq!(deleted_elsewhere, Err(busy.to_string()));
+    assert_eq!(deleted_once_free, Ok(()));
+    assert!(serving.profiles().unwrap().is_empty());
+    serving.stop_all().await;
+    linked.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_another_process_deleted_never_starts_here() {
+    let state = TempDir::new().unwrap();
+    let storage = StateDir::from_path(state.path().to_owned());
+    let process = || {
+        Browsers::new(&storage).configured(
+            Some(env::current_exe().unwrap()),
+            state.path().to_owned(),
+            ALLOW_UNSANDBOXED,
+        )
+    };
+    let (serving, deleting) = (process(), process());
+    serving.create_profile(WORK_PROFILE).unwrap();
+    serving
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let supervisor = serving.supervisor(PROJECT_ID).await.unwrap();
+    deleting.assign(PROJECT_ID, None).await.unwrap();
+
+    deleting.delete_profile(WORK_PROFILE).await.unwrap();
+    let started = supervisor.browser().await.map(drop);
+
+    assert_eq!(
+        started,
+        Err(BrowserError::ProfileGone(WORK_PROFILE.to_owned()))
+    );
+    assert!(!supervisor.profile().dir.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_profile_a_project_uses_leaves_its_browser_running() {
+    let Some(found) = found_browser() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned())).configured(
+        Some(found.path),
+        state.path().to_owned(),
+        ALLOW_UNSANDBOXED,
+    );
+    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let work = browsers.supervisor(PROJECT_ID).await.unwrap();
+    work.browser().await.unwrap();
+
+    let refused = browsers
+        .delete_profile(WORK_PROFILE)
+        .await
+        .map_err(|error| error.to_string());
+
+    assert_eq!(refused, Err(PROFILE_ASSIGNED.to_owned()));
+    assert!(work.current().is_some());
+    browsers.stop_all().await;
+}
+
+#[tokio::test]
+async fn a_viewer_is_admitted_around_a_switch_never_during_it() {
+    let state = TempDir::new().unwrap();
+    let browsers = Arc::new(
+        Browsers::new(&StateDir::from_path(state.path().to_owned())).configured(
+            Some(env::current_exe().unwrap()),
+            state.path().to_owned(),
+            ALLOW_UNSANDBOXED,
+        ),
+    );
+    browsers.create_profile(WORK_PROFILE).unwrap();
+
+    let (before, early) = browsers.admit(PROJECT_ID, None).await.unwrap();
+    let switch = browsers.switch(PROJECT_ID);
+    let switching = switch.write().await;
+    let mut admitting = pin!(browsers.admit(PROJECT_ID, None));
+    let during = poll_once(&mut admitting).await;
+    drop(switching);
+    admitting.await.unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let (after, late) = browsers.admit(PROJECT_ID, None).await.unwrap();
+
+    assert!(during.is_none(), "{ADMITTED_MID_SWITCH}");
+    assert_eq!(before.profile().name, profile::auto_name(PROJECT_ID));
+    assert!(early.retired.is_cancelled(), "{VIEWER_OUTLIVED}");
+    assert_eq!(after.profile().name, WORK_PROFILE);
+    assert!(!late.retired.is_cancelled());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_stops_the_old_browser_unless_another_projects_viewer_holds_it() {
+    let Some(found) = found_browser() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned())).configured(
+        Some(found.path),
+        state.path().to_owned(),
+        ALLOW_UNSANDBOXED,
+    );
+    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let work = browsers.supervisor(PROJECT_ID).await.unwrap();
+    work.browser().await.unwrap();
+    let leaving = work.hold(PROJECT_ID);
+    let other = work.hold(OTHER_PROJECT_ID);
+
+    browsers.assign(PROJECT_ID, None).await.unwrap();
+    let kept = work.current().is_some();
+    drop(other);
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    browsers.assign(PROJECT_ID, None).await.unwrap();
+
+    assert!(kept, "{STOPPED_UNDER_A_VIEWER}");
+    assert!(work.current().is_none());
+    drop(leaving);
+    browsers.stop_all().await;
+}
+
+#[test]
+fn a_viewer_lists_a_tab_its_project_opens_in_another_profile_as_it_opens() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    fixture.create_profile(WORK_PROFILE);
+    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
+    let origin = fixture.server.origin();
+    let mut socket = fixture.server.block_on(async {
+        let (mut socket, _) =
+            connect_async(fixture.viewer_request(&ticket, &origin, ViewerKind::Screencast))
+                .await
+                .unwrap();
+        until(&mut socket, |message| {
+            matches!(message, ServerMessage::Tabs { .. })
+        })
+        .await;
+        socket
+    });
+
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
+        url: PAGE.to_owned(),
+        profile: Some(WORK_PROFILE.to_owned()),
+        incognito: false,
+    })) else {
+        panic!("the agent could not open a page in a named profile");
+    };
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+
+    fixture.server.block_on(until(&mut socket, |message| {
+        matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|summary| summary.id == tab))
+    }));
+}
+
+#[test]
+fn an_assignment_must_name_its_profile() {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    fixture.assign_profile(&fixture.id, Some(WORK_PROFILE));
+
+    let unnamed = fixture.device(
+        Method::PUT,
+        &self_path(&PROJECT_PROFILE_PATH.replace(super::PROJECT_PARAMETER, &fixture.id)),
+        Some(json!({})),
+    );
+    let status: BrowserStatus = serde_json::from_str(
+        &fixture
+            .device(Method::GET, &fixture.path("status"), None)
+            .body,
+    )
+    .unwrap();
+
+    assert_eq!(
+        unnamed.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unnamed.body
+    );
+    assert_eq!(status.profile.as_deref(), Some(WORK_PROFILE));
+}
+
+#[test_case(Method::GET, PROFILES_PATH ; "list_profiles")]
+#[test_case(Method::POST, PROFILES_PATH ; "create_a_profile")]
+#[test_case(Method::DELETE, PROFILE_PATH ; "delete_a_profile")]
+#[test_case(Method::PUT, PROJECT_PROFILE_PATH ; "assign_a_profile")]
+#[test_case(Method::PUT, PROFILE_FILTERS_PATH ; "set_a_profiles_filter_lists")]
+#[test_case(Method::PUT, PROFILE_EXTENSIONS_PATH ; "set_a_profiles_extensions")]
+#[test_case(Method::GET, DOWNLOAD_PATH ; "fetch_a_download")]
+fn the_profile_and_download_routes_need_a_credential(method: Method, route: &str) {
+    let fixture = Fixture::without_browser();
+    let path = route
+        .replace(PROFILE_NAME_FIELD, WORK_PROFILE)
+        .replace(super::PROJECT_PARAMETER, &fixture.id)
+        .replace(GUID_FIELD, BOGUS_TICKET);
+
+    let reply = fixture.server.send(method, &self_path(&path), |request| {
+        request.json(&json!({ "name": WORK_PROFILE, "profile": WORK_PROFILE }))
+    });
+
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert!(fixture.profiles().is_empty());
+}
+
+#[test]
 fn the_agent_and_a_viewer_share_a_real_browser() {
     let Some(fixture) = Fixture::with_real_browser() else {
         return;
     };
 
-    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
-        url: PAGE.to_owned(),
-    })) else {
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(open(PAGE.to_owned()))) else {
         panic!("the agent could not open a page");
     };
     let tab = opened["tab"].as_str().unwrap().to_owned();
@@ -682,9 +1934,7 @@ fn devtools_files_allow_any_origin_and_tickets_do_not() {
     let Some(fixture) = Fixture::with_real_browser() else {
         return;
     };
-    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
-        url: PAGE.to_owned(),
-    })) else {
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(open(PAGE.to_owned()))) else {
         panic!("the agent could not open a page");
     };
     let tab = opened["tab"].as_str().unwrap().to_owned();
@@ -751,9 +2001,7 @@ fn the_dom_frame_and_resources_open_only_for_a_live_viewer() {
     let Some(fixture) = Fixture::with_real_browser() else {
         return;
     };
-    let AgentReply::Ok(opened) =
-        fixture.agent(&fixture.call(AgentRequest::Open { url: serve_site() }))
-    else {
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(open(serve_site()))) else {
         panic!("the agent could not open a page");
     };
     let tab = opened["tab"].as_str().unwrap().to_owned();
@@ -877,9 +2125,7 @@ fn a_dom_viewer_grabs_an_element_of_a_tab_the_agent_drives() {
     let Some(fixture) = Fixture::with_real_browser() else {
         return;
     };
-    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
-        url: GRAB_PAGE.to_owned(),
-    })) else {
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(open(GRAB_PAGE.to_owned()))) else {
         panic!("the agent could not open a page");
     };
     let tab = opened["tab"].as_str().unwrap().to_owned();
@@ -959,9 +2205,8 @@ fn screenshots(fixture: &Fixture, pages: &[(&str, ShotArea)]) -> Vec<ServerMessa
     let opened: Vec<(String, ShotArea)> = pages
         .iter()
         .map(|(url, area)| {
-            let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
-                url: (*url).to_owned(),
-            })) else {
+            let AgentReply::Ok(opened) = fixture.agent(&fixture.call(open((*url).to_owned())))
+            else {
                 panic!("the agent could not open a page");
             };
             (opened["tab"].as_str().unwrap().to_owned(), area.clone())
@@ -1081,6 +2326,15 @@ fn a_screenshot_of_an_agent_tab_carries_the_elements_it_shows() {
     );
 }
 
+fn golden_extension() -> Extension {
+    Extension {
+        path: PathBuf::from(GOLDEN_EXTENSION),
+        name: Some(MARKER_NAME.to_owned()),
+        version: Some(MARKER_VERSION.to_owned()),
+        error: None,
+    }
+}
+
 fn tab_summary() -> TabSummary {
     TabSummary {
         id: "8A1F".to_owned(),
@@ -1089,6 +2343,7 @@ fn tab_summary() -> TabSummary {
         loading: false,
         favicon: Some("data:image/png;base64,iVBORw0KGgo=".to_owned()),
         owner: Owner::User,
+        incognito: false,
         active: true,
         can_back: true,
         can_forward: false,
@@ -1101,6 +2356,26 @@ fn tab_summary() -> TabSummary {
             mode: "selectMultiple".to_owned(),
             backend_node_id: 0,
         }),
+        driving: None,
+        blocked: 3,
+    }
+}
+
+/// A tab a run drives, which waits for the user.
+fn driven_tab_summary() -> TabSummary {
+    TabSummary {
+        id: "8A20".to_owned(),
+        owner: Owner::Agent,
+        active: false,
+        dialog: None,
+        file_chooser: None,
+        driving: Some(Driving {
+            run: "brn_1".to_owned(),
+            goal: "Sign up for the newsletter".to_owned(),
+            paused: true,
+            waiting: Some("the page shows a human check".to_owned()),
+        }),
+        ..tab_summary()
     }
 }
 
@@ -1114,7 +2389,7 @@ fn server_messages() -> Vec<ServerMessage> {
             devtools: true,
         },
         ServerMessage::Tabs {
-            tabs: vec![tab_summary()],
+            tabs: vec![tab_summary(), driven_tab_summary()],
             active: Some(tab()),
         },
         ServerMessage::Viewport {
@@ -1163,6 +2438,7 @@ fn server_messages() -> Vec<ServerMessage> {
                 state: DownloadState::Completed,
                 bytes: Some(2048),
             },
+            project: String::new(),
         },
         ServerMessage::OwnerBlocked { tab: tab() },
         ServerMessage::AgentCursor {
@@ -1170,6 +2446,31 @@ fn server_messages() -> Vec<ServerMessage> {
             x: 120.5,
             y: 64.0,
             action: "click".to_owned(),
+        },
+        ServerMessage::RunStep {
+            tab: tab(),
+            run: "brn_1".to_owned(),
+            op: Some("click".to_owned()),
+            target: Some([12.0, 40.0, 96.0, 32.0]),
+            top: vec![
+                Likely {
+                    label: "click \"Subscribe\"".to_owned(),
+                    probability: 0.82,
+                },
+                Likely {
+                    label: "scroll_down page".to_owned(),
+                    probability: 0.08,
+                },
+            ],
+            status: StepStatus::Acting,
+        },
+        ServerMessage::RunStep {
+            tab: tab(),
+            run: "brn_1".to_owned(),
+            op: None,
+            target: None,
+            top: Vec::new(),
+            status: StepStatus::Waiting,
         },
         ServerMessage::NeedSwitch { id: Some(tab()) },
         ServerMessage::Stats {
@@ -1387,7 +2688,10 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::Forward,
         ClientMessage::Reload,
         ClientMessage::Stop,
-        ClientMessage::NewTab { url: None },
+        ClientMessage::NewTab {
+            url: None,
+            incognito: true,
+        },
         ClientMessage::CloseTab { id: tab() },
         ClientMessage::SwitchTab { id: tab() },
         ClientMessage::Grab { on: true },
@@ -1415,6 +2719,12 @@ fn client_messages() -> Vec<ClientMessage> {
         },
         ClientMessage::TakeControl,
         ClientMessage::Release,
+        ClientMessage::Steer {
+            text: "use the work address".to_owned(),
+        },
+        ClientMessage::Pause,
+        ClientMessage::Resume,
+        ClientMessage::Step,
         ClientMessage::Ping { t: 12.5 },
     ]
     .into_iter()
@@ -1463,6 +2773,14 @@ fn golden_wire_fixtures_match() {
         source: Source::Config,
         flavor: Flavor::Full,
     };
+    let cookie_reports = [CookieFormat::Chrome, CookieFormat::Netscape, CookieFormat::Json].map(|format| CookieReport {
+        format,
+        domains: vec![
+            DomainCookies { domain: COOKIE_DOMAIN.to_owned(), cookies: 12, expired: 2, undecryptable: 3, unsupported: 1, refused: 1 },
+            DomainCookies { domain: OTHER_COOKIE_DOMAIN.to_owned(), ..DomainCookies::default() },
+        ],
+        notes: vec!["Skipped 3 encrypted cookies: the Secret Service gave no key".to_owned()],
+    });
     let value = json!({
         "protocol": STREAM_PROTOCOL_VERSION,
         "frameFormat": FRAME_FORMAT_VERSION,
@@ -1480,6 +2798,13 @@ fn golden_wire_fixtures_match() {
             DomInputError::NotFormControl,
             DomInputError::Blocked,
             DomInputError::Failed,
+        ],
+        "blankSteers": BLANK_STEERS.map(|text| ClientMessage::Steer { text: text.to_owned() }),
+        "runStepStatuses": [
+            StepStatus::Acting,
+            StepStatus::Waiting,
+            StepStatus::Stopped,
+            StepStatus::Done,
         ],
         "domFallbackReasons": [
             DomFallbackReason::TooLarge,
@@ -1503,9 +2828,38 @@ fn golden_wire_fixtures_match() {
             unsandboxed: Some(SandboxBlocker::AppArmor.cause().to_owned()),
             running: true,
             devtools: true,
+            profile: Some(WORK_PROFILE.to_owned()),
+            filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())],
+            extensions: vec![golden_extension(), Extension {
+                path: PathBuf::from(GOLDEN_GONE_EXTENSION),
+                name: None,
+                version: None,
+                error: Some(format!("no extension directory {GOLDEN_GONE_EXTENSION}")),
+            }],
             tabs: vec![tab_summary()],
             install: InstallProgress::Idle,
         },
+        "profiles": [ProfileView {
+            name: WORK_PROFILE.to_owned(),
+            created_ms: 1_795_188_198_000,
+            running: true,
+            projects: vec!["p1".to_owned()],
+            filter_lists: vec![FilterList::EasyPrivacy],
+            extensions: vec![golden_extension()],
+        }],
+        "createProfile": CreateProfile { name: WORK_PROFILE.to_owned() },
+        "setExtensions": SetExtensions { extensions: vec![PathBuf::from(GOLDEN_EXTENSION)] },
+        "setFilterLists": SetFilterLists { filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())] },
+        "cookieImport": CookieImport {
+            from: PathBuf::from("/home/me/.config/google-chrome/Default"),
+            domains: vec![COOKIE_DOMAIN.to_owned()],
+            declined: vec![OTHER_COOKIE_DOMAIN.to_owned()],
+        },
+        "cookieReports": cookie_reports,
+        "assignProfile": [
+            AssignProfile { profile: Some(WORK_PROFILE.to_owned()) },
+            AssignProfile { profile: None },
+        ],
         "installRequest": InstallRequest { flavor: Flavor::Full, consent: true },
         "install": [
             InstallProgress::Idle,
@@ -1550,10 +2904,10 @@ mod slow_launch {
     use std::thread;
     use std::time::Duration;
 
-    use caudra_browser::agent::{AgentReply, AgentRequest};
+    use caudra_browser::agent::AgentReply;
     use tempfile::TempDir;
 
-    use super::{ALLOW_UNSANDBOXED, Browsers, Fixture, PAGE};
+    use super::{ALLOW_UNSANDBOXED, Browsers, Fixture, PAGE, open};
     use crate::test_server::UNFINISHED_BODY;
     use crate::{Limits, SERVE_LIMITS};
 
@@ -1644,9 +2998,7 @@ mod slow_launch {
             },
         );
         let started = browser.on_start();
-        let call = fixture.call(AgentRequest::Open {
-            url: PAGE.to_owned(),
-        });
+        let call = fixture.call(open(PAGE.to_owned()));
 
         let reply = thread::scope(|scope| {
             let agent = scope.spawn(|| fixture.agent(&call));

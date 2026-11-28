@@ -2,7 +2,7 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { BrowserStatus, ServerMessage, Tab } from "@/browser/schema"
+import { FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, type BrowserStatus, type ClientMessage, type ServerMessage, type Tab } from "@/browser/schema"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, StoreContext } from "@/store"
 import type { ViewerEvents } from "./client"
@@ -16,11 +16,14 @@ const NOTHING = () => undefined
 const SETTLING_TELLS = 2
 
 let tell = (_message: ServerMessage) => undefined as void
+const sent: ClientMessage[] = []
+const connectedTo: (string | undefined)[] = []
 const client = {
   status: async () => STATUS,
-  connect: async (_kind: string, events: ViewerEvents) => {
+  connect: async (_kind: string, events: ViewerEvents, tab?: string) => {
+    connectedTo.push(tab)
     tell = events.message
-    return { send: NOTHING, close: NOTHING }
+    return { send: (message: ClientMessage) => void sent.push(message), close: NOTHING }
   },
 }
 void mock.module("#web/browser/discovery", () => ({ ...discovery, browserFor: () => client, holdDiscovery: () => NOTHING }))
@@ -36,10 +39,12 @@ const mounted: Root[] = []
 
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
+  sent.length = 0
+  connectedTo.length = 0
 })
 
-/** Mounts a page of the browser, and counts how often it draws. */
-async function mountPage() {
+/** Mounts a page of the browser, or the one it opens while `page` is null, and counts how often it draws. */
+async function mountPage(page: string | null = TAB.id, incognito = false) {
   const store = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -49,21 +54,35 @@ async function mountPage() {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const page = { shown: null as BrowserSession | null, renders: 0, lines: 0 }
+  const shown = { shown: null as BrowserSession | null, renders: 0, lines: 0 }
   function Lines({ feed }: { feed: BrowserSession["feed"] }) {
-    page.lines = useConsoleLines(feed, TAB.id).length
+    shown.lines = useConsoleLines(feed, TAB.id).length
     return null
   }
   function Page() {
-    page.renders++
-    page.shown = useBrowserPage(PROJECT, SELF_NODE, TAB.id, NOTHING, NOTHING, NOTHING)
-    return <Lines feed={page.shown.feed} />
+    shown.renders++
+    shown.shown = useBrowserPage(PROJECT, SELF_NODE, page, incognito, NOTHING, NOTHING, NOTHING)
+    return <Lines feed={shown.shown.feed} />
   }
   const root = createRoot(document.createElement("div"))
   mounted.push(root)
   await act(async () => root.render(<StoreContext.Provider value={store}><Page /></StoreContext.Provider>))
-  return page
+  return shown
 }
+
+test.each([false, true])("a new page asks for a tab, incognito %p", async (incognito) => {
+  await mountPage(null, incognito)
+
+  await act(async () => tell({ type: "hello", protocol: STREAM_PROTOCOL_VERSION, frameFormat: FRAME_FORMAT_VERSION, kind: "dom", devtools: false }))
+
+  expect(sent).toContainEqual({ type: "newTab", incognito })
+})
+
+test.each([[TAB.id, TAB.id], [null, undefined]])("a page connects to the browser that holds it, page %p", async (page, tab) => {
+  await mountPage(page)
+
+  expect(connectedTo).toEqual([tab])
+})
 
 const tellTabs = () => act(async () => tell({ type: "tabs", tabs: [structuredClone(TAB)], active: TAB.id }))
 
@@ -102,5 +121,39 @@ test("console messages, the agent's cursor and the page's selection reach their 
   })
 
   expect(page.lines).toBe(1)
+  expect(page.renders).toBe(before)
+})
+
+const NAVIGATE: ClientMessage = { type: "navigate", url: "https://example.org/" }
+const DRIVING = { run: "brn_1", goal: "Sign up", paused: false, waiting: null }
+
+test.each([
+  ["sends input to an agent tab a run drives", DRIVING, [NAVIGATE]],
+  ["holds input back from an agent tab no run drives", null, []],
+])("%s", async (_name, driving, expected) => {
+  const page = await mountPage()
+  await act(async () => {
+    tell({ type: "hello", protocol: STREAM_PROTOCOL_VERSION, frameFormat: FRAME_FORMAT_VERSION, kind: "dom", devtools: false })
+    tell({ type: "tabs", tabs: [{ ...TAB, owner: "agent", driving }], active: TAB.id })
+  })
+  sent.length = 0
+
+  act(() => page.shown!.send(NAVIGATE))
+
+  expect(sent).toEqual(expected)
+})
+
+test("a run's steps and the page size reach the feed without drawing the page", async () => {
+  const page = await mountPage()
+  for (let told = 0; told < SETTLING_TELLS; told++) await tellTabs()
+  const before = page.renders
+  const step: ServerMessage = { type: "runStep", tab: TAB.id, run: "brn_1", op: "click", target: [1, 2, 3, 4], top: [], status: "acting" }
+
+  await act(async () => {
+    tell(step)
+    tell({ type: "viewport", width: 800, height: 600, dpr: 1, mobile: false })
+  })
+
+  expect(page.shown!.feed.getState()).toMatchObject({ step, viewport: { width: 800, height: 600 } })
   expect(page.renders).toBe(before)
 })

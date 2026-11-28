@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 2
+export const STREAM_PROTOCOL_VERSION = 6
 export const FRAME_FORMAT_VERSION = 1
 
 /** The canvas, video and frame nodes one DOM viewer paints from captures: `MAX_REGIONS` in `caudra-browser/src/dom/mod.rs`. */
@@ -21,12 +21,22 @@ export const tabSchema = z.strictObject({
   loading: z.boolean(),
   favicon: z.string().nullable(),
   owner: ownerSchema,
+  incognito: z.boolean(),
   active: z.boolean(),
   canBack: z.boolean(),
   canForward: z.boolean(),
   dialog: z.strictObject({ kind: z.string(), message: z.string(), defaultPrompt: z.string() }).nullable(),
   fileChooser: z.strictObject({ mode: z.string() }).nullable(),
+  /** The run that drives the tab: `Driving` in `caudra-browser/src/codrive.rs`. */
+  driving: z.strictObject({
+    run: z.string(), goal: z.string(), paused: z.boolean(), waiting: z.string().nullable(),
+  }).nullable(),
+  /** Requests the profile's filter lists stopped since the tab's page loaded. */
+  blocked: natural,
 })
+
+export const runStepStatusSchema = z.enum(["acting", "waiting", "stopped", "done"])
+const rectSchema = z.tuple([z.number(), z.number(), z.number(), z.number()])
 
 const consoleEntrySchema = z.strictObject({ level: z.string(), text: z.string(), url: z.string().nullable(), ts: z.number() })
 const pickerSchema = z.strictObject({
@@ -105,6 +115,10 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("download"), download: downloadSchema }),
   z.strictObject({ type: z.literal("ownerBlocked"), tab: z.string() }),
   z.strictObject({ type: z.literal("agentCursor"), tab: z.string(), x: z.number(), y: z.number(), action: z.string() }),
+  z.strictObject({
+    type: z.literal("runStep"), tab: z.string(), run: z.string(), op: z.string().nullable(), target: rectSchema.nullable(),
+    top: z.array(z.strictObject({ label: z.string(), probability: z.number() })), status: runStepStatusSchema,
+  }),
   z.strictObject({ type: z.literal("needSwitch"), id: z.string().nullable() }),
   z.strictObject({
     type: z.literal("stats"), produced: natural, sent: natural, acked: natural, bytes: natural,
@@ -145,7 +159,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("forward") }),
   z.strictObject({ type: z.literal("reload") }),
   z.strictObject({ type: z.literal("stop") }),
-  z.strictObject({ type: z.literal("newTab"), url: z.string().nullable().optional() }),
+  z.strictObject({ type: z.literal("newTab"), url: z.string().nullable().optional(), incognito: z.boolean().optional() }),
   z.strictObject({ type: z.literal("closeTab"), id: z.string() }),
   z.strictObject({ type: z.literal("switchTab"), id: z.string() }),
   z.strictObject({ type: z.literal("grab"), on: z.boolean() }),
@@ -155,6 +169,10 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("files"), files: z.array(z.strictObject({ name: z.string(), data: z.string() })) }),
   z.strictObject({ type: z.literal("takeControl") }),
   z.strictObject({ type: z.literal("release") }),
+  z.strictObject({ type: z.literal("steer"), text: z.string().refine((text) => text.trim().length > 0) }),
+  z.strictObject({ type: z.literal("pause") }),
+  z.strictObject({ type: z.literal("resume") }),
+  z.strictObject({ type: z.literal("step") }),
   z.strictObject({ type: z.literal("ping"), t: z.number() }),
   z.strictObject({ type: z.literal("domInput"), seq: natural, input: domInputSchema }),
   z.strictObject({ type: z.literal("domRegions"), nodes: z.array(natural).max(MAX_DOM_REGIONS) }),
@@ -182,6 +200,13 @@ export const installProgressSchema = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("failed"), error: z.string() }),
 ])
 
+/** An unpacked extension of a profile: `Extension` in `caudra-browser/src/extensions.rs`. `error` says
+ * why it no longer loads, its name and version then unknown. */
+export const extensionSchema = z.strictObject({
+  path: z.string(), name: z.string().nullable(), version: z.string().nullable(), error: z.string().nullable(),
+})
+export type BrowserExtension = z.infer<typeof extensionSchema>
+
 export const statusSchema = z.strictObject({
   executable: z.strictObject({
     path: z.string(),
@@ -193,9 +218,41 @@ export const statusSchema = z.strictObject({
   unsandboxed: z.string().nullable(),
   running: z.boolean(),
   devtools: z.boolean(),
+  /** The named profile the project uses, `null` while it uses its own. */
+  profile: z.string().nullable(),
+  filterLists: z.array(z.string()),
+  extensions: z.array(extensionSchema),
   tabs: z.array(tabSchema),
   install: installProgressSchema,
 })
+
+/** A named profile: `ProfileView` in `caudra-browser/src/wire.rs`. */
+export const profileSchema = z.strictObject({
+  name: z.string(), createdMs: natural, running: z.boolean(), projects: z.array(z.string()),
+  filterLists: z.array(z.string()),
+  extensions: z.array(extensionSchema),
+})
+export const profilesSchema = z.array(profileSchema)
+export const createProfileSchema = z.strictObject({ name: z.string().min(1) })
+/** Each list is `easylist`, `easyprivacy`, an http(s) URL, or an absolute path on the server. */
+export const setFilterListsSchema = z.strictObject({ filterLists: z.array(z.string().min(1)) })
+/** Each is the absolute path of a directory on the server that holds a Manifest V3 `manifest.json`. */
+export const setExtensionsSchema = z.strictObject({ extensions: z.array(z.string().min(1)) })
+export const assignProfileSchema = z.strictObject({ profile: z.string().nullable() })
+/** A cookie import's preview or import: `CookieImport` in `caudra-browser/src/wire.rs`. `from` is a
+ * Chrome-family profile directory, a cookies.txt or a JSON export on the server. */
+export const cookieImportSchema = z.strictObject({
+  from: z.string().min(1), domains: z.array(z.string().min(1)), declined: z.array(z.string().min(1)),
+})
+/** One domain's cookie counts, never a value: `DomainCookies`. */
+export const domainCookiesSchema = z.strictObject({
+  domain: z.string(), cookies: natural, expired: natural, undecryptable: natural, unsupported: natural, refused: natural,
+})
+export type DomainCookies = z.infer<typeof domainCookiesSchema>
+export const cookieReportSchema = z.strictObject({
+  format: z.enum(["chrome", "netscape", "json"]), domains: z.array(domainCookiesSchema), notes: z.array(z.string()),
+})
+export type CookieReport = z.infer<typeof cookieReportSchema>
 
 export const portSchema = z.strictObject({
   port: natural, url: z.string(), status: natural, html: z.boolean(), title: z.string().nullable(),
@@ -219,6 +276,7 @@ export type ClientMessage = z.input<typeof clientMessageSchema>
 export type FrameHeader = z.infer<typeof frameHeaderSchema>
 export type BrowserStatus = z.infer<typeof statusSchema>
 export type InstallProgress = z.infer<typeof installProgressSchema>
+export type BrowserProfile = z.infer<typeof profileSchema>
 export type ListeningPort = z.infer<typeof portSchema>
 export type DevtoolsTicket = z.infer<typeof devtoolsTicketReplySchema>
 export type DomTarget = z.infer<typeof domTargetSchema>
@@ -228,3 +286,5 @@ export type DomFallbackReason = z.infer<typeof domFallbackReasonSchema>
 export type RegionHeader = z.infer<typeof regionHeaderSchema>
 export type ShotArea = z.infer<typeof shotAreaSchema>
 export type ScreenshotMessage = Extract<ServerMessage, { type: "screenshot" }>
+export type RunStepMessage = Extract<ServerMessage, { type: "runStep" }>
+export type Driving = NonNullable<Tab["driving"]>

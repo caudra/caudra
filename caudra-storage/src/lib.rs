@@ -15,6 +15,7 @@ pub mod autopilot;
 pub mod background;
 pub mod backups;
 pub mod board;
+pub mod browser_profiles;
 #[path = "sessions/cache_warming.rs"]
 pub mod cache_warming;
 pub mod chains;

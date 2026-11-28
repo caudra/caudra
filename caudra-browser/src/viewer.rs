@@ -10,12 +10,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 
 use crate::BrowserError;
 use crate::cdp::Event;
+use crate::codrive::CoDrive;
 use crate::origin;
 use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
@@ -61,6 +63,45 @@ pub(crate) const TOUCH_EVENT: &str = "Input.dispatchTouchEvent";
 pub(crate) const IME_EVENT: &str = "Input.imeSetComposition";
 pub(crate) const INSERT_TEXT: &str = "Input.insertText";
 const NOT_FOR_SCREENCAST: &str = "the screencast viewer takes no DOM view messages";
+pub const SWITCHED_PROFILE: &str =
+    "The project switched to another browser profile. Reconnect to open tabs there";
+
+/// One project as its viewers see it, across every browser its tabs are in.
+#[derive(Clone)]
+pub struct ProjectView {
+    pub project: String,
+    /// Cancelled once the project switches profile: its viewers end and open no more tabs.
+    pub retired: CancellationToken,
+    /// The project's tabs in every browser, as one [`ServerMessage::Tabs`].
+    pub tabs: Arc<dyn Fn() -> ServerMessage + Send + Sync>,
+    /// The running browser that holds one of the project's tabs, by its id.
+    pub holding: Arc<Holding>,
+    /// Moves whenever the tabs of any browser change, which may be the project's in a browser
+    /// other than the viewer's own.
+    pub tabs_changed: watch::Receiver<u64>,
+}
+
+impl ProjectView {
+    /// Sends the project's tabs, unless they are what `last` says was sent before.
+    pub(crate) fn send_tabs(&self, out: &mpsc::UnboundedSender<Outgoing>, last: &mut String) {
+        let Ok(text) = serde_json::to_string(&(self.tabs)()) else {
+            return;
+        };
+        if *last != text {
+            let _ = out.send(Outgoing::Text(text.clone()));
+            *last = text;
+        }
+    }
+}
+
+/// Returns once `changed` moves, and never once its sender is gone.
+pub(crate) async fn tabs_changed(changed: &mut watch::Receiver<u64>) {
+    if changed.changed().await.is_err() {
+        future::pending::<()>().await;
+    }
+}
+
+pub type Holding = dyn Fn(&str) -> Option<Arc<Browser>> + Send + Sync;
 
 /// What the viewer hands its socket: text JSON, or one binary frame.
 #[derive(Debug, PartialEq)]
@@ -174,10 +215,14 @@ impl Viewport {
 struct Viewer {
     supervisor: Arc<Supervisor>,
     browser: Arc<Browser>,
+    /// The project whose tabs the viewer shows.
+    view: ProjectView,
     session: Option<ViewerSession>,
     /// A JavaScript dialog held the tab while the viewer prepared it, so the viewer attaches again
     /// once the dialog closes.
     held: bool,
+    /// The client asked for a tab another browser holds.
+    moved: bool,
     viewport: Viewport,
     level: usize,
     good_ticks: u32,
@@ -193,16 +238,23 @@ struct Viewer {
     shooting: Option<JoinHandle<ServerMessage>>,
     stats: Stats,
     out: mpsc::UnboundedSender<Outgoing>,
+    /// The tab list sent last, as sent.
+    last_tabs: String,
 }
 
-/// Serves one screencast viewer until `incoming` ends: the socket closed.
+/// Serves one screencast viewer of `view`'s tabs in `supervisor`'s browser until `incoming` ends,
+/// the socket closed, or the project retires the view.
 pub async fn run(
     supervisor: Arc<Supervisor>,
+    view: ProjectView,
     mut incoming: mpsc::Receiver<ClientMessage>,
     out: mpsc::UnboundedSender<Outgoing>,
 ) {
-    let _hold: Hold = supervisor.hold();
+    let _hold: Hold = supervisor.hold(&view.project);
     let mut events = supervisor.subscribe();
+    if view.retired.is_cancelled() {
+        return;
+    }
     let browser = match supervisor.browser().await {
         Ok(browser) => browser,
         Err(error) => {
@@ -215,11 +267,15 @@ pub async fn run(
             return;
         }
     };
+    let retired = view.retired.clone();
+    let mut changed = view.tabs_changed.clone();
     let mut viewer = Viewer {
         supervisor,
         browser,
+        view,
         session: None,
         held: false,
+        moved: false,
         viewport: Viewport::default(),
         level: 0,
         good_ticks: 0,
@@ -233,6 +289,7 @@ pub async fn run(
         shooting: None,
         stats: Stats::default(),
         out,
+        last_tabs: String::new(),
     };
     viewer.send(&ServerMessage::Hello {
         protocol: STREAM_PROTOCOL_VERSION,
@@ -240,13 +297,20 @@ pub async fn run(
         kind: ViewerKind::Screencast,
         devtools: viewer.browser.devtools(),
     });
-    viewer.send(&viewer.browser.tabs_message());
+    viewer.send_tabs();
     let mut stats = time::interval(STATS_INTERVAL);
     let mut settle = time::interval(SETTLE_CHECK);
     loop {
         tokio::select! {
+            () = retired.cancelled() => break,
+            () = tabs_changed(&mut changed) => viewer.send_tabs(),
             message = incoming.recv() => match message {
-                Some(message) => viewer.handle(message).await,
+                Some(message) => {
+                    viewer.handle(message).await;
+                    if viewer.moved {
+                        break;
+                    }
+                }
                 None => break,
             },
             event = next_event(&mut viewer.session) => match event {
@@ -255,7 +319,7 @@ pub async fn run(
             },
             event = events.recv() => match event {
                 Ok(event) => viewer.on_event(&event).await,
-                Err(broadcast::error::RecvError::Lagged(_)) => viewer.send(&viewer.browser.tabs_message()),
+                Err(broadcast::error::RecvError::Lagged(_)) => viewer.send_tabs(),
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = stats.tick() => viewer.on_stats().await,
@@ -310,21 +374,71 @@ pub(crate) fn claim(
     }
 }
 
-/// Whether a viewer showing `shown` passes `event` on: news of another tab stays back.
-pub(crate) fn concerns(shown: Option<&str>, event: &ServerMessage) -> bool {
+/// Whether a viewer of project `project` showing `shown` passes `event` on: news of another tab
+/// or project stays back, and the tab list goes as the viewer's own project's.
+pub(crate) fn concerns(project: &str, shown: Option<&str>, event: &ServerMessage) -> bool {
     match event {
+        ServerMessage::Tabs { .. } => false,
+        ServerMessage::Download {
+            project: started, ..
+        } => started == project,
         ServerMessage::Console { tab, .. }
         | ServerMessage::Picker { tab, .. }
         | ServerMessage::Selection { tab, .. }
-        | ServerMessage::OwnerBlocked { tab } => shown == Some(tab.as_str()),
+        | ServerMessage::OwnerBlocked { tab }
+        | ServerMessage::AgentCursor { tab, .. }
+        | ServerMessage::RunStep { tab, .. } => shown == Some(tab.as_str()),
         _ => true,
     }
 }
 
-/// Handles what every viewer kind does alike: a message about `session`'s tab rather than how
-/// the viewer shows it. Any other message comes back.
+/// Opens `url` in a new tab of `view`'s project the user owns, unless the project switched
+/// profile, before or while the tab opened.
+pub(crate) async fn open_tab(
+    browser: &Arc<Browser>,
+    view: &ProjectView,
+    url: Option<&str>,
+    incognito: bool,
+) -> Result<String, BrowserError> {
+    let switched = || BrowserError::Refused(SWITCHED_PROFILE.to_owned());
+    if view.retired.is_cancelled() {
+        return Err(switched());
+    }
+    let id = browser
+        .open(url.unwrap_or(BLANK), Owner::User, &view.project, incognito)
+        .await?;
+    if view.retired.is_cancelled() {
+        browser.close_tab(&id).await?;
+        return Err(switched());
+    }
+    Ok(id)
+}
+
+/// Whether `requested` is one of `view`'s project's tabs in a browser other than `browser`. The
+/// viewer then ends, so its client connects again to the browser that holds it.
+pub(crate) fn elsewhere(browser: &Browser, view: &ProjectView, requested: Option<&str>) -> bool {
+    requested.is_some_and(|id| !browser.belongs(id, &view.project) && (view.holding)(id).is_some())
+}
+
+/// The tab a viewer of project `project` shows: `requested` when it is one of the project's, else
+/// the project's active tab.
+pub(crate) fn shown_tab(
+    browser: &Browser,
+    project: &str,
+    requested: Option<String>,
+) -> Result<Option<String>, BrowserError> {
+    match requested {
+        Some(id) if browser.belongs(&id, project) => Ok(Some(id)),
+        Some(id) => Err(BrowserError::NoTab(id)),
+        None => Ok(browser.active(project)),
+    }
+}
+
+/// Handles what every viewer kind of `view`'s project does alike: a message about `session`'s
+/// tab rather than how the viewer shows it. Any other message comes back.
 pub(crate) async fn control(
     browser: &Browser,
+    view: &ProjectView,
     session: Option<&ViewerSession>,
     out: &mpsc::UnboundedSender<Outgoing>,
     message: ClientMessage,
@@ -332,7 +446,10 @@ pub(crate) async fn control(
     let claimed = || claim(browser, session, out);
     match message {
         ClientMessage::Ping { t } => send(out, &ServerMessage::Pong { t }),
-        ClientMessage::CloseTab { id } => browser.close_tab(&id).await?,
+        ClientMessage::CloseTab { id } => match (view.holding)(&id) {
+            Some(holding) => holding.close_tab(&id).await?,
+            None => return Err(BrowserError::NoTab(id)),
+        },
         ClientMessage::TakeControl => {
             if let Some(session) = session {
                 browser.take_control(session.tab());
@@ -343,6 +460,10 @@ pub(crate) async fn control(
                 browser.release(session.tab());
             }
         }
+        ClientMessage::Steer { text } => steer(browser, session, |codrive| codrive.steer(&text))?,
+        ClientMessage::Pause => steer(browser, session, CoDrive::pause)?,
+        ClientMessage::Resume => steer(browser, session, CoDrive::resume)?,
+        ClientMessage::Step => steer(browser, session, CoDrive::step)?,
         ClientMessage::InsertText { text } | ClientMessage::Paste { text } => {
             if claimed().is_some()
                 && let Some(session) = session
@@ -390,6 +511,20 @@ pub(crate) async fn control(
     Ok(None)
 }
 
+/// Changes how the run that drives `session`'s tab goes on, as the user asked.
+fn steer(
+    browser: &Browser,
+    session: Option<&ViewerSession>,
+    change: impl FnOnce(&mut CoDrive) -> Result<(), &'static str>,
+) -> Result<(), BrowserError> {
+    let Some(session) = session else {
+        return Ok(());
+    };
+    browser
+        .co_drive(session.tab(), change)?
+        .map_err(|refusal| BrowserError::Refused(refusal.to_owned()))
+}
+
 /// `text` cut to the most a viewer may insert at once.
 pub(crate) fn clipped(text: &str) -> String {
     text.chars().take(MAX_INSERT_CHARS).collect()
@@ -423,6 +558,10 @@ pub(crate) fn now_seconds() -> f64 {
 impl Viewer {
     fn send(&self, message: &ServerMessage) {
         send(&self.out, message);
+    }
+
+    fn send_tabs(&mut self) {
+        self.view.send_tabs(&self.out, &mut self.last_tabs);
     }
 
     fn tab(&self) -> Option<&str> {
@@ -636,11 +775,14 @@ impl Viewer {
                 }
                 return;
             }
-            ServerMessage::Tabs { active, .. } => {
+            ServerMessage::Tabs { .. } => {
+                self.send_tabs();
                 if let Some(shown) = self.tab().map(str::to_owned) {
                     if !self.browser.has_tab(&shown) {
                         self.session = None;
-                        self.send(&ServerMessage::NeedSwitch { id: active.clone() });
+                        self.send(&ServerMessage::NeedSwitch {
+                            id: self.browser.active(&self.view.project),
+                        });
                     } else if self.held && !self.browser.dialog_open(&shown) {
                         self.attach(Some(shown)).await;
                     }
@@ -648,7 +790,7 @@ impl Viewer {
             }
             _ => {}
         }
-        if concerns(self.tab(), event) {
+        if concerns(&self.view.project, self.tab(), event) {
             self.send(event);
         }
     }
@@ -656,8 +798,18 @@ impl Viewer {
     async fn attach(&mut self, requested: Option<String>) {
         self.session = None;
         self.held = false;
-        let Some(tab) = requested.or_else(|| self.browser.active()) else {
+        if elsewhere(&self.browser, &self.view, requested.as_deref()) {
+            self.moved = true;
             return;
+        }
+        let tab = match shown_tab(&self.browser, &self.view.project, requested) {
+            Ok(Some(tab)) => tab,
+            Ok(None) => return,
+            Err(error) => {
+                return self.send(&ServerMessage::Error {
+                    message: error.to_string(),
+                });
+            }
         };
         match self.browser.attach(&tab).await {
             Ok(session) => {
@@ -735,8 +887,14 @@ impl Viewer {
     }
 
     async fn dispatch(&mut self, message: ClientMessage) -> Result<(), BrowserError> {
-        let Some(message) =
-            control(&self.browser, self.session.as_ref(), &self.out, message).await?
+        let Some(message) = control(
+            &self.browser,
+            &self.view,
+            self.session.as_ref(),
+            &self.out,
+            message,
+        )
+        .await?
         else {
             return Ok(());
         };
@@ -756,11 +914,8 @@ impl Viewer {
                 }
                 self.start_screencast().await;
             }
-            ClientMessage::NewTab { url } => {
-                let id = self
-                    .browser
-                    .open(url.as_deref().unwrap_or(BLANK), Owner::User)
-                    .await?;
+            ClientMessage::NewTab { url, incognito } => {
+                let id = open_tab(&self.browser, &self.view, url.as_deref(), incognito).await?;
                 self.attach(Some(id)).await;
             }
             ClientMessage::Mouse {
@@ -898,7 +1053,59 @@ pub(crate) fn grab_error(error: String) -> ServerMessage {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use test_case::test_case;
+
+    use super::{LADDER, concerns};
+    use crate::codrive::StepStatus;
+    use crate::wire::{Download, DownloadState, ServerMessage};
+
+    const PROJECT: &str = "p1";
+    const OTHER_PROJECT: &str = "p2";
+    const SHOWN: &str = "t1";
+    const OTHER_TAB: &str = "t2";
+
+    fn download(project: &str) -> ServerMessage {
+        ServerMessage::Download {
+            download: Download {
+                guid: "d1".to_owned(),
+                url: String::new(),
+                name: String::new(),
+                state: DownloadState::InProgress,
+                bytes: None,
+            },
+            project: project.to_owned(),
+        }
+    }
+
+    fn cursor(tab: &str) -> ServerMessage {
+        ServerMessage::AgentCursor {
+            tab: tab.to_owned(),
+            x: 0.0,
+            y: 0.0,
+            action: String::new(),
+        }
+    }
+
+    fn run_step(tab: &str) -> ServerMessage {
+        ServerMessage::RunStep {
+            tab: tab.to_owned(),
+            run: "brn_1".to_owned(),
+            op: None,
+            target: None,
+            top: Vec::new(),
+            status: StepStatus::Acting,
+        }
+    }
+
+    #[test_case(download(PROJECT), true ; "its_own_projects_download")]
+    #[test_case(run_step(SHOWN), true ; "a_run_step_on_the_shown_tab")]
+    #[test_case(run_step(OTHER_TAB), false ; "a_run_step_on_another_tab")]
+    #[test_case(download(OTHER_PROJECT), false ; "another_projects_download")]
+    #[test_case(cursor(SHOWN), true ; "the_agent_cursor_on_the_shown_tab")]
+    #[test_case(cursor(OTHER_TAB), false ; "the_agent_cursor_on_another_tab")]
+    fn a_viewer_hears_only_of_its_own_project_and_tab(event: ServerMessage, heard: bool) {
+        assert_eq!(concerns(PROJECT, Some(SHOWN), &event), heard);
+    }
 
     #[test]
     fn the_ladder_only_lowers_quality_and_scale() {

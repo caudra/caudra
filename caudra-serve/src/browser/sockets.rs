@@ -6,14 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Extension;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::response::{IntoResponse, Response};
-use caudra_browser::viewer::{self, Outgoing};
+use caudra_browser::viewer::{self, Outgoing, ProjectView};
 use caudra_browser::wire::{ClientMessage, ServerMessage, ViewerKind};
 use caudra_browser::{Browser, Supervisor, devtools, dom};
 use caudra_config::LinkService;
 use futures_util::StreamExt;
 use http::StatusCode;
+use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
@@ -50,6 +51,12 @@ pub(crate) const OUTSIDE_ROOTS: &str =
 
 type Socket = WebSocketStream<Opened>;
 
+/// The tab a viewer opens on, whose browser serves it rather than the project's own.
+#[derive(Deserialize)]
+pub(super) struct ViewerQuery {
+    tab: Option<String>,
+}
+
 fn config(max_message: usize) -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(max_message))
@@ -64,6 +71,7 @@ pub(crate) fn relay_config() -> WebSocketConfig {
 pub(super) async fn viewer(
     State(state): State<Arc<NodeState>>,
     Path((project, kind)): Path<(String, ViewerKind)>,
+    Query(query): Query<ViewerQuery>,
     Extension(holder): Extension<Principal>,
     mut request: Request,
 ) -> Response {
@@ -71,9 +79,14 @@ pub(super) async fn viewer(
         Ok(accepted) => accepted,
         Err(refusal) => return *refusal,
     };
-    let supervisor = match state.projects.browsers().supervisor(&project) {
-        Ok(supervisor) => supervisor,
-        Err(error) => return ApiError::new(StatusCode::CONFLICT, error).into_response(),
+    let (supervisor, view) = match state
+        .projects
+        .browsers()
+        .admit(&project, query.tab.as_deref())
+        .await
+    {
+        Ok(admitted) => admitted,
+        Err(error) => return ApiError::from(error).into_response(),
     };
     let Some(slot) = state.sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
@@ -107,7 +120,7 @@ pub(super) async fn viewer(
             tokio::select! {
                 _ = closed.cancelled() => (),
                 _ = state.stop.cancelled() => (),
-                _ = watch(socket, supervisor, kind, resources(&state.frame_prefix, &project), state.projects.roots().cloned(), policy) => (),
+                _ = watch(socket, supervisor, view, kind, resources(&state.frame_prefix, &project), state.projects.roots().cloned(), policy) => (),
             }
         }
         drop(slot);
@@ -115,13 +128,14 @@ pub(super) async fn viewer(
     accepted.response
 }
 
-/// Serves one viewer of `kind` until either side ends. A new kind is one more arm here and a
-/// module beside `caudra_browser::viewer` that takes the same channels. A DOM viewer's copy loads
-/// its resources under `resources`. Under `roots`, a page the viewer asks for that they do not
-/// hold is refused.
+/// Serves one viewer of `kind` on project `project`'s tabs until either side ends. A new kind is
+/// one more arm here and a module beside `caudra_browser::viewer` that takes the same channels. A
+/// DOM viewer's copy loads its resources under `resources`. Under `roots`, a page the viewer asks
+/// for that they do not hold is refused.
 async fn watch(
     socket: Socket,
     supervisor: Arc<Supervisor>,
+    view: ProjectView,
     kind: ViewerKind,
     resources: String,
     roots: Option<Arc<Roots>>,
@@ -130,8 +144,8 @@ async fn watch(
     let (input, incoming) = mpsc::channel(INPUT_QUEUE);
     let (output, outgoing) = mpsc::unbounded_channel();
     let viewing = match kind {
-        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, incoming, output)),
-        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, incoming, output, resources)),
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, view, incoming, output)),
+        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, view, incoming, output, resources)),
     };
     relay_viewer(socket, input, outgoing, roots, policy).await;
     let _ = viewing.await;
@@ -185,7 +199,7 @@ async fn relay_viewer<S: AsyncRead + AsyncWrite + Unpin>(
 /// `message`, unless it opens a page `roots` do not hold.
 fn admitted(roots: Option<&Roots>, message: ClientMessage) -> Result<ClientMessage, String> {
     let url = match &message {
-        ClientMessage::Navigate { url } | ClientMessage::NewTab { url: Some(url) } => url,
+        ClientMessage::Navigate { url } | ClientMessage::NewTab { url: Some(url), .. } => url,
         _ => return Ok(message),
     };
     match roots {
@@ -216,7 +230,7 @@ pub(super) async fn devtools(
     let Some(browser) = state
         .projects
         .browsers()
-        .running(&project)
+        .holding(&project, &tab)
         .and_then(|supervisor| supervisor.current())
     else {
         return ApiError::new(StatusCode::CONFLICT, NOT_RUNNING).into_response();

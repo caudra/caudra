@@ -3,14 +3,17 @@
 
 use std::path::PathBuf;
 
+use caudra_config::browser::FilterList;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::codrive::{Driving, Likely, StepStatus};
 use crate::discover::{Flavor, Found};
+use crate::extensions::Extension;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 2;
+pub const STREAM_PROTOCOL_VERSION: u32 = 6;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -33,11 +36,17 @@ pub struct TabSummary {
     /// A `data:` URL, so the UI never loads it from the page's origin.
     pub favicon: Option<String>,
     pub owner: Owner,
+    /// The tab keeps its cookies and storage in a throwaway context of its own.
+    pub incognito: bool,
     pub active: bool,
     pub can_back: bool,
     pub can_forward: bool,
     pub dialog: Option<Dialog>,
     pub file_chooser: Option<FileChooser>,
+    /// The run that drives the tab, whose actions the user's input holds back.
+    pub driving: Option<Driving>,
+    /// Requests the tab's filter lists and policies blocked since its page loaded.
+    pub blocked: u64,
 }
 
 /// A JavaScript dialog the page opened, which pauses it until answered.
@@ -366,6 +375,9 @@ pub enum ServerMessage {
     },
     Download {
         download: Download,
+        /// The project whose tab started it, which only that project's viewers hear of.
+        #[serde(skip)]
+        project: String,
     },
     /// The agent drives this tab; input was dropped until the user takes control.
     OwnerBlocked {
@@ -377,6 +389,16 @@ pub enum ServerMessage {
         x: f64,
         y: f64,
         action: String,
+    },
+    /// One decision of the run that drives the tab: the op it takes, the element it acts on in
+    /// page CSS pixels, and the likeliest actions it weighed.
+    RunStep {
+        tab: String,
+        run: String,
+        op: Option<String>,
+        target: Option<[f64; 4]>,
+        top: Vec<Likely>,
+        status: StepStatus,
     },
     /// The tab this viewer showed is gone; show `id`, the active one, instead.
     NeedSwitch {
@@ -585,6 +607,8 @@ pub enum ClientMessage {
     NewTab {
         #[serde(default)]
         url: Option<String>,
+        #[serde(default)]
+        incognito: bool,
     },
     CloseTab {
         id: String,
@@ -617,6 +641,16 @@ pub enum ClientMessage {
     },
     TakeControl,
     Release,
+    /// Text the run that drives the tab reads as guidance before its next step.
+    Steer {
+        text: String,
+    },
+    /// Holds the run that drives the tab before its next action.
+    Pause,
+    /// Lets the run go on, out of a pause or past what it waited for the user for.
+    Resume,
+    /// Lets one step of the run through, then pauses it.
+    Step,
     Ping {
         t: f64,
     },
@@ -686,8 +720,115 @@ pub struct BrowserStatus {
     pub unsandboxed: Option<String>,
     pub running: bool,
     pub devtools: bool,
+    /// The named profile the project uses, `None` while it uses its own.
+    pub profile: Option<String>,
+    /// The filter lists of the profile the project uses: its own follows `[browser]
+    /// filter_lists`.
+    pub filter_lists: Vec<FilterList>,
+    /// The unpacked extensions of the profile the project uses: its own follows `[browser]
+    /// extensions`.
+    pub extensions: Vec<Extension>,
     pub tabs: Vec<TabSummary>,
     pub install: InstallProgress,
+}
+
+/// A named profile, as `GET /api/n/<node>/browser/profiles` lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileView {
+    pub name: String,
+    pub created_ms: u64,
+    pub running: bool,
+    /// The projects that use it.
+    pub projects: Vec<String>,
+    pub filter_lists: Vec<FilterList>,
+    pub extensions: Vec<Extension>,
+}
+
+/// The body of `PUT /api/n/<node>/browser/profiles/{name}/filters`: the named profile's lists, in
+/// the order they apply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetFilterLists {
+    pub filter_lists: Vec<FilterList>,
+}
+
+/// The body of `PUT /api/n/<node>/browser/profiles/{name}/extensions`: the absolute directories of
+/// the named profile's unpacked extensions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExtensions {
+    pub extensions: Vec<PathBuf>,
+}
+
+/// The body of a cookie import's preview and of the import itself: the store on the server to
+/// read, the domains to take cookies for, each with its subdomains, and the domains the user
+/// declined, whose cookies stay out even under a domain taken.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CookieImport {
+    pub from: PathBuf,
+    pub domains: Vec<String>,
+    pub declined: Vec<String>,
+}
+
+/// What a cookie store holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CookieFormat {
+    /// The `Cookies` database of a Chrome-family profile.
+    Chrome,
+    /// A Netscape `cookies.txt`.
+    Netscape,
+    /// A JSON array of cookies in the CDP `Network.Cookie` shape.
+    Json,
+}
+
+/// A cookie import's preview, or what it imported: counts per domain asked for, never a value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CookieReport {
+    pub format: CookieFormat,
+    pub domains: Vec<DomainCookies>,
+    /// Why some cookies could not be read, such as a key store that did not answer.
+    pub notes: Vec<String>,
+}
+
+/// One domain's cookies in a [`CookieReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomainCookies {
+    pub domain: String,
+    /// The cookies that import, or that did.
+    pub cookies: u32,
+    pub expired: u32,
+    /// Encrypted with a key this machine did not give.
+    pub undecryptable: u32,
+    /// Encrypted in a way Caudra cannot read, such as Chrome's app-bound encryption.
+    pub unsupported: u32,
+    /// Refused by the browser as it imported them.
+    pub refused: u32,
+}
+
+/// The body of `POST /api/n/<node>/browser/profiles`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateProfile {
+    pub name: String,
+}
+
+/// The body of `PUT /api/n/<node>/browser/{project}/profile`: a named profile, or `null` for the
+/// project's own. The field is required, so a body that leaves it out changes nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AssignProfile {
+    #[serde(deserialize_with = "required")]
+    pub profile: Option<String>,
+}
+
+/// Reads an `Option` field that must be present, as a value or `null`.
+fn required<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 /// The body of `POST /api/n/<node>/browser/install`: the user's own go-ahead to download Chrome for Testing.
@@ -759,6 +900,17 @@ mod tests {
 
     const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xD9];
 
+    #[test_case(json!({"profile": "work"}), Some(Some("work")) ; "named")]
+    #[test_case(json!({"profile": null}), Some(None) ; "own")]
+    #[test_case(json!({}), None ; "missing")]
+    fn an_assignment_names_its_profile_or_null(body: Value, expected: Option<Option<&str>>) {
+        let parsed = serde_json::from_value::<AssignProfile>(body).ok();
+        assert_eq!(
+            parsed.map(|assigned| assigned.profile),
+            expected.map(|profile| profile.map(str::to_owned))
+        );
+    }
+
     #[test]
     fn a_frame_reads_back_as_written() {
         let header = FrameHeader {
@@ -818,6 +970,7 @@ mod tests {
     #[test_case(json!({"type": "ack", "seq": 3}), ClientMessage::Ack { seq: 3 } ; "ack")]
     #[test_case(json!({"type": "mouse", "event": "mousePressed", "x": 1.0, "y": 2.0, "button": "left", "clickCount": 1}), ClientMessage::Mouse { event: MouseEvent::Pressed, x: 1.0, y: 2.0, button: MouseButton::Left, buttons: 0, click_count: 1, modifiers: 0 } ; "mouse")]
     #[test_case(json!({"type": "takeControl"}), ClientMessage::TakeControl ; "unit")]
+    #[test_case(json!({"type": "steer", "text": "use the work address"}), ClientMessage::Steer { text: "use the work address".to_owned() } ; "steer")]
     #[test_case(json!({"type": "screenshot", "area": {"kind": "full"}}), ClientMessage::Screenshot { area: ShotArea::Full } ; "screenshot_full_page")]
     #[test_case(json!({"type": "screenshot", "area": {"kind": "region", "x": 1.0, "y": 2.0, "width": 30.0, "height": 40.0}}), ClientMessage::Screenshot { area: ShotArea::Region { x: 1.0, y: 2.0, width: 30.0, height: 40.0 } } ; "screenshot_region")]
     fn client_messages_parse(value: Value, expected: ClientMessage) {

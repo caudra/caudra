@@ -90,4 +90,5 @@ pub(crate) use run::{
     suggestion_questions, suggestion_state,
 };
 pub use steering::EMPTY_RULE as EMPTY_RESPONSE_RULE;
+pub(crate) use streaming::{StreamError, stream_silent_with_retry};
 pub use surface::{PrefixKey, Settled, Surface, SurfaceBaseline};

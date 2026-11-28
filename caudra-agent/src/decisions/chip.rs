@@ -160,6 +160,7 @@ impl DecisionFeature {
             Self::MemoryStillTrue => deciding("checking a note against later work", "no bearing"),
             Self::MemoryIndex => deciding("reading the topic index", "no topic"),
             Self::SkillCandidate => deciding("judging a skill draft", "no skill"),
+            Self::Browser => deciding("choosing a browser step", "no step"),
             Self::Code | Self::PermissionAdvice => DECIDING,
         }
     }

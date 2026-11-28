@@ -91,12 +91,12 @@ impl HttpClient {
         let route = self.proxy.route(url);
         // Every hop gets a fresh policy and DNS check. Validating only the first
         // URL would allow an otherwise public endpoint to redirect into a LAN.
-        let admission = if allowlist_open {
-            self.allowlist
-                .admit_url(self.policy, url, matches!(route, ProxyRoute::Direct))?
-        } else {
-            self.policy.validate_url(url).map(|()| Admission::Base)?
-        };
+        let admission = self.allowlist.admit_hop(
+            self.policy,
+            url,
+            allowlist_open,
+            matches!(route, ProxyRoute::Direct),
+        )?;
         let (route, needed_allowlist) = match route {
             ProxyRoute::Proxy(endpoint) => (TransportRoute::Proxy { endpoint }, admission.needed()),
             ProxyRoute::Direct => {
@@ -142,14 +142,9 @@ impl HttpClient {
                 addresses
             }
         };
-        // Reject mixed public/private answers rather than allowing the
-        // connector to choose a policy-violating address.
-        let mut needed = false;
-        for address in &addresses {
-            needed |= self
-                .allowlist
-                .admit_answer(self.policy, admission, *address)?;
-        }
+        let needed = self
+            .allowlist
+            .admit_answers(self.policy, admission, &addresses)?;
         Ok((addresses, needed))
     }
 }

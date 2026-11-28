@@ -15,6 +15,7 @@ mod dns;
 mod http_client;
 mod http_error;
 mod policy;
+mod policy_proxy;
 mod private;
 mod proxy;
 mod redirect;
@@ -27,6 +28,8 @@ mod classification_property_tests;
 #[cfg(test)]
 mod http_client_tests;
 #[cfg(test)]
+mod policy_proxy_tests;
+#[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
 mod proxy_tests;
@@ -38,6 +41,7 @@ pub use http_client::{
 };
 pub use http_error::NetError;
 pub use policy::{OperatorConfiguredPolicy, UrlPolicy, UrlPolicyError};
+pub use policy_proxy::{PolicyProxy, PolicyProxyRules};
 pub use private::{PrivateAllowlist, PrivateHost, PrivateNetwork, SharedAllowlist};
 pub use proxy::{ProxyConfiguration, ProxyConfigurationError, ProxyEndpoint, ProxyRoute};
 pub use retry::{RetryPolicy, retry_after_delay};

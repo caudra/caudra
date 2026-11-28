@@ -16,11 +16,13 @@ import {
   PinIcon,
   PlusIcon,
   SquareTerminalIcon,
+  VenetianMaskIcon,
   XIcon,
 } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import { Favicon } from "#web/browser/favicon"
+import { INCOGNITO } from "#web/browser/model"
 import { attachmentsWaiting } from "#web/browser/target"
 import { useCloseTabs } from "#web/center/close-tabs"
 import { useCenter } from "#web/center/context"
@@ -272,12 +274,22 @@ export function useTabFace(tab: CenterTab): TabFace {
           <GlobeIcon aria-hidden />
         ),
         label: page?.title || NEW_BROWSER_TAB,
-        extra: page?.owner === "agent" && <span className="rounded border px-1 text-[0.65rem] text-muted-foreground">Agent</span>,
-        data: { "data-testid": "browser-tab", "data-owner": page?.owner },
+        extra: (
+          <>
+            {page?.incognito && <VenetianMaskIcon role="img" aria-label={INCOGNITO} className="size-3.5 shrink-0 text-muted-foreground" />}
+            {page?.owner === "agent" && <span className="rounded border px-1 text-[0.65rem] text-muted-foreground">Agent</span>}
+          </>
+        ),
+        data: { "data-testid": "browser-tab", "data-owner": page?.owner, "data-incognito": page?.incognito },
         place: [projectRoot && baseName(projectRoot)],
       }
     case "browser-new":
-      return { icon: <GlobeIcon aria-hidden />, label: NEW_BROWSER_TAB, data: { "data-testid": "browser-tab" }, place: [projectRoot && baseName(projectRoot)] }
+      return {
+        icon: tab.incognito ? <VenetianMaskIcon role="img" aria-label={INCOGNITO} /> : <GlobeIcon aria-hidden />,
+        label: NEW_BROWSER_TAB,
+        data: { "data-testid": "browser-tab", "data-incognito": tab.incognito ?? false },
+        place: [projectRoot && baseName(projectRoot)]
+      }
     case "untitled":
       return {
         icon: <FileIcon aria-hidden />,

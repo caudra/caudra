@@ -1117,6 +1117,11 @@ version = 8
 # Type: integer.
 # rerank_timeout_ms = 10000
 
+# Positive deadline in milliseconds for one decision of the `browser` feature,
+# which can carry screenshots.
+# Type: integer.
+# browser_timeout_ms = 15000
+
 # Retain bounded decision records in the local `caudra.db`.
 # Type: boolean.
 # log = false
@@ -1311,6 +1316,14 @@ version = 8
 # Type: string.
 # skill_candidate = "enforce"
 
+# Let the engine drive the built-in browser, picking each step's action and
+# target on the page. `off` leaves the browser to the agent. Sends the goal,
+# the page URL and title, a redacted excerpt of its elements and text, and,
+# when the endpoint takes images, unredacted screenshots. Modes: off, shadow,
+# enforce.
+# Type: string.
+# browser = "enforce"
+
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,
 # goal prescreening skips at or below its own, and enforcing rerank features
@@ -1445,6 +1458,12 @@ version = 8
 # as Reddit's keeps the one its site requires.
 # Type: string.
 # user_agent = "auto"
+
+# Lets `webfetch` load a page with little readable text again in the built-in
+# browser, which may start the project's browser. Off by default: the page's
+# WebRTC traffic leaves the browser directly, outside these network rules.
+# Type: boolean.
+# render_fallback = false
 
 [serve]
 # More names and page origins `caudra serve` answers, besides localhost and the
@@ -1620,6 +1639,33 @@ version = 8
 # rights.
 # Type: bool.
 # allow_unsandboxed = false
+
+# Who drives `browser.run` and `browser.step` when the call names no `driver`:
+# `decisions` has the decision engine pick each action, `agent` hands the page
+# back to the calling agent, and `auto` uses the engine while a decision
+# endpoint is active.
+# Type: string.
+# driver = "auto"
+
+# Filter lists that block ads and trackers in each project's own browser
+# profile and in each new named profile. Each entry is `easylist`,
+# `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the
+# absolute path of one on this machine. Downloaded lists refresh every 24
+# hours. Filters never block the page a tab navigates to, only what the page
+# loads. A named profile keeps the lists it was made with until
+# `caudra browser profile filters` changes them.
+# Type: string[].
+# filter_lists = []
+
+# Unpacked Manifest V3 extensions that each project's own browser profile and
+# each new named profile load. Each entry is the absolute path of a directory
+# that holds `manifest.json`. An extension can read and change every page its
+# profile opens, but not incognito tabs. Extensions need a full build, not
+# `chrome-headless-shell`, and on Windows Chromium or Chrome for Testing. A
+# named profile keeps the extensions it was made with until
+# `caudra browser profile extensions` changes them.
+# Type: string[].
+# extensions = []
 
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this
@@ -2325,6 +2371,11 @@ version = 1
 # protection you control, such as a trusted encrypted tunnel.
 # Type: boolean.
 # allow_http = false
+
+# Whether features such as `browser` may send screenshots to this endpoint.
+# `false` keeps it to text. TypeSafe takes text only and refuses `true`.
+# Type: boolean. Default: `true` for openai and google, `false` for typesafe.
+# images = <boolean>
 
 # [images.my-images]
 # One image endpoint, named my-images here. Its models show on the Images page

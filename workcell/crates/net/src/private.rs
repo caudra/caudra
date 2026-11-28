@@ -1,9 +1,13 @@
 use std::net::{IpAddr, Ipv6Addr};
+use std::slice;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use crate::{IpClassification, OperatorConfiguredPolicy, UrlPolicy, UrlPolicyError, classify_ip};
+use crate::{
+    IpClassification, NetError, OperatorConfiguredPolicy, UrlPolicy, UrlPolicyError, classify_ip,
+};
 
 /// Tailscale's IPv6 range, `fd7a:115c:a1e0::/48`. Its IPv4 addresses are in
 /// the carrier-grade NAT space.
@@ -11,14 +15,23 @@ const TAILSCALE_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0,
 const TAILSCALE_V6_PREFIX: u8 = 48;
 
 /// One exact `host:port` an operator lets model-chosen URLs reach.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "UncheckedHost")]
 pub struct PrivateHost {
     host: Host<String>,
     port: u16,
 }
 
+/// A [`PrivateHost`] as another process sent it, before normalization.
+#[derive(Deserialize)]
+struct UncheckedHost {
+    host: Host<String>,
+    port: u16,
+}
+
 /// Address space an operator lets model-chosen URLs reach, on any port.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PrivateNetwork {
     /// `127.0.0.0/8` and `::1`.
     Loopback,
@@ -39,7 +52,7 @@ pub enum PrivateNetwork {
 
 /// Private destinations the public-internet rule would refuse but an operator
 /// allows. Built from values the operator wrote, never from a URL.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PrivateAllowlist {
     hosts: Vec<PrivateHost>,
     networks: Vec<PrivateNetwork>,
@@ -90,6 +103,12 @@ impl PrivateHost {
                 Some(Host::Ipv6(address)) => same_address(&self.host, IpAddr::V6(address)),
                 None => false,
             }
+    }
+}
+
+impl From<UncheckedHost> for PrivateHost {
+    fn from(unchecked: UncheckedHost) -> Self {
+        Self::new(unchecked.host, unchecked.port)
     }
 }
 
@@ -158,9 +177,69 @@ impl PrivateAllowlist {
         }
     }
 
+    /// How hop `url` gets past `base` and this list before DNS. While the list
+    /// is not `open` for the hop, `base` alone decides.
+    pub(crate) fn admit_hop(
+        &self,
+        base: UrlPolicy,
+        url: &Url,
+        open: bool,
+        direct: bool,
+    ) -> Result<Admission, UrlPolicyError> {
+        match open {
+            true => self.admit_url(base, url, direct),
+            false => base.validate_url(url).map(|()| Admission::Base),
+        }
+    }
+
+    /// Validate every address a hop admitted as `admission` dials. One refused
+    /// answer refuses them all, so the connector never picks a forbidden one.
+    /// `Ok(true)` when only this list let any of them through.
+    pub(crate) fn admit_answers(
+        &self,
+        base: UrlPolicy,
+        admission: Admission,
+        addresses: &[IpAddr],
+    ) -> Result<bool, UrlPolicyError> {
+        addresses.iter().try_fold(false, |needed, address| {
+            Ok(self.admit_answer(base, admission, *address)? || needed)
+        })
+    }
+
+    /// The check [`crate::HttpClient`] makes of each hop it dials directly,
+    /// for a client that sends its requests itself, such as a browser.
+    ///
+    /// `open` says the list may admit the hop: the first of a chain, or one
+    /// that a hop which needed the list led to. `answers` are every address a
+    /// domain name resolved to; an IP literal is its own answer. `Ok` says
+    /// whether this hop needed the list, which is the next hop's `open`.
+    ///
+    /// The check binds only the addresses it saw. A client that resolves the
+    /// name again before it connects can reach a different one.
+    pub fn check_hop(
+        &self,
+        base: UrlPolicy,
+        url: &Url,
+        open: bool,
+        answers: &[IpAddr],
+    ) -> Result<bool, NetError> {
+        let admission = self.admit_hop(base, url, open, true)?;
+        let literal = match url.host().ok_or(UrlPolicyError::MissingHost)? {
+            Host::Ipv4(address) => Some(IpAddr::V4(address)),
+            Host::Ipv6(address) => Some(IpAddr::V6(address)),
+            Host::Domain(name) if answers.is_empty() => {
+                return Err(NetError::EmptyDnsAnswer(name.to_owned()));
+            }
+            Host::Domain(_) => None,
+        };
+        let addresses = literal.as_ref().map_or(answers, slice::from_ref);
+        let needed = self.admit_answers(base, admission, addresses)?;
+        Ok(admission.needed() || needed)
+    }
+
     /// Validate one DNS answer or IP literal for a hop admitted as
     /// `admission`. `Ok(true)` when only this list let it through.
-    pub(crate) fn admit_answer(
+    fn admit_answer(
         &self,
         base: UrlPolicy,
         admission: Admission,
@@ -341,6 +420,85 @@ mod tests {
         assert_eq!(
             allowlist.validate_url(UrlPolicy::PublicInternet, &url),
             UrlPolicy::PublicInternet.validate_url(&url)
+        );
+    }
+
+    const PUBLIC: &str = "93.184.215.14";
+    const LOOPBACK: &str = "127.0.0.1";
+    const LAN: &str = "192.168.1.5";
+
+    fn addresses(answers: &[&str]) -> Vec<IpAddr> {
+        answers
+            .iter()
+            .map(|answer| answer.parse().unwrap())
+            .collect()
+    }
+
+    #[test_case(Vec::new(), "https://93.184.215.14/", true, &[], Some(false); "public_literal")]
+    #[test_case(Vec::new(), "http://127.0.0.1:8080/", true, &[], None; "loopback_literal_unlisted")]
+    #[test_case(vec![PrivateNetwork::Loopback], "http://127.0.0.1:8080/", true, &[], Some(true); "loopback_literal_listed")]
+    #[test_case(vec![PrivateNetwork::Loopback], "http://127.0.0.1:8080/", false, &[], None; "list_closed_for_the_hop")]
+    #[test_case(vec![PrivateNetwork::Loopback], "http://[::1]:8080/", true, &[], Some(true); "loopback_v6_listed")]
+    #[test_case(Vec::new(), "http://[::ffff:127.0.0.1]/", true, &[], None; "mapped_loopback_unlisted")]
+    #[test_case(vec![PrivateNetwork::Private], "http://[fd00::5]/", true, &[], Some(true); "unique_local_listed")]
+    #[test_case(vec![PrivateNetwork::Private], "http://169.254.169.254/", true, &[], None; "link_local_metadata")]
+    #[test_case(Vec::new(), "https://example.com/", true, &[PUBLIC], Some(false); "public_name_public_answer")]
+    #[test_case(Vec::new(), "https://example.com/", true, &[LOOPBACK], None; "public_name_rebound_to_loopback")]
+    #[test_case(Vec::new(), "https://example.com/", true, &[PUBLIC, LAN], None; "mixed_answers")]
+    #[test_case(vec![PrivateNetwork::Private], "https://example.com/", true, &[PUBLIC, LAN], Some(true); "mixed_answers_listed")]
+    #[test_case(vec![PrivateNetwork::Private], "https://example.com/", false, &[LAN], None; "listed_answer_while_closed")]
+    #[test_case(Vec::new(), "https://example.com/", true, &[], None; "no_answers")]
+    #[test_case(Vec::new(), "http://localhost:3000/", true, &[LOOPBACK], None; "special_name_unlisted")]
+    fn hops_are_checked_by_url_and_every_answer(
+        networks: Vec<PrivateNetwork>,
+        url: &str,
+        open: bool,
+        answers: &[&str],
+        expected: Option<bool>,
+    ) {
+        let allowlist = PrivateAllowlist::new(Vec::new(), networks);
+        let checked = allowlist.check_hop(
+            UrlPolicy::PublicInternet,
+            &Url::parse(url).unwrap(),
+            open,
+            &addresses(answers),
+        );
+        assert_eq!(checked.ok(), expected);
+    }
+
+    #[test_case("http://localhost:3000/", Some(true); "listed_host_and_port")]
+    #[test_case("http://localhost:3001/", None; "other_port")]
+    fn a_host_entry_admits_its_answers(url: &str, expected: Option<bool>) {
+        let allowlist = PrivateAllowlist::new(vec![host("localhost", 3000)], Vec::new());
+        let checked = allowlist.check_hop(
+            UrlPolicy::PublicInternet,
+            &Url::parse(url).unwrap(),
+            true,
+            &addresses(&[LOOPBACK]),
+        );
+        assert_eq!(checked.ok(), expected);
+    }
+
+    #[test]
+    fn an_allowlist_sent_to_another_process_comes_back_normalized() {
+        let sent = serde_json::json!({
+            "hosts": [{ "host": { "Domain": "NAS.Lan." }, "port": 80 }],
+            "networks": ["loopback", { "range": { "network": "10.20.0.0", "prefix": 16 } }],
+        });
+
+        let received: PrivateAllowlist = serde_json::from_value(sent).unwrap();
+
+        assert_eq!(
+            received,
+            PrivateAllowlist::new(
+                vec![host("nas.lan", 80)],
+                vec![PrivateNetwork::Loopback, range("10.20.0.0", 16)]
+            )
+        );
+        assert_eq!(
+            serde_json::from_value::<PrivateAllowlist>(serde_json::to_value(&received).unwrap())
+                .unwrap(),
+            received
         );
     }
 

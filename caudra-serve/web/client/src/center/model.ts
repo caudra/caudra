@@ -62,7 +62,7 @@ export type CenterTab =
   | { kind: "pull-requests"; host?: string; repo?: string }
   | { kind: "terminal"; id: number; node: NodeId }
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
-  | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string }
+  | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string; incognito?: true }
   /** `language` names the language the user picked for the editor over the one its name suggests. */
   | ({ kind: "file"; path: string; language?: string } & WorktreeRef)
   /** A file not saved anywhere yet, its text kept in this browser, titled
@@ -714,6 +714,11 @@ export function bindTab(layout: CenterLayout, from: TabId, created: CenterTab): 
   return renameTab(layout.tabs[id] === undefined ? layout : closeTab(layout, id), from, id, tab)
 }
 
+/** Like {@link bindTab}, but opens `created` focused when `from` is already gone. */
+export function bindOrOpenTab(layout: CenterLayout, from: TabId, created: CenterTab): CenterLayout {
+  return layout.tabs[from] === undefined ? openTab(layout, created, { focus: true }) : bindTab(layout, from, created)
+}
+
 /** Closes the tabs `drop` names and opens `add` behind the shown ones. */
 export function reconcileTabs(layout: CenterLayout, drop: (tab: CenterTab) => boolean, add: CenterTab[]): CenterLayout {
   let next = layout
@@ -734,7 +739,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("pull-requests"), host: z.string().min(1).optional(), repo: z.string().min(1).optional() }).refine(tab => !tab.repo || !!tab.host),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
-  z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),
+  z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional(), incognito: z.literal(true).optional() }),
   z.strictObject({ kind: z.literal("file"), ...worktreeFields, language: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("untitled"), nonce: z.string().min(1), number: z.number().int().positive(), language: z.string().min(1).optional() }),
   z.strictObject({

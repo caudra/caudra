@@ -34,6 +34,7 @@ caudra-terminal-host = { workspace = true }
 caudra-workspace = { workspace = true }
 workcell-tool-contract = { workspace = true }
 workcell-js-runtime = { workspace = true }
+workcell-mcp-web = { workspace = true }
 grep-regex = { workspace = true }
 regex = { workspace = true, features = ["unicode-gencat", "unicode-bool", "unicode-script"] }
 globset = { workspace = true }
@@ -82,6 +83,7 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 test-case = { workspace = true }
+tokio = { workspace = true }
 
 # The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
 [lints.clippy]

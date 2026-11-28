@@ -106,9 +106,13 @@ describe("server-owned browser state", () => {
   test.each(["user", "unclaimed"] as const)(
     "allows input on a %s tab without optimistic ownership",
     (owner) => {
-      expect(ownership(owner, { type: "insertText", text: "hello" })).toBe("allow")
+      expect(ownership({ owner, driving: null }, { type: "insertText", text: "hello" })).toBe("allow")
     }
   )
+  test("lets input through to an agent tab a run drives", () => {
+    const driving = { run: "brn_1", goal: "Sign up", paused: false, waiting: null }
+    expect(ownership({ owner: "agent", driving }, { type: "navigate", url: "about:blank" })).toBe("allow")
+  })
   test.each([
     [{ type: "mouse", event: "mouseMoved", x: 1, y: 1 }, "allow"],
     [{ type: "takeControl" }, "allow"],
@@ -121,7 +125,7 @@ describe("server-owned browser state", () => {
   ] satisfies [ClientMessage, "allow" | "takeControl"][])(
     "agent owner gates %j",
     (message, expected) => {
-      expect(ownership("agent", message)).toBe(expected)
+      expect(ownership({ owner: "agent", driving: null }, message)).toBe(expected)
     }
   )
   test("uses one project browser across linked worktrees, without prefix collisions", () => {

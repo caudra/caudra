@@ -19,6 +19,7 @@ use caudra_agent::peers::{parse_group, parse_handle, parse_handle_address};
 use caudra_automation::args::ArgsError;
 use caudra_automation::meta::{INVALID_NAME, is_valid_name};
 use caudra_automation::request::ProfileArming;
+use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
 use caudra_config::sandbox::LeaseSeconds;
@@ -865,6 +866,95 @@ pub enum Command {
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
+    },
+    /// Manage the built-in browser of caudra serve
+    Browser {
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum BrowserAction {
+    /// List, create, delete, or pick the browser profiles that keep cookies and logins
+    Profile {
+        #[command(subcommand)]
+        action: BrowserProfileAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum BrowserProfileAction {
+    /// List the named profiles and the projects that use each
+    List {
+        /// Print each profile as a line of JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a named profile
+    Create {
+        /// Lowercase letters, digits, - and _
+        name: String,
+    },
+    /// Delete a named profile and its cookies, history, and downloads
+    Delete { name: String },
+    /// Make a project use a named profile, or its own one when no name is given
+    Use {
+        name: Option<String>,
+        /// A directory in the project; the current directory when left out
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+    },
+    /// Show the filter lists a named profile blocks ads and trackers with, or change them
+    Filters {
+        name: String,
+        /// Add a list: easylist, easyprivacy, an http(s) URL, or an absolute file path
+        #[arg(long, value_name = "LIST")]
+        add: Vec<FilterList>,
+        /// Remove a list
+        #[arg(long, value_name = "LIST")]
+        remove: Vec<FilterList>,
+    },
+    /// Show the unpacked extensions a named profile loads, or change them. Its running browser
+    /// starts again with its tabs
+    Extensions {
+        name: String,
+        /// Add the extension in this directory, which holds a Manifest V3 manifest.json
+        #[arg(long, value_name = "DIR")]
+        add: Vec<PathBuf>,
+        /// Remove the extension in this directory
+        #[arg(long, value_name = "DIR")]
+        remove: Vec<PathBuf>,
+    },
+    /// Import cookies into a profile from another browser or an export
+    Cookies {
+        #[command(subcommand)]
+        action: BrowserCookiesAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum BrowserCookiesAction {
+    /// Import the cookies of the domains given, with their subdomains, from a Chrome, Chromium,
+    /// Edge or Brave profile directory, a cookies.txt, or a JSON export. Shows how many cookies
+    /// each domain has and asks before importing it
+    Import {
+        /// A named profile; the profile the project uses when left out
+        name: Option<String>,
+        /// A directory in the project whose profile takes the cookies; the current directory
+        /// when left out
+        #[arg(long, value_name = "DIR", conflicts_with = "name")]
+        project: Option<PathBuf>,
+        /// The profile directory, Cookies file, cookies.txt or JSON file to read. It is never
+        /// changed
+        #[arg(long, value_name = "PATH")]
+        from: PathBuf,
+        /// Import the cookies of this domain and its subdomains
+        #[arg(long = "domain", value_name = "DOMAIN", required = true)]
+        domains: Vec<String>,
+        /// Import every domain without asking
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -2398,6 +2488,12 @@ mod tests {
     const MODEL_SPEC: &str = "openai/gpt-5";
     const NODE_ID: &str = "2jmj7l5rSw0yVb_vlWAYkK_YBwk";
     const COLLECTION: &str = "team";
+    const PROFILE: &str = "work";
+    const PROJECT_DIR: &str = "/work/app";
+    const EXTENSION_DIR: &str = "/work/extension";
+    const COOKIES_FILE: &str = "/work/cookies.txt";
+    const COOKIE_DOMAIN: &str = "example.com";
+    const OTHER_COOKIE_DOMAIN: &str = "example.org";
     const HUB: &str = "office";
     const PERMISSIONS_NOT_PARSED: &str = "expected permission rebind subcommand";
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
@@ -2546,6 +2642,52 @@ mod tests {
             cli.command,
             Some(Command::Memory { action: MemoryAction::Collections { action } }) if action == expected
         ));
+    }
+
+    #[test_case(&["caudra", "browser", "profile", "list", "--json"], BrowserProfileAction::List { json: true } ; "list")]
+    #[test_case(&["caudra", "browser", "profile", "create", PROFILE], BrowserProfileAction::Create { name: PROFILE.to_owned() } ; "create")]
+    #[test_case(&["caudra", "browser", "profile", "delete", PROFILE], BrowserProfileAction::Delete { name: PROFILE.to_owned() } ; "delete")]
+    #[test_case(&["caudra", "browser", "profile", "use", PROFILE, "--project", PROJECT_DIR], BrowserProfileAction::Use { name: Some(PROFILE.to_owned()), project: Some(PathBuf::from(PROJECT_DIR)) } ; "use_in_a_project")]
+    #[test_case(&["caudra", "browser", "profile", "use"], BrowserProfileAction::Use { name: None, project: None } ; "use_its_own")]
+    #[test_case(&["caudra", "browser", "profile", "extensions", PROFILE, "--add", EXTENSION_DIR, "--remove", PROJECT_DIR], BrowserProfileAction::Extensions { name: PROFILE.to_owned(), add: vec![PathBuf::from(EXTENSION_DIR)], remove: vec![PathBuf::from(PROJECT_DIR)] } ; "extensions")]
+    fn browser_profile_actions_parse(args: &[&str], expected: BrowserProfileAction) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Browser { action: BrowserAction::Profile { action } }) if action == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--from", COOKIES_FILE, "--domain", COOKIE_DOMAIN, "--domain", OTHER_COOKIE_DOMAIN, "--yes"], Some(PROFILE), None, true ; "into_a_named_profile_without_asking")]
+    #[test_case(&["caudra", "browser", "profile", "cookies", "import", "--project", PROJECT_DIR, "--from", COOKIES_FILE, "--domain", COOKIE_DOMAIN, "--domain", OTHER_COOKIE_DOMAIN], None, Some(PROJECT_DIR), false ; "into_a_projects_profile")]
+    fn browser_cookie_imports_parse(
+        args: &[&str],
+        name: Option<&str>,
+        project: Option<&str>,
+        yes: bool,
+    ) {
+        let expected = BrowserCookiesAction::Import {
+            name: name.map(str::to_owned),
+            project: project.map(PathBuf::from),
+            from: PathBuf::from(COOKIES_FILE),
+            domains: vec![COOKIE_DOMAIN.to_owned(), OTHER_COOKIE_DOMAIN.to_owned()],
+            yes,
+        };
+
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Some(Command::Browser {
+                action: BrowserAction::Profile {
+                    action: BrowserProfileAction::Cookies { action }
+                }
+            }) if action == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--from", COOKIES_FILE] ; "without_a_domain")]
+    #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--project", PROJECT_DIR, "--from", COOKIES_FILE, "--domain", COOKIE_DOMAIN] ; "into_a_name_and_a_project")]
+    fn a_cookie_import_names_a_domain_and_one_profile(args: &[&str]) {
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test_case(&["caudra", "connect"], None ; "enable")]

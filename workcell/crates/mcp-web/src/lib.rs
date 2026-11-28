@@ -22,6 +22,7 @@ mod fetch;
 mod group;
 mod html;
 mod pdf;
+mod renderer;
 mod search;
 mod types;
 mod user_agent;
@@ -43,14 +44,20 @@ pub use environment::{
     WEB_CONFIGURATION_VARIABLES, WEBSEARCH_BACKEND_VARIABLE, WEBSEARCH_MODE_VARIABLE,
     resolve_web_configuration_with,
 };
-pub use fetch::WebfetchError;
+pub use fetch::{
+    MAX_PDF_RESPONSE_BYTES, TruncatedText, WebfetchError, normalize_pdf_text, truncate_model_output,
+};
 pub use group::{
     BACKEND_OUTSIDE_ALL_MODE_ERROR, PreparedWebOperation, PreparedWebfetch,
     PreparedWebfetchOperation, PreparedWebsearch, PreparedWebsearchOperation,
     STALE_WEBSEARCH_CONFIGURATION_ERROR, WebOperationError, WebOperationExecution, WebToolGroup,
     WebsearchConfigurationSnapshot, WebsearchConfigurationSource,
 };
-pub use pdf::{NativePdfExtractor, PdfExtraction, PdfExtractionError, PdfExtractor};
+pub use html::{HtmlExtraction, extract_html_for_prompt};
+pub use pdf::{
+    MAX_EXTRACTED_TEXT_BYTES, NativePdfExtractor, PdfExtraction, PdfExtractionError, PdfExtractor,
+};
+pub use renderer::{PageRenderer, RenderError, RenderRequest, RenderedPage};
 pub use types::{
     TimeRange, WebExecution, WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfAttachment,
     WebfetchPdfMode, WebsearchFallback, WebsearchInput, WebsearchOutput, WebsearchResult,

@@ -30,7 +30,7 @@ use caudra_agent::worktree::{
     self, Backend, Changes, NewWorktree, Removal, RemoveRequest, WorktreeError, counterpart, label,
 };
 use caudra_code_intel::hub as code_intel_hub;
-use caudra_config::CodeIntelConfig;
+use caudra_config::{BrowserConfig, CodeIntelConfig};
 use caudra_files::fs::watch::{DirWatch, Heard, Reach};
 use caudra_files::scm::ops;
 use caudra_files::scm::remote::NamedWebRemote;
@@ -839,7 +839,7 @@ pub(crate) async fn remove(
 }
 
 /// `DELETE /api/n/<node>/projects/{id}`: removes the project from the
-/// listing, as [`Projects::remove_project`] does, then stops its browser.
+/// listing, as [`Projects::remove_project`] does, then forgets its browser.
 pub(crate) async fn remove_project(
     State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
@@ -849,7 +849,7 @@ pub(crate) async fn remove_project(
     let browsers = state.projects.browsers();
     let removed = id.clone();
     change(state, move |projects| projects.remove_project(&removed)).await?;
-    browsers.stop(&id).await;
+    browsers.remove(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1305,18 +1305,15 @@ impl Projects {
         self
     }
 
-    /// Runs `executable` as each project's browser in place of the one discovery finds, without
-    /// Chromium's sandbox where it cannot run when `allow_unsandboxed`, and keeps the browser the
-    /// user downloads under `cache`.
-    pub fn browsing(
-        mut self,
-        executable: Option<PathBuf>,
-        cache: PathBuf,
-        allow_unsandboxed: bool,
-    ) -> Self {
+    /// Runs each project's browser as `[browser]` says: its executable in place of the one
+    /// discovery finds, without Chromium's sandbox where it cannot run when it allows that, and
+    /// with its filter lists and extensions. Keeps the browser the user downloads under `cache`.
+    pub fn browsing(mut self, config: BrowserConfig, cache: PathBuf) -> Self {
         self.browsers = Arc::new(
             Browsers::new(&self.storage)
-                .configured(executable, cache, allow_unsandboxed)
+                .configured(config.executable, cache, config.allow_unsandboxed)
+                .filtering(config.filter_lists)
+                .extending(config.extensions)
                 .telling(self.changes.clone()),
         );
         self

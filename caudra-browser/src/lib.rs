@@ -1,21 +1,31 @@
-//! The built-in browser of `caudra serve`: one headless Chromium per project over a CDP pipe, its
-//! tabs and who controls them, the viewers that stream them, Chrome's own DevTools, and the
-//! operations the agent drives the same tabs with.
+//! The built-in browser of `caudra serve`: one headless Chromium per profile over a CDP pipe, its
+//! tabs, which project each belongs to and who controls them, the viewers that stream them, Chrome's own DevTools, the
+//! operations the agent drives the same tabs with, the filter lists and policies that decide
+//! what their pages load, and the unpacked extensions a profile runs.
 
 pub mod agent;
 mod cdp;
+pub mod codrive;
+pub mod cookies;
 pub mod devtools;
 pub mod discover;
 pub mod dom;
 pub mod download;
+pub mod extensions;
 mod fetch;
+pub mod filters;
 mod launch;
+pub mod marks;
+pub mod observe;
 mod origin;
+pub mod perform;
+pub mod policy;
 pub mod ports;
+pub mod prerender;
+pub mod profile;
 pub mod render;
 pub mod sandbox;
 pub mod screenshot;
-mod snapshot;
 pub mod supervisor;
 pub mod tabs;
 pub mod viewer;
@@ -23,6 +33,7 @@ pub mod wire;
 
 pub use cdp::CdpError;
 pub use discover::{Flavor, Found, NotFound};
+pub use profile::Profile;
 pub use sandbox::{Sandbox, SandboxBlocker};
 pub use supervisor::{Launch, Supervisor};
 pub use tabs::Browser;
@@ -54,6 +65,10 @@ pub enum BrowserError {
     Navigated,
     #[error("{0}")]
     Refused(String),
+    #[error("another Caudra process uses browser profile {0}; try again once its browser stops")]
+    ProfileBusy(String),
+    #[error("browser profile {0} was deleted")]
+    ProfileGone(String),
     /// An exception the page threw, in its own words: untrusted.
     #[error("the page threw: {0}")]
     Page(String),

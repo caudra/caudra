@@ -3,6 +3,7 @@ mod icons;
 mod input;
 mod output;
 mod pdf_response;
+mod rendering;
 mod sites;
 
 use std::sync::Arc;
@@ -23,11 +24,13 @@ use crate::types::{WebfetchFormat, WebfetchOutput};
 
 pub(crate) use input::{NormalizedWebfetchInput, normalize_input};
 pub(crate) use output::utf8_prefix;
+pub use output::{TruncatedText, normalize_pdf_text, truncate_model_output};
 use sites::{Fallback, Render, RenderContext, SiteAttempt, SitePage, SiteRenderError};
 
 const MIB: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 5 * MIB;
-pub(super) const MAX_PDF_RESPONSE_BYTES: usize = 6 * MIB;
+/// The most of a PDF webfetch reads.
+pub const MAX_PDF_RESPONSE_BYTES: usize = 6 * MIB;
 pub(super) const MAX_REDIRECTS: usize = 5;
 const REQUEST_FAILED: &str = "webfetch request failed.";
 const RETRY_AFTER_HEADERS: &[&str] = &["retry-after", "x-ratelimit-reset"];
@@ -126,7 +129,15 @@ pub(crate) async fn execute(
             return Err(status_error(response.status, &response.headers));
         }
         let Some(render) = attempt.render else {
-            return page(input, response, dependencies, cancellation, deadline).await;
+            return page(
+                input,
+                response,
+                private,
+                dependencies,
+                cancellation,
+                deadline,
+            )
+            .await;
         };
         match read_site(render, &input, &response, &cancellation, deadline).await? {
             Ok(read) => {
@@ -347,6 +358,7 @@ async fn site_output(
         pdf_fallback_reason: None,
         extraction_method: Some(page.method),
         extraction_low_signal: None,
+        rendered: None,
         icon_url: icon.as_ref().map(|value| value.icon_url.clone()),
         icon_data_url: icon.as_ref().map(|value| value.icon_data_url.clone()),
     };
@@ -379,6 +391,7 @@ async fn resolve_icon(
 async fn page(
     input: input::NormalizedWebfetchInput,
     response: WebHttpResponse,
+    private: Arc<PrivateAllowlist>,
     dependencies: &WebToolDependencies,
     cancellation: CancellationToken,
     deadline: Instant,
@@ -430,7 +443,31 @@ async fn page(
         input.timeout_seconds,
     )
     .await?;
-    let source_cut = (response.truncated || text_body_truncated).then(source_cut_notice);
+    let rendered = match (&input.renderer, formatted.extraction_low_signal) {
+        (Some(renderer), Some(true)) if input.format != WebfetchFormat::Html => {
+            rendering::better(
+                renderer.as_ref(),
+                response.final_url.clone(),
+                private,
+                &formatted,
+                &input,
+                &cancellation,
+                deadline,
+            )
+            .await?
+        }
+        _ => None,
+    };
+    let was_rendered = rendered.is_some();
+    let (formatted, final_url, source_truncated) = match rendered {
+        Some(rendered) => (rendered.content, rendered.url, rendered.truncated),
+        None => (
+            formatted,
+            response.final_url.clone(),
+            response.truncated || text_body_truncated,
+        ),
+    };
+    let source_cut = source_truncated.then(source_cut_notice);
     let bounded = output::truncate_model_output(&formatted.output, source_cut.as_deref());
     let summary_input = formatted
         .summary_input
@@ -447,7 +484,7 @@ async fn page(
     let output = WebfetchOutput {
         kind: "webfetch",
         url: input.url.to_string(),
-        final_url: Some(response.final_url.to_string()),
+        final_url: Some(final_url.to_string()),
         content_type,
         format: input.format,
         pdf_mode: None,
@@ -455,15 +492,13 @@ async fn page(
         title: formatted.title,
         output: bounded.text.clone(),
         summary_input,
-        truncated: response.truncated
-            || text_body_truncated
-            || formatted.truncated
-            || bounded.truncated,
+        truncated: source_truncated || formatted.truncated || bounded.truncated,
         pdf_attachment: None,
         page_count: None,
         pdf_fallback_reason: None,
         extraction_method: formatted.extraction_method,
         extraction_low_signal: formatted.extraction_low_signal,
+        rendered: was_rendered.then_some(true),
         icon_url: icon.as_ref().map(|value| value.icon_url.clone()),
         icon_data_url: icon.as_ref().map(|value| value.icon_data_url.clone()),
     };

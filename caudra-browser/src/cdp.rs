@@ -174,13 +174,18 @@ impl Cdp {
         );
     }
 
-    fn send(&self, message: String) {
+    /// Sends `message`, keeping only its id and `method` for the log: parameters can hold what a
+    /// user typed or a cookie's value.
+    fn send(&self, id: u64, method: &str, message: String) {
         {
             let mut recent = locked(&self.recent);
             if recent.len() == RECENT_SENT {
                 recent.pop_front();
             }
-            recent.push_back(message.chars().take(RECENT_CHARS).collect());
+            recent.push_back(format!(
+                "{id} {}",
+                method.chars().take(RECENT_CHARS).collect::<String>()
+            ));
         }
         let _ = self.outgoing.send(message);
     }
@@ -214,7 +219,7 @@ impl Cdp {
             locked(&self.pending).remove(&id);
             return Err(CdpError::Closed);
         }
-        self.send(message(id, method, params, session));
+        self.send(id, method, message(id, method, params, session));
         match time::timeout(deadline, answer).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CdpError::Closed),
@@ -227,7 +232,8 @@ impl Cdp {
 
     /// Sends without waiting for the reply, for input and frame acks on the hot path.
     pub(crate) fn notify(&self, method: &str, params: Value, session: Option<&str>) {
-        self.send(message(self.id(), method, params, session));
+        let id = self.id();
+        self.send(id, method, message(id, method, params, session));
     }
 
     /// Passes a foreign client's message on under an id of ours.
@@ -242,7 +248,8 @@ impl Cdp {
             },
         );
         message["id"] = json!(id);
-        self.send(message.to_string());
+        let sent = message.to_string();
+        self.send(id, message["method"].as_str().unwrap_or_default(), sent);
     }
 
     pub(crate) fn subscribe(&self, session: &str) -> mpsc::UnboundedReceiver<Event> {
@@ -325,6 +332,9 @@ mod tests {
     const SESSION: &str = "S1";
     const CAPTURE: &str = "Page.captureScreenshot";
     const SHORT_DEADLINE: Duration = Duration::from_secs(3);
+    const SECRET: &str = "cookie-value";
+    const INSERT_TEXT: &str = "Input.insertText";
+    const KEY_EVENT: &str = "Input.dispatchKeyEvent";
 
     #[tokio::test]
     async fn a_reply_reaches_its_caller_and_an_event_its_session() {
@@ -381,6 +391,34 @@ mod tests {
         assert_eq!(reply, Err(CdpError::Timeout(CAPTURE.to_owned())));
         assert_eq!(started.elapsed(), SHORT_DEADLINE);
         assert!(locked(&cdp.pending).is_empty());
+    }
+
+    /// What a run types, what a viewer types and what a DevTools frontend sends, none of which
+    /// the log the closed pipe writes may hold.
+    #[tokio::test]
+    async fn no_parameters_reach_the_log() {
+        let (cdp, mut sent) = Cdp::new();
+        let caller = Arc::clone(&cdp);
+        let call = tokio::spawn(async move {
+            caller
+                .call(INSERT_TEXT, json!({ "text": SECRET }), Some(SESSION))
+                .await
+        });
+        let request: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+        cdp.dispatch(json!({"id": request["id"], "result": {}}).to_string().as_bytes());
+        call.await.unwrap().unwrap();
+        cdp.notify(KEY_EVENT, json!({ "type": "char", "text": SECRET }), Some(SESSION));
+        let (replies, _) = mpsc::unbounded_channel();
+        cdp.forward(
+            json!({ "id": 1, "method": INSERT_TEXT, "params": { "text": SECRET } }),
+            replies,
+        );
+
+        let recorded: Vec<String> = locked(&cdp.recent).iter().cloned().collect();
+        assert_eq!(request["params"]["text"], SECRET);
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded.iter().all(|recorded| !recorded.contains(SECRET)), "{recorded:?}");
+        assert!(recorded.iter().any(|recorded| recorded.ends_with(KEY_EVENT)), "{recorded:?}");
     }
 
     #[tokio::test]

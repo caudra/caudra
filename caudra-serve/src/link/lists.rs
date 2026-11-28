@@ -85,6 +85,7 @@ struct Fetched {
 #[derive(Deserialize)]
 struct BrowserStatus {
     running: bool,
+    profile: Option<String>,
     tabs: Vec<TabSummary>,
     install: InstallProgress,
 }
@@ -319,6 +320,7 @@ impl LinkHub {
                 found.push(BrowserState {
                     project: project.clone(),
                     running: status.running,
+                    profile: status.profile,
                     tabs: status.tabs,
                     install: status.install,
                 });

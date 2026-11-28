@@ -1,10 +1,10 @@
 {
-  "protocol": 2,
+  "protocol": 6,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 2,
+      "protocol": 6,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -19,6 +19,7 @@
           "loading": false,
           "favicon": "data:image/png;base64,iVBORw0KGgo=",
           "owner": "user",
+          "incognito": false,
           "active": true,
           "canBack": true,
           "canForward": false,
@@ -29,7 +30,30 @@
           },
           "fileChooser": {
             "mode": "selectMultiple"
-          }
+          },
+          "driving": null,
+          "blocked": 3
+        },
+        {
+          "id": "8A20",
+          "url": "http://localhost:5173/",
+          "title": "Dev server",
+          "loading": false,
+          "favicon": "data:image/png;base64,iVBORw0KGgo=",
+          "owner": "agent",
+          "incognito": false,
+          "active": false,
+          "canBack": true,
+          "canForward": false,
+          "dialog": null,
+          "fileChooser": null,
+          "driving": {
+            "run": "brn_1",
+            "goal": "Sign up for the newsletter",
+            "paused": true,
+            "waiting": "the page shows a human check"
+          },
+          "blocked": 3
         }
       ],
       "active": "8A1F"
@@ -101,6 +125,38 @@
       "x": 120.5,
       "y": 64.0,
       "action": "click"
+    },
+    {
+      "type": "runStep",
+      "tab": "8A1F",
+      "run": "brn_1",
+      "op": "click",
+      "target": [
+        12.0,
+        40.0,
+        96.0,
+        32.0
+      ],
+      "top": [
+        {
+          "label": "click \"Subscribe\"",
+          "probability": 0.82
+        },
+        {
+          "label": "scroll_down page",
+          "probability": 0.08
+        }
+      ],
+      "status": "acting"
+    },
+    {
+      "type": "runStep",
+      "tab": "8A1F",
+      "run": "brn_1",
+      "op": null,
+      "target": null,
+      "top": [],
+      "status": "waiting"
     },
     {
       "type": "needSwitch",
@@ -183,7 +239,7 @@
     },
     {
       "type": "hello",
-      "protocol": 2,
+      "protocol": 6,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -329,7 +385,8 @@
     },
     {
       "type": "newTab",
-      "url": null
+      "url": null,
+      "incognito": true
     },
     {
       "type": "closeTab",
@@ -382,6 +439,19 @@
     },
     {
       "type": "release"
+    },
+    {
+      "type": "steer",
+      "text": "use the work address"
+    },
+    {
+      "type": "pause"
+    },
+    {
+      "type": "resume"
+    },
+    {
+      "type": "step"
     },
     {
       "type": "ping",
@@ -848,6 +918,26 @@
     "blocked",
     "failed"
   ],
+  "blankSteers": [
+    {
+      "type": "steer",
+      "text": ""
+    },
+    {
+      "type": "steer",
+      "text": "   "
+    },
+    {
+      "type": "steer",
+      "text": "\n\t "
+    }
+  ],
+  "runStepStatuses": [
+    "acting",
+    "waiting",
+    "stopped",
+    "done"
+  ],
   "domFallbackReasons": [
     "tooLarge",
     "noSnapshot",
@@ -878,6 +968,25 @@
     "unsandboxed": "AppArmor restricts unprivileged user namespaces",
     "running": true,
     "devtools": true,
+    "profile": "work",
+    "filterLists": [
+      "easylist",
+      "https://lists.example/ads.txt"
+    ],
+    "extensions": [
+      {
+        "path": "/home/me/extensions/marker",
+        "name": "Marker",
+        "version": "1.2",
+        "error": null
+      },
+      {
+        "path": "/home/me/extensions/gone",
+        "name": null,
+        "version": null,
+        "error": "no extension directory /home/me/extensions/gone"
+      }
+    ],
     "tabs": [
       {
         "id": "8A1F",
@@ -886,6 +995,7 @@
         "loading": false,
         "favicon": "data:image/png;base64,iVBORw0KGgo=",
         "owner": "user",
+        "incognito": false,
         "active": true,
         "canBack": true,
         "canForward": false,
@@ -896,13 +1006,141 @@
         },
         "fileChooser": {
           "mode": "selectMultiple"
-        }
+        },
+        "driving": null,
+        "blocked": 3
       }
     ],
     "install": {
       "state": "idle"
     }
   },
+  "profiles": [
+    {
+      "name": "work",
+      "createdMs": 1795188198000,
+      "running": true,
+      "projects": [
+        "p1"
+      ],
+      "filterLists": [
+        "easyprivacy"
+      ],
+      "extensions": [
+        {
+          "path": "/home/me/extensions/marker",
+          "name": "Marker",
+          "version": "1.2",
+          "error": null
+        }
+      ]
+    }
+  ],
+  "createProfile": {
+    "name": "work"
+  },
+  "setExtensions": {
+    "extensions": [
+      "/home/me/extensions/marker"
+    ]
+  },
+  "setFilterLists": {
+    "filterLists": [
+      "easylist",
+      "https://lists.example/ads.txt"
+    ]
+  },
+  "cookieImport": {
+    "from": "/home/me/.config/google-chrome/Default",
+    "domains": [
+      "example.com"
+    ],
+    "declined": [
+      "example.org"
+    ]
+  },
+  "cookieReports": [
+    {
+      "format": "chrome",
+      "domains": [
+        {
+          "domain": "example.com",
+          "cookies": 12,
+          "expired": 2,
+          "undecryptable": 3,
+          "unsupported": 1,
+          "refused": 1
+        },
+        {
+          "domain": "example.org",
+          "cookies": 0,
+          "expired": 0,
+          "undecryptable": 0,
+          "unsupported": 0,
+          "refused": 0
+        }
+      ],
+      "notes": [
+        "Skipped 3 encrypted cookies: the Secret Service gave no key"
+      ]
+    },
+    {
+      "format": "netscape",
+      "domains": [
+        {
+          "domain": "example.com",
+          "cookies": 12,
+          "expired": 2,
+          "undecryptable": 3,
+          "unsupported": 1,
+          "refused": 1
+        },
+        {
+          "domain": "example.org",
+          "cookies": 0,
+          "expired": 0,
+          "undecryptable": 0,
+          "unsupported": 0,
+          "refused": 0
+        }
+      ],
+      "notes": [
+        "Skipped 3 encrypted cookies: the Secret Service gave no key"
+      ]
+    },
+    {
+      "format": "json",
+      "domains": [
+        {
+          "domain": "example.com",
+          "cookies": 12,
+          "expired": 2,
+          "undecryptable": 3,
+          "unsupported": 1,
+          "refused": 1
+        },
+        {
+          "domain": "example.org",
+          "cookies": 0,
+          "expired": 0,
+          "undecryptable": 0,
+          "unsupported": 0,
+          "refused": 0
+        }
+      ],
+      "notes": [
+        "Skipped 3 encrypted cookies: the Secret Service gave no key"
+      ]
+    }
+  ],
+  "assignProfile": [
+    {
+      "profile": "work"
+    },
+    {
+      "profile": null
+    }
+  ],
   "installRequest": {
     "flavor": "full",
     "consent": true

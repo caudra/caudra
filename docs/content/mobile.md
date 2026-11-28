@@ -192,6 +192,7 @@ The server sends a notification when a session it runs, or a session of a [linke
 - Asks for a secret, such as an API token
 - Waits for your answer
 - Has a plan ready for review
+- Waits for you in the [built-in browser](/docs/serve/#co-drive-a-run)
 - Finishes its turn
 - Stops with an error
 

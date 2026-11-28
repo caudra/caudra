@@ -47,6 +47,7 @@ pub enum LedgerPurpose {
     Autopilot,
     CacheWarm,
     Learning,
+    Browser,
 }
 
 impl LedgerPurpose {
@@ -66,6 +67,7 @@ impl LedgerPurpose {
             Self::Autopilot => "autopilot",
             Self::CacheWarm => "cache_warm",
             Self::Learning => "learning",
+            Self::Browser => "browser",
         }
     }
 
@@ -85,6 +87,7 @@ impl LedgerPurpose {
             "autopilot" => Some(Self::Autopilot),
             "cache_warm" => Some(Self::CacheWarm),
             "learning" => Some(Self::Learning),
+            "browser" => Some(Self::Browser),
             _ => None,
         }
     }
@@ -584,6 +587,7 @@ mod tests {
     #[test_case(LedgerPurpose::Autopilot ; "autopilot")]
     #[test_case(LedgerPurpose::CacheWarm ; "cache_warm")]
     #[test_case(LedgerPurpose::Learning ; "learning")]
+    #[test_case(LedgerPurpose::Browser ; "browser")]
     fn a_purpose_round_trips_through_the_ledger(purpose: LedgerPurpose) {
         let (_temp, dir) = state_dir();
         ledger(&dir)

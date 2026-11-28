@@ -67,7 +67,7 @@ const RESTARTED_AT = "2026-11-09T01:00:00Z"
 const RENAMED_HUB = "Studio"
 const PROJECT: Project = { id: "p1", root: "/work/p1", name: "p1", worktrees: null, sessions: [] }
 const TERMINAL: TerminalInfo = { id: 1, cwd: "/work/p1", command: null, exited: false }
-const NEWS: BrowserNews = { node: SELF_NODE, project: PROJECT.id, running: true, tabs: [], install: { state: "idle" } }
+const NEWS: BrowserNews = { node: SELF_NODE, project: PROJECT.id, running: true, profile: null, tabs: [], install: { state: "idle" } }
 const SHARED_REVISION = 1
 const POLICY: NodePolicy = {
   revision: SHARED_REVISION,
