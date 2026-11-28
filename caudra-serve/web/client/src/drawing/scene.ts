@@ -82,6 +82,13 @@ const DRAWN_TEXTS: ReadonlyMap<string, readonly string[]> = new Map([
   ["magicframe", ["name"]],
   ["embeddable", ["link"]],
 ])
+/** What restore's `normalizeLink` removes from a link, through sanitize-url 6.0.2, before an embed's
+ * box writes it out: it decodes each character reference to the UTF-16 code unit
+ * `String.fromCharCode` gives it, then drops `&newline;` and `&tab;`, then control and spacing
+ * characters. */
+const CHARACTER_REFERENCE = /&#(\w+);?/g
+const CONTROL_ENTITY = /&(newline|tab);/gi
+const CONTROL_CHARACTER = /[\u0000-\u001F\u007F-\u009F\u2000-\u200D\uFEFF]/g
 /** More combining marks in a row than `markStack`, with format characters between them. */
 const MARK_STACK_RUN = new RegExp(`(?:[\\p{Mn}\\p{Me}]\\p{Cf}*){${DRAWING_LIMITS.markStack + 1}}`, "u")
 const BINDING_LISTS = ["boundElements", "boundElementIds"]
@@ -90,6 +97,7 @@ const BINDINGS = ["startBinding", "endBinding"]
 const OTHER_BINDING_FIELDS = ["focus", "gap"]
 const IMAGE = "image"
 const TEXT = "text"
+const EMBEDDABLE = "embeddable"
 const ARROW = "arrow"
 const FREEDRAW = "freedraw"
 const STICKY_NOTE = "stickynote"
@@ -425,7 +433,15 @@ function elementProblem(element: Fields): string | null {
 function stackedMarks(element: Fields, type: string): string | null {
   if (element.isDeleted) return null
   const texts = (DRAWN_TEXTS.get(type) ?? []).map((key) => element[key])
-  return texts.some((text) => typeof text === "string" && MARK_STACK_RUN.test(text.normalize("NFD"))) ? MARK_STACK : null
+  return texts.some((text) => typeof text === "string" && MARK_STACK_RUN.test((type === EMBEDDABLE ? restoredLink(text) : text).normalize("NFD"))) ? MARK_STACK : null
+}
+
+/** An embed's link as restore leaves it for its box to write out, as far as marks go. */
+export function restoredLink(link: string): string {
+  return link
+    .replace(CHARACTER_REFERENCE, (_, code: string) => String.fromCharCode(Number(code)))
+    .replace(CONTROL_ENTITY, "")
+    .replace(CONTROL_CHARACTER, "")
 }
 
 /** Whether `scale` holds two entries, each one of `sides`. */

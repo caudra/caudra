@@ -437,6 +437,9 @@ test.each([
   ["a frame's name", { type: "frame", name: `Plan Z${ACUTE.repeat(5)}` }],
   ["an AI frame's name", { type: "magicframe", name: `Plan Z${ACUTE.repeat(5)}` }],
   ["the link an embed's box writes out", { type: "embeddable", link: `https://example.com/a${ACUTE.repeat(5)}` }],
+  ["an embed's link, written as character references restore decodes", { type: "embeddable", link: `https://example.com/a${"&#769;".repeat(5)}` }],
+  ["an embed's link, written as references String.fromCharCode reads", { type: "embeddable", link: "https://example.com/a&#0x301;&#66305;&#769e0;&#00769&#0o1401;" }],
+  ["an embed's link, split by what restore drops", { type: "embeddable", link: `https://example.com/a${ACUTE}\u0001${ACUTE}\u2000${ACUTE}&Tab;${ACUTE}\ufeff${ACUTE}` }],
 ])("five marks on one letter of %s keep the drawing from opening", (_, fields) => {
   expect(opened(drawing([{ ...BOX, ...fields }]))).toEqual({ refused: `element "box" ${MARK_STACK}` })
 })
@@ -445,6 +448,9 @@ test.each([
   ["a frame's name of four marks on one letter", { type: "frame", name: `Plan Z${ACUTE.repeat(4)}` }],
   ["a deleted frame's name", { type: "frame", name: `Plan Z${ACUTE.repeat(24)}`, isDeleted: true }],
   ["an iframe's link, which its box never writes out", { type: "iframe", link: `https://example.com/a${ACUTE.repeat(5)}` }],
+  ["an embed's link of four marks written as character references", { type: "embeddable", link: `https://example.com/a${"&#769;".repeat(4)}` }],
+  ["an embed's link whose marks a referenced letter splits", { type: "embeddable", link: `https://example.com/a${ACUTE.repeat(3)}&#98;${ACUTE.repeat(3)}` }],
+  ["an iframe's link of five marks written as character references", { type: "iframe", link: `https://example.com/a${"&#769;".repeat(5)}` }],
   ["a rectangle's link", { link: `https://example.com/a${ACUTE.repeat(5)}` }],
 ])("%s opens", (_, fields) => {
   expect(opened(drawing([BOX, { ...BOX, id: "other", ...fields }]))).not.toHaveProperty("refused")
