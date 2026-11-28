@@ -104,7 +104,7 @@ const RUN_PARAMS: &[Param] = &[
         INPUTS_PARAM,
         Type::Dict,
         Fallback::Null,
-        "Named strings to type into fields, such as `{ email: \"ada@example.com\" }`. The engine sees only the names.",
+        "Up to 32 named strings to type into fields, such as `{ email: \"ada@example.com\" }`. The engine gets the names. It sees a value once the run types it into a field the page shows, unless that is a password or one-time code field.",
     ),
     Param::optional(
         URL_PARAM,

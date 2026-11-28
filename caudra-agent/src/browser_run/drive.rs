@@ -14,14 +14,15 @@ use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_decision::{
     DecisionError, DecisionImage, DecisionResponse, ImageDetail, ImageType, QuestionSet,
 };
+use caudra_storage::id::BrowserRunId;
 use serde_json::{Value, json};
 use url::Url;
 
 use super::ask::{self, Action, Plan, ValueFrom};
 use super::table::{self, clip, input_id};
 use super::{
-    ACT_CONFIDENCE, COMPOSED, Composed, DISAMBIGUATE_CONFIDENCE, Driver, Ending, Images, Need,
-    Run, Step, op_name,
+    ACT_CONFIDENCE, COMPOSED, Composed, DISAMBIGUATE_CONFIDENCE, Driver, Ending, Field, GIVEN,
+    Images, Need, Run, Step, op_name,
 };
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 
@@ -69,6 +70,9 @@ pub(super) const NO_TEXT: &str =
 pub(super) const SENSITIVE_FIELD: &str = "a password or one-time code field takes only text the caller passes; resume with `text` or an input";
 const UNSURE_INPUT: &str =
     "the engine could not tell which input fills this field; resume with `text`";
+pub(super) const SECRET_INPUT: &str = "an input typed into a password or one-time code field goes into no other field; resume with `text`";
+pub(super) const FIELD_MOVED: &str =
+    "the field the text was for is no longer where it was; resume with `text` again";
 const NOT_CONFIRMED: &str = "the page does not show the goal met yet";
 const CONFIRMED: &str = "the page shows the goal met";
 const CANDIDATES_NOTE: &str =
@@ -98,6 +102,7 @@ enum Took {
 pub(super) struct Drive<'a> {
     driver: &'a Driver,
     decisions: &'a Decisions,
+    id: BrowserRunId,
     run: &'a mut Run,
     once: bool,
     /// Steps this call took.
@@ -115,12 +120,14 @@ impl<'a> Drive<'a> {
     pub(super) fn new(
         driver: &'a Driver,
         decisions: &'a Decisions,
+        id: BrowserRunId,
         run: &'a mut Run,
         once: bool,
     ) -> Self {
         Self {
             driver,
             decisions,
+            id,
             run,
             once,
             acted: 0,
@@ -195,7 +202,7 @@ impl<'a> Drive<'a> {
             Plan::Blocked(_) => return Err(Ending::needs(Need::User, ENGINE_BLOCKED).into()),
             Plan::NeedsText(field) => {
                 let ending = match field.as_deref().and_then(|id| find(&observation, id)) {
-                    Some(element) => self.needs_text(element, NO_TEXT),
+                    Some(element) => self.needs_text(&observation, element, NO_TEXT),
                     None => Ending::needs(Need::Text, NO_TEXT),
                 };
                 return Err(ending.into());
@@ -268,7 +275,10 @@ impl<'a> Drive<'a> {
         };
         let request = AgentRequest::Drive {
             tab: self.run.tab.clone(),
-            event: RunEvent::Step { step },
+            event: RunEvent::Step {
+                run: self.id.to_string(),
+                step,
+            },
         };
         if let Err(error) = self.driver.ask(request).await {
             tracing::debug!(%error, "a run step was not shown");
@@ -291,16 +301,24 @@ impl<'a> Drive<'a> {
             && self.decisions.capabilities().images
     }
 
+    /// A fresh look at the page, refused before any of it goes further when the page left the
+    /// run's allowed origins.
     async fn observe(&mut self, marks: bool, crops: Vec<String>) -> Result<Observation, Halt> {
         let request = AgentRequest::Observe {
             tab: self.run.tab.clone(),
             marks,
             crops,
+            run: Some(self.id.to_string()),
         };
         let observed = self.driver.ask(request).await.map_err(Ending::blocked)?;
         let mut observation: Observation = serde_json::from_value(observed)
             .map_err(|error| Ending::blocked(error.to_string()))?;
         self.run.tab = Some(observation.tab.clone());
+        if let Some(allowed) = &self.run.allowed_origins
+            && !allowed_origin(&observation.url, allowed)
+        {
+            return Err(Ending::blocked(OUTSIDE_ORIGINS).into());
+        }
         if let Some(control) = &mut observation.run {
             for steer in control.steer.drain(..) {
                 self.run.guidance.push(steer.clone());
@@ -311,14 +329,9 @@ impl<'a> Drive<'a> {
     }
 
     fn check(&self, observation: &Observation) -> Result<(), Halt> {
-        if observation.dialog.is_some() {
-            return Err(Ending::needs(Need::User, DIALOG_OPEN).into());
-        }
-        match &self.run.allowed_origins {
-            Some(allowed) if !allowed_origin(&observation.url, allowed) => {
-                Err(Ending::blocked(OUTSIDE_ORIGINS).into())
-            }
-            _ => Ok(()),
+        match observation.dialog {
+            Some(_) => Err(Ending::needs(Need::User, DIALOG_OPEN).into()),
+            None => Ok(()),
         }
     }
 
@@ -435,6 +448,9 @@ impl<'a> Drive<'a> {
         let mut images = Vec::new();
         if self.screen() && !ids.is_empty() {
             let cropped = self.observe(false, ids).await?;
+            if cropped.page_key != observation.page_key {
+                return Err(Halt::Again);
+            }
             images = candidates
                 .iter()
                 .enumerate()
@@ -475,7 +491,9 @@ impl<'a> Drive<'a> {
         };
         let (value, source) = match (action.op, element) {
             (Op::Type | Op::Select, Some(element)) => {
-                let (text, source) = self.text_for(element, action.value.clone()).await?;
+                let (text, source) = self
+                    .text_for(observation, element, action.value.clone())
+                    .await?;
                 (Some(text), Some(source))
             }
             _ => (None, None),
@@ -490,7 +508,12 @@ impl<'a> Drive<'a> {
             value,
         };
         let (outcome, took) = match self.driver.ask(request).await {
-            Ok(reply) => (outcome(&reply), Took::Step),
+            Ok(reply) => {
+                if source.as_deref() == Some(GIVEN) {
+                    self.run.supplied = None;
+                }
+                (outcome(&reply), Took::Step)
+            }
             Err(message) if message.contains(STALE_ELEMENT) => return Ok(Took::Stale),
             Err(message) if message.contains(USER_ACTIVE) || message.contains(RUN_PAUSED) => {
                 return Ok(Took::Held);
@@ -521,34 +544,73 @@ impl<'a> Drive<'a> {
         self.acted += 1;
     }
 
-    /// The text `element` takes and where it came from: what the caller resumed with, the
-    /// input the engine picked, or what the side model writes.
+    /// The text `element` takes and where it came from: what the caller resumed with for this
+    /// very field, the input the engine picked, or what the side model writes.
     async fn text_for(
         &mut self,
+        observation: &Observation,
         element: &Element,
         from: Option<ValueFrom>,
     ) -> Result<(String, String), Halt> {
-        let key = field_key(element);
-        if let Some((text, source)) = self.run.texts.get(&key) {
-            return Ok((text.clone(), (*source).to_owned()));
+        let here = field(observation, element);
+        if let Some((bound, text)) = &self.run.supplied
+            && *bound == here
+        {
+            return Ok((text.clone(), GIVEN.to_owned()));
+        }
+        if self
+            .run
+            .supplied
+            .as_ref()
+            .is_some_and(|(bound, _)| bound.key == here.key)
+        {
+            self.run.supplied = None;
+            return Err(self.needs_text(observation, element, FIELD_MOVED).into());
+        }
+        if let Some(text) = self
+            .run
+            .composed
+            .get(&here.key)
+            .filter(|_| !element.sensitive)
+        {
+            return Ok((text.clone(), COMPOSED.to_owned()));
         }
         match from {
-            Some(ValueFrom::Input(name)) => self
-                .run
-                .inputs
-                .iter()
-                .enumerate()
-                .find(|(_, (key, _))| **key == name)
-                .map(|(index, (_, text))| (text.clone(), input_id(index)))
-                .ok_or_else(|| Ending::needs(Need::Guidance, ask::MALFORMED).into()),
-            Some(ValueFrom::Unsure(_)) => Err(self.needs_text(element, UNSURE_INPUT).into()),
-            Some(ValueFrom::Compose) | None => self.compose(element, key).await,
+            Some(ValueFrom::Input(name)) => {
+                let Some((index, text)) = self
+                    .run
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (key, _))| **key == name)
+                    .map(|(index, (_, text))| (index, text.clone()))
+                else {
+                    return Err(Ending::needs(Need::Guidance, ask::MALFORMED).into());
+                };
+                if element.sensitive {
+                    self.run.secret_inputs.insert(name);
+                } else if self.run.secret_inputs.contains(&name) {
+                    return Err(self.needs_text(observation, element, SECRET_INPUT).into());
+                }
+                Ok((text, input_id(index)))
+            }
+            Some(ValueFrom::Unsure(_)) => {
+                Err(self.needs_text(observation, element, UNSURE_INPUT).into())
+            }
+            Some(ValueFrom::Compose) | None => self.compose(observation, element, here.key).await,
         }
     }
 
-    async fn compose(&mut self, element: &Element, key: String) -> Result<(String, String), Halt> {
+    async fn compose(
+        &mut self,
+        observation: &Observation,
+        element: &Element,
+        key: String,
+    ) -> Result<(String, String), Halt> {
         if element.sensitive {
-            return Err(self.needs_text(element, SENSITIVE_FIELD).into());
+            return Err(self
+                .needs_text(observation, element, SENSITIVE_FIELD)
+                .into());
         }
         self.run.cost.text_calls += 1;
         let composed = self
@@ -563,14 +625,15 @@ impl<'a> Drive<'a> {
                 }
                 match text {
                     Some(text) => {
-                        self.run.texts.insert(key, (text.clone(), COMPOSED));
+                        self.run.composed.insert(key, text.clone());
                         Ok((text, COMPOSED.to_owned()))
                     }
-                    None => Err(self.needs_text(element, NO_TEXT).into()),
+                    None => Err(self.needs_text(observation, element, NO_TEXT).into()),
                 }
             }
             Err(error) => Err(self
                 .needs_text(
+                    observation,
                     element,
                     format!("the text model failed: {error}; resume with `text`"),
                 )
@@ -578,9 +641,14 @@ impl<'a> Drive<'a> {
         }
     }
 
-    /// Stops for text for `element`, which a resume with `text` fills.
-    fn needs_text(&mut self, element: &Element, reason: impl Into<String>) -> Ending {
-        self.run.pending = Some(field_key(element));
+    /// Stops for text for `element`, which a resume with `text` fills there only.
+    fn needs_text(
+        &mut self,
+        observation: &Observation,
+        element: &Element,
+        reason: impl Into<String>,
+    ) -> Ending {
+        self.run.pending = Some(field(observation, element));
         Ending {
             field: Some(json!({
                 "element": element.id,
@@ -641,6 +709,18 @@ fn allowed_origin(url: &str, allowed: &[String]) -> bool {
     allowed
         .iter()
         .any(|allowed| origin(allowed).as_ref() == Some(&page))
+}
+
+fn field(observation: &Observation, element: &Element) -> Field {
+    Field {
+        tab: observation.tab.clone(),
+        origin: Url::parse(&observation.url)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_default(),
+        page: observation.page_key.clone(),
+        element: element.id.clone(),
+        key: field_key(element),
+    }
 }
 
 /// A field by what tells it apart on the page, so text written for it fits it again later.

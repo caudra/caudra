@@ -608,6 +608,7 @@ async fn observe(lab: &Lab, marks: bool, crops: &[&Element]) -> Observation {
             tab: None,
             marks,
             crops: crops.iter().map(|element| element.id.clone()).collect(),
+            run: None,
         },
     )
     .await

@@ -161,7 +161,7 @@ static GOAL_PARAM: ParamSchema = ParamSchema::Primitive {
     description: "What run and step drive the page toward, such as \"subscribe with the email in inputs\".",
 };
 static INPUTS_PARAM: ParamSchema = ParamSchema::Any {
-    description: "Object of named strings a run types into fields, such as {\"email\": \"...\"}; the engine sees only their names.",
+    description: "Object of up to 32 named strings a run types into fields, such as {\"email\": \"...\"}. The engine gets the names, and sees a value once a field other than a password or one-time code field shows it.",
 };
 static DRIVER_PARAM: ParamSchema = ParamSchema::Enum {
     variants: DRIVERS,

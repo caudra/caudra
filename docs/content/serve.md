@@ -842,7 +842,7 @@ The agent opens a tab in a named profile with `browser.open(url, { profile: "wor
 
 ### Browser runs
 
-`browser.run(goal, { url, inputs })` drives a tab toward a goal in one call. The decision engine picks each action and its target from the page, and the driver checks each answer before it acts. An action needs a confidence of 0.7. Between 0.6 and 0.7, the driver compares the likeliest actions in a second request, and below that it stops for guidance. When the engine judges the goal met, a fresh look at the page must confirm it. A run takes at most 60 actions and 120 decisions per call unless `max_steps` and `max_decisions` say otherwise, and `allowed_origins` stops it on a page outside them. `browser.step` makes one decision and takes at most one action, so the agent can check the page between steps.
+`browser.run(goal, { url, inputs })` drives a tab toward a goal in one call. The decision engine picks each action and its target from the page, and the driver checks each answer before it acts. An action needs a confidence of 0.7. Between 0.6 and 0.7, the driver compares the likeliest actions in a second request, and below that it stops for guidance. When the engine judges the goal met, a fresh look at the page must confirm it. A run takes at most 60 actions and 120 decisions per call unless `max_steps` and `max_decisions` say otherwise, and `allowed_origins` stops it on a page outside them before any of that page reaches the engine. A screenshot taken while the page navigated is left out. `browser.step` makes one decision and takes at most one action, so the agent can check the page between steps.
 
 A result has a `status`:
 
@@ -854,7 +854,7 @@ A result has a `status`:
 | `limit` | The call used its steps or decisions. |
 | `agent` | No engine drives the run, and `observation` holds the page for the agent to drive with `observe` and `perform`. |
 
-A run that did not finish waits for `browser.run({ resume: run, text, guidance, inputs })`. The process that ran it keeps its 32 newest waiting runs in memory, so a restart forgets them. `steps` lists the call's actions with the engine's confidence and where typed text came from, never the text itself.
+A run that did not finish waits for `browser.run({ resume: run, text, guidance, inputs })`. Only the session that started it can resume it. The process that ran it keeps up to 32 waiting runs in memory, 8 per session, and drops the one used longest ago first. A restart forgets them, and a run started outside a session is never kept. A cancelled call ends the run's drive of its tab and keeps the run for resuming. `steps` lists the call's actions with the engine's confidence and where typed text came from, never the text itself.
 
 `[browser] driver` in the global `caudra.toml` picks who drives a run that names no `driver`:
 
@@ -864,7 +864,7 @@ A run that did not finish waits for `browser.run({ resume: run, text, guidance, 
 | `decisions` | The decision engine. A run fails when no endpoint is active or its `browser` feature is off. |
 | `agent` | The calling agent. The run returns `status: "agent"` at once. |
 
-Each decision request carries the goal, your guidance, the run's latest steps, the page's URL and title, and a table of its elements under opaque ids. Caudra redacts secrets from that text before sending it. The names of `inputs` reach the engine, and their values never do. When the endpoint takes images and the run does not set `images: "off"`, the request also carries a screenshot of the viewport with a numbered box on each element. Caudra sends screenshots unredacted, because it cannot redact what an image shows. See [Decision engine advice](/docs/permissions/#decision-engine-advice) for the endpoints that receive them and how to turn them off.
+Each decision request carries the goal, your guidance, the run's latest steps, the page's URL and title, and a table of its elements under opaque ids. Caudra redacts secrets from that text before sending it. The names of `inputs` reach the engine, and their values do not. Once the run types a value into a field, the next look at the page shows it in that field's row and in the screenshot, except in a password or one-time code field. When the endpoint takes images and the run does not set `images: "off"`, the request also carries a screenshot of the viewport with a numbered box on each element. Caudra sends screenshots unredacted, because it cannot redact what an image shows. See [Decision engine advice](/docs/permissions/#decision-engine-advice) for the endpoints that receive them and how to turn them off.
 
 A field gets its text from the first of these:
 
@@ -872,11 +872,11 @@ A field gets its text from the first of these:
 2. The Browser [model job](/docs/providers/#model-jobs), Fast unless you bind it. It writes the text from the goal, your guidance, and the field's label and nearby text, which reach that model's provider. It never writes into a password or one-time code field.
 3. The calling agent: the run stops with `needs: "text"` and names the field.
 
-A password or one-time code takes only text that the caller passed in `inputs` or with `resume`.
+A password or one-time code takes only text that the caller passed in `inputs` or with `resume`. An input typed into one goes into no other field. Text passed with `resume` goes once into the field the run stopped on, and only while the same page shows it. A run takes at most 32 `inputs`, each named in at most 64 characters.
 
 ### Co-drive a run
 
-A tab that a run drives shows **Agent is driving. Your input pauses it.** above the page. Your clicks and keystrokes still reach the page, and the run holds its next action until you stop for 2 seconds. **Pause** stops the run before its next action, **Step** lets one action through, and **Resume** lets it go on. The steer box sends the run up to 500 characters that join its goal as guidance. When the engine cannot act on what you said, the run stops for guidance and quotes your words. Over the page, a box marks the element that the run acts on next, and a list shows the five likeliest actions with their probabilities.
+A tab that a run drives shows **Agent is driving. Your input pauses it.** above the page. Your clicks and keystrokes still reach the page, and the run holds its next action until you stop for 2 seconds. **Pause** stops the run before its next action, **Step** lets one action through, and **Resume** lets it go on. The steer box sends the run up to 500 characters that join its goal as guidance. When the engine cannot act on what you said, the run stops for guidance and quotes your words. Over the page, a box marks the element that the run acts on next, and a list shows the five likeliest actions with their probabilities. One run drives a tab at a time: another run cannot start on it until the first ends or waits for you, and only the run that drives the tab reads what you steer it with.
 
 A run waits up to 30 seconds per call for you to stop using the tab or to resume it. It then returns `needs: "user"`. When a run stops for you, the tab shows why with **Resume** until the agent resumes it, and with [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**. **Take over** stops the run, which returns `needs: "user"` until you hand the tab back. The server keeps this state in memory, so a restart forgets why a tab waits.
 

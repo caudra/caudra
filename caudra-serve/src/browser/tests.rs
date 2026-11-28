@@ -1364,6 +1364,7 @@ fn a_shared_profile_keeps_each_projects_tabs_to_itself() {
             tab: Some(tab.clone()),
             marks: false,
             crops: Vec::new(),
+            run: None,
         },
     ));
 
@@ -1409,6 +1410,7 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it()
         tab: Some(tab.clone()),
         marks: false,
         crops: Vec::new(),
+        run: None,
     }));
     let AgentReply::Ok(listed) = fixture.agent(&fixture.call(AgentRequest::Status)) else {
         panic!("no status for the project");

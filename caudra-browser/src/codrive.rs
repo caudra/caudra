@@ -13,6 +13,7 @@ pub const USER_IDLE: Duration = Duration::from_secs(2);
 pub const USER_ACTIVE: &str = "the user is using this tab; observe again once they stop";
 pub const RUN_PAUSED: &str = "the user paused the run on this tab; observe again once they resume it";
 pub const NOT_DRIVEN: &str = "no run drives this tab";
+pub const ANOTHER_RUN: &str = "another run drives this tab; open another tab or wait for it to end";
 /// Steer texts a tab keeps until the run reads them, the oldest dropped first.
 pub const MAX_STEERS: usize = 8;
 pub const MAX_STEER_CHARS: usize = 500;
@@ -34,11 +35,12 @@ pub enum RunEvent {
         #[serde(default)]
         session: Option<String>,
     },
-    /// One decision of the run, which the tab's viewers draw.
-    Step { step: RunStep },
-    /// The run's call ended: the tab waits for the user while `waiting` says why, else it is
+    /// One decision of run `run`, which the tab's viewers draw.
+    Step { run: String, step: RunStep },
+    /// Run `run`'s call ended: the tab waits for the user while `waiting` says why, else it is
     /// driven no more.
     End {
+        run: String,
         #[serde(default)]
         waiting: Option<String>,
     },
@@ -129,9 +131,18 @@ pub(crate) struct CoDrive {
 }
 
 impl CoDrive {
-    /// Run `id` drives the tab. Another run's start leaves nothing of the one before.
-    pub(crate) fn start(&mut self, id: String, goal: &str, session: Option<String>) {
+    /// Run `id` drives the tab, unless another run's call drives it now. Another run's start on a
+    /// tab left waiting leaves nothing of the one before.
+    pub(crate) fn start(
+        &mut self,
+        id: String,
+        goal: &str,
+        session: Option<String>,
+    ) -> Result<(), &'static str> {
         if self.run.as_ref().is_some_and(|run| run.id != id) {
+            if self.waiting.is_none() {
+                return Err(ANOTHER_RUN);
+            }
             *self = Self::default();
         }
         self.run = Some(Run {
@@ -140,18 +151,31 @@ impl CoDrive {
             session,
         });
         self.waiting = None;
+        Ok(())
     }
 
-    pub(crate) fn end(&mut self, waiting: Option<&str>) {
-        match waiting.filter(|_| self.run.is_some()) {
+    /// Run `id`'s call ended, which leaves a tab no run drives as it is.
+    pub(crate) fn end(&mut self, id: &str, waiting: Option<&str>) -> Result<(), &'static str> {
+        let Some(run) = &self.run else {
+            return Ok(());
+        };
+        if run.id != id {
+            return Err(ANOTHER_RUN);
+        }
+        match waiting {
             Some(reason) => self.waiting = Some(clip(reason, MAX_REASON_CHARS)),
             None => *self = Self::default(),
         }
+        Ok(())
     }
 
-    /// The run's id, while one drives the tab.
-    pub(crate) fn run(&self) -> Option<&str> {
-        self.run.as_ref().map(|run| run.id.as_str())
+    /// Refuses a step of any run but the one that drives the tab.
+    pub(crate) fn driven_by(&self, id: &str) -> Result<(), &'static str> {
+        match &self.run {
+            Some(run) if run.id == id => Ok(()),
+            Some(_) => Err(ANOTHER_RUN),
+            None => Err(NOT_DRIVEN),
+        }
     }
 
     /// Notes the user's input at `now`, which a driven tab takes: `false` when no run drives it.
@@ -199,14 +223,19 @@ impl CoDrive {
         Ok(())
     }
 
-    /// What the run reads before a step, taking the steer texts it reads.
-    pub(crate) fn control(&mut self, now: Instant) -> Option<RunControl> {
-        self.run.as_ref()?;
+    /// What the run reads before a step. Only run `reader` takes the steer texts, when it drives
+    /// the tab.
+    pub(crate) fn control(&mut self, now: Instant, reader: Option<&str>) -> Option<RunControl> {
+        let run = self.run.as_ref()?;
+        let steer = match reader == Some(run.id.as_str()) {
+            true => self.steer.drain(..).collect(),
+            false => Vec::new(),
+        };
         Some(RunControl {
             paused: self.paused,
             step: self.step,
             user_active: self.user_active(now),
-            steer: self.steer.drain(..).collect(),
+            steer,
         })
     }
 
@@ -286,7 +315,7 @@ mod tests {
 
     fn driven() -> CoDrive {
         let mut codrive = CoDrive::default();
-        codrive.start(RUN.to_owned(), GOAL, None);
+        codrive.start(RUN.to_owned(), GOAL, None).unwrap();
         codrive
     }
 
@@ -300,8 +329,8 @@ mod tests {
         assert_eq!(codrive.admit(now), Err(USER_ACTIVE));
         assert_eq!(codrive.admit(now + USER_IDLE / 2), Err(USER_ACTIVE));
         assert_eq!(codrive.admit(now + USER_IDLE), Ok(()));
-        assert!(codrive.control(now).unwrap().user_active);
-        assert!(!codrive.control(now + USER_IDLE).unwrap().user_active);
+        assert!(codrive.control(now, None).unwrap().user_active);
+        assert!(!codrive.control(now + USER_IDLE, None).unwrap().user_active);
     }
 
     #[test]
@@ -309,7 +338,7 @@ mod tests {
         let mut codrive = CoDrive::default();
 
         assert!(!codrive.user_input(Instant::now()));
-        assert_eq!(codrive.control(Instant::now()), None);
+        assert_eq!(codrive.control(Instant::now(), Some(RUN)), None);
         assert_eq!(codrive.pause(), Err(NOT_DRIVEN));
         assert_eq!(codrive.steer(STEER), Err(NOT_DRIVEN));
     }
@@ -342,11 +371,23 @@ mod tests {
         }
         codrive.steer("   ").unwrap();
 
-        let read = codrive.control(Instant::now()).unwrap().steer;
+        let unread = codrive.control(Instant::now(), None).unwrap().steer;
+        let other = codrive
+            .control(Instant::now(), Some(OTHER_RUN))
+            .unwrap()
+            .steer;
+        let read = codrive.control(Instant::now(), Some(RUN)).unwrap().steer;
 
+        assert!(unread.is_empty() && other.is_empty());
         assert_eq!(read.len(), MAX_STEERS);
         assert_eq!(read[0], format!("{STEER} 1"));
-        assert!(codrive.control(Instant::now()).unwrap().steer.is_empty());
+        assert!(
+            codrive
+                .control(Instant::now(), Some(RUN))
+                .unwrap()
+                .steer
+                .is_empty()
+        );
     }
 
     #[test_case(Some(HANDOFF), true ; "waiting_keeps_the_run")]
@@ -355,9 +396,9 @@ mod tests {
         let mut codrive = driven();
         codrive.pause().unwrap();
 
-        codrive.end(waiting);
+        codrive.end(RUN, waiting).unwrap();
 
-        assert_eq!(codrive.run().is_some(), driven_after);
+        assert_eq!(codrive.driven_by(RUN).is_ok(), driven_after);
         assert_eq!(
             codrive.view().and_then(|view| view.waiting),
             waiting.map(str::to_owned)
@@ -367,7 +408,7 @@ mod tests {
     #[test]
     fn resuming_clears_waiting() {
         let mut codrive = driven();
-        codrive.end(Some(HANDOFF));
+        codrive.end(RUN, Some(HANDOFF)).unwrap();
 
         codrive.resume().unwrap();
 
@@ -379,15 +420,30 @@ mod tests {
     fn another_run_starts_afresh_and_the_same_one_keeps_its_pause() {
         let mut codrive = driven();
         codrive.pause().unwrap();
-        codrive.end(Some(HANDOFF));
+        codrive.end(RUN, Some(HANDOFF)).unwrap();
 
-        codrive.start(RUN.to_owned(), GOAL, None);
+        codrive.start(RUN.to_owned(), GOAL, None).unwrap();
         let resumed = codrive.view().unwrap();
-        codrive.start(OTHER_RUN.to_owned(), GOAL, None);
+        codrive.end(RUN, Some(HANDOFF)).unwrap();
+        codrive.start(OTHER_RUN.to_owned(), GOAL, None).unwrap();
 
         assert!(resumed.paused);
         assert_eq!(resumed.waiting, None);
         assert!(!codrive.view().unwrap().paused);
+    }
+
+    #[test]
+    fn only_the_run_that_drives_a_tab_moves_it() {
+        let mut codrive = driven();
+
+        assert_eq!(
+            codrive.start(OTHER_RUN.to_owned(), GOAL, None),
+            Err(ANOTHER_RUN)
+        );
+        assert_eq!(codrive.driven_by(OTHER_RUN), Err(ANOTHER_RUN));
+        assert_eq!(codrive.end(OTHER_RUN, None), Err(ANOTHER_RUN));
+        assert_eq!(codrive.view().unwrap().run, RUN);
+        assert_eq!(CoDrive::default().driven_by(RUN), Err(NOT_DRIVEN));
     }
 
     #[test]

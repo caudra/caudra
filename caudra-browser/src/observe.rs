@@ -320,7 +320,22 @@ pub(crate) async fn observe(
             image,
         });
     }
+    if (observation.marks.is_some() || !observation.crops.is_empty())
+        && !same_page(browser, tab, &observation.page_key).await
+    {
+        observation.marks = None;
+        observation.crops.clear();
+    }
     Ok(observation)
+}
+
+/// Whether tab `tab` still shows the page `key` names, so the captures before show that page.
+async fn same_page(browser: &Browser, tab: &str, key: &str) -> bool {
+    let Ok(page) = call(browser, tab, "page", json!([])).await else {
+        return false;
+    };
+    let field = |name: &str| page[name].as_str().unwrap_or_default().to_owned();
+    page_key(&field("doc"), &field("url")) == key
 }
 
 /// The observation of a tab a JavaScript dialog pauses: the dialog, and what the tab last showed.

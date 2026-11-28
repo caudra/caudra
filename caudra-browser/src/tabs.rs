@@ -20,7 +20,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
-use crate::codrive::{self, CoDrive, NOT_DRIVEN, RunControl, RunEvent, RunStep, Waiting};
+use crate::codrive::{self, CoDrive, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
 use crate::filters::{COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer};
 use crate::launch::Launched;
@@ -460,6 +460,10 @@ pub struct Browser {
     blocked_due: AtomicBool,
 }
 
+fn refused(refusal: &'static str) -> BrowserError {
+    BrowserError::Refused(refusal.to_owned())
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -760,16 +764,15 @@ impl Browser {
     /// What the run driving tab `id` tells its viewers.
     pub(crate) fn on_run(&self, id: &str, event: RunEvent) -> Result<(), BrowserError> {
         match event {
-            RunEvent::Start { run, goal, session } => {
-                self.co_drive(id, |codrive| codrive.start(run, &goal, session))
-            }
-            RunEvent::End { waiting } => {
-                self.co_drive(id, |codrive| codrive.end(waiting.as_deref()))
-            }
-            RunEvent::Step { step } => {
-                let run = self
-                    .co_drive(id, |codrive| codrive.run().map(str::to_owned))?
-                    .ok_or_else(|| BrowserError::Refused(NOT_DRIVEN.to_owned()))?;
+            RunEvent::Start { run, goal, session } => self
+                .co_drive(id, |codrive| codrive.start(run, &goal, session))?
+                .map_err(refused),
+            RunEvent::End { run, waiting } => self
+                .co_drive(id, |codrive| codrive.end(&run, waiting.as_deref()))?
+                .map_err(refused),
+            RunEvent::Step { run, step } => {
+                self.co_drive(id, |codrive| codrive.driven_by(&run))?
+                    .map_err(refused)?;
                 let RunStep {
                     op,
                     target,
@@ -789,9 +792,10 @@ impl Browser {
         }
     }
 
-    /// What the run driving tab `id` reads before a step, `None` when no run drives it.
-    pub(crate) fn run_control(&self, id: &str) -> Option<RunControl> {
-        self.with_tab(id, |tab| tab.codrive.control(Instant::now()))
+    /// What the run driving tab `id` reads before a step, `None` when no run drives it. Only
+    /// that run, as `reader`, takes the user's steer texts.
+    pub(crate) fn run_control(&self, id: &str, reader: Option<&str>) -> Option<RunControl> {
+        self.with_tab(id, |tab| tab.codrive.control(Instant::now(), reader))
             .flatten()
     }
 
@@ -2446,7 +2450,10 @@ mod tests {
         let mut driven = tab("t1", PROJECT, TabContext::Default);
         driven.owner = owner;
         if run {
-            driven.codrive.start("brn_1".to_owned(), "goal", None);
+            driven
+                .codrive
+                .start("brn_1".to_owned(), "goal", None)
+                .unwrap();
         }
         let mut registry = Registry {
             tabs: vec![driven],

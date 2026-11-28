@@ -8,9 +8,9 @@ mod compose;
 mod drive;
 mod table;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -36,8 +36,12 @@ pub(crate) const ACT_CONFIDENCE: f64 = 0.7;
 pub(crate) const DISAMBIGUATE_CONFIDENCE: f64 = 0.6;
 const DEFAULT_MAX_STEPS: usize = 60;
 const DEFAULT_MAX_DECISIONS: usize = 120;
-/// Runs one process keeps for resuming, the oldest dropped first.
+/// Runs one process keeps for resuming, the one used longest ago dropped first.
 const MAX_HELD_RUNS: usize = 32;
+/// Runs one session keeps for resuming, within [`MAX_HELD_RUNS`].
+const MAX_SESSION_HELD_RUNS: usize = 8;
+const MAX_INPUTS: usize = 32;
+const MAX_INPUT_NAME_CHARS: usize = 64;
 pub(crate) const GOAL_REQUIRED: &str = "a run needs a `goal`, or `resume` with a run id";
 pub(crate) const NO_ENGINE: &str =
     "driver `decisions` needs an active decision endpoint with the `browser` feature on";
@@ -93,8 +97,19 @@ pub(crate) struct RunSpec {
     pub guidance: Option<String>,
 }
 
+/// A field where a run met it: the tab, origin and document, and the element there. `key` tells
+/// the same field apart on a page that changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Field {
+    tab: String,
+    origin: String,
+    page: String,
+    element: String,
+    key: String,
+}
+
 /// One run: what it is after, what it was given, and what it did.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Run {
     pub goal: String,
     pub guidance: Vec<String>,
@@ -107,11 +122,14 @@ pub(crate) struct Run {
     images: Images,
     /// The endpoint refused this run's images once, so it gets text only.
     text_only: bool,
-    /// Text for fields by their context: what the caller resumed with, and what the side model
-    /// wrote.
-    texts: HashMap<String, (String, &'static str)>,
+    /// What the side model wrote for fields, by their key.
+    composed: HashMap<String, String>,
     /// The field the run stopped for text on.
-    pending: Option<String>,
+    pending: Option<Field>,
+    /// The text the caller resumed with, which only the field it stopped on takes, once.
+    supplied: Option<(Field, String)>,
+    /// Inputs typed into password or one-time code fields, which no other field may take.
+    secret_inputs: BTreeSet<String>,
     cost: Cost,
 }
 
@@ -127,19 +145,21 @@ impl Run {
             max_decisions: spec.max_decisions.unwrap_or(DEFAULT_MAX_DECISIONS),
             allowed_origins: spec.allowed_origins.clone(),
             images: spec.images.unwrap_or_default(),
-            text_only: false,
-            texts: HashMap::new(),
-            pending: None,
-            cost: Cost::default(),
+            ..Self::default()
         }
     }
 
     /// Takes what a resuming call adds: text for the field it stopped on, more inputs, guidance,
     /// and new caps.
-    fn resume(&mut self, spec: RunSpec) -> Result<(), &'static str> {
+    fn resume(&mut self, spec: RunSpec) -> Result<(), String> {
+        let added = spec
+            .inputs
+            .keys()
+            .filter(|name| !self.inputs.contains_key(*name));
+        bounded(&spec.inputs, self.inputs.len() + added.count())?;
         if let Some(text) = spec.text {
-            let field = self.pending.take().ok_or(NOT_WAITING_FOR_TEXT)?;
-            self.texts.insert(field, (text, GIVEN));
+            let field = self.pending.take().ok_or(NOT_WAITING_FOR_TEXT.to_owned())?;
+            self.supplied = Some((field, text));
         }
         self.inputs.extend(spec.inputs);
         self.guidance.extend(spec.guidance);
@@ -157,6 +177,21 @@ impl Run {
         }
         Ok(())
     }
+}
+
+/// Refuses `inputs` that would make a run hold more than `total` inputs or a name too long to list.
+fn bounded(inputs: &BTreeMap<String, String>, total: usize) -> Result<(), String> {
+    let long = |name: &String| name.chars().count() > MAX_INPUT_NAME_CHARS;
+    match total > MAX_INPUTS || inputs.keys().any(long) {
+        true => Err(too_many_inputs()),
+        false => Ok(()),
+    }
+}
+
+fn too_many_inputs() -> String {
+    format!(
+        "a run takes at most {MAX_INPUTS} inputs, each named in at most {MAX_INPUT_NAME_CHARS} characters"
+    )
 }
 
 /// One action the driver took, as the result and the next decision read it.
@@ -286,33 +321,121 @@ fn resolve(
 }
 
 struct Held {
-    session: Option<String>,
+    session: String,
     run: Run,
+    /// When the run was last held, in holds of this process.
+    used: u64,
 }
 
-static HELD: LazyLock<Mutex<BTreeMap<BrowserRunId, Held>>> = LazyLock::new(Mutex::default);
+#[derive(Default)]
+struct Holds {
+    runs: BTreeMap<BrowserRunId, Held>,
+    holds: u64,
+}
 
-fn held() -> std::sync::MutexGuard<'static, BTreeMap<BrowserRunId, Held>> {
+impl Holds {
+    /// Drops the run used longest ago of those `of` picks.
+    fn evict(&mut self, of: impl Fn(&Held) -> bool) {
+        let oldest = self
+            .runs
+            .iter()
+            .filter(|(_, held)| of(held))
+            .min_by_key(|(_, held)| held.used)
+            .map(|(id, _)| *id);
+        if let Some(id) = oldest {
+            self.runs.remove(&id);
+        }
+    }
+}
+
+static HELD: LazyLock<Mutex<Holds>> = LazyLock::new(Mutex::default);
+
+fn held() -> MutexGuard<'static, Holds> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Keeps run `id` for `session` to resume. A run of no session is never kept, since no call could
+/// prove it may resume it.
 fn hold(id: BrowserRunId, session: Option<String>, run: Run) {
-    let mut runs = held();
-    runs.insert(id, Held { session, run });
-    while runs.len() > MAX_HELD_RUNS {
-        runs.pop_first();
+    let Some(session) = session else {
+        return;
+    };
+    let mut holds = held();
+    holds.holds += 1;
+    let used = holds.holds;
+    holds.runs.insert(
+        id,
+        Held {
+            session: session.clone(),
+            run,
+            used,
+        },
+    );
+    while holds
+        .runs
+        .values()
+        .filter(|held| held.session == session)
+        .count()
+        > MAX_SESSION_HELD_RUNS
+    {
+        holds.evict(|held| held.session == session);
+    }
+    while holds.runs.len() > MAX_HELD_RUNS {
+        holds.evict(|_| true);
     }
 }
 
 /// The held run `id` of `session`, which no other call may resume until it is held again.
 fn take(id: &str, session: Option<&str>) -> Result<(BrowserRunId, Run), &'static str> {
     let id: BrowserRunId = id.parse().map_err(|_| UNKNOWN_RUN)?;
-    let mut runs = held();
-    match runs.get(&id) {
-        Some(held) if held.session.as_deref() == session => {
-            runs.remove(&id).map(|held| (id, held.run)).ok_or(UNKNOWN_RUN)
-        }
+    let mut holds = held();
+    match holds.runs.get(&id) {
+        Some(held) if Some(held.session.as_str()) == session => holds
+            .runs
+            .remove(&id)
+            .map(|held| (id, held.run))
+            .ok_or(UNKNOWN_RUN),
         _ => Err(UNKNOWN_RUN),
+    }
+}
+
+/// A run one call holds while it works on it. Dropped before [`Lease::release`], as when the
+/// call is cancelled, it ends the run's drive of its tab and holds the run for resuming again.
+struct Lease<'a> {
+    driver: &'a Driver,
+    id: BrowserRunId,
+    run: &'a mut Run,
+    /// The run may drive its tab.
+    driving: bool,
+    released: bool,
+}
+
+impl Lease<'_> {
+    fn release(mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let run = std::mem::take(self.run);
+        if self.driving {
+            let ended = self
+                .driver
+                .reach
+                .call(self.driver.agent_call(AgentRequest::Drive {
+                    tab: run.tab.clone(),
+                    event: RunEvent::End {
+                        run: self.id.to_string(),
+                        waiting: None,
+                    },
+                }));
+            smol::spawn(ended).detach();
+        }
+        hold(self.id, self.driver.session.clone(), run);
     }
 }
 
@@ -354,7 +477,7 @@ impl Driver {
                 let (id, mut run) = take(&id, self.session.as_deref())?;
                 if let Err(refusal) = run.resume(spec) {
                     hold(id, self.session.clone(), run);
-                    return Err(refusal.to_owned());
+                    return Err(refusal);
                 }
                 (id, run)
             }
@@ -364,6 +487,7 @@ impl Driver {
                     .clone()
                     .filter(|goal| !goal.trim().is_empty())
                     .ok_or(GOAL_REQUIRED)?;
+                bounded(&spec.inputs, spec.inputs.len())?;
                 let mut run = Run::new(goal, &spec);
                 if let Some(url) = spec.url.clone() {
                     run.tab = Some(self.open(url, &spec).await?);
@@ -372,17 +496,30 @@ impl Driver {
             }
         };
         let first = run.steps.len();
-        let ending = match mode {
-            Mode::Agent => self.hand_back(&mut run, None).await,
-            Mode::Engine(decisions) => match self.start(&id, &mut run).await {
-                Ok(()) => {
-                    let ending = drive::Drive::new(self, &decisions, &mut run, once).go().await;
-                    self.end(&run, &ending).await;
-                    ending
-                }
-                Err(error) => Ending::blocked(error),
-            },
+        let mut lease = Lease {
+            driver: self,
+            id,
+            run: &mut run,
+            driving: false,
+            released: false,
         };
+        let ending = match mode {
+            Mode::Agent => self.hand_back(lease.run, None).await,
+            Mode::Engine(decisions) => {
+                lease.driving = true;
+                match self.start(&id, lease.run).await {
+                    Ok(()) => {
+                        let ending = drive::Drive::new(self, &decisions, id, lease.run, once)
+                            .go()
+                            .await;
+                        self.end(&id, lease.run, &ending).await;
+                        ending
+                    }
+                    Err(error) => Ending::blocked(error),
+                }
+            }
+        };
+        lease.release();
         let value = result(&id, &run, first, &ending);
         if ending.status != Status::Done {
             hold(id, self.session.clone(), run);
@@ -391,12 +528,15 @@ impl Driver {
     }
 
     async fn ask(&self, request: AgentRequest) -> Result<Value, String> {
-        let call = AgentCall {
+        self.reach.call(self.agent_call(request)).await.into()
+    }
+
+    fn agent_call(&self, request: AgentRequest) -> AgentCall {
+        AgentCall {
             version: AGENT_PROTOCOL_VERSION,
             directory: self.directory.clone(),
             request,
-        };
-        self.reach.call(call).await.into()
+        }
     }
 
     /// Marks the run's tab driven by run `id`, which the agent controls from then on.
@@ -418,7 +558,7 @@ impl Driver {
     }
 
     /// Leaves the run's tab waiting for the user when the run stopped for them, else undriven.
-    async fn end(&self, run: &Run, ending: &Ending) {
+    async fn end(&self, id: &BrowserRunId, run: &Run, ending: &Ending) {
         let waiting = ending
             .reason
             .clone()
@@ -426,7 +566,10 @@ impl Driver {
         let ended = self
             .ask(AgentRequest::Drive {
                 tab: run.tab.clone(),
-                event: RunEvent::End { waiting },
+                event: RunEvent::End {
+                    run: id.to_string(),
+                    waiting,
+                },
             })
             .await;
         if let Err(error) = ended {
@@ -458,6 +601,7 @@ impl Driver {
             tab: run.tab.clone(),
             marks: false,
             crops: Vec::new(),
+            run: None,
         };
         match self.ask(request).await {
             Ok(observation) => {
@@ -565,5 +709,34 @@ pub(crate) mod tests {
 
     pub(crate) fn run() -> Run {
         Run::new(GOAL.to_owned(), &RunSpec::default())
+    }
+
+    #[test]
+    fn a_session_keeps_the_runs_it_used_last() {
+        let session = Some("quota".to_owned());
+        let ids: Vec<BrowserRunId> = (0..=MAX_SESSION_HELD_RUNS)
+            .map(|_| BrowserRunId::generate())
+            .collect();
+        for id in &ids[..MAX_SESSION_HELD_RUNS] {
+            hold(*id, session.clone(), run());
+        }
+        let (first, taken) = take(&ids[0].to_string(), session.as_deref()).unwrap();
+        hold(first, session.clone(), taken);
+
+        hold(ids[MAX_SESSION_HELD_RUNS], session.clone(), run());
+
+        let kept = |id: &BrowserRunId| take(&id.to_string(), session.as_deref()).err();
+        assert_eq!(kept(&ids[0]), None);
+        assert_eq!(kept(&ids[1]), Some(UNKNOWN_RUN));
+        assert_eq!(kept(&ids[MAX_SESSION_HELD_RUNS]), None);
+    }
+
+    #[test]
+    fn a_run_of_no_session_is_never_kept() {
+        let id = BrowserRunId::generate();
+
+        hold(id, None, run());
+
+        assert_eq!(take(&id.to_string(), None).err(), Some(UNKNOWN_RUN));
     }
 }

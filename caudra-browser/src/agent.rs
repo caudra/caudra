@@ -27,7 +27,7 @@ pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or 
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 6;
+pub const AGENT_PROTOCOL_VERSION: u32 = 7;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -93,6 +93,9 @@ pub enum AgentRequest {
         /// Element ids to add an image of each of.
         #[serde(default)]
         crops: Vec<String>,
+        /// The run observing the tab it drives, which alone takes the user's steer texts.
+        #[serde(default)]
+        run: Option<String>,
     },
     /// Answers with the PNG; the caller writes the file.
     Screenshot {
@@ -279,10 +282,15 @@ pub async fn run(
             browser.navigate(&tab, &url).await?;
             loaded(&browser, &tab).await
         }
-        AgentRequest::Observe { tab, marks, crops } => {
+        AgentRequest::Observe {
+            tab,
+            marks,
+            crops,
+            run,
+        } => {
             let tab = readable(&browser, project, tab.as_deref())?;
             let mut observation = observe::observe(&browser, &tab, marks, &crops).await?;
-            observation.run = browser.run_control(&tab);
+            observation.run = browser.run_control(&tab, run.as_deref());
             Ok(json!(observation))
         }
         AgentRequest::Html { tab } => {
@@ -586,8 +594,8 @@ mod tests {
     #[test_case(json!({"action": "status"}), AgentRequest::Status ; "status")]
     #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()) } ; "perform")]
     #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None } ; "perform_on_the_page")]
-    #[test_case(json!({"action": "drive", "tab": "T", "event": {"kind": "end", "waiting": "solve the check"}}), AgentRequest::Drive { tab: Some("T".to_owned()), event: RunEvent::End { waiting: Some("solve the check".to_owned()) } } ; "drive_ends_waiting")]
-    #[test_case(json!({"action": "observe", "marks": true, "crops": ["e1"]}), AgentRequest::Observe { tab: None, marks: true, crops: vec!["e1".to_owned()] } ; "observe")]
+    #[test_case(json!({"action": "drive", "tab": "T", "event": {"kind": "end", "run": "brn_1", "waiting": "solve the check"}}), AgentRequest::Drive { tab: Some("T".to_owned()), event: RunEvent::End { run: "brn_1".to_owned(), waiting: Some("solve the check".to_owned()) } } ; "drive_ends_waiting")]
+    #[test_case(json!({"action": "observe", "marks": true, "crops": ["e1"]}), AgentRequest::Observe { tab: None, marks: true, crops: vec!["e1".to_owned()], run: None } ; "observe")]
     #[test_case(json!({"action": "wait_for", "text": "Done"}), AgentRequest::WaitFor { tab: None, text: Some("Done".to_owned()), selector: None, url: None, timeout_ms: None } ; "wait_for")]
     #[test_case(json!({"action": "open", "url": "a"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false } ; "open_in_the_projects_profile")]
     #[test_case(json!({"action": "open", "url": "a", "profile": "work", "incognito": true}), AgentRequest::Open { url: "a".to_owned(), profile: Some("work".to_owned()), incognito: true } ; "open_incognito_in_a_named_profile")]
@@ -599,11 +607,11 @@ mod tests {
     }
 
     #[test_case(AgentRequest::Status, true ; "status_reads")]
-    #[test_case(AgentRequest::Observe { tab: None, marks: true, crops: Vec::new() }, true ; "observe_reads")]
+    #[test_case(AgentRequest::Observe { tab: None, marks: true, crops: Vec::new(), run: None }, true ; "observe_reads")]
     #[test_case(AgentRequest::Html { tab: None }, true ; "html_reads")]
     #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None }, false ; "perform_changes")]
     #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, false ; "evaluate_changes")]
-    #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { waiting: None } }, false ; "drive_changes")]
+    #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { run: "brn_1".to_owned(), waiting: None } }, false ; "drive_changes")]
     #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true }, false ; "open_changes")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);

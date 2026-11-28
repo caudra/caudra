@@ -508,5 +508,8 @@
     });
   }
 
-  return { observe, resolve, focusForTyping, focus, setValue, choose, scroll, settle, challenge };
+  // The document and URL an observation names, to tell whether its captures span a navigation.
+  const page = () => ({ doc, url: location.href });
+
+  return { observe, page, resolve, focusForTyping, focus, setValue, choose, scroll, settle, challenge };
 })
