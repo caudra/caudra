@@ -2,7 +2,7 @@
 //! and node-rooted searches run against it.
 
 use std::ptr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::abi::{self, Edit, NODE_HAS_CHANGES, NodeRow, Status};
 use crate::error::SyntaxError;
@@ -25,7 +25,7 @@ struct GuestTree {
 #[derive(Debug)]
 pub struct Document {
     runtime: SyntaxRuntime,
-    source: Vec<u8>,
+    source: Arc<[u8]>,
     ranges: Vec<abi::Range>,
     limits: abi::Limits,
     fields: Option<Vec<u16>>,
@@ -34,10 +34,11 @@ pub struct Document {
 }
 
 impl Document {
+    /// Parses `source`, which documents parsing other ranges of the same text can share.
     pub fn parse(
         runtime: &SyntaxRuntime,
         language: &Language,
-        source: impl Into<Vec<u8>>,
+        source: impl Into<Arc<[u8]>>,
         options: &ParseOptions,
     ) -> Result<Self, SyntaxError> {
         let source = source.into();
@@ -96,7 +97,7 @@ impl Document {
     pub fn edit(
         &mut self,
         edit: &InputEdit,
-        source: impl Into<Vec<u8>>,
+        source: impl Into<Arc<[u8]>>,
         options: &ParseOptions,
     ) -> Result<(), SyntaxError> {
         let source = source.into();

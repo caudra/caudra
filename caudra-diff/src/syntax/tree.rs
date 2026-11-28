@@ -1,13 +1,16 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU16;
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
-use tree_sitter::{
-    Node as ParsedNode, ParseOptions, ParseState, Parser, Tree as ParsedTree, TreeCursor,
-};
 use unicode_segmentation::UnicodeSegmentation;
+use workcell_syntax_runtime::abi::Status;
+use workcell_syntax_runtime::{
+    Document, Limits, Node as ParsedNode, ParseOptions, Range as ParsedRange, SyntaxError,
+    SyntaxRuntime, SyntaxTree as ParsedTree, TreeCursor,
+};
 
 use super::budget::{Budget, PARSE_DEADLINE};
 use super::inject::{self, Side};
@@ -20,6 +23,10 @@ const ERROR_RATIO_DENOMINATOR: usize = 5;
 const LAYER_SHIFT: u32 = 16;
 const CHAIN_FIELD: &str = "left";
 const OPERATOR_FIELD: &str = "operator";
+const NAME_FIELD: &str = "name";
+/// Every field looked up by name, which the guest then answers as native
+/// tree-sitter does. `CHAIN_FIELD` is read from the cursor and needs no entry.
+const LOOKED_UP_FIELDS: &[&str] = &[NAME_FIELD, OPERATOR_FIELD];
 
 pub(super) struct Node {
     pub kind: u32,
@@ -60,53 +67,73 @@ pub(super) struct Tree<'a> {
 
 /// Parses `source` and the code embedded in it, all within one parse deadline.
 pub(super) fn parse(
+    runtime: &SyntaxRuntime,
     source: &str,
     grammar: Grammar,
     budget: &mut Budget,
 ) -> Result<Side, FallbackReason> {
     budget.gate(source)?;
-    let mut parser = Parser::new();
-    parser
-        .set_language(&grammar.parser())
-        .map_err(|_| FallbackReason::Parser)?;
     let started = budget.clock.map(|_| Instant::now());
-    let root = run_parser(&mut parser, source, started, budget)?;
-    let injections = inject::collect(source, grammar, &root, started, budget)?;
+    let shared = Arc::from(source.as_bytes());
+    let root = run_parser(runtime, grammar, &shared, Vec::new(), started, budget)?;
+    let injections = inject::collect(runtime, source, &shared, grammar, &root, started, budget)?;
     Ok(Side { root, injections })
 }
 
+/// Parses `included_ranges` of `source`, or all of it when empty, in the
+/// syntax guest, stopping at the parse deadline or the budget's, whichever
+/// comes first.
 pub(super) fn run_parser(
-    parser: &mut Parser,
-    source: &str,
+    runtime: &SyntaxRuntime,
+    grammar: Grammar,
+    source: &Arc<[u8]>,
+    included_ranges: Vec<ParsedRange>,
     started: Option<Instant>,
-    budget: &mut Budget,
-) -> Result<ParsedTree, FallbackReason> {
-    let mut progress = |_: &ParseState| {
-        if started.is_some_and(|start| start.elapsed() >= PARSE_DEADLINE)
-            || budget.deadline().is_err()
-        {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+    budget: &Budget,
+) -> Result<Document, FallbackReason> {
+    let options = ParseOptions {
+        included_ranges,
+        deadline: [
+            started.map(|start| start + PARSE_DEADLINE),
+            budget.deadline_at(),
+        ]
+        .into_iter()
+        .flatten()
+        .min(),
+        limits: Limits {
+            max_nodes: u32::try_from(budget.tree_nodes).unwrap_or(u32::MAX),
+            ..Limits::MAX
+        },
+        fields: Some(LOOKED_UP_FIELDS),
+        ..ParseOptions::default()
     };
-    let parsed = parser
-        .parse_with_options(
-            &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
-            None,
-            Some(ParseOptions::new().progress_callback(&mut progress)),
-        )
-        .ok_or_else(|| {
-            budget
-                .deadline()
-                .err()
-                .unwrap_or(FallbackReason::ParseDeadline)
-        })?;
+    let parsed = runtime
+        .language(grammar.guest())
+        .and_then(|language| Document::parse(runtime, &language, Arc::clone(source), &options))
+        .map_err(|error| fallback(&error, budget))?;
     budget.deadline()?;
     if started.is_some_and(|start| start.elapsed() >= PARSE_DEADLINE) {
         return Err(FallbackReason::ParseDeadline);
     }
     Ok(parsed)
+}
+
+/// The line engine's reason for a parse the guest did not finish. A runtime
+/// that never loaded is a parser the file could not get, as a grammar that
+/// would not load was; anything else the guest did wrong is a fault.
+pub(super) fn fallback(error: &SyntaxError, budget: &Budget) -> FallbackReason {
+    match error {
+        SyntaxError::Deadline => budget
+            .deadline()
+            .err()
+            .unwrap_or(FallbackReason::ParseDeadline),
+        SyntaxError::Refused(Status::TooManyNodes) => FallbackReason::TreeNodes,
+        SyntaxError::Unavailable(_) => FallbackReason::Parser,
+        error => {
+            tracing::debug!(%error, "the syntax guest did not parse a diff side");
+            FallbackReason::ParserFault
+        }
+    }
 }
 
 impl<'a> Tree<'a> {
@@ -116,7 +143,8 @@ impl<'a> Tree<'a> {
         grammar: Grammar,
         budget: &mut Budget,
     ) -> Result<Self, FallbackReason> {
-        let side = parse(source, grammar, budget)?;
+        let runtime = SyntaxRuntime::shared().map_err(|error| fallback(&error, budget))?;
+        let side = parse(&runtime, source, grammar, budget)?;
         Self::new(source, &side, grammar, budget)
     }
 
@@ -126,9 +154,9 @@ impl<'a> Tree<'a> {
         grammar: Grammar,
         budget: &mut Budget,
     ) -> Result<Self, FallbackReason> {
-        let mut counted = inspect(&side.root, source.len(), 0, budget)?;
+        let mut counted = inspect(side.root.tree(), source.len(), 0, budget)?;
         for injection in &side.injections {
-            counted = inspect(&injection.tree, source.len(), counted, budget)?;
+            counted = inspect(injection.tree.tree(), source.len(), counted, budget)?;
         }
         let mut tree = Self {
             source,
@@ -137,7 +165,7 @@ impl<'a> Tree<'a> {
             tokens: Vec::new(),
             lines: Vec::new(),
         };
-        tree.walk(&side.root, grammar, 0, None, Some(side), budget)?;
+        tree.walk(side.root.tree(), grammar, 0, None, Some(side), budget)?;
         tree.finish(budget)?;
         Ok(tree)
     }
@@ -189,7 +217,7 @@ impl<'a> Tree<'a> {
                 kind,
                 field: cursor.field_id(),
                 name: node
-                    .child_by_field_name("name")
+                    .child_by_field_name(NAME_FIELD)
                     .map(|name| name.byte_range()),
                 bytes: node.byte_range(),
                 parent,
@@ -215,7 +243,7 @@ impl<'a> Tree<'a> {
             }
             if let Some(injection) = injection {
                 tree.walk(
-                    &injection.tree,
+                    injection.tree.tree(),
                     injection.grammar,
                     injection.layer,
                     Some(id),
@@ -435,6 +463,7 @@ fn inspect(
 mod tests {
     use test_case::test_case;
     use workcell_source_languages::Language;
+    use workcell_syntax_runtime::SyntaxRuntime;
 
     use super::{LAYER_SHIFT, Tree};
     use crate::syntax::{budget::Budget, language::Grammar};
@@ -491,7 +520,9 @@ mod tests {
     #[test_case("{show(items) && <p>hi</p>}\n", "call_expression", &[]; "expression wrapping an element")]
     #[test_case("---\nfunction greet() {}\nconst = ;\n---\n", "function_declaration", &[]; "syntax error")]
     fn embedded_code_parses_as_typescript(source: &str, kind: &str, expected: &[&str]) {
-        let typescript = Grammar::Language(Language::TypeScript).parser();
+        let typescript = SyntaxRuntime::shared()
+            .and_then(|runtime| runtime.language(Grammar::Language(Language::TypeScript).guest()))
+            .expect("the guest parses TypeScript");
         let kind = 1 << LAYER_SHIFT | u32::from(typescript.id_for_node_kind(kind, true));
         let tree = Tree::parse(source, Grammar::Astro, &mut Budget::deterministic()).unwrap();
         let found: Vec<&str> = (0..tree.nodes.len())

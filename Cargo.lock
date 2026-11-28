@@ -1316,11 +1316,9 @@ dependencies = [
  "tempfile",
  "test-case",
  "tracing",
- "tree-sitter",
- "tree-sitter-astro-next",
- "tree-sitter-typescript",
  "unicode-segmentation",
  "workcell-source-languages",
+ "workcell-syntax-runtime",
  "workspace-hack",
 ]
 

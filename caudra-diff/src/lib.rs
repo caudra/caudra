@@ -15,6 +15,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
+use workcell_syntax_runtime::{SyntaxError, SyntaxRuntime};
 
 use syntax::Budget;
 
@@ -44,6 +45,7 @@ const PARSE_TOO_SLOW: &str = "parsing took too long";
 const DIFF_TOO_SLOW: &str = "the comparison took too long";
 const PARSE_ERRORS: &str = "the file did not parse cleanly";
 const UNPARSED: &str = "the file did not parse";
+const PARSER_FAULT: &str = "the parser failed on this file";
 
 /// The fewest rows a renderer folds into one summary row. A shorter run would
 /// save one or two rows at the price of a click to read them, and a run as
@@ -260,6 +262,9 @@ pub enum FallbackReason {
     ParseDeadline,
     DiffDeadline,
     Parser,
+    /// The syntax guest trapped, returned output the host refused, or
+    /// refused the file.
+    ParserFault,
 }
 
 impl FallbackReason {
@@ -276,6 +281,7 @@ impl FallbackReason {
             Self::DiffDeadline => Some(DIFF_TOO_SLOW),
             Self::ErrorRatio => Some(PARSE_ERRORS),
             Self::Parser => Some(UNPARSED),
+            Self::ParserFault => Some(PARSER_FAULT),
         }
     }
 }
@@ -358,25 +364,43 @@ pub fn diff(path: Option<&Path>, before: &str, after: &str) -> Diff {
 
 /// [`diff`] within the budget `effort` names.
 pub fn diff_with(path: Option<&Path>, before: &str, after: &str, effort: Effort) -> Diff {
-    diff_within(path, before, after, &mut Budget::new(effort))
+    diff_within(
+        path,
+        before,
+        after,
+        &mut Budget::new(effort),
+        SyntaxRuntime::shared,
+    )
 }
 
 /// `diff` held to its size and work limits but not to the clock, so a test
 /// or the `diff_eval` example gets the same answer on any machine or build.
 pub fn diff_untimed(path: Option<&Path>, before: &str, after: &str) -> Diff {
-    diff_within(path, before, after, &mut Budget::deterministic())
+    diff_within(
+        path,
+        before,
+        after,
+        &mut Budget::deterministic(),
+        SyntaxRuntime::shared,
+    )
 }
 
 /// `diff` with only the size gates in force, and what the syntax engine
 /// spent, so `diff_eval` can show how far a pair is from each limit.
 pub fn diff_unbounded(path: Option<&Path>, before: &str, after: &str) -> (Diff, Cost) {
     let mut budget = Budget::unbounded();
-    let diff = diff_within(path, before, after, &mut budget);
+    let diff = diff_within(path, before, after, &mut budget, SyntaxRuntime::shared);
     (diff, budget.cost)
 }
 
-fn diff_within(path: Option<&Path>, before: &str, after: &str, budget: &mut Budget) -> Diff {
-    let (result, parsed) = syntax::diff(path, before, after, budget);
+fn diff_within(
+    path: Option<&Path>,
+    before: &str,
+    after: &str,
+    budget: &mut Budget,
+    runtime: impl FnOnce() -> Result<SyntaxRuntime, SyntaxError>,
+) -> Diff {
+    let (result, parsed) = syntax::diff(path, before, after, budget, runtime);
     let mut diff = result.unwrap_or_else(|reason| {
         let mut hunks = compute_hunks(before, after);
         let moves = line_moves::line_moves(&mut hunks);
@@ -546,6 +570,7 @@ mod tests {
     use super::*;
     use test_case::test_case;
     use workcell_source_languages::Language;
+    use workcell_syntax_runtime::RuntimeOptions;
 
     const REPLACED_LINE_STAT: &str = "+2 -1";
     const REINDENT_ALIGNS: &str = "a re-indented line must stay aligned, not be re-emitted";
@@ -554,8 +579,17 @@ mod tests {
     const BADGE: &str = "a diff is badged only when every hunk is the same unusual kind";
     const RUNS: &str = "a run is maximal, may hold blank lines, and never starts or ends on one";
     const FOLDS: &str = "only long syntax-engine runs fold, and never where margins carry meaning";
+    const TRAP: &str = "a diff whose parse traps the guest is drawn by the line engine, and alone";
+    const DISCARDED: &str = "the instance that trapped is discarded";
     const RUST: Engine = Engine::Syntax(Grammar::Language(Language::Rust));
     const LINE: Engine = Engine::Line(FallbackReason::NoGrammar);
+    /// Room for a fresh guest instance and a small parse, not for parsing
+    /// [`HUGE_FUNCTION`] [`HUGE_FUNCTIONS`] times, which runs the guest out of
+    /// memory while the tree stays under the guest's node cap.
+    const TRAPPING_MEMORY_LIMIT_BYTES: usize = 80 << 20;
+    const HUGE_FUNCTION: &str = "fn a() {}\n";
+    const HUGE_FUNCTIONS: usize = 100_000;
+    const ADDED_FUNCTION: &str = "fn b() {}\n";
 
     fn spans(parts: &[(&str, SpanKind)]) -> Vec<DiffSpan> {
         parts
@@ -688,6 +722,40 @@ mod tests {
             },
         ];
         assert_eq!(is_moved_line(&spans), expected, "{MOVE_BAND}");
+    }
+
+    #[test]
+    fn a_parse_that_traps_the_guest_falls_back_to_lines_for_that_diff_alone() {
+        let runtime = SyntaxRuntime::new(RuntimeOptions {
+            memory_limit_bytes: TRAPPING_MEMORY_LIMIT_BYTES,
+            ..RuntimeOptions::default()
+        })
+        .expect("the runtime starts");
+        let diff = |before: &str, after: &str| {
+            diff_within(
+                Some(Path::new("a.rs")),
+                before,
+                after,
+                &mut Budget::unbounded(),
+                || Ok(runtime.clone()),
+            )
+        };
+        let huge = HUGE_FUNCTION.repeat(HUGE_FUNCTIONS);
+        let edited = format!("{huge}{ADDED_FUNCTION}");
+        let trapped = diff(&huge, &edited);
+        let mut hunks = compute_hunks(&huge, &edited);
+        let moves = line_moves::line_moves(&mut hunks);
+        assert_eq!(
+            trapped,
+            Diff {
+                hunks,
+                moves,
+                engine: Engine::Line(FallbackReason::ParserFault),
+            },
+            "{TRAP}"
+        );
+        assert_eq!(runtime.live_instances(), 0, "{DISCARDED}");
+        assert_eq!(diff(HUGE_FUNCTION, ADDED_FUNCTION).engine, RUST, "{TRAP}");
     }
 
     /// The two edit shapes reach the stat by different routes, so they are

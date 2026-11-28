@@ -46,8 +46,13 @@ fn a_document_survives_its_instance_being_replaced() {
     let query = runtime
         .query(Grammar::Json, QUERY)
         .expect("the query compiles");
-    let document = Document::parse(&runtime, &language, SOURCE, &ParseOptions::default())
-        .expect("the guest parses");
+    let document = Document::parse(
+        &runtime,
+        &language,
+        SOURCE.as_bytes(),
+        &ParseOptions::default(),
+    )
+    .expect("the guest parses");
     let sexp = document.to_sexp(document.root_node()).expect("sexp");
     for _ in 0..ROUNDS {
         assert_eq!(document.to_sexp(document.root_node()).as_ref(), Ok(&sexp));
@@ -64,8 +69,13 @@ fn an_edit_reparses_against_the_kept_tree_or_from_scratch() {
         .query(Grammar::Json, QUERY)
         .expect("the query compiles");
     for rounds_before_edit in 0..CALLS_PER_INSTANCE as usize + 1 {
-        let mut document = Document::parse(&runtime, &language, SOURCE, &ParseOptions::default())
-            .expect("the guest parses");
+        let mut document = Document::parse(
+            &runtime,
+            &language,
+            SOURCE.as_bytes(),
+            &ParseOptions::default(),
+        )
+        .expect("the guest parses");
         for _ in 0..rounds_before_edit {
             keys(&document, &query).expect("the query runs");
         }
@@ -78,7 +88,7 @@ fn an_edit_reparses_against_the_kept_tree_or_from_scratch() {
             new_end_position: Point::new(0, EDIT_AT + 1),
         };
         document
-            .edit(&edit, EDITED, &ParseOptions::default())
+            .edit(&edit, EDITED.as_bytes(), &ParseOptions::default())
             .expect("the guest reparses");
         assert_eq!(
             keys(&document, &query),

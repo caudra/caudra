@@ -266,6 +266,7 @@ fn fallback_name(reason: FallbackReason) -> &'static str {
         FallbackReason::ParseDeadline => "parse_deadline",
         FallbackReason::DiffDeadline => "diff_deadline",
         FallbackReason::Parser => "parser",
+        FallbackReason::ParserFault => "parser_fault",
     }
 }
 
