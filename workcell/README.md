@@ -1426,8 +1426,8 @@ delete sections.
   It does not add or hide harness-specific instruction files.
 - Supported families are Rust, Python, TypeScript/JavaScript, Gleam, Go, HTML, Java,
   C/C++/CUDA/Objective-C/C#, Ruby, PHP, Swift, Kotlin, Scala, Bash, Lua, Elixir, Markdown,
-  Bazel/Starlark, Zig, Nix, Dart, TOML, YAML, SQL, CSS, JSON, HCL, Containerfile, Make, CMake,
-  Protobuf, XML, and TLA+.
+  Typst, Bazel/Starlark, Zig, Nix, Dart, TOML, YAML, SQL, CSS, JSON, HCL, Containerfile, Make,
+  CMake, Protobuf, XML, and TLA+.
 - A `.h` header is parsed as C++. A C header parses acceptably under the C++ grammar, while a C++
   header under the C grammar loses its namespaces, classes, and templates; the code map resolves C,
   C++, CUDA, and Objective-C symbols against each other so a `.c`, `.cu`, or `.m` definition still

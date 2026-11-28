@@ -38,6 +38,7 @@ const PREFERRED_EXTENSIONS: Record<string, string> = { Python: "py", LaTeX: "tex
 /** Languages `@codemirror/language-data` leaves out. */
 const LOCAL_LANGUAGES = [
   LanguageDescription.of({ name: "Astro", extensions: ["astro"], load: () => import("./astro").then(module => module.astro()) }),
+  LanguageDescription.of({ name: "Typst", extensions: ["typ"], load: () => import("./typst").then(module => module.typst()) }),
 ]
 
 /** Every language an editor can show, by name. */

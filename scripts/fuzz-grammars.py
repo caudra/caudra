@@ -55,6 +55,7 @@ FILE_TYPES_FALLBACK = {
     "tlaplus": ["tla"],
     "typescript": ["ts", "mts", "cts"],
     "tsx": ["tsx"],
+    "typst": ["typ"],
 }
 
 

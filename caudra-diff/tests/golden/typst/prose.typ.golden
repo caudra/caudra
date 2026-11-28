@@ -1,0 +1,6 @@
+=== before
+= Introduction
+Canvas rendering is [-slow-] on large documents.
+=== after
+= Introduction
+Canvas rendering is {+fast+} on large documents.

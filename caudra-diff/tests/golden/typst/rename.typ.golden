@@ -1,0 +1,10 @@
+=== before
+#let total(xs) = xs.fold(0, ([-acc-], x) => [-acc-] + x)
+
+= Results
+The sum is #total((1, 2, 3)).
+=== after
+#let total(xs) = xs.fold(0, ({+sum+}, x) => {+sum+} + x)
+
+= Results
+The sum is #total((1, 2, 3)).

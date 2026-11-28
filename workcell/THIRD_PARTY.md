@@ -47,6 +47,11 @@ The remaining 19 (cmake, containerfile, css, dart, elixir, gleam, hcl, html, kot
 markdown, nix, proto, scala, sql, starlark, tlaplus, xml, zig) are authored here against the
 vendored grammars and carry no upstream provenance.
 
+`typst` adapts the heading and `let` patterns of the `queries/tags.scm` that
+[tree-sitter-typst](https://github.com/forfudan/tree-sitter-typst) 0.1.3 ships, Apache-2.0. Its
+other patterns are authored here. The crate's `LICENSE` reaches the attribution bundle with the
+grammar itself.
+
 ## Code-graph pipeline
 
 `crates/source-code-graph/`

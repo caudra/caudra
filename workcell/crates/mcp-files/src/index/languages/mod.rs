@@ -32,6 +32,7 @@ mod swift;
 mod tlaplus;
 mod toml;
 mod typescript;
+mod typst;
 mod xml;
 mod yaml;
 mod zig;
@@ -78,6 +79,7 @@ pub(super) fn extract(
         Language::Make => make::extract(root, context),
         Language::Xml => xml::extract(root, context),
         Language::TlaPlus => tlaplus::extract(root, context),
+        Language::Typst => typst::extract(root, context),
         _ => extract_default(root, context, spec(language)),
     }
 }
@@ -121,6 +123,7 @@ fn spec(language: Language) -> LanguageSpec {
         | Language::Containerfile
         | Language::Make
         | Language::Xml
-        | Language::TlaPlus => unreachable!("custom extractor requested as a default extractor"),
+        | Language::TlaPlus
+        | Language::Typst => unreachable!("custom extractor requested as a default extractor"),
     }
 }

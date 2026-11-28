@@ -1,7 +1,7 @@
 use workcell_syntax_runtime::Grammar;
 
 /// The grammars Lua plugins reach by [`Grammar::name`], besides [`DOCKERFILE_ALIAS`].
-const LUA_GRAMMARS: [Grammar; 32] = [
+const LUA_GRAMMARS: [Grammar; 33] = [
     Grammar::Rust,
     Grammar::Python,
     Grammar::TypeScript,
@@ -34,6 +34,7 @@ const LUA_GRAMMARS: [Grammar; 32] = [
     Grammar::Hcl,
     Grammar::Json,
     Grammar::Make,
+    Grammar::Typst,
 ];
 const DOCKERFILE_ALIAS: &str = "dockerfile";
 
@@ -59,6 +60,7 @@ mod tests {
     #[test_case("kotlin", Some(Grammar::Kotlin); "kotlin")]
     #[test_case("containerfile", Some(Grammar::Containerfile); "containerfile")]
     #[test_case("dockerfile", Some(Grammar::Containerfile); "dockerfile_alias")]
+    #[test_case("typst", Some(Grammar::Typst); "typst")]
     #[test_case("tsx", None; "tsx_is_not_offered")]
     #[test_case("Rust", None; "names_are_case_sensitive")]
     fn names_resolve_to_grammars(name: &str, expected: Option<Grammar>) {

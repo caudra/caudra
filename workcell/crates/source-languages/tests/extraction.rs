@@ -476,6 +476,46 @@ fn tla_module_names_are_imports_and_never_calls() {
     assert_eq!(captured.references.get("call:count"), Some(&1));
 }
 
+#[test_case("= Intro <intro>\n", "section:= Intro" ; "a heading")]
+#[test_case("#block[== Inner]\n", "section:== Inner" ; "a heading in a content block")]
+#[test_case("#let note(body) = box(body)\n", "function:note" ; "a function")]
+#[test_case("#let shout = word => upper(word)\n", "function:shout" ; "a closure binding")]
+#[test_case("#let accent = rgb(\"#1f6feb\")\n", "constant:accent" ; "a constant")]
+#[test_case("#let pending\n", "constant:pending" ; "a binding without a value")]
+#[test_case("#let (rows, gap: g, ..rest) = (1, gap: 2)\n", "constant:g" ; "a destructuring binding")]
+#[test_case("#note[text]\n", "call:note" ; "a call with a content argument")]
+#[test_case("#theme.title(\"x\")\n", "call:title" ; "a qualified call")]
+#[test_case("#show: report.with(title: [A])\n", "call:report" ; "a partial application")]
+#[test_case("#show: template\n", "call:template" ; "a show rule applying a function")]
+#[test_case("$ area(r) = pi r^2 $\n", "call:area" ; "a call in math")]
+#[test_case("#import \"m.typ\": a, b as c\n", "import:b" ; "a renamed import")]
+#[test_case("#import \"m.typ\" as m: a.b\n", "import:b" ; "a nested import")]
+fn typst_captures_headings_bindings_calls_and_imports(source: &str, expected: &str) {
+    let captured = capture(Language::Typst, source);
+    assert!(
+        captured.definitions.contains_key(expected) || captured.references.contains_key(expected),
+        "missing {expected}; captured {:?} and {:?}",
+        captured.definitions,
+        captured.references
+    );
+}
+
+#[test]
+fn typst_records_only_what_a_file_exports() {
+    let captured = capture(
+        Language::Typst,
+        "#import \"m.typ\" as m: a\n#let f(x) = {\n  let local = 1\n  x.with(local)\n}\n#let g = x => x\n#{ let block = 1 }\n",
+    );
+    assert_eq!(captured.definitions.get("function:f"), Some(&1));
+    assert_eq!(captured.definitions.get("function:g"), Some(&1));
+    assert_eq!(captured.definitions.get("constant:g"), None);
+    assert_eq!(captured.definitions.get("constant:local"), None);
+    assert_eq!(captured.definitions.get("constant:block"), None);
+    assert_eq!(captured.references.get("call:with"), None);
+    assert_eq!(captured.references.get("import:m"), None);
+    assert_eq!(captured.references.get("import:a"), Some(&1));
+}
+
 #[test_case("<?xml version=\"1.0\"?>\n<project/>\n", &["section:project"] ; "an empty root")]
 #[test_case("<project><build/></project>\n", &["section:build", "section:project"] ; "an empty child")]
 #[test_case("<project><build><plugins><plugin/></plugins></build></project>\n", &["section:build", "section:project"] ; "nothing below the root's children")]

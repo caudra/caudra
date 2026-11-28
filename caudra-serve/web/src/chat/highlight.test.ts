@@ -13,8 +13,10 @@ const SOURCES: [BundledLanguage, string][] = [
   ["html", '<script>\nconst text = "hello"\n</script>\n<style>\na { color: red }\n</style>'],
   ["shellscript", "cat <<EOF\nhello\nEOF\necho done\n"],
   ["json", '{\n  "ok": true,\n  "number": 42\n}'],
+  ["typst", '/* a comment\n continued */\n= Results\n#let total(xs) = xs.sum()\n$ sum_(i=1)^n x_i $\n'],
 ]
 const CUDA_SOURCE = "__global__ void k() {}"
+const TYPST_SOURCE = '#let title = "Report"'
 /** Compiling took about 1 s unloaded and up to 11 s under three busy loops per core: three times that. */
 const GRAMMAR_COMPILE_TIMEOUT_MS = 30_000
 const PREFIX_LINES = 1000
@@ -181,6 +183,15 @@ describe("CUDA", () => {
 
   test.each(["cuda", "cu", "cuh"])("%p code blocks get C++ colors", async (language) => {
     const [line] = await highlight(CUDA_SOURCE, language)
+    expect(line.length).toBeGreaterThan(1)
+  })
+})
+
+describe("Typst", () => {
+  beforeAll(() => compile("typst", TYPST_SOURCE), GRAMMAR_COMPILE_TIMEOUT_MS)
+
+  test.each(["typst", "typ"])("%p code blocks get Typst colors", async (language) => {
+    const [line] = await highlight(TYPST_SOURCE, language)
     expect(line.length).toBeGreaterThan(1)
   })
 })

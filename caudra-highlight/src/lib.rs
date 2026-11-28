@@ -390,6 +390,8 @@ mod tests {
     const TLA_CONFIG_TOKEN: &str = "tlacfg";
     const TLA_CONFIG_CONSTANTS: &str = "CONSTANTS\n  Size = 3\n";
     const INI_NAME: &str = "INI";
+    const TYPST_NAME: &str = "Typst";
+    const TYPST_TOKEN: &str = "typst";
     const TLA_PATH: &str = "specs/Counter.tla";
     const PLUSCAL_SPEC: &str = "---- MODULE Counter ----\n(* --algorithm Counter\nvariables x = 0;\nbegin\n  Inc: x := x + 1;\nend algorithm; *)\nInit == x = 0\n====\n";
 
@@ -452,6 +454,13 @@ mod tests {
             "inside a block comment the stateful highlighter should parse \
              `let x = 42;` differently than a fresh independent highlighter"
         );
+    }
+
+    #[test_case(TYPST_TOKEN => TYPST_NAME; "typst_name")]
+    #[test_case("typ" => TYPST_NAME; "typst_extension")]
+    fn syntax_for_token_resolves(token: &str) -> String {
+        warmup();
+        syntax_for_token(token).name.to_string()
     }
 
     #[test]
@@ -530,6 +539,7 @@ mod tests {
     #[test_case("Cargo.toml" => "TOML"; "toml_extension")]
     #[test_case(TLA_PATH => TLA_NAME; "tla_extension")]
     #[test_case("specs/Counter.cfg" => INI_NAME; "cfg_stays_ini")]
+    #[test_case("paper/report.typ" => TYPST_NAME; "typst_extension")]
     fn syntax_for_path_resolves(path: &str) -> String {
         warmup();
         syntax_for_path(path).name.to_string()
@@ -764,6 +774,20 @@ mod tests {
         assert!(segments.iter().any(|segment| segment.text.contains("ready")
             && segment.fg == (STRING.r, STRING.g, STRING.b)));
         assert_eq!(segments_text(&segments), "return \"ready\";");
+    }
+
+    #[test]
+    fn typst_uses_theme_scopes() {
+        warmup();
+        let mut highlighter = Highlighter::new(syntax_for_token(TYPST_TOKEN), scoped_theme());
+        let segments = highlighter.highlight_line("#let title = \"Report\"\n");
+        let coloured = |text: &str, colour: Color| {
+            segments.iter().any(|segment| {
+                segment.text.contains(text) && segment.fg == (colour.r, colour.g, colour.b)
+            })
+        };
+        assert!(coloured("let", KEYWORD));
+        assert!(coloured("Report", STRING));
     }
 
     #[test]
