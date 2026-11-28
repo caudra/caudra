@@ -209,6 +209,22 @@ export function firstLabelId(element: Fields): string | null {
   return typeof entry?.id === "string" && entry.id !== "" ? entry.id : null
 }
 
+/** The label the editor draws for `element` once its restore repairs the element's `boundElements`,
+ * or undefined: the repair keeps the first entry for each id that names an element, deleted or not,
+ * then drops those that name an element it deletes. `holders` gives the elements that hold each id,
+ * in file order, and the first keeps the id. */
+export function editorLabel(element: Fields, holders: ReadonlyMap<string, readonly Fields[]>): Fields | undefined {
+  if (element.boundElementIds || !Array.isArray(element.boundElements)) return undefined
+  const seen = new Set<unknown>()
+  for (const entry of element.boundElements as Fields[]) {
+    const holder = entry.id === "" ? undefined : holders.get(entry.id as string)?.[0]
+    if (!holder || seen.has(entry.id)) continue
+    seen.add(entry.id)
+    if (drawn(holder) && entry.type === LABEL_ENTRY) return holder
+  }
+  return undefined
+}
+
 /** The ids of the texts `element` lists as its labels. */
 export function labelIds(element: Fields): string[] {
   if (element.boundElementIds || !Array.isArray(element.boundElements)) return []

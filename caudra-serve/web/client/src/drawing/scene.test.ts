@@ -432,6 +432,16 @@ test("a text whose container draws no label keeps the drawing from opening, and 
   expect(scene(drawing([{ ...BOX, boundElements: [{ type: "text", id: "label" }] }, LABEL])).readOnly).toEqual([])
 })
 
+test.each([
+  ["an arrow", ARROW],
+  ["a box", BOX]
+])("a text %s lists first as an arrow, then as its label, keeps the drawing from opening, as the editor keeps the first entry for each id and draws no label", (_, container) => {
+  const listed = { ...container, boundElements: [{ type: "arrow", id: "label" }, { type: "text", id: "label" }] }
+  expect(opened(drawing([listed, { ...LABEL, containerId: container.id }]))).toEqual({ refused: `element "label" ${UNDRAWN_LABEL}` })
+  const labelFirst = { ...container, boundElements: [{ type: "text", id: "label" }, { type: "arrow", id: "label" }] }
+  expect(opened(drawing([labelFirst, { ...LABEL, containerId: container.id }]))).not.toHaveProperty("refused")
+})
+
 const LISTS_LABEL = { boundElements: [{ type: "text", id: "label" }] }
 const NOTE = { ...BOX, id: "note", type: "stickynote", ...LISTS_LABEL }
 

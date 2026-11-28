@@ -5,6 +5,8 @@ import {
   containerIdOf,
   drawCounts,
   drawn,
+  editorLabel,
+  firstLabelId,
   fontSizeOf,
   isFields,
   kindOf,
@@ -439,8 +441,9 @@ function crowdedContainer(elements: readonly Fields[]): string | null {
 
 /** Why the texts a picture labels its elements with keep the drawing from opening, or null: a
  * container named by two texts draws one, a text named by two containers draws in each though the
- * editor binds it to one, a label the editor's restore repairs draws otherwise in a picture, and a
- * text its container does not draw as its label draws nowhere. */
+ * editor binds it to one, a label the editor's restore repairs draws otherwise in a picture, a
+ * text its container does not draw as its label draws nowhere, and a container whose list the
+ * editor's restore repairs to another label draws that one in the editor. */
 function labelProblem(elements: readonly Fields[]): string | null {
   const { counts, byId } = drawCounts(elements)
   const labels = new Map<Fields, Set<Fields>>()
@@ -456,9 +459,21 @@ function labelProblem(elements: readonly Fields[]): string | null {
   }
   for (const [container, named] of labels) if (named.size > 1) return `element ${quoted(container.id)} ${TWO_LABELS}`
   for (const [text, named] of containers) if (named.size > 1) return `element ${quoted(text.id)} ${SHARED_LABEL}`
-  const repaired = repairedLabel(elements, [...counts.keys()].filter((element) => kindOf(element) === TEXT), byId)
+  const holders = new Map<string, Fields[]>()
+  for (const element of elements) {
+    if (typeof element.id !== "string") continue
+    const held = holders.get(element.id)
+    if (held) held.push(element)
+    else holders.set(element.id, [element])
+  }
+  const repaired = repairedLabel(elements, [...counts.keys()].filter((element) => kindOf(element) === TEXT), byId, holders)
   if (repaired) return repaired
   for (const [element, draws] of counts) if (draws === 0) return `element ${quoted(element.id)} ${UNDRAWN_LABEL}`
+  for (const element of counts.keys()) {
+    const drawnLabel = byId.get(firstLabelId(element) ?? "")
+    const label = editorLabel(element, holders)
+    if (drawnLabel !== label) return `element ${quoted((drawnLabel ?? label)?.id)} ${UNDRAWN_LABEL}`
+  }
   return null
 }
 
@@ -467,14 +482,7 @@ function labelProblem(elements: readonly Fields[]): string | null {
  * element that lists it and lists a text where its container does not, turns a label to its
  * container's angle, and colours a sticky note and its label alike. Each check holds whatever order
  * the repair visits the elements in, so it looks at every element that holds an id, deleted or not. */
-function repairedLabel(elements: readonly Fields[], texts: readonly Fields[], byId: ReadonlyMap<string, Fields>): string | null {
-  const holders = new Map<string, Fields[]>()
-  for (const element of elements) {
-    if (typeof element.id !== "string") continue
-    const held = holders.get(element.id)
-    if (held) held.push(element)
-    else holders.set(element.id, [element])
-  }
+function repairedLabel(elements: readonly Fields[], texts: readonly Fields[], byId: ReadonlyMap<string, Fields>, holders: ReadonlyMap<string, readonly Fields[]>): string | null {
   const oneSided = new Set<Fields>()
   for (const lister of elements)
     for (const id of boundIds(lister)) {
