@@ -366,6 +366,8 @@ Text is decoded in the character set the response declares through a byte-order 
 
 With the default `pdfMode` of `extract`, a PDF of up to 6 MiB and 200 pages arrives as its text. There is no OCR, so a scanned PDF yields little text. With `pdfMode` set to `attachment`, a model that reads PDFs receives the file itself inside the tool result. That covers Claude through an Anthropic API key, a Claude login, or Bedrock, and a custom model on an `anthropic` or `openai-responses` provider that sets [`supports_pdf`](/docs/providers/#model-fields). The PDFs in one request may use a quarter of the context window, counted at 4,500 tokens a page and capped at 100 pages, and an older PDF that no longer fits is replaced by a note that names it. A PDF over that budget, and every PDF for a model that does not read them, arrives as extracted text whose first line says why. Saved sessions keep only a PDF's URL, name, and page count. See [Fetched PDFs](/docs/sessions/#fetched-pdfs).
 
+When the HTML holds little readable text and the session can reach the built-in browser of a running `caudra serve`, the page loads there again so its scripts can write it, under the same private-network checks. When the render reads better, `webfetch` keeps it and says `rendered: true`. See [Pages that need JavaScript](/docs/web-search/#pages-that-need-javascript).
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `url` | string | yes | HTTP(S) URL to fetch. |

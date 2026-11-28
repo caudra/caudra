@@ -765,7 +765,7 @@ A file inside a listed [project or worktree](#projects-and-worktrees) opens in t
 
 ## Built-in browser (experimental)
 
-The server runs one Chromium per project, shared by you and the agent. The `browser` module of the `code` tool opens tabs, reads a page as an element list, clicks and types, runs JavaScript, and saves screenshots. Like the server, it needs `[experimental] serve = true`. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, and otherwise the module says to start `caudra serve`.
+The server runs Chromium for its projects, shared by you and the agent. One browser runs per [profile](#browser-profiles), and each project uses one profile. The `browser` module of the `code` tool opens tabs, lists a page's controls, clicks and types, reads a page as Markdown, runs JavaScript, saves screenshots, and can hand a goal to the [decision engine](#browser-runs), which drives the page step by step while you watch. Like the server, it needs `[experimental] serve = true`. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, and otherwise the module says to start `caudra serve`.
 
 Each page of the project's browser has a [center tab](#center-tabs). A page that no layout shows gets a tab while the project, one of its worktrees, or **All projects** is picked. **New browser tab** in the **New tab** menu opens a page in the browser of the session's project, and first adds the session's directory as a project when it is not one. With no session open and no project picked, **New browser tab in…** lists every machine's projects to open it in.
 
@@ -804,13 +804,129 @@ The server looks for a browser in this order: `[browser] executable` in the glob
 
 When the server finds no browser, a browser tab shows **Download browser** and downloads nothing until you choose it. **Download options** picks the headless shell, the default, or full Chrome, which has DevTools. It also says why the server found no browser. The download is 100 to 200 MB, depending on platform and version, and the tab shows its progress.
 
-Each project gets its own browser profile under the state directory. The browser starts with the first agent call or viewer. It stops when no viewer has been open and no agent call has come for 5 minutes. The agent may open `http`, `https`, `data:`, and `about:blank` URLs only. Every tab has an owner. A tab the agent opens is the agent's, and input from a viewer on an unclaimed tab makes it the user's. The agent's calls on a tab the user controls fail until the user hands it back. Page text, titles, and console lines reach the model marked as untrusted.
+A profile's browser starts with the first agent call or viewer of a project that uses it. It stops when no viewer has been open and no agent call has come for 5 minutes. The agent may open `http`, `https`, `data:`, and `about:blank` URLs only. Every tab has an owner. A tab the agent opens is the agent's, and input from a viewer on an unclaimed tab makes it the user's. The agent's calls on a tab the user controls fail until the user hands it back. Page text, titles, and console lines reach the model marked as untrusted.
 
 The browser runs inside Chromium's sandbox. On Linux, the sandbox cannot run when Caudra runs as root, or when the system forbids unprivileged user namespaces, as AppArmor does on Ubuntu 23.10 and later and many containers do. The browser then does not start. Agent calls, `render.screenshot`, and browser tabs give the cause and the fix. To run the browser without the sandbox, set `allow_unsandboxed = true` under `[browser]` in the global `caudra.toml`. A page that exploits a Chromium bug then runs with the rights of the user who runs the server. While the setting is in effect, browser tabs show a warning with the cause.
 
-A screenshot needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size. Reads such as `snapshot` and `console` ask for approval like other reads, and `open`, `act`, `evaluate`, and a screenshot ask like edits.
+A screenshot needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size. `status`, `observe`, `read`, `console`, `network`, and `wait_for` ask for approval like other reads. `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, and a screenshot ask like edits.
 
 **DevTools** in the browser menu opens the shown page's tools inside its tab, through the server's scoped proxy. It needs a full Chrome or Chromium, because `chrome-headless-shell` ships without the DevTools frontend. The viewer draws streamed frames and raster favicons without loading the page's images or scripts into Caudra's own origin. Date, color, and other pickers that the browser draws itself never appear in the stream, so type into those fields instead. Over plain `http` from another device, copy and paste work only through the page's own copy and paste events. Windows is untested.
+
+### Browser profiles
+
+A profile keeps cookies, logins, history, and downloads. Each project starts with a profile of its own, named `project-<id>`. A named profile can serve several projects, which then share its logins while each project keeps its own tabs. Name a profile with 1 to 64 lowercase letters, digits, `-`, and `_`, starting with a letter or digit.
+
+The **Browser profile** picker in the toolbar lists the profiles, makes one, and switches the project to it. Switching closes the project's tabs and stops the old profile's browser, which keeps its cookies. The same works from a terminal while a server runs:
+
+```sh
+caudra browser profile list
+caudra browser profile create work
+caudra browser profile use work --project ~/src/shop
+caudra browser profile use            # back to the project's own profile
+caudra browser profile delete work    # deletes its cookies, history, and downloads
+```
+
+The agent opens a tab in a named profile with `browser.open(url, { profile: "work" })`, and `browser.status()` names the project's profile and lists the named ones. A lock file under the state directory keeps a second Caudra process from running or deleting a profile that one process uses. The state directory must sit on a file system with file locks, so the browser refuses to start on one without them.
+
+### Incognito tabs
+
+**New incognito tab** in the browser menu, or `browser.open(url, { incognito: true })`, opens a tab in a throwaway browser context. It sees none of the profile's cookies or storage, and what it stores goes when its last page closes. A popup keeps the context open after its opener closes. Downloads of an incognito tab land in a directory of their own, which the server deletes with the context. Filter lists apply to incognito tabs, and extensions never run in them. After a browser crash, the server reopens only the tabs of the profile itself.
+
+### Observe, act, and read {#browser-observe-act-and-read}
+
+`browser.observe()` lists the elements of a page that the agent can act on, through open shadow roots and same-origin frames. Each element has an `id` such as `e12` and a `guard`, with its role, label, value, state, position, and the ops it takes. `observe` also returns the text in view, within a budget, and says what it left out. Password and one-time code fields carry no value. With `marks: true`, it saves a screenshot with a numbered box on each element in view, and `crops` saves images of chosen elements.
+
+`browser.perform(op, { element, guard })` runs one op as your input would: `click`, `type`, `select`, `press`, `scroll_up`, `scroll_down`, or `wait`. It refuses when the element changed or left the page since the observation, and a click refuses when another element covers its target and names that element. After the op, it waits for the page to settle and reports any navigation, dialog, new tab, or download.
+
+`browser.read()` returns what a page says as Markdown or text. It runs the same extraction as `webfetch` on the HTML that the page's scripts left, so it works on pages that render in the browser and on pages behind a login. `low_signal: true` means it found little readable text, and `observe` suits such a page better. `browser.read({ download })` returns the text of a finished PDF download, within the PDF limits of `webfetch`.
+
+### Browser runs
+
+`browser.run(goal, { url, inputs })` drives a tab toward a goal in one call. The decision engine picks each action and its target from the page, and the driver checks each answer before it acts. An action needs a confidence of 0.7. Between 0.6 and 0.7, the driver compares the likeliest actions in a second request, and below that it stops for guidance. When the engine judges the goal met, a fresh look at the page must confirm it. A run takes at most 60 actions and 120 decisions per call unless `max_steps` and `max_decisions` say otherwise, and `allowed_origins` stops it on a page outside them. `browser.step` makes one decision and takes at most one action, so the agent can check the page between steps.
+
+A result has a `status`:
+
+| Status | Meaning |
+|--------|---------|
+| `done` | The page shows the goal met. |
+| `needs` | The run waits for `text` for a field, `guidance`, or the `user`, such as for a human check, a dialog, or a pause. |
+| `blocked` | The run cannot go on, and `reason` says why. |
+| `limit` | The call used its steps or decisions. |
+| `agent` | No engine drives the run, and `observation` holds the page for the agent to drive with `observe` and `perform`. |
+
+A run that did not finish waits for `browser.run({ resume: run, text, guidance, inputs })`. The process that ran it keeps its 32 newest waiting runs in memory, so a restart forgets them. `steps` lists the call's actions with the engine's confidence and where typed text came from, never the text itself.
+
+`[browser] driver` in the global `caudra.toml` picks who drives a run that names no `driver`:
+
+| Driver | Who picks each step |
+|--------|---------------------|
+| `auto` | The decision engine while an endpoint is active and its `browser` feature is on, else the calling agent. This is the default. |
+| `decisions` | The decision engine. A run fails when no endpoint is active or its `browser` feature is off. |
+| `agent` | The calling agent. The run returns `status: "agent"` at once. |
+
+Each decision request carries the goal, your guidance, the run's latest steps, the page's URL and title, and a table of its elements under opaque ids. Caudra redacts secrets from that text before sending it. The names of `inputs` reach the engine, and their values never do. When the endpoint takes images and the run does not set `images: "off"`, the request also carries a screenshot of the viewport with a numbered box on each element. Caudra sends screenshots unredacted, because it cannot redact what an image shows. See [Decision engine advice](/docs/permissions/#decision-engine-advice) for the endpoints that receive them and how to turn them off.
+
+A field gets its text from the first of these:
+
+1. The `inputs` value that the engine picks for the field.
+2. The Browser [model job](/docs/providers/#model-jobs), Fast unless you bind it. It writes the text from the goal, your guidance, and the field's label and nearby text, which reach that model's provider. It never writes into a password or one-time code field.
+3. The calling agent: the run stops with `needs: "text"` and names the field.
+
+A password or one-time code takes only text that the caller passed in `inputs` or with `resume`.
+
+### Co-drive a run
+
+A tab that a run drives shows **Agent is driving. Your input pauses it.** above the page. Your clicks and keystrokes still reach the page, and the run holds its next action until you stop for 2 seconds. **Pause** stops the run before its next action, **Step** lets one action through, and **Resume** lets it go on. The steer box sends the run up to 500 characters that join its goal as guidance. When the engine cannot act on what you said, the run stops for guidance and quotes your words. Over the page, a box marks the element that the run acts on next, and a list shows the five likeliest actions with their probabilities.
+
+A run waits up to 30 seconds per call for you to stop using the tab or to resume it. It then returns `needs: "user"`. When a run stops for you, the tab shows why with **Resume** until the agent resumes it, and with [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**. **Take over** stops the run, which returns `needs: "user"` until you hand the tab back. The server keeps this state in memory, so a restart forgets why a tab waits.
+
+### Filter lists
+
+Filter lists block ads and trackers in Adblock Plus syntax. An entry is `easylist`, `easyprivacy`, the `http` or `https` URL of a list, or the absolute path of a list on the server's machine. The server downloads lists through the [network proxy](/docs/cli/#network-proxies) and refreshes them every 24 hours. A local list applies again once its file changes. Filters block what a page loads and hide the elements a list names, but never the page a tab navigates to. They apply to every tab of the profile, incognito ones too. Renders, such as `render.screenshot` and pages that `webfetch` renders, run outside them.
+
+A project's own profile uses `[browser] filter_lists` from the global `caudra.toml`. A named profile starts with that list and keeps its own afterwards. Change it in the **Browser profile** picker or from a terminal:
+
+```sh
+caudra browser profile filters work --add easyprivacy --remove easylist
+```
+
+Changes apply to the next request.
+
+### Extensions
+
+A profile can load unpacked Manifest V3 extensions, each a directory on the server's machine that holds `manifest.json`. An extension can read and change every page that its profile opens, logged-in sites included, so load only extensions whose code you trust. Extensions never run in incognito tabs.
+
+A project's own profile loads `[browser] extensions` from the global `caudra.toml`, and a project `caudra.toml` cannot set `[browser]`. A named profile starts with that list and keeps its own afterwards. Change it in the **Browser profile** picker or from a terminal:
+
+```sh
+caudra browser profile extensions work --add ~/src/my-extension/dist
+```
+
+A change restarts the profile's browser and reopens its tabs. A directory that no longer holds a usable manifest stays in the list with its error, and the browser starts without it.
+
+Extensions need a full Chrome or Chromium build. `chrome-headless-shell` runs none. On Linux and macOS, the server loads each extension over its private DevTools pipe at every launch. On Windows, it passes `--load-extension`, which branded Chrome, Edge, and Brave ignore, so use Chromium or Chrome for Testing there. Windows and macOS loading is untested.
+
+### Import cookies
+
+To reuse a login from another browser, import its cookies into a profile while a server runs:
+
+```sh
+caudra browser profile cookies import work --from ~/.config/google-chrome/Default --domain github.com
+```
+
+`--from` takes a Chrome, Chromium, Edge, or Brave profile directory or its `Cookies` file, a Netscape `cookies.txt`, or a JSON export. Caudra reads a copy and never changes the source. Each `--domain` includes its subdomains, and only those domains import. The command shows how many cookies each domain has and asks before it imports each one, unless you pass `--yes`. Without a profile name, the cookies go to the profile of the project in the current directory, or in `--project`. **Import cookies** in the **Browser profile** picker does the same from the web UI, where you pick the domains to import and the path is on the server's machine.
+
+Chrome encrypts cookie values. On Linux, Caudra decrypts `v10` values with Chrome's fixed key and `v11` values with the key in the Secret Service. On macOS, it asks the Keychain for the browser's key, and macOS may ask you to allow that. Caudra cannot read Chrome's Windows encryption, so on Windows export the cookies from the browser as `cookies.txt` or JSON and import that file. Expired cookies and values that cannot be decrypted are skipped and counted. Caudra never logs or reports a cookie value.
+
+Imported cookies are live sessions. Every project that uses the profile, and the agent in it, acts as you on those sites.
+
+### Browser limits
+
+- Agent navigation opens any `http` or `https` URL, private and loopback addresses included. The `[web]` private-network settings apply only to [pages that `webfetch` renders](/docs/web-search/#pages-that-need-javascript).
+- `observe` lists frames from other sites in `left_out.frames` and does not reach into them.
+- A guard covers an element's value and nearby text, so on a page that updates often, `perform` may refuse as stale and ask for a fresh observation.
+- Chromium does not slow the timers of hidden tabs, so a page in a tab nobody watches uses as much CPU as a shown one.
+- Waiting runs and the reason a tab waits live in memory and do not survive a restart.
 
 ### DOM view (experimental)
 

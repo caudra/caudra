@@ -59,6 +59,14 @@ Fallback can send a query to a backend other than your first choice. When the fi
 
 `backends = []` turns `websearch` off, and so does `WORKCELL_WEBSEARCH_BACKEND=disabled`. `webfetch` keeps working either way.
 
+## Pages that need JavaScript
+
+`webfetch` reads a page's HTML without running its scripts. When its extraction finds little readable text and the session can reach the [built-in browser](/docs/serve/#built-in-browser-experimental) of a running `caudra serve`, `webfetch` loads the page there again and runs the same extraction on the HTML that the scripts left. The render gets up to 20 seconds within the fetch's own deadline, and up to 5 MiB of its HTML is read. `webfetch` keeps whichever result reads better, and its output says `rendered: true` when it kept the render. A render that fails leaves the fetched result as it was.
+
+The render runs in a throwaway browser context of the project's browser. It shares no cookie or storage with the profile, never shows in the tab list, and runs outside the profile's filter lists. Every request the page makes must pass the same private-network checks as `webfetch` itself, in its frames and workers too, so [`[web]`](/docs/configuration/#web) `allow_private_hosts` and `allow_private_networks` decide what it may reach. These settings never limit the agent's own `browser` calls, which open any `http` or `https` URL.
+
+The checks have two gaps. Chromium resolves a name again when it connects, so a name whose DNS answers change between the check and the connection can reach an address that the check never saw. WebSocket, WebTransport, and WebRTC traffic never reaches request interception, so the page's documents lose those interfaces before their scripts run, but a worker keeps them. A cancelled `webfetch` returns at once, and the server goes on rendering until the render's deadline.
+
 ## Edit from Caudra
 
 `/settings` opens on the Web tab. It lists every backend with whether it is ready and where its settings come from: the config, the environment, or nowhere. Check a backend with `Space` to use it, move it up or down with `[` and `]` to change its place in the order, and click a mode or press `m` to switch to it. `d` clears your list so the default applies again. Opening a backend with `Enter` shows a form for its settings. Credentials stay masked, and saving one as plain text asks first, as `/env` does. Caudra writes the global `caudra.toml` and keeps your comments.
