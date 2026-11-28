@@ -40,8 +40,10 @@ test.each([
 
 const SQUARE = { id: "square", type: "rectangle", x: 0, y: 0, width: 1000, height: 1000, fillStyle: "hachure", strokeWidth: 1, backgroundColor: "#a5d8ff" }
 const FRAME = { id: "frame", type: "frame", x: 0, y: 0, width: 1000, height: 1000 }
-/** A line of many points one unit wide, which costs well within the bound to draw. */
+/** A line of many points one unit wide, and a stroke thin and smooth enough that it costs well within
+ * the bound to draw. */
 const ZIGZAG = Array.from({ length: 9_999 }, (_, index) => [index % 2, 0])
+const THIN = { strokeWidth: 0.1, roughness: 0 }
 const LEGACY_BINDING = { elementId: "line", focus: 0, gap: 1 }
 const NO_FILE: FileBytes = { tokens: 0, whitespace: 0 }
 
@@ -203,7 +205,7 @@ const BOXES_FILE = JSON.stringify({ type: "excalidraw", version: 2, elements: BO
 const INDENT = " ".repeat(Math.ceil(SPACES.length / BOXES_FILE.split(/[,:]/).length))
 /** Text that keeps the boxes within the work limit, but not a picture framed on a few of them, which
  * draws each larger. */
-const FRAMED_FILLER = "x".repeat(6_400_000)
+const FRAMED_FILLER = "x".repeat(6_000_000)
 
 test.each([
   ["opens when an image's data URL holds it, which parses at little cost", { files: { unused: { id: "unused", mimeType: "image/png", dataURL: FILLER } } }, null],
@@ -281,12 +283,14 @@ const blob = (count: number, radius: number) => Array.from({ length: count }, (_
 const filledLoop = (points: number[][], fillStyle: string, fields: object = {}) => [{ id: "loop", type: "freedraw", x: 0, y: 0, points, backgroundColor: "#a5d8ff", fillStyle, roughness: 0, strokeWidth: 1, ...fields }]
 const ROUNDNESS = { roundness: { type: 2 } }
 const ROUND_LINE = { type: "line", ...ROUNDNESS }
+const SHARP_LINE = { type: "line" }
 
 test.each([
   ["a self-crossing spiral of 4,000 points with a solid fill", filledLoop(loopSpiral(4_000, 89, 0.1), "solid"), `${TOO_COMPLEX} overlapping fills`],
   ["the same spiral with no background", filledLoop(loopSpiral(4_000, 89, 0.1), "solid", { backgroundColor: "transparent" }), null],
   ["the same spiral with a hachure fill", filledLoop(loopSpiral(4_000, 89, 0.1), "hachure"), `${TOO_COMPLEX} fill patterns`],
   ["a rounded line's spiral of 1,000 points with a hachure fill", filledLoop(loopSpiral(1_000, 120, 0.5), "hachure", ROUND_LINE), `${TOO_COMPLEX} fill patterns`],
+  ["a sharp line's spiral of 1,000 points with a hachure fill", filledLoop(loopSpiral(1_000, 120, 0.5), "hachure", SHARP_LINE), `${TOO_COMPLEX} fill patterns`],
   ["a hand-drawn circle of 300 points with a solid fill", filledLoop(blob(300, 200), "solid"), null],
   ["a hand-drawn circle of 300 points with a hachure fill", filledLoop(blob(300, 200), "hachure"), null],
   ["a hand-drawn circle of 2,000 points with a solid fill", filledLoop(blob(2_000, 600), "solid"), null],
@@ -294,16 +298,16 @@ test.each([
   expect(refusal(elements)).toBe(refused)
 })
 
-test("a rounded line's solid fill is priced as a freehand stroke's is, a sharp one's for its area alone", () => {
+test("a line's solid fill is priced as a freehand stroke's is, sharp or rounded", () => {
   const star = loopSpiral(1_000, 179, 0.4)
   const fill = (fields: object) => sceneWork(filledLoop(star, "solid", fields)) - sceneWork(filledLoop(star, "solid", { ...fields, backgroundColor: "transparent" }))
   expect(fill(ROUND_LINE)).toBeCloseTo(fill({}), 3)
-  expect(fill({ type: "line" })).toBeLessThan(fill(ROUND_LINE) / 100)
+  expect(fill(SHARP_LINE)).toBe(fill(ROUND_LINE))
 })
 
-test("a rounded line's fill pattern is priced for the curve's samples, a sharp one's for its points", () => {
+test("a line's fill pattern is priced for the samples of the curve the pin may draw through it, sharp or rounded", () => {
   const work = (fields: object) => sceneWork(filledLoop(blob(300, 200), "hachure", { type: "line", ...fields }))
-  expect(work(ROUND_LINE) - work({})).toBeGreaterThan(1_000)
+  expect(work(ROUND_LINE)).toBe(work({}))
   expect(work({ strokeSharpness: "round" })).toBe(work(ROUND_LINE))
   expect(work({ ...ROUND_LINE, elbowed: true })).toBe(work(ROUND_LINE))
 })
@@ -311,20 +315,20 @@ test("a rounded line's fill pattern is priced for the curve's samples, a sharp o
 const turningPath = (fields: object) => filledLoop(loopSpiral(1_000, 120, 0.5), "solid", { type: "line", backgroundColor: "transparent", ...fields })
 
 test.each([
-  ["a rounded line", turningPath(ROUND_LINE), `${TOO_COMPLEX} points`],
-  ["a rounded arrow", turningPath({ ...ROUNDNESS, type: "arrow" }), `${TOO_COMPLEX} points`],
-  ["a line rounded by the legacy strokeSharpness", turningPath({ strokeSharpness: "round" }), `${TOO_COMPLEX} points`],
-  ["a rounded line marked elbowed, which only an arrow can be", turningPath({ ...ROUND_LINE, elbowed: true }), `${TOO_COMPLEX} points`],
-  ["a sharp line", turningPath({}), null],
-])("a path of 1,000 points turning 120 degrees a point is priced for the curve drawn through them: %s", (_, elements, refused) => {
-  expect(refusal(elements)).toBe(refused)
+  ["a rounded line", turningPath(ROUND_LINE)],
+  ["a rounded arrow", turningPath({ ...ROUNDNESS, type: "arrow" })],
+  ["a line rounded by the legacy strokeSharpness", turningPath({ strokeSharpness: "round" })],
+  ["a sharp line", turningPath(SHARP_LINE)],
+])("a path of 1,000 points turning 120 degrees a point is priced for the curve the pin may draw through them: %s", (_, elements) => {
+  expect(refusal(elements)).toBe(`${TOO_COMPLEX} points`)
 })
 
-test("a rounded elbow arrow is priced as a sharp one, for the straight segments it draws", () => {
+test("an arrow is priced alike sharp, rounded, or elbowed", () => {
   const squareLaps = Array.from({ length: 400 }, (_, index) => [[0, 0], [400, 0], [400, 400], [0, 400]][index % 4])
   const arrow = (fields: object) => sceneWork([{ id: "arrow", type: "arrow", x: 0, y: 0, points: squareLaps, ...fields }])
-  expect(arrow({ ...ROUNDNESS, elbowed: true })).toBe(arrow({ elbowed: true }))
-  expect(arrow(ROUNDNESS)).toBeGreaterThan(arrow({}))
+  expect(arrow({ ...ROUNDNESS, elbowed: true })).toBe(arrow({}))
+  expect(arrow({ elbowed: true })).toBe(arrow({}))
+  expect(arrow(ROUNDNESS)).toBe(arrow({}))
 })
 
 /** A random walk of `count` points `step` apart within a square `side` wide, out to its corners and
@@ -340,42 +344,118 @@ function scribble(count: number, step: number, side: number): number[][] {
   return [...walk, [0, 0]]
 }
 const SCRIBBLE = scribble(10_000, 0.1, 60)
-/** How far rough.js moves each point at roughness 10 on each axis: by 30 and 48 on the outline's two
- * strokes, and by 34.128 on a solid fill, which draws at 10.8. */
-const STROKE_OFFSET_AT_10 = 78
+/** A scribble of steps a twentieth of a unit within a square 2 units wide. */
+const TINY_SCRIBBLE = scribble(10_000, 0.05, 2)
+/** Ten thousand points in one place. */
+const DOT = Array.from({ length: 10_000 }, () => [0, 0])
+/** A right-angled walk of `count` points one unit apart within a square 60 units wide. */
+const staircase = (count: number) => Array.from({ length: count }, (_, index) => [Math.ceil(index / 2) % 60, Math.floor(index / 2) % 60])
+/** How far rough.js may move each point at roughness 10 on each axis: by 60 and 73.6 on the outline's
+ * two strokes, and by 34.128 on a solid fill, which draws at 10.8. */
+const STROKE_OFFSET_AT_10 = 133.6
 const FILL_OFFSET_AT_10 = 34.128
-const DEFAULT_STROKE_OFFSET = 3.03
+const DEFAULT_STROKE_OFFSET = 5.206
 const rough = (roughness: number | undefined, fields: object = {}) => filledLoop(SCRIBBLE, "solid", { ...ROUND_LINE, roughness, ...fields })
+const plain = (fields: object) => [{ id: "path", type: "line", x: 0, y: 0, strokeWidth: 1, roughness: 0, ...fields }]
 
 test.each([
   ["a rounded line at roughness 10 with a solid fill", rough(10), `${TOO_COMPLEX} outlines`],
   ["the same line at roughness 6", rough(6), `${TOO_COMPLEX} outlines`],
   ["a rounded arrow at roughness 10", rough(10, { type: "arrow", backgroundColor: "transparent" }), `${TOO_COMPLEX} outlines`],
+  ["a sharp line at roughness 10", rough(10, { roundness: null }), `${TOO_COMPLEX} outlines`],
   ["the same line at roughness 0", rough(0), null],
-  ["a sharp line at roughness 10", rough(10, { roundness: null }), null],
-])("a curve through points a fraction of a pixel apart is priced for the swings rough.js draws at each: %s", (_, elements, refused) => {
+  ["a sharp line of tiny steps with a solid fill at roughness 2", plain({ points: TINY_SCRIBBLE, roughness: 2, backgroundColor: "#a5d8ff", fillStyle: "solid" }), `${TOO_COMPLEX} outlines`],
+  ["the same line at roughness 0", plain({ points: TINY_SCRIBBLE, backgroundColor: "#a5d8ff", fillStyle: "solid" }), null],
+  ["an elbow arrow of tiny steps at roughness 10", plain({ type: "arrow", elbowed: true, points: staircase(10_000), roughness: 10 }), `${TOO_COMPLEX} outlines`],
+  ["a rounded line whose points all sit in one place, at roughness 2.5", plain({ points: DOT, ...ROUNDNESS, roughness: 2.5 }), `${TOO_COMPLEX} outlines`],
+  ["the same line at roughness 1", plain({ points: DOT, ...ROUNDNESS, roughness: 1 }), null],
+])("a path through points a fraction of a pixel apart is priced for the swings rough.js draws at each: %s", (_, elements, refused) => {
   expect(refusal(elements)).toBe(refused)
 })
 
-test("a rough curve is priced per point for how far rough.js moves it on each pass, at the picture's scale", () => {
-  const points = SCRIBBLE.slice(0, 100)
-  const work = (roughness: number | undefined, fields: object = {}) => drawingWork(filledLoop(points, "solid", { ...ROUND_LINE, roughness, backgroundColor: "transparent", ...fields }), new Map(), NO_FILE, DRAWING_LIMITS.pixels)
-  const { area } = work(0)
-  const perOffset = points.length * pictureScale(area.width, area.height, DRAWING_LIMITS.pixels) * DRAWING_COSTS.roughOffset
-  expect(work(10).total - work(0).total).toBeCloseTo(STROKE_OFFSET_AT_10 * perOffset, 6)
-  expect(work(undefined).total - work(0).total).toBeCloseTo(DEFAULT_STROKE_OFFSET * perOffset, 6)
-  expect(work(10, { roundness: null }).total).toBe(work(0, { roundness: null }).total)
+test.each([
+  ["a sharp line 4 wide", plain({ points: TINY_SCRIBBLE, strokeWidth: 4 }), `${TOO_COMPLEX} outlines`],
+  ["a sharp arrow 100 wide", plain({ type: "arrow", points: TINY_SCRIBBLE, strokeWidth: 100 }), `${TOO_COMPLEX} outlines`],
+  ["a rounded line 100 wide whose points all sit in one place", plain({ points: DOT, ...ROUNDNESS, strokeWidth: 100 }), `${TOO_COMPLEX} outlines`],
+  ["a sharp line 1 wide", plain({ points: TINY_SCRIBBLE }), null],
+])("a path of 10,000 points is priced per point for its stroke's width, however short its steps: %s", (_, elements, refused) => {
+  expect(refusal(elements)).toBe(refused)
+})
+
+const pathWork = (elements: Record<string, unknown>[]) => drawingWork(elements, new Map(), NO_FILE, DRAWING_LIMITS.pixels)
+const scaleOf = (elements: Record<string, unknown>[]) => {
+  const { area } = pathWork(elements)
+  return pictureScale(area.width, area.height, DRAWING_LIMITS.pixels)
+}
+
+test.each([
+  ["a sharp line", {}],
+  ["a rounded line", ROUNDNESS],
+  ["an elbow arrow", { type: "arrow", elbowed: true }],
+  ["a line whose points all sit in one place", { points: DOT.slice(0, 100) }],
+])("a path is priced per point for its stroke's width and how far rough.js moves it, at the picture's scale: %s", (_, fields) => {
+  const path = (more: object) => plain({ points: SCRIBBLE.slice(0, 100), ...fields, ...more })
+  const scale = scaleOf(path({}))
+  const points = ((path({})[0] as Record<string, unknown>).points as unknown[]).length
+  const work = (more: object) => pathWork(path(more)).total
+  expect(work({ roughness: 10 }) - work({})).toBeCloseTo(points * STROKE_OFFSET_AT_10 * scale * DRAWING_COSTS.roughOffset, 6)
+  expect(work({ roughness: undefined }) - work({})).toBeCloseTo(points * DEFAULT_STROKE_OFFSET * scale * DRAWING_COSTS.roughOffset, 6)
+  if (work({ strokeWidth: 0.5 }) === work({ strokeWidth: 0.25 })) throw new Error("a stroke under a pixel wide covers a pixel")
+  expect(work({ strokeWidth: 0.5 }) - work({ strokeWidth: 0.25 })).toBeGreaterThanOrEqual(points * 0.25 * scale * DRAWING_COSTS.strokePoint - 1e-6)
 })
 
 test.each([
   ["a rounded line", ROUND_LINE, STROKE_OFFSET_AT_10 + FILL_OFFSET_AT_10],
+  ["a sharp line", SHARP_LINE, STROKE_OFFSET_AT_10 + FILL_OFFSET_AT_10],
   ["a freehand stroke, whose outline rough.js never draws", {}, FILL_OFFSET_AT_10],
   ["a rounded line with a hachure fill, which rough.js samples from the curve it does not move", { ...ROUND_LINE, fillStyle: "hachure" }, STROKE_OFFSET_AT_10],
-])("a curve's solid fill draws rougher still: %s", (_, fields, offset) => {
-  const work = (roughness: number) => drawingWork(filledLoop(SCRIBBLE, "solid", { ...fields, roughness }), new Map(), NO_FILE, DRAWING_LIMITS.pixels)
-  const { area } = work(0)
-  const perOffset = SCRIBBLE.length * pictureScale(area.width, area.height, DRAWING_LIMITS.pixels) * DRAWING_COSTS.roughOffset
+])("a path's solid fill draws rougher still: %s", (_, fields, offset) => {
+  const work = (roughness: number) => pathWork(filledLoop(SCRIBBLE, "solid", { ...fields, roughness }))
+  const perOffset = SCRIBBLE.length * scaleOf(filledLoop(SCRIBBLE, "solid", fields)) * DRAWING_COSTS.roughOffset
   expect((work(10).total - work(0).total) / perOffset).toBeCloseTo(offset, 3)
+})
+
+const shape = (type: string, fields: object = {}) => ({ id: "shape", type, x: 0, y: 0, width: 60, height: 60, strokeWidth: 1, roughness: 0, ...fields })
+
+test.each([
+  ["a rectangle", shape("rectangle")],
+  ["a rounded rectangle", shape("rectangle", { roundness: { type: 3 } })],
+  ["a diamond", shape("diamond")],
+  ["an ellipse", shape("ellipse")],
+  ["an embed", shape("embeddable")],
+])("a shape is priced as a path of one point: %s", (_, element) => {
+  const scale = scaleOf([element])
+  const work = (fields: object) => pathWork([{ ...element, ...fields }]).total
+  expect(work({ roughness: 10 }) - work({})).toBeCloseTo(STROKE_OFFSET_AT_10 * scale * DRAWING_COSTS.roughOffset, 6)
+  expect(work({ roughness: 10, backgroundColor: "#a5d8ff" }) - work({ backgroundColor: "#a5d8ff" })).toBeCloseTo((STROKE_OFFSET_AT_10 + FILL_OFFSET_AT_10) * scale * DRAWING_COSTS.roughOffset, 6)
+})
+
+test.each([
+  ["at roughness 10", { roughness: 10 }, `${TOO_COMPLEX} outlines`],
+  ["100 wide", { strokeWidth: 100 }, `${TOO_COMPLEX} outlines`],
+  ["at roughness 0", {}, null],
+])("2,963 rounded rectangles stacked in one place are priced for each one's point: %s", (_, fields, refused) => {
+  const rectangles = Array.from({ length: 2_963 }, (_, index) => shape("rectangle", { id: `${index}`, roundness: { type: 3 }, backgroundColor: "#a5d8ff", fillStyle: "solid", ...fields }))
+  expect(refusal(rectangles)).toBe(refused)
+})
+
+/** A diagram of `boxes` labelled rounded boxes, 20 to a row, each joined to the next by a curved
+ * arrow or, every other box, by an elbow arrow below them. */
+function diagram(boxes: number): unknown[] {
+  const ordinary = { strokeWidth: 2, roughness: 1, strokeColor: "#1e1e1e", backgroundColor: "transparent", fillStyle: "solid" }
+  return Array.from({ length: boxes }, (_, index) => {
+    const [x, y] = [(index % 20) * 300, Math.floor(index / 20) * 200]
+    const box = { ...ordinary, id: `b${index}`, type: "rectangle", x, y, width: 200, height: 100, roundness: { type: 3 }, boundElements: [{ type: "text", id: `t${index}` }] }
+    const label = { ...ordinary, id: `t${index}`, type: "text", x: x + 20, y: y + 37, width: 160, height: 25, text: `Step ${index}`, originalText: `Step ${index}`, fontSize: 20, fontFamily: 5, containerId: `b${index}`, lineHeight: 1.25 }
+    if (index % 20 === 19) return [box, label]
+    const curved = { ...ordinary, id: `c${index}`, type: "arrow", x: x + 200, y: y + 30, width: 100, height: 30, roundness: { type: 2 }, points: [[0, 0], [50, 30], [100, 0]], endArrowhead: "arrow" }
+    const elbow = { ...ordinary, id: `e${index}`, type: "arrow", x: x + 100, y: y + 100, width: 300, height: 40, elbowed: true, points: [[0, 0], [0, 40], [300, 40], [300, 0]], endArrowhead: "arrow" }
+    return [box, label, index % 2 ? elbow : curved]
+  }).flat()
+}
+
+test.each([300, 1_500])("a diagram of %d boxes joined by curved and elbow arrows opens", (boxes) => {
+  expect(refusal(diagram(boxes))).toBeNull()
 })
 
 test("each element, deleted ones included, is priced for each character of the longest fractional index", () => {
@@ -388,7 +468,7 @@ test.each([
   ["drawn", false],
   ["deleted", true]
 ])("arrows of the old binding schema are priced at the points of what they name, %s or not", (_, isDeleted) => {
-  const line = { id: "line", type: "line", x: 0, y: 0, points: ZIGZAG, isDeleted }
+  const line = { id: "line", type: "line", x: 0, y: 0, points: ZIGZAG, ...THIN, isDeleted }
   const arrows = Array.from({ length: 30 }, (_, index) => ({ id: `${index}`, type: "arrow", x: 0, y: 0, points: [[0, 0], [100, 100]], startBinding: LEGACY_BINDING, endBinding: LEGACY_BINDING, isDeleted }))
   expect(refusal([line, ...arrows])).toBe(`${TOO_COMPLEX} arrow bindings`)
 })
@@ -397,7 +477,7 @@ test.each([
   ["a live arrow's for an editor's restore and the picture's two", false, 3],
   ["a deleted arrow's for an editor's restore alone", true, 1]
 ])("each binding of the old schema is priced for each restore that rewrites it, %s", (_, isDeleted, restores) => {
-  const line = { id: "line", type: "line", x: 0, y: 0, points: ZIGZAG }
+  const line = { id: "line", type: "line", x: 0, y: 0, points: ZIGZAG, ...THIN }
   const arrow = (binding: object) => ({ id: "arrow", type: "arrow", x: 0, y: 0, points: [[0, 0], [100, 100]], startBinding: binding, endBinding: binding, isDeleted })
   const rewrite = DRAWING_COSTS.bindingRepair + ZIGZAG.length * DRAWING_COSTS.bindingPoint
   expect(sceneWork([line, arrow(LEGACY_BINDING)]) - sceneWork([line, arrow({ ...LEGACY_BINDING, mode: "orbit" })])).toBeCloseTo(2 * restores * rewrite, 3)

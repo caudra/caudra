@@ -87,11 +87,13 @@ export const DRAWING_COSTS = {
   /** One point of a freehand stroke, which restore copies and perfect-freehand moves. */
   freedrawPoint: 0.6,
   /** One point of a line or arrow times one pixel of its length: a row of pixels that many of one
-   * path's segments cross draws in time that grows with how many do. */
-  linearCrossing: 0.0009,
-  /** What a rounded line or arrow adds to `linearCrossing`: the curve through its points swings past
-   * each sharp turn, and rows of pixels that the swings cross again and again draw slower. */
-  roundCrossing: 0.003,
+   * path's segments cross draws in time that grows with how many do, and slower when a curve through
+   * the points swings past each sharp turn and crosses it again and again. */
+  linearCrossing: 0.0039,
+  /** One point of a line or arrow times one pixel of its stroke's width: rough.js draws each segment
+   * of a sharp path as a path of its own, twice, each with round caps as wide as the stroke, and each
+   * spans as many rows of pixels as the stroke is wide, however short the segment. */
+  strokePoint: 20,
   /** One point of the outline the renderer fills for a freehand stroke, as `freedrawOutline` bounds
    * them: a corner of perfect-freehand's adds 28. */
   outlinePoint: 2.6,
@@ -106,14 +108,14 @@ export const DRAWING_COSTS = {
   /** One distance the Douglas-Peucker `simplify` measures on the points of a freehand stroke whose
    * ends meet, which the renderer runs before its fill curve, background or not. */
   simplifyTest: 0.05,
-  /** One point of a freehand stroke or rounded line whose ends meet times one pixel of its length,
-   * for the solid fill the renderer draws as a curve through its points: a row of pixels that many
-   * of the curve's segments cross fills in time that grows with how many do. */
+  /** One point of a freehand stroke or line whose ends meet times one pixel of its length, for the
+   * solid fill the renderer draws through its points: a row of pixels that many of the fill's
+   * segments cross fills in time that grows with how many do. */
   fillCrossing: 0.0005,
-  /** One point of a rough curve times one pixel of the most rough.js moves it on each axis, per
-   * pass: it moves every point of a rounded line's or arrow's two strokes, and of a curve's solid
-   * fill, however close the points are, so a curve through points a fraction of a pixel apart
-   * swings out and back at each one. */
+  /** One point of a rough path times one pixel of the most rough.js moves it on each axis, per
+   * pass: it moves every point of a line's or arrow's two strokes, and of its solid fill, however
+   * close the points are, so a path through points a fraction of a pixel apart swings out and back
+   * at each one. */
   roughOffset: 3,
   /** Routing an elbow arrow, which restore does again when its points are not at right angles. */
   elbowRoute: 120,
