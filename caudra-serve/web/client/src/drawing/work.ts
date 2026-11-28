@@ -193,12 +193,14 @@ function rounded(element: Fields): boolean {
 
 /** The most points rough.js samples on the curve through `count` points, a path `length` long along
  * the axes, before it simplifies them for the fill pattern. It halves each Bezier segment of the
- * curve until its flatness is under 10, a split divides the flatness by 16, and a segment's
- * flatness is at most 2.25 times the square of `s`, the path's length along the segment's chord and
- * its neighbours'. So a segment adds at most one point, or twice the fourth root of its flatness
- * over 10, which is under `sqrt(CURVE_SPREAD / 3 * s + 1)`. Whichever points a freehand stroke's
- * simplify keeps, the `s` add up to at most three times `length` over at most `count - 1`
- * segments, and the square root is concave. */
+ * curve until each piece's flatness is under 10. A split need not divide one piece's flatness by
+ * 16, but on each axis a piece spanning `h` of the segment's parameter strays at most `h * h` times
+ * half the segment's largest second derivative, so its flatness is at most `2.25 * s * s * h ** 4`,
+ * where `s` is the path's length along the segment's chord and its neighbours'. So the halving
+ * stops by the depth where that bound is under 10, and a segment adds at most one point, or twice
+ * the fourth root of `2.25 * s * s` over 10, which is under `sqrt(CURVE_SPREAD / 3 * s + 1)`.
+ * Whichever points a freehand stroke's simplify keeps, the `s` add up to at most three times
+ * `length` over at most `count - 1` segments, and the square root is concave. */
 function curveSamples(count: number, length: number): number {
   return 1 + Math.sqrt((count - 1) * (CURVE_SPREAD * length + (count - 1)))
 }
