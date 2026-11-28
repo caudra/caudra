@@ -2,6 +2,8 @@ use super::*;
 use caudra_agent::session::scheduler::{
     WAKES_SUPPRESSED_RUN_CANCELLED, WAKES_SUPPRESSED_RUN_MAX_TURNS,
 };
+use caudra_storage::background::{BackgroundLookup, StoredTranscript, TaskRecord, TranscriptWrite};
+use caudra_storage::sessions::{RuntimeRetry, SessionDatabase};
 use caudra_storage::turn_totals::TurnTotals;
 use test_case::test_case;
 
@@ -2842,6 +2844,114 @@ fn fork_save_fails_when_referenced_managed_output_is_missing() {
     assert!(error.contains(&missing_ref.id.to_string()));
     assert!(error.contains(&source_session_id.to_string()));
     assert!(AppSession::load(forked.session.id, &storage).is_err());
+}
+
+/// The task history of a fork shows the runs its history keeps, transcripts
+/// included, and none its source ran past the point it was forked at.
+#[test]
+fn fork_keeps_the_task_runs_of_the_calls_it_keeps() {
+    const TASK: &str = "calm-kept-task";
+    const KEPT_CALL: &str = "task-kept-call";
+    const LATE_CALL: &str = "task-late-call";
+    const KEPT_RUN: &str = "kept-run";
+    const LATE_RUN: &str = "late-run";
+    const TRANSCRIPT: &str = r#"[{"role":"user","content":"inspect"}]"#;
+    let (_temp, storage, _, mut app) = tempdir_app();
+    let task_call = |id: &str| Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::tool_use(id, "task", serde_json::json!({}))],
+        ..Default::default()
+    };
+    let items = crate::history_items(&[
+        Message::user("delegate".into()),
+        task_call(KEPT_CALL),
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: KEPT_CALL.into(),
+                content: "done".into(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Default::default()
+        },
+        Message::user("later".into()),
+        task_call(LATE_CALL),
+    ]);
+    let session = app.state.session_mut();
+    session.replace_messages(items.clone());
+    session.set_subagent_messages(
+        TASK.into(),
+        crate::history_items(&[Message::user("inspect".into())]),
+    );
+    session.set_subagents(vec![StoredSubagent {
+        tool_use_id: TASK.into(),
+        parent_tool_use_id: Some(KEPT_CALL.into()),
+        root_tool_use_id: Some(KEPT_CALL.into()),
+        name: TASK.into(),
+        model: None,
+        thinking: None,
+        fast: false,
+        outcome: StoredSubagentOutcome::Done,
+    }]);
+    session.save(&storage).unwrap();
+    let source = session.id;
+    let database = SessionDatabase::open(&storage).unwrap();
+    let retry = RuntimeRetry::new(None, &|| false);
+    for (sequence, (run, call)) in (1..).zip([(KEPT_RUN, KEPT_CALL), (LATE_RUN, LATE_CALL)]) {
+        let record = TaskRecord {
+            payload: Default::default(),
+            owner: Default::default(),
+            created_at: sequence,
+            updated_at: sequence,
+            sequence,
+            task_id: TASK.into(),
+            invocation_id: run.into(),
+            root_call_id: call.into(),
+            generation: 1,
+            state: "succeeded".into(),
+            background: false,
+            receipt_accepted: true,
+            mode: "build".into(),
+            request: serde_json::json!({"call_id": call}),
+            outcome: Some(serde_json::json!({"success": true})),
+            output_ref: None,
+            spec: serde_json::json!({}),
+            events: Vec::new(),
+        };
+        let transcript = TranscriptWrite::Save(StoredTranscript::new(TRANSCRIPT).unwrap());
+        database
+            .save_background_task_runtime(source, &record, &transcript, &retry)
+            .unwrap();
+    }
+
+    let mut forked = app
+        .fork_at(DisplaySource::ToolCall {
+            id: items[1].id,
+            result_id: Some(items[2].id),
+        })
+        .unwrap();
+    forked.session.save(&storage).unwrap();
+
+    let fork = forked.session.id;
+    let task = BackgroundLookup::Task {
+        task_id: TASK,
+        version: None,
+    };
+    let kept = database.background_lookup(fork, &task).unwrap();
+    assert_eq!(
+        kept.map(|record| record.invocation_id).as_deref(),
+        Some(KEPT_RUN)
+    );
+    assert_eq!(
+        database
+            .background_transcript(fork, KEPT_RUN)
+            .unwrap()
+            .as_deref(),
+        Some(TRANSCRIPT)
+    );
+    let late = BackgroundLookup::Invocation(LATE_RUN);
+    assert!(database.background_lookup(fork, &late).unwrap().is_none());
 }
 
 #[test_case(kb::MOVE_SESSION, false; "move_current")]
