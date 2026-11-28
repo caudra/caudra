@@ -641,7 +641,7 @@ pub(crate) fn lower_tree(
 }
 
 pub(crate) use lower::decode_static_word;
-pub(crate) use reading::{Reading, assigned_name};
+pub(crate) use reading::Reading;
 
 #[cfg(test)]
 mod tests {
