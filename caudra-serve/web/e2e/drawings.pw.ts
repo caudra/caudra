@@ -42,8 +42,15 @@ const PHOTO = { id: "photo", type: "image", x: 0, y: 0, width: 1024, height: 768
 const FRAME = { id: "frame", type: "frame", x: 0, y: 0, width: 200, height: 200, name: null }
 /** A straight arrow in `FRAME` that runs out of it, which no frame clips. */
 const LEAVING_ARROW = { id: "out", type: "arrow", frameId: FRAME.id, x: 100, y: 100, width: 300, height: 0, points: [[0, 0], [300, 0]], endArrowhead: "arrow", roughness: 0 }
-/** Three lines of text in a box of 1 by 1, which the editor shows half its font size around. */
+/** Three lines of text in a box of 1 by 1, which the editor shows half its font size around at a
+ * device pixel ratio of 1, and more of as the ratio falls. */
 const CRAMPED_TEXT = { id: "cramped", type: "text", x: 0, y: 0, width: 1, height: 1, text: "MMM\nWWW\nHHH", fontSize: 40, fontFamily: 5, lineHeight: 1.25 }
+const NARROW_FILE = "narrow.excalidraw"
+/** A sentence in a box a fifth as wide as its line, which the editor shows whole at a device pixel
+ * ratio of 0.5 or below. */
+const NARROW_TEXT = { id: "narrow", type: "text", x: 0, y: 0, width: 60, height: 25, text: "A long sentence typed in a box", fontSize: 20, fontFamily: 5, lineHeight: 1.25 }
+/** The device pixel ratio of a browser zoomed out to 50 %. */
+const ZOOMED_OUT = 0.5
 const WIDE_FILE = "wide.excalidraw"
 /** A box whose stroke reaches 40 past it, which the editor's canvas cuts at 20 at a device pixel
  * ratio of 1 and shows whole at a ratio of 0.5. */
@@ -64,13 +71,14 @@ const UNLOADED_PHOTOS = [0, 200].map((x) => ({ id: `photo-${x}`, type: "image", 
 /** The scale a viewer draws a drawing this small at. */
 const SMALL_SCALE = 2
 /** The area each picture now frames: the frame and its name with the export's margin of 10, and
- * the arrow with the editor's margin of 40 for its arrowhead; the text with half its font size
- * around its box. And how much of each picture the export framed before: the frame alone, and the
- * text's box with the export's margin. */
+ * the arrow with the editor's margin of 40 for its arrowhead; the text with its three lines of 50
+ * past its box of 1, and half its font size and 3 for its line height around them. And how much of
+ * each picture the export framed before: the frame alone, and the text's box with the export's
+ * margin. */
 const ARROW_AREA = { width: 450, height: 240.5 }
 const ARROW_CROPPED_AT = { width: 220 / 450, height: 1 }
-const TEXT_AREA = { width: 41, height: 41 }
-const TEXT_CROPPED_AT = { width: 31 / 41, height: 31 / 41 }
+const TEXT_AREA = { width: 345, height: 345 }
+const TEXT_CROPPED_AT = { width: 183 / 345, height: 183 / 345 }
 /** The area the picture of `WIDE_STROKE` frames: its box and half its stroke width, half a unit for a
  * dash it does not have, and the edge of its ink. */
 const WIDE_AREA = { width: 283.5, height: 183.5 }
@@ -246,21 +254,20 @@ function inkPast(picture: Locator, cropped: Size): Promise<number> {
   )
 }
 
-/** How many pixels on the edges of `picture` the page decodes in a colour other than its centre's,
- * which is the background inside the box it frames. */
+/** How many pixels on the edges of `picture` the page decodes in a colour other than its top left
+ * pixel's background. */
 function inkOnEdges(picture: Locator): Promise<number> {
   return picture.evaluate(async (image: HTMLImageElement, ink) => {
     const bitmap = await createImageBitmap(image)
     const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!
     context.drawImage(bitmap, 0, 0)
     const { data, width, height } = context.getImageData(0, 0, bitmap.width, bitmap.height)
-    const centre = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 4
     let count = 0
     for (let row = 0; row < height; row++)
       for (let column = 0; column < width; column++) {
         const at = (row * width + column) * 4
         const edge = row === 0 || row === height - 1 || column === 0 || column === width - 1
-        if (edge && [0, 1, 2].some((channel) => Math.abs(data[at + channel] - data[centre + channel]) > ink)) count++
+        if (edge && [0, 1, 2].some((channel) => Math.abs(data[at + channel] - data[channel]) > ink)) count++
       }
     return count
   }, INK)
@@ -442,6 +449,26 @@ test("a picture holds what the editor shows below a device pixel ratio of 1, a s
   expect(roomy, "the same name over the roomy frame draws past the narrow frame's width").toBeGreaterThan(NARROW_RIGHT * SMALL_SCALE + BLUR)
   expect(errors).toEqual([])
   expect(external).toEqual([])
+})
+
+test.describe("zoomed out", () => {
+  test.use({ deviceScaleFactor: ZOOMED_OUT })
+
+  test("a picture holds every glyph of a text whose lines pass its box, which the editor shows below a device pixel ratio of 1", async ({ page, context }, info) => {
+    const { root, errors, external } = await drawFlow(page, context, info, "drawing-zoomed")
+    await writeFile(join(root, TEXT_FILE), drawingFile([CRAMPED_TEXT]))
+    await writeFile(join(root, NARROW_FILE), drawingFile([NARROW_TEXT]))
+
+    for (const file of [TEXT_FILE, NARROW_FILE]) {
+      const viewer = await openInFiles(page, file)
+      const picture = viewer.getByRole("img")
+      await expectDrawn(picture)
+      await expect(viewer.getByRole("status")).toHaveText("")
+      expect(await inkOnEdges(picture), `${file}'s glyphs end inside the picture`).toBe(0)
+    }
+    expect(errors).toEqual([])
+    expect(external).toEqual([])
+  })
 })
 
 test("a picture names the images the package fails to load, though this browser's check decoded them", async ({ page, context }, info) => {

@@ -125,13 +125,14 @@ function servedHere(url: URL | string): boolean {
 async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge, camera }: PictureOptions): Promise<Picture> {
   const { elements, background, files, images, area } = drawing.scene
   const excalidraw = await loadExcalidraw()
-  const { exportScene, getCommonBounds, restoreElements } = excalidraw
+  const { exportScene, restoreElements, Fonts } = excalidraw
   const restored = await inPackage(() => restoreElements(elements as unknown as readonly ExcalidrawElement[], null, { deleteInvisibleElements: true }))
   const lost = lostElements(elements, restored)
   if (lost) throw new NotDrawn(lost)
   const kept = restored.filter((element) => !element.isDeleted)
   if (kept.length === 0) throw new EmptyDrawing()
-  const framed = camera ?? (await inPackage(() => shownArea(kept, getCommonBounds)))
+  await inPackage(() => Fonts.loadElementsFonts(kept))
+  const framed = camera ?? (await inPackage(() => shownArea(kept, excalidraw)))
   const cutNames = await inPackage(() => cutFrameNames(kept, excalidraw))
   const undecoded = await undecodedImages(drawing.scene)
   const shown: Record<string, ImageFile> = Object.create(null)

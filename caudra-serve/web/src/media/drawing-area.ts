@@ -1,22 +1,30 @@
-import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types"
+import type { ExcalidrawElement, ExcalidrawTextElement } from "@excalidraw/excalidraw/element/types"
 
 import { lineCount } from "@/drawing/restore"
 import type { Frame } from "@/drawing/work"
 
 type Excalidraw = typeof import("@excalidraw/excalidraw")
-type CommonBounds = Excalidraw["getCommonBounds"]
-type ElementsMap = NonNullable<Parameters<CommonBounds>[1]>
+type ElementsMap = NonNullable<Parameters<Excalidraw["getCommonBounds"]>[1]>
+type Measure = Pick<Excalidraw, "convertToExcalidrawElements">
+type Size = Readonly<{ width: number; height: number }>
 type FrameElement = Extract<ExcalidrawElement, { type: keyof typeof DEFAULT_FRAME_NAMES }>
 
 /** The margin the pinned export leaves around a whole drawing, in scene units. */
 const EXPORT_PADDING = 10
 /** The margin the pinned editor's canvas of an element leaves around its box, in scene units at a
- * device pixel ratio of 1 (`getCanvasPadding`): more for an arrow with an end arrowhead, half the
- * font size for a text, and this many stroke widths for a freehand stroke. An image draws nothing
- * past its box. */
+ * device pixel ratio of 1 (`getCanvasPadding`): more for an arrow with an end arrowhead,
+ * `TEXT_PADDING` font sizes for a text, and this many stroke widths for a freehand stroke. An image
+ * draws nothing past its box. */
 const CANVAS_PADDING = 20
 const ARROWHEAD_PADDING = 40
 const FREEDRAW_PADDING = 12
+/** How far a text's glyphs reach past the package's measure of its lines, in font sizes: the
+ * editor's own canvas margin for a text, which holds them at a device pixel ratio of 1. */
+const TEXT_PADDING = 0.5
+/** The most font sizes from ascender to descender of any font the pinned package draws text in
+ * (Nunito's 1.364). It centres that span on each line, so it passes a line shorter than it by half
+ * the difference above and below. */
+const LINE_SPAN = 1.4
 /** How far the pinned package's ink can reach past the box `commonBounds` measures of an element,
  * in scene units, as fitted to its own shapes and checked on 400,000 random shapes, lines, arrows
  * and freehand strokes, with stroke widths to 100 and roughness to 10, none of which inked past it.
@@ -64,12 +72,14 @@ const SOLID = "solid"
 const ZIGZAG = "zigzag"
 
 /** The area of the scene that holds what the pinned editor shows of `elements`, as restore keeps
- * them with none deleted, measured with the package's `commonBounds`. The editor draws each element
- * on a canvas of its own: its box and a margin around it, turned as the element turns. A frame draws
- * unturned, with its name above it, and clips what is in it but arrows and their labels. Each
- * margin is at least the export's own, so the area also holds the one the export would frame. */
-export function shownArea(elements: readonly ExcalidrawElement[], commonBounds: CommonBounds): Frame {
+ * them with none deleted, measured with the package's `getCommonBounds`. The editor draws each
+ * element on a canvas of its own: its box and a margin around it, turned as the element turns. A
+ * frame draws unturned, with its name above it, and clips what is in it but arrows and their labels.
+ * Each margin is at least the export's own, so the area also holds the one the export would frame.
+ * The package measures each text's lines in its fonts, which must have loaded. */
+export function shownArea(elements: readonly ExcalidrawElement[], { getCommonBounds, convertToExcalidrawElements }: Pick<Excalidraw, "getCommonBounds"> & Measure): Frame {
   const byId = new Map(elements.map((element) => [element.id, element]))
+  const measured = measuredTexts(elements, convertToExcalidrawElements)
   let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity]
   const hold = (x1: number, y1: number, x2: number, y2: number, margin: number) => {
     left = Math.min(left, x1 - margin, x2 - margin)
@@ -86,8 +96,8 @@ export function shownArea(elements: readonly ExcalidrawElement[], commonBounds: 
       continue
     }
     if (clipped(element, byId)) continue
-    const [x1, y1, x2, y2] = commonBounds([{ ...element, angle: 0 } as ExcalidrawElement], LINEAR.has(element.type) ? NO_ELEMENTS : (byId as unknown as ElementsMap))
-    const margin = Math.max(reach(element), EXPORT_PADDING)
+    const [x1, y1, x2, y2] = getCommonBounds([{ ...element, angle: 0 } as ExcalidrawElement], LINEAR.has(element.type) ? NO_ELEMENTS : (byId as unknown as ElementsMap))
+    const margin = Math.max(element.type === "text" ? textReach(element, measured.get(element)) : reach(element), EXPORT_PADDING)
     const [halfWidth, halfHeight] = [(x2 - x1) / 2 + margin, (y2 - y1) / 2 + margin]
     const [cos, sin] = [Math.abs(Math.cos(angle)), Math.abs(Math.sin(angle))]
     const [turnedX, turnedY] = [halfWidth * cos + halfHeight * sin, halfWidth * sin + halfHeight * cos]
@@ -95,6 +105,14 @@ export function shownArea(elements: readonly ExcalidrawElement[], commonBounds: 
     hold(centreX - turnedX, centreY - turnedY, centreX + turnedX, centreY + turnedY, 0)
   }
   return { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+/** The size the package measures each text's lines at, which the editor draws in full: it fills each
+ * line with no width to fit it to. */
+function measuredTexts(elements: readonly ExcalidrawElement[], convertToExcalidrawElements: Measure["convertToExcalidrawElements"]): Map<ExcalidrawElement, Size> {
+  const texts = elements.filter((element): element is ExcalidrawTextElement => element.type === "text")
+  const sizes = convertToExcalidrawElements(texts.map(({ text, fontFamily, fontSize, lineHeight }) => ({ type: "text", x: 0, y: 0, text, fontFamily, fontSize, lineHeight })))
+  return new Map(texts.map((text, index) => [text, sizes[index]]))
 }
 
 /** How many of `elements`' frames the pinned export draws with their names cut short. It writes a
@@ -124,6 +142,16 @@ function inFrame({ frameId }: ExcalidrawElement, byId: ReadonlyMap<string, Excal
   return frameId !== null && FRAMES.has(byId.get(frameId)?.type ?? "")
 }
 
+/** How far past its box the editor shows what a text draws: the margin its canvas keeps, which
+ * holds more of the scene as the device pixel ratio falls below 1, holds at most its glyphs, which
+ * reach `TEXT_PADDING` past the lines `measured` gives, and past them by half of how much `LINE_SPAN`
+ * passes the text's line height. Lines wider or taller than the box pass it by as much on the side
+ * its alignment sends them to. */
+function textReach(text: ExcalidrawTextElement, measured: Size = text): number {
+  const spread = Math.max(0, LINE_SPAN - text.lineHeight) / 2
+  return text.fontSize * (TEXT_PADDING + spread) + Math.max(0, measured.width - text.width, measured.height - text.height)
+}
+
 /** How far past its box the editor shows what `element` draws. Its canvas keeps a margin of
  * `canvasPadding` device pixels, which holds more of the scene as the device pixel ratio falls below
  * 1, up to all the ink the element draws. */
@@ -137,8 +165,6 @@ function canvasPadding(element: ExcalidrawElement): number {
       return 0
     case "freedraw":
       return element.strokeWidth * FREEDRAW_PADDING
-    case "text":
-      return element.fontSize / 2
     case "arrow":
       return element.endArrowhead ? ARROWHEAD_PADDING : CANVAS_PADDING
     default:
@@ -146,10 +172,10 @@ function canvasPadding(element: ExcalidrawElement): number {
   }
 }
 
-/** How far past its box the pinned package can ink `element`, as `SKETCH` bounds it. A text's
- * glyphs and an image draw within their canvas's margin. */
+/** How far past its box the pinned package can ink `element`, as `SKETCH` bounds it. An image draws
+ * within its box. */
 function inkReach(element: ExcalidrawElement): number {
-  if (element.type === "text" || element.type === "image") return 0
+  if (element.type === "image") return 0
   const { strokeWidth, roughness, width, height } = element
   const extent = Math.max(width, height)
   const stroke = (strokeWidth + SKETCH.dashWidening) / 2

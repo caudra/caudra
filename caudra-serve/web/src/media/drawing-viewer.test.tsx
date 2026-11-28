@@ -34,6 +34,9 @@ const MAX_SCALE = 2
 const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 100, height: 60 }
 /** The area that holds what the editor shows of `BOX`: the margin its canvas keeps on each side. */
 const BOX_AREA = { x: -20, y: -20, width: 140, height: 100 }
+/** The area that holds a text of 9 characters in a box 8 wide: its line of 72 at 8 a character, past
+ * its box by 64, then half its font size of 20 and 1.5 for a line height under its fonts' span. */
+const CRAMPED_AREA = { x: -75.5, y: -75.5, width: 159, height: 176 }
 const BOUND_ARROW = { ...BOX, id: "arrow", type: "arrow", points: [[0, 0], [100, 60]], startBinding: { elementId: "box", focus: 0, gap: 1 } }
 const FILE_ITEM: DrawingMedia = { kind: "drawing", title: NAME, source: { type: "file", path: NAME, worktreeId: "w1" } }
 const STORED_ITEM: DrawingMedia = { kind: "drawing", title: NAME, source: { type: "media", sha256: HASH, bytes: 1 }, path: `/project/${NAME}` }
@@ -112,6 +115,14 @@ test("a worktree drawing shows as a picture of what it draws, restored once as t
   expect(config.scale(SMALL_SIDE, SMALL_SIDE)).toBe(MAX_SCALE)
   expect(window.EXCALIDRAW_ASSET_PATH).toBe(DRAWING_ASSETS)
   expect([...shownDrawings.fonts.keys()].sort()).toEqual(["Helvetica", "Virgil"])
+})
+
+test("a text whose lines pass its box shows whole, framed once its fonts load and measure its lines", async () => {
+  const text = { id: "label", type: "text", x: 0, y: 0, width: 8, height: 25, text: "wide line", fontSize: 20, lineHeight: 1.25 }
+  mount(FILE_ITEM, snapshot(drawing([text])))
+  await settled(() => pictures().length === 1)
+
+  expect(shownDrawings.pictures[0].config).toMatchObject(CRAMPED_AREA)
 })
 
 test("a drawing pictured once shows again without drawing again, until the theme changes", async () => {

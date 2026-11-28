@@ -12,13 +12,21 @@ export const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCA
 export const BROKEN_PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVQAAAAAAAAAAAAAAAAAAMJFerUAAAAASUVORK5CYII="
 /** A whole PNG of 1 by 2 pixels. */
 export const TALL_PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAD0lEQVR4nGMQUDD4zwAiAArjAr/+Xrd2AAAAAElFTkSuQmCC"
-/** How wide the stand-in measures each character of a text's longest line. */
+/** How wide the stand-in measures each character of a text's longest line, and how tall it
+ * measures each line in font sizes when the text sets no line height. */
 export const GLYPH_WIDTH = 8
+const LINE_HEIGHT = 1.25
+/** The local font family the package names frames in, which needs no loading. */
+const HELVETICA = 2
 const UNDECODED = "The source image could not be decoded."
+const UNLOADED_FONTS = "The text was measured before its fonts loaded."
+/** The texts whose fonts the stand-in loaded. */
+const loadedTexts = new Set<unknown>()
 /** The fields the pinned restore gives an element that sets none of them. */
 const DEFAULT_FIELDS = { x: 0, y: 0, angle: 0, strokeWidth: 2, roughness: 1, backgroundColor: "transparent", fillStyle: "solid" }
 
 type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number; fileId?: string }
+type Text = { text: string; fontFamily: number; fontSize: number; lineHeight?: number }
 type Picture = {
   type: string
   data: { elements: readonly Element[]; files: Record<string, { id: string; mimeType: string; dataURL: string }> }
@@ -118,13 +126,25 @@ function loadImages({ data, config }: Picture): void {
 
 /** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring gives an element
  * the pinned defaults of the fields it lacks, placing it at the origin, unturned, and deletes what it
- * cannot see when asked; a text measures `GLYPH_WIDTH` for each character of its longest line; and a
- * picture loads its images, is recorded, and starts with the same bytes. */
+ * cannot see when asked; a text measures `GLYPH_WIDTH` for each character of its longest line, and
+ * its lines at its font size and line height; it must have loaded its fonts first, which load at once, unless it is in the local Helvetica; and a picture loads its images,
+ * is recorded, and starts with the same bytes. */
 void mock.module("@excalidraw/excalidraw", () => ({
-  Fonts: { registered: shownDrawings.fonts },
-  FONT_FAMILY: { Helvetica: 2 },
+  Fonts: {
+    registered: shownDrawings.fonts,
+    loadElementsFonts: async (elements: readonly Element[]) => {
+      for (const { text } of elements) loadedTexts.add(text)
+      return []
+    },
+  },
+  FONT_FAMILY: { Helvetica: HELVETICA },
   getCommonBounds: commonBounds,
-  convertToExcalidrawElements: (texts: readonly { text: string }[]) => texts.map((text) => ({ ...text, width: Math.max(...text.text.split("\n").map((line) => line.length)) * GLYPH_WIDTH })),
+  convertToExcalidrawElements: (texts: readonly Text[]) =>
+    texts.map((text) => {
+      if (text.fontFamily !== HELVETICA && !loadedTexts.has(text.text)) throw new Error(UNLOADED_FONTS)
+      const lines = text.text.split("\n")
+      return { ...text, width: Math.max(...lines.map((line) => line.length)) * GLYPH_WIDTH, height: lines.length * text.fontSize * (text.lineHeight ?? LINE_HEIGHT) }
+    }),
   restoreElements: (elements: readonly Element[], _local: unknown, options?: { deleteInvisibleElements?: boolean }) => {
     shownDrawings.restores.push({ ids: elements.map(({ id }) => id), options })
     return elements
