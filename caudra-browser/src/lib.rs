@@ -6,6 +6,7 @@
 pub mod agent;
 mod cdp;
 pub mod codrive;
+pub mod cookies;
 pub mod devtools;
 pub mod discover;
 pub mod dom;

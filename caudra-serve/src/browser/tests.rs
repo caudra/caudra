@@ -18,6 +18,7 @@ use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, NO_DOWNLOAD,
 };
 use caudra_browser::codrive::{Driving, Likely, StepStatus};
+use caudra_browser::cookies::NO_DOMAINS;
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
 use caudra_browser::dom::GRAB_CHANGED;
@@ -30,7 +31,8 @@ use caudra_browser::render::{Frame, Theme};
 use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::wire::{
-    AssignProfile, BrowserStatus, ClientMessage, ConsoleEntry, CreateProfile, DevtoolsTicketReply,
+    AssignProfile, BrowserStatus, ClientMessage, ConsoleEntry, CookieFormat, CookieImport,
+    CookieReport, CreateProfile, DevtoolsTicketReply, DomainCookies,
     DevtoolsTicketRequest, Dialog, DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest,
     DomInputError, DomInputKind, DomTarget, DomTouchPoint, Download, DownloadState,
     FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent,
@@ -60,8 +62,9 @@ use super::dom::{
     resources,
 };
 use super::profiles::{
-    PROFILE_EXTENSIONS_PATH, PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH,
-    PROJECT_PROFILE_PATH,
+    PROFILE_COOKIES_PATH, PROFILE_COOKIES_PREVIEW_PATH, PROFILE_EXTENSIONS_PATH,
+    PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_COOKIES_PATH,
+    PROJECT_COOKIES_PREVIEW_PATH, PROJECT_PROFILE_PATH,
 };
 use super::reach::{NOT_SERVING, OverSocket};
 use super::service::{
@@ -95,6 +98,12 @@ const OLD_MANIFEST: &str = r#"{ "manifest_version": 2, "name": "Old", "version":
 const HEADLESS_SHELL_FILE: &str = "chrome-headless-shell";
 #[cfg(unix)]
 const EXECUTABLE_MODE: u32 = 0o755;
+const COOKIES_TXT: &str = "cookies.txt";
+const COOKIE_DOMAIN: &str = "example.com";
+const OTHER_COOKIE_DOMAIN: &str = "example.org";
+const COOKIE_VALUE: &str = "never-shown";
+const COOKIES_FILE: &str = ".example.com\tTRUE\t/\tTRUE\t0\tsid\tnever-shown\n\
+    example.org\tFALSE\t/\tFALSE\t0\tother\tnever-shown\n";
 const GOLDEN_EXTENSION: &str = "/home/me/extensions/marker";
 const GOLDEN_GONE_EXTENSION: &str = "/home/me/extensions/gone";
 const PAGE: &str = "data:text/html,<title>Fixture</title><button>Go</button>";
@@ -1060,6 +1069,113 @@ async fn the_configured_extensions_load_in_a_projects_own_profile_and_seed_new_n
     assert_eq!(own.extensions, configured);
     assert_eq!(created.extensions, configured);
     assert!(named.extensions.is_empty());
+}
+
+/// A cookies.txt with a cookie for each of [`COOKIE_DOMAIN`] and [`OTHER_COOKIE_DOMAIN`], and
+/// a request to import `domains` from it.
+fn cookie_source(domains: &[&str]) -> (TempDir, CookieImport) {
+    let directory = TempDir::new().unwrap();
+    let from = directory.path().join(COOKIES_TXT);
+    fs::write(&from, COOKIES_FILE).unwrap();
+    let domains = domains.iter().map(|domain| (*domain).to_owned()).collect();
+    (directory, CookieImport { from, domains })
+}
+
+fn report_of(reply: &Reply) -> CookieReport {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(!reply.body.contains(COOKIE_VALUE), "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+fn one_cookie_for(domain: &str) -> Vec<DomainCookies> {
+    vec![DomainCookies {
+        domain: domain.to_owned(),
+        cookies: 1,
+        ..DomainCookies::default()
+    }]
+}
+
+#[test_case(true ; "a_named_profile")]
+#[test_case(false ; "a_projects_profile")]
+fn a_cookie_preview_counts_the_domains_asked_for_without_their_values(named: bool) {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let (_source, request) = cookie_source(&[COOKIE_DOMAIN]);
+    let path = match named {
+        true => PROFILE_COOKIES_PREVIEW_PATH.replace(PROFILE_NAME_FIELD, WORK_PROFILE),
+        false => PROJECT_COOKIES_PREVIEW_PATH.replace(super::PROJECT_PARAMETER, &fixture.id),
+    };
+
+    let reply = fixture.device(Method::POST, &self_path(&path), Some(json!(request)));
+
+    let report = report_of(&reply);
+    assert_eq!(report.format, CookieFormat::Netscape);
+    assert_eq!(report.domains, one_cookie_for(COOKIE_DOMAIN));
+}
+
+#[test_case(WORK_PROFILE, &[], StatusCode::BAD_REQUEST, NO_DOMAINS ; "without_a_domain")]
+#[test_case(QA_PROFILE, &[COOKIE_DOMAIN], StatusCode::NOT_FOUND, NO_SUCH_PROFILE ; "into_a_missing_profile")]
+#[test_case("project-p1", &[COOKIE_DOMAIN], StatusCode::BAD_REQUEST, NAME_RESERVED ; "into_a_projects_profile_by_name")]
+fn a_cookie_preview_is_refused(name: &str, domains: &[&str], status: StatusCode, why: &str) {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let (_source, request) = cookie_source(domains);
+
+    let reply = fixture.device(
+        Method::POST,
+        &self_path(&PROFILE_COOKIES_PREVIEW_PATH.replace(PROFILE_NAME_FIELD, name)),
+        Some(json!(request)),
+    );
+
+    assert_eq!((reply.status, error_of(&reply)), (status, why.to_owned()));
+}
+
+#[test]
+fn a_cookie_source_that_is_not_there_is_named() {
+    let fixture = Fixture::without_browser();
+    let (source, mut request) = cookie_source(&[COOKIE_DOMAIN]);
+    request.from = source.path().join(NO_BROWSER);
+
+    let reply = fixture.device(
+        Method::POST,
+        &self_path(&PROJECT_COOKIES_PREVIEW_PATH.replace(super::PROJECT_PARAMETER, &fixture.id)),
+        Some(json!(request)),
+    );
+
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", reply.body);
+    assert!(error_of(&reply).contains(NO_BROWSER), "{}", reply.body);
+}
+
+#[test]
+fn a_cookie_import_without_a_browser_says_so() {
+    let fixture = Fixture::without_browser();
+    let (_source, request) = cookie_source(&[COOKIE_DOMAIN]);
+
+    let reply = fixture.device(
+        Method::POST,
+        &self_path(&PROJECT_COOKIES_PATH.replace(super::PROJECT_PARAMETER, &fixture.id)),
+        Some(json!(request)),
+    );
+
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.body);
+}
+
+#[test]
+fn a_cookie_import_writes_the_confirmed_domains_into_the_profiles_browser() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    fixture.create_profile(WORK_PROFILE);
+    let (_source, request) = cookie_source(&[OTHER_COOKIE_DOMAIN]);
+
+    let reply = fixture.device(
+        Method::POST,
+        &self_path(&PROFILE_COOKIES_PATH.replace(PROFILE_NAME_FIELD, WORK_PROFILE)),
+        Some(json!(request)),
+    );
+
+    assert_eq!(report_of(&reply).domains, one_cookie_for(OTHER_COOKIE_DOMAIN));
+    assert!(fixture.profiles()[0].running);
 }
 
 #[test]
@@ -2569,6 +2685,14 @@ fn golden_wire_fixtures_match() {
         source: Source::Config,
         flavor: Flavor::Full,
     };
+    let cookie_reports = [CookieFormat::Chrome, CookieFormat::Netscape, CookieFormat::Json].map(|format| CookieReport {
+        format,
+        domains: vec![
+            DomainCookies { domain: COOKIE_DOMAIN.to_owned(), cookies: 12, expired: 2, undecryptable: 3, unsupported: 1, refused: 1 },
+            DomainCookies { domain: OTHER_COOKIE_DOMAIN.to_owned(), ..DomainCookies::default() },
+        ],
+        notes: vec!["Skipped 3 encrypted cookies: the Secret Service gave no key".to_owned()],
+    });
     let value = json!({
         "protocol": STREAM_PROTOCOL_VERSION,
         "frameFormat": FRAME_FORMAT_VERSION,
@@ -2637,6 +2761,11 @@ fn golden_wire_fixtures_match() {
         "createProfile": CreateProfile { name: WORK_PROFILE.to_owned() },
         "setExtensions": SetExtensions { extensions: vec![PathBuf::from(GOLDEN_EXTENSION)] },
         "setFilterLists": SetFilterLists { filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())] },
+        "cookieImport": CookieImport {
+            from: PathBuf::from("/home/me/.config/google-chrome/Default"),
+            domains: vec![COOKIE_DOMAIN.to_owned(), OTHER_COOKIE_DOMAIN.to_owned()],
+        },
+        "cookieReports": cookie_reports,
         "assignProfile": [
             AssignProfile { profile: Some(WORK_PROFILE.to_owned()) },
             AssignProfile { profile: None },

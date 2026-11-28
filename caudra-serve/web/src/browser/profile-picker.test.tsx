@@ -2,12 +2,13 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { BrowserExtension, BrowserProfile, BrowserStatus } from "@/browser/schema"
+import type { BrowserExtension, BrowserProfile, BrowserStatus, CookieReport, DomainCookies } from "@/browser/schema"
 import { Refused } from "@/lib/api"
 import {
   FILTER_LIST_SOURCE, FILTER_LISTS, NEW_PROFILE, NO_FILTER_LISTS, PROFILE_NAME, PROJECT_PROFILE, ProfilePicker,
 } from "./profile-picker"
 import { EXTENSION_DIRECTORY, EXTENSIONS, NO_EXTENSIONS } from "./profile-extensions"
+import { COOKIE_COUNTS, COOKIE_DOMAINS, COOKIE_SOURCE, IMPORT, IMPORT_COOKIES, PREVIEW } from "./profile-cookies"
 
 const WORK: BrowserProfile = { name: "work", createdMs: 1, running: false, projects: [], filterLists: [], extensions: [] }
 const CREATED = "testing"
@@ -21,6 +22,20 @@ const GONE_DIR = "/home/ada/extensions/gone"
 const MARKER: BrowserExtension = { path: MARKER_DIR, name: "Marker", version: "1.2", error: null }
 const GONE: BrowserExtension = { path: GONE_DIR, name: null, version: null, error: `no extension directory ${GONE_DIR}` }
 const OLD_MANIFEST = `${MARKER_DIR} is a Manifest V2 extension; the browser runs only Manifest V3`
+const CHROME_DIR = "/home/ada/.config/google-chrome/Default"
+const KEPT = "example.com"
+const EMPTY = "example.org"
+const DROPPED = "example.net"
+const NO_KEY = "Skipped 3 encrypted cookies: the Secret Service gave no key"
+const NOT_A_STORE = `${CHROME_DIR} is not a cookie store, a cookies.txt or a JSON export`
+const counts = (domain: string, cookies: number): DomainCookies =>
+  ({ domain, cookies, expired: 0, undecryptable: 0, unsupported: 0, refused: 0 })
+const PREVIEWED: CookieReport = {
+  format: "chrome",
+  domains: [{ ...counts(KEPT, 12), expired: 2, undecryptable: 3 }, counts(EMPTY, 0), counts(DROPPED, 4)],
+  notes: [NO_KEY],
+}
+const IMPORTED: CookieReport = { format: "chrome", domains: [{ ...counts(KEPT, 11), refused: 1 }], notes: [] }
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -43,6 +58,7 @@ async function mount(
     extensions = [] as BrowserExtension[],
     setExtensions = async (name: string, directories: string[]) =>
       ({ ...WORK, name, extensions: directories.map((path) => (path === MARKER_DIR ? MARKER : { ...GONE, path })) }),
+    previewCookies = async (_from: string, _domains: string[]) => PREVIEWED,
   } = {},
 ) {
   const client = {
@@ -51,6 +67,8 @@ async function mount(
     useProfile: mock(async (_name: string | null) => STATUS),
     setFilterLists: mock(setFilterLists),
     setExtensions: mock(setExtensions),
+    previewCookies: mock(previewCookies),
+    importCookies: mock(async (_from: string, _domains: string[]) => IMPORTED),
   }
   const chosen = mock(() => undefined)
   const setError = mock((_error: string | null) => undefined)
@@ -202,6 +220,74 @@ test("the project's own profile shows the configured extensions and why one no l
   expect(document.querySelector(`[aria-label="${EXTENSION_DIRECTORY}"]`)).toBeNull()
   expect(button("Remove Marker")).toBeUndefined()
   expect(client.setExtensions).not.toHaveBeenCalled()
+})
+
+async function type(label: string, text: string) {
+  const field = document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, text)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+async function previewCookies() {
+  await select(menuItem(`${IMPORT_COOKIES}…`))
+  await type(COOKIE_SOURCE, CHROME_DIR)
+  await type(COOKIE_DOMAINS, `${KEPT}, ${EMPTY} ${DROPPED}`)
+  await press(PREVIEW)
+}
+
+const domainBox = (domain: string) =>
+  [...document.querySelectorAll<HTMLLabelElement>(`[aria-label="${COOKIE_COUNTS}"] label`)]
+    .find((label) => label.textContent?.startsWith(`${domain}:`))!.querySelector("input")!
+
+const shownCookies = () =>
+  [...document.querySelectorAll(`[aria-label="${COOKIE_COUNTS}"] li`)].map((item) => item.textContent)
+
+test("a cookie import previews the counts, then imports only the domains left ticked", async () => {
+  const { client } = await mount(WORK.name)
+
+  await previewCookies()
+  expect(shownCookies()).toEqual([
+    `${KEPT}: 12 cookies to import (skipped 2 expired, 3 undecryptable)`,
+    `${EMPTY}: 0 cookies to import`,
+    `${DROPPED}: 4 cookies to import`,
+  ])
+  expect(document.querySelector('[data-testid="browser-cookies"]')?.textContent).toContain(NO_KEY)
+  expect(domainBox(EMPTY).disabled).toBe(true)
+  expect(client.importCookies).not.toHaveBeenCalled()
+  await act(async () => domainBox(DROPPED).click())
+  await press(IMPORT)
+
+  expect(client.previewCookies.mock.calls).toEqual([[CHROME_DIR, [KEPT, EMPTY, DROPPED]]])
+  expect(client.importCookies.mock.calls).toEqual([[CHROME_DIR, [KEPT]]])
+  expect(shownCookies()).toEqual([`${KEPT}: 11 cookies imported (skipped 1 refused by the browser)`])
+})
+
+test("changing the source after a preview asks for a new one before importing", async () => {
+  const { client } = await mount(null)
+
+  await previewCookies()
+  await type(COOKIE_SOURCE, `${CHROME_DIR}/Cookies`)
+
+  expect(shownCookies()).toEqual([])
+  expect(button(PREVIEW)).toBeDefined()
+  expect(button(IMPORT)).toBeUndefined()
+  expect(client.importCookies).not.toHaveBeenCalled()
+})
+
+test("a source the server refuses stays in the dialog with its reason", async () => {
+  const { client } = await mount(WORK.name, undefined, {
+    previewCookies: async () => {
+      throw new Refused(NOT_A_STORE, 422)
+    },
+  })
+
+  await previewCookies()
+
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(NOT_A_STORE)
+  expect(document.querySelector<HTMLInputElement>(`[aria-label="${COOKIE_SOURCE}"]`)?.value).toBe(CHROME_DIR)
+  expect(client.importCookies).not.toHaveBeenCalled()
 })
 
 test("the menu lists the named profiles and checks the one the project uses", async () => {

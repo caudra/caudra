@@ -150,9 +150,10 @@ use take_over::{Releaser, TakeOvers};
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT, PairingId, PairingState};
 pub use browser::{
-    BrowserProfileError, PROFILES_NEED_SERVE, browser_profiles, create_browser_profile,
-    delete_browser_profile, over_socket_reach, set_browser_profile_extensions,
-    set_browser_profile_filter_lists, use_browser_profile,
+    BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles,
+    create_browser_profile, delete_browser_profile, import_browser_cookies, over_socket_reach,
+    preview_browser_cookies, set_browser_profile_extensions, set_browser_profile_filter_lists,
+    use_browser_profile,
 };
 pub use caudra_link::{CloseCode, LinkError};
 #[cfg(debug_assertions)]

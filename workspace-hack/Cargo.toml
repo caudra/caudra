@@ -248,6 +248,7 @@ num-bigint = { version = "0.4" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
+secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
@@ -255,6 +256,7 @@ toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+zbus = { version = "5" }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 byteorder = { version = "1" }
@@ -268,12 +270,14 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
+secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+zbus = { version = "5" }
 
 [target.x86_64-unknown-linux-musl.dependencies]
 byteorder = { version = "1" }
@@ -289,6 +293,7 @@ num-bigint = { version = "0.4" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
+secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
@@ -296,6 +301,7 @@ toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+zbus = { version = "5" }
 
 [target.x86_64-unknown-linux-musl.build-dependencies]
 byteorder = { version = "1" }
@@ -309,12 +315,14 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
+secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+zbus = { version = "5" }
 
 [target.aarch64-unknown-linux-musl.dependencies]
 byteorder = { version = "1" }
@@ -330,6 +338,7 @@ num-bigint = { version = "0.4" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
+secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
@@ -337,6 +346,7 @@ toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+zbus = { version = "5" }
 
 [target.aarch64-unknown-linux-musl.build-dependencies]
 byteorder = { version = "1" }
@@ -350,12 +360,14 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
+secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
+zbus = { version = "5" }
 
 [target.x86_64-apple-darwin.dependencies]
 byteorder = { version = "1" }

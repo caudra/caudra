@@ -1033,6 +1033,7 @@ dependencies = [
  "caudra-acp",
  "caudra-agent",
  "caudra-automation",
+ "caudra-browser",
  "caudra-config",
  "caudra-docs",
  "caudra-lua",
@@ -1209,15 +1210,20 @@ name = "caudra-browser"
 version = "0.2.0-preview.17"
 dependencies = [
  "adblock",
+ "aes",
  "async-trait",
  "base64 0.23.1",
  "caudra-config",
+ "cbc",
  "futures-util",
  "getrandom 0.4.3",
  "image",
  "isahc",
  "libc",
  "lru 0.19.0",
+ "ring",
+ "rusqlite",
+ "secret-service",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -1232,6 +1238,7 @@ dependencies = [
  "workcell-mcp-web",
  "workcell-net",
  "workspace-hack",
+ "zeroize",
  "zip",
 ]
 
@@ -11943,6 +11950,7 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "schemars 1.2.3",
+ "secret-service",
  "semver",
  "serde",
  "serde_core",
@@ -11983,6 +11991,7 @@ dependencies = [
  "winapi",
  "windows-sys 0.61.2",
  "winnow",
+ "zbus",
  "zerocopy",
  "zlib-rs",
 ]

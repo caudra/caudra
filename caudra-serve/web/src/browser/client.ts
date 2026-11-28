@@ -1,7 +1,7 @@
 import type { Send } from "@/lib/api"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import {
-  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, devtoolsTicketReplySchema, domFrameTicketReplySchema,
+  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, cookieReportSchema, devtoolsTicketReplySchema, domFrameTicketReplySchema,
   frameHeaderSchema, installProgressSchema, portSchema, profileSchema, profilesSchema, regionHeaderSchema, serverMessageSchema,
   statusSchema, ticketReplySchema, type ClientMessage, type Flavor, type FrameHeader,
   type RegionHeader, type ServerMessage, type ViewerKind,
@@ -95,6 +95,13 @@ export function browserClient(
      * close, and its viewers' sockets close so they connect again to the new one. */
     useProfile: async (name: string | null) =>
       statusSchema.parse(await (await json("PUT")(`${prefix}profile`, { profile: name })).json()),
+    /** Counts the cookies the file or profile directory `from` on the server holds for each of
+     * `domains`, with their subdomains, writing nothing. */
+    previewCookies: async (from: string, domains: string[]) =>
+      cookieReportSchema.parse(await (await post(`${prefix}cookies/preview`, { from, domains })).json()),
+    /** Imports the cookies of `domains` from `from` into the profile the project uses. */
+    importCookies: async (from: string, domains: string[]) =>
+      cookieReportSchema.parse(await (await post(`${prefix}cookies`, { from, domains })).json()),
     ports: async () => portSchema.array().parse(await (await send(`${browser}/ports`)).json()),
     /** Downloads Chrome for Testing. Call it only from the user's own go-ahead. */
     install: async (flavor: Flavor) =>

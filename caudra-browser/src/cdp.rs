@@ -19,6 +19,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Messages kept for the log when the pipe closes: a crash usually follows what was sent last.
 const RECENT_SENT: usize = 40;
 const RECENT_CHARS: usize = 200;
+/// Stands in the log for the parameters of a call that carries secrets.
+const WITHHELD: &str = "(parameters withheld)";
 /// Events and replies without a `sessionId` belong to the browser target.
 pub(crate) const BROWSER_SESSION: &str = "";
 #[cfg(unix)]
@@ -175,12 +177,17 @@ impl Cdp {
     }
 
     fn send(&self, message: String) {
+        self.send_recording(message.chars().take(RECENT_CHARS).collect(), message);
+    }
+
+    /// Sends `message`, keeping `recorded` in its place for the log.
+    fn send_recording(&self, recorded: String, message: String) {
         {
             let mut recent = locked(&self.recent);
             if recent.len() == RECENT_SENT {
                 recent.pop_front();
             }
-            recent.push_back(message.chars().take(RECENT_CHARS).collect());
+            recent.push_back(recorded);
         }
         let _ = self.outgoing.send(message);
     }
@@ -207,6 +214,29 @@ impl Cdp {
         session: Option<&str>,
         deadline: Duration,
     ) -> Result<Value, CdpError> {
+        self.call_recording(method, params, session, deadline, false)
+            .await
+    }
+
+    /// [`Cdp::call`] whose parameters, such as cookie values, never reach the log.
+    pub(crate) async fn call_withheld(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<Value, CdpError> {
+        self.call_recording(method, params, session, CALL_TIMEOUT, true)
+            .await
+    }
+
+    async fn call_recording(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        deadline: Duration,
+        withheld: bool,
+    ) -> Result<Value, CdpError> {
         let id = self.id();
         let (reply, answer) = oneshot::channel();
         locked(&self.pending).insert(id, Pending::Ours(reply));
@@ -214,7 +244,11 @@ impl Cdp {
             locked(&self.pending).remove(&id);
             return Err(CdpError::Closed);
         }
-        self.send(message(id, method, params, session));
+        let sent = message(id, method, params, session);
+        match withheld {
+            true => self.send_recording(format!("{method} {WITHHELD}"), sent),
+            false => self.send(sent),
+        }
         match time::timeout(deadline, answer).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CdpError::Closed),
@@ -325,6 +359,7 @@ mod tests {
     const SESSION: &str = "S1";
     const CAPTURE: &str = "Page.captureScreenshot";
     const SHORT_DEADLINE: Duration = Duration::from_secs(3);
+    const SECRET: &str = "cookie-value";
 
     #[tokio::test]
     async fn a_reply_reaches_its_caller_and_an_event_its_session() {
@@ -381,6 +416,23 @@ mod tests {
         assert_eq!(reply, Err(CdpError::Timeout(CAPTURE.to_owned())));
         assert_eq!(started.elapsed(), SHORT_DEADLINE);
         assert!(locked(&cdp.pending).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_withheld_call_keeps_its_parameters_out_of_the_log() {
+        let (cdp, mut sent) = Cdp::new();
+        let caller = Arc::clone(&cdp);
+        let call = tokio::spawn(async move {
+            caller
+                .call_withheld("Storage.setCookies", json!({ "value": SECRET }), None)
+                .await
+        });
+        let request: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+        cdp.dispatch(json!({"id": request["id"], "result": {}}).to_string().as_bytes());
+        call.await.unwrap().unwrap();
+
+        assert_eq!(request["params"]["value"], SECRET);
+        assert!(locked(&cdp.recent).iter().all(|recorded| !recorded.contains(SECRET)));
     }
 
     #[tokio::test]

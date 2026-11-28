@@ -926,6 +926,36 @@ pub enum BrowserProfileAction {
         #[arg(long, value_name = "DIR")]
         remove: Vec<PathBuf>,
     },
+    /// Import cookies into a profile from another browser or an export
+    Cookies {
+        #[command(subcommand)]
+        action: BrowserCookiesAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum BrowserCookiesAction {
+    /// Import the cookies of the domains given, with their subdomains, from a Chrome, Chromium,
+    /// Edge or Brave profile directory, a cookies.txt, or a JSON export. Shows how many cookies
+    /// each domain has and asks before importing it
+    Import {
+        /// A named profile; the profile the project uses when left out
+        name: Option<String>,
+        /// A directory in the project whose profile takes the cookies; the current directory
+        /// when left out
+        #[arg(long, value_name = "DIR", conflicts_with = "name")]
+        project: Option<PathBuf>,
+        /// The profile directory, Cookies file, cookies.txt or JSON file to read. It is never
+        /// changed
+        #[arg(long, value_name = "PATH")]
+        from: PathBuf,
+        /// Import the cookies of this domain and its subdomains
+        #[arg(long = "domain", value_name = "DOMAIN", required = true)]
+        domains: Vec<String>,
+        /// Import every domain without asking
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 impl Command {
@@ -2461,6 +2491,9 @@ mod tests {
     const PROFILE: &str = "work";
     const PROJECT_DIR: &str = "/work/app";
     const EXTENSION_DIR: &str = "/work/extension";
+    const COOKIES_FILE: &str = "/work/cookies.txt";
+    const COOKIE_DOMAIN: &str = "example.com";
+    const OTHER_COOKIE_DOMAIN: &str = "example.org";
     const HUB: &str = "office";
     const PERMISSIONS_NOT_PARSED: &str = "expected permission rebind subcommand";
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
@@ -2623,6 +2656,38 @@ mod tests {
             cli.command,
             Some(Command::Browser { action: BrowserAction::Profile { action } }) if action == expected
         ));
+    }
+
+    #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--from", COOKIES_FILE, "--domain", COOKIE_DOMAIN, "--domain", OTHER_COOKIE_DOMAIN, "--yes"], Some(PROFILE), None, true ; "into_a_named_profile_without_asking")]
+    #[test_case(&["caudra", "browser", "profile", "cookies", "import", "--project", PROJECT_DIR, "--from", COOKIES_FILE, "--domain", COOKIE_DOMAIN, "--domain", OTHER_COOKIE_DOMAIN], None, Some(PROJECT_DIR), false ; "into_a_projects_profile")]
+    fn browser_cookie_imports_parse(
+        args: &[&str],
+        name: Option<&str>,
+        project: Option<&str>,
+        yes: bool,
+    ) {
+        let expected = BrowserCookiesAction::Import {
+            name: name.map(str::to_owned),
+            project: project.map(PathBuf::from),
+            from: PathBuf::from(COOKIES_FILE),
+            domains: vec![COOKIE_DOMAIN.to_owned(), OTHER_COOKIE_DOMAIN.to_owned()],
+            yes,
+        };
+
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Some(Command::Browser {
+                action: BrowserAction::Profile {
+                    action: BrowserProfileAction::Cookies { action }
+                }
+            }) if action == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--from", COOKIES_FILE] ; "without_a_domain")]
+    #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--project", PROJECT_DIR, "--from", COOKIES_FILE, "--domain", COOKIE_DOMAIN] ; "into_a_name_and_a_project")]
+    fn a_cookie_import_names_a_domain_and_one_profile(args: &[&str]) {
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test_case(&["caudra", "connect"], None ; "enable")]

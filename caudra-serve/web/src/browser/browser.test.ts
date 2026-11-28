@@ -3,7 +3,7 @@ import { z } from "zod"
 import { browserClient, decodeFrame, parseMessage } from "./client"
 import {
   FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, assignProfileSchema, clientMessageSchema,
-  createProfileSchema, devtoolsTicketReplySchema, profilesSchema,
+  cookieImportSchema, cookieReportSchema, createProfileSchema, devtoolsTicketReplySchema, profilesSchema,
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
   regionHeaderSchema, runStepStatusSchema, serverMessageSchema, setExtensionsSchema, setFilterListsSchema, statusSchema,
@@ -36,6 +36,8 @@ const fixtureSchema = z.strictObject({
   createProfile: createProfileSchema,
   setFilterLists: setFilterListsSchema,
   setExtensions: setExtensionsSchema,
+  cookieImport: cookieImportSchema,
+  cookieReports: z.array(cookieReportSchema),
   assignProfile: z.array(assignProfileSchema),
   installRequest: installRequestSchema,
   install: z.array(installProgressSchema),
@@ -122,6 +124,24 @@ describe("browser client", () => {
       { path: "/api/n/self/browser/profiles/work/extensions", method: "PUT", body: golden.setExtensions },
       { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[0] },
       { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[1] },
+    ])
+  })
+
+  test("previews and imports cookies into the project's profile", async () => {
+    const sent: { path: string; body: unknown }[] = []
+    const [report] = golden.cookieReports
+    const client = browserClient(PROJECT, async (path, init) => {
+      sent.push({ path, body: JSON.parse(String(init?.body)) })
+      return Response.json(report)
+    }, { protocol: "https:", host: HOST })
+    const { from, domains } = golden.cookieImport
+
+    expect(await client.previewCookies(from, domains)).toEqual(report!)
+    expect(await client.importCookies(from, domains)).toEqual(report!)
+
+    expect(sent).toEqual([
+      { path: "/api/n/self/browser/p%201/cookies/preview", body: golden.cookieImport },
+      { path: "/api/n/self/browser/p%201/cookies", body: golden.cookieImport },
     ])
   })
 

@@ -7,7 +7,8 @@ use std::time::Duration;
 use caudra_browser::BrowserError;
 use caudra_browser::profile;
 use caudra_browser::wire::{
-    AssignProfile, BrowserStatus, CreateProfile, ProfileView, SetExtensions, SetFilterLists,
+    AssignProfile, BrowserStatus, CookieImport, CookieReport, CreateProfile, ProfileView,
+    SetExtensions, SetFilterLists,
 };
 use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
@@ -18,8 +19,9 @@ use serde_json::Value;
 
 use super::PROJECT_PARAMETER;
 use super::profiles::{
-    PROFILE_EXTENSIONS_PATH, PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH,
-    PROJECT_PROFILE_PATH,
+    PROFILE_COOKIES_PATH, PROFILE_COOKIES_PREVIEW_PATH, PROFILE_EXTENSIONS_PATH,
+    PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_COOKIES_PATH,
+    PROJECT_COOKIES_PREVIEW_PATH, PROJECT_PROFILE_PATH,
 };
 use crate::ServeError;
 use crate::client::Client;
@@ -28,6 +30,8 @@ use crate::node::SELF_PREFIX;
 use crate::projects::project_id;
 
 const PROFILE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+/// Long enough for the user to answer a key store's prompt and for the profile's browser to start.
+const COOKIE_COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
 const NAME_PARAMETER: &str = "{name}";
 const ERROR_FIELD: &str = "error";
 pub const PROFILES_NEED_SERVE: &str = "No Caudra server is running for this state directory, and it keeps the browser profiles. Start one with caudra serve";
@@ -116,6 +120,52 @@ pub fn set_browser_profile_extensions(
     )
 }
 
+/// The profile a cookie import from the command line writes to.
+#[derive(Debug, Clone, Copy)]
+pub enum CookieProfile<'a> {
+    Named(&'a str),
+    /// The profile the project this directory is in uses.
+    Project(&'a Path),
+}
+
+/// What importing the cookies `request` names into `profile` would bring in, per domain.
+pub fn preview_browser_cookies(
+    state_dir: &StateDir,
+    profile: CookieProfile<'_>,
+    request: &CookieImport,
+) -> Result<CookieReport, BrowserProfileError> {
+    let path = cookies_path(profile, PROFILE_COOKIES_PREVIEW_PATH, PROJECT_COOKIES_PREVIEW_PATH)?;
+    ask_within(state_dir, Method::POST, &path, Some(request), COOKIE_COMMAND_TIMEOUT)
+}
+
+/// Imports the cookies `request` names into `profile`, and what it imported per domain.
+pub fn import_browser_cookies(
+    state_dir: &StateDir,
+    profile: CookieProfile<'_>,
+    request: &CookieImport,
+) -> Result<CookieReport, BrowserProfileError> {
+    let path = cookies_path(profile, PROFILE_COOKIES_PATH, PROJECT_COOKIES_PATH)?;
+    ask_within(state_dir, Method::POST, &path, Some(request), COOKIE_COMMAND_TIMEOUT)
+}
+
+fn cookies_path(
+    profile: CookieProfile<'_>,
+    named: &str,
+    project: &str,
+) -> Result<String, BrowserProfileError> {
+    match profile {
+        CookieProfile::Named(name) => {
+            profile::check_name(name)?;
+            Ok(named.replace(NAME_PARAMETER, name))
+        }
+        CookieProfile::Project(directory) => {
+            let id = project_id(directory)
+                .ok_or_else(|| BrowserProfileError::NotAProject(directory.to_owned()))?;
+            Ok(project.replace(PROJECT_PARAMETER, &id))
+        }
+    }
+}
+
 /// Makes the project `directory` is in use named profile `profile`, or its own with `None`.
 pub fn use_browser_profile(
     state_dir: &StateDir,
@@ -141,12 +191,22 @@ fn ask<T: DeserializeOwned, B: Serialize>(
     path: &str,
     body: Option<&B>,
 ) -> Result<T, BrowserProfileError> {
+    ask_within(state_dir, method, path, body, PROFILE_COMMAND_TIMEOUT)
+}
+
+fn ask_within<T: DeserializeOwned, B: Serialize>(
+    state_dir: &StateDir,
+    method: Method,
+    path: &str,
+    body: Option<&B>,
+    timeout: Duration,
+) -> Result<T, BrowserProfileError> {
     let record = local_hub(state_dir)?.ok_or(BrowserProfileError::NotServing)?;
     Ok(Client::new()?.json(
         &record,
         method,
         &format!("{SELF_PREFIX}{path}"),
         body,
-        PROFILE_COMMAND_TIMEOUT,
+        timeout,
     )?)
 }

@@ -1036,6 +1036,87 @@
       "https://lists.example/ads.txt"
     ]
   },
+  "cookieImport": {
+    "from": "/home/me/.config/google-chrome/Default",
+    "domains": [
+      "example.com",
+      "example.org"
+    ]
+  },
+  "cookieReports": [
+    {
+      "format": "chrome",
+      "domains": [
+        {
+          "domain": "example.com",
+          "cookies": 12,
+          "expired": 2,
+          "undecryptable": 3,
+          "unsupported": 1,
+          "refused": 1
+        },
+        {
+          "domain": "example.org",
+          "cookies": 0,
+          "expired": 0,
+          "undecryptable": 0,
+          "unsupported": 0,
+          "refused": 0
+        }
+      ],
+      "notes": [
+        "Skipped 3 encrypted cookies: the Secret Service gave no key"
+      ]
+    },
+    {
+      "format": "netscape",
+      "domains": [
+        {
+          "domain": "example.com",
+          "cookies": 12,
+          "expired": 2,
+          "undecryptable": 3,
+          "unsupported": 1,
+          "refused": 1
+        },
+        {
+          "domain": "example.org",
+          "cookies": 0,
+          "expired": 0,
+          "undecryptable": 0,
+          "unsupported": 0,
+          "refused": 0
+        }
+      ],
+      "notes": [
+        "Skipped 3 encrypted cookies: the Secret Service gave no key"
+      ]
+    },
+    {
+      "format": "json",
+      "domains": [
+        {
+          "domain": "example.com",
+          "cookies": 12,
+          "expired": 2,
+          "undecryptable": 3,
+          "unsupported": 1,
+          "refused": 1
+        },
+        {
+          "domain": "example.org",
+          "cookies": 0,
+          "expired": 0,
+          "undecryptable": 0,
+          "unsupported": 0,
+          "refused": 0
+        }
+      ],
+      "notes": [
+        "Skipped 3 encrypted cookies: the Secret Service gave no key"
+      ]
+    }
+  ],
   "assignProfile": [
     {
       "profile": "work"

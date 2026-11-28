@@ -239,6 +239,18 @@ export const setFilterListsSchema = z.strictObject({ filterLists: z.array(z.stri
 /** Each is the absolute path of a directory on the server that holds a Manifest V3 `manifest.json`. */
 export const setExtensionsSchema = z.strictObject({ extensions: z.array(z.string().min(1)) })
 export const assignProfileSchema = z.strictObject({ profile: z.string().nullable() })
+/** A cookie import's preview or import: `CookieImport` in `caudra-browser/src/wire.rs`. `from` is a
+ * Chrome-family profile directory, a cookies.txt or a JSON export on the server. */
+export const cookieImportSchema = z.strictObject({ from: z.string().min(1), domains: z.array(z.string().min(1)) })
+/** One domain's cookie counts, never a value: `DomainCookies`. */
+export const domainCookiesSchema = z.strictObject({
+  domain: z.string(), cookies: natural, expired: natural, undecryptable: natural, unsupported: natural, refused: natural,
+})
+export type DomainCookies = z.infer<typeof domainCookiesSchema>
+export const cookieReportSchema = z.strictObject({
+  format: z.enum(["chrome", "netscape", "json"]), domains: z.array(domainCookiesSchema), notes: z.array(z.string()),
+})
+export type CookieReport = z.infer<typeof cookieReportSchema>
 
 export const portSchema = z.strictObject({
   port: natural, url: z.string(), status: natural, html: z.boolean(), title: z.string().nullable(),

@@ -61,7 +61,7 @@ fn configure(path: &Path, mut ask: impl FnMut(Feature) -> Result<bool>) -> Resul
     Ok(())
 }
 
-fn confirm(yes: bool, question: &str) -> Result<bool> {
+pub(super) fn confirm(yes: bool, question: &str) -> Result<bool> {
     if yes {
         return Ok(true);
     }

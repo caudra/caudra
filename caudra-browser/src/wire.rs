@@ -761,6 +761,53 @@ pub struct SetExtensions {
     pub extensions: Vec<PathBuf>,
 }
 
+/// The body of a cookie import's preview and of the import itself: the store on the server to
+/// read and the domains to take cookies for, each with its subdomains.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CookieImport {
+    pub from: PathBuf,
+    pub domains: Vec<String>,
+}
+
+/// What a cookie store holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CookieFormat {
+    /// The `Cookies` database of a Chrome-family profile.
+    Chrome,
+    /// A Netscape `cookies.txt`.
+    Netscape,
+    /// A JSON array of cookies in the CDP `Network.Cookie` shape.
+    Json,
+}
+
+/// A cookie import's preview, or what it imported: counts per domain asked for, never a value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CookieReport {
+    pub format: CookieFormat,
+    pub domains: Vec<DomainCookies>,
+    /// Why some cookies could not be read, such as a key store that did not answer.
+    pub notes: Vec<String>,
+}
+
+/// One domain's cookies in a [`CookieReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomainCookies {
+    pub domain: String,
+    /// The cookies that import, or that did.
+    pub cookies: u32,
+    pub expired: u32,
+    /// Encrypted with a key this machine did not give.
+    pub undecryptable: u32,
+    /// Encrypted in a way Caudra cannot read, such as Chrome's app-bound encryption.
+    pub unsupported: u32,
+    /// Refused by the browser as it imported them.
+    pub refused: u32,
+}
+
 /// The body of `POST /api/n/<node>/browser/profiles`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

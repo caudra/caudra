@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_browser::agent::{self, AgentRequest};
 use caudra_browser::codrive::Waiting;
+use caudra_browser::cookies::{self, CookieError, Cookies};
 use caudra_browser::devtools::Assets;
 use caudra_browser::discover::{self, Places};
 use caudra_browser::dom::Capability;
@@ -24,7 +25,8 @@ use caudra_browser::supervisor::ProfileCheck;
 use caudra_browser::tabs::Files;
 use caudra_browser::viewer::ProjectView;
 use caudra_browser::wire::{
-    BrowserStatus, Download, InstallProgress, ProfileView, ServerMessage, TabSummary,
+    BrowserStatus, CookieImport, CookieReport, Download, InstallProgress, ProfileView,
+    ServerMessage, TabSummary,
 };
 use caudra_browser::{Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor};
 use caudra_config::browser::FilterList;
@@ -104,6 +106,11 @@ pub(crate) enum ProfileError {
     OwnExtensions,
     #[error(transparent)]
     Extension(#[from] ExtensionError),
+    #[error(transparent)]
+    Cookies(#[from] CookieError),
+    /// The profile's browser did not start or answer.
+    #[error(transparent)]
+    Browser(BrowserError),
     /// The browser this machine runs loads no extensions.
     #[error("{0}")]
     ExtensionsUnsupported(String),
@@ -181,6 +188,15 @@ pub(crate) struct Browsers {
     filtering: Arc<Mutex<HashMap<String, Vec<FilterList>>>>,
     /// `[browser] extensions`: a project's own profile's, and a new named profile's.
     extensions: Vec<PathBuf>,
+}
+
+/// Whose profile a cookie import writes to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CookieTarget<'a> {
+    /// A named profile.
+    Profile(&'a str),
+    /// The profile a project uses, named or its own.
+    Project(&'a str),
 }
 
 /// One known project's browser, as the event stream tells it.
@@ -342,7 +358,7 @@ impl Browsers {
 
     /// Project `project`'s browser, not started yet when nothing used it.
     pub(crate) async fn supervisor(&self, project: &str) -> Result<Arc<Supervisor>, ServingError> {
-        Ok(self.serving(self.profile_for(project).await?, project)?)
+        Ok(self.serving(self.profile_for(project).await?, Some(project))?)
     }
 
     /// The browser a viewer of project `project` shows: the one holding its tab `tab`, else the
@@ -398,9 +414,13 @@ impl Browsers {
         }
     }
 
-    /// The browser of `profile`, which project `project` uses and the event stream tells of
-    /// from now on. A browser found since the last one stopped replaces it.
-    fn serving(&self, profile: Profile, project: &str) -> Result<Arc<Supervisor>, BrowserError> {
+    /// The browser of `profile`, which project `project`, when one asks, uses and the event
+    /// stream tells of from now on. A browser found since the last one stopped replaces it.
+    fn serving(
+        &self,
+        profile: Profile,
+        project: Option<&str>,
+    ) -> Result<Arc<Supervisor>, BrowserError> {
         let found = self.find()?;
         let mut supervisors = locked(&self.supervisors);
         if let Some(existing) = supervisors.get(&profile.name)
@@ -408,14 +428,18 @@ impl Browsers {
         {
             let existing = Arc::clone(existing);
             drop(supervisors);
-            self.know(project);
+            if let Some(project) = project {
+                self.know(project);
+            }
             return Ok(existing);
         }
         let name = profile.name.clone();
         let supervisor = Supervisor::new(self.launch(profile, found));
         supervisors.insert(name.clone(), Arc::clone(&supervisor));
         drop(supervisors);
-        locked(&self.known).insert(project.to_owned());
+        if let Some(project) = project {
+            locked(&self.known).insert(project.to_owned());
+        }
         self.tell_tabs(&supervisor);
         self.filter(&name, &supervisor);
         self.changes.browsers();
@@ -822,7 +846,7 @@ impl Browsers {
                 {
                     return Err(NO_SUCH_PROFILE.to_owned());
                 }
-                self.serving(profile, project)
+                self.serving(profile, Some(project))
                     .map_err(|error| error.to_string())?
             }
             AgentRequest::Status | AgentRequest::Render { .. } | AgentRequest::Prerender { .. } => {
@@ -1001,6 +1025,71 @@ impl Browsers {
                 .await
                 .map_err(StoreError::from)?,
         )
+    }
+
+    /// What importing the cookies `request` names into `target`'s profile would bring in, per
+    /// domain. Nothing is written, and the browser does not start.
+    pub(crate) async fn preview_cookies(
+        &self,
+        target: CookieTarget<'_>,
+        request: CookieImport,
+    ) -> Result<CookieReport, ProfileError> {
+        let profile = self.cookie_profile(target).await?;
+        self.exists(&profile).await?;
+        Ok(read_cookies(request).await?.preview(cookies::now()))
+    }
+
+    /// Imports the cookies `request` names into `target`'s profile, its own context and never an
+    /// incognito one, starting its browser when it does not run, and reports what it imported.
+    /// The source is read first, as a key store may ask the user, and then the import holds the
+    /// project's switch and the profile's guard, so neither a switch nor a deletion races it.
+    pub(crate) async fn import_cookies(
+        &self,
+        target: CookieTarget<'_>,
+        request: CookieImport,
+    ) -> Result<CookieReport, ProfileError> {
+        let read = read_cookies(request).await?;
+        let project = match target {
+            CookieTarget::Project(project) => Some(project),
+            CookieTarget::Profile(_) => None,
+        };
+        let switch = project.map(|project| self.switches.of(project));
+        let _switching = match &switch {
+            Some(switch) => Some(switch.read().await),
+            None => None,
+        };
+        let profile = self.cookie_profile(target).await?;
+        let _importing = self.profile_guards.of(&profile.name).read_owned().await;
+        self.exists(&profile).await?;
+        let supervisor = self.serving(profile, project).map_err(served)?;
+        let browser = supervisor.browser().await.map_err(served)?;
+        read.import(&browser, cookies::now()).await.map_err(served)
+    }
+
+    /// The profile cookies for `target` go to: the named one, or the one the project uses.
+    async fn cookie_profile(&self, target: CookieTarget<'_>) -> Result<Profile, ProfileError> {
+        match target {
+            CookieTarget::Profile(name) => {
+                profile::check_name(name)?;
+                Ok(self.profile(name.to_owned()))
+            }
+            CookieTarget::Project(project) => Ok(self.profile_for(project).await?),
+        }
+    }
+
+    /// Refuses a named `profile` the database does not keep.
+    async fn exists(&self, profile: &Profile) -> Result<(), ProfileError> {
+        if profile.name.starts_with(profile::AUTO_PREFIX) {
+            return Ok(());
+        }
+        let name = profile.name.clone();
+        match self
+            .stored(move |database| stored_profile(database, &name))
+            .await?
+        {
+            Some(_) => Ok(()),
+            None => Err(ProfileError::Missing),
+        }
     }
 
     /// Removes profile `name` and its files, unless a project uses it, its browser here still
@@ -1196,6 +1285,24 @@ impl Browsers {
             .collect();
         join_all(supervisors.iter().map(|supervisor| supervisor.stop())).await;
         self.changes.browsers();
+    }
+}
+
+/// The cookies `request` names, read off the async runtime.
+async fn read_cookies(request: CookieImport) -> Result<Cookies, ProfileError> {
+    let domains = cookies::domains(&request.domains)?;
+    Ok(
+        task::spawn_blocking(move || Cookies::read(&request.from, domains))
+            .await
+            .map_err(StoreError::from)??,
+    )
+}
+
+/// Why the browser a cookie import writes to did not take it.
+fn served(error: BrowserError) -> ProfileError {
+    match error {
+        BrowserError::ProfileBusy(_) => ProfileError::Busy(error),
+        error => ProfileError::Browser(error),
     }
 }
 

@@ -20,6 +20,7 @@ use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
     self, AgentRequest, DownloadedFile, NO_DOWNLOAD, PageHtml, SCHEME_REFUSED,
 };
+use caudra_browser::cookies::{self, Cookies};
 use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
 use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::extensions::HEADLESS_SHELL;
@@ -34,7 +35,7 @@ use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
 use caudra_browser::viewer::{self, Outgoing, ProjectView};
 use caudra_browser::wire::{
-    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DownloadState,
+    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies, DownloadState,
     FrameHeader, MouseButton, MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary,
     TouchEvent, ViewerKind, decode_frame,
 };
@@ -130,6 +131,14 @@ const SET_COOKIE: &str = "document.cookie = 'visit=1; max-age=3600'";
 const COOKIES: &str = "document.cookie";
 const COOKIE: &str = "visit=1";
 const NO_COOKIES: &str = "";
+const COOKIES_TXT: &str = "cookies.txt";
+const LOOPBACK: &str = "127.0.0.1";
+const IMPORTED_NAME: &str = "imported";
+const IMPORTED_COOKIE: &str = "imported=yes";
+/// A session cookie and an expired one for the lab's site, and one for a domain not asked for.
+const IMPORTED_COOKIES: &str = "127.0.0.1\tFALSE\t/\tFALSE\t0\timported\tyes\n\
+    127.0.0.1\tFALSE\t/\tFALSE\t1000\texpired\tno\n\
+    .example.org\tTRUE\t/\tFALSE\t0\tunasked\tno\n";
 const RESOURCES: &str = "/f/self/browser/p1/dom/res";
 const FULL_SNAPSHOT: u64 = 2;
 const PAGE_ONLY: [&str; 4] = ["onclick", "oninput", "addEventListener", "fillRect"];
@@ -1583,6 +1592,34 @@ async fn two_profiles_keep_their_cookies_apart() {
     assert_eq!(seen["value"], NO_COOKIES);
     assert_eq!(evaluate(&lab, &first, COOKIES).await, COOKIE);
     other.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imported_cookies_reach_the_domains_asked_for_only() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let source = lab.state.path().join(COOKIES_TXT);
+    fs::write(&source, IMPORTED_COOKIES).unwrap();
+    let asked = cookies::domains(&[LOOPBACK.to_owned()]).unwrap();
+
+    let read = Cookies::read(&source, asked).unwrap();
+    let browser = lab.supervisor.browser().await.unwrap();
+    let report = read.import(&browser, cookies::now()).await.unwrap();
+
+    assert_eq!(
+        report.domains,
+        [DomainCookies {
+            domain: LOOPBACK.to_owned(),
+            cookies: 1,
+            expired: 1,
+            ..DomainCookies::default()
+        }]
+    );
+    assert_eq!(evaluate(&lab, &tab, COOKIES).await, IMPORTED_COOKIE);
+    assert_eq!(
+        browser.cookie_names().await.unwrap(),
+        [(LOOPBACK.to_owned(), IMPORTED_NAME.to_owned())]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

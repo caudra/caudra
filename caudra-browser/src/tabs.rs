@@ -1061,6 +1061,31 @@ impl Browser {
         });
     }
 
+    /// Writes one cookie, `Storage.setCookies` parameters, into the profile's own context,
+    /// never an incognito one. Its value never reaches the log.
+    pub(crate) async fn set_cookie(&self, cookie: Value) -> Result<(), BrowserError> {
+        self.cdp
+            .call_withheld("Storage.setCookies", json!({ "cookies": [cookie] }), None)
+            .await?;
+        Ok(())
+    }
+
+    /// The domain and name of each cookie in the profile's own context.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn cookie_names(&self) -> Result<Vec<(String, String)>, BrowserError> {
+        let reply = self.cdp.call("Storage.getCookies", json!({}), None).await?;
+        Ok(reply["cookies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|cookie| {
+                let field = |name: &str| cookie[name].as_str().unwrap_or_default().to_owned();
+                (field("domain"), field("name"))
+            })
+            .collect())
+    }
+
     /// The ids of the browser contexts Chromium holds besides the profile's own.
     #[cfg(debug_assertions)]
     #[doc(hidden)]

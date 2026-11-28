@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react"
-import { CircleUserRoundIcon, PlusIcon, PuzzleIcon, ShieldIcon, XIcon } from "lucide-react"
+import { CircleUserRoundIcon, CookieIcon, PlusIcon, PuzzleIcon, ShieldIcon, XIcon } from "lucide-react"
 import type { BrowserExtension, BrowserProfile } from "@/browser/schema"
 import { errorMessage } from "@/lib/error-message"
 import { Button } from "#web/components/ui/button"
@@ -16,6 +16,7 @@ import {
 } from "#web/components/ui/dropdown-menu"
 import { Input } from "#web/components/ui/input"
 import type { browserClient } from "./client"
+import { IMPORT_COOKIES, ProfileCookies } from "./profile-cookies"
 import { EXTENSIONS, ProfileExtensions } from "./profile-extensions"
 
 export const PROFILE_PICKER = "Browser profile"
@@ -36,7 +37,7 @@ const OWN = "-"
 
 type ProfileClient = Pick<
   ReturnType<typeof browserClient>,
-  "profiles" | "createProfile" | "useProfile" | "setFilterLists" | "setExtensions"
+  "profiles" | "createProfile" | "useProfile" | "setFilterLists" | "setExtensions" | "previewCookies" | "importCookies"
 >
 
 type Props = {
@@ -57,6 +58,7 @@ export function ProfilePicker({ profile, filterLists, extensions, client, chosen
   const [creating, setCreating] = useState(false)
   const [filtering, setFiltering] = useState(false)
   const [extending, setExtending] = useState(false)
+  const [importing, setImporting] = useState(false)
   const keep = (saved: BrowserProfile) =>
     setProfiles((shown) =>
       shown.some((item) => item.name === saved.name)
@@ -107,6 +109,10 @@ export function ProfilePicker({ profile, filterLists, extensions, client, chosen
             <PuzzleIcon />
             {`${EXTENSIONS}…`}
           </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setImporting(true)}>
+            <CookieIcon />
+            {`${IMPORT_COOKIES}…`}
+          </DropdownMenuItem>
           <p className="px-2 py-1.5 text-xs text-muted-foreground">{PROFILE_HELP}</p>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -122,6 +128,14 @@ export function ProfilePicker({ profile, filterLists, extensions, client, chosen
           extensions={shownProfile?.extensions ?? extensions}
           save={profile === null ? null : async (directories) => keep(await client.setExtensions(profile, directories))}
           close={() => setExtending(false)}
+        />
+      )}
+      {importing && (
+        <ProfileCookies
+          profile={profile}
+          preview={client.previewCookies}
+          run={client.importCookies}
+          close={() => setImporting(false)}
         />
       )}
       {creating && (
