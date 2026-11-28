@@ -20,6 +20,7 @@ const fixtureSchema = z.strictObject({
   frameFormat: z.literal(FRAME_FORMAT_VERSION),
   server: z.array(serverMessageSchema),
   client: z.array(clientMessageSchema),
+  blankSteers: z.array(z.unknown()),
   frameHeader: frameHeaderSchema,
   frame: z.array(z.number().int().min(0).max(255)),
   regionHeader: regionHeaderSchema,
@@ -71,6 +72,11 @@ describe("browser wire contracts", () => {
     expect(domTargetSchema.safeParse({ ...target, url: "javascript:alert(1)" }).success).toBe(false)
     expect(clientMessageSchema.safeParse({ type: "domInput", seq: 1, input: { kind: "navigate", target } }).success).toBe(false)
     expect(clientMessageSchema.safeParse({ type: "domRegions", nodes }).success).toBe(false)
+  })
+
+  test("rejects the steer texts the server refuses", () => {
+    expect(golden.blankSteers.length).toBeGreaterThan(0)
+    expect(golden.blankSteers.filter((message) => clientMessageSchema.safeParse(message).success)).toEqual([])
   })
 
   test("rejects frames and messages that need a client update", () => {

@@ -110,8 +110,8 @@ export function RunStepOverlay({ feed, tab, run }: { feed: PageFeed; tab: string
       )}
       {!!step.top.length && (
         <ol className="browser-run-likely" aria-label="Likeliest actions">
-          {step.top.map((item) => (
-            <li key={item.label}>
+          {step.top.map((item, index) => (
+            <li key={index}>
               <span className="truncate">{item.label}</span>
               <span>{Math.round(item.probability * PERCENT)}%</span>
             </li>

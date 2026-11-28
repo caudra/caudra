@@ -101,8 +101,6 @@ enum ContextUse {
     /// Its pages are tabs. `pages` counts them from creation to destruction, adopted yet or not,
     /// so a popup still attaching keeps the context alive.
     Incognito { pages: usize },
-    /// Disposed: a page that still shows up in it is never adopted.
-    Disposed,
 }
 
 /// Orders activations across every browser, so a project with tabs in several knows its newest.
@@ -318,7 +316,7 @@ impl Registry {
         if *pages > 0 {
             return None;
         }
-        self.contexts.insert(context.clone(), ContextUse::Disposed);
+        self.contexts.remove(&context);
         Some(context)
     }
 
@@ -988,12 +986,11 @@ impl Browser {
             .insert(id.to_owned(), ContextUse::Hidden);
     }
 
-    /// Remembers that the caller disposed browser context `id`, so none of its pages becomes a tab.
+    /// Forgets browser context `id`, which the caller disposed: a page that still shows up in a
+    /// context the registry does not know never becomes a tab.
     pub(crate) fn retire_context(&self, id: &str) {
         let mut registry = locked(&self.registry);
-        registry
-            .contexts
-            .insert(id.to_owned(), ContextUse::Disposed);
+        registry.contexts.remove(id);
         registry.policies.remove(id);
     }
 
@@ -1040,9 +1037,7 @@ impl Browser {
     fn dispose_context(&self, id: &str) {
         {
             let mut registry = locked(&self.registry);
-            registry
-                .contexts
-                .insert(id.to_owned(), ContextUse::Disposed);
+            registry.contexts.remove(id);
             registry.policies.remove(id);
             let incognito = TabContext::Incognito(id.to_owned());
             registry
@@ -1603,6 +1598,8 @@ impl Browser {
 
     /// Holds the requests of browser context `context`'s tabs to `policy` too, before the
     /// profile's filters, or to the filters alone with `None`. The context's tabs follow at once.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
     pub async fn set_context_policy(&self, context: &str, policy: Option<Arc<dyn RequestPolicy>>) {
         let tabs: Vec<String> = {
             let mut registry = locked(&self.registry);
@@ -2331,7 +2328,7 @@ mod tests {
 
     use std::time::Instant;
 
-    use super::{Owner, Registry, Reopen, Tab, TabContext, normalize_url, upload_name};
+    use super::{ContextUse, Owner, Registry, Reopen, Tab, TabContext, normalize_url, upload_name};
     use crate::codrive::{USER_ACTIVE, USER_IDLE};
 
     const PROJECT: &str = "p1";
@@ -2403,6 +2400,23 @@ mod tests {
         }
 
         assert_eq!(registry.context_of(&info), expected);
+    }
+
+    #[test]
+    fn an_emptied_incognito_context_is_forgotten_and_adopts_no_late_page() {
+        let mut registry = Registry::default();
+        registry.contexts.insert(
+            INCOGNITO_CONTEXT.to_owned(),
+            ContextUse::Incognito { pages: 0 },
+        );
+        let info = json!({ "targetId": "t1", "browserContextId": INCOGNITO_CONTEXT });
+        registry.join_context(&info);
+
+        let emptied = registry.leave_context("t1");
+
+        assert_eq!(emptied.as_deref(), Some(INCOGNITO_CONTEXT));
+        assert!(registry.contexts.is_empty());
+        assert_eq!(registry.context_of(&info), None);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, NO_DOWNLOAD,
 };
-use caudra_browser::codrive::{Driving, Likely, StepStatus};
+use caudra_browser::codrive::{BLANK_STEERS, Driving, Likely, StepStatus};
 use caudra_browser::cookies::NO_DOMAINS;
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
@@ -2799,6 +2799,7 @@ fn golden_wire_fixtures_match() {
             DomInputError::Blocked,
             DomInputError::Failed,
         ],
+        "blankSteers": BLANK_STEERS.map(|text| ClientMessage::Steer { text: text.to_owned() }),
         "runStepStatuses": [
             StepStatus::Acting,
             StepStatus::Waiting,

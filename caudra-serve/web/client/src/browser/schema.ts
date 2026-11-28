@@ -169,7 +169,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("files"), files: z.array(z.strictObject({ name: z.string(), data: z.string() })) }),
   z.strictObject({ type: z.literal("takeControl") }),
   z.strictObject({ type: z.literal("release") }),
-  z.strictObject({ type: z.literal("steer"), text: z.string().min(1) }),
+  z.strictObject({ type: z.literal("steer"), text: z.string().refine((text) => text.trim().length > 0) }),
   z.strictObject({ type: z.literal("pause") }),
   z.strictObject({ type: z.literal("resume") }),
   z.strictObject({ type: z.literal("step") }),

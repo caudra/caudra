@@ -918,6 +918,20 @@
     "blocked",
     "failed"
   ],
+  "blankSteers": [
+    {
+      "type": "steer",
+      "text": ""
+    },
+    {
+      "type": "steer",
+      "text": "   "
+    },
+    {
+      "type": "steer",
+      "text": "\n\t "
+    }
+  ],
   "runStepStatuses": [
     "acting",
     "waiting",

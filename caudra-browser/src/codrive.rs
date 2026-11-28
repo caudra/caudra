@@ -14,6 +14,11 @@ pub const USER_ACTIVE: &str = "the user is using this tab; observe again once th
 pub const RUN_PAUSED: &str = "the user paused the run on this tab; observe again once they resume it";
 pub const NOT_DRIVEN: &str = "no run drives this tab";
 pub const ANOTHER_RUN: &str = "another run drives this tab; open another tab or wait for it to end";
+pub const EMPTY_STEER: &str = "write what the run should do";
+/// Steer texts every side refuses, which the web UI's schema test reads too.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub const BLANK_STEERS: [&str; 3] = ["", "   ", "\n\t "];
 /// Steer texts a tab keeps until the run reads them, the oldest dropped first.
 pub const MAX_STEERS: usize = 8;
 pub const MAX_STEER_CHARS: usize = 500;
@@ -214,7 +219,7 @@ impl CoDrive {
         self.driven_or_refuse()?;
         let text = clip(text, MAX_STEER_CHARS);
         if text.is_empty() {
-            return Ok(());
+            return Err(EMPTY_STEER);
         }
         if self.steer.len() == MAX_STEERS {
             self.steer.pop_front();
@@ -369,7 +374,6 @@ mod tests {
         for index in 0..=MAX_STEERS {
             codrive.steer(&format!("{STEER} {index}")).unwrap();
         }
-        codrive.steer("   ").unwrap();
 
         let unread = codrive.control(Instant::now(), None).unwrap().steer;
         let other = codrive
@@ -381,6 +385,22 @@ mod tests {
         assert!(unread.is_empty() && other.is_empty());
         assert_eq!(read.len(), MAX_STEERS);
         assert_eq!(read[0], format!("{STEER} 1"));
+        assert!(
+            codrive
+                .control(Instant::now(), Some(RUN))
+                .unwrap()
+                .steer
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_blank_steer_text_is_refused() {
+        let mut codrive = driven();
+
+        for blank in BLANK_STEERS {
+            assert_eq!(codrive.steer(blank), Err(EMPTY_STEER));
+        }
         assert!(
             codrive
                 .control(Instant::now(), Some(RUN))
