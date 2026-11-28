@@ -28,6 +28,11 @@ const MIN_GAP = 0.1
 const STROKE_PASSES = 2
 /** The edges of a rectangle, which the measured cost of a fill's scan assumes. */
 const SCAN_EDGES = 4
+/** Three times the square of what bounds the points rough.js samples per unit of a curve's length,
+ * rounded up: see `curveSamples`. */
+const CURVE_SPREAD = 5.7
+/** The legacy `strokeSharpness` restore turns into a roundness. */
+const ROUND = "round"
 /** The square of how far apart the ends of a line or stroke are when the pinned version closes it and
  * fills it: 8, with room for the last bits its `Math.hypot` may get wrong, so the gate prices a fill
  * wherever the pin may draw one. */
@@ -164,9 +169,35 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
   if (type === IMAGE) add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
   if (filled(type, element, points)) {
     add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
+    const curve = type === FREEDRAW || rounded(element)
     const passes = typeof element.fillStyle === "string" ? PATTERN_PASSES.get(element.fillStyle) : undefined
-    if (passes !== undefined) add("fill patterns", patternCost(box, strokeWidth, passes, scale))
+    if (passes === undefined) {
+      if (curve) add("overlapping fills", points.length * length * scale * DRAWING_COSTS.fillCrossing)
+    } else {
+      const edges = curve ? curveSamples(points.length, length) : points.length
+      if (curve) add("fill patterns", simplifyTests(edges) * DRAWING_COSTS.simplifyTest)
+      add("fill patterns", patternCost(box, edges, strokeWidth, passes, scale))
+    }
   }
+}
+
+/** Whether the pinned version draws a line or arrow as a curve through its points: a rounded one
+ * that is not an elbow arrow, as restore reads its roundness. */
+function rounded(element: Fields): boolean {
+  const type = kindOf(element)
+  return LINEAR.has(type) && !(type === ARROW && element.elbowed) && (Boolean(element.roundness) || element.strokeSharpness === ROUND)
+}
+
+/** The most points rough.js samples on the curve through `count` points, a path `length` long along
+ * the axes, before it simplifies them for the fill pattern. It halves each Bezier segment of the
+ * curve until its flatness is under 10, a split divides the flatness by 16, and a segment's
+ * flatness is at most 2.25 times the square of `s`, the path's length along the segment's chord and
+ * its neighbours'. So a segment adds at most one point, or twice the fourth root of its flatness
+ * over 10, which is under `sqrt(CURVE_SPREAD / 3 * s + 1)`. Whichever points a freehand stroke's
+ * simplify keeps, the `s` add up to at most three times `length` over at most `count - 1`
+ * segments, and the square root is concave. */
+function curveSamples(count: number, length: number): number {
+  return 1 + Math.sqrt((count - 1) * (CURVE_SPREAD * length + (count - 1)))
 }
 
 /** What a picture's work with an image costs: it reads the file in the gate, in its own check, and
@@ -276,12 +307,11 @@ function pathPoints(element: Fields): number {
 }
 
 /** What a fill pattern costs: rough.js scans the shape a scene unit at a time, a step per gap when
- * the gap is under one, testing each edge, then draws a line per gap. */
-function patternCost({ width, height, points }: Box, strokeWidth: number, passes: number, scale: number): number {
+ * the gap is under one, testing each of its `edges`, then draws a line per gap. */
+function patternCost({ width, height }: Box, edges: number, strokeWidth: number, passes: number, scale: number): number {
   const gap = Math.max(GAP_PER_STROKE_WIDTH * strokeWidth, MIN_GAP)
   const extent = width + height
-  const edges = Math.max(SCAN_EDGES, points.length)
-  const scan = extent * Math.max(1, 1 / gap) * (edges / SCAN_EDGES) * DRAWING_COSTS.fillScan
+  const scan = extent * Math.max(1, 1 / gap) * (Math.max(SCAN_EDGES, edges) / SCAN_EDGES) * DRAWING_COSTS.fillScan
   const lines = (extent / gap) * DRAWING_COSTS.fillLine
   const drawn = STROKE_PASSES * ((width * height) / gap) * scale
   const paint = drawn * DRAWING_COSTS.strokePixel + drawn * Math.max(1, (strokeWidth / 2) * scale) * DRAWING_COSTS.coverPixel

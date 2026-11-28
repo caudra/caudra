@@ -256,11 +256,55 @@ const stroke = (points: number[][], backgroundColor = "transparent") => [{ id: "
 
 test.each([
   ["a spiral of 10,000 points that ends where it starts", stroke(spiral(10_000, true)), `${TOO_COMPLEX} points`],
-  ["the same spiral with a background", stroke(spiral(10_000, true), "#a5d8ff"), `${TOO_COMPLEX} points`],
+  ["the same spiral with a background", stroke(spiral(10_000, true), "#a5d8ff"), `${TOO_COMPLEX} overlapping fills`],
   ["the same spiral left open", stroke(spiral(10_000, false)), null],
   ["a hand-drawn circle of 1,000 points", stroke(circle(1_000)), null]
 ])("a freehand stroke whose ends meet is priced for the simplify pass of its fill curve: %s", (_, elements, refused) => {
   expect(refusal(elements)).toBe(refused)
+})
+
+/** A spiral of `count` points from the origin and back, out by `growth` and turning `turn` degrees a point, which
+ * crosses itself on most rows of pixels it spans. */
+function loopSpiral(count: number, turn: number, growth: number): number[][] {
+  const turns = Array.from({ length: count - 2 }, (_, index) => {
+    const [radius, angle] = [10 + (index + 1) * growth, ((index + 1) * turn * Math.PI) / 180]
+    return [radius * Math.cos(angle), radius * Math.sin(angle)]
+  })
+  return [[0, 0], ...turns, [0, 0]]
+}
+/** A hand-drawn circle of `count` points around `radius`, a little wobbly. */
+const blob = (count: number, radius: number) => Array.from({ length: count }, (_, index) => {
+  const angle = (2 * Math.PI * index) / (count - 1)
+  const wobble = radius * (1 + 0.05 * Math.sin(3 * angle))
+  return [wobble * Math.cos(angle), wobble * Math.sin(angle)]
+})
+const filledLoop = (points: number[][], fillStyle: string, fields: object = {}) => [{ id: "loop", type: "freedraw", x: 0, y: 0, points, backgroundColor: "#a5d8ff", fillStyle, roughness: 0, strokeWidth: 1, ...fields }]
+const ROUND_LINE = { type: "line", roundness: { type: 2 } }
+
+test.each([
+  ["a self-crossing spiral of 4,000 points with a solid fill", filledLoop(loopSpiral(4_000, 89, 0.1), "solid"), `${TOO_COMPLEX} overlapping fills`],
+  ["the same spiral with no background", filledLoop(loopSpiral(4_000, 89, 0.1), "solid", { backgroundColor: "transparent" }), null],
+  ["the same spiral with a hachure fill", filledLoop(loopSpiral(4_000, 89, 0.1), "hachure"), `${TOO_COMPLEX} fill patterns`],
+  ["a rounded line's spiral of 1,000 points with a hachure fill", filledLoop(loopSpiral(1_000, 120, 0.5), "hachure", ROUND_LINE), `${TOO_COMPLEX} fill patterns`],
+  ["a hand-drawn circle of 300 points with a solid fill", filledLoop(blob(300, 200), "solid"), null],
+  ["a hand-drawn circle of 300 points with a hachure fill", filledLoop(blob(300, 200), "hachure"), null],
+  ["a hand-drawn circle of 2,000 points with a solid fill", filledLoop(blob(2_000, 600), "solid"), null],
+])("a curve whose ends meet is priced for the fill the renderer draws through its points: %s", (_, elements, refused) => {
+  expect(refusal(elements)).toBe(refused)
+})
+
+test("a rounded line's solid fill is priced as a freehand stroke's is, a sharp one's for its area alone", () => {
+  const star = loopSpiral(1_000, 179, 0.4)
+  const fill = (fields: object) => sceneWork(filledLoop(star, "solid", fields)) - sceneWork(filledLoop(star, "solid", { ...fields, backgroundColor: "transparent" }))
+  expect(fill(ROUND_LINE)).toBeCloseTo(fill({}), 3)
+  expect(fill({ type: "line" })).toBeLessThan(fill(ROUND_LINE) / 100)
+})
+
+test("a rounded line's fill pattern is priced for the curve's samples, a sharp one's for its points", () => {
+  const work = (fields: object) => sceneWork(filledLoop(blob(300, 200), "hachure", { type: "line", ...fields }))
+  expect(work(ROUND_LINE) - work({})).toBeGreaterThan(1_000)
+  expect(work({ strokeSharpness: "round" })).toBe(work(ROUND_LINE))
+  expect(work({ ...ROUND_LINE, elbowed: true })).toBe(work(ROUND_LINE))
 })
 
 test("each element, deleted ones included, is priced for each character of the longest fractional index", () => {

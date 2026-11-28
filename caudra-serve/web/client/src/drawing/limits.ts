@@ -97,6 +97,10 @@ export const DRAWING_COSTS = {
   /** One distance the Douglas-Peucker `simplify` measures on the points of a freehand stroke whose
    * ends meet, which the renderer runs before its fill curve, background or not. */
   simplifyTest: 0.05,
+  /** One point of a freehand stroke or rounded line whose ends meet times one pixel of its length,
+   * for the solid fill the renderer draws as a curve through its points: a row of pixels that many
+   * of the curve's segments cross fills in time that grows with how many do. */
+  fillCrossing: 0.0005,
   /** Routing an elbow arrow, which restore does again when its points are not at right angles. */
   elbowRoute: 120,
   /** An element a picture does not draw: a deleted one, one too small to see, or an empty text. The
