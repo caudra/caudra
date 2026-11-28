@@ -14,6 +14,8 @@ import { foldedAway, maxStickyLines, scopes, stickyLayout, type Placement, type 
 const PARSE_TIMEOUT_MS = 5_000
 const LINE_HEIGHT = 10
 const NESTED_RUST = "mod outer {\n    impl Thing {\n        fn method(&self) {\n            work();\n        }\n    }\n}\nfn one() {}\n"
+const TYPST_SECTIONS = "= One\n\n== Two\ntext\n=== Three\ntext\n== Four\ntext\n"
+const NESTED_TYPST = "#let outer(x) = {\n  let inner(y) = {\n    y + 1\n  }\n  inner(x)\n}\ntext\n"
 const NESTED: Scope[] = [{ line: 1, end: 30, depth: 0 }, { line: 2, end: 20, depth: 1 }, { line: 3, end: 10, depth: 2 }]
 
 function parsed(doc: string, language: Extension): EditorState {
@@ -27,6 +29,8 @@ async function loaded(path: string): Promise<Extension> {
   if (!support) throw new Error(`no language for ${path}`)
   return support
 }
+
+const TYPST = await loaded("main.typ")
 
 function lineRange(state: EditorState, first: number, last: number): [number, number] {
   return [state.doc.line(first).from, state.doc.line(last).to]
@@ -89,6 +93,24 @@ test.each<[string, string, Extension, Scope[]]>([
     [{ line: 1, end: 4, depth: 0 }, { line: 2, end: 3, depth: 1 }]],
   ["vue template elements", "<template>\n  <div>\n    <p>{{ x }}</p>\n  </div>\n</template>\n", await loaded("App.vue"),
     [{ line: 1, end: 4, depth: 0 }, { line: 2, end: 3, depth: 1 }]],
+  ["typst sections closed by a sibling heading", TYPST_SECTIONS, TYPST,
+    [{ line: 1, end: 9, depth: 0 }, { line: 3, end: 6, depth: 1 }, { line: 5, end: 6, depth: 2 }, { line: 7, end: 9, depth: 1 }]],
+  ["a multi-line typst function, ending before its closing brace",
+    "#let greet(name) = {\n  let message = \"hi \"\n  message + name\n}\ntext\n", TYPST,
+    [{ line: 1, end: 3, depth: 0 }]],
+  ["nested typst functions", NESTED_TYPST, TYPST, [{ line: 1, end: 5, depth: 0 }, { line: 2, end: 3, depth: 1 }]],
+  ["typst parameters across lines, ending on the body's line", "#let total(\n  a,\n  b,\n) = a + b\n", TYPST,
+    [{ line: 1, end: 4, depth: 0 }]],
+  ["typst one-line definitions", "#let double(x) = x * 2\n#let pi = 3.14\n#show heading: set text(red)\n", TYPST, []],
+  ["typst brackets in strings, comments and raw",
+    "#let f(x) = {\n  let s = \"}\"\n  // }\n  /* } */\n  `}`\n  x\n}\n#let card(body) = [\n  A ( and { and `]`\n  #body\n]\n", TYPST,
+    [{ line: 1, end: 6, depth: 0 }, { line: 8, end: 10, depth: 0 }]],
+  ["typst definitions and show rules under headings",
+    "= Setup\n#let f(x) = {\n  x\n}\n== Use\n#show heading: it => [\n  #it.body\n]\n", TYPST,
+    [{ line: 1, end: 9, depth: 0 }, { line: 2, end: 3, depth: 1 }, { line: 5, end: 9, depth: 1 }, { line: 6, end: 7, depth: 2 }]],
+  ["typst heading markers in raw and in brackets", "```\n= raw\n```\n#figure[\n= Inside\n]\n", TYPST, []],
+  ["a typst definition on its parent's line", "#let a = 1; #let b = {\n  let c() = {\n    2\n  }\n}\n", TYPST,
+    [{ line: 1, end: 4, depth: 0 }, { line: 2, end: 3, depth: 1 }]],
   ["plain text", "fn f() {\n    x();\n}\n", [], []],
 ])("scopes of %s", (_, doc, language, expected) => {
   const state = parsed(doc, language)
@@ -99,9 +121,17 @@ test.each<[string, string, Extension, [number, number], number[]]>([
   ["rust inside the innermost function", NESTED_RUST, rust(), [4, 4], [1, 2, 3]],
   ["rust below every definition", NESTED_RUST, rust(), [8, 9], []],
   ["markdown inside a nested section", "# One\n\n## Two\n\n### Three\ntext\n## Four\ntext\n", markdown(), [6, 6], [1, 3, 5]],
+  ["typst inside the inner function", NESTED_TYPST, TYPST, [3, 3], [1, 2]],
+  ["typst below the outer function", NESTED_TYPST, TYPST, [7, 7], []],
+  ["typst inside a nested section", TYPST_SECTIONS, TYPST, [6, 6], [1, 3, 5]],
 ])("scopes overlapping a range of %s include its enclosing scopes", (_, doc, language, [first, last], lines) => {
   const state = parsed(doc, language)
   expect(scopes(state, ...lineRange(state, first, last)).map(scope => scope.line)).toEqual(lines)
+})
+
+test("typst sections overlapping a range end at the headings below it", () => {
+  const state = parsed(TYPST_SECTIONS, TYPST)
+  expect(scopes(state, ...lineRange(state, 4, 4))).toEqual([{ line: 1, end: 9, depth: 0 }, { line: 3, end: 6, depth: 1 }])
 })
 
 const geometry = (top: number) => ({ top, lineHeight: LINE_HEIGHT, lineTop: (line: number) => (line - 1) * LINE_HEIGHT, lineBottom: (line: number) => line * LINE_HEIGHT })

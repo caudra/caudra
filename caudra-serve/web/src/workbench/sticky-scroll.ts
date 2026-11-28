@@ -11,6 +11,10 @@ const MAX_BAND_SHARE = 1 / 3
 const CLOSING_LINE = /^(?:\s|[)\]}>;,]|<\/[^\s>]*>)*$/
 const HEADING = /^(?:ATX|Setext)Heading(\d)$/
 const INDENT = /^\s*/
+const TYPST_HEADING = /^\s*(=+)/
+const TYPST_DEFINITION = /^#?(?:let|show)$/
+const TYPST_BRACKETS = new Set(["paren", "squareBracket", "brace"])
+const OPENING_BRACKETS = "([{"
 /** A header must scroll this far above its slot to pin, so a line placed exactly at its slot
  * does not pin on a fractional scroll position. */
 const SUBPIXEL = 1
@@ -66,6 +70,7 @@ const DEFINITIONS: ReadonlyMap<string, ReadonlyMap<string, Rule>> = new Map([
 export function scopes(state: EditorState, from: number, to: number): Scope[] {
   const name = state.facet(language)?.name
   if (name === "markdown") return sections(state, from, to)
+  if (name === "typst") return typstScopes(state, from, to)
   const definitions = name === undefined ? undefined : DEFINITIONS.get(name)
   if (!definitions) return []
   const { doc } = state
@@ -87,8 +92,6 @@ export function scopes(state: EditorState, from: number, to: number): Scope[] {
  * higher, and nests under the headings of lower levels before it. */
 function sections(state: EditorState, from: number, to: number): Scope[] {
   const { doc } = state
-  const first = doc.lineAt(from).number
-  const last = doc.lineAt(to).number
   const all: Scope[] = []
   const open: { level: number; scope: Scope }[] = []
   for (let node = syntaxTree(state).topNode.firstChild; node; node = node.nextSibling) {
@@ -100,6 +103,63 @@ function sections(state: EditorState, from: number, to: number): Scope[] {
     all.push(scope)
     open.push({ level: Number(level), scope })
   }
+  return overlapping(state, all, from, to)
+}
+
+/** Typst headings outside brackets nest like Markdown sections. A `let` or `show` whose brackets
+ * stay open past its line runs to the line where they close again. Brackets count only where the
+ * highlighter tokens them as brackets, so those in strings, raw, comments, and markup text do not. */
+function typstScopes(state: EditorState, from: number, to: number): Scope[] {
+  const { doc } = state
+  const all: Scope[] = []
+  const headings: { level: number; scope: Scope }[] = []
+  const definitions: { brackets: number; scope: Scope }[] = []
+  const last = doc.lineAt(to).number
+  const lines = doc.iterLines()
+  let text = lines.next().value
+  let number = 1
+  let lineFrom = 0
+  let brackets = 0
+  const closeDefinitions = () => {
+    while (definitions.length && definitions[definitions.length - 1].brackets >= brackets)
+      definitions.pop()!.scope.end = CLOSING_LINE.test(text) ? number - 1 : number
+  }
+  const cursor = syntaxTree(state).cursor()
+  while (cursor.next()) {
+    const { name, from: start, to: end } = cursor
+    if (start > lineFrom + text.length) {
+      closeDefinitions()
+      if (number > last && !headings.length && !definitions.length) break
+      while (start > lineFrom + text.length) {
+        lineFrom += text.length + 1
+        text = lines.next().value
+        number++
+      }
+    }
+    const level = name === "heading" && start === lineFrom && !brackets ? TYPST_HEADING.exec(text)?.[1].length : undefined
+    if (level) {
+      while (headings.length && headings[headings.length - 1].level >= level) headings.pop()!.scope.end = number - 1
+      if (number > last) continue
+      const scope = { line: number, end: doc.lines, depth: headings.length }
+      all.push(scope)
+      headings.push({ level, scope })
+    } else if (name === "keyword" && number <= last && definitions.at(-1)?.scope.line !== number
+      && TYPST_DEFINITION.test(text.slice(start - lineFrom, end - lineFrom))) {
+      const scope = { line: number, end: doc.lines, depth: headings.length + definitions.length }
+      all.push(scope)
+      definitions.push({ brackets, scope })
+    } else if (TYPST_BRACKETS.has(name))
+      for (let at = start - lineFrom; at < end - lineFrom; at++)
+        brackets = OPENING_BRACKETS.includes(text[at]) ? brackets + 1 : Math.max(brackets - 1, 0)
+  }
+  closeDefinitions()
+  return overlapping(state, all, from, to)
+}
+
+/** The scopes among `all` that span more than one line and overlap positions `from` to `to`. */
+function overlapping(state: EditorState, all: Scope[], from: number, to: number): Scope[] {
+  const first = state.doc.lineAt(from).number
+  const last = state.doc.lineAt(to).number
   return all.filter(scope => scope.end > scope.line && scope.line <= last && scope.end >= first)
 }
 
