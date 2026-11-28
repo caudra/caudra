@@ -303,8 +303,12 @@ def write_seeds(grammar: Grammar, tracked: list[Path]) -> Path:
     return seeds
 
 
-def artifacts(findings: Path) -> set[Path]:
-    return {path for path in findings.iterdir() if path.name.startswith(ARTIFACT_KINDS)}
+def artifacts(findings: Path) -> dict[Path, int]:
+    return {
+        path: path.stat().st_mtime_ns
+        for path in findings.iterdir()
+        if path.name.startswith(ARTIFACT_KINDS)
+    }
 
 
 def fuzz(
@@ -345,7 +349,11 @@ def fuzz(
         )
     text = log.read_text(errors="replace")
     executions = sum(int(count) for count in EXECUTIONS.findall(text))
-    new = sorted(artifacts(findings) - before)
+    new = sorted(
+        path
+        for path, written in artifacts(findings).items()
+        if before.get(path) != written
+    )
     if ABI_MARKER in text:
         status = f"ABI {grammar.abi} unsupported"
     elif new:
