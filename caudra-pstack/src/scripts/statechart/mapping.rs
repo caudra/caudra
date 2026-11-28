@@ -9,17 +9,19 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
 use thiserror::Error;
-use tree_sitter::{Node, Parser};
 use workcell_js_runtime::{
     CallId, Image, Limits, Progress, Run, RunOptions, Runtime, SourceKind, State, Stop,
     Termination, script_position,
+};
+use workcell_syntax_runtime::{
+    Grammar, Node, ParseOptions, SyntaxError, SyntaxRuntime, SyntaxTree,
 };
 
 use super::model::Vars;
@@ -37,6 +39,11 @@ const RUN_OPTIONS: RunOptions = RunOptions {
 };
 const STRICT: &str = "\"use strict\"; ";
 const STOPPED_ANSWERING: &str = "the mapping stopped answering";
+/// Bounds a parse of the untrusted mapping, far above what a mapping takes.
+const PARSE_DEADLINE: Duration = Duration::from_secs(1);
+/// The fields the export reader looks up by name, the only ones the syntax guest checks against
+/// native tree-sitter.
+const LOOKED_UP_FIELDS: &[&str] = &["alias", "declaration", "name", "source"];
 
 const STATE: &str = "state";
 const DETAIL: &str = "detail";
@@ -72,6 +79,10 @@ pub enum MappingError {
     Read { path: PathBuf, source: io::Error },
     #[error("{name}: {message}")]
     Syntax { name: String, message: String },
+    /// The sandboxed parser trapped, ran past its deadline, refused the module or returned output
+    /// that failed validation, so the module never runs.
+    #[error("{name}: the JavaScript parser failed: {source}")]
+    Parser { name: String, source: SyntaxError },
     #[error("{name}: line {line}: {message}")]
     Module {
         name: String,
@@ -213,7 +224,11 @@ impl Mapping {
             name: name.to_owned(),
             message,
         };
-        let body = module_body(source).map_err(|(line, message)| MappingError::Module {
+        let tree = parse(source).map_err(|error| MappingError::Parser {
+            name: name.to_owned(),
+            source: error,
+        })?;
+        let body = module_body(source, &tree).map_err(|(line, message)| MappingError::Module {
             name: name.to_owned(),
             line,
             message,
@@ -441,22 +456,27 @@ fn located(message: &str, stack: &str) -> String {
     }
 }
 
+/// Parses the mapping in the syntax guest, which stops at [`PARSE_DEADLINE`].
+fn parse(source: &str) -> Result<SyntaxTree, SyntaxError> {
+    let runtime = SyntaxRuntime::shared()?;
+    let options = ParseOptions {
+        deadline: Some(Instant::now() + PARSE_DEADLINE),
+        fields: Some(LOOKED_UP_FIELDS),
+        ..ParseOptions::default()
+    };
+    runtime.parse(Grammar::JavaScript, source.as_bytes(), &options)
+}
+
 /// The module as the body the run executes: strict, its `export` keywords blanked so every
 /// line and column stays where it was, and a last line that serves its exports. Imports, default
 /// exports and re-exports are refused with the 1-based line they are on. A module that does not
 /// parse comes back as it is, for the syntax check to say where.
-fn module_body(source: &str) -> Result<String, (usize, &'static str)> {
+fn module_body(source: &str, tree: &SyntaxTree) -> Result<String, (usize, &'static str)> {
     const IMPORT: &str = "a mapping cannot import; write what it needs in the mapping itself";
     const DEFAULT: &str =
         "export each label by its name, such as `export function state(v, facts)`, not as default";
     const FROM: &str = "a mapping cannot re-export from another module";
     const PATTERN: &str = "export each name on its own, not through a destructuring pattern";
-    const UNPARSED: &str = "the module does not parse";
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_javascript::LANGUAGE.into())
-        .map_err(|_| (1, UNPARSED))?;
-    let tree = parser.parse(source, None).ok_or((1, UNPARSED))?;
     let root = tree.root_node();
     if root.has_error() {
         return Ok(source.to_owned());
@@ -878,6 +898,31 @@ mod tests {
     #[test_case("export const state = () => \"s\";\nexport const groupColors = [[\"Done\", \"#fff\"]];" => matches MappingError::Constant { .. }; "colors as pairs")]
     fn refused_mapping(source: &str) -> MappingError {
         Mapping::parse(NAME, source).err().expect("refused")
+    }
+
+    /// A parser that dies on a mapping must refuse it, again when the runtime refuses the source it
+    /// remembers trapping, while the next mapping parses on a fresh instance.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_mapping_that_traps_the_parser_is_refused_and_the_next_one_still_parses() {
+        use workcell_syntax_runtime::TrapKind;
+        use workcell_syntax_runtime::fault::{Fault, inject};
+
+        const TRAPPING_MARKER: &str = "mapping-trap-marker";
+        inject(TRAPPING_MARKER, Fault::Every);
+        let trapping = format!("{STATE_S}// {TRAPPING_MARKER}\n");
+        let kind = TrapKind::Other;
+        for expected in [
+            SyntaxError::Trapped { kind },
+            SyntaxError::Remembered { kind },
+        ] {
+            let error = Mapping::parse(NAME, &trapping).err().expect("refused");
+            assert!(
+                matches!(&error, MappingError::Parser { source, .. } if *source == expected),
+                "{error}"
+            );
+        }
+        assert_eq!(label(STATE_S, json!({})).expect(MUST_CALL), "s");
     }
 
     #[test]

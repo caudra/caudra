@@ -16,9 +16,8 @@ sha2 = { workspace = true, default-features = true }
 smol.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tree-sitter.workspace = true
-tree-sitter-typescript.workspace = true
 wasmtime.workspace = true
+workcell-syntax-runtime.workspace = true
 workcell-wasm-host.workspace = true
 workspace-hack.workspace = true
 zstd.workspace = true

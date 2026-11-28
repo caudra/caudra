@@ -3,12 +3,26 @@
 use std::iter::Peekable;
 use std::ops::Range;
 use std::str::Chars;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Number, Value};
-use tree_sitter::{Node, Parser};
+use workcell_syntax_runtime::{Grammar, Node, ParseOptions, SyntaxError, SyntaxRuntime};
 
 use crate::Location;
 
+/// Bounds a parse of untrusted source well above what a 64 KiB script takes on a loaded host.
+const PARSE_DEADLINE: Duration = Duration::from_secs(1);
+/// The fields the reader looks up by name, the only ones the syntax guest checks against native
+/// tree-sitter.
+const LOOKED_UP_FIELDS: &[&str] = &[
+    "argument",
+    "declaration",
+    "key",
+    "kind",
+    "name",
+    "operator",
+    "value",
+];
 const MAX_DEPTH: usize = 64;
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 const MAX_CODE_POINT: u32 = 0x10_FFFF;
@@ -57,8 +71,10 @@ pub enum ScalarKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HeaderError {
+    /// The sandboxed parser trapped, ran past its deadline, refused the source or returned output
+    /// that failed validation, so the header is never read.
     #[error("the TypeScript parser failed: {0}")]
-    Parser(String),
+    Parser(#[from] SyntaxError),
     #[error("the header does not parse ({location})")]
     Parse { location: Location },
     #[error("the first statement does not export the header as a const")]
@@ -103,13 +119,13 @@ pub fn parse_header(
     variable: &str,
     scalars: &[ScalarKind],
 ) -> Result<Header, HeaderError> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-        .map_err(|error| HeaderError::Parser(error.to_string()))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| HeaderError::Parser("the parse was cancelled".to_owned()))?;
+    let runtime = SyntaxRuntime::shared()?;
+    let options = ParseOptions {
+        deadline: Some(Instant::now() + PARSE_DEADLINE),
+        fields: Some(LOOKED_UP_FIELDS),
+        ..ParseOptions::default()
+    };
+    let tree = runtime.parse(Grammar::TypeScript, source.as_bytes(), &options)?;
     let reader = Reader { source, scalars };
     let root = tree.root_node();
     let mut cursor = root.walk();
@@ -693,6 +709,30 @@ mod tests {
         let header = parse_header(source, VARIABLE, &SCALARS).expect(VALID_HEADER);
 
         assert_eq!(header.body(source), body);
+    }
+
+    /// A parser that dies on a script must refuse its header, again when the runtime refuses the
+    /// source it remembers trapping, while the next script parses on a fresh instance.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_script_that_traps_the_parser_has_no_header_and_the_next_one_still_parses() {
+        use workcell_syntax_runtime::TrapKind;
+        use workcell_syntax_runtime::fault::{Fault, inject};
+
+        const TRAPPING_MARKER: &str = "header-trap-marker";
+        const HEADER: &str = "export const meta = { a: 1 };";
+        inject(TRAPPING_MARKER, Fault::Every);
+        let trapping = format!("{HEADER}\n// {TRAPPING_MARKER}");
+        let kind = TrapKind::Other;
+        assert_eq!(
+            value(&trapping, &SCALARS),
+            Err(HeaderError::Parser(SyntaxError::Trapped { kind }))
+        );
+        assert_eq!(
+            value(&trapping, &SCALARS),
+            Err(HeaderError::Parser(SyntaxError::Remembered { kind }))
+        );
+        assert_eq!(value(HEADER, &SCALARS), Ok(json!({ "a": 1 })));
     }
 
     #[test_case("export const meta = { a: };"; "missing_value")]

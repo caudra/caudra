@@ -1746,10 +1746,9 @@ dependencies = [
  "test-case",
  "thiserror 2.0.21",
  "tla-checker",
- "tree-sitter",
- "tree-sitter-javascript",
  "unicode-normalization",
  "workcell-js-runtime",
+ "workcell-syntax-runtime",
  "workspace-hack",
 ]
 
@@ -11424,9 +11423,8 @@ dependencies = [
  "test-case",
  "thiserror 2.0.21",
  "tracing",
- "tree-sitter",
- "tree-sitter-typescript",
  "wasmtime",
+ "workcell-syntax-runtime",
  "workcell-wasm-host",
  "workspace-hack",
  "zstd",
