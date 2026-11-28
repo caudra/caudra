@@ -16,6 +16,8 @@ use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(debug_assertions)]
+use caudra_agent::code::sheet::engine;
 use caudra_agent::worktree::Backend;
 use caudra_docs::Library;
 use caudra_integrations::transport::{Request, Response, Transport, TransportError};
@@ -480,7 +482,11 @@ impl TestServer {
         Self::around(server, state, state_dir)
     }
 
+    /// The test binary is no `caudra` binary to start the sheet engine from, so the server runs
+    /// its workbook jobs itself, in the debug builds that offer that hook.
     fn around(server: Server, state: TempDir, state_dir: StateDir) -> Self {
+        #[cfg(debug_assertions)]
+        engine::run_in_process();
         Self {
             server,
             state_dir,

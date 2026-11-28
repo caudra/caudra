@@ -21,6 +21,7 @@ import { JumpLink, type Jump } from "#web/projects/jump"
 import { usePanel, useLeaveSession } from "#web/router"
 import { sessionAttention } from "@/sessions/organization"
 import { projectsOf, useApp, type AppState } from "@/store"
+import { compareTitle } from "@/workbench/compare"
 import { SHORT_HASH } from "@/workbench/model"
 
 export const REMOVE_PROJECT = "Remove"
@@ -70,9 +71,12 @@ function tabName(tab: CenterTab): string {
     case "file":
     case "diff":
     case "merge":
+    case "merge-preview":
       return baseName(tab.path)
     case "commit":
       return tab.id.slice(0, SHORT_HASH)
+    case "compare":
+      return compareTitle(tab)
     default:
       return GRAPH
   }

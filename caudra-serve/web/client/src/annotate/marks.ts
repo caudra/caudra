@@ -30,7 +30,7 @@ const MARKER_UNITS = 4
 const FONT_UNITS = 5
 export const LABEL_PADDING_FONTS = 0.3
 const CORNERS = ["nw", "ne", "se", "sw"] as const
-const MAX_NAME_CHARS = 120
+export const MAX_NAME_CHARS = 120
 const MAX_ELEMENT_CHARS = 200
 const MAX_ELEMENT_TEXT_CHARS = 80
 
@@ -463,19 +463,29 @@ function markText(mark: Mark): [string, string] {
     case "pen":
       return [`pen stroke within ${size(bounds(mark))} at ${at(bounds(mark))}`, "around"]
     case "text":
-      return [`label "${oneLine(mark.text, MAX_LABEL_CHARS)}" at ${at(mark.at)}`, "on"]
+      return [`label ${JSON.stringify(oneLine(mark.text, MAX_LABEL_CHARS))} at ${at(mark.at)}`, "on"]
     case "marker":
       return [`marker ${mark.n} at ${at(mark.at)}`, "on"]
   }
+}
+
+/** Where `box` lies: its top left, with its size when it has one. */
+export function placed(box: Box): string {
+  return box.width || box.height ? `${size(box)} at ${at(box)}` : at(box)
+}
+
+/** One mark as the model reads it, in the image's pixels. */
+export function markPhrase(mark: Mark): string {
+  return `${mark.color} ${markText(mark)[0]}`
 }
 
 /** What the model reads about the marks on an image, in the image's pixels. Element text comes
  * from the page, and label text from the user, so both are flattened and clipped. */
 export function describeMarks(list: Mark[], image: ImageInfo, elements: ShotElement[] = []): string {
   const lines = list.map((mark) => {
-    const [text, relation] = markText(mark)
+    const [, relation] = markText(mark)
     const element = elementUnder(bounds(mark), elements)
-    return `- ${mark.color} ${text}${element ? `, ${relation} ${elementText(element)}` : ""}`
+    return `- ${markPhrase(mark)}${element ? `, ${relation} ${elementText(element)}` : ""}`
   })
   return [
     `Marks the user drew on image "${oneLine(image.name, MAX_NAME_CHARS)}" (${size(image)} px), positions in its pixels from the top left:`,

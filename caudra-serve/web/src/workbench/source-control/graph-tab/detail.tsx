@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
-import { ArrowDownIcon, ArrowUpIcon, XIcon } from "lucide-react"
+import { ArrowDownIcon, ArrowUpIcon, GitCompareArrowsIcon, XIcon } from "lucide-react"
 
 import { FileTypeIcon } from "#web/components/file-icon"
 import { DetailSection } from "#web/components/surfaces/details"
@@ -15,7 +15,7 @@ import { changesetFiles, type Changeset, type FileCommands } from "../graph/acti
 import { paint } from "../graph/lanes"
 import type { BranchSession } from "../graph/sessions"
 import { CommitFacts, CommitMenu, CommitSummary, Linked } from "../commit-facts"
-import { ChangedCounts, CommitFileMenu, OpenFileAction, shownNote } from "../graph/row"
+import { ChangedCounts, CommitFileMenu, OPEN_COMPARISON, OpenFileAction, shownNote } from "../graph/row"
 import { OVERSCAN, type GraphItem } from "../graph/use-graph"
 import { useVirtualRows } from "../../virtual-rows"
 
@@ -67,10 +67,12 @@ type DetailPaneProps = {
   sessions: readonly BranchSession[]
   /** The board cards of the selected commit, as a row of its details. */
   cards?: ReactNode
+  /** Opens the selected incoming or outgoing changes in a compare tab. */
+  compare: (() => void) | null
 }
 
 /** The selected commit: a header that stays put over its message, details and files, and a footer that opens them. */
-export function DetailPane({ item, detail, upstream, close, select, commands, view, webUrl, sessions, cards }: DetailPaneProps) {
+export function DetailPane({ item, detail, upstream, close, select, commands, view, webUrl, sessions, cards, compare }: DetailPaneProps) {
   const scroll = useRef<HTMLDivElement>(null)
   if (!item) return <p className="wb-empty">Select a commit to see its details.</p>
   const { commit, row } = item
@@ -90,6 +92,7 @@ export function DetailPane({ item, detail, upstream, close, select, commands, vi
         : <div className="flex min-w-0 items-center gap-2">
           <RangeIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
           <h3 className="min-w-0 flex-1 truncate font-semibold">{incoming ? "Incoming Changes" : "Outgoing Changes"}</h3>
+          {compare && <Action label={OPEN_COMPARISON} onClick={compare}><GitCompareArrowsIcon /></Action>}
           {closeAction}
         </div>}
     </header>

@@ -8,6 +8,8 @@ import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "#web/integrations/t
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { AppStore } from "@/store"
 import { WorkbenchError } from "@/workbench/client"
+import { HEAD, SELECT_A_FOLDER } from "@/workbench/compare"
+import { COMPARE_TITLES } from "../../compare-selection"
 import type { CommitDetail, FetchRequest, GitGraph, GitRefs, GitStatus, GraphQuery, Tree } from "@/workbench/schema"
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
@@ -15,15 +17,17 @@ import { SYNC } from "../toolbar"
 import { FETCH_MORE_COMMITS } from "../use-git"
 import { AUTO_SOURCE, GRAPH_SOURCE_KEY } from "./graph-source"
 import { originTarget } from "./origin"
-import { REFS_NOUN } from "./row"
+import { COMPARE_WITH, COMPARE_WITH_CURRENT, COMPARE_WITH_HEAD, COMPARE_WITH_WORKING_TREE, OPEN_COMPARISON, REFS_NOUN } from "./row"
 import { BRANCH_FILTER, NO_BRANCH_MATCHES } from "./source-menu"
 import { MAX_SEEK_PAGES, PAGE } from "./use-graph"
 
-const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
+const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false, operation: null }
 const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", committed: 1_700_000_000, boundary: false, remote_only: false }
 const UPSTREAM = { name: "origin/main", tip: "c3", ahead: 1, behind: 1, merge_base: "c1" }
 const MERGE = "merge feature"
 const FEATURE = "feature"
+const FULL_FEATURE = `refs/heads/${FEATURE}`
+const FULL_MAIN = "refs/heads/main"
 const BRANCH_STATES = {
   default: { name: UPSTREAM.name, target: UPSTREAM.tip },
   branches: [
@@ -57,7 +61,7 @@ const GRAPH: GitGraph = {
 }
 const RENAME = { path: "src/c.ts", from: "old/c.ts", status: "R" as const, stats: { additions: 0, deletions: 0 } }
 const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, origin: null, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }, RENAME], truncated: false, total: 2, web_url: null }
-const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
+const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0, ignored: false })
 const WORKTREE_FILES: Record<string, Tree> = { "": { entries: [entry("src", "directory")], truncated: false }, src: { entries: [entry("src/a.ts", "file")], truncated: false } }
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 
@@ -306,6 +310,89 @@ test("a commit file's menu opens the file as that commit left it", async () => {
 })
 
 const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)!
+const rightClick = (target: Element) => act(async () => { target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+const shownTab = (store: AppStore, kind: string) => Object.values(store.getState().center.tabs).find(tab => tab.kind === kind)
+const A_AT_F1 = { worktree: WORKTREE, rev: "f1", revLabel: "f1", path: "src/a.ts", kind: "file" as const }
+
+test("a commit file selected for compare opens as the old side of a diff with the file at another commit", async () => {
+  const { store } = await mount(WORKTREE_FILES, GRAPH, DETAIL, {}, {}, app => app.getState().setCompareSelection(A_AT_F1))
+  await act(async () => row(MERGE).click())
+  await rightClick(row("src/a.ts, M"))
+
+  await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
+
+  expect(shownTab(store, "diff")).toEqual({ kind: "diff", ...WORKTREE, path: "src/a.ts", target: "compare", base: "f1", revision: "c2", label: "a.ts (f1) ↔ a.ts (c2)" })
+  await rightClick(row("src/a.ts, M"))
+  await act(async () => menuItem(COMPARE_TITLES.select).click())
+  expect(store.getState().compareSelection).toMatchObject({ rev: "c2", path: "src/a.ts", kind: "file" })
+})
+
+test("a commit selected for compare opens a compare tab with the commit compared, and a file selected leaves it off", async () => {
+  const { store } = await mount()
+  await rightClick(row(FEATURE_WORK))
+  await act(async () => menuItem(COMPARE_TITLES.select).click())
+  await rightClick(row(MERGE))
+  await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
+  expect(shownTab(store, "compare")).toMatchObject({ base: { rev: "f1" }, head: { rev: "c2" } })
+
+  await act(async () => store.getState().setCompareSelection(A_AT_F1))
+  await rightClick(row(MERGE))
+  expect(menuItem(COMPARE_TITLES.withSelected).hasAttribute("data-disabled")).toBe(true)
+  expect(document.querySelector('[role="menu"]')!.textContent).toContain(SELECT_A_FOLDER)
+})
+
+test("a ref selected for compare by its full name opens a compare tab with another ref compared", async () => {
+  const { store } = await mount()
+  await act(async () => { row(FEATURE_WORK).querySelector(FEATURE_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  await act(async () => menuItem(COMPARE_TITLES.select).click())
+  expect(store.getState().compareSelection).toMatchObject({ rev: FULL_FEATURE, path: "", kind: "folder", label: FEATURE })
+
+  await act(async () => { row(MERGE).querySelector(MAIN_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  await act(async () => menuItem("main").click())
+  await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
+
+  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: FULL_FEATURE }, head: { rev: FULL_MAIN }, direct: true })
+})
+
+const openRefMenu = (name: string, label: string) => act(async () => { row(name).querySelector(label)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+
+test("a ref compares with the checked-out branch, which itself cannot, and Compare with asks for the base", async () => {
+  const { store } = await mount()
+  await openRefMenu(FEATURE_WORK, FEATURE_LABEL)
+  await act(async () => menuItem(COMPARE_WITH_CURRENT).click())
+  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: FULL_MAIN }, head: { rev: FULL_FEATURE } })
+
+  await openRefMenu(FEATURE_WORK, FEATURE_LABEL)
+  await act(async () => menuItem(COMPARE_WITH).click())
+  expect(store.getState().comparingRevision).toEqual({ worktree: WORKTREE, rev: FULL_FEATURE, revLabel: FEATURE, path: "", kind: "folder" })
+
+  await openRefMenu(MERGE, MAIN_LABEL)
+  await act(async () => menuItem("main").click())
+  expect(menuItem(COMPARE_WITH_CURRENT).hasAttribute("data-disabled")).toBe(true)
+})
+
+test.each<[string, object]>([
+  [COMPARE_WITH_HEAD, { rev: HEAD }],
+  [COMPARE_WITH_WORKING_TREE, {}],
+])("%s on a commit compares what changed since it, directly", async (label, head) => {
+  const { store } = await mount()
+  await rightClick(row(FEATURE_WORK))
+  await act(async () => menuItem(label).click())
+
+  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: "f1" }, head, direct: true })
+})
+
+test.each<[string, object, object]>([
+  ["Outgoing Changes", { rev: UPSTREAM.name }, { rev: "main" }],
+  ["Incoming Changes (origin/main)", { rev: "main" }, { rev: UPSTREAM.name }],
+])("Open Comparison on %s compares the branch and its upstream", async (name, base, head) => {
+  const { store } = await mount()
+  await rightClick(row(name))
+  await act(async () => menuItem(OPEN_COMPARISON).click())
+
+  expect(shownTab(store, "compare")).toEqual({ kind: "compare", ...WORKTREE, base, head })
+})
+
 const dialogButton = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(element => element.textContent === label)!
 
 test("a commit's ref labels mount no menu until one is asked for", async () => {

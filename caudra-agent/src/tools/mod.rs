@@ -45,9 +45,9 @@ use humantime::format_duration;
 use ignore::WalkBuilder;
 use serde_json::Value;
 
-use crate::agent::LoadedInstructions;
 use crate::agent::budget::CallAllowance;
 use crate::agent::change_recording::ChangeRecorder;
+use crate::agent::{LoadedInstructions, SessionCallIds};
 use crate::background::{JobScope, JobView, ShellLive};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
@@ -637,6 +637,9 @@ pub struct ToolContext {
     /// a subagent inherits its parent's handle: staleness is per-agent, but two
     /// concurrent agents must not write one file at once.
     pub path_locks: Arc<PathLocks>,
+    /// Every call id the session tree went by. Inherited by subagents like
+    /// `path_locks`, since one map stores every agent's outputs by call id.
+    pub call_ids: Arc<SessionCallIds>,
     /// Records what each call changes in the session directory. Inherited by
     /// subagents like `path_locks`, and `None` where recording is off or
     /// nothing reverts files, such as local headless runs.
@@ -993,6 +996,7 @@ pub fn standalone_tool_ctx(
         file_tracker,
         // Every caller is a one-shot or a test, so nothing shares these.
         path_locks: PathLocks::fresh(),
+        call_ids: Arc::default(),
         changes: None,
         prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
         prompt_profiles: Arc::new(crate::prompt::profile::PromptProfileCatalog::default()),

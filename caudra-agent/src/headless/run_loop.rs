@@ -54,7 +54,7 @@ use super::{HeldSteers, PickHold, spawn_apart};
 use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::change_recording::RecorderSlot;
 use crate::agent::task_runner::{HostExtras, ModeResolver, ModelResolver, TaskHostContext};
-use crate::agent::{self, History};
+use crate::agent::{self, History, SessionCallIds};
 use crate::automation::frontend::{run_end as run_outcome, wake_origin};
 use crate::automation::outbox::claim_message;
 use crate::autopilot::AutopilotHandle;
@@ -353,7 +353,7 @@ pub(super) async fn spawn_prepared_session(
     );
     let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
 
-    let code = CodeSession::new(history.as_slice());
+    let code = CodeSession::new(history.as_slice()).with_sheets(store.sheets.clone());
     let mcp = params.mcp_handle.clone().map(|h| {
         McpSession::new(h)
             .with_config_tools(&params.config)
@@ -369,6 +369,7 @@ pub(super) async fn spawn_prepared_session(
 
     let session_lease = Arc::clone(&params.session_lease);
     let subagent_history = store.subagent_history.clone();
+    let call_ids = SessionCallIds::stored(&store.session);
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let host_goal_deferral = Arc::clone(&goal_deferral);
@@ -622,6 +623,7 @@ pub(super) async fn spawn_prepared_session(
             .path_locks
             .clone()
             .unwrap_or_else(PathLocks::fresh),
+        call_ids,
         changes: params.tab.changes.as_ref().map_or_else(
             || changes.recorder.clone(),
             |slot| slot.load_full().as_deref().cloned(),
@@ -3903,7 +3905,7 @@ mod tests {
     use crate::restart::{NOTHING_AWAITS_RESUME, ResumeOffer};
     use crate::session::control::{PENDING_MESSAGE_ERR, QueueControl, STORED_MESSAGE_ERR};
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::env;
     use std::fmt::Debug;
     #[cfg(unix)]
@@ -3919,7 +3921,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
-    use std::{fs, io, mem, thread};
+    use std::{fs, io, iter, mem, thread};
 
     use async_lock::MutexGuardArc;
     use caudra_automation::event::EventDetail;
@@ -3953,7 +3955,7 @@ mod tests {
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, PermissionMode, RuntimeRetry, SessionDatabase, StoredMode, StoredOpenRun,
         StoredPasteRange, StoredPlanTarget, StoredPromptAdmission, StoredQueuedDraft,
-        StoredQueuedPrompt,
+        StoredQueuedPrompt, StoredSheetVersions, StoredSubagent, StoredSubagentOutcome,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -3964,9 +3966,7 @@ mod tests {
 
     #[cfg(unix)]
     use jiff::Timestamp;
-    #[cfg(unix)]
-    use serde_json::Map;
-    use serde_json::Value;
+    use serde_json::{Map, Value};
     use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -3988,13 +3988,16 @@ mod tests {
     use crate::cancel::CancelToken;
     #[cfg(unix)]
     use crate::code::names::AUTOMATION_MODULE;
+    use crate::code::names::SHEET_MODULE;
     use crate::code::output::CANCELLED;
     use crate::code::resume::begin_test_run;
-    use crate::code::runner::{
-        RunFuture, ScriptOutcome, ScriptResume, ScriptRun, ScriptRunner, install,
-    };
     #[cfg(unix)]
-    use crate::code::runner::{ScriptCall, ScriptInvocation, ScriptReply};
+    use crate::code::runner::ScriptReply;
+    use crate::code::runner::{
+        RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptResume, ScriptRun,
+        ScriptRunner, install,
+    };
+    use crate::code::sheet::{Book, edit, retraced};
     use crate::context::ContextReadiness;
     #[cfg(debug_assertions)]
     use crate::headless::Refuse;
@@ -4073,11 +4076,12 @@ mod tests {
     };
 
     use crate::tools::native::code::CODE_FIELD;
+    use crate::tools::native::sheet::CHANGED_HEADING;
     use crate::tools::registry::BoxFuture;
     #[cfg(unix)]
     use crate::tools::test_support::MOCK_TOOL_OUTPUT;
     use crate::tools::test_support::{NamedMock, stub_ctx_with};
-    use crate::tools::{PermissionScopes, TODOWRITE_TOOL_NAME, ToolRegistry};
+    use crate::tools::{PermissionScopes, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolRegistry};
     use crate::types::{QuestionEvent, SubagentInfo};
     use crate::{
         AgentConfig, AgentInput, ConversationControl, ImageSource, McpCommand, McpHandle,
@@ -9553,6 +9557,597 @@ mod tests {
             shutdown_interactive(handle).await;
             let reply = listed.recv_async().await.unwrap();
             assert!(reply.is_ok(), "{HOSTED_REFUSED}: {reply:?}");
+        });
+    }
+
+    const BOOK: &str = "budget.xlsx";
+
+    const SHEET: &str = "Q1";
+
+    const BUDGET: &str = "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)";
+
+    const WRITE_CALL: &str = "sheet-write";
+
+    const EDIT_CALL: &str = "sheet-edit";
+
+    /// The cell the user's save fills, which no formula reads.
+    const SAVED_CELL: &str = "Q1!A5";
+
+    const EDITED_COST: &str = "Q1!B3";
+
+    const EDITED_TOTAL: &str = "Q1!B4";
+
+    const SHEET_CALL_RAISED: &str = "a sheet call raised";
+
+    /// Runs each snippet as the `sheet` calls it lists, a JSON array of `[member, options]`, and
+    /// hands the test what any of them raised.
+    struct SheetRunner(flume::Sender<String>);
+
+    impl ScriptRunner for SheetRunner {
+        fn run(&self, run: ScriptRun) -> RunFuture {
+            let raised = self.0.clone();
+            Box::pin(async move {
+                let calls: Vec<(String, Map<String, Value>)> =
+                    serde_json::from_str(&run.code).unwrap_or_default();
+                for (name, kwargs) in calls {
+                    let call = run.host.call(ScriptCall {
+                        namespace: Some(SHEET_MODULE.to_owned()),
+                        name,
+                        args: Vec::new(),
+                        kwargs,
+                    });
+                    let reply = match call {
+                        ScriptInvocation::Ready(reply) => reply,
+                        ScriptInvocation::Deferred(reply) => reply.await,
+                    };
+                    if let Err(error) = reply {
+                        let _ = raised.send(error.message);
+                    }
+                }
+                ScriptOutcome::default()
+            })
+        }
+    }
+
+    /// A session whose `code` calls run through [`SheetRunner`], resumed from its record at each
+    /// start, with the receiver of what its calls raised.
+    fn sheet_session() -> (TestSession, Receiver<String>) {
+        let (raised, raises) = flume::unbounded();
+        install(Arc::new(SheetRunner(raised)));
+        let session = TestSession {
+            resume_stored: true,
+            ..TestSession::new(false)
+        };
+        crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+        (session, raises)
+    }
+
+    /// A `code` call whose snippet runs `calls` through the `sheet` module.
+    fn sheet_calls(id: &str, calls: Value) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    id,
+                    CODE_TOOL_NAME,
+                    serde_json::json!({ CODE_FIELD: calls.to_string() }),
+                )],
+                ..Default::default()
+            },
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        }
+    }
+
+    fn budget_written() -> StreamResponse {
+        sheet_calls(
+            WRITE_CALL,
+            serde_json::json!([
+                ["create", {"path": BOOK, "sheets": [SHEET]}],
+                ["write", {"book": BOOK, "at": format!("{SHEET}!A1"), "grid": BUDGET}],
+            ]),
+        )
+    }
+
+    /// Saves `path` with `cells` set, as the web viewer does: its engine's bytes, made into the
+    /// `.xlsx` the save route writes.
+    fn save_from_viewer(path: &Path, cells: Value) {
+        let mut book = Book::load(&fs::read(path).unwrap()).unwrap();
+        let edits = edit::set(cells.as_object().unwrap()).unwrap();
+        edit::apply(&mut book, &edits, None).unwrap();
+        let saved = Book::from_bytes(&book.to_bytes()).unwrap().save().unwrap();
+        fs::write(path, saved).unwrap();
+    }
+
+    /// Drops the workbook versions from the session's record, which an older build's record or
+    /// a fork's never kept.
+    fn forget_sheet_versions(state_dir: &StateDir) {
+        let mut stored = StoredSession::load(session_id(), state_dir).unwrap();
+        stored.meta.sheet_seen = StoredSheetVersions::default();
+        stored.save(state_dir).unwrap();
+    }
+
+    /// For each request, the cells each `sheet` reminder in it names.
+    fn sheet_reminders(session: &TestSession) -> Vec<Vec<Vec<String>>> {
+        let cell = format!("{SHEET}!");
+        let requests = session.provider.requests.lock().unwrap();
+        requests
+            .iter()
+            .map(|request| {
+                request
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } if text.contains(CHANGED_HEADING) => Some(
+                            text.split_whitespace()
+                                .filter(|word| word.starts_with(&cell))
+                                .map(str::to_owned)
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The agent writes the budget and the user saves one cell of it in the viewer. The next
+    /// turn starts with that cell alone, and the one after with nothing new, whether the
+    /// session restarts between turns or its record kept no versions.
+    #[test_case(false, false ; "in_one_process")]
+    #[test_case(true, false ; "across_restarts")]
+    #[test_case(true, true ; "from_a_record_that_kept_no_versions")]
+    fn a_turn_starts_with_the_cells_the_user_saved_since_the_agent_wrote(
+        restart: bool,
+        forget: bool,
+    ) {
+        smol::block_on(async {
+            let (session, raises) = sheet_session();
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            responses.send(budget_written()).unwrap();
+            let mut handle = session.spawn().await;
+            for (turn, text) in [PROMPT, SECOND_PROMPT, RETRIED_PROMPT]
+                .into_iter()
+                .enumerate()
+            {
+                responses.send(text_answer()).unwrap();
+                handle.queue.prompt(prompt(text)).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+                let first = turn == 0;
+                if first {
+                    save_from_viewer(
+                        &session.project.join(BOOK),
+                        serde_json::json!({ SAVED_CELL: "Insurance" }),
+                    );
+                }
+                if restart {
+                    shutdown_interactive(handle).await;
+                    if forget && first {
+                        forget_sheet_versions(&session.state_dir);
+                    }
+                    handle = session.spawn().await;
+                }
+            }
+            shutdown_interactive(handle).await;
+
+            assert_eq!(raises.try_recv().ok(), None, "{SHEET_CALL_RAISED}");
+            let saved = vec![vec![SAVED_CELL]];
+            assert_eq!(
+                sheet_reminders(&session),
+                [vec![], vec![], saved.clone(), saved]
+            );
+        });
+    }
+
+    /// The agent writes the budget, then edits a cost. Taken back to before the edit, the
+    /// conversation hears of the cells it changed at the next turn's start, and a restart keeps
+    /// that it did.
+    #[test]
+    fn a_rewound_conversation_hears_of_the_edit_it_no_longer_holds() {
+        smol::block_on(async {
+            let (session, raises) = sheet_session();
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let edited = sheet_calls(
+                EDIT_CALL,
+                serde_json::json!([["set", {"book": BOOK, "cells": { EDITED_COST: 310 }}]]),
+            );
+            for response in [
+                budget_written(),
+                text_answer(),
+                edited,
+                text_answer(),
+                text_answer(),
+                text_answer(),
+            ] {
+                responses.send(response).unwrap();
+            }
+            let handle = session.spawn().await;
+            for text in [PROMPT, SECOND_PROMPT] {
+                handle.queue.prompt(prompt(text)).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+            }
+            handle.rewind(None).await.unwrap();
+            handle.queue.prompt(prompt(RETRIED_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+            let handle = session.spawn().await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(raises.try_recv().ok(), None, "{SHEET_CALL_RAISED}");
+            let edited = vec![vec![EDITED_COST, EDITED_TOTAL]];
+            assert_eq!(
+                sheet_reminders(&session),
+                [vec![], vec![], vec![], vec![], edited.clone(), edited]
+            );
+        });
+    }
+
+    /// What a provider that numbers each conversation's calls alone, as some local
+    /// OpenAI-compatible servers do, names every conversation's first call.
+    const FIRST_CALL: &str = "call_0";
+
+    const SECOND_CALL: &str = "call_1";
+
+    const TASK_DESCRIPTION: &str = "budget task";
+
+    /// What each task is asked, which routes its requests.
+    const TASK_PROMPTS: [&str; 2] = ["Make the rent workbook.", "Make the food workbook."];
+
+    /// The workbook the task asked the matching prompt makes.
+    const TASK_BOOKS: [&str; 2] = ["rent.xlsx", "food.xlsx"];
+
+    /// A task of an earlier run whose call never settled its outcome, as one left running in
+    /// the background does.
+    const OPEN_TASK: &str = "tsk_left_open";
+
+    const SHARED_ID: &str = "two calls of the session tree went by one id";
+
+    const OUTPUT_OF_ANOTHER_CALL: &str = "a conversation's stored outputs are another's";
+
+    fn task_call(id: &str, prompt: &str) -> ContentBlock {
+        ContentBlock::tool_use(
+            id,
+            TASK_TOOL_NAME,
+            serde_json::json!({ "description": TASK_DESCRIPTION, "prompt": prompt }),
+        )
+    }
+
+    fn calling(content: Vec<ContentBlock>) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content,
+                ..Default::default()
+            },
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        }
+    }
+
+    /// Answers the task asked `prompt` with `responses`, in order.
+    fn route(session: &TestSession, prompt: &str, responses: Vec<StreamResponse>) {
+        let (sender, receiver) = flume::unbounded();
+        for response in responses {
+            sender.send(response).unwrap();
+        }
+        session
+            .provider
+            .routes
+            .lock()
+            .unwrap()
+            .push((prompt.to_owned(), receiver));
+    }
+
+    /// The main conversation and each task's, as the session's record keeps them.
+    fn stored_conversations(stored: &StoredSession) -> Vec<Vec<HistoryItem>> {
+        let head = resolve_history_head(
+            stored.messages(),
+            stored.meta.history_head,
+            stored.meta.pending_revert.is_some(),
+        );
+        let main = active_history_items(stored.messages(), head).unwrap();
+        let tasks = stored
+            .subagents()
+            .iter()
+            .map(|task| stored.subagent_messages()[&task.tool_use_id].to_vec());
+        iter::once(main).chain(tasks).collect()
+    }
+
+    /// The workbooks the `sheet` calls of `conversation` saw, as its record keeps their outputs.
+    fn books_seen(stored: &StoredSession, conversation: &[HistoryItem]) -> Vec<String> {
+        retraced(conversation, |call_id| {
+            stored.tool_outputs().get(call_id).map(Arc::as_ref)
+        })
+        .into_keys()
+        .filter_map(|path| {
+            Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect()
+    }
+
+    /// The main conversation starts one task, or two at once, and every conversation's first
+    /// call goes by `call_0` as its provider names it. Each call keeps its own output, so each
+    /// conversation's record holds the workbook its own call made.
+    #[test_case(1 ; "a_task")]
+    #[test_case(2 ; "sibling_tasks")]
+    fn every_call_of_the_session_tree_keeps_its_own_output(tasks: usize) {
+        smol::block_on(async {
+            let (session, _raises) = sheet_session();
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let calls = [FIRST_CALL, SECOND_CALL]
+                .into_iter()
+                .zip(TASK_PROMPTS)
+                .take(tasks)
+                .map(|(id, prompt)| task_call(id, prompt))
+                .collect();
+            responses.send(calling(calls)).unwrap();
+            responses.send(text_answer()).unwrap();
+            for (prompt, book) in TASK_PROMPTS.into_iter().zip(TASK_BOOKS).take(tasks) {
+                let made = serde_json::json!([["create", {"path": book, "sheets": [SHEET]}]]);
+                route(
+                    &session,
+                    prompt,
+                    vec![sheet_calls(FIRST_CALL, made), text_answer()],
+                );
+            }
+            let handle = session.spawn_session(None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            let conversations = stored_conversations(&stored);
+            let calls: Vec<_> = conversations
+                .iter()
+                .flatten()
+                .filter_map(|item| match &item.kind {
+                    HistoryItemKind::ToolCall { call_id, .. } => Some(call_id),
+                    _ => None,
+                })
+                .collect();
+            let distinct: HashSet<_> = calls.iter().collect();
+            assert_eq!(distinct.len(), calls.len(), "{SHARED_ID}: {calls:?}");
+            let made: HashMap<_, _> = conversations[0]
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    HistoryItemKind::ToolCall { call_id, input, .. } => {
+                        let prompt = input["prompt"].as_str()?;
+                        let book = TASK_PROMPTS.iter().position(|asked| *asked == prompt)?;
+                        Some((call_id.as_str(), vec![TASK_BOOKS[book].to_owned()]))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let seen: HashMap<_, _> = stored
+                .subagents()
+                .iter()
+                .map(|task| {
+                    let conversation = &stored.subagent_messages()[&task.tool_use_id];
+                    (
+                        task.parent_tool_use_id.as_deref().unwrap(),
+                        books_seen(&stored, conversation),
+                    )
+                })
+                .collect();
+            assert_eq!(made.len(), tasks);
+            assert_eq!(seen, made, "{OUTPUT_OF_ANOTHER_CALL}");
+            assert_eq!(books_seen(&stored, &conversations[0]), Vec::<String>::new());
+        });
+    }
+
+    fn task_left_open_with_its_output(store: &mut SessionStore) {
+        task_left_open(store);
+        store
+            .session
+            .insert_tool_output(FIRST_CALL.into(), ToolOutput::Plain(ANSWER.into()));
+    }
+
+    fn task_left_open(store: &mut SessionStore) {
+        store.session.set_subagents(vec![StoredSubagent {
+            tool_use_id: OPEN_TASK.into(),
+            parent_tool_use_id: Some(FIRST_CALL.into()),
+            root_tool_use_id: Some(FIRST_CALL.into()),
+            name: TASK_DESCRIPTION.into(),
+            model: Some(MODEL_SPEC.into()),
+            thinking: None,
+            fast: false,
+            outcome: StoredSubagentOutcome::Unknown,
+        }]);
+    }
+
+    /// The record holds a task whose outcome its call never settled, and the provider names a
+    /// new task call as that call went by. The new call settles its own task's outcome alone.
+    #[test_case(task_left_open ; "its_call_stored_no_output")]
+    #[test_case(task_left_open_with_its_output ; "its_call_stored_an_output")]
+    fn a_task_calls_end_settles_its_own_task_alone(seed: fn(&mut SessionStore)) {
+        smol::block_on(async {
+            let session = TestSession {
+                seed_store: Some(seed),
+                ..TestSession::new(false)
+            };
+            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            responses
+                .send(calling(vec![task_call(FIRST_CALL, TASK_PROMPTS[0])]))
+                .unwrap();
+            responses.send(text_answer()).unwrap();
+            route(&session, TASK_PROMPTS[0], vec![text_answer()]);
+            let handle = session.spawn_session(None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            let outcomes: HashMap<_, _> = stored
+                .subagents()
+                .iter()
+                .map(|task| (task.tool_use_id == OPEN_TASK, task.outcome))
+                .collect();
+            assert_eq!(
+                outcomes,
+                HashMap::from([
+                    (true, StoredSubagentOutcome::Unknown),
+                    (false, StoredSubagentOutcome::Done),
+                ])
+            );
+        });
+    }
+
+    /// The agent writes the budget, then starts a task that edits it, whose provider names its
+    /// call as the agent's own went by. Retraced from a record that kept no versions, the agent
+    /// counts its own calls alone, so its next turn hears of the task's edit.
+    #[test]
+    fn a_retraced_conversation_counts_only_its_own_sheet_calls() {
+        smol::block_on(async {
+            let (session, raises) = sheet_session();
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let written = serde_json::json!([
+                ["create", {"path": BOOK, "sheets": [SHEET]}],
+                ["write", {"book": BOOK, "at": format!("{SHEET}!A1"), "grid": BUDGET}],
+            ]);
+            for response in [
+                sheet_calls(FIRST_CALL, written),
+                calling(vec![task_call(SECOND_CALL, TASK_PROMPTS[0])]),
+                text_answer(),
+                text_answer(),
+            ] {
+                responses.send(response).unwrap();
+            }
+            let edited =
+                serde_json::json!([["set", {"book": BOOK, "cells": { EDITED_COST: 310 }}]]);
+            route(
+                &session,
+                TASK_PROMPTS[0],
+                vec![sheet_calls(FIRST_CALL, edited), text_answer()],
+            );
+            let handle = session.spawn_session(None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+            forget_sheet_versions(&session.state_dir);
+            let handle = session.spawn_session(None, true).await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(raises.try_recv().ok(), None, "{SHEET_CALL_RAISED}");
+            assert_eq!(
+                sheet_reminders(&session).last(),
+                Some(&vec![vec![EDITED_COST.to_owned(), EDITED_TOTAL.to_owned()]])
+            );
+        });
+    }
+
+    const ECHO_PROMPT: &str = "Call the tool by the id the task went by.";
+
+    const ECHO_TOOL: &str = "echo";
+
+    const NO_RESTART_ADMITTED: &str = "the cut-off task's restart was never admitted";
+
+    const RESTART_UNFINISHED: &str = "the cut-off task's restart never finished";
+
+    const MINTED_ID_KEPT: &str = "a call named as an id the session minted kept that id";
+
+    /// Has the main conversation's provider name a call `id`.
+    async fn echo(session: &TestSession, handle: &InteractiveHandle, id: &str) {
+        let call = ContentBlock::tool_use(id, ECHO_TOOL, serde_json::json!({}));
+        route(
+            session,
+            ECHO_PROMPT,
+            vec![calling(vec![call]), text_answer()],
+        );
+        handle.queue.prompt(prompt(ECHO_PROMPT)).unwrap();
+        wait_for_turn(&handle.event_rx).await;
+    }
+
+    /// The ids the main conversation's record keeps for its calls of [`ECHO_TOOL`].
+    fn echoed(session: &TestSession) -> Vec<String> {
+        let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+        stored
+            .messages()
+            .iter()
+            .filter_map(|item| match &item.kind {
+                HistoryItemKind::ToolCall { call_id, name, .. } if name == ECHO_TOOL => {
+                    Some(call_id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A user's message continues a failed task under an id the session mints, which the main
+    /// conversation's provider then names a call. The call goes by another id.
+    #[test]
+    fn a_call_named_as_a_continuation_went_by_gets_a_fresh_id() {
+        smol::block_on(async {
+            let mut session = TestSession::new(false);
+            session.tab.task_host = true;
+            let handle = session.spawn_session(None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let failed = failed_background_child(tasks, FAILED_TASK_ID).await;
+            let receipt = request_guide(&handle, &failed.task_id, false)
+                .try_recv()
+                .expect(GUIDE_NOT_ANSWERED_AT_ONCE)
+                .unwrap();
+            let TaskGuideState::Continuing { call_id, outcome } = receipt.state else {
+                panic!("expected a continuation, got {:?}", receipt.state);
+            };
+            outcome.recv().await.unwrap().unwrap();
+            within(MINTED_ID_KEPT, echo(&session, &handle, &call_id)).await;
+            tasks.stop().await.unwrap();
+            shutdown_interactive(handle).await;
+
+            let echoed = echoed(&session);
+            assert_eq!(echoed.len(), 1);
+            assert_ne!(echoed[0], call_id, "{MINTED_ID_KEPT}");
+        });
+    }
+
+    /// A reopened session restarts a cut-off task under an id it mints, which the main
+    /// conversation's provider then names a call. The call goes by another id.
+    #[test]
+    fn a_call_named_as_a_restart_went_by_gets_a_fresh_id() {
+        smol::block_on(async {
+            let session = resumable_cut_off_task();
+            let handle = session.spawn_session(None, true).await;
+            within(NO_RESTART_ADMITTED, loop_rested(&handle)).await;
+            handle.restored.resume().unwrap();
+            let restart = within(NO_RESTART_ADMITTED, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::TaskAdmitted(card) = envelope.event
+                        && card.task_id == CUT_OFF_TASK
+                    {
+                        return card.call_id;
+                    }
+                }
+            })
+            .await;
+            let background = handle.background.as_ref().unwrap();
+            within(RESTART_UNFINISHED, async {
+                while background.work().active {
+                    smol::future::yield_now().await;
+                }
+            })
+            .await;
+            within(RESTART_UNFINISHED, loop_rested(&handle)).await;
+            while handle.event_rx.try_recv().is_ok() {}
+            within(MINTED_ID_KEPT, echo(&session, &handle, &restart)).await;
+            background.stop().await.unwrap();
+            shutdown_interactive(handle).await;
+
+            let echoed = echoed(&session);
+            assert_eq!(echoed.len(), 1);
+            assert_ne!(echoed[0], restart, "{MINTED_ID_KEPT}");
         });
     }
 

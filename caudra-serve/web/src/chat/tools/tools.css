@@ -399,15 +399,34 @@
   padding-left: 0.5rem;
   border-left: 2px solid var(--destructive);
 }
-.tool-change {
+.tool-change,
+.tool-sheet-draft {
   display: flex;
   min-width: 0;
   flex-direction: column;
   gap: 0.25rem;
 }
-.tool-change[data-state="proposed"] {
+.tool-change[data-state="proposed"],
+.tool-sheet-draft {
   padding-left: 0.5rem;
   border-left: 2px dashed var(--border);
+}
+.tool-sheet-draft-cells {
+  overflow-x: auto;
+}
+.tool-sheet-draft table {
+  border-collapse: collapse;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+}
+.tool-sheet-draft td {
+  max-width: 12rem;
+  overflow: hidden;
+  padding: 0.125rem 0.5rem;
+  border: 1px dashed var(--border);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tool-change-roster {
   display: flex;

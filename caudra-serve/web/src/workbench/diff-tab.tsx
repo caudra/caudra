@@ -6,6 +6,7 @@ import { Button } from "#web/components/ui/button"
 import { useLiveStructure } from "#web/diff/live"
 import { DiffLayoutToggle } from "#web/diff/layout-toggle"
 import { useSplitDiffs, useSplitFits } from "#web/diff/split-setting"
+import { useDebounced } from "#web/hooks/use-debounced"
 import { useSmallScreen } from "#web/hooks/use-mobile"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
@@ -14,8 +15,10 @@ import type { HostedWorkbench } from "./editors"
 import { HostedTab } from "./hosted-tab"
 import { useHunkActions } from "./hunk-actions"
 import { errorMessage } from "@/lib/error-message"
+import { WORKING_TREE } from "@/workbench/compare"
 import { changedFiles, dirty, SHORT_HASH } from "@/workbench/model"
 import { useOpenInTab } from "./open"
+import { WORKING_REREAD_MS } from "./source-control/compare-tab/use-compare"
 import { commitDetail } from "./source-control/commit-detail"
 import { changePaths, changeTitle } from "./source-control/model"
 import type { DiffQuery } from "@/workbench/schema"
@@ -23,21 +26,25 @@ import type { DiffQuery } from "@/workbench/schema"
 const CodeEditor = lazy(() => import("./code-editor"))
 type DiffTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "diff" }> }
 
+const shortSide = (id: string | undefined) => id?.slice(0, SHORT_HASH) ?? WORKING_TREE
+
 /** A changed file's diff in a tab, against the index when staged. A commit's
- * diff steps through that commit's files, a range's through the range's, and
- * a file at a commit, which shows read-only as the commit left it, through
- * that commit's. A working tree diff edits the file's draft, which its file
- * tab shares. */
+ * diff steps through that commit's files, a range's through the range's, a
+ * compare's through its folders' when it names them, and a file at a commit,
+ * which shows read-only as the commit left it, through that commit's. A
+ * working tree diff edits the file's draft, which its file tab shares. */
 export default function DiffTab(props: DiffTabProps) {
   return <HostedTab id={props.id} tab={props.tab}>{hosted => <Diff {...props} hosted={hosted} />}</HostedTab>
 }
 
 function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hosted: HostedWorkbench }) {
-  const { path, target, revision, base, from } = tab
+  const { path, target, revision, base, from, folders } = tab
   const staged = target === "staged"
   const atRevision = target === "revision"
   const range = target === "range"
-  const history = target === "commit" || atRevision || range
+  const compare = target === "compare"
+  const workingCompare = compare && (base === undefined || revision === undefined)
+  const history = target === "commit" || atRevision || range || compare
   const smallScreen = useSmallScreen()
   const replace = useApp(state => state.replaceCenterTab)
   const keep = useApp(state => state.keepCenterTab)
@@ -53,17 +60,24 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   const index = files.findIndex(file => file.path === path && file.target === target)
   const entry = (staged ? status?.staged : [...status?.conflicts ?? [], ...status?.unstaged ?? [], ...status?.untracked ?? []])?.find(file => file.path === path)?.status
   const [moved, setMoved] = useState(batch.sequence)
-  if (moved !== batch.sequence && (batch.all || batch.git || batch.paths.has(path))) setMoved(batch.sequence)
+  if (moved !== batch.sequence && (batch.all || batch.git || batch.paths.has(path) || (workingCompare && from !== undefined && batch.paths.has(from)))) setMoved(batch.sequence)
   const show = (file: { path: string; from?: string; target: DiffTarget }) => replace(id, { ...tab, ...file })
+  const listing = compare ? folders !== undefined : !!revision
+  const relisted = useDebounced(workingCompare ? batch.sequence : 0, WORKING_REREAD_MS)
   useEffect(() => {
-    if (!history || !revision) return
+    if (!history || !listing) return
     let disposed = false
-    void (range ? client.range(base ?? "", revision) : commitDetail(client, revision)).then(detail => { if (!disposed) setCommitFiles(detail.files.map(file => ({ path: file.path, from: file.from }))) }, () => undefined)
+    const files = compare
+      ? client.compare({ base, head: revision, base_path: folders?.base || undefined, head_path: folders?.head || undefined, direct: true, files_only: true })
+      : range ? client.range(base ?? "", revision ?? "") : commitDetail(client, revision ?? "")
+    void files.then(detail => { if (!disposed) setCommitFiles(detail.files.map(file => ({ path: file.path, from: file.from }))) }, () => undefined)
     return () => { disposed = true }
-  }, [client, history, range, base, revision])
+  }, [client, history, listing, compare, range, base, revision, folders?.base, folders?.head, relisted])
   const [acted, setActed] = useState(0)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
-  const query: DiffQuery = range ? { path, from, target: "range", base: base ?? "", revision: revision ?? "" } : history ? { path, from, target: "commit", revision: revision ?? "" } : { path, from, target }
+  const query: DiffQuery = compare ? { path, from, target: "compare", base, revision }
+    : range ? { path, from, target: "range", base: base ?? "", revision: revision ?? "" }
+    : history ? { path, from, target: "commit", revision: revision ?? "" } : { path, from, target }
   const diff = useFileDiff(client, query, `${moved}:${entry}:${acted}`)
   const document = target === "working" && Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
   const draft = document?.snapshot?.kind === "text" && diff.kind === "ready" && !diff.value.binary ? document.draft : null
@@ -94,7 +108,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   }
   return <>
     <div ref={toolbar} className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
-      <span className="min-w-0 flex-1 truncate px-2 text-xs" title={changeTitle(tab)}><span className="font-mono">{changeTitle(tab)}</span> · {atRevision ? `At ${revision?.slice(0, SHORT_HASH)}, read-only` : range ? `Changes ${base?.slice(0, SHORT_HASH)}..${revision?.slice(0, SHORT_HASH)}` : history ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : "Working tree"}</span>
+      <span className="min-w-0 flex-1 truncate px-2 text-xs" title={changeTitle(tab)}><span className="font-mono">{changeTitle(tab)}</span> · {atRevision ? `At ${revision?.slice(0, SHORT_HASH)}, read-only` : range ? tab.label ?? `Changes ${base?.slice(0, SHORT_HASH)}..${revision?.slice(0, SHORT_HASH)}` : compare ? tab.label ?? `${shortSide(revision)} vs ${shortSide(base)}` : history ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : WORKING_TREE}</span>
       {draft !== null && <button className="wb-action" disabled={document?.saving || !edited} onClick={save}>{document?.saving ? "Saving…" : "Save"}</button>}
       {!history && <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>}
       <button className="wb-action" onClick={() => open.file(tab, path)}>Open file</button>

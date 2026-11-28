@@ -5,6 +5,8 @@ use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::hosted::{Observed, holds};
+use super::sheet::quoted;
 use crate::mcp::SEPARATOR;
 use crate::mcp::output::{McpHelper, McpInteraction, McpOutput};
 use crate::tools::{ToolEffect, ToolFailure};
@@ -15,6 +17,16 @@ pub const CALL_SOURCE: &str = "code";
 
 /// Calls a failed run lists for the model before summarising the rest.
 const MAX_LISTED_CALLS: usize = 20;
+/// The most bytes of what calls told of the other side's changes that a run's model text adds
+/// for answers the snippet did not print or return. A call whose told text does not fit counts
+/// nothing as seen, and neither does a call of its run that compared the file with what only it
+/// left.
+pub const MAX_TOLD_BYTES: usize = 16 * 1024;
+const TOLD_LABEL: &str = "These calls found files changed since you last saw them. The snippet did not print or return their answers:";
+const UNTOLD_LABEL: &str =
+    "These files also changed since you last saw them, and the answers did not fit here:";
+const UNTOLD_ADVICE: &str = "Read them again before you change them.";
+const FILES_SEPARATOR: &str = ", ";
 const CALL_NOUN: &str = "call";
 const PRINTED_LABEL: &str = "Printed:";
 const RESULT_LABEL: &str = "Result:";
@@ -331,6 +343,52 @@ impl CodeOutput {
         parts.join("\n\n")
     }
 
+    /// What calls told of the other side's changes that the printed output and the result do
+    /// not show, within [`MAX_TOLD_BYTES`], naming the files whose told text did not fit. The
+    /// model reads it after [`Self::model_text`], however the snippet ended.
+    pub fn told(&self) -> Option<String> {
+        let mut room = MAX_TOLD_BYTES;
+        let mut told = Vec::new();
+        let mut untold = Vec::new();
+        for (call, observed) in self
+            .calls
+            .iter()
+            .filter_map(|call| Some((call, call.observed()?)))
+        {
+            let Some(text) = observed.told.filter(|text| !self.shows(text)) else {
+                continue;
+            };
+            let entry = format!("{}:\n{text}", call.called_as);
+            if entry.len() <= room {
+                room -= entry.len();
+                told.push(entry);
+            } else if !untold.contains(&observed.path) {
+                untold.push(observed.path);
+            }
+        }
+        let mut parts = Vec::new();
+        if !told.is_empty() {
+            parts.push(format!("{TOLD_LABEL}\n\n{}", told.join("\n\n")));
+        }
+        if !untold.is_empty() {
+            let files: Vec<String> = untold.into_iter().map(quoted).collect();
+            parts.push(format!(
+                "{UNTOLD_LABEL} {}. {UNTOLD_ADVICE}",
+                files.join(FILES_SEPARATOR)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// Whether the printed output or the result holds `text`.
+    fn shows(&self, text: &str) -> bool {
+        holds(&self.stdout, text)
+            || self
+                .result
+                .as_deref()
+                .is_some_and(|result| holds(result, text))
+    }
+
     pub fn annotation(&self) -> Option<String> {
         (!self.calls.is_empty()).then(|| counted(self.calls.len(), CALL_NOUN))
     }
@@ -384,6 +442,12 @@ impl CodeCall {
         }
     }
 
+    /// The file version the hosted tool this call ran left or read, with what it told of the
+    /// other side's changes, which the model must read before the version counts as seen.
+    pub fn observed(&self) -> Option<Observed<'_>> {
+        self.hosted.as_ref()?.output.as_ref()?.observed()
+    }
+
     pub fn ledger_outcome(&self) -> LedgerOutcome {
         match (self.status, self.failure) {
             (CodeCallStatus::Success, _) => LedgerOutcome::Ok,
@@ -414,7 +478,66 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::code::sheet::SheetOutput;
     use crate::mcp::output::{DecisionHelper, HistoryHelper};
+
+    const BOOK: &str = "/project/budget.xlsx";
+    const OTHER_BOOK: &str = "/project/forecast.xlsx";
+    const SET: &str = "sheet.set";
+    const NOTE: &str = "note";
+    /// What a call told, with a line break and quotes that JSON escapes.
+    const TOLD_TEXT: &str =
+        "The file changed since the version you last saw\nQ1!A1    \"draft\" → \"final\"";
+
+    /// A `sheet.set` call that left the workbook at `path` and told `told`.
+    fn telling_call(path: &str, told: &str) -> CodeCall {
+        CodeCall {
+            called_as: SET.to_owned(),
+            hosted: Some(Box::new(HostedResult {
+                output: Some(ToolOutput::Sheet(SheetOutput::left(path, b"", Some(told)))),
+                ..HostedResult::default()
+            })),
+            ..CodeCall::default()
+        }
+    }
+
+    /// What a run adds for answers the snippet dropped stays within its bound, and names the
+    /// workbook whose told text did not fit in its place.
+    #[test]
+    fn a_told_text_past_the_bound_names_its_workbook_instead() {
+        let fits = "a".repeat(MAX_TOLD_BYTES / 2);
+        let too_large = "b".repeat(MAX_TOLD_BYTES / 2);
+        let run = CodeOutput {
+            calls: vec![
+                telling_call(BOOK, &fits),
+                telling_call(OTHER_BOOK, &too_large),
+            ],
+            ..CodeOutput::default()
+        };
+
+        let told = run.told().unwrap();
+
+        assert!(told.contains(&fits));
+        assert!(!told.contains(&too_large));
+        assert!(
+            told.contains(&format!("{UNTOLD_LABEL} {}.", quoted(OTHER_BOOK))),
+            "{told}"
+        );
+    }
+
+    /// A told text the snippet printed, as written or inside the JSON of its answer, is not
+    /// added again.
+    #[test_case(TOLD_TEXT.to_owned() ; "as_written")]
+    #[test_case(json!({NOTE: TOLD_TEXT}).to_string() ; "inside_json")]
+    fn a_told_text_the_snippet_printed_is_not_added_again(stdout: String) {
+        let run = CodeOutput {
+            calls: vec![telling_call(BOOK, TOLD_TEXT)],
+            stdout,
+            ..CodeOutput::default()
+        };
+
+        assert_eq!(run.told(), None);
+    }
 
     /// Outputs saved while snippets ran as Python carried repair fields, and still load.
     #[test]

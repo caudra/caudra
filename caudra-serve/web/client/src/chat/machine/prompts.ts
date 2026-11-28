@@ -29,6 +29,8 @@ import { kick } from "@/chat/machine/links"
 import { certain, changeHeld, sendsAlone, settleOutbox, turnTaken } from "@/chat/machine/outbox"
 import { TRY_AGAIN, TRY_AGAIN_ATTEMPTS, tryAgainDelay } from "@/chat/machine/loads"
 
+export const notSentText = (reason: string) => `Your edits did not save, so the message was not sent: ${reason}. Send it again to retry.`
+
 /** The socket to a session that takes prompts, or null while it takes none. */
 function readyOver(ctx: Ctx, sessionId: string): { key: string; channel: number } | null {
   if (ctx.m.sessions[sessionId]?.readiness !== "ready") return null
@@ -139,7 +141,7 @@ function sentPrompt(ctx: Ctx, msg: Extract<Msg, { type: "SentPrompt" }>) {
   if (over !== null && session.turn !== null) {
     ctx.m.sent = { ...ctx.m.sent, [msg.messageId]: true }
     hold(ctx, msg.sessionId, msg.promptId, { messageId: msg.messageId, prompt: { content: msg.content, steer: true, draft } })
-    emit(ctx, { type: "Send", ...over, sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, content: msg.content, steer: true })
+    emit(ctx, { type: "Send", ...over, sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, content: msg.content, steer: true, draft })
     return
   }
   const entry: OutboxEntry = {
@@ -167,7 +169,7 @@ function sendHeld(ctx: Ctx, entry: OutboxEntry, over: { key: string; channel: nu
   hold(ctx, sessionId, promptId, { messageId, prompt: { content, steer: false, draft } })
   enqueue(ctx, sessionId, { type: "prompt-sent", promptId, messageId, text, content })
   flush(ctx)
-  emit(ctx, { type: "Send", ...over, sessionId, promptId, messageId, content, steer: false })
+  emit(ctx, { type: "Send", ...over, sessionId, promptId, messageId, content, steer: false, draft })
 }
 
 /** Sends each session's oldest held prompt, once the session takes prompts,
@@ -222,7 +224,7 @@ function askPlanChoice(ctx: Ctx, msg: Extract<Msg, { type: "PromptFailed" }>, { 
 }
 
 /** Takes back the prompt this page showed for a send the server did not take. */
-function withdrawShown(ctx: Ctx, msg: Extract<Msg, { type: "PromptFailed" }>, messageId: string) {
+function withdrawShown(ctx: Ctx, msg: Extract<Msg, { type: "PromptFailed" | "PromptPreparationFailed" }>, messageId: string) {
   const session = ctx.m.sessions[msg.sessionId]
   if (msg.steer || msg.queued || session === undefined) return
   const withdrawn = withoutPrompt(session, `${PROMPT_KEY}${messageId}`, msg.promptId, ctx.now)
@@ -239,6 +241,20 @@ function stopFailed(ctx: Ctx, msg: Extract<Msg, { type: "PromptFailed" }>, { mes
   enqueue(ctx, msg.sessionId, { type: "notice", text: stopFailedText(msg.error.details ?? msg.error.message), ended: "error" })
 }
 
+/** A prompt that never went out because a save it waited for failed. Its
+ * draft goes back to the composer, and a notice that says why replaces the
+ * prompt the conversation showed. Nothing changes for a held prompt the person
+ * already took back, or one sent again on a newer channel. */
+function preparationFailed(ctx: Ctx, msg: Extract<Msg, { type: "PromptPreparationFailed" }>) {
+  const held = ctx.m.outbox.find((entry) => entry.promptId === msg.promptId)
+  if (!msg.steer && !msg.queued && (held === undefined || (held.sentOn !== null && held.sentOn !== msg.channel))) return
+  settleOutbox(ctx, (entry) => entry === held)
+  ctx.m.outgoing = without(ctx.m.outgoing, msg.promptId)
+  emit(ctx, { type: "ReturnDraft", sessionId: msg.sessionId, draft: msg.draft })
+  withdrawShown(ctx, msg, msg.messageId)
+  deliverSession(ctx, msg.sessionId, { type: "notice", text: notSentText(msg.reason), ended: "error" })
+}
+
 /** Sends the oldest prompt the session holds for a Plan choice again, with the
  * choice, under a new message id, takes its draft out of the composer, and
  * lets the server's echo show it. */
@@ -250,8 +266,8 @@ function chosePlan(ctx: Ctx, msg: Extract<Msg, { type: "ChosePlan" }>) {
   ctx.m.sent = { ...ctx.m.sent, [msg.messageId]: true }
   hold(ctx, msg.sessionId, msg.promptId, { messageId: msg.messageId, prompt: held, chosen: true })
   emit(ctx, { type: "TakeDraft", sessionId: msg.sessionId, draft: held.draft })
-  const { content, steer, delivery } = held
-  emit(ctx, { type: "Send", ...over, sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, content, steer, ...defined({ delivery }), planChoice: msg.choice })
+  const { content, steer, delivery, draft } = held
+  emit(ctx, { type: "Send", ...over, sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, content, steer, draft, ...defined({ delivery }), planChoice: msg.choice })
 }
 
 /** Lets go of a prompt held for a refusal once its echo shows the server took it. */
@@ -269,10 +285,11 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
     case "QueuedPrompt": {
       const over = readyOver(ctx, msg.sessionId)
       if (over === null) return true
+      const draft = msg.draft ?? plainDraft(msg.content)
       ctx.m.sent = { ...ctx.m.sent, [msg.messageId]: true }
       hold(ctx, msg.sessionId, msg.messageId, {
         messageId: msg.messageId,
-        prompt: { content: msg.content, steer: false, delivery: msg.delivery, draft: msg.draft ?? plainDraft(msg.content) },
+        prompt: { content: msg.content, steer: false, delivery: msg.delivery, draft },
       })
       emit(ctx, {
         type: "Send",
@@ -282,6 +299,7 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
         messageId: msg.messageId,
         content: msg.content,
         steer: false,
+        draft,
         delivery: msg.delivery,
       })
       return true
@@ -297,6 +315,9 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
       return true
     case "ResentHeld":
       changeHeld(ctx, msg.messageId, certain)
+      return true
+    case "PromptPreparationFailed":
+      preparationFailed(ctx, msg)
       return true
     case "PromptUnsent": {
       const unsent = (entry: OutboxEntry) => entry.promptId === msg.promptId && (entry.sentOn === null || entry.sentOn === msg.channel)

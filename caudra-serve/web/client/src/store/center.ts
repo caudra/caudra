@@ -41,6 +41,8 @@ import {
   type CenterTab,
   type ChatPlacement,
   type ChatTab,
+  type CompareFolders,
+  type CompareSide,
   type DiffTarget,
   type Edge,
   type GroupId,
@@ -97,7 +99,9 @@ export interface Placing {
 
 export type OpenFileOptions = Placing & { line?: number; column?: number }
 
-export type DiffOptions = Placing & { revision?: string; base?: string; from?: string }
+export type DiffOptions = Placing & { revision?: string; base?: string; from?: string; label?: string; folders?: CompareFolders }
+
+export type CompareOptions = Placing & { direct?: boolean }
 
 /** The commit a graph tab selects and scrolls to: a new `nonce` does it again. */
 export interface CommitReveal {
@@ -168,6 +172,8 @@ export interface CenterState {
   openCommit: (worktree: WorktreeRef, id: string, options?: Placing) => void
   /** Opens the conflicted file's merge editor, or shows the one open, at its `conflict`th conflict when given. */
   openMerge: (worktree: WorktreeRef, path: string, conflict?: number) => void
+  /** Opens what `head` changed against `base`, kept unless `keep` is false. */
+  openCompare: (worktree: WorktreeRef, base: CompareSide, head: CompareSide, options?: CompareOptions) => void
   /** Asks the worktree's Files tree to show `path`. */
   revealInFiles: (worktree: WorktreeRef, path: string) => void
   setSourceOpen: (id: TabId, open: boolean) => void
@@ -392,8 +398,10 @@ export function createCenterSlice(
         const nonce = (get().reveal[id]?.nonce ?? 0) + 1
         set({ reveal: { ...get().reveal, [id]: { line, column, nonce } } })
       },
-      openDiff: (worktree, path, target, { revision, base, from, ...placing } = {}) =>
-        openPlaced({ kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(base ? { base } : {}), ...(from ? { from } : {}) }, placing),
+      openDiff: (worktree, path, target, { revision, base, from, label, folders, ...placing } = {}) =>
+        openPlaced({ kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(base ? { base } : {}), ...(from ? { from } : {}), ...(label ? { label } : {}), ...(folders ? { folders } : {}) }, placing),
+      openCompare: (worktree, base, head, { direct, keep = true, ...placing } = {}) =>
+        openPlaced({ kind: "compare", ...worktreeRef(worktree), base, head, ...(direct ? { direct } : {}) }, { keep, ...placing }),
       openGraph: (worktree, commit) => {
         const tab: CenterTab = { kind: "graph", ...worktreeRef(worktree) }
         update((layout) => openTab(layout, tab, { focus: true }))

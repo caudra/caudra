@@ -26,6 +26,7 @@ import { backToLatest, closeConversation, delegationCard, openConversation, reve
 import { chatAction } from "./menus"
 import { NEAR_MARGIN } from "../src/chat/near"
 import { startSession } from "./actions"
+import { pdfFile } from "./pdf"
 
 /** Rows enough to push the image far out of what the timeline draws. */
 const FILLER_ROWS = 120
@@ -33,39 +34,14 @@ const FILLER_ROWS = 120
 const NEAR_GAP_PX = Number.parseInt(NEAR_MARGIN) / 2
 const OPEN_IMAGE = "Open image: "
 const ATTACHED_IMAGE = `${OPEN_IMAGE}Attached image`
+/** Past two of the viewer's 64 KiB ranges, so it reads the PDF in ranges. */
+const RANGED_PDF_BYTES = 320_000
+const PDF_PAGES = ["Caudra media review", "Second page: ranges and search"].map((heading, index) => ({
+  lines: [heading, `Selectable PDF text. Page ${index + 1}.`]
+}))
 
 interface MediaWindow extends Window {
   mediaSocket: WebSocket
-}
-
-function pdfFixture() {
-  const pages = ["Caudra media review", "Second page: ranges and search"]
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>"
-  ]
-  for (const [index, title] of pages.entries()) {
-    const stream =
-      `BT /F1 26 Tf 50 720 Td (${title}) Tj 0 -48 Td /F1 14 Tf (Selectable PDF text. Page ${index + 1}.) Tj ET\n` +
-      "% padding\n".repeat(16000)
-    objects.push(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents ${4 + index * 2} 0 R >>`,
-      `<< /Length ${stream.length} >>\nstream\n${stream}endstream`
-    )
-  }
-  objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-  let pdf = "%PDF-1.4\n"
-  const offsets = [0]
-  for (const [index, object] of objects.entries()) {
-    offsets.push(pdf.length)
-    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`
-  }
-  const xref = pdf.length
-  pdf += `xref\n0 ${offsets.length}\n0000000000 65535 f \n${offsets
-    .slice(1)
-    .map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`)
-    .join("")}trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
-  return Buffer.from(pdf)
 }
 
 async function expandMedia(scope: Page | Locator) {
@@ -229,7 +205,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   await expect(promptImage).toBeFocused()
   await backToLatest(page)
 
-  const pdf = pdfFixture()
+  const pdf = pdfFile(PDF_PAGES, { bytes: RANGED_PDF_BYTES })
   const hash = createHash("sha256").update(pdf).digest("hex")
   const pdfPath = join(process.env.E2E_ARTIFACTS!, `${info.project.name}-fixture.pdf`)
   await writeFile(pdfPath, pdf)
@@ -382,7 +358,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   await inline.getByRole("button", { name: "Reload preview" }).click()
   await expect(frame).not.toHaveAttribute("src", firstTicket!)
   await expect(frame.contentFrame().locator("#status")).toHaveText("Script ran")
-  await inline.getByRole("button", { name: "Open in Preview" }).click()
+  await inline.getByRole("button", { name: "Open in Artifacts" }).click()
   await expect(page).toHaveURL(/panel=preview&media=[0-9a-f]{64}/)
   const panel = page.getByTestId("media-panel")
   await expect(panel.locator("iframe").contentFrame().locator("#status")).toHaveText("Script ran")

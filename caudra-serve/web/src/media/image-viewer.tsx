@@ -1,6 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { CopyIcon, DownloadIcon, MinusIcon, PlusIcon, ScanIcon } from "lucide-react"
 
+import type { Mark, Size } from "@/annotate/marks"
+import { drawMarks } from "#web/annotate/render"
 import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { copiedImage } from "#web/lib/clipboard"
 import { useSwipePager } from "#web/lib/swipe-pager"
@@ -18,23 +20,29 @@ type Point = { x: number; y: number }
 type Read = (signal: AbortSignal) => Promise<Blob>
 /** The images a finger turns to from the one shown. */
 export type Neighbours = { previous: ImageMedia; next: ImageMedia }
+/** Marks drawn over the image, in the pixels of the image at `size`. Those at `faded` show faintly. */
+export type MarksOverlay = { list: Mark[]; size: Size; faded?: number[] }
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y)
 const clampZoom = (zoom: number) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom))
 
 /** An image to zoom and pan. With `neighbours`, a finger drags it aside to
  * turn to one of them, which peeks in beside it. `images` keeps them decoded
  * across turns, read ahead on a touch screen; without it the viewer keeps its
- * own. */
+ * own. `marks` draw over it, and `actions` join its toolbar. */
 export default function ImageViewer({
   item,
   neighbours,
   move,
-  images
+  images,
+  marks,
+  actions
 }: {
   item: ImageMedia
   neighbours?: Neighbours
   move?: (direction: number) => void
   images?: ImageCache
+  marks?: MarksOverlay
+  actions?: ReactNode
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const worktree = useMediaWorktree()
@@ -64,13 +72,30 @@ export default function ImageViewer({
   const previousKey = neighbours && mediaKey(neighbours.previous)
   const nextKey = neighbours && mediaKey(neighbours.next)
   const storeKey = imageKey(item.source, { treeKey, node })
-  /** Draws `image` while it is still the one kept for `key`, never one a newer read replaced. */
+  const overlay = useRef(marks)
+  overlay.current = marks
+  /** The marks the canvas shows now. */
+  const painted = useRef<MarksOverlay | undefined>(undefined)
+  /** Draws `image` and the marks over it while it is still the one kept for `key`, never one a newer read replaced. */
   const paint = (image: DecodedImage) => {
     if (!canvas.current || cache.known(key) !== image) return
     drawImage(canvas.current, image.bitmap)
+    painted.current = overlay.current
+    const context = canvas.current.getContext("2d")
+    if (overlay.current?.list.length && context) {
+      const { list, size, faded } = overlay.current
+      context.save()
+      context.scale(canvas.current.width / size.width, canvas.current.height / size.height)
+      drawMarks(context, list, size, faded)
+      context.restore()
+    }
     setBlob(image.blob)
     setStatus("")
   }
+  useEffect(() => {
+    const known = cache.known(key)
+    if (known && painted.current !== marks) paint(known)
+  }, [marks])
   useEffect(() => own.forget, [own])
   useLayoutEffect(() => {
     let live = true
@@ -169,6 +194,7 @@ export default function ImageViewer({
             {copyStatus}
           </span>
         )}
+        {actions}
         <button
           className="media-action ml-auto"
           disabled={!blob}

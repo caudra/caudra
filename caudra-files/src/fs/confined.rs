@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::io::Write;
@@ -7,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use ignore::WalkBuilder;
+use ignore::{DirEntry, WalkBuilder};
 use serde::Serialize;
 
 use super::read::{self, SaveError};
@@ -15,7 +17,8 @@ use super::read::{self, SaveError};
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES: u64 = 1 << 30;
 pub const MAX_TREE_ENTRIES: usize = 10_000;
-const INVALID_PATH: &str = "Use a relative path without dot components or .git entries";
+const INVALID_PATH: &str =
+    "Use a relative path without dot components, .git entries, or names starting with .caudra-tmp-";
 const TOO_LARGE: &str = "File exceeds the 8 MiB limit";
 const UPLOAD_TOO_LARGE: &str = "File exceeds the 1 GiB upload limit";
 const NOT_A_FILE: &str =
@@ -57,6 +60,7 @@ pub struct Entry {
     /// When the entry, or the target of a link, last changed, in milliseconds
     /// since the Unix epoch, where the platform reports it.
     pub modified_ms: Option<u64>,
+    pub ignored: bool,
 }
 
 /// An entry [`Root::walk`] found, by its path under the walked directory.
@@ -104,14 +108,22 @@ impl Root {
         &self.path
     }
 
-    pub fn tree(&self, relative: &str, include_ignored: bool) -> Result<(Vec<Entry>, bool), Error> {
-        let path = self.resolve(relative, include_ignored)?;
+    /// The entries of the directory `relative`, ignored ones too, each saying
+    /// whether the ignore rules leave it out. Everything below an ignored
+    /// directory is ignored.
+    pub fn tree(&self, relative: &str) -> Result<(Vec<Entry>, bool), Error> {
+        let path = self.resolve(relative)?;
         if !path.is_dir() {
             return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
         }
+        let inherited = self.ignored(relative);
+        let visible: HashSet<OsString> = match inherited {
+            true => HashSet::new(),
+            false => listed(&path).collect(),
+        };
         let mut entries = Vec::new();
         let mut truncated = false;
-        for entry in shown(&path, include_ignored).max_depth(Some(1)).build() {
+        for entry in shown(&path, true).max_depth(Some(1)).build() {
             let entry = entry.map_err(io::Error::other)?;
             if entry.depth() == 0 {
                 continue;
@@ -119,9 +131,6 @@ impl Root {
             let Some(name) = entry.path().file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if name.starts_with(TEMPORARY_PREFIX) {
-                continue;
-            }
             let child = if relative.is_empty() {
                 name.to_owned()
             } else {
@@ -136,8 +145,11 @@ impl Root {
             }
             let metadata = fs::symlink_metadata(entry.path())?;
             let symlink = metadata.file_type().is_symlink();
+            let ignored = inherited
+                || !visible.contains(entry.file_name())
+                || (symlink && self.ignored(&child));
             let target = if symlink {
-                self.resolve(&child, true)
+                self.resolve(&child)
                     .ok()
                     .and_then(|path| fs::metadata(path).ok())
             } else {
@@ -155,21 +167,23 @@ impl Root {
                 symlink,
                 bytes,
                 modified_ms,
+                ignored,
             });
         }
         entries.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.path.cmp(&b.path)));
         Ok((entries, truncated))
     }
 
-    /// Every entry the tree shows under the directory `relative`, at any
-    /// depth, parents before children, with paths relative to that directory.
-    /// Links are listed, never followed, and other special files are left out.
+    /// Every entry under the directory `relative`, ignored ones only with
+    /// `include_ignored` and never `.git`, at any depth, parents before
+    /// children, with paths relative to that directory. Links are listed,
+    /// never followed, and other special files are left out.
     pub fn walk(
         &self,
         relative: &str,
         include_ignored: bool,
     ) -> Result<impl Iterator<Item = Result<Walked, Error>>, Error> {
-        let start = self.resolve(relative, include_ignored)?;
+        let start = self.resolve(relative)?;
         if !start.is_dir() {
             return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
         }
@@ -210,21 +224,47 @@ impl Root {
         Ok(entries)
     }
 
-    pub fn resolve(&self, relative: &str, include_ignored: bool) -> Result<PathBuf, Error> {
-        let entry = self.entry_path(relative, include_ignored)?;
-        let resolved = self.canonical(&entry)?;
-        if !include_ignored && resolved != entry {
-            let relative = resolved
-                .strip_prefix(&self.path)
-                .map_err(|_| Error::Escape)?
-                .to_str()
-                .ok_or(Error::Path)?;
-            self.entry_path(&relative.replace('\\', "/"), false)?;
-        }
-        Ok(resolved)
+    pub fn resolve(&self, relative: &str) -> Result<PathBuf, Error> {
+        let entry = self.entry_path(relative)?;
+        self.canonical(&entry)
     }
 
-    pub fn entry_path(&self, relative: &str, include_ignored: bool) -> Result<PathBuf, Error> {
+    /// Whether the ignore rules leave out `relative` or a folder above it,
+    /// as written or, for a link, where it leads.
+    pub fn ignored(&self, relative: &str) -> bool {
+        if self.ignored_as_written(relative) {
+            return true;
+        }
+        let Ok(path) = self.resolve(relative) else {
+            return false;
+        };
+        path.strip_prefix(&self.path)
+            .ok()
+            .and_then(Path::to_str)
+            .map(|inside| inside.replace('\\', "/"))
+            .is_some_and(|inside| inside != relative && self.ignored_as_written(&inside))
+    }
+
+    /// One walk down the folders on the way to `relative`, so each folder's
+    /// ignore files are read once: an existing entry it never reaches is
+    /// ignored.
+    fn ignored_as_written(&self, relative: &str) -> bool {
+        let target = self.path.join(relative);
+        let along = target.clone();
+        let reached: HashSet<PathBuf> = shown(&self.path, false)
+            .follow_links(true)
+            .filter_entry(move |entry| along.starts_with(entry.path()))
+            .build()
+            .filter_map(Result::ok)
+            .map(DirEntry::into_path)
+            .collect();
+        target
+            .ancestors()
+            .take_while(|path| *path != self.path)
+            .any(|path| fs::symlink_metadata(path).is_ok() && !reached.contains(path))
+    }
+
+    pub fn entry_path(&self, relative: &str) -> Result<PathBuf, Error> {
         validate(relative)?;
         let mut path = self.path.clone();
         let mut parts = relative
@@ -232,17 +272,6 @@ impl Root {
             .filter(|part| !part.is_empty())
             .peekable();
         while let Some(name) = parts.next() {
-            if !include_ignored && path.is_dir() {
-                let visible = WalkBuilder::new(&path)
-                    .max_depth(Some(1))
-                    .require_git(false)
-                    .build()
-                    .filter_map(Result::ok)
-                    .any(|entry| entry.depth() == 1 && entry.file_name() == name);
-                if !visible && path.join(name).exists() {
-                    return Err(io::Error::from(io::ErrorKind::NotFound).into());
-                }
-            }
             path.push(name);
             if parts.peek().is_some() {
                 path = self.canonical(&path)?;
@@ -273,18 +302,11 @@ impl Root {
     }
 
     pub fn open(&self, relative: &str) -> Result<File, Error> {
-        let path = self.resolve(relative, true)?;
+        let path = self.resolve(relative)?;
         if relative.is_empty() {
             return Err(Error::Path);
         }
-        #[cfg(unix)]
-        let file = unix::read(&path)?;
-        #[cfg(not(unix))]
-        let file = File::open(&path)?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::Path);
-        }
-        Ok(file)
+        open_no_follow(&path)
     }
 
     pub fn read(&self, relative: &str) -> Result<Vec<u8>, Error> {
@@ -301,7 +323,7 @@ impl Root {
     }
 
     pub fn read_link(&self, relative: &str) -> Result<Vec<u8>, Error> {
-        let path = self.entry_path(relative, true)?;
+        let path = self.entry_path(relative)?;
         #[cfg(unix)]
         {
             Ok(unix::read_link(&path)?)
@@ -313,16 +335,34 @@ impl Root {
     }
 
     pub fn write(&self, relative: &str, contents: &str, expected: &str) -> Result<(), Error> {
-        let path = self.resolve(relative, true)?;
-        if relative.is_empty() || contents.len() as u64 > MAX_FILE_BYTES {
+        self.replace_bytes(relative, contents.as_bytes(), expected.as_bytes())
+    }
+
+    /// Writes `contents` over the file at `relative` only while it holds
+    /// exactly `expected`, checked again right before the file is atomically
+    /// replaced, so another write landing in between is refused as
+    /// [`SaveError::Stale`] instead of lost. `contents` and the file are
+    /// bounded by [`MAX_FILE_BYTES`], the most [`Root::read`] returns, so any
+    /// file a caller could read can be compared whole.
+    pub fn replace_bytes(
+        &self,
+        relative: &str,
+        contents: &[u8],
+        expected: &[u8],
+    ) -> Result<(), Error> {
+        let path = self.resolve(relative)?;
+        if relative.is_empty() {
+            return Err(Error::Path);
+        }
+        if contents.len() as u64 > MAX_FILE_BYTES {
             return Err(Error::TooLarge);
         }
-        read::save_snapshot(&path, contents, expected, None)?;
+        read::replace_snapshot(&path, contents, expected, MAX_FILE_BYTES, None, || false)?;
         Ok(())
     }
 
     pub fn create(&self, relative: &str, directory: bool) -> Result<(), Error> {
-        let path = self.entry_path(relative, true)?;
+        let path = self.entry_path(relative)?;
         if relative.is_empty() {
             return Err(Error::Path);
         }
@@ -340,7 +380,7 @@ impl Root {
     /// Creates `relative` holding `contents`, never replacing an entry already
     /// there. On Linux and macOS the file appears whole or not at all.
     pub fn create_file(&self, relative: &str, contents: &str) -> Result<(), Error> {
-        let path = self.entry_path(relative, true)?;
+        let path = self.entry_path(relative)?;
         if relative.is_empty() {
             return Err(Error::Path);
         }
@@ -385,7 +425,7 @@ impl Root {
             return Err(Error::Path);
         }
         self.create_parents(relative)?;
-        let path = self.entry_path(relative, true)?;
+        let path = self.entry_path(relative)?;
         if replace && fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, NOT_A_FILE).into());
         }
@@ -426,7 +466,7 @@ impl Root {
         if relative.is_empty() {
             return Target::Blocked(INVALID_PATH.to_owned());
         }
-        let path = match self.entry_path(relative, true) {
+        let path = match self.entry_path(relative) {
             Ok(path) => path,
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotADirectory => {
                 return Target::Blocked(PARENT_IS_FILE.to_owned());
@@ -454,8 +494,8 @@ impl Root {
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
-        let from = self.entry_path(from, true)?;
-        let to = self.entry_path(to, true)?;
+        let from = self.entry_path(from)?;
+        let to = self.entry_path(to)?;
         if from == self.path || to == self.path {
             return Err(Error::Path);
         }
@@ -472,7 +512,7 @@ impl Root {
     }
 
     pub fn delete(&self, relative: &str) -> Result<(), Error> {
-        let path = self.entry_path(relative, true)?;
+        let path = self.entry_path(relative)?;
         if relative.is_empty() {
             return Err(Error::Path);
         }
@@ -489,7 +529,7 @@ impl Root {
     }
 
     pub fn restore(&self, relative: &str, contents: &[u8]) -> Result<(), Error> {
-        let path = self.entry_path(relative, true)?;
+        let path = self.entry_path(relative)?;
         if relative.is_empty() {
             return Err(Error::Path);
         }
@@ -509,7 +549,7 @@ impl Root {
     }
 
     pub fn restore_symlink(&self, relative: &str, target: &str) -> Result<(), Error> {
-        let path = self.entry_path(relative, true)?;
+        let path = self.entry_path(relative)?;
         if relative.is_empty() {
             return Err(Error::Path);
         }
@@ -571,7 +611,11 @@ pub fn validate(relative: &str) -> Result<(), Error> {
     if relative.contains(['\\', ':', '\0'])
         || (!relative.is_empty()
             && relative.split('/').any(|part| {
-                part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(GIT_DIR)
+                part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || part.eq_ignore_ascii_case(GIT_DIR)
+                    || part.starts_with(TEMPORARY_PREFIX)
             }))
         || Path::new(relative)
             .components()
@@ -582,17 +626,49 @@ pub fn validate(relative: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// A walk of `path` that shows what the tree shows: ignored and hidden
-/// entries only with `include_ignored`, whether or not git is there.
+/// Opens the regular file at the absolute canonical `path` without following a
+/// link in any of its components, and without waiting for a FIFO's writer. Off
+/// Unix, only a link in the last component is refused.
+pub fn open_no_follow(path: &Path) -> Result<File, Error> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(Error::Path);
+    }
+    #[cfg(unix)]
+    let file = unix::read(path)?;
+    #[cfg(not(unix))]
+    let file = {
+        if fs::symlink_metadata(path)?.is_symlink() {
+            return Err(Error::Path);
+        }
+        File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(Error::Path);
+    }
+    Ok(file)
+}
+
+/// A walk of `path` with dotfiles, and with ignored entries only with
+/// `include_ignored`, whether or not git is there.
 fn shown(path: &Path, include_ignored: bool) -> WalkBuilder {
     let mut walk = WalkBuilder::new(path);
-    walk.hidden(!include_ignored)
+    walk.hidden(false)
         .ignore(!include_ignored)
         .git_ignore(!include_ignored)
         .git_global(!include_ignored)
         .git_exclude(!include_ignored)
         .require_git(false);
     walk
+}
+
+/// The names of the entries of `directory` the ignore rules keep.
+fn listed(directory: &Path) -> impl Iterator<Item = OsString> {
+    shown(directory, false)
+        .max_depth(Some(1))
+        .build()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.depth() == 1)
+        .map(|entry| entry.file_name().to_owned())
 }
 
 fn modified_ms(metadata: &fs::Metadata) -> Option<u64> {
@@ -781,15 +857,26 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
 
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    use rustix::fs::{CWD, Mode, mkfifoat};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        Error, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, TEMPORARY_PREFIX, Target,
-        WalkedKind,
+        Error, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, SaveError, TEMPORARY_PREFIX,
+        Target, WalkedKind, open_no_follow,
     };
 
     const FILE: &str = "new.txt";
+    #[cfg(unix)]
+    const FOLDER: &str = "folder";
+    #[cfg(unix)]
+    const LINKED_FILE: &str = "linked.txt";
+    #[cfg(unix)]
+    const LINKED_FOLDER: &str = "linked";
+    const MISSING: &str = "missing.png";
+    const PICTURE: &[u8] = b"\x89PNG\0\xff";
+    const EARLIER: &[u8] = b"what the file held earlier";
     const NESTED: &str = "a/b/new.txt";
     const CONTENTS: &str = "fresh\n";
     const ORIGINAL: &str = "original\n";
@@ -798,6 +885,12 @@ mod tests {
     const IGNORED: &str = "build.log";
     const HIDDEN: &str = ".hidden";
     const GIT_CONFIG: &str = ".git/config";
+    const IGNORE_RULES: &str = "*.log\ndist/\n";
+    const DIST: &str = "dist";
+    const DIST_LINK: &str = "linked";
+    const ALIAS: &str = "alias";
+    const DIST_FILE: &str = "dist/out.js";
+    const DIST_NESTED: &str = "dist/sub/deep.js";
     const UPLOAD_LIMIT: u64 = 16;
     const ORIGINAL_FILE: &str = "original.txt";
     const EXECUTABLE: u32 = 0o755;
@@ -898,13 +991,80 @@ mod tests {
         assert!(names(outside.path()).is_empty());
     }
 
+    /// A root ignoring `*.log` and `dist/`, holding a dotfile, `.git`, a link
+    /// to `dist`, and a link to the listed folder `a`.
     #[cfg(unix)]
-    #[test_case(false, &[("a", WalkedKind::Directory), ("a/b", WalkedKind::Directory), (NESTED, WalkedKind::File), (LINK, WalkedKind::Symlink)]; "as_the_tree_shows")]
+    fn ignoring() -> (TempDir, Root) {
+        let directory = TempDir::new().unwrap();
+        for path in [
+            IGNORE_FILE,
+            IGNORED,
+            HIDDEN,
+            NESTED,
+            DIST_FILE,
+            DIST_NESTED,
+            GIT_CONFIG,
+        ] {
+            let path = directory.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, IGNORE_RULES).unwrap();
+        }
+        symlink(DIST, directory.path().join(DIST_LINK)).unwrap();
+        symlink("a", directory.path().join(ALIAS)).unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        (directory, root)
+    }
+
+    #[cfg(unix)]
+    #[test_case("", &[("a", false), (ALIAS, false), (DIST, true), (DIST_LINK, true), (IGNORE_FILE, false), (HIDDEN, false), (IGNORED, true)]; "root")]
+    #[test_case("a", &[("a/b", false)]; "listed_folder")]
+    #[test_case(DIST, &[("dist/sub", true), (DIST_FILE, true)]; "ignored_folder")]
+    #[test_case(DIST_LINK, &[("linked/sub", true), ("linked/out.js", true)]; "link_to_an_ignored_folder")]
+    #[test_case(ALIAS, &[("alias/b", false)]; "link_to_a_listed_folder")]
+    fn tree_lists_ignored_entries_and_marks_them(relative: &str, expected: &[(&str, bool)]) {
+        let (_directory, root) = ignoring();
+        let (entries, truncated) = root.tree(relative).unwrap();
+        let listed: Vec<(&str, bool)> = entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.ignored))
+            .collect();
+        assert_eq!(listed, expected);
+        assert!(!truncated);
+    }
+
+    #[cfg(unix)]
+    #[test_case(IGNORED => true; "ignored_file")]
+    #[test_case(DIST => true; "ignored_folder")]
+    #[test_case(DIST_NESTED => true; "below_an_ignored_folder")]
+    #[test_case("dist/missing.js" => true; "missing_below_an_ignored_folder")]
+    #[test_case("linked/out.js" => true; "through_a_link_to_an_ignored_folder")]
+    #[test_case("alias/b/new.txt" => false; "through_a_link_to_a_listed_folder")]
+    #[test_case(HIDDEN => false; "dotfile")]
+    #[test_case(NESTED => false; "listed_file")]
+    #[test_case("missing/build" => false; "missing")]
+    #[test_case("" => false; "root")]
+    fn ignored_follows_the_rules_and_links(relative: &str) -> bool {
+        let (_directory, root) = ignoring();
+        root.ignored(relative)
+    }
+
+    #[cfg(unix)]
+    #[test_case(IGNORED; "ignored_file")]
+    #[test_case(DIST_NESTED; "below_an_ignored_folder")]
+    fn ignored_files_read_and_write(relative: &str) {
+        let (directory, root) = ignoring();
+        assert_eq!(root.read(relative).unwrap(), IGNORE_RULES.as_bytes());
+        root.write(relative, CONTENTS, IGNORE_RULES).unwrap();
+        assert_eq!(
+            fs::read_to_string(directory.path().join(relative)).unwrap(),
+            CONTENTS
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case(false, &[(IGNORE_FILE, WalkedKind::File), (HIDDEN, WalkedKind::File), ("a", WalkedKind::Directory), ("a/b", WalkedKind::Directory), (NESTED, WalkedKind::File), (LINK, WalkedKind::Symlink)]; "without_ignored_entries")]
     #[test_case(true, &[(IGNORE_FILE, WalkedKind::File), (HIDDEN, WalkedKind::File), ("a", WalkedKind::Directory), ("a/b", WalkedKind::Directory), (NESTED, WalkedKind::File), (IGNORED, WalkedKind::File), (LINK, WalkedKind::Symlink)]; "with_ignored_entries")]
-    fn walk_lists_what_the_tree_shows_but_never_git(
-        include_ignored: bool,
-        expected: &[(&str, WalkedKind)],
-    ) {
+    fn walk_lists_entries_but_never_git(include_ignored: bool, expected: &[(&str, WalkedKind)]) {
         let directory = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         for (path, contents) in [
@@ -1033,6 +1193,49 @@ mod tests {
         assert!(names(directory.path()).is_empty());
     }
 
+    #[test]
+    fn replace_bytes_writes_over_the_file_it_expects() {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let path = directory.path().join(FILE);
+        fs::write(&path, ORIGINAL).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(EXECUTABLE)).unwrap();
+
+        root.replace_bytes(FILE, PICTURE, ORIGINAL.as_bytes())
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), PICTURE);
+        assert_eq!(names(directory.path()), [FILE]);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            EXECUTABLE
+        );
+    }
+
+    #[test_case(FILE, PICTURE, EARLIER => matches Err(Error::Save(SaveError::Stale(_))); "stale")]
+    #[test_case(MISSING, PICTURE, ORIGINAL.as_bytes() => matches Err(Error::Save(SaveError::Stale(_))); "missing")]
+    #[test_case(FILE, &vec![0; MAX_FILE_BYTES as usize + 1], ORIGINAL.as_bytes() => matches Err(Error::TooLarge); "too_large")]
+    #[test_case("", PICTURE, ORIGINAL.as_bytes() => matches Err(Error::Path); "empty")]
+    #[test_case("../new.txt", PICTURE, ORIGINAL.as_bytes() => matches Err(Error::Path); "parent")]
+    fn replace_bytes_refuses_and_leaves_the_file(
+        relative: &str,
+        contents: &[u8],
+        expected: &[u8],
+    ) -> Result<(), Error> {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        fs::write(directory.path().join(FILE), ORIGINAL).unwrap();
+        let result = root.replace_bytes(relative, contents, expected);
+        assert_eq!(
+            fs::read_to_string(directory.path().join(FILE)).unwrap(),
+            ORIGINAL
+        );
+        assert_eq!(names(directory.path()), [FILE]);
+        result
+    }
+
     #[test_case(FILE => Target::Free; "free")]
     #[test_case(NESTED => Target::Free; "free_below_missing_folders")]
     #[test_case(ORIGINAL_FILE => Target::Exists; "existing_file")]
@@ -1058,8 +1261,59 @@ mod tests {
         .unwrap();
         fs::write(directory.path().join(FILE), CONTENTS).unwrap();
         let root = Root::new(directory.path()).unwrap();
-        let (entries, _) = root.tree("", true).unwrap();
+        let (entries, _) = root.tree("").unwrap();
         let listed: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
         assert_eq!(listed, [FILE]);
+    }
+
+    #[cfg(unix)]
+    #[test_case("folder/new.txt" => matches Ok(_); "a_file")]
+    #[test_case("linked.txt" => matches Err(Error::Io(_)); "a_link_to_a_file")]
+    #[test_case("linked/new.txt" => matches Err(Error::Io(_)); "a_file_in_a_linked_folder")]
+    #[test_case("folder" => matches Err(Error::Path); "a_folder")]
+    #[test_case("folder/../folder/new.txt" => matches Err(Error::Path); "a_parent_component")]
+    fn open_no_follow_opens_only_a_file_reached_without_links(
+        relative: &str,
+    ) -> Result<fs::File, Error> {
+        let directory = TempDir::new().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        fs::create_dir(base.join(FOLDER)).unwrap();
+        fs::write(base.join(FOLDER).join(FILE), CONTENTS).unwrap();
+        symlink(base.join(FOLDER).join(FILE), base.join(LINKED_FILE)).unwrap();
+        symlink(base.join(FOLDER), base.join(LINKED_FOLDER)).unwrap();
+        open_no_follow(&base.join(relative))
+    }
+
+    #[test]
+    fn open_no_follow_refuses_a_relative_path() {
+        assert!(matches!(open_no_follow(Path::new(FILE)), Err(Error::Path)));
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[test]
+    fn open_no_follow_refuses_a_fifo_without_waiting_for_a_writer() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().canonicalize().unwrap().join(FILE);
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(matches!(open_no_follow(&path), Err(Error::Path)));
+    }
+
+    #[cfg(unix)]
+    #[test_case(""; "directly")]
+    #[test_case("linked"; "through_a_link")]
+    fn a_file_an_upload_is_writing_is_refused(link: &str) {
+        let directory = TempDir::new().unwrap();
+        let temporary = format!("{TEMPORARY_PREFIX}upload");
+        fs::write(directory.path().join(&temporary), CONTENTS).unwrap();
+        let path = match link {
+            "" => temporary,
+            link => {
+                symlink(&temporary, directory.path().join(link)).unwrap();
+                link.to_owned()
+            }
+        };
+        let root = Root::new(directory.path()).unwrap();
+        assert!(root.resolve(&path).is_err());
+        assert!(root.read(&path).is_err());
     }
 }

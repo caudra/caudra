@@ -37,7 +37,7 @@ export function useFileChanges({ path, client, workbench, report, confirm }: Opt
     let disposed = false
     const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
     void client.tree(parent).then(tree => {
-      if (!disposed) setVisibleEmpty(tree.entries.some(entry => entry.path === path) ? visibilityKey : null)
+      if (!disposed) setVisibleEmpty(tree.entries.some(entry => entry.path === path && !entry.ignored) ? visibilityKey : null)
     }, () => { if (!disposed) setVisibleEmpty(null) })
     return () => { disposed = true }
   }, [client, path, emptyIndex, visibilityKey])

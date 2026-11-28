@@ -128,6 +128,27 @@ fn a_hunk_of_a_diff_that_changed_is_stale() {
     fixture.refused(HUNK, body, StatusCode::CONFLICT, STALE_HUNK);
 }
 
+/// A revert over a file another save or program holds locked answers 503, to retry, where a
+/// diff that changed is a conflict.
+#[cfg(unix)]
+#[test]
+fn a_revert_over_a_file_another_program_holds_is_one_to_retry() {
+    let fixture = changed(false);
+    let body = request(&fixture, WORKING, REVERT, None, 1);
+    let held = fs::File::open(fixture.root.path().join(FILE)).unwrap();
+    held.lock().unwrap();
+
+    let reply = fixture.post(HUNK, body);
+
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(fixture.read_file(), TWO_CHANGES);
+}
+
 #[test_case(|body| body["target"] = json!(STAGED), StatusCode::BAD_REQUEST, HUNK_TARGET ; "stage from the staged diff")]
 #[test_case(|body| body["action"] = json!(UNSTAGE), StatusCode::BAD_REQUEST, HUNK_TARGET ; "unstage from the working diff")]
 #[test_case(|body| body["path"] = json!(""), StatusCode::BAD_REQUEST, PATHS_REQUIRED ; "no path")]

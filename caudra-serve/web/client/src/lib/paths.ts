@@ -45,3 +45,16 @@ export function throughDotFolder(path: string): boolean {
 export function isAbsolute(path: string): boolean {
   return path.startsWith("/") || /^[A-Za-z]:\\/.test(path)
 }
+
+/** The absolute POSIX path `path` names, a relative one resolved against `cwd`, with `.` and `..`
+ * folded. A relative path without `cwd`, and one that climbs above the top, name none. */
+export function resolvePath(path: string, cwd: string | null): string | null {
+  if (!path.startsWith("/") && !cwd) return null
+  const parts: string[] = []
+  for (const part of (path.startsWith("/") ? path : `${cwd}/${path}`).split("/")) {
+    if (part === "..") {
+      if (parts.pop() === undefined) return null
+    } else if (part && part !== ".") parts.push(part)
+  }
+  return parts.length > 0 ? `/${parts.join("/")}` : null
+}

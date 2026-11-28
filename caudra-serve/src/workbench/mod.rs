@@ -1,13 +1,17 @@
 mod board;
 mod caudra;
+mod compare;
 mod conflict;
 mod diffs;
 mod download;
 mod files;
 mod git;
 pub(crate) mod intel;
+mod merges;
 mod overview;
+mod preview;
 mod replace;
+pub(crate) mod sheets;
 mod streams;
 #[cfg(test)]
 mod tests;
@@ -21,6 +25,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use caudra_agent::code::sheet::MAX_ENGINE_BYTES;
 use caudra_config::LinkService;
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::read::SaveError;
@@ -42,8 +47,11 @@ use crate::websocket;
 pub(crate) use caudra::CONFIG_NEEDS_TERMINAL;
 pub(crate) use caudra::CaudraDirs;
 pub(crate) use diffs::Diffs;
+#[cfg(test)]
+pub(crate) use files::play_scope;
 pub(crate) use files::{BINARY_HEADER, HASH_HEADER};
 pub(crate) use git::RemoteRef;
+pub(crate) use merges::Merges;
 #[cfg(test)]
 pub(crate) use streams::PROTOCOL;
 
@@ -59,21 +67,27 @@ const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
 const DOWNLOAD_TICKET_PATH: &str = "/worktrees/{id}/download-ticket";
 const ID_SEGMENT: &str = "{id}";
 const PATH_FIELD: &str = "path";
-const INCLUDE_IGNORED_FIELD: &str = "include_ignored";
-const INCLUDED: &str = "true";
 const BUSY: &str = "This worktree is busy or being removed; retry after the operation finishes";
 const STOPPING: &str = "The server is stopping";
+const NOT_FOUND: &str = "No file or folder is at this path";
 const BODY_LIMIT: usize = MAX_FILE_BYTES as usize * 2;
+/// The reason a merge refused with 409 gives when it stopped on conflicts.
+const MERGE_CONFLICTS_REASON: &str = "conflicts";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ApiError {
     status: StatusCode,
     message: String,
+    reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
 struct ErrorReply {
     error: String,
+    /// What kind of refusal it is, for a client that acts on it rather than
+    /// only showing the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 impl ApiError {
@@ -81,6 +95,7 @@ impl ApiError {
         Self {
             status,
             message: message.to_string(),
+            reason: None,
         }
     }
 
@@ -95,6 +110,7 @@ impl IntoResponse for ApiError {
             self.status,
             Json(ErrorReply {
                 error: self.message,
+                reason: self.reason,
             }),
         )
             .into_response()
@@ -111,6 +127,8 @@ impl From<confined::Error> for ApiError {
             }
             confined::Error::Binary => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             confined::Error::Save(SaveError::Stale(_)) => StatusCode::PRECONDITION_FAILED,
+            #[cfg(unix)]
+            confined::Error::Save(SaveError::Busy(_)) => StatusCode::SERVICE_UNAVAILABLE,
             confined::Error::Io(error) => match error.kind() {
                 ErrorKind::NotFound => StatusCode::NOT_FOUND,
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => StatusCode::CONFLICT,
@@ -123,7 +141,12 @@ impl From<confined::Error> for ApiError {
             },
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        Self::new(status, error)
+        match error {
+            confined::Error::Io(error) if error.kind() == ErrorKind::NotFound => {
+                Self::new(status, NOT_FOUND)
+            }
+            error => Self::new(status, error),
+        }
     }
 }
 
@@ -142,8 +165,11 @@ impl From<ProjectError> for ApiError {
 impl From<ScmError> for ApiError {
     fn from(error: ScmError) -> Self {
         let status = match error {
-            ScmError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) => StatusCode::NOT_FOUND,
+            ScmError::TooLarge | ScmError::TooLargeToCompare => StatusCode::PAYLOAD_TOO_LARGE,
+            ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) | ScmError::NoSuchPath(_) => {
+                StatusCode::NOT_FOUND
+            }
+            ScmError::InvalidRevision(_) | ScmError::NotAFolder(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         };
         Self::new(status, error)
@@ -160,6 +186,10 @@ impl From<OpsError> for ApiError {
         };
         match error {
             OpsError::Scm(error) => error.into(),
+            OpsError::MergeConflicts => Self {
+                reason: Some(MERGE_CONFLICTS_REASON),
+                ..Self::new(status, error)
+            },
             error => Self::new(status, error),
         }
     }
@@ -171,7 +201,12 @@ struct Admission {
     _change: Change,
 }
 
-async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admission, ApiError> {
+async fn admit(
+    state: Arc<NodeState>,
+    id: String,
+    access: Access,
+    busy: StatusCode,
+) -> Result<Admission, ApiError> {
     let change = state
         .projects
         .changing()
@@ -184,7 +219,7 @@ async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admi
     let claim = removals
         .use_worktree(&root, access)
         .await
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, BUSY))?;
+        .ok_or_else(|| ApiError::new(busy, BUSY))?;
     spawn_blocking(move || {
         Ok(Admission {
             root: Root::new(&root)?,
@@ -239,7 +274,18 @@ async fn run<T: Send + 'static>(
     access: Access,
     work: impl FnOnce(&Root, &Projects) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    let admission = admit(Arc::clone(&state), id, access).await?;
+    run_busy_as(state, id, access, StatusCode::CONFLICT, work).await
+}
+
+/// [`run`], answering `busy` when the worktree is still busy after the wait.
+async fn run_busy_as<T: Send + 'static>(
+    state: Arc<NodeState>,
+    id: String,
+    access: Access,
+    busy: StatusCode,
+    work: impl FnOnce(&Root, &Projects) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let admission = admit(Arc::clone(&state), id, access, busy).await?;
     spawn_blocking(move || {
         let result = work(&admission.root, &state.projects);
         drop(admission);
@@ -320,6 +366,15 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/diff", get(git::diff))
         .route("/worktrees/{id}/git/diff/preview", post(git::preview))
         .route("/worktrees/{id}/git/range", get(git::range))
+        .route("/worktrees/{id}/git/compare", get(compare::compare))
+        .route(
+            "/worktrees/{id}/git/compare/conflict",
+            get(compare::conflict_preview),
+        )
+        .route(
+            "/worktrees/{id}/git/mergeability",
+            get(compare::mergeability),
+        )
         .route("/worktrees/{id}/git/conflict", get(conflict::conflict))
         .route("/worktrees/{id}/git/commit", get(git::commit_detail))
         .route(TEMPLATES_PATH, get(git::templates))
@@ -330,7 +385,18 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/worktrees/{id}/git/commit", post(git::commit))
         .route("/worktrees/{id}/read", get(files::read))
+        .route(
+            "/worktrees/{id}/preview",
+            get(preview::preview).head(preview::probe),
+        )
+        .route("/worktrees/{id}/hash", get(preview::hash))
+        .route(
+            "/worktrees/{id}/sheet",
+            get(sheets::sheet)
+                .merge(put(sheets::save).layer(DefaultBodyLimit::max(MAX_ENGINE_BYTES as usize))),
+        )
         .route("/worktrees/{id}/write", post(files::write))
+        .route("/worktrees/{id}/write-bytes", put(files::write_bytes))
         .route("/worktrees/{id}/create", post(files::create))
         .route("/worktrees/{id}/rename", post(files::rename))
         .route("/worktrees/{id}/delete", post(files::delete))
@@ -365,6 +431,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         )
         .route("/worktrees/{id}/git/tag", post(git::tag))
         .route("/worktrees/{id}/git/cherry-pick", post(git::cherry_pick))
+        .route("/worktrees/{id}/git/merge", post(git::merge))
+        .route("/worktrees/{id}/git/abort", post(git::abort))
         .route("/worktrees/{id}/git/stash", post(git::stash))
         .route("/worktrees/{id}/git/stash/apply", post(git::stash_apply))
         .route("/worktrees/{id}/git/stash/pop", post(git::stash_pop))
@@ -395,18 +463,9 @@ pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
 
 /// Where `route` of the node whose frames sit under `prefix` serves the file at `path`, which
 /// a ticket for that file is minted for.
-pub(crate) fn file_scope(
-    prefix: &str,
-    route: &str,
-    id: &str,
-    path: &str,
-    include_ignored: bool,
-) -> String {
+pub(crate) fn file_scope(prefix: &str, route: &str, id: &str, path: &str) -> String {
     let mut query = form_urlencoded::Serializer::new(String::new());
     query.append_pair(PATH_FIELD, path);
-    if include_ignored {
-        query.append_pair(INCLUDE_IGNORED_FIELD, INCLUDED);
-    }
     format!(
         "{prefix}{}?{}",
         route.replace(ID_SEGMENT, id),

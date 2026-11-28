@@ -59,7 +59,7 @@ export default function Lightbox({
           {item.source?.type === "media" && (
             <button
               className="media-action"
-              aria-label="Open in Preview"
+              aria-label="Open in Artifacts"
               onClick={() => {
                 if (item.source?.type === "media")
                   setPanel("preview", { media: item.source.sha256 })

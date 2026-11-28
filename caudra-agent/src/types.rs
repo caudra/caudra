@@ -41,7 +41,9 @@ use crate::agent::{GoalResult, GoalVerdict};
 use crate::autopilot::{
     AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
 };
+use crate::code::hosted::Observed;
 use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
+use crate::code::sheet::SheetOutput;
 use crate::decisions::{DecisionNote, PendingDecision};
 use crate::mcp::kind::McpServerKind;
 use crate::mcp::output::McpOutput;
@@ -2385,6 +2387,8 @@ pub enum ToolOutput {
         title: Option<String>,
         bytes: u64,
     },
+    /// What a `sheet` call did to a workbook; [`crate::code::sheet::output`] describes the shape.
+    Sheet(SheetOutput),
     Tasks(TaskOutput),
     Peers(PeerOutput),
     /// An MCP tool's answer, block by block.
@@ -2486,6 +2490,22 @@ impl ToolOutput {
                 [card] if card.kind == JobKind::Shell => card.duration(),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// The file version a hosted call that answered with this output left or read, with what it
+    /// told of the other side's changes, its step in its run and the step whose version it
+    /// compared the file with: a `sheet` call's.
+    pub fn observed(&self) -> Option<Observed<'_>> {
+        match self {
+            Self::Sheet(sheet) => Some(Observed {
+                path: &sheet.path,
+                version: &sheet.media.sha256,
+                told: sheet.tells.then_some(sheet.text.as_str()),
+                step: sheet.step,
+                follows: sheet.follows,
+            }),
             _ => None,
         }
     }
@@ -2986,6 +3006,7 @@ impl ToolOutput {
             Self::Batch { text, .. } | Self::Image { text, .. } | Self::SavedImage { text, .. } => {
                 text.clone()
             }
+            Self::Sheet(output) => output.text.clone(),
             Self::HtmlRender { media, title, .. } => json!({
                 "media": media, "url": crate::tools::native::html_render::url(media), "title": title
             })

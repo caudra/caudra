@@ -16,7 +16,7 @@ import { parseImageCaption } from "./caption"
 import { LOADING_IMAGE, mediaError } from "./client"
 import { useMedia, useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { imageKey, images, readImage } from "./image-store"
-import type { ImageMedia, MediaItem } from "@/media/model"
+import { MEDIA_CAPABILITIES, type ImageMedia, type MediaItem } from "@/media/model"
 
 const HtmlPreview = lazy(() => import("./html-preview"))
 const DEFAULT_ASPECT = 4 / 3
@@ -101,8 +101,8 @@ export function MediaRow({ item }: { item: MediaItem }) {
           <span className="block text-xs text-muted-foreground">
             {item.kind === "pdf"
               ? `PDF${item.pages > 0 ? ` · ${item.pages} pages` : ""}`
-              : item.kind === "markdown"
-                ? "Markdown"
+              : item.kind === "markdown" || item.kind === "sheet"
+                ? MEDIA_CAPABILITIES[item.kind].label
                 : item.kind.toUpperCase()}
           </span>
         </span>

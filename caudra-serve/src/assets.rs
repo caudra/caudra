@@ -53,7 +53,7 @@ const MAX_QUALITY_DECIMALS: usize = 3;
 /// these many bytes: exact for every asset under 4 GiB.
 const GZIP_SIZE_BYTES: usize = 4;
 /// The page's own scripts, which may compile WebAssembly: xterm's image addon
-/// decodes pictures with it.
+/// decodes pictures with it, and the spreadsheet viewer runs IronCalc in it.
 const PAGE_SCRIPTS: &str = "script-src 'self' 'wasm-unsafe-eval'";
 /// Images and media the page made itself from bytes it fetched with its
 /// token: a binary diff draws each side from a `blob:` URL, an SVG side from a

@@ -246,6 +246,16 @@
       "upstream_path": "LICENSE",
       "url": "https://raw.githubusercontent.com/mozilla/uniffi-rs/7bc621ee9d0d15371d792612707ba5ed4111f950/LICENSE",
       "git_blob_sha1": "a612ad9813b006ce81d1ee438dd784da99a54007"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/bitcode_derive-0.6.9/LICENSE-MIT",
+      "kind": "license",
+      "sha256": "d3419a82898ce3b9b1360f8d3e646e32fc7609619cbe3d8428197d7d059f7aa5",
+      "repository": "https://github.com/SoftbearStudios/bitcode",
+      "revision": "f41da053c08178189aaee8c62f4c6e738add6eda",
+      "upstream_path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/SoftbearStudios/bitcode/f41da053c08178189aaee8c62f4c6e738add6eda/LICENSE-MIT",
+      "git_blob_sha1": "2c1e018af7ad70c7aad672fbfaefeeaa7858da5e"
     }
   ],
   "packages": [
@@ -1483,6 +1493,42 @@
       "status": "collected",
       "inspected_ancestor_legal_paths": [
         "LICENSE"
+      ]
+    },
+    {
+      "name": "bitcode_derive",
+      "version": "0.6.9",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "238b90427dfad9da4a9abd60f3ec1cdee6b80454bde49ed37f1781dd8e9dc7f9",
+      "declared_license": "MIT OR Apache-2.0",
+      "authors": [
+        "Cai Bear",
+        "Finn Bear"
+      ],
+      "repository": "https://github.com/SoftbearStudios/bitcode",
+      "revision": "f41da053c08178189aaee8c62f4c6e738add6eda",
+      "path_in_vcs": "bitcode_derive",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "f41da053c08178189aaee8c62f4c6e738add6eda"
+        },
+        "path_in_vcs": "bitcode_derive"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "9c62081631f3b5229163838d1324fa17535c31d4",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/bitcode_derive-0.6.9/LICENSE-MIT"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE-MIT"
+      ],
+      "notes": [
+        "The published package includes no license file. The MIT text is preserved byte-for-byte from the repository root at the crate's exact reported upstream revision, and matches the LICENSE-MIT that the bitcode 0.6.9 package ships.",
+        "The repository at that revision holds no Apache-2.0 text, so the MIT alternative of the declared MIT OR Apache-2.0 expression is the one with evidence. No separate NOTICE or copyright notice was found in the pinned repository legal files or published source. The manifest authors are preserved as author metadata, not inferred copyright ownership."
       ]
     }
   ]

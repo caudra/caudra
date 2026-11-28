@@ -102,7 +102,7 @@ test.each<[PlanChoice, boolean]>([
     chose(choice),
     effects.expectExact([
       { type: "TakeDraft", sessionId: SESSION, draft: DRAFT },
-      { type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: CHOSEN, messageId: CHOSEN_ID, content: SENT, steer, planChoice: choice },
+      { type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: CHOSEN, messageId: CHOSEN_ID, content: SENT, steer, draft: DRAFT, planChoice: choice },
     ]),
     effects.ignore("ScheduleFlush")
   )

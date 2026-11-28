@@ -4,7 +4,8 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use caudra_diff::{MergeRegion, merge3};
 use caudra_files::scm::repo::{
-    Choice, ConflictKind, ConflictLabels, ConflictStages, Expected, Resolution, ResolveError,
+    Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
+    ResolveError,
 };
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use super::git::repository;
 use super::{Access, ApiError, run};
 use crate::node::NodeState;
 
-const PATH_REQUIRED: &str = "Provide the path of a conflicted file";
+pub(super) const PATH_REQUIRED: &str = "Provide the path of a conflicted file";
 pub(super) const NOT_CONFLICTED: &str = "This file has no merge conflict";
 pub(super) const ONE_RESOLUTION: &str = "Send exactly one of the resolved contents or a choice";
 
@@ -69,12 +70,33 @@ pub(super) async fn conflict(
         return Err(ApiError::bad(PATH_REQUIRED));
     }
     run(state, id, Access::Read, move |root, _| {
-        root.entry_path(&query.path, true)?;
+        root.entry_path(&query.path)?;
         let repo = repository(root)?;
         let sides = repo
             .conflict_sides(&query.path)?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_CONFLICTED))?;
-        let on_disk = repo.working_result(root, &query.path)?;
+        let (result, result_hash) = match repo.working_result(root, &query.path)? {
+            Some(file) => (
+                String::from_utf8(file.bytes)
+                    .ok()
+                    .filter(|text| !text.contains('\0')),
+                Some(file.hash),
+            ),
+            None => (None, None),
+        };
+        Ok(Json(ConflictReply {
+            result,
+            result_hash,
+            ..ConflictReply::new(sides)
+        }))
+    })
+    .await
+}
+
+impl ConflictReply {
+    /// `sides` with the regions a three-way merge of them cuts the file into,
+    /// and no file on disk.
+    pub(super) fn new(sides: ConflictSides) -> Self {
         let merge = match (sides.kind.is_text(), &sides.current, &sides.incoming) {
             (true, Some(current), Some(incoming)) => Some(merge3(
                 sides.base.as_deref().unwrap_or_default(),
@@ -86,29 +108,19 @@ pub(super) async fn conflict(
         let (regions, auto_result) = merge
             .map(|merge| (merge.regions, Some(merge.auto_result)))
             .unwrap_or_default();
-        let (result, result_hash) = match on_disk {
-            Some(file) => (
-                String::from_utf8(file.bytes)
-                    .ok()
-                    .filter(|text| !text.contains('\0')),
-                Some(file.hash),
-            ),
-            None => (None, None),
-        };
-        Ok(Json(ConflictReply {
+        Self {
             kind: sides.kind,
             labels: sides.labels,
             base: sides.base,
             current: sides.current,
             incoming: sides.incoming,
-            result,
-            result_hash,
+            result: None,
+            result_hash: None,
             stage_ids: sides.stages,
             regions,
             auto_result,
-        }))
-    })
-    .await
+        }
+    }
 }
 
 pub(super) async fn resolve(
@@ -125,7 +137,7 @@ pub(super) async fn resolve(
         _ => return Err(ApiError::bad(ONE_RESOLUTION)),
     };
     run(state, id, Access::Write, move |root, _| {
-        root.entry_path(&request.path, true)?;
+        root.entry_path(&request.path)?;
         repository(root)?.resolve(
             root,
             &request.path,

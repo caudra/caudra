@@ -2,13 +2,14 @@ import { afterEach, expect, jest, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { FileRead, workbenchClient } from "@/workbench/client"
+import { WorkbenchError, type FileRead, type workbenchClient } from "@/workbench/client"
 import { readDrafts } from "./drafts"
+import type { Document } from "@/workbench/model"
 import type { GitStatus, WorkbenchEvent } from "@/workbench/schema"
 import { useWorkbench, WATCH_COALESCE, type Workbench } from "./use-workbench"
 
 const KEY = "self:w1"
-const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false }
+const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false, operation: null }
 const STATUS_READ = "git/status"
 const DRAFT_PATH = "a.ts"
 const SAVED = "saved\n"
@@ -16,6 +17,11 @@ const EDITED = "edited\n"
 const SAVED_HASH = "a".repeat(64)
 const SAVED_ETAG = `"${SAVED_HASH}"`
 const DRAFT_READ = `read ${DRAFT_PATH}`
+const LARGE_PATH = "talk.mp4"
+const TOO_LARGE = "File is too large to open"
+const GONE = "The file is gone"
+const STREAM = { contentType: "video/mp4", bytes: 9 * 1024 * 1024, version: "c".repeat(32) }
+const NEXT_VERSION = "d".repeat(32)
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -200,6 +206,44 @@ test("a ready watch reads an open file again only if it changed", async () => {
   await act(async () => { watch.tell({ type: "ready" }); jest.advanceTimersByTime(WATCH_COALESCE) })
   expect(requests.filter(request => request.startsWith(DRAFT_READ))).toEqual([DRAFT_READ, `${DRAFT_READ} if ${SAVED_ETAG}`])
   expect(workbench.current?.documents[DRAFT_PATH]?.snapshot?.hash).toBe(SAVED_HASH)
+})
+
+test.each<[string, number | null, Document["snapshot"], string | null]>([
+  ["a PDF, audio or video file streams at the version a probe names", null, { kind: "stream", ...STREAM }, null],
+  ["any other file keeps the refusal of its read", 415, null, TOO_LARGE],
+  ["a file gone before its probe is removed", 404, null, GONE],
+])("past what a read holds, %s", async (_, refused, snapshot, error) => {
+  const { client, requests } = fakeClient()
+  client.read = async (path: string) => { requests.push(`read ${path}`); throw new WorkbenchError(413, TOO_LARGE) }
+  client.probe = async (path: string) => {
+    requests.push(`probe ${path}`)
+    if (refused !== null) throw new WorkbenchError(refused, refused === 404 ? GONE : "")
+    return STREAM
+  }
+  const workbench = await render(client, true)
+  await open(workbench, LARGE_PATH)
+  expect(requests).toEqual(["watch", `read ${LARGE_PATH}`, `probe ${LARGE_PATH}`])
+  expect(workbench.current?.documents[LARGE_PATH]).toMatchObject({ snapshot, error, issue: refused === 404 ? "removed" : null })
+})
+
+test("a streamed file the viewer found changed stays noticed until the watch reads its new version", async () => {
+  jest.useFakeTimers()
+  const { client, watch } = fakeClient()
+  let version = STREAM.version
+  client.read = async () => { throw new WorkbenchError(413, TOO_LARGE) }
+  client.probe = async () => ({ ...STREAM, version })
+  const workbench = await render(client, true)
+  await open(workbench, LARGE_PATH)
+  await act(async () => workbench.current!.update(LARGE_PATH, document => ({ ...document, issue: "external" })))
+
+  await act(async () => { watch.tell({ type: "ready" }); jest.advanceTimersByTime(WATCH_COALESCE) })
+  expect(workbench.current?.documents[LARGE_PATH]).toMatchObject({ snapshot: { version: STREAM.version }, issue: "external" })
+  version = NEXT_VERSION
+  await act(async () => {
+    watch.tell({ type: "changes", sequence: 1, paths: [LARGE_PATH], structural: false, git: false, resync: false })
+    jest.advanceTimersByTime(WATCH_COALESCE)
+  })
+  expect(workbench.current?.documents[LARGE_PATH]).toMatchObject({ snapshot: { version: NEXT_VERSION }, issue: null })
 })
 
 test("a reload keeps the unsaved drafts though the backup has not run yet", async () => {

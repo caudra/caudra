@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { documentSchema, htmlRenderSchema, storedMediaSchema } from "../media/schema"
+import { documentSchema, htmlRenderSchema, sheetOutputSchema, storedMediaSchema } from "../media/schema"
 import { commissionStateSchema } from "@/inbox/api"
 import { taskOutputSchema } from "@/acp/tasks"
 
@@ -162,6 +162,7 @@ export const toolOutputSchema = z.union([
   z.strictObject({ Image: z.strictObject({ source: imageSource, text: z.string() }) }),
   z.strictObject({ SavedImage: z.strictObject({ path: z.string(), text: z.string(), media: storedMediaSchema.optional(), generated: z.strictObject({ model: z.string(), cost: json }).optional() }) }),
   z.strictObject({ HtmlRender: htmlRenderSchema }),
+  z.strictObject({ Sheet: sheetOutputSchema }),
   z.strictObject({ Tasks: z.array(taskCardSchema) }),
   z.strictObject({ Peers: peers }), z.strictObject({ Mcp: mcpOutput }), z.strictObject({ Code: codeOutput }),
 ])

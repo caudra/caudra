@@ -9,7 +9,7 @@ use axum::extract::{MatchedPath, Path, Query, State};
 use axum::{Extension, Json};
 use caudra_code_intel::{Freshness, IndexState, IntelError, RootHandle, hub};
 use caudra_config::CodeIntelConfig;
-use caudra_files::fs::confined;
+use caudra_files::fs::confined::{self, Root};
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +37,7 @@ const NOT_OWNER: &str =
 const INVALID_QUERY: &str = "Provide path, line and character for a UTF-16 position";
 const QUERY_TOO_LONG: &str = "The symbol query is too long";
 const UNKNOWN_QUERY: &str = "Unknown code intelligence query";
+pub(crate) const IGNORED_PATH: &str = "Code intelligence skips files the ignore rules leave out";
 
 #[derive(Default)]
 pub(crate) struct Intel {
@@ -109,12 +110,21 @@ async fn root(
         move |root, _| {
             if let Some(path) = path {
                 validate_path(&path)?;
-                root.resolve(&path, false)?;
+                analysable(root, &path)?;
             }
             hub().root(root.path(), max_files).map_err(failure)
         },
     )
     .await
+}
+
+/// Refuses a file the ignore rules leave out, which code intelligence never reads.
+fn analysable(root: &Root, path: &str) -> Result<(), ApiError> {
+    root.resolve(path)?;
+    if root.ignored(path) {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, IGNORED_PATH));
+    }
+    Ok(())
 }
 
 fn validate_path(path: &str) -> Result<(), ApiError> {

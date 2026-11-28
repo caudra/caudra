@@ -27,11 +27,14 @@ const FileTab = lazy(() => import("#web/workbench/file-tab"))
 const UntitledTab = lazy(() => import("#web/workbench/untitled-tab"))
 const LanguagePicker = lazy(() => import("#web/workbench/language-picker"))
 const SaveAsDialog = lazy(() => import("#web/workbench/save-as-dialog"))
+const CompareRevisionPicker = lazy(() => import("#web/workbench/compare-revision-picker"))
 const DiffTab = lazy(() => import("#web/workbench/diff-tab"))
 const GraphTab = lazy(() => import("#web/workbench/source-control/graph-tab"))
 const BoardTab = lazy(() => import("#web/board/board-tab"))
 const CommitTab = lazy(() => import("#web/workbench/source-control/commit-tab"))
 const MergeTab = lazy(() => import("#web/merge/merge-tab"))
+const MergePreviewTab = lazy(() => import("#web/merge/merge-tab").then((module) => ({ default: module.MergePreviewTab })))
+const CompareTab = lazy(() => import("#web/workbench/source-control/compare-tab"))
 const ChangeRequestTab = lazy(() => import("#web/integrations/change-requests/tab"))
 const PullRequestsTab = lazy(() => import("#web/integrations/change-requests/search-tab"))
 const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
@@ -122,7 +125,7 @@ function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
 /** A tab's content. A browser page streams only while its pane shows it,
  * except a new one, which stays until the page it asked for exists. A file's
  * editor stays, so its undo history does, as a merge editor's does, and a diff
- * loads when shown. A hidden board, graph or commit keeps its state but runs no
+ * loads when shown. A hidden board, graph, commit or compare keeps its state but runs no
  * effects, so it neither polls nor follows the store until shown again. */
 function TabContent({ id }: { id: TabId }) {
   const tab = useApp((state) => state.center.tabs[id])
@@ -206,6 +209,20 @@ function TabContent({ id }: { id: TabId }) {
           <MergeTab id={id} tab={tab} shown={shown} focused={focused} />
         </Suspense>
       )
+    case "merge-preview":
+      return (
+        <Suspense fallback={<p className={LOADING}>Loading merge preview…</p>}>
+          <MergePreviewTab id={id} tab={tab} focused={focused} />
+        </Suspense>
+      )
+    case "compare":
+      return (
+        <Activity mode={activity}>
+          <Suspense fallback={<p className={LOADING}>Loading comparison…</p>}>
+            <CompareTab id={id} tab={tab} />
+          </Suspense>
+        </Activity>
+      )
   }
 }
 
@@ -262,6 +279,7 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
   const error = useApp((state) => state.terminalError)
   const choosingLanguage = useApp((state) => state.choosingLanguage)
   const savingAs = useApp((state) => state.savingAs)
+  const comparingRevision = useApp((state) => state.comparingRevision)
   const refreshTerminals = useApp((state) => state.refreshTerminals)
   const serving = useApp((state) =>
     linkedMachines(state)
@@ -304,6 +322,11 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
       {savingAs !== null && (
         <Suspense fallback={null}>
           <SaveAsDialog key={savingAs.id} saving={savingAs} />
+        </Suspense>
+      )}
+      {comparingRevision !== null && (
+        <Suspense fallback={null}>
+          <CompareRevisionPicker target={comparingRevision} />
         </Suspense>
       )}
     </CenterContext.Provider>

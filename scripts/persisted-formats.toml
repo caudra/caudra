@@ -446,3 +446,18 @@ reason = "Output size limit"
 path = "caudra-serve/src/terminal/screen/picture.rs"
 const = "GIF_VERSION_END"
 reason = "Last byte of a GIF file's signature, set by the GIF format"
+
+[[exempt]]
+path = "caudra-agent/src/code/sheet/book.rs"
+const = "LONG_FORMAT_BYTES"
+reason = "Length of a number format a test sets, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-agent/src/code/sheet/mod.rs"
+const = "MAX_NUMBER_FORMAT_CHARS"
+reason = "Excel's limit on the length of a number format, a sheet edit's input bound"
+
+[[exempt]]
+path = "caudra-files/src/fs/digest.rs"
+const = "VERSION_BYTES"
+reason = "Length of a file's version token. The serving process computes and checks it on each request and browsers keep it only in memory, so a new length answers 412 like a changed file"

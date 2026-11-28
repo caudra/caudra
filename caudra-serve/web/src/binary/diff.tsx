@@ -20,6 +20,7 @@ export const NO_PREVIEW = "No preview for this file type."
 export const LOADING = "Loading…"
 const IMAGE_KINDS: ReadonlySet<PreviewKind> = new Set(["image", "svg"])
 const PLAYED_KINDS: ReadonlySet<PreviewKind> = new Set(["audio", "video"])
+const UNPREVIEWED_KINDS: ReadonlySet<PreviewKind> = new Set(["html", "sheet"])
 const FULL = 100
 const HALF = 50
 const CHECKERBOARD = "bg-[repeating-conic-gradient(var(--color-muted)_0_25%,transparent_0_50%)] bg-size-[16px_16px]"
@@ -33,13 +34,14 @@ type Size = { width: number; height: number }
 type Loaded = { url?: string; error?: string }
 type Sides<T> = Partial<Record<BinarySideName, T>>
 
-/** The kind of viewer the path or either side's content type calls for. HTML never previews. */
+/** The kind of viewer the path or either side's content type calls for. HTML never previews, nor
+ * does a workbook, which the viewer reads only as a stored version or a worktree file. */
 export function binaryPreviewKind(source: BinarySource): PreviewKind | null {
   const kinds = [
     previewKind({ filename: source.path }),
     ...SIDES.map(side => { const info = source.side(side); return info ? previewKind({ contentType: info.kind }) : null }),
   ]
-  return kinds.find(kind => kind !== null && kind !== "html") ?? null
+  return kinds.find(kind => kind !== null && !UNPREVIEWED_KINDS.has(kind)) ?? null
 }
 
 /** The modes a diff of `kind` offers: an image compares its sides four ways, the last only

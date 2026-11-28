@@ -314,6 +314,7 @@ fn agent_params(
         timeouts: Timeouts::default(),
         file_tracker: FileReadTracker::fresh(),
         path_locks: PathLocks::fresh(),
+        call_ids: Arc::default(),
         changes: None,
         prompt_slots: Arc::new(ResolvedSlots::default()),
         prompt_profiles: Arc::new(PromptProfileCatalog::default()),

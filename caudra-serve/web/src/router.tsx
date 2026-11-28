@@ -99,7 +99,7 @@ export function usePanel() {
 /** Shows a panel, from a component that may render outside the router, as in its own tests, where it shows nothing. */
 export function useShowPanel() {
   const router = useRouter({ warn: false }) as AppRouter | undefined
-  return (panel: PanelSelection) => { if (router) showPanel(router, panel, {}) }
+  return (panel: PanelSelection, details: Omit<PanelSearch, "panel"> = {}) => { if (router) showPanel(router, panel, details) }
 }
 
 /** Shows `panel` for the address the router is at when called, so a

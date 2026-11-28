@@ -4,6 +4,8 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { DOCS_PATH, type DocsFound, type DocsHit } from "@/docs/api"
+import { SELF_NODE } from "@/lib/node"
+import { COMPARE_ACTIONS } from "#web/workbench/compare-selection"
 import Palette, { NO_RESULTS, PICK_TO_SEARCH, PROJECTS_GROUP } from "#web/palette/palette"
 import { worktreeGroup, type Project, type Worktree } from "@/projects/api"
 import { appRouter } from "#web/router"
@@ -32,6 +34,8 @@ const APP: Project = {
 }
 const NOT_GIT: Project = { id: "notes", root: "/work/notes", name: "notes", worktrees: null, sessions: [] }
 const DOCS_SEARCHED = `${DOCS_PATH}/search?`
+const FILE_WORKTREE = { node: SELF_NODE, worktree: "main" }
+const COMPARED_FILE = "src/a.ts"
 const NOTHING_IN_DOCS: DocsFound = { matched: 0, corrections: [], hits: [] }
 const DOCS_HIT: DocsHit = {
   page: "serve",
@@ -162,6 +166,18 @@ test("with no worktree, a checkout the search names is listed under Projects, an
   await act(async () => options()[0]!.click())
 
   expect(store.getState().group).toEqual(worktreeGroup(LOGIN))
+})
+
+test("an action query lists the active file's compare actions, and choosing one runs it", async () => {
+  const { store } = await mountPalette()
+  act(() => store.getState().openFile(FILE_WORKTREE, COMPARED_FILE, { keep: true }))
+
+  type(">compare")
+  const options = () => [...document.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="Actions"] [role="option"]')]
+  expect(options().map((option) => option.textContent)).toEqual([COMPARE_ACTIONS.withRevision])
+  await act(async () => options()[0]!.click())
+
+  expect(store.getState().comparingRevision).toEqual({ worktree: FILE_WORKTREE, path: COMPARED_FILE, kind: "file" })
 })
 
 test("a docs section the search finds opens in the Docs panel", async () => {

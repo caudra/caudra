@@ -13,7 +13,7 @@ const SEARCH_TOKEN = "DeepLinkNeedle"
 const WIDE_DESKTOP_PX = 1440
 const DESKTOP_SIZES = [{ width: WIDE_DESKTOP_PX, height: 900 }, { width: 1024, height: 768 }]
 const RIGHT_PANEL_MIN_PX = 240
-const TAB_LABELS = ["Files", "Changes", "Preview", "Tasks"]
+const TAB_LABELS = ["Files", "Changes", "Artifacts", "Tasks"]
 
 async function chartPng(page: Page, label: string, color: string) {
   const data = await page.evaluate(([label, color]) => {
@@ -154,8 +154,8 @@ test("Markdown images, fullscreen HTML, a search link and the panel tabs", async
       await expect(tab.getByText(label, { exact: true })).toBeHidden()
       await expect(tab.locator("svg")).toBeVisible()
     }
-    await tabs.getByRole("button", { name: "Preview", exact: true }).hover()
-    await expect(page.getByRole("tooltip", { name: "Preview" })).toBeVisible()
+    await tabs.getByRole("button", { name: "Artifacts", exact: true }).hover()
+    await expect(page.getByRole("tooltip", { name: "Artifacts" })).toBeVisible()
     await screenshot("tabs-narrow")
   } else {
     await page.goto(`${session}?panel=files`)

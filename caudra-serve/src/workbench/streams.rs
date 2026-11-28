@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Extension;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use caudra_files::fs::confined::{self, Root};
 use caudra_files::fs::watch::{Changes, Watch};
@@ -50,12 +50,6 @@ pub(super) enum StreamKind {
     Search,
     Watch,
     Intel,
-}
-
-#[derive(Default, Deserialize)]
-pub(super) struct WatchQuery {
-    #[serde(default)]
-    include_ignored: bool,
 }
 
 #[derive(Deserialize)]
@@ -139,7 +133,6 @@ pub(super) async fn ticket(
 pub(super) async fn connect(
     State(state): State<Arc<NodeState>>,
     Path((id, kind)): Path<(String, StreamKind)>,
-    Query(query): Query<WatchQuery>,
     Extension(holder): Extension<Principal>,
     mut request: Request,
 ) -> Response {
@@ -184,7 +177,7 @@ pub(super) async fn connect(
                     if matches!(kind, StreamKind::Intel) {
                         intel::stream::serve(&mut socket, &state, &id, holder, closed.clone()).await;
                     } else {
-                        serve(&mut socket, &state, &id, kind, root, query).await;
+                        serve(&mut socket, &state, &id, kind, root).await;
                     }
                 } => (),
             }
@@ -207,11 +200,10 @@ async fn serve(
     id: &str,
     kind: StreamKind,
     root: PathBuf,
-    query: WatchQuery,
 ) {
     match kind {
         StreamKind::Search => search(socket, state, id).await,
-        StreamKind::Watch => watch(socket, state, id, root, query.include_ignored).await,
+        StreamKind::Watch => watch(socket, state, id, root).await,
         StreamKind::Intel => (),
     }
 }
@@ -318,7 +310,7 @@ async fn start(state: Arc<NodeState>, id: String, input: Input) -> Result<Search
             regex,
             case_sensitive,
             whole_word,
-            hidden: include_ignored,
+            hidden: true,
         };
         // Search reports file snapshots, not a worktree transaction. Retaining a
         // read claim while a client drains results would block every save.
@@ -387,19 +379,13 @@ async fn tell_status(
     send(socket, Message::Text(text.into()), SEND_TIMEOUT).await
 }
 
-async fn watch(
-    socket: &mut Socket,
-    state: &Arc<NodeState>,
-    id: &str,
-    root: PathBuf,
-    include_ignored: bool,
-) {
+async fn watch(socket: &mut Socket, state: &Arc<NodeState>, id: &str, root: PathBuf) {
     let looked_up = (Arc::clone(state), id.to_owned());
     let Ok(reach) = task::spawn_blocking(move || watch_reach(&looked_up.0, &looked_up.1)).await
     else {
         return;
     };
-    let Some(mut watcher) = Watch::start_with_ignored(&root, include_ignored, reach) else {
+    let Some(mut watcher) = Watch::start_with_ignored(&root, false, reach) else {
         emit(
             socket,
             &Output::Error {
@@ -439,7 +425,7 @@ async fn watch(
                 }
                 let changes = watcher.drain();
                 if changes.overflow {
-                    let Some(next) = Watch::start_with_ignored(&root, include_ignored, reach) else { return; };
+                    let Some(next) = Watch::start_with_ignored(&root, false, reach) else { return; };
                     watcher = next;
                     rebuilt = true;
                     started = Instant::now();
@@ -453,7 +439,7 @@ async fn watch(
                     let resync = files.len() > MAX_WATCH_PATHS;
                     let mut paths: Vec<_> = files.into_iter().filter_map(|path| {
                         let path = path.strip_prefix(root.path()).ok()?.to_str()?.replace('\\', "/");
-                        root.resolve(&path, include_ignored).ok()?;
+                        root.entry_path(&path).ok()?;
                         Some(path)
                     }).take(MAX_WATCH_PATHS).collect();
                     paths.sort();

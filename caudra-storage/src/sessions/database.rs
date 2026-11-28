@@ -363,7 +363,7 @@ use crate::automation::{
     SESSION_AUTOMATION_BYTES, automation_running, automation_totals, relocate_automations,
     trim_automations,
 };
-use crate::background::{JobOwner, accept_owned_job_event};
+use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::board::bump_linked_board_clocks;
 use crate::id::{Id, IdKind, ItemId, MessageId, SessionId};
@@ -5020,6 +5020,14 @@ impl SessionDatabase {
                 if let Some(forked) = &session.forked_outputs {
                     copy_saved_outputs(&transaction, forked.source, session.id, &forked.ids)?;
                 }
+                if let Some(forked) = &session.forked_tasks {
+                    copy_background_tasks(
+                        &transaction,
+                        forked.source,
+                        session.id,
+                        &forked.records,
+                    )?;
+                }
                 0
             }
         };
@@ -5805,6 +5813,8 @@ where
         base_write_version: AtomicI64::new(root.write_version),
         write_version,
         forked_outputs: None,
+        unreadable_tool_outputs: unreadable_tool_ids.clone(),
+        forked_tasks: None,
     };
     let mut cursor = SessionCursor::new(
         &session,
@@ -18558,6 +18568,7 @@ CREATE TABLE subagents (
             outputs,
             [(READABLE_ID, &KnownOutput::Known(READABLE_VALUE))]
         );
+        assert_eq!(loaded.unreadable_tool_outputs(), [RETIRED_ID]);
 
         loaded.insert_tool_output(ADDED_ID.into(), KnownOutput::Known(READABLE_VALUE));
         database.save(&loaded, Some(&cursor)).unwrap();

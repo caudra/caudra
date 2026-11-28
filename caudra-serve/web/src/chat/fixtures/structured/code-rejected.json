@@ -1,0 +1,11 @@
+{
+  "output": {
+    "Code": {
+      "code": "6 * 7",
+      "outcome": {
+        "status": "rejected",
+        "message": "Unexpected token at 1:3"
+      }
+    }
+  }
+}

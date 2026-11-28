@@ -26,7 +26,7 @@ import { Action, GitOutputPanel } from "../parts"
 import { FetchedNote, SyncMenu } from "../toolbar"
 import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
-import { changesetOf, commitActions, fileCommands } from "../graph/actions"
+import { changesetOf, commitActions, fileCommands, rangeComparison } from "../graph/actions"
 import { refStates } from "../graph/format"
 import { ShallowNotice } from "../graph/row"
 import { useGraphRequests } from "../graph/requests"
@@ -131,6 +131,10 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   }
   const rows = useStableHandlers({ select: (index: number | null) => select(index), activate })
   const markerLabel = (marker: GraphItem) => marker.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
+  const compareRange = (marker: GraphItem) => {
+    const sides = rangeComparison(marker, graph.upstream?.name, states.current)
+    return sides && (() => openInTab.compare(worktreeRef, sides.base, sides.head))
+  }
   const position = matchPosition(matches, selected)
   const noMatch = !!search.query && matches.length === 0 && !graph.loading
   const status = graph.error ?? (graph.loading && graph.items.length === 0 ? "Loading history…" : !graph.loading && graph.items.length === 0 ? "No commits yet." : null)
@@ -172,7 +176,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} keys={keys} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={rows.select} activate={rows.activate} search={search} matches={matchSet}
-          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} more={graph.more} ref={scroller}
+          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { worktree: worktreeRef, view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} compareRange={compareRange} states={states} more={graph.more} ref={scroller}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>
@@ -180,7 +184,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="details" panelRef={details} defaultSize={smallScreen ? "55%" : "35%"} minSize="200px" collapsible collapsedSize="0px" className="flex min-h-0 min-w-0 flex-col">
         <DetailPane item={item} detail={detail} upstream={graph.upstream?.name ?? null} close={() => select(null)}
           select={commit => setPending(commit)} commands={commands} view={view} sessions={item?.commit ? commitSessions(item.commit.refs, sessions) : []}
-          webUrl={selectedCommit?.kind === "ready" ? selectedCommit.value.web_url : null}
+          webUrl={selectedCommit?.kind === "ready" ? selectedCommit.value.web_url : null} compare={item && compareRange(item)}
           cards={item?.commit && <CommitCards key={item.commit.id} client={client} tree={worktree} commit={item.commit.id} />} />
       </ResizablePanel>
     </ResizablePanelGroup>

@@ -1,0 +1,11 @@
+{
+  "output": {
+    "Code": {
+      "code": "6 * 7",
+      "outcome": {
+        "status": "unavailable",
+        "message": "No runtime can run JavaScript here"
+      }
+    }
+  }
+}

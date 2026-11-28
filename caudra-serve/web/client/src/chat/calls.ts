@@ -25,6 +25,7 @@ const SETTLED_RANK = STATUS_RANK.completed
  * the two comes first holds until a new run starts under its id. */
 const PROVENANCE_RANK: Record<Provenance, number> = { ordinary: 0, early: 1, adopted: 2, abandoned: 2 }
 const OPEN: ReadonlySet<Execution> = new Set(["drafting", "queued", "awaitingApproval", "running", "cancelling"])
+const UNSTARTED: ReadonlySet<Execution> = new Set(["drafting", "queued", "awaitingApproval"])
 const DETAILS: Record<Exclude<ToolOutcome, "cancelled">, OutcomeDetail> = {
   timeout: "timeout",
   denied: "denied",
@@ -42,6 +43,11 @@ export const UNANNOUNCED_RUN: CallRun = {
 /** Whether the server has yet to say how the call ended. */
 export function isOpen(execution: Execution): boolean {
   return OPEN.has(execution)
+}
+
+/** Whether the call has yet to start: the model still writes it, or it waits its turn or an approval. */
+export function isUnstarted(execution: Execution): boolean {
+  return UNSTARTED.has(execution)
 }
 
 /** A call the turn ended under stays `failed` on the wire for other clients,

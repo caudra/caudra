@@ -5,9 +5,15 @@ use caudra_agent::code::runner::{
     self as script_runner, ReplLease, ReplSlot, ScriptCall, ScriptHost, ScriptInvocation,
     ScriptRun, ScriptRunner, ScriptStatus,
 };
+#[cfg(all(test, debug_assertions))]
+use caudra_agent::code::sheet::engine;
 use caudra_agent::tools::native::code::CodeTool;
+use caudra_agent::tools::native::{self as native_tools, sheet};
 use caudra_agent::tools::{CODE_TOOL_NAME, Tool, ToolRegistry, cli_tool_ctx};
 use caudra_agent::types::ToolOutput;
+use caudra_config::FeatureFlags;
+use caudra_storage::StateDir;
+use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_workcell::WorkcellHost;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -22,6 +28,12 @@ const ECHOED: &str = "hi";
 const DECLARATIONS: &str =
     "declare const srv: { echo(options: { text: string }): Promise<string> };\n";
 const SNIPPET: &str = "return await srv.echo({text: 'hi'});";
+const SHEET_SNIPPET: &str = r#"const book = await sheet.create("budget.xlsx", { sheets: ["Q1"] });
+await sheet.write(book, "Q1!A1", "Item,Cost\nRent,1200\nFood,300\nTotal,=SUM(B2:B3)");
+const read = await sheet.read(book, "Q1!B4");
+return read.values[0][0];"#;
+const SHEET_TOTAL: &str = "1500";
+const STATE_DIR: &str = "state";
 
 /// Plain computation runs through the `code` tool on the embedded JavaScript runtime, and
 /// Workcell's own isolated `code` is not registered in its place.
@@ -49,6 +61,37 @@ pub fn production_host_computes_through_the_code_tool_with_the_embedded_runtime(
     assert_eq!(output.outcome, CodeOutcome::Completed);
     assert_eq!(output.result.as_deref(), Some(EXPECTED_RESULT));
     assert_eq!(output.stdout, EXPECTED_STDOUT);
+}
+
+/// A `sheet` snippet creates a workbook, writes a formula, and reads back the value IronCalc
+/// computed, through the `code` tool and the hosted `sheet` tool on the embedded runtime. The
+/// smoke binary computes in its sheet engine's process, and this test binary, which is none,
+/// computes itself.
+#[cfg_attr(test, test)]
+pub fn production_host_computes_a_sheet_through_the_code_tool() {
+    #[cfg(all(test, debug_assertions))]
+    engine::run_in_process();
+    let root = TempDir::new().expect("tempdir");
+    script_runner::install(Arc::new(JsRunner::default()));
+    let registry = ToolRegistry::new();
+    native_tools::register(&registry, FeatureFlags::default()).expect("native registration");
+    let mut ctx = cli_tool_ctx(root.path());
+    ctx.registry = Arc::new(registry);
+    ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(
+        root.path().join(STATE_DIR),
+    ))));
+    let invocation = CodeTool
+        .parse(&json!({"code": SHEET_SNIPPET}))
+        .expect("valid code input");
+    let result = smol::block_on(invocation.execute(&ctx));
+
+    let Ok(ToolOutput::Code(output)) = result.output else {
+        panic!("a code card, got {:?}", result.output);
+    };
+    assert_eq!(output.outcome, CodeOutcome::Completed, "{output:?}");
+    assert_eq!(output.result.as_deref(), Some(SHEET_TOTAL), "{output:?}");
+    assert!(root.path().join("budget.xlsx").exists());
+    assert!(sheet::available(&ctx));
 }
 
 struct Echo;

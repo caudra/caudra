@@ -1,18 +1,20 @@
 import { toast } from "sonner"
 
-import { chatTabId, worktreeRef, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
+import { chatTabId, worktreeRef, type CenterTab, type CompareSide, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
 import type { Attachment } from "@/composer/draft"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { counted } from "#web/lib/clipboard"
 import { usePanel, useShowPanel } from "#web/router"
 import { useApp } from "@/store"
-import type { DiffOptions, OpenFileOptions, Placing } from "@/store/center"
+import type { CompareOptions, DiffOptions, OpenFileOptions, Placing } from "@/store/center"
 
 export const OPEN_IN_MERGE_EDITOR = "Open in Merge Editor"
 const MIDDLE_BUTTON = 1
 
 /** How a gesture opens a tab. */
 export type OpenIntent = Omit<Placing, "source">
+
+export type MergePreview = Omit<Extract<CenterTab, { kind: "merge-preview" }>, "kind" | keyof WorktreeRef>
 
 type Gesture = { ctrlKey: boolean; metaKey: boolean; altKey: boolean; button?: number }
 
@@ -47,6 +49,7 @@ export function useOpenInTab(source?: TabId) {
   const openGraph = useApp(state => state.openGraph)
   const openCommit = useApp(state => state.openCommit)
   const openMerge = useApp(state => state.openMerge)
+  const openCompare = useApp(state => state.openCompare)
   const openCenterTab = useApp(state => state.openCenterTab)
   const revealInFiles = useApp(state => state.revealInFiles)
   const where: Placing = phone ? { side: false } : source === undefined ? {} : { source }
@@ -62,6 +65,10 @@ export function useOpenInTab(source?: TabId) {
     board: (worktree: WorktreeRef) => { openCenterTab({ kind: "board", ...worktreeRef(worktree) }, { focus: true }); show() },
     commit: (worktree: WorktreeRef, id: string, intent?: OpenIntent) => { openCommit(worktree, id, { ...intent, ...where }); show() },
     merge: (worktree: WorktreeRef, path: string, conflict?: number) => { openMerge(worktree, path, conflict); show() },
+    /** Opens what `head` changed against `base`: two folders or whole revisions in a compare tab. */
+    compare: (worktree: WorktreeRef, base: CompareSide, head: CompareSide, options?: CompareOptions) => { openCompare(worktree, base, head, { ...options, ...where }); show() },
+    /** Shows one file as merging commit `head` into commit `base` would leave it. */
+    mergePreview: (worktree: WorktreeRef, preview: MergePreview) => { openCenterTab({ kind: "merge-preview", ...worktreeRef(worktree), ...preview }, { focus: true }); show() },
   }
 }
 

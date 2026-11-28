@@ -21,6 +21,7 @@ use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use caudra_agent::code::sheet::engine;
 use caudra_config::FeatureFlags;
 #[cfg(unix)]
 use caudra_terminal_holder::{HOLD_COMMAND, ZYGOTE_COMMAND, hold_main, zygote_main};
@@ -50,6 +51,9 @@ const PROMPT_HINT: &str = "tip: to open a session with a message, use `caudra --
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> ExitCode {
+    if let Some(code) = engine::run_if_asked() {
+        return code;
+    }
     #[cfg(unix)]
     if let Some(code) = terminal_holder_command() {
         return code;

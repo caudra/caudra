@@ -6,19 +6,23 @@ import { framePath, type NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
 import { SignedOut } from "@/store/shell"
 import {
+  downloadTicketSchema,
   frameTicketSchema,
   frameTicketUrl,
   mediaUrl,
   playTicketSchema,
   svgFrameTicketSchema
 } from "@/media/schema"
-import type { ImageSource, MediaSource } from "@/media/model"
-import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "@/media/source"
+import type { FileSource, ImageSource, MediaSource } from "@/media/model"
+import { previewSourceUrl, SESSION_FIELD, sourceUrl, type MediaWorktree } from "@/media/source"
+import { taggedVersionSchema, VERSION_FIELD } from "@/workbench/schema"
 
 export const UNAVAILABLE = "No longer available"
 export const LOADING_IMAGE = "Loading image…"
 const UNPREVIEWABLE = "This image format cannot be previewed."
 const NOT_MODIFIED = 304
+const PRECONDITION_FAILED = 412
+const NOT_STREAMED = 415
 const IMAGE_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -43,13 +47,21 @@ export function mediaRequest(path: string, init?: RequestInit) {
   return signedIn(globalThis.fetch.bind(globalThis), localStorage)(path, init)
 }
 
-export function mediaError(error: unknown): string {
-  const status =
-    error instanceof Refused
+function statusOf(error: unknown): unknown {
+  return error instanceof Refused
+    ? error.status
+    : error instanceof Error && "status" in error
       ? error.status
-      : error instanceof Error && "status" in error
-        ? error.status
-        : null
+      : null
+}
+
+/** Whether `error` refused a read of a file at a version the file has since left. */
+export function changedSince(error: unknown): boolean {
+  return statusOf(error) === PRECONDITION_FAILED
+}
+
+export function mediaError(error: unknown): string {
+  const status = statusOf(error)
   if (status === 404 || status === 410) return UNAVAILABLE
   if (error instanceof SignedOut || status === 401) return "Sign in to view this media."
   return error instanceof Error ? error.message : "Could not load this media."
@@ -74,9 +86,9 @@ export async function frameTicket(
 
 async function sourceTicket<T extends { url: string }>(
   source: MediaSource,
-  kind: "play" | "svg-frame",
+  kind: "play" | "svg-frame" | "download",
   schema: z.ZodType<T>,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   tree: MediaWorktree | null,
   send: Send,
   node?: NodeId,
@@ -87,14 +99,17 @@ async function sourceTicket<T extends { url: string }>(
   const base =
     source.type === "media" ? sourcePath.pathname : sourcePath.pathname.replace(/\/read$/, "")
   const path = sourcePath.searchParams.get("path")
-  const includeIgnored = source.type === "file" && !!source.includeIgnored
+  const version = kind === "play" && source.type === "file" ? source.version : undefined
   const selected = sourcePath.searchParams.get("instance")
   const response = await send(instancePath(`${base}/${kind}-ticket`, selected ?? undefined), {
     method: "POST",
     signal,
     ...(source.type === "file" && {
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, include_ignored: includeIgnored })
+      body: JSON.stringify({
+        path,
+        ...(version !== undefined && { [VERSION_FIELD]: version })
+      })
     })
   })
   const ticket = schema.parse(await response.json())
@@ -103,10 +118,44 @@ async function sourceTicket<T extends { url: string }>(
     url.pathname !== framePath(`${base}/${kind}`) ||
     url.searchParams.get("instance") !== selected ||
     url.searchParams.get("path") !== path ||
-    (url.searchParams.get("include_ignored") === "true") !== includeIgnored
+    url.searchParams.get(VERSION_FIELD) !== (version ?? null)
   )
     throw new Error("The preview ticket belongs to another media item.")
   return ticket
+}
+
+/** Where a viewer reads `source` in ranges. A worktree file is read at the version its source
+ * names, or else at the one a probe of it finds, so every range it reads is of one version. One
+ * the server does not stream, such as a PDF with bytes before its header, is read as it is. */
+export async function rangedUrl(
+  source: MediaSource,
+  signal: AbortSignal,
+  tree: MediaWorktree | null = null,
+  node?: NodeId,
+  instance?: string
+): Promise<string> {
+  if (source.type !== "file") return sourceUrl(source, tree, node, instance)
+  if (source.version !== undefined) return previewSourceUrl(source, tree, node, instance, source.version)
+  try {
+    const { headers } = await mediaRequest(previewSourceUrl(source, tree, node, instance), { method: "HEAD", signal })
+    return previewSourceUrl(source, tree, node, instance, taggedVersionSchema.parse(headers.get("ETag")))
+  } catch (error) {
+    if (statusOf(error) === NOT_STREAMED) return sourceUrl(source, tree, node, instance)
+    throw error
+  }
+}
+
+/** Saves the worktree file `source` names through a download ticket, so the browser fetches it
+ * however large it is. */
+export async function downloadFile(
+  source: FileSource,
+  tree: MediaWorktree | null,
+  node?: NodeId,
+  instance?: string,
+  signal?: AbortSignal
+) {
+  const ticket = await sourceTicket(source, "download", downloadTicketSchema, signal, tree, mediaRequest, node, instance)
+  downloadUrl(ticket.url)
 }
 
 export function playTicket(
