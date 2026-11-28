@@ -9,6 +9,8 @@ LUA_SOURCES := caudra-lua/lua caudra-lua/example caudra-lua/tests/lua
 WEB_DIR := caudra-serve/web
 BUN := bun --no-env-file
 WEB_UI ?= 1
+FUZZ_SECONDS ?= 60
+GRAMMARS ?=
 WEB_UI_FEATURES := $(if $(filter 1,$(WEB_UI)),--features caudra-serve/web-ui)
 
 include scripts/cargo-cache.mk
@@ -38,7 +40,7 @@ SYNTAX_GUEST_MANIFEST := workcell/crates/syntax-guest/Cargo.toml
 ANDROID_TARGET := aarch64-linux-android
 ANDROID_FORBIDDEN := aws-lc-sys|aws-lc-rs|crossterm|image|hyper
 
-.PHONY: help hooks js-guest syntax-guest target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest syntax-guest fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -50,6 +52,7 @@ help:
 		'  make hooks          Install the repository git hooks for every worktree' \
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
 		'  make syntax-guest   Build the tree-sitter guest wasm without building Caudra' \
+		'  make fuzz-grammars  Fuzz every shipped tree-sitter grammar for FUZZ_SECONDS each (GRAMMARS= to pick)' \
 		'  make target-sweep   Trim build units and incremental caches to TARGET_CACHE_SIZE (default 40G)' \
 		'  make jobserver-status  Show the free tokens of the build jobserver every checkout shares' \
 		'  make jobserver-reset   Restart the shared build jobserver with BUILD_JOBS tokens' \
@@ -111,6 +114,9 @@ js-guest:
 
 syntax-guest:
 	$(PYTHON) scripts/build-syntax-guest.py
+
+fuzz-grammars:
+	$(PYTHON) scripts/fuzz-grammars.py --seconds $(FUZZ_SECONDS) $(foreach grammar,$(GRAMMARS),--grammar $(grammar))
 
 target-sweep:
 	$(PYTHON) scripts/sweep-target.py
