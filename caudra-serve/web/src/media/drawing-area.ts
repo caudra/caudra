@@ -1,4 +1,4 @@
-import type { ExcalidrawElement, ExcalidrawTextElement } from "@excalidraw/excalidraw/element/types"
+import type { ExcalidrawElement, ExcalidrawTextElement, FontFamilyValues } from "@excalidraw/excalidraw/element/types"
 
 import { lineCount } from "@/drawing/restore"
 import type { Frame } from "@/drawing/work"
@@ -25,6 +25,10 @@ const TEXT_PADDING = 0.5
  * (Nunito's 1.364). It centres that span on each line, so it passes a line shorter than it by half
  * the difference above and below. */
 const LINE_SPAN = 1.4
+/** A family the package lists no font for. The editor paints a text of no family, which restore
+ * keeps, in the fallback font it paints such a family in, while the package measures one of no
+ * family in Excalifont. */
+const UNLISTED_FAMILY = -1 as FontFamilyValues
 /** How far the pinned package's ink can reach past the box `commonBounds` measures of an element,
  * in scene units, as fitted to its own shapes and checked on 400,000 random shapes, lines, arrows
  * and freehand strokes, with stroke widths to 100 and roughness to 10, none of which inked past it.
@@ -111,7 +115,7 @@ export function shownArea(elements: readonly ExcalidrawElement[], { getCommonBou
  * line with no width to fit it to. */
 function measuredTexts(elements: readonly ExcalidrawElement[], convertToExcalidrawElements: Measure["convertToExcalidrawElements"]): Map<ExcalidrawElement, Size> {
   const texts = elements.filter((element): element is ExcalidrawTextElement => element.type === "text")
-  const sizes = convertToExcalidrawElements(texts.map(({ text, fontFamily, fontSize, lineHeight }) => ({ type: "text", x: 0, y: 0, text, fontFamily, fontSize, lineHeight })))
+  const sizes = convertToExcalidrawElements(texts.map(({ text, fontFamily, fontSize, lineHeight }) => ({ type: "text", x: 0, y: 0, text, fontFamily: fontFamily || UNLISTED_FAMILY, fontSize, lineHeight })))
   return new Map(texts.map((text, index) => [text, sizes[index]]))
 }
 

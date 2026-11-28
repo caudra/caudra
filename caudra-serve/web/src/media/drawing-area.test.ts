@@ -4,7 +4,8 @@ import { expect, test } from "bun:test"
 import type { Frame } from "@/drawing/work"
 import { cutFrameNames, shownArea } from "./drawing-area"
 
-const BASE = { angle: 0, frameId: null, strokeWidth: 2, roughness: 1, backgroundColor: "transparent", fillStyle: "solid", fontSize: 20, startArrowhead: null, endArrowhead: null, containerId: null, name: null }
+const EXCALIFONT = 5
+const BASE = { angle: 0, frameId: null, strokeWidth: 2, roughness: 1, backgroundColor: "transparent", fillStyle: "solid", fontFamily: EXCALIFONT, fontSize: 20, startArrowhead: null, endArrowhead: null, containerId: null, name: null }
 const FRAME = { ...BASE, id: "frame", type: "frame", x: 0, y: 0, width: 200, height: 200 }
 const IN_FRAME = { frameId: FRAME.id }
 const BOX = { ...BASE, id: "box", type: "rectangle", x: 50, y: 50, width: 100, height: 100 }
@@ -18,12 +19,21 @@ const SPANNED = 1.4
 /** Three lines of text in a box of 1 by 1, which the stand-in measures 24 wide and 168 tall. */
 const CRAMPED = { ...BOX, type: "text", width: 1, height: 1, fontSize: 40, lineHeight: SPANNED, text: "MMM\nWWW\nHHH" }
 
-/** Measures each text as `GLYPH_WIDTH` for each character of its longest line, and its lines at its
- * font size and line height, as the package's `convertToExcalidrawElements` measures one in its own font. */
+/** How wide the stand-in measures each character in the fallback font, for a family it lists no font for. */
+const FALLBACK_GLYPH_WIDTH = 12
+const FONT_FAMILY = { Helvetica: 2, Excalifont: EXCALIFONT }
+const LISTED: ReadonlySet<unknown> = new Set(Object.values(FONT_FAMILY))
+
+/** Measures each text as `GLYPH_WIDTH` for each character of its longest line, or `FALLBACK_GLYPH_WIDTH` in a family
+ * it does not list, and its lines at its font size and line height, as the package's `convertToExcalidrawElements`
+ * measures one in its own font: in Excalifont when it has no family. */
 const PACKAGE = {
-  FONT_FAMILY: { Helvetica: 2 },
-  convertToExcalidrawElements: (texts: readonly { text: string; fontSize: number; lineHeight?: number }[]) =>
-    texts.map(({ text, fontSize, lineHeight = 1.25 }) => ({ width: Math.max(...text.split("\n").map((line) => line.length)) * GLYPH_WIDTH, height: text.split("\n").length * fontSize * lineHeight })),
+  FONT_FAMILY,
+  convertToExcalidrawElements: (texts: readonly { text: string; fontFamily?: number; fontSize: number; lineHeight?: number }[]) =>
+    texts.map(({ text, fontFamily, fontSize, lineHeight = 1.25 }) => {
+      const glyphWidth = LISTED.has(fontFamily || EXCALIFONT) ? GLYPH_WIDTH : FALLBACK_GLYPH_WIDTH
+      return { width: Math.max(...text.split("\n").map((line) => line.length)) * glyphWidth, height: text.split("\n").length * fontSize * lineHeight }
+    }),
   getCommonBounds: (shown: readonly ExcalidrawElement[]) => {
     const [{ x, y, width, height }] = shown
     return [x, y, x + width, y + height] as [number, number, number, number]
@@ -66,6 +76,12 @@ test.each([
   const shown = area(...elements)
   for (const [key, value] of Object.entries(expected)) expect(shown[key as keyof Frame]).toBeCloseTo(value)
 })
+test.each([null, 0, undefined])("a text whose family is %p is measured in the fallback font the editor paints it in", (fontFamily) => {
+  const text = { ...CRAMPED, text: "M".repeat(30) }
+  expect(area({ ...text, fontFamily })).toEqual(area({ ...text, fontFamily: 99 }))
+  expect(area({ ...text, fontFamily })).not.toEqual(area(text))
+})
+
 const WIDE = "w".repeat(FRAME.width / GLYPH_WIDTH)
 
 test.each([

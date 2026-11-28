@@ -19,6 +19,7 @@ import {
   LONG_INDEX,
   LONG_NAME,
   LONG_TEXT,
+  MARK_STACK,
   NO_POINTS,
   NO_SIZE,
   NON_IMAGE_SCALE,
@@ -54,6 +55,8 @@ import {
 } from "./scene"
 import { drawingWork, type FileBytes } from "./work"
 
+/** A combining acute accent. */
+const ACUTE = "\u0301"
 /** A file excalidraw.com saved on 2026-11-25, which the `drawing` module's tests read too. */
 const EXCALIDRAW_COM = readFileSync(new URL("../../../../../caudra-agent/src/code/drawing/testdata/excalidraw-com.excalidraw", import.meta.url), "utf8")
 /** Drawings at and past each limit with what opening them gives, which the `drawing` module's tests
@@ -86,6 +89,7 @@ const REFUSALS: Readonly<Record<string, string>> = {
   legacyFont: LEGACY_FONT,
   lineHeight: LINE_HEIGHT,
   noSize: NO_SIZE,
+  markStack: MARK_STACK,
   twoLabels: TWO_LABELS,
   sharedLabel: SHARED_LABEL,
   oneSidedLabel: ONE_SIDED_LABEL,
@@ -402,9 +406,31 @@ test.each([
   ["a line height past the most", { lineHeight: DRAWING_LIMITS.lineHeight + 0.5 }, LINE_HEIGHT],
   ["a line height below the least", { lineHeight: 1e-9 }, LINE_HEIGHT],
   ["a height that gives a line height past the most", { height: 20 * DRAWING_LIMITS.lineHeight + 1, fontSize: 20 }, LINE_HEIGHT],
-  ["no size", { width: 0, height: 0 }, NO_SIZE]
+  ["no size", { width: 0, height: 0 }, NO_SIZE],
+  ["five combining marks on one letter", { text: `a${ACUTE.repeat(5)}` }, MARK_STACK],
+  ["five enclosing marks on one letter", { text: `a${"\u20dd".repeat(5)}` }, MARK_STACK],
+  ["three marks on a letter that decomposes into two more", { text: `Ǻ${ACUTE.repeat(3)}` }, MARK_STACK],
+  ["five marks with a zero-width non-joiner among them", { text: `a${ACUTE.repeat(2)}\u200c${ACUTE.repeat(3)}` }, MARK_STACK],
+  ["five marks in the text it wraps again from", { originalText: `a${ACUTE.repeat(5)}` }, MARK_STACK],
 ])("a text with %s keeps the drawing from opening", (_, fields, reason) => {
   expect(opened(drawing([{ ...LABEL, containerId: null, ...fields }]))).toEqual({ refused: `element "label" ${reason}` })
+})
+
+test.each([
+  ["four combining marks on one letter", `a${ACUTE.repeat(4)}`],
+  ["three marks, a letter, and three more", `a${ACUTE.repeat(3)}b${ACUTE.repeat(3)}`],
+  ["Vietnamese, decomposed", "Tiếng Việt có dấu: Ẫ ệ ữ ợ ằ".normalize("NFD")],
+  ["Hebrew with its points and cantillation", "בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹהִ֑ים"],
+  ["Arabic with the marks of the Quran", "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ"],
+  ["Thai with its vowels and tones", "ที่นี่ น้ำ กิ์ ปั๋ฟุ้"],
+  ["Devanagari with Vedic accents", "अग्निमी॑ळे पु॒रोहि॑तं क्ष्म्य"],
+  ["Tibetan stacks", "བསྒྲུབས ཧཱུྃ ཀྵྻ ཨོཾ"],
+])("a text with %s opens", (_, text) => {
+  expect(opened(drawing([{ ...LABEL, containerId: null, text, originalText: text }]))).not.toHaveProperty("refused")
+})
+
+test("a deleted text stacks as many marks as it likes, as nothing draws it", () => {
+  expect(opened(drawing([BOX, { ...LABEL, containerId: null, isDeleted: true, text: `a${ACUTE.repeat(50)}` }]))).not.toHaveProperty("refused")
 })
 
 test("a text's legacy font sets the size it draws at and the family it draws in", () => {
