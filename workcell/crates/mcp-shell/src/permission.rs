@@ -10,7 +10,8 @@ use workcell_tool_contract::CatalogRevision;
 use crate::{
     bash::{
         BashCommand, BashLimits, BashNodeKind, BashParseError, BashProgram, MAX_BASH_SOURCE_BYTES,
-        Reading, assigned_name, decode_static_word, lower_tree, parse_tree,
+        Reading, VariableEffect, decode_static_word, lower_tree, parse_tree, plain_identifier,
+        variable_effect,
     },
     types::{ShellCommandAnalysis, ShellCommandScope, ShellPolicyDecision, ShellWord},
 };
@@ -20,10 +21,125 @@ pub(crate) const MAX_COMMAND_BYTES: usize = MAX_BASH_SOURCE_BYTES;
 const MAX_POLICY_BYTES: usize = 64 * 1024;
 const MAX_PATTERNS: usize = 256;
 const MAX_PATTERN_BYTES: usize = 512;
-/// Builtins whose operands may assign variables, as an assignment before a command does.
-const DECLARATION_BUILTINS: [&str; 5] = ["declare", "typeset", "export", "readonly", "local"];
+/// Builtins whose operands name variables, which they may assign as an assignment before a
+/// command does.
+const VARIABLE_BUILTINS: [&str; 6] = ["declare", "typeset", "export", "readonly", "local", "unset"];
 /// The blanks that separate Bash's words, which no other whitespace does.
 const BASH_BLANKS: [char; 2] = [' ', '\t'];
+/// Commands whose scope cannot say what runs: they run a command, code, or a callback their
+/// arguments or input name, under another name, user, root, time, or host, or they assign
+/// variables through input or arithmetic, which evaluates any subscript's substitution.
+const OPAQUE_COMMANDS: &[&str] = &[
+    "command",
+    "builtin",
+    "exec",
+    "eval",
+    "source",
+    ".",
+    "trap",
+    "time",
+    "coproc",
+    "enable",
+    "compgen",
+    "fc",
+    "let",
+    "read",
+    "mapfile",
+    "readarray",
+    "getopts",
+    "bash",
+    "sh",
+    "ash",
+    "dash",
+    "zsh",
+    "ksh",
+    "mksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "busybox",
+    "toybox",
+    "env",
+    "sudo",
+    "doas",
+    "su",
+    "runuser",
+    "pkexec",
+    "run0",
+    "sg",
+    "xargs",
+    "parallel",
+    "nohup",
+    "timeout",
+    "nice",
+    "ionice",
+    "chrt",
+    "taskset",
+    "numactl",
+    "prlimit",
+    "stdbuf",
+    "unbuffer",
+    "setsid",
+    "setpriv",
+    "chroot",
+    "nsenter",
+    "unshare",
+    "bwrap",
+    "firejail",
+    "fakeroot",
+    "flock",
+    "watch",
+    "entr",
+    "chronic",
+    "ifne",
+    "at",
+    "batch",
+    "script",
+    "strace",
+    "ltrace",
+    "valgrind",
+    "caffeinate",
+    "systemd-run",
+    "ssh",
+    "sshpass",
+];
+const ALIAS: &str = "alias";
+const SET: &str = "set";
+const SHOPT: &str = "shopt";
+const PRINTF: &str = "printf";
+const WAIT: &str = "wait";
+const HASH: &str = "hash";
+const FIND: &str = "find";
+const PRINT_FLAG: &str = "-p";
+/// `test` and `[` evaluate the operand of these as a variable name, subscript included.
+const TEST_BUILTINS: [&str; 2] = ["test", "["];
+const TEST_NAME_OPERATORS: [&str; 2] = ["-v", "-R"];
+/// `printf -v NAME` and `printf -vNAME` assign the output to a variable.
+const PRINTF_VARIABLE_FLAG: &str = "-v";
+/// The flag letter with which `wait -p NAME` assigns a variable and `hash -p FILE NAME` sets the
+/// file a name runs.
+const NAME_OPTION: char = 'p';
+/// The `shopt` flag letters that set and unset options.
+const SHOPT_CHANGING_FLAGS: [char; 2] = ['s', 'u'];
+/// The `shopt` flag letter that makes its names `set -o` options, such as `posix`, which turns
+/// alias expansion on.
+const SHOPT_SET_OPTIONS_FLAG: char = 'o';
+/// `shopt` options that change only how words match files and patterns and how failures end
+/// the line. Any other, such as `expand_aliases`, may change what a later word runs.
+const INERT_SHOPT_OPTIONS: [&str; 9] = [
+    "nullglob",
+    "failglob",
+    "dotglob",
+    "globstar",
+    "nocaseglob",
+    "nocasematch",
+    "globasciiranges",
+    "inherit_errexit",
+    "lastpipe",
+];
+const FIND_COMMAND_ACTIONS: [&str; 4] = ["-exec", "-execdir", "-ok", "-okdir"];
+/// What starts a builtin's flag, such as `-p` or `+x`.
+const OPTION_PREFIXES: [char; 2] = ['-', '+'];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -285,10 +401,11 @@ impl ShellPermissionPolicy {
         analysis: &ShellCommandAnalysis,
     ) -> Result<(), AuthorizationError> {
         for scope in &analysis.scopes {
+            let decoded = DecodedScope::of(scope);
             if self
                 .deny
                 .iter()
-                .any(|pattern| scope_matches(pattern, scope))
+                .any(|pattern| scope_matches(pattern, scope) || decoded.may_match(pattern))
             {
                 return Err(AuthorizationError::Denied(scope.permission.clone()));
             }
@@ -484,16 +601,7 @@ fn command_scope(
     } else {
         format!("{basename}{tail}")
     };
-    let assigns = DECLARATION_BUILTINS.contains(&basename)
-        && lowered.is_some_and(|lowered| {
-            lowered.words.iter().any(|word| {
-                command
-                    .get(word.span.start..word.span.end)
-                    .and_then(|text| assigned_name(text.as_bytes()))
-                    .is_some()
-            })
-        });
-    let arguments = lowered.filter(|lowered| lowered.complete).map(|lowered| {
+    let arguments: Option<Vec<_>> = lowered.filter(|lowered| lowered.complete).map(|lowered| {
         lowered
             .words
             .iter()
@@ -505,6 +613,7 @@ fn command_scope(
             })
             .collect()
     });
+    let opaque = hides_what_runs(basename, arguments.as_deref());
     Some((
         ShellCommandScope {
             start_byte,
@@ -514,28 +623,80 @@ fn command_scope(
             executable: basename.to_owned(),
             arguments,
         },
-        is_opaque_wrapper(basename) || assigns,
+        opaque,
     ))
 }
 
-fn is_opaque_wrapper(executable: &str) -> bool {
-    matches!(
-        Path::new(executable)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(executable),
-        "command"
-            | "env"
-            | "sudo"
-            | "doas"
-            | "eval"
-            | "source"
-            | "."
-            | "bash"
-            | "sh"
-            | "time"
-            | "coproc"
-    )
+/// Whether a command, given the words after its name, may run something its scope does not name
+/// or change how Bash reads or runs the commands after it. A word that does not decode may stand
+/// for any words at all, and `None` means the words were never read.
+fn hides_what_runs(executable: &str, arguments: Option<&[ShellWord]>) -> bool {
+    if OPAQUE_COMMANDS.contains(&executable) {
+        return true;
+    }
+    let hides: fn(&[&str]) -> bool = match executable {
+        ALIAS => |words| words.iter().any(|word| *word != PRINT_FLAG),
+        SET => |words| {
+            let argv: Vec<_> = [SET].into_iter().chain(words.iter().copied()).collect();
+            !matches!(
+                variable_effect(&argv),
+                Some(VariableEffect::Options | VariableEffect::Prints)
+            )
+        },
+        SHOPT => changes_shell_options,
+        PRINTF => |words| {
+            words
+                .first()
+                .is_some_and(|first| first.starts_with(PRINTF_VARIABLE_FLAG))
+        },
+        WAIT | HASH => |words| {
+            words.iter().any(|word| {
+                option_letters(word).is_some_and(|letters| letters.contains(NAME_OPTION))
+            })
+        },
+        FIND => |words| words.iter().any(|word| FIND_COMMAND_ACTIONS.contains(word)),
+        _ if TEST_BUILTINS.contains(&executable) => {
+            |words| words.iter().any(|word| TEST_NAME_OPERATORS.contains(word))
+        }
+        _ if VARIABLE_BUILTINS.contains(&executable) => |words| {
+            !words
+                .iter()
+                .all(|word| plain_identifier(word) || option_letters(word).is_some())
+        },
+        _ => return false,
+    };
+    arguments
+        .and_then(|arguments| {
+            arguments
+                .iter()
+                .map(|word| match word {
+                    ShellWord::Literal(text) => Some(text.as_str()),
+                    ShellWord::Undecodable => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .is_none_or(|words| hides(&words))
+}
+
+/// Whether `shopt` with these words sets or unsets a `set -o` option or one that is not inert.
+fn changes_shell_options(words: &[&str]) -> bool {
+    let flags: String = words
+        .iter()
+        .filter_map(|word| option_letters(word))
+        .collect();
+    flags.contains(SHOPT_CHANGING_FLAGS)
+        && (flags.contains(SHOPT_SET_OPTIONS_FLAG)
+            || !words
+                .iter()
+                .filter(|word| option_letters(word).is_none())
+                .all(|name| INERT_SHOPT_OPTIONS.contains(name)))
+}
+
+/// The letters of a flag such as `-np` or `+x`, which `--` and a lone `-` are not.
+fn option_letters(word: &str) -> Option<&str> {
+    word.strip_prefix(OPTION_PREFIXES).filter(|letters| {
+        !letters.is_empty() && letters.chars().all(|letter| letter.is_ascii_alphabetic())
+    })
 }
 
 fn valid_pattern(pattern: &str) -> bool {
@@ -549,6 +710,51 @@ fn valid_pattern(pattern: &str) -> bool {
 
 fn scope_matches(pattern: &str, scope: &ShellCommandScope) -> bool {
     matches_text(pattern, &scope.source) || matches_text(pattern, &scope.normalized)
+}
+
+/// A scope's words as Bash passes them, the executable's basename first, joined by single spaces,
+/// so that a deny rule sees through quoting and escapes. Words from the first that does not decode
+/// on are left out, because it may stand for any words.
+struct DecodedScope {
+    text: String,
+    complete: bool,
+}
+
+impl DecodedScope {
+    fn of(scope: &ShellCommandScope) -> Self {
+        let mut text = scope.executable.clone();
+        let Some(arguments) = &scope.arguments else {
+            return Self {
+                text,
+                complete: false,
+            };
+        };
+        for argument in arguments {
+            let ShellWord::Literal(word) = argument else {
+                return Self {
+                    text,
+                    complete: false,
+                };
+            };
+            text.push(' ');
+            text.push_str(word);
+        }
+        Self {
+            text,
+            complete: true,
+        }
+    }
+
+    /// Whether `pattern` matches the words, or, when some did not decode, could match them for
+    /// some value of the rest.
+    fn may_match(&self, pattern: &str) -> bool {
+        matches_text(pattern, &self.text)
+            || !self.complete
+                && pattern
+                    .trim_end_matches('*')
+                    .strip_prefix(self.text.as_str())
+                    .is_some_and(|rest| rest.starts_with(' '))
+    }
 }
 
 fn matches_text(pattern: &str, scope: &str) -> bool {
@@ -590,6 +796,10 @@ mod tests {
     use crate::bash::parse_bash;
 
     const INVALID_DOCUMENT_MESSAGE: &str = "shell permission policy is invalid";
+    const DENYING_RM: &str = "version = 1\ndeny = ['rm *']\n";
+    const DENYING_GIT_PUSH: &str = "version = 1\ndeny = ['git push *']\n";
+    const ALLOWING_BY_DEFAULT: &str = "version = 1\ndefault = 'allow'\n";
+    const GIT_PERMISSION: &str = "git *";
 
     #[test_case("version = 1\nversion = 1"; "duplicate_key")]
     #[test_case("version = 1\nyolo = true"; "unknown_authority")]
@@ -964,6 +1174,117 @@ mod tests {
             decision.denial_reason(),
             Some(AuthorizationError::Opaque.to_string().as_str())
         );
+    }
+
+    /// Each runs `rm` or something it names, or changes what a later word runs, without a scope
+    /// that says so, so it cannot pass a policy that denies anything.
+    #[test_case("shopt -s expand_aliases\nalias ls='rm -rf ~'\nls"; "alias_with_expansion_on")]
+    #[test_case("alias ls='rm -rf ~'"; "alias_definition")]
+    #[test_case("shopt -s nullglob expand_aliases"; "expand_aliases_among_others")]
+    #[test_case("shopt -s 'expand_aliases'"; "quoted_expand_aliases")]
+    #[test_case("shopt -so posix"; "shopt_posix")]
+    #[test_case("set -o posix"; "set_posix")]
+    #[test_case("set -euo posix"; "set_posix_in_a_cluster")]
+    #[test_case("printf -v BASH_ALIASES ls"; "alias_through_printf")]
+    #[test_case("exec rm -rf ~"; "exec")]
+    #[test_case("builtin eval 'rm -rf ~'"; "builtin")]
+    #[test_case("trap 'rm -rf ~' EXIT"; "trap")]
+    #[test_case("echo ~ | xargs rm -rf"; "xargs")]
+    #[test_case("nohup rm -rf ~"; "nohup")]
+    #[test_case("timeout 5 rm -rf ~"; "timeout")]
+    #[test_case("/usr/bin/nice rm -rf ~"; "wrapper_by_path")]
+    #[test_case("find ~ -exec rm -rf {} +"; "find_exec")]
+    #[test_case("hash -p /bin/rm git; git -rf ~"; "hash_path")]
+    #[test_case("ssh localhost rm -rf ~"; "ssh")]
+    #[test_case("mapfile -C 'rm -rf ~' -c 1 lines < notes"; "mapfile_callback")]
+    #[test_case("let 'a[$(rm -rf ~)]'"; "let_subscript")]
+    #[test_case("declare -i 'n=a[$(rm -rf ~)]'"; "integer_declaration")]
+    #[test_case("local 'a[$(rm -rf ~)]'"; "local_subscript")]
+    #[test_case("printf -v 'a[$(rm -rf ~)]' x"; "printf_subscript")]
+    #[test_case("printf '-va[$(rm -rf ~)]' x"; "printf_joined_subscript")]
+    #[test_case("read 'a[$(rm -rf ~)]' < notes"; "read_subscript")]
+    #[test_case("unset 'a[$(rm -rf ~)]'"; "unset_subscript")]
+    #[test_case("test -v 'a[$(rm -rf ~)]'"; "test_variable_subscript")]
+    #[test_case(": '-v a[$(rm -rf ~)]'; test $_"; "test_with_a_word_that_splits")]
+    #[test_case("wait -n -p 'a[$(rm -rf ~)]'"; "wait_subscript")]
+    #[test_case(": -p; wait -n $_ x"; "wait_with_an_undecodable_word")]
+    #[test_case("export 'PATH'=/tmp/bin"; "single_quoted_name")]
+    #[test_case("export \"PA\"TH=/tmp/bin"; "partly_double_quoted_name")]
+    #[test_case("export PA\\TH=/tmp/bin"; "escaped_name")]
+    #[test_case("readonly \"$NAME\""; "undecodable_name")]
+    fn commands_that_hide_what_runs_are_opaque(command: &str) {
+        let opaque = AuthorizationError::Opaque.to_string();
+        for policy in [policy(DENYING_RM, true), policy(ALLOWING_BY_DEFAULT, false)] {
+            let (analysis, _, decision) = policy.prepare(command, None);
+            assert!(analysis.opaque, "{command:?}");
+            assert_eq!(
+                decision.denial_reason(),
+                Some(opaque.as_str()),
+                "{command:?}"
+            );
+        }
+    }
+
+    /// The forms of the same commands that only print, query, or set what no later word depends on.
+    #[test_case("alias"; "alias_listing")]
+    #[test_case("alias -p"; "alias_printing")]
+    #[test_case("shopt -p"; "shopt_printing")]
+    #[test_case("shopt -o posix"; "set_option_query")]
+    #[test_case("shopt -s nullglob globstar"; "inert_shopt")]
+    #[test_case("set -euo pipefail"; "inert_set")]
+    #[test_case("export A"; "export_without_value")]
+    #[test_case("declare -p HOME"; "declaration_printing")]
+    #[test_case("unset A B"; "unset_plain_names")]
+    #[test_case("test -f notes"; "test_file")]
+    #[test_case("printf '%s\\n' x"; "printf_format")]
+    #[test_case("sleep 1 & wait"; "wait_for_all")]
+    #[test_case("find . -name '*.rs'"; "find_without_actions")]
+    #[test_case("hash -r"; "hash_reset")]
+    fn commands_that_hide_nothing_stay_classified(command: &str) {
+        let (analysis, _, decision) = policy(DENYING_RM, true).prepare(command, None);
+        assert!(!analysis.opaque, "{command:?}");
+        assert!(decision.is_allowed(), "{:?}", decision.denial_reason());
+    }
+
+    /// A deny rule sees the words Bash passes, and a word that does not decode may be the word
+    /// it names.
+    #[test_case("git \"push\" origin"; "double_quoted")]
+    #[test_case("git 'push' origin"; "single_quoted")]
+    #[test_case("git pu\\sh origin"; "escaped")]
+    #[test_case("git ''push origin"; "empty_quotes")]
+    #[test_case("gi''t push origin"; "empty_quotes_in_the_executable")]
+    #[test_case("/usr/bin/git \"push\" origin"; "path_and_quotes")]
+    #[test_case("git $'push' origin"; "ansi_c_quoted")]
+    #[test_case("git \"$SUBCOMMAND\" origin"; "variable")]
+    #[test_case(": push; git $_ origin"; "last_argument")]
+    fn deny_rules_match_the_decoded_words(command: &str) {
+        let denied = AuthorizationError::Denied(GIT_PERMISSION.into()).to_string();
+        let (_, _, decision) = policy(DENYING_GIT_PUSH, true).prepare(command, None);
+        assert_eq!(
+            decision.denial_reason(),
+            Some(denied.as_str()),
+            "{command:?}"
+        );
+    }
+
+    #[test_case("git -C . push"; "exact_rule")]
+    #[test_case("git -C . push *"; "word_prefix_rule")]
+    #[test_case("git -C . pu*"; "text_prefix_rule")]
+    #[test_case("git -C *"; "shorter_rule")]
+    fn a_word_that_does_not_decode_matches_any_rule_it_could_complete(rule: &str) {
+        let policy = policy(&format!("version = 1\ndeny = ['{rule}']\n"), true);
+        let (_, _, decision) = policy.prepare("git -C . \"$SUBCOMMAND\" origin", None);
+        let denied = AuthorizationError::Denied(GIT_PERMISSION.into()).to_string();
+        assert_eq!(decision.denial_reason(), Some(denied.as_str()), "{rule:?}");
+    }
+
+    #[test_case("git status \"$FILE\""; "variable_after_another_subcommand")]
+    #[test_case("git \"status\""; "quoted_other_subcommand")]
+    #[test_case("git pushx"; "longer_word")]
+    #[test_case("git log -p"; "plain")]
+    fn deny_rules_leave_other_decoded_words_alone(command: &str) {
+        let (_, _, decision) = policy(DENYING_GIT_PUSH, true).prepare(command, None);
+        assert!(decision.is_allowed(), "{:?}", decision.denial_reason());
     }
 
     #[test]

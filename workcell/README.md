@@ -358,6 +358,20 @@ which is `deny` when omitted. `--yolo` or `WORKCELL_MCP_YOLO=true` permits unmat
 preserving explicit denies. `WORKCELL_MCP_SHELL_POLICY` is the environment equivalent of
 `--shell-policy`. See [`shell-policy.example.toml`](shell-policy.example.toml).
 
+Allow rules match the command as written. Deny rules also match the words Bash passes after it
+removes quotes and escapes, so `git "push" origin` and `git pu\sh origin` match `git push *`. A word
+Workcell cannot decode, such as `"$name"` or `$'push'`, may stand for any words, so a deny rule
+matches if some value of it would match. `git "$name" origin` matches `git push *`, while
+`git status "$name"` does not.
+
+A command that runs what its arguments name, or changes what a later word runs, is opaque. This
+covers shells, `eval`, `exec`, `trap`, and wrappers such as `xargs`, `timeout`, `nohup`, and `sudo`,
+`find` with `-exec`, `alias` definitions, `shopt` and `set` forms that can turn alias expansion
+on, `hash -p`, and builtins that assign variables through input or arithmetic, such as `read`,
+`let`, and `printf -v`. Bash evaluates a subscript such as `a[$(id)]` as arithmetic, so a
+declaration, `unset`, `test -v`, or `wait -p` that names anything but a plain variable is
+opaque too. These builtins are also opaque when one of their words cannot be decoded.
+
 Malformed or opaque shell syntax is denied by default. `--yolo` admits fully classified unmatched
 scopes. It admits opaque syntax only when no deny rules are configured; otherwise Workcell cannot prove
 that a hidden executable does not match a deny and fails closed. This parser is a policy aid, not a
