@@ -62,6 +62,12 @@ impl SyntaxError {
         )
     }
 
+    /// Whether the guest itself failed, rather than the caller's deadline or cancellation, so the
+    /// same call may succeed on a fresh instance without the state that failed.
+    pub(crate) fn faulted_guest(&self) -> bool {
+        self.poisons() && !matches!(self, Self::Deadline | Self::Cancelled)
+    }
+
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Deadline => "deadline",

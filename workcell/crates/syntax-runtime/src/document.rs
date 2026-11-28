@@ -4,11 +4,11 @@
 use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::abi::{self, Edit, NODE_HAS_CHANGES, NodeRow, Status};
+use crate::abi::{self, Edit, NODE_HAS_CHANGES, NodeRow, ParseOutput, Status};
 use crate::error::SyntaxError;
 use crate::instance::{Call, Instance, ParseRequest, QueryKind, QueryRows};
 use crate::query::{Query, QueryMatch, QueryOptions};
-use crate::runtime::{ParseOptions, SyntaxRuntime, call};
+use crate::runtime::{ParseOptions, Placement, SyntaxRuntime, call};
 use crate::tree::{InputEdit, Language, Node, SyntaxTree, wire_point, wire_usize};
 
 /// Where a document's tree lives in the guest: the instance that holds it and its handle there.
@@ -45,7 +45,7 @@ impl Document {
         let ranges = options.wire_ranges()?;
         let fields = options.field_ids(language);
         let (tree, guest) = runtime.guard(language.grammar(), &source, || {
-            let mut lease = runtime.lease(None)?;
+            let mut lease = runtime.lease(Placement::Keeping { prefer: None })?;
             let request = ParseRequest {
                 language,
                 source: &source,
@@ -92,8 +92,9 @@ impl Document {
     }
 
     /// tree-sitter's `Tree::edit` followed by `Parser::parse` with the edited tree as the old
-    /// one. `source` is the whole text after the edit. On failure the document keeps its previous
-    /// source and tree.
+    /// one. `source` is the whole text after the edit. When the guest fails reparsing against the
+    /// kept tree, the source is parsed again from scratch in a fresh instance. On failure the
+    /// document keeps its previous source and tree.
     pub fn edit(
         &mut self,
         edit: &InputEdit,
@@ -111,43 +112,24 @@ impl Document {
         let runtime = &self.runtime;
         let language = self.tree.language().clone();
         let fields = options.field_ids(&language);
+        let request = ParseRequest {
+            language: &language,
+            source: &source,
+            ranges: &ranges,
+            limits: &options.limits,
+            fields: fields.as_deref(),
+        };
+        let bounds = options.call();
         let mut edited = false;
         let parsed = runtime.guard(language.grammar(), &source, || {
-            let mut lease = runtime.lease(previous.map(|guest| guest.instance))?;
-            let old = previous.filter(|guest| guest.instance == lease.id);
-            edited = old.is_some();
-            let request = ParseRequest {
-                language: &language,
-                source: &source,
-                ranges: &ranges,
-                limits: &options.limits,
-                fields: fields.as_deref(),
-            };
-            let output = lease.guarded(&options.call(), |instance| {
-                let old_tree = match old {
-                    Some(guest) => {
-                        instance.edit(guest.handle, &wire)?;
-                        guest.handle
-                    }
-                    None => 0,
-                };
-                instance.parse(&request, old_tree, true)
-            });
-            if let Some(guest) = old
-                && !lease.poisoned
-            {
-                let dropped = lease.guarded(&call(None, None), |instance| {
-                    instance.drop_tree(guest.handle)
-                });
-                if dropped.is_err() {
-                    tracing::debug!("could not free an edited syntax tree in the guest");
+            let (used, attempt) = reparse(runtime, &request, &bounds, previous, &wire);
+            edited = used;
+            let (output, guest) = match attempt {
+                Err(error) if used && error.faulted_guest() => {
+                    reparse(runtime, &request, &bounds, None, &wire).1
                 }
-            }
-            let output = output?;
-            let guest = GuestTree {
-                instance: lease.id,
-                handle: output.tree,
-            };
+                attempt => attempt,
+            }?;
             Ok((
                 SyntaxTree::new(language.clone(), output, fields.clone()),
                 guest,
@@ -267,7 +249,9 @@ impl Document {
         let mut guest = self.lock_guest();
         let runtime = &self.runtime;
         runtime.guard(self.tree.grammar(), &self.source, || {
-            let mut lease = runtime.lease(guest.map(|kept| kept.instance))?;
+            let mut lease = runtime.lease(Placement::Keeping {
+                prefer: guest.map(|kept| kept.instance),
+            })?;
             let handle = match *guest {
                 Some(kept) if kept.instance == lease.id => kept.handle,
                 _ => {
@@ -321,6 +305,52 @@ impl Drop for Document {
             self.runtime.orphan(guest.instance, guest.handle);
         }
     }
+}
+
+/// Parses `request` into an instance, against `previous` edited by `edit` when that instance is
+/// idle, and frees `previous` there. Returns whether `previous` was used, which leaves it gone.
+fn reparse(
+    runtime: &SyntaxRuntime,
+    request: &ParseRequest<'_>,
+    bounds: &Call,
+    previous: Option<GuestTree>,
+    edit: &Edit,
+) -> (bool, Result<(ParseOutput, GuestTree), SyntaxError>) {
+    let mut lease = match runtime.lease(Placement::Keeping {
+        prefer: previous.map(|guest| guest.instance),
+    }) {
+        Ok(lease) => lease,
+        Err(error) => return (false, Err(error)),
+    };
+    let old = previous.filter(|guest| guest.instance == lease.id);
+    let output = lease.guarded(bounds, |instance| {
+        let old_tree = match old {
+            Some(guest) => {
+                instance.edit(guest.handle, edit)?;
+                guest.handle
+            }
+            None => 0,
+        };
+        instance.parse(request, old_tree, true)
+    });
+    if let Some(guest) = old
+        && !lease.poisoned
+    {
+        let dropped = lease.guarded(&call(None, None), |instance| {
+            instance.drop_tree(guest.handle)
+        });
+        if dropped.is_err() {
+            tracing::debug!("could not free an edited syntax tree in the guest");
+        }
+    }
+    let output = output.map(|output| {
+        let guest = GuestTree {
+            instance: lease.id,
+            handle: output.tree,
+        };
+        (output, guest)
+    });
+    (old.is_some(), output)
 }
 
 /// Whether a fresh parse gave the same nodes as an incremental one, which alone marks changes.

@@ -10,7 +10,7 @@ use crate::abi::{
 };
 use crate::error::SyntaxError;
 use crate::instance::{Call, ParseRequest, QueryKey, QueryKind, QueryRows};
-use crate::runtime::{Cancel, ParseOptions, SyntaxRuntime, call};
+use crate::runtime::{Cancel, ParseOptions, Placement, SyntaxRuntime, call};
 use crate::tree::{Node, Point, SyntaxTree, wire_point, wire_usize};
 
 /// A query compiled against one grammar. Each instance compiles it again on first use, from the
@@ -246,7 +246,7 @@ impl SyntaxRuntime {
             source: Arc::from(source),
             disabled: Vec::new(),
         };
-        let mut lease = self.lease(None)?;
+        let mut lease = self.lease(Placement::Any)?;
         let (_, info) = lease.guarded(&call(None, None), |instance| instance.query(&key))?;
         Ok(Query { key, info })
     }
@@ -267,7 +267,7 @@ impl SyntaxRuntime {
         let range = query_options.range();
         let limits = query_options.limits();
         self.guard(grammar, source, || {
-            let mut lease = self.lease(None)?;
+            let mut lease = self.lease(Placement::Passing)?;
             let request = ParseRequest {
                 language: &language,
                 source,

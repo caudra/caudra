@@ -2,7 +2,7 @@
 //! `unsafe` here: every body calls safe code in the crate root.
 
 use crate::abi::{self, Edit, Point, QueryRange};
-use crate::{QueryKind, call, with};
+use crate::{QueryKind, allocator, call, with};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn abi_version() -> u32 {
@@ -139,6 +139,11 @@ pub extern "C" fn drop_tree(tree: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn drop_query(query: u32) -> u32 {
     call(|guest| guest.drop_query(query))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn heap_bytes() -> u32 {
+    u32::try_from(allocator::live_bytes()).unwrap_or(u32::MAX)
 }
 
 fn point(row: u32, column: u32) -> Point {

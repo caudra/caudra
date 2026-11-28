@@ -33,16 +33,22 @@ pub(crate) const MAX_WASM_STACK_BYTES: usize = 1 << 20;
 /// Bounds decompressing either embedded guest: 58 MB of wasm and 65 MB precompiled today.
 const MAX_GUEST_BYTES: usize = 256 << 20;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 << 20;
-/// Calls an instance serves before the pool replaces it, so guest heap fragmentation and caches
-/// cannot grow without end.
-pub const MAX_CALLS_PER_INSTANCE: u32 = 4096;
+/// Calls an instance serves before the pool replaces it, a backstop behind the memory rules for
+/// state the guest gathers. An editor's document costs about three calls a keystroke, and each
+/// replacement costs every document on the instance a fresh parse and every query a compile.
+pub const MAX_CALLS_PER_INSTANCE: u32 = 1 << 16;
 /// How far an instance's linear memory may grow past its size at instantiation (about 53 MiB, most
 /// of it grammar tables) before the pool replaces it on return, since wasm memory never shrinks.
 /// A replacement compiles again every query it meets, about 0.15 s of CPU per replacement in a
 /// repository crawl, so less headroom trades crawl time for resident memory.
 pub const RECYCLE_HEADROOM_BYTES: usize = 32 << 20;
+/// Heap an instance may hold, documents' kept trees most of it, before the pool places new trees
+/// on another instance, so one instance keeps room under its memory limit to parse.
+pub const MAX_KEPT_BYTES: usize = 96 << 20;
 /// The deadline of a call whose caller sets none, so no guest call runs unbounded.
 pub const CALL_CEILING: Duration = Duration::from_secs(60);
+/// How long the pool waits for an instance to report its heap before discarding it.
+const HEAP_BYTES_DEADLINE: Duration = Duration::from_millis(100);
 
 static SHARED: OnceLock<Result<SyntaxRuntime, SyntaxError>> = OnceLock::new();
 
@@ -151,6 +157,8 @@ pub struct RuntimeOptions {
     pub max_instances: usize,
     pub max_calls_per_instance: u32,
     pub recycle_headroom_bytes: usize,
+    /// Heap an instance holds before the pool places no new kept tree on it.
+    pub max_kept_bytes: usize,
 }
 
 impl Default for RuntimeOptions {
@@ -160,6 +168,7 @@ impl Default for RuntimeOptions {
             max_instances: thread::available_parallelism().map_or(1, NonZeroUsize::get),
             max_calls_per_instance: MAX_CALLS_PER_INSTANCE,
             recycle_headroom_bytes: RECYCLE_HEADROOM_BYTES,
+            max_kept_bytes: MAX_KEPT_BYTES,
         }
     }
 }
@@ -181,6 +190,20 @@ pub(crate) struct Inner {
     languages: Mutex<HashMap<Grammar, Language>>,
     memo: TrapMemo,
     _ticker: Ticker,
+}
+
+/// Which instance a lease prefers. Documents' trees gather on few instances, so their queries are
+/// compiled once, and other parses keep off them, so the memory those grow and free never
+/// replaces an instance that documents need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// A call that grows no memory to speak of: the instance returned last.
+    Any,
+    /// A call that keeps no tree.
+    Passing,
+    /// A call that keeps a tree: on `prefer` when it is idle, else on an instance that keeps
+    /// others and has room.
+    Keeping { prefer: Option<u64> },
 }
 
 /// Idle instances, most recently returned last, so a thread that parses again usually gets back
@@ -247,7 +270,7 @@ impl SyntaxRuntime {
                 memo: TrapMemo::default(),
             }),
         };
-        drop(runtime.lease(None)?);
+        drop(runtime.lease(Placement::Passing)?);
         Ok(runtime)
     }
 
@@ -267,7 +290,7 @@ impl SyntaxRuntime {
         if let Some(language) = lock(&self.inner.languages).get(&grammar) {
             return Ok(language.clone());
         }
-        let mut lease = self.lease(None)?;
+        let mut lease = self.lease(Placement::Any)?;
         let info = lease.guarded(&call(None, None), |instance| {
             instance.language_info(grammar)
         })?;
@@ -290,7 +313,7 @@ impl SyntaxRuntime {
         let ranges = options.wire_ranges()?;
         let fields = options.field_ids(&language);
         self.guard(grammar, source, || {
-            let mut lease = self.lease(None)?;
+            let mut lease = self.lease(Placement::Passing)?;
             let request = ParseRequest {
                 language: &language,
                 source,
@@ -335,17 +358,30 @@ impl SyntaxRuntime {
         result
     }
 
-    /// An instance for one operation, preferring `prefer` when it is idle, else the one returned
-    /// last. Waits while [`RuntimeOptions::max_instances`] are leased.
-    pub(crate) fn lease(&self, prefer: Option<u64>) -> Result<Lease<'_>, SyntaxError> {
+    /// An instance for one operation: an idle one `placement` suits, returned last first, else a
+    /// new one, else any idle one. Waits while [`RuntimeOptions::max_instances`] are leased.
+    pub(crate) fn lease(&self, placement: Placement) -> Result<Lease<'_>, SyntaxError> {
         let inner = &*self.inner;
         let mut pool = inner.lock_pool();
         let instance = loop {
-            let preferred = prefer.and_then(|id| pool.idle.iter().position(|idle| idle.id == id));
-            if let Some(position) = preferred {
+            let idle = &pool.idle;
+            let suited = match placement {
+                Placement::Any => idle.len().checked_sub(1),
+                Placement::Passing => idle.iter().rposition(|instance| instance.kept_trees == 0),
+                Placement::Keeping { prefer } => prefer
+                    .and_then(|id| idle.iter().position(|instance| instance.id == id))
+                    .or_else(|| {
+                        idle.iter()
+                            .rposition(|instance| instance.kept_trees > 0 && !instance.full)
+                    })
+                    .or_else(|| idle.iter().rposition(|instance| !instance.full)),
+            };
+            if let Some(position) = suited {
                 break pool.idle.remove(position);
             }
-            if let Some(instance) = pool.idle.pop() {
+            if pool.live.len() >= inner.options.max_instances.max(1)
+                && let Some(instance) = pool.idle.pop()
+            {
                 break instance;
             }
             if pool.live.len() < inner.options.max_instances.max(1) {
@@ -422,10 +458,25 @@ impl Inner {
         lock(&self.pool)
     }
 
-    fn retires(&self, instance: &Instance) -> bool {
-        instance.poisoned
-            || instance.calls >= self.options.max_calls_per_instance
-            || instance.grown_bytes() > self.options.recycle_headroom_bytes
+    /// Whether the pool replaces `instance` rather than keep it, marking it full when it holds
+    /// [`RuntimeOptions::max_kept_bytes`]. Replacing an instance that keeps documents' trees costs
+    /// each of them a fresh parse and each query a compile, so only the memory the guest grew and
+    /// freed counts against [`RuntimeOptions::recycle_headroom_bytes`].
+    fn retires(&self, instance: &mut Instance) -> bool {
+        if instance.poisoned || instance.calls >= self.options.max_calls_per_instance {
+            return true;
+        }
+        let grown = instance.grown_bytes();
+        if instance.kept_trees == 0 {
+            instance.full = false;
+            return grown > self.options.recycle_headroom_bytes;
+        }
+        let bounds = call(Some(Instant::now() + HEAP_BYTES_DEADLINE), None);
+        let Ok(held) = instance.heap_bytes(&bounds) else {
+            return true;
+        };
+        instance.full = held > self.options.max_kept_bytes;
+        grown.saturating_sub(held) > self.options.recycle_headroom_bytes
     }
 }
 
@@ -455,10 +506,10 @@ impl DerefMut for Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let Some(instance) = self.instance.take() else {
+        let Some(mut instance) = self.instance.take() else {
             return;
         };
-        let retired = if self.inner.retires(&instance) {
+        let retired = if self.inner.retires(&mut instance) {
             let mut pool = self.inner.lock_pool();
             pool.live.remove(&instance.id);
             pool.orphans.remove(&instance.id);
@@ -634,7 +685,7 @@ mod tests {
     fn hostile(behaviour: Parse, version: u32, import: bool) -> Vec<u8> {
         let info = language_info();
         let info_len = i32::try_from(info.len()).expect("small");
-        let exports: [(&str, usize, Body); 14] = [
+        let exports: [(&str, usize, Body); 15] = [
             (
                 abi::export::ABI_VERSION,
                 0,
@@ -727,6 +778,13 @@ mod tests {
             (
                 abi::export::DROP_QUERY,
                 1,
+                Box::new(|sink| {
+                    sink.i32_const(0);
+                }),
+            ),
+            (
+                abi::export::HEAP_BYTES,
+                0,
                 Box::new(|sink| {
                     sink.i32_const(0);
                 }),

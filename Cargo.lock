@@ -11378,9 +11378,9 @@ dependencies = [
  "serde_json",
  "test-case",
  "thiserror 2.0.21",
- "tree-sitter",
  "workcell-source-code-graph",
  "workcell-source-languages",
+ "workcell-syntax-runtime",
  "workspace-hack",
 ]
 

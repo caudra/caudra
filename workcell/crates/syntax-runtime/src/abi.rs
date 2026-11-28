@@ -37,7 +37,7 @@ use std::fmt;
 use std::ops::Range as StdRange;
 
 /// Raised when any layout or export changes; the host refuses a guest that reports another.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 pub const NONE: u32 = u32::MAX;
 /// [`export::PARSE`]'s `field_count` that checks every field of the grammar.
@@ -148,6 +148,8 @@ pub mod export {
     pub const DROP_TREE: &str = "drop_tree";
     /// `(query) -> status`.
     pub const DROP_QUERY: &str = "drop_query";
+    /// `() -> u32`: bytes the guest's allocator has handed out and not taken back, saturating.
+    pub const HEAP_BYTES: &str = "heap_bytes";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

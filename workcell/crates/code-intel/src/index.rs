@@ -6,12 +6,15 @@ use std::{
 };
 
 use thiserror::Error;
-use tree_sitter::{InputEdit, Parser, Point, Tree};
 use workcell_source_code_graph::{
-    IngestLimits, SkipReason, SourceInput, extract,
-    extract::{ExtractItem, extract_batch, worker_threads},
+    ExtractLimits, FileFacts, IngestLimits, SkipReason, SourceInput,
+    extract::{ExtractItem, extract_batch, parse_options, worker_threads},
+    extract_from_tree,
 };
 use workcell_source_languages::Language;
+use workcell_syntax_runtime::{
+    Document as SyntaxDocument, InputEdit, Point, QueryOptions, SyntaxError, SyntaxRuntime,
+};
 
 use crate::{
     model::OverlayOwner,
@@ -60,10 +63,11 @@ enum Skip {
     FileLimit,
 }
 
-/// An open editor buffer: its text, facts, and the tree its next change reparses from.
+/// An open editor buffer: its text and facts, and the tree its next change reparses from, which
+/// the syntax guest keeps.
 struct Document {
     view: FileView,
-    tree: Tree,
+    syntax: SyntaxDocument,
 }
 
 /// The files on disk at one generation, detached from the [`Index`] that produced them.
@@ -240,18 +244,20 @@ impl Index {
         revision: u64,
     ) -> Result<(), IndexError> {
         let language = self.admit(path, text)?;
-        let facts = extract(text, language, self.limits.extract).map_err(|_| unparseable(path))?;
-        let tree = parse(path, text, language, None)?;
-        let view = FileView::new(path, language, Arc::from(text), facts, Some(revision));
+        let text: Arc<str> = Arc::from(text);
+        let (syntax, facts) =
+            open_document(&text, language, self.limits.extract).map_err(|_| unparseable(path))?;
+        let view = FileView::new(path, language, text, facts, Some(revision));
         self.overlays
             .entry(owner.clone())
             .or_default()
-            .insert(path.to_owned(), Document { view, tree });
+            .insert(path.to_owned(), Document { view, syntax });
         self.bump();
         Ok(())
     }
 
-    /// Replaces the whole text of an open overlay, reparsing from its previous tree.
+    /// Replaces the whole text of an open overlay, reparsing from its previous tree. When the
+    /// text cannot be parsed, the overlay keeps its previous text and facts.
     pub fn change(
         &mut self,
         owner: &OverlayOwner,
@@ -276,13 +282,17 @@ impl Index {
                 received: revision,
             });
         }
-        let facts = extract(text, language, self.limits.extract).map_err(|_| unparseable(path))?;
-        document.tree.edit(&input_edit(&document.view.text, text));
-        let tree = parse(path, text, language, Some(&document.tree))?;
-        *document = Document {
-            view: FileView::new(path, language, Arc::from(text), facts, Some(revision)),
-            tree,
-        };
+        let edit = input_edit(document.syntax.source(), text.as_bytes());
+        let text: Arc<str> = Arc::from(text);
+        let facts = edit_document(
+            &mut document.syntax,
+            &edit,
+            &text,
+            language,
+            self.limits.extract,
+        )
+        .map_err(|_| unparseable(path))?;
+        document.view = FileView::new(path, language, text, facts, Some(revision));
         self.bump();
         Ok(())
     }
@@ -421,19 +431,52 @@ impl Index {
     }
 }
 
-fn parse(
-    path: &str,
+fn open_document(
+    text: &Arc<str>,
+    language: Language,
+    limits: ExtractLimits,
+) -> Result<(SyntaxDocument, FileFacts), SyntaxError> {
+    let runtime = SyntaxRuntime::shared()?;
+    let syntax = SyntaxDocument::parse(
+        &runtime,
+        &runtime.language(language.syntax_grammar())?,
+        Arc::<[u8]>::from(Arc::clone(text)),
+        &parse_options(),
+    )?;
+    let facts = facts(&runtime, &syntax, text, language, limits)?;
+    Ok((syntax, facts))
+}
+
+fn edit_document(
+    syntax: &mut SyntaxDocument,
+    edit: &InputEdit,
+    text: &Arc<str>,
+    language: Language,
+    limits: ExtractLimits,
+) -> Result<FileFacts, SyntaxError> {
+    let runtime = SyntaxRuntime::shared()?;
+    syntax.edit(edit, Arc::<[u8]>::from(Arc::clone(text)), &parse_options())?;
+    facts(&runtime, syntax, text, language, limits)
+}
+
+/// The facts of the tree `syntax` keeps, through the one extraction path disk files take.
+fn facts(
+    runtime: &SyntaxRuntime,
+    syntax: &SyntaxDocument,
     text: &str,
     language: Language,
-    previous: Option<&Tree>,
-) -> Result<Tree, IndexError> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language.grammar())
-        .map_err(|_| unparseable(path))?;
-    parser
-        .parse(text, previous)
-        .ok_or_else(|| unparseable(path))
+    limits: ExtractLimits,
+) -> Result<FileFacts, SyntaxError> {
+    let query = language.syntax_tags_query(runtime)?;
+    let matches = syntax.matches(&query, syntax.root_node(), &QueryOptions::default())?;
+    Ok(extract_from_tree(
+        syntax.tree(),
+        matches,
+        &query,
+        text,
+        language,
+        limits,
+    ))
 }
 
 fn unparseable(path: &str) -> IndexError {
@@ -443,8 +486,7 @@ fn unparseable(path: &str) -> IndexError {
 }
 
 /// The single edit that turns `old` into `new`: everything between their common prefix and suffix.
-fn input_edit(old: &str, new: &str) -> InputEdit {
-    let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
+fn input_edit(old_bytes: &[u8], new_bytes: &[u8]) -> InputEdit {
     let prefix = old_bytes
         .iter()
         .zip(new_bytes)
@@ -456,8 +498,8 @@ fn input_edit(old: &str, new: &str) -> InputEdit {
         .zip(new_bytes[prefix..].iter().rev())
         .take_while(|(left, right)| left == right)
         .count();
-    let old_end = old.len() - suffix;
-    let new_end = new.len() - suffix;
+    let old_end = old_bytes.len() - suffix;
+    let new_end = new_bytes.len() - suffix;
     InputEdit {
         start_byte: prefix,
         old_end_byte: old_end,
@@ -481,13 +523,51 @@ fn point_at(bytes: &[u8], offset: usize) -> Point {
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
-    use workcell_source_code_graph::{FileFacts, extract};
+    use workcell_source_code_graph::extract;
+    #[cfg(debug_assertions)]
+    use workcell_syntax_runtime::fault::{self, Fault};
 
     use super::*;
 
     const OWNER_A: &str = "a";
     const OWNER_B: &str = "b";
     const PATH: &str = "src/lib.rs";
+    const OTHER_PATH: &str = "src/other.rs";
+    #[cfg(debug_assertions)]
+    const INCREMENTAL_TRAP: &str = "traps_reparsing_its_kept_tree";
+    #[cfg(debug_assertions)]
+    const EVERY_TRAP: &str = "traps_every_parse";
+    const EDIT_SEED: u64 = 0x5eed;
+    const EDIT_STEPS: usize = 48;
+    const SPLITMIX_INCREMENT: u64 = 0x9e37_79b9_7f4a_7c15;
+    const SPLITMIX_FIRST: u64 = 0xbf58_476d_1ce4_e5b9;
+    const SPLITMIX_SECOND: u64 = 0x94d0_49bb_1331_11eb;
+    const TYPED: &[u8] = b"az_ (){};:.\n";
+    const EDITED_SOURCE: &str = "\
+/// A widget.
+pub struct Widget {
+    count: usize,
+}
+
+impl Widget {
+    pub fn bump(&mut self) -> usize {
+        self.count += helper(1);
+        self.count
+    }
+}
+
+fn helper(step: usize) -> usize {
+    step * 2
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bumps() {
+        assert_eq!(super::helper(1), 2);
+    }
+}
+";
 
     fn owner(name: &str) -> OverlayOwner {
         OverlayOwner(name.to_owned())
@@ -691,5 +771,128 @@ mod tests {
         shareable::<Arc<Snapshot>>();
         shareable::<View>();
         movable::<Index>();
+    }
+
+    /// A deterministic stream of positions and choices: SplitMix64.
+    struct Choices(u64);
+
+    impl Choices {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self.0.wrapping_add(SPLITMIX_INCREMENT);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(SPLITMIX_FIRST);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(SPLITMIX_SECOND);
+            mixed ^= mixed >> 31;
+            usize::try_from(mixed % u64::try_from(bound).unwrap()).unwrap()
+        }
+    }
+
+    fn line_starts(text: &str) -> Vec<usize> {
+        std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+            .filter(|&start| start < text.len())
+            .collect()
+    }
+
+    /// One edit an author might make: a new item, a deleted line, or one typed character.
+    fn edited(text: &str, step: usize, choices: &mut Choices) -> String {
+        let starts = line_starts(text);
+        let mut text = text.to_owned();
+        match choices.below(3) {
+            0 => {
+                let at = starts[choices.below(starts.len())];
+                text.insert_str(at, &format!("fn added_{step}() {{ helper({step}); }}\n"));
+            }
+            1 if starts.len() > 1 => {
+                let line = choices.below(starts.len());
+                let end = starts.get(line + 1).copied().unwrap_or(text.len());
+                text.replace_range(starts[line]..end, "");
+            }
+            _ => {
+                let typed = TYPED[choices.below(TYPED.len())];
+                text.insert(choices.below(text.len() + 1), char::from(typed));
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn incremental_edits_extract_what_a_fresh_parse_does() {
+        let mut index = Index::new(IngestLimits::default());
+        let author = owner(OWNER_A);
+        let mut choices = Choices(EDIT_SEED);
+        let mut text = EDITED_SOURCE.to_owned();
+        index.open(&author, PATH, &text, 1).unwrap();
+        for step in 0..EDIT_STEPS {
+            text = edited(&text, step, &mut choices);
+            let revision = u64::try_from(step).unwrap() + 2;
+            index.change(&author, PATH, &text, revision).unwrap();
+            let incremental = index.file(PATH, Some(&author)).unwrap();
+            let fresh = extract(&text, Language::Rust, IngestLimits::default().extract).unwrap();
+            assert_eq!(
+                format!("{:?}", incremental.facts),
+                format!("{fresh:?}"),
+                "step {step}:\n{text}"
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_trap_reparsing_one_document_spares_the_others() {
+        fault::inject(INCREMENTAL_TRAP, Fault::Incremental);
+        let mut index = Index::new(IngestLimits::default());
+        let author = owner(OWNER_A);
+        index.open(&author, PATH, "fn first() {}\n", 1).unwrap();
+        index
+            .open(&author, OTHER_PATH, "fn other() {}\n", 1)
+            .unwrap();
+        let trapping = format!("fn {INCREMENTAL_TRAP}() {{}}\n");
+        index.change(&author, PATH, &trapping, 2).unwrap();
+        index
+            .change(&author, OTHER_PATH, "fn other() {}\nfn more() {}\n", 2)
+            .unwrap();
+        assert_eq!(
+            definition_names(&index.file(PATH, Some(&author)).unwrap()),
+            [INCREMENTAL_TRAP]
+        );
+        assert_eq!(
+            definition_names(&index.file(OTHER_PATH, Some(&author)).unwrap()),
+            ["other", "more"]
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_document_that_keeps_trapping_is_unparseable_and_keeps_its_text() {
+        fault::inject(EVERY_TRAP, Fault::Every);
+        let mut index = Index::new(IngestLimits::default());
+        let author = owner(OWNER_A);
+        index.open(&author, PATH, "fn first() {}\n", 1).unwrap();
+        index
+            .open(&author, OTHER_PATH, "fn other() {}\n", 1)
+            .unwrap();
+        let trapping = format!("fn {EVERY_TRAP}() {{}}\n");
+        assert_eq!(
+            index.change(&author, PATH, &trapping, 2),
+            Err(IndexError::Unparseable {
+                path: PATH.to_owned()
+            })
+        );
+        let kept = index.file(PATH, Some(&author)).unwrap();
+        assert_eq!(definition_names(&kept), ["first"]);
+        assert_eq!(kept.revision, Some(1));
+        index
+            .change(&author, OTHER_PATH, "fn more() {}\n", 2)
+            .unwrap();
+        index.change(&author, PATH, "fn second() {}\n", 3).unwrap();
+        assert_eq!(
+            definition_names(&index.file(PATH, Some(&author)).unwrap()),
+            ["second"]
+        );
+        assert_eq!(
+            definition_names(&index.file(OTHER_PATH, Some(&author)).unwrap()),
+            ["more"]
+        );
     }
 }

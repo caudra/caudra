@@ -16,6 +16,8 @@ use crate::abi::{
     QueryRange, Status, VERSION, Violation,
 };
 use crate::error::{InvalidOutput, SyntaxError, TrapKind};
+#[cfg(debug_assertions)]
+use crate::fault;
 use crate::runtime::Cancel;
 use crate::tree::Language;
 
@@ -142,6 +144,7 @@ struct Exports {
     captures: TypedFunc<Words10, u32>,
     drop_tree: TypedFunc<u32, u32>,
     drop_query: TypedFunc<u32, u32>,
+    heap_bytes: TypedFunc<(), u32>,
 }
 
 /// A compiled query's identity within an instance.
@@ -171,6 +174,11 @@ pub(crate) struct Instance {
     initial_memory_bytes: usize,
     exports: Exports,
     pub(crate) calls: u32,
+    /// Trees the guest keeps for documents, which the pool replaces the instance for only when
+    /// they fill its memory.
+    pub(crate) kept_trees: u32,
+    /// Holds enough that the pool places no new kept tree on it.
+    pub(crate) full: bool,
     /// Set by any error that leaves the guest suspect; the pool discards the instance.
     pub(crate) poisoned: bool,
     queries: HashMap<QueryKey, (u32, Arc<QueryInfo>)>,
@@ -218,6 +226,7 @@ impl Instance {
             typed(abi::export::CAPTURES)?,
             typed(abi::export::DROP_TREE)?,
             typed(abi::export::DROP_QUERY)?,
+            typed(abi::export::HEAP_BYTES)?,
         ];
         let [
             abi_version,
@@ -234,6 +243,7 @@ impl Instance {
             captures,
             drop_tree,
             drop_query,
+            heap_bytes,
         ] = funcs;
         let abi_version: TypedFunc<(), u32> = abi_version.typed(&store).map_err(unavailable)?;
         let exports = Exports {
@@ -250,6 +260,7 @@ impl Instance {
             captures: captures.typed(&store).map_err(unavailable)?,
             drop_tree: drop_tree.typed(&store).map_err(unavailable)?,
             drop_query: drop_query.typed(&store).map_err(unavailable)?,
+            heap_bytes: heap_bytes.typed(&store).map_err(unavailable)?,
         };
         let found = abi_version.call(&mut store, ()).map_err(unavailable)?;
         if found != VERSION {
@@ -269,6 +280,8 @@ impl Instance {
             memory,
             exports,
             calls: 0,
+            kept_trees: 0,
+            full: false,
             poisoned: false,
             queries: HashMap::new(),
         })
@@ -282,6 +295,16 @@ impl Instance {
             .saturating_sub(self.initial_memory_bytes)
     }
 
+    /// Bytes the guest's heap holds now: kept trees, compiled queries and parsers. The guest
+    /// reports it, so a lie costs at most memory up to the store's limit. Not counted as a call.
+    pub(crate) fn heap_bytes(&mut self, bounds: &Call) -> Result<usize, SyntaxError> {
+        self.bounded(bounds, |instance| {
+            instance
+                .invoke(|exports| &exports.heap_bytes, ())
+                .map(|bytes| bytes as usize)
+        })
+    }
+
     /// Runs `operation` under `call`'s deadline and cancellation, marking the instance poisoned
     /// when it fails in a way that leaves the guest suspect.
     pub(crate) fn guarded<R>(
@@ -290,6 +313,14 @@ impl Instance {
         operation: impl FnOnce(&mut Self) -> Result<R, SyntaxError>,
     ) -> Result<R, SyntaxError> {
         self.calls = self.calls.saturating_add(1);
+        self.bounded(call, operation)
+    }
+
+    fn bounded<R>(
+        &mut self,
+        call: &Call,
+        operation: impl FnOnce(&mut Self) -> Result<R, SyntaxError>,
+    ) -> Result<R, SyntaxError> {
         let state = self.store.data_mut();
         state.call = call.clone();
         state.interrupt = None;
@@ -383,6 +414,8 @@ impl Instance {
         old_tree: u32,
         keep: bool,
     ) -> Result<ParseOutput, SyntaxError> {
+        #[cfg(debug_assertions)]
+        fault::check(request.source, old_tree != 0)?;
         let mut ranges = Vec::new();
         abi::encode_ranges(request.ranges, &mut ranges);
         let mut fields = Vec::new();
@@ -418,7 +451,10 @@ impl Instance {
                 Err(InvalidOutput::Decode(abi::DecodeError::Invalid(Violation::TreeHandle)).into())
             }
             (false, tree) if tree != 0 => Err(InvalidOutput::TreeHandle(tree).into()),
-            _ => Ok(output),
+            (keep, _) => {
+                self.kept_trees += u32::from(keep);
+                Ok(output)
+            }
         }
     }
 
@@ -499,7 +535,9 @@ impl Instance {
 
     pub(crate) fn drop_tree(&mut self, tree: u32) -> Result<(), SyntaxError> {
         let status = self.invoke(|exports| &exports.drop_tree, tree)?;
-        self.status(status)
+        self.status(status)?;
+        self.kept_trees = self.kept_trees.saturating_sub(1);
+        Ok(())
     }
 }
 

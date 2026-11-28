@@ -265,10 +265,7 @@ fn extract_in(
         let query = language.syntax_tags_query(runtime)?;
         let parsed = runtime.parse_with_matches(
             source.as_bytes(),
-            &ParseOptions {
-                fields: Some(LOOKED_UP_FIELDS),
-                ..ParseOptions::default()
-            },
+            &parse_options(),
             &query,
             &QueryOptions::default(),
         )?;
@@ -283,6 +280,16 @@ fn extract_in(
         language,
         limits,
     ))
+}
+
+/// How extraction parses, which a caller that keeps a tree for [`extract_from_tree`] parses with
+/// too: the guest checks only the fields extraction looks up.
+#[must_use]
+pub fn parse_options() -> ParseOptions {
+    ParseOptions {
+        fields: Some(LOOKED_UP_FIELDS),
+        ..ParseOptions::default()
+    }
 }
 
 /// Why a file the syntax guest did not parse is skipped. The runtime logs each trap itself.
