@@ -279,7 +279,8 @@ const blob = (count: number, radius: number) => Array.from({ length: count }, (_
   return [wobble * Math.cos(angle), wobble * Math.sin(angle)]
 })
 const filledLoop = (points: number[][], fillStyle: string, fields: object = {}) => [{ id: "loop", type: "freedraw", x: 0, y: 0, points, backgroundColor: "#a5d8ff", fillStyle, roughness: 0, strokeWidth: 1, ...fields }]
-const ROUND_LINE = { type: "line", roundness: { type: 2 } }
+const ROUNDNESS = { roundness: { type: 2 } }
+const ROUND_LINE = { type: "line", ...ROUNDNESS }
 
 test.each([
   ["a self-crossing spiral of 4,000 points with a solid fill", filledLoop(loopSpiral(4_000, 89, 0.1), "solid"), `${TOO_COMPLEX} overlapping fills`],
@@ -305,6 +306,25 @@ test("a rounded line's fill pattern is priced for the curve's samples, a sharp o
   expect(work(ROUND_LINE) - work({})).toBeGreaterThan(1_000)
   expect(work({ strokeSharpness: "round" })).toBe(work(ROUND_LINE))
   expect(work({ ...ROUND_LINE, elbowed: true })).toBe(work(ROUND_LINE))
+})
+
+const turningPath = (fields: object) => filledLoop(loopSpiral(1_000, 120, 0.5), "solid", { type: "line", backgroundColor: "transparent", ...fields })
+
+test.each([
+  ["a rounded line", turningPath(ROUND_LINE), `${TOO_COMPLEX} points`],
+  ["a rounded arrow", turningPath({ ...ROUNDNESS, type: "arrow" }), `${TOO_COMPLEX} points`],
+  ["a line rounded by the legacy strokeSharpness", turningPath({ strokeSharpness: "round" }), `${TOO_COMPLEX} points`],
+  ["a rounded line marked elbowed, which only an arrow can be", turningPath({ ...ROUND_LINE, elbowed: true }), `${TOO_COMPLEX} points`],
+  ["a sharp line", turningPath({}), null],
+])("a path of 1,000 points turning 120 degrees a point is priced for the curve drawn through them: %s", (_, elements, refused) => {
+  expect(refusal(elements)).toBe(refused)
+})
+
+test("a rounded elbow arrow is priced as a sharp one, for the straight segments it draws", () => {
+  const squareLaps = Array.from({ length: 400 }, (_, index) => [[0, 0], [400, 0], [400, 400], [0, 400]][index % 4])
+  const arrow = (fields: object) => sceneWork([{ id: "arrow", type: "arrow", x: 0, y: 0, points: squareLaps, ...fields }])
+  expect(arrow({ ...ROUNDNESS, elbowed: true })).toBe(arrow({ elbowed: true }))
+  expect(arrow(ROUNDNESS)).toBeGreaterThan(arrow({}))
 })
 
 test("each element, deleted ones included, is priced for each character of the longest fractional index", () => {

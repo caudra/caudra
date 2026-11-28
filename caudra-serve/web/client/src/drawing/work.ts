@@ -151,7 +151,10 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
   const strokeWidth = strokeWidthOf(element)
   const length = LINEAR.has(type) || type === FREEDRAW ? pathLength(points) : OUTLINED.has(type) ? 2 * (width + height) : 0
   add("elements", ELEMENT_COSTS.get(type) ?? 0)
-  if (LINEAR.has(type)) add("points", points.length * (DRAWING_COSTS.linearPoint + length * scale * DRAWING_COSTS.linearCrossing))
+  if (LINEAR.has(type)) {
+    const crossing = DRAWING_COSTS.linearCrossing + (rounded(element) ? DRAWING_COSTS.roundCrossing : 0)
+    add("points", points.length * (DRAWING_COSTS.linearPoint + length * scale * crossing))
+  }
   if (type === FREEDRAW) {
     const outline = freedrawOutline(element)
     const outlinePixels = 2 * length * scale

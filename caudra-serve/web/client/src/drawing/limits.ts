@@ -83,6 +83,9 @@ export const DRAWING_COSTS = {
   /** One point of a line or arrow times one pixel of its length: a row of pixels that many of one
    * path's segments cross draws in time that grows with how many do. */
   linearCrossing: 0.0009,
+  /** What a rounded line or arrow adds to `linearCrossing`: the curve through its points swings past
+   * each sharp turn, and rows of pixels that the swings cross again and again draw slower. */
+  roundCrossing: 0.003,
   /** One point of the outline the renderer fills for a freehand stroke, as `freedrawOutline` bounds
    * them: a corner of perfect-freehand's adds 28. */
   outlinePoint: 2.6,
