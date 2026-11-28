@@ -68,7 +68,7 @@ async function mount(
     setFilterLists: mock(setFilterLists),
     setExtensions: mock(setExtensions),
     previewCookies: mock(previewCookies),
-    importCookies: mock(async (_from: string, _domains: string[]) => IMPORTED),
+    importCookies: mock(async (_from: string, _domains: string[], _declined: string[]) => IMPORTED),
   }
   const chosen = mock(() => undefined)
   const setError = mock((_error: string | null) => undefined)
@@ -260,7 +260,7 @@ test("a cookie import previews the counts, then imports only the domains left ti
   await press(IMPORT)
 
   expect(client.previewCookies.mock.calls).toEqual([[CHROME_DIR, [KEPT, EMPTY, DROPPED]]])
-  expect(client.importCookies.mock.calls).toEqual([[CHROME_DIR, [KEPT]]])
+  expect(client.importCookies.mock.calls).toEqual([[CHROME_DIR, [KEPT], [EMPTY, DROPPED]]])
   expect(shownCookies()).toEqual([`${KEPT}: 11 cookies imported (skipped 1 refused by the browser)`])
 })
 

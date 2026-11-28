@@ -148,7 +148,11 @@ pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
                 }
             };
             let from = path::absolute(&from).with_context(|| format!("read {}", from.display()))?;
-            let mut request = CookieImport { from, domains };
+            let mut request = CookieImport {
+                from,
+                domains,
+                declined: Vec::new(),
+            };
             let preview = preview_browser_cookies(&state, profile, &request)?;
             write_report(out, &preview, false)?;
             request.domains = confirmed(&preview, |domain| {
@@ -157,6 +161,13 @@ pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
                     &format!("Import {} cookies for {}?", domain.cookies, domain.domain),
                 )
             })?;
+            request.declined = preview
+                .domains
+                .iter()
+                .map(|domain| &domain.domain)
+                .filter(|domain| !request.domains.contains(domain))
+                .cloned()
+                .collect();
             if request.domains.is_empty() {
                 writeln!(out, "{NOTHING_TO_IMPORT}")?;
                 return Ok(());

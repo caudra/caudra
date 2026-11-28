@@ -21,7 +21,7 @@ type Props = {
   /** The profile the cookies go into, `null` for the project's own. */
   profile: string | null
   preview: (from: string, domains: string[]) => Promise<CookieReport>
-  run: (from: string, domains: string[]) => Promise<CookieReport>
+  run: (from: string, domains: string[], declined: string[]) => Promise<CookieReport>
   close: () => void
 }
 
@@ -72,7 +72,8 @@ export function ProfileCookies({ profile, preview, run, close }: Props) {
       setPreviewed(report)
       setChosen(report.domains.filter((domain) => domain.cookies > 0).map((domain) => domain.domain))
     })
-  const write = () => attempt(async () => setImported(await run(from.trim(), chosen)))
+  const declined = () => previewed!.domains.map((domain) => domain.domain).filter((domain) => !chosen.includes(domain))
+  const write = () => attempt(async () => setImported(await run(from.trim(), chosen, declined())))
   const target = profile === null ? "this project's own profile" : `profile ${profile}`
   const report = imported ?? previewed
   return (

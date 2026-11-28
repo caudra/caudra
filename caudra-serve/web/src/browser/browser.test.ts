@@ -134,13 +134,13 @@ describe("browser client", () => {
       sent.push({ path, body: JSON.parse(String(init?.body)) })
       return Response.json(report)
     }, { protocol: "https:", host: HOST })
-    const { from, domains } = golden.cookieImport
+    const { from, domains, declined } = golden.cookieImport
 
     expect(await client.previewCookies(from, domains)).toEqual(report!)
-    expect(await client.importCookies(from, domains)).toEqual(report!)
+    expect(await client.importCookies(from, domains, declined)).toEqual(report!)
 
     expect(sent).toEqual([
-      { path: "/api/n/self/browser/p%201/cookies/preview", body: golden.cookieImport },
+      { path: "/api/n/self/browser/p%201/cookies/preview", body: { from, domains, declined: [] } },
       { path: "/api/n/self/browser/p%201/cookies", body: golden.cookieImport },
     ])
   })

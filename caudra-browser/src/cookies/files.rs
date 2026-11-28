@@ -5,7 +5,7 @@
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use super::{Cookie, CookieError, SameSite};
+use super::{Cookie, CookieError, Partition, SameSite};
 
 const HTTP_ONLY_PREFIX: &str = "#HttpOnly_";
 const COMMENT: char = '#';
@@ -50,6 +50,7 @@ pub(super) fn netscape(text: &str) -> Result<Vec<Cookie>, CookieError> {
             http_only,
             same_site: None,
             expires: (expires > 0).then_some(expires as f64),
+            partition: None,
         });
     }
     Ok(cookies)
@@ -80,6 +81,40 @@ struct Exported {
     expiration_date: Option<f64>,
     #[serde(default)]
     same_site: Option<String>,
+    #[serde(default)]
+    partition_key: Option<PartitionKey>,
+}
+
+/// CDP's `CookiePartitionKey`, or the bare top-level site older versions wrote, which had no
+/// cross-site ancestor bit.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PartitionKey {
+    Site(String),
+    #[serde(rename_all = "camelCase")]
+    Key {
+        top_level_site: String,
+        #[serde(default)]
+        has_cross_site_ancestor: bool,
+    },
+}
+
+impl From<PartitionKey> for Partition {
+    fn from(key: PartitionKey) -> Self {
+        match key {
+            PartitionKey::Site(top_level_site) => Self {
+                top_level_site,
+                cross_site_ancestor: false,
+            },
+            PartitionKey::Key {
+                top_level_site,
+                has_cross_site_ancestor,
+            } => Self {
+                top_level_site,
+                cross_site_ancestor: has_cross_site_ancestor,
+            },
+        }
+    }
 }
 
 /// The cookies of a JSON array of them. A parse error says where, never what it read.
@@ -108,6 +143,7 @@ pub(super) fn json(text: &str) -> Result<Vec<Cookie>, CookieError> {
                 http_only: cookie.http_only,
                 same_site: cookie.same_site.as_deref().and_then(same_site),
                 expires,
+                partition: cookie.partition_key.map(Partition::from),
             }
         })
         .collect())
@@ -131,9 +167,17 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{BAD_EXPIRY, TOO_FEW_FIELDS, json, netscape};
-    use crate::cookies::{Cookie, CookieError, SameSite};
+    use crate::cookies::{Cookie, CookieError, Partition, SameSite};
 
     const EXPIRES: f64 = 1_900_000_000.0;
+    const TOP_LEVEL_SITE: &str = "https://example.org";
+
+    fn partition(cross_site_ancestor: bool) -> Partition {
+        Partition {
+            top_level_site: TOP_LEVEL_SITE.to_owned(),
+            cross_site_ancestor,
+        }
+    }
 
     fn cookie(name: &str, host: &str, host_only: bool) -> Cookie {
         Cookie {
@@ -146,6 +190,7 @@ mod tests {
             http_only: false,
             same_site: None,
             expires: None,
+            partition: None,
         }
     }
 
@@ -192,6 +237,8 @@ mod tests {
             { "name": "app", "value": "app-value", "domain": "app.example.com", "expires": -1, "session": true },
             { "name": "ext", "value": "ext-value", "domain": "example.com", "hostOnly": false, "expirationDate": EXPIRES, "sameSite": "no_restriction" },
             { "name": "lax", "value": "lax-value", "domain": "example.com", "hostOnly": true, "sameSite": "unspecified" },
+            { "name": "cut", "value": "cut-value", "domain": "example.com", "partitionKey": { "topLevelSite": TOP_LEVEL_SITE, "hasCrossSiteAncestor": true } },
+            { "name": "old", "value": "old-value", "domain": "example.com", "partitionKey": TOP_LEVEL_SITE },
         ])
         .to_string();
 
@@ -214,6 +261,14 @@ mod tests {
                     ..cookie("ext", "example.com", false)
                 },
                 cookie("lax", "example.com", true),
+                Cookie {
+                    partition: Some(partition(true)),
+                    ..cookie("cut", "example.com", true)
+                },
+                Cookie {
+                    partition: Some(partition(false)),
+                    ..cookie("old", "example.com", true)
+                },
             ]
         );
     }

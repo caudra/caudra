@@ -29,6 +29,7 @@ pub const NO_DOMAINS: &str = "name at least one domain to import cookies for";
 pub const NOT_A_DOMAIN: &str = "is not a domain";
 pub const NOT_TEXT: &str = "is not a cookie store, a cookies.txt or a JSON export";
 pub const TOO_LARGE: &str = "is larger than 64 MiB";
+pub const NOT_A_FILE: &str = "is not a regular file";
 
 /// Why no cookies were read.
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +46,8 @@ pub enum CookieError {
     NotText(PathBuf),
     #[error("{} {TOO_LARGE}", .0.display())]
     TooLarge(PathBuf),
+    #[error("{} {NOT_A_FILE}", .0.display())]
+    NotFile(PathBuf),
     #[error("could not read the cookie store: {0}")]
     Store(#[from] rusqlite::Error),
     #[error("line {line} of the cookies.txt: {reason}")]
@@ -73,6 +76,14 @@ impl SameSite {
     }
 }
 
+/// The top-level site a partitioned cookie is kept under, as CDP's `CookiePartitionKey` names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Partition {
+    /// Scheme and registrable domain, such as `https://example.com`.
+    pub(crate) top_level_site: String,
+    pub(crate) cross_site_ancestor: bool,
+}
+
 /// One cookie as a source holds it. Its `Debug` leaves the value out.
 #[derive(PartialEq)]
 pub(crate) struct Cookie {
@@ -88,6 +99,8 @@ pub(crate) struct Cookie {
     pub(crate) same_site: Option<SameSite>,
     /// Seconds since the Unix epoch, `None` for a session cookie.
     pub(crate) expires: Option<f64>,
+    /// `None` for a cookie every site it is sent to shares.
+    pub(crate) partition: Option<Partition>,
 }
 
 impl fmt::Debug for Cookie {
@@ -99,6 +112,7 @@ impl fmt::Debug for Cookie {
             .field("host_only", &self.host_only)
             .field("path", &self.path)
             .field("expires", &self.expires)
+            .field("partition", &self.partition)
             .finish_non_exhaustive()
     }
 }
@@ -142,6 +156,12 @@ impl Cookie {
         if let Some(expires) = self.expires {
             cookie["expires"] = json!(expires);
         }
+        if let Some(partition) = &self.partition {
+            cookie["partitionKey"] = json!({
+                "topLevelSite": partition.top_level_site,
+                "hasCrossSiteAncestor": partition.cross_site_ancestor,
+            });
+        }
         cookie
     }
 }
@@ -174,23 +194,45 @@ impl Source {
                 .map(Self::Store)
                 .ok_or_else(|| CookieError::NoStore(path.to_owned()));
         }
-        let mut file = File::open(path).map_err(failed)?;
+        let mut file = open_regular(path)?;
         let mut header = [0; SQLITE_HEADER.len()];
         if file.read_exact(&mut header).is_ok() && header == SQLITE_HEADER {
             return Ok(Self::Store(path.to_owned()));
         }
-        if file.metadata().map_err(failed)?.len() > MAX_TEXT_BYTES {
-            return Err(CookieError::TooLarge(path.to_owned()));
-        }
         let mut bytes = Zeroizing::new(Vec::new());
         file.rewind().map_err(failed)?;
-        file.read_to_end(&mut bytes).map_err(failed)?;
+        file.by_ref()
+            .take(MAX_TEXT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(failed)?;
+        if bytes.len() as u64 > MAX_TEXT_BYTES {
+            return Err(CookieError::TooLarge(path.to_owned()));
+        }
         let text = String::from_utf8(mem::take(&mut *bytes)).map_err(|error| {
             drop(Zeroizing::new(error.into_bytes()));
             CookieError::NotText(path.to_owned())
         })?;
         Ok(Self::Text(Zeroizing::new(text)))
     }
+}
+
+/// `path` opened for reading if it is a regular file, or a symbolic link to one. A FIFO or a
+/// device is refused before it is opened, and again once open in case it changed in between.
+pub(crate) fn open_regular(path: &Path) -> Result<File, CookieError> {
+    let failed = |error| CookieError::Read {
+        path: path.to_owned(),
+        error,
+    };
+    let regular = |metadata: fs::Metadata| {
+        metadata
+            .is_file()
+            .then_some(())
+            .ok_or_else(|| CookieError::NotFile(path.to_owned()))
+    };
+    regular(fs::metadata(path).map_err(failed)?)?;
+    let file = File::open(path).map_err(failed)?;
+    regular(file.metadata().map_err(failed)?)?;
+    Ok(file)
 }
 
 /// The cookies a source holds for the domains asked for.
@@ -255,11 +297,17 @@ pub fn now() -> f64 {
 
 impl Cookies {
     /// Reads the cookies `source` holds for `domains`, which [`domains`] made: a Chrome-family
-    /// profile directory or its `Cookies` file, a `cookies.txt`, or a JSON export. A cookie store
-    /// is read from a copy, so the source is never touched. It blocks, and may ask the operating
-    /// system's key store for the browser's key.
-    pub fn read(source: &Path, domains: Vec<String>) -> Result<Self, CookieError> {
-        let wanted = |host: &str| owner(&domains, host);
+    /// profile directory or its `Cookies` file, a `cookies.txt`, or a JSON export. A cookie whose
+    /// nearest domain is one of `declined` stays out, though a domain taken holds it too. A cookie
+    /// store is read from a copy, so the source is never touched. It blocks, and may ask the
+    /// operating system's key store for the browser's key.
+    pub fn read(
+        source: &Path,
+        domains: Vec<String>,
+        declined: &[String],
+    ) -> Result<Self, CookieError> {
+        let asked: Vec<String> = domains.iter().chain(declined).cloned().collect();
+        let wanted = |host: &str| owner(&asked, host).filter(|index| *index < domains.len());
         let (format, entries, notes) = match Source::of(source)? {
             Source::Store(store) => {
                 let (entries, notes) = chrome::read(&store, wanted)?;
@@ -342,6 +390,8 @@ impl Cookies {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::process::Command;
 
     use serde_json::json;
     use tempfile::TempDir;
@@ -353,6 +403,7 @@ mod tests {
     const NOW: f64 = 1_800_000_000.0;
     const COOKIES_TXT: &str = "cookies.txt";
     const EXPORT_JSON: &str = "cookies.json";
+    const TOP_LEVEL_SITE: &str = "https://example.org";
     /// One cookie per host, one of them expired, one of them a session cookie.
     const NETSCAPE: &str = "# Netscape HTTP Cookie File\n\
         .example.com\tTRUE\t/\tTRUE\t1900000000\tsid\tsecret-one\n\
@@ -411,7 +462,7 @@ mod tests {
         let path = directory.path().join(COOKIES_TXT);
         fs::write(&path, NETSCAPE).unwrap();
 
-        let read = Cookies::read(&path, names(&["example.com", "example.net"])).unwrap();
+        let read = Cookies::read(&path, names(&["example.com", "example.net"]), &[]).unwrap();
         let report = read.preview(NOW);
 
         assert_eq!(report.format, CookieFormat::Netscape);
@@ -434,13 +485,30 @@ mod tests {
     }
 
     #[test]
+    fn a_declined_subdomain_stays_out_of_the_domain_taken() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(COOKIES_TXT);
+        fs::write(&path, NETSCAPE).unwrap();
+
+        let read =
+            Cookies::read(&path, names(&["example.com"]), &names(&["app.example.com"])).unwrap();
+        let taken: Vec<&str> = read
+            .entries
+            .iter()
+            .filter_map(|(_, read)| Some(read.as_ref().ok()?.name.as_str()))
+            .collect();
+
+        assert_eq!(taken, ["sid", "old"]);
+    }
+
+    #[test]
     fn a_json_export_is_told_apart_from_a_cookies_txt() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join(EXPORT_JSON);
         let export = json!([{ "name": "sid", "value": "secret", "domain": ".example.com" }]);
         fs::write(&path, format!("\n  {export}")).unwrap();
 
-        let report = Cookies::read(&path, names(&["example.com"]))
+        let report = Cookies::read(&path, names(&["example.com"]), &[])
             .unwrap()
             .preview(NOW);
 
@@ -456,7 +524,7 @@ mod tests {
         let path = directory.path().join(COOKIES_TXT);
         fs::write(&path, NETSCAPE).unwrap();
 
-        let read = Cookies::read(&path, names(&["example.com"])).unwrap();
+        let read = Cookies::read(&path, names(&["example.com"]), &[]).unwrap();
         let shown: Vec<String> = read
             .entries
             .iter()
@@ -466,6 +534,51 @@ mod tests {
         assert!(
             shown.iter().all(|shown| !shown.contains("secret")),
             "{shown:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_before_it_is_opened() {
+        let directory = TempDir::new().unwrap();
+        let fifo = directory.path().join(COOKIES_TXT);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let refused = Cookies::read(&fifo, names(&["example.com"]), &[]).err();
+
+        assert!(
+            matches!(refused, Some(CookieError::NotFile(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_partitioned_cookie_keeps_its_partition_key() {
+        let cookie = super::Cookie {
+            name: "sid".to_owned(),
+            value: "v".to_owned().into(),
+            host: "app.example.com".to_owned(),
+            host_only: true,
+            path: "/".to_owned(),
+            secure: true,
+            http_only: false,
+            same_site: None,
+            expires: None,
+            partition: Some(super::Partition {
+                top_level_site: TOP_LEVEL_SITE.to_owned(),
+                cross_site_ancestor: true,
+            }),
+        };
+
+        assert_eq!(
+            cookie.cdp()["partitionKey"],
+            json!({ "topLevelSite": TOP_LEVEL_SITE, "hasCrossSiteAncestor": true })
         );
     }
 
@@ -486,6 +599,7 @@ mod tests {
             http_only: persistent,
             same_site: persistent.then_some(super::SameSite::Lax),
             expires: persistent.then_some(1.9e9),
+            partition: None,
         };
 
         assert_eq!(cookie.cdp(), expected);

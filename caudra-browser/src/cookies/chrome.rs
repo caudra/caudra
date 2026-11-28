@@ -5,8 +5,13 @@
 //! `v10` with the Keychain's. Chrome's Windows encryption, app-bound or not, is not read.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::io;
 use std::num::NonZeroU32;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use aes::Aes128;
@@ -16,17 +21,23 @@ use ring::pbkdf2;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, Row};
 use sha2::{Digest, Sha256};
-use tempfile::TempDir;
+use tempfile::{Builder, TempDir};
 use zeroize::Zeroizing;
 
-use super::{Cookie, CookieError, Entry, SameSite, Skip};
+use super::{Cookie, CookieError, Entry, Partition, SameSite, Skip, open_regular};
 
 const COOKIES_FILE: &str = "Cookies";
 const NETWORK_DIRECTORY: &str = "Network";
 const DEFAULT_PROFILE: &str = "Default";
 /// SQLite's files beside a database, which a copy needs to read what the browser wrote last.
 const COMPANIONS: [&str; 2] = ["-wal", "-journal"];
-const COOKIES_QUERY: &str = "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite, has_expires, is_persistent FROM cookies";
+const COOKIES_QUERY: &str = "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite, has_expires, is_persistent";
+const COLUMNS_QUERY: &str = "SELECT name FROM pragma_table_info('cookies')";
+/// The partition columns, and what stands in for each in a store that predates it.
+const PARTITION_COLUMNS: [(&str, &str); 2] = [
+    ("top_frame_site_key", "''"),
+    ("has_cross_site_ancestor", "0"),
+];
 const VERSION_QUERY: &str = "SELECT value FROM meta WHERE key = 'version'";
 /// From this database version on, Chrome puts the SHA-256 of the cookie's host key before each
 /// value it encrypts.
@@ -53,6 +64,10 @@ const MAC_ITERATIONS: NonZeroU32 = NonZeroU32::new(1003).unwrap();
 const SAME_SITE_NONE: i64 = 0;
 const SAME_SITE_LAX: i64 = 1;
 const SAME_SITE_STRICT: i64 = 2;
+#[cfg(unix)]
+const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
 const UNSUPPORTED_NOTE: &str = "encrypted in a way Caudra cannot read on this system. Export them from the browser as cookies.txt or JSON and import that";
 
 type Key = Zeroizing<[u8; KEY_BYTES]>;
@@ -139,7 +154,7 @@ pub(super) fn read(
     let mut missed: HashMap<[u8; PREFIX_BYTES], usize> = HashMap::new();
     let mut unsupported = 0;
     let mut entries = Vec::new();
-    let mut statement = connection.prepare(COOKIES_QUERY)?;
+    let mut statement = connection.prepare(&cookies_query(&connection)?)?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let host_key: String = row.get(0)?;
@@ -191,29 +206,67 @@ pub(super) fn read(
 }
 
 /// Copies `store`, and what SQLite keeps beside it, into an owner-only temporary directory that
-/// goes with the first value, and opens the copy.
+/// goes with the first value, and opens the copy. On Windows the user's own temporary directory
+/// keeps it to the user.
 fn open_copy(store: &Path) -> Result<(TempDir, Connection), CookieError> {
-    let failed = |path: &Path| {
-        let path = path.to_owned();
-        move |error| CookieError::Read { path, error }
-    };
-    let directory = TempDir::new().map_err(failed(store))?;
+    let mut builder = Builder::new();
+    #[cfg(unix)]
+    builder.permissions(Permissions::from_mode(PRIVATE_DIRECTORY_MODE));
+    let directory = builder.tempdir().map_err(|error| CookieError::Read {
+        path: store.to_owned(),
+        error,
+    })?;
     let copy = directory.path().join(COOKIES_FILE);
-    fs::copy(store, &copy).map_err(failed(store))?;
+    copy_private(store, &copy)?;
     for companion in COMPANIONS {
         let beside = suffixed(store, companion);
-        if beside.is_file() {
-            fs::copy(&beside, suffixed(&copy, companion)).map_err(failed(&beside))?;
+        if beside.exists() {
+            copy_private(&beside, &suffixed(&copy, companion))?;
         }
     }
     let connection = Connection::open(&copy)?;
     Ok((directory, connection))
 }
 
+/// Copies regular file `from` to a new owner-only file `to`.
+fn copy_private(from: &Path, to: &Path) -> Result<(), CookieError> {
+    let mut source = open_regular(from)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(PRIVATE_FILE_MODE);
+    options
+        .open(to)
+        .and_then(|mut copy| io::copy(&mut source, &mut copy))
+        .map_err(|error| CookieError::Read {
+            path: from.to_owned(),
+            error,
+        })?;
+    Ok(())
+}
+
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// [`COOKIES_QUERY`] with the partition columns the store has.
+fn cookies_query(connection: &Connection) -> rusqlite::Result<String> {
+    let mut statement = connection.prepare(COLUMNS_QUERY)?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let partition = PARTITION_COLUMNS.map(|(column, missing)| {
+        match columns.iter().any(|known| known == column) {
+            true => column,
+            false => missing,
+        }
+    });
+    Ok(format!(
+        "{COOKIES_QUERY}, {} FROM cookies",
+        partition.join(", ")
+    ))
 }
 
 /// The database's version, 0 when it names none.
@@ -235,6 +288,7 @@ fn cookie(
         let expires_utc: i64 = row.get(5)?;
         let flag = |index: usize| row.get::<_, i64>(index).map(|flag| flag != 0);
         let persistent = flag(9)? && flag(10)? && expires_utc > 0;
+        let top_level_site: String = row.get(11)?;
         Ok(Cookie {
             name: row.get(1)?,
             value,
@@ -250,6 +304,13 @@ fn cookie(
                 _ => None,
             },
             expires: persistent.then(|| expires_utc as f64 / MICROSECONDS - CHROME_EPOCH_OFFSET),
+            partition: match top_level_site.is_empty() {
+                true => None,
+                false => Some(Partition {
+                    top_level_site,
+                    cross_site_ancestor: flag(12)?,
+                }),
+            },
         })
     };
     read().map_err(|_| Skip::Unsupported)
@@ -434,7 +495,11 @@ mod keyring {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::process::Command;
 
     use rusqlite::{Connection, params};
     use tempfile::TempDir;
@@ -443,9 +508,9 @@ mod tests {
 
     use super::{
         COOKIES_FILE, HASH_BYTES, Key, LINUX_ITERATIONS, MAC_ITERATIONS, Vendor, decrypt, derive,
-        read, store_in,
+        open_copy, read, store_in,
     };
-    use crate::cookies::{Cookie, SameSite, Skip};
+    use crate::cookies::{Cookie, CookieError, Partition, SameSite, Skip};
 
     const SCHEMA: &str = "CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
         CREATE TABLE cookies (creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL, top_frame_site_key TEXT NOT NULL DEFAULT '',
@@ -456,6 +521,8 @@ mod tests {
         samesite INTEGER NOT NULL DEFAULT -1, source_scheme INTEGER NOT NULL DEFAULT 0);";
     const INSERT: &str = "INSERT INTO cookies (creation_utc, host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite, has_expires, is_persistent) VALUES (0, ?1, ?2, ?3, ?4, '/', ?5, ?6, 1, ?7, ?8, ?8)";
     const SET_VERSION: &str = "INSERT INTO meta (key, value) VALUES ('version', ?1)";
+    const PARTITION: &str = "UPDATE cookies SET top_frame_site_key = ?1";
+    const TOP_LEVEL_SITE: &str = "https://example.org";
     /// PBKDF2-HMAC-SHA1 over `saltysalt`, from Python's `hashlib.pbkdf2_hmac`.
     const PEANUTS_KEY: &str = "fd621fe5a2b402539dfa147ca9272778";
     const EMPTY_KEY: &str = "d0d0ec9c7d77d43ac54187fa4818d17f";
@@ -651,6 +718,7 @@ mod tests {
                         http_only: true,
                         same_site: Some(SameSite::Lax),
                         expires: Some(EXPIRES_UNIX),
+                        partition: None,
                     })
                 ),
                 (
@@ -665,12 +733,58 @@ mod tests {
                         http_only: true,
                         same_site: None,
                         expires: None,
+                        partition: None,
                     })
                 ),
                 (0, Err(Skip::Unsupported)),
             ]
         );
         assert_eq!(notes.len(), 1, "{notes:?}");
+    }
+
+    #[test]
+    fn a_partitioned_cookie_keeps_its_top_level_site() {
+        let (_profile, path) = store(23, &[row(".example.com", "cut", Vec::new())]);
+        Connection::open(&path)
+            .unwrap()
+            .execute(PARTITION, params![TOP_LEVEL_SITE])
+            .unwrap();
+
+        let (entries, _) = read(&path, wanted).unwrap();
+
+        let partitions: Vec<Option<Partition>> = entries
+            .into_iter()
+            .map(|(_, read)| read.unwrap().partition)
+            .collect();
+        assert_eq!(
+            partitions,
+            [Some(Partition {
+                top_level_site: TOP_LEVEL_SITE.to_owned(),
+                cross_site_ancestor: false,
+            })]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_is_the_owners_alone_and_a_fifo_is_refused() {
+        let (_profile, path) = store(23, &[row(".example.com", "plain", Vec::new())]);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let (copy, _connection) = open_copy(&path).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        assert_eq!(mode(copy.path()), 0o700);
+        assert_eq!(mode(&copy.path().join(COOKIES_FILE)), 0o600);
+
+        let fifo = copy.path().join("fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(open_copy(&fifo), Err(CookieError::NotFile(_))));
     }
 
     #[test]

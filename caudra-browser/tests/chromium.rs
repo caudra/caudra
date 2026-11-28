@@ -135,6 +135,9 @@ const NO_COOKIES: &str = "";
 const COOKIES_TXT: &str = "cookies.txt";
 const LOOPBACK: &str = "127.0.0.1";
 const IMPORTED_NAME: &str = "imported";
+const EXPORT_JSON: &str = "cookies.json";
+const PARTITIONED_NAME: &str = "partitioned";
+const PARTITIONED_EXPORT: &str = r#"[{ "name": "partitioned", "value": "yes", "domain": "127.0.0.1", "secure": true, "partitionKey": { "topLevelSite": "https://example.org", "hasCrossSiteAncestor": true } }]"#;
 const IMPORTED_COOKIE: &str = "imported=yes";
 /// A session cookie and an expired one for the lab's site, and one for a domain not asked for.
 const IMPORTED_COOKIES: &str = "127.0.0.1\tFALSE\t/\tFALSE\t0\timported\tyes\n\
@@ -1620,7 +1623,7 @@ async fn imported_cookies_reach_the_domains_asked_for_only() {
     fs::write(&source, IMPORTED_COOKIES).unwrap();
     let asked = cookies::domains(&[LOOPBACK.to_owned()]).unwrap();
 
-    let read = Cookies::read(&source, asked).unwrap();
+    let read = Cookies::read(&source, asked, &[]).unwrap();
     let browser = lab.supervisor.browser().await.unwrap();
     let report = read.import(&browser, cookies::now()).await.unwrap();
 
@@ -1637,6 +1640,32 @@ async fn imported_cookies_reach_the_domains_asked_for_only() {
     assert_eq!(
         browser.cookie_names().await.unwrap(),
         [(LOOPBACK.to_owned(), IMPORTED_NAME.to_owned())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_partitioned_cookie_keeps_its_partition() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let source = lab.state.path().join(EXPORT_JSON);
+    fs::write(&source, PARTITIONED_EXPORT).unwrap();
+    let asked = cookies::domains(&[LOOPBACK.to_owned()]).unwrap();
+
+    let read = Cookies::read(&source, asked, &[]).unwrap();
+    let browser = lab.supervisor.browser().await.unwrap();
+    let report = read.import(&browser, cookies::now()).await.unwrap();
+
+    assert_eq!(
+        report.domains,
+        [DomainCookies {
+            domain: LOOPBACK.to_owned(),
+            cookies: 1,
+            ..DomainCookies::default()
+        }]
+    );
+    assert_eq!(
+        browser.cookie_names().await.unwrap(),
+        [(LOOPBACK.to_owned(), PARTITIONED_NAME.to_owned())]
     );
 }
 

@@ -762,12 +762,14 @@ pub struct SetExtensions {
 }
 
 /// The body of a cookie import's preview and of the import itself: the store on the server to
-/// read and the domains to take cookies for, each with its subdomains.
+/// read, the domains to take cookies for, each with its subdomains, and the domains the user
+/// declined, whose cookies stay out even under a domain taken.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CookieImport {
     pub from: PathBuf,
     pub domains: Vec<String>,
+    pub declined: Vec<String>,
 }
 
 /// What a cookie store holds.

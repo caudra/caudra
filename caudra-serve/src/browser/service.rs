@@ -1291,8 +1291,12 @@ impl Browsers {
 /// The cookies `request` names, read off the async runtime.
 async fn read_cookies(request: CookieImport) -> Result<Cookies, ProfileError> {
     let domains = cookies::domains(&request.domains)?;
+    let declined = match request.declined.is_empty() {
+        true => Vec::new(),
+        false => cookies::domains(&request.declined)?,
+    };
     Ok(
-        task::spawn_blocking(move || Cookies::read(&request.from, domains))
+        task::spawn_blocking(move || Cookies::read(&request.from, domains, &declined))
             .await
             .map_err(StoreError::from)??,
     )

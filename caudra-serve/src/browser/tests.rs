@@ -1078,7 +1078,14 @@ fn cookie_source(domains: &[&str]) -> (TempDir, CookieImport) {
     let from = directory.path().join(COOKIES_TXT);
     fs::write(&from, COOKIES_FILE).unwrap();
     let domains = domains.iter().map(|domain| (*domain).to_owned()).collect();
-    (directory, CookieImport { from, domains })
+    (
+        directory,
+        CookieImport {
+            from,
+            domains,
+            declined: Vec::new(),
+        },
+    )
 }
 
 fn report_of(reply: &Reply) -> CookieReport {
@@ -2763,7 +2770,8 @@ fn golden_wire_fixtures_match() {
         "setFilterLists": SetFilterLists { filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())] },
         "cookieImport": CookieImport {
             from: PathBuf::from("/home/me/.config/google-chrome/Default"),
-            domains: vec![COOKIE_DOMAIN.to_owned(), OTHER_COOKIE_DOMAIN.to_owned()],
+            domains: vec![COOKIE_DOMAIN.to_owned()],
+            declined: vec![OTHER_COOKIE_DOMAIN.to_owned()],
         },
         "cookieReports": cookie_reports,
         "assignProfile": [

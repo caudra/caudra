@@ -1039,7 +1039,9 @@
   "cookieImport": {
     "from": "/home/me/.config/google-chrome/Default",
     "domains": [
-      "example.com",
+      "example.com"
+    ],
+    "declined": [
       "example.org"
     ]
   },

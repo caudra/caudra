@@ -98,10 +98,11 @@ export function browserClient(
     /** Counts the cookies the file or profile directory `from` on the server holds for each of
      * `domains`, with their subdomains, writing nothing. */
     previewCookies: async (from: string, domains: string[]) =>
-      cookieReportSchema.parse(await (await post(`${prefix}cookies/preview`, { from, domains })).json()),
-    /** Imports the cookies of `domains` from `from` into the profile the project uses. */
-    importCookies: async (from: string, domains: string[]) =>
-      cookieReportSchema.parse(await (await post(`${prefix}cookies`, { from, domains })).json()),
+      cookieReportSchema.parse(await (await post(`${prefix}cookies/preview`, { from, domains, declined: [] })).json()),
+    /** Imports the cookies of `domains` from `from` into the profile the project uses, leaving out
+     * those of the `declined` domains, subdomains of a domain taken among them. */
+    importCookies: async (from: string, domains: string[], declined: string[]) =>
+      cookieReportSchema.parse(await (await post(`${prefix}cookies`, { from, domains, declined })).json()),
     ports: async () => portSchema.array().parse(await (await send(`${browser}/ports`)).json()),
     /** Downloads Chrome for Testing. Call it only from the user's own go-ahead. */
     install: async (flavor: Flavor) =>
