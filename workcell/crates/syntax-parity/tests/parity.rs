@@ -7,17 +7,14 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use native::native;
 use test_case::test_case;
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator as _, Tree};
 use workcell_source_languages::Language as SourceLanguage;
+use workcell_syntax_parity::native;
 use workcell_syntax_runtime::{
     Document, Grammar, InputEdit, Language, Node, ParseOptions, Point, QueryOptions, Range,
     SyntaxRuntime, SyntaxTree,
 };
-
-#[path = "support/native.rs"]
-mod native;
 
 const FILES_PER_GRAMMAR: usize = 16;
 const EDITED_FILES_PER_GRAMMAR: usize = 4;
@@ -690,8 +687,11 @@ fn compare_tags(
     native: &Tree,
     document: &Document,
 ) {
-    let native_query = &Query::new(&native::native(language.grammar()), language.tags_source())
-        .expect("the tags query compiles natively");
+    let native_query = &Query::new(
+        &workcell_syntax_parity::native(language.grammar()),
+        language.tags_source(),
+    )
+    .expect("the tags query compiles natively");
     let query = runtime
         .query(document.tree().grammar(), language.tags_source())
         .expect("the tags query compiles in the guest");

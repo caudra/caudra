@@ -1209,6 +1209,7 @@ crates/js-guest/       QuickJS guest compiled to wasm32-unknown-unknown, with it
 crates/js-runtime/     Wasmtime host for the guest: limits, replay, and the TypeScript checker
 crates/syntax-guest/   tree-sitter and its grammars compiled to wasm32-unknown-unknown, with its own lockfile
 crates/syntax-runtime/ Wasmtime host for the syntax guest: limits, deadlines, and a tree-sitter-like API
+crates/syntax-parity/  The guest checked against native tree-sitter, outside the workspace with its own lockfile
 crates/wasm-host/      Epoch ticker and precompiled-module loading the two runtimes share
 crates/mcp-files/      Filesystem tools
 crates/mcp-shell/      Shell tool and progress streaming

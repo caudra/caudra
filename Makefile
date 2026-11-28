@@ -19,7 +19,7 @@ include scripts/cargo-cache.mk
 # or the caller already set CARGO_MAKEFLAGS. The flags are computed once, on the first Cargo target.
 JOBSERVER ?= 1
 CARGO_TARGETS := build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix install \
-	install-fast gen-docs gen-docs-check workcell-build workcell-run workcell-release \
+	install-fast gen-docs gen-docs-check syntax-parity workcell-build workcell-run workcell-release \
 	workcell-check-native workcell-doc-test mobile-transport-bindgen mobile-transport mobile-ios-transport
 ifeq ($(origin CARGO_MAKEFLAGS),undefined)
 ifneq ($(JOBSERVER),)
@@ -35,12 +35,15 @@ export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 export WORKCELL_SYNTAX_GUEST_WASM := $(CURDIR)/target/syntax-guest/syntax-guest.wasm
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 SYNTAX_GUEST_MANIFEST := workcell/crates/syntax-guest/Cargo.toml
+# Outside the workspace, with its own lockfile and target directory.
+SYNTAX_PARITY := --locked --manifest-path workcell/crates/syntax-parity/Cargo.toml \
+	--target-dir "$(CURDIR)/target/syntax-parity"
 # What the mobile transport must never pull into an Android build: the workspace-hack's
 # desktop crates.
 ANDROID_TARGET := aarch64-linux-android
 ANDROID_FORBIDDEN := aws-lc-sys|aws-lc-rs|crossterm|image|hyper
 
-.PHONY: help hooks js-guest syntax-guest fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest syntax-guest syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -52,6 +55,7 @@ help:
 		'  make hooks          Install the repository git hooks for every worktree' \
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
 		'  make syntax-guest   Build the tree-sitter guest wasm without building Caudra' \
+		'  make syntax-parity  Run Clippy and the suite that checks the syntax guest against native tree-sitter' \
 		'  make fuzz-grammars  Fuzz every shipped tree-sitter grammar for FUZZ_SECONDS each (GRAMMARS= to pick)' \
 		'  make target-sweep   Trim build units and incremental caches to TARGET_CACHE_SIZE (default 40G)' \
 		'  make jobserver-status  Show the free tokens of the build jobserver every checkout shares' \
@@ -114,6 +118,13 @@ js-guest:
 
 syntax-guest:
 	$(PYTHON) scripts/build-syntax-guest.py
+
+# Nothing the parity crate builds embeds the JavaScript guest, so it needs only the syntax guest.
+syntax-parity: WORKCELL_JS_GUEST_WASM :=
+syntax-parity: WORKCELL_TYPESCRIPT_JS_GZ :=
+syntax-parity: syntax-guest target-sweep
+	$(CARGO) clippy $(SYNTAX_PARITY) --tests --examples -- -D warnings
+	$(CARGO) nextest run $(SYNTAX_PARITY) $(ARGS)
 
 fuzz-grammars:
 	$(PYTHON) scripts/fuzz-grammars.py --seconds $(FUZZ_SECONDS) $(foreach grammar,$(GRAMMARS),--grammar $(grammar))
@@ -206,6 +217,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-release.py
 	$(PYTHON) scripts/test-persisted-formats.py
 	$(PYTHON) scripts/test-feature-parity.py
+	$(PYTHON) scripts/test-check-syntax-locks.py
 	$(PYTHON) scripts/test-web-ui-stamp.py
 	$(PYTHON) scripts/test-githooks.py
 
@@ -217,6 +229,7 @@ formats-check:
 
 features-lint:
 	$(PYTHON) scripts/feature-parity.py
+	$(PYTHON) scripts/check-syntax-locks.py
 
 standalone-check: target-sweep
 	$(CARGO) check -p caudra-h3 --lib --tests

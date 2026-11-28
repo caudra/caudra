@@ -1,4 +1,5 @@
-//! Each grammar as native tree-sitter loads it, the same crates the guest compiles.
+//! Native tree-sitter, which no host crate links, for checking the syntax guest against it: each
+//! grammar as native tree-sitter loads it, from the same crate versions the guest compiles.
 
 use workcell_syntax_runtime::Grammar;
 

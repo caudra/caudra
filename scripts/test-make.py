@@ -62,6 +62,7 @@ JOBSERVER = "jobserver"
 JOBSERVER_FLAGS = "-j --jobserver-auth=fifo:/fixture/jobserver.fifo"
 SYNTAX_GUEST = "syntax-guest"
 SYNTAX_GUEST_LINT = "syntax-guest-lint"
+SYNTAX_PARITY_MANIFEST = "workcell/crates/syntax-parity/Cargo.toml"
 PROBE = f"""import json, os, subprocess, sys, tempfile
 from pathlib import Path
 kind, *args = sys.argv[1:]
@@ -451,12 +452,37 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(cargo["kind"], "cargo")
         self.assertEqual(cargo["args"], ["machete"])
 
-    def test_features_lint_runs_the_parity_check_without_the_guest(self):
+    def test_features_lint_runs_the_parity_and_lock_checks_without_the_guest(self):
         result = self.run_make("features-lint")
         self.assertEqual(result.returncode, 0, result.stderr)
-        [script] = self.records()
-        self.assertEqual(script["kind"], "python")
-        self.assertEqual(script["args"], ["scripts/feature-parity.py"])
+        records = self.records()
+        self.assertEqual({record["kind"] for record in records}, {"python"})
+        self.assertCountEqual(
+            [record["args"] for record in records],
+            [["scripts/feature-parity.py"], ["scripts/check-syntax-locks.py"]],
+        )
+
+    def test_syntax_parity_builds_only_the_syntax_guest_outside_the_workspace(self):
+        result = self.run_make("syntax-parity", "ARGS=-E 'test(rust)'")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = self.records()
+        self.assertCountEqual(
+            [record["kind"] for record in records], [SYNTAX_GUEST, "cargo", "cargo"]
+        )
+        isolated = [
+            "--locked",
+            "--manifest-path",
+            SYNTAX_PARITY_MANIFEST,
+            "--target-dir",
+            str(self.root / "target/syntax-parity"),
+        ]
+        self.assertCountEqual(
+            [record["args"] for record in records if record["kind"] == "cargo"],
+            [
+                ["clippy", *isolated, "--tests", "--examples", *CLIPPY_TAIL],
+                ["nextest", "run", *isolated, "-E", "test(rust)"],
+            ],
+        )
 
     def jobserver_runs(self, caller_flags: str | None = None):
         if caller_flags is not None:

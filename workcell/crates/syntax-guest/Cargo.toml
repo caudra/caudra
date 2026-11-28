@@ -10,7 +10,8 @@ publish = false
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 
-# Grammar versions match the host workspace's Cargo.lock until the host drops native tree-sitter.
+# workcell/crates/syntax-parity pins the same versions natively, which scripts/check-syntax-locks.py
+# checks, so change both together.
 [dependencies]
 tree-sitter = "=0.27.1"
 tree-sitter-astro-next = "=0.1.1"

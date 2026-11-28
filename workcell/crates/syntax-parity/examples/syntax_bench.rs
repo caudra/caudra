@@ -1,6 +1,6 @@
 //! Parse latency in the guest against native tree-sitter over this repository's files, the cost of
 //! starting the runtime, and the memory each instance adds. Run it in release:
-//! `cargo run --release -p workcell-syntax-runtime --example syntax_bench`.
+//! `cargo run --release --manifest-path workcell/crates/syntax-parity/Cargo.toml --example syntax_bench`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,10 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tree_sitter::Parser;
+use workcell_syntax_parity::native;
 use workcell_syntax_runtime::{Grammar, ParseOptions, RuntimeOptions, SyntaxRuntime};
-
-#[path = "../tests/support/native.rs"]
-mod native;
 
 const REPOSITORY_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const FILES_PER_GRAMMAR: usize = 40;
@@ -117,7 +115,7 @@ fn main() {
         if sources.is_empty() {
             continue;
         }
-        let language = native::native(grammar);
+        let language = native(grammar);
         let mut parser = Parser::new();
         parser.set_language(&language).expect("grammar loads");
         let mut native_times = Vec::new();

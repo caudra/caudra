@@ -10,7 +10,6 @@ version.workspace = true
 
 [dependencies]
 workcell-syntax-runtime.workspace = true
-workspace-hack.workspace = true
 
 [dev-dependencies]
 test-case.workspace = true
