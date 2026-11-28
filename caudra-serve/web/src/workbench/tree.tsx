@@ -162,9 +162,9 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     await settle(moved)
     undoToast("Renamed", () => { void client.rename(to, from).then(() => settle(moved)).catch(error => toast.error(error.message)) })
   } })
-  /** Deletes `targets` deepest first, so a folder whose every entry is among them is empty by its turn.
+  /** Deletes `targets` deepest first, so no picked entry is already gone with its folder by its turn.
    * A file's notes go with it, so a notes file picked beside its file is left to it. */
-  const remove = (targets: TreeRow[]) => setAction({ title: "Delete from disk?", description: `${targets.length === 1 ? targets[0]!.path : counted(targets.length, "item", "items")} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: () => settling(async () => {
+  const remove = (targets: TreeRow[]) => setAction({ title: "Delete from disk?", description: `${targets.length === 1 ? targets[0]!.path : counted(targets.length, "item", "items")} will be deleted permanently. Deleting a folder deletes everything in it.`, action: "Delete", destructive: true, run: () => settling(async () => {
     const picked = new Set(targets.map(target => target.path))
     const deleted = targets.filter(target => !isSidecar(target.path) || !picked.has(originalPath(target.path)))
     for (const { path } of deleted.toSorted((a, b) => b.depth - a.depth)) {

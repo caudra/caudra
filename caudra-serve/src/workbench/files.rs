@@ -602,7 +602,7 @@ pub(super) async fn delete(
         }
         root.entry_path(&request.path)?;
         let noted = has_sidecar(root, &request.path);
-        root.delete(&request.path)?;
+        root.delete_tree(&request.path)?;
         if noted {
             follow_sidecar(root.delete(&sidecar(&request.path)), &request.path);
         }
