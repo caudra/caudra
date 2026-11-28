@@ -1,5 +1,5 @@
 {
-  "package": "@excalidraw/excalidraw@0.18.0-9c2e462",
+  "package": "@excalidraw/excalidraw@0.18.0-dabd83c",
   "cases": [
     {
       "name": "rectangle-defaults",

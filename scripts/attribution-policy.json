@@ -451,8 +451,8 @@
         "supplements/THIRD_PARTY_LICENSES/Magika.txt"
       ]
     },
-    "@excalidraw/excalidraw@0.18.0-9c2e462": {
-      "reason": "The npm package declares MIT but ships no license text. Its version names commit 9c2e462ec23e54c4cf0493328840d6a27191c674 of github.com/excalidraw/excalidraw, and Excalidraw.txt is byte-identical to that revision's root LICENSE. ExcalidrawFonts.txt holds the notices and licenses of the fonts the web UI ships from its dist/prod/fonts/.",
+    "@excalidraw/excalidraw@0.18.0-dabd83c": {
+      "reason": "The npm package declares MIT but ships no license text. Its version names commit dabd83c4aa6b9e42d0dd0a42be62200eb8e3cce9 of github.com/excalidraw/excalidraw, and Excalidraw.txt is byte-identical to that revision's root LICENSE. ExcalidrawFonts.txt holds the notices and licenses of the fonts the web UI ships from its dist/prod/fonts/.",
       "files": [
         {
           "path": "THIRD_PARTY_LICENSES/Excalidraw.txt",
@@ -460,12 +460,12 @@
         },
         {
           "path": "THIRD_PARTY_LICENSES/ExcalidrawFonts.txt",
-          "sha256": "e0a86544464e395eb435c0ab560b2d5e701cf96a2b34325ecf09965254162655"
+          "sha256": "fa074fa312219c6c03885bfa3dac9686de90d92813937971d526dd2a2b7d644b"
         }
       ]
     },
-    "@excalidraw/common@0.18.0-9c2e462": {
-      "reason": "Published from the same monorepo commit as @excalidraw/excalidraw@0.18.0-9c2e462. The npm package declares MIT but ships no license text. Preserve that revision's root license.",
+    "@excalidraw/common@0.18.0-dabd83c": {
+      "reason": "Published from the same monorepo commit as @excalidraw/excalidraw@0.18.0-dabd83c. The npm package declares MIT but ships no license text. Preserve that revision's root license.",
       "files": [
         {
           "path": "THIRD_PARTY_LICENSES/Excalidraw.txt",
@@ -473,8 +473,8 @@
         }
       ]
     },
-    "@excalidraw/element@0.18.0-9c2e462": {
-      "reason": "Published from the same monorepo commit as @excalidraw/excalidraw@0.18.0-9c2e462. The npm package declares MIT but ships no license text. Preserve that revision's root license.",
+    "@excalidraw/element@0.18.0-dabd83c": {
+      "reason": "Published from the same monorepo commit as @excalidraw/excalidraw@0.18.0-dabd83c. The npm package declares MIT but ships no license text. Preserve that revision's root license.",
       "files": [
         {
           "path": "THIRD_PARTY_LICENSES/Excalidraw.txt",
@@ -482,8 +482,8 @@
         }
       ]
     },
-    "@excalidraw/math@0.18.0-9c2e462": {
-      "reason": "Published from the same monorepo commit as @excalidraw/excalidraw@0.18.0-9c2e462. The npm package declares MIT but ships no license text. Preserve that revision's root license.",
+    "@excalidraw/math@0.18.0-dabd83c": {
+      "reason": "Published from the same monorepo commit as @excalidraw/excalidraw@0.18.0-dabd83c. The npm package declares MIT but ships no license text. Preserve that revision's root license.",
       "files": [
         {
           "path": "THIRD_PARTY_LICENSES/Excalidraw.txt",
@@ -491,8 +491,8 @@
         }
       ]
     },
-    "@excalidraw/fractional-indexing@0.18.0-9c2e462": {
-      "reason": "The npm package declares CC0-1.0 but ships no license text. Its source, packages/fractional-indexing at excalidraw commit 9c2e462ec23e54c4cf0493328840d6a27191c674, is vendored from the npm package fractional-indexing under CC0. FractionalIndexing.txt is byte-identical to the LICENSE of github.com/rocicorp/fractional-indexing at 648d2e60705bb6c7786f5f071d4e3f46deb74067.",
+    "@excalidraw/fractional-indexing@0.18.0-dabd83c": {
+      "reason": "The npm package declares CC0-1.0 but ships no license text. Its source, packages/fractional-indexing at excalidraw commit dabd83c4aa6b9e42d0dd0a42be62200eb8e3cce9, is vendored from the npm package fractional-indexing under CC0. FractionalIndexing.txt is byte-identical to the LICENSE of github.com/rocicorp/fractional-indexing at 648d2e60705bb6c7786f5f071d4e3f46deb74067.",
       "files": [
         {
           "path": "THIRD_PARTY_LICENSES/FractionalIndexing.txt",

@@ -1,5 +1,5 @@
 The web UI renders drawings with these fonts, copied unmodified from
-dist/prod/fonts/ of the npm package @excalidraw/excalidraw 0.18.0-9c2e462.
+dist/prod/fonts/ of the npm package @excalidraw/excalidraw 0.18.0-dabd83c.
 Each notice below is the one in the font's own name table, or the upstream
 project's where the font has none.
 

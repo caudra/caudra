@@ -168,7 +168,7 @@
       # hashes of the lock and of the patches, so editing either changes the
       # output path and the stale hash fails the build with the real one: set
       # this to it.
-      webUiDepsHash = "sha256-RAV1OXwJFr9qi22jT2xjsmfR2/EDKgJV5mi5PU9dcZQ=";
+      webUiDepsHash = "sha256-9nv0OddgAq63tqVR5NQH+IB2CyQlQyqPc0e//hFRBTs=";
       webUiFeatures = "--features caudra-serve/web-ui";
     in
     {
