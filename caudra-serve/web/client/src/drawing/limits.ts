@@ -28,7 +28,8 @@ export const DRAWING_LIMITS = {
    * sizes: around the 1.15 to 1.25 the pinned fonts use. */
   leastLineHeight: 0.5,
   lineHeight: 5,
-  /** The most combining marks (Unicode Mn and Me) a text may hold in a row once decomposed (NFD),
+  /** The most combining marks (Unicode Mn and Me) a drawn text, a frame's name, or an embed's link
+   * may hold in a row once decomposed (NFD),
    * format characters (Cf) between them aside, since marks after one still stack. A picture frames
    * a text by its advance and line height, and a letter's stack of more marks inks past that frame
    * at a device pixel ratio of 0.5. */

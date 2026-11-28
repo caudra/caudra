@@ -74,8 +74,14 @@ const MAX_OPACITY = 100
 const GEOMETRY = ["x", "y", "width", "height", "angle", "fontSize", "baseHeight", "maxHeight"]
 const CROP_FIELDS = ["x", "y", "width", "height"]
 const TEXTS = ["text", "originalText", "link"]
-/** The fields of a text the editor draws, as it is or wrapped again. */
-const DRAWN_TEXTS = ["text", "originalText"]
+/** The fields whose strings each type draws as text: a text's, as it is or wrapped again, a frame's
+ * name, and the link an embed's box writes out. */
+const DRAWN_TEXTS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["text", ["text", "originalText"]],
+  ["frame", ["name"]],
+  ["magicframe", ["name"]],
+  ["embeddable", ["link"]],
+])
 /** More combining marks in a row than `markStack`, with format characters between them. */
 const MARK_STACK_RUN = new RegExp(`(?:[\\p{Mn}\\p{Me}]\\p{Cf}*){${DRAWING_LIMITS.markStack + 1}}`, "u")
 const BINDING_LISTS = ["boundElements", "boundElementIds"]
@@ -167,7 +173,7 @@ export const LEGACY_FONT = "has a legacy font that does not start with its size 
 export const FONT_SIZE = `has a font size of 0 or less, or over ${counted(DRAWING_LIMITS.coordinate)}`
 export const LINE_HEIGHT = `has a line height outside ${DRAWING_LIMITS.leastLineHeight} to ${DRAWING_LIMITS.lineHeight}`
 export const NO_SIZE = "is a text of no size, which this Excalidraw version leaves out"
-export const MARK_STACK = `is a text that stacks over ${counted(DRAWING_LIMITS.markStack)} combining marks on one letter, which ink past what a picture frames`
+export const MARK_STACK = `draws a text that stacks over ${counted(DRAWING_LIMITS.markStack)} combining marks on one letter, which ink past what a picture frames`
 export const IMAGE_SCALE = "scales its image other than flipping it, which this build does not draw"
 export const NON_IMAGE_SCALE = "is not an image but has a scale other than [1, 1], which the editor applies and a picture does not"
 export const CROP = "crops its image to an area outside it"
@@ -412,7 +418,14 @@ function elementProblem(element: Fields): string | null {
   if (typeof element.index === "string" && element.index.length > DRAWING_LIMITS.index) return LONG_INDEX
   if (type === IMAGE && element.scale && !scaledBy(element.scale, FLIPS)) return IMAGE_SCALE
   if (type !== IMAGE && element.scale !== undefined && !scaledBy(element.scale, UNSCALED)) return NON_IMAGE_SCALE
-  return type === TEXT ? textProblem(element) : null
+  return (type === TEXT ? textProblem(element) : null) ?? stackedMarks(element, type)
+}
+
+/** Why a live element's drawn text stacks too many marks on one letter, or null. */
+function stackedMarks(element: Fields, type: string): string | null {
+  if (element.isDeleted) return null
+  const texts = (DRAWN_TEXTS.get(type) ?? []).map((key) => element[key])
+  return texts.some((text) => typeof text === "string" && MARK_STACK_RUN.test(text.normalize("NFD"))) ? MARK_STACK : null
 }
 
 /** Whether `scale` holds two entries, each one of `sides`. */
@@ -428,7 +441,6 @@ function textProblem(element: Fields): string | null {
   const lineHeight = lineHeightOf(element)
   if (lineHeight !== null && !inRange(lineHeight, DRAWING_LIMITS.leastLineHeight, DRAWING_LIMITS.lineHeight)) return LINE_HEIGHT
   if (!element.isDeleted && element.width === 0 && element.height === 0 && textOf(element) !== "") return NO_SIZE
-  if (!element.isDeleted && DRAWN_TEXTS.map((key) => element[key]).some((text) => typeof text === "string" && MARK_STACK_RUN.test(text.normalize("NFD")))) return MARK_STACK
   return null
 }
 

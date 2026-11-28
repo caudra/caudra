@@ -433,6 +433,23 @@ test("a deleted text stacks as many marks as it likes, as nothing draws it", () 
   expect(opened(drawing([BOX, { ...LABEL, containerId: null, isDeleted: true, text: `a${ACUTE.repeat(50)}` }]))).not.toHaveProperty("refused")
 })
 
+test.each([
+  ["a frame's name", { type: "frame", name: `Plan Z${ACUTE.repeat(5)}` }],
+  ["an AI frame's name", { type: "magicframe", name: `Plan Z${ACUTE.repeat(5)}` }],
+  ["the link an embed's box writes out", { type: "embeddable", link: `https://example.com/a${ACUTE.repeat(5)}` }],
+])("five marks on one letter of %s keep the drawing from opening", (_, fields) => {
+  expect(opened(drawing([{ ...BOX, ...fields }]))).toEqual({ refused: `element "box" ${MARK_STACK}` })
+})
+
+test.each([
+  ["a frame's name of four marks on one letter", { type: "frame", name: `Plan Z${ACUTE.repeat(4)}` }],
+  ["a deleted frame's name", { type: "frame", name: `Plan Z${ACUTE.repeat(24)}`, isDeleted: true }],
+  ["an iframe's link, which its box never writes out", { type: "iframe", link: `https://example.com/a${ACUTE.repeat(5)}` }],
+  ["a rectangle's link", { link: `https://example.com/a${ACUTE.repeat(5)}` }],
+])("%s opens", (_, fields) => {
+  expect(opened(drawing([BOX, { ...BOX, id: "other", ...fields }]))).not.toHaveProperty("refused")
+})
+
 test("a text's legacy font sets the size it draws at and the family it draws in", () => {
   const big = { ...LABEL, containerId: null, text: "Ж".repeat(50) }
   const work = (fields: object) => drawingWork([{ ...big, ...fields }], new Map(), NO_FILE, DRAWING_LIMITS.pixels).total
