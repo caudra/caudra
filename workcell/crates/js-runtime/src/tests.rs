@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use test_case::test_case;
 use wasmtime::{Config, Engine};
+use workcell_wasm_host::build::digest;
+use workcell_wasm_host::{Artifact, Encoding};
 
 use crate::engine::{
     GUEST_WASM, MAX_WASM_STACK_BYTES, Origin, PRECOMPILED_GUEST, check_globals, engine,
@@ -700,7 +702,8 @@ fn the_shared_runtime_compiles_once() {
 #[test_case(WASM_STACK_BYTES ; "checker")]
 fn the_embedded_artifact_loads_without_compiling(max_wasm_stack: usize) {
     let engine = engine(max_wasm_stack).expect("engine");
-    let (_, origin) = guest_module(&engine, GUEST_WASM, PRECOMPILED_GUEST).expect("load the guest");
+    let (_, origin) =
+        guest_module(&engine, GUEST_WASM, &PRECOMPILED_GUEST).expect("load the guest");
     assert_eq!(origin, Origin::Embedded);
 }
 
@@ -708,12 +711,19 @@ fn the_embedded_artifact_loads_without_compiling(max_wasm_stack: usize) {
 #[test_case(fuelled_artifact() ; "another_engine_configuration")]
 fn a_refused_artifact_falls_back_to_compiling_the_guest(artifact: Vec<u8>) {
     let engine = engine(MAX_WASM_STACK_BYTES).expect("engine");
-    let (module, origin) = guest_module(&engine, GUEST_WASM, &artifact).expect("compile the guest");
+    let (module, origin) =
+        guest_module(&engine, GUEST_WASM, &artifact_of(artifact)).expect("compile the guest");
     assert_eq!(origin, Origin::Fallback);
     let runtime = Runtime::assemble(engine, module).expect("assemble the runtime");
     let image = Image::prepare(&runtime, PRELUDE, Limits::default()).expect("prepare the prelude");
     let (_, progress) = start(&image, SEED, "return 1 + 1;", Recorder::default().host());
     assert_eq!(fulfilled(&progress.state), json!(2));
+}
+
+/// `bytes` with the digest a build script would write beside them, so the engine sees them.
+fn artifact_of(bytes: Vec<u8>) -> Artifact {
+    let digest = Box::leak(Box::new(digest(&bytes)));
+    Artifact::embedded(bytes.leak(), digest, Encoding::Raw)
 }
 
 /// A module wasmtime precompiled with fuel metering, which the runtime's engines leave off.

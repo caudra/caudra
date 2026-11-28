@@ -11266,8 +11266,10 @@ dependencies = [
 name = "workcell-wasm-host"
 version = "0.2.0-preview.17"
 dependencies = [
+ "sha2 0.11.1",
  "tracing",
  "wasmtime",
+ "zstd",
 ]
 
 [[package]]

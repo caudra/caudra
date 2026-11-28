@@ -536,31 +536,45 @@ impl<'tree> Node<'tree> {
         }
         let (start, end) = (descendant.start_byte(), descendant.end_byte());
         let empty = start == end;
-        for child in self.children_indexes().filter_map(|index| self.at(index)) {
-            if child.start_byte() > start {
-                return None;
-            }
-            if child == descendant {
-                return Some(child);
-            }
-            let has_children = child.child_count() > 0;
-            if empty
-                && child.end_byte() >= end
-                && has_children
-                && child.child_with_descendant(descendant).is_some()
-            {
-                return Some(child);
-            }
-            let short = if empty {
-                child.end_byte() <= end
+        let reaches_past = |node: &Self| {
+            if empty {
+                node.end_byte() > end
             } else {
-                child.end_byte() < end
-            };
-            if !short && has_children {
-                return Some(child);
+                node.end_byte() >= end
             }
+        };
+        // For an empty descendant, tree-sitter first searches inside a child that ends at or past
+        // it, and judges the child itself only when that search finds nothing. `path` holds the
+        // children being searched, outermost first, so the walk needs no recursion: a find at any
+        // depth answers with the outermost.
+        let mut path: Vec<Self> = Vec::new();
+        let mut current = self.at(self.row().first_child);
+        loop {
+            let found = match current {
+                Some(child) if child.start_byte() <= start => {
+                    let has_children = child.child_count() > 0;
+                    if child == descendant || (has_children && !empty && reaches_past(&child)) {
+                        Some(child)
+                    } else if has_children && empty && child.end_byte() >= end {
+                        path.push(child);
+                        current = child.at(child.row().first_child);
+                        continue;
+                    } else {
+                        current = child.at(child.row().next_sibling);
+                        continue;
+                    }
+                }
+                _ => None,
+            };
+            if let Some(child) = found {
+                return Some(path.first().copied().unwrap_or(child));
+            }
+            let searched = path.pop()?;
+            if reaches_past(&searched) {
+                return Some(path.first().copied().unwrap_or(searched));
+            }
+            current = searched.at(searched.row().next_sibling);
         }
-        None
     }
 
     #[must_use]
@@ -781,5 +795,93 @@ impl<'tree> TreeCursor<'tree> {
 
     pub fn reset(&mut self, node: Node<'tree>) {
         *self = node.walk();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::{Language, SyntaxTree};
+    use crate::abi::{self, Grammar, LanguageInfo, NONE, NodeRow, ParseOutput};
+
+    /// Nested past any native stack a recursive walk could use.
+    const DEEP_NESTING: u32 = 200_000;
+
+    /// A tree from `(parent, start_byte, end_byte)` in pre-order, sibling links derived.
+    fn tree(nodes: &[(u32, u32, u32)]) -> SyntaxTree {
+        let mut rows: Vec<NodeRow> = nodes
+            .iter()
+            .map(|&(parent, start_byte, end_byte)| NodeRow {
+                kind: 0,
+                flags: 0,
+                field: 0,
+                parent,
+                first_child: NONE,
+                next_sibling: NONE,
+                child_count: 0,
+                start_byte,
+                end_byte,
+                start: abi::Point::default(),
+                end: abi::Point::default(),
+            })
+            .collect();
+        let mut last_child: Vec<u32> = vec![NONE; rows.len()];
+        for index in 1..rows.len() {
+            let parent = rows[index].parent as usize;
+            let index = index as u32;
+            match last_child[parent] {
+                NONE => rows[parent].first_child = index,
+                previous => rows[previous as usize].next_sibling = index,
+            }
+            last_child[parent] = index;
+            rows[parent].child_count += 1;
+        }
+        let info = LanguageInfo {
+            abi_version: 15,
+            symbols: Vec::new(),
+            fields: Vec::new(),
+        };
+        SyntaxTree::new(
+            Language::new(Grammar::Json, info),
+            ParseOutput {
+                tree: 0,
+                rows,
+                overrides: Vec::new(),
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn child_with_descendant_walks_any_depth_of_zero_width_nesting() {
+        let mut nodes = vec![(NONE, 0, 1)];
+        nodes.extend((0..DEEP_NESTING).map(|parent| (parent, 0, 1)));
+        nodes.push((DEEP_NESTING, 1, 1));
+        let tree = tree(&nodes);
+        let root = tree.root_node();
+        let deepest = tree.node(nodes.len() - 1).expect("the empty leaf");
+        assert_eq!(root.child_with_descendant(deepest), tree.node(1));
+    }
+
+    // root [0,2): a [0,1) holding a1 [0,1), then b [1,2) holding the empty e [1,1) and f [1,2).
+    #[test_case(4, Some(3); "empty_descendant_after_a_fruitless_search")]
+    #[test_case(5, Some(3); "the_child_reaching_its_end")]
+    #[test_case(2, Some(1); "inside_the_first_child")]
+    #[test_case(0, None; "the_node_itself")]
+    fn child_with_descendant_matches_tree_sitter(descendant: usize, expected: Option<usize>) {
+        let tree = tree(&[
+            (NONE, 0, 2),
+            (0, 0, 1),
+            (1, 0, 1),
+            (0, 1, 2),
+            (3, 1, 1),
+            (3, 1, 2),
+        ]);
+        let descendant = tree.node(descendant).expect("a node of the tree");
+        assert_eq!(
+            tree.root_node().child_with_descendant(descendant),
+            expected.and_then(|index| tree.node(index))
+        );
     }
 }

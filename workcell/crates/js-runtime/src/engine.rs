@@ -4,7 +4,7 @@ use async_lock::OnceCell;
 use wasmtime::wasmparser::{Parser, Payload};
 use wasmtime::{Config, Engine, ExternType, InstancePre, Module};
 pub(crate) use workcell_wasm_host::Origin;
-use workcell_wasm_host::Ticker;
+use workcell_wasm_host::{Artifact, Ticker, embedded_artifact};
 
 use crate::compilation;
 use crate::digest::sha256_hex;
@@ -14,8 +14,7 @@ use crate::{Error, Phase, PhaseSink};
 
 pub(crate) static GUEST_WASM: &[u8] = include_bytes!(env!("WORKCELL_JS_GUEST_WASM"));
 /// [`GUEST_WASM`] as `build.rs` compiled it for the target, or empty when it could not.
-pub(crate) static PRECOMPILED_GUEST: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/js-guest.cwasm"));
+pub(crate) static PRECOMPILED_GUEST: Artifact = embedded_artifact!("js-guest.cwasm");
 const GUEST_NAME: &str = "JavaScript";
 const STACK_POINTER_GLOBAL: usize = 0;
 const TICKER_THREAD: &str = "js-runtime-epoch";
@@ -67,7 +66,7 @@ impl Runtime {
     pub(crate) fn with_stack(max_wasm_stack: usize) -> Result<Self, Error> {
         check_globals(GUEST_WASM)?;
         let engine = engine(max_wasm_stack)?;
-        let (module, _) = guest_module(&engine, GUEST_WASM, PRECOMPILED_GUEST)?;
+        let (module, _) = guest_module(&engine, GUEST_WASM, &PRECOMPILED_GUEST)?;
         Self::assemble(engine, module)
     }
 
@@ -127,7 +126,7 @@ pub(crate) fn engine(max_wasm_stack: usize) -> Result<Engine, Error> {
 pub(crate) fn guest_module(
     engine: &Engine,
     wasm: &[u8],
-    precompiled: &[u8],
+    precompiled: &Artifact,
 ) -> Result<(Module, Origin), Error> {
     workcell_wasm_host::guest_module(engine, GUEST_NAME, precompiled, || {
         Module::new(engine, wasm)

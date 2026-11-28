@@ -35,6 +35,8 @@ const KEEP: u32 = 1;
 const DISCARD: u32 = 0;
 /// Larger S-expressions are refused rather than copied out of the guest.
 const MAX_SEXP_BYTES: usize = 64 << 20;
+pub(crate) const NOT_STARTED: &str = "the syntax guest did not start before its deadline";
+pub(crate) const POISONED: &str = "the syntax guest instance failed an earlier call";
 
 /// What stops a call: the caller's deadline and cancellation, checked on every epoch tick.
 #[derive(Clone, Default)]
@@ -43,10 +45,54 @@ pub(crate) struct Call {
     pub(crate) cancel: Option<Cancel>,
 }
 
+impl Call {
+    /// Stops at the earlier deadline, and when either is cancelled.
+    pub(crate) fn and(self, other: Self) -> Self {
+        let deadline = match (self.deadline, other.deadline) {
+            (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
+            (ours, theirs) => ours.or(theirs),
+        };
+        let cancel = match (self.cancel, other.cancel) {
+            (Some(ours), Some(theirs)) => Some(Cancel::new(move || {
+                ours.is_cancelled() || theirs.is_cancelled()
+            })),
+            (ours, theirs) => ours.or(theirs),
+        };
+        Self { deadline, cancel }
+    }
+
+    /// The error the call stops with now, if it stops.
+    pub(crate) fn interrupted(&self) -> Option<SyntaxError> {
+        self.interrupt().map(Interrupt::error)
+    }
+
+    fn interrupt(&self) -> Option<Interrupt> {
+        if self.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
+            Some(Interrupt::Cancelled)
+        } else if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Some(Interrupt::Deadline)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Interrupt {
     Deadline,
     Cancelled,
+}
+
+impl Interrupt {
+    fn error(self) -> SyntaxError {
+        match self {
+            Self::Deadline => SyntaxError::Deadline,
+            Self::Cancelled => SyntaxError::Cancelled,
+        }
+    }
 }
 
 pub(crate) struct State {
@@ -74,18 +120,7 @@ impl State {
     }
 
     fn tick(&mut self) -> UpdateDeadline {
-        let interrupt = if self.call.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
-            Some(Interrupt::Cancelled)
-        } else if self
-            .call
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            Some(Interrupt::Deadline)
-        } else {
-            None
-        };
-        match interrupt {
+        match self.call.interrupt() {
             Some(interrupt) => {
                 self.interrupt = Some(interrupt);
                 UpdateDeadline::Interrupt
@@ -188,19 +223,33 @@ pub(crate) struct Instance {
 }
 
 impl Instance {
+    /// Instantiates the guest and checks its ABI version, both of which run guest code, within
+    /// `call`.
     pub(crate) fn new(
         engine: &Engine,
         pre: &InstancePre<State>,
         id: u64,
         memory_limit_bytes: usize,
+        call: Call,
     ) -> Result<Self, SyntaxError> {
         let unavailable =
             |error: wasmtime::Error| SyntaxError::Unavailable(error.to_string().into());
-        let mut store = Store::new(engine, State::new(memory_limit_bytes));
+        let mut state = State::new(memory_limit_bytes);
+        state.call = call;
+        let mut store = Store::new(engine, state);
         store.limiter(|state| state as &mut dyn ResourceLimiter);
         store.epoch_deadline_callback(|mut context| Ok(context.data_mut().tick()));
-        store.set_epoch_deadline(EPOCH_TICKS);
-        let instance = pre.instantiate(&mut store).map_err(unavailable)?;
+        store.set_epoch_deadline(FIRST_CHECK_TICKS);
+        let started = |store: &Store<State>, error: wasmtime::Error| {
+            if store.data().interrupt.is_some() {
+                SyntaxError::Unavailable(NOT_STARTED.into())
+            } else {
+                unavailable(error)
+            }
+        };
+        let instance = pre
+            .instantiate(&mut store)
+            .map_err(|error| started(&store, error))?;
         let memory = instance
             .get_memory(&mut store, MEMORY_EXPORT)
             .ok_or_else(|| SyntaxError::Unavailable("the syntax guest exports no memory".into()))?;
@@ -265,7 +314,10 @@ impl Instance {
             drop_query: drop_query.typed(&store).map_err(unavailable)?,
             heap_bytes: heap_bytes.typed(&store).map_err(unavailable)?,
         };
-        let found = abi_version.call(&mut store, ()).map_err(unavailable)?;
+        let found = abi_version
+            .call(&mut store, ())
+            .map_err(|error| started(&store, error))?;
+        store.data_mut().call = Call::default();
         if found != VERSION {
             return Err(SyntaxError::Unavailable(
                 InvalidOutput::Version {
@@ -336,21 +388,27 @@ impl Instance {
         result
     }
 
+    /// Calls an export, unless an earlier call left the instance suspect, which then stays so.
     fn invoke<P: WasmParams, R: WasmResults>(
         &mut self,
         export: impl FnOnce(&Exports) -> &TypedFunc<P, R>,
         params: P,
     ) -> Result<R, SyntaxError> {
+        if self.poisoned {
+            return Err(SyntaxError::Unavailable(POISONED.into()));
+        }
         export(&self.exports)
             .call(&mut self.store, params)
-            .map_err(|error| self.classify(&error))
+            .map_err(|error| {
+                self.poisoned = true;
+                self.classify(&error)
+            })
     }
 
     fn classify(&self, error: &wasmtime::Error) -> SyntaxError {
         let state = self.store.data();
         match state.interrupt {
-            Some(Interrupt::Deadline) => SyntaxError::Deadline,
-            Some(Interrupt::Cancelled) => SyntaxError::Cancelled,
+            Some(interrupt) => interrupt.error(),
             None if state.memory_exceeded => SyntaxError::Trapped {
                 kind: TrapKind::OutOfMemory,
             },
@@ -360,9 +418,18 @@ impl Instance {
         }
     }
 
+    /// Poisons the instance as soon as `result` shows the guest suspect, so no later export of
+    /// the same operation runs.
+    fn poison_on<R>(&mut self, result: Result<R, SyntaxError>) -> Result<R, SyntaxError> {
+        if result.as_ref().is_err_and(SyntaxError::poisons) {
+            self.poisoned = true;
+        }
+        result
+    }
+
     /// Checks a status, reading the compile error a failed query leaves as output.
     fn status(&mut self, code: u32) -> Result<(), SyntaxError> {
-        match Status::from_u32(code) {
+        let checked = match Status::from_u32(code) {
             Some(Status::Ok) => Ok(()),
             Some(Status::QueryError) => {
                 let error = self.output(|bytes| Ok(abi::decode_query_error(bytes)?))?;
@@ -370,7 +437,8 @@ impl Instance {
             }
             Some(status) => Err(SyntaxError::Refused(status)),
             None => Err(InvalidOutput::Status(code).into()),
-        }
+        };
+        self.poison_on(checked)
     }
 
     fn write_input(&mut self, parts: &[&[u8]]) -> Result<(), SyntaxError> {
@@ -382,9 +450,9 @@ impl Instance {
         }
         let mut offset = address as usize;
         for part in parts {
-            self.memory
-                .write(&mut self.store, offset, part)
-                .map_err(|_| InvalidOutput::OutOfBounds)?;
+            if self.memory.write(&mut self.store, offset, part).is_err() {
+                return self.poison_on(Err(InvalidOutput::OutOfBounds.into()));
+            }
             offset += part.len();
         }
         Ok(())
@@ -397,11 +465,14 @@ impl Instance {
     ) -> Result<R, SyntaxError> {
         let address = self.invoke(|exports| &exports.output_ptr, ())? as usize;
         let len = self.invoke(|exports| &exports.output_len, ())? as usize;
-        let bytes = address
+        let decoded = match address
             .checked_add(len)
             .and_then(|end| self.memory.data(&self.store).get(address..end))
-            .ok_or(InvalidOutput::OutOfBounds)?;
-        decode(bytes)
+        {
+            Some(bytes) => decode(bytes),
+            None => Err(InvalidOutput::OutOfBounds.into()),
+        };
+        self.poison_on(decoded)
     }
 
     pub(crate) fn language_info(&mut self, grammar: Grammar) -> Result<LanguageInfo, SyntaxError> {
@@ -418,7 +489,7 @@ impl Instance {
         keep: bool,
     ) -> Result<ParseOutput, SyntaxError> {
         #[cfg(debug_assertions)]
-        fault::check(request.source, old_tree != 0)?;
+        fault::check(request.source, old_tree != 0, !request.ranges.is_empty())?;
         let mut ranges = Vec::new();
         abi::encode_ranges(request.ranges, &mut ranges);
         let mut fields = Vec::new();
@@ -449,7 +520,7 @@ impl Instance {
                 request.limits,
             )?)
         })?;
-        match (keep, output.tree) {
+        let handled = match (keep, output.tree) {
             (true, 0) => {
                 Err(InvalidOutput::Decode(abi::DecodeError::Invalid(Violation::TreeHandle)).into())
             }
@@ -458,7 +529,8 @@ impl Instance {
                 self.kept_trees += u32::from(keep);
                 Ok(output)
             }
-        }
+        };
+        self.poison_on(handled)
     }
 
     pub(crate) fn edit(&mut self, tree: u32, edit: &Edit) -> Result<(), SyntaxError> {
@@ -536,11 +608,17 @@ impl Instance {
         })
     }
 
+    /// Frees a kept tree. An instance that fails to is poisoned, since it keeps a tree no
+    /// document owns.
     pub(crate) fn drop_tree(&mut self, tree: u32) -> Result<(), SyntaxError> {
-        let status = self.invoke(|exports| &exports.drop_tree, tree)?;
-        self.status(status)?;
-        self.kept_trees = self.kept_trees.saturating_sub(1);
-        Ok(())
+        let dropped = self
+            .invoke(|exports| &exports.drop_tree, tree)
+            .and_then(|status| self.status(status));
+        match dropped {
+            Ok(()) => self.kept_trees = self.kept_trees.saturating_sub(1),
+            Err(_) => self.poisoned = true,
+        }
+        dropped
     }
 }
 

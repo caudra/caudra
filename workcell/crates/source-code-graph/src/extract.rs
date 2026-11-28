@@ -12,6 +12,7 @@
 //! would not fit any bound worth committing to.
 
 use std::collections::BTreeSet;
+use std::iter::successors;
 
 use workcell_source_languages::{CaptureRole, Language, LanguageFamily, ReferenceKind, SymbolKind};
 use workcell_syntax_runtime::abi::Status;
@@ -895,8 +896,13 @@ fn leading_comments<'tree>(
     let mut anchor = node;
     for _ in 0..=MAX_DOC_WRAPPERS {
         let mut below = anchor;
-        let mut previous = anchor.prev_named_sibling();
-        while let Some(sibling) = previous {
+        // Native tree-sitter can answer siblings in a cycle among zero-width missing nodes.
+        let siblings = anchor
+            .parent()
+            .map_or(0, |parent| parent.named_child_count());
+        for sibling in
+            successors(anchor.prev_named_sibling(), Node::prev_named_sibling).take(siblings)
+        {
             if below.start_position().row > last_row(sibling) + 1 {
                 return;
             }
@@ -915,7 +921,6 @@ fn leading_comments<'tree>(
                 return;
             }
             below = sibling;
-            previous = sibling.prev_named_sibling();
         }
         if !run.is_empty() {
             return;

@@ -1,6 +1,6 @@
 use std::thread;
 
-use workcell_wasm_host::build::{Input, precompile, write};
+use workcell_wasm_host::build::{Input, precompile, write, write_artifact};
 
 #[path = "src/compilation.rs"]
 mod compilation;
@@ -47,5 +47,5 @@ fn main() {
         )
     });
     write(COMPRESSED_GUEST, &compressed);
-    write(PRECOMPILED_GUEST, &precompiled);
+    write_artifact(PRECOMPILED_GUEST, &precompiled);
 }

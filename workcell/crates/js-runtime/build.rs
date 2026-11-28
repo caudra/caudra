@@ -2,7 +2,7 @@ use std::thread;
 
 use sha2::{Digest, Sha256};
 use wasmtime::{Caller, Config, Engine, Linker, Module, Store};
-use workcell_wasm_host::build::{Input, precompile, write};
+use workcell_wasm_host::build::{Input, precompile, write, write_artifact};
 use zstd::bulk::Compressor;
 use zstd::zstd_safe::CParameter;
 
@@ -70,7 +70,7 @@ fn main() {
         println!("cargo:rerun-if-changed={source}");
     }
     let [guest, typescript_gz] = INPUTS.map(|input| input.read());
-    write(
+    write_artifact(
         PRECOMPILED_GUEST,
         &precompile(&guest, PRECOMPILED_WHAT, compilation::configure),
     );

@@ -1115,6 +1115,7 @@ pub enum Violation {
     NextSibling,
     ChildCount,
     ByteRange,
+    CharBoundary,
     Nesting,
     SiblingOrder,
     Point,
@@ -1213,7 +1214,10 @@ pub struct ParseOutput {
 
 /// Reads [`export::PARSE`] output: the node table as [`decode_nodes`] checks it, then overrides
 /// sorted without duplicates, each naming nodes of the table, a field of `language` exactly when
-/// it answers [`Navigation::ChildByField`], and for that navigation a child of its node.
+/// it answers [`Navigation::ChildByField`], and for that navigation a descendant of its node. A
+/// sibling override names a node of the same parent, after its node for the next sibling and
+/// before it for the previous, or a zero-width node on its edge. Native tree-sitter can answer
+/// those in a cycle among missing nodes, so a caller following siblings bounds its walk.
 pub fn decode_parse(
     bytes: &[u8],
     source: &[u8],
@@ -1230,9 +1234,10 @@ pub fn decode_parse(
         OVERRIDE_BYTES as usize,
     )?;
     let mut overrides: Vec<Override> = Vec::with_capacity(count);
+    let mut subtree_ends = None;
     for _ in 0..count {
         let entry = reader.override_entry()?;
-        check_override(&entry, &rows, language)?;
+        check_override(&entry, &rows, language, &mut subtree_ends)?;
         if overrides
             .last()
             .is_some_and(|last| last.key() >= entry.key())
@@ -1249,14 +1254,16 @@ pub fn decode_parse(
     })
 }
 
+/// `subtree_ends` is computed on the first field override and kept for the rest.
 fn check_override(
     entry: &Override,
     rows: &[NodeRow],
     language: &LanguageInfo,
+    subtree_ends: &mut Option<Vec<u32>>,
 ) -> Result<(), DecodeError> {
-    if entry.node as usize >= rows.len() {
-        return Err(DecodeError::Invalid(Violation::OverrideNode));
-    }
+    let node = rows
+        .get(entry.node as usize)
+        .ok_or(DecodeError::Invalid(Violation::OverrideNode))?;
     let is_field = entry.navigation == Navigation::ChildByField;
     let field_valid = if is_field {
         entry.field != 0 && usize::from(entry.field) <= language.fields.len()
@@ -1272,24 +1279,41 @@ fn check_override(
     let target = rows
         .get(entry.target as usize)
         .ok_or(DecodeError::Invalid(Violation::OverrideTarget))?;
-    if entry.target == entry.node || (is_field && !descends(rows, target, entry.node)) {
+    // Native tree-sitter walks by position, so beside zero-width siblings it can answer one on the
+    // node's own edge from the other side of the node.
+    let empty_at = |offset: u32| target.start_byte == offset && target.end_byte == offset;
+    let valid = match entry.navigation {
+        Navigation::NextSibling | Navigation::NextNamedSibling => {
+            target.parent == node.parent && (entry.target > entry.node || empty_at(node.end_byte))
+        }
+        Navigation::PrevSibling | Navigation::PrevNamedSibling => {
+            target.parent == node.parent && (entry.target < entry.node || empty_at(node.start_byte))
+        }
+        Navigation::ChildByField => {
+            let ends = subtree_ends.get_or_insert_with(|| subtree_ends_of(rows));
+            entry.target > entry.node && entry.target < ends[entry.node as usize]
+        }
+    };
+    if !valid {
         return Err(DecodeError::Invalid(Violation::OverrideTarget));
     }
     Ok(())
 }
 
-/// Whether `row` lies below `ancestor`, whose index precedes every node under it.
-fn descends(rows: &[NodeRow], row: &NodeRow, ancestor: u32) -> bool {
-    let mut parent = row.parent;
-    while parent != NONE && parent > ancestor {
-        parent = rows[parent as usize].parent;
+/// For each node of a validated pre-order table, the index just past its last descendant.
+fn subtree_ends_of(rows: &[NodeRow]) -> Vec<u32> {
+    let mut ends: Vec<u32> = (1..=rows.len() as u32).collect();
+    for index in (1..rows.len()).rev() {
+        let parent = rows[index].parent as usize;
+        ends[parent] = ends[parent].max(ends[index]);
     }
-    parent == ancestor
+    ends
 }
 
 /// Reads a node table and checks it describes one tree over `source`: pre-order, parents before
 /// children, sibling chains and child counts consistent, byte ranges inside `source` and nested
-/// in their parent, siblings in order, points matching the bytes, ids within `language`.
+/// in their parent, on character boundaries when `source` is UTF-8, siblings in order, points
+/// matching the bytes, ids within `language`.
 ///
 /// Points are checked against `source`'s lines, so parses with included ranges must pass ranges
 /// whose points match their bytes.
@@ -1357,7 +1381,11 @@ fn row(rows: &[NodeRow], index: u32) -> Result<&NodeRow, DecodeError> {
         .ok_or(DecodeError::Invalid(Violation::PreOrder))
 }
 
-fn check_node(row: &NodeRow, lines: &Lines, language: &LanguageInfo) -> Result<(), DecodeError> {
+fn check_node(
+    row: &NodeRow,
+    lines: &Lines<'_>,
+    language: &LanguageInfo,
+) -> Result<(), DecodeError> {
     if row.flags & !NODE_FLAGS != 0 {
         return Err(DecodeError::Invalid(Violation::NodeFlags));
     }
@@ -1373,6 +1401,9 @@ fn check_node(row: &NodeRow, lines: &Lines, language: &LanguageInfo) -> Result<(
     }
     if row.start_byte > row.end_byte || row.end_byte as usize > lines.len {
         return Err(DecodeError::Invalid(Violation::ByteRange));
+    }
+    if !lines.char_boundary(row.start_byte) || !lines.char_boundary(row.end_byte) {
+        return Err(DecodeError::Invalid(Violation::CharBoundary));
     }
     if lines.point(row.start_byte) != Some(row.start) || lines.point(row.end_byte) != Some(row.end)
     {
@@ -1445,14 +1476,16 @@ fn close(rows: &[NodeRow], frame: Frame) -> Result<(), DecodeError> {
     }
 }
 
-/// Line starts of a source, to check that every point matches its byte offset.
-struct Lines {
+/// Line starts of a source, to check that every point matches its byte offset, and the source as
+/// text when it is UTF-8, whose callers slice it at node offsets.
+struct Lines<'source> {
     starts: Vec<u32>,
     len: usize,
+    text: Option<&'source str>,
 }
 
-impl Lines {
-    fn new(source: &[u8]) -> Result<Self, DecodeError> {
+impl<'source> Lines<'source> {
+    fn new(source: &'source [u8]) -> Result<Self, DecodeError> {
         if source.len() > MAX_SOURCE_BYTES as usize {
             return Err(DecodeError::Limit(Limit::Source));
         }
@@ -1468,7 +1501,14 @@ impl Lines {
         Ok(Self {
             starts,
             len: source.len(),
+            text: std::str::from_utf8(source).ok(),
         })
+    }
+
+    /// Whether `byte` splits no character of a UTF-8 source; any offset of another source.
+    fn char_boundary(&self, byte: u32) -> bool {
+        self.text
+            .is_none_or(|text| text.is_char_boundary(byte as usize))
     }
 
     fn point(&self, byte: u32) -> Option<Point> {
@@ -2063,9 +2103,37 @@ mod tests {
     }
 
     fn parse_output(overrides: &[Override]) -> Vec<u8> {
+        parse_output_of(&rows(), overrides)
+    }
+
+    fn parse_output_of(rows: &[NodeRow], overrides: &[Override]) -> Vec<u8> {
         let mut out = Vec::new();
-        encode_parse(&mut out, TREE, &rows(), overrides);
+        encode_parse(&mut out, TREE, rows, overrides);
         out
+    }
+
+    /// [`rows`] with a grandchild: the root holds `ab`, which holds `a`, and `cd`.
+    fn deep_rows() -> Vec<NodeRow> {
+        let [root, identifier, cd] = <[NodeRow; 3]>::try_from(rows()).expect("three rows");
+        let grandchild = NodeRow {
+            field: 0,
+            parent: 1,
+            next_sibling: NONE,
+            end_byte: 1,
+            end: point(0, 1),
+            ..identifier.clone()
+        };
+        vec![
+            root,
+            NodeRow {
+                first_child: 2,
+                next_sibling: 3,
+                child_count: 1,
+                ..identifier
+            },
+            grandchild,
+            cd,
+        ]
     }
 
     #[test]
@@ -2098,6 +2166,82 @@ mod tests {
         assert_eq!(
             decode_parse(&parse_output(overrides), SOURCE, &language(), &Limits::MAX),
             Err(DecodeError::Invalid(violation))
+        );
+    }
+
+    #[test_case(&[field_child(0, 1, 2)], None; "field_target_a_grandchild")]
+    #[test_case(&[sibling(1, Navigation::NextSibling, 3), sibling(3, Navigation::PrevNamedSibling, 1)], None; "siblings_in_order")]
+    #[test_case(&[field_child(1, 1, 3)], Some(Violation::OverrideTarget); "field_target_after_the_subtree")]
+    #[test_case(&[field_child(2, 1, 1)], Some(Violation::OverrideTarget); "field_target_an_ancestor")]
+    #[test_case(&[sibling(1, Navigation::NextSibling, 3), sibling(3, Navigation::NextSibling, 1)], Some(Violation::OverrideTarget); "next_sibling_cycle")]
+    #[test_case(&[sibling(1, Navigation::PrevSibling, 3)], Some(Violation::OverrideTarget); "prev_sibling_after_the_node")]
+    #[test_case(&[sibling(2, Navigation::NextNamedSibling, 3)], Some(Violation::OverrideTarget); "next_sibling_of_another_parent")]
+    #[test_case(&[sibling(2, Navigation::PrevSibling, 1)], Some(Violation::OverrideTarget); "prev_sibling_the_parent")]
+    fn sibling_and_field_overrides_follow_the_tree(
+        overrides: &[Override],
+        violation: Option<Violation>,
+    ) {
+        assert_overrides(&deep_rows(), overrides, violation);
+    }
+
+    fn assert_overrides(rows: &[NodeRow], overrides: &[Override], violation: Option<Violation>) {
+        let decoded = decode_parse(
+            &parse_output_of(rows, overrides),
+            SOURCE,
+            &language(),
+            &Limits::MAX,
+        );
+        assert_eq!(
+            decoded.map(|output| output.overrides),
+            violation.map_or(Ok(overrides.to_vec()), |violation| Err(
+                DecodeError::Invalid(violation)
+            ))
+        );
+    }
+
+    /// [`rows`] with `cd` replaced by two zero-width siblings after `ab`, as native tree-sitter
+    /// leaves for missing tokens.
+    fn zero_width_rows() -> Vec<NodeRow> {
+        let [root, identifier, cd] = <[NodeRow; 3]>::try_from(rows()).expect("three rows");
+        let empty = |next_sibling| NodeRow {
+            next_sibling,
+            start_byte: identifier.end_byte,
+            end_byte: identifier.end_byte,
+            start: identifier.end,
+            end: identifier.end,
+            ..cd.clone()
+        };
+        vec![
+            NodeRow {
+                child_count: 3,
+                ..root
+            },
+            identifier.clone(),
+            empty(3),
+            empty(NONE),
+        ]
+    }
+
+    #[test_case(&[sibling(2, Navigation::PrevSibling, 3)], None; "prev_sibling_empty_on_the_nodes_start")]
+    #[test_case(&[sibling(3, Navigation::NextSibling, 2)], None; "next_sibling_empty_on_the_nodes_end")]
+    #[test_case(&[sibling(1, Navigation::PrevSibling, 2)], Some(Violation::OverrideTarget); "prev_sibling_empty_past_the_nodes_start")]
+    #[test_case(&[sibling(1, Navigation::PrevNamedSibling, 3)], Some(Violation::OverrideTarget); "prev_named_sibling_empty_past_the_nodes_start")]
+    fn zero_width_siblings_may_answer_from_either_side(
+        overrides: &[Override],
+        violation: Option<Violation>,
+    ) {
+        assert_overrides(&zero_width_rows(), overrides, violation);
+    }
+
+    #[test_case("é\ncd".as_bytes(), Err(DecodeError::Invalid(Violation::CharBoundary)); "utf8_split_inside_a_character")]
+    #[test_case(b"\xff\xfe\ncd", Ok(()); "non_utf8_stays_byte_oriented")]
+    fn nodes_fall_between_characters_of_utf8(source: &[u8], expected: Result<(), DecodeError>) {
+        let mut rows = rows();
+        rows[1].end_byte = 1;
+        rows[1].end = point(0, 1);
+        assert_eq!(
+            decode_nodes(&table(&rows), source, &language(), &Limits::MAX).map(drop),
+            expected
         );
     }
 

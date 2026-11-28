@@ -2,14 +2,20 @@
 //! and node-rooted searches run against it.
 
 use std::ptr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread;
+use std::time::Duration;
 
 use crate::abi::{self, Edit, NODE_HAS_CHANGES, NodeRow, ParseOutput, Status};
 use crate::error::SyntaxError;
 use crate::instance::{Call, Instance, ParseRequest, QueryKind, QueryRows};
+use crate::memo::Work;
 use crate::query::{Query, QueryMatch, QueryOptions};
 use crate::runtime::{ParseOptions, Placement, SyntaxRuntime, call};
 use crate::tree::{InputEdit, Language, Node, SyntaxTree, wire_point, wire_usize};
+
+/// How often a call waiting for another on the same document checks its bounds.
+const GUEST_POLL: Duration = Duration::from_millis(1);
 
 /// Where a document's tree lives in the guest: the instance that holds it and its handle there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +48,11 @@ impl Document {
         options: &ParseOptions,
     ) -> Result<Self, SyntaxError> {
         let source = source.into();
-        let ranges = options.wire_ranges()?;
+        let ranges = options.wire_ranges(&source)?;
         let fields = options.field_ids(language);
-        let (tree, guest) = runtime.guard(language.grammar(), &source, || {
-            let mut lease = runtime.lease(Placement::Keeping { prefer: None })?;
+        let bounds = options.call();
+        let (tree, guest) = runtime.guard(language.grammar(), &source, Work::Parse, || {
+            let mut lease = runtime.lease(Placement::Keeping { prefer: None }, &bounds)?;
             let request = ParseRequest {
                 language,
                 source: &source,
@@ -53,9 +60,7 @@ impl Document {
                 limits: &options.limits,
                 fields: fields.as_deref(),
             };
-            let output = lease.guarded(&options.call(), |instance| {
-                instance.parse(&request, 0, true)
-            })?;
+            let output = lease.guarded(&bounds, |instance| instance.parse(&request, 0, true))?;
             let guest = GuestTree {
                 instance: lease.id,
                 handle: output.tree,
@@ -103,7 +108,7 @@ impl Document {
     ) -> Result<(), SyntaxError> {
         let source = source.into();
         let wire = wire_edit(edit)?;
-        let ranges = options.wire_ranges()?;
+        let ranges = options.wire_ranges(&source)?;
         let previous = self
             .guest
             .get_mut()
@@ -121,7 +126,7 @@ impl Document {
         };
         let bounds = options.call();
         let mut edited = false;
-        let parsed = runtime.guard(language.grammar(), &source, || {
+        let parsed = runtime.guard(language.grammar(), &source, Work::Parse, || {
             let (used, attempt) = reparse(runtime, &request, &bounds, previous, &wire);
             edited = used;
             let (output, guest) = match attempt {
@@ -158,7 +163,7 @@ impl Document {
     /// tree-sitter's `Node::to_sexp`, which the guest renders from the tree it keeps.
     pub fn to_sexp(&self, node: Node<'_>) -> Result<String, SyntaxError> {
         let index = self.own(node)?;
-        self.with_guest(&call(None, None), |instance, handle| {
+        self.with_guest(Work::Sexp, &call(None, None), |instance, handle| {
             instance.sexp(handle, index)
         })
     }
@@ -217,19 +222,23 @@ impl Document {
         let range = options.range();
         let limits = options.limits();
         let node_count = self.tree.node_count();
-        self.with_guest(&options.call(), |instance, handle| {
-            let (compiled, _) = instance.query(query.key())?;
-            instance.run_query(
-                kind,
-                handle,
-                compiled,
-                query.info(),
-                index,
-                &range,
-                node_count,
-                &limits,
-            )
-        })
+        self.with_guest(
+            Work::Query(query.key()),
+            &options.call(),
+            |instance, handle| {
+                let (compiled, _) = instance.query(query.key())?;
+                instance.run_query(
+                    kind,
+                    handle,
+                    compiled,
+                    query.info(),
+                    index,
+                    &range,
+                    node_count,
+                    &limits,
+                )
+            },
+        )
     }
 
     fn own(&self, node: Node<'_>) -> Result<u32, SyntaxError> {
@@ -239,31 +248,37 @@ impl Document {
         u32::try_from(node.id()).map_err(|_| SyntaxError::Refused(Status::UnknownNode))
     }
 
-    /// Runs `operation` on the instance that keeps this document's tree, first parsing the source
-    /// into another instance when that one is gone or busy.
+    /// Runs `operation` on the instance that keeps this document's tree, waiting for it while it
+    /// is leased, as long as `bounds` allow. Only when that instance is gone does it parse the
+    /// source again, into another.
     fn with_guest<R>(
         &self,
+        work: Work<'_>,
         bounds: &Call,
         operation: impl FnOnce(&mut Instance, u32) -> Result<R, SyntaxError>,
     ) -> Result<R, SyntaxError> {
-        let mut guest = self.lock_guest();
+        let mut guest = self.lock_guest(bounds)?;
         let runtime = &self.runtime;
-        runtime.guard(self.tree.grammar(), &self.source, || {
-            let mut lease = runtime.lease(Placement::Keeping {
-                prefer: guest.map(|kept| kept.instance),
-            })?;
-            let handle = match *guest {
-                Some(kept) if kept.instance == lease.id => kept.handle,
-                _ => {
+        runtime.guard(self.tree.grammar(), &self.source, work, || {
+            let held = match *guest {
+                Some(kept) => runtime
+                    .lease_holding(kept.instance, bounds)?
+                    .map(|lease| (lease, kept.handle)),
+                None => None,
+            };
+            let (mut lease, handle) = match held {
+                Some(held) => held,
+                None => {
                     if let Some(lost) = guest.take() {
                         runtime.orphan(lost.instance, lost.handle);
                     }
+                    let mut lease = runtime.lease(Placement::Keeping { prefer: None }, bounds)?;
                     let handle = self.reparse(&mut lease, bounds)?;
                     *guest = Some(GuestTree {
                         instance: lease.id,
                         handle,
                     });
-                    handle
+                    (lease, handle)
                 }
             };
             lease.guarded(bounds, |instance| operation(instance, handle))
@@ -283,14 +298,29 @@ impl Document {
         if same_nodes(&output.rows, self.tree.rows()) {
             return Ok(output.tree);
         }
-        instance.guarded(&call(None, None), |instance| {
+        let dropped = instance.guarded(&call(None, None), |instance| {
             instance.drop_tree(output.tree)
-        })?;
+        });
+        if dropped.is_err() {
+            tracing::debug!("could not free a reparsed syntax tree in the guest");
+        }
         Err(SyntaxError::Reparsed)
     }
 
-    fn lock_guest(&self) -> MutexGuard<'_, Option<GuestTree>> {
-        self.guest.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Waits while another call uses the document's tree, as long as `bounds` allow, checking
+    /// them every [`GUEST_POLL`].
+    fn lock_guest(&self, bounds: &Call) -> Result<MutexGuard<'_, Option<GuestTree>>, SyntaxError> {
+        loop {
+            match self.guest.try_lock() {
+                Ok(guest) => return Ok(guest),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if let Some(error) = bounds.interrupted() {
+                return Err(error);
+            }
+            thread::sleep(GUEST_POLL);
+        }
     }
 }
 
@@ -316,9 +346,10 @@ fn reparse(
     previous: Option<GuestTree>,
     edit: &Edit,
 ) -> (bool, Result<(ParseOutput, GuestTree), SyntaxError>) {
-    let mut lease = match runtime.lease(Placement::Keeping {
+    let placement = Placement::Keeping {
         prefer: previous.map(|guest| guest.instance),
-    }) {
+    };
+    let mut lease = match runtime.lease(placement, bounds) {
         Ok(lease) => lease,
         Err(error) => return (false, Err(error)),
     };

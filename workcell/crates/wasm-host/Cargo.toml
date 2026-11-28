@@ -8,8 +8,10 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+sha2.workspace = true
 tracing.workspace = true
 wasmtime.workspace = true
+zstd.workspace = true
 
 # The workspace lints, except that `unsafe_code` is deny rather than forbid, so the one
 # `#[allow(unsafe_code)]` in src/lib.rs can load a guest precompiled at build time, and that

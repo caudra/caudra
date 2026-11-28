@@ -10,6 +10,7 @@ use crate::abi::{
 };
 use crate::error::SyntaxError;
 use crate::instance::{Call, ParseRequest, QueryKey, QueryKind, QueryRows};
+use crate::memo::Work;
 use crate::runtime::{Cancel, ParseOptions, Placement, SyntaxRuntime, call};
 use crate::tree::{Node, Point, SyntaxTree, wire_point, wire_usize};
 
@@ -246,13 +247,14 @@ impl SyntaxRuntime {
             source: Arc::from(source),
             disabled: Vec::new(),
         };
-        let mut lease = self.lease(Placement::Any)?;
-        let (_, info) = lease.guarded(&call(None, None), |instance| instance.query(&key))?;
+        let bounds = call(None, None);
+        let mut lease = self.lease(Placement::Any, &bounds)?;
+        let (_, info) = lease.guarded(&bounds, |instance| instance.query(&key))?;
         Ok(Query { key, info })
     }
 
     /// Parses `source` and runs `query` over the whole tree in one instance, keeping nothing in
-    /// the guest.
+    /// the guest. Both options' deadlines and cancellations bound the whole call.
     pub fn parse_with_matches(
         &self,
         source: &[u8],
@@ -261,13 +263,14 @@ impl SyntaxRuntime {
         query_options: &QueryOptions,
     ) -> Result<QueryMatches, SyntaxError> {
         let grammar = query.grammar();
-        let language = self.language(grammar)?;
-        let ranges = options.wire_ranges()?;
+        let bounds = options.call().and(query_options.call());
+        let language = self.language_within(grammar, &bounds)?;
+        let ranges = options.wire_ranges(source)?;
         let fields = options.field_ids(&language);
         let range = query_options.range();
         let limits = query_options.limits();
-        self.guard(grammar, source, || {
-            let mut lease = self.lease(Placement::Passing)?;
+        self.guard(grammar, source, Work::Query(query.key()), || {
+            let mut lease = self.lease(Placement::Passing, &bounds)?;
             let request = ParseRequest {
                 language: &language,
                 source,
@@ -275,10 +278,10 @@ impl SyntaxRuntime {
                 limits: &options.limits,
                 fields: fields.as_deref(),
             };
-            let (output, rows) = lease.guarded(&options.call(), |instance| {
+            let (output, rows) = lease.guarded(&bounds, |instance| {
                 let (handle, _) = instance.query(query.key())?;
                 let output = instance.parse(&request, 0, true)?;
-                let rows = instance.run_query(
+                let rows = match instance.run_query(
                     QueryKind::Matches,
                     output.tree,
                     handle,
@@ -287,9 +290,14 @@ impl SyntaxRuntime {
                     &range,
                     output.rows.len(),
                     &limits,
-                );
-                instance.drop_tree(output.tree)?;
-                Ok((output, rows?))
+                ) {
+                    Err(error) if error.poisons() => return Err(error),
+                    rows => rows,
+                };
+                let dropped = instance.drop_tree(output.tree);
+                let rows = rows?;
+                dropped?;
+                Ok((output, rows))
             })?;
             let QueryRows::Matches(matches) = rows else {
                 return Err(SyntaxError::Refused(Status::InvalidInput));

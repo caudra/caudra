@@ -5,7 +5,12 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
 use wasmtime::{Config, Engine};
+
+pub const DIGEST_BYTES: usize = 32;
+/// What [`write_artifact`] appends to an artifact's file name for its digest.
+pub const DIGEST_SUFFIX: &str = ".sha256";
 
 /// A file a guest build script writes under `<repo>/target/` and a crate embeds.
 pub struct Input {
@@ -100,4 +105,18 @@ pub fn write(file: &str, bytes: &[u8]) {
     let path = Path::new(&out_dir).join(file);
     fs::write(&path, bytes)
         .unwrap_or_else(|error| panic!("could not write {}: {error}", path.display()));
+}
+
+/// Writes a precompiled artifact to `file` in `OUT_DIR` and its digest beside it, for
+/// [`embedded_artifact!`](crate::embedded_artifact) to embed and [`crate::guest_module`] to check.
+pub fn write_artifact(file: &str, bytes: &[u8]) {
+    write(file, bytes);
+    write(&format!("{file}{DIGEST_SUFFIX}"), &digest(bytes));
+}
+
+/// The SHA-256 of `bytes`, which [`write_artifact`] writes beside an artifact so loading catches a
+/// truncated or mismatched file. It is a checksum, not a signature.
+#[must_use]
+pub fn digest(bytes: &[u8]) -> [u8; DIGEST_BYTES] {
+    Sha256::digest(bytes).into()
 }
