@@ -1,7 +1,7 @@
 //! The built-in browser of `caudra serve`. `[browser] executable` names the Chrome or Chromium it
 //! runs instead of the one discovery finds, `allow_unsandboxed` lets it run where Chromium's
-//! sandbox cannot, `driver` picks who drives `browser.run`, and `filter_lists` are the lists a new
-//! profile blocks requests with.
+//! sandbox cannot, `driver` picks who drives `browser.run`, `filter_lists` are the lists a new
+//! profile blocks requests with, and `extensions` the unpacked extensions it loads.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -135,6 +135,13 @@ pub struct BrowserConfig {
         desc = "Filter lists that block ads and trackers in each project's own browser profile and in each new named profile. Each entry is `easylist`, `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the absolute path of one on this machine. Downloaded lists refresh every 24 hours. Filters never block the page a tab navigates to, only what the page loads. A named profile keeps the lists it was made with until `caudra browser profile filters` changes them"
     )]
     pub filter_lists: Vec<FilterList>,
+    #[config(
+        default = Vec::new(),
+        ty = "string[]",
+        default_doc = "[]",
+        desc = "Unpacked Manifest V3 extensions that each project's own browser profile and each new named profile load. Each entry is the absolute path of a directory that holds `manifest.json`. An extension can read and change every page its profile opens, but not incognito tabs. Extensions need a full build, not `chrome-headless-shell`, and on Windows Chromium or Chrome for Testing. A named profile keeps the extensions it was made with until `caudra browser profile extensions` changes them"
+    )]
+    pub extensions: Vec<PathBuf>,
 }
 
 impl BrowserConfig {
@@ -148,6 +155,9 @@ impl BrowserConfig {
         }
         if !overlay.filter_lists.is_empty() {
             self.filter_lists = overlay.filter_lists;
+        }
+        if !overlay.extensions.is_empty() {
+            self.extensions = overlay.extensions;
         }
     }
 }

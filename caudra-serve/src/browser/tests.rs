@@ -2,6 +2,8 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
@@ -19,6 +21,9 @@ use caudra_browser::codrive::{Driving, Likely, StepStatus};
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
 use caudra_browser::dom::GRAB_CHANGED;
+use caudra_browser::extensions::Extension;
+#[cfg(unix)]
+use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::ports::ListeningPort;
 use caudra_browser::profile::{self, NAME_INVALID, NAME_RESERVED};
 use caudra_browser::render::{Frame, Theme};
@@ -30,9 +35,8 @@ use caudra_browser::wire::{
     DomInputError, DomInputKind, DomTarget, DomTouchPoint, Download, DownloadState,
     FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent,
     KeyInput, MouseButton, MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader,
-    STREAM_PROTOCOL_VERSION, ServerMessage, SetFilterLists, Shot, ShotArea, TabSummary, TouchEvent,
-    TouchPoint,
-    UploadFile, ViewerKind, encode_frame,
+    STREAM_PROTOCOL_VERSION, ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea,
+    TabSummary, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
@@ -55,11 +59,14 @@ use super::dom::{
     CROSS_ORIGIN, CROSS_ORIGIN_RESOURCE_POLICY, REPLAYER_SCRIPT, RESOURCE_CSP, frame_policy,
     resources,
 };
-use super::profiles::{PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_PROFILE_PATH};
+use super::profiles::{
+    PROFILE_EXTENSIONS_PATH, PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH,
+    PROJECT_PROFILE_PATH,
+};
 use super::reach::{NOT_SERVING, OverSocket};
 use super::service::{
-    DELETED_SUFFIX, NO_SUCH_PROFILE, OWN_FILTER_LISTS, PROFILE_ASSIGNED, PROFILE_EXISTS,
-    PROFILE_OPEN,
+    DELETED_SUFFIX, NO_SUCH_PROFILE, OWN_EXTENSIONS, OWN_FILTER_LISTS, PROFILE_ASSIGNED,
+    PROFILE_EXISTS, PROFILE_OPEN,
 };
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
@@ -79,6 +86,17 @@ const FOREIGN_ORIGIN: &str = "http://evil.example";
 const NULL_ORIGIN: &str = "null";
 const BOGUS_TICKET: &str = "not-a-ticket";
 const LIST_URL: &str = "https://lists.example/ads.txt";
+const MANIFEST_FILE: &str = "manifest.json";
+const MARKER_NAME: &str = "Marker";
+const MARKER_VERSION: &str = "1.2";
+const MARKER_MANIFEST: &str = r#"{ "manifest_version": 3, "name": "Marker", "version": "1.2" }"#;
+const OLD_MANIFEST: &str = r#"{ "manifest_version": 2, "name": "Old", "version": "1" }"#;
+#[cfg(unix)]
+const HEADLESS_SHELL_FILE: &str = "chrome-headless-shell";
+#[cfg(unix)]
+const EXECUTABLE_MODE: u32 = 0o755;
+const GOLDEN_EXTENSION: &str = "/home/me/extensions/marker";
+const GOLDEN_GONE_EXTENSION: &str = "/home/me/extensions/gone";
 const PAGE: &str = "data:text/html,<title>Fixture</title><button>Go</button>";
 const PAGE_TITLE: &str = "Fixture";
 const GRAB_PAGE: &str =
@@ -301,6 +319,14 @@ impl Fixture {
             Method::PUT,
             &self_path(&PROFILE_FILTERS_PATH.replace(PROFILE_NAME_FIELD, name)),
             Some(json!(SetFilterLists { filter_lists })),
+        )
+    }
+
+    fn set_extensions(&self, name: &str, extensions: Vec<PathBuf>) -> Reply {
+        self.device(
+            Method::PUT,
+            &self_path(&PROFILE_EXTENSIONS_PATH.replace(PROFILE_NAME_FIELD, name)),
+            Some(json!(SetExtensions { extensions })),
         )
     }
 
@@ -931,6 +957,111 @@ fn a_filter_list_that_is_neither_a_preset_a_url_nor_a_path_is_refused() {
     assert!(fixture.profiles()[0].filter_lists.is_empty());
 }
 
+/// A directory holding an unpacked extension whose manifest reads `manifest`.
+fn extension_directory(manifest: &str) -> TempDir {
+    let directory = TempDir::new().unwrap();
+    fs::write(directory.path().join(MANIFEST_FILE), manifest).unwrap();
+    directory
+}
+
+fn extensions_of(reply: &Reply) -> Vec<Extension> {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str::<ProfileView>(&reply.body)
+        .unwrap()
+        .extensions
+}
+
+#[test]
+fn a_named_profile_keeps_the_extensions_it_is_given_each_once() {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let extension = extension_directory(MARKER_MANIFEST);
+    let path = extension.path().to_owned();
+
+    let set = fixture.set_extensions(WORK_PROFILE, vec![path.clone(), path.clone()]);
+    let listed = fixture.profiles();
+    let cleared = fixture.set_extensions(WORK_PROFILE, Vec::new());
+
+    let expected = vec![Extension {
+        path,
+        name: Some(MARKER_NAME.to_owned()),
+        version: Some(MARKER_VERSION.to_owned()),
+        error: None,
+    }];
+    assert_eq!(extensions_of(&set), expected);
+    assert_eq!(listed[0].extensions, expected);
+    assert_eq!(extensions_of(&cleared), Vec::new());
+}
+
+#[test_case(WORK_PROFILE, StatusCode::NOT_FOUND, NO_SUCH_PROFILE ; "a_missing_profile")]
+#[test_case("project-p1", StatusCode::CONFLICT, OWN_EXTENSIONS ; "a_projects_own_profile")]
+#[test_case("Work", StatusCode::BAD_REQUEST, NAME_INVALID ; "an_invalid_name")]
+fn extensions_go_only_to_a_named_profile_that_exists(name: &str, status: StatusCode, why: &str) {
+    let fixture = Fixture::without_browser();
+    let extension = extension_directory(MARKER_MANIFEST);
+
+    let set = fixture.set_extensions(name, vec![extension.path().to_owned()]);
+
+    assert_eq!((set.status, error_of(&set)), (status, why.to_owned()));
+}
+
+#[test_case(OLD_MANIFEST, "Manifest V2" ; "manifest_v2")]
+#[test_case("{", "is not valid" ; "bad_json")]
+fn an_extension_the_browser_cannot_run_is_refused_before_it_is_kept(manifest: &str, why: &str) {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let extension = extension_directory(manifest);
+
+    let set = fixture.set_extensions(WORK_PROFILE, vec![extension.path().to_owned()]);
+
+    assert_eq!(set.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", set.body);
+    assert!(error_of(&set).contains(why), "{}", set.body);
+    assert!(fixture.profiles()[0].extensions.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_headless_shell_takes_no_extensions() {
+    let fixture = Fixture::browsing(|state, cache| {
+        let shell = cache.join(HEADLESS_SHELL_FILE);
+        fs::write(&shell, b"").unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
+        Browsers::new(state).configured(Some(shell), cache.to_owned(), ALLOW_UNSANDBOXED)
+    });
+    fixture.create_profile(WORK_PROFILE);
+    let extension = extension_directory(MARKER_MANIFEST);
+
+    let set = fixture.set_extensions(WORK_PROFILE, vec![extension.path().to_owned()]);
+
+    assert_eq!(set.status, StatusCode::CONFLICT, "{}", set.body);
+    assert!(error_of(&set).starts_with(HEADLESS_SHELL), "{}", set.body);
+}
+
+#[tokio::test]
+async fn the_configured_extensions_load_in_a_projects_own_profile_and_seed_new_named_ones() {
+    let state = TempDir::new().unwrap();
+    let extension = extension_directory(MARKER_MANIFEST);
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
+        .extending(vec![extension.path().to_owned()]);
+
+    let own = browsers.status(PROJECT_ID).await.unwrap();
+    let created = browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers
+        .set_extensions(WORK_PROFILE, Vec::new())
+        .await
+        .unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
+    let named = browsers.status(PROJECT_ID).await.unwrap();
+
+    let configured = [Extension::read(extension.path())];
+    assert_eq!(own.extensions, configured);
+    assert_eq!(created.extensions, configured);
+    assert!(named.extensions.is_empty());
+}
+
 #[test]
 fn only_a_profile_that_exists_is_given_or_opened_in() {
     let fixture = Fixture::without_browser();
@@ -1540,6 +1671,7 @@ fn an_assignment_must_name_its_profile() {
 #[test_case(Method::DELETE, PROFILE_PATH ; "delete_a_profile")]
 #[test_case(Method::PUT, PROJECT_PROFILE_PATH ; "assign_a_profile")]
 #[test_case(Method::PUT, PROFILE_FILTERS_PATH ; "set_a_profiles_filter_lists")]
+#[test_case(Method::PUT, PROFILE_EXTENSIONS_PATH ; "set_a_profiles_extensions")]
 #[test_case(Method::GET, DOWNLOAD_PATH ; "fetch_a_download")]
 fn the_profile_and_download_routes_need_a_credential(method: Method, route: &str) {
     let fixture = Fixture::without_browser();
@@ -1988,6 +2120,15 @@ fn a_screenshot_of_an_agent_tab_carries_the_elements_it_shows() {
             .iter()
             .any(|summary| summary.owner == Owner::User)
     );
+}
+
+fn golden_extension() -> Extension {
+    Extension {
+        path: PathBuf::from(GOLDEN_EXTENSION),
+        name: Some(MARKER_NAME.to_owned()),
+        version: Some(MARKER_VERSION.to_owned()),
+        error: None,
+    }
 }
 
 fn tab_summary() -> TabSummary {
@@ -2476,6 +2617,12 @@ fn golden_wire_fixtures_match() {
             devtools: true,
             profile: Some(WORK_PROFILE.to_owned()),
             filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())],
+            extensions: vec![golden_extension(), Extension {
+                path: PathBuf::from(GOLDEN_GONE_EXTENSION),
+                name: None,
+                version: None,
+                error: Some(format!("no extension directory {GOLDEN_GONE_EXTENSION}")),
+            }],
             tabs: vec![tab_summary()],
             install: InstallProgress::Idle,
         },
@@ -2485,8 +2632,10 @@ fn golden_wire_fixtures_match() {
             running: true,
             projects: vec!["p1".to_owned()],
             filter_lists: vec![FilterList::EasyPrivacy],
+            extensions: vec![golden_extension()],
         }],
         "createProfile": CreateProfile { name: WORK_PROFILE.to_owned() },
+        "setExtensions": SetExtensions { extensions: vec![PathBuf::from(GOLDEN_EXTENSION)] },
         "setFilterLists": SetFilterLists { filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())] },
         "assignProfile": [
             AssignProfile { profile: Some(WORK_PROFILE.to_owned()) },

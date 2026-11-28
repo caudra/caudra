@@ -86,6 +86,11 @@ export function browserClient(
     setFilterLists: async (name: string, filterLists: string[]) => profileSchema.parse(await (await json("PUT")(
       `${profiles}/${encodeURIComponent(name)}/filters`, { filterLists },
     )).json()),
+    /** Makes named profile `name` load the unpacked extensions in `extensions`. Its running browser
+     * starts again with its tabs reopened. */
+    setExtensions: async (name: string, extensions: string[]) => profileSchema.parse(await (await json("PUT")(
+      `${profiles}/${encodeURIComponent(name)}/extensions`, { extensions },
+    )).json()),
     /** Makes the project use profile `name`, or its own for `null`. Its tabs in the one it used
      * close, and its viewers' sockets close so they connect again to the new one. */
     useProfile: async (name: string | null) =>

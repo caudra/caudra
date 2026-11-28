@@ -1,10 +1,10 @@
 {
-  "protocol": 5,
+  "protocol": 6,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 5,
+      "protocol": 6,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -239,7 +239,7 @@
     },
     {
       "type": "hello",
-      "protocol": 5,
+      "protocol": 6,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -959,6 +959,20 @@
       "easylist",
       "https://lists.example/ads.txt"
     ],
+    "extensions": [
+      {
+        "path": "/home/me/extensions/marker",
+        "name": "Marker",
+        "version": "1.2",
+        "error": null
+      },
+      {
+        "path": "/home/me/extensions/gone",
+        "name": null,
+        "version": null,
+        "error": "no extension directory /home/me/extensions/gone"
+      }
+    ],
     "tabs": [
       {
         "id": "8A1F",
@@ -997,11 +1011,24 @@
       ],
       "filterLists": [
         "easyprivacy"
+      ],
+      "extensions": [
+        {
+          "path": "/home/me/extensions/marker",
+          "name": "Marker",
+          "version": "1.2",
+          "error": null
+        }
       ]
     }
   ],
   "createProfile": {
     "name": "work"
+  },
+  "setExtensions": {
+    "extensions": [
+      "/home/me/extensions/marker"
+    ]
   },
   "setFilterLists": {
     "filterLists": [

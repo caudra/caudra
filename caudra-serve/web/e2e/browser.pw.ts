@@ -643,6 +643,7 @@ test("browser download asks for consent and shows progress without downloading",
         devtools: false,
         profile: null,
         filterLists: [],
+        extensions: [],
         tabs: [],
         install: installed
           ? { state: "downloading", version: "test", received: 10485760, total: 104857600 }

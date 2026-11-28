@@ -10,9 +10,10 @@ use serde_json::Value;
 
 use crate::codrive::{Driving, Likely, StepStatus};
 use crate::discover::{Flavor, Found};
+use crate::extensions::Extension;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 5;
+pub const STREAM_PROTOCOL_VERSION: u32 = 6;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -724,6 +725,9 @@ pub struct BrowserStatus {
     /// The filter lists of the profile the project uses: its own follows `[browser]
     /// filter_lists`.
     pub filter_lists: Vec<FilterList>,
+    /// The unpacked extensions of the profile the project uses: its own follows `[browser]
+    /// extensions`.
+    pub extensions: Vec<Extension>,
     pub tabs: Vec<TabSummary>,
     pub install: InstallProgress,
 }
@@ -738,6 +742,7 @@ pub struct ProfileView {
     /// The projects that use it.
     pub projects: Vec<String>,
     pub filter_lists: Vec<FilterList>,
+    pub extensions: Vec<Extension>,
 }
 
 /// The body of `PUT /api/n/<node>/browser/profiles/{name}/filters`: the named profile's lists, in
@@ -746,6 +751,14 @@ pub struct ProfileView {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetFilterLists {
     pub filter_lists: Vec<FilterList>,
+}
+
+/// The body of `PUT /api/n/<node>/browser/profiles/{name}/extensions`: the absolute directories of
+/// the named profile's unpacked extensions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExtensions {
+    pub extensions: Vec<PathBuf>,
 }
 
 /// The body of `POST /api/n/<node>/browser/profiles`.

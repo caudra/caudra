@@ -2,19 +2,25 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { BrowserProfile, BrowserStatus } from "@/browser/schema"
+import type { BrowserExtension, BrowserProfile, BrowserStatus } from "@/browser/schema"
 import { Refused } from "@/lib/api"
 import {
   FILTER_LIST_SOURCE, FILTER_LISTS, NEW_PROFILE, NO_FILTER_LISTS, PROFILE_NAME, PROJECT_PROFILE, ProfilePicker,
 } from "./profile-picker"
+import { EXTENSION_DIRECTORY, EXTENSIONS, NO_EXTENSIONS } from "./profile-extensions"
 
-const WORK: BrowserProfile = { name: "work", createdMs: 1, running: false, projects: [], filterLists: [] }
+const WORK: BrowserProfile = { name: "work", createdMs: 1, running: false, projects: [], filterLists: [], extensions: [] }
 const CREATED = "testing"
 const INVALID = "A profile name uses only lowercase letters, digits, - and _"
 const LIST_URL = "https://lists.example/ads.txt"
 const FTP_LIST = "ftp://lists.example/ads.txt"
 const LIST_INVALID = "A filter list is easylist, easyprivacy, an http(s) URL, or an absolute path"
 const STATUS = {} as BrowserStatus
+const MARKER_DIR = "/home/ada/extensions/marker"
+const GONE_DIR = "/home/ada/extensions/gone"
+const MARKER: BrowserExtension = { path: MARKER_DIR, name: "Marker", version: "1.2", error: null }
+const GONE: BrowserExtension = { path: GONE_DIR, name: null, version: null, error: `no extension directory ${GONE_DIR}` }
+const OLD_MANIFEST = `${MARKER_DIR} is a Manifest V2 extension; the browser runs only Manifest V3`
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -31,13 +37,20 @@ afterEach(() => {
 async function mount(
   profile: string | null,
   createProfile = async (name: string) => ({ ...WORK, name }),
-  { filterLists = [] as string[], setFilterLists = async (name: string, lists: string[]) => ({ ...WORK, name, filterLists: lists }) } = {},
+  {
+    filterLists = [] as string[],
+    setFilterLists = async (name: string, lists: string[]) => ({ ...WORK, name, filterLists: lists }),
+    extensions = [] as BrowserExtension[],
+    setExtensions = async (name: string, directories: string[]) =>
+      ({ ...WORK, name, extensions: directories.map((path) => (path === MARKER_DIR ? MARKER : { ...GONE, path })) }),
+  } = {},
 ) {
   const client = {
     profiles: mock(async () => [WORK]),
     createProfile: mock(createProfile),
     useProfile: mock(async (_name: string | null) => STATUS),
     setFilterLists: mock(setFilterLists),
+    setExtensions: mock(setExtensions),
   }
   const chosen = mock(() => undefined)
   const setError = mock((_error: string | null) => undefined)
@@ -46,7 +59,9 @@ async function mount(
   const root = createRoot(host)
   mounted.push(root)
   await act(async () =>
-    root.render(<ProfilePicker profile={profile} filterLists={filterLists} client={client} chosen={chosen} setError={setError} />)
+    root.render(
+      <ProfilePicker profile={profile} filterLists={filterLists} extensions={extensions} client={client} chosen={chosen} setError={setError} />
+    )
   )
   await act(async () =>
     document.querySelector('[data-testid="browser-profile"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }))
@@ -133,6 +148,60 @@ test("the project's own profile shows the configured lists without changing them
   expect(document.querySelector(`[aria-label="${FILTER_LIST_SOURCE}"]`)).toBeNull()
   expect(button("Remove EasyPrivacy")).toBeUndefined()
   expect(client.setFilterLists).not.toHaveBeenCalled()
+})
+
+const openExtensions = () => select(menuItem(`${EXTENSIONS}…`))
+
+async function addDirectory(directory: string) {
+  const field = document.querySelector<HTMLInputElement>(`[aria-label="${EXTENSION_DIRECTORY}"]`)!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, directory)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await act(async () => document.querySelector<HTMLFormElement>('[data-testid="browser-extensions"]')!.requestSubmit())
+}
+
+const shownExtensions = () =>
+  [...document.querySelectorAll(`[aria-label="${EXTENSIONS}"] li`)].map((item) => item.textContent)
+
+test("a named profile adds an extension directory, shows its manifest, then removes it", async () => {
+  const { client } = await mount(WORK.name)
+  await openExtensions()
+
+  expect(document.querySelector('[data-testid="browser-extensions"]')?.textContent).toContain(NO_EXTENSIONS)
+  await addDirectory(MARKER_DIR)
+  expect(shownExtensions()).toEqual([`Marker 1.2${MARKER_DIR}`])
+  await press("Remove Marker")
+
+  expect(client.setExtensions.mock.calls).toEqual([
+    [WORK.name, [MARKER_DIR]],
+    [WORK.name, []],
+  ])
+  expect(shownExtensions()).toEqual([])
+})
+
+test("a directory the server refuses stays in the field with its reason", async () => {
+  await mount(WORK.name, undefined, {
+    setExtensions: async () => {
+      throw new Refused(OLD_MANIFEST, 422)
+    },
+  })
+  await openExtensions()
+
+  await addDirectory(MARKER_DIR)
+
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(OLD_MANIFEST)
+  expect(document.querySelector<HTMLInputElement>(`[aria-label="${EXTENSION_DIRECTORY}"]`)?.value).toBe(MARKER_DIR)
+})
+
+test("the project's own profile shows the configured extensions and why one no longer loads, without changing them", async () => {
+  const { client } = await mount(null, undefined, { extensions: [MARKER, GONE] })
+  await openExtensions()
+
+  expect(shownExtensions()).toEqual([`Marker 1.2${MARKER_DIR}`, `${GONE_DIR}${GONE_DIR}${GONE.error}`])
+  expect(document.querySelector(`[aria-label="${EXTENSION_DIRECTORY}"]`)).toBeNull()
+  expect(button("Remove Marker")).toBeUndefined()
+  expect(client.setExtensions).not.toHaveBeenCalled()
 })
 
 test("the menu lists the named profiles and checks the one the project uses", async () => {

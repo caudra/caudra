@@ -86,7 +86,7 @@ fn supervisor(state: &Path) -> Option<Arc<Supervisor>> {
             dir: state.join("profiles").join(PROFILE),
             lock: state.join("locks").join(PROFILE),
         },
-        exists: Arc::new(|| Ok(true)),
+        extensions: Arc::new(|| Ok(Some(Vec::new()))),
         files: Files {
             downloads: files.join("downloads"),
             uploads: files.join("uploads"),

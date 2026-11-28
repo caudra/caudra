@@ -16,6 +16,7 @@ const STATUS: BrowserStatus = {
   devtools: true,
   profile: null,
   filterLists: [],
+  extensions: [],
   tabs: [],
   install: { state: "idle" },
 }

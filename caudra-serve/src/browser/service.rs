@@ -1,6 +1,6 @@
 //! One browser per profile, started on first use and stopped once idle, which profile each
-//! project uses and the filter lists each profile blocks with, and the Chrome for Testing download
-//! the user consented to. A project's tabs
+//! project uses, the filter lists each profile blocks with and the extensions it loads, and the
+//! Chrome for Testing download the user consented to. A project's tabs
 //! live in its profile's browser and in any other profile the agent opened one in, and every
 //! listing of them spans those browsers.
 
@@ -17,6 +17,7 @@ use caudra_browser::devtools::Assets;
 use caudra_browser::discover::{self, Places};
 use caudra_browser::dom::Capability;
 use caudra_browser::download::{self, CFT_INDEX};
+use caudra_browser::extensions::{self, Extension, ExtensionError};
 use caudra_browser::filters::FilterLists;
 use caudra_browser::profile;
 use caudra_browser::supervisor::ProfileCheck;
@@ -73,6 +74,7 @@ pub(crate) const PROFILE_OPEN: &str = "The profile's browser still shows tabs. C
 pub(crate) const PROFILE_ASSIGNED: &str =
     "A project uses this profile. Switch the project to another profile first";
 pub(crate) const OWN_FILTER_LISTS: &str = "A project's own profile filters with [browser] filter_lists. Make a named profile to pick its own lists";
+pub(crate) const OWN_EXTENSIONS: &str = "A project's own profile loads [browser] extensions. Make a named profile to pick its own extensions";
 
 /// Why the session database was not read or written.
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +100,13 @@ pub(crate) enum ProfileError {
     Assigned,
     #[error("{OWN_FILTER_LISTS}")]
     OwnFilterLists,
+    #[error("{OWN_EXTENSIONS}")]
+    OwnExtensions,
+    #[error(transparent)]
+    Extension(#[from] ExtensionError),
+    /// The browser this machine runs loads no extensions.
+    #[error("{0}")]
+    ExtensionsUnsupported(String),
     /// Another process runs the profile's browser.
     #[error(transparent)]
     Busy(BrowserError),
@@ -170,6 +179,8 @@ pub(crate) struct Browsers {
     filter_lists: Vec<FilterList>,
     /// The lists each profile's browser filters with, by profile name.
     filtering: Arc<Mutex<HashMap<String, Vec<FilterList>>>>,
+    /// `[browser] extensions`: a project's own profile's, and a new named profile's.
+    extensions: Vec<PathBuf>,
 }
 
 /// One known project's browser, as the event stream tells it.
@@ -211,6 +222,7 @@ impl Browsers {
             tabs_changed: watch::Sender::default(),
             filter_lists: Vec::new(),
             filtering: Arc::default(),
+            extensions: Vec::new(),
         }
     }
 
@@ -235,6 +247,12 @@ impl Browsers {
     /// Filters each project's own profile, and each new named one, with `lists`.
     pub(crate) fn filtering(mut self, lists: Vec<FilterList>) -> Self {
         self.filter_lists = lists;
+        self
+    }
+
+    /// Loads `extensions` in each project's own profile, and in each new named one.
+    pub(crate) fn extending(mut self, extensions: Vec<PathBuf>) -> Self {
+        self.extensions = extensions;
         self
     }
 
@@ -650,22 +668,28 @@ impl Browsers {
 
     fn launch(&self, profile: Profile, executable: Found) -> Launch {
         let files = self.files(&profile.name);
-        let exists: ProfileCheck = match profile.name.starts_with(profile::AUTO_PREFIX) {
-            true => Arc::new(|| Ok(true)),
+        let extensions: ProfileCheck = match profile.name.starts_with(profile::AUTO_PREFIX) {
+            true => {
+                let own = self.extensions.clone();
+                Arc::new(move || Ok(Some(own.clone())))
+            }
             false => {
                 let (storage, name) = (self.storage.clone(), profile.name.clone());
                 Arc::new(move || {
                     let profiles = SessionDatabase::open_state(&storage)
                         .and_then(|database| database.browser_profiles())
                         .map_err(|error| error.to_string())?;
-                    Ok(profiles.iter().any(|profile| profile.name == name))
+                    Ok(profiles
+                        .into_iter()
+                        .find(|profile| profile.name == name)
+                        .map(|profile| profile.extensions))
                 })
             }
         };
         Launch {
             executable,
             log: profile.dir.join(LOG_FILE),
-            exists,
+            extensions,
             profile,
             files: Files {
                 downloads: files.join(DOWNLOADS_DIRECTORY),
@@ -686,13 +710,30 @@ impl Browsers {
         let found = self.find();
         let (running, tabs, _) = self.project_state(project, &own);
         let sandbox = self.sandbox.unsandboxed();
-        let filter_lists = match &profile {
+        let (filter_lists, extensions) = match &profile {
             Some(name) => {
                 let name = name.clone();
-                self.stored(move |database| stored_lists(database, &name))
-                    .await?
+                self.stored(move |database| {
+                    let stored = stored_profile(database, &name)?;
+                    Ok((
+                        stored
+                            .as_ref()
+                            .map(|profile| parsed(&profile.filter_lists))
+                            .unwrap_or_default(),
+                        read_extensions(
+                            stored.map(|profile| profile.extensions).unwrap_or_default(),
+                        ),
+                    ))
+                })
+                .await?
             }
-            None => self.filter_lists.clone(),
+            None => {
+                let own = self.extensions.clone();
+                let extensions = task::spawn_blocking(move || read_extensions(own))
+                    .await
+                    .map_err(StoreError::from)?;
+                (self.filter_lists.clone(), extensions)
+            }
         };
         Ok(BrowserStatus {
             devtools: found
@@ -708,6 +749,7 @@ impl Browsers {
             running,
             profile,
             filter_lists,
+            extensions,
             tabs,
             install: self.install.borrow().clone(),
         })
@@ -842,34 +884,27 @@ impl Browsers {
             .collect())
     }
 
+    /// It reads the disk.
     fn view_of(&self, profile: BrowserProfile, assigned: &HashMap<String, String>) -> ProfileView {
-        let mut projects: Vec<String> = assigned
-            .iter()
-            .filter(|(_, named)| **named == profile.name)
-            .map(|(project, _)| project.clone())
-            .collect();
-        projects.sort();
-        ProfileView {
-            running: self.running_profile(&profile.name).is_some(),
-            filter_lists: parsed(&profile.filter_lists),
-            name: profile.name,
-            created_ms: profile.created_ms,
-            projects,
-        }
+        let running = self.running_profile(&profile.name).is_some();
+        profile_view(profile, assigned, running)
     }
 
-    /// Makes profile `name`, which filters with `[browser] filter_lists`.
+    /// Makes profile `name`, which filters with `[browser] filter_lists` and loads `[browser]
+    /// extensions`.
     pub(crate) fn create_profile(&self, name: &str) -> Result<ProfileView, ProfileError> {
         profile::check_name(name)?;
         let created = BrowserProfile {
             name: name.to_owned(),
             created_ms: now_ms(),
             filter_lists: self.filter_lists.iter().map(ToString::to_string).collect(),
+            extensions: self.extensions.clone(),
         };
         if !self.database()?.create_browser_profile(
             &created.name,
             created.created_ms,
             &created.filter_lists,
+            &created.extensions,
         )? {
             return Err(ProfileError::Exists);
         }
@@ -908,6 +943,64 @@ impl Browsers {
             .find(|profile| profile.name == name)
             .ok_or(ProfileError::Missing)?;
         Ok(self.view_of(profile, &assigned))
+    }
+
+    /// Makes named profile `name` load the unpacked extensions in `directories`, each once in the
+    /// order given, once each holds a Manifest V3 extension and the browser this machine runs
+    /// loads extensions. A running browser of the profile starts again to load them, its tabs
+    /// reopened.
+    pub(crate) async fn set_extensions(
+        &self,
+        name: &str,
+        directories: Vec<PathBuf>,
+    ) -> Result<ProfileView, ProfileError> {
+        if name.starts_with(profile::AUTO_PREFIX) {
+            return Err(ProfileError::OwnExtensions);
+        }
+        profile::check_name(name)?;
+        let mut unique: Vec<PathBuf> = Vec::with_capacity(directories.len());
+        for directory in directories {
+            if !unique.contains(&directory) {
+                unique.push(directory);
+            }
+        }
+        if !unique.is_empty()
+            && let Some(reason) = self.find().ok().as_ref().and_then(extensions::unsupported)
+        {
+            return Err(ProfileError::ExtensionsUnsupported(reason));
+        }
+        let checked = unique.clone();
+        task::spawn_blocking(move || checked.iter().try_for_each(|path| extensions::check(path)))
+            .await
+            .map_err(StoreError::from)??;
+        let stored = name.to_owned();
+        if !self
+            .stored(move |database| database.set_browser_profile_extensions(&stored, &unique))
+            .await?
+        {
+            return Err(ProfileError::Missing);
+        }
+        let supervisor = locked(&self.supervisors).get(name).cloned();
+        if let Some(supervisor) = supervisor {
+            supervisor.restart().await;
+            self.changes.browsers();
+        }
+        let wanted = name.to_owned();
+        let (profile, assigned) = self
+            .stored(move |database| {
+                Ok((
+                    stored_profile(database, &wanted)?,
+                    database.browser_project_profiles()?,
+                ))
+            })
+            .await?;
+        let profile = profile.ok_or(ProfileError::Missing)?;
+        let running = self.running_profile(name).is_some();
+        Ok(
+            task::spawn_blocking(move || profile_view(profile, &assigned, running))
+                .await
+                .map_err(StoreError::from)?,
+        )
     }
 
     /// Removes profile `name` and its files, unless a project uses it, its browser here still
@@ -1106,14 +1199,52 @@ impl Browsers {
     }
 }
 
-/// The filter lists named profile `name` keeps, none when there is no such profile.
-fn stored_lists(database: &SessionDatabase, name: &str) -> Result<Vec<FilterList>, SessionError> {
+/// Named profile `name`, `None` when there is no such profile.
+fn stored_profile(
+    database: &SessionDatabase,
+    name: &str,
+) -> Result<Option<BrowserProfile>, SessionError> {
     Ok(database
         .browser_profiles()?
         .into_iter()
-        .find(|profile| profile.name == name)
+        .find(|profile| profile.name == name))
+}
+
+/// The filter lists named profile `name` keeps, none when there is no such profile.
+fn stored_lists(database: &SessionDatabase, name: &str) -> Result<Vec<FilterList>, SessionError> {
+    Ok(stored_profile(database, name)?
         .map(|profile| parsed(&profile.filter_lists))
         .unwrap_or_default())
+}
+
+/// Named profile `profile` with the projects in `assigned` that use it. It reads the disk.
+fn profile_view(
+    profile: BrowserProfile,
+    assigned: &HashMap<String, String>,
+    running: bool,
+) -> ProfileView {
+    let mut projects: Vec<String> = assigned
+        .iter()
+        .filter(|(_, named)| **named == profile.name)
+        .map(|(project, _)| project.clone())
+        .collect();
+    projects.sort();
+    ProfileView {
+        running,
+        filter_lists: parsed(&profile.filter_lists),
+        extensions: read_extensions(profile.extensions),
+        name: profile.name,
+        created_ms: profile.created_ms,
+        projects,
+    }
+}
+
+/// The extensions in `directories`, each as its manifest names it now. It reads the disk.
+fn read_extensions(directories: Vec<PathBuf>) -> Vec<Extension> {
+    directories
+        .iter()
+        .map(|directory| Extension::read(directory))
+        .collect()
 }
 
 /// The filter lists `stored` names, without any this build cannot read.

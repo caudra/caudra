@@ -1,5 +1,5 @@
-//! The named browser profiles' routes: list, make and remove them, set their filter lists, and
-//! pick the one a project uses.
+//! The named browser profiles' routes: list, make and remove them, set their filter lists and
+//! extensions, and pick the one a project uses.
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::routing::{delete, get, put};
 use axum::{Json, Router};
 use caudra_browser::wire::{
-    AssignProfile, BrowserStatus, CreateProfile, ProfileView, SetFilterLists,
+    AssignProfile, BrowserStatus, CreateProfile, ProfileView, SetExtensions, SetFilterLists,
 };
 use http::StatusCode;
 
@@ -19,6 +19,7 @@ use crate::node::NodeState;
 pub(crate) const PROFILES_PATH: &str = "/browser/profiles";
 pub(crate) const PROFILE_PATH: &str = "/browser/profiles/{name}";
 pub(crate) const PROFILE_FILTERS_PATH: &str = "/browser/profiles/{name}/filters";
+pub(crate) const PROFILE_EXTENSIONS_PATH: &str = "/browser/profiles/{name}/extensions";
 pub(crate) const PROJECT_PROFILE_PATH: &str = "/browser/{project}/profile";
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
@@ -26,6 +27,7 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
         .route(PROFILES_PATH, get(list).post(create))
         .route(PROFILE_PATH, delete(remove))
         .route(PROFILE_FILTERS_PATH, put(set_filter_lists))
+        .route(PROFILE_EXTENSIONS_PATH, put(set_extensions))
         .route(PROJECT_PROFILE_PATH, put(assign))
 }
 
@@ -37,8 +39,11 @@ impl From<ProfileError> for ApiError {
             | ProfileError::Open
             | ProfileError::Assigned
             | ProfileError::OwnFilterLists
+            | ProfileError::OwnExtensions
+            | ProfileError::ExtensionsUnsupported(_)
             | ProfileError::Busy(_) => StatusCode::CONFLICT,
             ProfileError::Missing => StatusCode::NOT_FOUND,
+            ProfileError::Extension(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ProfileError::Store(_) | ProfileError::Files(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, error)
@@ -86,6 +91,22 @@ async fn set_filter_lists(
     blocking(move || browsers.set_filter_lists(&name, request.filter_lists))
         .await
         .map(Json)
+}
+
+/// Makes named profile `name` load the unpacked extensions the body names, starting its running
+/// browser again.
+async fn set_extensions(
+    State(state): State<Arc<NodeState>>,
+    Path(name): Path<String>,
+    Json(request): Json<SetExtensions>,
+) -> Result<Json<ProfileView>, ApiError> {
+    Ok(Json(
+        state
+            .projects
+            .browsers()
+            .set_extensions(&name, request.extensions)
+            .await?,
+    ))
 }
 
 /// Makes project `project` use the profile the body names, or its own.

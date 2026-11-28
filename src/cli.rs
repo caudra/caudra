@@ -915,6 +915,17 @@ pub enum BrowserProfileAction {
         #[arg(long, value_name = "LIST")]
         remove: Vec<FilterList>,
     },
+    /// Show the unpacked extensions a named profile loads, or change them. Its running browser
+    /// starts again with its tabs
+    Extensions {
+        name: String,
+        /// Add the extension in this directory, which holds a Manifest V3 manifest.json
+        #[arg(long, value_name = "DIR")]
+        add: Vec<PathBuf>,
+        /// Remove the extension in this directory
+        #[arg(long, value_name = "DIR")]
+        remove: Vec<PathBuf>,
+    },
 }
 
 impl Command {
@@ -2449,6 +2460,7 @@ mod tests {
     const COLLECTION: &str = "team";
     const PROFILE: &str = "work";
     const PROJECT_DIR: &str = "/work/app";
+    const EXTENSION_DIR: &str = "/work/extension";
     const HUB: &str = "office";
     const PERMISSIONS_NOT_PARSED: &str = "expected permission rebind subcommand";
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
@@ -2604,6 +2616,7 @@ mod tests {
     #[test_case(&["caudra", "browser", "profile", "delete", PROFILE], BrowserProfileAction::Delete { name: PROFILE.to_owned() } ; "delete")]
     #[test_case(&["caudra", "browser", "profile", "use", PROFILE, "--project", PROJECT_DIR], BrowserProfileAction::Use { name: Some(PROFILE.to_owned()), project: Some(PathBuf::from(PROJECT_DIR)) } ; "use_in_a_project")]
     #[test_case(&["caudra", "browser", "profile", "use"], BrowserProfileAction::Use { name: None, project: None } ; "use_its_own")]
+    #[test_case(&["caudra", "browser", "profile", "extensions", PROFILE, "--add", EXTENSION_DIR, "--remove", PROJECT_DIR], BrowserProfileAction::Extensions { name: PROFILE.to_owned(), add: vec![PathBuf::from(EXTENSION_DIR)], remove: vec![PathBuf::from(PROJECT_DIR)] } ; "extensions")]
     fn browser_profile_actions_parse(args: &[&str], expected: BrowserProfileAction) {
         let cli = Cli::try_parse_from(args).unwrap();
         assert!(matches!(

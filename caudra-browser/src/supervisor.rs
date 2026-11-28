@@ -14,6 +14,7 @@ use tokio::task;
 use crate::BrowserError;
 use crate::discover::Found;
 use crate::dom::Capabilities;
+use crate::extensions;
 use crate::filters::FilterEngine;
 use crate::launch::launch;
 use crate::profile::Profile;
@@ -30,9 +31,11 @@ pub const RESTARTED: &str = "The browser stopped unexpectedly and started again.
 pub const GAVE_UP: &str =
     "The browser keeps stopping, so it was not started again. Open a tab to try once more.";
 pub const RETIRED: &str = "This browser profile was deleted";
+pub const RELOADED: &str = "The browser started again to load the profile's extensions. Its tabs were reopened by URL, but not its incognito tabs.";
 
-/// Whether a profile still exists, or why that could not be told. It may block.
-pub type ProfileCheck = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
+/// The directories of a profile's unpacked extensions, `None` once the profile is gone, or why
+/// that could not be told. It may block.
+pub type ProfileCheck = Arc<dyn Fn() -> Result<Option<Vec<PathBuf>>, String> + Send + Sync>;
 
 /// What starting one profile's browser needs.
 pub struct Launch {
@@ -41,8 +44,8 @@ pub struct Launch {
     /// else.
     pub profile: Profile,
     /// Asked under the profile's lock before Chromium starts, since another process may have
-    /// deleted the profile after this one looked it up.
-    pub exists: ProfileCheck,
+    /// deleted the profile or changed its extensions after this one looked it up.
+    pub extensions: ProfileCheck,
     pub files: Files,
     /// Where Chromium's stderr goes.
     pub log: PathBuf,
@@ -230,25 +233,57 @@ impl Supervisor {
         started
     }
 
-    /// Launches Chromium on the profile once no browser holds it. The caller holds `starting`.
+    /// Starts the running browser again, so it loads the profile's extensions as they are now,
+    /// and reopens its tabs by URL. A browser that is not running loads them when it starts.
+    pub async fn restart(self: &Arc<Self>) {
+        let _starting = self.starting.lock().await;
+        let Some(running) = locked(&self.browser).take() else {
+            return;
+        };
+        let tabs = running.reopen_list();
+        running.close().await;
+        match self.launch_browser().await {
+            Ok(restarted) => {
+                restore(&restarted, tabs).await;
+                self.publish(ServerMessage::Restarted {
+                    reason: RELOADED.to_owned(),
+                });
+                restarted.publish_tabs();
+            }
+            Err(error) => {
+                tracing::warn!(%error, profile = self.launch.profile.name, "browser did not start again");
+                self.publish(ServerMessage::Error {
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+
+    /// Launches Chromium on the profile once no browser holds it, with the profile's extensions
+    /// loaded before any tab opens. The caller holds `starting`.
     async fn launch_browser(self: &Arc<Self>) -> Result<Arc<Browser>, BrowserError> {
         if self.retired.load(Ordering::Relaxed) {
             return Err(BrowserError::Refused(RETIRED.to_owned()));
         }
         let setup = &self.launch;
         let lock = setup.profile.lock()?;
-        let exists = Arc::clone(&setup.exists);
-        match task::spawn_blocking(move || exists()).await {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => return Err(BrowserError::ProfileGone(setup.profile.name.clone())),
-            Ok(Err(error)) => return Err(BrowserError::Launch(error)),
-            Err(error) => return Err(BrowserError::Launch(error.to_string())),
-        }
+        let (read, executable) = (Arc::clone(&setup.extensions), setup.executable.clone());
+        let name = setup.profile.name.clone();
+        let extensions = task::spawn_blocking(move || {
+            let extensions = read()
+                .map_err(BrowserError::Launch)?
+                .ok_or(BrowserError::ProfileGone(name))?;
+            extensions::usable(&executable, &extensions)?;
+            Ok::<_, BrowserError>(extensions)
+        })
+        .await
+        .map_err(|error| BrowserError::Launch(error.to_string()))??;
         let launched = launch(
             &setup.executable,
             &setup.profile.dir,
             &setup.log,
             &setup.sandbox,
+            &extensions,
         )
         .await?;
         let browser = Browser::start(
@@ -260,11 +295,17 @@ impl Supervisor {
             self.filters.subscribe(),
         )
         .await?;
+        #[cfg(unix)]
+        if let Err(error) = extensions::load(&browser.cdp, &extensions).await {
+            browser.reap().await;
+            return Err(error);
+        }
         *locked(&self.browser) = Some(Arc::clone(&browser));
         tokio::spawn(Arc::clone(self).restart_when_closed(Arc::clone(&browser)));
         tracing::info!(
             executable = %setup.executable.path.display(),
             profile = setup.profile.name,
+            extensions = extensions.len(),
             "browser started"
         );
         Ok(browser)
@@ -375,7 +416,7 @@ mod tests {
                 flavor: Flavor::Full,
             },
             profile: profile.clone(),
-            exists: Arc::new(|| Ok(false)),
+            extensions: Arc::new(|| Ok(None)),
             files: Files {
                 downloads: state.path().join("downloads"),
                 uploads: state.path().join("uploads"),

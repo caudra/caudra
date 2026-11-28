@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::env;
 use std::fs;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
@@ -19,16 +20,17 @@ use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
     self, AgentRequest, DownloadedFile, NO_DOWNLOAD, PageHtml, SCHEME_REFUSED,
 };
-use caudra_browser::discover::{Found, Places, discover};
-use caudra_browser::filters::{FilterEngine, FilterLists};
+use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
 use caudra_browser::dom::{self, ResourceError};
+use caudra_browser::extensions::HEADLESS_SHELL;
+use caudra_browser::filters::{FilterEngine, FilterLists};
 use caudra_browser::marks::PNG;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
-use caudra_browser::supervisor::RETIRED;
+use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
 use caudra_browser::viewer::{self, Outgoing, ProjectView};
 use caudra_browser::wire::{
@@ -42,7 +44,7 @@ use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -340,6 +342,15 @@ const FETCH_PATH: &str = "/fetch";
 const SOCKET_PATH: &str = "/socket";
 const COOKIE_HEADER: &str = "cookie:";
 const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const EXTENSION: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/extension");
+const EXTENSION_MARK: &str = "document.documentElement.dataset.caudraExt ?? 'none'";
+const MARKED: &str = "loaded";
+const UNMARKED: &str = "none";
+const LOADED: &str = "document.readyState";
+const COMPLETE: &str = "complete";
+const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
+const SHELL_PREFIX: &str = "chromium_headless_shell-";
+const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
 
 struct Lab {
     supervisor: Arc<Supervisor>,
@@ -388,6 +399,16 @@ fn project_view(supervisor: &Arc<Supervisor>, project: &str) -> ProjectView {
 }
 
 fn supervisor(executable: Found, state: &Path, name: &str) -> Arc<Supervisor> {
+    supervisor_loading(executable, state, name, Arc::new(|| Ok(Some(Vec::new()))))
+}
+
+/// A supervisor whose profile loads the extensions `extensions` names at each launch.
+fn supervisor_loading(
+    executable: Found,
+    state: &Path,
+    name: &str,
+    extensions: ProfileCheck,
+) -> Arc<Supervisor> {
     let files = state.join(FILES).join(name);
     Supervisor::new(Launch {
         executable,
@@ -396,7 +417,7 @@ fn supervisor(executable: Found, state: &Path, name: &str) -> Arc<Supervisor> {
             dir: state.join(PROFILES).join(name),
             lock: state.join(LOCKS).join(name),
         },
-        exists: Arc::new(|| Ok(true)),
+        extensions,
         files: Files {
             downloads: files.join(DOWNLOADS),
             uploads: files.join("uploads"),
@@ -409,6 +430,12 @@ fn supervisor(executable: Found, state: &Path, name: &str) -> Arc<Supervisor> {
 
 /// A browser on a fresh profile and a loopback site, or `None` with the reason printed.
 fn lab() -> Option<Lab> {
+    lab_loading(Arc::new(|| Ok(Some(Vec::new()))))
+}
+
+/// [`lab`] whose profile loads the extensions `extensions` names at each launch, `None` with the
+/// reason printed where the browser found runs none.
+fn lab_loading(extensions: ProfileCheck) -> Option<Lab> {
     let state = TempDir::new().unwrap();
     let found = match discover(&Places::of_this_machine(None, state.path().join("cache"))) {
         Ok(found) => found,
@@ -417,8 +444,12 @@ fn lab() -> Option<Lab> {
             return None;
         }
     };
+    if found.flavor == Flavor::HeadlessShell {
+        eprintln!("skipped: {HEADLESS_SHELL}");
+        return None;
+    }
     Some(Lab {
-        supervisor: supervisor(found, state.path(), PROFILE),
+        supervisor: supervisor_loading(found, state.path(), PROFILE, extensions),
         profile: state.path().join(PROFILES).join(PROFILE),
         site: serve_site(),
         state,
@@ -3011,4 +3042,138 @@ async fn a_prerender_sends_none_of_the_profiles_cookies() {
     assert!(profile.iter().any(with_cookie), "{profile:?}");
     assert!(!prerendered.is_empty());
     assert!(!prerendered.iter().any(with_cookie), "{prerendered:?}");
+}
+
+/// Extensions that load the fixture extension, and the switch that empties them.
+fn fixture_extension(loaded: bool) -> (ProfileCheck, Arc<Mutex<Vec<PathBuf>>>) {
+    let extensions = Arc::new(Mutex::new(match loaded {
+        true => vec![PathBuf::from(EXTENSION)],
+        false => Vec::new(),
+    }));
+    let read = Arc::clone(&extensions);
+    (
+        Arc::new(move || Ok(Some(read.lock().unwrap().clone()))),
+        extensions,
+    )
+}
+
+/// Waits for the next message `supervisor` publishes that `wanted` matches.
+async fn published(
+    events: &mut broadcast::Receiver<Arc<ServerMessage>>,
+    wanted: impl Fn(&ServerMessage) -> bool,
+) -> Arc<ServerMessage> {
+    time::timeout(DEADLINE, async {
+        loop {
+            let message = events.recv().await.unwrap();
+            if wanted(&message) {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("the message never came")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_marks_default_tabs_never_incognito_ones_and_loads_again_after_a_crash() {
+    let (extensions, _) = fixture_extension(true);
+    let Some(lab) = lab_loading(extensions) else {
+        return;
+    };
+
+    let default = open(&lab, LAB).await;
+    let incognito = open_incognito(&lab, LAB).await;
+
+    evaluates_to(&lab, &default, EXTENSION_MARK, MARKED).await;
+    evaluates_to(&lab, &incognito, LOADED, COMPLETE).await;
+    assert_eq!(evaluate(&lab, &incognito, EXTENSION_MARK).await, UNMARKED);
+
+    let mut events = lab.supervisor.subscribe();
+    kill_browser(&lab.profile);
+    published(&mut events, |message| {
+        matches!(message, ServerMessage::Restarted { .. })
+    })
+    .await;
+    let reopened = open(&lab, SECOND).await;
+    evaluates_to(&lab, &reopened, EXTENSION_MARK, MARKED).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_loads_the_extensions_as_they_are_now_with_the_tabs_reopened() {
+    let (extensions, switch) = fixture_extension(false);
+    let Some(lab) = lab_loading(extensions) else {
+        return;
+    };
+    let tab = open(&lab, LAB).await;
+    evaluates_to(&lab, &tab, LOADED, COMPLETE).await;
+    assert_eq!(evaluate(&lab, &tab, EXTENSION_MARK).await, UNMARKED);
+    let before = lab.supervisor.current().unwrap();
+    let mut events = lab.supervisor.subscribe();
+
+    *switch.lock().unwrap() = vec![PathBuf::from(EXTENSION)];
+    lab.supervisor.restart().await;
+
+    let restarted = published(&mut events, |message| {
+        matches!(message, ServerMessage::Restarted { .. })
+    })
+    .await;
+    assert!(
+        matches!(&*restarted, ServerMessage::Restarted { reason } if reason == RELOADED),
+        "{restarted:?}"
+    );
+    assert!(before.is_closed());
+    let browser = lab.supervisor.current().unwrap();
+    let lab_url = format!("{}{LAB}", lab.site);
+    let reopened = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.url == lab_url)
+            .map(|summary| summary.id)
+    })
+    .await;
+    evaluates_to(&lab, &reopened, EXTENSION_MARK, MARKED).await;
+}
+
+/// Playwright's newest headless shell, `None` with the reason printed when there is none.
+fn headless_shell() -> Option<Found> {
+    let root = env::home_dir()?.join(PLAYWRIGHT_SHELLS);
+    let found = fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(SHELL_PREFIX)
+        })
+        .map(|entry| entry.path().join(SHELL_LAYOUT))
+        .filter(|path| path.is_file())
+        .max();
+    if found.is_none() {
+        eprintln!("skipped: no chrome-headless-shell in Playwright's cache");
+    }
+    found.map(|path| Found {
+        path,
+        source: Source::PlaywrightCache,
+        flavor: Flavor::HeadlessShell,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_headless_shell_refuses_to_start_a_profile_with_extensions() {
+    let Some(shell) = headless_shell() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let (extensions, _) = fixture_extension(true);
+    let supervisor = supervisor_loading(shell, state.path(), PROFILE, extensions);
+
+    let refused = supervisor.browser().await.map(drop).unwrap_err();
+
+    assert!(
+        matches!(&refused, BrowserError::Refused(reason) if reason.starts_with(HEADLESS_SHELL)),
+        "{refused}"
+    );
+    assert!(supervisor.current().is_none());
 }

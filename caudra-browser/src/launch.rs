@@ -2,7 +2,7 @@
 //! browser opens no port at all.
 
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use tokio::process::{Child, Command};
 use crate::BrowserError;
 use crate::cdp::Cdp;
 use crate::discover::{Flavor, Found};
+use crate::extensions;
 use crate::sandbox::{Sandbox, SandboxBlocker};
 
 const NO_SANDBOX: &str = "--no-sandbox";
@@ -37,15 +38,17 @@ pub(crate) struct Launched {
     pub cdp: Arc<Cdp>,
 }
 
-/// Starts `executable` on `profile`, writing its stderr to `log`, unless `sandbox` refuses.
+/// Starts `executable` on `profile`, ready to load `extensions`, writing its stderr to `log`,
+/// unless `sandbox` refuses.
 pub(crate) async fn launch(
     executable: &Found,
     profile: &Path,
     log: &Path,
     sandbox: &Sandbox,
+    extensions: &[PathBuf],
 ) -> Result<Launched, BrowserError> {
     let failed = |error: std::io::Error| BrowserError::Launch(error.to_string());
-    let mut command = command(executable, profile, sandbox)?;
+    let mut command = command(executable, profile, sandbox, extensions)?;
     fs::create_dir_all(profile).map_err(failed)?;
     command.stderr(File::create(log).map_err(failed)?);
     transport::start(command, profile).await
@@ -55,6 +58,7 @@ fn command(
     executable: &Found,
     profile: &Path,
     sandbox: &Sandbox,
+    extensions: &[PathBuf],
 ) -> Result<Command, SandboxBlocker> {
     let unsandboxed = sandbox.unsandboxed()?;
     let mut command = Command::new(&executable.path);
@@ -73,6 +77,7 @@ fn command(
         .arg(format!("--user-data-dir={}", profile.display()))
         .args(FLAGS)
         .args(probes::flags())
+        .args(extensions::flags(extensions))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .kill_on_drop(true);
@@ -259,7 +264,7 @@ mod tests {
             source: Source::Config,
             flavor: Flavor::Full,
         };
-        let built = command(&found, Path::new(PROFILE), sandbox)?;
+        let built = command(&found, Path::new(PROFILE), sandbox, &[])?;
         Ok(built
             .as_std()
             .get_args()

@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 5
+export const STREAM_PROTOCOL_VERSION = 6
 export const FRAME_FORMAT_VERSION = 1
 
 /** The canvas, video and frame nodes one DOM viewer paints from captures: `MAX_REGIONS` in `caudra-browser/src/dom/mod.rs`. */
@@ -200,6 +200,13 @@ export const installProgressSchema = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("failed"), error: z.string() }),
 ])
 
+/** An unpacked extension of a profile: `Extension` in `caudra-browser/src/extensions.rs`. `error` says
+ * why it no longer loads, its name and version then unknown. */
+export const extensionSchema = z.strictObject({
+  path: z.string(), name: z.string().nullable(), version: z.string().nullable(), error: z.string().nullable(),
+})
+export type BrowserExtension = z.infer<typeof extensionSchema>
+
 export const statusSchema = z.strictObject({
   executable: z.strictObject({
     path: z.string(),
@@ -214,6 +221,7 @@ export const statusSchema = z.strictObject({
   /** The named profile the project uses, `null` while it uses its own. */
   profile: z.string().nullable(),
   filterLists: z.array(z.string()),
+  extensions: z.array(extensionSchema),
   tabs: z.array(tabSchema),
   install: installProgressSchema,
 })
@@ -222,11 +230,14 @@ export const statusSchema = z.strictObject({
 export const profileSchema = z.strictObject({
   name: z.string(), createdMs: natural, running: z.boolean(), projects: z.array(z.string()),
   filterLists: z.array(z.string()),
+  extensions: z.array(extensionSchema),
 })
 export const profilesSchema = z.array(profileSchema)
 export const createProfileSchema = z.strictObject({ name: z.string().min(1) })
 /** Each list is `easylist`, `easyprivacy`, an http(s) URL, or an absolute path on the server. */
 export const setFilterListsSchema = z.strictObject({ filterLists: z.array(z.string().min(1)) })
+/** Each is the absolute path of a directory on the server that holds a Manifest V3 `manifest.json`. */
+export const setExtensionsSchema = z.strictObject({ extensions: z.array(z.string().min(1)) })
 export const assignProfileSchema = z.strictObject({ profile: z.string().nullable() })
 
 export const portSchema = z.strictObject({

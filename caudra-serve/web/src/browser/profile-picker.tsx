@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react"
-import { CircleUserRoundIcon, PlusIcon, ShieldIcon, XIcon } from "lucide-react"
-import type { BrowserProfile } from "@/browser/schema"
+import { CircleUserRoundIcon, PlusIcon, PuzzleIcon, ShieldIcon, XIcon } from "lucide-react"
+import type { BrowserExtension, BrowserProfile } from "@/browser/schema"
 import { errorMessage } from "@/lib/error-message"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
@@ -16,6 +16,7 @@ import {
 } from "#web/components/ui/dropdown-menu"
 import { Input } from "#web/components/ui/input"
 import type { browserClient } from "./client"
+import { EXTENSIONS, ProfileExtensions } from "./profile-extensions"
 
 export const PROFILE_PICKER = "Browser profile"
 export const PROJECT_PROFILE = "Project profile"
@@ -33,12 +34,17 @@ const PRESETS: Record<string, string> = { easylist: "EasyList", easyprivacy: "Ea
 /** The radio value of the project's own profile. A profile name starts with a letter or digit, so none takes it. */
 const OWN = "-"
 
-type ProfileClient = Pick<ReturnType<typeof browserClient>, "profiles" | "createProfile" | "useProfile" | "setFilterLists">
+type ProfileClient = Pick<
+  ReturnType<typeof browserClient>,
+  "profiles" | "createProfile" | "useProfile" | "setFilterLists" | "setExtensions"
+>
 
 type Props = {
   profile: string | null
   /** The lists the project's profile filters with. */
   filterLists: string[]
+  /** The unpacked extensions the project's profile loads. */
+  extensions: BrowserExtension[]
   client: ProfileClient
   /** Runs once the project uses the chosen profile and its tabs in the one it used have closed. */
   chosen: () => void
@@ -46,10 +52,18 @@ type Props = {
 }
 
 /** The profile the project's browser runs with, and the named ones it can switch to. */
-export function ProfilePicker({ profile, filterLists, client, chosen, setError }: Props) {
+export function ProfilePicker({ profile, filterLists, extensions, client, chosen, setError }: Props) {
   const [profiles, setProfiles] = useState<BrowserProfile[]>([])
   const [creating, setCreating] = useState(false)
   const [filtering, setFiltering] = useState(false)
+  const [extending, setExtending] = useState(false)
+  const keep = (saved: BrowserProfile) =>
+    setProfiles((shown) =>
+      shown.some((item) => item.name === saved.name)
+        ? shown.map((item) => (item.name === saved.name ? saved : item))
+        : [...shown, saved]
+    )
+  const shownProfile = profiles.find((shown) => shown.name === profile)
   const load = (open: boolean) => {
     if (open) client.profiles().then(setProfiles, (error: unknown) => setError(errorMessage(error)))
   }
@@ -89,21 +103,25 @@ export function ProfilePicker({ profile, filterLists, client, chosen, setError }
             <ShieldIcon />
             {`${FILTER_LISTS}…`}
           </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setExtending(true)}>
+            <PuzzleIcon />
+            {`${EXTENSIONS}…`}
+          </DropdownMenuItem>
           <p className="px-2 py-1.5 text-xs text-muted-foreground">{PROFILE_HELP}</p>
         </DropdownMenuContent>
       </DropdownMenu>
       {filtering && (
         <FilterLists
-          lists={profiles.find((shown) => shown.name === profile)?.filterLists ?? filterLists}
-          save={profile === null ? null : async (lists) => {
-            const saved = await client.setFilterLists(profile, lists)
-            setProfiles((shown) =>
-              shown.some((item) => item.name === saved.name)
-                ? shown.map((item) => (item.name === saved.name ? saved : item))
-                : [...shown, saved]
-            )
-          }}
+          lists={shownProfile?.filterLists ?? filterLists}
+          save={profile === null ? null : async (lists) => keep(await client.setFilterLists(profile, lists))}
           close={() => setFiltering(false)}
+        />
+      )}
+      {extending && (
+        <ProfileExtensions
+          extensions={shownProfile?.extensions ?? extensions}
+          save={profile === null ? null : async (directories) => keep(await client.setExtensions(profile, directories))}
+          close={() => setExtending(false)}
         />
       )}
       {creating && (

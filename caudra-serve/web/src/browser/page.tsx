@@ -332,6 +332,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           <ProfilePicker
             profile={status?.profile ?? null}
             filterLists={status?.filterLists ?? []}
+            extensions={status?.extensions ?? []}
             client={client}
             chosen={() => bindOrOpenTab(id, { kind: "browser-new", node, project, nonce: randomId() })}
             setError={setError}

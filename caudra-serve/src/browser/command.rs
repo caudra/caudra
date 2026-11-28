@@ -7,7 +7,7 @@ use std::time::Duration;
 use caudra_browser::BrowserError;
 use caudra_browser::profile;
 use caudra_browser::wire::{
-    AssignProfile, BrowserStatus, CreateProfile, ProfileView, SetFilterLists,
+    AssignProfile, BrowserStatus, CreateProfile, ProfileView, SetExtensions, SetFilterLists,
 };
 use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
@@ -17,7 +17,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::PROJECT_PARAMETER;
-use super::profiles::{PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_PROFILE_PATH};
+use super::profiles::{
+    PROFILE_EXTENSIONS_PATH, PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH,
+    PROJECT_PROFILE_PATH,
+};
 use crate::ServeError;
 use crate::client::Client;
 use crate::link::local_hub;
@@ -94,6 +97,22 @@ pub fn set_browser_profile_filter_lists(
         Method::PUT,
         &PROFILE_FILTERS_PATH.replace(NAME_PARAMETER, name),
         Some(&SetFilterLists { filter_lists }),
+    )
+}
+
+/// Makes named profile `name` load the unpacked extensions in `extensions`, starting its running
+/// browser again.
+pub fn set_browser_profile_extensions(
+    state_dir: &StateDir,
+    name: &str,
+    extensions: Vec<PathBuf>,
+) -> Result<ProfileView, BrowserProfileError> {
+    profile::check_name(name)?;
+    ask(
+        state_dir,
+        Method::PUT,
+        &PROFILE_EXTENSIONS_PATH.replace(NAME_PARAMETER, name),
+        Some(&SetExtensions { extensions }),
     )
 }
 
