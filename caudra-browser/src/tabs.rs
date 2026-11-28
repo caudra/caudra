@@ -1065,7 +1065,7 @@ impl Browser {
     /// never an incognito one. Its value never reaches the log.
     pub(crate) async fn set_cookie(&self, cookie: Value) -> Result<(), BrowserError> {
         self.cdp
-            .call_withheld("Storage.setCookies", json!({ "cookies": [cookie] }), None)
+            .call("Storage.setCookies", json!({ "cookies": [cookie] }), None)
             .await?;
         Ok(())
     }
