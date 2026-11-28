@@ -45,6 +45,19 @@ pub fn project_root(cwd: &Path) -> PathBuf {
     checkout::discover(cwd).map_or_else(|| canonicalize_clean(cwd), |found| found.root)
 }
 
+/// Where learner and dream runs read and check the project, from any
+/// checkout or subdirectory of it: the main checkout, which names the project
+/// their runs are stored under. The checkout `cwd` is in when the repository
+/// is bare or its main checkout is gone, and `cwd` itself outside a
+/// repository.
+pub fn canonical_root(cwd: &Path) -> PathBuf {
+    match checkout::discover(cwd) {
+        Some(found) if !found.is_bare() && found.main_root.is_dir() => found.main_root,
+        Some(found) => found.root,
+        None => canonicalize_clean(cwd),
+    }
+}
+
 /// Where a file target lives: the project file Caudra already loads at `root`
 /// or a new `AGENTS.md`, `AGENTS.local.md` beside it, or the user's own file
 /// in `config_dir`. `None` for memory, and for global without a config dir.
@@ -227,7 +240,7 @@ fn block_span(content: &str) -> Option<(usize, usize)> {
     Some((start, close + BLOCK_CLOSE.len()))
 }
 
-fn read_optional(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read_optional(path: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -253,6 +266,7 @@ mod tests {
     const UNTERMINATED: &str = "target/";
     const NO_EXCLUDES: &str = "/dev/null";
     const GIT_EXCLUDE: &str = ".git/info/exclude";
+    const FOLDER: &str = "research";
 
     fn file(content: Option<&str>) -> InstructionFile {
         InstructionFile {
@@ -305,6 +319,18 @@ mod tests {
 
         assert_eq!(written.unwrap(), Written::Conflict);
         assert_eq!(fs::read_to_string(&path).unwrap(), EDITED_ELSEWHERE);
+    }
+
+    #[test]
+    fn a_folder_outside_a_repository_is_its_own_root() {
+        let dir = TempDir::new().unwrap();
+        let folder = dir.path().join(FOLDER);
+        fs::create_dir(&folder).unwrap();
+
+        let root = canonical_root(&folder);
+
+        assert_eq!(root, folder.canonicalize().unwrap());
+        assert_eq!(root, project_root(&folder));
     }
 
     #[test]

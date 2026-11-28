@@ -60,6 +60,7 @@ use caudra_workcell::{PatternObligationKind, RemoteConnectionStatus};
 use super::commissions::OwnerDesk;
 use super::worktree::{self, Executed, Handled};
 use super::{ConfigFlags, LuaLayers, load_recorded_settings, resolve_config, settings_reloader};
+use super::restart::Restart;
 use super::{Finish, restart};
 use crate::cli::Cli;
 use crate::cmd::permissions::discover::{
@@ -114,6 +115,8 @@ const UPDATE_FAILED: &str = "Update not installed";
 const UPDATE_NOT_NEWER: &str = "GitHub lists no newer release for this channel";
 const UPDATE_NO_RESTART: &str =
     "Updated, but could not restart Caudra; run `caudra --continue` to reopen your sessions";
+const RELAUNCH_UNKNOWN: &str =
+    "Not restarting: the path Caudra started from is unknown. Exit and run it again.";
 const RELOCATION_PLANS_DETACHED: &str = "Active source plans and approvals were detached";
 const RELOCATION_APPROVALS_DETACHED: &str =
     "Approvals were detached; plans stay attached, since both directories share project state";
@@ -613,11 +616,12 @@ fn settle_plugin_autocmds(plugin_host: &PluginHost) {
     }
 }
 
-/// One indexing pass over every session, returning how many still have history to index.
+/// One indexing pass over every session, returning how many still have history to index. None
+/// are left to this process while another one indexes.
 fn index_history(storage: &StateDir) -> Result<usize, SessionError> {
     let progress = SessionDatabase::open_state(storage)?
-        .catch_up_history(&HistoryScope::All, Instant::now() + HISTORY_INDEX_PASS)?;
-    Ok(progress.pending_sessions)
+        .catch_up_history_alone(&HistoryScope::All, Instant::now() + HISTORY_INDEX_PASS)?;
+    Ok(progress.map_or(0, |progress| progress.pending_sessions))
 }
 
 /// One generation of the app: everything torn down and rebuilt on `/reload`.
@@ -778,7 +782,7 @@ fn build_stack(
         caudra_providers::model_data::start_refresh(&config.models);
         caudra_providers::accounts::start_account_refresh();
     }
-    super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd);
+    super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd, &config.agent.memory);
     skill::refresh(ToolRegistry::global());
 
     plugin_host.warm_jit();
@@ -1579,6 +1583,7 @@ fn after_runtime_release<T, U>(
 }
 
 pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
+    let invoked = restart::invoked_binary();
     caudra_providers::tokens::warm_up();
     let permission_mode_override = cli.permission_mode_override();
     // Every phase up to `init_logging` runs without a subscriber, so its cost is
@@ -2284,7 +2289,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                         return Ok(match finished {
                             Updated::Installed(binary) if !storage.is_ephemeral() => {
                                 match restart::restart_command(&binary, env::args_os(), &attach) {
-                                    Ok(command) => Finish::Restart(command),
+                                    Ok(command) => Finish::Restart(Restart::resuming(command)),
                                     Err(error) => {
                                         eprintln!("{UPDATE_NO_RESTART}: {error}");
                                         ExitCode::SUCCESS.into()
@@ -2293,6 +2298,37 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                             }
                             _ => ExitCode::SUCCESS.into(),
                         });
+                    }
+                }
+            }
+            RunOutcome::Restart {
+                tabs: stopped,
+                focused: stopped_focus,
+                attached,
+            } => {
+                attach = attached;
+                let relaunch = invoked
+                    .as_deref()
+                    .ok_or_else(|| RELAUNCH_UNKNOWN.to_owned())
+                    .and_then(|binary| {
+                        restart::binary_runs(binary)?;
+                        Restart::relaunching(binary, env::args_os(), &attach)
+                            .map_err(|error| error.to_string())
+                    });
+                match relaunch {
+                    Err(reason) => {
+                        warnings.push(reason);
+                        (stopped, stopped_focus, None, None)
+                    }
+                    Ok(relaunch) => {
+                        drop(stopped);
+                        drop(sweeper);
+                        drop(stack);
+                        teardown.join();
+                        if let Some(reporter) = host_reporter.take() {
+                            reporter.release();
+                        }
+                        return Ok(Finish::Restart(relaunch));
                     }
                 }
             }

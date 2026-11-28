@@ -160,7 +160,7 @@ impl LinkHub {
     /// Node `id` as its mail names it: a process sharing the server's state
     /// is this machine, and a paired node goes by the name the hub has for
     /// it.
-    async fn mail_node(&self, id: &str, kind: NodeKind) -> SenderNode {
+    pub(super) async fn mail_node(&self, id: &str, kind: NodeKind) -> SenderNode {
         if kind == NodeKind::Local {
             return self.own_mail_node();
         }

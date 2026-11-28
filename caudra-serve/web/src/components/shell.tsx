@@ -29,6 +29,7 @@ export interface Shell {
   openWebhooks: () => void
   openInbox: () => void
   openIssues: () => void
+  askRestart: () => void
 }
 
 export const ShellContext = createContext<Shell | null>(null)

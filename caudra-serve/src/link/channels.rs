@@ -958,6 +958,7 @@ fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message
                 })
                 .collect(),
             todos: activity.todos.clone(),
+            mode: Some(activity.mode),
         }),
     }
 }
@@ -988,7 +989,7 @@ mod tests {
     use caudra_agent::peers::{MAX_LABEL_BYTES, MAX_LISTED_SHELLS};
     use caudra_link::control::{Counter, Holder, MAX_CONTROL_MESSAGE, Message, ProcessKind};
     use caudra_link::identity::{Locator, random_id};
-    use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_CHARS, TodoState, TodoSummary};
+    use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_TEXT_BYTES, TodoState, TodoSummary};
     use caudra_link::transport::{WebSocketTransport, memory_pair};
     use caudra_link::{
         Acting, AddressKind, ChannelKind, CloseCode, HubAddress, HubPin, HubPins, HubTrust,
@@ -1074,8 +1075,9 @@ mod tests {
     }
 
     /// The largest status this server sends fits a control message: as many
-    /// subagents, shells and todo items as it lists, under names, ids and
-    /// texts as long as it keeps, each character as wide as UTF-8 writes one.
+    /// subagents, shells and todo items as it lists, under names and ids as
+    /// long as it keeps and todo texts that share out the whole todo budget,
+    /// each character as wide as UTF-8 writes one.
     #[test]
     fn the_largest_status_fits_a_control_message() {
         let widest = |length: usize| WIDEST_CHARACTER.repeat(length);
@@ -1095,12 +1097,13 @@ mod tests {
                 started_at_ms: u64::MAX,
             })
             .collect();
-        let texts = vec![widest(MAX_TODO_CHARS * 2); MAX_LIVE_TODOS * 2];
+        let filling = widest(MAX_TODO_TEXT_BYTES / MAX_LIVE_TODOS / WIDEST_CHARACTER.len());
+        let texts = vec![filling; MAX_LIVE_TODOS * 2];
+        let todos = TodoSummary::of(&texts, |text| (text.as_str(), TodoState::InProgress));
+        assert_eq!(todos.items.len(), MAX_LIVE_TODOS);
         let activity = Activity {
             shells: usize::MAX,
-            todos: Some(TodoSummary::of(&texts, |text| {
-                (text.as_str(), TodoState::InProgress)
-            })),
+            todos: Some(todos),
             ..Activity::new(
                 PaneState::Blocked(Some(BlockKind::Permission)),
                 subagents,

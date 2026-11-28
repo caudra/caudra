@@ -121,6 +121,7 @@ pub mod images;
 pub mod interpolation;
 pub mod link;
 pub mod mcp;
+pub mod memory;
 pub mod migration;
 pub mod models;
 mod network;
@@ -145,6 +146,7 @@ pub use connect::{ConnectConfig, ConnectFileConfig};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
 pub use link::{LinkConfig, LinkFileConfig, LinkService};
+pub use memory::{CollectionRule, MemoryConfig, MemoryFileConfig};
 pub use profile_tools::{
     LAZY_REMOVED, ProfileToolDefault, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource,
     TOOL_POLICY_GROUPS, ToolPolicyGroup,
@@ -171,6 +173,8 @@ pub const MAX_SERVER_NAME_LEN: usize = 64;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
 pub const DEFAULT_BACKGROUND_REMINDER_TURNS: u32 = 0;
 pub const DEFAULT_WORK_NUDGE_COMPACTIONS: u32 = 2;
+pub const DEFAULT_TODO_NUDGE_EDITS: u32 = 3;
+pub const DEFAULT_TODO_NUDGE_ROUNDS: u32 = 8;
 pub const DEFAULT_SHELL_WAIT_NUDGE_MINUTES: u32 = 30;
 const SECS_PER_MINUTE: u64 = 60;
 pub const DEFAULT_SHELL_FOREGROUND_LIMIT_SECS: u64 = 600;
@@ -740,6 +744,8 @@ pub enum ConfigError {
     ProjectConnect,
     #[error("invalid project config: [push] is global-only; move it to the global caudra.toml")]
     ProjectPush,
+    #[error("invalid project config: [memory] is global-only; move it to the global caudra.toml")]
+    ProjectMemory,
     #[error(
         "invalid project config: [images] is global-only because the image model decides what image calls cost; move it to the global caudra.toml"
     )]
@@ -778,6 +784,8 @@ pub enum ConfigError {
     CodeIntel(#[from] code_intel::CodeIntelConfigError),
     #[error(transparent)]
     Link(#[from] link::LinkConfigError),
+    #[error(transparent)]
+    Memory(#[from] memory::MemoryConfigError),
     #[error(transparent)]
     Connect(#[from] connect::ConnectConfigError),
     #[error("invalid config: agent.steering.{field}: {message}")]
@@ -931,6 +939,9 @@ pub struct RawConfig {
     pub project_push_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_memory_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_images_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -981,6 +992,9 @@ pub struct RawConfig {
     /// `Some` for any `[push]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub push: Option<PushFileConfig>,
+    /// `Some` for any `[memory]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub memory: Option<MemoryFileConfig>,
     /// `Some` for any `[websearch]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub websearch: Option<WebsearchConfig>,
@@ -1006,6 +1020,7 @@ impl RawConfig {
         self.project_connect_override |=
             overlay.project_connect_override || overlay.connect.is_some();
         self.project_push_override |= overlay.project_push_override || overlay.push.is_some();
+        self.project_memory_override |= overlay.project_memory_override || overlay.memory.is_some();
         self.project_images_override |=
             overlay.project_images_override || overlay.images.take().is_some();
         self.project_browser_override |=
@@ -1077,6 +1092,7 @@ impl RawConfig {
         self.project_link_override |= overlay.project_link_override;
         self.project_connect_override |= overlay.project_connect_override;
         self.project_push_override |= overlay.project_push_override;
+        self.project_memory_override |= overlay.project_memory_override;
         self.project_images_override |= overlay.project_images_override;
         self.project_browser_override |= overlay.project_browser_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
@@ -1106,6 +1122,9 @@ impl RawConfig {
         }
         if let Some(push) = overlay.push.take() {
             self.push.get_or_insert_default().merge(push);
+        }
+        if let Some(memory) = overlay.memory.take() {
+            self.memory.get_or_insert_default().merge(memory);
         }
         if let Some(images) = overlay.images.take() {
             self.images.get_or_insert_default().merge(images);
@@ -1174,6 +1193,9 @@ impl RawConfig {
         if self.project_push_override {
             return Err(ConfigError::ProjectPush);
         }
+        if self.project_memory_override {
+            return Err(ConfigError::ProjectMemory);
+        }
         if self.project_images_override {
             return Err(ConfigError::ProjectImages);
         }
@@ -1210,6 +1232,7 @@ impl RawConfig {
             ui: UiConfig::from_file(self.ui),
             agent: AgentConfig {
                 images: self.images.take().unwrap_or_default(),
+                memory: MemoryConfig::from_file(self.memory.take().unwrap_or_default())?,
                 browser: self.browser.take().unwrap_or_default(),
                 code_intel: CodeIntelConfig::from_file(mem::take(&mut self.code_intel))?,
                 ..AgentConfig::from_file(
@@ -1589,8 +1612,8 @@ pub enum ShellNativeRedirect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheWarmingMode {
-    #[default]
     Off,
+    #[default]
     Running,
     Idle,
 }
@@ -1775,6 +1798,8 @@ pub struct AgentFileConfig {
     pub background_reminder_turns: Option<u32>,
     pub todo_reminder: Option<bool>,
     pub work_nudge_compactions: Option<u32>,
+    pub todo_nudge_edits: Option<u32>,
+    pub todo_nudge_rounds: Option<u32>,
     pub shell_wait_nudge_minutes: Option<u32>,
     pub task_model_choice: Option<bool>,
     pub deferred_questions: Option<bool>,
@@ -1824,6 +1849,8 @@ impl AgentFileConfig {
             background_reminder_turns,
             todo_reminder,
             work_nudge_compactions,
+            todo_nudge_edits,
+            todo_nudge_rounds,
             shell_wait_nudge_minutes,
             task_model_choice,
             deferred_questions,
@@ -3147,6 +3174,18 @@ pub struct AgentConfig {
     pub work_nudge_compactions: u32,
 
     #[config(
+        default = DEFAULT_TODO_NUDGE_EDITS,
+        desc = "Successful file edits or build-mode task delegations, across at least two files, since the latest request before Caudra reminds the main agent to start a todo list. Caudra sends it once per request, and never after the agent called `todo_write` for that request or while the list has open items. 0 disables this trigger"
+    )]
+    pub todo_nudge_edits: u32,
+
+    #[config(
+        default = DEFAULT_TODO_NUDGE_ROUNDS,
+        desc = "Tool-call responses since the latest request before Caudra reminds the main agent to start a todo list, whatever the tools did. Parallel calls and a `batch` count as one. Shares the once-per-request limit of `todo_nudge_edits`. 0 disables this trigger"
+    )]
+    pub todo_nudge_rounds: u32,
+
+    #[config(
         default = DEFAULT_SHELL_WAIT_NUDGE_MINUTES,
         desc = "Minutes a background shell may run before Caudra asks the agent waiting on it whether to keep waiting or to check whether the command hangs. Repeated at every further interval while it runs. Foreground shells are never nudged. 0 disables"
     )]
@@ -3250,10 +3289,15 @@ pub struct AgentConfig {
     #[config(skip, default = "CodeIntelConfig::default()")]
     pub code_intel: CodeIntelConfig,
 
+    /// `[memory]`, which the memory tool, the view and recall read through
+    /// the agent config.
+    #[config(skip, default = "MemoryConfig::default()")]
+    pub memory: MemoryConfig,
+
     #[config(
-        default = CacheWarmingMode::Off,
+        default = CacheWarmingMode::Running,
         ty = "string",
-        default_doc = "off",
+        default_doc = "running",
         desc = "Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read. Global config only",
         choices = ["off", "running", "idle"],
     )]
@@ -3299,6 +3343,17 @@ pub struct AgentConfig {
     /// not be steered by a recall of them.
     #[config(skip, default = false)]
     pub no_memory_recall: bool,
+
+    /// Set on the learner's own runs, whose read-only tasks are told they run
+    /// in the background rather than in plan mode.
+    #[config(skip, default = false)]
+    pub background_run: bool,
+
+    /// Set on runs that write a project's `AGENTS.md`, which must never read
+    /// a global note: the memory tool refuses the global scope and recall
+    /// pools only the project's notes.
+    #[config(skip, default = false)]
+    pub no_global_memory: bool,
 
     #[config(skip, default = false)]
     pub no_rtk: bool,
@@ -3381,6 +3436,8 @@ impl AgentConfig {
             work_nudge_compactions: file
                 .work_nudge_compactions
                 .unwrap_or(DEFAULT_WORK_NUDGE_COMPACTIONS),
+            todo_nudge_edits: file.todo_nudge_edits.unwrap_or(DEFAULT_TODO_NUDGE_EDITS),
+            todo_nudge_rounds: file.todo_nudge_rounds.unwrap_or(DEFAULT_TODO_NUDGE_ROUNDS),
             shell_wait_nudge_minutes: file
                 .shell_wait_nudge_minutes
                 .unwrap_or(DEFAULT_SHELL_WAIT_NUDGE_MINUTES),
@@ -3399,6 +3456,7 @@ impl AgentConfig {
             images: ImagesConfig::default(),
             browser: BrowserConfig::default(),
             code_intel: CodeIntelConfig::default(),
+            memory: MemoryConfig::default(),
             cache_warming: file.cache_warming.unwrap_or_default(),
             resume_interrupted: file.resume_interrupted.unwrap_or_default(),
             resume_max_age_hours: file
@@ -3410,6 +3468,8 @@ impl AgentConfig {
                 .unwrap_or_else(|| LearningTarget::ALL.to_vec()),
             history_project_only: false,
             no_memory_recall: false,
+            background_run: false,
+            no_global_memory: false,
             max_turns: None,
             allowed_tools: Vec::new(),
             disabled_tools,
@@ -5157,6 +5217,8 @@ mod tests {
     const TASK_MODEL_CHOICE_FIELD: &str = "task_model_choice";
     const DEFERRED_QUESTIONS_FIELD: &str = "deferred_questions";
     const WORK_NUDGE_FIELD: &str = "work_nudge_compactions";
+    const TODO_NUDGE_EDITS_FIELD: &str = "todo_nudge_edits";
+    const TODO_NUDGE_ROUNDS_FIELD: &str = "todo_nudge_rounds";
     const SHELL_WAIT_NUDGE_FIELD: &str = "shell_wait_nudge_minutes";
     const BOOLEAN_EXPECTED_ERROR: &str = "expected a boolean";
     const SHELL_LIMIT_FIELD: &str = "shell_foreground_limit_secs";
@@ -5611,6 +5673,19 @@ mod tests {
         assert!(matches!(error, ConfigError::ProjectPush), "{error}");
     }
 
+    #[test_case(""; "empty_table")]
+    #[test_case("global_dir = '/srv/notes'"; "global_dir")]
+    #[test_case("[[memory.collections]]\nname = 'work'\nprojects = ['**']"; "collections")]
+    fn project_layers_cannot_hold_memory(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("[memory]\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [memory] refused");
+        assert!(matches!(error, ConfigError::ProjectMemory), "{error}");
+    }
+
     #[test]
     fn global_layers_merge_connect_key_by_key() {
         let mut raw: RawConfig = toml::from_str("[connect]\nenabled = true").unwrap();
@@ -5818,7 +5893,8 @@ mod tests {
         }
     }
 
-    #[test_case("", CacheWarmingMode::Off; "default_off")]
+    #[test_case("", CacheWarmingMode::Running; "default_running")]
+    #[test_case("cache_warming = 'off'", CacheWarmingMode::Off; "off")]
     #[test_case("cache_warming = 'running'", CacheWarmingMode::Running; "running")]
     #[test_case("cache_warming = 'idle'", CacheWarmingMode::Idle; "idle")]
     fn global_layers_set_cache_warming(option: &str, expected: CacheWarmingMode) {
@@ -6976,6 +7052,70 @@ mod tests {
             field.default.format_default(),
             AgentConfig::default().work_nudge_compactions.to_string()
         );
+    }
+
+    #[test_case("", DEFAULT_TODO_NUDGE_EDITS, DEFAULT_TODO_NUDGE_ROUNDS ; "enabled_by_default")]
+    #[test_case("todo_nudge_edits = 0\ntodo_nudge_rounds = 0", 0, 0 ; "disabled")]
+    #[test_case("todo_nudge_edits = 5\ntodo_nudge_rounds = 12", 5, 12 ; "custom")]
+    fn todo_nudge_config(source: &str, edits: u32, rounds: u32) {
+        let raw: RawConfig = toml::from_str(&format!("[agent]\n{source}")).unwrap();
+        let config = raw.into_config(false).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            (
+                config.agent.todo_nudge_edits,
+                config.agent.todo_nudge_rounds
+            ),
+            (edits, rounds)
+        );
+        let json = serde_json::to_value(&config.agent).unwrap();
+        assert_eq!(json[TODO_NUDGE_EDITS_FIELD], edits);
+        assert_eq!(json[TODO_NUDGE_ROUNDS_FIELD], rounds);
+    }
+
+    #[test_case(Some(0), None, 0 ; "omitted_overlay_keeps_disabled")]
+    #[test_case(Some(0), Some(3), 3 ; "overlay_reenables")]
+    #[test_case(None, Some(0), 0 ; "overlay_disables")]
+    fn todo_nudge_config_merge(base: Option<u32>, overlay: Option<u32>, expected: u32) {
+        let layer = |count| RawConfig {
+            agent: AgentFileConfig {
+                todo_nudge_edits: count,
+                todo_nudge_rounds: count,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw = layer(base);
+        raw.merge(layer(overlay));
+        let agent = raw.into_config(false).unwrap().agent;
+        assert_eq!(
+            (agent.todo_nudge_edits, agent.todo_nudge_rounds),
+            (expected, expected)
+        );
+    }
+
+    #[test_case(TODO_NUDGE_EDITS_FIELD, "-1" ; "negative_edits")]
+    #[test_case(TODO_NUDGE_ROUNDS_FIELD, "\"off\"" ; "string_rounds")]
+    fn todo_nudge_config_rejects_non_count(field: &str, value: &str) {
+        let source = format!("[agent]\n{field} = {value}");
+        let error = toml::from_str::<RawConfig>(&source).unwrap_err();
+        assert!(
+            error.to_string().contains(UNSIGNED_REMINDER_ERROR),
+            "{error}"
+        );
+    }
+
+    #[test_case(TODO_NUDGE_EDITS_FIELD, DEFAULT_TODO_NUDGE_EDITS ; "edits")]
+    #[test_case(TODO_NUDGE_ROUNDS_FIELD, DEFAULT_TODO_NUDGE_ROUNDS ; "rounds")]
+    fn todo_nudge_metadata_matches_runtime_default(name: &str, runtime: u32) {
+        let field = AgentConfig::FIELDS
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap();
+        assert_eq!(field.ty, "u32");
+        assert_eq!(field.default.format_default(), runtime.to_string());
+        let json = serde_json::to_value(AgentConfig::default()).unwrap();
+        assert_eq!(json[name], runtime);
     }
 
     const WRONG_TOUCH: &str = "touch mode consulted the terminal when it was told not to";

@@ -1,5 +1,6 @@
 use bytes::{Bytes, BytesMut};
 use caudra_storage::private_file::PrivateFileError;
+use caudra_terminal_host::status::PaneMode;
 use futures::{
     Future, FutureExt, Sink, SinkExt, Stream, StreamExt,
     channel::oneshot,
@@ -1052,6 +1053,7 @@ fn activity(todos: Option<TodoSummary>) -> StatusActivity {
             },
         ],
         todos,
+        mode: Some(PaneMode::Plan),
     }
 }
 
@@ -1116,10 +1118,12 @@ fn a_status_from_a_node_that_lists_no_shells_reads_with_only_their_count() {
         shells: 2,
         running_shells: Vec::new(),
         todos: None,
+        mode: None,
     }));
     let mut wire = serde_json::to_value(&message).unwrap();
     wire["v"] = WIRE_VERSION.into();
     assert!(wire["activity"].get("running_shells").is_none());
+    assert!(wire["activity"].get("mode").is_none());
 
     let decoded = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
 
@@ -2207,6 +2211,7 @@ fn memory_link_runs_without_a_tokio_runtime() {
 
 #[test_case(ChannelKind::Acp; "acp")]
 #[test_case(ChannelKind::Mail; "mail")]
+#[test_case(ChannelKind::Memory; "memory")]
 #[test_case(ChannelKind::Agent; "agent")]
 #[tokio::test]
 async fn stream_limit_keeps_control_available_and_revocation_wakes_readers(kind: ChannelKind) {

@@ -70,12 +70,15 @@ use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
 use crate::placeholder::pages;
 use crate::push::{self, Live, PushOff, WebPush};
 use crate::remote_media;
+use crate::restart::{self, RESTART_PATH, Restarts};
 use crate::route::Route;
 use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
-use crate::workbench::sheets::{SHEET_DROPPED_HEADER, SHEET_HASH_HEADER};
+use crate::workbench::sheets::{
+    SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER,
+};
 use crate::workbench::{BINARY_HEADER, HASH_HEADER, STREAM_TICKET_PATH};
-use crate::{Ingress, Peer, console};
+use crate::{Ingress, Peer, StopCause, console};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
 pub(crate) const SHUTDOWN_PATH: &str = "/api/shutdown";
@@ -118,7 +121,7 @@ pub(crate) const FRAME_SANDBOX: &str =
 pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
 /// The headers a node's reply keeps on the hub's origin: none of them
 /// redirects the browser, stores anything on the origin or clears it.
-const NODE_REPLY_HEADERS: [HeaderName; 21] = [
+const NODE_REPLY_HEADERS: [HeaderName; 23] = [
     ACCEPT_RANGES,
     ALLOW,
     CACHE_CONTROL,
@@ -140,6 +143,8 @@ const NODE_REPLY_HEADERS: [HeaderName; 21] = [
     HASH_HEADER,
     SHEET_HASH_HEADER,
     SHEET_DROPPED_HEADER,
+    SHEET_SAVE_REFUSED_HEADER,
+    SHEET_READ_ONLY_HEADER,
 ];
 /// What a node's reply keeps beside [`NODE_REPLY_HEADERS`] when it opens a
 /// socket.
@@ -224,6 +229,8 @@ pub(crate) struct AppState {
     pub docs: DocsLibrary,
     pub integrations: Arc<Hub>,
     pub stop: CancellationToken,
+    pub cause: StopCause,
+    pub restarts: Option<Restarts>,
     pub sockets: Arc<Sockets>,
     pub nodes: Nodes,
     pub events: EventHub,
@@ -249,6 +256,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn(require_cli));
     let api = Router::new()
         .route(INFO_PATH, get(info))
+        .route(RESTART_PATH, post(restart::restart))
         .route(TICKET_PATH, post(acp_socket::ticket))
         .route(EVENTS_PATH, get(events::stream))
         .route(

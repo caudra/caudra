@@ -2,22 +2,30 @@
 //! replay read, kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Sheet` carries one [`SheetOutput`]. Its JSON is
-//! `{ action, path, media: { sha256, bytes }, before_media?, sheets, changed, refused?, more?, copied_from?, preview?, text }`:
+//! `{ action, path, media: { sha256, bytes }, before_media?, step?, follows?, sheets, changed, more?, refused?, more_refused?, copied_from?, preview?, text, tells? }`:
 //! `media.sha256` is the workbook version the call left, and the media store holds those bytes.
-//! `before_media` is the version an edit started from, also in the media store. Each of
-//! `changed` and `refused` is a list of [`SheetCell`]:
-//! `{ sheet, cell, kind, input, value, error?, before? }`. A changed cell's `before` is a
-//! [`CellBefore`], `{ input, shown }`, absent when the cell was empty. `preview` is a
+//! `before_media` is the version an edit started from, also in the media store. `step` counts
+//! the calls of the same `code` run that left a version before this one did. `follows`, the step
+//! of such an earlier call, is present only when the call compared the file with the version
+//! that call left rather than with the one last seen. Each of
+//! `changed` and `refused` is a list of at most [`MAX_LISTED_CELLS`] [`SheetCell`]s, and `more`
+//! and `more_refused` count the rest: `{ sheet, cell, kind, input, value, error?, before? }`,
+//! each text cut to [`MAX_CELL_CHARS`]. Every sheet name here, in `sheets` too, is cut as
+//! [`shown_sheet`] cuts it. A changed cell's `before` is a [`CellBefore`],
+//! `{ input, shown }`, absent when the cell was empty. `preview` is a
 //! [`SheetPreview`], `{ sheet, range, rows }`: the top-left block of the sheet the call named,
 //! or of the first sheet, as its cells show, which a card draws without loading the workbook. A
-//! sheet with no cells has none.
+//! sheet with no cells has none. `tells`, present only when true, says `text` tells what the
+//! other side changed.
 
+#[cfg(test)]
+use caudra_storage::media::MediaHash;
 use caudra_storage::media::StoredMedia;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Book;
-use super::address::{Rect, cell_a1};
+use super::address::{Rect, cell_a1, shown_sheet};
 use super::diff::{CellChange, CellState, ChangeKind, Computed};
 
 /// The most changed cells one output lists; `more` counts the rest.
@@ -27,6 +35,9 @@ pub const PREVIEW_ROWS: i32 = 20;
 pub const PREVIEW_COLUMNS: i32 = 8;
 /// The most characters of one cell a [`SheetPreview`] keeps.
 pub const PREVIEW_CELL_CHARS: usize = 120;
+/// The most characters of each text a [`SheetCell`] keeps: what is typed into the cell, the text
+/// it computes to, and what it held before.
+pub const MAX_CELL_CHARS: usize = 200;
 const ELLIPSIS: char = '…';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,8 +115,8 @@ impl SheetCell {
     pub fn of(sheet: &str, change: &CellChange) -> Self {
         Self {
             before: change.before.as_ref().map(|state| CellBefore {
-                input: state.input.clone(),
-                shown: state.shown.clone(),
+                input: marked(&state.input),
+                shown: marked(&state.shown),
             }),
             ..Self::at(
                 sheet,
@@ -127,12 +138,13 @@ impl SheetCell {
         let (input, value, error) = match state {
             None => (String::new(), Value::Null, None),
             Some(state) => match &state.value {
-                Computed::Error(code) => (state.input.clone(), Value::Null, Some(code.clone())),
-                value => (state.input.clone(), value.json(), None),
+                Computed::Error(code) => (marked(&state.input), Value::Null, Some(code.clone())),
+                Computed::Text(text) => (marked(&state.input), Value::String(marked(text)), None),
+                value => (marked(&state.input), value.json(), None),
             },
         };
         Self {
-            sheet: sheet.to_owned(),
+            sheet: shown_sheet(sheet).into_owned(),
             cell: cell_a1(row, column),
             kind,
             input,
@@ -154,6 +166,14 @@ pub struct SheetOutput {
     /// first edit of a copy, and none for `create` or a call that only reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_media: Option<StoredMedia>,
+    /// The call's place in the order the calls of its `code` run left their versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
+    /// The step of the earlier call of the same `code` run whose version the call compared the
+    /// file with, rather than the version last seen: `media` counts as seen only if that call
+    /// counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<u64>,
     pub sheets: Vec<String>,
     /// Cells whose content, value or formatting the call changed, at most [`MAX_LISTED_CELLS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -162,9 +182,12 @@ pub struct SheetOutput {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub more: usize,
     /// Cells the call left alone because the other side changed them since the version it
-    /// started from, with what they hold now.
+    /// started from, with what they hold now, at most [`MAX_LISTED_CELLS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<SheetCell>,
+    /// Refused cells beyond those listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_refused: usize,
     /// The file the call was asked to change, when it wrote a copy because a save would drop
     /// features the file has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +196,11 @@ pub struct SheetOutput {
     pub preview: Option<SheetPreview>,
     /// What the model read.
     pub text: String,
+    /// Whether `text` tells what the other side changed since the version last seen, or cells the
+    /// call left as the other side changed them, which the model must read before the version
+    /// counts as seen.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tells: bool,
 }
 
 /// The top-left block of one sheet's cells as the sheet shows them, at most [`PREVIEW_ROWS`] by
@@ -203,7 +231,7 @@ impl SheetPreview {
             })
             .collect();
         Some(Self {
-            sheet: book.sheet_name(sheet),
+            sheet: shown_sheet(&book.sheet_name(sheet)).into_owned(),
             range: block.a1(),
             rows,
         })
@@ -221,8 +249,72 @@ fn cut(text: String) -> String {
     }
 }
 
+/// `text` cut to [`MAX_CELL_CHARS`], ending in a mark that says how long it was, so a cut text
+/// never reads as the cell's own.
+fn marked(text: &str) -> String {
+    match text.char_indices().nth(MAX_CELL_CHARS) {
+        None => text.to_owned(),
+        Some((end, _)) => format!(
+            "{}{ELLIPSIS} [cut from {} characters]",
+            &text[..end],
+            text.chars().count()
+        ),
+    }
+}
+
 fn is_zero(count: &usize) -> bool {
     *count == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[cfg(test)]
+impl SheetOutput {
+    /// What a `sheet.write` that left the workbook at `path` holding `contents` answered, telling
+    /// `told` of the other side's changes.
+    pub fn left(path: &str, contents: &[u8], told: Option<&str>) -> Self {
+        Self {
+            action: SheetAction::Write,
+            path: path.to_owned(),
+            media: StoredMedia {
+                sha256: MediaHash::of(contents),
+                bytes: contents.len() as u64,
+                width: None,
+                height: None,
+            },
+            before_media: None,
+            step: None,
+            follows: None,
+            sheets: Vec::new(),
+            changed: Vec::new(),
+            more: 0,
+            refused: Vec::new(),
+            more_refused: 0,
+            copied_from: None,
+            preview: None,
+            text: told.unwrap_or_default().to_owned(),
+            tells: told.is_some(),
+        }
+    }
+
+    /// The same answer from a call that took `step` of its run.
+    pub fn at(self, step: u64) -> Self {
+        Self {
+            step: Some(step),
+            ..self
+        }
+    }
+
+    /// The same answer from a call that compared the file with the version the call of its run
+    /// that took `step` left.
+    pub fn following(self, step: u64) -> Self {
+        Self {
+            follows: Some(step),
+            ..self
+        }
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +342,8 @@ mod tests {
             "path": "/project/budget.xlsx",
             "media": {"sha256": HASH, "bytes": 5},
             "before_media": {"sha256": BEFORE_HASH, "bytes": 5},
+            "step": 2,
+            "follows": 1,
             "sheets": ["Q1"],
             "changed": [
                 {"sheet": "Q1", "cell": "C2", "kind": "content", "input": "=1/0", "value": null, "error": "#DIV/0!", "before": {"input": "=B2*1.2", "shown": "1,440.00"}},

@@ -15,6 +15,8 @@ use crate::bounded_process::{self, Finished, ProcessError, ProcessGroups};
 const GIT: &str = "git";
 const TERMINAL_PROMPT_VAR: &str = "GIT_TERMINAL_PROMPT";
 const PROMPT_DISABLED: &str = "0";
+const NO_LAZY_FETCH_VAR: &str = "GIT_NO_LAZY_FETCH";
+const LAZY_FETCH_DISABLED: &str = "1";
 /// Git's messages untranslated, so the refusals below read the same in every
 /// locale, while every other category stays as the user has it.
 const MESSAGES_VAR: &str = "LC_MESSAGES";
@@ -113,6 +115,21 @@ const STATUS_ARGS: [&str; 5] = [
     "--ignore-submodules=none",
 ];
 const NUL_SEPARATED: &str = "-z";
+const GREP: &str = "grep";
+/// Whole fixed words in tracked text files, each hit as path, line number
+/// and text separated by NUL, whatever the repository's config shows.
+const GREP_WORDS_ARGS: [&str; 9] = [
+    GREP,
+    "--no-color",
+    "--no-column",
+    "--full-name",
+    "-I",
+    "-n",
+    NUL_SEPARATED,
+    "-w",
+    "-F",
+];
+const GREP_PATTERN: &str = "-e";
 /// Each branch `for-each-ref` lists and the ref it tracks, separated by NUL.
 /// A pattern names every branch below it too.
 const UPSTREAM_FORMAT: &str = "--format=%(refname)%00%(upstream)";
@@ -248,17 +265,32 @@ pub struct Git<'a> {
     dir: &'a Path,
     /// Runs each command in a process group of its own, tracked there.
     apart: Option<&'a ProcessGroups>,
+    /// Never fetches an object a partial clone lacks from its promisor remote.
+    offline: bool,
 }
 
 impl<'a> Git<'a> {
     pub fn new(dir: &'a Path) -> Self {
-        Self { dir, apart: None }
+        Self::apart(dir, None)
     }
 
     /// Git in `dir`, each command run as [`bounded_process::run_apart`]
     /// runs it, tracked in `groups`.
     pub fn apart(dir: &'a Path, groups: Option<&'a ProcessGroups>) -> Self {
-        Self { dir, apart: groups }
+        Self {
+            dir,
+            apart: groups,
+            offline: false,
+        }
+    }
+
+    /// Git in `dir` that reads only what the repository holds locally: an
+    /// object a partial clone lacks reads as missing instead of being fetched.
+    pub fn offline(dir: &'a Path) -> Self {
+        Self {
+            offline: true,
+            ..Self::new(dir)
+        }
     }
 
     /// Git in `dir`, run as this one is.
@@ -266,7 +298,11 @@ impl<'a> Git<'a> {
     where
         'a: 'b,
     {
-        Git::apart(dir, self.apart)
+        Git {
+            dir,
+            apart: self.apart,
+            offline: self.offline,
+        }
     }
 
     /// Whether the checkout has changes another checkout would not see:
@@ -333,6 +369,22 @@ impl<'a> Git<'a> {
             QUERY_TIMEOUT,
         )
         .map_err(invalid_branch)
+    }
+
+    /// Each line of a tracked text file that holds one of `words` as a whole
+    /// word, as its path, a NUL, its line number, a NUL and its text, in path
+    /// order. Empty when no file holds any.
+    pub fn grep_words(&self, words: &[&str]) -> Result<String, GitError> {
+        let mut args = GREP_WORDS_ARGS.to_vec();
+        for word in words {
+            args.extend([GREP_PATTERN, word]);
+        }
+        let finished = self.run(GREP, &args, QUERY_TIMEOUT)?;
+        match finished.status.code() {
+            Some(0) => Ok(String::from_utf8_lossy(&finished.stdout).into_owned()),
+            Some(MISSING_EXIT_CODE) => Ok(String::new()),
+            _ => Err(failure(GREP, &finished)),
+        }
     }
 
     pub fn has_branch(&self, name: &str) -> Result<bool, GitError> {
@@ -546,6 +598,9 @@ impl<'a> Git<'a> {
             .arg(self.dir)
             .args(args)
             .env(TERMINAL_PROMPT_VAR, PROMPT_DISABLED);
+        if self.offline {
+            git.env(NO_LAZY_FETCH_VAR, LAZY_FETCH_DISABLED);
+        }
         untranslated(&mut git);
         match self.apart {
             Some(groups) => bounded_process::run_apart(git, timeout, groups),

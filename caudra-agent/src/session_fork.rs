@@ -7,13 +7,15 @@ use caudra_providers::{
     DocumentSource, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, UserOrigin,
     active_history_items, resolve_history_head,
 };
+use caudra_storage::background::TaskRecord;
 use caudra_storage::id::OutputId;
 use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::plans::{PlanFile, create_plan_file};
 use caudra_storage::sessions::{
-    FORK_NUMBER_CLOSE, FORK_NUMBER_OPEN, PermissionMode, SessionError, SessionMeta, StoredImage,
-    StoredMode, StoredPlanTarget, StoredSubagent, StoredSubagentTaskSpec, split_fork_title,
+    FORK_NUMBER_CLOSE, FORK_NUMBER_OPEN, PermissionMode, SessionDatabase, SessionError,
+    SessionMeta, StoredImage, StoredMode, StoredPlanTarget, StoredSubagent, StoredSubagentTaskSpec,
+    split_fork_title,
 };
 use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -22,6 +24,7 @@ use caudra_workspace::{LocalDocumentRef, WorkspaceSession};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::background::forked_record;
 use crate::session::anchor::{AnchorError, HistoryAnchor};
 use crate::session::changes::{RevertTarget, resolve_anchor_target};
 use crate::session::control::{ForkDraft, ForkPlace};
@@ -60,6 +63,8 @@ pub enum SessionForkError {
     },
     #[error("number the fork: {0}")]
     Number(Box<SessionError>),
+    #[error("read the task runs to fork: {0}")]
+    Tasks(Box<SessionError>),
 }
 
 impl From<HistoryProjectionError> for SessionForkError {
@@ -434,8 +439,25 @@ fn fork_history(
         &history,
         subagent_histories,
         turn_totals,
+        &tasks.ids,
     )?;
     Ok(history)
+}
+
+/// `source`'s records of the runs of `task_ids` that a call in `call_ids`
+/// started, each as a fork that keeps those calls holds it.
+pub fn forked_task_runs(
+    storage: &StateDir,
+    source: SessionId,
+    task_ids: &HashSet<String>,
+    call_ids: &HashSet<String>,
+) -> Result<Vec<TaskRecord>, SessionError> {
+    if task_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let records = SessionDatabase::open_state(storage)?
+        .background_tasks_of_calls(source, task_ids, call_ids)?;
+    Ok(records.into_iter().map(forked_record).collect())
 }
 
 /// The group of each prompt `items` hold, in order, which a copy that
@@ -514,6 +536,7 @@ fn save_fork(
     history: &[HistoryItem],
     subagent_histories: HashMap<String, Vec<HistoryItem>>,
     turn_totals: HashMap<MessageId, TurnTotals>,
+    task_ids: &HashSet<String>,
 ) -> Result<(), SessionForkError> {
     let mut fork = target.workspace_binding.map_or_else(
         || StoredSession::new(&source.model, target.cwd),
@@ -560,6 +583,11 @@ fn save_fork(
     for history in subagent_histories.values() {
         stored_tool_ids.extend(all_tool_call_ids(history));
     }
+    fork.copy_background_tasks_from(
+        source.id,
+        forked_task_runs(storage, source.id, task_ids, &stored_tool_ids)
+            .map_err(|error| SessionForkError::Tasks(Box::new(error)))?,
+    );
     let copied_task_ids: HashSet<String> = subagent_histories.keys().cloned().collect();
     let versions = active_task_history_versions_with_outputs(history, |call_id| {
         source.tool_outputs().get(call_id).map(Arc::as_ref)
@@ -877,11 +905,14 @@ fn collect_task_metadata(content: &str, ids: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use caudra_providers::{ContentBlock, ImageMediaType, Message, Role, TaskEventOrigin};
-    use caudra_storage::background::TaskRecord;
+    use caudra_storage::background::{
+        BackgroundLookup, JobOwner, StoredTranscript, TaskRecord, TranscriptWrite,
+    };
     use caudra_storage::id::SandboxId;
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::sessions::{
-        StoredMode, StoredPlanTarget, StoredSubagent, StoredSubagentOutcome,
+        RuntimeRetry, SessionDatabase, StoredMode, StoredPlanTarget, StoredSubagent,
+        StoredSubagentOutcome,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::tool_outputs::{ToolOutputError, ToolOutputRef, ToolOutputStore};
@@ -904,6 +935,7 @@ mod tests {
     const TURN_TOKENS: u64 = 12;
     const TURN_COST_USD: f64 = 0.75;
     const TURN_DURATION_MS: u64 = 900;
+    const SUBAGENT_RUN: &str = "subagent-run";
     const TURN_PROVIDER: &str = "provider";
     const SOURCE_PLAN: &str = "/source/plan.md";
     const FORK_LEVEL: &str = "high";
@@ -912,6 +944,11 @@ mod tests {
     const TASK_INVOCATION: &str = "task-runtime-invocation";
     const TASK_EVENT: &str = "task-result-event";
     const TASK_SUCCEEDED: &str = "succeeded";
+    const TASK_RUNNING: &str = "running";
+    const TASK_INTERRUPTED: &str = "interrupted";
+    const LATER_TASK_CALL: &str = "task-later-call";
+    const LATER_INVOCATION: &str = "task-later-invocation";
+    const TASK_TRANSCRIPT: &str = r#"[{"role":"user","content":"look around"}]"#;
     const LARGE_TASK_RESULT_BYTES: usize = 64 * 1024;
     const COMPLETE_ARTIFACT: &str = "complete artifact";
     const NESTED_ARTIFACT: &str = "nested artifact";
@@ -1382,6 +1419,7 @@ mod tests {
             &history,
             HashMap::from([(PHRASE_TASK.into(), compacted)]),
             HashMap::new(),
+            &HashSet::new(),
         )
         .unwrap();
 
@@ -1435,6 +1473,7 @@ mod tests {
             &forked,
             HashMap::new(),
             HashMap::new(),
+            &HashSet::new(),
         )
         .unwrap();
 
@@ -1471,6 +1510,7 @@ mod tests {
             &history,
             HashMap::new(),
             HashMap::new(),
+            &HashSet::new(),
         );
 
         assert!(matches!(result, Err(SessionForkError::Save { .. })));
@@ -1523,6 +1563,7 @@ mod tests {
             &history,
             HashMap::from([(PHRASE_TASK.into(), selected.clone())]),
             HashMap::new(),
+            &HashSet::new(),
         )
         .unwrap();
 
@@ -1583,6 +1624,7 @@ mod tests {
             &history,
             HashMap::from([("task-1".into(), subagent.clone())]),
             HashMap::new(),
+            &HashSet::new(),
         )
         .unwrap();
 
@@ -1777,7 +1819,8 @@ mod tests {
     }
 
     /// A fork keeps the totals of the turns it copies, under the prompts it
-    /// copies them as, and none of the turn it leaves behind.
+    /// copies them as, and none of the turn it leaves behind or of any
+    /// subagent run, whose tasks stay with the source.
     #[test_case(false; "rebased")]
     #[test_case(true; "keeping_item_ids")]
     fn a_fork_keeps_the_totals_of_the_turns_it_copies(keeps_item_ids: bool) {
@@ -1796,6 +1839,7 @@ mod tests {
         };
         source.set_turn_totals(copied, turn_spend(Some(TURN_COST_USD)));
         source.set_turn_totals(later, turn_spend(None));
+        source.add_subagent_turn_request(SUBAGENT_RUN, MessageId::generate(), turn_spend(None));
         let target_id = SessionRef::generate();
 
         fork_stored_session_at(
@@ -1820,6 +1864,7 @@ mod tests {
             fork.turn_totals(),
             &HashMap::from([(prompt, turn_spend(Some(TURN_COST_USD)))])
         );
+        assert!(fork.subagent_turn_totals().is_empty());
         assert_eq!(prompt == copied, keeps_item_ids);
     }
 
@@ -1832,5 +1877,125 @@ mod tests {
         let result = fork_stored_session(&storage(&temp), &source, target(&same));
 
         assert!(matches!(result, Err(SessionForkError::SameSession(_))));
+    }
+
+    /// A fork answers for the task runs its history keeps, under the call ids
+    /// that history holds, and for none past the point it was forked at. One
+    /// still running goes on in its source only.
+    #[test_case(false, TASK_SUCCEEDED; "rebased")]
+    #[test_case(true, TASK_SUCCEEDED; "keeping_item_ids")]
+    #[test_case(false, TASK_RUNNING; "running_at_fork_time")]
+    fn a_fork_keeps_the_records_and_transcripts_of_the_task_runs_it_keeps(
+        keeps_item_ids: bool,
+        state: &str,
+    ) {
+        let temp = TempDir::new().unwrap();
+        let storage = storage(&temp);
+        let mut source = StoredSession::new(MODEL_SPEC, CWD);
+        source.replace_messages(
+            History::new(vec![
+                Message::user(FORK_HISTORY.into()),
+                call(TASK_CALL, TASK_TOOL_NAME),
+                Message::user(LATER_PROMPT.into()),
+                call(LATER_TASK_CALL, TASK_TOOL_NAME),
+            ])
+            .into_items(),
+        );
+        source.set_subagents(vec![subagent(
+            PHRASE_TASK,
+            Some(TASK_CALL),
+            Some(TASK_CALL),
+        )]);
+        stream(&mut source, PHRASE_TASK, &[], true);
+        source.save(&storage).unwrap();
+        let kept = TaskRecord {
+            state: state.into(),
+            ..task_record()
+        };
+        let later = TaskRecord {
+            invocation_id: LATER_INVOCATION.into(),
+            sequence: kept.sequence + 1,
+            request: serde_json::json!({"call_id": LATER_TASK_CALL}),
+            ..task_record()
+        };
+        let database = SessionDatabase::open(&storage).unwrap();
+        let retry = RuntimeRetry::new(None, &|| false);
+        for record in [&kept, &later] {
+            let transcript = StoredTranscript::new(TASK_TRANSCRIPT).unwrap();
+            database
+                .save_background_task_runtime(
+                    source.id,
+                    record,
+                    &TranscriptWrite::Save(transcript),
+                    &retry,
+                )
+                .unwrap();
+        }
+        let [_, later_prompt] = prompt_groups(source.messages())[..] else {
+            panic!("the source holds two prompts");
+        };
+        let target_id = SessionRef::generate();
+
+        fork_stored_session_at(
+            &storage,
+            &source,
+            ForkTarget {
+                start: ForkStart {
+                    keeps_item_ids,
+                    ..ForkStart::default()
+                },
+                ..target(&target_id)
+            },
+            &HistoryAnchor::Prompt {
+                message: later_prompt,
+            },
+        )
+        .unwrap();
+
+        let fork = crate::open_stored_session(target_id.id(), &storage).unwrap();
+        let task = BackgroundLookup::Task {
+            task_id: PHRASE_TASK,
+            version: None,
+        };
+        let copied = database
+            .background_lookup(target_id.id(), &task)
+            .unwrap()
+            .expect("the fork keeps the task run its history reaches");
+        let fork_calls = all_tool_call_ids(fork.messages());
+        assert_eq!(copied.invocation_id, TASK_INVOCATION);
+        assert_eq!(copied.owner, JobOwner::Main);
+        assert!(fork_calls.contains(&copied.root_call_id));
+        assert!(fork_calls.contains(copied.request["call_id"].as_str().unwrap()));
+        assert_eq!(
+            database
+                .background_transcript(target_id.id(), TASK_INVOCATION)
+                .unwrap()
+                .as_deref(),
+            Some(TASK_TRANSCRIPT)
+        );
+        assert!(
+            database
+                .background_lookup(
+                    target_id.id(),
+                    &BackgroundLookup::Invocation(LATER_INVOCATION)
+                )
+                .unwrap()
+                .is_none()
+        );
+        let source_record = database
+            .background_lookup(source.id, &BackgroundLookup::Invocation(TASK_INVOCATION))
+            .unwrap()
+            .unwrap();
+        assert_eq!(source_record.state, state);
+        if state == TASK_RUNNING {
+            assert_eq!(copied.state, TASK_INTERRUPTED);
+            assert_eq!(
+                copied.outcome.unwrap()["error"],
+                crate::background::FORK_LEFT_RUNNING
+            );
+        } else {
+            assert_eq!(copied.state, state);
+            assert_eq!(copied.outcome, kept.outcome);
+        }
     }
 }

@@ -2,7 +2,7 @@
   "output": {
     "Sheet": {
       "action": "set",
-      "path": "/project/budget.xlsx",
+      "path": "/project/budget.edited.xlsx",
       "media": {
         "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
         "bytes": 5
@@ -11,6 +11,8 @@
         "sha256": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
         "bytes": 5
       },
+      "step": 2,
+      "follows": 1,
       "sheets": [
         "Q1"
       ],
@@ -25,8 +27,17 @@
             "input": "=B2*1.1",
             "shown": "1320"
           }
+        },
+        {
+          "sheet": "Q1",
+          "cell": "C3",
+          "kind": "content",
+          "input": "=B3/B4",
+          "value": null,
+          "error": "#DIV/0!"
         }
       ],
+      "more": 3,
       "refused": [
         {
           "sheet": "Q1",
@@ -36,6 +47,8 @@
           "value": 310.0
         }
       ],
+      "more_refused": 1,
+      "copied_from": "/project/budget.xlsx",
       "preview": {
         "sheet": "Q1",
         "range": "A1:C3",
@@ -57,7 +70,8 @@
           ]
         ]
       },
-      "text": "Changed 1 cell in budget.xlsx."
+      "text": "Changed 5 cells in budget.edited.xlsx, a copy of budget.xlsx.",
+      "tells": true
     }
   }
 }

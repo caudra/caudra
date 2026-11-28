@@ -26,6 +26,8 @@ export interface AskDraft {
   aside: boolean
   /** The form shows what it would send before it sends with questions unanswered. */
   reviewing: boolean
+  /** The seat shows only its line, so the conversation above it reads. */
+  folded: boolean
 }
 
 /** What keys an ask's draft: the call that asked, which a form put off asks
@@ -35,7 +37,13 @@ export function askDraftKey(ask: Ask): string {
 }
 
 export function freshAskDraft(ask: Ask): AskDraft {
-  return { answers: ask.kind === "question" ? ask.questions.map(initialDraft) : [], note: "", noting: false, aside: false, reviewing: false }
+  return { answers: ask.kind === "question" ? ask.questions.map(initialDraft) : [], note: "", noting: false, aside: false, reviewing: false, folded: false }
+}
+
+/** What `ask` asks, on one line: the call a permission is for, else its message. */
+export function askSummary(ask: Ask): string | null {
+  const text = ask.kind === "permission" ? ask.toolCall.title : ask.message
+  return text?.replace(/\s+/g, " ").trim() || null
 }
 
 /** The agent's own question takes a note; a server's form or a secret does not. */

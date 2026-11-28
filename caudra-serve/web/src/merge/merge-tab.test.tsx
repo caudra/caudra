@@ -1,10 +1,11 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { EditorView } from "@codemirror/view"
-import { act } from "react"
+import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { tabId, worktreeKey, type WorktreeTab } from "@/center/model"
+import { mergePreviewNote } from "@/workbench/compare"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "#web/router"
@@ -12,10 +13,10 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { WorkbenchError } from "@/workbench/client"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "#web/workbench/editors"
 import type { Document } from "@/workbench/model"
-import type { FileConflict, ResolveRequest } from "@/workbench/schema"
-import { COMPLETE_MERGE, remainingLabel, RESET_RESULT } from "./editor"
+import type { FileConflict, MergePreviewQuery, ResolveRequest } from "@/workbench/schema"
+import { COMPLETE_MERGE, conflictsLabel, remainingLabel, RESET_RESULT } from "./editor"
 import { ACCEPT_BOTH, ACCEPT_COMBINATION } from "./extensions"
-import MergeTab, { CHOICE_LABELS, STALE_TEXT } from "./merge-tab"
+import MergeTab, { CHOICE_LABELS, MergePreviewTab, PREVIEW_PICK, STALE_TEXT } from "./merge-tab"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -42,6 +43,10 @@ const ADJACENT: FileConflict = {
   regions: [region("unchanged", 0, 1), region("conflict", 1, 3), region("unchanged", 3, 4)], auto_result: "a\nb\nc\nd\n",
 }
 const DELETED: FileConflict = { ...TWO, kind: "deleted_by_them", incoming: null, base: "a\n", current: "a\nb\n", regions: [], auto_result: null, stage_ids: { ...STAGES, incoming: null } }
+const PREVIEW_TAB: Extract<WorktreeTab, { kind: "merge-preview" }> = {
+  kind: "merge-preview", ...WORKTREE, path: PATH, base: "b".repeat(40), head: "c".repeat(40), baseLabel: "main", headLabel: "topic",
+}
+const PREVIEW_CONFLICT: FileConflict = { ...TWO, result: TWO.auto_result, result_hash: null, stage_ids: { base: null, current: null, incoming: null } }
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -86,6 +91,11 @@ async function mount(conflict: FileConflict, resolve: (request: ResolveRequest) 
   }
   const workbench = { documents: { [PATH]: file }, status: null, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, read: fakes.read, update: fakes.update, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: {}, client: { worktreeId: WORKTREE.worktree, conflict: fakes.conflict, resolve: fakes.resolve }, workbench } as unknown as HostedWorkbench)
+  await render(store, <MergeTab id={ID} tab={TAB} shown focused />)
+  return { store, ...fakes }
+}
+
+async function render(store: AppStore, tab: ReactNode) {
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
@@ -94,12 +104,21 @@ async function mount(conflict: FileConflict, resolve: (request: ResolveRequest) 
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><MergeTab id={ID} tab={TAB} shown focused /></StoreContext.Provider>
+      <StoreContext.Provider value={store}>{tab}</StoreContext.Provider>
     </RouterContextProvider>
   ))
   const result = resultView()
   if (result) result.focus = () => undefined
-  return { store, ...fakes }
+}
+
+/** Previews merging `topic` into `main` at `PATH`, the server answering `conflict`. */
+async function mountPreview(conflict: FileConflict) {
+  const store = onlineStore()
+  store.getState().openCenterTab(PREVIEW_TAB, { focus: true })
+  const compareConflict = mock(async (_query: MergePreviewQuery) => conflict)
+  publishWorkbench(KEY, { worktree: {}, client: { worktreeId: WORKTREE.worktree, compareConflict }, workbench: { documents: {}, status: null, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false } } } as unknown as HostedWorkbench)
+  await render(store, <MergePreviewTab id={tabId(PREVIEW_TAB)} tab={PREVIEW_TAB} focused />)
+  return { compareConflict }
 }
 
 function resultView(): EditorView | null {
@@ -223,4 +242,23 @@ test("a delete/modify conflict offers a choice of side", async () => {
   await click(button(dialog, CHOICE_LABELS.delete))
   expect(resolve).toHaveBeenCalledWith({ path: PATH, choice: "delete", expected: { stage_ids: DELETED.stage_ids, result_hash: "disk" }, stage: true })
   expect(store.getState().center.tabs[ID]).toBeUndefined()
+})
+
+test("a merge preview shows the merge's Result read-only, with nothing to accept, reset or complete", async () => {
+  const { compareConflict } = await mountPreview(PREVIEW_CONFLICT)
+
+  expect(compareConflict.mock.calls).toEqual([[{ base: PREVIEW_TAB.base, head: PREVIEW_TAB.head, path: PATH, from: undefined, base_label: "main", head_label: "topic" }]])
+  expect(document.querySelector('[role="status"]')!.textContent).toBe(mergePreviewNote("topic", "main"))
+  expect(resultText()).toBe(TWO.auto_result!)
+  expect(resultView()!.state.readOnly).toBe(true)
+  expect(remaining()).toBe(conflictsLabel(2))
+  const labels = [...document.querySelectorAll("button")].map(found => found.textContent)
+  for (const label of [COMPLETE_MERGE, RESET_RESULT, "Accept Incoming", "Accept Current", ACCEPT_BOTH]) expect(labels).not.toContain(label)
+})
+
+test("a merge preview of a file that does not merge as text says the merge would ask, and offers no choice", async () => {
+  await mountPreview(DELETED)
+
+  expect(document.body.textContent).toContain(PREVIEW_PICK)
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
 })

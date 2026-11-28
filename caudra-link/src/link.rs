@@ -46,6 +46,8 @@ pub enum ChannelKind {
     Http,
     Native,
     Mail,
+    /// A node's global memory collections, kept in step with its hub.
+    Memory,
     /// An ACP client the hub opens as its agent host, which alone may open
     /// a persistent agent's conversation.
     Agent,
@@ -59,6 +61,7 @@ impl ChannelKind {
             Self::Http => "http",
             Self::Native => "native",
             Self::Mail => "mail",
+            Self::Memory => "memory",
             Self::Agent => "agent",
         }
     }
@@ -129,8 +132,10 @@ impl OpenHeader {
             return Err(LinkError::Closed(CloseCode::PolicyDenied));
         }
         match self.kind.as_str() {
-            "acp" | "http" | "mail" | "agent" if !self.read_only => Ok(()),
-            "acp" | "http" | "mail" | "agent" => Err(LinkError::Protocol(READ_ONLY_NOT_NATIVE)),
+            "acp" | "http" | "mail" | "memory" | "agent" if !self.read_only => Ok(()),
+            "acp" | "http" | "mail" | "memory" | "agent" => {
+                Err(LinkError::Protocol(READ_ONLY_NOT_NATIVE))
+            }
             "native"
                 if self.native_version.is_some()
                     && self.native_version == negotiated.native_version =>

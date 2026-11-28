@@ -9,7 +9,7 @@ import { MAX_NOTE_CHARS, SIDECAR_FORMAT, SIDECAR_VERSION, parseSidecar, type Not
 import { WorkbenchError } from "@/workbench/client"
 import type { HostedWorkbench } from "#web/workbench/editors"
 import type { Workbench } from "#web/workbench/use-workbench"
-import { UNREADABLE_CHANGE, useSidecar } from "./use-sidecar"
+import { NEWER_NOTES_UNCHANGED, UNREADABLE_CHANGE, useSidecar } from "./use-sidecar"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -24,10 +24,11 @@ const CHANGED_HASH = "c".repeat(64)
 const STALE = 412
 const NOTE_TEXT = "button misaligned"
 const EDITED_TEXT = "button sits 4 px low"
-const WORKBENCH = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false }, includeIgnored: false } as unknown as Workbench
+const WORKBENCH = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false } } as unknown as Workbench
 const READ: Sidecar = { format: SIDECAR_FORMAT, version: SIDECAR_VERSION, source: { name: "photo.png", sha256: READ_HASH, media: "image", width: 640, height: 480 }, notes: [] }
 const NOTE: Note = { id: "n1", text: NOTE_TEXT, created: "2026-11-24T10:00:00.000Z", target: { type: "image", box: { x: 10, y: 20, width: 300, height: 80 } }, marks: [] }
 const SAVED: Sidecar = { ...READ, notes: [NOTE] }
+const NEWER: Sidecar = { ...SAVED, version: SIDECAR_VERSION + 1 }
 const BOX: Mark = { kind: "rect", color: "red", size: "medium", x: 10, y: 20, width: 300, height: 80 }
 const TOO_LONG = "x".repeat(MAX_NOTE_CHARS + 1)
 const mounted: Root[] = []
@@ -37,11 +38,11 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-/** The notes file holds `READ`, and each write answers the next of `answers`: a hash it took, or an
- * error it threw. */
-async function probe(answers: (string | Error)[]) {
+/** The notes file holds `notes`, and each write answers the next of `answers`: a hash it took, or
+ * an error it threw. */
+async function probe(answers: (string | Error)[], notes = READ) {
   const client = {
-    read: mock(async () => ({ status: 200, hash: READ_HASH, etag: "", binary: false, contentType: "application/json", contentRange: null, bytes: new TextEncoder().encode(JSON.stringify(READ)).buffer })),
+    read: mock(async () => ({ status: 200, hash: READ_HASH, etag: "", binary: false, contentType: "application/json", contentRange: null, bytes: new TextEncoder().encode(JSON.stringify(notes)).buffer })),
     write: mock(async (_path: string, _contents: string, _hash: string, _ignored: boolean) => {
       const answer = answers[client.write.mock.calls.length - 1]!
       if (answer instanceof Error) throw answer
@@ -132,4 +133,31 @@ test("a change that would leave the notes unreadable is refused with why, and wr
   expect(took).toBe(false)
   expect(client.write).not.toHaveBeenCalled()
   expect(shown()).toMatchObject([{ type: "error", title: UNREADABLE_CHANGE }])
+})
+
+test("a change to notes a newer Caudra wrote is refused with why, and writes nothing", async () => {
+  const { client, sidecar } = await probe([SAVED_HASH], NEWER)
+  const shown = toastsFromNow()
+
+  let took: boolean | undefined
+  await act(async () => {
+    took = await sidecar().change(edited)
+  })
+
+  expect(took).toBe(false)
+  expect(client.write).not.toHaveBeenCalled()
+  expect(shown()).toMatchObject([{ type: "error", title: NEWER_NOTES_UNCHANGED }])
+})
+
+test("a save over notes a newer Caudra wrote is refused with why, and writes nothing", async () => {
+  const { client, sidecar } = await probe([SAVED_HASH], NEWER)
+  const { notes, save } = sidecar()
+
+  let thrown: unknown
+  await act(async () => {
+    await save(notes, edited(NEWER)).catch((error: unknown) => (thrown = error))
+  })
+
+  expect(thrown).toEqual(new Error(NEWER_NOTES_UNCHANGED))
+  expect(client.write).not.toHaveBeenCalled()
 })

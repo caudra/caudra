@@ -10,8 +10,14 @@ import { openLatestRenderedPage, revealEarlier } from "./timeline"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)
+/** What an audio player in Files loads before it plays: its length, which notes need. */
+const FILES_PRELOAD = "metadata"
+/** What an audio player on a chat card loads before it plays. */
+const CHAT_PRELOAD = "none"
 
-async function checkPreview(scope: Locator, extension: string) {
+/** Checks the preview of a `preview.<extension>` file in `scope`, where an audio player loads
+ * `preload` before it plays. */
+async function checkPreview(scope: Locator, extension: string, preload: string) {
   if (extension === "csv") {
     await expect(scope.getByRole("columnheader", { name: "Name", exact: true })).toBeVisible()
     await expect(scope.getByRole("cell", { name: "Build, local", exact: true })).toBeVisible()
@@ -56,7 +62,7 @@ async function checkPreview(scope: Locator, extension: string) {
   } else {
     const audio = scope.locator("audio")
     await expect(audio).toHaveAttribute("controls", "")
-    await expect(audio).toHaveAttribute("preload", "none")
+    await expect(audio).toHaveAttribute("preload", preload)
     await expect(audio).toHaveAttribute("src", /\/play\?.*ticket=/)
     await audio.evaluate((element: HTMLAudioElement) => element.play())
     await expect
@@ -120,14 +126,14 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
   for (const extension of ["csv", "svg", "wav", "md"]) {
     await page.goto(`${session}?file=preview.${extension}`)
     const panel = page.getByTestId("center-pane")
-    await checkPreview(panel, extension)
+    await checkPreview(panel, extension, FILES_PRELOAD)
     if (extension !== "wav") {
       await panel.getByRole("button", { name: "Source", exact: true }).click()
       await expect(
         panel.getByRole("textbox", { name: `Editor for preview.${extension}`, exact: true })
       ).toBeVisible()
       await panel.getByRole("button", { name: "Preview", exact: true }).click()
-      await checkPreview(panel, extension)
+      await checkPreview(panel, extension, FILES_PRELOAD)
     } else {
       await expect(panel.getByRole("textbox", { name: /Editor for/ })).toHaveCount(0)
       const downloaded = page.waitForEvent("download")
@@ -138,7 +144,7 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
     }
     await screenshot(`files-${extension}`)
     await page.reload()
-    await checkPreview(panel, extension)
+    await checkPreview(panel, extension, FILES_PRELOAD)
   }
 
   await writeFile(join(root, "preview.tsv"), 'Name\tValue\nQuoted\t"one\ttwo"\n')
@@ -170,7 +176,7 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
     await revealEarlier(page, chip)
     await chip.click()
     const dialog = page.getByRole("dialog", { name: `preview.${extension}`, exact: true })
-    await checkPreview(dialog, extension)
+    await checkPreview(dialog, extension, CHAT_PRELOAD)
     await screenshot(`chat-${extension}`)
     await page.keyboard.press("Escape")
     await page.reload()

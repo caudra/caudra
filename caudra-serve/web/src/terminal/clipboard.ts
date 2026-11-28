@@ -5,6 +5,9 @@ const PASTE_KEY = "v"
 const PASTE_CODE = "KeyV"
 const KEYDOWN = "keydown"
 const TOUCH = "touch"
+export const TOUCH_PASTE_HINT = "Long press here and choose Paste"
+export const PASTE_FIELD = "Text to paste into the terminal"
+export const CANCEL_PASTE = "Cancel paste"
 
 /** Whether this browser runs on Apple's systems, where Cmd rather than Ctrl
  * pastes and Option rather than Shift forces a selection. */
@@ -17,10 +20,10 @@ export function pasteKeys(mac: boolean): string {
   return mac ? "⌘V" : "Ctrl+V"
 }
 
-/** What the menu says in place of Paste where the page may not read the
- * clipboard, over plain HTTP. The key still pastes there. */
-export function pasteHint(mac: boolean): string {
-  return `Press ${pasteKeys(mac)} to paste`
+/** What the paste field asks for. Over plain HTTP the page may not read the
+ * clipboard, but the browser still pastes into a field. */
+export function pasteHint(mac: boolean, touch: boolean): string {
+  return touch ? TOUCH_PASTE_HINT : `Press ${pasteKeys(mac)} to paste`
 }
 
 export function pasteRefused(mac: boolean): string {

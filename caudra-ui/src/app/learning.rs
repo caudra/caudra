@@ -2,6 +2,7 @@
 //! store. Like `/memory`, every read and change runs on a task of its own and
 //! lands on a later tick, so the loop never waits on the database or on git.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,15 +10,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_agent::history::HistoryProject;
-use caudra_agent::learning::apply::{self, Dropped, Reverted};
+use caudra_agent::learning::apply::{self, Dropped, Reverted, RunCounts};
+use caudra_agent::learning::dream::{self, DreamError, Place};
 use caudra_agent::learning::pump::FAILED;
 use caudra_agent::learning::{LearnerActivity, LearnerHandle, LearnerStep};
-use caudra_agent::memory::store::{MemoryStore, now_ms};
+use caudra_agent::memory::store::{MemoryError, MemoryStore, now_ms};
 use caudra_agent::session::control::LearnerControl;
 use caudra_config::LearningTarget;
 use caudra_providers::Message;
 use caudra_storage::StateDir;
-use caudra_storage::learning::{LearningStore, StoredEdit};
+use caudra_storage::learning::{DREAM, LEARN, LearningStore, StoredEdit};
 use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::sessions::SessionError;
 use tracing::warn;
@@ -27,17 +29,32 @@ use crate::app::tasks::TaskOutcome;
 use crate::chat::{Chat, history_to_display};
 use crate::components::Action;
 use crate::components::document_view::COPIED_SELECTION;
-use crate::components::learn_inspector::{LearnAction, LearnRun, LearnSnapshot};
+use crate::components::learn_inspector::{LearnAction, LearnRun, LearnSnapshot, OP_LABEL};
 use crate::components::side_transcript::SideAction;
 use crate::repaint::{Cadence, Dirty};
 
+/// The newest runs of each kind `/learn` reads.
 const RUN_LIMIT: usize = 50;
+/// The span the daily caps count runs over.
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub(crate) const OFF_HERE: &str = "Learning is off in this session";
 pub(crate) const RUN_STARTED: &str = "Learning run requested";
+pub(crate) const DREAM_STARTED: &str = "Dream requested";
 const RUN_UNSAVED: &str = "Learning needs this session saved first: ";
 pub(crate) const REVERTED: &str = "Reverted ";
 pub(crate) const LEFT_ALONE: &str = " changed since the run wrote it, so it was left alone";
 const REVERT_FAILED: &str = "Revert failed: ";
+pub(crate) const ACCEPTED: &str = "Applied ";
+const REJECTED: &str = "Rejected ";
+const MOVED_SINCE: &str =
+    " was not applied: a note or skill it touches changed since, or it is no longer proposed";
+const NOT_OPEN: &str = "That proposal was already settled";
+const SETTLE_FAILED: &str = "Could not reject the proposal: ";
+const OPERATION: &str = " operation";
+const OPERATIONS: &str = " operations";
+const RUN_LEFT_ALONE: &str =
+    "Nothing reverted: a note the run changed was changed since, so the whole run was left alone";
+const REMOTE_NOTES: &str = "This session's notes live on another machine";
 const PAUSED: &str = "Learning paused for this project";
 const RESUMED: &str = "Learning resumed for this project";
 const PAUSE_FAILED: &str = "Could not pause learning: ";
@@ -85,6 +102,7 @@ struct LearnPlace {
     project: Option<String>,
     /// Memory on this machine: a remote session's notes are not ours to revert.
     local: bool,
+    global_dir: Option<PathBuf>,
 }
 
 impl LearnPlace {
@@ -94,13 +112,27 @@ impl LearnPlace {
             .unwrap_or_else(|| HistoryProject::local(&self.cwd).label)
     }
 
-    fn memory(&self) -> Option<Arc<MemoryStore>> {
+    /// The project's memory, or the global collection, holding the note at `path`.
+    fn memory(&self, path: &str) -> Option<Arc<MemoryStore>> {
         if !self.local {
             return None;
         }
-        MemoryStore::for_cwd(&self.state, &self.cwd)
+        apply::note_store(path, &self.state, &self.cwd, self.global_dir.as_deref())
             .inspect_err(|error| warn!(%error, "memory not opened to revert a learned note"))
             .ok()
+    }
+
+    fn store(&self, place: &Place) -> Result<Arc<MemoryStore>, MemoryError> {
+        place.store(&self.state, &self.cwd, self.global_dir.as_deref())
+    }
+
+    /// Runs a dream's revert when its notes are on this machine, failing
+    /// with the words to show.
+    fn local_notes<T>(&self, revert: impl FnOnce() -> Result<T, DreamError>) -> Result<T, String> {
+        if !self.local {
+            return Err(REMOTE_NOTES.to_owned());
+        }
+        revert().map_err(|error| format!("{REVERT_FAILED}{error}"))
     }
 }
 
@@ -123,6 +155,7 @@ impl App {
                 .learner_handle()
                 .map(|handle| handle.project().to_owned()),
             local: self.workspace_session.is_none(),
+            global_dir: self.memory_config.global_dir.clone(),
         }
     }
 
@@ -258,9 +291,17 @@ impl App {
         }
     }
 
-    pub(crate) fn run_learner(&mut self) -> Result<bool, String> {
-        self.prepare_learner_run()?;
-        Ok(self.learner_handle().is_some_and(|handle| handle.run_now()))
+    /// Asks the learner for a run through `ask`, and flashes `requested` once
+    /// it took the request.
+    fn ask_learner(&mut self, requested: &str, ask: fn(&LearnerHandle) -> bool) {
+        let flash = match self.prepare_learner_run() {
+            Err(error) => format!("{RUN_UNSAVED}{error}"),
+            Ok(()) if self.learner_handle().is_some_and(|handle| ask(&handle)) => {
+                requested.to_owned()
+            }
+            Ok(()) => OFF_HERE.to_owned(),
+        };
+        self.flash(flash);
     }
 
     /// Publishes the conversation's permissions, which a learner run reads, while the session
@@ -277,18 +318,36 @@ impl App {
             LearnAction::Consumed => {}
             LearnAction::Close => self.learn_inspector.close(),
             LearnAction::Flash(message) => self.flash(message.into()),
-            LearnAction::RunNow => {
-                let flash = match self.run_learner() {
-                    Err(error) => format!("{RUN_UNSAVED}{error}"),
-                    Ok(true) => RUN_STARTED.to_owned(),
-                    Ok(false) => OFF_HERE.to_owned(),
-                };
-                self.flash(flash);
-            }
+            LearnAction::RunNow => self.ask_learner(RUN_STARTED, LearnerHandle::run_now),
+            LearnAction::DreamNow => self.ask_learner(DREAM_STARTED, LearnerHandle::dream_now),
             LearnAction::Revert(edit) => {
                 let session = self.state.session.id.to_string();
                 self.ask_learning(move |place, store| {
                     LearnReply::Changed(revert(place, &store, &edit, session))
+                });
+            }
+            LearnAction::RevertOp { run_id, op } => {
+                self.ask_learning(move |place, store| {
+                    LearnReply::Changed(revert_op(place, &store, run_id, op))
+                });
+            }
+            LearnAction::RevertRun(run_id) => {
+                self.ask_learning(move |place, store| {
+                    LearnReply::Changed(revert_run(place, &store, run_id))
+                });
+            }
+            LearnAction::AcceptOp { run_id, op } => {
+                self.ask_learning(move |place, store| {
+                    LearnReply::Changed(accept_op(place, &store, run_id, op))
+                });
+            }
+            LearnAction::RejectOp { run_id, op } => {
+                self.ask_learning(move |_, store| {
+                    LearnReply::Changed(match store.reject(run_id, op) {
+                        Ok(true) => format!("{REJECTED}{OP_LABEL}{}", op + 1),
+                        Ok(false) => NOT_OPEN.to_owned(),
+                        Err(error) => format!("{SETTLE_FAILED}{error}"),
+                    })
                 });
             }
             LearnAction::Transcript(run_id) => match self.learn_transcripts.has(run_id) {
@@ -326,19 +385,25 @@ impl App {
 }
 
 fn load(store: &LearningStore, project: String) -> Result<LearnSnapshot, SessionError> {
-    let runs = store
-        .runs(&project, RUN_LIMIT)?
+    let mut runs = store.kind_runs(&project, LEARN, RUN_LIMIT)?;
+    runs.extend(store.kind_runs(&project, DREAM, RUN_LIMIT)?);
+    runs.sort_by_key(|run| Reverse(run.id));
+    let day_from = now_ms() - DAY_MS;
+    let runs = runs
         .into_iter()
         .map(|run| {
             Ok(LearnRun {
                 edits: store.edits(run.id)?,
                 dropped: serde_json::from_str::<Vec<Dropped>>(&run.dropped).unwrap_or_default(),
+                counts: serde_json::from_str::<RunCounts>(&run.counts).unwrap_or_default(),
                 run,
             })
         })
         .collect::<Result<_, SessionError>>()?;
     Ok(LearnSnapshot {
         state: store.project(&project)?,
+        learner_runs_in_day: store.kind_since(&project, LEARN, day_from)?,
+        dreams_in_day: store.kind_since(&project, DREAM, day_from)?,
         project,
         runs,
     })
@@ -347,10 +412,10 @@ fn load(store: &LearningStore, project: String) -> Result<LearnSnapshot, Session
 /// Reverted as this session's edit, and recorded only when the file or note
 /// still held what the run wrote.
 fn revert(place: &LearnPlace, store: &LearningStore, edit: &StoredEdit, session: String) -> String {
-    let memory = (edit.edit.target == LearningTarget::Memory.as_str())
-        .then(|| place.memory())
-        .flatten();
     let path = &edit.edit.path;
+    let memory = (edit.edit.target == LearningTarget::Memory.as_str())
+        .then(|| place.memory(path))
+        .flatten();
     match apply::revert(
         &edit.edit,
         memory.as_deref(),
@@ -365,6 +430,41 @@ fn revert(place: &LearnPlace, store: &LearningStore, edit: &StoredEdit, session:
     }
 }
 
+/// Undoes dream operation `op` whole.
+fn revert_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) -> String {
+    let label = format!("{OP_LABEL}{}", op + 1);
+    match place.local_notes(|| dream::revert_op(store, run_id, op, &|at| place.store(at))) {
+        Ok(Reverted::Reverted) => format!("{REVERTED}{label}"),
+        Ok(Reverted::Changed) => format!("{label}{LEFT_ALONE}"),
+        Err(error) => error,
+    }
+}
+
+/// Applies proposed operation `op` when its notes still hold what the dream
+/// read, or writes the skill draft it proposes when the file still holds what
+/// the draft was made from.
+fn accept_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) -> String {
+    let label = format!("{OP_LABEL}{}", op + 1);
+    match place.local_notes(|| dream::accept_op(store, run_id, op, &|at| place.store(at))) {
+        Ok(true) => format!("{ACCEPTED}{label}"),
+        Ok(false) => format!("{label}{MOVED_SINCE}"),
+        Err(error) => error,
+    }
+}
+
+/// Undoes every operation of dream run `run_id` together, or none when a
+/// note one changed was changed since.
+fn revert_run(place: &LearnPlace, store: &LearningStore, run_id: i64) -> String {
+    match place.local_notes(|| dream::revert_run(store, run_id, &|at| place.store(at))) {
+        Ok((_, changed)) if changed > 0 => RUN_LEFT_ALONE.to_owned(),
+        Ok((reverted, _)) => {
+            let unit = if reverted == 1 { OPERATION } else { OPERATIONS };
+            format!("{REVERTED}{reverted}{unit}")
+        }
+        Err(error) => error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -374,18 +474,25 @@ mod tests {
     use caudra_agent::history::HistoryProject;
     use caudra_agent::learning::pump::LEARNED;
     use caudra_agent::learning::targets::{InstructionFile, bullets};
-    use caudra_agent::learning::{LearnerActivity, LearnerHandle, LearnerStep};
+    use caudra_agent::learning::{LearnerActivity, LearnerHandle, LearnerProbe, LearnerStep};
+    use caudra_agent::memory::store::{MemoryStore, collection_dir};
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::{AgentEvent, StoredSession};
     use caudra_config::{LearningTarget, PermissionsConfig};
     use caudra_providers::Message;
     use caudra_storage::StateDir;
-    use caudra_storage::learning::{FinishedRun, LearningEdit, LearningStore};
+    use caudra_storage::learning::{DREAM, FinishedRun, LEARN, LearningEdit, LearningStore};
+    use caudra_storage::memory_collections::Collection;
+    use caudra_storage::memory_groups::{
+        BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange,
+    };
+    use caudra_storage::memory_journal::{EntryOrigin, Provenance, body_hash};
     use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
     use test_case::test_case;
 
     use super::{
-        LearnAction, LearnSnapshot, NO_TRANSCRIPT, OFF_HERE, REVERTED, RUN_ENDED, RUN_STARTED,
+        ACCEPTED, DREAM_STARTED, LearnAction, LearnSnapshot, NO_TRANSCRIPT, OFF_HERE, OP_LABEL,
+        OPERATION, REVERTED, RUN_ENDED, RUN_STARTED, RunCounts,
     };
     use crate::app::App;
     use crate::app::permission_editor::ConversationPermissions;
@@ -396,6 +503,9 @@ mod tests {
 
     const ORIGINAL: &str = "# Rules\n";
     const LEARNED_BULLET: &str = "Run make check before committing";
+    const NOTE: &str = "shell.md";
+    const OTHER_NOTE: &str = "editor.md";
+    const LEARNED_NOTE: &str = "# Shell\n\nThe user runs fish.\n";
     const OWNER: &str = "test-learner";
     const LEASE_MS: i64 = 60_000;
     const NO_EVIDENCE: &str = "[]";
@@ -409,13 +519,14 @@ mod tests {
     fn seeded_run(
         state: &StateDir,
         project: &str,
+        target: LearningTarget,
         path: &str,
         after: String,
         transcript: Option<String>,
     ) -> i64 {
         let store = LearningStore::open(state).expect("learning store");
         let begun = store
-            .begin(project, OWNER, 1, LEASE_MS, 0)
+            .begin(project, OWNER, 1, LEASE_MS, 0, LEARN, None)
             .expect("begin")
             .expect("lease");
         let finished = FinishedRun {
@@ -424,9 +535,11 @@ mod tests {
             tokens: 0,
             summary: String::new(),
             dropped: NO_EVIDENCE.to_owned(),
+            counts: RunCounts::default().json(),
+            contradicted: "[]".to_owned(),
             through_ms: Some(2),
             edits: vec![LearningEdit {
-                target: LearningTarget::Project.as_str().to_owned(),
+                target: target.as_str().to_owned(),
                 path: path.to_owned(),
                 before: Some(ORIGINAL.to_owned()),
                 after: Some(after),
@@ -450,7 +563,14 @@ mod tests {
         let after = file.rewritten(&[LEARNED_BULLET.to_owned()]);
         fs::write(&agents, &after).expect("learned block");
         let project = HistoryProject::local(root.path()).label;
-        let run = seeded_run(&state, &project, &agents.display().to_string(), after, None);
+        let run = seeded_run(
+            &state,
+            &project,
+            LearningTarget::Project,
+            &agents.display().to_string(),
+            after,
+            None,
+        );
         let mut app = test_app();
         app.storage = state.clone();
         app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();
@@ -483,14 +603,204 @@ mod tests {
     }
 
     #[test]
-    fn run_now_without_a_learner_says_learning_is_off() {
+    fn revert_restores_a_global_note_in_its_collection() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_path(root.path().join("state"));
+        let collection = Collection::fallback();
+        let global = MemoryStore::global(&state, &collection, None).expect("collection");
+        global
+            .write(NOTE, LEARNED_NOTE, &EntryOrigin::Learner(1))
+            .expect("learned note");
+        let path = format!("{}/{NOTE}", collection.scope());
+        let project = HistoryProject::local(root.path()).label;
+        seeded_run(
+            &state,
+            &project,
+            LearningTarget::Memory,
+            &path,
+            LEARNED_NOTE.to_owned(),
+            None,
+        );
         let mut app = test_app();
-        app.handle_learn_action(LearnAction::RunNow);
-        assert_eq!(app.status_bar.flash_text(), Some(OFF_HERE));
+        app.storage = state.clone();
+        app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();
+
+        app.open_learn_inspector();
+        app.await_learn_reply();
+        let revert = app
+            .learn_inspector
+            .handle_key(KeyEvent::from(KeyCode::Char('u')));
+        app.handle_learn_action(revert);
+        app.await_learn_reply();
+
+        let flash = app.status_bar.flash_text().unwrap_or_default().to_owned();
+        assert_eq!(flash, format!("{REVERTED}{path}"));
+        let file = collection_dir(&state, &collection, None).join(NOTE);
+        assert_eq!(fs::read_to_string(file).expect("note"), ORIGINAL);
+        let project_notes = MemoryStore::for_cwd(&state, root.path()).expect("project memory");
+        assert_eq!(project_notes.live_count().expect("count"), 0);
+    }
+
+    fn live_body(memory: &MemoryStore, name: &str) -> Option<String> {
+        memory
+            .journal()
+            .live(memory.scope(), name)
+            .expect("journal")
+            .map(|entry| entry.body)
+    }
+
+    /// Operation `op` of dream run `run`, rewriting `name` from the original.
+    fn dream_op(name: &str, op: i64, run: i64) -> ChangeGroup {
+        ChangeGroup {
+            changes: vec![NoteChange {
+                name: name.to_owned(),
+                expected: Expected {
+                    body: Holds::Body(body_hash(ORIGINAL)),
+                    cues: None,
+                },
+                body: BodyChange::Write(LEARNED_NOTE.to_owned()),
+                cues: None,
+                verified: None,
+            }],
+            origin: EntryOrigin::Dream(run),
+            provenance: Provenance::default(),
+            ledger: Ledger::Applied {
+                run_id: run,
+                owner: OWNER.to_owned(),
+                op,
+                edits: vec![LearningEdit {
+                    target: LearningTarget::Memory.as_str().to_owned(),
+                    path: name.to_owned(),
+                    before: Some(ORIGINAL.to_owned()),
+                    after: Some(LEARNED_NOTE.to_owned()),
+                    evidence: NO_EVIDENCE.to_owned(),
+                }],
+            },
+            now_ms: 2,
+        }
+    }
+
+    fn claim(memory: &MemoryStore, names: &[&str], run: i64) {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        memory
+            .journal()
+            .claim_notes(memory.scope(), &names, run, 1, LEASE_MS)
+            .expect("claim");
     }
 
     #[test]
-    fn run_now_in_a_fresh_tab_saves_the_session_first() {
+    fn a_proposed_dream_operation_applies_once_accepted() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_path(root.path().join("state"));
+        let memory = MemoryStore::for_cwd(&state, root.path()).expect("project memory");
+        memory
+            .write(NOTE, ORIGINAL, &EntryOrigin::External)
+            .expect("note");
+        let project = HistoryProject::local(root.path()).label;
+        let learning = LearningStore::open(&state).expect("learning store");
+        let run = learning
+            .begin(&project, OWNER, 1, LEASE_MS, 0, DREAM, None)
+            .expect("begin")
+            .expect("lease")
+            .id;
+        claim(&memory, &[NOTE], run);
+        assert!(
+            memory
+                .journal()
+                .propose(memory.scope(), &dream_op(NOTE, 0, run))
+                .expect("proposal")
+        );
+        let mut app = test_app();
+        app.storage = state;
+        app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();
+        app.open_learn_inspector();
+        app.await_learn_reply();
+
+        let accept = app
+            .learn_inspector
+            .handle_key(KeyEvent::from(KeyCode::Char('a')));
+        app.handle_learn_action(accept);
+        app.await_learn_reply();
+
+        assert_eq!(
+            app.status_bar.flash_text(),
+            Some(format!("{ACCEPTED}{OP_LABEL}1").as_str())
+        );
+        assert_eq!(live_body(&memory, NOTE).as_deref(), Some(LEARNED_NOTE));
+    }
+
+    #[test]
+    fn a_dream_reverts_one_operation_then_the_rest_of_its_run() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_path(root.path().join("state"));
+        let memory = MemoryStore::for_cwd(&state, root.path()).expect("project memory");
+        let notes = [NOTE, OTHER_NOTE];
+        for name in notes {
+            memory
+                .write(name, ORIGINAL, &EntryOrigin::External)
+                .expect("note");
+        }
+        let project = HistoryProject::local(root.path()).label;
+        let learning = LearningStore::open(&state).expect("learning store");
+        let run = learning
+            .begin(&project, OWNER, 1, LEASE_MS, 0, DREAM, None)
+            .expect("begin")
+            .expect("lease")
+            .id;
+        claim(&memory, &notes, run);
+        for (op, name) in (0..).zip(notes) {
+            let group = dream_op(name, op, run);
+            memory.apply_group(&group).expect("apply").expect("applied");
+        }
+        let mut app = test_app();
+        app.storage = state;
+        app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();
+
+        app.open_learn_inspector();
+        app.await_learn_reply();
+        let revert = app
+            .learn_inspector
+            .handle_key(KeyEvent::from(KeyCode::Char('u')));
+        app.handle_learn_action(revert);
+        app.await_learn_reply();
+        assert_eq!(
+            app.status_bar.flash_text(),
+            Some(format!("{REVERTED}{OP_LABEL}1").as_str())
+        );
+        assert_eq!(live_body(&memory, NOTE).as_deref(), Some(ORIGINAL));
+        assert_eq!(
+            live_body(&memory, OTHER_NOTE).as_deref(),
+            Some(LEARNED_NOTE)
+        );
+
+        app.await_learn_reply();
+        let revert = app
+            .learn_inspector
+            .handle_key(KeyEvent::from(KeyCode::Char('U')));
+        app.handle_learn_action(revert);
+        app.await_learn_reply();
+        assert_eq!(
+            app.status_bar.flash_text(),
+            Some(format!("{REVERTED}1{OPERATION}").as_str())
+        );
+        assert_eq!(live_body(&memory, OTHER_NOTE).as_deref(), Some(ORIGINAL));
+    }
+
+    #[test_case(LearnAction::RunNow; "run")]
+    #[test_case(LearnAction::DreamNow; "dream")]
+    fn asking_without_a_learner_says_learning_is_off(action: LearnAction) {
+        let mut app = test_app();
+        app.handle_learn_action(action);
+        assert_eq!(app.status_bar.flash_text(), Some(OFF_HERE));
+    }
+
+    #[test_case(LearnAction::RunNow, RUN_STARTED, LearnerProbe::asked_to_run_now; "run")]
+    #[test_case(LearnAction::DreamNow, DREAM_STARTED, LearnerProbe::asked_to_dream_now; "dream")]
+    fn asking_in_a_fresh_tab_saves_the_session_first(
+        action: LearnAction,
+        requested: &str,
+        asked: fn(&LearnerProbe) -> bool,
+    ) {
         let mut app = test_app();
         app.permissions = Arc::new(PermissionManager::new_persistent_in(
             PermissionsConfig::default(),
@@ -502,10 +812,10 @@ mod tests {
         let (handle, probe) = LearnerHandle::detached(OWNER);
         app.learner = Some(Arc::new(ArcSwapOption::from_pointee(handle)));
 
-        app.handle_learn_action(LearnAction::RunNow);
+        app.handle_learn_action(action);
 
-        assert_eq!(app.status_bar.flash_text(), Some(RUN_STARTED));
-        assert!(probe.asked_to_run_now());
+        assert_eq!(app.status_bar.flash_text(), Some(requested));
+        assert!(asked(&probe));
         assert!(StoredSession::load(app.state.session.id, &app.storage).is_ok());
     }
 
@@ -592,7 +902,14 @@ mod tests {
         let state = StateDir::from_path(root.path().join("state"));
         let project = HistoryProject::local(root.path()).label;
         let json = transcript.map(|messages| serde_json::to_string(&messages).expect("json"));
-        let run = seeded_run(&state, &project, ORIGINAL, ORIGINAL.to_owned(), json);
+        let run = seeded_run(
+            &state,
+            &project,
+            LearningTarget::Project,
+            ORIGINAL,
+            ORIGINAL.to_owned(),
+            json,
+        );
         let mut app = test_app();
         app.storage = state;
         app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();

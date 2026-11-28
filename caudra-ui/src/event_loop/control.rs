@@ -1918,8 +1918,9 @@ mod tests {
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        drive_while, idle_runtime_configured, idle_runtime_tripwired, idle_runtime_with_context,
-        quiet_event_loop, stored_runtime_prepared, tripwire_writer, undrawn_terminal,
+        drive_while, holds_a_key, idle_runtime_configured, idle_runtime_tripwired,
+        idle_runtime_with_context, quiet_event_loop, stored_runtime_prepared, tripwire_writer,
+        undrawn_terminal,
     };
     use crate::event_loop::{
         CWD_BUSY_ERR, EventLoop, GeneratedTitle, Handoff, PendingRelocation, RemovalProgress,
@@ -2054,6 +2055,14 @@ mod tests {
     const MODEL_CONTROL_CHILD: &str = "CAUDRA_TEST_UNFOCUSED_MODEL_CONTROL";
     const MODEL_CONTROL_TEST: &str = "event_loop::control::tests::a_controller_changes_the_unfocused_session_not_the_native_composer";
     const LOCAL_MODEL_HOST: &str = "http://127.0.0.1:1";
+    const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+    const PICK_TEST: &str = "event_loop::control::tests::a_pick_never_waits_on_the_state_database";
+    const REOPEN_TEST: &str =
+        "event_loop::control::tests::a_runtime_tab_reopens_on_a_pick_no_run_took";
+    const MODE_PICK_TEST: &str =
+        "event_loop::control::tests::a_controllers_mode_pick_moves_to_the_modes_model";
+    const HANDOFF_TEST: &str =
+        "event_loop::control::tests::the_tab_a_plan_handoff_leaves_keeps_the_plan_model";
     const LIMIT_TEST_CHARACTER: &str = "x";
     const PREVIOUS_RUN: u64 = 7;
     const CURRENT_RUN: u64 = 8;
@@ -2493,6 +2502,9 @@ mod tests {
     /// which the session's writer never holds open.
     #[test]
     fn a_pick_never_waits_on_the_state_database() {
+        if !holds_a_key(ANTHROPIC_KEY_ENV, PICK_TEST) {
+            return;
+        }
         const PICK_STALLED: &str = "a pick must not wait on the state database";
         let (mut runtime, ctx) = idle_runtime_with_context();
         let tmp = private_tempdir();
@@ -3953,6 +3965,9 @@ mod tests {
     /// reopens on the model, thinking and speed the tab picked though no run took them.
     #[test]
     fn a_runtime_tab_reopens_on_a_pick_no_run_took() {
+        if !holds_a_key(ANTHROPIC_KEY_ENV, REOPEN_TEST) {
+            return;
+        }
         let (mut runtime, ctx, _, _) = scripted_tab();
         let id = runtime.id();
         let storage = ctx.storage.clone();
@@ -7865,6 +7880,19 @@ mod tests {
                             "_caudra/btw/ask",
                             json!({"catchUp": {"focus": FEATURE_TITLE}}),
                         ),
+                        "btw/summarize" => {
+                            ("_caudra/btw/ask", json!({"summarize": {"target": "plan"}}))
+                        }
+                        "btw/suggest" => (
+                            "_caudra/btw/ask",
+                            json!({
+                                "clarify": {
+                                    "context": FEATURE_TITLE,
+                                    "questions": [{"labels": [MARKER], "multiple": false, "typed": false}],
+                                },
+                                "suggest": true,
+                            }),
+                        ),
                         "session/changes" => ("_caudra/session/changes", json!({})),
                         "diff" => (
                             "_caudra/diff",
@@ -9542,6 +9570,9 @@ mod tests {
     /// mode was last left on.
     #[test]
     fn a_controllers_mode_pick_moves_to_the_modes_model() {
+        if !holds_a_key(ANTHROPIC_KEY_ENV, MODE_PICK_TEST) {
+            return;
+        }
         const MODEL_KEPT: &str = "a controller's mode pick must move to that mode's model";
         let (mut runtime, ctx) = idle_runtime_with_context();
         runtime.app.state.mode = Mode::Build;
@@ -9573,6 +9604,9 @@ mod tests {
     /// session of its own, and leaving plan for that never moves it to Build's model.
     #[test]
     fn the_tab_a_plan_handoff_leaves_keeps_the_plan_model() {
+        if !holds_a_key(ANTHROPIC_KEY_ENV, HANDOFF_TEST) {
+            return;
+        }
         const MODEL_MOVED: &str = "the tab a Clear-and-Implement leaves must keep the plan model";
         let (mut runtime, ctx) = idle_runtime_with_context();
         runtime.app.state.mode = Mode::Build;

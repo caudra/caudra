@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from "react"
-import { ActivityIndicator, Text, View, type TextInputInstance } from "react-native"
+import { ActivityIndicator, Text, View, type ColorValue, type TextInputInstance } from "react-native"
 import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
@@ -35,10 +35,12 @@ import { useLinkedPrompt } from "~/intents/use-linked-prompt"
 import { useLastScreen } from "~/navigation/remember-screen"
 import type { ServerConnection } from "~/servers/connection"
 import { ConnectionNote } from "~/servers/connection-note"
+import { routeSubtitle, useRouteSheet, type RoutedConnection } from "~/servers/route-label"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
 import { ServerScreen } from "~/servers/server-screen"
 import { NextBlocked } from "~/sessions/next-blocked"
 import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
+import { HeaderTitle } from "~/ui/header-title-button"
 import { icons } from "~/ui/icons"
 import { KeepAwakeButton, useKeepScreenOn } from "~/ui/keep-awake"
 import { HeaderAction } from "~/workbench/header-action"
@@ -101,6 +103,15 @@ function Conversation({
   )
 }
 
+/** The session's title, with the route the phone reaches its server by under it. */
+function ChatTitle({ connection, title, tint }: { connection: RoutedConnection; title: string; tint: ColorValue | undefined }) {
+  const route = useRouteSheet(connection)
+  return <>
+    <HeaderTitle title={title} tint={tint} subtitle={routeSubtitle(route)} />
+    {route.sheet}
+  </>
+}
+
 function loadFailure(state: AppState, sessionId: string): string | null {
   return state.sessions[sessionId]?.failure ?? (state.activeSessionId === sessionId ? state.chatError : null)
 }
@@ -136,7 +147,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
       style={[FILL, fullScreenPadding(fullScreen.full, insets)]}
     >
       {/* The header renders outside this screen's providers, and outlives them while a sign-out leaves the chat. */}
-      <Stack.Screen options={{ title, headerShown: !fullScreen.full, headerRight: ({ tintColor }) => (
+      <Stack.Screen options={{ title, headerShown: !fullScreen.full, headerTitle: ({ tintColor }) => <ChatTitle connection={connection} title={title} tint={tintColor} />, headerRight: ({ tintColor }) => (
         <StoreContext.Provider value={connection.store}>
           <View className="flex-row">
             <HeaderAction testID="chat-find" label={FIND} icon={icons.search} tint={tintColor} disabled={!session} onPress={() => setFinding(!finding)} />

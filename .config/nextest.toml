@@ -14,13 +14,13 @@ home-assistant = { max-threads = 1 }
 filter = "binary(mcp_servers) & test(/^home_assistant::/)"
 test-group = "home-assistant"
 
-[scripts.setup.cache-dir]
-command = "python3 scripts/nextest-cache-dir.py"
+[scripts.setup.user-dirs]
+command = "python3 scripts/nextest-dirs.py"
 
-# Tests get a cache directory of their own instead of the user's (scripts/nextest-cache-dir.py).
+# Tests get config, data, state and cache directories of their own instead of the user's (scripts/nextest-dirs.py).
 [[profile.default.scripts]]
 platform = { host = "cfg(unix)" }
-setup = "cache-dir"
+setup = "user-dirs"
 
 [scripts.wrapper.git-environment]
 command = [

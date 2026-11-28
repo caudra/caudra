@@ -25,6 +25,9 @@ const NEW_BROWSER_PREFIX = "browser-new:"
 const UNTITLED_PREFIX = "untitled:"
 const HOME_ID = "home"
 export const UNTITLED = "Untitled"
+/** The longest revision spec a compare tab keeps, as the server resolves none longer. */
+export const MAX_REVISION_SPEC = 256
+const WORKTREE_KINDS: ReadonlySet<string> = new Set(["file", "diff", "graph", "board", "commit", "merge", "compare", "merge-preview"])
 
 export type TabId = string
 export type GroupId = string
@@ -39,7 +42,14 @@ export interface WorktreeRef {
 }
 
 /** What a diff tab compares, or, for `revision`, the file as a commit left it, read-only. */
-export type DiffTarget = "working" | "staged" | "commit" | "range" | "revision"
+export type DiffTarget = "working" | "staged" | "commit" | "range" | "revision" | "compare"
+
+/** One side of a comparison: the revision `rev` names, else the working tree,
+ * whole or at the folder `path`. */
+export interface CompareSide {
+  rev?: string
+  path?: string
+}
 
 export type CenterTab =
   /** The overview of what goes on in the scope, and where new sessions start. */
@@ -60,8 +70,10 @@ export type CenterTab =
   | { kind: "untitled"; nonce: string; number: number; language?: string }
   /** A commit diff, or a file at a commit, names the commit as its `revision`;
    * a range diff runs from `base` to `revision`. A renamed file's diff reads
-   * its old side at `from`. */
-  | ({ kind: "diff"; path: string; target: DiffTarget; revision?: string; base?: string; from?: string } & WorktreeRef)
+   * its old side at `from`. A compare diff reads `base` against `revision`,
+   * each the working tree when absent, names them as `label`, and steps
+   * through the files that changed between its `folders`. */
+  | ({ kind: "diff"; path: string; target: DiffTarget; revision?: string; base?: string; from?: string; label?: string; folders?: CompareFolders } & WorktreeRef)
   | ({ kind: "graph" } & WorktreeRef)
   /** The personal board of the worktree's repository. */
   | ({ kind: "board" } & WorktreeRef)
@@ -69,8 +81,17 @@ export type CenterTab =
   | ({ kind: "commit"; id: string } & WorktreeRef)
   /** A conflicted file's three-way merge. */
   | ({ kind: "merge"; path: string } & WorktreeRef)
+  /** What `head` changed against `base`, by the names they had when it opened,
+   * which it reads again on each refresh. Two whole revisions compare from
+   * where they met, unless `direct`. */
+  | ({ kind: "compare"; base: CompareSide; head: CompareSide; direct?: true } & WorktreeRef)
+  /** One file as merging commit `head` into commit `base` would leave it, read-only. */
+  | ({ kind: "merge-preview"; path: string; from?: string; base: string; head: string; baseLabel: string; headLabel: string } & WorktreeRef)
 
-export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" | "graph" | "board" | "commit" | "merge" }>
+/** The folders a compare diff's two sides list their changed files in, the whole tree when empty. */
+export type CompareFolders = { base: string; head: string }
+
+export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" | "graph" | "board" | "commit" | "merge" | "compare" | "merge-preview" }>
 export type ChatTab = Extract<CenterTab, { kind: "chat" }>
 
 /** Where a session's chat shows when the page shows it:
@@ -206,7 +227,16 @@ export function worktreeKey({ node, instance, worktree }: WorktreeRef): string {
 }
 
 export function isWorktreeTab(tab: CenterTab): tab is WorktreeTab {
-  return tab.kind === "file" || tab.kind === "diff" || tab.kind === "graph" || tab.kind === "board" || tab.kind === "commit" || tab.kind === "merge"
+  return WORKTREE_KINDS.has(tab.kind)
+}
+
+function compareSideKey({ rev, path }: CompareSide): string {
+  return `${encodeURIComponent(rev ?? "")}:${encodeURIComponent(path ?? "")}`
+}
+
+function diffRevisions({ target, base, revision }: Extract<CenterTab, { kind: "diff" }>): string {
+  if (target === "compare") return `@${base ?? ""}..${revision ?? ""}`
+  return revision ? `@${base ? `${base}..` : ""}${revision}` : ""
 }
 
 export function worktreeRef({ node, instance, worktree }: WorktreeRef): WorktreeRef {
@@ -236,7 +266,7 @@ export function tabId(tab: CenterTab): TabId {
     case "file":
       return `file:${worktreeKey(tab)}/${tab.path}`
     case "diff":
-      return `diff:${worktreeKey(tab)}/${tab.target}${tab.revision ? `@${tab.base ? `${tab.base}..` : ""}${tab.revision}` : ""}/${tab.path}`
+      return `diff:${worktreeKey(tab)}/${tab.target}${diffRevisions(tab)}/${tab.target === "compare" && tab.from ? `${encodeURIComponent(tab.from)}:` : ""}${tab.path}`
     case "graph":
       return `graph:${worktreeKey(tab)}`
     case "board":
@@ -245,6 +275,10 @@ export function tabId(tab: CenterTab): TabId {
       return `commit:${worktreeKey(tab)}/${tab.id}`
     case "merge":
       return `merge:${worktreeKey(tab)}/${tab.path}`
+    case "compare":
+      return `compare:${worktreeKey(tab)}/${tab.direct ? ".." : "..."}/${compareSideKey(tab.base)}/${compareSideKey(tab.head)}`
+    case "merge-preview":
+      return `merge-preview:${worktreeKey(tab)}/${tab.base}...${tab.head}/${tab.path}`
   }
 }
 
@@ -691,6 +725,7 @@ export function reconcileTabs(layout: CenterLayout, drop: (tab: CenterTab) => bo
 const commitId = z.string().regex(/^[0-9a-f]+$/)
 const worktreeRefFields = { node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1) }
 const worktreeFields = { ...worktreeRefFields, path: z.string().min(1) }
+const compareSide = z.strictObject({ rev: z.string().min(1).max(MAX_REVISION_SPEC).optional(), path: z.string().min(1).optional() })
 const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("home") }),
   z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema, instance: z.string().min(1).optional() }),
@@ -702,11 +737,18 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("file"), ...worktreeFields, language: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("untitled"), nonce: z.string().min(1), number: z.number().int().positive(), language: z.string().min(1).optional() }),
-  z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit", "range", "revision"]), revision: commitId.optional(), base: commitId.optional(), from: z.string().min(1).optional() }),
+  z.strictObject({
+    kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit", "range", "revision", "compare"]), revision: commitId.optional(), base: commitId.optional(), from: z.string().min(1).optional(),
+    label: z.string().min(1).optional(), folders: z.strictObject({ base: z.string(), head: z.string() }).optional(),
+  }),
   z.strictObject({ kind: z.literal("graph"), ...worktreeRefFields }),
   z.strictObject({ kind: z.literal("board"), ...worktreeRefFields }),
   z.strictObject({ kind: z.literal("commit"), ...worktreeRefFields, id: commitId }),
   z.strictObject({ kind: z.literal("merge"), ...worktreeFields }),
+  z.strictObject({ kind: z.literal("compare"), ...worktreeRefFields, base: compareSide, head: compareSide, direct: z.literal(true).optional() }),
+  z.strictObject({
+    kind: z.literal("merge-preview"), ...worktreeFields, from: z.string().min(1).optional(), base: commitId, head: commitId, baseLabel: z.string().min(1), headLabel: z.string().min(1),
+  }),
 ])
 const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>
   z.union([

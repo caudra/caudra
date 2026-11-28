@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use caudra_agent::memory::snapshot::{EntryStatus, MemorySnapshot, Placement};
 use caudra_agent::memory::tree::{NODE, Part};
-use caudra_storage::memory_journal::{EntryKind, EntryMeta, EntryOrigin};
+use caudra_storage::memory_journal::{Access, EntryKind, EntryMeta, EntryOrigin};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::text::{Line, Span};
@@ -49,6 +49,12 @@ const ANOTHER_SESSION: &str = "another session";
 const EXTERNAL_EDIT: &str = "an edit made outside Caudra";
 const IMPORT: &str = "the import";
 const LEARNER: &str = "continual learning run";
+const DREAM: &str = "dreaming run";
+const REVERT: &str = "the undo of run";
+const SYNCED: &str = "another machine, through the hub";
+const MODEL_JOIN: &str = " using ";
+const EVIDENCE: &str = "Evidence: ";
+const EVIDENCE_JOIN: &str = ", ";
 
 /// What the pane is drawn against.
 pub(super) struct Scene<'a> {
@@ -307,7 +313,8 @@ pub(super) fn placement(scene: &Scene<'_>, part: &Part) -> Option<String> {
     })
 }
 
-/// `note flaky-tests.md · written Sep 28 14:02 by this session`.
+/// `note flaky-tests.md · written Sep 28 14:02 by this session using
+/// anthropic/claude-sonnet-4-5`.
 pub(super) fn authorship(meta: &EntryMeta, session_id: &str) -> String {
     let (kind, made) = match meta.kind {
         EntryKind::Note => (NOTE_KIND, WRITTEN),
@@ -319,9 +326,55 @@ pub(super) fn authorship(meta: &EntryMeta, session_id: &str) -> String {
         EntryOrigin::External => EXTERNAL_EDIT.to_owned(),
         EntryOrigin::Import => IMPORT.to_owned(),
         EntryOrigin::Learner(run) => format!("{LEARNER} {run}"),
+        EntryOrigin::Dream(run) => format!("{DREAM} {run}"),
+        EntryOrigin::Revert(run) => format!("{REVERT} {run}"),
+        EntryOrigin::Synced => SYNCED.to_owned(),
     };
     let when = local_time(meta.created_ms, MINUTE_FORMAT).unwrap_or_default();
-    format!("{kind} {}{SEPARATOR}{made} {when} by {author}", meta.name)
+    let mut text = format!("{kind} {}{SEPARATOR}{made} {when} by {author}", meta.name);
+    if let Some(model) = &meta.provenance.model {
+        let _ = write!(text, "{MODEL_JOIN}{model}");
+    }
+    text
+}
+
+/// `Evidence: ses_…/itm_…, ses_…/itm_…`: the history the entry cites.
+pub(super) fn evidence(meta: &EntryMeta) -> Option<String> {
+    let refs = &meta.provenance.evidence;
+    (!refs.is_empty()).then(|| format!("{EVIDENCE}{}", refs.join(EVIDENCE_JOIN)))
+}
+
+/// `Recalled 3 times · read in 2 sessions, last Sep 28 14:02 · confirmed
+/// Sep 29 09:10`.
+pub(super) fn usage(access: Option<&Access>) -> String {
+    let access = access.cloned().unwrap_or_default();
+    let mut text = format!(
+        "Recalled {} {}{SEPARATOR}read in {} {}",
+        access.recalled,
+        counted(access.recalled, "time", "times"),
+        access.read,
+        counted(access.read, "session", "sessions"),
+    );
+    if let Some(when) = access
+        .last_read_ms
+        .and_then(|ms| local_time(ms, MINUTE_FORMAT))
+    {
+        let _ = write!(text, ", last {when}");
+    }
+    if let Some(when) = access
+        .last_verified_ms
+        .and_then(|ms| local_time(ms, MINUTE_FORMAT))
+    {
+        let _ = write!(text, "{SEPARATOR}confirmed {when}");
+    }
+    text
+}
+
+fn counted(count: u64, one: &'static str, many: &'static str) -> &'static str {
+    match count {
+        1 => one,
+        _ => many,
+    }
 }
 
 pub(super) fn status_sentence(status: EntryStatus) -> String {
@@ -366,6 +419,7 @@ pub(super) fn ordinal(position: usize) -> String {
 mod tests {
     use caudra_agent::memory::tree::zoom_path;
     use caudra_markdown::mermaid::{Shape, parse};
+    use caudra_storage::memory_journal::Provenance;
     use test_case::test_case;
 
     use super::*;
@@ -375,6 +429,9 @@ mod tests {
     const MAX_BOXES: usize = 7;
     const NOT_A_FLOWCHART: &str = "the drawing would fall back to a code fence";
     const TOO_MANY_BOXES: &str = "the drawing holds more than seven boxes";
+    const AUTHOR_MODEL: &str = "anthropic/claude-test";
+    const FIRST_REF: &str = "session-a/item-a";
+    const SECOND_REF: &str = "session-b/item-b";
 
     fn scene_parts(fixture: &MemorySnapshot) -> Vec<Part> {
         fixture.view.clone()
@@ -481,6 +538,50 @@ mod tests {
     #[test_case(22, "22nd")]
     fn ordinals_read_as_spoken(position: usize, expected: &str) {
         assert_eq!(ordinal(position), expected);
+    }
+
+    #[test]
+    fn a_note_names_its_writer_model_and_evidence() {
+        let mut meta = Fixture::notes(1).snapshot().entries[0].clone();
+        meta.provenance = Provenance {
+            model: Some(AUTHOR_MODEL.to_owned()),
+            evidence: vec![FIRST_REF.to_owned(), SECOND_REF.to_owned()],
+        };
+
+        assert!(
+            authorship(&meta, "").ends_with(&format!("{MODEL_JOIN}{AUTHOR_MODEL}")),
+            "{meta:?}"
+        );
+        assert_eq!(
+            evidence(&meta).as_deref(),
+            Some(format!("{EVIDENCE}{FIRST_REF}{EVIDENCE_JOIN}{SECOND_REF}").as_str())
+        );
+        meta.provenance = Provenance::default();
+        assert!(!authorship(&meta, "").contains(MODEL_JOIN));
+        assert_eq!(evidence(&meta), None);
+    }
+
+    #[test_case(0, 0, None, "Recalled 0 times \u{b7} read in 0 sessions" ; "never_used")]
+    #[test_case(1, 1, None, "Recalled 1 time \u{b7} read in 1 session" ; "once_each")]
+    #[test_case(3, 2, Some(0), "Recalled 3 times \u{b7} read in 2 sessions \u{b7} confirmed" ; "confirmed")]
+    fn usage_counts_recalls_and_reading_sessions(
+        recalled: u64,
+        read: u64,
+        verified: Option<i64>,
+        expected: &str,
+    ) {
+        let access = Access {
+            recalled,
+            read,
+            last_read_ms: None,
+            last_verified_ms: verified,
+        };
+
+        assert!(
+            usage(Some(&access)).starts_with(expected),
+            "{}",
+            usage(Some(&access))
+        );
     }
 
     #[test]

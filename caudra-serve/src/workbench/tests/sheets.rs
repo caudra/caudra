@@ -1,8 +1,14 @@
 use std::fs;
 use std::io::{Cursor, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 
-use caudra_agent::code::sheet::MAX_ENGINE_BYTES;
 use caudra_agent::code::sheet::book::{Book, CellInput};
+use caudra_agent::code::sheet::engine::testing::{
+    PAST_THE_VIEWER, holding, past_the_viewer, summed_in_groups,
+};
+use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
+use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, SheetError};
 use http::header::CACHE_CONTROL;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -16,7 +22,10 @@ use super::super::files::{STALE, hash};
 use super::{DOWNLOAD_TICKET, FILE, Fixture, ticket_url};
 use crate::routes::NO_STORE;
 use crate::test_server::Reply;
-use crate::workbench::sheets::{LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER};
+use crate::workbench::sheets::{
+    LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER,
+    SHEET_SAVE_REFUSED_HEADER, TAKEN,
+};
 
 const BOOK: &str = "budget.xlsx";
 const COPY_BOOK: &str = "budget (copy).xlsx";
@@ -25,6 +34,11 @@ const OUTSIDE_BOOK: &str = "../outside.xlsx";
 const OPENDOCUMENT_BOOK: &str = "budget.ods";
 const MISSING_BOOK: &str = "missing.xlsx";
 const FOLDER_BOOK: &str = "folder.xlsx";
+#[cfg(unix)]
+const LINKED_BOOK: &str = "linked.xlsx";
+#[cfg(unix)]
+const DANGLING_BOOK: &str = "dangling.xlsx";
+const BELOW_A_FILE_BOOK: &str = "budget.xlsx/inside.xlsx";
 const PATH_FIELD: &str = "path";
 const EXPECTED_HASH_FIELD: &str = "expected_hash";
 const SHEET: &str = "sheet";
@@ -44,6 +58,8 @@ const RAISED_COST: &str = "1500";
 const RAISED_TOTAL: &str = "3000";
 /// A byte that starts no workbook in the engine's encoding.
 const NOT_ENGINE: u8 = b'x';
+const TOTAL_IN_FILE: &str = "cell B3 of xl/worksheets/sheet1.xml";
+const TOTAL_IN_ENGINE: &str = "Q1!B3";
 
 /// A workbook whose first sheet holds [`CELLS`].
 fn workbook() -> Vec<u8> {
@@ -205,6 +221,209 @@ fn a_refused_save_leaves_the_file_as_it_was(
         assert!(reply.body.contains(CHARTS), "{}", reply.body);
     }
     assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+/// [`workbook`] with a total IronCalc writes back deeper than Excel lets a formula nest, as the
+/// web viewer's engine sends it: it keeps `1^1^1` as `(1^1)^1`.
+fn too_deep() -> Book {
+    let mut book = Book::load(&workbook()).unwrap();
+    let chain = format!("={}1", "1^".repeat(MAX_FORMULA_NESTING + 2));
+    book.set_unchecked(0, TOTAL.0, TOTAL.1, &chain).unwrap();
+    book.evaluate().unwrap();
+    book
+}
+
+#[test]
+fn a_workbook_past_the_formula_limits_does_not_reach_the_engine() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(BOOK), too_deep().save().unwrap()).unwrap();
+
+    let reply = fixture.get(&format!("sheet?path={BOOK}"));
+
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.body
+    );
+    let refusal = SheetError::FormulaTooDeep(TOTAL_IN_FILE.to_owned()).to_string();
+    assert!(reply.body.contains(&refusal), "{}", reply.body);
+}
+
+#[test]
+fn a_save_past_the_formula_limits_leaves_the_file_as_it_was() {
+    let fixture = Fixture::new();
+    let file = fixture.root.path().join(BOOK);
+    let xlsx = workbook();
+    fs::write(&file, &xlsx).unwrap();
+
+    let reply = save(&fixture, BOOK, &hash(&xlsx), too_deep().to_bytes());
+
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.body
+    );
+    let refusal = SheetError::FormulaTooDeep(TOTAL_IN_ENGINE.to_owned()).to_string();
+    assert!(reply.body.contains(&refusal), "{}", reply.body);
+    assert_eq!(fs::read(&file).unwrap(), xlsx);
+}
+
+/// A workbook holding a formula a save writes past Excel's limits, and the viewer's engine takes,
+/// reaches the engine with why a save is refused, and a save that still holds the formula is
+/// refused for that reason.
+#[test]
+fn a_workbook_a_save_would_refuse_reaches_the_engine_with_why() {
+    let fixture = Fixture::new();
+    let file = fixture.root.path().join(BOOK);
+    let (formula, refusal) = summed_in_groups();
+    let xlsx = holding(&formula);
+    fs::write(&file, &xlsx).unwrap();
+    let refusal = refusal.to_string();
+
+    let opened = fixture.send_raw(Method::GET, &format!("sheet?path={BOOK}"), None);
+
+    assert_eq!(opened.status, StatusCode::OK);
+    let carried: String = form_urlencoded::byte_serialize(refusal.as_bytes()).collect();
+    assert_eq!(opened.headers[SHEET_SAVE_REFUSED_HEADER], carried.as_str());
+    let reply = save(&fixture, BOOK, &hash(&xlsx), opened.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.body
+    );
+    assert!(reply.body.contains(&refusal), "{}", reply.body);
+    assert_eq!(fs::read(&file).unwrap(), xlsx);
+}
+
+/// A workbook with formulas past what the viewer's engine takes reaches it as a read-only copy
+/// with a notice naming them, and a save of that copy over the file is refused, naming them too.
+#[test]
+fn a_workbook_past_the_viewers_engine_reaches_it_read_only_and_no_save_replaces_it() {
+    let fixture = Fixture::new();
+    let file = fixture.root.path().join(BOOK);
+    let xlsx = past_the_viewer();
+    fs::write(&file, &xlsx).unwrap();
+
+    let opened = fixture.send_raw(Method::GET, &format!("sheet?path={BOOK}"), None);
+
+    assert_eq!(opened.status, StatusCode::OK);
+    let notice: String = form_urlencoded::parse(opened.headers[SHEET_READ_ONLY_HEADER].as_bytes())
+        .map(|(text, _)| text.into_owned())
+        .collect();
+    assert!(notice.contains(PAST_THE_VIEWER), "{notice}");
+    let reply = save(&fixture, BOOK, &hash(&xlsx), opened.body);
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    let refusal = SheetError::ViewerReadOnly(PAST_THE_VIEWER.to_owned()).to_string();
+    assert!(reply.body.contains(&refusal), "{}", reply.body);
+    assert_eq!(fs::read(&file).unwrap(), xlsx);
+}
+
+#[test]
+fn a_workbook_the_viewers_engine_takes_reaches_it_without_a_notice() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(BOOK), workbook()).unwrap();
+    let opened = fixture.send_raw(Method::GET, &format!("sheet?path={BOOK}"), None);
+    assert_eq!(opened.headers[SHEET_READ_ONLY_HEADER], "");
+}
+
+/// A save checks the file before the engine reads the body, so a body it cannot read never hides
+/// a missing file, a stale hash, an entry in the way of a copy or a path no copy can take.
+#[test_case(MISSING_BOOK, Some(STALE_HASH), StatusCode::NOT_FOUND, None ; "a_missing_file")]
+#[test_case(BOOK, Some(STALE_HASH), StatusCode::PRECONDITION_FAILED, Some(STALE) ; "a_stale_hash")]
+#[test_case(BOOK, None, StatusCode::CONFLICT, Some(TAKEN) ; "a_file_in_the_way_of_a_copy")]
+#[test_case(FOLDER_BOOK, None, StatusCode::CONFLICT, Some(TAKEN) ; "a_folder_in_the_way_of_a_copy")]
+#[cfg_attr(unix, test_case(LINKED_BOOK, None, StatusCode::CONFLICT, Some(TAKEN) ; "a_link_in_the_way_of_a_copy"))]
+#[cfg_attr(unix, test_case(DANGLING_BOOK, None, StatusCode::CONFLICT, Some(TAKEN) ; "a_dangling_link_in_the_way_of_a_copy"))]
+#[test_case(BELOW_A_FILE_BOOK, None, StatusCode::BAD_REQUEST, None ; "a_copy_below_a_file")]
+#[test_case(OUTSIDE_BOOK, None, StatusCode::FORBIDDEN, None ; "a_copy_outside_the_worktree")]
+fn a_save_checks_the_file_before_the_engine_reads_the_body(
+    path: &str,
+    expected_hash: Option<&str>,
+    status: StatusCode,
+    message: Option<&str>,
+) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let xlsx = workbook();
+    fs::write(root.join(BOOK), &xlsx).unwrap();
+    fs::create_dir(root.join(FOLDER_BOOK)).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(BOOK, root.join(LINKED_BOOK)).unwrap();
+        symlink(MISSING_BOOK, root.join(DANGLING_BOOK)).unwrap();
+    }
+    let unreadable = vec![NOT_ENGINE];
+
+    let reply = match expected_hash {
+        Some(expected_hash) => save(&fixture, path, expected_hash, unreadable),
+        None => copy(&fixture, path, unreadable),
+    };
+
+    assert_eq!(reply.status, status, "{}", reply.body);
+    if let Some(message) = message {
+        assert!(reply.body.contains(message), "{}", reply.body);
+    }
+    assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
+}
+
+/// The viewer retries a save answered 503 and takes 409 as a conflict on disk, so a save that
+/// meets a busy worktree answers 503, while opening the workbook keeps 409.
+#[test]
+fn a_save_into_a_busy_worktree_is_one_to_retry() {
+    let fixture = Fixture::new();
+    let xlsx = workbook();
+    fs::write(fixture.root.path().join(BOOK), &xlsx).unwrap();
+    let _removal = fixture.removals.claim(fixture.root.path()).unwrap();
+
+    let reply = save(
+        &fixture,
+        BOOK,
+        &hash(&xlsx),
+        raised(Book::load(&xlsx).unwrap()),
+    );
+
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(
+        fixture.get(&format!("sheet?path={BOOK}")).status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
+}
+
+/// A workbook another save or program holds locked is not a conflict, so its save answers 503,
+/// which the viewer retries.
+#[cfg(unix)]
+#[test]
+fn a_save_over_a_workbook_another_program_holds_is_one_to_retry() {
+    let fixture = Fixture::new();
+    let file = fixture.root.path().join(BOOK);
+    let xlsx = workbook();
+    fs::write(&file, &xlsx).unwrap();
+    let held = fs::File::open(&file).unwrap();
+    held.lock().unwrap();
+
+    let reply = save(
+        &fixture,
+        BOOK,
+        &hash(&xlsx),
+        raised(Book::load(&xlsx).unwrap()),
+    );
+
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(fs::read(&file).unwrap(), xlsx);
 }
 
 #[test]

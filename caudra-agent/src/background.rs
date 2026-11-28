@@ -108,6 +108,7 @@ const INTERRUPTED: &str = "Execution interrupted by session shutdown or crash; e
 const SHUTDOWN_INTERRUPTED: &str = "Caudra shut down while this task ran. Its transcript was kept, and it continues under the same task_id once the session reopens.";
 const SHUTDOWN_JOB_INTERRUPTED: &str =
     "Caudra shut down while this job ran; its outcome is unknown and it was not run again.";
+pub(crate) const FORK_LEFT_RUNNING: &str = "The session was forked while this task was running. It continues only in the original session, so this fork has no result for it.";
 /// Marks an outcome the shutdown cut off and the next restore has yet to report.
 const RESTART_PENDING_FIELD: &str = "restart_pending";
 const RESTART_CONTINUATION_FIELD: &str = "restart_continuation";
@@ -3642,7 +3643,8 @@ impl BackgroundTasks {
         owned.steering_observations = None;
         owned.steering_order.clear();
         owned.live_sink = None;
-        let mut prepared = PreparedTask::prepare(&owned, request, Some(reporter.clone())).await?;
+        let mut prepared =
+            PreparedTask::prepare(&owned, request, Some(reporter.clone()), None).await?;
         let checkpoint = (|| {
             let snapshot = if let Some(messages) = continuation_transcript {
                 let snapshot =
@@ -4183,6 +4185,24 @@ fn interruption(record: &TaskRecord) -> Option<StopCause> {
         .and_then(Value::as_bool)
         .filter(|pending| *pending && record.state == INTERRUPTED_STATE)
         .map(|_| StopCause::Shutdown)
+}
+
+/// `record` as a fork of its session keeps it. A run still unfinished goes on
+/// in the source only, so the fork holds it as interrupted with nothing to
+/// resume, as [`BackgroundTasks::spawn`] then restores it.
+pub(crate) fn forked_record(mut record: TaskRecord) -> TaskRecord {
+    if interruption(&record).is_none() {
+        return record;
+    }
+    let mut outcome = json!({"error": FORK_LEFT_RUNNING});
+    if record.kind() == JobKind::Agent {
+        outcome["success"] = json!(false);
+        outcome["cancelled"] = json!(false);
+    }
+    record.state = INTERRUPTED_STATE.into();
+    record.outcome = Some(outcome);
+    record.output_ref = None;
+    record
 }
 
 /// Whether an earlier build ended `record`, a background agent task, as

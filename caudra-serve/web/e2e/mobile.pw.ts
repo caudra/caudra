@@ -8,6 +8,7 @@ import { RENAME_SESSION } from "../client/src/sessions/rename"
 import { ALL_TABS, APP_MENU, SESSION_MENU, TAB_SWITCHER } from "../src/lib/menu-labels"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
+import { ENTER_LABEL } from "../src/terminal/terminal-keys"
 import { finger } from "./finger"
 import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE, UNSCRIPTED_REPLY } from "./model"
 import { chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
@@ -15,6 +16,8 @@ import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const PHONES = ["phone", "phone-small"]
+/** Only the desktop's chat lane is wide enough for a diff's sides next to each other. */
+const SIDE_BY_SIDE = "Side by side"
 const KEYBOARD_HEIGHT_RATIO = 0.55
 /** How far a finger drags the transcript, well past the slop that tells a drag from a tap. */
 const DISMISS_DRAG_PX = 40
@@ -96,7 +99,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await shot("timeline")
   const diff = page.getByTestId("change-diff").first()
   await diff.scrollIntoViewIfNeeded()
-  await expect.soft(diff.getByRole("radiogroup", { name: "Diff layout", exact: true })).toHaveCount(phone ? 0 : 1)
+  await expect.soft(diff.getByRole("button", { name: SIDE_BY_SIDE, exact: true })).toHaveCount(info.project.name === "desktop" ? 1 : 0)
   await shot("diff")
   const openImage = page.getByRole("button", { name: /^Open image/ }).first()
   await openImage.scrollIntoViewIfNeeded()
@@ -228,7 +231,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await tabs.getByRole("button", { name: "Files", exact: true }).click()
   }
   await tabs.getByRole("button", { name: "Changes", exact: true }).click()
-  await page.getByRole("button", { name: /wide\.ts/ }).first().click()
+  await page.getByRole("region", { name: "Changes", exact: true }).getByRole("button", { name: "Git status M wide.ts", exact: true }).click()
   await expect(page.getByLabel("Diff for wide.ts").filter({ visible: true })).toBeVisible()
   await expect.soft(page.getByTestId("center-pane").getByRole("radiogroup", { name: "Diff layout", exact: true })).toHaveCount(phone ? 0 : 1)
   expect.soft(await noPageScroll(page)).toBe(true)
@@ -261,9 +264,11 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await expect(keys.getByRole("button", { name: "Control" })).toHaveAttribute("aria-pressed", "true")
     await page.keyboard.type("c")
     await expect(keys.getByRole("button", { name: "Control" })).toHaveAttribute("aria-pressed", "false")
+    await keys.getByRole("button", { name: ENTER_LABEL, exact: true }).tap()
+    await expect(terminalField).toBeFocused()
     await keys.getByRole("button", { name: "Tab" }).click()
     await keys.getByRole("button", { name: "Up arrow" }).click()
-    await expect.poll(() => Buffer.concat(sent).toString("latin1")).toMatch(/\x1b[\s\S]*\x03[\s\S]*\t[\s\S]*\x1b[[O]A/)
+    await expect.poll(() => Buffer.concat(sent).toString("latin1")).toMatch(/\x1b[\s\S]*\x03[\s\S]*\r[\s\S]*\t[\s\S]*\x1b[[O]A/)
     await toggle.tap()
     await expect(terminalField).not.toBeFocused()
     await expect(toggle).toHaveAccessibleName(SHOW_KEYBOARD)

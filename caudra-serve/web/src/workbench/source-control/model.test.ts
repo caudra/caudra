@@ -11,6 +11,7 @@ const STATUS: GitStatus = {
   unstaged: [{ path: "src/app/main.ts", status: "M" }, { path: "src/lib/util.ts", status: "D" }],
   untracked: [{ path: "notes.txt", status: "U" }],
   truncated: false,
+  operation: null,
 }
 const UPSTREAM = { name: "origin/main", tip: "b", ahead: 0, behind: 0, merge_base: "b" }
 const REFS: GitRefs = { branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: { default: null, branches: [] }, fetched_at: null }

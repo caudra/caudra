@@ -665,7 +665,7 @@ fn elements(count: usize) -> String {
 /// call loaded, checked again right before the atomic rename.
 fn replace(path: &Path, bytes: &[u8], current: &[u8]) -> Result<(), DrawingError> {
     within_bound(bytes.len() as u64)?;
-    replace_snapshot(path, bytes, current, MAX_FILE_BYTES, None)
+    replace_snapshot(path, bytes, current, MAX_FILE_BYTES, None, || false)
         .map(|_| ())
         .map_err(|error| match error {
             SaveError::Stale(_) => DrawingError::Stale,

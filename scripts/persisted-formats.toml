@@ -27,6 +27,7 @@ path = "caudra-serve/src/link/registry.rs"
 const = "NODES_VERSION"
 # v2 stores the scopes a hub grants each node, `mail` and `mail:wake` among
 # them. Loading a v1 file grants its nodes both mail scopes and drops `tui`.
+# v3 adds the `memory` scope, which loading a v1 or v2 file grants every node.
 kind = "record"
 
 [[tracked]]
@@ -52,6 +53,14 @@ path = "caudra-agent/src/peers/mail.rs"
 const = "MAIL_VERSION"
 # v3 separates admission from durable settlement, and lets the hub ask a node to
 # review and decide held mail for its owner; unknown versions close the channel.
+kind = "protocol"
+
+[[tracked]]
+name = "memory-sync-frames"
+path = "caudra-agent/src/memory/sync.rs"
+const = "MEMORY_SYNC_VERSION"
+# The `memory` channel's frames, negotiated through the `memory` hello feature
+# rather than WIRE_VERSION; another version closes the channel, not the link.
 kind = "protocol"
 
 [[tracked]]
@@ -319,6 +328,11 @@ const = "UNSCOPED_NODES_VERSION"
 reason = "The nodes.json version before scopes, which loading upgrades, fixed history and never written"
 
 [[exempt]]
+path = "caudra-serve/src/link/registry.rs"
+const = "PRE_MEMORY_NODES_VERSION"
+reason = "The nodes.json version before the memory scope, which loading upgrades, fixed history and never written"
+
+[[exempt]]
 path = "caudra-serve/src/link/wake.rs"
 const = "ACP_PROTOCOL_VERSION"
 reason = "ACP protocol version the hub's agent-wake client announces, set by the ACP spec"
@@ -437,3 +451,18 @@ reason = "Output size limit"
 path = "caudra-serve/src/terminal/screen/picture.rs"
 const = "GIF_VERSION_END"
 reason = "Last byte of a GIF file's signature, set by the GIF format"
+
+[[exempt]]
+path = "caudra-agent/src/code/sheet/book.rs"
+const = "LONG_FORMAT_BYTES"
+reason = "Length of a number format a test sets, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-agent/src/code/sheet/mod.rs"
+const = "MAX_NUMBER_FORMAT_CHARS"
+reason = "Excel's limit on the length of a number format, a sheet edit's input bound"
+
+[[exempt]]
+path = "caudra-files/src/fs/digest.rs"
+const = "VERSION_BYTES"
+reason = "Length of a file's version token. The serving process computes and checks it on each request and browsers keep it only in memory, so a new length answers 412 like a changed file"

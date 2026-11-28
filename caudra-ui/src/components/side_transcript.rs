@@ -8,6 +8,7 @@ use std::mem;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use caudra_agent::agent::aside::Suggestion;
 use caudra_agent::{AgentEvent, format_live_duration, format_settled_duration};
 use caudra_grab::grab_scope;
 use caudra_providers::{Billing, TokenUsage, format_tokens};
@@ -70,6 +71,13 @@ const INITIAL_SEND_HINT: &str = " Send";
 const COMPACT_SEND_HINT: &str = " Follow-up";
 const COMPACT_QUEUE_HINT: &str = " Queue";
 const CLEAR_HINT: &str = " Clear";
+const STOP_HINT: &str = " Stop";
+const SUMMARIZE_HINT: &str = " Summarize for chat";
+const SUGGEST_HINT: &str = " Suggest an answer";
+const REFINE_HINT: &str = " Refine plan";
+const USE_IN_CHAT_HINT: &str = " Use in chat";
+const APPLY_HINT: &str = " Apply to form";
+const USE_HINT: &str = " Use";
 const FOOTER_GAP: &str = "   ";
 const COMPACT_FOOTER_GAP: &str = " ";
 const WAITING_PLACEHOLDER: &str = "waiting for the answer…";
@@ -97,8 +105,47 @@ const TIP_KEEP: &str = "Close this side thread. It is kept until you clear it or
 session changes, and F2 or /btw reopens it";
 const TIP_BACK: &str = "Return to the question form, unchanged";
 const TIP_CLEAR: &str = "Forget this side thread and start an empty one. Nothing in it is kept";
+const TIP_STOP: &str = "Stop this answer. The thread and the window stay";
+const TIP_SUMMARIZE: &str = "Write a message for the main chat that carries over what this \
+thread settled. Nothing is sent";
+const TIP_SUGGEST: &str = "Suggest answers to the form from this thread and the conversation. \
+Nothing is submitted";
+const TIP_REFINE: &str = "Write revisions to the plan from this thread. Nothing is sent";
+const TIP_USE_IN_CHAT: &str = "Put the message in the main composer, unsent, and close this window";
+const TIP_APPLY: &str = "Fill the form with the suggested answers and go back to it. Nothing \
+is submitted";
+const TIP_USE: &str = "Hide the plan form and put the revisions in the composer, unsent";
 
 const CLOSE_CONTROL: Control = Control::command(ESC_LABEL, CLOSE_HINT, TIP_CLOSE, Command::Close);
+/// Leads the footer while an answer streams, so a narrow one keeps it.
+const STOP_CONTROL: Control = Control::command(key::QUIT.label, STOP_HINT, TIP_STOP, Command::Stop);
+const SUMMARIZE_CONTROL: Control = Control::command(
+    key::BTW_SUMMARIZE.label,
+    SUMMARIZE_HINT,
+    TIP_SUMMARIZE,
+    Command::Summarize,
+);
+const SUGGEST_CONTROL: Control = Control::command(
+    key::BTW_SUMMARIZE.label,
+    SUGGEST_HINT,
+    TIP_SUGGEST,
+    Command::Summarize,
+);
+const REFINE_CONTROL: Control = Control::command(
+    key::BTW_SUMMARIZE.label,
+    REFINE_HINT,
+    TIP_REFINE,
+    Command::Summarize,
+);
+const USE_IN_CHAT_CONTROL: Control = Control::command(
+    key::BTW_USE.label,
+    USE_IN_CHAT_HINT,
+    TIP_USE_IN_CHAT,
+    Command::Use,
+);
+const APPLY_CONTROL: Control =
+    Control::command(key::BTW_USE.label, APPLY_HINT, TIP_APPLY, Command::Use);
+const USE_CONTROL: Control = Control::command(key::BTW_USE.label, USE_HINT, TIP_USE, Command::Use);
 const CTRL_COPY_CONTROL: Control =
     Control::command(CTRL_COPY_LABEL, COPY_HINT, TIP_COPY, Command::Copy);
 const OBSERVE_FOOTER: [Control; 3] = [
@@ -152,6 +199,10 @@ impl SideFooter {
         matches!(self, Self::FollowUp | Self::Clarify | Self::Ask)
     }
 
+    fn stops(self) -> bool {
+        matches!(self, Self::FollowUp | Self::Clarify)
+    }
+
     fn controls(self) -> &'static [Control] {
         match self {
             Self::Observe => &OBSERVE_FOOTER,
@@ -163,12 +214,66 @@ impl SideFooter {
     }
 }
 
+/// Where `/btw` was opened, which says what its summary is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BtwOrigin {
+    /// The main chat, which gets a message carrying the thread over.
+    #[default]
+    Chat,
+    /// A question form, which gets suggested answers.
+    Question,
+    /// A plan waiting for approval, which gets revisions.
+    Plan,
+}
+
+impl BtwOrigin {
+    fn summarize_control(self) -> &'static Control {
+        match self {
+            Self::Chat => &SUMMARIZE_CONTROL,
+            Self::Question => &SUGGEST_CONTROL,
+            Self::Plan => &REFINE_CONTROL,
+        }
+    }
+}
+
+/// A summary the owner can use where `/btw` was opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BtwResult {
+    /// A message for the main composer.
+    Message(String),
+    /// Revisions for the plan waiting for approval.
+    Plan(String),
+    /// Answers for the question form.
+    Suggestion(Suggestion),
+}
+
+impl BtwResult {
+    fn origin(&self) -> BtwOrigin {
+        match self {
+            Self::Message(_) => BtwOrigin::Chat,
+            Self::Plan(_) => BtwOrigin::Plan,
+            Self::Suggestion(_) => BtwOrigin::Question,
+        }
+    }
+
+    fn control(&self) -> &'static Control {
+        match self {
+            Self::Message(_) => &USE_IN_CHAT_CONTROL,
+            Self::Plan(_) => &USE_CONTROL,
+            Self::Suggestion(_) => &APPLY_CONTROL,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Copy,
     Send,
     Close,
     Clear,
+    Stop,
+    Summarize,
+    Use,
 }
 
 /// One footer control: the key it names, the words that gloss it, what its
@@ -227,6 +332,10 @@ pub(crate) enum SideAction {
     Clear,
     /// Stop the live run and keep the window.
     Interrupt,
+    /// Ask for the summary that fits where `/btw` was opened.
+    Summarize(BtwOrigin),
+    /// Use the summary the last run wrote.
+    Use(BtwResult),
 }
 
 /// What a run spent, request by request. Every request resends the whole
@@ -297,6 +406,10 @@ pub(crate) struct SideTranscript {
     /// until the next press, so a copy chord can still take it.
     sweep: Option<Selection>,
     sweeping: bool,
+    /// What the summary control asks for.
+    origin: BtwOrigin,
+    /// The summary the last run wrote, until it is used or the next run starts.
+    result: Option<BtwResult>,
 }
 
 impl SideTranscript {
@@ -320,6 +433,8 @@ impl SideTranscript {
             pressed: false,
             sweep: None,
             sweeping: false,
+            origin: BtwOrigin::default(),
+            result: None,
         }
     }
 
@@ -335,6 +450,56 @@ impl SideTranscript {
     pub fn set_footer(&mut self, footer: SideFooter) {
         self.footer = footer;
         self.footer_hits.reset();
+    }
+
+    pub fn origin(&self) -> BtwOrigin {
+        self.origin
+    }
+
+    /// A summary written for another origin goes with the change.
+    pub fn set_origin(&mut self, origin: BtwOrigin) {
+        if origin != self.origin {
+            self.result = None;
+        }
+        self.origin = origin;
+        self.footer_hits.reset();
+    }
+
+    /// Offers `result` until it is used or the next run starts, if it is for
+    /// where the window was opened now.
+    pub fn offer(&mut self, result: BtwResult) {
+        if result.origin() == self.origin {
+            self.result = Some(result);
+            self.footer_hits.reset();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn result(&self) -> Option<&BtwResult> {
+        self.result.as_ref()
+    }
+
+    /// Whether the summary control asks anything now: a suggestion reads the
+    /// form whether or not the thread asked about it, the others need an
+    /// answer to summarize.
+    fn summarizes(&self) -> bool {
+        self.footer.has_composer()
+            && !self.is_running()
+            && (self.origin == BtwOrigin::Question || self.text().is_some())
+    }
+
+    pub fn summarize(&self) -> SideAction {
+        match self.summarizes() {
+            true => SideAction::Summarize(self.origin),
+            false => SideAction::Consumed,
+        }
+    }
+
+    fn use_result(&mut self) -> SideAction {
+        self.footer_hits.reset();
+        self.result
+            .take()
+            .map_or(SideAction::Consumed, SideAction::Use)
     }
 
     #[cfg(test)]
@@ -371,10 +536,13 @@ impl SideTranscript {
         &self.header
     }
 
-    /// Starts the status row's clock for a run the owner just started.
+    /// Starts the status row's clock for a run the owner just started. The
+    /// footer's controls change with it, so a press held over one is let go.
     pub fn begin_run(&mut self) {
         self.started = Some(Instant::now());
         self.spend = RunSpend::default();
+        self.result = None;
+        self.footer_hits.reset();
     }
 
     /// Counts one request of the live run towards the line under its answer.
@@ -387,6 +555,7 @@ impl SideTranscript {
         let Some(started) = self.started.take() else {
             return;
         };
+        self.footer_hits.reset();
         self.chat.flush();
         let summary = self.spend.summary(live_elapsed(started));
         self.push_notice(summary);
@@ -501,6 +670,12 @@ impl SideTranscript {
     fn handle_composer_key(&mut self, key_event: KeyEvent) -> SideAction {
         if key::CLEAR_BTW.matches(key_event) && self.footer == SideFooter::FollowUp {
             return SideAction::Clear;
+        }
+        if key::BTW_SUMMARIZE.matches(key_event) && self.summarizes() {
+            return self.summarize();
+        }
+        if key::BTW_USE.matches(key_event) && self.result.is_some() {
+            return self.use_result();
         }
         if key::QUIT.matches(key_event) {
             if let Some(text) = self.input.selected_text() {
@@ -760,11 +935,22 @@ impl SideTranscript {
         }
     }
 
+    /// The controls the footer draws, in the order a narrow one keeps them:
+    /// a summary ready to use leads, and the control that asks for one comes
+    /// last.
+    fn controls(&self) -> impl Iterator<Item = &'static Control> + Clone {
+        let stop = (self.footer.stops() && self.is_running()).then_some(&STOP_CONTROL);
+        let used = self.result.as_ref().map(BtwResult::control);
+        let summarize = self.summarizes().then(|| self.origin.summarize_control());
+        stop.into_iter()
+            .chain(used)
+            .chain(self.footer.controls())
+            .chain(summarize)
+    }
+
     /// The pressable control at `index` among the ones the footer drew.
     fn pressable(&self, index: usize) -> Option<(&'static Control, Command)> {
-        self.footer
-            .controls()
-            .iter()
+        self.controls()
             .filter_map(|control| control.command.map(|command| (control, command)))
             .nth(index)
     }
@@ -778,7 +964,10 @@ impl SideTranscript {
             },
             Some(Command::Close) => self.dismiss(),
             Some(Command::Clear) => SideAction::Clear,
-            None => SideAction::Consumed,
+            Some(Command::Stop) if self.is_running() => SideAction::Interrupt,
+            Some(Command::Summarize) => self.summarize(),
+            Some(Command::Use) => self.use_result(),
+            Some(Command::Stop) | None => SideAction::Consumed,
         }
     }
 
@@ -788,9 +977,9 @@ impl SideTranscript {
     /// the controls that stay are drawn whole.
     fn footer_line(&self, width: u16) -> FooterLine {
         let theme = theme::current();
-        let controls = self.footer.controls();
+        let controls = self.controls();
         let roomy: usize = controls
-            .iter()
+            .clone()
             .enumerate()
             .map(|(index, control)| {
                 control.label.width()
@@ -805,7 +994,7 @@ impl SideTranscript {
         };
         let mut footer = FooterLine::default();
         let mut used = 0;
-        for (index, control) in controls.iter().enumerate() {
+        for (index, control) in controls.enumerate() {
             let hint = self.control_hint(control, compact, width);
             used += control.label.width() + hint.width() + usize::from(index > 0) * gap.width();
             if compact && used > usize::from(width) {
@@ -1081,6 +1270,7 @@ mod tests {
     const LATER: &str = "and then";
     const SWEPT_CHARS: usize = 9;
     const WIDE: u16 = 100;
+    const ROOMY: u16 = 180;
     const NARROW: u16 = 40;
     const TINY: u16 = 20;
     const HEIGHT: u16 = 24;
@@ -1206,6 +1396,136 @@ mod tests {
         }
         let screen = buffer_text(&draw(&mut side, WIDE));
         assert!(screen.contains(hint), "{NOT_DRAWN}: {hint}");
+    }
+
+    #[test_case(SideFooter::FollowUp, true, true ; "follow_up_running")]
+    #[test_case(SideFooter::FollowUp, false, false ; "follow_up_idle")]
+    #[test_case(SideFooter::Clarify, true, true ; "clarify_running")]
+    #[test_case(SideFooter::Copy, true, false ; "copy_keeps_its_own_keys")]
+    fn stop_shows_while_an_answer_streams(footer: SideFooter, running: bool, shown: bool) {
+        let mut side = answered(footer);
+        if running {
+            side.begin_run();
+        }
+        let screen = buffer_text(&draw(&mut side, WIDE));
+        assert_eq!(screen.contains(STOP_HINT.trim()), shown, "{screen}");
+    }
+
+    #[test_case(WIDE ; "wide")]
+    #[test_case(NARROW ; "narrow")]
+    fn the_stop_control_interrupts_and_a_narrow_footer_keeps_it(width: u16) {
+        let mut side = answered(SideFooter::FollowUp);
+        side.begin_run();
+        let screen = buffer_text(&draw(&mut side, width));
+        assert!(screen.contains(STOP_HINT.trim()), "{NOT_DRAWN}: {screen}");
+        let stop = side.footer_hit(0).as_position();
+        mouse(&mut side, MouseEventKind::Down(MouseButton::Left), stop);
+        assert_eq!(
+            mouse(&mut side, MouseEventKind::Up(MouseButton::Left), stop),
+            SideAction::Interrupt
+        );
+        assert!(side.is_open());
+    }
+
+    #[test]
+    fn a_press_on_stop_never_lands_on_what_replaces_it() {
+        let mut side = answered(SideFooter::FollowUp);
+        type_text(&mut side, LATER);
+        side.begin_run();
+        draw(&mut side, WIDE);
+        let stop = side.footer_hit(0).as_position();
+        mouse(&mut side, MouseEventKind::Down(MouseButton::Left), stop);
+
+        side.finish_run();
+        draw(&mut side, WIDE);
+
+        assert_eq!(
+            mouse(&mut side, MouseEventKind::Up(MouseButton::Left), stop),
+            SideAction::Consumed
+        );
+        assert_eq!(side.input_text(), LATER);
+    }
+
+    #[test_case(BtwOrigin::Chat, SUMMARIZE_HINT ; "chat_summarizes")]
+    #[test_case(BtwOrigin::Question, SUGGEST_HINT ; "question_suggests")]
+    #[test_case(BtwOrigin::Plan, REFINE_HINT ; "plan_refines")]
+    fn the_summary_control_fits_where_btw_opened(origin: BtwOrigin, hint: &str) {
+        let mut side = answered(SideFooter::FollowUp);
+        side.set_origin(origin);
+        let screen = buffer_text(&draw(&mut side, ROOMY));
+        assert!(screen.contains(hint.trim()), "{NOT_DRAWN}: {screen}");
+        assert_eq!(
+            side.handle_key(key::BTW_SUMMARIZE.to_key_event()),
+            SideAction::Summarize(origin)
+        );
+    }
+
+    #[test_case(BtwOrigin::Chat, false, false ; "chat_needs_an_answer")]
+    #[test_case(BtwOrigin::Question, false, true ; "question_reads_the_form")]
+    #[test_case(BtwOrigin::Question, true, false ; "not_while_running")]
+    fn the_summary_control_waits_for_something_to_summarize(
+        origin: BtwOrigin,
+        running: bool,
+        offered: bool,
+    ) {
+        let mut side = window(SideFooter::FollowUp);
+        side.set_origin(origin);
+        if running {
+            side.begin_run();
+        }
+        let screen = buffer_text(&draw(&mut side, ROOMY));
+        assert_eq!(
+            screen.contains(origin.summarize_control().hint.trim()),
+            offered,
+            "{screen}"
+        );
+        assert_eq!(side.summarize() == SideAction::Summarize(origin), offered);
+    }
+
+    #[test_case(BtwResult::Message(ANSWER.into()), USE_IN_CHAT_HINT ; "message")]
+    #[test_case(BtwResult::Plan(ANSWER.into()), USE_HINT ; "plan")]
+    #[test_case(BtwResult::Suggestion(Suggestion { answers: Vec::new(), why: None }), APPLY_HINT ; "suggestion")]
+    fn an_offered_summary_is_used_once(result: BtwResult, hint: &str) {
+        let mut side = answered(SideFooter::FollowUp);
+        side.set_origin(result.origin());
+        side.offer(result.clone());
+        let screen = buffer_text(&draw(&mut side, NARROW));
+        assert!(screen.contains(hint.trim()), "{NOT_DRAWN}: {screen}");
+        let used = side.footer_hit(0).as_position();
+        mouse(&mut side, MouseEventKind::Down(MouseButton::Left), used);
+        assert_eq!(
+            mouse(&mut side, MouseEventKind::Up(MouseButton::Left), used),
+            SideAction::Use(result)
+        );
+        assert_eq!(side.result(), None);
+        assert!(!matches!(
+            side.handle_key(key::BTW_USE.to_key_event()),
+            SideAction::Use(_)
+        ));
+    }
+
+    #[test]
+    fn a_summary_for_another_origin_is_not_offered() {
+        let mut side = answered(SideFooter::FollowUp);
+        side.set_origin(BtwOrigin::Plan);
+        side.offer(BtwResult::Message(ANSWER.into()));
+        assert_eq!(side.result(), None);
+    }
+
+    #[test]
+    fn changing_origin_withdraws_an_offered_summary() {
+        let mut side = answered(SideFooter::FollowUp);
+        side.offer(BtwResult::Message(ANSWER.into()));
+        side.set_origin(BtwOrigin::Plan);
+        assert_eq!(side.result(), None);
+    }
+
+    #[test]
+    fn the_next_run_withdraws_an_offered_summary() {
+        let mut side = answered(SideFooter::FollowUp);
+        side.offer(BtwResult::Message(ANSWER.into()));
+        side.begin_run();
+        assert_eq!(side.result(), None);
     }
 
     #[test_case(SideFooter::Observe, KeyCode::Char('k') ; "observe_k")]

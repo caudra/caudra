@@ -30,10 +30,10 @@ const FIRST_BATCH: Batch = { sequence: 0, moved: 0, paths: new Set(), git: true,
 
 /** What a tab shows of `path` once its read was refused with `error`: past what a read holds, a
  * PDF, audio or video file its viewer streams, and otherwise the refusal. */
-async function streamed(client: ReturnType<typeof workbenchClient>, path: string, includeIgnored: boolean, error: unknown): Promise<Snapshot> {
+async function streamed(client: ReturnType<typeof workbenchClient>, path: string, error: unknown): Promise<Snapshot> {
   if (!(error instanceof WorkbenchError && error.status === TOO_LARGE)) throw error
   try {
-    return { kind: "stream", ...await client.probe(path, includeIgnored) }
+    return { kind: "stream", ...await client.probe(path) }
   } catch (refusal) {
     throw refusal instanceof WorkbenchError && refusal.status === NOT_STREAMED ? error : refusal
   }
@@ -47,7 +47,6 @@ async function streamed(client: ReturnType<typeof workbenchClient>, path: string
 export function useWorkbench(key: string, client: ReturnType<typeof workbenchClient>, active: boolean, repository = true) {
   const [listings] = useState(() => new Listings())
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
-  const [includeIgnored, setIncludeIgnored] = useState(false)
   const [status, setStatus] = useState<GitStatus | null>(null)
   const keepStatus = useCallback((next: GitStatus) => setStatus(previous => shared(previous, next)), [])
   const [documents, setDocuments] = useState<Record<string, Document>>(() => readDrafts(key, sessionStorage))
@@ -58,7 +57,6 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   const [batch, setBatch] = useState(FIRST_BATCH)
   const docs = useRef(documents)
   const revision = useRef(0)
-  const generation = useRef(0)
   const ready = useRef(false)
   const reads = useRef(new Map<string, number>())
   const loads = useRef(new Map<string, Promise<void>>())
@@ -82,15 +80,15 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     const held = docs.current[path]
     const etag = !reload && held?.snapshot?.hash && !held.issue && !held.error ? `"${held.snapshot.hash}"` : undefined
     try {
-      const next = await client.read(path, { include_ignored: includeIgnored, etag })
-        .then(reply => reply.status === 304 ? null : snapshot(reply), (error: unknown) => streamed(client, path, includeIgnored, error))
+      const next = await client.read(path, { etag })
+        .then(reply => reply.status === 304 ? null : snapshot(reply), (error: unknown) => streamed(client, path, error))
       if (reads.current.get(path) !== request || next === null) return
       update(path, document => receiveSnapshot(document, next, reload))
     } catch (error) {
       if (reads.current.get(path) !== request) return
       update(path, document => ({ ...document, issue: error instanceof WorkbenchError && error.status === 404 ? "removed" : document.issue, error: errorMessage(error) }))
     }
-  }, [client, includeIgnored, update])
+  }, [client, update])
 
   const open = useCallback((path: string) => {
     if (Object.hasOwn(docs.current, path)) return
@@ -116,11 +114,11 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     try {
       let hash = document.snapshot.hash
       if (overwrite) {
-        const latest = await client.read(path, { include_ignored: includeIgnored })
+        const latest = await client.read(path)
         if (latest.status !== 304 && snapshot(latest).kind !== "text") throw new Error("The file is no longer UTF-8 text. Reload it before saving.")
         hash = latest.hash
       }
-      const result = await client.write(path, contents, hash, includeIgnored)
+      const result = await client.write(path, contents, hash)
       update(path, current => savedDocument(current, contents, result.hash))
       void read(path)
       return true
@@ -128,18 +126,15 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
       update(path, current => saveFailure(current, error))
       return false
     }
-  }, [client, includeIgnored, read, update])
+  }, [client, read, update])
 
   const loadChildren = useCallback((path: string) => {
-    const key = `${generation.current}:${path}`
-    const existing = loads.current.get(key)
+    const existing = loads.current.get(path)
     if (existing) return existing
-    const current = generation.current
     const pending = (async () => {
       let parent = path
       for (let depth = 0; depth < MAX_COMPRESSED_DEPTH; depth++) {
-        const next = await client.tree(parent, includeIgnored)
-        if (current !== generation.current) return
+        const next = await client.tree(parent)
         const loaded = parent
         listings.set(folders => {
           const kept = shared(folders[loaded], next)
@@ -149,16 +144,15 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
         parent = next.entries[0].path
       }
     })().catch(error => {
-      if (current !== generation.current) return
       if (path && error instanceof WorkbenchError && error.status === 404) {
         listings.set(folders => Object.fromEntries(Object.entries(folders).filter(([loaded]) => !within(path, loaded))))
         return
       }
       setError(errorMessage(error))
-    }).finally(() => loads.current.delete(key))
-    loads.current.set(key, pending)
+    }).finally(() => loads.current.delete(path))
+    loads.current.set(path, pending)
     return pending
-  }, [client, includeIgnored, listings])
+  }, [client, listings])
 
   const refresh = useCallback(async (changed?: ReadonlySet<string>) => {
     const request = ++listing.current
@@ -179,12 +173,6 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
       ...Object.keys(docs.current).filter(path => !changed || changed.has(path)).map(path => read(path)),
     ])
   }, [client, keepStatus, read, refresh, repository])
-
-  useEffect(() => {
-    generation.current++
-    listings.set(() => ({}))
-    setExpanded(new Set())
-  }, [includeIgnored, listings])
 
   useEffect(() => {
     if (!active) return
@@ -233,7 +221,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
           if (event.type === "changes") sync(event)
           if (event.type === "git") keepStatus(event.status)
           if (event.type === "error") setWatch(event.error)
-        }, window.location.origin, includeIgnored)
+        }, window.location.origin)
         if (disposed) { next.close(); return }
         socket = next
         next.addEventListener("close", reconnect)
@@ -246,7 +234,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     }
     void connect()
     return () => { disposed = true; ready.current = false; clearTimeout(retry); clearTimeout(coalesce); socket?.close() }
-  }, [active, client, includeIgnored, keepStatus, read, refresh])
+  }, [active, client, keepStatus, read, refresh])
 
   useEffect(() => {
     const timer = setTimeout(() => setBackupFailed(!writeDrafts(key, docs.current, sessionStorage)), DRAFT_BACKUP_DELAY)
@@ -263,8 +251,8 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   }, [key])
 
   return useMemo(
-    () => ({ listings, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle }),
-    [listings, expanded, includeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle],
+    () => ({ listings, expanded, setExpanded, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle }),
+    [listings, expanded, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle],
   )
 }
 

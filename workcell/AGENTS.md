@@ -27,6 +27,8 @@ deployment controllers, lease brokers, ontology tools, or harness-specific state
   binary, not a crate, so `crates/workcell` cannot re-export it and a native embedder cannot link it.
   Keep it there. Path resolution delegates to `mcp-files`; do not add a second resolver, a signing key,
   or any authority the process bearer does not already carry.
+- `src/adapters` owns the MCP projection of every tool group: catalogs, argument parsing, dispatch,
+  result envelopes, and shell progress notifications. Tool crates stay protocol-neutral.
 - `crates/tool-contract` owns the protocol-neutral `ToolSpec` contract shared by every tool group. It
   must not depend on any protocol SDK.
 - `crates/workcell` is the embedding facade. It only re-exports; keep logic in the owning crate.
@@ -47,8 +49,8 @@ deployment controllers, lease brokers, ontology tools, or harness-specific state
   counts are constants, no ranking module may use a reassociating float operation, and extraction
   worker count must stay invisible in the output. Each of those has a gate; do not weaken one to
   make a diff pass.
-- `crates/mcp-source-code-graph` owns the crawl, the two `source_code_*` tool schemas, result shaping, and the
-  MCP projection. It never opens a path: confinement is delegated to `mcp-files`, which stays the
+- `crates/mcp-source-code-graph` owns the crawl, the two `source_code_*` tool schemas, and result shaping.
+  Its MCP adapter lives in `src/adapters/`. It never opens a path: confinement is delegated to `mcp-files`, which stays the
   only resolver in the process. Do not add a write verb to it — `file_edit` and `file_apply_patch`
   already own mutation, with revalidation and atomic publication.
 - `crates/js-runtime` owns the Wasmtime engine, the guest's host imports, limits, snapshots, replay,
@@ -133,7 +135,8 @@ container APIs, tenant identity, or host authentication.
 - `ai.workcell/*` extension metadata is Workcell-owned. Do not introduce product-specific namespaces.
 - Update conformance fixtures and tests whenever a public contract intentionally changes.
 - MCP is a projection of `ToolSpec`, not a second source of truth. Derive catalogs from the neutral
-  spec and keep the `mcp` feature optional so native hosts never link a transport.
+  spec. The MCP adapters live in `workcell-mcp` (`src/adapters/`), never in a tool crate, so no tool
+  crate depends on `rmcp` and every build compiles each tool crate the same way.
 
 ## Coding Rules
 
@@ -179,9 +182,9 @@ From the repository root, `make -C workcell` defaults to `ci`: `fmt-check`, `che
 `release`. It costs minutes, so it is the gate rather than the loop. There are no per-crate targets;
 use Cargo directly while iterating.
 
-That gate includes `check-native`, which builds every `workcell` facade feature with no MCP adapter and
-fails if `rmcp` becomes reachable from the neutral tree. A workspace-wide `cargo check` cannot catch
-that regression, because feature unification always resolves `mcp` in.
+That gate includes `check-native`, which builds every `workcell` facade feature and fails if `rmcp`
+becomes reachable from the facade. A workspace-wide `cargo check` cannot catch that regression,
+because `workcell-mcp` links `rmcp` in the same build.
 
 For code tool or packaging changes, execute a real snippet through an optimized binary, for example
 `make -C workcell docker-smoke`.

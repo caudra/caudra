@@ -3,8 +3,8 @@ import { useMemo, useState } from "react"
 import { Text, TextInput, useWindowDimensions, View } from "react-native"
 
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
-import { btwCommands, btwLine, sideCommandRefusal } from "@/btw/commands"
-import { btwRunning, BTW_STILL_ANSWERING, EMPTY_THREAD } from "@/btw/reducer"
+import { btwCommands, btwLine, sideCommandRefusal, SUMMARIZE_COMMAND } from "@/btw/commands"
+import { btwRunning, btwTask, BTW_STILL_ANSWERING, EMPTY_THREAD } from "@/btw/reducer"
 import { ANSWERING, ASK, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION } from "@/btw/words"
 import { useBtwTranscript } from "@/chat/transcript"
 import { lastKey } from "@/chat/turns"
@@ -41,7 +41,10 @@ function OpenThread({ sessionId, ready }: { sessionId: string; ready: boolean })
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const listed = useApp((state) => state.commands[sessionId] ?? NO_COMMANDS)
-  const commands = useMemo(() => btwCommands(features, listed), [features, listed])
+  const commands = useMemo(
+    () => btwCommands(features, listed).filter((command) => command !== SUMMARIZE_COMMAND),
+    [features, listed]
+  )
   const transcript = useBtwTranscript(sessionId)
   const running = btwRunning(thread)
   const followed = thread.exchanges.at(-1)
@@ -58,12 +61,12 @@ function OpenThread({ sessionId, ready }: { sessionId: string; ready: boolean })
     const line = btwLine(text, commands, listed)
     if (line.type === "refused") return nativeNotifier.error(sideCommandRefusal(line.name))
     setDraft("")
-    const taskId = features.includes(BTW_TASKS_FEATURE) ? followed?.taskId : undefined
+    const taskId = features.includes(BTW_TASKS_FEATURE) ? btwTask(thread) : undefined
     if (line.type === "new-thread") {
       reset()
       if (line.question) void askBtw(sessionId, line.question)
     } else if (line.type === "catch-up") void askBtw(sessionId, "", taskId, undefined, { catchUp: line.focus })
-    else void askBtw(sessionId, line.question, taskId)
+    else if (line.type === "ask") void askBtw(sessionId, line.question, taskId)
   }
 
   return (

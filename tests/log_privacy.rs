@@ -314,6 +314,7 @@ fn agent_params(
         timeouts: Timeouts::default(),
         file_tracker: FileReadTracker::fresh(),
         path_locks: PathLocks::fresh(),
+        call_ids: Arc::default(),
         changes: None,
         prompt_slots: Arc::new(ResolvedSlots::default()),
         prompt_profiles: Arc::new(PromptProfileCatalog::default()),
@@ -433,6 +434,7 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
             tools: json!([]),
             tools_fixed: false,
             memory_store: None,
+            recall_collections: Vec::new(),
         },
     )
     .with_answers(Arc::clone(&answers));

@@ -4,18 +4,10 @@ use std::{
 };
 
 use http::{HeaderMap, Method};
-#[cfg(feature = "mcp")]
-use rmcp::model::{CallToolResult, ContentBlock, Tool};
-#[cfg(feature = "mcp")]
-use serde::{Serialize, de::DeserializeOwned};
-#[cfg(feature = "mcp")]
-use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use workcell_net::UrlPolicy;
 
-#[cfg(feature = "mcp")]
-use crate::catalog;
 use crate::fetch::{self, WebfetchError};
 use crate::search;
 use crate::types::{
@@ -354,12 +346,6 @@ impl WebToolGroup {
     }
 
     #[must_use]
-    #[cfg(feature = "mcp")]
-    pub fn catalog(&self, current_year: i32) -> Vec<Tool> {
-        catalog(current_year, &self.snapshot().configuration)
-    }
-
-    #[must_use]
     pub fn snapshot(&self) -> WebsearchConfigurationSnapshot {
         let state = self
             .configuration
@@ -542,42 +528,6 @@ impl WebToolGroup {
             }
         }
     }
-
-    /// Returns `None` only for names outside this group. Invalid arguments and
-    /// operational webfetch failures are MCP tool errors; websearch provider
-    /// failures intentionally remain successful error-shaped results.
-    #[cfg(feature = "mcp")]
-    pub async fn dispatch(
-        &self,
-        name: &str,
-        arguments: Value,
-        cancellation: CancellationToken,
-    ) -> Option<Result<CallToolResult, rmcp::ErrorData>> {
-        let result = match name {
-            "websearch" => match parse_arguments::<WebsearchInput>(name, arguments) {
-                Ok(input) => match self.websearch(input, cancellation).await {
-                    Ok(execution) => success(&execution.model_text, execution.output),
-                    Err(error) => tool_error(error),
-                },
-                Err(error) => tool_error(error),
-            },
-            "webfetch" => match parse_arguments::<WebfetchInput>(name, arguments) {
-                Ok(input) => match self.webfetch(input, cancellation).await {
-                    Ok(execution) => success(&execution.model_text, execution.output),
-                    Err(error) => tool_error(error),
-                },
-                Err(error) => tool_error(error),
-            },
-            _ => return None,
-        };
-        Some(result)
-    }
-}
-
-#[cfg(feature = "mcp")]
-fn parse_arguments<T: DeserializeOwned>(name: &str, value: Value) -> Result<T, String> {
-    serde_json::from_value(value)
-        .map_err(|error| format!("Invalid arguments for tool {name}: {error}"))
 }
 
 fn validate_websearch(
@@ -674,46 +624,6 @@ fn validate_webfetch(input: WebfetchInput) -> Result<WebfetchInput, String> {
         return Err("Invalid arguments: timeout must be a positive integer".to_owned());
     }
     Ok(input)
-}
-
-#[cfg(feature = "mcp")]
-fn success(model_text: &str, output: impl Serialize) -> Result<CallToolResult, rmcp::ErrorData> {
-    let structured = serde_json::to_value(output).map_err(|error| {
-        rmcp::ErrorData::internal_error(
-            "Failed to serialize web tool result",
-            Some(Value::String(error.to_string())),
-        )
-    })?;
-    let mut result = CallToolResult::default();
-    result.content = vec![ContentBlock::text(model_text.to_owned())];
-    result.structured_content = Some(structured);
-    Ok(result)
-}
-
-#[cfg(feature = "mcp")]
-fn tool_error(error: impl IntoToolError) -> Result<CallToolResult, rmcp::ErrorData> {
-    Ok(CallToolResult::error(vec![ContentBlock::text(
-        error.tool_error(),
-    )]))
-}
-
-#[cfg(feature = "mcp")]
-trait IntoToolError {
-    fn tool_error(self) -> String;
-}
-
-#[cfg(feature = "mcp")]
-impl IntoToolError for String {
-    fn tool_error(self) -> String {
-        self
-    }
-}
-
-#[cfg(feature = "mcp")]
-impl IntoToolError for WebfetchError {
-    fn tool_error(self) -> String {
-        self.to_string()
-    }
 }
 
 #[cfg(test)]

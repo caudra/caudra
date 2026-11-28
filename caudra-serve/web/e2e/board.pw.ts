@@ -23,6 +23,7 @@ const REPLY_TIMEOUT = 30_000
 /** The server tells the page a new session is saved within a poll or two. */
 const LINK_TIMEOUT = 15_000
 const BRANCH = "login"
+const SAVE_CHANGES = "Save changes to this card?"
 const DEVICE_TOKEN = "caudra-device-token"
 const exec = promisify(execFile)
 
@@ -115,6 +116,7 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await labels.press("Enter")
   await expect(removeLabel).toBeVisible()
   await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(DESCRIPTION)
+  await expect(dialog.getByTestId("card-description").locator(".cm-editor .cm-lineNumbers")).toBeVisible()
   await dialog.getByRole("tab", { name: "Preview", exact: true }).click()
   await expect(dialog.getByTestId("card-preview").locator("strong")).toHaveText("cookie")
   await dialog.getByRole("button", { name: "Save", exact: true }).click()
@@ -135,8 +137,15 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await labels.press("ArrowDown")
   await labels.press("Enter")
   await expect(removeLabel).toBeVisible()
+  const asking = page.getByRole("dialog", { name: SAVE_CHANGES, exact: true })
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await asking.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(asking).toBeHidden()
+  await expect(removeLabel).toBeVisible()
+  await page.keyboard.press("Escape")
+  await asking.getByRole("button", { name: "Don't save", exact: true }).click()
   await expect(dialog).toBeHidden()
+  await expect(card(lane("Backlog"), SECOND)).not.toContainText(LABEL)
 
   if (info.project.name === "desktop") {
     await card(lane("Backlog"), EDITED).dragTo(lane("Todo").getByRole("list", { name: "Todo cards", exact: true }))
@@ -256,11 +265,14 @@ test("link a session and a commit to a card, follow the links both ways, and sta
   const card = backlog.getByTestId("board-card").filter({ hasText: FIRST })
   await card.getByRole("button", { name: FIRST, exact: true }).click()
   const dialog = page.getByRole("dialog", { name: "Edit card", exact: true })
-  await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(DESCRIPTION)
-  await dialog.getByRole("button", { name: "Save", exact: true }).click()
+  const description = dialog.getByRole("textbox", { name: "Description", exact: true })
+  await description.fill(DESCRIPTION)
+  await description.press("Escape")
+  await page.getByRole("dialog", { name: SAVE_CHANGES, exact: true }).getByRole("button", { name: "Save", exact: true }).click()
   await expect(dialog).toBeHidden()
 
   await card.getByRole("button", { name: FIRST, exact: true }).click()
+  await expect(description).toHaveText(DESCRIPTION)
   const sessions = dialog.getByRole("region", { name: "Sessions", exact: true })
   await sessions.getByRole("button", { name: "Link session…", exact: true }).click()
   await page.getByRole("list", { name: "Sessions", exact: true }).getByRole("button").first().click()

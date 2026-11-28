@@ -20,6 +20,7 @@ use rusqlite::{Error as SqliteError, ErrorCode};
 use tracing::warn;
 
 use crate::autopilot::StoredAutopilot;
+use crate::background::TaskRecord;
 use crate::goal_log::StoredGoalCursor;
 use crate::id::OutputId;
 use crate::id::{ItemId, MessageId, SessionId};
@@ -60,13 +61,14 @@ pub(crate) use database::{
     deserialize_json, from_i64, from_i64_usize, id_from_row, merge_tool_bucket, to_i64,
 };
 pub use database::{
-    CheckpointResult, HistoryReadLimits, HistoryReadReport, HistoryRecord,
+    CheckpointResult, CheckpointStall, HistoryReadLimits, HistoryReadReport, HistoryRecord,
     HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, RuntimeDatabase, RuntimeRetry,
     SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES,
     SessionCursor, SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation,
     SessionStorageStats, StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
     WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
-    eager_load_limit, persistent_session_titles, set_eager_load_limit, take_sync_time,
+    eager_load_limit, persistent_session_titles, set_eager_load_limit, take_checkpoint_stall,
+    take_sync_time,
 };
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
@@ -851,6 +853,11 @@ pub struct Session<M, U, T> {
     /// message that prompted it.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     turn_totals: HashMap<MessageId, TurnTotals>,
+    /// The same for each turn of a subagent run, by the run's invocation id,
+    /// kept apart so nothing that reads the main conversation's turns, such
+    /// as a rewind or a fork, takes them for its own.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    subagent_turn_totals: HashMap<String, HashMap<MessageId, TurnTotals>>,
     #[serde(default = "HashMap::new", skip_serializing_if = "HashMap::is_empty")]
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     #[serde(default = "HashMap::new", skip_serializing_if = "HashMap::is_empty")]
@@ -913,6 +920,15 @@ pub struct Session<M, U, T> {
     /// stores the fork copies them in its own transaction.
     #[serde(skip)]
     forked_outputs: Option<Arc<ForkedOutputs>>,
+    /// The ids of the tool outputs the record holds that this build cannot
+    /// read, which the load left out and the next full save drops. A call must
+    /// never go by one of them meanwhile.
+    #[serde(skip)]
+    unreadable_tool_outputs: Vec<String>,
+    /// The fork's records of the source's background tasks it keeps, stored
+    /// by the same save with each one's transcript and receipts.
+    #[serde(skip)]
+    forked_tasks: Option<Arc<ForkedTasks>>,
 }
 
 /// Removing a tool output or stream stamps it too: one re-added under the same
@@ -930,6 +946,12 @@ struct ForkedOutputs {
     ids: Vec<OutputId>,
 }
 
+#[derive(Debug)]
+struct ForkedTasks {
+    source: SessionId,
+    records: Vec<TaskRecord>,
+}
+
 impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
     fn clone(&self) -> Self {
         let write_version = self.write_version.load(Ordering::Acquire);
@@ -945,6 +967,7 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             tool_outputs: self.tool_outputs.clone(),
             tool_records: self.tool_records.clone(),
             turn_totals: self.turn_totals.clone(),
+            subagent_turn_totals: self.subagent_turn_totals.clone(),
             subagent_messages: self.subagent_messages.clone(),
             subagent_task_specs: self.subagent_task_specs.clone(),
             subagents: self.subagents.clone(),
@@ -963,6 +986,8 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             base_write_version: AtomicI64::new(write_version),
             write_version: Arc::clone(&self.write_version),
             forked_outputs: self.forked_outputs.clone(),
+            unreadable_tool_outputs: self.unreadable_tool_outputs.clone(),
+            forked_tasks: self.forked_tasks.clone(),
         }
     }
 }
@@ -973,6 +998,31 @@ fn default_write_version() -> AtomicI64 {
 
 fn new_write_version() -> Arc<AtomicI64> {
     Arc::new(AtomicI64::new(-1))
+}
+
+fn add_turn_request_in(
+    turns: &mut HashMap<MessageId, TurnTotals>,
+    prompt: MessageId,
+    request: TurnTotals,
+) {
+    match turns.entry(prompt) {
+        Entry::Occupied(mut totals) => totals.get_mut().add(request),
+        Entry::Vacant(totals) => {
+            totals.insert(request);
+        }
+    }
+}
+
+/// Answers whether `turns` held the turn `prompt` started, which ended.
+fn end_turn_in(
+    turns: &mut HashMap<MessageId, TurnTotals>,
+    prompt: MessageId,
+    duration_ms: u64,
+) -> bool {
+    turns
+        .get_mut(&prompt)
+        .map(|totals| totals.duration_ms = Some(duration_ms))
+        .is_some()
 }
 
 #[derive(Serialize)]
@@ -1567,6 +1617,7 @@ where
             tool_outputs: HashMap::new(),
             tool_records: HashMap::new(),
             turn_totals: HashMap::new(),
+            subagent_turn_totals: HashMap::new(),
             subagent_messages: HashMap::new(),
             subagent_task_specs: HashMap::new(),
             subagents: Vec::new(),
@@ -1588,6 +1639,8 @@ where
             base_write_version: AtomicI64::new(-1),
             write_version: new_write_version(),
             forked_outputs: None,
+            unreadable_tool_outputs: Vec::new(),
+            forked_tasks: None,
         }
     }
 
@@ -1603,6 +1656,17 @@ where
         &self.tool_outputs
     }
 
+    pub fn unreadable_tool_outputs(&self) -> &[String] {
+        &self.unreadable_tool_outputs
+    }
+
+    /// Has the session hold `ids` as tool outputs this build cannot read, as
+    /// a load of them leaves them.
+    #[cfg(debug_assertions)]
+    pub fn set_unreadable_tool_outputs(&mut self, ids: Vec<String>) {
+        self.unreadable_tool_outputs = ids;
+    }
+
     pub fn tool_records(&self) -> &HashMap<String, ToolCallRecord> {
         &self.tool_records
     }
@@ -1613,20 +1677,46 @@ where
 
     /// Adds one model request to the totals of the turn `prompt` started.
     pub fn add_turn_request(&mut self, prompt: MessageId, request: TurnTotals) {
-        match self.turn_totals.entry(prompt) {
-            Entry::Occupied(mut totals) => totals.get_mut().add(request),
-            Entry::Vacant(totals) => {
-                totals.insert(request);
-            }
-        }
+        add_turn_request_in(&mut self.turn_totals, prompt, request);
         self.touch();
     }
 
     /// Ends the turn `prompt` started after `duration_ms`. A turn that made
     /// no request has no totals to end.
     pub fn end_turn(&mut self, prompt: MessageId, duration_ms: u64) {
-        if let Some(totals) = self.turn_totals.get_mut(&prompt) {
-            totals.duration_ms = Some(duration_ms);
+        if end_turn_in(&mut self.turn_totals, prompt, duration_ms) {
+            self.touch();
+        }
+    }
+
+    /// The totals of each turn of every subagent run, by the run's
+    /// invocation id, then by the id of the message that prompted the turn.
+    pub fn subagent_turn_totals(&self) -> &HashMap<String, HashMap<MessageId, TurnTotals>> {
+        &self.subagent_turn_totals
+    }
+
+    /// [`Self::add_turn_request`] for a turn of the subagent run `invocation`.
+    pub fn add_subagent_turn_request(
+        &mut self,
+        invocation: &str,
+        prompt: MessageId,
+        request: TurnTotals,
+    ) {
+        let turns = self
+            .subagent_turn_totals
+            .entry(invocation.to_owned())
+            .or_default();
+        add_turn_request_in(turns, prompt, request);
+        self.touch();
+    }
+
+    /// [`Self::end_turn`] for a turn of the subagent run `invocation`.
+    pub fn end_subagent_turn(&mut self, invocation: &str, prompt: MessageId, duration_ms: u64) {
+        if self
+            .subagent_turn_totals
+            .get_mut(invocation)
+            .is_some_and(|turns| end_turn_in(turns, prompt, duration_ms))
+        {
             self.touch();
         }
     }
@@ -1856,6 +1946,14 @@ where
     /// the outputs its history references.
     pub fn copy_saved_outputs_from(&mut self, source: SessionId, ids: Vec<OutputId>) {
         self.forked_outputs = (!ids.is_empty()).then(|| Arc::new(ForkedOutputs { source, ids }));
+    }
+
+    /// Has the save that first stores this session store `records`, its
+    /// versions of `source`'s background task records, with the transcript,
+    /// receipts and result output `source` holds for each.
+    pub fn copy_background_tasks_from(&mut self, source: SessionId, records: Vec<TaskRecord>) {
+        self.forked_tasks =
+            (!records.is_empty()).then(|| Arc::new(ForkedTasks { source, records }));
     }
 
     /// A change under an existing id is not expressible as an append, so it

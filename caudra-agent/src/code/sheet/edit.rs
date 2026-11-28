@@ -2,28 +2,53 @@
 //! time while the cells the other side changed first are refused, and a range read back as
 //! computed values.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::address::{Address, Rect, qualified};
+use super::address::{Address, Rect, qualified, shown_sheet};
 use super::book::{Book, CellInput, Format};
 use super::diff::{BookDiff, Computed};
-use super::{MAX_EDIT_CELLS, MAX_READ_BYTES, MAX_READ_CELLS, SheetError, grid};
+use super::{MAX_EDIT_CELLS, MAX_READ_BYTES, MAX_READ_CELLS, SheetError, formula, grid, named};
 
 const FORMULA: char = '=';
 const NOT_A_CELL: &str = "name one cell, such as Q1!C2; use sheet.write for a block";
 const NO_RANGE: &str = "name the cells, such as Q1!B2:C9";
 
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Edit {
     Input(CellInput),
     Format(Format),
 }
 
 /// One cell a call changes. `sheet` is the name the call gave, or `None` for the first sheet.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Planned {
     pub sheet: Option<String>,
     pub row: i32,
     pub column: i32,
     pub edit: Edit,
+}
+
+impl Planned {
+    /// The cell as the call named it: `Q1!B3`, or `B3` on the first sheet.
+    fn at(&self) -> String {
+        let cell = Rect::cell(self.row, self.column);
+        match &self.sheet {
+            Some(sheet) => qualified(sheet, &cell),
+            None => cell.a1(),
+        }
+    }
+}
+
+/// Refuses the first formula among `edits` past Excel's limits, naming its cell, before any
+/// reaches the engine.
+fn checked(edits: Vec<Planned>) -> Result<Vec<Planned>, SheetError> {
+    for planned in &edits {
+        if let Edit::Input(CellInput::Typed(text)) = &planned.edit {
+            formula::check_typed(text, || planned.at())?;
+        }
+    }
+    Ok(edits)
 }
 
 /// A cell left alone because the other side changed it since the version the call started from.
@@ -46,7 +71,7 @@ pub fn write(at: &str, text: &str) -> Result<Vec<Planned>, SheetError> {
     let address = Address::parse(at)?;
     let origin = address.rect.ok_or_else(|| SheetError::Address {
         text: at.to_owned(),
-        reason: NOT_A_CELL,
+        reason: NOT_A_CELL.into(),
     })?;
     let rows = grid::parse(text)?;
     if rows.iter().map(Vec::len).sum::<usize>() > MAX_EDIT_CELLS {
@@ -67,7 +92,7 @@ pub fn write(at: &str, text: &str) -> Result<Vec<Planned>, SheetError> {
             });
         }
     }
-    Ok(edits)
+    checked(edits)
 }
 
 fn offset(index: usize) -> Result<i32, SheetError> {
@@ -80,7 +105,7 @@ pub fn set(cells: &Map<String, Value>) -> Result<Vec<Planned>, SheetError> {
     if cells.len() > MAX_EDIT_CELLS {
         return Err(SheetError::TooManyEdits);
     }
-    cells
+    let edits = cells
         .iter()
         .map(|(at, value)| {
             let address = Address::parse(at)?;
@@ -89,7 +114,7 @@ pub fn set(cells: &Map<String, Value>) -> Result<Vec<Planned>, SheetError> {
                 .filter(|rect| rect.cells() == 1)
                 .ok_or_else(|| SheetError::Address {
                     text: at.clone(),
-                    reason: NOT_A_CELL,
+                    reason: NOT_A_CELL.into(),
                 })?;
             let input = match value {
                 Value::String(text) => CellInput::Typed(text.clone()),
@@ -98,7 +123,8 @@ pub fn set(cells: &Map<String, Value>) -> Result<Vec<Planned>, SheetError> {
                 Value::Null => CellInput::Clear,
                 Value::Array(_) | Value::Object(_) => {
                     return Err(SheetError::Invalid(format!(
-                        "{at} takes a string, a number, a boolean or null"
+                        "{} takes a string, a number, a boolean or null",
+                        named(at)
                     )));
                 }
             };
@@ -109,7 +135,8 @@ pub fn set(cells: &Map<String, Value>) -> Result<Vec<Planned>, SheetError> {
                 edit: Edit::Input(input),
             })
         })
-        .collect()
+        .collect::<Result<_, SheetError>>()?;
+    checked(edits)
 }
 
 pub fn format(range: &str, format: &Format) -> Result<Vec<Planned>, SheetError> {
@@ -118,10 +145,11 @@ pub fn format(range: &str, format: &Format) -> Result<Vec<Planned>, SheetError> 
             "name at least one of number, bold, italic, color, fill or align".to_owned(),
         ));
     }
+    format.check()?;
     let address = Address::parse(range)?;
     let rect = address.rect.ok_or_else(|| SheetError::Address {
         text: range.to_owned(),
-        reason: NO_RANGE,
+        reason: NO_RANGE.into(),
     })?;
     if rect.cells() > MAX_EDIT_CELLS as u64 {
         return Err(SheetError::TooManyEdits);
@@ -139,9 +167,40 @@ pub fn format(range: &str, format: &Format) -> Result<Vec<Planned>, SheetError> 
     )
 }
 
+/// The index of the sheet `name` names, else of the first sheet: with `theirs`, what the other
+/// side changed since the version the call started from, the sheet that version's first sheet
+/// is now, so an address without a sheet name keeps to the sheet the call's author saw first.
+/// Refuses a sheet that cannot be followed from that version, since what changed in it is
+/// unknown.
+pub fn sheet_of(
+    book: &Book,
+    name: Option<&str>,
+    theirs: Option<&BookDiff>,
+) -> Result<u32, SheetError> {
+    let Some(theirs) = theirs else {
+        return book.sheet(name);
+    };
+    let Some(name) = name else {
+        return theirs
+            .first
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or(SheetError::FirstSheetLost);
+    };
+    let sheet = book.sheet(Some(name))?;
+    match theirs
+        .unfollowed_now
+        .iter()
+        .find(|(index, _)| *index == sheet as usize)
+    {
+        Some((_, unfollowed)) => Err(SheetError::Unfollowed(shown_sheet(unfollowed).into_owned())),
+        None => Ok(sheet),
+    }
+}
+
 /// Applies `edits` and recalculates. With `theirs`, what the other side changed since the
-/// version the call started from, a cell they changed is left as they left it and returned, and
-/// rows they inserted or deleted in a sheet the call edits refuse the whole call.
+/// version the call started from, a cell they changed or filled in a sheet they added is left as
+/// they left it and returned, and rows they inserted or deleted in a sheet the call edits refuse
+/// the whole call.
 pub fn apply(
     book: &mut Book,
     edits: &[Planned],
@@ -149,10 +208,10 @@ pub fn apply(
 ) -> Result<Vec<Refused>, SheetError> {
     let mut refused = Vec::new();
     for planned in edits {
-        let sheet = book.sheet(planned.sheet.as_deref())?;
-        if let Some(theirs) = theirs.and_then(|theirs| theirs.sheet(&book.sheet_name(sheet))) {
+        let sheet = sheet_of(book, planned.sheet.as_deref(), theirs)?;
+        if let Some(theirs) = theirs.and_then(|theirs| theirs.sheet(sheet as usize)) {
             if theirs.is_structural() {
-                return Err(SheetError::Moved(theirs.name.clone()));
+                return Err(SheetError::Moved(shown_sheet(&theirs.name).into_owned()));
             }
             let conflict = theirs
                 .changed(planned.row, planned.column)
@@ -197,7 +256,9 @@ pub fn read(book: &Book, range: Option<&str>) -> Result<Value, SheetError> {
         .and_then(|address| address.rect)
         .or_else(|| book.used(sheet))
     else {
-        return Ok(json!({"range": name, "values": [], "formulas": {}, "errors": {}}));
+        return Ok(
+            json!({"range": shown_sheet(&name), "values": [], "formulas": {}, "errors": {}}),
+        );
     };
     let range = qualified(&name, &rect);
     if rect.cells() > MAX_READ_CELLS as u64 {
@@ -241,8 +302,13 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::code::sheet::MAX_NUMBER_FORMAT_CHARS;
     use crate::code::sheet::book::tests::{LONG_TEXT_BYTES, book, repeating};
     use crate::code::sheet::diff::diff;
+
+    /// A range of [`MAX_EDIT_CELLS`] cells.
+    const EDIT_LIMIT_RANGE: &str = "A1:T1000";
+    const LONG_COLOR: &str = "#FF0000FF0000";
 
     fn written(at: &str, text: &str) -> Book {
         let mut book = book(&[]);
@@ -325,6 +391,27 @@ mod tests {
     fn an_empty_format_is_refused() {
         assert!(matches!(
             format("A1", &Format::default()),
+            Err(SheetError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_number_format_past_excels_length_is_refused_before_a_range_repeats_it() {
+        let number = Format {
+            number: Some("0".repeat(MAX_NUMBER_FORMAT_CHARS + 1)),
+            ..Format::default()
+        };
+        assert_eq!(
+            format(EDIT_LIMIT_RANGE, &number).unwrap_err(),
+            SheetError::NumberFormatTooLong
+        );
+    }
+
+    #[test_case(Format { color: Some(LONG_COLOR.to_owned()), ..Format::default() } ; "color")]
+    #[test_case(Format { fill: Some(LONG_COLOR.to_owned()), ..Format::default() } ; "fill")]
+    fn a_color_apply_refuses_is_refused_before_a_range_repeats_it(colored: Format) {
+        assert!(matches!(
+            format(EDIT_LIMIT_RANGE, &colored),
             Err(SheetError::Invalid(_))
         ));
     }

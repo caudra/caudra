@@ -12,8 +12,7 @@ import { startSession } from "./actions"
 const DIAGRAM_WAIT_MS = 15000
 const DONE_FILL = "rgb(46, 125, 50)"
 const TIMELINE_MATH = 3
-/** The chat lane is narrower than a side-by-side diff needs. */
-const TOO_NARROW = "Too narrow for side by side"
+const SIDE_BY_SIDE = "Side by side"
 const TIMELINE_DONE = "The structured timeline check is complete."
 /** The model every e2e session runs on, which each reply names. */
 const SCRIPTED_MODEL = "scripted/scripted"
@@ -86,12 +85,18 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-timeline.png`),
     animations: "disabled"
   })
+  const changeDiff = page.getByTestId("change-diff").first()
+  const sideBySide = changeDiff.getByRole("button", { name: SIDE_BY_SIDE, exact: true })
   if (info.project.name === "desktop") {
-    const split = page.getByRole("radiogroup", { name: "Diff layout", exact: true }).first().getByRole("radio", { name: "Split", exact: true })
-    await expect(split).toBeDisabled()
-    await expect(split).toHaveAttribute("title", TOO_NARROW)
+    await changeDiff.hover()
+    await sideBySide.click()
+    await expect(sideBySide).toHaveAttribute("aria-pressed", "true")
+    await expect(changeDiff.getByRole("region")).toHaveAttribute("data-layout", "split")
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-timeline-split.png`), animations: "disabled" })
+    await sideBySide.click()
+    await expect(changeDiff.getByRole("region")).toHaveAttribute("data-layout", "unified")
   } else {
-    await expect(page.getByRole("radiogroup", { name: "Diff layout", exact: true })).toHaveCount(0)
+    await expect(sideBySide).toHaveCount(0)
   }
   const groups = page.getByTestId("work-group")
   for (const group of await groups.all()) {

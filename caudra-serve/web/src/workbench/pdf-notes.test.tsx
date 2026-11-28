@@ -12,7 +12,7 @@ import { MAX_PDF_BYTES, WITH_MARKS } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import type { PdfMedia } from "@/media/model"
 import { WorkbenchError } from "@/workbench/client"
-import { goNoteLabel } from "#web/annotate/notes-list"
+import { goNoteLabel, noteLabel } from "#web/annotate/notes-list"
 import type PdfViewer from "#web/media/pdf-viewer"
 import { dragOnEditor, editorOpen } from "#web/test/annotate"
 import type { HostedWorkbench } from "./editors"
@@ -45,6 +45,7 @@ const SECOND_BOX = { kind: "rect", color: "blue", size: "medium", x: 50, y: 60, 
 /** `BOX` as the view draws it. */
 const SHOWN_BOX = [20, 40, 60, 80]
 const NOTE_TEXT = "the total is wrong"
+const EDITED_TEXT = "the total leaves out March"
 const CREATED = "2026-11-24T10:00:00.000Z"
 const ON_FIRST: Note = { id: "n1", text: NOTE_TEXT, created: CREATED, target: { type: "pdf", page: 1, box: { x: 10, y: 20, width: 30, height: 40 } }, marks: [BOX] }
 const ON_SECOND: Note = { id: "n2", created: CREATED, target: { type: "pdf", page: 2, box: { x: 50, y: 60, width: 20, height: 10 } }, marks: [SECOND_BOX] }
@@ -132,7 +133,7 @@ function fakeClient(notes: string | null, bytes: number) {
 
 async function mount(notes: string | null, { stream, changed, session = false, pdf = true, bytes = PDF_BYTES.length }: { stream?: Shown; changed?: () => void; session?: boolean; pdf?: boolean; bytes?: number } = {}) {
   const client = fakeClient(notes, bytes)
-  const workbench = { batch: BATCH, includeIgnored: false } as unknown as Workbench
+  const workbench = { batch: BATCH } as unknown as Workbench
   const mounted = await mountInApp(
     <PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} stream={stream} changed={changed} />,
     (store) => store.setState({ serverFeatures: pdf ? [PDF_FEATURE] : [] })
@@ -178,7 +179,7 @@ test.each<[string, Shown | undefined, string]>([
 
   expect(viewer?.item.source).toMatchObject({ type: "file", path: PATH, version })
   expect(client.probe).toHaveBeenCalledTimes(stream ? 0 : 1)
-  expect(client.hash.mock.calls).toEqual([[PATH, version, false]])
+  expect(client.hash.mock.calls).toEqual([[PATH, version]])
   const [path, contents] = client.createFile.mock.calls[0]!
   expect(path).toBe(NOTES_PATH)
   expect(parseSidecar(contents)?.sidecar).toEqual(sidecar({ source: { name: NAME, sha256: HASHES[version]!, media: "pdf", pages: PAGES }, notes: [] }))
@@ -200,6 +201,25 @@ test("the editor on a page takes as many marks as the notes on the other pages l
     [2, MAX_MARKS - 1],
     [1, 1],
   ])
+})
+
+test("Annotate while a note's text saves opens on the notes that save leaves, so saving the marks keeps the text and writes over its hash", async () => {
+  const { client } = await mount(JSON.stringify(sidecar()))
+  let release = () => {}
+  client.write.mockImplementationOnce(() => new Promise((resolve) => (release = () => resolve({ hash: WRITTEN_HASH }))))
+  const field = document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${noteLabel(1)}"]`)!
+  await act(async () => {
+    field.focus()
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, EDITED_TEXT)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await act(async () => field.blur())
+  await click(ANNOTATE)
+  await act(async () => release())
+  await click(SAVE_NOTES)
+
+  expect(client.write.mock.calls.map(([, , hash]) => hash)).toEqual([NOTES_HASH, WRITTEN_HASH])
+  expect(parseSidecar(client.write.mock.calls[1]![1])?.sidecar.notes[0]?.text).toBe(EDITED_TEXT)
 })
 
 test("saving the notes on one page keeps those on the others", async () => {
@@ -259,7 +279,7 @@ test("a streamed PDF whose file left the version shown tells the tab", async () 
   const changed = mock(() => {})
   const client = fakeClient(JSON.stringify(sidecar()), LARGE_BYTES)
   client.hash.mockImplementation(async () => { throw new WorkbenchError(CHANGED, "changed") })
-  const workbench = { batch: BATCH, includeIgnored: false } as unknown as Workbench
+  const workbench = { batch: BATCH } as unknown as Workbench
   await mountInApp(<PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} stream={{ version: STREAMED, bytes: LARGE_BYTES }} changed={changed} />)
   await until(() => changed.mock.calls.length > 0)
 
@@ -275,7 +295,7 @@ test("a PDF that left the version a probe found is probed again and shown at the
     if (version === PROBED) throw new WorkbenchError(CHANGED, "changed")
     return { version, bytes: PDF_BYTES.length, sha256: HASHES[version]! }
   })
-  const workbench = { batch: BATCH, includeIgnored: false } as unknown as Workbench
+  const workbench = { batch: BATCH } as unknown as Workbench
   await mountInApp(<PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} />)
   await until(() => status() === PDF_CHANGED)
 

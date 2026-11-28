@@ -11,8 +11,8 @@ use futures_lite::future;
 use serde_json::Value;
 use tracing::{Instrument, debug, error, info_span, warn};
 
-use super::aside::ASIDE_TOOLS_SPENT;
 use super::change_recording;
+use super::history::History;
 use super::relative_paths::{MAX_SUGGESTIONS, PathBase, PathSuggestion};
 use crate::background::{
     JobScope, RunningShell, ShellJobMetadata, ShellLive, Unsettled, WaitNudge,
@@ -53,6 +53,7 @@ use crate::{
 use caudra_config::{ToolKey, resolve_shell_background};
 use caudra_providers::TokenScale;
 use caudra_storage::decision_log::DecisionEffect;
+use caudra_storage::history_search::{HistoryRef, HistoryStream};
 use caudra_storage::id::SessionRef;
 use caudra_storage::shell_runs::reading::Call;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
@@ -932,8 +933,12 @@ async fn run_inner(
         .into()
     };
 
-    if ctx.call_allowance.is_spent() {
-        return done_error(ToolFailure::Denied, ASIDE_TOOLS_SPENT.into());
+    // A run's own tools, such as `structured_output`, are how it reports once
+    // its calls are spent.
+    if local.is_none()
+        && let Some(refusal) = ctx.call_allowance.refusal(name)
+    {
+        return done_error(ToolFailure::Denied, refusal.into());
     }
 
     // A registry entry is gated once its input parses, so a tool whose
@@ -2145,6 +2150,9 @@ async fn enforce_permission(
         (intent, _) => intent,
     };
     if let Some(intent) = intent {
+        if let Some(refusal) = ctx.outside_read_roots(intent) {
+            return Err(ToolError::new(ToolFailure::Denied, refusal));
+        }
         if inv.active_plan_access().is_some()
             && matches!(entry.source, ToolSource::Native { trusted: true, .. })
         {
@@ -2275,12 +2283,25 @@ pub(crate) fn mcp_call_scope(ctx: &ToolContext) -> CallScope {
     CallScope::new(elicitor, ctx.live_sink.clone(), ctx.cancel.clone())
 }
 
+/// The history item of the call `id` in the conversation `ctx` serves. A
+/// context under another call that names no subagent stream has none.
+fn call_ref(history: &History, ctx: &ToolContext, id: &str) -> Option<HistoryRef> {
+    if ctx.root_tool_use_id.is_some() && ctx.stream == HistoryStream::Main {
+        return None;
+    }
+    Some(HistoryRef {
+        session: ctx.session_id.as_ref()?.id(),
+        stream: ctx.stream.clone(),
+        item: history.call_item(id)?,
+    })
+}
+
 /// Deduplicates doom-loop repeats, then runs remaining calls in parallel.
 pub(super) async fn process_tool_calls(
     tool_uses: Vec<(String, String, Value)>,
     recent_calls: &mut RecentCalls,
     mcp: Option<&McpSession>,
-    history: &mut super::history::History,
+    history: &mut History,
     event_tx: &crate::EventSender,
     ctx: &ToolContext,
 ) -> Result<(), AgentError> {
@@ -2308,9 +2329,10 @@ pub(super) async fn process_tool_calls(
             results.push(run.finish().await);
         }
         *recent_calls = runs.recent();
-        history.record_results(&results);
+        let seen = history.record_results(&results);
         let tool_msg = crate::types::tool_results(results);
         history.push(tool_msg.clone());
+        ctx.code.sheets().see_all(seen);
         event_tx.send(AgentEvent::ToolResultsSubmitted {
             message: Box::new(tool_msg),
         })?;
@@ -2323,6 +2345,7 @@ pub(super) async fn process_tool_calls(
     for (index, (id, name, input)) in tool_uses.into_iter().enumerate() {
         let mut tool_ctx = ToolContext {
             tool_use_id: Some(id.clone()),
+            call_ref: call_ref(history, ctx, &id),
             root_tool_use_id: ctx.root_tool_use_id.clone().or_else(|| Some(id.clone())),
             local_root_tool_use_id: Some(id.clone()),
             steering_order: vec![index],
@@ -2408,12 +2431,13 @@ pub(super) async fn process_tool_calls(
 
     let mut all_results = results;
     all_results.extend(immediate_errors);
-    history.record_results(&all_results);
+    let seen = history.record_results(&all_results);
     let tool_msg = crate::types::tool_results(all_results);
     event_tx.send(AgentEvent::ToolResultsSubmitted {
         message: Box::new(tool_msg.clone()),
     })?;
     history.push(tool_msg);
+    ctx.code.sheets().see_all(seen);
     Ok(())
 }
 
@@ -2615,6 +2639,9 @@ mod tests {
 
     const OBSERVED_TOOL: &str = "observed";
     const OBSERVED_ERROR: &str = "invalid JSON permission denied";
+    const CITED_CALL: &str = "call-cited";
+    const PARENT_CALL: &str = "call-parent";
+    const CHILD_TASK: &str = "task-child";
     const OBSERVATION_WINDOW: usize = 3;
     const PATH_CWD: &str = "/home/ubuntu/workspace/caudra";
     const READ_TOOL: &str = "file_read";
@@ -7179,6 +7206,32 @@ mod tests {
 
     fn recorded(path: &str) -> RecordScope {
         RecordScope::Paths(BTreeSet::from([WorkspacePath::new(path).unwrap()]))
+    }
+
+    #[test_case(None, HistoryStream::Main, true; "main")]
+    #[test_case(Some(PARENT_CALL), HistoryStream::Subagent(CHILD_TASK.into()), true; "subagent")]
+    #[test_case(Some(PARENT_CALL), HistoryStream::Main, false; "unnamed_stream")]
+    fn a_call_cites_the_conversation_it_runs_in(
+        root: Option<&str>,
+        stream: HistoryStream,
+        cited: bool,
+    ) {
+        let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+        ctx.session_id = Some(SessionRef::generate());
+        ctx.root_tool_use_id = root.map(str::to_owned);
+        ctx.stream = stream.clone();
+        let history = History::new(vec![Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(CITED_CALL, OBSERVED_TOOL, json!({}))],
+            ..Default::default()
+        }]);
+
+        let reference = call_ref(&history, &ctx, CITED_CALL);
+
+        assert_eq!(
+            reference.map(|reference| reference.stream),
+            cited.then_some(stream)
+        );
     }
 
     fn recorded_ctx(changes: &Arc<FakeChanges>) -> ToolContext {

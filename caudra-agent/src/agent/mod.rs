@@ -29,6 +29,7 @@ pub mod subagent;
 mod surface;
 pub mod task_runner;
 pub mod title;
+mod todo_nudge;
 mod tool_body;
 mod tool_delegation;
 pub mod tool_dispatch;
@@ -38,6 +39,7 @@ mod tool_roster;
 mod tool_todos;
 mod work_nudge;
 
+pub use call_ids::SessionCallIds;
 pub(crate) use compaction::compaction_reserve;
 #[cfg(test)]
 pub(crate) use compaction::retention::{ToolResultView, retention_query, select_tool_results};
@@ -55,6 +57,7 @@ pub(crate) use goal::{
     JudgeRole, ResolvedEvaluator, StoredGoal, evaluator_request, next_goal_revision,
     resolve_evaluator,
 };
+pub(crate) use history::is_stand_in_result;
 #[cfg(test)]
 pub(crate) use history::{CANCEL_MARKER, SHUTDOWN_MARKER};
 pub use history::{

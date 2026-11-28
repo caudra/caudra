@@ -34,16 +34,20 @@ pub(crate) enum Scope {
     /// The hub opens a persistent agent on the node when mail waits for it.
     #[serde(rename = "mail:wake")]
     MailWake,
+    /// Global memory collections the hub shares with the node.
+    #[serde(rename = "memory")]
+    Memory,
 }
 
 impl Scope {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Sessions,
         Self::Workbench,
         Self::Terminal,
         Self::Browser,
         Self::Mail,
         Self::MailWake,
+        Self::Memory,
     ];
 
     /// Every scope, as the hub grants its own node and the processes that
@@ -64,6 +68,7 @@ impl Scope {
             Self::Browser => "browser",
             Self::Mail => "mail",
             Self::MailWake => "mail:wake",
+            Self::Memory => "memory",
         }
     }
 }
@@ -127,6 +132,8 @@ pub(crate) enum Resource {
     Mail,
     /// An agent the hub opens on it for mail.
     Wake,
+    /// The node's memory channel to the hub.
+    Memory,
 }
 
 impl Resource {
@@ -137,6 +144,7 @@ impl Resource {
             Self::Routes(Some(LinkService::Terminal)) => Scope::Terminal,
             Self::Routes(Some(LinkService::Browser)) => Scope::Browser,
             Self::Routes(Some(LinkService::Mail)) | Self::Mail => Scope::Mail,
+            Self::Routes(Some(LinkService::Memory)) | Self::Memory => Scope::Memory,
             Self::Wake => Scope::MailWake,
         }
     }
@@ -148,6 +156,7 @@ impl Resource {
             Self::Native => "the node's sessions by native attach",
             Self::Mail => "the node's mail channel",
             Self::Wake => "the node's agents to wake them",
+            Self::Memory => "the node's memory channel",
         }
     }
 }
@@ -208,7 +217,7 @@ pub(crate) fn authorize(
     let permitted = match (requester, resource) {
         (Requester::Cli | Requester::Device, Resource::Routes(_) | Resource::Acp) => true,
         (Requester::Local, Resource::Native | Resource::Mail) => true,
-        (Requester::Node(id), Resource::Mail) => id == node.id,
+        (Requester::Node(id), Resource::Mail | Resource::Memory) => id == node.id,
         (Requester::Hub, Resource::Routes(_)) => action == Action::Read,
         (Requester::Hub, Resource::Wake) => true,
         (Requester::Capability, Resource::Routes(_)) => true,

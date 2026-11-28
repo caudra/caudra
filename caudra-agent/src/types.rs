@@ -42,6 +42,7 @@ use crate::autopilot::{
     AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
 };
 use crate::code::drawing::DrawingOutput;
+use crate::code::hosted::Observed;
 use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
 use crate::code::sheet::SheetOutput;
 use crate::decisions::{DecisionNote, PendingDecision};
@@ -2493,6 +2494,22 @@ impl ToolOutput {
                 [card] if card.kind == JobKind::Shell => card.duration(),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// The file version a hosted call that answered with this output left or read, with what it
+    /// told of the other side's changes, its step in its run and the step whose version it
+    /// compared the file with: a `sheet` call's.
+    pub fn observed(&self) -> Option<Observed<'_>> {
+        match self {
+            Self::Sheet(sheet) => Some(Observed {
+                path: &sheet.path,
+                version: &sheet.media.sha256,
+                told: sheet.tells.then_some(sheet.text.as_str()),
+                step: sheet.step,
+                follows: sheet.follows,
+            }),
             _ => None,
         }
     }

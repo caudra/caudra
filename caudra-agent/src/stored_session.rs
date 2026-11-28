@@ -12,7 +12,7 @@ use crate::ToolOutput;
 use crate::types::{Abandonment, AgentEvent, Envelope, Provenance, TurnCompleteEvent};
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::turn_totals::TurnTotals;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub type StoredSession = Session<HistoryItem, TokenUsage, ToolOutput>;
@@ -53,11 +53,15 @@ pub fn record_tool_call<'a>(event: &AgentEvent, session: impl FnOnce() -> &'a mu
     }
 }
 
-/// The user turn the main conversation is answering: the prompt that
+/// The user turn the main conversation is answering, and the turn each
+/// subagent run is answering, by the run's invocation id: the prompt that
 /// started it and when that prompt was admitted. Work no prompt started,
 /// such as a wake for a delivered result, belongs to no turn.
 #[derive(Debug, Default)]
-pub struct OpenTurn(Option<(MessageId, Instant)>);
+pub struct OpenTurn {
+    main: Option<(MessageId, Instant)>,
+    subagents: HashMap<String, (MessageId, Instant)>,
+}
 
 impl OpenTurn {
     /// Keeps in `session` what `envelope` adds to the open turn: each model
@@ -70,29 +74,75 @@ impl OpenTurn {
         envelope: &Envelope,
         session: impl FnOnce() -> &'a mut StoredSession,
     ) {
-        if envelope.subagent.is_some() {
+        if let Some(subagent) = &envelope.subagent {
+            if let Some(task) = envelope
+                .task
+                .as_ref()
+                .filter(|task| task.task_id == subagent.task_id)
+            {
+                self.record_subagent(&task.invocation_id, &envelope.event, session);
+            }
             return;
         }
         match &envelope.event {
             AgentEvent::UserExchangeAdmitted { group_id } => {
-                if self.0.is_some_and(|(prompt, _)| prompt == *group_id) {
+                if self.main.is_some_and(|(prompt, _)| prompt == *group_id) {
                     return;
                 }
-                if let Some((prompt, admitted)) = self.0.replace((*group_id, Instant::now())) {
+                if let Some((prompt, admitted)) = self.main.replace((*group_id, Instant::now())) {
                     session().end_turn(prompt, elapsed_ms(admitted));
                 }
             }
             AgentEvent::TurnComplete(turn) => {
-                if let Some((prompt, _)) = self.0 {
+                if let Some((prompt, _)) = self.main {
                     session().add_turn_request(prompt, request_totals(turn));
                 }
             }
             AgentEvent::Done { .. } | AgentEvent::Error { .. } => {
                 let session = session();
-                if let Some((prompt, admitted)) = self.0.take() {
+                if let Some((prompt, admitted)) = self.main.take() {
                     session.end_turn(prompt, elapsed_ms(admitted));
                 }
                 session.drop_unstored_tool_records();
+            }
+            _ => {}
+        }
+    }
+
+    /// The same for a turn of the subagent run `invocation`, which a prompt
+    /// it is told starts and the end of the run's prompt ends: a subagent's
+    /// own turn end never reaches its parent.
+    fn record_subagent<'a>(
+        &mut self,
+        invocation: &str,
+        event: &AgentEvent,
+        session: impl FnOnce() -> &'a mut StoredSession,
+    ) {
+        match event {
+            AgentEvent::ChildUserMessage { id, .. } => {
+                if self
+                    .subagents
+                    .get(invocation)
+                    .is_some_and(|(prompt, _)| prompt == id)
+                {
+                    return;
+                }
+                if let Some((prompt, admitted)) = self
+                    .subagents
+                    .insert(invocation.to_owned(), (*id, Instant::now()))
+                {
+                    session().end_subagent_turn(invocation, prompt, elapsed_ms(admitted));
+                }
+            }
+            AgentEvent::TurnComplete(turn) => {
+                if let Some((prompt, _)) = self.subagents.get(invocation) {
+                    session().add_subagent_turn_request(invocation, *prompt, request_totals(turn));
+                }
+            }
+            AgentEvent::SubagentFinished { .. } => {
+                if let Some((prompt, admitted)) = self.subagents.remove(invocation) {
+                    session().end_subagent_turn(invocation, prompt, elapsed_ms(admitted));
+                }
             }
             _ => {}
         }
@@ -384,7 +434,8 @@ pub(crate) mod tests {
     use crate::mcp::kind::McpServerKind;
     use crate::tools::{ToolEffect, ToolFailure};
     use crate::types::{
-        AbandonReason, Answer, AnswerSheet, Answerer, QuestionOption, ToolDoneEvent, ToolStartEvent,
+        AbandonReason, Answer, AnswerSheet, Answerer, QuestionOption, SubagentEnd, SubagentInfo,
+        TaskProvenance, ToolDoneEvent, ToolStartEvent,
     };
     use crate::{
         IndexDirectoryEntry, IndexDirectoryEntryKind, IndexLine, IndexLineSemantic, IndexOutput,
@@ -422,6 +473,9 @@ pub(crate) mod tests {
     const REQUEST_COST: f64 = 0.5;
     const REQUEST_PROVIDER: &str = "anthropic";
     const LAST_REQUEST_MODEL: &str = "anthropic/last";
+    const CHILD_TASK: &str = "child-task";
+    const CHILD_INVOCATION: &str = "child-invocation";
+    const OTHER_TASK: &str = "other-task";
 
     fn call_started(early: bool) -> AgentEvent {
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -642,6 +696,107 @@ pub(crate) mod tests {
             totals.duration_ms = totals.duration_ms.map(|_| 0);
         }
         assert_eq!(stored, kept(first, later).into_iter().collect());
+    }
+
+    /// An event of the subagent run [`CHILD_INVOCATION`], relayed under the
+    /// identity of the subagent `task_id`.
+    fn subagent_run(event: AgentEvent, task_id: &str) -> Envelope {
+        Envelope {
+            event,
+            subagent: Some(SubagentInfo {
+                parent_tool_use_id: ANSWER_CALL.into(),
+                task_id: task_id.into(),
+                name: CHILD_TASK.into(),
+                prompt: None,
+                model: None,
+                thinking: None,
+                fast: false,
+                steer_tx: None,
+                control: None,
+            }),
+            run_id: 0,
+            task: Some(Arc::new(TaskProvenance {
+                session_id: SessionId::generate(),
+                task_id: CHILD_TASK.into(),
+                invocation_id: CHILD_INVOCATION.into(),
+            })),
+        }
+    }
+
+    fn told(prompt: MessageId) -> AgentEvent {
+        AgentEvent::ChildUserMessage {
+            id: prompt,
+            text: ANSWER_QUESTION.into(),
+        }
+    }
+
+    fn finished_prompt() -> AgentEvent {
+        AgentEvent::SubagentFinished {
+            end: SubagentEnd::Completed {
+                output: ANSWER_NOTE.into(),
+            },
+        }
+    }
+
+    #[test_case(CHILD_TASK => true ; "its_own_run")]
+    #[test_case(OTHER_TASK => false ; "a_nested_subagent_under_its_run")]
+    fn a_subagent_turn_is_kept_under_its_run_apart_from_the_main_conversation(
+        task_id: &str,
+    ) -> bool {
+        let (main, first, later) = (
+            MessageId::generate(),
+            MessageId::generate(),
+            MessageId::generate(),
+        );
+        let mut session = StoredSession::new(MODEL, CWD);
+        let mut turn = OpenTurn::default();
+
+        turn.record(&main_run(admitted(main)), || &mut session);
+        for event in [
+            told(first),
+            request(Some(REQUEST_COST), LAST_REQUEST_MODEL),
+            told(later),
+            request(None, LAST_REQUEST_MODEL),
+            finished_prompt(),
+        ] {
+            turn.record(&subagent_run(event, task_id), || &mut session);
+        }
+        turn.record(
+            &main_run(request(Some(REQUEST_COST), LAST_REQUEST_MODEL)),
+            || &mut session,
+        );
+        turn.record(&main_run(turn_done()), || &mut session);
+
+        let ended = |turns: &HashMap<MessageId, TurnTotals>| -> HashMap<MessageId, TurnTotals> {
+            turns
+                .iter()
+                .map(|(prompt, totals)| {
+                    let duration_ms = totals.duration_ms.map(|_| 0);
+                    (
+                        *prompt,
+                        TurnTotals {
+                            duration_ms,
+                            ..totals.clone()
+                        },
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            ended(session.turn_totals()),
+            HashMap::from([(main, spent(1, true, true))])
+        );
+        let kept = session.subagent_turn_totals().get(CHILD_INVOCATION);
+        if let Some(turns) = kept {
+            assert_eq!(
+                ended(turns),
+                HashMap::from([
+                    (first, spent(1, true, true)),
+                    (later, spent(1, false, true))
+                ])
+            );
+        }
+        kept.is_some()
     }
 
     #[test]

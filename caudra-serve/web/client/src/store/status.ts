@@ -127,7 +127,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     let cancelSilence: (() => void) | null = null
     let retryMs = STATUS_RETRY_FIRST_MS
     /** The server ended the stream at its age, so the next opens at once and
-     * what was heard stays live until its snapshot replaces it. */
+     * what was heard stays live until its snapshot replaces it, even when the
+     * connection drops before the stream's end arrives. */
     let renewed = false
     /** The linked nodes the page asked the hub about, so rows of their
      * sessions can name their machine. */
@@ -167,15 +168,6 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       void get().refreshNodes()
     }
 
-    function routeOwners(statuses: SessionStatus[]) {
-      for (const status of statuses) {
-        const session = get().sessions[status.session]
-        const owner = status.held_by
-        if (!session || !owner || status.offline || session.instance !== undefined || status.session !== get().activeSessionId) continue
-        get().open({ id: session.id, cwd: session.cwd, title: session.title, node: owner.node, instance: owner.instance }, "route")
-      }
-    }
-
     function unseen(sessions: Record<string, true>) {
       deps.storage.setItem(UNSEEN_KEY, JSON.stringify(Object.keys(sessions)))
       set({ unseenSessions: sessions })
@@ -191,7 +183,6 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         !shownSessions(state.center).includes(status.session)
       set({ statuses: applied(state.statuses, status) })
       if (finished) unseen({ ...state.unseenSessions, [status.session]: true })
-      routeOwners([status])
     }
 
     function endHold(id: string, hold: Hold) {
@@ -218,7 +209,6 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         })
         get().reached("online")
         nameNodes(event.sessions)
-        routeOwners(event.sessions)
       } else if (event.kind === STATUS_EVENT) {
         nameNodes([event.status])
         const id = event.status.session
@@ -299,7 +289,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       following = null
       cancelSilence?.()
       cancelSilence = null
-      if (error === null && renewed) {
+      if (renewed) {
         followEvents()
         return
       }

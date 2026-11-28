@@ -1,10 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
-#[cfg(feature = "mcp")]
-use std::sync::Arc;
 
-#[cfg(feature = "mcp")]
-use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Map, Value, json};
 
@@ -34,16 +30,7 @@ const WEBFETCH_DESCRIPTION: &str = r#"Fetch content from a URL and return model-
 - Model-facing output is bounded and may be truncated; truncated output ends with a line naming the limit that cut it. Structured metadata preserves URL, content type, format, status, and source icon metadata when available.
 - Use websearch first when you need to discover candidate URLs."#;
 
-/// Return fresh tools in compatibility order: `websearch`, then `webfetch`.
-#[must_use]
-#[cfg(feature = "mcp")]
-pub fn catalog(current_year: i32, configuration: &WebsearchExecutionConfiguration) -> Vec<Tool> {
-    specs(current_year, configuration)
-        .iter()
-        .map(to_mcp_tool)
-        .collect()
-}
-
+/// Fresh specs in compatibility order: `websearch`, then `webfetch`.
 #[must_use]
 pub fn specs(current_year: i32, configuration: &WebsearchExecutionConfiguration) -> Vec<ToolSpec> {
     vec![
@@ -251,30 +238,6 @@ fn spec(
         ToolContract::new(contract_id, "v1", "v1"),
     )
     .with_output_schema(output_schema)
-}
-
-#[cfg(feature = "mcp")]
-fn to_mcp_tool(spec: &ToolSpec) -> Tool {
-    let tool = Tool::new(
-        spec.name,
-        spec.description.clone(),
-        Arc::new(spec.input_schema.clone()),
-    );
-    let tool = match spec.title {
-        Some(title) => tool.with_title(title),
-        None => tool,
-    };
-    tool.with_raw_output_schema(Arc::new(
-        spec.output_schema.clone().expect("web output schema"),
-    ))
-    .with_annotations(ToolAnnotations::from_raw(
-        None,
-        spec.annotations.read_only_hint,
-        spec.annotations.destructive_hint,
-        spec.annotations.idempotent_hint,
-        spec.annotations.open_world_hint,
-    ))
-    .with_meta(MetaObject(spec.extension_metadata()))
 }
 
 fn output_schema<T: JsonSchema>() -> Map<String, Value> {

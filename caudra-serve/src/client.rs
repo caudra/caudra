@@ -36,6 +36,7 @@ use crate::mail_tokens::{
 };
 use crate::node::SELF_PREFIX;
 use crate::pairing::{PAIRING_WAIT, pairing_path};
+use crate::restart::RESTART_PATH;
 use crate::routes::{INFO_PATH, LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
 use crate::take_over::{TAKE_OVER_PATH, TakeOverRequest};
 use crate::{ServeError, ServeRecord};
@@ -233,6 +234,23 @@ impl Client {
         self.post(
             record,
             SHUTDOWN_PATH,
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )
+        .map(drop)
+    }
+
+    /// Asks the server to restart in place. It answers before it winds down,
+    /// or refuses when the binary it would start does not run.
+    pub(crate) fn restart(
+        &self,
+        record: &ServeRecord,
+        timeout: Duration,
+    ) -> Result<(), ServeError> {
+        self.post(
+            record,
+            RESTART_PATH,
             Body::empty(),
             MAX_REPLY_BYTES,
             timeout,

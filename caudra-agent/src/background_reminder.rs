@@ -133,6 +133,7 @@ pub(crate) fn quote(value: &str, maximum: usize) -> String {
         let escaped = match character {
             '<' => "\\u003c".into(),
             '>' => "\\u003e".into(),
+            '\'' => "'".into(),
             character
                 if character.is_control()
                     || matches!(character, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>

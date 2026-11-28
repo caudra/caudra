@@ -1,8 +1,3 @@
-#[cfg(feature = "mcp")]
-use std::sync::Arc;
-
-#[cfg(feature = "mcp")]
-use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Map, Value, json};
 use workcell_tool_contract::{ToolAnnotations as NeutralAnnotations, ToolContract, ToolSpec};
@@ -120,18 +115,13 @@ const INDEX_DESCRIPTION: &str = r#"Return a compact structural overview of a sou
 - Unsupported file types, binary files, and non-UTF-8 source are rejected.
 - Parsing, traversal, source, lines, output, admission, and concurrency are bounded by host-only policy."#;
 
-/// Returns fresh values so a composing server may safely augment its own copy.
+/// Returns fresh values so a composing host may safely augment its own copy.
 /// Order is part of the public compatibility contract and mirrors registration
 /// order in the TypeScript MCP server.
 ///
 /// `allow_write` must be the write authority of the group that will serve these
 /// tools. Advertising a mutation tool a call can never satisfy would spend model
 /// turns on a guaranteed failure, so the read-only catalog omits them entirely.
-#[cfg(feature = "mcp")]
-pub fn catalog(allow_write: bool) -> Vec<Tool> {
-    specs(allow_write).iter().map(to_mcp_tool).collect()
-}
-
 #[must_use]
 pub fn specs(allow_write: bool) -> Vec<ToolSpec> {
     let mut specs = vec![
@@ -246,32 +236,6 @@ fn spec(
         "file_apply_patch" => spec.with_output_schema(output_schema::<FileApplyPatchOutput>()),
         _ => spec,
     }
-}
-
-#[cfg(feature = "mcp")]
-fn to_mcp_tool(spec: &ToolSpec) -> Tool {
-    let tool = Tool::new(
-        spec.name,
-        spec.description.clone(),
-        Arc::new(spec.input_schema.clone()),
-    );
-    let tool = match spec.title {
-        Some(title) => tool.with_title(title),
-        None => tool,
-    };
-    let tool = tool.with_raw_output_schema(Arc::new(
-        spec.output_schema
-            .clone()
-            .expect("filesystem output schema"),
-    ));
-    tool.with_annotations(ToolAnnotations::from_raw(
-        None,
-        spec.annotations.read_only_hint,
-        spec.annotations.destructive_hint,
-        spec.annotations.idempotent_hint,
-        spec.annotations.open_world_hint,
-    ))
-    .with_meta(MetaObject(spec.extension_metadata()))
 }
 
 fn output_schema<T: JsonSchema>() -> Map<String, Value> {
@@ -560,106 +524,44 @@ fn schema(value: Value) -> Map<String, Value> {
     value.as_object().expect("schema is an object").clone()
 }
 
-#[cfg(all(test, feature = "mcp"))]
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{catalog, specs};
+    use super::specs;
 
+    #[cfg(feature = "index")]
     #[test]
-    fn catalog_has_compatible_order_annotations_and_metadata() {
-        let tools = catalog(true);
-        let expected = vec![
-            "file_read",
-            "file_glob",
-            "file_grep",
-            "file_write",
-            "file_edit",
-            "file_apply_patch",
-        ];
-        #[cfg(feature = "index")]
-        let expected = expected
-            .into_iter()
-            .chain(["file_index"])
-            .collect::<Vec<_>>();
-        assert_eq!(
-            tools
-                .iter()
-                .map(|tool| tool.name.as_ref())
-                .collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(
-            tools[0].annotations.as_ref().unwrap().read_only_hint,
-            Some(true)
-        );
-        assert_eq!(
-            tools[3].annotations.as_ref().unwrap().idempotent_hint,
-            Some(true)
-        );
-        assert_eq!(
-            tools[0].meta.as_ref().unwrap().0[workcell_tool_contract::PRESENTATION_METADATA_KEY],
-            json!("file.read.v1")
-        );
-        assert_eq!(tools[0].input_schema["$schema"], json!(super::DRAFT_07));
-
-        for (spec, tool) in specs(true).iter().zip(&tools) {
-            assert_eq!(spec.name, tool.name);
-            assert_eq!(spec.description, tool.description.as_deref().unwrap());
-            assert_eq!(&spec.input_schema, tool.input_schema.as_ref());
-            assert_eq!(
-                spec.presentation,
-                tool.meta.as_ref().unwrap().0[workcell_tool_contract::PRESENTATION_METADATA_KEY]
-            );
-        }
-        #[cfg(feature = "index")]
-        {
-            let index = specs(true).pop().expect("index spec");
-            assert_eq!(index.name, "file_index");
-            assert_eq!(index.contract_id, "file.index.v1");
-            assert_eq!(index.presentation, "file.index.v1");
-            assert_eq!(index.output_schema.as_ref().unwrap()["type"], "object");
-            let variants = index.output_schema.as_ref().unwrap()["oneOf"]
+    fn the_index_spec_follows_the_mutation_tools_and_bounds_its_path_in_bytes() {
+        let index = specs(true).pop().expect("index spec");
+        assert_eq!(index.name, "file_index");
+        assert_eq!(index.contract_id, "file.index.v1");
+        assert_eq!(index.presentation, "file.index.v1");
+        assert_eq!(index.output_schema.as_ref().unwrap()["type"], "object");
+        let variants = index.output_schema.as_ref().unwrap()["oneOf"]
+            .as_array()
+            .expect("index output variants");
+        assert!(
+            !variants[0]["required"]
                 .as_array()
-                .expect("index output variants");
-            assert!(
-                !variants[0]["required"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("skeleton"))
-            );
-            assert!(
-                !variants[1]["required"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("listing"))
-            );
-            let path = &index.input_schema["properties"]["path"];
-            assert!(path.get("maxLength").is_none());
-            assert_eq!(
-                path["description"],
-                json!(format!(
-                    "Root-relative or absolute source file or directory path, limited to {} UTF-8 bytes.",
-                    crate::INDEX_MAX_PATH_BYTES
-                ))
-            );
-        }
-    }
-
-    #[test]
-    fn read_only_catalog_omits_every_mutation_tool_and_keeps_order() {
-        let names = catalog(false)
-            .iter()
-            .map(|tool| tool.name.to_string())
-            .collect::<Vec<_>>();
-        let expected = vec!["file_read", "file_glob", "file_grep"];
-        #[cfg(feature = "index")]
-        let expected = expected
-            .into_iter()
-            .chain(["file_index"])
-            .collect::<Vec<_>>();
-        assert_eq!(names, expected);
-        assert_eq!(specs(false).len(), names.len());
+                .unwrap()
+                .contains(&json!("skeleton"))
+        );
+        assert!(
+            !variants[1]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("listing"))
+        );
+        let path = &index.input_schema["properties"]["path"];
+        assert!(path.get("maxLength").is_none());
+        assert_eq!(
+            path["description"],
+            json!(format!(
+                "Root-relative or absolute source file or directory path, limited to {} UTF-8 bytes.",
+                crate::INDEX_MAX_PATH_BYTES
+            ))
+        );
     }
 
     #[test]

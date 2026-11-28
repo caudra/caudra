@@ -75,7 +75,7 @@ export function useTerminalSignals(shown: boolean, terminal: string, storage: To
     else void copyText(text)
   }
 
-  /** The clipboard's text for a program that asked to read it, or `null` to leave it unanswered. */
+  /** The clipboard's text for a program that asked to read it, or `null` to refuse, which the terminal answers as empty. */
   const clipboardRead = async (): Promise<string | null> => {
     if (!visible.current || !(await allowed("read"))) return null
     return getStringAsync().catch(() => null)

@@ -10,11 +10,13 @@ mod held_terminals;
 mod images;
 mod link;
 mod logs;
+mod memory;
 mod message;
 mod mobile;
 mod node;
 mod open;
 mod permissions;
+mod prompt;
 mod restart;
 mod sandbox;
 mod sandbox_transfer;
@@ -382,10 +384,11 @@ fn resolve_config(
 fn install_native_permission_rules(
     plugin_rules: &caudra_agent::permissions::PluginRuleStore,
     cwd: &Path,
+    memory: &caudra_config::MemoryConfig,
 ) {
     plugin_rules.replace(
         caudra_agent::tools::native::memory::RULE_OWNER,
-        caudra_agent::tools::native::memory::permission_rules(cwd),
+        caudra_agent::tools::native::memory::permission_rules(cwd, memory),
     );
 }
 
@@ -531,9 +534,12 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
             action: Some(ServeAction::Uninstall),
             ..
         }) => Ok(()),
-        Some(Command::Serve { .. } | Command::Node { .. } | Command::Link { .. }) => {
-            features.require(Feature::Serve)
-        }
+        Some(
+            Command::Serve { .. }
+            | Command::Node { .. }
+            | Command::Link { .. }
+            | Command::Memory { .. },
+        ) => features.require(Feature::Serve),
         Some(Command::Connect { .. }) => features
             .require(Feature::Serve)
             .and_then(|()| features.require(Feature::Connect)),
@@ -619,6 +625,7 @@ pub fn dispatch(
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
         Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
+        Some(Command::Memory { action }) => return memory::run(action, &cli).map(Finish::Exit),
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
@@ -756,14 +763,16 @@ pub fn dispatch(
             ..
         }) => return serve::nodes(action).map(Finish::Exit),
         Some(Command::Serve {
+            action: Some(ServeAction::Restart),
+            ..
+        }) => return serve::restart().map(Finish::Exit),
+        Some(Command::Serve {
             action: None,
             port,
             bind,
             replace,
             no_startup_link,
-        }) => {
-            return serve::run(port, bind, replace, no_startup_link, &cli, held).map(Finish::Exit);
-        }
+        }) => return serve::run(port, bind, replace, no_startup_link, &cli, held),
         Some(Command::Node { roots, hubs, name }) => {
             return node::run(roots, hubs, name, &cli, held).map(Finish::Exit);
         }

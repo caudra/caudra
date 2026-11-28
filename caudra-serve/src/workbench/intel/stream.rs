@@ -12,7 +12,9 @@ use tokio_util::sync::CancellationToken;
 use workcell_code_intel::{Capabilities, OverlayOwner, PositionEncoding};
 
 use super::protocol::{Diagnostics, Input, Output};
-use super::{Intel, MAX_DOCUMENT_BYTES, MAX_FRAME, deadline, failure, root, validate_path};
+use super::{
+    Intel, MAX_DOCUMENT_BYTES, MAX_FRAME, analysable, deadline, failure, root, validate_path,
+};
 use crate::acp_socket::send;
 use crate::auth::Principal;
 use crate::node::NodeState;
@@ -233,10 +235,7 @@ async fn apply(
         Arc::clone(state),
         connection.worktree.clone(),
         Access::Read,
-        move |root, _| {
-            root.resolve(&checked, false)?;
-            Ok(())
-        },
+        move |root, _| analysable(root, &checked),
     )
     .await?;
     let Some((base, revision, text)) = change else {

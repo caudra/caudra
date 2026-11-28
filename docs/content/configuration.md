@@ -454,6 +454,8 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `background_reminder_turns` | u32 | `0` | - | Committed main-agent response groups between unchanged active background-work reminders. 0 disables only the periodic refresh and keeps state-change and post-compaction reminders |
 | `todo_reminder` | bool | `true` | - | Before the main agent hands control back with pending or in-progress todos and no background work running, remind it once per run, repeating the full todo list, to verify the work and update the list |
 | `work_nudge_compactions` | u32 | `2` | - | Compactions within one request, with no work started since it, before Caudra reminds the agent to act: make a change or delegate one in build mode, write the plan or ask in plan mode, report in a read-only task. Repeated at every compaction after that. 0 disables |
+| `todo_nudge_edits` | u32 | `3` | - | Successful file edits or build-mode task delegations, across at least two files, since the latest request before Caudra reminds the main agent to start a todo list. Caudra sends it once per request, and never after the agent called `todo_write` for that request or while the list has open items. 0 disables this trigger |
+| `todo_nudge_rounds` | u32 | `8` | - | Tool-call responses since the latest request before Caudra reminds the main agent to start a todo list, whatever the tools did. Parallel calls and a `batch` count as one. Shares the once-per-request limit of `todo_nudge_edits`. 0 disables this trigger |
 | `shell_wait_nudge_minutes` | u32 | `30` | - | Minutes a background shell may run before Caudra asks the agent waiting on it whether to keep waiting or to check whether the command hangs. Repeated at every further interval while it runs. Foreground shells are never nudged. 0 disables |
 | `task_model_choice` | bool | `true` | - | Let the main agent choose a model and reasoning level for each `task` call, such as when you ask it to run work on a named model. When off, `task` has no `model` or `thinking` argument and tasks run on the Subagent model or a profile's pin |
 | `deferred_questions` | bool | `true` | - | Let the main agent ask a `question` without waiting for the answer, so it keeps working while the form waits for you. The answer reaches it later, and you can also put a waiting question off with F4. When off, every question waits for its answer |
@@ -469,7 +471,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `shell_output_filter` | bool | `true` | - | Filter completed model-facing shell output with built-in rules |
 | `shell_workdir_redirect` | bool | `true` | - | Refuse shell commands with a leading literal `cd ... &&` in favor of the shell `workdir` parameter. Set to `false` to disable this nudge independently of `shell_native_redirect` |
 | `shell_native_redirect` | string | `enforce` | - | What happens when a shell command only re-implements a native tool, such as bare `rg` or `cat`: `enforce` refuses it and names the tool to call instead, `annotate` only logs the finding, `off` disables the check. A command using any flag the native tool cannot express is never affected |
-| `cache_warming` | string | `off` | - | Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read. Global config only |
+| `cache_warming` | string | `running` | - | Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read. Global config only |
 | `resume_interrupted` | string | `auto` | - | What reopening a session does with work cut off when Caudra stopped (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed |
 | `resume_max_age_hours` | u64 | `24` | 1 | Hours after which `resume_interrupted = "auto"` asks before resuming interrupted work instead of resuming it |
 | `continual_learning` | bool | `true` | - | Learn from your conversations in the background: after enough new prompts, the Learn model reads them and keeps durable conventions, setup facts and preferences in the instruction files and memory notes. A project config can turn it off, never on |
@@ -814,7 +816,7 @@ Redaction is best effort. Decision context can include commands, task text, tool
 
 #### `decisions.features`
 
-`off` disables the feature. `shadow` collects predictions without applying them. `advise` adds caution or suggestions. `enforce` applies only the feature-specific behavior listed below, never permission grants or relaxed executor restrictions. Unsupported modes are configuration errors. YOLO bypasses permission advice, Auto screening, and permission-related shell-effect checks. Content screening, tool search, skill and code module selection, goal prescreening, subagent routing, the question-tool nudge, and the reranking features still follow their feature settings in YOLO. Deterministic denies and hard restrictions still apply.
+`off` disables the feature. `shadow` collects predictions without applying them. `advise` adds caution or suggestions. `enforce` applies only the feature-specific behavior listed below, never permission grants or relaxed executor restrictions. Unsupported modes are configuration errors. YOLO bypasses permission advice, Auto screening, and permission-related shell-effect checks. Content screening, tool search, skill and code module selection, goal prescreening, subagent routing, the question-tool and todo-list nudges, and the reranking features still follow their feature settings in YOLO. Deterministic denies and hard restrictions still apply.
 
 | Feature | Default | Supported modes | Behavior beyond shadow |
 |---------|---------|-----------------|------------------------|
@@ -830,11 +832,18 @@ Redaction is best effort. Decision context can include commands, task text, tool
 | `memory_search` | `enforce` | `off`, `shadow`, `enforce` | Rerank the memory tool's keyword matches against the agent's query and omit those judged unrelated, saying how many were omitted. Sends the query and each candidate note's name, heading, and a redacted body excerpt. |
 | `history_search` | `enforce` | `off`, `shadow`, `enforce` | Rerank session history search's keyword matches against the agent's query, drop those judged unrelated, and return the rest best first. Sends the query and each candidate's kind, tool, date, session title, and a redacted excerpt. |
 | `memory_recall` | `advise` | `off`, `shadow`, `advise` | Remind the agent of at most three saved notes likely relevant to a new user message, a todo step it starts, an unmet goal, or the work after compaction, without loading them. Sends a redacted excerpt of the request and of the open todos, the previous request when this one is short, and an unmet goal with the evaluator's reason, and each keyword-matched note's name, heading, and redacted excerpt. |
-| `memory_duplicates` | `advise` | `off`, `shadow`, `advise` | When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Sends redacted excerpts of the new note and of keyword-matched notes. |
+| `memory_duplicates` | `advise` | `off`, `shadow`, `advise` | When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Before a dream, also judge whether two notes a dream rereads together are duplicates, whether one supersedes or refines the other, or whether they are unrelated, as a hint to the dream. Sends redacted excerpts of the new note and of keyword-matched notes, or of both notes. |
 | `memory_nudge` | `off` | `off`, `shadow`, `advise` | Judge whether a new user message corrects the agent or states a rule for the project. When it does and `agent.memory_nudges` allows a reminder, the agent is reminded to save a note. Sends redacted excerpts of the message and of the reply before it. |
+| `memory_scope` | `advise` | `off`, `shadow`, `advise` | When you move a note in `/memory`, suggest where it belongs: the project, this machine only (`AGENTS.local.md`), or one of the global collections the project sees. The note never moves without you. Sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. Leaves a global note out unless `[memory] global_decisions` is on. |
+| `todo_nudge` | `shadow` | `off`, `shadow`, `advise` | Judge whether a new user message asks for work of several distinct steps. Shadow only records the score. In `advise`, a score at or above `thresholds.todo_nudge` lets the todo-list reminder (`agent.todo_nudge_edits`) go in after one successful edit instead of the configured count across two files. Sends redacted excerpts of the message and, when it is short, of the request before it. |
 | `compaction_retention` | `enforce` | `off`, `shadow`, `enforce` | During compaction, keep the tool results most relevant to the active goal, open todos, and latest request instead of only the newest, and keep the most relevant part of a long result. Sends redacted goal, todo, and request excerpts, and each recent result's tool name with redacted input and output excerpts. |
 | `output_pointers` | `advise` | `off`, `shadow`, `advise` | When a saved tool output was truncated, point the agent to at most two omitted line ranges likely to matter. Nothing extra is removed. Sends redacted excerpts of the in-progress todos, latest request, tool input, and omitted lines. |
 | `source_code_context` | `enforce` | `off`, `shadow`, `enforce` | In local sessions, judge the first 64 code-context rows against the task and keep only those judged relevant, best first. Sends the task and each row's symbol name, kind, path, line span, and reference counts, never source text. |
+| `learning_salience` | `enforce` | `off`, `shadow`, `advise`, `enforce` | Before a learning run, score each item of its digest by how likely a later session would act differently for knowing it. `enforce` leaves out the items judged routine at `routing_confidence`, fills the digest with the likeliest first, and skips the run, with no learner model call, when nothing is left. `advise` only logs what it would leave out. Sends a redacted excerpt of each item. |
+| `memory_volatility` | `enforce` | `off`, `shadow`, `advise`, `enforce` | Before a dream, judge whether the oldest notes that look like a status, a commit, a version or a plan really go stale on their own. `enforce` keeps the notes judged stable off the dream's worklist. `advise` only logs the judgement. Sends each note's name and a redacted excerpt. |
+| `memory_still_true` | `advise` | `off`, `shadow`, `advise`, `enforce` | Before a dream, judge whether a later history item confirms or contradicts a note read since the last dream. `enforce` puts a contradicted note on the dream's worklist. `advise` only logs the judgement. Sends the note's name, a redacted excerpt, and a redacted excerpt of the history item. |
+| `memory_index` | `enforce` | `off`, `shadow`, `enforce` | When `[memory] index` is on, judge which rows of the project's topic index fit a new user message before recall, and add the notes of the rows judged relevant to the notes recall weighs. When the feature is off or the engine fails, the rows that share words with the request add theirs. Sends a redacted excerpt of the request and each row's topic, cue and note names. |
+| `skill_candidate` | `enforce` | `off`, `shadow`, `advise`, `enforce` | Before a learning run or a dream proposes a skill draft in `/learn`, judge whether it holds a reusable procedure rather than a fact, a one-off fix or a status. `enforce` leaves out a draft judged no procedure at `routing_confidence`. `advise` only logs the judgement. Sends the draft's name, description, a redacted excerpt of its steps, and how many sessions it cites. |
 
 #### `decisions.thresholds`
 
@@ -850,8 +859,10 @@ Flag thresholds trigger at or above the configured value. Goal prescreening uses
 | `goal_skip_below` | float | `0.05` | Skip an evaluator at or below this completion probability, within the continuation budget. |
 | `shell_writes` | float | unset | Optional project-write warning threshold. Omission leaves the warning disabled. There is no built-in enforcement threshold. |
 | `question_tool_nudge` | float | `0.85` | Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn. |
+| `todo_nudge` | float | `0.85` | Minimum noul score for treating a request as multi-step work, which lets the todo-list reminder go in after one edit. It applies only in `advise`. Errors and lower scores leave the configured edit count in force. |
 | `relevance_floor` | float | `0.1` | Relevance probability below which an enforcing rerank feature prunes or demotes a candidate. Memory search omits it, compaction retention keeps a newer result in its place, and tool search ranks it after the candidates judged relevant, in keyword order. A list the engine could not judge is never emptied. |
 | `recall_confidence` | float | `0.75` | Relevance probability a note needs before memory recall names it in a reminder. |
+| `index_confidence` | float | `0.5` | Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`. |
 
 #### Question-tool nudge
 
@@ -953,7 +964,7 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 | `allow_new_sessions` | bool | `true` for `caudra node`, `false` for the TUI | Lets a hub start sessions here, each in one of `roots`. When off, a hub reaches only the sessions this process already runs |
 | `roots` | string[] | the directory the process starts in | Absolute paths of the directories a hub may start sessions in and reach files, searches, terminals, and browser file URLs under. A symlink that leads out of them is refused. `caudra node --root` replaces them |
 | `max_permission_mode` | string | `auto` | The highest permission mode a session a hub starts or changes runs in. A hub asking for more is refused, and `caudra serve --yolo` or `--auto` never raises it |
-| `services` | string[] | `["workbench", "terminal", "browser", "mail"]` | What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, and `mail` for experimental agent messaging. Services left out are refused |
+| `services` | string[] | `["workbench", "terminal", "browser", "mail", "memory"]` | What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, `mail` for experimental agent messaging, and `memory` for experimental sync of the global memory collections this machine accepts from the hub. Services left out are refused |
 | `auto_local` | bool | `true` | Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket |
 | `mail_hub` | string | the local server when `auto_local` is on, otherwise the only selected paired hub | The paired hub that holds this machine's experimental agent messaging mail, by id or label. With `auto_local` off and several hubs selected, set this to choose one |
 
@@ -996,6 +1007,32 @@ relay = "https://relay.example.net"
 ```toml
 [push]
 allow_private_endpoints = true
+```
+
+### `[memory]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `global_dir` | string | `global/` in the state directory | A folder that holds the global memory collections instead, such as one a file sync tool keeps in step between machines. Each collection is a `<collection>/memories/` folder in it. While the folder is missing, global notes stay out of the view and recall, and nothing is deleted. Dreams never change the collections in this folder |
+| `global_decisions` | bool | `false` | Lets the decision engine read global notes: recall, search ranking and duplicate advice then cover the collections a project sees, and `memory_scope` and a dream's decision features may judge them. When off, the engine reads only project notes |
+| `index` | bool | `false` | Keeps a topic index at the head of the memory view once a project's notes no longer fit a line each. Dreams write its rows, each naming a kind of task and up to 4 notes it needs, at most 40 rows and 4 KiB, and recall reads them for candidates. A row whose note changed stays out until the next dream rewrites the index |
+
+### `[[memory.collections]]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `name` | string | required | The collection: lowercase ASCII letters, digits and `-`, at most 64 bytes |
+| `projects` | string[] | required | Globs over project roots that see this collection, such as `~/work/**`. A linked worktree matches as its main checkout. `**` matches every project |
+
+[Global memory](/docs/memory/#global-memory) keeps notes that every project a rule maps to can read. A project sees each collection whose rule matches its root, in file order, and writes to the first. A project no rule matches sees `default`. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot read another project's collection or move its notes into one.
+
+```toml
+[memory]
+global_dir = "~/Sync/caudra-memory"
+
+[[memory.collections]]
+name = "work"
+projects = ["~/work/**"]
 ```
 
 ## Plugins

@@ -616,6 +616,7 @@ mod tests {
         ADMIN, BRANCH, Links, MAIN_BRANCH, canonical_tempdir, git_dir, linked_pair,
         linked_worktree, main_checkout,
     };
+    use crate::memory_collections::GLOBAL_DIR;
     use test_case::test_case;
 
     const BARE_REPOSITORY: &str = "app.git";
@@ -798,6 +799,30 @@ mod tests {
             project_scratch_dir(&first).unwrap(),
             project_scratch_dir(&second).unwrap()
         );
+    }
+
+    /// Global collections live under `global/` beside `projects/`, so no
+    /// project's notes can ever share a collection's directory or scope.
+    #[test]
+    fn every_project_subdir_is_under_the_projects_directory() {
+        let (_temp, base) = canonical_tempdir();
+        let (main, worktree) = linked_pair(&base);
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let aliases = LocalProjectAliases::new(&plain, ProjectKey::new("global/work").unwrap());
+
+        let subdirs = [
+            project_subdir(&plain),
+            project_subdir(&main),
+            project_subdir(&worktree),
+            aliases.keyed_subdir().to_path_buf(),
+            aliases.legacy_subdir().to_path_buf(),
+        ];
+
+        for subdir in subdirs {
+            assert!(subdir.starts_with(PROJECTS_DIR), "{}", subdir.display());
+            assert!(!subdir.starts_with(GLOBAL_DIR), "{}", subdir.display());
+        }
     }
 
     #[test]

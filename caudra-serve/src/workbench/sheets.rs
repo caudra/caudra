@@ -1,20 +1,25 @@
 //! Workbooks as the web viewer's engine loads and saves them: a worktree's `.xlsx` file, or a
 //! version a `sheet` call stored, converted to and from IronCalc's own encoding off the async
-//! runtime under the `sheet` module's bounds.
+//! runtime by the `sheet` module's engine, under its bounds and limits.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use caudra_agent::code::sheet::{Book, SheetError, archive, require_xlsx, within_bound};
+use caudra_agent::code::sheet::engine::Engine;
+use caudra_agent::code::sheet::{SheetError, require_xlsx};
+use caudra_files::fs::confined::{self, Root};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderName, StatusCode};
 use serde::Deserialize;
+use url::form_urlencoded;
 
 use super::files::{EMPTY_PATH, FileQuery, HashReply, STALE, hash, require_file};
-use super::{Access, ApiError, run};
+use super::{Access, ApiError, run, run_busy_as};
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::routes::NO_STORE;
@@ -25,10 +30,19 @@ pub(crate) const SHEET_HASH_HEADER: HeaderName = HeaderName::from_static("x-caud
 /// The workbook's features the engine leaves out, such as `charts, pivot tables`, empty for none.
 pub(crate) const SHEET_DROPPED_HEADER: HeaderName =
     HeaderName::from_static("x-caudra-sheet-dropped");
+/// Why a save of the workbook would be refused, form-encoded, empty when it would not: a formula
+/// a save would write past Excel's limits.
+pub(crate) const SHEET_SAVE_REFUSED_HEADER: HeaderName =
+    HeaderName::from_static("x-caudra-sheet-save-refused");
+/// Why the encoding is a read-only copy, form-encoded, empty when it is not: what the copy holds
+/// as values in place of formulas past what the viewer's engine takes.
+pub(crate) const SHEET_READ_ONLY_HEADER: HeaderName =
+    HeaderName::from_static("x-caudra-sheet-read-only");
 const ENGINE_TYPE: &str = "application/octet-stream";
 const DROPPED_SEPARATOR: &str = ", ";
 pub(super) const LOSSY: &str =
     "The save would drop features the viewer cannot keep, so it wrote nothing:";
+pub(super) const TAKEN: &str = "A file is already at this path, so the save wrote nothing";
 
 /// A workbook in the engine's encoding. Never cached: a file changes in place, and the encoding
 /// of a stored version changes with the engine.
@@ -36,6 +50,8 @@ pub(crate) struct Converted {
     bytes: Vec<u8>,
     hash: String,
     dropped: String,
+    save_refused: String,
+    read_only: String,
 }
 
 impl IntoResponse for Converted {
@@ -46,6 +62,8 @@ impl IntoResponse for Converted {
                 (CACHE_CONTROL, NO_STORE.to_owned()),
                 (SHEET_HASH_HEADER, self.hash),
                 (SHEET_DROPPED_HEADER, self.dropped),
+                (SHEET_SAVE_REFUSED_HEADER, self.save_refused),
+                (SHEET_READ_ONLY_HEADER, self.read_only),
             ],
             self.bytes,
         )
@@ -53,43 +71,56 @@ impl IntoResponse for Converted {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct SaveQuery {
     path: String,
     /// The hash of the `.xlsx` file the viewer loaded, which the save replaces. Without one, the
     /// save makes a new file.
     expected_hash: Option<String>,
-    #[serde(default)]
-    include_ignored: bool,
 }
 
 /// `xlsx` in the engine's encoding, once it passed the bounds. Blocks.
 pub(crate) fn convert(xlsx: &[u8]) -> Result<Converted, SheetError> {
-    let book = Book::load(xlsx)?;
+    let opened = Engine::current().open(xlsx)?;
     Ok(Converted {
-        bytes: book.to_bytes(),
+        bytes: opened.encoded,
         hash: hash(xlsx),
-        dropped: book.dropped().join(DROPPED_SEPARATOR),
+        dropped: opened.dropped.join(DROPPED_SEPARATOR),
+        save_refused: opened
+            .save_refused
+            .map(|refusal| form_encoded(&refusal.to_string()))
+            .unwrap_or_default(),
+        read_only: opened
+            .read_only
+            .as_deref()
+            .map(form_encoded)
+            .unwrap_or_default(),
     })
 }
 
-/// The `.xlsx` file the engine's encoding `engine` saves to, once the workbook passed the bounds
-/// and the file is one they let open again. Blocks.
-fn saved(engine: &[u8]) -> Result<Vec<u8>, SheetError> {
-    let xlsx = Book::from_bytes(engine)?.save()?;
-    within_bound(xlsx.len() as u64)?;
-    archive::inspect(&xlsx)?;
-    Ok(xlsx)
+/// `text` as a header carries it.
+fn form_encoded(text: &str) -> String {
+    form_urlencoded::byte_serialize(text.as_bytes()).collect()
 }
 
-/// How a workbook the engine refused answers: past a bound, or not a workbook it reads.
+/// How a workbook the engine refused answers: past a bound or a limit, not a workbook it reads,
+/// an engine that failed, or engines a later try may find: free ones, or ones of this build
+/// after a restart.
 pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
     match error {
         SheetError::TooLarge { .. }
         | SheetError::Unpacked
         | SheetError::TooManyParts
-        | SheetError::TooManyCells => StatusCode::PAYLOAD_TOO_LARGE,
-        SheetError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        | SheetError::TooManyCells
+        | SheetError::FormulaTooLong(_)
+        | SheetError::FormulaWrittenTooLong { .. }
+        | SheetError::FormulaTooDeep(_)
+        | SheetError::TimeLimit(_)
+        | SheetError::MemoryLimit(_)
+        | SheetError::StackOverflow => StatusCode::PAYLOAD_TOO_LARGE,
+        SheetError::ViewerReadOnly(_) => StatusCode::CONFLICT,
+        SheetError::Io(_) | SheetError::EngineFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        SheetError::Busy | SheetError::Restart => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     }
 }
@@ -98,22 +129,31 @@ fn refused(error: SheetError) -> ApiError {
     ApiError::new(refusal_status(&error), error)
 }
 
+/// The workbook at `path` in the engine's encoding, converted once the read let go of the
+/// worktree, so a save never waits on the engine.
 pub(super) async fn sheet(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<FileQuery>,
 ) -> Result<Converted, ApiError> {
-    run(state, id, Access::Read, move |root, _| {
-        require_file(root, &query.path, query.include_ignored)?;
-        let bytes = root.read(&query.path)?;
-        convert(&bytes).map_err(refused)
+    let bytes = run(state, id, Access::Read, move |root, _| {
+        require_file(root, &query.path)?;
+        Ok(root.read(&query.path)?)
     })
-    .await
+    .await?;
+    spawn_blocking(move || convert(&bytes))
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map_err(refused)
 }
 
 /// Saves the workbook a viewer sends in the engine's encoding as the `.xlsx` file at `path`:
-/// over the file whose hash is `expected_hash`, unless the file has features the engine drops,
-/// or, without one, as a new file and the folders above it, never replacing an entry there.
+/// over the file whose hash is `expected_hash`, unless the file has features the engine drops or
+/// formulas past what the viewer's engine takes, or, without one, as a new file and the folders
+/// above it, never replacing an entry there. It checks the file first, runs the engine's jobs
+/// with no claim on the worktree, and writes only while the file still holds the bytes it read.
+/// A worktree still busy after the wait answers 503, which the viewer retries, where other routes
+/// answer 409.
 pub(super) async fn save(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -124,40 +164,73 @@ pub(super) async fn save(
         return Err(ApiError::bad(EMPTY_PATH));
     }
     require_xlsx(query.path.as_ref()).map_err(refused)?;
-    let xlsx = spawn_blocking(move || saved(&body))
-        .await
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
-        .map_err(refused)?;
-    run(state, id, Access::Write, move |root, _| {
-        let status = match &query.expected_hash {
-            Some(expected) => {
-                require_file(root, &query.path, query.include_ignored)?;
-                let original = root.read(&query.path)?;
-                if hash(&original) != *expected {
-                    return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
-                }
-                let dropped = archive::inspect(&original).map_err(refused)?;
-                if !dropped.is_empty() {
-                    let features = dropped.join(DROPPED_SEPARATOR);
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        format!("{LOSSY} {features}"),
-                    ));
-                }
-                root.replace_bytes(&query.path, &xlsx, &original)?;
-                StatusCode::OK
+    let checked = query.clone();
+    let original = run_busy_as(
+        Arc::clone(&state),
+        id.clone(),
+        Access::Read,
+        StatusCode::SERVICE_UNAVAILABLE,
+        move |root, _| replaced(root, &checked),
+    )
+    .await?;
+    let (xlsx, original) = spawn_blocking(move || {
+        let engine = Engine::current();
+        if let Some(original) = &original {
+            let dropped = engine.replace(original).map_err(refused)?;
+            if !dropped.is_empty() {
+                let features = dropped.join(DROPPED_SEPARATOR);
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    format!("{LOSSY} {features}"),
+                ));
             }
-            None => {
-                root.upload(&query.path, xlsx.as_slice(), false)?;
-                StatusCode::CREATED
-            }
-        };
-        let hash = hash(&xlsx);
-        Ok((
-            status,
-            [(SHEET_HASH_HEADER, hash.clone())],
-            Json(HashReply { hash }),
-        ))
+        }
+        let xlsx = engine.save(&body).map_err(refused)?;
+        Ok((xlsx, original))
     })
     .await
+    .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))??;
+    run_busy_as(
+        state,
+        id,
+        Access::Write,
+        StatusCode::SERVICE_UNAVAILABLE,
+        move |root, _| {
+            let status = match &original {
+                Some(original) => {
+                    root.replace_bytes(&query.path, &xlsx, original)?;
+                    StatusCode::OK
+                }
+                None => {
+                    root.upload(&query.path, xlsx.as_slice(), false)?;
+                    StatusCode::CREATED
+                }
+            };
+            let hash = hash(&xlsx);
+            Ok((
+                status,
+                [(SHEET_HASH_HEADER, hash.clone())],
+                Json(HashReply { hash }),
+            ))
+        },
+    )
+    .await
+}
+
+/// The file a save replaces once it holds the version the viewer loaded, or none for a save that
+/// makes a new file where nothing is, below folders it may still have to make. Blocks.
+fn replaced(root: &Root, query: &SaveQuery) -> Result<Option<Vec<u8>>, ApiError> {
+    let Some(expected) = &query.expected_hash else {
+        return match fs::symlink_metadata(root.entry_path(&query.path)?) {
+            Ok(_) => Err(ApiError::new(StatusCode::CONFLICT, TAKEN)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(confined::Error::Io(error).into()),
+        };
+    };
+    require_file(root, &query.path)?;
+    let original = root.read(&query.path)?;
+    if hash(&original) != *expected {
+        return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
+    }
+    Ok(Some(original))
 }

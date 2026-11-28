@@ -108,9 +108,9 @@ use crate::components::changelog_modal::{
     self, ChangelogAction, ChangelogModal, View as ChangelogView,
 };
 use crate::components::command::words::{
-    ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES, IMAGES_ARG,
-    LIST_ARG, LOG_ARG, MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, NOW_ARG, POP_ARG, PROJECT_ARG,
-    REFRESH_ARG, SUGGESTED_ARG,
+    ACCEPT_ARG, ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES,
+    IMAGES_ARG, LEAVE_ARG, LIST_ARG, LOG_ARG, MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, NOW_ARG,
+    POP_ARG, PROJECT_ARG, REFRESH_ARG, SUGGESTED_ARG,
 };
 use crate::components::command::{
     CommandAction, CommandPalette, ParsedCommand, SEARCH_COMMAND, disabled_feature,
@@ -237,8 +237,8 @@ use caudra_automation::event::{StartedBy, TurnOutcome};
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    Feature, FeatureDisabled, FeatureFlags, ModelPolicy, PermissionsConfig, SkillPacks,
-    SnapshotsConfig, UiConfig,
+    Feature, FeatureDisabled, FeatureFlags, MemoryConfig, ModelPolicy, PermissionsConfig,
+    SkillPacks, SnapshotsConfig, UiConfig,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_lua::{
@@ -314,9 +314,12 @@ const CHANGELOG_USAGE: &str = "Usage: /changelog [all]";
 const STORAGE_USAGE: &str = "Usage: /storage [all]";
 const TOOLS_USAGE: &str = "Usage: /tools";
 const SKILLS_USAGE: &str = "Usage: /skills";
+const MEMORY_USAGE: &str = "Usage: /memory [accept|leave <collection>]";
 const DECISIONS_USAGE: &str = "Usage: /decisions [model|next]";
 const STASH_USAGE: &str = "Usage: /stash [pop|list]";
 const UPDATE_USAGE: &str = "Usage: /update [dismiss]";
+const EPHEMERAL_NO_RESTART: &str =
+    "An ephemeral run cannot restart, because its sessions end with it.";
 const MODEL_USAGE: &str = "Usage: /model [next|refresh|images]";
 const SESSIONS_USAGE: &str = "Usage: /sessions [move|migrate [directory]]";
 const PERMISSIONS_USAGE: &str = "Usage: /permissions [discover]";
@@ -664,6 +667,9 @@ pub struct App {
     /// Set by the event loop after construction: whether a summarizer writes
     /// the memory's lines, which the inspector says when it does not.
     pub(crate) summarize_memory: bool,
+    /// Set by the event loop: the `[memory]` table, whose rules name the
+    /// global collections `/memory` shows.
+    pub(crate) memory_config: MemoryConfig,
     /// Set by the event loop: `builtin_skills.packs()`, for the commands a remote `cd` rediscovers.
     pub(crate) skill_packs: SkillPacks,
     pub(super) task_picker: TaskPicker,
@@ -1141,6 +1147,7 @@ impl App {
             learn_reads: learning::LearnReads::default(),
             learner: None,
             summarize_memory: true,
+            memory_config: MemoryConfig::default(),
             skill_packs: SkillPacks::default(),
             task_picker: TaskPicker::new(),
             task_picker_inputs: None,
@@ -2549,7 +2556,7 @@ impl App {
             return None;
         }
         if self.learn_inspector.is_open() {
-            self.learn_inspector.scroll(delta);
+            self.learn_inspector.scroll_at(pos, delta);
             return None;
         }
         if self.system_prompt_modal.is_open() {
@@ -6746,7 +6753,16 @@ impl App {
                 }
                 _ => self.flash_usage(UPDATE_USAGE),
             },
-            "/memory" => self.open_memory_inspector(),
+            "/memory" => match subcommand(&cmd.args) {
+                (word, _) if word.is_empty() => self.open_memory_inspector(),
+                (word, collection) if word == ACCEPT_ARG && !collection.is_empty() => {
+                    self.change_memory_membership(collection, true)
+                }
+                (word, collection) if word == LEAVE_ARG && !collection.is_empty() => {
+                    self.change_memory_membership(collection, false)
+                }
+                _ => self.flash_usage(MEMORY_USAGE),
+            },
             "/learn" => self.open_learn_inspector(),
             "/tasks" => self.execute_task_control(&cmd.args),
             "/shells" => self.shells_browse(),
@@ -6883,6 +6899,11 @@ impl App {
             }
             "/exit" => self.quit(),
             "/reload" => self.quit_with(ExitRequest::Reload),
+            "/restart" if self.storage.is_ephemeral() => {
+                self.flash(EPHEMERAL_NO_RESTART.into());
+                vec![]
+            }
+            "/restart" => self.quit_with(ExitRequest::Restart),
             "/workbench" => self.run_builtin(BuiltinAction::Workbench),
             name if name.starts_with("/project:") || name.starts_with("/user:") => {
                 self.execute_custom_command(name, &cmd.args)
@@ -8472,7 +8493,7 @@ impl App {
                 vec![]
             }
             PlanFormAction::AskBtw => {
-                self.open_btw_prompt();
+                self.open_plan_btw();
                 vec![]
             }
             PlanFormAction::Implement => self.implement_plan(false),

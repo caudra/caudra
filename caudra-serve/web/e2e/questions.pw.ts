@@ -20,7 +20,8 @@ import {
   WEB_SECRET_PROMPT,
   WEB_SECRET_REPLY,
 } from "./model"
-import { answeredCountText, DEFERRED_QUESTION, MORE_ASK_ACTIONS, nextUnansweredText, SAVE } from "../client/src/chat/ask-words"
+import { answeredCountText, DEFERRED_QUESTION, FOLD_ASK, MORE_ASK_ACTIONS, nextUnansweredText, SAVE, UNFOLD_ASK } from "../client/src/chat/ask-words"
+import { filledAnswers, RESULT_ACTIONS, SUMMARY_ACTIONS } from "../client/src/btw/words"
 import { ATTENTION_LABELS } from "../client/src/sessions/organization"
 import { startSession } from "./actions"
 
@@ -68,6 +69,21 @@ test("a note written on a browser session's question reaches the agent with the 
   await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
   const told = (await requestsAbout(WEB_ASK_NOTE_PROMPT)).flatMap((request) => request.toolResults ?? [])
   expect(told.some((result) => result.includes(NOTE) && result.includes(`${ASK_REGION.header}: ${EU}`))).toBe(true)
+})
+
+test("a collapsed question leaves its line in view and keeps its pick until expanded", async ({ page }) => {
+  const shown = await ask(page, WEB_ASK_NOTE_PROMPT)
+  const seat = page.getByTestId("attention-seat")
+  await shown.getByRole("radio").first().check()
+
+  await seat.getByRole("button", { name: FOLD_ASK }).click()
+  await expect(shown).toBeHidden()
+  await expect(seat.locator(".attention-summary")).toHaveText(ASK_REGION.question)
+  await seat.getByRole("button", { name: UNFOLD_ASK }).click()
+
+  await expect(shown.getByRole("radio").first()).toBeChecked()
+  await shown.getByRole("button", { name: "Answer", exact: true }).click()
+  await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
 })
 
 test("a long question scrolls inside its card and keeps the answer buttons in view", async ({ page }) => {
@@ -145,7 +161,7 @@ test("a session asking for a secret waits under Needs you with a key until the s
   await expect(row).toHaveCount(0)
 })
 
-test("F2 and Ask about this open a side question that reads the browser session's question form", async ({ page }, info) => {
+test("F2 and Ask about this open a side question that reads the browser session's question form and suggests an answer to it", async ({ page }, info) => {
   const shown = await ask(page, WEB_ASK_ABOUT_PROMPT)
   const panel = page.getByTestId("btw-panel")
 
@@ -163,9 +179,14 @@ test("F2 and Ask about this open a side question that reads the browser session'
 
   const side = await requestsAbout(WEB_ASK_SIDE_QUESTION)
   expect(side.some((request) => JSON.stringify(request.userMessages).includes(ASK_REGION.question))).toBe(true)
-  await panel.getByRole("button", { name: "Close side question", exact: true }).click()
+  await panel.getByRole("button", { name: SUMMARY_ACTIONS.question, exact: true }).click()
+  await panel.getByRole("button", { name: RESULT_ACTIONS.question, exact: true }).click()
+  await expect(panel).toHaveCount(0)
+  await expect(page.getByText(filledAnswers(1), { exact: true })).toBeVisible()
   if (info.project.name === "phone") await expect(more).toBeFocused()
-  await shown.getByRole("radio").first().check()
+  await expect(shown.getByRole("radio").nth(1)).toBeChecked()
   await shown.getByRole("button", { name: "Answer", exact: true }).click()
   await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
+  const told = (await requestsAbout(WEB_ASK_ABOUT_PROMPT)).flatMap((request) => request.toolResults ?? [])
+  expect(told.some((result) => result.includes(`${ASK_REGION.header}: ${US}`))).toBe(true)
 })

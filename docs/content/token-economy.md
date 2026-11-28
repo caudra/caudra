@@ -128,17 +128,17 @@ Cache writes on GPT-5.6 and later cost more than plain input. `/usage` records t
 
 Anthropic keeps a prompt cache entry for 5 minutes after the request that last read or wrote it. A shell command, a subagent, or a question that takes longer lets the entry expire, and the next request writes the whole prompt again at the cache-write price. On a long conversation that one write can cost more than a dozen reads.
 
-Cache warming sends the last request again just before the entry expires, with `max_tokens` set to 0. The model generates nothing, the provider bills the prompt as a cache read, and the entry lives another 5 minutes. It is off by default. Turn it on in the global `caudra.toml`:
+Cache warming sends the last request again just before the entry expires, with `max_tokens` set to 0. The model generates nothing, the provider bills the prompt as a cache read, and the entry lives another 5 minutes. It is on by default while a run is working. To change that, set the mode in the global `caudra.toml`, for example `off` to turn warming off:
 
 ```toml
 [agent]
-cache_warming = "running"
+cache_warming = "off"
 ```
 
 | Mode | Warms |
 | --- | --- |
-| `off` | Never. This is the default. |
-| `running` | While a run waits on a tool, a subagent, a question, or a permission prompt. |
+| `off` | Never. |
+| `running` | While a run waits on a tool, a subagent, a question, or a permission prompt. This is the default. |
 | `idle` | Also for up to 30 minutes after a run ends, so a reply after a short break still reads the cache. |
 
 A project `caudra.toml` cannot set it, because it spends your quota. In the terminal UI an edit applies as soon as you save, so turning it off also stops warming already under way. A subagent already running keeps its mode until it ends. Headless runs and ACP read it at startup. Subagents warm their own conversations, and in `idle` mode they stop when their run ends.

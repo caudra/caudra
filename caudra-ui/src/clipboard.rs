@@ -3,6 +3,7 @@ use std::fs;
 
 use crate::terminal;
 use arboard::Clipboard;
+use caudra_terminal_host::terminal_detect::inside_web_terminal;
 #[cfg(target_os = "linux")]
 use arboard::{LinuxClipboardKind, SetExtLinux};
 
@@ -21,8 +22,9 @@ pub(crate) enum CopyResult {
 pub(crate) struct ClipboardState {
     native: Option<Clipboard>,
     /// Under WSLg the native write lands in the X11 clipboard and succeeds,
-    /// but WSLg does not reliably pass it on to Windows, so every copy also
-    /// asks the terminal to take it.
+    /// but WSLg does not reliably pass it on to Windows. In a `caudra serve`
+    /// terminal the native clipboard is the server's, not the browser's or
+    /// phone's. So every copy there also asks the terminal to take it.
     mirror_osc52: bool,
 }
 
@@ -30,7 +32,7 @@ impl ClipboardState {
     pub(crate) fn new() -> Self {
         Self {
             native: Clipboard::new().ok(),
-            mirror_osc52: detect_wsl(),
+            mirror_osc52: detect_wsl() || inside_web_terminal(),
         }
     }
 

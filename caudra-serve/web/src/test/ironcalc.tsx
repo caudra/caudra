@@ -9,19 +9,34 @@ type Cell = { input: string; shown: string }
 
 /** The sheets every stand-in workbook has, by name. */
 export const STAND_IN_SHEETS = ["Q1", "Q2"]
+const TRAP = "unreachable"
+const STAND_IN_LOCALE = "en"
+const STAND_IN_LANGUAGE = "en"
 const FIRST_CELL: SelectedView = { sheet: 0, row: 1, column: 1, range: [1, 1, 1, 1], top_row: 1, left_column: 1 }
 
 /** A model the stand-in engine made: the bytes it came from, the edits made in it after, the cells
- * a test filled, and the cell selected. Its bytes are those it came from, then one per edit. */
+ * a test filled, and the cell selected. Its bytes are those it came from, then one per edit. Once
+ * `trapping`, a recalculation traps as a wasm engine out of stack does. */
 export class StandInModel {
   readonly bytes: Uint8Array
   readonly edits: number[] = []
   readonly cells = new Map<string, Cell>()
   view = FIRST_CELL
+  trapping = false
+  forgotten = false
   private queued = 0
 
   constructor(bytes: Uint8Array) {
     this.bytes = bytes
+  }
+
+  evaluate() {
+    if (this.trapping) throw new WebAssembly.RuntimeError(TRAP)
+  }
+
+  __destroy_into_raw() {
+    this.forgotten = true
+    return 0
   }
 
   /** What a person typing in a cell does: the edit joins the model and its queue of edits. */
@@ -44,6 +59,25 @@ export class StandInModel {
   fill(sheet: number, row: number, column: number, input: string, shown = input) {
     this.cells.set(`${sheet}:${row}:${column}`, { input, shown })
   }
+
+  /** What a person entering `input` in a cell does: the cell holds it, uncomputed. */
+  setUserInput(sheet: number, row: number, column: number, input: string) {
+    this.fill(sheet, row, column, input)
+  }
+
+  getDefinedNameList() {
+    return []
+  }
+
+  getLocale() {
+    return STAND_IN_LOCALE
+  }
+
+  getLanguage() {
+    return STAND_IN_LANGUAGE
+  }
+
+  setLocale(_locale: string) {}
 
   getCellContent(sheet: number, row: number, column: number) {
     return this.cells.get(`${sheet}:${row}:${column}`)?.input ?? ""
@@ -95,24 +129,40 @@ export class StandInModel {
 }
 
 /** What the engine was given: the props of each draw, in order, the models it made, how many it
- * freed, and how many times its own Escape had it draw its grid again. */
-export const shownEngine: { draws: EngineProps[]; models: StandInModel[]; freed: number; escapes: number } = { draws: [], models: [], freed: 0, escapes: 0 }
+ * freed, how many times its own Escape had it draw its grid again, and how many engines started. */
+export const shownEngine: { draws: EngineProps[]; models: StandInModel[]; freed: number; escapes: number; started: number } = {
+  draws: [],
+  models: [],
+  freed: 0,
+  escapes: 0,
+  started: 0,
+}
 
-/** Stands in for IronCalc, whose wasm the test DOM cannot load: the engine starts at once, a model
- * keeps only its bytes, edits, cells and selection, and a draw is only recorded. Its grid takes
- * keys on the element IronCalc's does. */
-void mock.module("@ironcalc/workbook", () => ({
-  init: async () => undefined,
-  darkThemeVariables: {},
-  Model: {
-    fromBytes: (bytes: Uint8Array) => {
-      const model = new StandInModel(bytes)
-      shownEngine.models.push(model)
-      return model
+/** Stands in for IronCalc's wasm, which the test DOM cannot load: every engine starts at once, and
+ * a model keeps only its bytes, edits, cells and selection. */
+void mock.module("../media/sheet-wasm", () => ({
+  compileEngine: async () => ({}),
+  engine: () => ({
+    default: async () => {
+      shownEngine.started++
     },
-  },
+    Model: {
+      fromBytes: (bytes: Uint8Array) => {
+        const model = new StandInModel(bytes)
+        shownEngine.models.push(model)
+        return model
+      },
+    },
+  }),
+}))
+
+/** Stands in for IronCalc's workbook, whose draw is only recorded, and recalculates the model as
+ * IronCalc's draw reads its cells. Its grid takes keys on the element IronCalc's does. */
+void mock.module("@ironcalc/workbook", () => ({
+  darkThemeVariables: {},
   IronCalc: (props: EngineProps) => {
     shownEngine.draws.push(props)
+    ;(props.model as unknown as StandInModel).evaluate()
     return (
       <div
         data-testid="engine"

@@ -241,7 +241,7 @@ fn runtime_resolver(
                     host.websearch().apply(&config.websearch);
                 }
                 super::configure_native_tools(&config);
-                super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd);
+                super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd, &config.agent.memory);
                 plugin_host.warm_jit();
                 let seed_permission_mode = Some(super::permission_mode_seed(&config));
                 let packs = config.agent.builtin_skills.packs();
@@ -331,6 +331,9 @@ pub(super) struct Served {
     /// started.
     pub peer_host: Option<Arc<PeerHost>>,
     pub messaging: MessagingConfig,
+    /// Keeps the global memory collections in step through the hub: off
+    /// while `[memory] global_dir` holds them.
+    pub memory_sync: bool,
 }
 
 /// The ephemeral state root and the log sink, held for their `Drop`.
@@ -383,7 +386,7 @@ pub(super) fn prepare(
     super::configure_native_tools(&config);
     caudra_providers::model_data::start_refresh(&config.models);
     caudra_providers::accounts::start_account_refresh();
-    super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd);
+    super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd, &config.agent.memory);
 
     plugin_host.warm_jit();
 
@@ -472,6 +475,7 @@ pub(super) fn prepare(
         forks,
         peer_host,
         messaging: config.agent.messaging,
+        memory_sync: config.agent.memory.global_dir.is_none(),
     })
 }
 

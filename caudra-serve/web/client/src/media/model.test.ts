@@ -96,7 +96,7 @@ test("media and worktree URLs retain their selected instance", () => {
 })
 
 test.each<MediaSource>([
-  { type: "file", path: "image.png", worktreeId: TREE.id, includeIgnored: true },
+  { type: "file", path: "image.png", worktreeId: TREE.id },
   { type: "media", ...MEDIA },
   { type: "revision", path: "image.png", worktreeId: TREE.id, target: "working", side: "new" }
 ])("source routing takes precedence over the worktree and context for $type", (source) => {

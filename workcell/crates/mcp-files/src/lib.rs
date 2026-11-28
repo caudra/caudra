@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Typed confined or host-managed filesystem tools with an optional MCP adapter.
+//! Typed confined or host-managed filesystem tools.
 
 extern crate notify_8 as notify;
 
@@ -37,17 +37,14 @@ pub use binary::{
     BinaryError, BinaryPublicationContent, PreparedBinaryPublication, VerifiedBinaryFile,
     digest_file,
 };
-#[cfg(feature = "mcp")]
-pub use catalog::catalog;
 pub use catalog::specs;
 #[cfg(unix)]
 pub use directory_publication::{DirectoryPublicationStaging, PreparedDirectoryPublication};
 pub use error::FilesystemError;
 pub use group::FileToolGroup;
-#[cfg(all(feature = "index", feature = "mcp"))]
+#[cfg(feature = "index")]
 pub use group::fit_index_output;
-#[cfg(feature = "mcp")]
-pub use group::{fit_glob_output, fit_grep_output};
+pub use group::{fit_glob_output, fit_grep_output, mcp_response_size};
 #[cfg(feature = "index")]
 pub use index::*;
 pub use model_text::{ModelText, limit_clamped_notice};

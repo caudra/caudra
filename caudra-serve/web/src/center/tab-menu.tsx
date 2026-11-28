@@ -61,6 +61,8 @@ import { MINIMAP } from "#web/workbench/minimap-button"
 import { useMinimap } from "#web/workbench/minimap-setting"
 import { useIntelPreferences } from "@/intel/settings"
 import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "#web/workbench/open"
+import { compareTitle, tabCompareItem } from "@/workbench/compare"
+import { CompareItems } from "#web/workbench/compare-selection"
 import type { GitStatus } from "@/workbench/schema"
 import { findWorktree, keyOf, useWorktree } from "#web/workbench/use-worktree"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
@@ -130,7 +132,8 @@ function tabCopies(state: AppState, tab: CenterTab): TabCopy[] {
   switch (tab.kind) {
     case "file":
     case "diff":
-    case "merge": {
+    case "merge":
+    case "merge-preview": {
       const root = hostedWorkbench(worktreeKey(tab))?.worktree.root ?? findWorktree(state, tab)?.root
       return [
         { label: COPY_PATH, what: "Path", text: root === undefined ? null : `${root}/${tab.path}`, keys: TAB_KEYS.copyPath },
@@ -145,6 +148,8 @@ function tabCopies(state: AppState, tab: CenterTab): TabCopy[] {
     }
     case "commit":
       return [{ label: "Copy commit ID", what: "Commit ID", text: tab.id }]
+    case "compare":
+      return [{ label: "Copy comparison", what: "Comparison", text: compareTitle(tab) }]
     default:
       return []
   }
@@ -351,7 +356,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
 
 /** A file's, a diff's or a merge's place in Files and in Git, and the chat's link to it. */
 function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "diff" | "merge" }>; kind: MenuKind }) {
-  const { Item } = menuParts(kind)
+  const { Item, Separator } = menuParts(kind)
   const { sessionId, setPanel } = usePanel()
   const cwd = useApp((state) => (sessionId ? state.sessions[sessionId]?.cwd : undefined))
   const reveal = useApp((state) => state.revealInFiles)
@@ -384,6 +389,8 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
           Add to chat
         </Item>
       )}
+      <Separator />
+      <CompareItems target={tabCompareItem(tab)} kind={kind} revision />
     </>
   )
 }

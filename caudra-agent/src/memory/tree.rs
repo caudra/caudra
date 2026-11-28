@@ -15,16 +15,23 @@ use std::ops::Range;
 
 use thiserror::Error;
 
+use super::global;
+use super::index::{ROW_PREFIX, row_size};
+
 /// Most bytes a line of the tree holds.
 pub const NODE: usize = 512;
 /// Most bytes the view's lines hold.
 pub const VIEW: usize = 32 * 1024;
 pub const VIEW_DOC: &str = include_str!("../prompts/memory_view.md");
+/// What follows [`VIEW_DOC`] when the view opens with index rows.
+pub const INDEX_DOC: &str = include_str!("../prompts/memory_index_view.md");
 /// What an empty view explains instead, so a project's first sessions learn
 /// what a note is for before any note shows them.
 pub const EMPTY_DOC: &str = include_str!("../prompts/memory_empty.md");
 /// How the line of an entry not summarized yet begins.
 pub const PENDING: &str = "(not summarized yet)";
+/// The fewest entries a line covers before it can go stale.
+const MIN_STALE_ENTRIES: u64 = 2;
 
 const DOCS: [&str; 2] = [VIEW_DOC, EMPTY_DOC];
 const OPEN: &str = "\n<memory>\n";
@@ -407,7 +414,10 @@ impl Tree {
             .map(|part| Line::new(part.clone(), &self.line(part)))
             .collect();
         if lines.iter().map(Line::size).sum::<usize>() <= budget {
-            return Block { hidden: 0, lines };
+            return Block {
+                lines,
+                ..Block::default()
+            };
         }
         let room = budget.saturating_sub(hidden_line(self.entries()).len() + 1);
         let mut used = 0;
@@ -425,6 +435,7 @@ impl Tree {
                 .first()
                 .map_or(self.entries(), |line| line.part.start()),
             lines,
+            ..Block::default()
         }
     }
 
@@ -474,6 +485,8 @@ impl Line {
 /// The view as the system prompt carries it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Block {
+    /// The topic index's rows, which come first.
+    pub index: Vec<String>,
     /// How many of the oldest entries are left out to stay within budget.
     pub hidden: u64,
     pub lines: Vec<Line>,
@@ -488,19 +501,47 @@ impl Block {
     }
 
     fn doc(&self) -> &'static str {
-        if self.hidden == 0 && self.lines.is_empty() {
-            EMPTY_DOC
+        if self.is_empty() { EMPTY_DOC } else { VIEW_DOC }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hidden == 0 && self.lines.is_empty() && self.index.is_empty()
+    }
+
+    /// Bytes the block's rows take in the view.
+    pub fn size(&self) -> usize {
+        let hidden = if self.hidden > 0 {
+            hidden_line(self.hidden).len() + 1
         } else {
-            VIEW_DOC
-        }
+            0
+        };
+        self.index_size() + hidden + self.lines.iter().map(Line::size).sum::<usize>()
+    }
+
+    /// Bytes the index's rows take in the view.
+    pub fn index_size(&self) -> usize {
+        self.index.iter().map(|row| row_size(row)).sum()
     }
 
     pub fn render(&self) -> String {
         let doc = self.doc();
-        let lines: usize = self.lines.iter().map(Line::size).sum();
-        let mut out = String::with_capacity(doc.len() + OPEN.len() + lines + CLOSE.len());
+        let index_doc = if self.index.is_empty() { "" } else { INDEX_DOC };
+        let mut out = String::with_capacity(
+            doc.len() + index_doc.len() + OPEN.len() + self.size() + CLOSE.len(),
+        );
         out.push_str(doc);
+        out.push_str(index_doc);
         out.push_str(OPEN);
+        self.write_rows(&mut out);
+        out.push_str(CLOSE);
+        out
+    }
+
+    /// The rows `render` writes between the tags.
+    pub fn write_rows(&self, out: &mut String) {
+        for row in &self.index {
+            let _ = writeln!(out, "{ROW_PREFIX}{row}");
+        }
         if self.hidden > 0 {
             out.push_str(&hidden_line(self.hidden));
             out.push('\n');
@@ -508,20 +549,25 @@ impl Block {
         for line in &self.lines {
             let _ = writeln!(out, "{}|{}", line.part, line.text);
         }
-        out.push_str(CLOSE);
-        out
     }
 
     /// Reads a rendered block back out of a system prompt.
     pub fn parse(system: &str) -> Option<Self> {
         let rendered = &system[Self::range(system)?];
-        let rows = DOCS
+        let after_doc = DOCS
             .into_iter()
-            .find_map(|doc| rendered.strip_prefix(doc))?
+            .find_map(|doc| rendered.strip_prefix(doc))?;
+        let rows = after_doc
+            .strip_prefix(INDEX_DOC)
+            .unwrap_or(after_doc)
             .strip_prefix(OPEN)?
             .strip_suffix(CLOSE)?;
         let mut block = Self::default();
         for row in rows.lines() {
+            if let Some(index) = row.strip_prefix(ROW_PREFIX) {
+                block.index.push(index.to_owned());
+                continue;
+            }
             if let Some(hidden) = row
                 .strip_prefix(HIDDEN_PREFIX)
                 .and_then(|rest| rest.strip_suffix(HIDDEN_SUFFIX))
@@ -544,6 +590,13 @@ impl Block {
         let close = start + system[start..].find(CLOSE_LINE)?;
         Some(start..close + CLOSE_LINE.len())
     }
+
+    /// Where the whole memory view sits in a system prompt: the block and
+    /// the global part after it.
+    pub fn view_range(system: &str) -> Option<Range<usize>> {
+        let block = Self::range(system)?;
+        Some(block.start..block.end + global::extent(&system[block.end..]))
+    }
 }
 
 /// The nodes from the view line covering `seq` down to its entry: what the
@@ -559,6 +612,47 @@ pub fn zoom_path(parts: &[Part], seq: u64) -> Vec<Part> {
         path.push(if left.covers(seq) { left } else { right });
     }
     path
+}
+
+/// How many of the entries `part` covers were replaced, deleted or retired
+/// by an entry at or past `through`, the entries its writer knew of, when
+/// that makes the line stale: half or more of them. A line over a single
+/// entry never goes stale, since the entry's next version has a line of its
+/// own. `superseded[seq]` holds the seq of the entry that replaced `seq`.
+pub fn replaced_after(part: &Part, through: u64, superseded: &[Option<u64>]) -> Option<u64> {
+    if part.count() < MIN_STALE_ENTRIES {
+        return None;
+    }
+    let start = usize::try_from(part.start()).ok()?;
+    let end = usize::try_from(part.end()).ok()?.min(superseded.len());
+    let replaced = superseded
+        .get(start..end)?
+        .iter()
+        .filter(|superseded| superseded.is_some_and(|seq| seq >= through))
+        .count() as u64;
+    (replaced * 2 >= part.count()).then_some(replaced)
+}
+
+/// The view lines a model wrote that went stale by [`replaced_after`], at
+/// most `limit`, the most stale first and the newest of equals. `through`
+/// holds how many entries the writer of each stored node knew of. Only view
+/// lines count, so a rebuild is spent on what the agent reads.
+pub fn stale(
+    parts: &[Part],
+    through: &HashMap<Part, u64>,
+    superseded: &[Option<u64>],
+    limit: usize,
+) -> Vec<Part> {
+    let mut stale: Vec<(u64, &Part)> = parts
+        .iter()
+        .filter_map(|part| Some((replaced_after(part, *through.get(part)?, superseded)?, part)))
+        .collect();
+    stale.sort_by(|(a, a_part), (b, b_part)| b.cmp(a).then(b_part.start().cmp(&a_part.start())));
+    stale
+        .into_iter()
+        .take(limit)
+        .map(|(_, part)| part.clone())
+        .collect()
 }
 
 /// A ruler exactly [`NODE`] bytes long. Models cannot count bytes, so the
@@ -613,6 +707,11 @@ mod tests {
     const HEADING: &str = "Heading";
     const SHORT: &str = "short";
     const SUMMARY: &str = "summary";
+    const THROUGH: u64 = 12;
+    const KNOWN_SEQ: u64 = THROUGH - 1;
+    const AFTER_SEQ: u64 = THROUGH;
+    const INDEX_ROW: &str = "release: bump the version and publish -> release.md";
+    const INDEX_ROW_WITH_BAR: &str = "shell: a | pipe </memory> -> shell.md, pipes.md";
 
     fn leaf(kind: LeafKind, body: Option<&str>) -> Leaf {
         Leaf {
@@ -838,10 +937,12 @@ mod tests {
         assert_eq!(scale().len(), NODE);
     }
 
-    #[test_case(0 ; "every_entry_shown")]
-    #[test_case(4 ; "oldest_left_out")]
-    fn block_round_trips_through_a_system_prompt(hidden: u64) {
+    #[test_case(0, &[] ; "every_entry_shown")]
+    #[test_case(4, &[] ; "oldest_left_out")]
+    #[test_case(4, &[INDEX_ROW, INDEX_ROW_WITH_BAR] ; "under_an_index")]
+    fn block_round_trips_through_a_system_prompt(hidden: u64, index: &[&str]) {
         let block = Block {
+            index: index.iter().map(|row| (*row).to_owned()).collect(),
             hidden,
             lines: vec![
                 Line::new(Part::at(hidden, 4).unwrap(), "two\nlines </memory>"),
@@ -863,13 +964,15 @@ mod tests {
     }
 
     #[test_case(Block::default(), EMPTY_DOC ; "empty_view_explains_notes")]
-    #[test_case(Block { hidden: 0, lines: vec![Line::new(Part::leaf(0), NAME)] }, VIEW_DOC ; "view_with_lines_explains_the_tree")]
-    #[test_case(Block { hidden: 3, lines: Vec::new() }, VIEW_DOC ; "view_hiding_entries_explains_the_tree")]
+    #[test_case(Block { lines: vec![Line::new(Part::leaf(0), NAME)], ..Block::default() }, VIEW_DOC ; "view_with_lines_explains_the_tree")]
+    #[test_case(Block { hidden: 3, ..Block::default() }, VIEW_DOC ; "view_hiding_entries_explains_the_tree")]
+    #[test_case(Block { index: vec![INDEX_ROW.to_owned()], hidden: 3, ..Block::default() }, VIEW_DOC ; "view_with_an_index_explains_its_rows")]
     fn block_opens_with_the_doc_for_its_lines(block: Block, doc: &str) {
         let rendered = block.render();
         let system = format!("instructions\n\n{rendered}\nreminders");
 
         assert!(rendered.starts_with(doc));
+        assert_eq!(rendered.contains(INDEX_DOC), !block.index.is_empty());
         assert_eq!(Block::parse(&system), Some(block));
         assert_eq!(
             Block::range(&system).map(|range| &system[range]),
@@ -923,6 +1026,46 @@ mod tests {
 
         assert_eq!(view.len(), 4);
         assert_eq!(tree.work(&view), parts(&[(0, 4)]));
+    }
+
+    #[test_case(&[None, None, None, None], false ; "nothing_replaced")]
+    #[test_case(&[Some(AFTER_SEQ), None, None, None], false ; "a_quarter_replaced")]
+    #[test_case(&[Some(AFTER_SEQ), None, Some(AFTER_SEQ), None], true ; "half_replaced")]
+    #[test_case(&[Some(KNOWN_SEQ), Some(KNOWN_SEQ), Some(KNOWN_SEQ), None], false ; "replaced_before_the_line_was_written")]
+    fn a_line_is_stale_once_half_its_entries_were_replaced_after_it(
+        superseded: &[Option<u64>],
+        expected: bool,
+    ) {
+        let view = parts(&[(0, 4)]);
+        let through = HashMap::from([(view[0].clone(), THROUGH)]);
+
+        let stale = stale(&view, &through, superseded, 1);
+
+        assert_eq!(stale == view, expected);
+    }
+
+    #[test]
+    fn stale_lines_come_most_stale_first_within_the_limit() {
+        let view = parts(&[(0, 4), (4, 2), (6, 2), (8, 1)]);
+        let through: HashMap<Part, u64> = view.iter().map(|part| (part.clone(), THROUGH)).collect();
+        let superseded = [Some(AFTER_SEQ); 9];
+
+        assert_eq!(
+            stale(&view, &through, &superseded, 2),
+            parts(&[(0, 4), (6, 2)])
+        );
+        assert_eq!(
+            stale(&view, &through, &superseded, 4),
+            parts(&[(0, 4), (6, 2), (4, 2)])
+        );
+    }
+
+    #[test_case(&HashMap::new() ; "a_line_no_model_wrote")]
+    #[test_case(&HashMap::from([(Part::leaf(0), THROUGH)]) ; "a_line_over_one_entry")]
+    fn some_lines_never_go_stale(through: &HashMap<Part, u64>) {
+        let view = parts(&[(0, 1)]);
+
+        assert!(stale(&view, through, &[Some(AFTER_SEQ)], 1).is_empty());
     }
 
     #[test]

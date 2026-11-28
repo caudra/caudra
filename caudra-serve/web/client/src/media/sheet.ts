@@ -12,13 +12,19 @@ import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "./source"
 export const SHEET_HASH_HEADER = "x-caudra-sheet-hash"
 /** The workbook's features the engine leaves out, such as `charts, pivot tables`, empty for none. */
 export const SHEET_DROPPED_HEADER = "x-caudra-sheet-dropped"
+/** Why a save of the workbook would be refused, form-encoded, empty when it would not. */
+export const SHEET_SAVE_REFUSED_HEADER = "x-caudra-sheet-save-refused"
+/** Why the workbook is a read-only copy, form-encoded, empty when it is not: what the copy holds as
+ * values in place of formulas past what the browser's engine takes. */
+export const SHEET_READ_ONLY_HEADER = "x-caudra-sheet-read-only"
 /** The query field naming the version a save replaces. Without it, a save makes a new file. */
 export const EXPECTED_HASH_FIELD = "expected_hash"
 /** A save refused because the file is no longer the version it replaces, or because the file holds
  * features the save would drop. */
 export const SAVE_CONFLICTS: ReadonlySet<number> = new Set([412, 409])
 const PATH_FIELD = "path"
-const SHEET_ROUTE = "/sheet"
+/** The last part of the paths that read and save a workbook. */
+export const SHEET_ROUTE = "/sheet"
 const TREE_ROUTE = "/tree"
 const WRITE_ROUTE = "/write-bytes"
 const READ_ROUTE = /\/read$/
@@ -37,6 +43,8 @@ const ONE_CELL = /^\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6})$/
 const PLAIN_SHEET_NAME = /^[A-Za-z_][\w.]*$/
 const SHEET_RANGE = /^(?:(?:([A-Za-z_][\w.]*)|'((?:[^']|'')+)')!)?([^:]+)(?::([^:]+))?$/
 const CELL_BREAKS = /[\t\r\n]+/g
+/** What a form-encoded value writes for a space. */
+const FORM_SPACE = "+"
 
 /** Where a workbook is read from: the worktree its file paths resolve in, the node and instance,
  * and the root session that shows a stored version. */
@@ -47,12 +55,15 @@ export interface SheetTarget {
   session?: string
 }
 
-/** A workbook in the web engine's encoding, the hash of the `.xlsx` file it converted, and the
- * features the engine left out of it. */
+/** A workbook in the web engine's encoding, the hash of the `.xlsx` file it converted, the features
+ * the engine left out of it, why a save of it would be refused, and why it is a read-only copy, each
+ * empty when it does not apply. */
 export interface Workbook {
   bytes: Uint8Array
   hash: string
   dropped: string
+  saveRefused: string
+  readOnly: string
 }
 
 /** A workbook file a view shows as it is on disk, which the view may save over. */
@@ -165,7 +176,17 @@ async function fileVersion({ source, path }: SheetMedia, target: SheetTarget, se
 
 async function workbookOf(response: Response): Promise<Workbook> {
   const { headers } = response
-  return { bytes: new Uint8Array(await response.arrayBuffer()), hash: headers.get(SHEET_HASH_HEADER) ?? "", dropped: headers.get(SHEET_DROPPED_HEADER) ?? "" }
+  return {
+    bytes: new Uint8Array(await response.arrayBuffer()),
+    hash: headers.get(SHEET_HASH_HEADER) ?? "",
+    dropped: headers.get(SHEET_DROPPED_HEADER) ?? "",
+    saveRefused: formDecoded(headers.get(SHEET_SAVE_REFUSED_HEADER)),
+    readOnly: formDecoded(headers.get(SHEET_READ_ONLY_HEADER)),
+  }
+}
+
+function formDecoded(value: string | null): string {
+  return decodeURIComponent((value ?? "").replaceAll(FORM_SPACE, " "))
 }
 
 /** The letters of the 1-based `column`: `A`, `Z`, `AA`. */

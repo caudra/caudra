@@ -126,16 +126,18 @@ class ResultActions extends WidgetType {
   readonly position: number
   readonly take: Take
   readonly combinable: boolean
+  readonly editable: boolean
 
-  constructor(position: number, take: Take, combinable: boolean) {
+  constructor(position: number, take: Take, combinable: boolean, editable: boolean) {
     super()
     this.position = position
     this.take = take
     this.combinable = combinable
+    this.editable = editable
   }
 
   eq(other: ResultActions) {
-    return other.position === this.position && other.take === this.take && other.combinable === this.combinable
+    return other.position === this.position && other.take === this.take && other.combinable === this.combinable && other.editable === this.editable
   }
 
   toDOM(view: EditorView) {
@@ -144,6 +146,7 @@ class ResultActions extends WidgetType {
     label.className = "cm-merge-state"
     label.textContent = TAKE_LABELS[this.take]
     row.append(label)
+    if (!this.editable) return row
     if (this.combinable && this.take !== "combination") row.append(button(ACCEPT_COMBINATION, () => settle(view, this.position, "combination"), undefined, "Both sides' edits, which touch different lines"))
     if (this.take !== "base") row.append(button(RESET_CONFLICT, () => settle(view, this.position, "base")))
     return row
@@ -160,10 +163,11 @@ function lines(doc: Text, from: number, to: number, decoration: Decoration, into
 
 function resultDecorations(state: EditorState): DecorationSet {
   const source = state.facet(mergeSource)
+  const editable = !state.readOnly
   const ranges: Range<Decoration>[] = []
   state.field(placed).forEach((region, position) => {
     const combinable = combined(source.regions[region.index]!, source.lines) !== null
-    ranges.push(Decoration.widget({ widget: new ResultActions(position, region.take, combinable), block: true, side: -1 }).range(region.from))
+    ranges.push(Decoration.widget({ widget: new ResultActions(position, region.take, combinable, editable), block: true, side: -1 }).range(region.from))
     lines(state.doc, region.from, region.to, RESULT_LINES[stateOf(region.take)], ranges)
   })
   return Decoration.set(ranges, true)
@@ -171,7 +175,8 @@ function resultDecorations(state: EditorState): DecorationSet {
 
 const undoPlacement = invertedEffects.of(transaction => transaction.effects.some(effect => effect.is(placeRegions)) ? [placeRegions.of(transaction.startState.field(placed))] : [])
 
-/** The Result: its conflicts tracked through edits and undo, each with its state and actions above it. */
+/** The Result: its conflicts tracked through edits and undo, each with its state above it, and while it
+ * can be edited, its actions. */
 export function resultExtension(source: MergeSource, start: readonly Placed[]): Extension {
   return [mergeSource.of(source), placed.init(() => start), undoPlacement, EditorView.decorations.compute([placed], resultDecorations), theme]
 }
@@ -234,7 +239,7 @@ function changedIn(region: MergeRegion, pane: Pane): boolean {
   }
 }
 
-function inputDecorations(pane: Pane, source: MergeSource, accept: Accept) {
+function inputDecorations(pane: Pane, source: MergeSource, accept: Accept | null) {
   return (state: EditorState): DecorationSet => {
     const shown = state.field(takes)
     const ranges: Range<Decoration>[] = []
@@ -249,14 +254,14 @@ function inputDecorations(pane: Pane, source: MergeSource, accept: Accept) {
       }
       const taken = conflict !== undefined && (sidesOf(conflict.take).includes(pane) || conflict.take === "combination")
       lines(state.doc, from, lineStart(state.doc, end), CONFLICT_LINES[pane][taken ? "taken" : "open"], ranges)
-      if (conflict !== undefined) ranges.push(Decoration.widget({ widget: new InputActions(pane, conflict.position, conflict.take, accept), block: true, side: -1 }).range(from))
+      if (conflict !== undefined && accept !== null) ranges.push(Decoration.widget({ widget: new InputActions(pane, conflict.position, conflict.take, accept), block: true, side: -1 }).range(from))
     })
     return Decoration.set(ranges, true)
   }
 }
 
-/** An input pane: its changes tinted, and Accept actions above each conflict in Incoming and Current. */
-export function inputExtension(pane: Pane, source: MergeSource, accept: Accept): Extension {
+/** An input pane: its changes tinted, and unless `accept` is null, Accept actions above each conflict in Incoming and Current. */
+export function inputExtension(pane: Pane, source: MergeSource, accept: Accept | null): Extension {
   return [takes, EditorView.decorations.compute([takes], inputDecorations(pane, source, accept)), theme]
 }
 

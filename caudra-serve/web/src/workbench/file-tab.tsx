@@ -48,7 +48,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const setShownLanguage = useApp(state => state.setShownLanguage)
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
   const find = useApp(state => state.find[id])
-  const media = documentMedia(path, document, client, workbench.includeIgnored)
+  const media = documentMedia(path, document, client)
   const sheet = media?.kind === "sheet" && document?.snapshot?.kind === "binary" ? fileSheet(media, worktree.root, document.snapshot.hash) : null
   const keepEdited = useCallback(() => keep(id), [keep, id])
   const textPreview = hasTextPreview(media)
@@ -74,7 +74,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
     else void run()
   }
   const compare = () => {
-    void client.read(path, { include_ignored: workbench.includeIgnored }).then(read => {
+    void client.read(path).then(read => {
       if (read.status === 304) return
       const next = snapshot(read)
       if (next.kind !== "text") throw new Error("The file on disk is not UTF-8 text.")
@@ -113,7 +113,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
         : takesNotes(media, "pdf") ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
         : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
         : <Preview key={`${path}:${document.snapshot.hash}`} item={media} />)
-        : <BinaryFile client={client} path={path} includeIgnored={workbench.includeIgnored} snapshot={document.snapshot} />}
+        : <BinaryFile client={client} path={path} snapshot={document.snapshot} />}
     </Suspense>}
     {document?.snapshot?.kind === "stream" && media && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
       {shown && (takesNotes(media, "pdf")

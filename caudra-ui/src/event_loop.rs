@@ -2108,6 +2108,7 @@ impl SpawnCtx {
         );
         app.local_documents = self.local_documents.clone();
         app.summarize_memory = self.config.summarize_memory;
+        app.memory_config = self.config.memory.clone();
         app.skill_packs = self.config.builtin_skills.packs();
         app.settings.task_model_choice = self.config.task_model_choice;
         app.sandbox_live.connector = self.sandbox_connector.clone();
@@ -7348,6 +7349,8 @@ mod tests {
     use test_case::test_case;
 
     pub(super) const NO_BACKGROUND: &str = "the tab runs no background tasks";
+    const MADE_UP_KEY: &str = "made-up-key";
+    const ONE_PASSED: &str = "test result: ok. 1 passed";
     pub(super) const TRANSITION_NOT_HELD: &str = "a second workspace transition must be refused";
     const MISSING_PLAN_PROFILE: &str = "missing-plan-handoff-profile";
     const PLAN_TRANSACTION_BLOCKED: &str = "plan handoff did not fail at its admission boundary";
@@ -8970,6 +8973,25 @@ mod tests {
     pub(super) fn idle_runtime() -> (SpawnCtx, SessionRuntime) {
         let (runtime, ctx) = idle_runtime_with_context();
         (ctx, runtime)
+    }
+
+    /// A provider a test builds needs a key, and a test never reads the developer's own login,
+    /// so `test` runs again in a child holding a made-up one in `variable`. Returns true when
+    /// this process holds the key and runs the test's body.
+    pub(super) fn holds_a_key(variable: &str, test: &str) -> bool {
+        if env::var_os(variable).is_some() {
+            return true;
+        }
+        let output = process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(variable, MADE_UP_KEY)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(ONE_PASSED),
+            "{output:?}"
+        );
+        false
     }
 
     /// [`idle_runtime`] and the context it was spawned in. The tokenizer is

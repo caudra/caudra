@@ -164,7 +164,7 @@
     { "type": "profile", "name": "review" },
     { "type": "rebind", "cwd": "/work/project" }
   ],
-  "WireAsideKind": ["question", "new_thread", "catch_up", { "clarify": { "context": "Which file? 1. a.rs 2. b.rs" } }],
+  "WireAsideKind": ["question", "new_thread", "catch_up", { "clarify": { "context": "Which file? 1. a.rs 2. b.rs" } }, { "suggest": { "context": "Which file? 1. a.rs 2. b.rs", "form": { "questions": [{ "labels": ["a.rs", "b.rs"], "multiple": false, "typed": false }] } } }],
   "WireAutopilotRequest": [
     { "type": "engage", "goal": "the tests pass" },
     { "type": "engage_owning_goal" },

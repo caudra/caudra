@@ -1,5 +1,5 @@
-import { ChevronLeftIcon, ChevronRightIcon, HandIcon, MessageCircleQuestionIcon } from "lucide-react"
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react"
+import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, HandIcon, MessageCircleQuestionIcon } from "lucide-react"
+import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react"
 
 import { caudraMeta } from "@/acp/meta"
 import type { AskSeat } from "#web/chat/ask-actions"
@@ -9,18 +9,20 @@ import {
   askPosition,
   asideText,
   DEFERRED_QUESTION,
+  FOLD_ASK,
   NEXT_ASK,
   PREVIOUS_ASK,
   QUESTION,
   SEAT_LABEL,
   SHOW_ASIDE,
+  UNFOLD_ASK,
 } from "@/chat/ask-words"
 import { actionButton, askAction, ASKED_BY, askedBy, chosen, firstControl, onAttend, type AskAction } from "#web/chat/attention"
 import { askingChild } from "@/chat/children/session"
 import { askerName } from "@/chat/children/standing"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { toolKey } from "@/chat/draft"
-import { askDraftKey, isDeferred } from "@/chat/question"
+import { askDraftKey, askSummary, isDeferred } from "@/chat/question"
 import type { Ask, RequestId, Subagent, Transcript } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import type { Answer } from "@/headless/asks"
@@ -79,6 +81,9 @@ export function AttentionSeat({
   const asks = useMemo(() => open.filter((ask) => drafts?.[askDraftKey(ask)]?.aside !== true), [open, drafts])
   const waiting = open.length - asks.length
   const setAside = (ask: Ask, on: boolean) => editAsk(sessionId, askDraftKey(ask), { aside: on })
+  const folded = (ask: Ask) => drafts?.[askDraftKey(ask)]?.folded === true
+  const setFolded = (ask: Ask, on: boolean) => editAsk(sessionId, askDraftKey(ask), { folded: on })
+  const cards = useId()
   const showAside = () => open.filter(aside).forEach((each) => setAside(each, false))
   const deferred = open.filter(isDeferred)
   const index = Math.max(0, asks.findIndex((ask) => ask.requestId === picked))
@@ -103,6 +108,7 @@ export function AttentionSeat({
         const at = askAt(open, requestId, callId)
         if (at >= 0) {
           if (aside(open[at])) setAside(open[at], false)
+          if (folded(open[at])) setFolded(open[at], false)
           setPicked(open[at].requestId)
         }
         requestAnimationFrame(() => {
@@ -131,6 +137,8 @@ export function AttentionSeat({
   const conversation = child !== null && child !== shownChild && subagents.some((subagent) => subagent.id === child && subagent.childSessionId !== undefined)
   const Icon = ask.kind === "permission" ? HandIcon : MessageCircleQuestionIcon
   const step = (by: number) => setPicked(asks[(index + by + asks.length) % asks.length].requestId)
+  const shut = folded(ask)
+  const summary = shut ? askSummary(ask) : null
   return (
     <section
       ref={seat}
@@ -143,7 +151,7 @@ export function AttentionSeat({
           event.preventDefault()
           return
         }
-        const choice = shown ? chosen(shown, event) : null
+        const choice = shown && !shut ? chosen(shown, event) : null
         if (choice === null) return
         event.preventDefault()
         choice.click()
@@ -163,6 +171,11 @@ export function AttentionSeat({
             {OPEN_CONVERSATION}
           </Button>
         )}
+        {summary !== null && (
+          <span className="attention-summary" title={summary}>
+            {summary}
+          </span>
+        )}
         {asks.length > 1 && (
           <span className="attention-steps">
             <Button type="button" variant="ghost" size="icon-xs" className="pointer-coarse:size-11" aria-label={PREVIOUS_ASK} onClick={() => step(-1)}>
@@ -174,9 +187,22 @@ export function AttentionSeat({
             </Button>
           </span>
         )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          className="attention-fold pointer-coarse:size-11"
+          aria-label={shut ? UNFOLD_ASK : FOLD_ASK}
+          aria-expanded={!shut}
+          aria-controls={`${cards}-${index}`}
+          onClick={() => setFolded(ask, !shut)}
+          data-testid="ask-fold"
+        >
+          {shut ? <ChevronUpIcon /> : <ChevronDownIcon />}
+        </Button>
       </header>
       {asks.map((each, at) => (
-        <div key={String(each.requestId)} hidden={at !== index} data-shown={at === index}>
+        <div key={String(each.requestId)} id={`${cards}-${at}`} hidden={at !== index || folded(each)} data-shown={at === index}>
           <AskCard ask={each} answer={answer} seat={askSeat} />
         </div>
       ))}

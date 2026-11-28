@@ -11,10 +11,10 @@ pub const LINK_TABLE: &str = "link";
 const ROOTS_FIELD: &str = "roots";
 const NOT_ABSOLUTE: &str = "is not an absolute path";
 const PERMISSION_MODES: &[&str] = &["ask", "auto", "yolo"];
-const SERVICES: &[&str] = &["workbench", "terminal", "browser", "mail"];
+const SERVICES: &[&str] = &["workbench", "terminal", "browser", "mail", "memory"];
 
 /// What a linked process serves its hubs besides ACP: files, changes, and
-/// search; terminals; the browser; agent messaging.
+/// search; terminals; the browser; agent messaging; global memory sync.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkService {
@@ -22,10 +22,17 @@ pub enum LinkService {
     Terminal,
     Browser,
     Mail,
+    Memory,
 }
 
 impl LinkService {
-    pub const ALL: [Self; 4] = [Self::Workbench, Self::Terminal, Self::Browser, Self::Mail];
+    pub const ALL: [Self; 5] = [
+        Self::Workbench,
+        Self::Terminal,
+        Self::Browser,
+        Self::Mail,
+        Self::Memory,
+    ];
 
     /// The name `[link] services` lists it by.
     pub fn name(self) -> &'static str {
@@ -34,6 +41,7 @@ impl LinkService {
             Self::Terminal => SERVICES[1],
             Self::Browser => SERVICES[2],
             Self::Mail => SERVICES[3],
+            Self::Memory => SERVICES[4],
         }
     }
 }
@@ -150,12 +158,12 @@ impl LinkConfig {
         ConfigField {
             name: "services",
             ty: "string[]",
-            default: ConfigValue::Toml(r#"["workbench", "terminal", "browser", "mail"]"#),
+            default: ConfigValue::Toml(r#"["workbench", "terminal", "browser", "mail", "memory"]"#),
             min: None,
             max: None,
             env: None,
             choices: SERVICES,
-            description: "What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, and `mail` for experimental agent messaging. Services left out are refused",
+            description: "What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, `mail` for experimental agent messaging, and `memory` for experimental sync of the global memory collections this machine accepts from the hub. Services left out are refused",
         },
         ConfigField {
             name: "auto_local",

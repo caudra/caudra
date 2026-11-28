@@ -169,6 +169,12 @@ pub const WORK_NUDGE_BUILD_PROMPT: &str = include_str!("prompts/work_nudge_build
 pub const WORK_NUDGE_PLAN_PROMPT: &str = include_str!("prompts/work_nudge_plan.md");
 pub const WORK_NUDGE_REPORT_PROMPT: &str = include_str!("prompts/work_nudge_report.md");
 pub const COMPACTIONS_SLOT: &str = "{compactions}";
+/// Follows a tool round, once per request, when the work has grown past a
+/// few steps and the agent has not started a todo list for it.
+pub const TODO_NUDGE_PROMPT: &str = include_str!("prompts/todo_nudge.md");
+pub const TODO_NUDGE_OPEN: &str = "<system-reminder>\n# Track multi-step work\n";
+pub const EDITS_SLOT: &str = "{edits}";
+pub const ROUNDS_SLOT: &str = "{rounds}";
 /// Follows a moment worth a memory note, while the project has few notes and
 /// the agent has not yet saved them on its own.
 pub const MEMORY_NUDGE_PROMPT: &str = include_str!("prompts/memory_nudge.md");
@@ -279,6 +285,9 @@ pub const TRANSCRIPT_SLOT: &str = "{transcript}";
 pub const TASK_MODE_MARKER: &str = "# Host mode contract";
 pub const TASK_PLAN_CONTRACT: &str = "<system-reminder>\n# Host mode contract\n\nYou are in plan mode. Inspect, reason, and report, but do not modify files, persistent state, or external systems. If implementation is needed, describe the exact changes without applying them.\n</system-reminder>";
 pub const TASK_BUILD_CONTRACT: &str = "<system-reminder>\n# Host mode contract\n\nYou are in build mode. You may modify the workspace using the available tools. Complete the requested work, verify it, and report the result concisely.\n</system-reminder>";
+/// A learner's or dreamer's plan-mode task, which nobody watches and which
+/// reports what it found rather than a plan.
+pub const TASK_BACKGROUND_CONTRACT: &str = "<system-reminder>\n# Host mode contract\n\nYou are in a read-only background run. Read what you need and report what you found. Your tools cannot modify files, persistent state, or external systems, and nobody is there to answer a question.\n</system-reminder>";
 /// Every kind of standing reminder, each named by the markers its blocks
 /// carry, in the order a turn announces them. The latest block of a kind stays
 /// in force until another replaces it, so a compaction that summarizes it away

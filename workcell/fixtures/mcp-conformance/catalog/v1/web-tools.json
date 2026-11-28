@@ -5,7 +5,7 @@
   "provenance": [
     "crates/mcp-web/src/catalog.rs",
     "crates/mcp-web/src/search/exa_mcp.rs",
-    "crates/mcp-web/tests/web_tools.rs"
+    "tests/adapters/web.rs"
   ],
   "normalization": {
     "replacements": [

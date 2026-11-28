@@ -153,7 +153,7 @@ mod tests {
 
     use super::{NudgeEvent, NudgeStanding};
     use crate::StateDir;
-    use crate::memory_journal::{EntryOrigin, JournalChange, MemoryJournal};
+    use crate::memory_journal::{EntryOrigin, JournalChange, MemoryJournal, Provenance};
 
     const SCOPE: &str = "project-a";
     const OTHER_SESSION: &str = "other";
@@ -257,6 +257,7 @@ mod tests {
                     name: NOTE.into(),
                     body: NOTE.into(),
                     created_ms: NOW_MS,
+                    provenance: Provenance::default(),
                 },
                 &EntryOrigin::Session(CURRENT.into()),
                 || Ok(()),

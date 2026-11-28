@@ -38,6 +38,7 @@ use serde_json::Value;
 use super::frame::NativeError;
 use super::unproject::FromWire;
 use crate::agent::GoalVerdict;
+use crate::agent::aside::Suggestion;
 use crate::code::output::{CodeCallStatus, CodeOutcome};
 use crate::editable_queue::QueueItemId;
 use crate::learning::LearnedNotice;
@@ -240,6 +241,7 @@ carried!(
     StoredPeerControls,
     InboundPolicy,
     PendingConversationRevert,
+    Suggestion,
 );
 
 // A document rides as its stored reference: `data`, the inline bytes its

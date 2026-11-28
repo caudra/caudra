@@ -1,0 +1,84 @@
+{
+  "branches": {
+    "base": {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "main",
+      "kind": "branch"
+    },
+    "head": {
+      "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "name": "feature",
+      "kind": "tag"
+    },
+    "merge_base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "no_merge_base": false,
+    "ahead": 1,
+    "behind": null,
+    "commits": [
+      {
+        "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "summary": "second",
+        "body": null,
+        "author": "Test",
+        "email": "test@example.invalid",
+        "committed": 1,
+        "parents": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      }
+    ],
+    "commits_truncated": true,
+    "old_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "files": [
+      {
+        "path": "right/shared.txt",
+        "from": "left/shared.txt",
+        "status": "M",
+        "stats": {
+          "additions": 1,
+          "deletions": 1
+        }
+      },
+      {
+        "path": "loose.txt",
+        "status": "A",
+        "stats": null
+      }
+    ],
+    "truncated": true,
+    "total": 3
+  },
+  "working": {
+    "base": null,
+    "head": {
+      "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "name": "second",
+      "kind": "commit"
+    },
+    "merge_base": null,
+    "no_merge_base": false,
+    "ahead": null,
+    "behind": null,
+    "commits": [],
+    "commits_truncated": false,
+    "old_id": null,
+    "files": [
+      {
+        "path": "right/shared.txt",
+        "from": "left/shared.txt",
+        "status": "M",
+        "stats": {
+          "additions": 1,
+          "deletions": 1
+        }
+      },
+      {
+        "path": "loose.txt",
+        "status": "A",
+        "stats": null
+      }
+    ],
+    "truncated": false,
+    "total": 2
+  }
+}

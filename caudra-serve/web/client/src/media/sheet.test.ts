@@ -20,6 +20,8 @@ import {
   saveWorkbook,
   SHEET_DROPPED_HEADER,
   SHEET_HASH_HEADER,
+  SHEET_READ_ONLY_HEADER,
+  SHEET_SAVE_REFUSED_HEADER,
   sheetUrl,
   writeFileBytes,
   type SheetTarget
@@ -39,6 +41,12 @@ const FILE: FileSource = { type: "file", path: RELATIVE_PATH, worktreeId: TREE.i
 const FILE_SHEET = `/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget.xlsx`
 const BYTES = [1, 2, 3]
 const DROPPED = "charts, pivot tables"
+/** Why a save of the workbook would be refused, and the same text form-encoded as the server sends it. */
+const SAVE_REFUSAL = "the formula in 'Q+1'!A1 is 9359 characters as a save writes it"
+const SAVE_REFUSAL_FORM = "the+formula+in+%27Q%2B1%27%21A1+is+9359+characters+as+a+save+writes+it"
+/** Why a workbook is a read-only copy, and the same text form-encoded as the server sends it. */
+const READ_ONLY = "formulas too deep: Q1!A1, the defined name Deep"
+const READ_ONLY_FORM = "formulas+too+deep%3A+Q1%21A1%2C+the+defined+name+Deep"
 const NOT_FOUND = "No such media"
 const DENIED = "Not this session's media"
 const PREVIEW = { sheet: "Q1", range: "A1:B2", rows: [["Item", "Cost"], ["Rent\nmonthly", "1200"]] }
@@ -71,8 +79,8 @@ describe("sheetUrl", () => {
   })
 
   test("a worktree file converts beside where it is read, keeping its query", () => {
-    const source: MediaSource = { type: "file", path: "books/budget.xlsx", worktreeId: TREE.id, includeIgnored: true, instance: INSTANCE }
-    expect(sheetUrl(source, TARGET)).toBe(`/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget.xlsx&include_ignored=true&instance=${INSTANCE}`)
+    const source: MediaSource = { type: "file", path: "books/budget.xlsx", worktreeId: TREE.id, instance: INSTANCE }
+    expect(sheetUrl(source, TARGET)).toBe(`/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget.xlsx&instance=${INSTANCE}`)
   })
 
   test("a workbook in a revision has no converted form", () => {
@@ -88,7 +96,22 @@ describe("loadWorkbook", () => {
     expect([...loaded.bytes]).toEqual(BYTES)
     expect(loaded.hash).toBe(HASH)
     expect(loaded.dropped).toBe(DROPPED)
+    expect(loaded.saveRefused).toBe("")
     expect(paths).toEqual([sheetUrl(STORED.source, TARGET)])
+  })
+
+  test("a workbook whose save the server would refuse loads with why, decoded from the form the server sends", async () => {
+    const { send } = server(new Response(new Uint8Array(BYTES), { headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_SAVE_REFUSED_HEADER]: SAVE_REFUSAL_FORM } }))
+    const loaded = await loadWorkbook(STORED, TARGET, send, new AbortController().signal)
+
+    expect(loaded.saveRefused).toBe(SAVE_REFUSAL)
+  })
+
+  test("a read-only copy loads with why, decoded from the form the server sends", async () => {
+    const { send } = server(new Response(new Uint8Array(BYTES), { headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_READ_ONLY_HEADER]: READ_ONLY_FORM } }))
+    const loaded = await loadWorkbook(STORED, TARGET, send, new AbortController().signal)
+
+    expect([loaded.readOnly, loaded.saveRefused]).toEqual([READ_ONLY, ""])
   })
 
   test("a version no saved session names yet loads from its file while the file holds it", async () => {
@@ -183,7 +206,7 @@ describe("a copy's name", () => {
   })
 
   test("a copy takes a name its folder lacks", async () => {
-    const listing = { entries: [RELATIVE_PATH, FIRST_COPY].map((path) => ({ path, kind: "file", symlink: false, bytes: 1 })), truncated: false }
+    const listing = { entries: [RELATIVE_PATH, FIRST_COPY].map((path) => ({ path, kind: "file", symlink: false, bytes: 1, ignored: false })), truncated: false }
     const { send, paths } = server(Response.json(listing))
 
     expect(await freeCopyPath(FILE, TARGET, send)).toBe(SECOND_COPY)

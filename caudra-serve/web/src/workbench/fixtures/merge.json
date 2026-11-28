@@ -1,0 +1,94 @@
+{
+  "mergeability": {
+    "checking": {
+      "state": "checking"
+    },
+    "up_to_date": {
+      "state": "up_to_date"
+    },
+    "fast_forward": {
+      "state": "fast_forward"
+    },
+    "unrelated": {
+      "state": "unrelated"
+    },
+    "clean": {
+      "state": "clean"
+    },
+    "conflicts": {
+      "state": "conflicts",
+      "files": [
+        {
+          "path": "hello.txt",
+          "kind": "content"
+        },
+        {
+          "path": "new.txt",
+          "kind": "add_add"
+        },
+        {
+          "path": "large.txt",
+          "kind": "modify_delete"
+        },
+        {
+          "path": "missing.txt",
+          "kind": "delete_modify"
+        },
+        {
+          "path": "moved.txt",
+          "from": "hello.txt",
+          "kind": "rename"
+        },
+        {
+          "path": "orphan",
+          "kind": "binary"
+        },
+        {
+          "path": "main",
+          "kind": "type"
+        }
+      ],
+      "truncated": true
+    }
+  },
+  "preview": {
+    "kind": "text",
+    "labels": {
+      "current": "main",
+      "incoming": "feature",
+      "base": "aaaaaaa"
+    },
+    "base": "hello workbench\n",
+    "current": "edited workbench\nmore\n",
+    "incoming": "edited workbench\n",
+    "result": "hello workbench\n",
+    "result_hash": null,
+    "stage_ids": {
+      "base": null,
+      "current": null,
+      "incoming": null
+    },
+    "regions": [
+      {
+        "kind": "conflict",
+        "base": [
+          0,
+          1
+        ],
+        "ours": [
+          0,
+          2
+        ],
+        "theirs": [
+          0,
+          1
+        ],
+        "result": [
+          0,
+          1
+        ]
+      }
+    ],
+    "auto_result": "hello workbench\n"
+  }
+}

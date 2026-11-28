@@ -54,7 +54,7 @@ use super::{HeldSteers, PickHold, spawn_apart};
 use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::change_recording::RecorderSlot;
 use crate::agent::task_runner::{HostExtras, ModeResolver, ModelResolver, TaskHostContext};
-use crate::agent::{self, History};
+use crate::agent::{self, History, SessionCallIds};
 use crate::automation::frontend::{run_end as run_outcome, wake_origin};
 use crate::automation::outbox::claim_message;
 use crate::autopilot::AutopilotHandle;
@@ -369,6 +369,7 @@ pub(super) async fn spawn_prepared_session(
 
     let session_lease = Arc::clone(&params.session_lease);
     let subagent_history = store.subagent_history.clone();
+    let call_ids = SessionCallIds::stored(&store.session);
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let host_goal_deferral = Arc::clone(&goal_deferral);
@@ -622,6 +623,7 @@ pub(super) async fn spawn_prepared_session(
             .path_locks
             .clone()
             .unwrap_or_else(PathLocks::fresh),
+        call_ids,
         changes: params.tab.changes.as_ref().map_or_else(
             || changes.recorder.clone(),
             |slot| slot.load_full().as_deref().cloned(),
@@ -3903,7 +3905,8 @@ mod tests {
     use crate::restart::{NOTHING_AWAITS_RESUME, ResumeOffer};
     use crate::session::control::{PENDING_MESSAGE_ERR, QueueControl, STORED_MESSAGE_ERR};
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    use std::env;
     use std::fmt::Debug;
     #[cfg(unix)]
     use std::fs::Permissions;
@@ -3912,12 +3915,13 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::pin::Pin;
+    use std::process::Command;
     use std::sync::Barrier as ThreadBarrier;
     #[cfg(debug_assertions)]
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
-    use std::{fs, io, mem, thread};
+    use std::{fs, io, iter, mem, thread};
 
     use async_lock::MutexGuardArc;
     use caudra_automation::event::EventDetail;
@@ -3953,7 +3957,7 @@ mod tests {
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, PermissionMode, RuntimeRetry, SessionDatabase, StoredMode, StoredOpenRun,
         StoredPasteRange, StoredPlanTarget, StoredPromptAdmission, StoredQueuedDraft,
-        StoredQueuedPrompt, StoredSeenVersions,
+        StoredQueuedPrompt, StoredSeenVersions, StoredSubagent, StoredSubagentOutcome,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -3974,7 +3978,7 @@ mod tests {
 
     use crate::agent::aside::{
         AsideChange, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideReply, AsideStep,
-        AsideStepKind, ConversationMark,
+        AsideStepKind, ConversationMark, SuggestForm, SuggestQuestion,
     };
     use crate::agent::change_recording::RecorderSlot;
     use crate::agent::change_recording::fixture::FakeChanges;
@@ -3997,6 +4001,7 @@ mod tests {
         ScriptRunner, install,
     };
     use crate::code::sheet::{Book, edit};
+    use crate::code::versions::retraced;
     use crate::context::ContextReadiness;
     #[cfg(debug_assertions)]
     use crate::headless::Refuse;
@@ -4081,7 +4086,7 @@ mod tests {
     #[cfg(unix)]
     use crate::tools::test_support::MOCK_TOOL_OUTPUT;
     use crate::tools::test_support::{NamedMock, stub_ctx_with};
-    use crate::tools::{PermissionScopes, TODOWRITE_TOOL_NAME, ToolRegistry};
+    use crate::tools::{PermissionScopes, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolRegistry};
     use crate::types::{QuestionEvent, SubagentInfo};
     use crate::{
         AgentConfig, AgentInput, ConversationControl, ImageSource, McpCommand, McpHandle,
@@ -9842,6 +9847,305 @@ mod tests {
             .collect()
     }
 
+    /// What a provider that numbers each conversation's calls alone, as some local
+    /// OpenAI-compatible servers do, names every conversation's first call.
+    const FIRST_CALL: &str = "call_0";
+
+    const SECOND_CALL: &str = "call_1";
+
+    const TASK_DESCRIPTION: &str = "budget task";
+
+    /// What each task is asked, which routes its requests.
+    const TASK_PROMPTS: [&str; 2] = ["Make the rent workbook.", "Make the food workbook."];
+
+    /// The workbook the task asked the matching prompt makes.
+    const TASK_BOOKS: [&str; 2] = ["rent.xlsx", "food.xlsx"];
+
+    /// A task of an earlier run whose call never settled its outcome, as one left running in
+    /// the background does.
+    const OPEN_TASK: &str = "tsk_left_open";
+
+    const SHARED_ID: &str = "two calls of the session tree went by one id";
+
+    const OUTPUT_OF_ANOTHER_CALL: &str = "a conversation's stored outputs are another's";
+
+    fn task_call(id: &str, prompt: &str) -> ContentBlock {
+        ContentBlock::tool_use(
+            id,
+            TASK_TOOL_NAME,
+            serde_json::json!({ "description": TASK_DESCRIPTION, "prompt": prompt }),
+        )
+    }
+
+    fn calling(content: Vec<ContentBlock>) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content,
+                ..Default::default()
+            },
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        }
+    }
+
+    /// Answers the task asked `prompt` with `responses`, in order.
+    fn route(session: &TestSession, prompt: &str, responses: Vec<StreamResponse>) {
+        let (sender, receiver) = flume::unbounded();
+        for response in responses {
+            sender.send(response).unwrap();
+        }
+        session
+            .provider
+            .routes
+            .lock()
+            .unwrap()
+            .push((prompt.to_owned(), receiver));
+    }
+
+    /// The main conversation and each task's, as the session's record keeps them.
+    fn stored_conversations(stored: &StoredSession) -> Vec<Vec<HistoryItem>> {
+        let head = resolve_history_head(
+            stored.messages(),
+            stored.meta.history_head,
+            stored.meta.pending_revert.is_some(),
+        );
+        let main = active_history_items(stored.messages(), head).unwrap();
+        let tasks = stored
+            .subagents()
+            .iter()
+            .map(|task| stored.subagent_messages()[&task.tool_use_id].to_vec());
+        iter::once(main).chain(tasks).collect()
+    }
+
+    /// The workbooks the `sheet` calls of `conversation` saw, as its record keeps their outputs.
+    fn books_seen(stored: &StoredSession, conversation: &[HistoryItem]) -> Vec<String> {
+        retraced(conversation, |call_id| {
+            stored.tool_outputs().get(call_id).map(Arc::as_ref)
+        })
+        .sheets
+        .into_keys()
+        .filter_map(|path| {
+            Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect()
+    }
+
+    /// The main conversation starts one task, or two at once, and every conversation's first
+    /// call goes by `call_0` as its provider names it. Each call keeps its own output, so each
+    /// conversation's record holds the workbook its own call made.
+    #[test_case(1 ; "a_task")]
+    #[test_case(2 ; "sibling_tasks")]
+    fn every_call_of_the_session_tree_keeps_its_own_output(tasks: usize) {
+        smol::block_on(async {
+            let (session, _raises) = module_session(SHEET_MODULE, Vec::new());
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let calls = [FIRST_CALL, SECOND_CALL]
+                .into_iter()
+                .zip(TASK_PROMPTS)
+                .take(tasks)
+                .map(|(id, prompt)| task_call(id, prompt))
+                .collect();
+            responses.send(calling(calls)).unwrap();
+            responses.send(text_answer()).unwrap();
+            for (prompt, book) in TASK_PROMPTS.into_iter().zip(TASK_BOOKS).take(tasks) {
+                let made = serde_json::json!([["create", {"path": book, "sheets": [SHEET]}]]);
+                route(
+                    &session,
+                    prompt,
+                    vec![module_calls(FIRST_CALL, made), text_answer()],
+                );
+            }
+            let handle = session.spawn_session(None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            let conversations = stored_conversations(&stored);
+            let calls: Vec<_> = conversations
+                .iter()
+                .flatten()
+                .filter_map(|item| match &item.kind {
+                    HistoryItemKind::ToolCall { call_id, .. } => Some(call_id),
+                    _ => None,
+                })
+                .collect();
+            let distinct: HashSet<_> = calls.iter().collect();
+            assert_eq!(distinct.len(), calls.len(), "{SHARED_ID}: {calls:?}");
+            let made: HashMap<_, _> = conversations[0]
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    HistoryItemKind::ToolCall { call_id, input, .. } => {
+                        let prompt = input["prompt"].as_str()?;
+                        let book = TASK_PROMPTS.iter().position(|asked| *asked == prompt)?;
+                        Some((call_id.as_str(), vec![TASK_BOOKS[book].to_owned()]))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let seen: HashMap<_, _> = stored
+                .subagents()
+                .iter()
+                .map(|task| {
+                    let conversation = &stored.subagent_messages()[&task.tool_use_id];
+                    (
+                        task.parent_tool_use_id.as_deref().unwrap(),
+                        books_seen(&stored, conversation),
+                    )
+                })
+                .collect();
+            assert_eq!(made.len(), tasks);
+            assert_eq!(seen, made, "{OUTPUT_OF_ANOTHER_CALL}");
+            assert_eq!(books_seen(&stored, &conversations[0]), Vec::<String>::new());
+        });
+    }
+
+    fn task_left_open_with_its_output(store: &mut SessionStore) {
+        task_left_open(store);
+        store
+            .session
+            .insert_tool_output(FIRST_CALL.into(), ToolOutput::Plain(ANSWER.into()));
+    }
+
+    fn task_left_open(store: &mut SessionStore) {
+        store.session.set_subagents(vec![StoredSubagent {
+            tool_use_id: OPEN_TASK.into(),
+            parent_tool_use_id: Some(FIRST_CALL.into()),
+            root_tool_use_id: Some(FIRST_CALL.into()),
+            name: TASK_DESCRIPTION.into(),
+            model: Some(MODEL_SPEC.into()),
+            thinking: None,
+            fast: false,
+            outcome: StoredSubagentOutcome::Unknown,
+        }]);
+    }
+
+    /// The record holds a task whose outcome its call never settled, and the provider names a
+    /// new task call as that call went by. The new call settles its own task's outcome alone.
+    #[test_case(task_left_open ; "its_call_stored_no_output")]
+    #[test_case(task_left_open_with_its_output ; "its_call_stored_an_output")]
+    fn a_task_calls_end_settles_its_own_task_alone(seed: fn(&mut SessionStore)) {
+        smol::block_on(async {
+            let session = TestSession {
+                seed_store: Some(seed),
+                ..TestSession::new(false)
+            };
+            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            responses
+                .send(calling(vec![task_call(FIRST_CALL, TASK_PROMPTS[0])]))
+                .unwrap();
+            responses.send(text_answer()).unwrap();
+            route(&session, TASK_PROMPTS[0], vec![text_answer()]);
+            let handle = session.spawn_session(None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            let outcomes: HashMap<_, _> = stored
+                .subagents()
+                .iter()
+                .map(|task| (task.tool_use_id == OPEN_TASK, task.outcome))
+                .collect();
+            assert_eq!(
+                outcomes,
+                HashMap::from([
+                    (true, StoredSubagentOutcome::Unknown),
+                    (false, StoredSubagentOutcome::Done),
+                ])
+            );
+        });
+    }
+
+    /// The agent writes the budget, then starts a task that edits it, whose provider names its
+    /// call as the agent's own went by. Retraced from a record that kept no versions, the agent
+    /// counts its own calls alone, so its next turn hears of the task's edit.
+    #[test]
+    fn a_retraced_conversation_counts_only_its_own_sheet_calls() {
+        smol::block_on(async {
+            let (session, raises) = module_session(SHEET_MODULE, Vec::new());
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let written = serde_json::json!([
+                ["create", {"path": BOOK, "sheets": [SHEET]}],
+                ["write", {"book": BOOK, "at": format!("{SHEET}!A1"), "grid": BUDGET}],
+            ]);
+            for response in [
+                module_calls(FIRST_CALL, written),
+                calling(vec![task_call(SECOND_CALL, TASK_PROMPTS[0])]),
+                text_answer(),
+                text_answer(),
+            ] {
+                responses.send(response).unwrap();
+            }
+            let edited =
+                serde_json::json!([["set", {"book": BOOK, "cells": { EDITED_COST: 310 }}]]);
+            route(
+                &session,
+                TASK_PROMPTS[0],
+                vec![module_calls(FIRST_CALL, edited), text_answer()],
+            );
+            let handle = session.spawn_session(None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+            forget_seen_versions(&session.state_dir);
+            let handle = session.spawn_session(None, true).await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(raises.try_recv().ok(), None, "{SHEET_CALL_RAISED}");
+            assert_eq!(
+                sheet_reminders(&session).last(),
+                Some(&vec![vec![EDITED_COST.to_owned(), EDITED_TOTAL.to_owned()]])
+            );
+        });
+    }
+
+    const ECHO_PROMPT: &str = "Call the tool by the id the task went by.";
+
+    const ECHO_TOOL: &str = "echo";
+
+    const NO_RESTART_ADMITTED: &str = "the cut-off task's restart was never admitted";
+
+    const RESTART_UNFINISHED: &str = "the cut-off task's restart never finished";
+
+    const MINTED_ID_KEPT: &str = "a call named as an id the session minted kept that id";
+
+    /// Has the main conversation's provider name a call `id`.
+    async fn echo(session: &TestSession, handle: &InteractiveHandle, id: &str) {
+        let call = ContentBlock::tool_use(id, ECHO_TOOL, serde_json::json!({}));
+        route(
+            session,
+            ECHO_PROMPT,
+            vec![calling(vec![call]), text_answer()],
+        );
+        handle.queue.prompt(prompt(ECHO_PROMPT)).unwrap();
+        wait_for_turn(&handle.event_rx).await;
+    }
+
+    /// The ids the main conversation's record keeps for its calls of [`ECHO_TOOL`].
+    fn echoed(session: &TestSession) -> Vec<String> {
+        let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+        stored
+            .messages()
+            .iter()
+            .filter_map(|item| match &item.kind {
+                HistoryItemKind::ToolCall { call_id, name, .. } if name == ECHO_TOOL => {
+                    Some(call_id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The agent draws a box and the user relabels it in the editor. The next turn starts with
     /// that change, and the one after with nothing new, whether the session restarts between
     /// turns or its record kept no versions.
@@ -9916,6 +10220,73 @@ mod tests {
 
             assert_eq!(raises.try_recv().ok(), None, "{DRAWING_CALL_RAISED}");
             assert_eq!(drawing_reminders(&session), [0, 0, 0, 1]);
+        });
+    }
+
+    /// A user's message continues a failed task under an id the session mints, which the main
+    /// conversation's provider then names a call. The call goes by another id.
+    #[test]
+    fn a_call_named_as_a_continuation_went_by_gets_a_fresh_id() {
+        smol::block_on(async {
+            let mut session = TestSession::new(false);
+            session.tab.task_host = true;
+            let handle = session.spawn_session(None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let failed = failed_background_child(tasks, FAILED_TASK_ID).await;
+            let receipt = request_guide(&handle, &failed.task_id, false)
+                .try_recv()
+                .expect(GUIDE_NOT_ANSWERED_AT_ONCE)
+                .unwrap();
+            let TaskGuideState::Continuing { call_id, outcome } = receipt.state else {
+                panic!("expected a continuation, got {:?}", receipt.state);
+            };
+            outcome.recv().await.unwrap().unwrap();
+            within(MINTED_ID_KEPT, echo(&session, &handle, &call_id)).await;
+            tasks.stop().await.unwrap();
+            shutdown_interactive(handle).await;
+
+            let echoed = echoed(&session);
+            assert_eq!(echoed.len(), 1);
+            assert_ne!(echoed[0], call_id, "{MINTED_ID_KEPT}");
+        });
+    }
+
+    /// A reopened session restarts a cut-off task under an id it mints, which the main
+    /// conversation's provider then names a call. The call goes by another id.
+    #[test]
+    fn a_call_named_as_a_restart_went_by_gets_a_fresh_id() {
+        smol::block_on(async {
+            let session = resumable_cut_off_task();
+            let handle = session.spawn_session(None, true).await;
+            within(NO_RESTART_ADMITTED, loop_rested(&handle)).await;
+            handle.restored.resume().unwrap();
+            let restart = within(NO_RESTART_ADMITTED, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::TaskAdmitted(card) = envelope.event
+                        && card.task_id == CUT_OFF_TASK
+                    {
+                        return card.call_id;
+                    }
+                }
+            })
+            .await;
+            let background = handle.background.as_ref().unwrap();
+            within(RESTART_UNFINISHED, async {
+                while background.work().active {
+                    smol::future::yield_now().await;
+                }
+            })
+            .await;
+            within(RESTART_UNFINISHED, loop_rested(&handle)).await;
+            while handle.event_rx.try_recv().is_ok() {}
+            within(MINTED_ID_KEPT, echo(&session, &handle, &restart)).await;
+            background.stop().await.unwrap();
+            shutdown_interactive(handle).await;
+
+            let echoed = echoed(&session);
+            assert_eq!(echoed.len(), 1);
+            assert_ne!(echoed[0], restart, "{MINTED_ID_KEPT}");
         });
     }
 
@@ -10715,6 +11086,53 @@ mod tests {
             assert!(!back.clarifying);
             assert_eq!(back.thread_id, main.thread_id);
         });
+    }
+
+    const SUGGEST_KEEP: &str = "Keep";
+
+    const SUGGEST_DROP: &str = "Drop";
+
+    const SUGGESTED: &str =
+        "```json\n{\"answers\": [{\"question\": 1, \"pick\": [\"Keep\"]}]}\n```";
+
+    /// A suggestion's reply that misses the form's schema is asked for once
+    /// more in the same thread, and a second miss ends answered without one.
+    #[test_case(&[SUGGESTED] => (1, true) ; "a_reply_that_matches")]
+    #[test_case(&[ANSWER, SUGGESTED] => (2, true) ; "a_repaired_reply")]
+    #[test_case(&[ANSWER, ANSWER] => (2, false) ; "two_replies_that_miss")]
+    fn a_suggestion_is_repaired_once(replies: &[&str]) -> (usize, bool) {
+        smol::block_on(async {
+            let session = TestSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let (responses, rx) = flume::unbounded();
+            for reply in replies {
+                let mut response = text_answer();
+                response.message.content = vec![ContentBlock::Text {
+                    text: (*reply).into(),
+                }];
+                responses.send(response).unwrap();
+            }
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let asked_before = session.provider.requests.lock().unwrap().len();
+            let suggest = AsidePrompt::Suggest {
+                context: ASIDE_FORM.into(),
+                form: SuggestForm {
+                    questions: vec![SuggestQuestion {
+                        labels: vec![SUGGEST_KEEP.into(), SUGGEST_DROP.into()],
+                        ..SuggestQuestion::default()
+                    }],
+                },
+            };
+            let ended = answered_aside(&handle, None, suggest).await;
+            let asked = session.provider.requests.lock().unwrap().len() - asked_before;
+            shutdown_interactive(handle).await;
+
+            let AsideChange::Ended { end } = &ended.change else {
+                panic!("{ASIDE_UNANSWERED}");
+            };
+            assert!(ended.clarifying);
+            (asked, end.suggestion.is_some())
+        })
     }
 
     #[test]
@@ -12009,8 +12427,28 @@ mod tests {
         });
     }
 
+    const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+    const MADE_UP_KEY: &str = "made-up-key";
+    const ONE_PASSED: &str = "test result: ok. 1 passed";
+    const PICKED_MID_RUN_TEST: &str =
+        "headless::run_loop::tests::a_prompted_run_takes_a_picked_model_at_its_next_request";
+
+    /// A pick during a run builds its provider, which needs a key, and a test never reads the
+    /// developer's own login, so the test runs again in a child holding a made-up one.
     #[test]
     fn a_prompted_run_takes_a_picked_model_at_its_next_request() {
+        if env::var_os(ANTHROPIC_KEY_ENV).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", PICKED_MID_RUN_TEST, "--nocapture"])
+                .env(ANTHROPIC_KEY_ENV, MADE_UP_KEY)
+                .output()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(ONE_PASSED),
+                "{output:?}"
+            );
+            return;
+        }
         smol::block_on(async {
             let session = TestSession::new(false);
             let (respond, responses) = flume::unbounded();

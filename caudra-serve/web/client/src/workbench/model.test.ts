@@ -18,9 +18,9 @@ const FIRST_INSTANCE = "first-instance"
 const SECOND_INSTANCE = "second-instance"
 const text = (contents = ORIGINAL, hash = HASH) => ({ kind: "text" as const, contents, hash })
 const doc = (draft = ORIGINAL): Document => ({ path: "src/main.rs", snapshot: text(), draft, revision: 0, saving: false, issue: null, error: null })
-const entry = (path: string, kind: TreeEntry["kind"] = "directory", symlink = false): TreeEntry => ({ path, kind, symlink, bytes: 0 })
+const entry = (path: string, kind: TreeEntry["kind"] = "directory", symlink = false): TreeEntry => ({ path, kind, symlink, bytes: 0, ignored: false })
 const tree = (...entries: TreeEntry[]): Tree => ({ entries, truncated: false })
-const EMPTY_STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
+const EMPTY_STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false, operation: null }
 
 describe("file tree projection", () => {
   test.each(["__proto__", "constructor", "toString"])("an unloaded folder named %s is still a normal path", path => {

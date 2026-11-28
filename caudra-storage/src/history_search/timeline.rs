@@ -7,7 +7,9 @@ use std::collections::HashSet;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 
-use super::extract::{authored, classify, failed, full_text, interrupted, refused, typed_text};
+use super::extract::{
+    authored, call_id, classify, failed, full_text, interrupted, refused, typed_text,
+};
 use super::query::{in_list, kind_from_code, payload_at};
 use super::{HistoryKind, HistoryRef, HistoryScope, HistoryStream, MAIN_STREAM};
 use crate::sessions::{
@@ -34,6 +36,10 @@ pub struct TimelineItem {
     pub refused: bool,
     /// A tool result that reported an error.
     pub failed: bool,
+    /// The call a tool call or tool result belongs to.
+    pub call_id: Option<String>,
+    /// The tool a call names.
+    pub tool: Option<String>,
 }
 
 impl SessionDatabase {
@@ -83,9 +89,10 @@ impl SessionDatabase {
             let Some(payload) = payload_at(connection, &reference, ordinal)? else {
                 continue;
             };
-            if classify(&payload).is_none() {
+            let Some((_, tool)) = classify(&payload) else {
                 continue;
-            }
+            };
+            let tool = tool.map(str::to_owned);
             let text = match kind {
                 HistoryKind::User => typed_text(&payload),
                 _ => full_text(&payload),
@@ -101,6 +108,8 @@ impl SessionDatabase {
                 interrupted: interrupted(&payload),
                 refused: refused(&payload),
                 failed: failed(&payload),
+                call_id: call_id(&payload).map(str::to_owned),
+                tool,
             });
         }
         Ok(items)
@@ -125,6 +134,8 @@ mod tests {
     const SENT: &str = "use the fake provider\n<file>…</file>";
     const ANSWER: &str = "Done.";
     const HOUR_MS: u64 = 3_600_000;
+    const CALL_ID: &str = "c1";
+    const TOOL: &str = "shell";
     const ALL_KINDS: [HistoryKind; 3] = [
         HistoryKind::User,
         HistoryKind::Assistant,
@@ -213,5 +224,30 @@ mod tests {
         let items = timeline(&database, BASE_MS, BASE_MS + 2);
         assert!(items[0].interrupted);
         assert!(items[1].refused && items[1].failed);
+    }
+
+    #[test]
+    fn a_call_and_its_result_share_the_call_id() {
+        let call = json!({
+            "id": id_at(BASE_MS).to_string(), "type": "tool_call", "call_id": CALL_ID,
+            "name": TOOL, "input": {"command": "cargo test"}
+        });
+        let result = json!({
+            "id": id_at(BASE_MS + 1).to_string(), "type": "tool_result", "call_id": CALL_ID,
+            "content": "error: no such target", "is_error": true
+        });
+        let (_temp, database) = seeded(vec![(PROJECT, vec![call, result])]);
+        let items = database
+            .history_timeline(
+                &project(),
+                &[HistoryKind::ToolCall, HistoryKind::ToolResult],
+                BASE_MS,
+                BASE_MS + 2,
+                usize::MAX,
+            )
+            .unwrap();
+        assert_eq!(items[0].tool.as_deref(), Some(TOOL));
+        assert_eq!(items[0].call_id, items[1].call_id);
+        assert_eq!(items[1].call_id.as_deref(), Some(CALL_ID));
     }
 }

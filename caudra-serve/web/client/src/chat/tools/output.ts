@@ -39,7 +39,6 @@ export function moreEntries(remaining: number): string {
 export type Shown =
   | { kind: "deferred"; deferred: DeferredOutput }
   | { kind: "output"; output: ToolOutput; proposed: boolean }
-  | { kind: "markdown"; text: string }
   | { kind: "script"; text: string }
   | null
 
@@ -54,5 +53,5 @@ export function shownOf(structured: StructuredTool | undefined, drafts: ToolEntr
   if (preview.roster) return { kind: "output", output: { Batch: { entries: preview.roster, text: "" } }, proposed: true }
   if (!preview.body || drafts === "command") return null
   if (drafts === "snippet") return { kind: "output", output: { Code: { code: preview.body, outcome: RUNNING } }, proposed: true }
-  return structured.card?.live === "markdown" ? { kind: "markdown", text: preview.body } : { kind: "script", text: preview.body }
+  return structured.card?.live === "markdown" ? { kind: "output", output: { Markdown: { text: preview.body } }, proposed: true } : { kind: "script", text: preview.body }
 }

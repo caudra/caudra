@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
@@ -8,10 +9,11 @@ use caudra_providers::{
     ContentBlock, HistoryItem, HistoryItemKind, HistoryProjectionError, ItemId, Message, MessageId,
     Role, UserOrigin, expand_message, expand_message_in, project_messages,
 };
-use caudra_storage::media::MediaStore;
+use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::next_epoch;
 use tracing::warn;
 
+use crate::code::hosted::{holds, seen_once_committed};
 use crate::tools::native::batch;
 use crate::types::{TodoItem, ToolDoneEvent, ToolOutput};
 
@@ -28,6 +30,14 @@ pub(crate) const RUN_FAILED_PREFIX: &str = "[Run failed: ";
 const RUN_FAILED_SUFFIX: &str = "]";
 const MARKER_REASON_CHARS: usize = 200;
 pub const UNAVAILABLE_RESULT: &str = "[Tool result not available]";
+/// What the harness writes as the result of a call whose own result never reached the
+/// conversation, besides a failed run's marker.
+const STAND_IN_RESULTS: [&str; 4] = [
+    CANCEL_MARKER,
+    SHUTDOWN_MARKER,
+    GUIDED_MARKER,
+    UNAVAILABLE_RESULT,
+];
 
 pub type HistorySnapshot = caudra_storage::sessions::HistorySnapshot<HistoryItem>;
 pub type SharedHistory = Arc<ArcSwap<HistorySnapshot>>;
@@ -156,11 +166,13 @@ impl History {
         self.todos_call.as_deref()
     }
 
-    /// Keeps the list the last todo update among `results` set, and notes a
-    /// plan write. Called with the results about to be committed, while their
-    /// typed outputs still exist: committing reduces each to the text the
-    /// model reads.
-    pub(crate) fn record_results(&mut self, results: &[ToolDoneEvent]) {
+    /// Keeps the list the last todo update among `results` set, notes a plan
+    /// write, and gives the file versions the results' hosted calls left or
+    /// read that count as seen once they are committed, as
+    /// [`seen_once_committed`] finds them. Called with the results about to
+    /// be committed, while their typed outputs still exist: committing
+    /// reduces each to the text the model reads.
+    pub(crate) fn record_results(&mut self, results: &[ToolDoneEvent]) -> Vec<(String, MediaHash)> {
         if let Some((call, items)) = results.iter().rev().find_map(|done| {
             let (entry, items) = done.output.todo_update_at(done.is_error)?;
             let call = match entry {
@@ -173,6 +185,18 @@ impl History {
             self.todos_call = Some(call);
         }
         self.plan_written |= results.iter().any(ToolDoneEvent::wrote_plan);
+        results
+            .iter()
+            .flat_map(|done| {
+                let text = OnceCell::new();
+                let delivered =
+                    |told: &str| holds(text.get_or_init(|| done.composed_model_output()), told);
+                seen_once_committed(&done.output, &delivered)
+                    .into_iter()
+                    .map(|observed| (observed.path.to_owned(), observed.version.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// Whether a plan write was committed since [`Self::take_plan_written`]
@@ -236,6 +260,17 @@ impl History {
 
     pub fn item_head(&self) -> Option<ItemId> {
         self.active_items().last().map(|item| item.id)
+    }
+
+    /// The item of the call `call_id` on the active branch, newest first.
+    pub fn call_item(&self, call_id: &str) -> Option<ItemId> {
+        self.active_items()
+            .iter()
+            .rev()
+            .find(|item| {
+                matches!(&item.kind, HistoryItemKind::ToolCall { call_id: id, .. } if id == call_id)
+            })
+            .map(|item| item.id)
     }
 
     pub fn push(&mut self, msg: Message) {
@@ -852,6 +887,12 @@ pub fn is_run_failure_marker(text: &str) -> bool {
     text.starts_with(RUN_FAILED_PREFIX) && text.ends_with(RUN_FAILED_SUFFIX)
 }
 
+/// Whether a tool result is one the harness wrote for a call whose own result never reached the
+/// conversation: what closes a call a run left dangling, or what a repaired transcript gives it.
+pub(crate) fn is_stand_in_result(content: &str, is_error: bool) -> bool {
+    is_error && (STAND_IN_RESULTS.contains(&content) || is_run_failure_marker(content))
+}
+
 fn close_dangling_tool_calls(messages: &mut Vec<Message>, note: &str) {
     let Some(last) = messages.last() else { return };
     if !matches!(last.role, Role::Assistant) || !last.has_tool_calls() {
@@ -958,11 +999,36 @@ mod tests {
     const SECOND: &str = "second";
     const GO: &str = "go";
     const ANCHOR: &str = "anchor";
+    const CALL: &str = "toolu_call";
     /// The messages a compaction in these tests summarizes.
     const COMPACTED_HEAD: usize = 2;
     const FAILURE: &str = "inference engine is unavailable";
     const EMPTY_RULE: &str = "empty_response";
     const SPENT: &str = "a reply typed into a stall does not refill the budget";
+
+    #[test]
+    fn call_item_names_the_item_of_the_call() {
+        let mut history = History::new(vec![Message::user(GO.into())]);
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                CALL,
+                TODOWRITE_TOOL_NAME,
+                serde_json::json!({}),
+            )],
+            ..Default::default()
+        });
+
+        let item = history.call_item(CALL).expect("the call has an item");
+
+        let kind = history
+            .active_items()
+            .iter()
+            .find(|candidate| candidate.id == item)
+            .map(|candidate| &candidate.kind);
+        assert!(matches!(kind, Some(HistoryItemKind::ToolCall { call_id, .. }) if call_id == CALL));
+        assert_eq!(history.call_item(ANCHOR), None);
+    }
 
     #[test_case(false; "live")]
     #[test_case(true; "canonical_round_trip")]

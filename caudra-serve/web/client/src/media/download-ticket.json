@@ -4,11 +4,11 @@
     "expiresAt": "2027-01-15T08:00:00Z"
   },
   {
-    "url": "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/download?path=build%2Fout+%26+logs&include_ignored=true&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "url": "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/download?path=build%2Fout+%26+logs&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "expiresAt": "2027-01-15T08:00:00Z"
   },
   {
-    "url": "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/download?path=&include_ignored=true&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "url": "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/download?path=&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "expiresAt": "2027-01-15T08:00:00Z"
   }
 ]

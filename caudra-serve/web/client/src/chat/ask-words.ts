@@ -54,6 +54,8 @@ export const QUESTION = "Question"
 export const SECRET_REQUESTED = "Secret requested"
 export const PREVIOUS_ASK = "Previous request"
 export const NEXT_ASK = "Next request"
+export const FOLD_ASK = "Collapse request"
+export const UNFOLD_ASK = "Expand request"
 
 export function askPosition(index: number, total: number): string {
   return `${index + 1} of ${total}`

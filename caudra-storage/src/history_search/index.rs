@@ -15,6 +15,7 @@ use serde_json::Value;
 use super::extract::{call_id, classify, index_body, item_id};
 use super::{CatchUp, HistoryKind, HistoryScope, INDEX_VERSION, source};
 use crate::id::{ItemId, SessionId};
+use crate::try_exclusive_state_lock;
 use crate::sessions::{
     RuntimeRetry, SessionDatabase, SessionError, WriteTiming, decompress_payload, from_i64_usize,
     id_from_row, to_i64,
@@ -31,6 +32,8 @@ const PAYLOAD_FIELD: &str = "history payload";
 const ORDINAL_FIELD: &str = "history ordinal";
 const CURSOR_FIELD: &str = "history search cursor";
 const BUSY_TIMEOUT_PRAGMA: &str = "busy_timeout";
+const INDEXER_LOCK_FILE: &str = "caudra.db.history-index.lock";
+const OWNER_FILE_MODE: u32 = 0o600;
 
 /// One stream of one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +76,22 @@ impl SessionDatabase {
         let result = catch_up(connection, scope, deadline);
         connection.pragma_update(None, BUSY_TIMEOUT_PRAGMA, busy)?;
         result
+    }
+
+    /// [`Self::catch_up_history`], unless another process is already indexing
+    /// this state dir, when it returns `None`. Every open TUI keeps the one
+    /// index up to date, and a second indexer would only wait for the write
+    /// lock to repeat the first one's work.
+    pub fn catch_up_history_alone(
+        &self,
+        scope: &HistoryScope,
+        deadline: Instant,
+    ) -> Result<Option<CatchUp>, SessionError> {
+        let lock = self.state_dir().path().join(INDEXER_LOCK_FILE);
+        let Some(_indexing) = try_exclusive_state_lock(&lock, OWNER_FILE_MODE)? else {
+            return Ok(None);
+        };
+        self.catch_up_history(scope, deadline).map(Some)
     }
 }
 
@@ -506,11 +525,14 @@ mod tests {
     };
     use super::super::{HistoryQuery, HistoryStream, ProjectScope};
     use super::*;
+    use crate::StateDir;
 
     const DOCS: &str = "SELECT count(*) FROM history_search_docs";
+    const INDEXING_BUDGET: Duration = Duration::from_secs(5);
     const TERM_ROWS: &str =
         "SELECT count(*) FROM history_search WHERE history_search MATCH 'zebra'";
     const AGENT: &str = "toolu_agent";
+    const HOLD_WRITE_LOCK: &str = "BEGIN IMMEDIATE";
     const UNINDEXED_SESSIONS: usize = 3;
     const MIN_SQLITE: (u32, u32) = (3, 43);
     const SYNTHETIC_ITEMS: usize = 100_000;
@@ -644,6 +666,36 @@ mod tests {
         assert_eq!(count(&database, TERM_ROWS), 1);
     }
 
+    /// Another writer holding the lock leaves what changed pending, and the search answers from
+    /// what is indexed instead of failing.
+    #[test]
+    fn a_held_write_lock_leaves_the_catch_up_pending() {
+        let (temp, mut database) = database();
+        database
+            .save(&session_with(PROJECT, "t", vec![user("zebra")]), None)
+            .unwrap();
+        catch_up(&database, &HistoryScope::All);
+        database
+            .save(&session_with(PROJECT, "t", vec![user("zebra")]), None)
+            .unwrap();
+        let writer =
+            SessionDatabase::open_state(&StateDir::from_path(temp.path().to_path_buf())).unwrap();
+        writer.connection().execute_batch(HOLD_WRITE_LOCK).unwrap();
+
+        let progress = database
+            .catch_up_history(&HistoryScope::All, Instant::now())
+            .unwrap();
+
+        assert_eq!(
+            progress,
+            CatchUp {
+                indexed_items: 0,
+                pending_sessions: 1
+            }
+        );
+        assert_eq!(search(&database, "zebra"), [HistoryKind::User]);
+    }
+
     #[test_case(false; "new_index")]
     #[test_case(true; "built_index")]
     fn a_passed_deadline_still_indexes_a_first_batch(built: bool) {
@@ -672,6 +724,30 @@ mod tests {
         let left = changed_streams(database.connection(), &HistoryScope::All, false).unwrap();
         assert_eq!(left.len(), progress.pending_sessions);
         assert!(index_current(database.connection()).unwrap());
+    }
+
+    #[test]
+    fn a_second_indexer_leaves_the_work_to_the_first() {
+        let (_temp, mut database) = database();
+        database
+            .save(&session_with(PROJECT, "t", vec![user("zebra")]), None)
+            .unwrap();
+        let lock = database.state_dir().path().join(INDEXER_LOCK_FILE);
+        let indexing = try_exclusive_state_lock(&lock, OWNER_FILE_MODE)
+            .unwrap()
+            .unwrap();
+        let deadline = Instant::now() + INDEXING_BUDGET;
+
+        let waiting = database
+            .catch_up_history_alone(&HistoryScope::All, deadline)
+            .unwrap();
+        drop(indexing);
+        let alone = database
+            .catch_up_history_alone(&HistoryScope::All, deadline)
+            .unwrap();
+
+        assert!(waiting.is_none());
+        assert!(alone.is_some_and(|progress| progress.indexed_items > 0));
     }
 
     #[test_case(true; "same_batch")]

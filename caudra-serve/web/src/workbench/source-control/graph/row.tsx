@@ -2,9 +2,10 @@ import { useState, type MouseEvent, type ReactElement, type ReactNode, type Synt
 import { cn } from "cn"
 import {
   CheckIcon, CherryIcon, CloudDownloadIcon, CloudIcon, CopyIcon, FileClockIcon, FileDiffIcon, FileIcon, GitBranchIcon, GitBranchPlusIcon,
-  GitCommitHorizontalIcon, GitCommitVerticalIcon, GitGraphIcon, TagIcon, Trash2Icon, UnlinkIcon,
+  GitCommitHorizontalIcon, GitCommitVerticalIcon, GitCompareArrowsIcon, GitGraphIcon, HistoryIcon, TagIcon, Trash2Icon, UnlinkIcon,
 } from "lucide-react"
 
+import type { CompareSide, WorktreeRef } from "@/center/model"
 import { BadgeStack, stackLabel } from "#web/components/badge-stack"
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
@@ -19,15 +20,18 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "#web/components/u
 import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { useOpenChangeRequest } from "#web/integrations/change-requests/open"
 import { copy } from "#web/lib/clipboard"
+import { useApp } from "@/store"
+import { HEAD, qualifiedRef } from "@/workbench/compare"
 import { SHORT_HASH } from "@/workbench/model"
-import { onMiddleClick, openIntent, type OpenIntent } from "../../open"
+import { COMPARE_TITLES, CompareItems } from "../../compare-selection"
+import { onMiddleClick, openIntent, useOpenInTab, type OpenIntent } from "../../open"
 import type { RangeFiles } from "@/workbench/schema"
 import { OpenOnHostItem } from "../commit-detail"
 import { changeTitle, type ChangeRow, type Status } from "../model"
 import { Action, Chevron, ChevronSpace, FileName, Indent, ON_HOVER, StatusLetter } from "../parts"
 import type { RemoteActions } from "../use-git"
 import { NOT_IN_WORKTREE } from "../working-tree"
-import { commitMessage, type CommitActions, type FileCommands, type RefActions } from "./actions"
+import { commitMessage, rootAt, type CommitActions, type FileCommands, type RefActions } from "./actions"
 import { commitCount, isMerged, labelTitle, refLabels, relativeTime, requestName, requestTitle, type Label, type Ref, type RefStates } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphRequest } from "./requests"
@@ -38,6 +42,11 @@ import type { GraphItem } from "./use-graph"
 
 const HOVER_DELAY = 500
 const VIEW_COMMIT = "View Commit"
+export const COMPARE_WITH_CURRENT = "Compare with Current Branch"
+export const COMPARE_WITH = "Compare with…"
+export const COMPARE_WITH_HEAD = "Compare with HEAD"
+export const COMPARE_WITH_WORKING_TREE = "Compare with Working Tree"
+export const OPEN_COMPARISON = "Open Comparison"
 const CARD_ACTION = "inline-flex items-center gap-1 rounded px-1 hover:bg-accent"
 const DASH = "2 2"
 /** The room, in rem, a `Summary` leaves its row's badges: one label, a label and its count, and each change request. */
@@ -167,24 +176,34 @@ const refKey = (ref: Ref) => `${ref.kind}:${ref.name}`
 function LabelItems({ label: { ref, twin }, actions, heading }: { label: Label; actions: CommitActions; heading?: boolean }) {
   return <>
     {(heading || twin) && <DropdownMenuLabel className="truncate">{ref.name}</DropdownMenuLabel>}
-    <RefItems reference={ref} actions={actions.ref(ref)} />
+    <RefItems reference={ref} actions={actions.ref(ref)} worktree={actions.worktree} current={actions.current} />
     {twin && <>
       <DropdownMenuSeparator />
       <DropdownMenuLabel className="truncate">{twin.name}</DropdownMenuLabel>
-      <RefItems reference={twin} actions={actions.ref(twin)} />
+      <RefItems reference={twin} actions={actions.ref(twin)} worktree={actions.worktree} current={actions.current} />
     </>}
   </>
 }
 
 const DELETE_LABEL = { head: "Delete Branch…", branch: "Delete Branch…", remote: "Delete Remote Branch…", tag: "Delete Tag…" }
 
-function RefItems({ reference, actions }: { reference: Ref; actions: RefActions }) {
+/** A ref's commands. Compare with Current Branch reads the ref against the
+ * checked-out branch, and Compare with… against a revision picked for the base. */
+function RefItems({ reference, actions, worktree, current }: { reference: Ref; actions: RefActions; worktree: WorktreeRef; current: string | null }) {
   const { checkout, remove, fetch } = actions
+  const open = useOpenInTab()
+  const askRevision = useApp(state => state.setComparingRevision)
+  const full = qualifiedRef(reference.kind === "head" ? "branch" : reference.kind, reference.name)
+  const target = rootAt(worktree, full, reference.name)
   return <>
     <DropdownMenuItem onSelect={actions.copyName}><CopyIcon />Copy Name</DropdownMenuItem>
     <DropdownMenuItem disabled={!checkout} onSelect={() => checkout?.()}><GitBranchIcon />{reference.kind === "tag" ? "Checkout (Detached)…" : "Checkout"}</DropdownMenuItem>
     <DropdownMenuItem onSelect={actions.branchFrom}><GitBranchPlusIcon />Create Branch From…</DropdownMenuItem>
     {fetch && <DropdownMenuItem onSelect={fetch.run}><CloudDownloadIcon />Fetch {fetch.remote}</DropdownMenuItem>}
+    <DropdownMenuSeparator />
+    <DropdownMenuItem disabled={reference.kind === "head"} onSelect={() => open.compare(worktree, { rev: current === null ? HEAD : qualifiedRef("branch", current) }, { rev: full })}><GitCompareArrowsIcon />{COMPARE_WITH_CURRENT}</DropdownMenuItem>
+    <DropdownMenuItem onSelect={() => askRevision(target)}><HistoryIcon />{COMPARE_WITH}</DropdownMenuItem>
+    <CompareItems target={target} kind="dropdown" labels={COMPARE_TITLES} />
     <DropdownMenuSeparator />
     <DropdownMenuItem variant="destructive" disabled={!remove} onSelect={() => remove?.()}><Trash2Icon />{DELETE_LABEL[reference.kind]}</DropdownMenuItem>
   </>
@@ -207,12 +226,14 @@ type CommitRowProps = {
   setCard?: (open: boolean) => void
   /** The commit's board cards, as a line of its hover card. */
   cards?: ReactNode
+  /** Opens the incoming or outgoing changes in a compare tab. */
+  compare?: (() => void) | null
 }
 
 /** A commit, or the incoming or outgoing changes, on the graph. A commit
  * shows its details on hover and its commands on right-click, and opens in
  * a commit tab on a double-click. */
-export function CommitRow({ item: { row, commit, origin }, graph, label, expanded, current, toggle, detail, loadDetail, actions, states, card, setCard, cards }: CommitRowProps) {
+export function CommitRow({ item: { row, commit, origin }, graph, label, expanded, current, toggle, detail, loadDetail, actions, states, card, setCard, cards, compare }: CommitRowProps) {
   const color = paint(row.color)
   const labels = commit ? refLabels(commit.refs, states, states.requests.merged.get(commit.id)) : []
   const requests = commit ? states.requests.open.get(commit.id) : undefined
@@ -232,7 +253,8 @@ export function CommitRow({ item: { row, commit, origin }, graph, label, expande
       <SessionMarks sessions={working} />
     </span> : <span className="min-w-0 flex-1 truncate text-muted-foreground italic">{summary}</span>}
   </div>
-  if (!commit || !actions) return line
+  if (!commit) return compare ? <RangeMenu compare={compare}>{line}</RangeMenu> : line
+  if (!actions) return line
   return <HoverCard open={card} openDelay={HOVER_DELAY} closeDelay={0} onOpenChange={open => { if (open) loadDetail(); setCard?.(open) }}>
     <LazyContextMenu content={<ContextMenuContent className="w-52"><CommitMenuItems id={commit.id} actions={actions} /></ContextMenuContent>}>
       <HoverCardTrigger asChild>{line}</HoverCardTrigger>
@@ -266,8 +288,11 @@ export function ShallowNotice({ actions, busy }: { actions: RemoteActions; busy:
   </div>
 }
 
-/** The commit menu, headed with the commit's short hash. */
+/** The commit menu, headed with the commit's short hash. Compare with HEAD
+ * and Compare with Working Tree show what changed since the commit. */
 export function CommitMenuItems({ id, actions }: { id: string; actions: CommitActions }) {
+  const open = useOpenInTab()
+  const since = (head: CompareSide) => open.compare(actions.worktree, { rev: id }, head, { direct: true })
   return <>
     <ContextMenuLabel className="font-mono text-xs text-muted-foreground">{id.slice(0, SHORT_HASH)}</ContextMenuLabel>
     <ContextMenuItem onSelect={() => actions.view()}><FileDiffIcon />Open Changes</ContextMenuItem>
@@ -287,7 +312,18 @@ export function CommitMenuItems({ id, actions }: { id: string; actions: CommitAc
     <ContextMenuItem onSelect={actions.branch}><GitBranchPlusIcon />Create Branch…</ContextMenuItem>
     <ContextMenuItem onSelect={actions.tag}><TagIcon />Create Tag…</ContextMenuItem>
     <ContextMenuItem onSelect={actions.cherryPick}><CherryIcon />Cherry Pick…</ContextMenuItem>
+    <ContextMenuSeparator />
+    <ContextMenuItem onSelect={() => since({ rev: HEAD })}><GitCompareArrowsIcon />{COMPARE_WITH_HEAD}</ContextMenuItem>
+    <ContextMenuItem onSelect={() => since({})}><GitCompareArrowsIcon />{COMPARE_WITH_WORKING_TREE}</ContextMenuItem>
+    <CompareItems target={rootAt(actions.worktree, id, id.slice(0, SHORT_HASH))} kind="context" labels={COMPARE_TITLES} />
   </>
+}
+
+/** The incoming or outgoing changes, whose menu opens them in a compare tab. */
+export function RangeMenu({ compare, children }: { compare: () => void; children: ReactElement }) {
+  return <LazyContextMenu content={<ContextMenuContent className="w-52">
+    <ContextMenuItem onSelect={compare}><GitCompareArrowsIcon />{OPEN_COMPARISON}</ContextMenuItem>
+  </ContextMenuContent>}>{children}</LazyContextMenu>
 }
 
 export function sum(detail: RangeFiles, key: "additions" | "deletions"): number {
@@ -331,6 +367,10 @@ export function CommitFileMenu({ file, commands, children }: { file: { path: str
     <ContextMenuItem disabled={file.status === "D"} onSelect={() => commands.openAt(file.path)}><FileClockIcon />Open File at {commands.revision.slice(0, SHORT_HASH)}</ContextMenuItem>
     <ContextMenuSeparator />
     <ContextMenuItem onSelect={() => copy(file.path, "Path")}><CopyIcon />Copy Path</ContextMenuItem>
+    {file.status !== "D" && <>
+      <ContextMenuSeparator />
+      <CompareItems target={commands.compareAt(file.path)} kind="context" labels={COMPARE_TITLES} />
+    </>}
   </ContextMenuContent>}>{children}</LazyContextMenu>
 }
 

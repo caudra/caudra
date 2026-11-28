@@ -58,6 +58,7 @@ use caudra_storage::id::{CompactionId as StoredCompactionId, MessageId};
 use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
+use caudra_terminal_host::status::PaneMode;
 use caudra_workspace::ProjectIdentity;
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
@@ -254,7 +255,18 @@ impl SessionState {
     pub(crate) fn hand_over_mode(&mut self) -> SessionModeState {
         self.told_mode = self.mode_id();
         self.told_in_force = self.shown_in_force();
+        self.report_mode();
         methods::mode_state(self.told_mode)
+    }
+
+    /// Tells whoever shows what the session does the mode its agent works in: the one that stays
+    /// in force while a move into Plan waits, else the one selected.
+    pub(crate) fn report_mode(&self) {
+        let mode = match self.in_force.unwrap_or_else(|| self.mode_id()) {
+            methods::MODE_PLAN => PaneMode::Plan,
+            _ => PaneMode::Build,
+        };
+        self.outbound.mode_in_force(mode);
     }
 
     /// The mode in force, where it is not the mode the clients were told.
@@ -268,6 +280,7 @@ impl SessionState {
         self.told_in_force = self.shown_in_force();
         self.outbound
             .mode_update(&self.id(), id, in_force_meta(self.told_in_force), true);
+        self.report_mode();
     }
 
     /// Takes the mode in force the runtime reported while `selected` is the selection, and
@@ -279,6 +292,7 @@ impl SessionState {
         in_force: Option<&'static str>,
     ) {
         self.in_force = in_force;
+        self.report_mode();
         let shown = self.shown_in_force();
         if selected == self.told_mode && shown != self.told_in_force {
             self.told_in_force = shown;
@@ -294,6 +308,7 @@ impl SessionState {
             self.plan = Some(plan);
         }
         self.current_mode.set(mode);
+        self.report_mode();
     }
 
     /// Takes the model, level and speed the session's owner settled on.
@@ -5309,6 +5324,7 @@ mod tests {
                 subagents: Vec::new(),
                 shells: Vec::new(),
                 todos: None,
+                mode: PaneMode::Build,
             })
             .into_iter()
             .map(|activity| (activity.session.clone(), activity))

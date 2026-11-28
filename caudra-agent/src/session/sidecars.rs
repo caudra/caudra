@@ -2,6 +2,7 @@
 //! memory pump, the continual learner, the cache warmer, the prefix a side
 //! question continues, the context gauge and the tools preview.
 
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -247,7 +248,7 @@ pub struct SessionSidecars {
     tasks: ModelResolver,
     /// Summarizes the session memory's store. `None` when summaries are off
     /// or there is no memory.
-    memory_pump: Option<Pump>,
+    memory_pumps: Vec<Pump>,
     /// Continual learning for the session's project. `None` when learning is
     /// off, the session is not stored, or it works in a remote workspace.
     learner: Option<Learner>,
@@ -280,7 +281,7 @@ impl SessionSidecars {
             events: deps.events,
             chat: deps.chat,
             tasks: deps.tasks,
-            memory_pump: None,
+            memory_pumps: Vec::new(),
             learner: None,
             learner_handle: Arc::default(),
             cache_warmer,
@@ -322,28 +323,41 @@ impl SessionSidecars {
         self.restart_learner(assembler).await;
     }
 
-    /// One pump per memory: a memory that stayed keeps its pump, and one that
-    /// changed replaces it.
+    /// One pump per memory, the project's and each visible collection's: a
+    /// memory that stayed keeps its pump, and one that changed replaces it.
     pub fn on_memory_changed(&mut self, assembler: &TurnAssembler) {
         let base = assembler.base();
-        let store = assembler
-            .memory_store()
-            .filter(|_| base.config.summarize_memory);
-        if let (Some(pump), Some(store)) = (&self.memory_pump, store)
-            && Arc::ptr_eq(pump.store(), store)
-        {
+        if !base.config.summarize_memory {
+            self.memory_pumps.clear();
             return;
         }
-        self.memory_pump = store.map(|store| {
-            Pump::start(
-                Arc::clone(store),
-                Arc::clone(&self.chat),
-                Arc::clone(&base.model_policy),
-                base.timeouts,
-                EventSender::new(self.events.clone(), MEMORY_EVENT_RUN_ID),
-                ledger(assembler),
-            )
-        });
+        let collections = assembler
+            .memory_global()
+            .collections()
+            .iter()
+            .map(|global| &global.store);
+        let mut kept = mem::take(&mut self.memory_pumps);
+        self.memory_pumps = assembler
+            .memory_store()
+            .into_iter()
+            .chain(collections)
+            .map(|store| {
+                match kept
+                    .iter()
+                    .position(|pump| Arc::ptr_eq(pump.store(), store))
+                {
+                    Some(at) => kept.swap_remove(at),
+                    None => Pump::start(
+                        Arc::clone(store),
+                        Arc::clone(&self.chat),
+                        Arc::clone(&base.model_policy),
+                        base.timeouts,
+                        EventSender::new(self.events.clone(), MEMORY_EVENT_RUN_ID),
+                        ledger(assembler),
+                    ),
+                }
+            })
+            .collect();
     }
 
     /// Publishes what the next turn on `slot` would send, as it stands between
@@ -409,7 +423,7 @@ impl SessionSidecars {
     /// learner for the session to stay idle.
     pub fn after_turn(&mut self, assembler: &TurnAssembler) {
         self.on_memory_changed(assembler);
-        if let Some(pump) = &self.memory_pump {
+        for pump in &self.memory_pumps {
             pump.nudge();
         }
         if let Some(learner) = &self.learner {

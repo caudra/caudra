@@ -1,6 +1,6 @@
 import { expect, type BrowserContext, type Locator, type Page, type TestInfo } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
@@ -16,6 +16,9 @@ export const WORKBOOK = ".ic-workbook-container"
 export const FORMULA_BAR = ".ic-formula-bar-root"
 /** A person's pace between keys, so the view's own redraws land while a cell is being typed in. */
 const KEY_DELAY_MS = 150
+/** A wasm address past any memory an engine of the page holds, which a spec points one view's
+ * model at so the next call into it traps, as a formula that runs the engine out of stack does. */
+const OUTSIDE_MEMORY = 0x7fff_fff0
 
 /** Signs in, runs the sheet scenario in a new repository named for `name`, and answers the
  * repository, the workbook's file, and the page errors, policy violations and requests to other
@@ -74,6 +77,47 @@ export async function enter(viewer: Locator, value: string) {
   await viewer.locator(WORKBOOK).focus()
   await viewer.page().keyboard.type(value, { delay: KEY_DELAY_MS })
   await viewer.page().keyboard.press("Enter")
+}
+
+/** A repository named `name` holding `books`, signed into, with a session in it. */
+export async function opened(page: Page, name: string, books: Record<string, Buffer>): Promise<string> {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const root = join(runtime.project, `${name}-${page.context().browser()!.browserType().name()}`)
+  await mkdir(root, { recursive: true })
+  for (const [path, bytes] of Object.entries(books)) await writeFile(join(root, path), bytes)
+  await exec("git", ["init", "-b", "main"], { cwd: root, env: runtime.env })
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await startSession(page, root)
+  return root
+}
+
+/** Loads the session's page with `path` in a Files tab, and answers its viewer. */
+export async function inFiles(page: Page, path: string): Promise<Locator> {
+  await page.goto(`${new URL(page.url()).pathname}?file=${path}`)
+  return page.getByTestId("center-pane").getByTestId("sheet-viewer").filter({ visible: true })
+}
+
+/** Points the model of the view IronCalc draws in `viewer` outside its engine's memory and calls
+ * its `method` with `args`, and answers what the call threw. */
+export async function trap(viewer: Locator, method = "getSelectedView", args: unknown[] = []): Promise<string> {
+  return viewer.locator(WORKBOOK).evaluate(
+    (grid, { outside, method, args }) => {
+      const fiberKey = Object.keys(grid).find((key) => key.startsWith("__reactFiber$"))!
+      type Fiber = { memoizedProps?: { model?: Record<string, unknown> }; return: Fiber | null }
+      let fiber: Fiber | null = (grid as unknown as Record<string, Fiber>)[fiberKey]
+      while (fiber !== null && !fiber.memoizedProps?.model) fiber = fiber.return
+      const model = fiber!.memoizedProps!.model!
+      model.__wbg_ptr = outside
+      try {
+        Reflect.apply(model[method] as (...args: unknown[]) => unknown, model, args)
+        return "no trap"
+      } catch (error) {
+        return (error as Error).constructor.name
+      }
+    },
+    { outside: OUTSIDE_MEMORY, method, args }
+  )
 }
 
 /** Waits until `file` no longer holds `before`, which a save of the view writes. */

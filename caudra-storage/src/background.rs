@@ -512,6 +512,28 @@ impl SessionDatabase {
         Ok(records)
     }
 
+    /// Every record, archived or not, of a task in `task_ids` that a call in
+    /// `call_ids` started, oldest first: what a fork keeps of `session`'s tasks.
+    pub fn background_tasks_of_calls(
+        &self,
+        session: SessionId,
+        task_ids: &HashSet<String>,
+        call_ids: &HashSet<String>,
+    ) -> Result<Vec<TaskRecord>, SessionError> {
+        let task_ids = serde_json::to_string(task_ids).map_err(StorageError::from)?;
+        let call_ids = serde_json::to_string(call_ids).map_err(StorageError::from)?;
+        let mut statement = self.connection().prepare(
+            "SELECT payload FROM background_tasks WHERE session_id = ?1 AND json_extract(payload, '$.task_id') IN (SELECT value FROM json_each(?2)) AND json_extract(payload, '$.request.call_id') IN (SELECT value FROM json_each(?3)) ORDER BY json_extract(payload, '$.sequence'), invocation_id",
+        )?;
+        statement
+            .query_map(
+                params![session.as_bytes().as_slice(), task_ids, call_ids],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|row| Self::decode_background_task(&row?))
+            .collect()
+    }
+
     pub fn background_resident_tasks(
         &self,
         session: SessionId,
@@ -956,6 +978,53 @@ pub(crate) fn move_transcripts(transaction: &Transaction<'_>) -> Result<(), Sess
             ])?;
         }
         report(done);
+    }
+    Ok(())
+}
+
+/// Stores `records`, a fork's versions of `source`'s records, as `target`'s,
+/// each archived as `source` keeps it, with the transcript, receipts and
+/// result output `source` holds for it.
+pub(crate) fn copy_background_tasks(
+    transaction: &Transaction<'_>,
+    source: SessionId,
+    target: SessionId,
+    records: &[TaskRecord],
+) -> Result<(), SessionError> {
+    let (from, to) = (source.as_bytes().as_slice(), target.as_bytes().as_slice());
+    for record in records {
+        let TaskSave {
+            payload,
+            last_sequence,
+            ..
+        } = TaskSave::new(record, &TranscriptWrite::Keep)?;
+        let copied = transaction.execute(
+            "INSERT INTO background_tasks(session_id, invocation_id, payload, bytes, last_sequence, archived) SELECT ?2, invocation_id, ?3, ?4, ?5, archived FROM background_tasks WHERE session_id = ?1 AND invocation_id = ?6",
+            params![from, to, payload, payload.len() as i64, last_sequence, record.invocation_id],
+        )?;
+        if copied != 1 {
+            return Err(StorageError::NotFound(format!(
+                "background task {} of session {source}",
+                record.invocation_id
+            ))
+            .into());
+        }
+        transaction.execute(
+            "INSERT INTO background_transcripts(session_id, invocation_id, payload, byte_count) SELECT ?2, invocation_id, payload, byte_count FROM background_transcripts WHERE session_id = ?1 AND invocation_id = ?3",
+            params![from, to, record.invocation_id],
+        )?;
+        for event in &record.events {
+            transaction.execute(
+                "INSERT OR IGNORE INTO background_receipts(session_id, event_id) SELECT ?2, event_id FROM background_receipts WHERE session_id = ?1 AND event_id = ?3",
+                params![from, to, event.event_id],
+            )?;
+        }
+        if let Some(output) = &record.output_ref {
+            transaction.execute(
+                "INSERT OR IGNORE INTO saved_tool_outputs(session_id, output_id, created_at, byte_count, payload) SELECT ?2, output_id, created_at, byte_count, payload FROM saved_tool_outputs WHERE session_id = ?1 AND output_id = ?3",
+                params![from, to, output.id.as_str()],
+            )?;
+        }
     }
     Ok(())
 }
@@ -1774,6 +1843,89 @@ mod tests {
             .unwrap();
         assert!(db.background_tasks(session.id).unwrap().is_empty());
         assert!(!db.background_event_accepted(session.id, EVENT).unwrap());
+    }
+
+    #[test_case(false; "hot")]
+    #[test_case(true; "archived")]
+    fn a_forks_task_rows_are_its_own_accounted_and_deleted_with_it(archived: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        let mut source = TestSession::new(MODEL, CWD);
+        source.save(&dir).unwrap();
+        let store = ToolOutputStore::new(dir.clone());
+        let reference = store.put(source.id, TASK).unwrap();
+        let mut task = record();
+        task.output_ref = Some(reference.clone());
+        let mut db = SessionDatabase::open(&dir).unwrap();
+        let retry = RuntimeRetry::new(None, &|| false);
+        let transcript = TranscriptWrite::Save(StoredTranscript::new(LEGACY_HISTORY).unwrap());
+        db.save_background_task_runtime(source.id, &task, &transcript, &retry)
+            .unwrap();
+        source.push_message(TestMessage {
+            task_event: json!({"task_id":TASK,"invocation_id":INVOCATION,"event_id":EVENT}),
+        });
+        source.save(&dir).unwrap();
+        if archived {
+            task.events[0].suppressed = true;
+            db.save_background_task(source.id, &task).unwrap();
+            assert!(
+                db.archive_background_task_runtime(source.id, &task, &retry)
+                    .unwrap()
+            );
+        }
+        let mut fork = TestSession::new(MODEL, CWD);
+        fork.copy_background_tasks_from(source.id, vec![task]);
+        fork.save(&dir).unwrap();
+        let task_bytes = |session: SessionId| -> i64 {
+            db.connection()
+                .query_row(
+                    &format!(
+                        "SELECT {} FROM sessions WHERE id = ?1",
+                        super::SESSION_BYTES
+                    ),
+                    params![session.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        assert_eq!(task_bytes(fork.id), task_bytes(source.id));
+        assert_eq!(
+            db.background_transcript(fork.id, INVOCATION)
+                .unwrap()
+                .as_deref(),
+            Some(LEGACY_HISTORY)
+        );
+        assert!(db.background_event_accepted(fork.id, EVENT).unwrap());
+        assert_eq!(
+            store.load_text(fork.id, reference.id.clone()).unwrap(),
+            TASK
+        );
+        let archive = db.background_history(fork.id, None, 1, None, None).unwrap();
+        assert_eq!(archive.records.len(), usize::from(archived));
+        db.delete(fork.id, fork.persisted_write_version()).unwrap();
+        assert!(db.background_tasks(fork.id).unwrap().is_empty());
+        assert_eq!(db.background_transcript(fork.id, INVOCATION).unwrap(), None);
+        assert!(!db.background_event_accepted(fork.id, EVENT).unwrap());
+        assert_eq!(db.background_tasks(source.id).unwrap().len(), 1);
+        assert!(
+            db.background_transcript(source.id, INVOCATION)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_fork_of_a_task_run_its_source_lacks_is_never_stored() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        let mut source = TestSession::new(MODEL, CWD);
+        source.save(&dir).unwrap();
+        let mut fork = TestSession::new(MODEL, CWD);
+        fork.copy_background_tasks_from(source.id, vec![record()]);
+
+        assert!(fork.save(&dir).is_err());
+        assert!(TestSession::load(fork.id, &dir).is_err());
     }
 
     #[test_case("running", true, false; "active")]

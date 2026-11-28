@@ -1,4 +1,5 @@
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
@@ -19,7 +20,8 @@ use super::super::preview::{
     TOO_LARGE_TO_HASH,
 };
 use super::{
-    BYTE_RANGES, CLIP, CLIP_BYTES, DIAGRAM, Fixture, GITIGNORE, PLAY_TICKET, STYLED_SVG, ticket_url,
+    BYTE_RANGES, CLIP, CLIP_BYTES, DIAGRAM, Fixture, GITIGNORE, PLAY_TICKET, STYLED_SVG,
+    UPDATE_FIXTURES, ticket_url,
 };
 use crate::media::{self, PLAYBACK_CACHE};
 use crate::routes::NO_SNIFF;
@@ -30,10 +32,9 @@ const HASH: &str = "hash";
 const READ: &str = "read";
 const PATH_FIELD: &str = "path";
 const VERSION_FIELD: &str = "v";
-const INCLUDE_IGNORED_FIELD: &str = "include_ignored";
-const INCLUDED: &str = "true";
 const PDF: &str = "manual.pdf";
 const NEXT_PDF: &str = "manual.next";
+#[cfg(unix)]
 const LINKED_PDF: &str = "linked.pdf";
 const OUTSIDE_PDF: &str = "../outside.pdf";
 const PDF_HEADER: &[u8] = b"%PDF-1.7\n";
@@ -47,6 +48,10 @@ const NOT_A_VERSION: &str = "0123456789abcdef0123456789abcdef";
 const PLAYED_VERSION: &str = "&v=";
 const GROWN: &[u8] = b"more";
 const PADDING: u8 = 0;
+const PREVIEW_FIXTURE: &str = "web/src/workbench/fixtures/preview.json";
+/// The version the fixture names in place of the one a probe reads from the file's metadata,
+/// which differs on every run.
+const FIXTURE_VERSION: &str = "00112233445566778899aabbccddeeff";
 
 /// `route` for the file at `path`, with `pairs` after it.
 fn query(route: &str, path: &str, pairs: &[(&str, &str)]) -> String {
@@ -203,27 +208,25 @@ fn only_a_pdf_audio_or_video_streams(path: &str, contents: &str) {
 }
 
 #[test]
-fn an_ignored_file_streams_only_while_ignored_files_show() {
+fn an_ignored_file_streams() {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join(GITIGNORE), format!("{PDF}\n")).unwrap();
     write_pdf(&fixture.root.path().join(PDF), SMALL_BYTES);
-    let ignored = [(INCLUDE_IGNORED_FIELD, INCLUDED)];
-    assert_eq!(probe(&fixture, PDF, &[]).status, StatusCode::NOT_FOUND);
-    let version = version(&fixture, PDF, &ignored);
+    assert_eq!(probe(&fixture, PDF, &[]).status, StatusCode::OK);
+    let version = version(&fixture, PDF, &[]);
     for route in [PREVIEW, HASH] {
-        let hidden = fixture.get(&query(route, PDF, &[(VERSION_FIELD, &version)]));
-        assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{route}");
-        let shown = fixture.get(&query(route, PDF, &[(VERSION_FIELD, &version), ignored[0]]));
-        assert_eq!(shown.status, StatusCode::OK, "{route}");
+        let reply = fixture.get(&query(route, PDF, &[(VERSION_FIELD, &version)]));
+        assert_eq!(reply.status, StatusCode::OK, "{route}");
     }
 }
 
 #[test_case(OUTSIDE_PDF ; "a_parent_path")]
-#[test_case(LINKED_PDF ; "a_link_out_of_the_worktree")]
+#[cfg_attr(unix, test_case(LINKED_PDF ; "a_link_out_of_the_worktree"))]
 fn a_file_out_of_the_worktree_is_forbidden(path: &str) {
     let fixture = Fixture::new();
     let outside = TempDir::new().unwrap();
     write_pdf(&outside.path().join(PDF), SMALL_BYTES);
+    #[cfg(unix)]
     symlink(
         outside.path().join(PDF),
         fixture.root.path().join(LINKED_PDF),
@@ -285,6 +288,34 @@ fn a_version_hashes_as_a_read_of_it_does() {
             "sha256": read.headers[HASH_HEADER].to_str().unwrap(),
         })
     );
+}
+
+/// What the web reads of a file it streams, its probe's headers and its hash at the version
+/// the probe named, as the web's fixture holds them.
+#[test]
+fn a_probe_and_a_hash_reply_as_the_web_fixture_holds_them() {
+    let fixture = Fixture::new();
+    write_pdf(&fixture.root.path().join(PDF), SMALL_BYTES);
+    let probed = probe(&fixture, PDF, &[]);
+    assert_eq!(probed.status, StatusCode::OK);
+    let version = probed.headers[ETAG].to_str().unwrap().trim_matches('"');
+    let hashed = fixture.get(&query(HASH, PDF, &[(VERSION_FIELD, version)]));
+    assert_eq!(hashed.status, StatusCode::OK, "{}", hashed.body);
+    let value = json!({
+        "probe": {
+            CONTENT_TYPE.as_str(): probed.headers[CONTENT_TYPE].to_str().unwrap(),
+            CONTENT_LENGTH.as_str(): probed.headers[CONTENT_LENGTH].to_str().unwrap(),
+            ETAG.as_str(): probed.headers[ETAG].to_str().unwrap(),
+        },
+        "hash": serde_json::from_str::<Value>(&hashed.body).unwrap(),
+    });
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&value).unwrap())
+        .replace(version, FIXTURE_VERSION);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PREVIEW_FIXTURE);
+    if std::env::var_os(UPDATE_FIXTURES).is_some() {
+        fs::write(&path, &rendered).unwrap();
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), rendered);
 }
 
 #[test]

@@ -4,11 +4,11 @@ import { instancePath } from "@/nodes/routing"
 
 const MEDIA = "media\\/[0-9a-f]{64}\\/"
 const WORKTREE_FILE = "worktrees\\/[A-Za-z0-9_-]+\\/"
-const FILE_QUERY = "\\?path=[^&#]+(&include_ignored=true)?&"
+const FILE_QUERY = "\\?path=[^&#]+&"
 /** The version of a worktree file a play ticket plays alone, when it names one. */
 const VERSION_QUERY = "(v=[a-f0-9]{32}&)?"
 /** A worktree path a download names, which is empty for the whole worktree. */
-const DOWNLOAD_QUERY = "\\?path=[^&#]*(&include_ignored=true)?&"
+const DOWNLOAD_QUERY = "\\?path=[^&#]*&"
 
 /** A ticketed URL of a stored file or a worktree file in any node's frame
  * content. */
@@ -38,13 +38,16 @@ const sheetCellSchema = z.strictObject({
 })
 /** The top left of one sheet as its cells show, in a range such as `A1:H20`. */
 const sheetPreviewSchema = z.strictObject({ sheet: z.string(), range: z.string(), rows: z.array(z.array(z.string())) })
-/** What a `sheet` call did to a workbook: `media.sha256` is the version it left or read, and
- * `before_media.sha256` the version an edit started from. */
+/** What a `sheet` call did to a workbook: `media.sha256` is the version it left or read,
+ * `before_media.sha256` the version an edit started from, `step` the call's place in the order
+ * the calls of its snippet left their versions, `follows` the step of the earlier call whose
+ * version the call compared the file with, and `tells` whether `text` tells what the other side
+ * changed. */
 export const sheetOutputSchema = z.strictObject({
   action: z.enum(["create", "open", "write", "set", "format", "read"]), path: z.string(), media: storedMediaSchema,
-  before_media: storedMediaSchema.optional(), sheets: z.array(z.string()), changed: z.array(sheetCellSchema).optional(),
-  more: count.optional(), refused: z.array(sheetCellSchema).optional(), copied_from: z.string().optional(),
-  preview: sheetPreviewSchema.optional(), text: z.string(),
+  before_media: storedMediaSchema.optional(), step: count.optional(), follows: count.optional(), sheets: z.array(z.string()), changed: z.array(sheetCellSchema).optional(),
+  more: count.optional(), refused: z.array(sheetCellSchema).optional(), more_refused: count.optional(), copied_from: z.string().optional(),
+  preview: sheetPreviewSchema.optional(), text: z.string(), tells: z.boolean().optional(),
 })
 /** What a `drawing` call did to an `.excalidraw` file: `media.sha256` is the version it left or read,
  * `added`, `updated` and `removed` name elements by id, `more` counts ids beyond those, and `camera` is

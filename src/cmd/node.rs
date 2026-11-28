@@ -105,6 +105,7 @@ fn node_parts(
         forks: _,
         peer_host,
         messaging: _,
+        memory_sync,
     } = served;
     let roots = match (roots.is_empty(), link.roots.is_empty()) {
         (false, _) => roots,
@@ -145,6 +146,7 @@ fn node_parts(
         label: name,
         peer_host: peer_host.as_deref().cloned(),
         mail_hub: link.mail_hub,
+        memory: memory_sync,
     };
     Ok((parts, guards))
 }

@@ -5,6 +5,7 @@ import { CONNECTION_NOTES, responseFailure, transportFailure, type ConnectionFai
 
 export const DEVICE_TOKEN = "caudra-device-token"
 export const INFO_PATH = "/api/info"
+export const RESTART_PATH = "/api/restart"
 export const LOGIN_PATH = "/auth/login"
 const REQUEST_TIMEOUT_MS = 2000
 export const UNAUTHORIZED = 401
@@ -50,6 +51,9 @@ export interface ShellState {
   reached: (connection: Connection, reason?: string) => void
   /** Follows the event stream until the returned stop. */
   watch: () => () => void
+  /** Asks the server to restart in place, which it refuses with its reason
+   * when the binary it would start does not run. */
+  restartServer: () => Promise<void>
 }
 
 type Outcome = Pick<ShellState, "connection"> & Partial<Pick<ShellState, "info" | "connectionFailure">>
@@ -184,6 +188,14 @@ export function createShellSlice(
       watch: () => {
         get().followEvents()
         return () => get().stopEvents()
+      },
+      restartServer: async () => {
+        const token = storage.getItem(DEVICE_TOKEN)
+        const response = await fetch(RESTART_PATH, {
+          method: "POST",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        })
+        if (!response.ok) throw await refusalOf(response)
       },
     }
   }

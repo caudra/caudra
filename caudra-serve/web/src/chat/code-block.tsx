@@ -23,13 +23,30 @@ export const COPY_CODE = "Copy code"
 const UNNAMED = new Set([PLAIN, "plaintext", "txt"])
 const LANGUAGE_NAMES: Record<string, string> = { [COMMAND_LANGUAGE]: "shell" }
 /** Where a mouse points, the header's buttons show on hover or focus, and stay while they say something. */
-const ON_HOVER =
+export const ON_HOVER =
   "transition-opacity motion-reduce:transition-none pointer-fine:opacity-0 group-hover/code:opacity-100 group-focus-within/code:opacity-100 aria-pressed:opacity-100 data-copied:opacity-100"
 
 /** Buttons that sit over the code's first line where a mouse points keep it legible beneath them. */
-const OVER_CODE = "pointer-fine:bg-background/80 pointer-fine:backdrop-blur-sm"
+export const OVER_CODE = "pointer-fine:bg-background/80 pointer-fine:backdrop-blur-sm"
 
 const loadHighlight = () => import("#web/chat/highlight")
+
+const plainToken = (content: string) => ({ content, offset: 0, variants: {} }) as ThemedTokenWithVariants
+
+/** `text` as lines of tokens, keeping every colour `highlighted` gave the text it
+ * starts with, so a growing block only ever gains colour while the highlighter
+ * catches up: what arrived since shows plain at the end of the line it joins. */
+export function grownLines(highlighted: { text: string; lines: ThemedTokenWithVariants[][] } | null, text: string): ThemedTokenWithVariants[][] {
+  if (highlighted?.text === text) return highlighted.lines
+  const kept = highlighted !== null && text.startsWith(highlighted.text) ? highlighted.lines : []
+  return text.split("\n").map((content, index) => {
+    const line = kept[index]
+    if (line === undefined) return [plainToken(content)]
+    if (index < kept.length - 1) return line
+    const tail = content.slice(line.reduce((length, token) => length + token.content.length, 0))
+    return tail === "" ? line : [...line, plainToken(tail)]
+  })
+}
 
 const CodeLine = memo(function CodeLine({ line }: { line: ThemedTokenWithVariants[] }) {
   return (
@@ -91,11 +108,7 @@ export const CodeBlock = memo(function CodeBlock({
     }
   }, [shown, language, near, streaming, worker])
   useLayoutEffect(follow, [follow, tokens, wrap, pages])
-  const plain = useMemo(() => shown.split("\n").map((content) => [{ content, offset: 0, variants: {} } as ThemedTokenWithVariants]), [shown])
-  const previous = tokens?.language === language && shown.startsWith(tokens.text) ? tokens : null
-  const lines = previous?.text === shown
-    ? previous.lines
-    : plain.map((line, index) => previous && index < previous.lines.length - 1 ? previous.lines[index]! : line)
+  const lines = useMemo(() => grownLines(tokens?.language === language ? tokens : null, shown), [tokens, language, shown])
   const numbers = startLine !== undefined ? numberedLines(startLine, lines.length) : numbered && lines.length > 1 ? numberedLines(1, lines.length) : null
   const name = UNNAMED.has(language) ? null : (LANGUAGE_NAMES[language] ?? language)
   return (

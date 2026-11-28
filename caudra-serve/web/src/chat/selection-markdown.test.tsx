@@ -32,8 +32,8 @@ function Row({ kind, index, children }: { kind: string; index: number; children:
   return <div data-row-key={`row-${index}`} data-row-index={index} data-kind={kind}>{children}</div>
 }
 
-function Reply({ text, index = 0, kind = "reply" }: { text: string; index?: number; kind?: string }) {
-  return <Row kind={kind} index={index}><article><button type="button">⋮</button><Markdown text={text} /></article></Row>
+function Reply({ text, index = 0, kind = "reply", streaming = false }: { text: string; index?: number; kind?: string; streaming?: boolean }) {
+  return <Row kind={kind} index={index}><article><button type="button">⋮</button><Markdown text={text} streaming={streaming} /></article></Row>
 }
 
 /** The point `at` characters into the first text node in `root` holding `text`, from its start. */
@@ -104,6 +104,17 @@ describe("copying one reply", () => {
   ])("a sweep that ends inside %s copies all of it", async (_name, inside, expected) => {
     const list = await mount(<Reply text={`${expected}\n\nAfter.`} />)
     expect(selectionMarkdown(between(pointIn(list, "Intro"), pointIn(list, inside, 1)), list)).toBe(expected)
+  })
+
+  test("a streaming reply, its words each in a span, copies the same source", async () => {
+    const list = await mount(<Reply text={MIXED} streaming />)
+    expect(list.querySelector("[data-stream-word]")).not.toBeNull()
+    expect(selectionMarkdown(whole(list), list)).toBe(MIXED)
+  })
+
+  test("a sweep through a streaming reply that stops inside a word keeps the emphasis before it", async () => {
+    const list = await mount(<Reply text="Some **bold** words" streaming />)
+    expect(selectionMarkdown(between(pointIn(list, "Some"), pointIn(list, "words", 2)), list)).toBe("Some **bold** wo")
   })
 
   test("a sweep inside one code block is left to the browser", async () => {

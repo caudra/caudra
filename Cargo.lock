@@ -1113,6 +1113,7 @@ dependencies = [
  "async-process",
  "async-trait",
  "base64 0.23.1",
+ "bitcode",
  "bitflags 2.13.2",
  "caudra-automation",
  "caudra-browser",
@@ -1151,7 +1152,9 @@ dependencies = [
  "libc",
  "notify 9.0.0-rc.6",
  "open",
+ "quick-xml 0.42.0",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3933,6 +3936,7 @@ dependencies = [
  "gix-ignore",
  "gix-index",
  "gix-lock",
+ "gix-merge",
  "gix-note",
  "gix-object",
  "gix-odb",
@@ -4296,6 +4300,32 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "gix-merge"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cf6d8a0724d529adb7f4b1db8cb8408b829298a1e5f7ea167be4e36d113059b"
+dependencies = [
+ "bstr",
+ "gix-command",
+ "gix-diff",
+ "gix-error",
+ "gix-filter",
+ "gix-fs",
+ "gix-hash",
+ "gix-imara-diff",
+ "gix-index",
+ "gix-object",
+ "gix-path",
+ "gix-quote",
+ "gix-revision",
+ "gix-revwalk",
+ "gix-tempfile",
+ "gix-trace",
+ "gix-worktree",
+ "nonempty",
 ]
 
 [[package]]
@@ -11540,7 +11570,6 @@ dependencies = [
 name = "workcell-environment"
 version = "0.2.0-preview.17"
 dependencies = [
- "rmcp",
  "rustix",
  "serde",
  "serde_json",
@@ -11589,9 +11618,14 @@ version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
  "clap",
  "dotenvy",
+ "encoding_rs",
  "futures-util",
+ "http",
  "reqwest",
  "rmcp",
  "rustix",
@@ -11615,6 +11649,8 @@ dependencies = [
  "workcell-mcp-shell",
  "workcell-mcp-source-code-graph",
  "workcell-mcp-web",
+ "workcell-net",
+ "workcell-source-icons",
  "workcell-tool-contract",
  "workcell-workspace-scm",
  "workcell-workspace-snapshot",
@@ -11625,7 +11661,6 @@ dependencies = [
 name = "workcell-mcp-code"
 version = "0.2.0-preview.17"
 dependencies = [
- "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -11646,7 +11681,6 @@ dependencies = [
  "notify 8.2.1",
  "proptest",
  "regex",
- "rmcp",
  "rustix",
  "schemars 1.2.3",
  "serde",
@@ -11672,7 +11706,6 @@ version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
  "dunce",
- "rmcp",
  "rustix",
  "schemars 1.2.3",
  "serde",
@@ -11698,7 +11731,6 @@ name = "workcell-mcp-source-code-graph"
 version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
- "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -11730,7 +11762,6 @@ dependencies = [
  "pdf_oxide",
  "regex",
  "reqwest",
- "rmcp",
  "roxmltree",
  "schemars 1.2.3",
  "serde",

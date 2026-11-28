@@ -109,13 +109,14 @@ pub enum ModelPurpose {
     Extract,
     Memory,
     Learn,
+    Dream,
     Autopilot,
     Fast,
     Best,
 }
 
 impl ModelPurpose {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Chat,
         Self::Plan,
         Self::Subagent,
@@ -125,6 +126,7 @@ impl ModelPurpose {
         Self::Extract,
         Self::Memory,
         Self::Learn,
+        Self::Dream,
         Self::Autopilot,
         Self::Fast,
         Self::Best,
@@ -149,6 +151,7 @@ impl ModelPurpose {
             Self::Extract => "Extract",
             Self::Memory => "Memory",
             Self::Learn => "Learn",
+            Self::Dream => "Dream",
             Self::Autopilot => "Autopilot",
             Self::Fast => "Fast",
             Self::Best => "Best",
@@ -166,6 +169,7 @@ impl ModelPurpose {
             Self::Extract => "extract",
             Self::Memory => "memory",
             Self::Learn => "learn",
+            Self::Dream => "dream",
             Self::Autopilot => "autopilot",
             Self::Fast => "fast",
             Self::Best => "best",
@@ -192,7 +196,7 @@ impl FromStr for ModelPurpose {
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "unknown model purpose '{0}', expected one of: chat, plan, subagent, compact, title, goal, extract, memory, learn, autopilot, fast, best"
+    "unknown model purpose '{0}', expected one of: chat, plan, subagent, compact, title, goal, extract, memory, learn, dream, autopilot, fast, best"
 )]
 pub struct UnknownPurpose(pub String);
 
@@ -1856,6 +1860,7 @@ best = "gpt-4.1"
     #[test_case("extract", ModelPurpose::Extract ; "extract")]
     #[test_case("memory", ModelPurpose::Memory ; "memory")]
     #[test_case("learn", ModelPurpose::Learn ; "learn")]
+    #[test_case("dream", ModelPurpose::Dream ; "dream")]
     #[test_case("autopilot", ModelPurpose::Autopilot ; "autopilot")]
     #[test_case("fast", ModelPurpose::Fast ; "fast")]
     #[test_case("best", ModelPurpose::Best ; "best")]
@@ -1878,6 +1883,7 @@ best = "gpt-4.1"
                 ModelPurpose::Extract,
                 ModelPurpose::Memory,
                 ModelPurpose::Learn,
+                ModelPurpose::Dream,
                 ModelPurpose::Autopilot,
                 ModelPurpose::Fast,
                 ModelPurpose::Best,

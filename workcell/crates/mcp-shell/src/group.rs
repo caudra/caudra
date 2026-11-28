@@ -4,8 +4,6 @@
 //! must have an exit status and both output pipes must close. Descendants can inherit pipes after the
 //! child exits, so conflating these conditions can hang forever or discard trailing output.
 
-#[cfg(feature = "mcp")]
-use crate::{catalog, progress::mcp_progress_sink};
 use crate::{
     output::{
         COMBINED_OUTPUT_BYTES, FALLBACK_PREVIEW_BYTES, OUTPUT_CHANNEL_CAPACITY, Tail, read_stream,
@@ -22,14 +20,6 @@ use crate::{
     },
     workdir,
 };
-#[cfg(feature = "mcp")]
-use rmcp::{
-    RoleServer,
-    model::{CallToolResult, ContentBlock, ProgressToken, Tool},
-    service::Peer,
-};
-#[cfg(feature = "mcp")]
-use serde_json::Value;
 use std::{
     ffi::OsString,
     fmt,
@@ -205,66 +195,6 @@ impl ShellToolGroup {
 
     pub fn authorize_prepared(&self, prepared: &PreparedShell) -> Result<(), String> {
         prepared.policy_decision().result()
-    }
-
-    #[must_use]
-    #[cfg(feature = "mcp")]
-    pub fn catalog(&self) -> Vec<Tool> {
-        catalog::catalog()
-    }
-    #[cfg(feature = "mcp")]
-    pub async fn dispatch(
-        &self,
-        name: &str,
-        arguments: Value,
-        cancellation: CancellationToken,
-        progress: Option<(Peer<RoleServer>, ProgressToken)>,
-    ) -> Option<Result<CallToolResult, rmcp::ErrorData>> {
-        if name != "shell" {
-            // Returning `None` lets an application compose this group with other MCP tool groups.
-            return None;
-        }
-        let progress = progress.map(|(peer, token)| mcp_progress_sink(peer, token));
-        self.dispatch_with_progress(name, arguments, cancellation, progress)
-            .await
-    }
-
-    #[cfg(feature = "mcp")]
-    pub async fn dispatch_with_progress(
-        &self,
-        name: &str,
-        arguments: Value,
-        cancellation: CancellationToken,
-        progress: Option<Arc<dyn ShellProgressSink>>,
-    ) -> Option<Result<CallToolResult, rmcp::ErrorData>> {
-        if name != "shell" {
-            return None;
-        }
-        let input = match serde_json::from_value::<ShellInput>(arguments) {
-            Ok(input) => input,
-            Err(e) => {
-                return Some(Ok(tool_error(format!(
-                    "Invalid arguments for tool shell: {e}"
-                ))));
-            }
-        };
-        let prepared = match self.prepare(input).await {
-            Ok(prepared) => prepared,
-            Err(error) => return Some(Ok(tool_error(error.to_string()))),
-        };
-        if let Err(error) = self.authorize_prepared(&prepared) {
-            return Some(Ok(tool_error(error)));
-        }
-        Some(Ok(
-            match self
-                .execute_prepared(prepared, cancellation, progress)
-                .await
-            {
-                Ok(Some(execution)) => result_content(execution),
-                Ok(None) => tool_error("Shell execution cancelled"),
-                Err(e) => tool_error(e),
-            },
-        ))
     }
 
     /// Validate, inspect, and apply immutable policy without starting a process.
@@ -510,7 +440,7 @@ impl ShellToolGroup {
     /// previews already placed in the structured result. Reducing first means
     /// the same preview budget carries what survived filtering instead of the
     /// raw end of the stream.
-    #[cfg(all(test, feature = "mcp"))]
+    #[cfg(test)]
     fn render(
         &self,
         output: &ShellOutput,
@@ -681,18 +611,6 @@ fn model_text(output: &ShellOutput) -> String {
     }
 }
 
-#[cfg(feature = "mcp")]
-fn result_content(execution: ShellExecution) -> CallToolResult {
-    let structured = serde_json::to_value(&execution.output).expect("shell output serializes");
-    let mut result = CallToolResult::success(vec![ContentBlock::text(execution.model_text)]);
-    result.structured_content = Some(structured);
-    result
-}
-#[cfg(feature = "mcp")]
-fn tool_error(error: impl Into<String>) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(error.into())])
-}
-
 /// The filtered rendering and the stages that changed it, or `None` when
 /// filtering would not make `unfiltered` smaller.
 ///
@@ -795,11 +713,10 @@ impl PreparedShell {
     }
 }
 
-#[cfg(all(test, feature = "mcp"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS, MILLIS_PER_SECOND};
-    use serde_json::json;
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -1028,110 +945,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filtering_leaves_the_structured_capture_unfiltered() {
-        let root = tempfile::tempdir().unwrap();
-        let group = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
-            .await
-            .unwrap();
-        let result = call(
-            &group,
-            json!({"command":"printf 'make[1]: Entering directory\\ngcc -O2 foo.c\\n'"}),
-        )
-        .await;
-        let structured = result.structured_content.unwrap();
-        // `printf` matches no rule, so this also pins that an unmatched command
-        // keeps the unfiltered rendering.
-        assert!(
-            structured["stdout"]
-                .as_str()
-                .unwrap()
-                .contains("Entering directory")
-        );
-    }
-
-    async fn call(group: &ShellToolGroup, args: Value) -> CallToolResult {
-        group
-            .dispatch("shell", args, CancellationToken::new(), None)
-            .await
-            .unwrap()
-            .unwrap()
-    }
-    #[tokio::test]
-    async fn strict_result() {
-        let root = tempfile::tempdir().unwrap();
-        let group = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
-            .await
-            .unwrap();
-        let result = call(&group, json!({"command":"printf hello"})).await;
-        let output = result.structured_content.unwrap();
-        assert_eq!(output["version"], 1);
-        assert_eq!(output["kind"], "shell");
-        assert_eq!(output["finalSequence"], 1);
-        assert_eq!(output["stdoutUtf8Bytes"], 5);
-        assert_eq!(output["stderrUtf8Bytes"], 0);
-        assert_eq!(output["relativeWorkdir"], ".");
-        assert_eq!(output["timeoutMs"], DEFAULT_TIMEOUT_MS);
-        assert_eq!(
-            call(&group, json!({"command":"pwd","workdir":""}))
-                .await
-                .structured_content
-                .unwrap()["relativeWorkdir"],
-            "."
-        );
-        assert_eq!(
-            call(&group, json!({"command":"true","extra":1}))
-                .await
-                .is_error,
-            Some(true)
-        );
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn denied_scope_prevents_every_command_in_the_request() {
-        let root = tempfile::tempdir().unwrap();
-        let policy = ShellPermissionPolicy::from_toml(
-            "version = 1\nallow = ['printf *']\ndeny = ['rm *']\n",
-            false,
-        )
-        .unwrap();
-        let group = ShellToolGroup::with_policy(root.path(), policy)
-            .await
-            .unwrap();
-        let sentinel = root.path().join("must-not-exist");
-        let command = format!(
-            "printf started > '{}' && rm -rf ./anything",
-            sentinel.display()
-        );
-
-        let result = call(&group, json!({"command":command})).await;
-
-        assert_eq!(result.is_error, Some(true));
-        let error = serde_json::to_string(&result).unwrap();
-        assert!(error.contains("Workcell operator"));
-        assert!(error.contains("tool arguments cannot override"));
-        assert!(!sentinel.exists());
-    }
-    #[tokio::test]
-    async fn admission_errors_are_actionable_tool_results() {
-        let root = tempfile::tempdir().unwrap();
-        let restricted = ShellToolGroup::new(root.path()).await.unwrap();
-        let required = call(&restricted, json!({"command":"printf hello"})).await;
-        assert_eq!(required.is_error, Some(true));
-        let required = serde_json::to_string(&required).unwrap();
-        assert!(required.contains("requires an allow rule"));
-        assert!(required.contains("tool arguments cannot approve"));
-
-        let yolo = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
-            .await
-            .unwrap();
-        let too_long = call(&yolo, json!({"command":"x".repeat(MAX_COMMAND_BYTES + 1)})).await;
-        assert_eq!(too_long.is_error, Some(true));
-        let too_long = serde_json::to_string(&too_long).unwrap();
-        assert!(too_long.contains("65537 UTF-8 bytes"));
-        assert!(too_long.contains("maximum is 65536"));
-        assert!(too_long.contains("Split the operation"));
-    }
-    #[tokio::test]
     async fn native_prepare_exposes_scopes_and_does_not_execute() {
         let root = tempfile::tempdir().unwrap();
         let group = ShellToolGroup::new(root.path()).await.unwrap();
@@ -1257,45 +1070,6 @@ mod tests {
                 "{error}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_zero_timeout_is_refused_before_the_command_runs() {
-        let root = tempfile::tempdir().unwrap();
-        let group = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
-            .await
-            .unwrap();
-        let marker = root.path().join("must-not-run");
-        let command = format!("printf ran > '{}'", marker.display());
-
-        let result = call(&group, json!({"command":command,"timeoutSec":0})).await;
-
-        assert_eq!(result.is_error, Some(true));
-        assert!(!marker.exists());
-    }
-
-    /// The key names its unit, so a millisecond count sent as `timeout` is refused rather than
-    /// read as seconds. The count is in range for `timeoutSec`, so only the key can refuse it.
-    #[tokio::test]
-    async fn a_timeout_under_the_millisecond_key_is_refused_before_the_command_runs() {
-        let root = tempfile::tempdir().unwrap();
-        let group = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
-            .await
-            .unwrap();
-        let marker = root.path().join("must-not-run");
-        let command = format!("printf ran > '{}'", marker.display());
-
-        let result = call(
-            &group,
-            json!({"command":command,"timeout":MAX_TIMEOUT_SECS}),
-        )
-        .await;
-
-        assert_eq!(result.is_error, Some(true));
-        let error = serde_json::to_string(&result).unwrap();
-        assert!(error.contains("unknown field `timeout`"), "{error}");
-        assert!(error.contains("timeoutSec"), "{error}");
-        assert!(!marker.exists());
     }
 
     #[tokio::test]
@@ -1475,40 +1249,6 @@ mod tests {
         assert_eq!(relative.workdir(), outside.canonicalize().unwrap());
     }
     #[tokio::test]
-    async fn unconfined_workdir_and_permission_policy_are_independent_choices() {
-        let temporary = tempfile::tempdir().unwrap();
-        let base = temporary.path().join("base");
-        let outside = temporary.path().join("outside");
-        std::fs::create_dir(&base).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-
-        // Relaxing workdir confinement must not silently relax policy.
-        let default = ShellToolGroup::new_unconfined(&base).await.unwrap();
-        assert_eq!(default.policy_summary().default_decision, "deny");
-        assert!(!default.policy_summary().yolo);
-
-        // ...and a host that owns policy must be able to supply it alongside an outside workdir.
-        let hosted = ShellToolGroup::with_policy_unconfined(&base, ShellPermissionPolicy::yolo())
-            .await
-            .unwrap();
-        assert!(hosted.policy_summary().yolo);
-
-        let result = call(
-            &hosted,
-            json!({"command":"printf hosted","workdir":outside.to_string_lossy()}),
-        )
-        .await;
-        let output = result.structured_content.unwrap();
-        assert_eq!(output["stdout"], "hosted");
-
-        let denied = call(
-            &default,
-            json!({"command":"printf denied","workdir":outside.to_string_lossy()}),
-        )
-        .await;
-        assert_eq!(denied.is_error, Some(true));
-    }
-    #[tokio::test]
     async fn trusted_native_execution_uses_host_authorization_instead_of_workcell_policy() {
         let root = tempfile::tempdir().unwrap();
         let group = ShellToolGroup::new(root.path()).await.unwrap();
@@ -1530,24 +1270,6 @@ mod tests {
         assert_eq!(execution.output.stdout, "native");
         assert_eq!(execution.model_text, "stdout tail:\nnative\nstderr tail:\n");
     }
-    #[tokio::test]
-    async fn bounded_tails() {
-        let root = tempfile::tempdir().unwrap();
-        let group = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
-            .await
-            .unwrap();
-        let result = call(
-            &group,
-            json!({"command":"printf START; yes x | head -c 1100000; printf END"}),
-        )
-        .await;
-        let serialized = serde_json::to_vec(&result).unwrap();
-        let output = result.structured_content.unwrap();
-        assert!(output["stdoutCaptureTruncated"].as_bool().unwrap());
-        assert!(output["stdout"].as_str().unwrap().ends_with("END"));
-        assert!(!output["stdout"].as_str().unwrap().contains("START"));
-        assert!(serialized.len() < 64_000);
-    }
     #[cfg(unix)]
     #[tokio::test]
     async fn output_limit_terminates_command_and_reports_cause() {
@@ -1556,27 +1278,18 @@ mod tests {
             .await
             .unwrap();
         let command = format!("yes x | head -c {}", COMBINED_OUTPUT_BYTES + 1_048_576);
-        let output = call(&group, json!({"command":command}))
-            .await
-            .structured_content
-            .unwrap();
+        let output = run_direct(&group, &command, DEFAULT_TIMEOUT_MS).await;
 
-        assert_eq!(output["outputLimitExceeded"], true);
-        assert_eq!(output["timedOut"], false);
-        assert!(output["finalSequence"].as_u64().unwrap() > 0);
+        assert!(output.output_limit_exceeded);
+        assert!(!output.timed_out);
+        assert!(output.final_sequence > 0);
     }
     #[tokio::test]
-    async fn timeout_and_escape() {
+    async fn a_command_past_its_deadline_times_out() {
         let root = tempfile::tempdir().unwrap();
         let group = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
             .await
             .unwrap();
-        assert_eq!(
-            call(&group, json!({"command":"true","workdir":".."}))
-                .await
-                .is_error,
-            Some(true)
-        );
         assert!(run_direct(&group, "sleep 2", 10).await.timed_out);
     }
 

@@ -34,6 +34,56 @@ pub(crate) static MEMORY_NUDGE: LazyLock<Option<QuestionSet>> = LazyLock::new(||
     )
 });
 
+pub(crate) static LEARNING_SALIENCE: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+    embedded(
+        "learning_salience.v1",
+        include_str!("questions/learning_salience.json"),
+    )
+});
+
+/// The choices every note has; [`super::memory_scope::questions`] adds one per
+/// visible collection.
+pub(crate) static MEMORY_SCOPE: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+    embedded(
+        "memory_scope.v1",
+        include_str!("questions/memory_scope.json"),
+    )
+});
+
+pub(crate) static MEMORY_VOLATILITY: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+    embedded(
+        "memory_volatility.v1",
+        include_str!("questions/memory_volatility.json"),
+    )
+});
+
+pub(crate) static MEMORY_STILL_TRUE: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+    embedded(
+        "memory_still_true.v1",
+        include_str!("questions/memory_still_true.json"),
+    )
+});
+
+/// How two notes a dream rereads together relate. Write-time duplicate advice
+/// reranks under the `memory_duplicates` set; this choice is its second
+/// version.
+pub(crate) static MEMORY_DUPLICATES: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+    embedded(
+        "memory_duplicates.v2",
+        include_str!("questions/memory_duplicates.json"),
+    )
+});
+
+pub(crate) static SKILL_CANDIDATE: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+    embedded(
+        "skill_candidate.v1",
+        include_str!("questions/skill_candidate.json"),
+    )
+});
+
+pub(crate) static TODO_NUDGE: LazyLock<Option<QuestionSet>> =
+    LazyLock::new(|| embedded("todo_nudge.v1", include_str!("questions/todo_nudge.json")));
+
 fn embedded(id: &str, json: &str) -> Option<QuestionSet> {
     QuestionSet::new(id, serde_json::from_str(json).ok()?).ok()
 }
@@ -44,16 +94,22 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CONTENT, GOAL, LazyLock, MEMORY_NUDGE, PERMISSION, QUESTION_TOOL_NUDGE, QuestionSet,
-        SHELL_EFFECT, SUBAGENT,
+        CONTENT, GOAL, LEARNING_SALIENCE, LazyLock, MEMORY_DUPLICATES, MEMORY_NUDGE, MEMORY_SCOPE,
+        MEMORY_STILL_TRUE, MEMORY_VOLATILITY, PERMISSION, QUESTION_TOOL_NUDGE, QuestionSet,
+        SHELL_EFFECT, SKILL_CANDIDATE, SUBAGENT, TODO_NUDGE,
     };
     use crate::agent::GOAL_MET_QUESTION;
     use crate::agent::subagent::DIFFICULTY_QUESTION;
     use crate::decisions::content::{ADDRESSED_TO_AGENT, INJECTION};
+    use crate::decisions::learning_salience::QUESTION as SALIENCE;
+    use crate::decisions::memory_dream::{RELATION, STILL_TRUE, VOLATILE};
     use crate::decisions::memory_nudge::QUESTION as CORRECTION;
+    use crate::decisions::memory_scope::QUESTION as SCOPE;
     use crate::decisions::permission::FLAGS;
     use crate::decisions::question_tool_nudge::QUESTION;
     use crate::decisions::shell_effect::{CHANGES_SYSTEM, WRITES};
+    use crate::decisions::skill_candidate::QUESTION as SKILL;
+    use crate::decisions::todo_nudge::QUESTION as TODO_LIST;
 
     const SET_INVALID: &str = "an embedded question set failed to parse";
 
@@ -64,6 +120,13 @@ mod tests {
     #[test_case(&SUBAGENT, &[(DIFFICULTY_QUESTION, QuestionType::Score)]; "subagent")]
     #[test_case(&QUESTION_TOOL_NUDGE, &[(QUESTION, QuestionType::Noul)]; "question_tool_nudge")]
     #[test_case(&MEMORY_NUDGE, &[(CORRECTION, QuestionType::Noul)]; "memory_nudge")]
+    #[test_case(&LEARNING_SALIENCE, &[(SALIENCE, QuestionType::Score)]; "learning_salience")]
+    #[test_case(&MEMORY_SCOPE, &[(SCOPE, QuestionType::Choice)]; "memory_scope")]
+    #[test_case(&MEMORY_VOLATILITY, &[(VOLATILE, QuestionType::Noul)]; "memory_volatility")]
+    #[test_case(&MEMORY_STILL_TRUE, &[(STILL_TRUE, QuestionType::Choice)]; "memory_still_true")]
+    #[test_case(&MEMORY_DUPLICATES, &[(RELATION, QuestionType::Choice)]; "memory_duplicates")]
+    #[test_case(&SKILL_CANDIDATE, &[(SKILL, QuestionType::Noul)]; "skill_candidate")]
+    #[test_case(&TODO_NUDGE, &[(TODO_LIST, QuestionType::Noul)]; "todo_nudge")]
     fn every_embedded_question_set_is_valid(
         set: &LazyLock<Option<QuestionSet>>,
         required: &[(&str, QuestionType)],

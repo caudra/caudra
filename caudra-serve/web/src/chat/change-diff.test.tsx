@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { changeDiffSchema, type ChangeView, type EditRequest } from "@/acp/changes"
 import TurnFiles from "#web/changes/turn-files"
+import { SIDE_BY_SIDE } from "#web/chat/change-diff"
 import { LiveOutput } from "#web/chat/tools/bodies/kit"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { ServicesContext } from "@/chat/transcript"
@@ -92,6 +93,20 @@ test("a patch card names its file once and numbers no line after the final line 
   expect(container.querySelector('[data-testid="change-diff"]')).not.toBeNull()
   expect(container.textContent?.split(PATH)).toHaveLength(2)
   expect(gutter(container)).toEqual(["1", "2"])
+})
+
+test("a diff opens unified, and its side by side toggle splits it", async () => {
+  const container = await mount(patchCard(`${PATCH} split\n`), async () => PATCH_VIEW)
+  const toggle = container.querySelector<HTMLButtonElement>(`button[aria-label="${SIDE_BY_SIDE}"]`)!
+  const layout = () => container.querySelector("[data-layout]")?.getAttribute("data-layout")
+
+  expect(toggle.getAttribute("aria-pressed")).toBe("false")
+  expect(layout()).toBe("unified")
+  await act(async () => toggle.click())
+  await settle()
+
+  expect(toggle.getAttribute("aria-pressed")).toBe("true")
+  expect(layout()).toBe("split")
 })
 
 test.each<[string, ReactNode, ChangeView | null, number]>([

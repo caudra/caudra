@@ -12,6 +12,29 @@ export function renderService(xterm: XTerm): RenderService {
   return (xterm as unknown as { _core: { _renderService: RenderService } })._core._renderService
 }
 
+/** A mouse event as xterm's private mouse service reports it: the cell counted from zero, the
+ * pixel within the screen, and xterm's `CoreMouseButton` and `CoreMouseAction` numbers. */
+interface CoreMouseEvent {
+  col: number
+  row: number
+  x: number
+  y: number
+  button: number
+  action: number
+  ctrl: boolean
+  alt: boolean
+  shift: boolean
+}
+
+/** The part of xterm's mouse support it keeps private, which encodes reports for every protocol. */
+interface CoreMouseService {
+  triggerMouseEvent: (event: CoreMouseEvent) => boolean
+}
+
+export function coreMouseService(xterm: XTerm): CoreMouseService {
+  return (xterm as unknown as { _core: { coreMouseService: CoreMouseService } })._core.coreMouseService
+}
+
 /** The size the server keeps in step with: the cells, and the CSS pixels
  * xterm's image support sizes pictures with. */
 export function measuredSize(xterm: XTerm): TerminalSize {

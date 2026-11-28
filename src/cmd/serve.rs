@@ -1,7 +1,9 @@
 use std::any::Any;
+use std::env;
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -22,10 +24,11 @@ use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
     Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
     Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, PairingId,
-    PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, Running, SIGNED_IN_LINE,
-    STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed, VERSION, erase,
-    find_interface, grant_node, invite_node, no_interface_line, no_pair_line, node_lines,
-    pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run, settled_pairing,
+    PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, RestartQuestion, Restarts,
+    Running, SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
+    VERSION, erase, find_interface, grant_node, invite_node, no_interface_line, no_pair_line,
+    node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run,
+    settled_pairing,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -35,10 +38,11 @@ use color_eyre::eyre::Context;
 use futures_lite::future::Boxed;
 use smol::{Timer, future};
 
-use super::HeldToExit;
 use super::acp::{self, HostForks, Served, ServedGuards};
 #[cfg(unix)]
 use super::held_terminals::{self, Stop};
+use super::restart::{Restart, binary_runs, invoked_binary};
+use super::{Finish, HeldToExit, prompt};
 use crate::cli::{Cli, NodesAction};
 use crate::docs;
 use crate::setup;
@@ -59,7 +63,13 @@ const QUIT: &str = "q";
 const PAIR_QUIT_PROMPT: &str = "Waiting for the other device to sign in. Press Enter to quit: ";
 const PAIR_CANCELLED: &str =
     "Signing out every device spent this link. Run caudra serve pair again for a fresh one.";
-const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, reach it through SSH forwarding (ssh -L) or a TLS proxy such as tailscale serve instead. Once another device has used a link below, sign in the next one with: caudra serve pair";
+const RESTART_QUESTION: &str = "Restart the server once it stops? [Y/n] ";
+const RESTARTING_LINE: &str = "Caudra server stopped, restarting";
+const NOT_RUNNING: &str = "No Caudra server runs. Start one with caudra serve.";
+/// How long `caudra serve restart` waits for the restarted server. A stop
+/// that finishes a worktree change may take longer.
+const RESTART_BUDGET: Duration = Duration::from_secs(60);
+const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, keep the server on loopback and reach it another way. The experimental caudra connect gives it an HTTPS address that works from anywhere. SSH forwarding with ssh -L, or a TLS proxy such as tailscale serve, also works. Once another device has used a link below, sign in the next one with: caudra serve pair";
 
 /// The server's one ACP host, which every browser socket connects to until
 /// the stop takes it. `stopping` is set before the stop takes it, so a
@@ -409,6 +419,7 @@ pub(super) fn told_to(status: &StatusFeed) -> ActivitySink {
             ActivityChange::Doing(activity) => {
                 let doing = StatusActivity {
                     todos: activity.todos,
+                    mode: activity.mode,
                     ..StatusActivity::new(activity.state, activity.subagents, activity.shells)
                 };
                 (activity.session, Some(doing))
@@ -434,15 +445,16 @@ pub fn run(
     no_startup_link: bool,
     cli: &Cli,
     held: &mut HeldToExit,
-) -> Result<ExitCode> {
+) -> Result<Finish> {
     let started = Instant::now();
+    let relaunch = Relaunch::of_this_process();
     let storage = StateDir::resolve().context("resolve data directory")?;
     let instance = match Instance::claim(&storage, CLAIM_BUDGET)? {
         Claim::Won(instance) => instance,
         Claim::Running(running) if replace => {
             Instance::replace(&storage, &running.record, STOP_BUDGET)?
         }
-        Claim::Running(running) => return Ok(report_running(&running)),
+        Claim::Running(running) => return Ok(report_running(&running).into()),
     };
     let hold = hold_instance(&storage).context("register this Caudra as running")?;
     let Served {
@@ -462,6 +474,7 @@ pub fn run(
         forks,
         peer_host,
         messaging,
+        memory_sync,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
@@ -496,6 +509,8 @@ pub fn run(
                 config: messaging,
             }),
         push,
+        memory: memory_sync,
+        restarts: relaunch.as_ref().map(Relaunch::restarts),
     };
     let server = instance.serve(
         SocketAddr::new(bind, port),
@@ -513,16 +528,90 @@ pub fn run(
     } else {
         server.ready_screen(io::stdout().is_terminal()).map(Some)
     };
-    #[cfg(unix)]
     let cause = server.stop_cause();
     let served = served(server, ready, ephemeral_root, (logging, hold), held);
     #[cfg(unix)]
     if let Some(holders) = terminal_holders {
-        held_terminals::settle(holders.dir(), Stop::Signal(cause.signal()));
+        let stop = if cause.restarts() {
+            Stop::Restart
+        } else {
+            Stop::Signal(cause.signal())
+        };
+        held_terminals::settle(holders.dir(), stop);
+    }
+    if let Some(relaunch) = relaunch.filter(|_| cause.restarts()) {
+        if let Err(error) = &served {
+            tracing::warn!(%error, "the server stopped uncleanly; restarting it all the same");
+            eprintln!("{error}");
+        }
+        print_line(RESTARTING_LINE);
+        return Ok(Finish::Restart(relaunch.into_restart()));
     }
     served?;
     print_line(STOPPED_LINE);
-    Ok(ExitCode::SUCCESS)
+    Ok(ExitCode::SUCCESS.into())
+}
+
+/// How this `caudra serve` started, to start it again for a restart in
+/// place: the program as it was invoked, so a binary rebuilt or updated at
+/// that path, or found first on `PATH`, runs, and its arguments.
+struct Relaunch {
+    binary: PathBuf,
+    args: Vec<OsString>,
+}
+
+impl Relaunch {
+    fn of_this_process() -> Option<Self> {
+        Some(Self {
+            binary: invoked_binary()?,
+            args: env::args_os().skip(1).collect(),
+        })
+    }
+
+    /// Checks the binary before each restart, and on a terminal, has Ctrl+C
+    /// ask whether to restart.
+    fn restarts(&self) -> Restarts {
+        let binary = self.binary.clone();
+        let ask: RestartQuestion = Arc::new(|| {
+            Box::pin(async {
+                prompt::ask(RESTART_QUESTION)
+                    .await
+                    .is_some_and(|answer| !prompt::says_no(&answer))
+            })
+        });
+        Restarts {
+            check: Arc::new(move || binary_runs(&binary)),
+            ask: prompt::interactive().then_some(ask),
+        }
+    }
+
+    fn into_restart(self) -> Restart {
+        Restart::serving(&self.binary, &self.args)
+    }
+}
+
+/// Restarts the running server in place and waits for it to answer again.
+pub fn restart() -> Result<ExitCode> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    let Some(running) = Instance::probe(&storage, CLAIM_BUDGET)? else {
+        eprintln!("{NOT_RUNNING}");
+        return Ok(ExitCode::FAILURE);
+    };
+    match Instance::restart(&storage, &running, RESTART_BUDGET) {
+        Ok(restarted) => {
+            println!(
+                "Caudra server restarted: {} on Caudra {}",
+                pid_line(restarted.pid),
+                restarted.version
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(ServeError::Refused { said, .. }) if !said.is_empty() => {
+            eprintln!("{said}");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Shows `ready`, the ready line and its links, or the ready line alone

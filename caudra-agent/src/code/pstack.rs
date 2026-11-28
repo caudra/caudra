@@ -469,6 +469,7 @@ mod tests {
     use super::process::COMMAND_CANCELLED;
     use super::*;
     use crate::AgentMode;
+    use crate::agent::budget::CallAllowance;
     use crate::permissions::{PermissionManager, PermissionMode};
     use crate::tools::native::tests::tempdir;
     use crate::tools::test_support::stub_ctx_with_permissions;
@@ -483,6 +484,7 @@ mod tests {
         "code::pstack::tests::a_project_env_file_cannot_set_what_scripts_read";
     const PROJECT_ENV: &str = ".caudra/.env";
     const VALID_PLAN_HEAD: &str = "# Plan";
+    const OUTSIDE_REFUSAL: &str = "held to the read roots";
     const FROM_SPEC: &str = "from-spec";
     const FROM_CHART: &str = "from-chart";
     const COMPARE: &str = "compare";
@@ -738,6 +740,11 @@ mod tests {
     /// A gateway for a session whose project is the returned directory, planning into its
     /// `PLAN` when `planning`.
     fn gateway(planning: bool) -> (TempDir, Gateway) {
+        held_gateway(planning, CallAllowance::default())
+    }
+
+    /// [`gateway`], its calls held to `allowance`.
+    fn held_gateway(planning: bool, allowance: CallAllowance) -> (TempDir, Gateway) {
         let dir = tempdir();
         let permissions = Arc::new(PermissionManager::new_nonpersistent(
             PermissionsConfig::default(),
@@ -750,6 +757,7 @@ mod tests {
             false => AgentMode::Build,
         };
         let mut ctx = stub_ctx_with_permissions(&mode, permissions);
+        ctx.call_allowance = allowance;
         ctx.task_environment = ctx
             .task_environment
             .set(native::plan::CWD, dir.path().to_str().unwrap());
@@ -800,6 +808,24 @@ mod tests {
             reply,
             json!({ CODE_FIELD: expected.code, STDOUT_FIELD: expected.stdout, STDERR_FIELD: expected.stderr })
         );
+    }
+
+    #[test]
+    fn a_run_held_to_its_read_roots_checks_no_plan_outside_them() {
+        let outside = tempdir();
+        let plan = outside.path().join(PLAN);
+        fs::write(&plan, VALID_PLAN_HEAD).unwrap();
+        let allowance =
+            CallAllowance::new(OUTSIDE_REFUSAL, &[], OUTSIDE_REFUSAL, Some(OUTSIDE_REFUSAL));
+        let (dir, gateway) = held_gateway(false, allowance);
+        fs::write(dir.path().join(PLAN), VALID_PLAN_HEAD).unwrap();
+
+        let error = invoke(&gateway, "check_plan", &[plan.to_str().unwrap()]).unwrap_err();
+        let inside = invoke(&gateway, "check_plan", &[PLAN]);
+
+        assert_eq!(error.kind, ScriptErrorKind::Permission);
+        assert_eq!(error.message, OUTSIDE_REFUSAL);
+        assert!(inside.is_ok(), "{inside:?}");
     }
 
     #[test]

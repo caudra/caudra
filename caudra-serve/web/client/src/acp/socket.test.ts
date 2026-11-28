@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test"
 
 import { connectAcp } from "@/acp/connection"
-import { openAcpSocket } from "@/acp/socket"
+import { GOING_AWAY_CLOSE, openAcpSocket } from "@/acp/socket"
 import type { AnyMessage } from "@agentclientprotocol/sdk"
 
 const NORMAL_CLOSE = 1000
+const STILL_OPEN = "still open"
 const URL = "ws://127.0.0.1/api/acp?node=self"
 
 class FakeSocket extends EventTarget {
@@ -38,13 +39,28 @@ test("a socket the page closes itself ends its stream without an error", async (
     const through = connectAcp(socket, new Proxy({}, { get: () => () => undefined }) as never)
 
     through.close()
-    expect(await socket.closed).toBe(NORMAL_CLOSE)
+    expect(await socket.closed).toBe(GOING_AWAY_CLOSE)
     await new Promise((resolve) => setTimeout(resolve, 0))
 
     expect(unhandled).toEqual([])
   } finally {
     process.off("unhandledRejection", record)
   }
+})
+
+test("a socket the page closes counts as closed at once, though its transport never says it closed", async () => {
+  class SilentSocket extends FakeSocket {
+    override close() {}
+  }
+  globalThis.WebSocket = SilentSocket as unknown as typeof WebSocket
+  const socket = await openAcpSocket(URL, "ticket")
+  const reader = socket.stream.readable.getReader()
+
+  socket.close()
+  const code = await Promise.race([socket.closed, new Promise((resolve) => setTimeout(() => resolve(STILL_OPEN), 0))])
+
+  expect(code).toBe(GOING_AWAY_CLOSE)
+  expect(await reader.read()).toEqual({ done: true, value: undefined })
 })
 
 test("compose passes its fields and AbortSignal cancels the same JSON-RPC request", async () => {

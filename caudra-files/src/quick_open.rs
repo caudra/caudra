@@ -68,6 +68,7 @@ pub fn walk(root: &Path, show_hidden: bool) -> Vec<String> {
 
 pub fn walk_confined(root: &Root, include_ignored: bool) -> Vec<String> {
     walker(root.path(), include_ignored, !include_ignored)
+        .hidden(false)
         .require_git(false)
         .build()
         .filter_map(Result::ok)
@@ -84,7 +85,7 @@ pub fn walk_confined(root: &Root, include_ignored: bool) -> Vec<String> {
                 .ok()?
                 .to_str()?
                 .replace('\\', "/");
-            let path = root.resolve(&relative, true).ok()?;
+            let path = root.resolve(&relative).ok()?;
             path.is_file().then_some(relative)
         })
         .take(MAX_FILES)

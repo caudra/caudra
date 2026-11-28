@@ -49,8 +49,8 @@ use super::encryption::{AUTH_BYTES, PUBLIC_KEY_BYTES};
 use super::follows::{FollowKey, MAX_FOLLOWS, Timing};
 use super::live::{LIVE_KIND, LIVE_TTL, topic};
 use super::triggers::{
-    APP_URL_PREFIX, ASK_BURST, FINISHED_BODY, KEEP_FOR, PERMISSION_BODY, ROUTINE_BURST,
-    SESSION_SEGMENT, UNTITLED,
+    APP_URL_PREFIX, ASK_BURST, FINISH_GRACE, FINISHED_BODY, KEEP_FOR, PERMISSION_BODY,
+    ROUTINE_BURST, SESSION_SEGMENT, UNTITLED,
 };
 use super::vapid::KEY_DIRECTORY;
 use super::{
@@ -489,6 +489,29 @@ fn push_turn_finished_reaches_a_device_however_fast_the_turn_ran() {
 
     let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
     assert_eq!(subscriber.read(&pushed)[BODY_FIELD], FINISHED_BODY);
+}
+
+/// The session rests a moment as its last background job ends, before the
+/// run that delivers the job's result starts, which ends no turn.
+#[test]
+fn push_turn_finished_waits_for_the_run_its_last_background_job_starts() {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let session = SessionId::generate();
+    working(&status, session, PaneState::Idle);
+    let server = TestServer::start_with_access_and_status(service.access(), status.clone());
+    let token = server.device_token();
+    let subscriber = Subscriber::new();
+    subscribe(&server, &token, &subscriber.registration(&service.endpoint));
+
+    doing(&status, session, PaneState::Working, 1, 0);
+    working(&status, session, PaneState::Idle);
+    working(&status, session, PaneState::Working);
+    working(&status, session, PaneState::Idle);
+
+    let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    assert_eq!(subscriber.read(&pushed)[BODY_FIELD], FINISHED_BODY);
+    assert!(service.received.recv_timeout(FINISH_GRACE * 2).is_err());
 }
 
 /// An app paired twice with one server registers the same endpoint for both

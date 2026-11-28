@@ -21,7 +21,7 @@ use url::{Url, form_urlencoded};
 
 #[cfg(test)]
 use super::registry::node_id;
-use super::{LinkHub, NodeKind};
+use super::{LinkHub, NodeKind, memory_api};
 use crate::Peer;
 use crate::access::Scope;
 use crate::auth::Principal;
@@ -152,6 +152,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(NODES_PATH, get(list))
         .route(INVITATIONS_PATH, post(invite))
         .route(NODE_PATH, patch(change).delete(revoke))
+        .merge(memory_api::routes())
 }
 
 fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {

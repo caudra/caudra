@@ -3,9 +3,9 @@
 //!
 //! The model's answers come from a cassette per process under `cassettes/<test>/`. With
 //! `CAUDRA_IT_RECORD=<provider/model>` the test asks that model instead, and once it passes, its
-//! answers replace the cassettes. A login is copied from this machine's debug build, only while it
-//! has long enough left that the copy never refreshes it: a refreshed copy would sign the
-//! original out.
+//! answers replace the cassettes. A login is copied from the directory `CAUDRA_IT_LOGINS` names,
+//! since a test never resolves this machine's own state directory, and only while it has long
+//! enough left that the copy never refreshes it: a refreshed copy would sign the original out.
 
 use std::cell::Cell;
 use std::env;
@@ -17,13 +17,13 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use caudra_storage::paths;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
 const CASSETTES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mcp_sessions/cassettes");
 const RECORD_ENV: &str = "CAUDRA_IT_RECORD";
+const LOGINS_ENV: &str = "CAUDRA_IT_LOGINS";
 const PROVIDER_RECORD_ENV: &str = "CAUDRA_PROVIDER_RECORD";
 const PROVIDER_REPLAY_ENV: &str = "CAUDRA_PROVIDER_REPLAY";
 const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
@@ -317,17 +317,17 @@ fn private_dir(path: &Path) {
         .expect("private directory");
 }
 
-/// Copies this machine's login for `model`'s provider into `state`. Without one, an API key in
-/// the environment logs in instead.
+/// Copies the login for `model`'s provider from the directory [`LOGINS_ENV`] names into `state`.
+/// Without one, an API key in the environment logs in instead.
 fn copy_login(model: &str, state: &Path) {
+    let Some(logins) = env::var_os(LOGINS_ENV) else {
+        return;
+    };
     let provider = model
         .split_once('/')
         .map_or(model, |(provider, _)| provider);
     let login = format!("{provider}.json");
-    let source = paths::state_dir_path()
-        .expect("state directory")
-        .join(AUTH_DIR)
-        .join(&login);
+    let source = Path::new(&logins).join(&login);
     let Ok(text) = fs::read_to_string(&source) else {
         return;
     };

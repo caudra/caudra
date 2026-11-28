@@ -299,7 +299,7 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
           if (delegations[key] !== subagentId) delegations = { ...delegations, [key]: subagentId }
         }
         if (state !== undefined && state !== "working") {
-          change(subagentId, applyEnd)
+          change(subagentId, (conversation) => applyEnd(conversation, now))
           dropPrefill(subagentId)
         }
         break

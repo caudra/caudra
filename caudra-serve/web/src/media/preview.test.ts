@@ -44,10 +44,10 @@ test("saved and read previewable files attach chat media without executing HTML 
   expect(fileMedia("page.html", { contentType: "text/html" })).toBeNull()
 })
 
-test("explicit worktree sources remain relative and preserve ignored-file access", () => {
+test("explicit worktree sources remain relative", () => {
   expect(
-    sourceUrl({ type: "file", path: "ignored.csv", worktreeId: "tree", includeIgnored: true })
-  ).toBe("/api/n/self/worktrees/tree/read?path=ignored.csv&include_ignored=true")
+    sourceUrl({ type: "file", path: "data.csv", worktreeId: "tree" })
+  ).toBe("/api/n/self/worktrees/tree/read?path=data.csv")
   expect(() => sourceUrl({ type: "file", path: "/outside.csv", worktreeId: "tree" })).toThrow()
 })
 

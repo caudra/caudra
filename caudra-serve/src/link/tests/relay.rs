@@ -55,6 +55,38 @@ const DOWN_SEED: u8 = 7;
 
 type Held = (OpenHeader, Channel);
 
+/// A new node paired with a hub, and the two ends of its first session.
+pub(super) struct Paired {
+    pub(super) state: TempDir,
+    pub(super) identity: NodeIdentity,
+    pub(super) node_session: Session,
+    pub(super) hub_session: Session,
+}
+
+impl Paired {
+    pub(super) async fn with(hub: &Arc<LinkHub>) -> Self {
+        let state = private_dir();
+        let root = state.path().canonicalize().unwrap();
+        let identity = NodeIdentity::load_or_create(&root).unwrap();
+        let pins = HubTrust::open(&root).unwrap();
+        let address = Url::parse(&format!("{WEBSOCKET_SCHEME}{HUB_ADDRESS}{LINK_PATH}")).unwrap();
+        let invited = hub.invite(&[address]).await.unwrap();
+        let invitation = Invitation::parse(&invited.urls[0]).unwrap();
+        let (node_frames, hub_frames) = memory_pair();
+        let (node_session, hub_session) = futures_util::try_join!(
+            Session::pair(node_frames, &identity, &invitation, &pins, now_ms()),
+            hub.accept(hub_frames),
+        )
+        .unwrap();
+        Self {
+            state,
+            identity,
+            node_session,
+            hub_session,
+        }
+    }
+}
+
 /// A process linked to the hub over memory, which accepts every channel the
 /// hub opens to it, as a node that checks nothing would, and hands it to
 /// the test.
@@ -75,19 +107,21 @@ impl Process {
 
     /// [`Self::link`] for a process whose hello tells `policy`.
     pub(super) async fn link_under(hub: &Arc<LinkHub>, policy: Policy) -> Self {
-        let state = private_dir();
-        let root = state.path().canonicalize().unwrap();
-        let identity = NodeIdentity::load_or_create(&root).unwrap();
-        let pins = HubTrust::open(&root).unwrap();
-        let address = Url::parse(&format!("{WEBSOCKET_SCHEME}{HUB_ADDRESS}{LINK_PATH}")).unwrap();
-        let invited = hub.invite(&[address]).await.unwrap();
-        let invitation = Invitation::parse(&invited.urls[0]).unwrap();
-        let (node_frames, hub_frames) = memory_pair();
-        let (node_session, hub_session) = futures_util::try_join!(
-            Session::pair(node_frames, &identity, &invitation, &pins, now_ms()),
-            hub.accept(hub_frames),
-        )
-        .unwrap();
+        Self::paired(hub, policy, None).await
+    }
+
+    /// [`Self::link`] for a process too old to offer `feature`.
+    pub(super) async fn link_older(hub: &Arc<LinkHub>, feature: &str) -> Self {
+        Self::paired(hub, Policy::default(), Some(feature)).await
+    }
+
+    async fn paired(hub: &Arc<LinkHub>, policy: Policy, lacking: Option<&str>) -> Self {
+        let Paired {
+            state,
+            identity,
+            node_session,
+            hub_session,
+        } = Paired::with(hub).await;
         Self::started(
             hub,
             &identity,
@@ -95,6 +129,7 @@ impl Process {
             hub_session,
             Some(state),
             policy,
+            lacking,
         )
         .await
     }
@@ -113,7 +148,16 @@ impl Process {
             hub.accept(hub_frames),
         )
         .unwrap();
-        Self::started(hub, &identity, node_session, hub_session, None, policy).await
+        Self::started(
+            hub,
+            &identity,
+            node_session,
+            hub_session,
+            None,
+            policy,
+            None,
+        )
+        .await
     }
 
     /// Links a process that shares the hub's state `state`, and so its key, as a TUI on
@@ -131,7 +175,16 @@ impl Process {
             hub.accept_local(verified_local(hub_frames)),
         )
         .unwrap();
-        Self::started(hub, &identity, node_session, hub_session, None, policy).await
+        Self::started(
+            hub,
+            &identity,
+            node_session,
+            hub_session,
+            None,
+            policy,
+            None,
+        )
+        .await
     }
 
     async fn started(
@@ -141,15 +194,20 @@ impl Process {
         hub_session: Session,
         state: Option<TempDir>,
         policy: Policy,
+        lacking: Option<&str>,
     ) -> Self {
         tokio::spawn(Arc::clone(hub).serve(hub_session, loopback(), None));
         let instance = random_id().unwrap();
+        let mut hello = Hello {
+            policy,
+            ..hello(identity.public(), instance.clone(), ProcessKind::Headless)
+        };
+        if let Some(feature) = lacking {
+            hello.features.remove(feature);
+        }
         let options = LinkOptions {
             addresses: Vec::new(),
-            hello: Hello {
-                policy,
-                ..hello(identity.public(), instance.clone(), ProcessKind::Headless)
-            },
+            hello,
             link_epoch: Counter(FIRST_EPOCH),
             authorize: Arc::new(|_| Ok(())),
         };

@@ -21,13 +21,18 @@ import type { ChatEvent } from "@/chat/types"
 import { formatTime } from "@/devices/text"
 import type { FileSource, SheetMedia } from "@/media/model"
 import type { SheetCell, SheetOutput } from "@/media/schema"
-import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, type LiveSheet } from "@/media/sheet"
+import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER, type LiveSheet } from "@/media/sheet"
 import { DATA_NOTE } from "@/sheet/ask"
+import { BROWSER_FORMULA_DEPTH } from "@/sheet/depth"
 import type { RevertBlock } from "@/sheet/revert"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { EVERY_SESSION, type Flush, type GateScope } from "@/store/send-gate"
+import { EVERY_SESSION, createSendGate, type Flush, type GateScope } from "@/store/send-gate"
 import { WorkbenchError } from "@/workbench/client"
+import { sharedEngine } from "./sheet-faults"
 import type { NotesHost } from "./sheet-notes"
+import { settingRefused } from "./sheet-gate"
+import { ENGINE_NOTE_KEY, ENGINE_STOPS_KEY, NOTE_ANSWER_MS } from "./sheet-stops"
+import * as stops from "./sheet-stops"
 import { EDIT_POLL_MS, keptEdits, SAVE_DELAY_MS } from "./sheet-saver"
 import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
 import {
@@ -38,15 +43,21 @@ import {
   CHANGES,
   DISCARD,
   DISCARD_TITLE,
+  DISMISS,
+  FORMULA_REFUSED,
   KEPT_CHANGED,
   KEPT_COPY_DESCRIPTION,
   KEPT_HINT,
   LOADING_WORKBOOK,
   NOT_ATTACHED,
+  NOT_OPENED,
   NOT_SAVED,
   NOTES_STALE,
   ON_A_PHONE,
   OPEN,
+  OPEN_ANYWAY,
+  READ_ONLY,
+  READ_ONLY_COPY,
   RELOAD,
   RELOAD_TITLE,
   RETRY,
@@ -57,11 +68,17 @@ import {
   REVERT_TITLE,
   SAVE_AS_COPY,
   SAVE_COPY,
+  SAVE_REFUSED,
   SAVED,
   SELECT,
   SHOWN_WITHOUT,
   STOP,
+  STOPPED,
+  STOPPED_LOST,
+  STOPPED_PAGE,
+  STOPPED_RELOAD,
   STORED_VERSION,
+  UNNOTED,
   UNSAVED,
   WOULD_LOSE,
   cellsName,
@@ -73,12 +90,20 @@ const DROPPED = "charts, pivot tables"
 const SERVER_ERROR = "The workbook did not convert."
 const STALE = "The file changed since it was read; reload it before saving"
 const EXISTS = "A file is already there."
+/** Why the server refuses to save the workbook while it holds a formula too long to save. */
+const SAVE_REFUSAL = "the formula in Q1!A1 is 9359 characters as a save writes it, longer than 8192, Excel's limit for one formula"
+const PAYLOAD_TOO_LARGE = 413
+const DECIMAL_COMMA_LOCALE = "de"
+const DEEP_FORMULA = `=${Array.from({ length: BROWSER_FORMULA_DEPTH + 1 }, (_, index) => `A${index + 1}`).join("+")}`
+const READ_ONLY_NOTICE = "These formulas nest or recurse too deeply for the browser's spreadsheet engine: Q1!A1."
 const SETTLE_ROUNDS = 50
 const SESSION = "s"
 const PROMPT = "p"
 const CALL = "code"
 const ROOT = "/project"
 const BOOK = "budget.xlsx"
+/** Why a prompt that waited for edits to the workbook is refused once another program changed it. */
+const CHANGED_REASON = `${BOOK} changed on disk since it was opened`
 const FIRST_COPY = "budget (copy).xlsx"
 const SECOND_COPY = "budget (copy 2).xlsx"
 const WORKTREE = "w1"
@@ -105,6 +130,8 @@ const NOTES_PATH = sidecarPath(BOOK)
 const NOTE_TEXT = "Check the rent against the lease"
 const NOTE_CREATED = "2026-11-24T10:00:00.000Z"
 const MISSING = 404
+const STORAGE_FULL = "full"
+const QUOTA_EXCEEDED = "QuotaExceededError"
 const RAISED_RENT = cellChange("B2", "content", "1300", 1300, { input: "1200", shown: "1,200" })
 const FOOD = cellChange("A3", "content", "Food", "Food")
 const TOTAL = cellChange("B4", "value", "=SUM(B2:B3)", 1600, { input: "=SUM(B2:B3)", shown: "1,500" })
@@ -147,6 +174,8 @@ afterEach(async () => {
   shownEngine.models.length = 0
   shownEngine.freed = 0
   shownEngine.escapes = 0
+  localStorage.removeItem(ENGINE_STOPS_KEY)
+  for (const [key] of engineNotes()) localStorage.removeItem(key)
   setTheme("system")
 })
 
@@ -159,8 +188,10 @@ function inApp(node: ReactNode) {
   )
 }
 
-function workbook(dropped = ""): Response {
-  return new Response(new Uint8Array(LOADED), { headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_DROPPED_HEADER]: dropped } })
+function workbook(dropped = "", saveRefused = ""): Response {
+  return new Response(new Uint8Array(LOADED), {
+    headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_DROPPED_HEADER]: dropped, [SHEET_SAVE_REFUSED_HEADER]: encodeURIComponent(saveRefused) },
+  })
 }
 
 /** Answers each request with the next of `replies`, the first once `release` runs. */
@@ -178,9 +209,10 @@ function serve(...replies: Response[]) {
 type Saved = { path: string; base: string | null; bytes: number[] }
 
 /** The worktree's files, served as the workbook routes serve them: a save over a version the file
- * no longer holds is refused, and one without a version makes a new file. A write of bytes as they
- * are goes over the version it names, and the media store serves the stored versions a test puts
- * in it. A file whose bytes a test hashed takes that hash. */
+ * no longer holds is refused, and one without a version makes a new file. While `saveRefused`
+ * says why, a read carries it and a save is refused for it. A write of bytes as they are goes over
+ * the version it names, and the media store serves the stored versions a test puts in it. A file
+ * whose bytes a test hashed takes that hash. */
 class Disk {
   readonly files = new Map<string, { bytes: number[]; hash: string }>([[BOOK, { bytes: LOADED, hash: "h1" }]])
   readonly reads: string[] = []
@@ -190,7 +222,11 @@ class Disk {
   readonly fetched: string[] = []
   readonly hashes = new Map<string, string>()
   dropped = ""
+  saveRefused = ""
+  readOnly = ""
   private versions = 1
+  private held: Promise<void> | null = null
+  private readsHeld: Promise<void> | null = null
 
   constructor() {
     const fetch = spyOn(globalThis, "fetch").mockImplementation(((input: string, init?: RequestInit) => this.serve(input, init)) as unknown as typeof globalThis.fetch)
@@ -204,6 +240,22 @@ class Disk {
     return hash
   }
 
+  /** Holds each save from here on until the function this answers runs, then takes or refuses it
+   * for what the file holds by then. */
+  holdSaves(): () => void {
+    let answer = () => {}
+    this.held = new Promise((resolve) => (answer = resolve))
+    return answer
+  }
+
+  /** Holds each read from here on until the function this answers runs, then serves what the file
+   * holds by then. */
+  holdReads(): () => void {
+    let answer = () => {}
+    this.readsHeld = new Promise((resolve) => (answer = resolve))
+    return answer
+  }
+
   hash(path = BOOK): string {
     return this.files.get(path)!.hash
   }
@@ -213,7 +265,7 @@ class Disk {
     const path = url.searchParams.get("path") ?? ""
     const base = url.searchParams.get(EXPECTED_HASH_FIELD)
     if (url.pathname.endsWith("/tree"))
-      return Response.json({ entries: [...this.files.keys()].map((name) => ({ path: name, kind: "file", symlink: false, bytes: 1 })), truncated: false })
+      return Response.json({ entries: [...this.files.keys()].map((name) => ({ path: name, kind: "file", symlink: false, bytes: 1, ignored: false })), truncated: false })
     if (url.pathname.includes(MEDIA_ROUTE)) {
       this.fetched.push(`${url.pathname}${url.search}`)
       const stored = this.stored.get(url.pathname.slice(url.pathname.lastIndexOf("/") + 1))
@@ -225,17 +277,28 @@ class Disk {
       return this.files.get(path)?.hash === base ? Response.json({ hash: this.write(path, bytes) }) : new Response(STALE, { status: 412 })
     }
     if (!url.pathname.endsWith("/sheet")) return new Promise(() => undefined)
-    const file = this.files.get(path)
     if (init.method !== "PUT") {
       this.reads.push(`${url.pathname}${url.search}`)
+      if (this.readsHeld) await this.readsHeld
+      const file = this.files.get(path)
       return file
-        ? new Response(new Uint8Array(file.bytes), { headers: { [SHEET_HASH_HEADER]: file.hash, [SHEET_DROPPED_HEADER]: this.dropped } })
+        ? new Response(new Uint8Array(file.bytes), {
+            headers: {
+              [SHEET_HASH_HEADER]: file.hash,
+              [SHEET_DROPPED_HEADER]: this.dropped,
+              [SHEET_SAVE_REFUSED_HEADER]: encodeURIComponent(this.saveRefused),
+              [SHEET_READ_ONLY_HEADER]: encodeURIComponent(this.readOnly),
+            },
+          })
         : new Response(SERVER_ERROR, { status: 404 })
     }
     const bytes = [...new Uint8Array(await new Response(init.body).arrayBuffer())]
     this.saves.push({ path, base, bytes })
-    if (base === null) return file ? new Response(EXISTS, { status: 409 }) : Response.json({ hash: this.write(path, bytes) }, { status: 201 })
-    if (file?.hash !== base) return new Response(STALE, { status: 412 })
+    if (this.held) await this.held
+    const saved = this.files.get(path)
+    if (base === null) return saved ? new Response(EXISTS, { status: 409 }) : Response.json({ hash: this.write(path, bytes) }, { status: 201 })
+    if (saved?.hash !== base) return new Response(STALE, { status: 412 })
+    if (this.saveRefused) return new Response(this.saveRefused, { status: PAYLOAD_TOO_LARGE })
     return Response.json({ hash: this.write(path, bytes) })
   }
 }
@@ -247,13 +310,13 @@ function mount(item: SheetMedia = ITEM) {
 }
 
 /** Shows the worktree's workbook as the Files tab does, telling `onEdit` of edits, with the notes
- * `notes` keeps, and answers how to tell the view the file changed to the version `hash`, or to
- * hide it. */
+ * `notes` keeps, and answers how to tell the view the file changed to the version `hash`, to hide
+ * it, or to show it from the source `file`. */
 function mountLive(hash: string, onEdit?: () => void, notes?: NotesHost) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  const show = (version: string, shown = true) => {
-    const live: LiveSheet = { file: FILE, path: `${ROOT}/${BOOK}`, hash: version }
+  const show = (version: string, shown = true, file = FILE) => {
+    const live: LiveSheet = { file, path: `${ROOT}/${BOOK}`, hash: version }
     act(() => root.render(inApp(<SheetViewer item={FILE_ITEM} live={live} shown={shown} onEdit={onEdit} notes={notes} />)))
   }
   show(hash)
@@ -265,8 +328,18 @@ const engine = () => document.querySelector('[data-testid="engine"]')
 const grid = () => document.querySelector('[data-testid="sheet-grid"]')
 const conflict = () => document.querySelector('[data-testid="sheet-conflict"]')
 const kept = () => document.querySelector('[data-testid="sheet-kept"]')
+const refusedSave = () => document.querySelector('[data-testid="sheet-save-refused"]')?.textContent
+const formulaRefused = () => document.querySelector('[data-testid="sheet-formula-refused"] p')?.textContent
+const readOnlyNotice = () => document.querySelector('[data-testid="sheet-read-only"]')?.textContent
+const statuses = () => [...document.querySelectorAll('[data-testid="sheet-viewer"] [role="status"]')].map((shown) => shown.textContent)
+const stoppedPanel = () => document.querySelector<HTMLElement>('[data-testid="sheet-stopped"]')
+const heldNotice = () => document.querySelector('[data-testid="sheet-held"]')
+const unnoted = () => document.querySelector('[data-testid="sheet-unnoted"]')?.textContent
+const stoppedText = () => stoppedPanel()?.querySelector("p")?.textContent
 const shownModel = () => shownEngine.draws.at(-1)?.model as unknown as StandInModel | undefined
 const canEdit = () => shownEngine.draws.at(-1)?.canEdit
+/** The notes of views holding a workbook in their engines that page storage keeps, by key. */
+const engineNotes = () => Object.entries(localStorage).filter(([key]) => key.startsWith(ENGINE_NOTE_KEY))
 
 function button(text: string, within: ParentNode = document): HTMLButtonElement {
   const found = [...within.querySelectorAll("button")].find((candidate) => candidate.textContent === text)
@@ -300,6 +373,14 @@ async function opened(disk: Disk, onEdit?: () => void, notes?: NotesHost) {
   const show = mountLive(disk.hash(), onEdit, notes)
   await settled(() => engine() !== null)
   return show
+}
+
+/** Has IronCalc in the page's view `index` recalculate a model set to trap, as after an edit. */
+async function trapIn(index = 0) {
+  const section = document.querySelectorAll('[data-testid="sheet-viewer"]')[index]
+  const model = shownEngine.draws.findLast(({ rootContainer }) => section.contains(rootContainer ?? null))!.model as unknown as StandInModel
+  model.trapping = true
+  await act(async () => expect(() => model.evaluate()).toThrow(WebAssembly.RuntimeError))
 }
 
 /** Makes edits in the engine, and lets the view see them. */
@@ -370,7 +451,7 @@ function notesFile(text: string | null = null) {
     write: keep,
     createFile: keep,
   }
-  const workbench = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false }, includeIgnored: false }
+  const workbench = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false } }
   const host = { client: client as unknown as HostedWorkbench["client"], workbench } as NotesHost
   return { host, sidecar: (): Sidecar | null => (kept.text === null ? null : (parseSidecar(kept.text)?.sidecar ?? null)) }
 }
@@ -421,6 +502,17 @@ test("the features the engine left out are named", async () => {
   await settled(() => engine() !== null)
 
   expect(status()).toBe(`${SHOWN_WITHOUT} ${DROPPED}`)
+})
+
+test.each<[string, SheetMedia, string]>([
+  ["a stored version", ITEM, STORED_VERSION],
+  ["a worktree file opened read-only", FILE_ITEM, READ_ONLY],
+])("%s says why the server would refuse to save it, and stays read-only", async (_name, item, reason) => {
+  serve(workbook("", SAVE_REFUSAL)).release()
+  mount(item)
+  await settled(() => engine() !== null)
+
+  expect([refusedSave(), status(), canEdit()]).toEqual([`${SAVE_REFUSED} ${SAVE_REFUSAL}.`, reason, false])
 })
 
 test("a workbook that did not load says why, and Retry loads it again", async () => {
@@ -576,6 +668,7 @@ async function conflicted(disk: Disk) {
   show(disk.write(BOOK, OUTSIDE_EDIT))
   await elapse(SAVE_DELAY_MS)
   await settled(() => conflict() !== null)
+  return show
 }
 
 async function confirm(action: string) {
@@ -584,15 +677,89 @@ async function confirm(action: string) {
   await settle()
 }
 
+/** Makes the edit `value` in the shown engine once the view notes the version `hash`, a task
+ * before it hands that version to a new engine, and runs the saver's own poll then when `polled`. */
+function editAsNoted(hash: string, value: number, polled: boolean) {
+  const note = stops.hold
+  const noted = spyOn(stops, "hold").mockImplementation((view, file, version, ...rest) => {
+    const written = note(view, file, version, ...rest)
+    if (version === hash) {
+      noted.mockRestore()
+      shownModel()!.edit(value)
+      if (polled) jest.advanceTimersByTime(EDIT_POLL_MS)
+    }
+    return written
+  })
+  spies.push(noted)
+}
+
+const POLLS: [string, boolean][] = [
+  ["", false],
+  [", which the saver's own poll takes,", true],
+]
+
+test.each<[string, string, (disk: Disk) => Promise<unknown>, number[]]>(
+  POLLS.flatMap(([taken, polled]) => [
+    [
+      "a reload at a change on disk",
+      taken,
+      async (disk) => {
+        const show = await opened(disk)
+        editAsNoted(disk.write(BOOK, OUTSIDE_EDIT), 8, polled)
+        show(disk.hash())
+        await elapse(RELOAD_DELAY_MS)
+      },
+      [...LOADED, 8],
+    ],
+    [
+      "Reload",
+      taken,
+      async (disk) => {
+        await conflicted(disk)
+        editAsNoted(disk.hash(), 8, polled)
+        await act(async () => button(RELOAD, conflict()!).click())
+        await confirm(RELOAD)
+      },
+      [...LOADED, 7, 8],
+    ],
+  ]),
+)("an edit made as %s notes the version it opens%s keeps the engine that holds it, which never says Saved", async (_name, _taken, reload, held) => {
+  const disk = new Disk()
+  await reload(disk)
+
+  expect([...shownModel()!.toBytes()]).toEqual(held)
+  expect(shownEngine.freed).toBe(0)
+  await elapse(SAVE_DELAY_MS)
+  expect(conflict()?.querySelector("p")?.textContent).toBe(CHANGED_ON_DISK)
+  expect(status()).toBe(NOT_SAVED)
+})
+
+test("an edit made while Reload reads the file on disk keeps the engine that holds it, which never says Saved", async () => {
+  const disk = new Disk()
+  await conflicted(disk)
+  const answer = disk.holdReads()
+  await act(async () => button(RELOAD, conflict()!).click())
+  await confirm(RELOAD)
+  shownModel()!.edit(8)
+  answer()
+  await settle()
+
+  expect([...shownModel()!.toBytes()]).toEqual([...LOADED, 7, 8])
+  expect(shownEngine.freed).toBe(0)
+  await elapse(SAVE_DELAY_MS)
+  expect(status()).toBe(NOT_SAVED)
+})
+
 test("Reload asks first, then drops the edits for the file on disk", async () => {
   const disk = new Disk()
   await conflicted(disk)
+  shownModel()!.edit(8)
 
   await act(async () => button(RELOAD, conflict()!).click())
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain(RELOAD_TITLE)
   await confirm(RELOAD)
 
-  expect([...shownModel()!.bytes]).toEqual(OUTSIDE_EDIT)
+  expect([...shownModel()!.toBytes()]).toEqual(OUTSIDE_EDIT)
   expect(conflict()).toBeNull()
   expect(status()).toBe(SAVED)
   await edit(9)
@@ -639,7 +806,7 @@ test("while the view takes edits, a prompt to any session first saves them, even
   show(disk.write(BOOK, OUTSIDE_EDIT))
   let refusal: unknown = null
   await act(() => flush().catch((error: unknown) => void (refusal = error)))
-  expect(refusal).toEqual(new Error(`${BOOK} changed on disk since it was opened`))
+  expect(refusal).toEqual(new Error(CHANGED_REASON))
 })
 
 test("a read-only view holds no prompt", async () => {
@@ -691,6 +858,306 @@ test("an edit made just before an agent turn makes the view read-only is saved",
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
 })
 
+test("a workbook the server would refuse to save says why and stays editable, a save that still holds the formula is not saved, and the notice goes once one is", async () => {
+  const disk = new Disk()
+  disk.saveRefused = SAVE_REFUSAL
+  await opened(disk)
+  expect([refusedSave(), status(), canEdit()]).toEqual([`${SAVE_REFUSED} ${SAVE_REFUSAL}.`, SAVED, true])
+
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  expect(status()).toBe(`${NOT_SAVED}: ${SAVE_REFUSAL}`)
+  expect(disk.files.get(BOOK)?.bytes).toEqual(LOADED)
+
+  disk.saveRefused = ""
+  await act(async () => button(RETRY).click())
+  await settle()
+  expect([refusedSave(), status()]).toEqual([undefined, SAVED])
+  expect(disk.files.get(BOOK)?.bytes).toEqual([...LOADED, 7])
+})
+
+test("a read-only copy of a workbook past the browser's engine says why in place of why a save is refused, and never saves", async () => {
+  const disk = new Disk()
+  disk.readOnly = READ_ONLY_NOTICE
+  disk.saveRefused = SAVE_REFUSAL
+  await opened(disk)
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+
+  expect([status(), readOnlyNotice(), refusedSave(), canEdit()]).toEqual([READ_ONLY_COPY, READ_ONLY_NOTICE, undefined, false])
+  expect(disk.saves).toEqual([])
+})
+
+test("a formula past what the browser's engine takes never reaches it, and the view says why until dismissed", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  act(() => expect(() => shownModel()!.setUserInput(0, 1, 1, DEEP_FORMULA)).toThrow())
+
+  expect(formulaRefused()).toStartWith(FORMULA_REFUSED)
+  expect(shownModel()!.getCellContent(0, 1, 1)).toBe("")
+  await act(async () => button(DISMISS).click())
+  expect(formulaRefused()).toBeUndefined()
+})
+
+test("a switch to a locale the viewer can't check formulas under never reaches the engine, and the view says why without a formula to copy", async () => {
+  await opened(new Disk())
+  act(() => expect(() => shownModel()!.setLocale(DECIMAL_COMMA_LOCALE)).toThrow())
+
+  expect(formulaRefused()).toBe(`${settingRefused(DECIMAL_COMMA_LOCALE)}.`)
+  expect([...document.querySelectorAll('[data-testid="sheet-formula-refused"] button')].map((shown) => shown.textContent)).toEqual([DISMISS])
+})
+
+test("a view whose engine traps says so in place of the grid, never says Saved for edits the engine kept, and Reload opens the file on a new engine", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  const starts = shownEngine.started
+  const [trapped] = shownEngine.models
+  await edit(7)
+  trapped.edit(8)
+
+  await trapIn(0)
+  await elapse(SAVE_DELAY_MS)
+
+  expect([status(), engine(), stoppedText()?.includes(STOPPED_LOST)]).toEqual([STOPPED, null, true])
+  expect(() => button(ASK_ABOUT_SELECTION)).toThrow()
+  expect(disk.saves).toEqual([])
+  expect([trapped.forgotten, shownEngine.freed]).toEqual([true, 0])
+  await act(async () => button(RELOAD, stoppedPanel()!).click())
+  await settled(() => engine() !== null)
+  expect([status(), stoppedPanel(), shownEngine.started, shownEngine.models.length]).toEqual([SAVED, null, starts + 1, 2])
+})
+
+test("a trap in one view's engine stops that view alone, while another view of the file goes on editing and saving", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  mountLive(disk.hash())
+  await settled(() => shownEngine.models.length === 2)
+  const [, other] = shownEngine.models
+
+  await trapIn(0)
+  other.edit(7)
+  await elapse(EDIT_POLL_MS + SAVE_DELAY_MS)
+  await elapse(RELOAD_DELAY_MS)
+
+  expect(statuses()).toEqual([STOPPED, SAVED])
+  expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+  expect([disk.reads.length, shownEngine.models.length]).toEqual([2, 2])
+})
+
+test("an engine that traps while IronCalc draws stops its view, and the page goes on", async () => {
+  await opened(new Disk())
+  shownEngine.models[0].trapping = true
+
+  await act(async () => setTheme("dark"))
+
+  expect([status(), stoppedText()?.endsWith(STOPPED_RELOAD)]).toEqual([STOPPED, true])
+})
+
+/** Opens the worktree's workbook, has its engine trap, and closes the view, as a page reload does. */
+async function trappedAndClosed(disk: Disk) {
+  await opened(disk)
+  await trapIn(0)
+  await settle()
+  act(() => mounted.pop()!.unmount())
+}
+
+test("a version of the workbook that stopped its engine opens next time to a notice, and Open anyway opens it", async () => {
+  const disk = new Disk()
+  await trappedAndClosed(disk)
+  const [starts, models] = [shownEngine.started, shownEngine.models.length]
+
+  mountLive(disk.hash())
+  await settled(() => heldNotice() !== null)
+  expect([status(), engine(), shownEngine.started, shownEngine.models.length]).toEqual([NOT_OPENED, null, starts, models])
+
+  await act(async () => button(OPEN_ANYWAY).click())
+  await settled(() => engine() !== null)
+  expect([status(), heldNotice(), shownEngine.started]).toEqual([SAVED, null, starts + 1])
+})
+
+/** Has the page's storage refuse every write, as a full one does, until the function this answers
+ * runs or the test ends. */
+function fillStorage(): () => void {
+  const own = Object.getOwnPropertyDescriptor(window, "localStorage")!
+  const full = new Proxy(localStorage, {
+    get: (target, property) => {
+      if (property === "setItem")
+        return () => {
+          throw new DOMException(STORAGE_FULL, QUOTA_EXCEEDED)
+        }
+      const value: unknown = Reflect.get(target, property)
+      return typeof value === "function" ? value.bind(target) : value
+    },
+  })
+  Object.defineProperty(window, "localStorage", { configurable: true, get: () => full })
+  const restore = () => Object.defineProperty(window, "localStorage", own)
+  spies.push({ mockRestore: restore })
+  return restore
+}
+
+test("on a page whose storage takes no writes, Open anyway opens the version that stopped its engine, and the view says it goes without its note until storage takes one", async () => {
+  const disk = new Disk()
+  await trappedAndClosed(disk)
+  const restore = fillStorage()
+
+  const show = mountLive(disk.hash())
+  await settled(() => heldNotice() !== null)
+  await act(async () => button(OPEN_ANYWAY).click())
+  await settled(() => engine() !== null)
+  expect([status(), heldNotice(), unnoted()]).toEqual([SAVED, null, UNNOTED])
+
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  expect([disk.saves.length, status()]).toEqual([1, SAVED])
+
+  restore()
+  show(disk.write(BOOK, OUTSIDE_EDIT))
+  await elapse(RELOAD_DELAY_MS)
+  await settled(() => shownModel()?.bytes.join() === OUTSIDE_EDIT.join())
+  expect([status(), unnoted()]).toEqual([SAVED, undefined])
+})
+
+test.each<[string, () => void]>([
+  ["the back-forward cache", () => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }))],
+  ["being frozen", () => document.dispatchEvent(new Event("resume"))],
+])("a view whose note storage refuses as the page comes back from %s says it goes without its note until storage takes one", async (_away, comeBack) => {
+  const disk = new Disk()
+  await opened(disk)
+  expect(unnoted()).toBeUndefined()
+  window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }))
+  const restore = fillStorage()
+
+  await act(async () => comeBack())
+  expect(unnoted()).toBe(UNNOTED)
+  restore()
+  await act(async () => comeBack())
+  expect(unnoted()).toBeUndefined()
+})
+
+test("a workbook that stopped its engine opens as usual once the file changes", async () => {
+  const disk = new Disk()
+  await trappedAndClosed(disk)
+  disk.write(BOOK, OUTSIDE_EDIT)
+
+  mountLive(disk.hash())
+  await settled(() => engine() !== null)
+  expect([status(), heldNotice(), shownModel()?.bytes]).toEqual([SAVED, null, new Uint8Array(OUTSIDE_EDIT)])
+})
+
+test("a held version opens as usual once the file moves on while the view shows it", async () => {
+  const disk = new Disk()
+  await trappedAndClosed(disk)
+  const show = mountLive(disk.hash())
+  await settled(() => heldNotice() !== null)
+
+  show(disk.write(BOOK, OUTSIDE_EDIT))
+  await elapse(RELOAD_DELAY_MS)
+  await settled(() => engine() !== null)
+  expect([status(), heldNotice(), shownModel()?.bytes]).toEqual([SAVED, null, new Uint8Array(OUTSIDE_EDIT)])
+})
+
+test("an engine that stops after a save holds back the version the save wrote", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  await trapIn(0)
+  await settle()
+  act(() => mounted.pop()!.unmount())
+
+  mountLive(disk.hash())
+  await settled(() => heldNotice() !== null)
+  expect(status()).toBe(NOT_OPENED)
+})
+
+test("an engine that stops as it opens a version the file changed to holds back that version, and the view's note names no other", async () => {
+  const disk = new Disk()
+  const show = await opened(disk)
+  const noted = spyOn(stops, "hold")
+  const push = shownEngine.models.push.bind(shownEngine.models)
+  spies.push(
+    noted,
+    spyOn(shownEngine.models, "push").mockImplementation((...models) => {
+      if (String(models[0]!.bytes) === String(OUTSIDE_EDIT)) throw new WebAssembly.RuntimeError()
+      return push(...models)
+    })
+  )
+
+  show(disk.write(BOOK, OUTSIDE_EDIT))
+  await elapse(RELOAD_DELAY_MS)
+  await settled(() => stoppedPanel() !== null)
+  expect(JSON.parse(localStorage.getItem(ENGINE_STOPS_KEY)!).map(({ hash }: { hash: string }) => hash)).toEqual([disk.hash()])
+  expect(noted.mock.calls.map(([, , hash]) => hash)).toEqual([disk.hash()])
+})
+
+test("a view notes a version before its engine opens it, keeps the note on the version it last saved, and takes it away as it goes", async () => {
+  const disk = new Disk()
+  const notedAtOpen: number[] = []
+  const push = shownEngine.models.push.bind(shownEngine.models)
+  spies.push(
+    spyOn(shownEngine.models, "push").mockImplementation((...models) => {
+      notedAtOpen.push(engineNotes().length)
+      return push(...models)
+    })
+  )
+  await opened(disk)
+  const notedHash = () => JSON.parse(engineNotes()[0]![1]).hash
+
+  expect([notedAtOpen, notedHash()]).toEqual([[1], disk.hash()])
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  expect([disk.saves.length, notedHash()]).toEqual([1, disk.hash()])
+  act(() => mounted.pop()!.unmount())
+  expect(engineNotes()).toEqual([])
+})
+
+test("the version a page that ended left a note of opens to a notice, and Open anyway opens it", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  const [[, note]] = engineNotes()
+  act(() => mounted.pop()!.unmount())
+  localStorage.setItem(`${ENGINE_NOTE_KEY}ended-page:view`, note!)
+  const starts = shownEngine.started
+
+  mountLive(disk.hash())
+  await settled(() => {
+    jest.advanceTimersByTime(NOTE_ANSWER_MS)
+    return heldNotice() !== null
+  })
+  expect([status(), engine(), shownEngine.started, engineNotes()]).toEqual([NOT_OPENED, null, starts, []])
+
+  await act(async () => button(OPEN_ANYWAY).click())
+  await settled(() => engine() !== null)
+  expect(status()).toBe(SAVED)
+})
+
+test("once the engine every view shares stops, every view says so and only a page reload helps", async () => {
+  let stopped = false
+  const listeners: (() => void)[] = []
+  spies.push(
+    spyOn(sharedEngine, "stopped").mockImplementation(() => stopped),
+    spyOn(sharedEngine, "subscribe").mockImplementation((listener) => {
+      listeners.push(listener)
+      return () => {}
+    })
+  )
+  const disk = new Disk()
+  await opened(disk)
+  mountLive(disk.hash())
+  await settled(() => shownEngine.models.length === 2)
+
+  stopped = true
+  act(() => listeners.forEach((listener) => listener()))
+
+  expect(statuses()).toEqual([STOPPED, STOPPED])
+  expect([...document.querySelectorAll('[data-testid="sheet-stopped"]')].map((panel) => [panel.querySelector("p")?.textContent?.endsWith(STOPPED_PAGE), panel.querySelector("button")])).toEqual([
+    [true, null],
+    [true, null],
+  ])
+  await settle()
+  expect(JSON.parse(localStorage.getItem(ENGINE_STOPS_KEY)!).map(({ hash }: { hash: string }) => hash)).toEqual([disk.hash()])
+})
+
 test.each<[string, (disk: Disk) => void, string]>([
   ["a workbook with features a save would drop", (disk) => void (disk.dropped = DROPPED), `${SHOWN_WITHOUT} ${DROPPED}. ${WOULD_LOSE}`],
   ["a workbook on a phone", onAPhone, ON_A_PHONE],
@@ -739,14 +1206,16 @@ test("a save in one view of a file reloads the page's other views of it", async 
   expect(shownEngine.models.map((model) => [...model.toBytes()])).toEqual([[...LOADED, 7], LOADED, [...LOADED, 7]])
 })
 
+/** Whether the page asks before it is left. */
+function leave(): boolean {
+  const event = new Event("beforeunload", { cancelable: true })
+  window.dispatchEvent(event)
+  return event.defaultPrevented
+}
+
 test("leaving the page while edits wait asks first, even for one the view has not seen yet, and saves them", async () => {
   const disk = new Disk()
   await opened(disk)
-  const leave = () => {
-    const event = new Event("beforeunload", { cancelable: true })
-    window.dispatchEvent(event)
-    return event.defaultPrevented
-  }
   expect(leave()).toBe(false)
 
   shownModel()!.edit(7)
@@ -756,14 +1225,93 @@ test("leaving the page while edits wait asks first, even for one the view has no
   expect(leave()).toBe(false)
 })
 
-test("a view that goes saves the edits it holds", async () => {
-  const disk = new Disk()
+/** Opens the workbook with the page's real send gate, and edits it without letting the view see
+ * the edit. */
+async function editedWithGate(disk: Disk) {
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
   await opened(disk)
   shownModel()!.edit(7)
+  return gate
+}
+
+test("a view that goes saves the edits it holds, and until the file has them, a prompt to any session waits and leaving the page asks first", async () => {
+  const disk = new Disk()
+  const answer = disk.holdSaves()
+  const gate = await editedWithGate(disk)
 
   act(() => mounted.pop()!.unmount())
+  let passed = false
+  void gate.pass(SESSION).then(() => (passed = true))
   await settle()
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+  expect([passed, leave()]).toEqual([false, true])
+
+  answer()
+  await settle()
+  expect([passed, gate.holds(SESSION), leave()]).toEqual([true, false, false])
+})
+
+test("a prompt sent while a going view's save is on its way is refused when the file refuses the save", async () => {
+  const disk = new Disk()
+  const gate = await editedWithGate(disk)
+  disk.write(BOOK, OUTSIDE_EDIT)
+
+  act(() => mounted.pop()!.unmount())
+  await expect(gate.pass(SESSION)).rejects.toEqual(new Error(CHANGED_REASON))
+  expect([gate.holds(SESSION), leave()]).toEqual([false, false])
+})
+
+/** Edits the workbook, edits it again while the save of the first edit is held, and shows the file
+ * from another source, such as another instance of its node, until the engine shows what it loaded. Answers
+ * how to let the held saves answer, and how to tell the view the file changed to a version. */
+async function reopenedDuringSave(disk: Disk) {
+  const show = await opened(disk)
+  const answer = disk.holdSaves()
+  await edit(7)
+  await elapse(SAVE_DELAY_MS)
+  await edit(8)
+  const edited = shownModel()
+  const elsewhere = { ...FILE, instance: "other-instance" }
+  show(disk.hash(), true, elsewhere)
+  await settled(() => shownModel() !== edited)
+  return { answer, changed: (version: string) => show(version, true, elsewhere) }
+}
+
+test("a view shown from another source while its save is on its way saves the edits made since over the version that save wrote", async () => {
+  const disk = new Disk()
+  const { answer } = await reopenedDuringSave(disk)
+
+  answer()
+  await settle()
+  expect(disk.saves).toEqual([
+    { path: BOOK, base: "h1", bytes: [...LOADED, 7] },
+    { path: BOOK, base: "h2", bytes: [...LOADED, 7, 8] },
+  ])
+})
+
+test("a view shown from another source while its save is on its way loads the version its last save wrote once the file has it", async () => {
+  const disk = new Disk()
+  const { answer, changed } = await reopenedDuringSave(disk)
+
+  answer()
+  await settle()
+  changed(disk.hash())
+  await elapse(RELOAD_DELAY_MS)
+  expect([...shownModel()!.bytes]).toEqual([...LOADED, 7, 8])
+})
+
+test("a view shown from another source while its save is on its way keeps every edit in the page when the file refuses that save", async () => {
+  const disk = new Disk()
+  const { answer } = await reopenedDuringSave(disk)
+  disk.write(BOOK, OUTSIDE_EDIT)
+  const shown = toastsFromNow()
+
+  answer()
+  await settle()
+  expect(disk.saves).toHaveLength(1)
+  expect(keptEdits.all().map(({ bytes }) => [...bytes])).toEqual([[...LOADED, 7, 8]])
+  expect(shown()).toMatchObject([{ type: "error", title: editsKept(BOOK) }])
 })
 
 /** Closes the view of the workbook, checks the page says its edits are not saved, and opens the

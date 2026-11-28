@@ -11,6 +11,7 @@ import type { Workbench } from "#web/workbench/use-workbench"
 
 export const NOTES_NOT_SAVED = "The notes changed on disk, so Caudra did not save this change. Check them, then try again."
 export const UNREADABLE_CHANGE = "This change would leave the notes file unreadable, so Caudra did not save it."
+export const NEWER_NOTES_UNCHANGED = "A newer version of Caudra wrote these notes, so Caudra did not save this change."
 /** The refusals of a write over notes that changed, or of a first save where notes appeared. */
 const CONFLICTS: ReadonlySet<number> = new Set([409, 412])
 const NOT_FOUND = 404
@@ -28,10 +29,13 @@ export function isConflict(error: unknown): boolean {
 }
 
 /** The text of the notes file that holds `sidecar`. Throws why there is none when Caudra would not
- * read that file back, so a write of it never leaves the notes unreadable. */
+ * read that file back, or would read it as a newer Caudra's, so a write of it never leaves the
+ * notes unreadable or writes over notes a newer Caudra wrote. */
 function sidecarText(sidecar: Sidecar): string {
   const text = serializeSidecar(sidecar)
-  if (parseSidecar(text)) return text
+  const read = parseSidecar(text)
+  if (read?.readOnly) throw new Error(NEWER_NOTES_UNCHANGED)
+  if (read) return text
   throw new Error(sidecar.notes.length > MAX_MARKS ? NOTES_FULL : marksLeft(sidecar.notes) < 0 ? MARKS_FULL : UNREADABLE_CHANGE)
 }
 
@@ -46,7 +50,7 @@ function sidecarText(sidecar: Sidecar): string {
  * is written. */
 export function useSidecar(
   client: HostedWorkbench["client"],
-  { batch, includeIgnored }: Pick<Workbench, "batch" | "includeIgnored">,
+  { batch }: Pick<Workbench, "batch">,
   path: string,
   media: Media
 ) {
@@ -63,7 +67,7 @@ export function useSidecar(
   }, [batch, notesPath])
   useEffect(() => {
     let live = true
-    client.read(notesPath, { include_ignored: includeIgnored }).then(
+    client.read(notesPath).then(
       (read) => {
         if (!live || read.status === 304) return
         const parsed = read.binary ? null : parseSidecar(new TextDecoder().decode(read.bytes))
@@ -77,12 +81,12 @@ export function useSidecar(
     return () => {
       live = false
     }
-  }, [client, notesPath, includeIgnored, media, changed, reloads])
+  }, [client, notesPath, media, changed, reloads])
 
   const save = (base: Notes, next: Sidecar) => {
     const turn = writes.current.then(async () => {
       const text = sidecarText(next)
-      const written = base.kind === "read" ? await client.write(notesPath, text, base.hash, includeIgnored) : await client.createFile(notesPath, text)
+      const written = base.kind === "read" ? await client.write(notesPath, text, base.hash) : await client.createFile(notesPath, text)
       latest.current = { kind: "read", hash: written.hash, sidecar: next, readOnly: false }
       setNotes(latest.current)
     })
@@ -99,7 +103,7 @@ export function useSidecar(
       if (base.kind !== "read") return false
       const next = edit(base.sidecar)
       try {
-        const written = await client.write(notesPath, sidecarText(next), base.hash, includeIgnored)
+        const written = await client.write(notesPath, sidecarText(next), base.hash)
         latest.current = { kind: "read", hash: written.hash, sidecar: next, readOnly: false }
         setNotes(latest.current)
         return true

@@ -20,6 +20,7 @@ import {
   ALL_SCOPE,
   keepLayout,
   MAX_GROUPS,
+  MAX_REVISION_SPEC,
   MAX_SAVED_SCOPES,
   moveTab,
   openTab,
@@ -336,6 +337,30 @@ test("file and diff ids name the worktree, the target and the path", () => {
   expect(tabId(diff("a.ts", "staged"))).toBe(`diff:${SELF_NODE}//main/staged/a.ts`)
   expect(tabId(diff("a.ts"))).not.toBe(tabId(diff("a.ts", "staged")))
   expect(tabId({ kind: "diff", ...WORKTREE, path: "a.ts", target: "range", base: "b1", revision: "c2" })).toBe(`diff:${SELF_NODE}//main/range@b1..c2/a.ts`)
+  expect(tabId({ kind: "diff", ...WORKTREE, path: "b/a.ts", from: "a/a.ts", target: "compare", base: "b1" })).toBe(`diff:${SELF_NODE}//main/compare@b1../a%2Fa.ts:b/a.ts`)
+})
+
+test("compare ids name the refs of each side, and how they compare", () => {
+  const compare: CenterTab = { kind: "compare", ...WORKTREE, base: { rev: "main" }, head: { rev: "feature/x" } }
+  expect(tabId(compare)).toBe(`compare:${SELF_NODE}//main/.../main:/feature%2Fx:`)
+  expect(tabId({ ...compare, direct: true })).toBe(`compare:${SELF_NODE}//main/../main:/feature%2Fx:`)
+  expect(tabId({ ...compare, base: { rev: "main", path: "src" }, head: { path: "src" } })).toBe(`compare:${SELF_NODE}//main/.../main:src/:src`)
+})
+
+test("compare, compare diff and merge preview tabs round trip beside the tabs stored before them", () => {
+  const tabs: CenterTab[] = [
+    { kind: "compare", ...WORKTREE, base: { rev: "main" }, head: {}, direct: true },
+    { kind: "compare", ...WORKTREE, base: { rev: "v1", path: "src/a" }, head: { rev: "HEAD", path: "src/b" } },
+    { kind: "diff", ...WORKTREE, path: "a.ts", target: "compare", revision: "c2", label: "Working tree vs main", folders: { base: "", head: "" } },
+    { kind: "merge-preview", ...WORKTREE, path: "b.ts", from: "a.ts", base: "b1", head: "c2", baseLabel: "main", headLabel: "feature" },
+    diff("a.ts"),
+    { kind: "merge", ...WORKTREE, path: "a.ts" },
+  ]
+  const layout = tabs.reduce((opened, tab) => openTab(opened, tab), DEFAULT_LAYOUT)
+  expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+  expect(layout.version).toBe(DEFAULT_LAYOUT.version)
+  const tooLong = { kind: "compare", ...WORKTREE, base: { rev: "x".repeat(MAX_REVISION_SPEC + 1) }, head: {} }
+  expect(parseLayout(JSON.stringify({ ...layout, tabs: { ...layout.tabs, [tabId(tabs[0]!)]: tooLong } })).tabs[tabId(tabs[0]!)]).toBeUndefined()
 })
 
 test("a preview takes the place, focus and history of the preview before it", () => {

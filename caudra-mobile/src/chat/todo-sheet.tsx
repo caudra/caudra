@@ -22,10 +22,11 @@ export function TodoRow({ todo }: { todo: Todo }) {
   )
 }
 
-/** The todo list of the session, or of its child `task`, each step beside its status. */
-export function TodoSheet({ items, task, onClose }: { items: readonly Todo[]; task: string | null; onClose: () => void }) {
+/** The todo list of the session, or of its child `task`, each step beside
+ * its status, under `title` where `items` are only part of the list. */
+export function TodoSheet({ items, task, title, onClose }: { items: readonly Todo[]; task: string | null; title?: string; onClose: () => void }) {
   return (
-    <BottomSheet testID="todo-sheet" visible onClose={onClose} header={<SheetTitle>{panelTitle(items, task)}</SheetTitle>}>
+    <BottomSheet testID="todo-sheet" visible onClose={onClose} header={<SheetTitle>{title ?? panelTitle(items, task)}</SheetTitle>}>
       <View testID="todo-list" className="gap-2">
         {items.map((todo, index) => (
           <TodoRow key={index} todo={todo} />

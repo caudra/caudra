@@ -658,12 +658,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use caudra_agent::code::output::{CodeCall, CodeOutput, HostedResult};
-    use caudra_agent::code::sheet::book::{Book, CellInput};
-    use caudra_agent::code::sheet::{SheetAction, SheetOutput};
     use caudra_agent::tools::native::html_render;
     use caudra_agent::{StoredSession, ToolOutput};
     use caudra_storage::id::SessionId;
-    use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
+    use caudra_storage::media::{MediaHash, MediaStore};
     use caudra_storage::sessions::{SessionDatabase, SessionLease};
     use http::header::{
         ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
@@ -686,7 +684,6 @@ mod tests {
     use crate::node::{SELF_FRAME_PREFIX, SELF_PREFIX};
     use crate::routes::{INTERFACE_SANDBOX, NO_REFERRER, NO_SNIFF, NO_STORE};
     use crate::test_server::TestServer;
-    use crate::workbench::sheets::SHEET_HASH_HEADER;
     use crate::workbench::{self, file_scope};
 
     const HTML: &str = "<!doctype html><h1>Preview</h1>";
@@ -721,17 +718,6 @@ mod tests {
     const DOWNLOAD_FIXTURE: &str = "web/client/src/media/download-ticket.json";
     const SESSION_FIELD: &str = "in_session";
     const MALFORMED_SESSION: &str = "not-a-session";
-    const SHEET_ROUTE: &str = "/sheet";
-    const SHEET: &str = "Q1";
-    const CELL: &str = "Item";
-    const WORKBOOK_PATH: &str = "/project/budget.xlsx";
-
-    #[derive(PartialEq)]
-    enum Refused {
-        NoToken,
-        NotShown,
-        NoWorkbook,
-    }
 
     enum Change {
         AnotherHash,
@@ -854,95 +840,135 @@ mod tests {
         assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
     }
 
-    fn workbook() -> Vec<u8> {
-        let mut book = Book::create(&[SHEET.to_owned()]).unwrap();
-        book.set(0, 1, 1, &CellInput::Typed(CELL.to_owned()))
-            .unwrap();
-        book.save().unwrap()
-    }
+    /// The stored-workbook route converts each workbook in the sheet engine, which the test server
+    /// runs in its own process in debug builds only: a release build would start this test binary
+    /// as the engine.
+    #[cfg(debug_assertions)]
+    mod workbooks {
+        use caudra_agent::ToolOutput;
+        use caudra_agent::code::sheet::book::{Book, CellInput};
+        use caudra_agent::code::sheet::{SheetAction, SheetOutput};
+        use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
+        use http::header::CACHE_CONTROL;
+        use http::{Method, StatusCode};
+        use test_case::test_case;
 
-    fn sheet_call(media: StoredMedia, before_media: Option<StoredMedia>) -> ToolOutput {
-        ToolOutput::Sheet(SheetOutput {
-            action: SheetAction::Write,
-            path: WORKBOOK_PATH.into(),
-            media,
-            before_media,
-            sheets: vec![SHEET.into()],
-            changed: Vec::new(),
-            more: 0,
-            refused: Vec::new(),
-            copied_from: None,
-            preview: None,
-            text: String::new(),
-        })
-    }
+        use super::{PNG, save, saved};
+        use crate::media::PREFIX;
+        use crate::node::SELF_PREFIX;
+        use crate::routes::NO_STORE;
+        use crate::test_server::TestServer;
+        use crate::workbench::sheets::SHEET_HASH_HEADER;
 
-    fn engine_path(media: &StoredMedia) -> String {
-        format!("{SELF_PREFIX}{PREFIX}{}{SHEET_ROUTE}", media.sha256)
-    }
+        const SHEET_ROUTE: &str = "/sheet";
+        const SHEET: &str = "Q1";
+        const CELL: &str = "Item";
+        const WORKBOOK_PATH: &str = "/project/budget.xlsx";
 
-    /// Where the engine reads `xlsx` once a `sheet` call stored it, and a session shows the call
-    /// when `shown`.
-    fn stored_workbook(server: &TestServer, xlsx: &[u8], shown: bool) -> String {
-        let media = MediaStore::new(&server.state_dir).put(xlsx).unwrap();
-        let path = engine_path(&media);
-        if shown {
-            save(server, sheet_call(media, None));
+        #[derive(PartialEq)]
+        enum Refused {
+            NoToken,
+            NotShown,
+            NoWorkbook,
         }
-        path
-    }
 
-    #[test]
-    fn a_stored_workbook_reaches_the_engine_once_a_session_shows_it() {
-        let server = TestServer::start();
-        let xlsx = workbook();
-        let path = stored_workbook(&server, &xlsx, true);
-        let reply = server.send_raw(Some(server.origin()), Method::GET, &path, |request| {
-            request.bearer_auth(server.device_token())
-        });
-        assert_eq!(reply.status, StatusCode::OK);
-        assert_eq!(
-            reply.headers[SHEET_HASH_HEADER],
-            MediaHash::of(&xlsx).to_string().as_str()
-        );
-        assert_eq!(reply.headers[CACHE_CONTROL], NO_STORE);
-        assert_eq!(Book::from_bytes(&reply.body).unwrap().shown(0, 1, 1), CELL);
-    }
+        fn workbook() -> Vec<u8> {
+            let mut book = Book::create(&[SHEET.to_owned()]).unwrap();
+            book.set(0, 1, 1, &CellInput::Typed(CELL.to_owned()))
+                .unwrap();
+            book.save().unwrap()
+        }
 
-    #[test_case(false, StatusCode::NOT_FOUND ; "until_a_session_shows_the_edit")]
-    #[test_case(true, StatusCode::OK ; "once_a_session_shows_the_edit")]
-    fn the_version_an_edit_started_from_reaches_the_engine(shown: bool, status: StatusCode) {
-        let server = TestServer::start();
-        let store = MediaStore::new(&server.state_dir);
-        let before = store.put(&workbook()).unwrap();
-        let path = engine_path(&before);
-        if shown {
-            let after = Book::create(&[SHEET.to_owned()]).unwrap().save().unwrap();
-            save(
-                &server,
-                sheet_call(store.put(&after).unwrap(), Some(before)),
+        fn sheet_call(media: StoredMedia, before_media: Option<StoredMedia>) -> ToolOutput {
+            ToolOutput::Sheet(SheetOutput {
+                action: SheetAction::Write,
+                path: WORKBOOK_PATH.into(),
+                media,
+                before_media,
+                step: None,
+                follows: None,
+                sheets: vec![SHEET.into()],
+                changed: Vec::new(),
+                more: 0,
+                refused: Vec::new(),
+                more_refused: 0,
+                copied_from: None,
+                preview: None,
+                text: String::new(),
+                tells: false,
+            })
+        }
+
+        fn engine_path(media: &StoredMedia) -> String {
+            format!("{SELF_PREFIX}{PREFIX}{}{SHEET_ROUTE}", media.sha256)
+        }
+
+        /// Where the engine reads `xlsx` once a `sheet` call stored it, and a session shows the call
+        /// when `shown`.
+        fn stored_workbook(server: &TestServer, xlsx: &[u8], shown: bool) -> String {
+            let media = MediaStore::new(&server.state_dir).put(xlsx).unwrap();
+            let path = engine_path(&media);
+            if shown {
+                save(server, sheet_call(media, None));
+            }
+            path
+        }
+
+        #[test]
+        fn a_stored_workbook_reaches_the_engine_once_a_session_shows_it() {
+            let server = TestServer::start();
+            let xlsx = workbook();
+            let path = stored_workbook(&server, &xlsx, true);
+            let reply = server.send_raw(Some(server.origin()), Method::GET, &path, |request| {
+                request.bearer_auth(server.device_token())
+            });
+            assert_eq!(reply.status, StatusCode::OK);
+            assert_eq!(
+                reply.headers[SHEET_HASH_HEADER],
+                MediaHash::of(&xlsx).to_string().as_str()
             );
+            assert_eq!(reply.headers[CACHE_CONTROL], NO_STORE);
+            assert_eq!(Book::from_bytes(&reply.body).unwrap().shown(0, 1, 1), CELL);
         }
-        let reply = server.send(Method::GET, &path, |request| {
-            request.bearer_auth(server.device_token())
-        });
-        assert_eq!(reply.status, status, "{}", reply.body);
-    }
 
-    #[test_case(Refused::NoToken, StatusCode::UNAUTHORIZED ; "without_a_token")]
-    #[test_case(Refused::NotShown, StatusCode::NOT_FOUND ; "a_version_no_session_shows")]
-    #[test_case(Refused::NoWorkbook, StatusCode::UNPROCESSABLE_ENTITY ; "stored_media_that_is_no_workbook")]
-    fn a_stored_workbook_the_engine_cannot_reach_is_refused(refused: Refused, status: StatusCode) {
-        let server = TestServer::start();
-        let path = match refused {
-            Refused::NoWorkbook => format!("{}{SHEET_ROUTE}", saved(&server, PNG)),
-            _ => stored_workbook(&server, &workbook(), refused != Refused::NotShown),
-        };
-        let reply = server.send(Method::GET, &path, |request| match refused {
-            Refused::NoToken => request,
-            _ => request.bearer_auth(server.device_token()),
-        });
-        assert_eq!(reply.status, status, "{}", reply.body);
+        #[test_case(false, StatusCode::NOT_FOUND ; "until_a_session_shows_the_edit")]
+        #[test_case(true, StatusCode::OK ; "once_a_session_shows_the_edit")]
+        fn the_version_an_edit_started_from_reaches_the_engine(shown: bool, status: StatusCode) {
+            let server = TestServer::start();
+            let store = MediaStore::new(&server.state_dir);
+            let before = store.put(&workbook()).unwrap();
+            let path = engine_path(&before);
+            if shown {
+                let after = Book::create(&[SHEET.to_owned()]).unwrap().save().unwrap();
+                save(
+                    &server,
+                    sheet_call(store.put(&after).unwrap(), Some(before)),
+                );
+            }
+            let reply = server.send(Method::GET, &path, |request| {
+                request.bearer_auth(server.device_token())
+            });
+            assert_eq!(reply.status, status, "{}", reply.body);
+        }
+
+        #[test_case(Refused::NoToken, StatusCode::UNAUTHORIZED ; "without_a_token")]
+        #[test_case(Refused::NotShown, StatusCode::NOT_FOUND ; "a_version_no_session_shows")]
+        #[test_case(Refused::NoWorkbook, StatusCode::UNPROCESSABLE_ENTITY ; "stored_media_that_is_no_workbook")]
+        fn a_stored_workbook_the_engine_cannot_reach_is_refused(
+            refused: Refused,
+            status: StatusCode,
+        ) {
+            let server = TestServer::start();
+            let path = match refused {
+                Refused::NoWorkbook => format!("{}{SHEET_ROUTE}", saved(&server, PNG)),
+                _ => stored_workbook(&server, &workbook(), refused != Refused::NotShown),
+            };
+            let reply = server.send(Method::GET, &path, |request| match refused {
+                Refused::NoToken => request,
+                _ => request.bearer_auth(server.device_token()),
+            });
+            assert_eq!(reply.status, status, "{}", reply.body);
+        }
     }
 
     #[test_case(HTML.as_bytes(), FRAME_TICKET, false; "html_frame")]
@@ -1455,7 +1481,6 @@ mod tests {
                 },
                 FIXTURE_WORKTREE,
                 FIXTURE_VIDEO,
-                true,
             )
         } else {
             Delivery::Play.path(SELF_FRAME_PREFIX, &MediaHash::of(FIXTURE_BYTES))
@@ -1516,14 +1541,12 @@ mod tests {
                     SELF_FRAME_PREFIX,
                     FIXTURE_WORKTREE,
                     FIXTURE_VIDEO,
-                    true,
                     None
                 )),
                 play(workbench::play_scope(
                     SELF_FRAME_PREFIX,
                     FIXTURE_WORKTREE,
                     FIXTURE_VIDEO,
-                    false,
                     Some(FIXTURE_VERSION)
                 )),
             ]),
@@ -1533,7 +1556,6 @@ mod tests {
                     workbench::DOWNLOAD_PATH,
                     FIXTURE_WORKTREE,
                     path,
-                    path != FIXTURE_VIDEO
                 ))
             )),
             _ => json!([
@@ -1543,7 +1565,6 @@ mod tests {
                     workbench::SVG_FRAME_PATH,
                     FIXTURE_WORKTREE,
                     FIXTURE_SVG,
-                    false
                 )),
             ]),
         }

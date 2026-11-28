@@ -6,6 +6,7 @@
 pub mod account_switches;
 pub mod accounts;
 pub mod agents;
+pub mod anchored;
 pub mod auth;
 #[path = "sessions/automation.rs"]
 pub mod automation;
@@ -29,6 +30,7 @@ pub mod deferred;
 pub mod digest_trust;
 #[path = "sessions/engine_decisions.rs"]
 pub mod engine_decisions;
+pub mod fault;
 #[path = "sessions/goal_log.rs"]
 pub mod goal_log;
 pub mod history_search;
@@ -46,8 +48,12 @@ pub mod mail_ingress;
 pub mod mail_journal;
 pub mod mcp_trust;
 pub mod media;
+pub mod memory_collections;
+pub mod memory_groups;
+pub mod memory_index;
 pub mod memory_journal;
 pub mod memory_nudges;
+pub mod memory_sync;
 pub mod messages;
 pub mod model;
 pub mod origin_spool;

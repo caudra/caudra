@@ -32,7 +32,7 @@ use caudra_providers::{
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
-use caudra_storage::id::{CallId, ItemId, MessageId, OperationId, SessionId, SessionRef};
+use caudra_storage::id::{ItemId, MessageId, OperationId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
@@ -63,7 +63,7 @@ use tracing::{error, info, warn};
 use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
 use crate::agent::task_runner::{ModeResolver, TaskHostContext};
-use crate::agent::{self, History};
+use crate::agent::{self, History, SessionCallIds};
 use crate::automation::catalog::Frontend;
 use crate::automation::clock::{Clock, SystemClock};
 use crate::automation::frontend::{
@@ -138,15 +138,15 @@ use crate::tools::{
 };
 use crate::types::{AutopilotEvent, HOST_EVENT_RUN_ID, TodoItem};
 use crate::{
-    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker,
-    ConversationControl, DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle,
-    McpSession, OpenTurn, PermissionsConfig, QueueItemId, QueuePosition, SessionMailbox,
-    SettingsChange, SharedHistory, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore,
-    SubagentTaskSpec, ThinkingConfig, ToolDoneEvent, ToolOutputLines, commits, mentions,
-    open_stored_session_with_cursor, record_tool_call, template,
+    AgentConfig, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker, ConversationControl,
+    DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle, McpSession, OpenTurn,
+    PermissionsConfig, QueueItemId, QueuePosition, SessionMailbox, SettingsChange, SharedHistory,
+    StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, ThinkingConfig,
+    ToolDoneEvent, ToolOutputLines, commits, mentions, open_stored_session_with_cursor,
+    record_tool_call, template,
 };
 #[cfg(debug_assertions)]
-use crate::{ExtractedCommand, InterruptSource};
+use crate::{AgentError, ExtractedCommand, InterruptSource};
 
 mod handle;
 mod next_input;
@@ -2159,6 +2159,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 timeouts: params.timeouts,
                 file_tracker: FileReadTracker::fresh(),
                 path_locks: PathLocks::fresh(),
+                call_ids: SessionCallIds::stored(&store.session),
                 changes,
                 prompt_slots: Arc::new(params.prompt_slots.clone()),
                 prompt_profiles: Arc::clone(&params.prompt_profiles),
@@ -4145,7 +4146,7 @@ impl Resumer for TaskRestarter {
         let held = background.hold_restart();
         smol::spawn(async move {
             let _held = held;
-            let call_id = CallId::generate().to_string();
+            let call_id = host.call_ids.fresh();
             let resumed = async {
                 let mut ctx = restart_context(
                     &host,

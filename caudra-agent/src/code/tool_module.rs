@@ -237,7 +237,8 @@ pub static SHEET_DOC: ModuleDoc = ModuleDoc {
     page: "sheet: `.xlsx` workbooks in the project, computed on this machine by IronCalc, so formulas give the values the user sees. Edits need the same permission as file writes. An edit that starts a copy also needs permission to read the file it copies.\n\
 Write whole blocks with `sheet.write` and grid text: one row per line, cells split by tabs, or by commas when no tab appears anywhere in the text, even inside quotes. Quote a cell that holds a comma, a tab or a line break in double quotes, with `\"\"` for a quote inside. A cell starting with `=` is a formula; commas inside its parentheses stay in it. `'0042` keeps the text as typed. Then `sheet.read` the range and check `errors`.\n\
 Addresses are A1 style: `Q1!B3`, `Q1!A1:C9`, `'Q1 2026'!A1`, `Q1!` for a whole sheet. Without a sheet name, an address means the first sheet, so `Q1` alone is the cell Q1.\n\
-The user may edit the file between your calls, in Caudra or another program. Each edit starts from the version you last saw: cells the user changed are left as they are and listed in `refused` with what they hold now, and the rest land on top. A file with features a save would drop, such as charts, macros or pivot tables, is never written in place: edits go to `<name>.edited.xlsx`, and the result says so.\n\
+The user may edit the file between your calls, in Caudra or another program. Each edit starts from the version you last saw: cells the user changed are left as they are and listed in `refused` with what they hold now, and the rest land on top. Every call tells what the user changed since that version, and the version it leaves counts as seen only once the `code` result that shows those changes is in the conversation. After a call tells of such changes, later edits of that workbook in the same `code` call are refused, so make them in a new one. A file with features a save would drop, such as charts, tables, filters, data validation or macros, is never written in place: edits go to `<name>.edited.xlsx`, and the result says so. A save in place still drops print and page settings, headers and footers, page breaks, tab colors, zoom and outline grouping.\n\
+Each call computes the workbook in a separate process that gets 30 seconds and 1 GiB of memory. Past either limit, the call fails and writes nothing. It names the limit unless the system ends the process first. A formula may hold 8,192 characters and nest parentheses and braces 64 levels deep, as in Excel. A save counts the formula as it writes it, which puts quotes around a sheet name that also names a cell, such as `Q1`. When a file already holds a formula that a save would write past these limits, `open` and `read` name it in `note`, and no edit saves until that formula is short enough. IronCalc keeps `2^2^2` as `(2^2)^2`, so each `^` after the first in a chain adds a level.\n\
 Example: `const book = await sheet.create(\"reports/budget.xlsx\", { sheets: [\"Q1\"] })`, `await sheet.write(book, \"Q1!A1\", \"Item,Cost\\nRent,1200\\nTotal,=SUM(B2:B2)\")`, then `await sheet.read(book, \"Q1!A1:B3\")`.",
     members: &[
         MemberDoc {
@@ -248,7 +249,7 @@ Example: `const book = await sheet.create(\"reports/budget.xlsx\", { sheets: [\"
                     "sheets",
                     Type::List(&Type::Str),
                     Fallback::Null,
-                    "The sheets' names, in order: one `Sheet1` when left out.",
+                    "The sheets' names, in order: one `Sheet1` when left out. Up to 255 names Excel takes: 1 to 31 characters, none of `\\ / * ? : [ ]`, no `'` at either end, and no two that differ only in case.",
                 ),
             ],
             returns: Type::Dict,
@@ -350,7 +351,7 @@ Example: `const book = await sheet.create(\"reports/budget.xlsx\", { sheets: [\"
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ path, version, range, values, formulas, errors }`: `values` holds one array per row of computed values, `null` for an empty cell and the code, such as `#DIV/0!`, for an error. `formulas` and `errors` map each such cell's address to its formula or error. Reads at most 5,000 cells.",
+            page: "Returns `{ path, version, range, values, formulas, errors }`: `values` holds one array per row of computed values, `null` for an empty cell and the code, such as `#DIV/0!`, for an error. `formulas` and `errors` map each such cell's address to its formula or error. When the user changed the file since your last call, `note` says what changed. It also names a formula that keeps edits from saving. Reads at most 5,000 cells.",
         },
     ],
 };

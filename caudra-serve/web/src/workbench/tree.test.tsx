@@ -5,18 +5,20 @@ import { activeTab, worktreeKey } from "@/center/model"
 import * as icons from "#web/components/file-icon"
 import { LONG_PRESS_MS } from "#web/lib/long-press"
 import { SELF_NODE } from "@/lib/node"
-import { useApp } from "@/store"
+import { useApp, type AppStore } from "@/store"
 import { hold, lift, type At } from "#web/test/touch"
+import { NOTHING_SELECTED, SAME_ITEM, SELECT_A_FILE } from "@/workbench/compare"
+import { COMPARE_LABELS } from "./compare-selection"
 import type { HostedWorkbench } from "./editors"
 import type { Tree } from "@/workbench/schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import { Listings } from "./listings"
-import { FileTree, HAS_NOTES, SHOW_NOTES_FILES } from "./tree"
+import { FileTree, HAS_NOTES, IGNORED, SHOW_NOTES_FILES } from "./tree"
 import { EXPAND_ON_HOVER_MS } from "./uploads/use-drop"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const TARGET = "src/app/main.ts"
-const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
+const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0, ignored: false })
 const LISTINGS: Record<string, Tree> = {
   "": { entries: [entry("src", "directory"), entry("README.md", "file")], truncated: false },
   src: { entries: [entry("src/app", "directory"), entry("src/lib", "directory")], truncated: false },
@@ -52,7 +54,7 @@ function Files({ client = {} }: { client?: Partial<HostedWorkbench["client"]> })
     return tab?.kind === "file" && worktreeKey(tab) === worktreeKey(WORKTREE) ? tab.path : null
   })
   const loadChildren = async (path: string) => { await Promise.resolve(); listings.set(previous => ({ ...previous, [path]: LISTINGS[path]! })) }
-  const workbench = { listings, expanded, setExpanded, loadChildren, settle: async () => undefined, includeIgnored: false, setIncludeIgnored: () => undefined, status: null, documents: {} }
+  const workbench = { listings, expanded, setExpanded, loadChildren, settle: async () => undefined, status: null, documents: {} }
   return <FileTree hosted={{ worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench} current={current} shown />
 }
 
@@ -95,6 +97,18 @@ test("a folder listed again draws again only the rows whose entry changed", asyn
   await act(async () => relist("", { entries: [{ ...folder }, { ...file, bytes: file.bytes + 1 }], truncated: false }))
   expect(drawn.mock.calls.map(([props]) => props.path)).toEqual([file.path])
   drawn.mockRestore()
+})
+
+test("an ignored entry is listed greyed, and a screen reader hears that it is ignored", async () => {
+  await mountInApp(<Files />)
+  const [folder, file] = LISTINGS[""]!.entries
+  await act(async () => relist("", { entries: [folder, { ...file, ignored: true }], truncated: false }))
+
+  const row = (name: string) => item(name)!.closest("[data-tree-row]")!
+  expect(item("README.md")!.getAttribute("aria-description")).toBe(IGNORED)
+  expect(row("README.md").hasAttribute("data-ignored")).toBe(true)
+  expect(item("src")!.hasAttribute("aria-description")).toBe(false)
+  expect(row("src").hasAttribute("data-ignored")).toBe(false)
 })
 
 test("opening a folder draws again only the rows it adds or moves", async () => {
@@ -172,7 +186,7 @@ test.each<[string, string]>([
   await act(async () => menuItem(label)!.click())
 
   click.mockRestore()
-  expect(downloadTicket).toHaveBeenCalledWith(name, false)
+  expect(downloadTicket).toHaveBeenCalledWith(name)
   expect(saved).toEqual([DOWNLOAD_URL])
 })
 
@@ -185,7 +199,6 @@ test("a right click on the tree's empty space opens the tree's own menu", async 
 
   expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1)
   expect(ROOT_ITEMS.every(label => menuItem(label))).toBe(true)
-  expect(document.querySelector('[role="menuitemcheckbox"]')?.textContent).toBe("Show ignored files")
   expect(menuItem("Rename…")).toBeUndefined()
 })
 
@@ -318,6 +331,78 @@ test("the menu of a row outside the picked ones acts on that row alone", async (
   await click("lib", { ctrlKey: true })
   await rightClick(item("README.md")!)
   expect(menuItem("Rename…")).toBeDefined()
+})
+
+const VIEW = "src/app/view.ts"
+const shownTab = (store: AppStore, kind: string) => Object.values(store.getState().center.tabs).find(tab => tab.kind === kind)
+const disabled = (label: string) => menuItem(label)!.hasAttribute("data-disabled")
+const openApp = async () => { await click("src"); await click("app") }
+/** Picks `label` from the menu of the row named `name`, or of the tree's empty space when null. */
+async function fromMenu(name: string | null, label: string) {
+  await rightClick(name === null ? document.querySelector('[aria-label="File tree"]')! : item(name)!)
+  await act(async () => menuItem(label)!.click())
+}
+
+test("Compare with selected is left out until something is selected", async () => {
+  await mountInApp(<Files />)
+  await rightClick(item("README.md")!)
+  expect(menuItem(COMPARE_LABELS.withSelected)).toBeUndefined()
+  expect(menu()!.textContent).not.toContain(NOTHING_SELECTED)
+})
+
+test.each<[string, string, string]>([
+  ["a file with a folder selected", "src", SELECT_A_FILE],
+  ["the file selected", "README.md", SAME_ITEM],
+])("Compare with selected is off for %s, saying why", async (_, selected, reason) => {
+  await mountInApp(<Files />)
+  await fromMenu(selected, COMPARE_LABELS.select)
+  await rightClick(item("README.md")!)
+  expect(disabled(COMPARE_LABELS.withSelected)).toBe(true)
+  expect(menu()!.textContent).toContain(reason)
+})
+
+test("a file selected for compare opens as the old side of a diff with the file compared", async () => {
+  const { store } = await mountInApp(<Files />)
+  await openApp()
+  await fromMenu("view.ts", COMPARE_LABELS.select)
+  expect(store.getState().compareSelection).toMatchObject({ path: VIEW, kind: "file", label: "view.ts (Working tree)" })
+
+  await fromMenu("main.ts", COMPARE_LABELS.withSelected)
+
+  expect(shownTab(store, "diff")).toEqual({ kind: "diff", ...WORKTREE, path: TARGET, target: "compare", from: VIEW, label: "view.ts (Working tree) ↔ main.ts (Working tree)" })
+})
+
+test("a folder selected for compare opens a direct compare tab with the folder compared, and the root with the root menu", async () => {
+  const { store } = await mountInApp(<Files />)
+  await click("src")
+  await fromMenu("src", COMPARE_LABELS.select)
+  await fromMenu("lib", COMPARE_LABELS.withSelected)
+  await fromMenu(null, COMPARE_LABELS.withSelected)
+
+  const compared = Object.values(store.getState().center.tabs).flatMap(tab => tab.kind === "compare" ? [{ base: tab.base, head: tab.head, direct: tab.direct }] : [])
+  expect(compared).toEqual([{ base: { path: "src" }, head: { path: "src/lib" }, direct: true }, { base: { path: "src" }, head: {}, direct: true }])
+})
+
+test("Compare selected compares two picked rows of one kind, the first picked as the old side", async () => {
+  const { store } = await mountInApp(<Files />)
+  await openApp()
+  await click("main.ts")
+  await click("view.ts", { ctrlKey: true })
+  await rightClick(item("view.ts")!)
+  await act(async () => menuItem(COMPARE_LABELS.selected)!.click())
+  expect(shownTab(store, "diff")).toMatchObject({ path: VIEW, from: TARGET, target: "compare" })
+
+  await click("README.md")
+  await click("lib", { ctrlKey: true })
+  await rightClick(item("lib")!)
+  expect(menu()!.textContent).toContain("2 items selected")
+  expect(menuItem(COMPARE_LABELS.selected)).toBeUndefined()
+})
+
+test("Compare with revision asks for the revision to compare the row with", async () => {
+  const { store } = await mountInApp(<Files />)
+  await fromMenu("src", COMPARE_LABELS.withRevision)
+  expect(store.getState().comparingRevision).toEqual({ worktree: WORKTREE, path: "src", kind: "folder" })
 })
 
 test("the keyboard extends, picks all, narrows and deletes the picked rows", async () => {

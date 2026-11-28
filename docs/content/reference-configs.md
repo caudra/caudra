@@ -19,7 +19,7 @@ description: "Every TOML config file in full, with each key commented out and de
 # file is ~/.config/caudra/caudra.toml, or %APPDATA%\caudra\caudra.toml on
 # Windows. A project .caudra/caudra.toml takes the same settings, except
 # [experimental], [automations], [agent.shell_env], [images], [web],
-# [websearch], [browser], [link], and the ones marked global-only.
+# [websearch], [browser], [link], [memory], and the ones marked global-only.
 #
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
@@ -369,6 +369,21 @@ version = 8
 # Type: u32.
 # work_nudge_compactions = 2
 
+# Successful file edits or build-mode task delegations, across at least two
+# files, since the latest request before Caudra reminds the main agent to start
+# a todo list. Caudra sends it once per request, and never after the agent
+# called `todo_write` for that request or while the list has open items. 0
+# disables this trigger.
+# Type: u32.
+# todo_nudge_edits = 3
+
+# Tool-call responses since the latest request before Caudra reminds the main
+# agent to start a todo list, whatever the tools did. Parallel calls and a
+# `batch` count as one. Shares the once-per-request limit of
+# `todo_nudge_edits`. 0 disables this trigger.
+# Type: u32.
+# todo_nudge_rounds = 8
+
 # Minutes a background shell may run before Caudra asks the agent waiting on it
 # whether to keep waiting or to check whether the command hangs. Repeated at
 # every further interval while it runs. Foreground shells are never nudged. 0
@@ -463,7 +478,7 @@ version = 8
 # minutes after it ends, `off` never. Each refresh is billed as a cache read.
 # Global config only.
 # Type: string.
-# cache_warming = "off"
+# cache_warming = "running"
 
 # What reopening a session does with work cut off when Caudra stopped (a crash,
 # a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at
@@ -1198,8 +1213,11 @@ version = 8
 
 # When a new memory note is written, name existing notes that may cover the
 # same topic in the write receipt. The write itself is never blocked or
-# changed. Sends redacted excerpts of the new note and of keyword-matched
-# notes. Modes: off, shadow, advise.
+# changed. Before a dream, also judge whether two notes a dream rereads
+# together are duplicates, whether one supersedes or refines the other, or
+# whether they are unrelated, as a hint to the dream. Sends redacted excerpts
+# of the new note and of keyword-matched notes, or of both notes. Modes: off,
+# shadow, advise.
 # Type: string.
 # memory_duplicates = "advise"
 
@@ -1209,6 +1227,24 @@ version = 8
 # reply before it. Modes: off, shadow, advise.
 # Type: string.
 # memory_nudge = "off"
+
+# When you move a note in `/memory`, suggest where it belongs: the project,
+# this machine only (`AGENTS.local.md`), or one of the global collections the
+# project sees. The note never moves without you. Sends the project's directory
+# name, the names of those collections, and the note's name and a redacted
+# excerpt. Leaves a global note out unless `[memory] global_decisions` is on.
+# Modes: off, shadow, advise.
+# Type: string.
+# memory_scope = "advise"
+
+# Judge whether a new user message asks for work of several distinct steps.
+# Shadow only records the score. In `advise`, a score at or above
+# `thresholds.todo_nudge` lets the todo-list reminder
+# (`agent.todo_nudge_edits`) go in after one successful edit instead of the
+# configured count across two files. Sends redacted excerpts of the message
+# and, when it is short, of the request before it. Modes: off, shadow, advise.
+# Type: string.
+# todo_nudge = "shadow"
 
 # During compaction, keep the tool results most relevant to the active goal,
 # open todos, and latest request instead of only the newest, and keep the most
@@ -1231,6 +1267,49 @@ version = 8
 # Modes: off, shadow, enforce.
 # Type: string.
 # source_code_context = "enforce"
+
+# Before a learning run, score each item of its digest by how likely a later
+# session would act differently for knowing it. `enforce` leaves out the items
+# judged routine at `routing_confidence`, fills the digest with the likeliest
+# first, and skips the run, with no learner model call, when nothing is left.
+# `advise` only logs what it would leave out. Sends a redacted excerpt of each
+# item. Modes: off, shadow, advise, enforce.
+# Type: string.
+# learning_salience = "enforce"
+
+# Before a dream, judge whether the oldest notes that look like a status, a
+# commit, a version or a plan really go stale on their own. `enforce` keeps the
+# notes judged stable off the dream's worklist. `advise` only logs the
+# judgement. Sends each note's name and a redacted excerpt. Modes: off, shadow,
+# advise, enforce.
+# Type: string.
+# memory_volatility = "enforce"
+
+# Before a dream, judge whether a later history item confirms or contradicts a
+# note read since the last dream. `enforce` puts a contradicted note on the
+# dream's worklist. `advise` only logs the judgement. Sends the note's name, a
+# redacted excerpt, and a redacted excerpt of the history item. Modes: off,
+# shadow, advise, enforce.
+# Type: string.
+# memory_still_true = "advise"
+
+# When `[memory] index` is on, judge which rows of the project's topic index
+# fit a new user message before recall, and add the notes of the rows judged
+# relevant to the notes recall weighs. When the feature is off or the engine
+# fails, the rows that share words with the request add theirs. Sends a
+# redacted excerpt of the request and each row's topic, cue and note names.
+# Modes: off, shadow, enforce.
+# Type: string.
+# memory_index = "enforce"
+
+# Before a learning run or a dream proposes a skill draft in `/learn`, judge
+# whether it holds a reusable procedure rather than a fact, a one-off fix or a
+# status. `enforce` leaves out a draft judged no procedure at
+# `routing_confidence`. `advise` only logs the judgement. Sends the draft's
+# name, description, a redacted excerpt of its steps, and how many sessions it
+# cites. Modes: off, shadow, advise, enforce.
+# Type: string.
+# skill_candidate = "enforce"
 
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,
@@ -1277,6 +1356,12 @@ version = 8
 # Type: float.
 # question_tool_nudge = 0.85
 
+# Minimum noul score for treating a request as multi-step work, which lets the
+# todo-list reminder go in after one edit. It applies only in `advise`. Errors
+# and lower scores leave the configured edit count in force.
+# Type: float.
+# todo_nudge = 0.85
+
 # Relevance probability below which an enforcing rerank feature prunes or
 # demotes a candidate. Memory search omits it, compaction retention keeps a
 # newer result in its place, and tool search ranks it after the candidates
@@ -1289,6 +1374,12 @@ version = 8
 # reminder.
 # Type: float.
 # recall_confidence = 0.75
+
+# Relevance probability a row of the topic index needs before memory recall
+# weighs the notes it names. Recall still judges each note against
+# `recall_confidence`.
+# Type: float.
+# index_confidence = 0.5
 
 [automations]
 # Limits for automations, which need `automations = true` under [experimental].
@@ -1402,10 +1493,11 @@ version = 8
 # max_permission_mode = "auto"
 
 # What a hub reaches besides sessions: `workbench` for files, changes, and
-# search, `terminal`, `browser`, and `mail` for experimental agent messaging.
-# Services left out are refused.
+# search, `terminal`, `browser`, `mail` for experimental agent messaging, and
+# `memory` for experimental sync of the global memory collections this machine
+# accepts from the hub. Services left out are refused.
 # Type: string[].
-# services = ["workbench", "terminal", "browser", "mail"]
+# services = ["workbench", "terminal", "browser", "mail", "memory"]
 
 # Links `caudra node` and the TUI to a `caudra serve` of the same state on this
 # machine, through that server's socket.
@@ -1469,6 +1561,47 @@ version = 8
 # self-hosted ntfy. Loopback and link-local addresses stay refused.
 # Type: bool.
 # allow_private_endpoints = false
+
+[memory]
+# Global memory: where its collections live, and whether the decision engine
+# may read them. Only the global caudra.toml may hold this table.
+
+# A folder that holds the global memory collections instead, such as one a file
+# sync tool keeps in step between machines. Each collection is a
+# `<collection>/memories/` folder in it. While the folder is missing, global
+# notes stay out of the view and recall, and nothing is deleted. Dreams never
+# change the collections in this folder.
+# Type: string. Default: `global/` in the state directory.
+# global_dir = <string>
+
+# Lets the decision engine read global notes: recall, search ranking and
+# duplicate advice then cover the collections a project sees, and
+# `memory_scope` and a dream's decision features may judge them. When off, the
+# engine reads only project notes.
+# Type: bool.
+# global_decisions = false
+
+# Keeps a topic index at the head of the memory view once a project's notes no
+# longer fit a line each. Dreams write its rows, each naming a kind of task and
+# up to 4 notes it needs, at most 40 rows and 4 KiB, and recall reads them for
+# candidates. A row whose note changed stays out until the next dream rewrites
+# the index.
+# Type: bool.
+# index = false
+
+# [[memory.collections]]
+# One rule per element. A project sees every collection whose rule matches its
+# root, in file order, and writes to the first; a project no rule matches sees
+# `default`.
+
+# The collection: lowercase ASCII letters, digits and `-`, at most 64 bytes.
+# Type: string. Required.
+# name = "work"
+
+# Globs over project roots that see this collection, such as `~/work/**`. A
+# linked worktree matches as its main checkout. `**` matches every project.
+# Type: string[]. Required.
+# projects = ["~/work/**"]
 
 [browser]
 # The browser `caudra serve` runs for each project. Only the global caudra.toml

@@ -45,9 +45,9 @@ use humantime::format_duration;
 use ignore::WalkBuilder;
 use serde_json::Value;
 
-use crate::agent::LoadedInstructions;
 use crate::agent::budget::CallAllowance;
 use crate::agent::change_recording::ChangeRecorder;
+use crate::agent::{LoadedInstructions, SessionCallIds};
 use crate::background::{JobScope, JobView, ShellLive};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
@@ -55,7 +55,7 @@ use crate::code::hosted::HostedCall;
 use crate::context::ContextPublisher;
 use crate::decisions::{DecisionFeature, Decisions, NoteAnchor, NoteDraft, NoteSink, PendingNote};
 use crate::mcp::{McpSession, SEPARATOR as MCP_SEPARATOR};
-use crate::permissions::PermissionManager;
+use crate::permissions::{PermissionManager, PermissionResourceKind};
 use crate::secrets::SessionSecrets;
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
@@ -72,6 +72,7 @@ use caudra_providers::images::images_available;
 use caudra_providers::provider::Provider;
 use caudra_providers::{Model, TokenScale};
 use caudra_storage::StateDir;
+use caudra_storage::history_search::{HistoryRef, HistoryStream};
 use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -130,6 +131,14 @@ impl ToolFilter {
             Self::AllExcept(blocked) => !blocked.iter().any(|n| n == name),
             Self::ReadOnly(inner) | Self::Reads(inner) => inner.matches(name),
         }
+    }
+
+    /// Only the tools of `names` that `ceiling` admits, each call held to
+    /// [`Self::Reads`].
+    pub fn reads_among(names: &[&str], ceiling: &Self) -> Self {
+        Self::Only(names.iter().map(|name| (*name).to_owned()).collect())
+            .intersect(ceiling)
+            .reads_only()
     }
 
     pub fn reads_only(self) -> Self {
@@ -599,6 +608,13 @@ pub struct ToolContext {
     pub context_publisher: Option<ContextPublisher>,
     pub tool_output_store: Option<Arc<ToolOutputStore>>,
     pub tool_use_id: Option<String>,
+    /// The history item of the call this context serves, once its
+    /// conversation holds it. `None` for a call started before its response
+    /// was whole.
+    pub call_ref: Option<HistoryRef>,
+    /// The conversation this agent's calls are kept in: the main one, or a
+    /// subagent's, by its task id.
+    pub stream: HistoryStream,
     pub root_tool_use_id: Option<String>,
     /// The tool result in this conversation that acknowledges owned job admission.
     /// Unlike the display root, this never names a call in a parent agent's history.
@@ -621,6 +637,9 @@ pub struct ToolContext {
     /// a subagent inherits its parent's handle: staleness is per-agent, but two
     /// concurrent agents must not write one file at once.
     pub path_locks: Arc<PathLocks>,
+    /// Every call id the session tree went by. Inherited by subagents like
+    /// `path_locks`, since one map stores every agent's outputs by call id.
+    pub call_ids: Arc<SessionCallIds>,
     /// Records what each call changes in the session directory. Inherited by
     /// subagents like `path_locks`, and `None` where recording is off or
     /// nothing reverts files, such as local headless runs.
@@ -672,6 +691,24 @@ impl ToolContext {
         } else {
             ToolFailure::Other
         }
+    }
+
+    /// Why a call is refused because one of the files or directories it
+    /// names lies outside the session's read roots, when its run is held to
+    /// them. A link counts by where it resolves.
+    pub fn outside_read_roots(&self, intent: &PermissionIntent) -> Option<&'static str> {
+        let refusal = self.call_allowance.outside_refusal()?;
+        let roots = self.permissions.read_roots();
+        intent
+            .resources
+            .iter()
+            .any(|resource| {
+                matches!(
+                    resource.kind,
+                    PermissionResourceKind::File | PermissionResourceKind::Directory
+                ) && !roots.admits(Path::new(&resource.value))
+            })
+            .then_some(refusal)
     }
 
     pub fn job_scope(&self) -> Option<JobScope> {
@@ -941,6 +978,8 @@ pub fn standalone_tool_ctx(
         context_publisher: None,
         tool_output_store: None,
         tool_use_id: None,
+        call_ref: None,
+        stream: HistoryStream::Main,
         root_tool_use_id: None,
         local_root_tool_use_id: None,
         answers,
@@ -957,6 +996,7 @@ pub fn standalone_tool_ctx(
         file_tracker,
         // Every caller is a one-shot or a test, so nothing shares these.
         path_locks: PathLocks::fresh(),
+        call_ids: Arc::default(),
         changes: None,
         prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
         prompt_profiles: Arc::new(crate::prompt::profile::PromptProfileCatalog::default()),

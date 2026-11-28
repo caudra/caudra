@@ -26,6 +26,7 @@ use caudra_providers::{
     CacheKey, HistoryItem, Message, ThinkingConfig, TokenUsage, add_cost, expand_message,
 };
 use caudra_storage::{
+    StateDir,
     background::JobOwner,
     decision_log::DecisionEffect,
     id::SessionId,
@@ -34,6 +35,7 @@ use caudra_storage::{
     tool_outputs::ToolOutputStore,
 };
 
+use super::budget::CallAllowance;
 use super::cache_warming::{CacheWarmer, WarmerContext, subagent_mode};
 use super::favorites;
 use super::live_switch::{ConversationControl, SettingsChange};
@@ -49,6 +51,7 @@ use crate::decisions::{
     DecisionFeature, DecisionReceipt, DecisionState, Decisions, NoteDraft, NoteOutcome,
     redacted_excerpt,
 };
+use crate::memory::global::{GlobalMemory, GlobalStore};
 use crate::memory::store::MemoryStore;
 use crate::permissions::PassiveDecisionRevision;
 use crate::prompt::PromptId;
@@ -564,6 +567,10 @@ pub struct Subagent {
     terminal_report: Option<Arc<AtomicBool>>,
     /// Recalled from on every prompt, with no memory view in its prompt.
     memory_store: Option<Arc<MemoryStore>>,
+    recall_collections: Vec<GlobalStore>,
+    /// The launching context's, so a run held to a number of calls holds
+    /// its launched agent to them too.
+    call_allowance: CallAllowance,
 }
 
 impl Subagent {
@@ -964,9 +971,11 @@ impl Subagent {
                 tools: self.tools.clone(),
                 tools_fixed: false,
                 memory_store: self.memory_store.clone(),
+                recall_collections: self.recall_collections.clone(),
             },
         )
         .with_answers(Arc::clone(&self.answer_rx))
+        .with_call_allowance(self.call_allowance.clone())
         .with_interrupt_source(interrupt_source)
         .with_cancel(cancel)
         .with_mcp(self.mcp.clone())
@@ -1324,7 +1333,10 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         SubagentTaskMode::Plan => (
             AgentMode::ReadOnly,
             PromptId::Research,
-            crate::prompt::TASK_PLAN_CONTRACT,
+            match ctx.config.background_run {
+                true => crate::prompt::TASK_BACKGROUND_CONTRACT,
+                false => crate::prompt::TASK_PLAN_CONTRACT,
+            },
             ToolAudience::RESEARCH_SUB,
         ),
         SubagentTaskMode::Build => (
@@ -2055,6 +2067,10 @@ fn build(
 
     info!(name = %name, model = %resolved.model.id, "subagent session opened");
     let memory_store = recall_store(ctx, &tool_filter);
+    let recall_collections = memory_store
+        .as_ref()
+        .map(|_| recall_collections(ctx))
+        .unwrap_or_default();
     let context_publisher = ctx
         .context_publisher
         .as_ref()
@@ -2139,6 +2155,8 @@ fn build(
         start: Instant::now(),
         closed: false,
         memory_store,
+        recall_collections,
+        call_allowance: ctx.call_allowance.clone(),
     })
 }
 
@@ -2158,6 +2176,25 @@ fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<Memor
     memory::open_store(ctx, &ctx.permissions.project_cwd())
         .inspect_err(|error| warn!(%error, "subagent memory recall unavailable"))
         .ok()
+}
+
+/// The global collections a local child pools with its project's notes:
+/// those its project sees, when the user lets the decision engine read them
+/// and the run may read global notes at all.
+fn recall_collections(ctx: &ToolContext) -> Vec<GlobalStore> {
+    if ctx.workspace_session.is_some()
+        || ctx.config.no_global_memory
+        || !ctx.config.memory.global_decisions
+    {
+        return Vec::new();
+    }
+    let Ok(state) = StateDir::resolve() else {
+        return Vec::new();
+    };
+    GlobalMemory::open(&state, &ctx.config.memory, &ctx.permissions.project_cwd())
+        .for_decisions()
+        .cloned()
+        .collect()
 }
 
 fn expand_history(messages: &[Message]) -> Vec<HistoryItem> {
@@ -3088,11 +3125,17 @@ mod tests {
 
     /// The mode is the one thing a subagent must not be able to talk itself out
     /// of, so it arrives the same way the main agent's does.
-    #[test_case(SubagentTaskMode::Plan, crate::prompt::TASK_PLAN_CONTRACT ; "plan")]
-    #[test_case(SubagentTaskMode::Build, crate::prompt::TASK_BUILD_CONTRACT ; "build")]
-    fn a_task_is_told_the_mode_it_was_granted(mode: SubagentTaskMode, expected: &str) {
+    #[test_case(SubagentTaskMode::Plan, false, crate::prompt::TASK_PLAN_CONTRACT ; "plan")]
+    #[test_case(SubagentTaskMode::Build, false, crate::prompt::TASK_BUILD_CONTRACT ; "build")]
+    #[test_case(SubagentTaskMode::Plan, true, crate::prompt::TASK_BACKGROUND_CONTRACT ; "background")]
+    fn a_task_is_told_the_mode_it_was_granted(
+        mode: SubagentTaskMode,
+        background: bool,
+        expected: &str,
+    ) {
         smol::block_on(async {
-            let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            ctx.config.background_run = background;
             let mut subagent = open_task(&ctx, task_options(Some(mode))).await.unwrap();
 
             assert_eq!(subagent.mode_notice.as_deref(), Some(expected));
@@ -4605,5 +4648,14 @@ mod tests {
             serde_json::to_value(projected).unwrap(),
             serde_json::to_value(messages).unwrap()
         );
+    }
+
+    #[test]
+    fn a_run_without_global_memory_recalls_no_collection() {
+        let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+        ctx.config.memory.global_decisions = true;
+        ctx.config.no_global_memory = true;
+
+        assert!(recall_collections(&ctx).is_empty());
     }
 }

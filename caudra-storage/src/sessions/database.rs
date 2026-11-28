@@ -46,7 +46,7 @@ use rusqlite::ffi::{self, Error as SqliteErrorCode};
 use rusqlite::limits::Limit;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{
-    Connection, Error as SqliteError, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension,
+    Connection, Error as SqliteError, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension, Row,
     Transaction, TransactionBehavior, params, params_from_iter,
 };
 use serde::Serialize;
@@ -161,6 +161,46 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 62.
+#[cfg(test)]
+macro_rules! memory_downgrade {
+    () => {
+        concat!(
+            "DROP TABLE memory_sync_members; DROP TABLE memory_sync_heads; \
+             DROP TABLE memory_sync_notes; DROP TABLE memory_sync_applied; \
+             DROP TABLE memory_sync_accepted; DROP TABLE memory_sync_offers; \
+             DROP TABLE memory_sync_mirror; DROP TABLE memory_sync_outbox; \
+             DROP TABLE memory_sync_deleted; DROP TABLE memory_sync_forgotten; \
+             DROP TABLE memory_sync_floors; \
+             ALTER TABLE memory_nodes DROP COLUMN through_seq; \
+             DROP TABLE memory_index; \
+             DROP TABLE memory_dream_scopes; DROP TABLE memory_reads; DROP TABLE memory_stable; \
+             DROP TABLE memory_dreamed; \
+             DROP TABLE memory_dream_days; DROP TABLE memory_claims; DROP TABLE memory_cues; \
+             DROP TABLE memory_pending; \
+             ALTER TABLE learning_edits DROP COLUMN op; \
+             ALTER TABLE learning_edits DROP COLUMN proposal;\n\
+             DROP TABLE memory_access;\nDROP INDEX memory_entries_name;\n\
+             ALTER TABLE memory_entries RENAME TO memory_entries_v62;\n",
+            crate::memory_journal::entries_table_v23!(),
+            "INSERT INTO memory_entries \
+             (scope, seq, kind, name, heading, hash, origin, created_ms, forgotten, body) \
+             SELECT scope, seq, kind, name, heading, hash, origin, created_ms, forgotten, body \
+             FROM memory_entries_v62;\nDROP TABLE memory_entries_v62;\n\
+             ALTER TABLE learning_runs DROP COLUMN kind; ALTER TABLE learning_runs DROP COLUMN counts; \
+             ALTER TABLE learning_runs DROP COLUMN contradicted;"
+        )
+    };
+}
+
+/// Undoes schema 61.
+#[cfg(test)]
+macro_rules! turn_invocations_downgrade {
+    () => {
+        "ALTER TABLE turn_totals DROP COLUMN invocation_id;"
+    };
+}
+
 /// Undoes schema 60.
 #[cfg(test)]
 macro_rules! workflows_downgrade {
@@ -179,8 +219,13 @@ macro_rules! workflows_downgrade {
         )
     };
 }
+/// Undoes schemas 62 to 60.
 #[cfg(test)]
-pub(crate) const WORKFLOWS_DOWNGRADE: &str = workflows_downgrade!();
+pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    memory_downgrade!(),
+    turn_invocations_downgrade!(),
+    workflows_downgrade!()
+);
 
 /// Undoes schema 59.
 #[cfg(test)]
@@ -257,12 +302,14 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 60 to 52, for the tests here and in the modules below that
+/// Undoes schemas 62 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            memory_downgrade!(),
+            turn_invocations_downgrade!(),
             workflows_downgrade!(),
             worktree_origins_downgrade!(),
             messaging_downgrade!(),
@@ -276,6 +323,8 @@ macro_rules! session_arrangement_downgrade {
     };
 }
 
+#[path = "checkpointer.rs"]
+mod checkpointer;
 #[path = "fresh_database.rs"]
 mod fresh_database;
 #[path = "media_payloads.rs"]
@@ -287,6 +336,7 @@ mod runtime_pool;
 #[path = "source_code_rename.rs"]
 mod source_code_rename;
 
+pub use checkpointer::{CheckpointStall, take_checkpoint_stall};
 pub use runtime_pool::RuntimeDatabase;
 pub use source_code_rename::SOURCE_CODE_TOOL_RENAMES;
 
@@ -303,7 +353,7 @@ use crate::automation::{
     SESSION_AUTOMATION_BYTES, automation_running, automation_totals, relocate_automations,
     trim_automations,
 };
-use crate::background::{JobOwner, accept_owned_job_event};
+use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::board::bump_linked_board_clocks;
 use crate::id::{Id, IdKind, ItemId, MessageId, SessionId};
@@ -329,7 +379,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 60;
+const SCHEMA_VERSION: i64 = 62;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -359,7 +409,6 @@ const USAGE_SAVEPOINT_ROLLBACK: &str = "ROLLBACK TO usage_riders";
 const USAGE_SAVEPOINT_RELEASE: &str = "RELEASE usage_riders";
 const RUNTIME_OWNER_CHECKPOINT: &str = "job owner checkpoint";
 const INITIALIZATION_LOCKED: &str = "session database initialization is locked";
-const WAL_AUTO_CHECKPOINT_PAGES: i64 = 1000;
 /// What `journal_size_limit` keeps. The WAL is a ring buffer that a checkpoint
 /// resets rather than shrinks, and this limit only truncates it back down to
 /// itself, so this is a floor for the observed `-wal` size after any burst, not
@@ -773,6 +822,8 @@ const PURPOSE_USAGE: UsageTable = UsageTable {
 /// orders behind the same row mapper.
 const TOOL_BUCKET_COLUMNS: &str =
     "bucket_start, tool, source, cwd, outcome, calls, duration_ms, tokens, latency";
+const TURN_TOTALS_COLUMNS: &str = "input_tokens, output_tokens, cache_creation_input_tokens, \
+     cache_read_input_tokens, cost_usd, model, provider, duration_ms";
 const TOOL_LEDGER_LATENCY: &str = "tool_ledger.latency";
 const SESSION_TOOL_LATENCY: &str = "session_tool_usage.latency";
 
@@ -1045,7 +1096,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 22,
         to: 23,
-        sql: crate::memory_journal::TABLES,
+        sql: crate::memory_journal::TABLES_V23,
     },
     Migration {
         from: 23,
@@ -1232,6 +1283,16 @@ const MIGRATIONS: &[Migration] = &[
         to: 60,
         sql: DROP_WORKFLOWS,
     },
+    Migration {
+        from: 60,
+        to: 61,
+        sql: TURN_INVOCATIONS,
+    },
+    Migration {
+        from: 61,
+        to: 62,
+        sql: "",
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1320,6 +1381,13 @@ CREATE TABLE turn_totals (
     duration_ms                 INTEGER,
     PRIMARY KEY(session_id, prompt_id)
 ) STRICT, WITHOUT ROWID;
+"#;
+
+/// Which subagent run a turn belongs to: `NULL` for a turn of the main
+/// conversation, the run's invocation id for a turn of a subagent. A prompt
+/// id names one message, so it stays the key.
+const TURN_INVOCATIONS: &str = r#"
+ALTER TABLE turn_totals ADD COLUMN invocation_id TEXT;
 "#;
 
 /// Which automation sent a message for its session, a stamp ordering every
@@ -1600,7 +1668,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1631,7 +1699,8 @@ fn full_schema() -> String {
         crate::commit_origins::TABLE,
         crate::board::TABLES,
         MESSAGING_SCHEMA.concat(),
-        crate::worktree_origins::TABLE
+        crate::worktree_origins::TABLE,
+        MEMORY_SCHEMA.concat()
     )
 }
 
@@ -1647,6 +1716,28 @@ const MESSAGING_SCHEMA: [&str; 10] = [
     crate::messages::COMMISSIONS_TABLE,
     crate::mail_events::TABLES,
     crate::commission_spans::TABLE,
+];
+
+/// What schema 62 adds for memory, in order: learning run outcomes, dreams,
+/// the topic index, summary watermarks, and hub sync.
+const MEMORY_SCHEMA: [&str; 5] = [
+    crate::learning::RUN_OUTCOME_COLUMNS,
+    crate::memory_groups::DREAM_SCHEMA,
+    crate::memory_index::TABLE,
+    crate::memory_journal::WATERMARKS,
+    crate::memory_sync::TABLES,
+];
+
+/// [`MEMORY_SCHEMA`] for a database at schema 61, which also rebuilds the
+/// journal's entries with their provenance and dates each built summary line
+/// by the entries written before it.
+const MEMORY_MIGRATION: [&str; 6] = [
+    crate::learning::RUN_OUTCOME_COLUMNS,
+    crate::memory_journal::PROVENANCE_MIGRATION,
+    crate::memory_groups::DREAM_SCHEMA,
+    crate::memory_index::TABLE,
+    crate::memory_journal::WATERMARKS_MIGRATION,
+    crate::memory_sync::TABLES,
 ];
 
 /// One turn on its way into [`usage_ledger`](USAGE_LEDGER_TABLE). Borrowed
@@ -1795,8 +1886,10 @@ struct RowDigests {
     task_specs: HashMap<String, Option<RowDigest>>,
     auxiliary: Option<RowDigest>,
     /// Kept whole rather than digested: a turn's row is smaller than its
-    /// encoding, and only the turn under way changes between saves.
-    turn_totals: HashMap<MessageId, TurnTotals>,
+    /// encoding, and only the turn under way changes between saves. Each
+    /// turn is listed with the subagent run it belongs to, `None` for the
+    /// main conversation's.
+    turn_totals: HashMap<MessageId, (Option<String>, TurnTotals)>,
 }
 
 /// Where a stored session works, and whether that is a remote workspace,
@@ -1988,9 +2081,9 @@ struct RootRow {
 /// Where one write spent its time, logged on drop when any phase reaches
 /// [`SLOW_WRITE_THRESHOLD`]: preparing rows before `BEGIN IMMEDIATE`, waiting
 /// for it, running statements, then `COMMIT`. `hold` is statements plus
-/// commit, the time inside the transaction. SQLite runs an automatic
-/// checkpoint after the writer lock is released but before `COMMIT`
-/// returns, so `hold` bounds lock ownership from above rather than proving it.
+/// commit, the time inside the transaction. `COMMIT` can also run a
+/// checkpoint after releasing the writer lock (see [`checkpointer`]), so
+/// `hold` bounds lock ownership from above rather than proving it.
 pub(crate) struct WriteTiming {
     operation: &'static str,
     session_id: Option<SessionId>,
@@ -4029,6 +4122,25 @@ impl SessionDatabase {
             .ok()))
     }
 
+    /// What the subagent turn `prompt` started spent and how long it took,
+    /// whichever run of `session` it belongs to. A turn of the main
+    /// conversation is not a subagent's.
+    pub fn subagent_turn_totals(
+        &self,
+        session: SessionId,
+        prompt: MessageId,
+    ) -> Result<Option<TurnTotals>, SessionError> {
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {TURN_TOTALS_COLUMNS} FROM turn_totals \
+             WHERE session_id = ?1 AND prompt_id = ?2 AND invocation_id IS NOT NULL"
+        ))?;
+        let mut rows = statement.query(params![
+            session.as_bytes().as_slice(),
+            prompt.as_bytes().as_slice()
+        ])?;
+        rows.next()?.map(turn_totals_of).transpose()
+    }
+
     pub fn load_with_cursor_for_session<M, U, T>(
         &self,
         id: SessionId,
@@ -4892,6 +5004,14 @@ impl SessionDatabase {
                 if let Some(forked) = &session.forked_outputs {
                     copy_saved_outputs(&transaction, forked.source, session.id, &forked.ids)?;
                 }
+                if let Some(forked) = &session.forked_tasks {
+                    copy_background_tasks(
+                        &transaction,
+                        forked.source,
+                        session.id,
+                        &forked.records,
+                    )?;
+                }
                 0
             }
         };
@@ -5597,7 +5717,7 @@ where
     let usage_by_model = query_usage(connection, &MODEL_USAGE, id)?;
     let usage_by_purpose = query_usage(connection, &PURPOSE_USAGE, id)?;
     let tool_usage = query_tool_usage(connection, id)?;
-    let turn_totals = query_turn_totals(connection, id)?;
+    let (turn_totals, subagent_turn_totals) = query_turn_totals(connection, id)?;
     let subagent_item_count = subagent_messages.values().map(|items| items.len()).sum();
     for (field, actual, expected) in [
         (
@@ -5658,6 +5778,7 @@ where
         tool_outputs,
         tool_records,
         turn_totals,
+        subagent_turn_totals,
         subagent_messages,
         subagent_task_specs,
         subagents,
@@ -5676,6 +5797,8 @@ where
         base_write_version: AtomicI64::new(root.write_version),
         write_version,
         forked_outputs: None,
+        unreadable_tool_outputs: unreadable_tool_ids.clone(),
+        forked_tasks: None,
     };
     let mut cursor = SessionCursor::new(
         &session,
@@ -5901,17 +6024,22 @@ impl RowDigests {
                 })
                 .collect(),
             auxiliary: auxiliary_digest(session),
-            turn_totals: session.turn_totals.clone(),
+            turn_totals: kept_turns(session)
+                .map(|(prompt, invocation, totals)| {
+                    (*prompt, (invocation.map(str::to_owned), totals.clone()))
+                })
+                .collect(),
         }
     }
 
     fn changed_turns<'a>(
         &'a self,
         saved: &'a RowDigests,
-    ) -> impl Iterator<Item = (&'a MessageId, &'a TurnTotals)> {
+    ) -> impl Iterator<Item = (&'a MessageId, Option<&'a str>, &'a TurnTotals)> {
         self.turn_totals
             .iter()
-            .filter(|(prompt, totals)| saved.turn_totals.get(*prompt) != Some(*totals))
+            .filter(|(prompt, turn)| saved.turn_totals.get(*prompt) != Some(*turn))
+            .map(|(prompt, (invocation, totals))| (prompt, invocation.as_deref(), totals))
     }
 
     fn dropped_turns<'a>(&'a self, saved: &'a RowDigests) -> impl Iterator<Item = &'a MessageId> {
@@ -6333,6 +6461,7 @@ fn open_writable_connection(
         migration_lock.lock_shared().map_err(StorageError::from)?;
     }
     retry.run(|| configure(&connection))?;
+    checkpointer::watch(&mut connection, state_dir)?;
     if let ConnectionRetry::Runtime(retry) = retry {
         retry.check(RUNTIME_CONNECTION_SETUP)?;
     }
@@ -6621,12 +6750,11 @@ fn configure(connection: &Connection) -> Result<(), SessionError> {
     // FULL preserves the prior sync-before-ack durability intent. The journal
     // size limit trims WAL retention after checkpoints and must never justify
     // deleting live sidecars.
-    connection.execute_batch(&format!(
+    connection.execute_batch(
         "PRAGMA foreign_keys = ON;\
          PRAGMA synchronous = FULL;\
-         PRAGMA wal_autocheckpoint = {WAL_AUTO_CHECKPOINT_PAGES};\
-         PRAGMA trusted_schema = OFF;"
-    ))?;
+         PRAGMA trusted_schema = OFF;",
+    )?;
     Ok(())
 }
 
@@ -6970,6 +7098,11 @@ fn migrate_to_current(
         if step.to == 58 {
             transaction.execute_batch(crate::automation::COMMISSION_TRIGGER_MIGRATION)?;
             for sql in MESSAGING_SCHEMA {
+                transaction.execute_batch(sql)?;
+            }
+        }
+        if step.to == 62 {
+            for sql in MEMORY_MIGRATION {
                 transaction.execute_batch(sql)?;
             }
         }
@@ -7891,28 +8024,49 @@ fn insert_children<M, U, T>(
             insert_subagent_history(transaction, session.id, id, ordinal, payload)?;
         }
     }
-    upsert_turn_totals(transaction, session.id, &session.turn_totals)?;
+    upsert_turn_totals(transaction, session.id, kept_turns(session))?;
     replace_auxiliary(transaction, session)
+}
+
+/// Every turn `session` keeps totals of, with the subagent run it belongs
+/// to, `None` for the main conversation's.
+fn kept_turns<M, U, T>(
+    session: &Session<M, U, T>,
+) -> impl Iterator<Item = (&MessageId, Option<&str>, &TurnTotals)> {
+    let main = session
+        .turn_totals
+        .iter()
+        .map(|(prompt, totals)| (prompt, None, totals));
+    let subagents = session
+        .subagent_turn_totals
+        .iter()
+        .flat_map(|(invocation, turns)| {
+            turns
+                .iter()
+                .map(move |(prompt, totals)| (prompt, Some(invocation.as_str()), totals))
+        });
+    main.chain(subagents)
 }
 
 fn upsert_turn_totals<'a>(
     transaction: &Transaction<'_>,
     session_id: SessionId,
-    turns: impl IntoIterator<Item = (&'a MessageId, &'a TurnTotals)>,
+    turns: impl IntoIterator<Item = (&'a MessageId, Option<&'a str>, &'a TurnTotals)>,
 ) -> Result<(), SessionError> {
     let mut statement = transaction.prepare_cached(
         "INSERT INTO turn_totals (\
              session_id, prompt_id, input_tokens, output_tokens, cache_creation_input_tokens,\
-             cache_read_input_tokens, cost_usd, model, provider, duration_ms\
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             cache_read_input_tokens, cost_usd, model, provider, duration_ms, invocation_id\
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
          ON CONFLICT(session_id, prompt_id) DO UPDATE SET \
              input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,\
              cache_creation_input_tokens = excluded.cache_creation_input_tokens,\
              cache_read_input_tokens = excluded.cache_read_input_tokens,\
              cost_usd = excluded.cost_usd, model = excluded.model,\
-             provider = excluded.provider, duration_ms = excluded.duration_ms",
+             provider = excluded.provider, duration_ms = excluded.duration_ms,\
+             invocation_id = excluded.invocation_id",
     )?;
-    for (prompt, totals) in turns {
+    for (prompt, invocation, totals) in turns {
         statement.execute(params![
             session_id.as_bytes().as_slice(),
             prompt.as_bytes().as_slice(),
@@ -7933,6 +8087,7 @@ fn upsert_turn_totals<'a>(
                 .duration_ms
                 .map(|duration| to_i64(duration, "turn_totals.duration_ms"))
                 .transpose()?,
+            invocation,
         ])?;
     }
     Ok(())
@@ -7954,38 +8109,50 @@ fn delete_turn_totals<'a>(
     Ok(())
 }
 
-fn query_turn_totals(
-    connection: &Connection,
-    id: SessionId,
-) -> Result<HashMap<MessageId, TurnTotals>, SessionError> {
-    let mut statement = connection.prepare(
-        "SELECT prompt_id, input_tokens, output_tokens, cache_creation_input_tokens, \
-         cache_read_input_tokens, cost_usd, model, provider, duration_ms \
-         FROM turn_totals WHERE session_id = ?1",
-    )?;
+/// The main conversation's turns, then each subagent run's, by invocation.
+type StoredTurns = (
+    HashMap<MessageId, TurnTotals>,
+    HashMap<String, HashMap<MessageId, TurnTotals>>,
+);
+
+fn query_turn_totals(connection: &Connection, id: SessionId) -> Result<StoredTurns, SessionError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {TURN_TOTALS_COLUMNS}, prompt_id, invocation_id \
+         FROM turn_totals WHERE session_id = ?1"
+    ))?;
     let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
-    let mut turns = HashMap::new();
+    let (mut main, mut subagents) = StoredTurns::default();
     while let Some(row) = rows.next()? {
-        let prompt = id_from_bytes(&row.get::<_, Vec<u8>>(0)?, "turn_totals.prompt_id")?;
-        let totals = TurnTotals {
-            input_tokens: from_i64(row.get(1)?, "turn_totals.input_tokens")?,
-            output_tokens: from_i64(row.get(2)?, "turn_totals.output_tokens")?,
-            cache_creation_input_tokens: from_i64(
-                row.get(3)?,
-                "turn_totals.cache_creation_input_tokens",
-            )?,
-            cache_read_input_tokens: from_i64(row.get(4)?, "turn_totals.cache_read_input_tokens")?,
-            cost_usd: row.get(5)?,
-            model: row.get(6)?,
-            provider: row.get(7)?,
-            duration_ms: row
-                .get::<_, Option<i64>>(8)?
-                .map(|duration| from_i64(duration, "turn_totals.duration_ms"))
-                .transpose()?,
+        let totals = turn_totals_of(row)?;
+        let prompt = id_from_bytes(&row.get::<_, Vec<u8>>(8)?, "turn_totals.prompt_id")?;
+        let turns = match row.get::<_, Option<String>>(9)? {
+            Some(invocation) => subagents.entry(invocation).or_default(),
+            None => &mut main,
         };
         turns.insert(prompt, totals);
     }
-    Ok(turns)
+    Ok((main, subagents))
+}
+
+/// The totals a row of `turn_totals` holds, read from its first columns as
+/// [`TURN_TOTALS_COLUMNS`] lists them.
+fn turn_totals_of(row: &Row<'_>) -> Result<TurnTotals, SessionError> {
+    Ok(TurnTotals {
+        input_tokens: from_i64(row.get(0)?, "turn_totals.input_tokens")?,
+        output_tokens: from_i64(row.get(1)?, "turn_totals.output_tokens")?,
+        cache_creation_input_tokens: from_i64(
+            row.get(2)?,
+            "turn_totals.cache_creation_input_tokens",
+        )?,
+        cache_read_input_tokens: from_i64(row.get(3)?, "turn_totals.cache_read_input_tokens")?,
+        cost_usd: row.get(4)?,
+        model: row.get(5)?,
+        provider: row.get(6)?,
+        duration_ms: row
+            .get::<_, Option<i64>>(7)?
+            .map(|duration| from_i64(duration, "turn_totals.duration_ms"))
+            .transpose()?,
+    })
 }
 
 fn insert_history(
@@ -8589,6 +8756,7 @@ mod tests {
     use crate::backups::BACKUPS_DIR;
     use crate::id::{AgentId, Item, RuleId, UUID_VARIANT_BYTE, UUID_VERSION_BYTE};
     use crate::mail_journal::{JournalStatus, MailJournal};
+    use crate::memory_journal::{EntryOrigin, JournalChange, MemoryJournal};
     use crate::permission_state::StructuredPermissionEffect;
     use crate::secrets::session_secrets_dir;
     use crate::sessions::change_stores::fake::{FakeStore, FakeStores, REFUSED};
@@ -8743,10 +8911,24 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
-    const WORKTREE_ORIGINS_DOWNGRADE: &str =
-        concat!(workflows_downgrade!(), worktree_origins_downgrade!());
+    const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        memory_downgrade!(),
+        turn_invocations_downgrade!(),
+        workflows_downgrade!(),
+        worktree_origins_downgrade!()
+    );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
+    const MEMORY_DOWNGRADE: &str = memory_downgrade!();
+    const MEMORY_PREVIOUS_SCHEMA: i64 = 61;
+    const BACKFILLED_THROUGH: &str =
+        "a line built before schema 62 must know the entries written by then";
+    const OLD_EDIT_KEPT: &str = "an edit stored before schema 62 must load with no operation";
+    const OLD_ENTRY_KEPT: &str =
+        "an entry stored before schema 62 must load with its body and no provenance";
+    const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        memory_downgrade!(),
+        turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!()
@@ -8759,6 +8941,8 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        memory_downgrade!(),
+        turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!(),
@@ -8767,6 +8951,8 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        memory_downgrade!(),
+        turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!(),
@@ -8776,6 +8962,8 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        memory_downgrade!(),
+        turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!(),
         messaging_downgrade!(),
@@ -8792,6 +8980,11 @@ mod tests {
     const TURN_DURATION_MS: u64 = 1_500;
     const UNKNOWN_OUTCOME_RECORD: &str = r#"{"outcome":"outcome_of_a_later_build"}"#;
     const TURN_TOTALS_KEPT: &str = "a turn's totals must load as they were last saved";
+    const SUBAGENT_TURN_KEPT: &str = "a subagent turn's totals must load as they were last saved, whatever rewinds the main conversation";
+    const MAIN_TURNS_ONLY: &str = "the main conversation's turns must not hold a subagent's";
+    const TURN_INVOCATIONS_PREVIOUS_SCHEMA: i64 = 60;
+    const OLD_TURNS_ARE_MAIN: &str =
+        "a turn stored before schema 61 must load as one of the main conversation";
     const DROPPED_TURN_FORGOTTEN: &str =
         "a rewind that drops a turn's items must drop the turn's stored totals";
     const OLD_TURN_HAS_NO_TOTALS: &str =
@@ -14630,6 +14823,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(CALL_AND_TURN_RECORDS)
             .unwrap();
+        database.connection.execute_batch(TURN_INVOCATIONS).unwrap();
         database.save(session, None).unwrap();
         database
             .connection
@@ -16577,6 +16771,111 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn memory_migration_keeps_old_rows_and_dates_built_lines_by_the_entries_before_them() {
+        const SCOPE: &str = "projects/memory";
+        const OWNER: &str = "builder";
+        const BUILT_MS: i64 = 2_000;
+        const FIRST_NOTE: &str = "a.md";
+        let (_temp, state) = state_dir();
+        let journal = MemoryJournal::open(&state).unwrap();
+        for (name, created_ms) in [(FIRST_NOTE, 1_000), ("b.md", BUILT_MS), ("c.md", 3_000)] {
+            journal
+                .append(
+                    SCOPE,
+                    JournalChange::Note {
+                        name: name.to_owned(),
+                        body: name.to_owned(),
+                        created_ms,
+                        provenance: Default::default(),
+                    },
+                    &EntryOrigin::External,
+                    || Ok(()),
+                )
+                .unwrap();
+        }
+        assert!(
+            journal
+                .claim(SCOPE, 0, 0, OWNER, BUILT_MS, BUILT_MS)
+                .unwrap()
+        );
+        assert!(
+            journal
+                .store_node(SCOPE, 0, 0, OWNER, OWNER, OWNER, BUILT_MS, 0)
+                .unwrap()
+        );
+        drop(journal);
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database.connection.execute_batch(MEMORY_DOWNGRADE).unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO learning_runs (id, project, started_ms, from_ms, through_ms, outcome) \
+                 VALUES (1, '/p', 1, 0, 0, 'learned')",
+                [],
+            )
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO learning_edits (run_id, seq, target, path, evidence) \
+                 VALUES (1, 0, 'memory', ?1, '[]')",
+                [FIRST_NOTE],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", MEMORY_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let run: (String, String, String) = migrated
+            .connection
+            .query_row(
+                "SELECT kind, counts, contradicted FROM learning_runs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            run,
+            ("learn".to_owned(), "{}".to_owned(), "[]".to_owned()),
+            "{OLD_RUN_KEPT}"
+        );
+        let edit: (String, Option<i64>) = migrated
+            .connection
+            .query_row("SELECT path, op FROM learning_edits", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(edit, (FIRST_NOTE.to_owned(), None), "{OLD_EDIT_KEPT}");
+        let entry: (Option<String>, Option<String>, String) = migrated
+            .connection
+            .query_row(
+                "SELECT model, evidence, body FROM memory_entries WHERE name = ?1",
+                [FIRST_NOTE],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            entry,
+            (None, None, FIRST_NOTE.to_owned()),
+            "{OLD_ENTRY_KEPT}"
+        );
+        let nodes = MemoryJournal::open(&state).unwrap().nodes(SCOPE).unwrap();
+        assert_eq!(nodes[0].through, Some(2), "{BACKFILLED_THROUGH}");
+    }
+
+    #[test]
     fn worktree_origins_migration_adds_the_table_and_backs_up_the_old_schema() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -16651,6 +16950,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                memory_downgrade!(),
+                turn_invocations_downgrade!(),
                 workflows_downgrade!(),
                 worktree_origins_downgrade!(),
                 messaging_downgrade!(),
@@ -16928,6 +17229,116 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             rewound.turn_totals().keys().collect::<Vec<_>>(),
             [&prompt],
             "{DROPPED_TURN_FORGOTTEN}"
+        );
+    }
+
+    #[test_case(false ; "rewritten_whole")]
+    #[test_case(true ; "saved_request_by_request")]
+    fn a_subagent_turns_totals_survive_a_reload_and_a_rewind(delta: bool) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let (prompt, child_prompt) = (MessageId::generate(), MessageId::generate());
+        session.push_message(TestMessage(prompt.to_string()));
+        session.add_turn_request(prompt, turn_request(Some(TURN_COST_USD)));
+        session.add_subagent_turn_request(
+            CHILD_INVOCATION,
+            child_prompt,
+            turn_request(Some(TURN_COST_USD)),
+        );
+        let cursor = database.save(&session, None).unwrap();
+        session.end_subagent_turn(CHILD_INVOCATION, child_prompt, TURN_DURATION_MS);
+        let cursor = database.save(&session, delta.then_some(&cursor)).unwrap();
+        session.truncate_messages(0);
+        database.save(&session, delta.then_some(&cursor)).unwrap();
+
+        let rewound: TestSession = database.load(session.id).unwrap();
+
+        assert_eq!(
+            rewound.subagent_turn_totals(),
+            session.subagent_turn_totals(),
+            "{SUBAGENT_TURN_KEPT}"
+        );
+        assert_eq!(
+            rewound.subagent_turn_totals()[CHILD_INVOCATION][&child_prompt].duration_ms,
+            Some(TURN_DURATION_MS),
+            "{SUBAGENT_TURN_KEPT}"
+        );
+        assert!(rewound.turn_totals().is_empty(), "{MAIN_TURNS_ONLY}");
+        assert_eq!(
+            database
+                .subagent_turn_totals(session.id, child_prompt)
+                .unwrap()
+                .and_then(|totals| totals.duration_ms),
+            Some(TURN_DURATION_MS),
+            "{SUBAGENT_TURN_KEPT}"
+        );
+    }
+
+    #[test]
+    fn a_main_conversation_turn_is_not_read_as_a_subagents() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let prompt = MessageId::generate();
+        session.push_message(TestMessage(prompt.to_string()));
+        session.add_turn_request(prompt, turn_request(None));
+        database.save(&session, None).unwrap();
+
+        let totals = database.subagent_turn_totals(session.id, prompt).unwrap();
+
+        assert_eq!(totals, None, "{MAIN_TURNS_ONLY}");
+    }
+
+    #[test]
+    fn turn_invocations_migration_keeps_turns_as_the_main_conversations() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let prompt = MessageId::generate();
+        session.push_message(TestMessage(prompt.to_string()));
+        session.add_turn_request(prompt, turn_request(Some(TURN_COST_USD)));
+        session.end_turn(prompt, TURN_DURATION_MS);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(concat!(memory_downgrade!(), turn_invocations_downgrade!()))
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", TURN_INVOCATIONS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(
+            kept.turn_totals(),
+            session.turn_totals(),
+            "{OLD_TURNS_ARE_MAIN}"
+        );
+        assert!(
+            kept.subagent_turn_totals().is_empty(),
+            "{OLD_TURNS_ARE_MAIN}"
+        );
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{TURN_INVOCATIONS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert!(
+            backup
+                .prepare("SELECT invocation_id FROM turn_totals")
+                .is_err(),
+            "{BACKUP_KEEPS_ORIGIN}"
         );
     }
 
@@ -17678,6 +18089,8 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(&MEMORY_SCHEMA.concat(), "")
+                    .replace(TURN_INVOCATIONS, "")
                     .replace(crate::worktree_origins::TABLE, "")
                     .replace(&MESSAGING_SCHEMA.concat(), "")
                     .replace(SESSIONS_LISTING_INDEX, "")
@@ -17808,6 +18221,8 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(&MEMORY_SCHEMA.concat(), "")
+                    .replace(TURN_INVOCATIONS, "")
                     .replace(crate::worktree_origins::TABLE, "")
                     .replace(&MESSAGING_SCHEMA.concat(), "")
                     .replace(SESSIONS_LISTING_INDEX, "")
@@ -18089,6 +18504,7 @@ CREATE TABLE subagents (
             outputs,
             [(READABLE_ID, &KnownOutput::Known(READABLE_VALUE))]
         );
+        assert_eq!(loaded.unreadable_tool_outputs(), [RETIRED_ID]);
 
         loaded.insert_tool_output(ADDED_ID.into(), KnownOutput::Known(READABLE_VALUE));
         database.save(&loaded, Some(&cursor)).unwrap();

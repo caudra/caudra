@@ -131,7 +131,7 @@ pub(super) async fn hash(
         .child_token();
     let _stop_when_gone = stop.clone().drop_guard();
     let (file, expected) = run(state, id, Access::Read, move |root, _| {
-        require_file(root, &query.path, query.include_ignored)?;
+        require_file(root, &query.path)?;
         let file = root.open(&query.path)?;
         let metadata = file.metadata().map_err(confined::Error::from)?;
         at_version(&metadata, &expected)?;

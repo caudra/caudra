@@ -34,6 +34,7 @@ use gix::remote::Direction;
 use gix::revision::walk::Sorting;
 use gix::revwalk::Graph;
 use gix::revwalk::graph::Commit as GraphNode;
+use gix::state::InProgress;
 use gix::status::UntrackedFiles;
 use gix::status::index_worktree::Item as WorktreeItem;
 use gix::status::tree_index::TrackRenames;
@@ -41,7 +42,7 @@ use gix::traverse::commit::ParentIds;
 use gix::traverse::commit::simple::CommitTimeOrder;
 use gix::url::Scheme;
 use gix::worktree::stack::state::attributes::Source as AttributeSource;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::fs::confined::MAX_FILE_BYTES;
@@ -49,10 +50,16 @@ use crate::fs::tree::GitMark;
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
 use crate::scm::remote::{NamedWebRemote, WebRemote};
 
+mod compare;
 mod conflict;
 mod hunk;
+mod merge;
 mod templates;
 
+pub use compare::{
+    COMPARE_COMMITS, CommitRange, INVALID_REVISION, NOT_A_FOLDER, Resolved, RevisionKind, Side,
+    SideAt, TOO_LARGE_TO_COMPARE, valid_revision_spec,
+};
 pub use conflict::{
     Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
     ResolveError, STALE_CONFLICT, WorkingResult,
@@ -60,12 +67,13 @@ pub use conflict::{
 pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
+pub use merge::{MERGE_CONFLICT_FILES, MergeConflict, MergeConflictKind, Mergeability};
 pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 
 pub const SEPARATE_REPOSITORY: &str =
     "is a separate git repository. Open it on its own to see or commit its changes";
 const LOG_LIMIT: usize = 200;
-const ID_LENGTH: usize = 7;
+pub(crate) const ID_LENGTH: usize = 7;
 /// How many commits one history walk reads before it stops. The view pages
 /// through what the walk found, so this bounds the work behind every page.
 pub const HISTORY_WALK_LIMIT: usize = 10_000;
@@ -133,6 +141,37 @@ pub enum ScmError {
     UnknownCommit(String),
     #[error("{0} {SEPARATE_REPOSITORY}")]
     NestedRepository(String),
+    #[error("{0} {INVALID_REVISION}")]
+    InvalidRevision(String),
+    #[error("nothing is at {0} on that side")]
+    NoSuchPath(String),
+    #[error("{0} {NOT_A_FOLDER}")]
+    NotAFolder(String),
+    #[error("{TOO_LARGE_TO_COMPARE}")]
+    TooLargeToCompare,
+}
+
+/// An operation git stopped partway through, which it either finishes or
+/// aborts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Merge,
+    CherryPick,
+    Revert,
+    Rebase,
+}
+
+impl Operation {
+    /// The git subcommand that runs it, and aborts it with `--abort`.
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Rebase => "rebase",
+        }
+    }
 }
 
 /// One path the repository has something to say about. A path modified both in
@@ -907,6 +946,19 @@ impl Repo {
             .try_find_reference(MERGE_HEAD)
             .map_err(read_error)?
             .is_some())
+    }
+
+    /// The merge, cherry-pick, revert or rebase under way in this worktree.
+    pub fn operation(&self) -> Result<Option<Operation>, ScmError> {
+        Ok(self.open()?.state().and_then(|state| match state {
+            InProgress::Merge => Some(Operation::Merge),
+            InProgress::CherryPick | InProgress::CherryPickSequence => Some(Operation::CherryPick),
+            InProgress::Revert | InProgress::RevertSequence => Some(Operation::Revert),
+            InProgress::Rebase | InProgress::RebaseInteractive | InProgress::ApplyMailboxRebase => {
+                Some(Operation::Rebase)
+            }
+            InProgress::ApplyMailbox | InProgress::Bisect => None,
+        }))
     }
 
     /// Whether every commit of the local branch `name` is in its upstream, or
@@ -2102,8 +2154,8 @@ fn tree_files(
     })
 }
 
-/// Every file that differs from `old` to `new`, with `renames` tracked, and
-/// the change that reads its sides.
+/// Every file and symlink that differs from `old` to `new`, with `renames`
+/// tracked, and the change that reads its sides.
 fn changed_blobs(
     old: &gix::Tree<'_>,
     new: &gix::Tree<'_>,
@@ -2118,13 +2170,13 @@ fn changed_blobs(
         .for_each_to_obtain_tree(new, |change| {
             let relative = change.location().to_str_lossy().into_owned();
             let (mark, from) = match change {
-                TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob() => {
+                TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob_or_symlink() => {
                     (GitMark::Added, None)
                 }
-                TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob() => {
+                TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob_or_symlink() => {
                     (GitMark::Deleted, None)
                 }
-                TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob() => {
+                TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob_or_symlink() => {
                     (GitMark::Modified, None)
                 }
                 TreeChange::Rewrite {
@@ -2132,7 +2184,7 @@ fn changed_blobs(
                     entry_mode,
                     copy: false,
                     ..
-                } if entry_mode.is_blob() => (
+                } if entry_mode.is_blob_or_symlink() => (
                     GitMark::Renamed,
                     Some(source_location.to_str_lossy().into_owned()),
                 ),
@@ -2175,12 +2227,15 @@ fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
     }))
 }
 
-/// What `relative` points at in `tree`, or nothing where the path is not in it.
+/// The file or link at `relative` in `tree`, `None` where a folder or a
+/// submodule stands there instead, as one does where a file turned into one.
 fn entry_id(tree: &mut gix::Tree<'_>, relative: &str) -> Result<Option<ObjectId>, ScmError> {
     let entry = tree
         .peel_to_entry_by_path(Path::new(relative))
         .map_err(|error| ScmError::Read(error.to_string()))?;
-    Ok(entry.map(|entry| entry.id().detach()))
+    Ok(entry
+        .filter(|entry| entry.mode().is_blob_or_symlink())
+        .map(|entry| entry.id().detach()))
 }
 
 /// A side of a change, which is empty where the path did not exist yet or does

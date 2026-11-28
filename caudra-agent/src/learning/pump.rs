@@ -6,39 +6,59 @@
 //! The cursor moves only for a run that finished and applied all it could,
 //! so a failed or conflicting run leaves its history for the next one.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use caudra_config::LearningTarget;
+use caudra_config::decisions::FeatureMode;
+use caudra_config::{LearningTarget, MemoryConfig};
+use caudra_providers::Billing;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
 use caudra_storage::id::OwnerId;
-use caudra_storage::learning::{FinishedRun, LearningProject, LearningRun, LearningStore};
+pub use caudra_storage::learning::SKIPPED;
+use caudra_storage::learning::{
+    FinishedRun, LEARN, LearningEdit, LearningProject, LearningRun, LearningStore, RunCap,
+};
+use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
 use futures_lite::future;
-use smol::Task;
+use serde_json::json;
+use smol::{Task, Timer};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use super::apply::{self, ApplyError, Evidence, Report};
-use super::digest::{self, Digest};
-use super::runner::{self, Shown, Spend};
+use super::apply::{self, ApplyError, Dropped, Evidence, Report, RunCounts};
+use super::digest::{self, Digest, Entry};
+use super::runner::{self, RUN_TIMEOUT, Shown, Spend};
+use super::skills::{self, SkillDraft, SkillGround, SkillItem, SkillRemoval};
 use super::targets::{self, InstructionFile};
 use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::task_runner::TaskHostContext;
+use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::history::{HistoryProject, HistoryStore};
-use crate::memory::store::{MemoryStore, now_ms};
+use crate::memory::global::{self, GlobalStore};
+use crate::memory::store::{MemoryStore, Source, now_ms};
 use crate::session::control::LearnerControl;
 use crate::tools::LockKey;
 use crate::types::AgentEvent;
+
+mod dreaming;
+
+use dreaming::DreamCue;
+pub use dreaming::{MAX_DREAMS_PER_DAY, NOTHING_TO_DREAM};
 
 pub const MIN_USER_MESSAGES: usize = 10;
 pub const MIN_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 pub const BACKLOG_INTERVAL: Duration = Duration::from_secs(10 * 60);
 pub const IDLE_GRACE: Duration = Duration::from_secs(60);
 pub const BOOTSTRAP_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Learner runs one project may start a day. Dreams count apart, so a
+/// dream catching up never takes the learner's runs.
 pub const MAX_RUNS_PER_DAY: usize = 8;
+/// Runs of either kind one project may start a day.
+const RUNS_PER_DAY: usize = MAX_RUNS_PER_DAY + MAX_DREAMS_PER_DAY;
 /// While a project has no memory notes, the learner runs after this many
 /// typed messages and [`BACKLOG_INTERVAL`] apart, so the first notes come
 /// early and later sessions have examples to follow.
@@ -48,23 +68,38 @@ pub const EMPTY_MEMORY_RUNS_PER_DAY: usize = 2;
 /// History this recent is left for the next run, so a turn still being
 /// written is never read half done.
 pub const SETTLE: Duration = Duration::from_secs(60);
-/// Longer than any run takes, so a lease outlives its run only when the
-/// process holding it died.
+/// Longer than any run takes, its pre-screen, its learner, and the learner's
+/// wind-down together, so a lease outlives its run only when the process
+/// holding it died.
 pub const LEASE: Duration = Duration::from_secs(30 * 60);
-pub const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long a learner stopped at [`RUN_TIMEOUT`] gets to wind down before
+/// the run is given up.
+pub const STOP_GRACE: Duration = Duration::from_secs(60);
 pub const LEARNED: &str = "learned";
 /// Finished, with more history left than one digest holds.
 pub const PARTIAL: &str = "partial";
 /// Finished, but a file changed under it, so its history is read again.
 pub const CONFLICT: &str = "conflict";
+/// A dream that finished while history could not be read, so the notes it
+/// left unresolved stay on the worklist for a later one.
+pub const DEFERRED: &str = "deferred";
 pub const FAILED: &str = "failed";
+pub const NOTHING_SALIENT: &str = "the pre-screen judged every item routine";
 pub const PAUSED: &str = "paused";
 pub const DAILY_CAP: &str = "daily cap reached";
 pub const TOO_SOON: &str = "too soon after the last run";
 pub const TIMED_OUT: &str = "the learner timed out";
+pub const LEASE_LOST: &str = "another Caudra process took over learning this project";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Items one run reads, oldest first; the rest wait for the next.
 const TIMELINE_LIMIT: usize = 20_000;
+/// Items the pre-screen scores per run, oldest first; the rest keep their
+/// signal's priority.
+const MAX_SCREENED: usize = 128;
+/// How long the pre-screen may take in all.
+pub const SCREEN_TIME: Duration = Duration::from_secs(3 * 60);
+/// Unanswered decisions in a row after which the pre-screen gives up.
+pub const MAX_MISSES: usize = 3;
 
 /// Whether a project's learner takes the empty-memory pace.
 fn early(empty_memory: bool, runs_today: usize) -> bool {
@@ -125,6 +160,8 @@ enum Wake {
     Busy,
     /// Run now, whatever the spacing between runs.
     Now,
+    /// Dream now, without a learner run first.
+    Dream,
 }
 
 /// A project's learner. Dropping it stops a run in flight, which then
@@ -176,6 +213,10 @@ impl LearnerControl for LearnerHandle {
     fn run_now(&self) -> bool {
         self.wake.try_send(Wake::Now).is_ok()
     }
+
+    fn dream_now(&self) -> bool {
+        self.wake.try_send(Wake::Dream).is_ok()
+    }
 }
 
 impl LearnerHandle {
@@ -204,6 +245,10 @@ impl LearnerProbe {
     pub fn asked_to_run_now(&self) -> bool {
         self.0.try_iter().any(|wake| matches!(wake, Wake::Now))
     }
+
+    pub fn asked_to_dream_now(&self) -> bool {
+        self.0.try_iter().any(|wake| matches!(wake, Wake::Dream))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -220,56 +265,90 @@ struct Shared {
     deps: LearnerDeps,
     host: Arc<TaskHostContext>,
     project: HistoryProject,
+    /// The session's own checkout, where the instruction files and skills a
+    /// run writes go, so this checkout's sessions load them.
     root: PathBuf,
+    /// Where runs read and check the project, from any of its checkouts.
+    canonical_root: PathBuf,
     owner: String,
+    /// When a dream last ran, or the dream worklist was last looked at
+    /// without a learner run prompting it.
+    dream_checked: Mutex<Option<Instant>>,
 }
 
 impl Shared {
     fn new(deps: LearnerDeps) -> Self {
-        let host = Arc::new(runner::learner_host(deps.host.clone()));
+        let canonical_root = targets::canonical_root(&deps.cwd);
+        let host = Arc::new(runner::learner_host(deps.host.clone(), &canonical_root));
         Self {
             project: HistoryProject::local(&deps.cwd),
             root: targets::project_root(&deps.cwd),
+            canonical_root,
             owner: OwnerId::generate().to_string(),
+            dream_checked: Mutex::new(None),
             host,
             deps,
         }
     }
 
+    /// Runs the learner, then a dream, once the session stays idle for
+    /// [`IDLE_GRACE`] after a turn. While dreams catch up, the next runs as
+    /// soon as no wake is waiting, and a started turn holds it until the
+    /// session is idle again. The learner always gets its turn first, except
+    /// when the user asks for a dream.
     async fn run(self: Arc<Self>, woken: Receiver<Wake>) {
-        let mut armed = false;
+        let mut grace = None;
+        let mut catching_up = false;
         loop {
-            let wake = match armed {
-                true => {
+            let wake = match grace {
+                Some(grace) => {
                     future::or(async { Some(woken.recv_async().await) }, async {
-                        smol::Timer::after(IDLE_GRACE).await;
+                        Timer::after(grace).await;
                         None
                     })
                     .await
                 }
-                false => Some(woken.recv_async().await),
+                None => Some(woken.recv_async().await),
             };
-            let forced = match wake {
+            let cue = match wake {
                 Some(Err(_)) => return,
                 Some(Ok(Wake::Settled)) => {
-                    armed = true;
+                    grace = Some(IDLE_GRACE);
                     continue;
                 }
                 Some(Ok(Wake::Busy)) => {
-                    armed = false;
+                    grace = None;
                     continue;
                 }
-                Some(Ok(Wake::Now)) => true,
-                None => false,
+                Some(Ok(Wake::Dream)) => DreamCue::Asked,
+                Some(Ok(Wake::Now)) => self.learn_first(true, catching_up).await,
+                None => self.learn_first(false, catching_up).await,
             };
-            armed = false;
-            if let Err(error) = self.attempt(forced).await {
-                warn!(project = %self.project.label, %error, "continual learning run failed");
-            }
+            catching_up = self
+                .dream(cue)
+                .await
+                .inspect_err(|error| warn!(project = %self.project.label, %error, "dream failed"))
+                .unwrap_or(false);
+            grace = catching_up.then_some(Duration::ZERO);
         }
     }
 
-    async fn attempt(&self, forced: bool) -> Result<(), LearnError> {
+    /// Runs the learner when it is due, and says how soon a dream may follow.
+    async fn learn_first(&self, forced: bool, catching_up: bool) -> DreamCue {
+        let learned = self
+            .attempt(forced)
+            .await
+            .inspect_err(|error| warn!(project = %self.project.label, %error, "continual learning run failed"))
+            .unwrap_or(false);
+        match learned || catching_up {
+            true => DreamCue::AtOnce,
+            false => DreamCue::Spaced,
+        }
+    }
+
+    /// Runs the learner when it is due. True when the run changed a memory
+    /// note.
+    async fn attempt(&self, forced: bool) -> Result<bool, LearnError> {
         let project = self.project.label.clone();
         let now = now_ms();
         let store = self.store().await?;
@@ -278,8 +357,8 @@ impl Shared {
             let project = project.clone();
             smol::unblock(move || {
                 let state = store.project(&project)?;
-                let last = store.runs(&project, 1)?.into_iter().next();
-                let today = store.runs_since(&project, now - millis(DAY))?;
+                let last = store.last_run(&project, LEARN)?;
+                let today = store.kind_since(&project, LEARN, now - millis(DAY))?;
                 let empty = match memory {
                     Some(memory) => memory.live_count()? == 0,
                     None => false,
@@ -297,7 +376,7 @@ impl Shared {
             empty_memory,
         ) {
             debug!(%project, reason, "continual learning waits");
-            return Ok(());
+            return Ok(false);
         }
         let scope = HistoryScope::Project(self.project.scope.clone());
         let history = HistoryStore::new(self.deps.state.clone());
@@ -328,37 +407,50 @@ impl Shared {
         let typed = digest::authored_messages(&items);
         if typed < min_user_messages(empty_memory, runs_today) && !forced {
             debug!(%project, typed, "continual learning waits for more messages");
-            return Ok(());
+            return Ok(false);
         }
         let store = self.store().await?;
         let begun = {
             let (project, owner) = (project.clone(), self.owner.clone());
-            smol::unblock(move || store.begin(&project, &owner, now, millis(LEASE), first_from))
-                .await?
+            let cap = day_cap(now, MAX_RUNS_PER_DAY);
+            smol::unblock(move || {
+                store.begin(
+                    &project,
+                    &owner,
+                    now,
+                    millis(LEASE),
+                    first_from,
+                    LEARN,
+                    Some(&cap),
+                )
+            })
+            .await?
         };
         let Some(begun) = begun else {
-            debug!(%project, "another process is learning this project");
-            return Ok(());
+            debug!(%project, "another process is learning this project, or one took the day's last run");
+            return Ok(false);
         };
         let window_end = match items.len() >= TIMELINE_LIMIT {
             true => items.last().map_or(unsigned(until), |item| item.at_ms),
             false => unsigned(until),
         };
-        let mut digest = Digest::build(&items, window_end);
+        let screened = self.screen(begun.id, digest::entries(&items)).await;
+        let mut digest = Digest::pack(screened.entries, window_end);
         digest.truncated |= window_end < unsigned(until);
-        info!(%project, run = begun.id, typed, empty_memory, exchanges = digest.exchanges, truncated = digest.truncated, "continual learning run started");
-        let finished = match digest.exchanges {
-            0 => FinishedRun {
-                outcome: LEARNED.to_owned(),
-                model: String::new(),
-                tokens: 0,
-                summary: String::new(),
-                dropped: "[]".to_owned(),
-                through_ms: Some(signed(digest.through_ms)),
-                edits: Vec::new(),
-                transcript: None,
-            },
-            _ => self.learn(begun.id, &digest, &scope).await,
+        let skipped = screened.skipped;
+        info!(%project, run = begun.id, typed, empty_memory, items = digest.items, skipped, truncated = digest.truncated, "continual learning run started");
+        let finished = match (digest.items, skipped) {
+            (0, 0) => idle(LEARNED, String::new(), &digest, RunCounts::default()),
+            (0, _) => idle(
+                SKIPPED,
+                NOTHING_SALIENT.to_owned(),
+                &digest,
+                RunCounts {
+                    skipped,
+                    ..RunCounts::default()
+                },
+            ),
+            _ => self.learn(begun.id, &digest, &scope, skipped).await,
         };
         let notice = notice(begun.id, &finished);
         let store = self.store().await?;
@@ -368,13 +460,14 @@ impl Shared {
             .await?;
         info!(project = %self.project.label, run = begun.id, outcome, "continual learning run finished");
         self.announce(begun.id, LearnerStep::Finished { outcome });
+        let learned = notice.notes > 0;
         if notice.changed() {
             self.deps
                 .spend
                 .events
                 .try_send(AgentEvent::Learned(Box::new(notice)));
         }
-        Ok(())
+        Ok(learned)
     }
 
     /// The project's memory, when the learner may write to it.
@@ -385,8 +478,60 @@ impl Shared {
             .filter(|_| self.deps.targets.contains(&LearningTarget::Memory))
     }
 
-    /// Runs the learner on `digest` and applies what passes.
-    async fn learn(&self, run_id: i64, digest: &Digest, scope: &HistoryScope) -> FinishedRun {
+    /// Runs the pre-screen on `entries` when it is on, and files its spend.
+    async fn screen(&self, run_id: i64, entries: Vec<Entry>) -> Screened {
+        let feature = DecisionFeature::LearningSalience;
+        let Some(decisions) = self
+            .host
+            .permissions
+            .decisions()
+            .filter(|decisions| decisions.enabled(&feature))
+        else {
+            return Screened {
+                entries,
+                skipped: 0,
+                routine: 0,
+            };
+        };
+        let decisions = decisions.apart();
+        let context = self
+            .host
+            .permissions
+            .decision_context(json!({"learning_run": run_id}));
+        let screened = screen(&decisions, &context, entries, SCREEN_TIME).await;
+        self.file_decision_spend(&decisions).await;
+        if *decisions.mode(&feature) == FeatureMode::Advise {
+            info!(project = %self.project.label, run = run_id, would_skip = screened.routine, of = screened.entries.len(), would_skip_run = screened.routine == screened.entries.len(), "learning salience advice");
+        }
+        screened
+    }
+
+    async fn file_decision_spend(&self, decisions: &Decisions) {
+        for ((provider, model), spent) in decisions.take_spend() {
+            self.deps
+                .spend
+                .file(AgentEvent::ModelUsage {
+                    usage: spent.usage,
+                    cost: spent.cost,
+                    billing: Billing::Api,
+                    provider,
+                    model,
+                    purpose: LedgerPurpose::Decision,
+                    account: None,
+                })
+                .await;
+        }
+    }
+
+    /// Runs the learner on `digest` and applies what passes. `skipped` items
+    /// were left out by the pre-screen.
+    async fn learn(
+        &self,
+        run_id: i64,
+        digest: &Digest,
+        scope: &HistoryScope,
+        skipped: usize,
+    ) -> FinishedRun {
         let files = self.files().await;
         let memory = self.memory();
         let memory_view = match &memory {
@@ -398,11 +543,13 @@ impl Shared {
             }
             None => None,
         };
+        let ground = self.skill_ground().await;
         let prompt = runner::prompt(&Shown {
             digest,
             memory_view,
             files: &files,
             targets: &self.deps.targets,
+            skills: ground.as_ref().map(SkillGround::section),
         });
         self.announce(
             run_id,
@@ -412,14 +559,28 @@ impl Shared {
         );
         let ran = future::or(
             async {
-                Some(runner::run(Arc::clone(&self.host), run_id, prompt, &self.deps.spend).await)
+                Some(
+                    runner::run::<Report>(
+                        Arc::clone(&self.host),
+                        &runner::LEARN,
+                        run_id,
+                        prompt,
+                        &HashSet::new(),
+                        &self.deps.spend,
+                    )
+                    .await,
+                )
             },
             async {
-                smol::Timer::after(RUN_TIMEOUT).await;
+                Timer::after(RUN_TIMEOUT + STOP_GRACE).await;
                 None
             },
         )
         .await;
+        let skipped_only = RunCounts {
+            skipped,
+            ..RunCounts::default()
+        };
         let failed =
             |summary: String, model: String, tokens: u64, transcript: Option<String>| FinishedRun {
                 outcome: FAILED.to_owned(),
@@ -427,6 +588,8 @@ impl Shared {
                 tokens,
                 summary,
                 dropped: "[]".to_owned(),
+                counts: skipped_only.json(),
+                contradicted: "[]".to_owned(),
                 through_ms: None,
                 edits: Vec::new(),
                 transcript,
@@ -436,6 +599,8 @@ impl Shared {
             model,
             tokens,
             transcript,
+            stopped,
+            ..
         }) = ran
         else {
             return failed(TIMED_OUT.to_owned(), String::new(), 0, None);
@@ -444,25 +609,62 @@ impl Shared {
             Ok(report) => report,
             Err(error) => return failed(error, model, tokens, transcript),
         };
-        match self.apply(run_id, &report, files, memory, scope).await {
-            Ok((applied, dropped)) => FinishedRun {
-                outcome: match (applied.conflicts.is_empty(), digest.truncated) {
-                    (false, _) => CONFLICT,
-                    (true, true) => PARTIAL,
-                    (true, false) => LEARNED,
+        let (through_ms, truncated) = match stopped {
+            None => (digest.through_ms, digest.truncated),
+            Some(cap) => {
+                let through_ms = digest.read_through(report.reviewed_through.as_deref());
+                info!(project = %self.project.label, run = run_id, cap, through_ms, reviewed = report.reviewed_through.is_some(), "the learner reported after reaching its budget");
+                (through_ms, true)
+            }
+        };
+        if !self.holds_lease().await {
+            return failed(LEASE_LOST.to_owned(), model, tokens, transcript);
+        }
+        match self
+            .apply(run_id, &model, &report, files, memory, scope)
+            .await
+        {
+            Ok(mut applied) => {
+                if let Some(ground) = &ground {
+                    let refused = self
+                        .propose_skills(
+                            run_id,
+                            0,
+                            &report.skills,
+                            &report.skill_removals,
+                            ground,
+                            &applied.evidence,
+                            &mut applied.applied.counts,
+                        )
+                        .await;
+                    applied.dropped.extend(refused);
                 }
-                .to_owned(),
-                model,
-                tokens,
-                summary: report.summary.trim().to_owned(),
-                dropped,
-                through_ms: applied
-                    .conflicts
-                    .is_empty()
-                    .then_some(signed(digest.through_ms)),
-                edits: applied.edits,
-                transcript,
-            },
+                FinishedRun {
+                    outcome: match (applied.applied.conflicts.is_empty(), truncated) {
+                        (false, _) => CONFLICT,
+                        (true, true) => PARTIAL,
+                        (true, false) => LEARNED,
+                    }
+                    .to_owned(),
+                    model,
+                    tokens,
+                    summary: report.summary.trim().to_owned(),
+                    dropped: serde_json::to_string(&applied.dropped).unwrap_or_default(),
+                    counts: RunCounts {
+                        skipped,
+                        ..applied.applied.counts
+                    }
+                    .json(),
+                    contradicted: applied.contradicted,
+                    through_ms: applied
+                        .applied
+                        .conflicts
+                        .is_empty()
+                        .then_some(signed(through_ms)),
+                    edits: applied.applied.edits,
+                    transcript,
+                }
+            }
             Err(error) => failed(error.to_string(), model, tokens, transcript),
         }
     }
@@ -470,32 +672,174 @@ impl Shared {
     async fn apply(
         &self,
         run_id: i64,
+        model: &str,
         report: &Report,
         files: Vec<InstructionFile>,
         memory: Option<Arc<MemoryStore>>,
         scope: &HistoryScope,
-    ) -> Result<(apply::Applied, String), LearnError> {
-        let evidence = self.evidence(report, scope).await?;
-        let plan = apply::validate(report, &files, memory.is_some(), &evidence);
+    ) -> Result<Recorded, LearnError> {
+        let evidence = self.evidence(report.cited(), scope).await?;
+        let (notes, global_notes, global) = {
+            let memory = memory.clone();
+            let (targets, state) = (self.deps.targets.clone(), self.deps.state.clone());
+            let (config, cwd) = (self.host.config.memory.clone(), self.deps.cwd.clone());
+            smol::unblock(move || {
+                let global = global_target(&targets, memory.as_deref(), &state, &config, &cwd);
+                Ok::<_, LearnError>((
+                    memory.as_deref().map(apply::note_names).transpose()?,
+                    global
+                        .as_ref()
+                        .map(|global| apply::note_names(&global.store))
+                        .transpose()?,
+                    global,
+                ))
+            })
+            .await?
+        };
+        let plan = apply::validate(
+            report,
+            &files,
+            notes.as_ref(),
+            global_notes.as_ref(),
+            &evidence,
+        );
         let writes: Vec<LockKey> = files
             .iter()
             .map(|file| LockKey::Local(file.path.clone()))
             .collect();
         let _guards = self.host.path_locks.acquire(&writes, &[]).await;
-        let dropped = serde_json::to_string(&plan.dropped).unwrap_or_default();
-        let applied =
-            smol::unblock(move || apply::apply(&plan, &files, memory.as_deref(), run_id)).await?;
-        Ok((applied, dropped))
+        let dropped = plan.dropped.clone();
+        let contradicted = serde_json::to_string(&plan.contradicted).unwrap_or_default();
+        let model = model.to_owned();
+        let applied = smol::unblock(move || {
+            apply::apply(
+                &plan,
+                &files,
+                memory.as_deref(),
+                global.as_ref(),
+                run_id,
+                &model,
+            )
+        })
+        .await?;
+        Ok(Recorded {
+            applied,
+            dropped,
+            contradicted,
+            evidence,
+        })
     }
 
-    /// The cited references that name a stored session of this project.
+    /// What skill drafts are checked against, `None` when the store cannot
+    /// say, which leaves skills out of the run.
+    async fn skill_ground(&self) -> Option<SkillGround> {
+        let store = self.store().await.ok()?;
+        let (project, root) = (self.project.label.clone(), self.root.clone());
+        smol::unblock(move || SkillGround::read(&store, &project, &root))
+            .await
+            .inspect_err(|error| warn!(project = %self.project.label, %error, "skill drafts left out of this run"))
+            .ok()
+    }
+
+    /// Proposes as operations of run `run_id` from `first_op` the skills
+    /// `items` drafted that pass their checks and the `skill_candidate`
+    /// screen, then the `removals` that pass theirs, for the user to accept
+    /// in `/learn`. Counts them into `counts` and returns the ones it refused.
+    /// A removal skips the screen: it asks whether a draft holds a procedure,
+    /// which the user settled when accepting the skill.
+    #[expect(clippy::too_many_arguments)]
+    async fn propose_skills(
+        &self,
+        run_id: i64,
+        first_op: usize,
+        items: &[SkillItem],
+        removals: &[SkillRemoval],
+        ground: &SkillGround,
+        evidence: &Evidence,
+        counts: &mut RunCounts,
+    ) -> Vec<Dropped> {
+        if items.is_empty() && removals.is_empty() {
+            return Vec::new();
+        }
+        let (drafts, mut refused) = skills::validate(items, ground, evidence);
+        let (drafts, screened) = self.screen_skills(run_id, drafts).await;
+        let (removed, unsupported) = skills::validate_removals(removals, &drafts, ground, evidence);
+        counts.proposed += items.len() + removals.len();
+        refused.extend(screened);
+        refused.extend(unsupported);
+        let edits: Vec<LearningEdit> = drafts
+            .into_iter()
+            .map(|draft| draft.edit)
+            .chain(removed)
+            .collect();
+        if edits.is_empty() {
+            return refused;
+        }
+        let proposals = edits.len();
+        let stored = match self.store().await {
+            Ok(store) => smol::unblock(move || skills::propose(&store, run_id, first_op, edits))
+                .await
+                .map_err(LearnError::from),
+            Err(error) => Err(error),
+        };
+        match stored {
+            Ok(()) => counts.awaiting += proposals,
+            Err(error) => {
+                warn!(project = %self.project.label, run = run_id, %error, "skill drafts not recorded");
+                counts.failed += proposals;
+            }
+        }
+        refused
+    }
+
+    /// Runs the `skill_candidate` screen on `drafts` when it is on, and files
+    /// its spend.
+    async fn screen_skills(
+        &self,
+        run_id: i64,
+        drafts: Vec<SkillDraft>,
+    ) -> (Vec<SkillDraft>, Vec<Dropped>) {
+        let Some(decisions) = self
+            .host
+            .permissions
+            .decisions()
+            .filter(|decisions| decisions.enabled(&DecisionFeature::SkillCandidate))
+        else {
+            return (drafts, Vec::new());
+        };
+        let decisions = decisions.apart();
+        let context = self
+            .host
+            .permissions
+            .decision_context(json!({"learning_run": run_id}));
+        let screened = skills::screen(&decisions, &context, drafts).await;
+        self.file_decision_spend(&decisions).await;
+        screened
+    }
+
+    /// Extends the lease for the rest of the run. False when another process
+    /// took it over or the store cannot say.
+    async fn holds_lease(&self) -> bool {
+        let Ok(store) = self.store().await else {
+            return false;
+        };
+        let (project, owner) = (self.project.label.clone(), self.owner.clone());
+        let until = now_ms() + millis(LEASE);
+        smol::unblock(move || store.renew(&project, &owner, until))
+            .await
+            .inspect_err(
+                |error| warn!(project = %self.project.label, %error, "learning lease not renewed"),
+            )
+            .unwrap_or(false)
+    }
+
+    /// The cited references that name a stored item of this project.
     async fn evidence(
         &self,
-        report: &Report,
+        cited: HashSet<String>,
         scope: &HistoryScope,
     ) -> Result<Evidence, LearnError> {
-        let cited: Vec<HistoryRef> = report
-            .cited()
+        let cited: Vec<HistoryRef> = cited
             .iter()
             .filter_map(|cited| cited.parse().ok())
             .collect();
@@ -505,10 +849,7 @@ impl Shared {
             .read(move |database| {
                 let mut resolved = Vec::new();
                 for reference in cited {
-                    if database
-                        .history_session(&scope, reference.session)?
-                        .is_some()
-                    {
+                    if database.history_item_in(&scope, &reference)? {
                         resolved.push(reference);
                     }
                 }
@@ -554,6 +895,126 @@ impl Shared {
     }
 }
 
+/// The digest's items once the pre-screen had its say.
+struct Screened {
+    entries: Vec<Entry>,
+    /// Items left out as routine.
+    skipped: usize,
+    /// Items the pre-screen judged routine, left out or not.
+    routine: usize,
+}
+
+/// Scores `entries` with `decisions` in up to `time`. Enforced, it leaves
+/// out the items judged routine and keeps the scores the digest packs by.
+/// Otherwise every item stays and keeps its signal's priority.
+async fn screen(
+    decisions: &Decisions,
+    context: &DecisionContext,
+    mut entries: Vec<Entry>,
+    time: Duration,
+) -> Screened {
+    score(decisions, context, &mut entries, time).await;
+    let threshold = decisions.config().thresholds.routing_confidence;
+    let routine = |entry: &Entry| {
+        entry
+            .salience
+            .is_some_and(|salience| salience.routine >= threshold)
+    };
+    let judged_routine = entries.iter().filter(|entry| routine(entry)).count();
+    if *decisions.mode(&DecisionFeature::LearningSalience) == FeatureMode::Enforce {
+        entries.retain(|entry| !routine(entry));
+        return Screened {
+            entries,
+            skipped: judged_routine,
+            routine: judged_routine,
+        };
+    }
+    for entry in &mut entries {
+        entry.salience = None;
+    }
+    Screened {
+        entries,
+        skipped: 0,
+        routine: judged_routine,
+    }
+}
+
+/// Scores the first [`MAX_SCREENED`] of `entries` one by one, stopping once
+/// `time` is spent or the engine left [`MAX_MISSES`] in a row unanswered.
+/// An item without a score is never left out.
+async fn score(
+    decisions: &Decisions,
+    context: &DecisionContext,
+    entries: &mut [Entry],
+    time: Duration,
+) {
+    let deadline = Instant::now() + time;
+    let mut misses = 0;
+    for entry in entries.iter_mut().take(MAX_SCREENED) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || misses >= MAX_MISSES {
+            break;
+        }
+        let judged = future::or(decisions.learning_salience(entry, context), async {
+            Timer::after(left).await;
+            None
+        })
+        .await;
+        misses = match judged {
+            Some(_) => 0,
+            None => misses + 1,
+        };
+        entry.salience = judged;
+    }
+}
+
+/// What applying a report changed, with what it refused, the notes it found
+/// contradicted as the run row keeps them, and the evidence it resolved.
+struct Recorded {
+    applied: apply::Applied,
+    dropped: Vec<Dropped>,
+    contradicted: String,
+    evidence: Evidence,
+}
+
+/// The collection a run writes global notes to: the project's write target,
+/// when the global and memory targets are both on, project memory lives on
+/// this machine, and the collection's folder is there.
+fn global_target(
+    targets: &[LearningTarget],
+    memory: Option<&MemoryStore>,
+    state: &StateDir,
+    config: &MemoryConfig,
+    cwd: &Path,
+) -> Option<GlobalStore> {
+    if !targets.contains(&LearningTarget::Global) || !matches!(memory?.source(), Source::Local(_)) {
+        return None;
+    }
+    let collection = global::visible(config, cwd).into_iter().next()?;
+    let store = MemoryStore::global(state, &collection, config.global_dir.as_deref())
+        .inspect_err(|error| warn!(%collection, %error, "global notes not learned"))
+        .ok()?;
+    store
+        .available()
+        .then_some(GlobalStore { collection, store })
+}
+
+/// A run that needed no learner: the cursor moves to the digest's end.
+fn idle(outcome: &str, summary: String, digest: &Digest, counts: RunCounts) -> FinishedRun {
+    FinishedRun {
+        outcome: outcome.to_owned(),
+        model: String::new(),
+        tokens: 0,
+        summary,
+        dropped: "[]".to_owned(),
+        counts: counts.json(),
+        contradicted: "[]".to_owned(),
+        through_ms: Some(signed(digest.through_ms)),
+        edits: Vec::new(),
+        transcript: None,
+    }
+}
+
 fn notice(run_id: i64, finished: &FinishedRun) -> LearnedNotice {
     let count = |target: LearningTarget| {
         finished
@@ -572,6 +1033,15 @@ fn notice(run_id: i64, finished: &FinishedRun) -> LearnedNotice {
     }
 }
 
+/// The cap a run of a kind allowed `of_kind` runs a day begins under.
+fn day_cap(now_ms: i64, of_kind: usize) -> RunCap {
+    RunCap {
+        since_ms: now_ms - millis(DAY),
+        runs: RUNS_PER_DAY,
+        of_kind,
+    }
+}
+
 fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
@@ -586,11 +1056,115 @@ fn signed(ms: u64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
+    use caudra_storage::history_search::HistoryStream;
+    use caudra_storage::id::{ItemId, SessionId};
+    use caudra_storage::learning::DREAM;
+    use caudra_storage::local_documents::LocalDocumentStore;
+    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use caudra_workspace::ProjectKey;
     use test_case::test_case;
 
     use super::*;
+    use crate::decisions::learning_salience::tests::enforced;
+    use crate::learning::digest::Signal;
 
     const NOW_MS: i64 = 1_767_225_600_000;
+    const DOCUMENT_PROJECT: &str = "learned-project";
+    const OWNER: &str = "this-process";
+    const ITEMS: usize = 2 * MAX_MISSES;
+    const SHORT_SCREEN: Duration = Duration::from_millis(20);
+
+    /// An engine nobody can reach, counting the calls it refused.
+    struct Unreachable(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl DecisionEngine for Unreachable {
+        async fn decide(
+            &self,
+            _request: &DecisionRequest,
+            _deadline: Instant,
+        ) -> Result<DecisionResponse, DecisionError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(DecisionError::Unreachable)
+        }
+    }
+
+    /// An engine that never answers.
+    struct Silent;
+
+    #[async_trait]
+    impl DecisionEngine for Silent {
+        async fn decide(
+            &self,
+            _request: &DecisionRequest,
+            _deadline: Instant,
+        ) -> Result<DecisionResponse, DecisionError> {
+            future::pending().await
+        }
+    }
+
+    fn entries() -> Vec<Entry> {
+        (0..ITEMS)
+            .map(|index| Entry {
+                signal: Signal::Exchange,
+                reference: HistoryRef {
+                    session: SessionId::generate(),
+                    stream: HistoryStream::Main,
+                    item: ItemId::generate(),
+                },
+                session_title: String::new(),
+                start_ms: index as u64,
+                at_ms: index as u64,
+                body: format!("user: item {index}"),
+                salience: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unreachable_engine_skips_no_history_and_is_given_up() {
+        let root = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let decisions = enforced(
+            &StateDir::from_path(root.path().into()),
+            Unreachable(Arc::clone(&calls)),
+        );
+
+        let screened = smol::block_on(screen(
+            &decisions,
+            &DecisionContext::default(),
+            entries(),
+            SCREEN_TIME,
+        ));
+
+        assert_eq!((screened.entries.len(), screened.skipped), (ITEMS, 0));
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_MISSES);
+    }
+
+    #[test]
+    fn a_silent_engine_skips_no_history_once_the_screen_time_is_spent() {
+        let root = tempfile::tempdir().unwrap();
+        let decisions = enforced(&StateDir::from_path(root.path().into()), Silent);
+
+        let screened = smol::block_on(screen(
+            &decisions,
+            &DecisionContext::default(),
+            entries(),
+            SHORT_SCREEN,
+        ));
+
+        assert_eq!((screened.entries.len(), screened.skipped), (ITEMS, 0));
+        assert!(
+            screened
+                .entries
+                .iter()
+                .all(|entry| entry.salience.is_none())
+        );
+    }
 
     fn last(outcome: &str, ago: Duration) -> LearningRun {
         LearningRun {
@@ -604,6 +1178,9 @@ mod tests {
             tokens: 0,
             summary: String::new(),
             dropped: String::new(),
+            counts: String::new(),
+            contradicted: String::new(),
+            kind: LEARN.to_owned(),
         }
     }
 
@@ -639,6 +1216,86 @@ mod tests {
     #[test_case(true, EMPTY_MEMORY_RUNS_PER_DAY => MIN_USER_MESSAGES ; "no_notes_after_the_early_runs")]
     fn how_many_messages_a_run_waits_for(empty_memory: bool, runs_today: usize) -> usize {
         min_user_messages(empty_memory, runs_today)
+    }
+
+    /// Where a test run's project notes live.
+    enum Notes {
+        Off,
+        Local,
+        Documents,
+    }
+
+    #[test_case(Notes::Local, &[LearningTarget::Memory, LearningTarget::Global] => Some(DEFAULT_COLLECTION.to_owned()) ; "local_memory_and_both_targets")]
+    #[test_case(Notes::Local, &[LearningTarget::Memory] => None ; "the_global_target_off")]
+    #[test_case(Notes::Off, &[LearningTarget::Global] => None ; "the_memory_target_off")]
+    #[test_case(Notes::Documents, &[LearningTarget::Memory, LearningTarget::Global] => None ; "a_document_store_session")]
+    fn global_notes_go_to_the_write_target_only_beside_local_memory(
+        notes: Notes,
+        targets: &[LearningTarget],
+    ) -> Option<String> {
+        let root = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(root.path().join("state"));
+        let memory = match notes {
+            Notes::Off => None,
+            Notes::Local => Some(MemoryStore::for_cwd(&state, root.path()).unwrap()),
+            Notes::Documents => Some(
+                MemoryStore::for_documents(&Arc::new(LocalDocumentStore::local_with_legacy(
+                    state.clone(),
+                    root.path(),
+                    ProjectKey::new(DOCUMENT_PROJECT).unwrap(),
+                )))
+                .unwrap(),
+            ),
+        };
+
+        global_target(
+            targets,
+            memory.as_deref(),
+            &state,
+            &MemoryConfig::default(),
+            root.path(),
+        )
+        .map(|global| global.collection.to_string())
+    }
+
+    #[test]
+    fn a_day_of_dreams_leaves_the_learner_its_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LearningStore::open(&StateDir::from_path(root.path().into())).unwrap();
+        let begin = |kind: &str, of_kind: usize| {
+            store
+                .begin(
+                    DOCUMENT_PROJECT,
+                    OWNER,
+                    NOW_MS,
+                    millis(LEASE),
+                    NOW_MS,
+                    kind,
+                    Some(&day_cap(NOW_MS, of_kind)),
+                )
+                .unwrap()
+        };
+        let finished = FinishedRun {
+            outcome: LEARNED.to_owned(),
+            model: String::new(),
+            tokens: 0,
+            summary: String::new(),
+            dropped: "[]".to_owned(),
+            counts: RunCounts::default().json(),
+            contradicted: "[]".to_owned(),
+            through_ms: None,
+            edits: Vec::new(),
+            transcript: None,
+        };
+        for _ in 0..MAX_DREAMS_PER_DAY {
+            let dream = begin(DREAM, MAX_DREAMS_PER_DAY).unwrap();
+            store
+                .finish(DOCUMENT_PROJECT, OWNER, dream.id, NOW_MS, &finished)
+                .unwrap();
+        }
+
+        assert_eq!(begin(DREAM, MAX_DREAMS_PER_DAY), None);
+        assert!(begin(LEARN, MAX_RUNS_PER_DAY).is_some());
     }
 
     #[test]

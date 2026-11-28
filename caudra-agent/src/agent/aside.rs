@@ -34,6 +34,7 @@ use crate::{AgentError, AgentInput, AgentMode, DoneReason};
 mod event;
 mod session;
 mod source;
+mod suggestion;
 mod thread;
 
 pub use event::{
@@ -41,8 +42,11 @@ pub use event::{
     AsideToolStatus,
 };
 pub use session::{
-    CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, SessionAsides, catch_up_question,
-    reads_a_prompt,
+    CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, REFINE_HEADER, REFINE_PROMPT,
+    SUMMARY_HEADER, SUMMARY_PROMPT, SessionAsides, catch_up_question, reads_a_prompt,
+};
+pub use suggestion::{
+    SUGGEST_HEADER, SuggestForm, SuggestQuestion, SuggestedAnswer, Suggestion, repair_question,
 };
 pub use source::{AsideReply, AsideSource, answer_aside};
 pub use thread::{AsideThread, ConversationMark, final_answer, message_text};
@@ -179,6 +183,7 @@ pub async fn run_aside(
             tools: prefix.tools.clone(),
             tools_fixed: true,
             memory_store: None,
+            recall_collections: Vec::new(),
         },
     )
     .with_mcp(ctx.mcp.clone())
@@ -241,10 +246,10 @@ pub async fn run_aside(
 /// The allowlist, narrowed by the configuration and the session's ceiling,
 /// and held to calls that only read.
 fn aside_filter(ctx: &ToolContext, model: &Model) -> ToolFilter {
-    ToolFilter::Only(ASIDE_TOOLS.iter().map(|name| (*name).to_owned()).collect())
-        .intersect(&ToolFilter::from_config(&ctx.config, model, &[]))
-        .intersect(&ctx.tool_ceiling)
-        .reads_only()
+    ToolFilter::reads_among(
+        ASIDE_TOOLS,
+        &ToolFilter::from_config(&ctx.config, model, &[]).intersect(&ctx.tool_ceiling),
+    )
 }
 
 /// Relays the run's events, settling each request's spend on the way. Once
@@ -673,6 +678,18 @@ mod tests {
 
     fn assert_send<T: Send>(_: &T) {}
 
+    /// A session's host for launched agents, on `ctx`'s chat model in build.
+    fn host_of(ctx: &ToolContext) -> TaskHostContext {
+        let provider = Arc::clone(&ctx.provider);
+        let model = Arc::clone(&ctx.model);
+        TaskHostContext::from_tool_context(
+            ctx,
+            Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
+            Arc::new(|| AgentMode::Build),
+            Arc::new(CancelMap::new()),
+        )
+    }
+
     /// The main conversation's tools, configured for a session with background work.
     fn main_tools() -> Value {
         let mut tools = Value::Array(
@@ -916,14 +933,7 @@ mod tests {
         ];
         let mut fixture = Fixture::new(vec![answer()], PermissionMode::Ask);
         fixture.prefix.model.supports_pdf = true;
-        let provider = Arc::clone(&fixture.ctx.provider);
-        let model = Arc::clone(&fixture.ctx.model);
-        let host = TaskHostContext::from_tool_context(
-            &fixture.ctx,
-            Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
-            Arc::new(|| AgentMode::Build),
-            Arc::new(CancelMap::new()),
-        );
+        let host = host_of(&fixture.ctx);
         let (events, _received) = flume::unbounded();
 
         let (_, done) = smol::block_on(answer_aside(
@@ -959,6 +969,50 @@ mod tests {
             assert!(attached.is_empty());
         }
         assert_eq!(noted, !file_exists);
+    }
+
+    /// A side question runs under an id the session mints, which the provider of the next one
+    /// then names a call. The call goes by another id.
+    #[test]
+    fn a_call_named_as_a_side_question_went_by_gets_a_fresh_id() {
+        let temp = TempDir::new().unwrap();
+        let store = MediaStore::new(&StateDir::from_path(temp.path().to_path_buf()));
+        let fixture = Fixture::new(Vec::new(), PermissionMode::Ask);
+        let provider = Arc::new(ScriptedProvider {
+            responses: Mutex::new(VecDeque::from([Ok(answer())])),
+            requests: Arc::default(),
+        });
+        let prefix = main_prefix(provider.clone());
+        let host = host_of(&fixture.ctx);
+        let (events, _received) = flume::unbounded();
+        let ask = || {
+            smol::block_on(answer_aside(
+                &host,
+                &prefix,
+                Vec::new(),
+                &store,
+                EventSender::new(events.clone(), 0),
+                CancelToken::none(),
+                AsideQuestion::text(QUESTION),
+            ))
+        };
+
+        assert_eq!(ask().1, Ok(DoneReason::EndTurn));
+        let [root]: [String; 1] = Vec::from_iter(host.call_ids.held()).try_into().unwrap();
+        let echoed = ContentBlock::tool_use(&root, FILE_READ_TOOL_NAME, json!({}));
+        provider.responses.lock().unwrap().extend([
+            Ok(response(vec![echoed], StopReason::ToolUse, 0)),
+            Ok(answer()),
+        ]);
+        let (messages, _) = ask();
+
+        let calls: Vec<_> = messages
+            .iter()
+            .flat_map(Message::tool_uses)
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_ne!(calls[0], root);
     }
 
     #[test_case(FILE_READ_TOOL_NAME, json!({}), RAN ; "file_read")]

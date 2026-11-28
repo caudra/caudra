@@ -256,6 +256,16 @@ export const TODOS_PARENT_REPLY = "The child kept its own todo list."
 export const TODOS_CHILD_PROMPT = "Write the child's todo list for the browser todo check."
 export const TODOS_CHILD_LABEL = "Plan the fix"
 const TODOS_CHILD_REPLY = "The child's todo list is written."
+/** A turn that writes a long todo list, then waits for a release, for the sidebar's plan line. */
+export const TODOS_LONG_PROMPT = "Keep a long todo list for the sidebar's plan line."
+export const TODOS_LONG_REPLY = "The long todo list is written."
+export const TODOS_LONG_STEPS = 24
+export const TODOS_LONG_FOCUS = 12
+const TODOS_LONG_ITEMS = Array.from({ length: TODOS_LONG_STEPS }, (_, index) => ({
+  content: `Long step ${index + 1}`,
+  status: index < TODOS_LONG_FOCUS ? "completed" : index === TODOS_LONG_FOCUS ? "in_progress" : "pending",
+  priority: "medium",
+}))
 /** A turn that writes its todo list in three steps, waiting for a release after each, for the phone's live card. */
 export const LIVE_PROMPT = "Keep a todo list while the phone shows live progress."
 export const LIVE_FIRST = "The live progress turn waits after its first todo."
@@ -296,6 +306,10 @@ export const BTW_COMMAND_ARGUMENTS = "the side fixture"
 export const BTW_COMMAND_TEMPLATE = "Summarize what the side thread found about $ARGUMENTS."
 export const BTW_COMMAND_PROMPT = BTW_COMMAND_TEMPLATE.replace("$ARGUMENTS", BTW_COMMAND_ARGUMENTS)
 export const BTW_COMMAND_ANSWER = "The side thread read the fixture once."
+export const BTW_SUMMARY_PROMPT = "Write the message I will paste into the main conversation"
+export const BTW_SUMMARY_ANSWER = "fixture.txt holds one line, so leave it as it is."
+export const BTW_REFINE_PROMPT = "Write the message I will send to revise the plan"
+export const BTW_REFINE_ANSWER = "Drop the second step of the plan, since the notes file already exists."
 export const NODE_PROMPT = "Write the note on the linked node."
 export const NODE_NOTE = "node-note.md"
 export const NODE_NOTE_TEXT = "# Written on the linked node\n"
@@ -375,6 +389,8 @@ export const WEB_ASK_MANY_PROMPT = "From the browser, ask the region and the rel
 export const WEB_ASK_REPLY = "The browser's region question is handled."
 export const WEB_ASK_SIDE_QUESTION = "Why does the deploy need a region at all?"
 export const WEB_ASK_SIDE_ANSWER = "Each region runs a cluster of its own."
+export const WEB_ASK_SUGGEST_PROMPT = "Suggest how I should answer the question form above"
+export const WEB_ASK_SUGGESTION = `\`\`\`json\n${JSON.stringify({ answers: [{ question: 1, pick: [ASK_REGION.options[1].label] }], why: "The users are in the United States." })}\n\`\`\``
 export const WEB_SECRET_PROMPT = "From the browser, ask for the deploy token."
 export const WEB_SECRET_REPLY = "The deploy token is saved."
 export const ASK_SECRET = { name: "DEPLOY_TOKEN", label: "Deploy token", reason: "The deploy reads it to reach the canary hosts." }
@@ -565,6 +581,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: THINK_PROMPT, turns: [{ thinking: THINK_TEXT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: THINK_REPLY }] },
   { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
   { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
+  { prompt: TODOS_LONG_PROMPT, turns: [{ tool: { name: "todo_write", arguments: { todos: TODOS_LONG_ITEMS } } }, { text: TODOS_LONG_REPLY, hold: true }] },
   { prompt: TODOS_PARENT_PROMPT, turns: [{ tool: childTask(TODOS_CHILD_LABEL, TODOS_CHILD_PROMPT) }, { text: TODOS_PARENT_REPLY }] },
   { prompt: LIVE_PROMPT, turns: LIVE_TURNS },
   { prompt: LIVE_AGAIN_PROMPT, turns: LIVE_TURNS },
@@ -575,6 +592,8 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: BTW_TOOL_QUESTION, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: BTW_TOOL_ANSWER }] },
   { prompt: BTW_CATCHUP_FOCUS, turns: [{ text: BTW_CATCHUP_ANSWER }] },
   { prompt: BTW_COMMAND_PROMPT, turns: [{ text: BTW_COMMAND_ANSWER }] },
+  { prompt: BTW_SUMMARY_PROMPT, turns: [{ text: BTW_SUMMARY_ANSWER }] },
+  { prompt: BTW_REFINE_PROMPT, turns: [{ text: BTW_REFINE_ANSWER }] },
   { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
   { prompt: TWO_LINE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `${TWO_LINE_FIRST}\n${TWO_LINE_SECOND}` } } }, { text: TWO_LINE_REPLY }] },
   { prompt: CANCEL_PROMPT, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: CANCEL_STATUS, hold: true }] },
@@ -629,6 +648,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: WEB_ASK_LONG_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_LONG] } } }, { text: WEB_ASK_REPLY }] },
   { prompt: WEB_ASK_MANY_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION, ASK_RELEASE] } } }, { text: WEB_ASK_REPLY }] },
   { prompt: WEB_ASK_SIDE_QUESTION, turns: [{ text: WEB_ASK_SIDE_ANSWER }] },
+  { prompt: WEB_ASK_SUGGEST_PROMPT, turns: [{ text: WEB_ASK_SUGGESTION }] },
   { prompt: WEB_SECRET_PROMPT, turns: [{ tool: { name: "request_secret", arguments: ASK_SECRET } }, { text: WEB_SECRET_REPLY }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },

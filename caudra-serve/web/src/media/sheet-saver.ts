@@ -1,5 +1,7 @@
 import { saveConflict } from "@/media/sheet"
 
+import { EngineStopped } from "./sheet-faults"
+
 /** How long after the last edit its save starts. */
 export const SAVE_DELAY_MS = 1_000
 /** How often a view asks the engine for the edits made since it last asked. */
@@ -17,9 +19,9 @@ export interface SheetEngine {
  * the file it wrote. */
 export type WriteSheet = (bytes: Uint8Array<ArrayBuffer>, base: string) => Promise<string>
 
-/** Where a view's edits are: all in the file, waiting for their save, in a save, refused by what the
- * file holds now, or not saved for another reason. */
-export type SaveState = { status: "saved" | "unsaved" | "saving" } | { status: "conflict" | "failed"; error: unknown }
+/** Where a view's edits are: all in the file, waiting for their save, in a save, lost with the
+ * engine that held them, refused by what the file holds now, or not saved for another reason. */
+export type SaveState = { status: "saved" | "unsaved" | "saving" | "stopped" } | { status: "conflict" | "failed"; error: unknown }
 
 /** Edits a view let go of before its file took them: the workbook in the engine's encoding, and why
  * the file did not take it. */
@@ -30,6 +32,7 @@ export type Kept = Unsaved & { file: string }
 const SAVED: SaveState = { status: "saved" }
 const UNSAVED: SaveState = { status: "unsaved" }
 const SAVING: SaveState = { status: "saving" }
+const STOPPED: SaveState = { status: "stopped" }
 
 /** Saves the edits made in a workbook view to its file: a second after the last, one save at a
  * time, each with every edit made before it began. Once the file refuses a save for what it holds
@@ -43,8 +46,12 @@ export class SheetSaver {
   /** The file versions the view's saves wrote that it has not taken as its base yet. */
   private readonly landing = new Set<string>()
   private edited = false
+  /** How many times it took edits from an engine. */
+  private takes = 0
+  private halted = false
   private failure: unknown = null
-  private flight: Promise<void> | null = null
+  /** The save on its way, which answers the hash of the file version it wrote. */
+  private flight: Promise<string> | null = null
   private queued: Promise<void> | null = null
   private last: Promise<void> | null = null
   private delay: ReturnType<typeof setTimeout> | undefined
@@ -75,6 +82,7 @@ export class SheetSaver {
     this.base = hash
     this.landing.clear()
     this.edited = false
+    this.halted = false
     this.failure = null
     clearTimeout(this.delay)
     this.poller ??= setInterval(() => this.poll(), EDIT_POLL_MS)
@@ -92,6 +100,18 @@ export class SheetSaver {
     this.landing.add(hash)
   }
 
+  /** Lets go of the view's engine, which stopped and gives no bytes again. Whatever it held past the
+   * bytes it last gave is lost, so the view never says its edits are saved until it shows another
+   * engine. A save already on its way goes on. */
+  halt() {
+    this.engine = null
+    this.halted = true
+    clearInterval(this.poller)
+    clearTimeout(this.delay)
+    this.poller = undefined
+    this.publish()
+  }
+
   /** Takes the engine's edits as the person's from now on, or drops them while the view is
    * read-only. The edits made before the switch are taken or dropped as they were then. */
   setEditable(editable: boolean) {
@@ -106,11 +126,19 @@ export class SheetSaver {
     return !this.edited && this.flight === null && this.queued === null
   }
 
+  /** How many times it took edits from an engine, once it took those made since it was last asked,
+   * so that a view can tell whether one came between two reads, whichever poll took it. */
+  taken(): number {
+    this.poll()
+    return this.takes
+  }
+
   /** Takes the edits the engine made since it was last asked, and puts their save off until a
    * second after the last. */
-  poll() {
+  private poll() {
     if (this.engine === null || this.engine.flushSendQueue().length <= EMPTY_QUEUE || !this.editable) return
     this.edited = true
+    this.takes++
     if (!saveConflict(this.failure)) {
       clearTimeout(this.delay)
       this.delay = setTimeout(() => void this.save().catch(() => {}), SAVE_DELAY_MS)
@@ -119,7 +147,8 @@ export class SheetSaver {
   }
 
   /** Saves the edits now, once the save in flight ends. Resolves once the file holds them, and
-   * rejects with why it does not. */
+   * rejects with why it does not: once the engine stopped, what it held past its last save is
+   * lost, and every save rejects until the view shows another engine. */
   save(): Promise<void> {
     this.queued ??= this.settled().then(() => {
       this.queued = null
@@ -130,34 +159,44 @@ export class SheetSaver {
 
   /** Lets go of `engine` before it is freed. When it is the view's own, the view is going, so the
    * edits it holds are saved first, once the save on its way ends, unless the file refused them.
-   * Answers the edits the file did not take, or null once it holds them all. */
-  async release(engine: SheetEngine): Promise<Unsaved | null> {
+   * What it saves is settled as it lets go, so an engine the view shows next changes none of it,
+   * and the version it writes is news to that engine. Answers null when it leaves no save to wait
+   * for, or else a promise of the edits the file did not take, or of null once it holds them all. */
+  release(engine: SheetEngine): Promise<Unsaved | null> | null {
     if (engine !== this.engine) return null
     this.poll()
     clearInterval(this.poller)
     clearTimeout(this.delay)
     this.poller = undefined
     this.engine = null
-    const write = this.write
-    if (write === null || (!this.edited && this.flight === null)) return null
+    const { write, edited, failure, flight, base } = this
+    if (write === null || (!edited && flight === null)) return null
     const bytes = new Uint8Array(engine.toBytes())
-    this.last = this.settled().then(async () => {
-      if (!this.edited) return
-      if (saveConflict(this.failure)) throw this.failure
-      await write(bytes, this.base)
-    })
+    const saved = flight ?? (failure === null ? Promise.resolve(base) : Promise.reject(failure))
+    this.last = saved
+      .then(
+        (hash) => (edited ? hash : null),
+        (error: unknown) => {
+          if (saveConflict(error)) throw error
+          return base
+        }
+      )
+      .then(async (over) => {
+        if (over !== null) this.landing.delete(await write(bytes, over))
+      })
     return this.last.then(
       () => null,
       (error: unknown) => ({ bytes, error })
     )
   }
 
-  private settled(): Promise<void> {
+  private settled(): Promise<unknown> {
     return (this.flight ?? Promise.resolve()).catch(() => {})
   }
 
   private send(): Promise<void> {
     const { engine, write, generation, base } = this
+    if (this.halted) return Promise.reject(new EngineStopped())
     if (engine === null || write === null) return this.last ?? Promise.resolve()
     this.poll()
     if (!this.edited) return Promise.resolve()
@@ -167,9 +206,11 @@ export class SheetSaver {
       .then(
         (hash) => {
           this.landing.delete(hash)
-          if (generation !== this.generation) return
-          this.base = hash
-          this.failure = null
+          if (generation === this.generation) {
+            this.base = hash
+            this.failure = null
+          }
+          return hash
         },
         (error: unknown) => {
           if (generation === this.generation) {
@@ -181,16 +222,20 @@ export class SheetSaver {
       )
       .finally(() => {
         this.flight = null
+        this.poll()
         this.publish()
       })
     this.publish()
-    return this.flight
+    return this.flight.then(() => {})
   }
 
   private publish() {
     const { failure } = this
-    const next: SaveState =
-      this.flight !== null ? SAVING : failure !== null ? { status: saveConflict(failure) ? "conflict" : "failed", error: failure } : this.edited ? UNSAVED : SAVED
+    const next: SaveState = this.halted
+      ? STOPPED
+      : this.flight !== null
+        ? SAVING
+        : failure !== null ? { status: saveConflict(failure) ? "conflict" : "failed", error: failure } : this.edited ? UNSAVED : SAVED
     const shown = this.shown
     if (next.status === shown.status && ("error" in next ? next.error : null) === ("error" in shown ? shown.error : null)) return
     this.shown = next

@@ -75,7 +75,7 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
     title={SAVE_AS_TITLE}
     description={`Pick where ${untitledTitle(tab)} goes. Caudra makes any missing folders.`}
     suggested={suggested}
-    write={(client, path, hash) => hash === null ? client.createFile(path, text()) : client.write(path, text(), hash, true)}
+    write={(client, path, hash) => hash === null ? client.createFile(path, text()) : client.write(path, text(), hash)}
     refuse={read => read.status !== 304 && read.binary ? BINARY_TARGET : null}
     saved={(target, path) => {
       drafts.drop(tab.nonce)
@@ -127,7 +127,7 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
   useEffect(() => {
     if (!target) return
     let current = true
-    client.tree(listed, true).then(
+    client.tree(listed).then(
       reply => { if (current) setFolders(reply.entries.filter(entry => entry.kind === "directory").map(entry => `${entry.path}/`)) },
       () => { if (current) setFolders([]) },
     )
@@ -154,7 +154,7 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
   })
   const replace = (replaced: string) => perform(async () => {
     if (!target) return
-    const read = await client.read(replaced, { include_ignored: true })
+    const read = await client.read(replaced)
     const refusal = refuse?.(read)
     if (refusal) throw new Error(refusal)
     await write(client, replaced, read.hash)

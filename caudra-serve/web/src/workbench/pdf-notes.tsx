@@ -60,7 +60,6 @@ export default function PdfNotes({
   stream?: Shown
   changed?: () => void
 }) {
-  const { includeIgnored } = workbench
   const { notes, save, change, settled } = useSidecar(client, workbench, path, "pdf")
   const [probed, setProbed] = useState<Shown | null>(null)
   const [probes, setProbes] = useState(0)
@@ -106,7 +105,7 @@ export default function PdfNotes({
   const hashOf = (at: string) => {
     let sha256 = hashes.current.get(at)
     if (!sha256) {
-      sha256 = client.hash(path, at, includeIgnored).then((reply) => reply.sha256)
+      sha256 = client.hash(path, at).then((reply) => reply.sha256)
       hashes.current.set(at, sha256)
       sha256.catch(() => hashes.current.delete(at))
     }
@@ -116,14 +115,14 @@ export default function PdfNotes({
   useEffect(() => {
     if (stream) return
     let live = true
-    client.probe(path, includeIgnored).then(
+    client.probe(path).then(
       ({ version, bytes }) => live && setProbed({ version, bytes }),
       (error: unknown) => live && setFailure(errorMessage(error))
     )
     return () => {
       live = false
     }
-  }, [client, path, includeIgnored, stream, probes])
+  }, [client, path, stream, probes])
   useEffect(() => {
     if (!version || notes.kind !== "read") return
     let live = true
@@ -141,8 +140,10 @@ export default function PdfNotes({
     const { canvas, view } = await pdf.draw(page)
     const picture = await canvasPicture(canvas, Number.POSITIVE_INFINITY)
     const source: PdfSource = { name, sha256, media: "pdf", pages: pdf.pages }
-    const elsewhere = sidecar?.notes.filter((note) => !onPage(note.target, page)) ?? []
-    setEditing({ picture, view, page, source, base: notes, initial: shownMarks(view, sidecarMarks(sidecar, page)), limit: marksLeft(elsewhere) })
+    const base = await settled()
+    const kept = base.kind === "read" ? base.sidecar : null
+    const elsewhere = kept?.notes.filter((note) => !onPage(note.target, page)) ?? []
+    setEditing({ picture, view, page, source, base, initial: shownMarks(view, sidecarMarks(kept, page)), limit: marksLeft(elsewhere) })
   }
 
   const saveEdited = async (opened: Editing, list: Mark[]) => {
@@ -159,7 +160,7 @@ export default function PdfNotes({
   /** The PDF at `at`, when the session takes PDFs and one message carries it beside `rest`. */
   const original = async (at: string, rest: Attachment[]): Promise<Attachment[]> => {
     if (!takesPdf || !shown || shown.bytes > MAX_PDF_BYTES) return []
-    const bytes = new Uint8Array(await (await client.send(client.previewUrl(path, at, includeIgnored))).arrayBuffer())
+    const bytes = new Uint8Array(await (await client.send(client.previewUrl(path, at))).arrayBuffer())
     const pdf = await readAttachment({ name, type: PDF_TYPE, size: bytes.byteLength, base64: async () => toBase64(bytes) }, true)
     return draftRefusal({ text: "", attachments: [pdf, ...rest] }) ? [] : [pdf]
   }

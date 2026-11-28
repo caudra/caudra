@@ -1,7 +1,6 @@
 import { CheckCheckIcon, SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { Fragment, lazy, Suspense, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
-import { useShallow } from "zustand/react/shallow"
 
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
@@ -22,8 +21,6 @@ import {
   actionFailed,
   ARCHIVE,
   PIN_DRAG_TYPE,
-  rowHints,
-  RowHintsContext,
   SESSION_ROW,
   SessionRow,
 } from "#web/sessions/session-row"
@@ -334,7 +331,6 @@ function OrganizedSessions() {
   const list = useRef<HTMLDivElement>(null)
   const shown = shownOrder(organized)
   const chosen = selected.size === 0 ? NO_ROWS : shown.filter((row) => selected.has(row.id))
-  const hints = useApp(useShallow((state) => rowHints(state, shown)))
   const clear = () => {
     anchor.current = null
     setSelected(NOTHING)
@@ -358,127 +354,125 @@ function OrganizedSessions() {
   )
   return (
     <SelectionContext.Provider value={selection}>
-      <RowHintsContext.Provider value={hints}>
-        <div
-          ref={list}
-          data-testid="sessions"
-          className="space-y-3"
-          onKeyDown={(event) => {
-            if (!event.currentTarget.contains(event.target as Node)) return
-            if (event.key === "Escape") clear()
-            else moveFocus(event)
-          }}
-        >
-          {chosen.length > 0 && (
-            <div
-              role="toolbar"
-              aria-label={SELECTION}
-              className="sticky top-0 z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
-              data-testid="selection"
+      <div
+        ref={list}
+        data-testid="sessions"
+        className="space-y-3"
+        onKeyDown={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return
+          if (event.key === "Escape") clear()
+          else moveFocus(event)
+        }}
+      >
+        {chosen.length > 0 && (
+          <div
+            role="toolbar"
+            aria-label={SELECTION}
+            className="sticky top-0 z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
+            data-testid="selection"
+          >
+            <span className="flex-1">{selectedLabel(chosen.length)}</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 text-xs"
+              onClick={() => {
+                clear()
+                void archive(chosen).catch(actionFailed)
+              }}
+              data-testid="archive-selected"
             >
-              <span className="flex-1">{selectedLabel(chosen.length)}</span>
+              {ARCHIVE}
+            </Button>
+            <span title={held ? HELD_IN_TERMINAL : undefined}>
               <Button
                 size="sm"
                 variant="ghost"
-                className="h-6 text-xs"
-                onClick={() => {
-                  clear()
-                  void archive(chosen).catch(actionFailed)
-                }}
-                data-testid="archive-selected"
+                className="h-6 text-xs text-destructive"
+                disabled={held}
+                onClick={() => setDeleting(chosen)}
+                data-testid="delete-selected"
               >
-                {ARCHIVE}
+                {DELETE}
               </Button>
-              <span title={held ? HELD_IN_TERMINAL : undefined}>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 text-xs text-destructive"
-                  disabled={held}
-                  onClick={() => setDeleting(chosen)}
-                  data-testid="delete-selected"
-                >
-                  {DELETE}
-                </Button>
-              </span>
-              <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
-                {CLEAR}
+            </span>
+            <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
+              {CLEAR}
+            </Button>
+          </div>
+        )}
+        {deleting && <DeleteSessionsDialog rows={deleting} close={() => setDeleting(null)} />}
+        {organized.needs.length > 0 && (
+          <section aria-label={NEEDS_YOU} data-section="needs">
+            <h3 className={HEADING}>
+              <SectionHeading label={NEEDS_YOU} count={organized.needs.length} />
+            </h3>
+            <Rows items={organized.needs} />
+          </section>
+        )}
+        {organized.pinned.length > 0 && (
+          <Shelf
+            name="pinned"
+            label={PINNED}
+            count={organized.pinned.length}
+            holdsOpen={holding(organized.pinned, activeId)}
+            onDragOver={(event) => {
+              if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
+            }}
+            onDrop={(event) => {
+              const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
+              if (id) {
+                event.preventDefault()
+                void reorder(id, null).catch(actionFailed)
+              }
+            }}
+          >
+            <Rows items={organized.pinned} />
+          </Shelf>
+        )}
+        {organized.working.length > 0 && (
+          <Shelf name="working" label={WORKING} count={organized.working.length} holdsOpen={holding(organized.working, activeId)}>
+            <Rows items={organized.working} />
+          </Shelf>
+        )}
+        {organized.done.length > 0 && (
+          <section aria-label={DONE} data-section="done">
+            <h3 className={HEADING}>
+              <SectionHeading label={DONE} count={organized.done.length} />
+              <Button
+                size="xs"
+                variant="ghost"
+                className="-my-0.5 ml-auto font-normal text-muted-foreground pointer-coarse:h-11"
+                onClick={(event) => {
+                  const ids = organized.done.map((row) => row.id)
+                  const next = event.detail === 0 ? rowAfter(list.current!, new Set(ids)) : null
+                  seeSessions(ids)
+                  next?.focus()
+                }}
+                data-testid="mark-all-read"
+              >
+                <CheckCheckIcon aria-hidden />
+                {MARK_ALL_READ}
               </Button>
-            </div>
-          )}
-          {deleting && <DeleteSessionsDialog rows={deleting} close={() => setDeleting(null)} />}
-          {organized.needs.length > 0 && (
-            <section aria-label={NEEDS_YOU} data-section="needs">
-              <h3 className={HEADING}>
-                <SectionHeading label={NEEDS_YOU} count={organized.needs.length} />
-              </h3>
-              <Rows items={organized.needs} />
-            </section>
-          )}
-          {organized.pinned.length > 0 && (
-            <Shelf
-              name="pinned"
-              label={PINNED}
-              count={organized.pinned.length}
-              holdsOpen={holding(organized.pinned, activeId)}
-              onDragOver={(event) => {
-                if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
-              }}
-              onDrop={(event) => {
-                const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
-                if (id) {
-                  event.preventDefault()
-                  void reorder(id, null).catch(actionFailed)
-                }
-              }}
-            >
-              <Rows items={organized.pinned} />
-            </Shelf>
-          )}
-          {organized.working.length > 0 && (
-            <Shelf name="working" label={WORKING} count={organized.working.length} holdsOpen={holding(organized.working, activeId)}>
-              <Rows items={organized.working} />
-            </Shelf>
-          )}
-          {organized.done.length > 0 && (
-            <section aria-label={DONE} data-section="done">
-              <h3 className={HEADING}>
-                <SectionHeading label={DONE} count={organized.done.length} />
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="-my-0.5 ml-auto font-normal text-muted-foreground pointer-coarse:h-11"
-                  onClick={(event) => {
-                    const ids = organized.done.map((row) => row.id)
-                    const next = event.detail === 0 ? rowAfter(list.current!, new Set(ids)) : null
-                    seeSessions(ids)
-                    next?.focus()
-                  }}
-                  data-testid="mark-all-read"
-                >
-                  <CheckCheckIcon aria-hidden />
-                  {MARK_ALL_READ}
-                </Button>
-              </h3>
-              <Rows items={organized.done} />
-            </section>
-          )}
-          {organized.recent.length > 0 ? (
-            <Shelf
-              name={RECENT_SHELF}
-              label={RECENT}
-              count={organized.recent.length}
-              defaultOpen={false}
-              peek={recentPeek && <Rows items={[recentPeek]} />}
-            >
-              <RecentRows items={organized.recent} />
-              {showMore}
-            </Shelf>
-          ) : (
-            showMore
-          )}
-        </div>
-      </RowHintsContext.Provider>
+            </h3>
+            <Rows items={organized.done} />
+          </section>
+        )}
+        {organized.recent.length > 0 ? (
+          <Shelf
+            name={RECENT_SHELF}
+            label={RECENT}
+            count={organized.recent.length}
+            defaultOpen={false}
+            peek={recentPeek && <Rows items={[recentPeek]} />}
+          >
+            <RecentRows items={organized.recent} />
+            {showMore}
+          </Shelf>
+        ) : (
+          showMore
+        )}
+      </div>
     </SelectionContext.Provider>
   )
 }

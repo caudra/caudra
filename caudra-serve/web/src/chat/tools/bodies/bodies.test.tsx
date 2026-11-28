@@ -322,7 +322,7 @@ describe("bodies", () => {
     expect(grid.getAttribute("aria-label")).toBe("Q1!A1:C3")
     expect([...grid.querySelectorAll("thead th")].map((cell) => cell.textContent)).toEqual(["", "A", "B", "C"])
     expect([...grid.querySelectorAll("tbody th")].map((cell) => cell.textContent)).toEqual(["1", "2", "3"])
-    expect(container.querySelector("figcaption span")?.textContent).toBe("budget.xlsx · Q1!A1:C3")
+    expect(container.querySelector("figcaption span")?.textContent).toBe("budget.edited.xlsx · Q1!A1:C3")
     await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
     expect(router.state.location.search).toEqual({ panel: ARTIFACTS_PANEL, artifact: `sheet:${output.Sheet.path}`, media: output.Sheet.media.sha256, origin: "sheet" })
   })
@@ -752,6 +752,31 @@ describe("a call's body", () => {
     expect(container.querySelector(".tool-change")).toBe(change)
     expect(change?.querySelector(".tool-patch")).toBeNull()
     expect(change?.querySelector('[data-testid="change-diff"]')).not.toBeNull()
+  })
+
+  test("a drafted plan streams in the Markdown body its result settles into, in the same node", () => {
+    const PLAN_ID = "plan"
+    const PLAN = "# Plan\n\nShip the fix."
+    const card = { collapsed: false, compact: false, write: true, row: false, live: "markdown", label: "Plan", family: "plan", window: true }
+    const preview = { preview: null, size: null, body: PLAN, roster: null, todos: null, patch: null, delegations: [], complete: false }
+    const planCall = (status: "pending" | "completed", meta: object): ChatEvent => ({
+      type: "update",
+      update: { sessionUpdate: status === "pending" ? "tool_call" : "tool_call_update", toolCallId: PLAN_ID, title: "plan", status, _meta: { caudra: meta } },
+    })
+    const drafted = reduce(emptySession("s", null), [planCall("pending", { toolName: "plan", card, preview, stage: "drafting" })])
+    const live = liveTranscript(drafted)
+    const container = mount(
+      <TranscriptContext value={live.source}>
+        <ToolRow id={`tool:${PLAN_ID}`} />
+      </TranscriptContext>
+    )
+    const markdown = container.querySelector('.tool-output[data-card-kind="Markdown"] .markdown')
+    expect(markdown?.hasAttribute("data-streaming")).toBe(true)
+
+    act(() => live.set(reduce(drafted, [planCall("completed", { output: { Markdown: { text: PLAN } } })])))
+
+    expect(container.querySelector('.tool-output[data-card-kind="Markdown"] .markdown')).toBe(markdown)
+    expect(markdown?.hasAttribute("data-streaming")).toBe(false)
   })
 
   test.each<[string, "completed" | "failed", object]>([

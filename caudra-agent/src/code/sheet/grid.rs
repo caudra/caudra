@@ -24,7 +24,7 @@ const CLOSE: char = ')';
 pub fn parse(text: &str) -> Result<Vec<Vec<String>>, SheetError> {
     if text.len() > MAX_GRID_BYTES {
         return Err(SheetError::TooLarge {
-            what: "the grid text",
+            what: "the grid text".into(),
             size: text.len() as u64,
             limit: MAX_GRID_BYTES as u64,
         });
