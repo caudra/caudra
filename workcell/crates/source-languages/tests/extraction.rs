@@ -1,6 +1,6 @@
 //! The gate that a vendored query actually extracts something.
 //!
-//! `Query::new` succeeding proves only that every node kind named in a pattern exists in the
+//! A tags query compiling proves only that every node kind named in a pattern exists in the
 //! grammar. It does not prove the pattern matches anything a real file contains, and a query that
 //! compiles and captures nothing is the silent failure this suite exists to prevent: the map would
 //! render, rank, and disclose no truncation while knowing nothing about that language.
@@ -12,9 +12,10 @@
 use std::{collections::BTreeMap, path::Path};
 
 use test_case::test_case;
-use tree_sitter::StreamingIterator as _;
-use tree_sitter::{InputEdit, Parser, Point};
 use workcell_source_languages::{ALL, CaptureRole, Language, LanguageFamily, ReferenceKind};
+use workcell_syntax_runtime::{
+    Document, InputEdit, ParseOptions, Point, Query, QueryMatches, QueryOptions, SyntaxRuntime,
+};
 
 #[derive(Default)]
 struct Captured {
@@ -48,22 +49,53 @@ fn fixture_for(language: Language) -> (std::path::PathBuf, String) {
     (path, source)
 }
 
+fn runtime() -> SyntaxRuntime {
+    SyntaxRuntime::shared().expect("the syntax runtime starts")
+}
+
+fn tags_matches(language: Language, source: &str) -> (Query, QueryMatches) {
+    let runtime = runtime();
+    let query = language
+        .tags_query(&runtime)
+        .expect("the tags query compiles");
+    let matches = runtime
+        .parse_with_matches(
+            source.as_bytes(),
+            &ParseOptions::default(),
+            &query,
+            &QueryOptions::default(),
+        )
+        .expect("the source parses and the tags query runs");
+    (query, matches)
+}
+
+fn document(language: Language, source: &str) -> Document {
+    let runtime = runtime();
+    let grammar = runtime.language(language.grammar()).expect("grammar loads");
+    Document::parse(
+        &runtime,
+        &grammar,
+        source.as_bytes(),
+        &ParseOptions::default(),
+    )
+    .expect("the source parses")
+}
+
+fn sexp(document: &Document) -> String {
+    document
+        .to_sexp(document.root_node())
+        .expect("the tree renders")
+}
+
 fn capture(language: Language, source: &str) -> Captured {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&language.grammar())
-        .expect("grammar loads");
-    let tree = parser.parse(source, None).expect("fixture parses");
-    let query = language.tags_query();
+    let (query, matches) = tags_matches(language, source);
     let names = query.capture_names();
-    let mut cursor = tree_sitter::QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
     let mut captured = Captured::default();
-    while let Some(matched) = matches.next() {
+    for matched in matches.matches() {
         let mut anchor = None;
         let mut name = None;
         for entry in matched.captures() {
-            let role = CaptureRole::classify(names[entry.index as usize]);
+            let role = CaptureRole::classify(&names[entry.index as usize]);
             match role {
                 CaptureRole::Definition(_) | CaptureRole::Reference(_) => anchor = Some(role),
                 CaptureRole::Name => {
@@ -127,14 +159,8 @@ fn php_modern_syntax_preserves_named_definitions_and_calls(
     definition: &str,
     reference: &str,
 ) {
-    let mut parser = Parser::new();
-    parser.set_language(&Language::Php.grammar()).unwrap();
-    let tree = parser.parse(source, None).unwrap();
-    assert!(
-        !tree.root_node().has_error(),
-        "{}",
-        tree.root_node().to_sexp()
-    );
+    let parsed = document(Language::Php, source);
+    assert!(!parsed.root_node().has_error(), "{}", sexp(&parsed));
     let captured = capture(Language::Php, source);
     assert_eq!(captured.definitions.get(definition), Some(&1));
     assert_eq!(captured.references.get(reference), Some(&1));
@@ -146,31 +172,31 @@ fn php_heredoc_incremental_parsing_matches_a_fresh_parse() {
     const BEFORE: &str = "before";
     const AFTER: &str = "after!";
     const SOURCE: &str = "<?php\nfunction run() {\n    $text = <<<TEXT\nbefore\nTEXT;\n    return render($text);\n}\n";
-    let mut parser = Parser::new();
-    parser.set_language(&Language::Php.grammar()).unwrap();
-    let mut tree = parser.parse(SOURCE, None).unwrap();
-    assert!(!tree.root_node().has_error());
+    let mut incremental = document(Language::Php, SOURCE);
+    assert!(!incremental.root_node().has_error());
     let start_byte = SOURCE.find(BEFORE).unwrap();
     let row = SOURCE[..start_byte]
         .bytes()
         .filter(|byte| *byte == b'\n')
         .count();
-    tree.edit(&InputEdit {
-        start_byte,
-        old_end_byte: start_byte + BEFORE.len(),
-        new_end_byte: start_byte + AFTER.len(),
-        start_position: Point::new(row, 0),
-        old_end_position: Point::new(row, BEFORE.len()),
-        new_end_position: Point::new(row, AFTER.len()),
-    });
     let source = SOURCE.replace(BEFORE, AFTER);
-    let incremental = parser.parse(&source, Some(&tree)).unwrap();
-    let fresh = parser.parse(&source, None).unwrap();
+    incremental
+        .edit(
+            &InputEdit {
+                start_byte,
+                old_end_byte: start_byte + BEFORE.len(),
+                new_end_byte: start_byte + AFTER.len(),
+                start_position: Point::new(row, 0),
+                old_end_position: Point::new(row, BEFORE.len()),
+                new_end_position: Point::new(row, AFTER.len()),
+            },
+            source.as_bytes(),
+            &ParseOptions::default(),
+        )
+        .expect("the edit reparses");
+    let fresh = document(Language::Php, &source);
     assert!(!incremental.root_node().has_error());
-    assert_eq!(
-        incremental.root_node().to_sexp(),
-        fresh.root_node().to_sexp()
-    );
+    assert_eq!(sexp(&incremental), sexp(&fresh));
     let captured = capture(Language::Php, &source);
     assert_eq!(captured.definitions.get("function:run"), Some(&1));
     assert_eq!(captured.references.get("call:render"), Some(&1));
@@ -516,17 +542,10 @@ impl Widget {
     assert_eq!(captured.references.get("call:helper"), Some(&1));
 
     // The span the method capture reports must be the function, not the enclosing block.
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&Language::Rust.grammar())
-        .expect("grammar loads");
-    let tree = parser.parse(source, None).expect("parses");
-    let query = Language::Rust.tags_query();
+    let (query, matches) = tags_matches(Language::Rust, source);
     let names = query.capture_names();
-    let mut cursor = tree_sitter::QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
     let mut method_spans = Vec::new();
-    while let Some(matched) = matches.next() {
+    for matched in matches.matches() {
         for entry in matched.captures() {
             if names[entry.index as usize] == "definition.method" {
                 method_spans.push(

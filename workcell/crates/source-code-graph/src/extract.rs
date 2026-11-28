@@ -262,7 +262,7 @@ fn extract_in(
     limits: ExtractLimits,
 ) -> Result<FileFacts, SkipReason> {
     let parse = || {
-        let query = language.syntax_tags_query(runtime)?;
+        let query = language.tags_query(runtime)?;
         let parsed = runtime.parse_with_matches(
             source.as_bytes(),
             &parse_options(),

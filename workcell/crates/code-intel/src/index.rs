@@ -439,7 +439,7 @@ fn open_document(
     let runtime = SyntaxRuntime::shared()?;
     let syntax = SyntaxDocument::parse(
         &runtime,
-        &runtime.language(language.syntax_grammar())?,
+        &runtime.language(language.grammar())?,
         Arc::<[u8]>::from(Arc::clone(text)),
         &parse_options(),
     )?;
@@ -467,7 +467,7 @@ fn facts(
     language: Language,
     limits: ExtractLimits,
 ) -> Result<FileFacts, SyntaxError> {
-    let query = language.syntax_tags_query(runtime)?;
+    let query = language.tags_query(runtime)?;
     let matches = syntax.matches(&query, syntax.root_node(), &QueryOptions::default())?;
     Ok(extract_from_tree(
         syntax.tree(),

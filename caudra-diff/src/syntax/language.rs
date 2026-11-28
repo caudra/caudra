@@ -323,7 +323,7 @@ impl Grammar {
     pub(super) const fn guest(self) -> GuestGrammar {
         match self {
             Self::Astro => GuestGrammar::Astro,
-            Self::Language(language) => language.syntax_grammar(),
+            Self::Language(language) => language.grammar(),
         }
     }
 

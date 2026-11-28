@@ -9,7 +9,7 @@ use std::process::Command;
 
 use native::native;
 use test_case::test_case;
-use tree_sitter::{Parser, QueryCursor, StreamingIterator as _, Tree};
+use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator as _, Tree};
 use workcell_source_languages::Language as SourceLanguage;
 use workcell_syntax_runtime::{
     Document, Grammar, InputEdit, Language, Node, ParseOptions, Point, QueryOptions, Range,
@@ -46,7 +46,7 @@ const SAMPLES: &[(Grammar, &str)] = &[(
 fn node_grammar(language: SourceLanguage) -> Grammar {
     match language {
         SourceLanguage::JavaScript => Grammar::JavaScript,
-        other => other.syntax_grammar(),
+        other => other.grammar(),
     }
 }
 
@@ -690,7 +690,8 @@ fn compare_tags(
     native: &Tree,
     document: &Document,
 ) {
-    let native_query = language.tags_query();
+    let native_query = &Query::new(&native::native(language.grammar()), language.tags_source())
+        .expect("the tags query compiles natively");
     let query = runtime
         .query(document.tree().grammar(), language.tags_source())
         .expect("the tags query compiles in the guest");
@@ -874,7 +875,7 @@ fn the_guest_answers_like_native_tree_sitter(grammar: Grammar) {
         .iter()
         .filter_map(|path| {
             let language = SourceLanguage::from_path(path)?;
-            (language.syntax_grammar() == grammar && node_grammar(language) != grammar)
+            (language.grammar() == grammar && node_grammar(language) != grammar)
                 .then(|| read_sample(path, Some(language)))
                 .flatten()
         })
@@ -903,7 +904,7 @@ fn the_guest_answers_like_native_tree_sitter(grammar: Grammar) {
         );
         if let Some(source_language) = sample
             .language
-            .filter(|language| language.syntax_grammar() == grammar)
+            .filter(|language| language.grammar() == grammar)
         {
             compare_tags(
                 &mut report_for,

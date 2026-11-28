@@ -56,7 +56,7 @@ fn parse_skeleton(
         fields: Some(LOOKED_UP_FIELDS),
         ..ParseOptions::default()
     };
-    let tree = runtime.parse(language.syntax_grammar(), source.as_bytes(), &options)?;
+    let tree = runtime.parse(language.grammar(), source.as_bytes(), &options)?;
     inspect_tree(&tree, limits.max_depth, guard)?;
     let root = tree.root_node();
     let context = Context::new(source, guard);
