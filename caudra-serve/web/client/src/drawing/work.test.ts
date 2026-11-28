@@ -327,6 +327,57 @@ test("a rounded elbow arrow is priced as a sharp one, for the straight segments 
   expect(arrow(ROUNDNESS)).toBeGreaterThan(arrow({}))
 })
 
+/** A random walk of `count` points `step` apart within a square `side` wide, out to its corners and
+ * back to where it starts, so its ends meet. */
+function scribble(count: number, step: number, side: number): number[][] {
+  let seed = 12_345
+  const random = () => (seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0) / 2 ** 32
+  const walk = [[0, 0], [side / 2, side / 2], [-side / 2, -side / 2], [0, 0]]
+  while (walk.length < count - 1) {
+    const [[x, y], angle] = [walk[walk.length - 1], random() * 2 * Math.PI]
+    walk.push([Math.min(side / 2, Math.max(-side / 2, x + step * Math.cos(angle))), Math.min(side / 2, Math.max(-side / 2, y + step * Math.sin(angle)))])
+  }
+  return [...walk, [0, 0]]
+}
+const SCRIBBLE = scribble(10_000, 0.1, 60)
+/** How far rough.js moves each point at roughness 10 on each axis: by 30 and 48 on the outline's two
+ * strokes, and by 34.128 on a solid fill, which draws at 10.8. */
+const STROKE_OFFSET_AT_10 = 78
+const FILL_OFFSET_AT_10 = 34.128
+const DEFAULT_STROKE_OFFSET = 3.03
+const rough = (roughness: number | undefined, fields: object = {}) => filledLoop(SCRIBBLE, "solid", { ...ROUND_LINE, roughness, ...fields })
+
+test.each([
+  ["a rounded line at roughness 10 with a solid fill", rough(10), `${TOO_COMPLEX} outlines`],
+  ["the same line at roughness 6", rough(6), `${TOO_COMPLEX} outlines`],
+  ["a rounded arrow at roughness 10", rough(10, { type: "arrow", backgroundColor: "transparent" }), `${TOO_COMPLEX} outlines`],
+  ["the same line at roughness 0", rough(0), null],
+  ["a sharp line at roughness 10", rough(10, { roundness: null }), null],
+])("a curve through points a fraction of a pixel apart is priced for the swings rough.js draws at each: %s", (_, elements, refused) => {
+  expect(refusal(elements)).toBe(refused)
+})
+
+test("a rough curve is priced per point for how far rough.js moves it on each pass, at the picture's scale", () => {
+  const points = SCRIBBLE.slice(0, 100)
+  const work = (roughness: number | undefined, fields: object = {}) => drawingWork(filledLoop(points, "solid", { ...ROUND_LINE, roughness, backgroundColor: "transparent", ...fields }), new Map(), NO_FILE, DRAWING_LIMITS.pixels)
+  const { area } = work(0)
+  const perOffset = points.length * pictureScale(area.width, area.height, DRAWING_LIMITS.pixels) * DRAWING_COSTS.roughOffset
+  expect(work(10).total - work(0).total).toBeCloseTo(STROKE_OFFSET_AT_10 * perOffset, 6)
+  expect(work(undefined).total - work(0).total).toBeCloseTo(DEFAULT_STROKE_OFFSET * perOffset, 6)
+  expect(work(10, { roundness: null }).total).toBe(work(0, { roundness: null }).total)
+})
+
+test.each([
+  ["a rounded line", ROUND_LINE, STROKE_OFFSET_AT_10 + FILL_OFFSET_AT_10],
+  ["a freehand stroke, whose outline rough.js never draws", {}, FILL_OFFSET_AT_10],
+  ["a rounded line with a hachure fill, which rough.js samples from the curve it does not move", { ...ROUND_LINE, fillStyle: "hachure" }, STROKE_OFFSET_AT_10],
+])("a curve's solid fill draws rougher still: %s", (_, fields, offset) => {
+  const work = (roughness: number) => drawingWork(filledLoop(SCRIBBLE, "solid", { ...fields, roughness }), new Map(), NO_FILE, DRAWING_LIMITS.pixels)
+  const { area } = work(0)
+  const perOffset = SCRIBBLE.length * pictureScale(area.width, area.height, DRAWING_LIMITS.pixels) * DRAWING_COSTS.roughOffset
+  expect((work(10).total - work(0).total) / perOffset).toBeCloseTo(offset, 3)
+})
+
 test("each element, deleted ones included, is priced for each character of the longest fractional index", () => {
   const LONGEST = "a0".padEnd(50, "V")
   const indexed = (index: string | null) => sceneWork([{ ...SQUARE, index: "a0" }, { ...SQUARE, id: "gone", isDeleted: true, index }])

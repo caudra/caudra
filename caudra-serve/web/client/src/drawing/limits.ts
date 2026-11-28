@@ -110,6 +110,11 @@ export const DRAWING_COSTS = {
    * for the solid fill the renderer draws as a curve through its points: a row of pixels that many
    * of the curve's segments cross fills in time that grows with how many do. */
   fillCrossing: 0.0005,
+  /** One point of a rough curve times one pixel of the most rough.js moves it on each axis, per
+   * pass: it moves every point of a rounded line's or arrow's two strokes, and of a curve's solid
+   * fill, however close the points are, so a curve through points a fraction of a pixel apart
+   * swings out and back at each one. */
+  roughOffset: 3,
   /** Routing an elbow arrow, which restore does again when its points are not at right angles. */
   elbowRoute: 120,
   /** An element a picture does not draw: a deleted one, one too small to see, or an empty text. The

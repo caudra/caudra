@@ -16,6 +16,7 @@ export interface Box {
 }
 
 const DEFAULT_STROKE_WIDTH = 2
+const DEFAULT_ROUGHNESS = 1
 const DEFAULT_STROKE_COLOR = "#1e1e1e"
 const DEFAULT_FONT_SIZE = 20
 /** A sticky note is at least this wide and tall, and this tall when nothing sets its height. */
@@ -54,6 +55,11 @@ export function isFields(value: unknown): value is Fields {
 
 export function strokeWidthOf(element: Fields): number {
   return numberOf(element.strokeWidth) || DEFAULT_STROKE_WIDTH
+}
+
+/** The roughness restore gives an element: its own, or the default when it has none. */
+export function roughnessOf(element: Fields): number {
+  return typeof element.roughness === "number" ? element.roughness : DEFAULT_ROUGHNESS
 }
 
 /** The colour restore gives an element's strokes: its own, or the default when it has none. */

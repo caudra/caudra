@@ -2,7 +2,7 @@ import { fontFamilyOf, HELVETICA, visitCodePoints } from "./fonts"
 import { freedrawOutline } from "./freedraw"
 import type { ImageSize } from "./image-size"
 import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
-import { boxOf, drawCounts, drawn, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, rightAngled, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
+import { boxOf, drawCounts, drawn, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, rightAngled, roughnessOf, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
 
 const OUTLINED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "frame", "magicframe"])
 const FILLED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "line", "draw", "freedraw"])
@@ -31,6 +31,12 @@ const SCAN_EDGES = 4
 /** Three times the square of what bounds the points rough.js samples per unit of a curve's length,
  * rounded up: see `curveSamples`. */
 const CURVE_SPREAD = 5.7
+/** How far rough.js moves each point of a curve on each axis at roughness `r`, at most:
+ * `r * spread * (1 + growth * r)` on each of the outline's two strokes, and on a solid fill, which
+ * draws at `r + FILL_ROUGHNESS_GAIN`. */
+const STROKE_OFFSETS: readonly Offset[] = [{ spread: 1, growth: 0.2 }, { spread: 1.5, growth: 0.22 }]
+const FILL_OFFSET: Offset = { spread: 1, growth: 0.2 }
+const FILL_ROUGHNESS_GAIN = 0.8
 /** The legacy `strokeSharpness` restore turns into a roundness. */
 const ROUND = "round"
 /** The square of how far apart the ends of a line or stroke are when the pinned version closes it and
@@ -83,6 +89,7 @@ export interface Frame {
 }
 
 type Add = (part: WorkPart, cost: number) => void
+type Offset = { spread: number; growth: number }
 
 /** What drawing `elements` costs at the scale a picture of at most `pixels` draws them at, framed on
  * `frame` or else on the whole drawing, with `images` the pixels each drawn image decodes to and
@@ -163,7 +170,8 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     add("overlapping fills", length * scale * Math.max(1, FREEDRAW_WIDTH * strokeWidth * scale) * DRAWING_COSTS.coverPixel)
   } else if (length > 0) {
     const drawn = STROKE_PASSES * length * scale
-    add("outlines", drawn * DRAWING_COSTS.strokePixel + drawn * Math.max(1, strokeWidth * scale) * DRAWING_COSTS.coverPixel)
+    const swings = rounded(element) ? points.length * strokeOffset(roughnessOf(element)) * scale * DRAWING_COSTS.roughOffset : 0
+    add("outlines", drawn * DRAWING_COSTS.strokePixel + drawn * Math.max(1, strokeWidth * scale) * DRAWING_COSTS.coverPixel + swings)
     const period = typeof element.strokeStyle === "string" ? DASH_PERIODS.get(element.strokeStyle) : undefined
     if (period !== undefined) add("dashed outlines", (length / (period + strokeWidth)) * DRAWING_COSTS.dash)
   }
@@ -175,7 +183,7 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     const curve = type === FREEDRAW || rounded(element)
     const passes = typeof element.fillStyle === "string" ? PATTERN_PASSES.get(element.fillStyle) : undefined
     if (passes === undefined) {
-      if (curve) add("overlapping fills", points.length * length * scale * DRAWING_COSTS.fillCrossing)
+      if (curve) add("overlapping fills", points.length * length * scale * DRAWING_COSTS.fillCrossing + points.length * fillOffset(roughnessOf(element)) * scale * DRAWING_COSTS.roughOffset)
     } else {
       const edges = curve ? curveSamples(points.length, length) : points.length
       if (curve) add("fill patterns", simplifyTests(edges) * DRAWING_COSTS.simplifyTest)
@@ -189,6 +197,23 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
 function rounded(element: Fields): boolean {
   const type = kindOf(element)
   return LINEAR.has(type) && !(type === ARROW && element.elbowed) && (Boolean(element.roundness) || element.strokeSharpness === ROUND)
+}
+
+/** How far rough.js moves a point of a curve's outline on each axis at `roughness`, at most, summed
+ * over the outline's strokes. It moves every point by as much, however short the steps between
+ * them, so the curve swings out and back that far at each point. */
+function strokeOffset(roughness: number): number {
+  return STROKE_OFFSETS.reduce((sum, offset) => sum + offsetAt(roughness, offset), 0)
+}
+
+/** How far rough.js moves a point of a curve's solid fill on each axis at `roughness`, at most: the
+ * fill draws rougher, and not at all rough at 0. */
+function fillOffset(roughness: number): number {
+  return roughness === 0 ? 0 : offsetAt(roughness + FILL_ROUGHNESS_GAIN, FILL_OFFSET)
+}
+
+function offsetAt(roughness: number, { spread, growth }: Offset): number {
+  return roughness * spread * (1 + growth * roughness)
 }
 
 /** The most points rough.js samples on the curve through `count` points, a path `length` long along
