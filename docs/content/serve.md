@@ -890,7 +890,7 @@ A project's own profile uses `[browser] filter_lists` from the global `caudra.to
 caudra browser profile filters work --add easyprivacy --remove easylist
 ```
 
-Changes apply to the next request.
+Changes apply to the next request. A hub held to [`[link] roots`](/docs/configuration/#link) takes only presets and URLs, because a list file can be any file on its machine.
 
 ### Extensions
 
@@ -904,7 +904,7 @@ caudra browser profile extensions work --add ~/src/my-extension/dist
 
 A change restarts the profile's browser and reopens its tabs. A directory that no longer holds a usable manifest stays in the list with its error, and the browser starts without it.
 
-Extensions need a full Chrome or Chromium build. `chrome-headless-shell` runs none. On Linux and macOS, the server loads each extension over its private DevTools pipe at every launch. On Windows, it passes `--load-extension`, which branded Chrome, Edge, and Brave ignore, so use Chromium or Chrome for Testing there. Windows and macOS loading is untested.
+Extensions need a full Chrome or Chromium build. `chrome-headless-shell` runs none. On Linux and macOS, the server loads each extension over its private DevTools pipe at every launch. On Windows, it passes `--load-extension`, which branded Chrome, Edge, and Brave ignore, so use Chromium or Chrome for Testing there. A path with a comma cannot load on Windows. Windows and macOS loading is untested. A hub held to `[link] roots` loads no extensions.
 
 ### Import cookies
 

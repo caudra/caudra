@@ -12,6 +12,7 @@ use caudra_browser::wire::{
     AssignProfile, BrowserStatus, CookieImport, CookieReport, CreateProfile, ProfileView,
     SetExtensions, SetFilterLists,
 };
+use caudra_config::browser::FilterList;
 use http::StatusCode;
 
 use super::service::{CookieTarget, ProfileError};
@@ -29,6 +30,9 @@ pub(crate) const PROJECT_PROFILE_PATH: &str = "/browser/{project}/profile";
 pub(crate) const PROJECT_COOKIES_PATH: &str = "/browser/{project}/cookies";
 pub(crate) const PROJECT_COOKIES_PREVIEW_PATH: &str = "/browser/{project}/cookies/preview";
 pub(crate) const COOKIES_OUTSIDE_ROOTS: &str = "Cookie import reads any file on this machine, so it does not run for a hub held to [link] roots";
+pub(crate) const EXTENSIONS_OUTSIDE_ROOTS: &str =
+    "An extension can be any directory on this machine, so a hub held to [link] roots loads none";
+pub(crate) const FILTER_FILES_OUTSIDE_ROOTS: &str = "A filter list file can be any file on this machine, so a hub held to [link] roots takes only presets and URLs";
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
@@ -104,6 +108,13 @@ async fn set_filter_lists(
     Path(name): Path<String>,
     Json(request): Json<SetFilterLists>,
 ) -> Result<Json<ProfileView>, ApiError> {
+    if request
+        .filter_lists
+        .iter()
+        .any(|list| matches!(list, FilterList::File(_)))
+    {
+        reads_any_file(&state, FILTER_FILES_OUTSIDE_ROOTS)?;
+    }
     let browsers = state.projects.browsers();
     blocking(move || browsers.set_filter_lists(&name, request.filter_lists))
         .await
@@ -117,6 +128,9 @@ async fn set_extensions(
     Path(name): Path<String>,
     Json(request): Json<SetExtensions>,
 ) -> Result<Json<ProfileView>, ApiError> {
+    if !request.extensions.is_empty() {
+        reads_any_file(&state, EXTENSIONS_OUTSIDE_ROOTS)?;
+    }
     Ok(Json(
         state
             .projects
@@ -126,10 +140,10 @@ async fn set_extensions(
     ))
 }
 
-/// Refuses a cookie import on a hub held to [link] roots: the source may be any file here.
-fn imports_cookies(state: &NodeState) -> Result<(), ApiError> {
+/// Refuses, for `reason`, what may read any file here on a hub held to [link] roots.
+fn reads_any_file(state: &NodeState, reason: &'static str) -> Result<(), ApiError> {
     match state.projects.roots() {
-        Some(_) => Err(ApiError::new(StatusCode::FORBIDDEN, COOKIES_OUTSIDE_ROOTS)),
+        Some(_) => Err(ApiError::new(StatusCode::FORBIDDEN, reason)),
         None => Ok(()),
     }
 }
@@ -140,7 +154,7 @@ async fn preview_profile_cookies(
     Path(name): Path<String>,
     Json(request): Json<CookieImport>,
 ) -> Result<Json<CookieReport>, ApiError> {
-    imports_cookies(&state)?;
+    reads_any_file(&state, COOKIES_OUTSIDE_ROOTS)?;
     let target = CookieTarget::Profile(&name);
     Ok(Json(state.projects.browsers().preview_cookies(target, request).await?))
 }
@@ -151,7 +165,7 @@ async fn import_profile_cookies(
     Path(name): Path<String>,
     Json(request): Json<CookieImport>,
 ) -> Result<Json<CookieReport>, ApiError> {
-    imports_cookies(&state)?;
+    reads_any_file(&state, COOKIES_OUTSIDE_ROOTS)?;
     let target = CookieTarget::Profile(&name);
     Ok(Json(state.projects.browsers().import_cookies(target, request).await?))
 }
@@ -163,7 +177,7 @@ async fn preview_project_cookies(
     Path(project): Path<String>,
     Json(request): Json<CookieImport>,
 ) -> Result<Json<CookieReport>, ApiError> {
-    imports_cookies(&state)?;
+    reads_any_file(&state, COOKIES_OUTSIDE_ROOTS)?;
     known(&state, &project).await?;
     let target = CookieTarget::Project(&project);
     Ok(Json(state.projects.browsers().preview_cookies(target, request).await?))
@@ -175,7 +189,7 @@ async fn import_project_cookies(
     Path(project): Path<String>,
     Json(request): Json<CookieImport>,
 ) -> Result<Json<CookieReport>, ApiError> {
-    imports_cookies(&state)?;
+    reads_any_file(&state, COOKIES_OUTSIDE_ROOTS)?;
     known(&state, &project).await?;
     let target = CookieTarget::Project(&project);
     Ok(Json(state.projects.browsers().import_cookies(target, request).await?))

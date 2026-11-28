@@ -62,6 +62,7 @@ use super::dom::{
     resources,
 };
 use super::profiles::{
+    COOKIES_OUTSIDE_ROOTS, EXTENSIONS_OUTSIDE_ROOTS, FILTER_FILES_OUTSIDE_ROOTS,
     PROFILE_COOKIES_PATH, PROFILE_COOKIES_PREVIEW_PATH, PROFILE_EXTENSIONS_PATH,
     PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_COOKIES_PATH,
     PROJECT_COOKIES_PREVIEW_PATH, PROJECT_PROFILE_PATH,
@@ -81,6 +82,7 @@ use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::auth::{Principal, SocketScope};
 use crate::node::{NodeChanges, SELF_FRAME_PREFIX, SELF_PREFIX};
 use crate::projects::{PROJECT_PATH, PROJECTS_PATH};
+use crate::roots::Roots;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
 use crate::{Limits, SERVE_LIMITS};
 
@@ -187,11 +189,35 @@ impl Fixture {
         limits: Limits,
         browsers: impl FnOnce(&StateDir, &Path) -> Browsers,
     ) -> Self {
+        Self::starting(limits, false, browsers)
+    }
+
+    /// No browser, on a hub held to [link] roots that hold only the project.
+    fn rooted() -> Self {
+        Self::starting(SERVE_LIMITS, true, |state, cache| {
+            Browsers::new(state).configured(
+                Some(cache.join(NO_BROWSER)),
+                cache.to_owned(),
+                ALLOW_UNSANDBOXED,
+            )
+        })
+    }
+
+    fn starting(
+        limits: Limits,
+        rooted: bool,
+        browsers: impl FnOnce(&StateDir, &Path) -> Browsers,
+    ) -> Self {
         let project = TempDir::new().unwrap();
         let cache = TempDir::new().unwrap();
         let cache_path = cache.path().to_owned();
+        let root = project.path().to_owned();
         let server = TestServer::start_with_projects(limits, move |state| {
-            projects_of(state).with_browsers(browsers(state, &cache_path))
+            let projects = projects_of(state).with_browsers(browsers(state, &cache_path));
+            match rooted {
+                true => projects.within(Arc::new(Roots::new(&[root]).unwrap())),
+                false => projects,
+            }
         });
         let token = server.device_token();
         let reply = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
@@ -1086,6 +1112,59 @@ fn cookie_source(domains: &[&str]) -> (TempDir, CookieImport) {
             declined: Vec::new(),
         },
     )
+}
+
+/// What a request asks a hub to read off its own disk.
+#[derive(Clone, Copy)]
+enum AnyFile {
+    FilterList,
+    Extension,
+    Cookies,
+}
+
+#[test_case(AnyFile::FilterList, FILTER_FILES_OUTSIDE_ROOTS ; "a_filter_list_file")]
+#[test_case(AnyFile::Extension, EXTENSIONS_OUTSIDE_ROOTS ; "an_extension")]
+#[test_case(AnyFile::Cookies, COOKIES_OUTSIDE_ROOTS ; "a_cookie_import")]
+fn a_rooted_hub_refuses_what_reads_any_file(asked: AnyFile, reason: &str) {
+    let fixture = Fixture::rooted();
+    assert_eq!(
+        fixture.create_profile(WORK_PROFILE).status,
+        StatusCode::CREATED
+    );
+    let (source, request) = cookie_source(&[COOKIE_DOMAIN]);
+
+    let reply = match asked {
+        AnyFile::FilterList => fixture.set_filter_lists(
+            WORK_PROFILE,
+            vec![FilterList::File(source.path().join(COOKIES_TXT))],
+        ),
+        AnyFile::Extension => {
+            fixture.set_extensions(WORK_PROFILE, vec![PathBuf::from(GOLDEN_EXTENSION)])
+        }
+        AnyFile::Cookies => fixture.device(
+            Method::POST,
+            &self_path(&PROFILE_COOKIES_PREVIEW_PATH.replace(PROFILE_NAME_FIELD, WORK_PROFILE)),
+            Some(json!(request)),
+        ),
+    };
+
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert!(reply.body.contains(reason), "{}", reply.body);
+}
+
+#[test]
+fn a_rooted_hub_still_takes_presets_and_no_extensions() {
+    let fixture = Fixture::rooted();
+    assert_eq!(
+        fixture.create_profile(WORK_PROFILE).status,
+        StatusCode::CREATED
+    );
+
+    let filtered = fixture.set_filter_lists(WORK_PROFILE, vec![FilterList::EasyList]);
+    let unloaded = fixture.set_extensions(WORK_PROFILE, Vec::new());
+
+    assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.body);
+    assert_eq!(unloaded.status, StatusCode::OK, "{}", unloaded.body);
 }
 
 fn report_of(reply: &Reply) -> CookieReport {

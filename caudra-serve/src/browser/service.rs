@@ -972,7 +972,7 @@ impl Browsers {
     /// Makes named profile `name` load the unpacked extensions in `directories`, each once in the
     /// order given, once each holds a Manifest V3 extension and the browser this machine runs
     /// loads extensions. A running browser of the profile starts again to load them, its tabs
-    /// reopened.
+    /// reopened. It holds the profile's guard, so a deletion never races it.
     pub(crate) async fn set_extensions(
         &self,
         name: &str,
@@ -997,6 +997,7 @@ impl Browsers {
         task::spawn_blocking(move || checked.iter().try_for_each(|path| extensions::check(path)))
             .await
             .map_err(StoreError::from)??;
+        let _setting = self.profile_guards.of(name).read_owned().await;
         let stored = name.to_owned();
         if !self
             .stored(move |database| database.set_browser_profile_extensions(&stored, &unique))

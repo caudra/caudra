@@ -40,6 +40,10 @@ pub enum ExtensionError {
     BadManifest { path: PathBuf, reason: String },
     #[error("{} is a Manifest V{version} extension; the browser runs only Manifest V{SUPPORTED_MANIFEST}", .path.display())]
     Unsupported { path: PathBuf, version: u32 },
+    /// `--load-extension` takes a comma-separated list, so a comma would split the path.
+    #[cfg(any(windows, test))]
+    #[error("extension path {} holds a comma, which Chromium on Windows cannot load", .0.display())]
+    Comma(PathBuf),
 }
 
 /// The fields of `manifest.json` shown for an extension.
@@ -90,6 +94,8 @@ fn manifest(path: &Path) -> Result<Manifest, ExtensionError> {
     if !path.is_absolute() {
         return Err(ExtensionError::NotAbsolute(path.to_owned()));
     }
+    #[cfg(windows)]
+    comma_free(path)?;
     if !path.is_dir() {
         return Err(ExtensionError::Missing(path.to_owned()));
     }
@@ -111,6 +117,15 @@ fn manifest(path: &Path) -> Result<Manifest, ExtensionError> {
             path: path.to_owned(),
             version,
         }),
+    }
+}
+
+/// Refuses `path` when it holds a comma, which `--load-extension` would split it at.
+#[cfg(any(windows, test))]
+fn comma_free(path: &Path) -> Result<(), ExtensionError> {
+    match path.as_os_str().to_string_lossy().contains(',') {
+        true => Err(ExtensionError::Comma(path.to_owned())),
+        false => Ok(()),
     }
 }
 
@@ -224,7 +239,7 @@ mod tests {
 
     use super::{
         BrowserError, Extension, ExtensionError, HEADLESS_SHELL, MANIFEST, branded, check,
-        unsupported, usable,
+        comma_free, unsupported, usable,
     };
     use crate::discover::{Flavor, Found, Source};
 
@@ -321,5 +336,13 @@ mod tests {
     #[test_case(r"C:\caudra\chrome-156\chrome-win64\chrome.exe", None ; "chrome_for_testing")]
     fn a_branded_windows_install_is_told_by_its_path(path: &str, expected: Option<&str>) {
         assert_eq!(branded(Path::new(path)), expected);
+    }
+
+    #[test_case("/ext/plain", true ; "a_plain_path")]
+    #[test_case("/ext/a,b", false ; "a_path_with_a_comma")]
+    fn a_path_with_a_comma_is_refused(path: &str, loads: bool) {
+        let path = Path::new(path);
+
+        assert_eq!(comma_free(path).is_ok(), loads);
     }
 }
