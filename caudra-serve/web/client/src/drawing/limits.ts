@@ -94,6 +94,9 @@ export const DRAWING_COSTS = {
   outlineCrossing: 0.000003,
   /** One segment the laser pointer measures as it adds a point of a stroke of constant width. */
   tailMeasure: 0.017,
+  /** One distance the Douglas-Peucker `simplify` measures on the points of a freehand stroke whose
+   * ends meet, which the renderer runs before its fill curve, background or not. */
+  simplifyTest: 0.05,
   /** Routing an elbow arrow, which restore does again when its points are not at right angles. */
   elbowRoute: 120,
   /** An element a picture does not draw: a deleted one, one too small to see, or an empty text. The

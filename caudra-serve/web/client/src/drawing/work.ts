@@ -150,7 +150,7 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
   if (type === FREEDRAW) {
     const outline = freedrawOutline(element)
     const outlinePixels = 2 * length * scale
-    add("points", points.length * DRAWING_COSTS.freedrawPoint + outline.measures * DRAWING_COSTS.tailMeasure)
+    add("points", points.length * DRAWING_COSTS.freedrawPoint + outline.measures * DRAWING_COSTS.tailMeasure + (closed(points) ? simplifyTests(points.length) * DRAWING_COSTS.simplifyTest : 0))
     add("outlines", outline.points * DRAWING_COSTS.outlinePoint + outline.points * outline.points * DRAWING_COSTS.outlineSquared + outline.points * outlinePixels * DRAWING_COSTS.outlineCrossing + outlinePixels * DRAWING_COSTS.freedrawPixel)
     add("overlapping fills", length * scale * Math.max(1, FREEDRAW_WIDTH * strokeWidth * scale) * DRAWING_COSTS.coverPixel)
   } else if (length > 0) {
@@ -293,11 +293,22 @@ function patternCost({ width, height, points }: Box, strokeWidth: number, passes
 function filled(type: string, element: Fields, points: readonly Point[]): boolean {
   const background = element.backgroundColor
   if (!background || background === TRANSPARENT || !FILLED.has(type)) return false
-  if (!LINEAR.has(type) && type !== FREEDRAW) return true
+  return (!LINEAR.has(type) && type !== FREEDRAW) || closed(points)
+}
+
+/** Whether the pinned version takes a path of `points` as a loop: 3 points or more whose ends meet. */
+function closed(points: readonly Point[]): boolean {
   if (points.length < 3) return false
   const [first, last] = [points[0], points[points.length - 1]]
   const [across, down] = [first[0] - last[0], first[1] - last[1]]
   return across * across + down * down <= LOOP_DISTANCE_SQUARED
+}
+
+/** The most distances the pinned Douglas-Peucker `simplify` measures on `count` points. Each call
+ * measures every point between its ends, then splits at one of them into two calls that share it,
+ * so the calls measure fewer than `count * (count - 1) / 2` in all. */
+function simplifyTests(count: number): number {
+  return (count * (count - 1)) / 2
 }
 
 /** An area within the bounds the export gives `elements`: the boxes of the upright ones and the

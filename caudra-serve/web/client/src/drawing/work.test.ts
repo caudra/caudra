@@ -242,6 +242,27 @@ test("a deleted path is priced for each point restore copies", () => {
   expect(copies).toBeCloseTo((ZIGZAG.length - 2) * DRAWING_COSTS.restorePoint, 6)
 })
 
+/** A spiral of `count` points out from the origin, turning 30 degrees a point, which the pin's Douglas-Peucker
+ * splits a few points at a time, then back to the origin when `closed`. */
+function spiral(count: number, closed: boolean): number[][] {
+  const turns = Array.from({ length: count - 2 }, (_, index) => {
+    const [radius, angle] = [1 + (index + 1) * 0.01, ((index + 1) * Math.PI) / 6]
+    return [radius * Math.cos(angle), radius * Math.sin(angle)]
+  })
+  return [[0, 0], ...turns, closed ? [0, 0] : [100, 100]]
+}
+const circle = (count: number) => Array.from({ length: count }, (_, index) => [50 * Math.cos((2 * Math.PI * index) / (count - 1)), 50 * Math.sin((2 * Math.PI * index) / (count - 1))])
+const stroke = (points: number[][], backgroundColor = "transparent") => [{ id: "stroke", type: "freedraw", x: 0, y: 0, points, backgroundColor }]
+
+test.each([
+  ["a spiral of 10,000 points that ends where it starts", stroke(spiral(10_000, true)), `${TOO_COMPLEX} points`],
+  ["the same spiral with a background", stroke(spiral(10_000, true), "#a5d8ff"), `${TOO_COMPLEX} points`],
+  ["the same spiral left open", stroke(spiral(10_000, false)), null],
+  ["a hand-drawn circle of 1,000 points", stroke(circle(1_000)), null]
+])("a freehand stroke whose ends meet is priced for the simplify pass of its fill curve: %s", (_, elements, refused) => {
+  expect(refusal(elements)).toBe(refused)
+})
+
 test("each element, deleted ones included, is priced for each character of the longest fractional index", () => {
   const LONGEST = "a0".padEnd(50, "V")
   const indexed = (index: string | null) => sceneWork([{ ...SQUARE, index: "a0" }, { ...SQUARE, id: "gone", isDeleted: true, index }])
