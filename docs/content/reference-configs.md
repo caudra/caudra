@@ -1459,6 +1459,12 @@ version = 8
 # Type: string.
 # user_agent = "auto"
 
+# Lets `webfetch` load a page with little readable text again in the built-in
+# browser, which may start the project's browser. Off by default: the page's
+# WebRTC traffic leaves the browser directly, outside these network rules.
+# Type: boolean.
+# render_fallback = false
+
 [serve]
 # More names and page origins `caudra serve` answers, besides localhost and the
 # addresses it listens on. The web server needs `serve = true` under

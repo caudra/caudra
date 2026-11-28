@@ -1,12 +1,16 @@
 //! A page `webfetch` found little readable text in, loaded once more so its scripts can write it:
-//! in a throwaway browser context of its own, which shares no cookie or storage with the profile
-//! and the tab list never shows, and with every request the page makes held to the web tools'
-//! network rules, documents, redirects and subresources alike, in its frames and workers too.
+//! in a throwaway browser context of its own, which shares no cookie or storage with the profile,
+//! downloads nothing, and the tab list never shows.
 //!
-//! What the rules cannot hold: Chromium resolves a name again when it connects, so a name whose
-//! answers change between the check and the connection can still reach an address the check never
-//! saw. WebSocket, WebTransport and WebRTC traffic never reaches request interception, so the
-//! page's documents lose those interfaces before their scripts run; a worker keeps them.
+//! Every connection the context opens, from a document, a worker, a WebSocket or a preconnect,
+//! goes through a [`PolicyProxy`] that holds it to the web tools' network rules and dials only an
+//! address it checked. Request interception holds each request to them as well, as `webfetch`
+//! holds each hop, redirects included.
+//!
+//! What neither holds: WebRTC sends UDP from the browser itself, past any proxy. So every document
+//! loses `RTCPeerConnection`, `SharedWorker` and service workers before its scripts run, and
+//! documents and workers lose WebSocket and WebTransport too. A popup opens outside this guard,
+//! which is why the browser must never run with `--disable-popup-blocking`.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -19,7 +23,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
-use workcell_net::{DnsResolver, PrivateAllowlist, TokioDnsResolver, UrlPolicy};
+use workcell_net::{
+    DnsResolver, PolicyProxy, PolicyProxyRules, PrivateAllowlist, ProxyConfiguration,
+    TokioDnsResolver, UrlPolicy,
+};
 
 use crate::BrowserError;
 use crate::agent::{MAX_HTML_BYTES, PageHtml};
@@ -32,15 +39,18 @@ use crate::tabs::Browser;
 pub const MAX_PRERENDER: Duration = Duration::from_secs(20);
 pub const NOT_WEB: &str = "prerender loads http and https pages only";
 pub const TIMED_OUT: &str = "the page did not finish loading in time";
+const NO_PROXY: &str = "the page reader could not start its proxy";
 /// How long the page's scripts get after its load event.
 const SETTLE: Duration = Duration::from_secs(1);
 const DNS_DEADLINE: Duration = Duration::from_secs(5);
 const EVERY_REQUEST: &str = "*";
 const PAGE_TARGETS: &[&str] = &["page", "iframe"];
-/// Takes from a document the connections request interception never sees.
+const WORKER_TARGETS: &[&str] = &["worker", "shared_worker", "service_worker"];
+/// Takes from a document or worker the connections request interception never sees, and the
+/// workers a guard could miss.
 const NO_SOCKETS: &str = r"(() => {
   const refused = function () { throw new DOMException('blocked by the page reader', 'SecurityError'); };
-  for (const name of ['WebSocket', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
+  for (const name of ['WebSocket', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'SharedWorker']) {
     if (name in globalThis) Object.defineProperty(globalThis, name, { value: refused, writable: false, configurable: false });
   }
   if (globalThis.ServiceWorkerContainer) Object.defineProperty(ServiceWorkerContainer.prototype, 'register', { value: () => Promise.reject(new DOMException('blocked by the page reader', 'SecurityError')), writable: false, configurable: false });
@@ -68,8 +78,17 @@ pub async fn prerender(
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .ok_or_else(|| BrowserError::Refused(NOT_WEB.to_owned()))?;
     let cdp = Arc::clone(&browser.cdp);
+    let proxy = PolicyProxy::bind(PolicyProxyRules {
+        policy: rules.policy,
+        allowlist: rules.allowlist.clone(),
+        upstream: upstream(),
+        resolver: Arc::new(TokioDnsResolver),
+    })
+    .await
+    .map_err(|error| BrowserError::Refused(format!("{NO_PROXY}: {error}")))?;
     let (sender, events) = mpsc::unbounded_channel();
-    let (throwaway, target) = Throwaway::open(browser, sender.clone()).await?;
+    let (throwaway, target) =
+        Throwaway::open(browser, sender.clone(), Some(proxy.address())).await?;
     let session = throwaway.session().to_owned();
     let (loaded, load) = oneshot::channel();
     let stop = CancellationToken::new();
@@ -90,11 +109,11 @@ pub async fn prerender(
             sender,
             loaded,
             stop,
+            proxy,
         },
     ));
     let page = Some(session.as_str());
-    cdp.call("Page.enable", json!({}), page).await?;
-    intercept(&cdp, &session, true).await?;
+    intercept(&cdp, &session, Realm::Document).await?;
     let navigated = cdp
         .call_within(
             "Page.navigate",
@@ -146,23 +165,66 @@ pub async fn prerender(
     })
 }
 
+/// The proxy the page's connections go through on their way out, as `webfetch` would use: one
+/// the environment names cannot fail the page, so it dials directly.
+fn upstream() -> ProxyConfiguration {
+    ProxyConfiguration::from_lookup(|name| caudra_config::global_env_value(name).ok().flatten())
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "prerender ignores a proxy setting it cannot use and dials directly");
+            ProxyConfiguration::direct()
+        })
+}
+
 fn left(deadline: Instant) -> Result<Duration, BrowserError> {
     Some(deadline.saturating_duration_since(Instant::now()))
         .filter(|left| !left.is_zero())
         .ok_or_else(|| BrowserError::Refused(TIMED_OUT.to_owned()))
 }
 
+/// What a target runs scripts in, which decides how it loses [`NO_SOCKETS`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Realm {
+    Document,
+    Worker,
+    Other,
+}
+
+impl Realm {
+    fn of(kind: &str) -> Self {
+        if PAGE_TARGETS.contains(&kind) {
+            Self::Document
+        } else if WORKER_TARGETS.contains(&kind) {
+            Self::Worker
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// Holds every request target `session` makes to the rules, and attaches the frames and workers
-/// it starts, paused until they are held too. A `document` loses [`NO_SOCKETS`] first.
-async fn intercept(cdp: &Cdp, session: &str, document: bool) -> Result<(), BrowserError> {
+/// it starts, paused until they are held too. Its documents or its worker lose [`NO_SOCKETS`]
+/// first.
+async fn intercept(cdp: &Cdp, session: &str, realm: Realm) -> Result<(), BrowserError> {
     let session = Some(session);
-    if document {
-        cdp.call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": NO_SOCKETS, "runImmediately": true }),
-            session,
-        )
-        .await?;
+    match realm {
+        Realm::Document => {
+            cdp.call("Page.enable", json!({}), session).await?;
+            cdp.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": NO_SOCKETS, "runImmediately": true }),
+                session,
+            )
+            .await?;
+        }
+        Realm::Worker => {
+            cdp.call(
+                "Runtime.evaluate",
+                json!({ "expression": NO_SOCKETS }),
+                session,
+            )
+            .await?;
+        }
+        Realm::Other => {}
     }
     cdp.call(
         "Fetch.enable",
@@ -187,6 +249,8 @@ struct Watch {
     sender: mpsc::UnboundedSender<Event>,
     loaded: oneshot::Sender<()>,
     stop: CancellationToken,
+    /// Lives as long as the guard, whose rules it follows.
+    proxy: PolicyProxy,
 }
 
 /// Lets each paused request of the page's targets go on or fails it, attaches what the page starts,
@@ -198,6 +262,7 @@ async fn guard(cdp: Arc<Cdp>, mut hops: Hops, watch: Watch) {
         sender,
         loaded,
         stop,
+        proxy,
     } = watch;
     let mut loaded = Some(loaded);
     let mut children = Vec::new();
@@ -214,7 +279,9 @@ async fn guard(cdp: Arc<Cdp>, mut hops: Hops, watch: Watch) {
         match event["method"].as_str().unwrap_or_default() {
             "Fetch.requestPaused" => {
                 let request = json!({ "requestId": params["requestId"] });
-                match hops.decide(params).await {
+                let verdict = hops.decide(params).await;
+                proxy.admit_private(hops.page_open);
+                match verdict {
                     Ok(()) => cdp.notify("Fetch.continueRequest", request, from),
                     Err(reason) => {
                         tracing::debug!(url = params["request"]["url"].as_str(), %reason, "prerender blocked a request");
@@ -230,9 +297,8 @@ async fn guard(cdp: Arc<Cdp>, mut hops: Hops, watch: Watch) {
                 };
                 cdp.subscribe_with(child, sender.clone());
                 children.push(child.to_owned());
-                let document = PAGE_TARGETS
-                    .contains(&params["targetInfo"]["type"].as_str().unwrap_or_default());
-                match intercept(&cdp, child, document).await {
+                let realm = Realm::of(params["targetInfo"]["type"].as_str().unwrap_or_default());
+                match intercept(&cdp, child, realm).await {
                     Ok(()) => cdp.notify("Runtime.runIfWaitingForDebugger", json!({}), Some(child)),
                     Err(error) => {
                         tracing::debug!(%error, "prerender left a target it could not hold paused");

@@ -916,6 +916,7 @@ Limits for [autopilot](/docs/autopilot/). Only the global `caudra.toml` may hold
 | `allow_private_hosts` | string[] | `[]` | Exact `HOST:PORT` targets on loopback or private networks that `webfetch` may reach, such as `"localhost:3000"` or `"[fd7a::1]:80"`. The port is required |
 | `allow_private_networks` | string[] | `[]` | Networks `webfetch` may reach on any port: `loopback`, `private`, `cgnat`, `tailscale`, or a CIDR such as `"10.20.0.0/16"`. Every private address a name resolves to must be inside one |
 | `user_agent` | string | `auto` | The `User-Agent` header `webfetch` and `websearch` send. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires |
+| `render_fallback` | boolean | `false` | Lets `webfetch` load a page with little readable text again in the built-in browser, which may start the project's browser. Off by default: the page's WebRTC traffic leaves the browser directly, outside these network rules |
 
 `webfetch` reaches only the public internet unless this table names private targets as well. This table applies to local sessions. A [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/) keeps the public-internet rule. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point the model at your network.
 

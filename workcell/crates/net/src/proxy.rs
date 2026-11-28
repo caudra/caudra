@@ -2,8 +2,19 @@ use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use thiserror::Error;
 use url::{Host, Url};
+
+/// Read in this order, first value wins, matching what every other HTTP client
+/// on the machine already does.
+const HTTP_VARIABLES: &[&str] = &["HTTP_PROXY", "http_proxy"];
+const HTTPS_VARIABLES: &[&str] = &["HTTPS_PROXY", "https_proxy"];
+const ALL_VARIABLES: &[&str] = &["ALL_PROXY", "all_proxy"];
+const BYPASS_VARIABLES: &[&str] = &["NO_PROXY", "no_proxy"];
+const HTTPS_SCHEME: &str = "https";
+const PERCENT: u8 = b'%';
 
 /// A rejected proxy configuration value.
 ///
@@ -40,6 +51,12 @@ struct ProxyEndpointInner {
     target: String,
     authenticated: bool,
     proxy: reqwest::Proxy,
+    host: String,
+    port: u16,
+    secure: bool,
+    /// The `Proxy-Authorization` value its userinfo makes, for a client that
+    /// speaks to the proxy itself.
+    authorization: Option<String>,
 }
 
 impl ProxyEndpoint {
@@ -72,6 +89,13 @@ impl ProxyEndpoint {
             .port_or_known_default()
             .ok_or(ProxyConfigurationError::MissingHost)?;
         let authenticated = !url.username().is_empty() || url.password().is_some();
+        let authorization = authenticated.then(|| {
+            let mut credentials = percent_decoded(url.username());
+            credentials.push(b':');
+            credentials.extend(percent_decoded(url.password().unwrap_or_default()));
+            format!("Basic {}", STANDARD.encode(credentials))
+        });
+        let secure = url.scheme() == HTTPS_SCHEME;
         let target = format!("{}://{host}:{port}", url.scheme());
         // reqwest lifts userinfo out of the URL into a Proxy-Authorization
         // header itself, so the credential never has to be split out, decoded,
@@ -82,6 +106,10 @@ impl ProxyEndpoint {
                 target,
                 authenticated,
                 proxy,
+                host: unbracket(&host).to_owned(),
+                port,
+                secure,
+                authorization,
             }),
         })
     }
@@ -95,6 +123,20 @@ impl ProxyEndpoint {
     #[cfg(test)]
     pub(crate) fn target(&self) -> &str {
         &self.inner.target
+    }
+
+    /// The proxy's host and port, a host name unbracketed.
+    pub(crate) fn address(&self) -> (&str, u16) {
+        (&self.inner.host, self.inner.port)
+    }
+
+    /// Whether the proxy itself is reached over TLS.
+    pub(crate) fn secure(&self) -> bool {
+        self.inner.secure
+    }
+
+    pub(crate) fn authorization(&self) -> Option<&str> {
+        self.inner.authorization.as_deref()
     }
 
     /// Apply this endpoint to a client builder.
@@ -175,6 +217,21 @@ impl ProxyConfiguration {
             https,
             bypass,
         })
+    }
+
+    /// Build from the conventional environment variables, as `lookup` answers
+    /// them: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, each
+    /// uppercase first.
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ProxyConfigurationError> {
+        let first = |names: &[&str]| names.iter().find_map(|name| lookup(name));
+        Self::from_values(
+            first(HTTP_VARIABLES).as_deref(),
+            first(HTTPS_VARIABLES).as_deref(),
+            first(ALL_VARIABLES).as_deref(),
+            first(BYPASS_VARIABLES).as_deref(),
+        )
     }
 
     /// Whether no proxy is configured for any scheme.
@@ -340,6 +397,33 @@ fn masked_u128(value: u128, prefix: u8, width: u8) -> u128 {
         return 0;
     }
     value & (u128::MAX << (width - prefix))
+}
+
+/// `value` with every `%XX` escape decoded, as a URL's userinfo carries it.
+fn percent_decoded(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == PERCENT)
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| {
+                let digit = |byte: u8| char::from(byte).to_digit(16);
+                u8::try_from(digit(hex[0])? * 16 + digit(hex[1])?).ok()
+            });
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    decoded
 }
 
 fn unbracket(value: &str) -> &str {

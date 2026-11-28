@@ -212,3 +212,43 @@ fn direct_configuration_never_proxies() {
         ProxyRoute::Direct
     );
 }
+
+#[test]
+fn credentials_become_a_decoded_basic_authorization() {
+    let endpoint = ProxyEndpoint::parse("http://us%40er:p%3Ass@proxy.internal:3128").unwrap();
+
+    assert_eq!(endpoint.authorization(), Some("Basic dXNAZXI6cDpzcw=="));
+    assert_eq!(endpoint.address(), ("proxy.internal", 3128));
+    assert_eq!(
+        ProxyEndpoint::parse("proxy.internal:3128")
+            .unwrap()
+            .authorization(),
+        None
+    );
+}
+
+#[test]
+fn the_lookup_reads_uppercase_first_and_all_for_an_unset_scheme() {
+    let configuration = ProxyConfiguration::from_lookup(|name| match name {
+        "HTTP_PROXY" => Some("http://upper:1".to_owned()),
+        "http_proxy" => Some("http://lower:2".to_owned()),
+        "all_proxy" => Some("http://all:3".to_owned()),
+        "NO_PROXY" => Some("internal.example".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+
+    let endpoint = |url: &str| match route(&configuration, url) {
+        ProxyRoute::Proxy(endpoint) => Some(endpoint.target().to_owned()),
+        ProxyRoute::Direct => None,
+    };
+    assert_eq!(
+        endpoint("http://example.com/").as_deref(),
+        Some("http://upper:1")
+    );
+    assert_eq!(
+        endpoint("https://example.com/").as_deref(),
+        Some("http://all:3")
+    );
+    assert_eq!(endpoint("http://internal.example/"), None);
+}

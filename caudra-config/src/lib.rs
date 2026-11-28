@@ -5717,6 +5717,7 @@ mod tests {
                 }],
                 allow_private_networks: vec![WebNetwork::Loopback],
                 user_agent: WebUserAgent::Auto,
+                render_fallback: false,
             }
         );
     }

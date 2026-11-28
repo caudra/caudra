@@ -11683,6 +11683,7 @@ name = "workcell-net"
 version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "futures-util",
  "http",

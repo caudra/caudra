@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -350,6 +351,22 @@ fetch('{other}/fetch', { mode: 'no-cors' }).then(() => document.title = 'reached
 const REACHED: &str = "reached";
 const FETCH_PATH: &str = "/fetch";
 const SOCKET_PATH: &str = "/socket";
+const ESCAPING: &str = "/escaping";
+const WORKER_PATH: &str = "/worker.js";
+/// Reaches for [`OTHER_SITE`] where request interception never looks: a preconnect, and the
+/// WebSockets of a worker and a shared worker, which fetch from it too.
+const ESCAPING_PAGE: &str = r#"<!doctype html><title>Escaping</title>
+<link rel="preconnect" href="{other}"><link rel="prefetch" href="{other}/prefetch">
+<script>
+new Worker('/worker.js');
+try { new SharedWorker('/worker.js') } catch {}
+</script>"#;
+const WORKER_SOURCE: &str = "try { new WebSocket('{other}/socket'.replace('http', 'ws')) } catch {}\nfetch('{other}/fetch').catch(() => {})";
+const DOWNLOADING: &str = "/downloading";
+const ATTACHMENT_PATH: &str = "/attachment";
+const DOWNLOADING_PAGE: &str = r#"<!doctype html><title>Downloading</title><script>addEventListener('load', () => location.href = '/attachment')</script>"#;
+const ATTACHMENT: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"kept.bin\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\nkept";
+const DOWNLOADED_NAME: &str = "kept.bin";
 const COOKIE_HEADER: &str = "cookie:";
 const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const EXTENSION: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/extension");
@@ -2824,6 +2841,7 @@ async fn filtering_overhead_on_a_heavy_page() {
 struct Recorder {
     site: String,
     heads: Arc<Mutex<Vec<String>>>,
+    connections: Arc<AtomicUsize>,
 }
 
 impl Recorder {
@@ -2831,9 +2849,12 @@ impl Recorder {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let site = format!("http://{}", listener.local_addr().unwrap());
         let heads = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
         let (kept, routes) = (Arc::clone(&heads), Arc::new(routes));
+        let counted = Arc::clone(&connections);
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
                 let (kept, routes) = (Arc::clone(&kept), Arc::clone(&routes));
                 thread::spawn(move || {
                     let mut head = String::new();
@@ -2852,7 +2873,16 @@ impl Recorder {
                 });
             }
         });
-        Self { site, heads }
+        Self {
+            site,
+            heads,
+            connections,
+        }
+    }
+
+    /// How many connections reached the site, whether or not they sent a request.
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     fn paths(&self) -> Vec<String> {
@@ -2883,6 +2913,27 @@ impl Recorder {
 fn html(body: &str) -> String {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {HTML}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Every file below `root`.
+fn files_under(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => files_under(&entry.path()),
+            _ => vec![entry.path()],
+        })
+        .collect()
+}
+
+fn javascript(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {JAVASCRIPT}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -3107,6 +3158,69 @@ async fn a_prerender_sends_none_of_the_profiles_cookies() {
     assert!(profile.iter().any(with_cookie), "{profile:?}");
     assert!(!prerendered.is_empty());
     assert!(!prerendered.iter().any(with_cookie), "{prerendered:?}");
+}
+
+/// What request interception never sees still goes through the prerender's proxy, which dials
+/// nothing the rules refuse: the other site sees no connection at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerendered_pages_workers_and_preconnects_never_reach_an_unlisted_port() {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let site = Recorder::new(vec![
+        (
+            ESCAPING,
+            html(&ESCAPING_PAGE.replace(OTHER_SITE, &other.site)),
+        ),
+        (
+            WORKER_PATH,
+            javascript(&WORKER_SOURCE.replace(OTHER_SITE, &other.site)),
+        ),
+    ]);
+
+    let page = prerender(
+        &lab,
+        format!("{}{ESCAPING}", site.site),
+        admitting(&[&site]),
+    )
+    .await;
+
+    assert!(page.is_ok(), "{page:?}");
+    assert!(
+        site.paths().iter().any(|path| path == WORKER_PATH),
+        "{:?}",
+        site.paths()
+    );
+    assert_eq!(other.connections(), 0, "{:?}", other.paths());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerendered_page_downloads_nothing() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![
+        (DOWNLOADING, html(DOWNLOADING_PAGE)),
+        (ATTACHMENT_PATH, ATTACHMENT.to_owned()),
+    ]);
+
+    let page = prerender(
+        &lab,
+        format!("{}{DOWNLOADING}", site.site),
+        admitting(&[&site]),
+    )
+    .await;
+
+    assert!(page.is_ok(), "{page:?}");
+    assert!(
+        site.paths().iter().any(|path| path == ATTACHMENT_PATH),
+        "{:?}",
+        site.paths()
+    );
+    let browser = lab.supervisor.current().unwrap();
+    assert!(browser.downloads(PROJECT).is_empty());
+    let files = files_under(lab.state.path());
+    assert!(
+        !files.iter().any(|file| file.ends_with(DOWNLOADED_NAME)),
+        "{files:?}"
+    );
 }
 
 /// Extensions that load the fixture extension, and the switch that empties them.

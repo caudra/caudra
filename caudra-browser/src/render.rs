@@ -2,6 +2,7 @@
 //! and policy the web UI's frame serves a `render.html` page with. The tab lives in a browser
 //! context of its own, which the tab list never shows, and goes when the capture is done.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +39,10 @@ const HTML_TYPE: &str = "text/html; charset=utf-8";
 const HTTP_OK: u16 = 200;
 const BLOCKED: &str = "BlockedByClient";
 const THEME_MESSAGE: &str = "caudra:theme";
+const SOCKS_SCHEME: &str = "socks5://";
+/// Takes back the loopback bypass Chromium adds to every proxy.
+const NO_IMPLICIT_BYPASS: &str = "<-loopback>";
+const DENY: &str = "deny";
 const THEME_VERSION: u32 = 1;
 const THEME_COLORS: [&str; 9] = [
     "background",
@@ -151,8 +156,8 @@ impl Frame {
     }
 }
 
-/// A throwaway browser context the tab list never shows, and what listens to its one page, gone
-/// however the work in it ends.
+/// A throwaway browser context the tab list never shows, which downloads nothing, and what listens
+/// to its one page, gone however the work in it ends.
 pub(crate) struct Throwaway<'a> {
     browser: &'a Browser,
     context: String,
@@ -160,15 +165,24 @@ pub(crate) struct Throwaway<'a> {
 }
 
 impl<'a> Throwaway<'a> {
-    /// A blank page in a new hidden context of `browser`, whose session's events go to `events`.
+    /// A blank page in a new hidden context of `browser`, whose session's events go to `events`
+    /// and whose every connection goes through the SOCKS5 proxy at `proxy`, loopback included.
     /// Answers with the page's target id.
     pub(crate) async fn open(
         browser: &'a Browser,
         events: mpsc::UnboundedSender<Event>,
+        proxy: Option<SocketAddr>,
     ) -> Result<(Self, String), BrowserError> {
         let cdp = &browser.cdp;
+        let options = match proxy {
+            Some(proxy) => json!({
+                "proxyServer": format!("{SOCKS_SCHEME}{proxy}"),
+                "proxyBypassList": NO_IMPLICIT_BYPASS,
+            }),
+            None => json!({}),
+        };
         let created = cdp
-            .call("Target.createBrowserContext", json!({}), None)
+            .call("Target.createBrowserContext", options, None)
             .await?;
         let mut throwaway = Self {
             browser,
@@ -179,6 +193,12 @@ impl<'a> Throwaway<'a> {
             session: None,
         };
         browser.hide_context(&throwaway.context);
+        cdp.call(
+            "Browser.setDownloadBehavior",
+            json!({ "behavior": DENY, "browserContextId": throwaway.context }),
+            None,
+        )
+        .await?;
         let target = cdp
             .call(
                 "Target.createTarget",
@@ -232,7 +252,7 @@ pub async fn screenshot(
     let frame = frame.checked().map_err(BrowserError::Refused)?;
     let cdp = &browser.cdp;
     let (sender, events) = mpsc::unbounded_channel();
-    let (throwaway, _) = Throwaway::open(browser, sender).await?;
+    let (throwaway, _) = Throwaway::open(browser, sender, None).await?;
     let session = throwaway.session().to_owned();
     let (loaded, load) = oneshot::channel();
     tokio::spawn(serve_page(
