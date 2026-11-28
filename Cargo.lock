@@ -1040,6 +1040,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wait-timeout",
+ "workcell-syntax-runtime",
  "workspace-hack",
 ]
 
@@ -1140,10 +1141,9 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
- "tree-sitter",
- "tree-sitter-bash",
  "url",
  "workcell-js-runtime",
+ "workcell-syntax-runtime",
  "workcell-tool-contract",
  "workspace-hack",
  "yaml_serde",
@@ -2106,6 +2106,7 @@ dependencies = [
  "url",
  "workcell",
  "workcell-code-intel",
+ "workcell-syntax-runtime",
  "workcell-tool-contract",
  "workspace-hack",
 ]
@@ -11535,12 +11536,11 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
- "tree-sitter",
- "tree-sitter-bash",
  "winapi-util",
  "windows-sys 0.61.2",
  "workcell-host-contract",
  "workcell-output-filter",
+ "workcell-syntax-runtime",
  "workcell-tool-contract",
  "workspace-hack",
 ]

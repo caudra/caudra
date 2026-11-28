@@ -33,6 +33,7 @@ caudra-terminal-host = { workspace = true }
 caudra-workspace = { workspace = true }
 workcell-tool-contract = { workspace = true }
 workcell-js-runtime = { workspace = true }
+workcell-syntax-runtime = { workspace = true }
 grep-regex = { workspace = true }
 regex = { workspace = true, features = ["unicode-gencat", "unicode-bool"] }
 globset = { workspace = true }
@@ -67,8 +68,6 @@ getrandom = { workspace = true }
 fastrand = { workspace = true }
 tempfile = { workspace = true }
 shell-words = { workspace = true }
-tree-sitter = { workspace = true }
-tree-sitter-bash = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]

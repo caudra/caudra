@@ -23,6 +23,9 @@ use crate::tree::Language;
 
 const MEMORY_EXPORT: &str = "memory";
 const EPOCH_TICKS: u64 = 1;
+/// A call's first epoch check already consults its deadline and cancellation, so a call that
+/// starts past either stops before it does any work.
+const FIRST_CHECK_TICKS: u64 = 0;
 const MAX_TABLE_ELEMENTS: usize = 1 << 16;
 /// A guest instantiates one module with one memory and one table.
 const MAX_STORE_ITEMS: usize = 1;
@@ -324,7 +327,7 @@ impl Instance {
         let state = self.store.data_mut();
         state.call = call.clone();
         state.interrupt = None;
-        self.store.set_epoch_deadline(EPOCH_TICKS);
+        self.store.set_epoch_deadline(FIRST_CHECK_TICKS);
         let result = operation(self);
         self.store.data_mut().call = Call::default();
         if result.as_ref().is_err_and(SyntaxError::poisons) {

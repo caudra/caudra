@@ -1,6 +1,6 @@
 use std::mem::{replace, take};
 
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
 use super::{
     BASH_ANALYSIS_VERSION, BASH_GRAMMAR_VERSION, BashAssignment, BashCommand, BashCommandPart,

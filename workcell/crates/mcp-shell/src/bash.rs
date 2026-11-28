@@ -1,12 +1,14 @@
 use std::{
     error::Error,
     fmt,
-    ops::ControlFlow,
     time::{Duration, Instant},
 };
 
 use serde::Serialize;
-use tree_sitter::{Node, ParseOptions, ParseState, Parser, Point, Range, Tree};
+use workcell_syntax_runtime::{
+    Grammar, Limits, Node, ParseOptions, Point, Range, SyntaxError, SyntaxRuntime, SyntaxTree,
+    abi::Status,
+};
 
 mod contexts;
 mod lower;
@@ -31,6 +33,9 @@ pub const MAX_BASH_PARSE_MILLIS: u64 = 250;
 pub const MAX_BASH_REGION_COMMANDS: usize = 256;
 pub const MAX_BASH_REGION_ARGV_WORDS: usize = 128;
 pub const MAX_BASH_REGION_ARGV_BYTES: usize = 8 * 1024;
+/// The fields lowering and the permission analysis look up by name, the only ones the syntax
+/// guest checks against native tree-sitter.
+const LOOKED_UP_FIELDS: &[&str] = &["body", "descriptor", "name", "value"];
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BashLimits {
@@ -60,6 +65,8 @@ pub enum BashParseError {
     DepthLimit,
     ParserUnavailable,
     ParseDeadline,
+    /// The sandboxed parser trapped, refused the source or returned output that failed validation.
+    ParserFailed,
 }
 
 impl fmt::Display for BashParseError {
@@ -71,11 +78,30 @@ impl fmt::Display for BashParseError {
             Self::DepthLimit => "Bash syntax exceeds the analysis depth limit",
             Self::ParserUnavailable => "Bash grammar is unavailable",
             Self::ParseDeadline => "Bash parsing exceeded its deadline",
+            Self::ParserFailed => "Bash parser failed on this source",
         })
     }
 }
 
 impl Error for BashParseError {}
+
+impl From<SyntaxError> for BashParseError {
+    fn from(error: SyntaxError) -> Self {
+        match error {
+            SyntaxError::Unavailable(_) => Self::ParserUnavailable,
+            SyntaxError::Deadline => Self::ParseDeadline,
+            SyntaxError::Refused(Status::TooManyNodes) => Self::NodeLimit,
+            SyntaxError::Refused(Status::SourceTooLarge) => Self::SourceLimit,
+            SyntaxError::Cancelled
+            | SyntaxError::Trapped { .. }
+            | SyntaxError::Remembered { .. }
+            | SyntaxError::InvalidOutput(_)
+            | SyntaxError::Refused(_)
+            | SyntaxError::Query(_)
+            | SyntaxError::Reparsed => Self::ParserFailed,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BashSpan {
@@ -476,55 +502,7 @@ pub fn parse_bash_with_limits(
     Ok(lower_tree(source, &tree))
 }
 
-pub(crate) fn parse_tree(source: &str, limits: &BashLimits) -> Result<Tree, BashParseError> {
-    let started = Instant::now();
-    parse_tree_with_clock(source, limits, || started.elapsed())
-}
-
-/// Parses only `source[start..end]`, with node offsets that still index `source`.
-pub(crate) fn parse_tree_range(
-    source: &str,
-    start: usize,
-    end: usize,
-) -> Result<Tree, BashParseError> {
-    let started = Instant::now();
-    let range = Range {
-        start_byte: start,
-        end_byte: end,
-        start_point: point_at(source, start),
-        end_point: point_at(source, end),
-    };
-    parse_tree_within(source, Some(range), &BashLimits::default(), || {
-        started.elapsed()
-    })
-}
-
-fn point_at(source: &str, offset: usize) -> Point {
-    let before = &source.as_bytes()[..offset];
-    let line_start = before
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |newline| newline + 1);
-    Point::new(
-        before.iter().filter(|byte| **byte == b'\n').count(),
-        offset - line_start,
-    )
-}
-
-fn parse_tree_with_clock(
-    source: &str,
-    limits: &BashLimits,
-    elapsed: impl FnMut() -> Duration,
-) -> Result<Tree, BashParseError> {
-    parse_tree_within(source, None, limits, elapsed)
-}
-
-fn parse_tree_within(
-    source: &str,
-    range: Option<Range>,
-    limits: &BashLimits,
-    mut elapsed: impl FnMut() -> Duration,
-) -> Result<Tree, BashParseError> {
+pub(crate) fn parse_tree(source: &str, limits: &BashLimits) -> Result<SyntaxTree, BashParseError> {
     if limits.max_source_bytes == 0
         || limits.max_source_bytes > MAX_BASH_SOURCE_BYTES
         || limits.max_cst_nodes == 0
@@ -539,38 +517,67 @@ fn parse_tree_within(
     if source.len() > limits.max_source_bytes {
         return Err(BashParseError::SourceLimit);
     }
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .map_err(|_| BashParseError::ParserUnavailable)?;
-    if let Some(range) = range {
-        parser
-            .set_included_ranges(&[range])
-            .map_err(|_| BashParseError::ParserUnavailable)?;
-    }
-    let mut progress = |_: &ParseState| {
-        if elapsed() >= Duration::from_millis(limits.parse_millis) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+    let runtime = SyntaxRuntime::shared()?;
+    parse_tree_until(&runtime, source, None, limits, deadline(limits))
+}
+
+/// The parse deadline, taken once the runtime has loaded, so loading never eats into it.
+fn deadline(limits: &BashLimits) -> Instant {
+    Instant::now() + Duration::from_millis(limits.parse_millis)
+}
+
+/// Parses only `source[start..end]`, with node offsets that still index `source`.
+pub(crate) fn parse_tree_range(
+    source: &str,
+    start: usize,
+    end: usize,
+) -> Result<SyntaxTree, BashParseError> {
+    let range = Range {
+        start_byte: start,
+        end_byte: end,
+        start_point: point_at(source, start),
+        end_point: point_at(source, end),
     };
-    let mut read = |offset: usize, _| &source.as_bytes()[offset..];
-    let tree = parser
-        .parse_with_options(
-            &mut read,
-            None,
-            Some(ParseOptions::new().progress_callback(&mut progress)),
-        )
-        .ok_or(BashParseError::ParseDeadline)?;
+    let limits = BashLimits::default();
+    let runtime = SyntaxRuntime::shared()?;
+    parse_tree_until(&runtime, source, Some(range), &limits, deadline(&limits))
+}
+
+fn point_at(source: &str, offset: usize) -> Point {
+    let before = &source.as_bytes()[..offset];
+    let line_start = before
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    Point::new(
+        before.iter().filter(|byte| **byte == b'\n').count(),
+        offset - line_start,
+    )
+}
+
+/// Parses in the syntax guest, which stops at `deadline` and past `limits.max_cst_nodes`. Every
+/// guest failure is an error, so a parser that misbehaves can never yield a program.
+fn parse_tree_until(
+    runtime: &SyntaxRuntime,
+    source: &str,
+    range: Option<Range>,
+    limits: &BashLimits,
+    deadline: Instant,
+) -> Result<SyntaxTree, BashParseError> {
+    let options = ParseOptions {
+        included_ranges: range.into_iter().collect(),
+        deadline: Some(deadline),
+        limits: Limits {
+            max_nodes: u32::try_from(limits.max_cst_nodes).unwrap_or(u32::MAX),
+            ..Limits::MAX
+        },
+        fields: Some(LOOKED_UP_FIELDS),
+        ..ParseOptions::default()
+    };
+    let tree = runtime.parse(Grammar::Bash, source.as_bytes(), &options)?;
     let mut cursor = tree.walk();
     let mut depth = 0;
-    let mut visited = 0;
     loop {
-        visited += 1;
-        if visited > limits.max_cst_nodes {
-            return Err(BashParseError::NodeLimit);
-        }
         if depth > limits.max_depth {
             return Err(BashParseError::DepthLimit);
         }
@@ -583,7 +590,6 @@ fn parse_tree_within(
                 break;
             }
             if !cursor.goto_parent() {
-                drop(cursor);
                 return Ok(tree);
             }
             depth -= 1;
@@ -591,7 +597,7 @@ fn parse_tree_within(
     }
 }
 
-pub(crate) fn lower_tree(source: &str, tree: &Tree) -> BashProgram {
+pub(crate) fn lower_tree(source: &str, tree: &SyntaxTree) -> BashProgram {
     lower::lower(source, tree.root_node())
 }
 
@@ -599,16 +605,20 @@ pub(crate) use lower::decode_static_word;
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, time::Duration};
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
 
     use serde_json::json;
+    use workcell_syntax_runtime::SyntaxRuntime;
 
     use super::{
         BASH_ANALYSIS_VERSION, BASH_GRAMMAR_VERSION, BashCommand, BashCoverageKind,
         BashDiagnosticKind, BashLimits, BashNodeId, BashNodeKind, BashOperatorKind, BashParseError,
         BashPayloadKind, BashProgram, BashQuoting, BashRedirectKind, MAX_BASH_REGION_ARGV_BYTES,
         MAX_BASH_REGION_ARGV_WORDS, MAX_BASH_REGION_COMMANDS, MAX_BASH_SOURCE_BYTES,
-        decode_static_word, parse_bash, parse_bash_with_limits, parse_tree_with_clock,
+        decode_static_word, parse_bash, parse_bash_with_limits, parse_tree_until,
     };
     use crate::{ShellInput, ShellPermissionPolicy, ShellToolGroup, ShellWord};
     use test_case::test_case;
@@ -676,25 +686,15 @@ mod tests {
     ];
 
     #[test]
-    fn the_real_parser_progress_callback_obeys_an_injected_deadline_without_sleeping() {
+    fn the_sandboxed_parser_obeys_a_deadline_that_already_passed_without_sleeping() {
         let source = "cat note;\n".repeat(DEADLINE_FIXTURE_REPETITIONS);
         let limits = BashLimits::default();
-        let deadline = Duration::from_millis(limits.parse_millis);
-        let mut calls = 0;
-        let result = parse_tree_with_clock(&source, &limits, || {
-            calls += 1;
-            deadline
-        });
-        assert!(calls > 0);
+        let runtime = SyntaxRuntime::shared().expect("the syntax runtime starts");
+        let result = parse_tree_until(&runtime, &source, None, &limits, Instant::now());
         assert_eq!(result.err(), Some(BashParseError::ParseDeadline));
 
-        let mut calls = 0;
-        let result = parse_tree_with_clock(&source, &limits, || {
-            calls += 1;
-            Duration::ZERO
-        });
-        assert!(calls > 0);
-        assert!(result.is_ok());
+        let later = Instant::now() + Duration::from_millis(limits.parse_millis);
+        assert!(parse_tree_until(&runtime, &source, None, &limits, later).is_ok());
     }
 
     fn assert_coverage(program: &BashProgram) {

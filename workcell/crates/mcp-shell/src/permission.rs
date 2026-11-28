@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fmt, path::Path};
 use std::{fs::File, io::Read};
 
 use serde::{Deserialize, Serialize};
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 use workcell_tool_contract::CatalogRevision;
 
 use crate::{
@@ -810,6 +810,36 @@ mod tests {
             first_scope("cat notes.md > /etc/shadow").arguments,
             Some(vec![ShellWord::Literal("notes.md".into())])
         );
+    }
+
+    /// A parser that dies on a command must deny it even where every parsed command is allowed,
+    /// and again when the runtime refuses the source it remembers trapping, while the next command
+    /// parses on a fresh instance.
+    #[cfg(all(debug_assertions, unix))]
+    #[test]
+    fn a_command_that_traps_the_parser_is_denied_and_the_next_one_still_parses() {
+        use workcell_syntax_runtime::fault::{Fault, inject};
+
+        const TRAPPING_MARKER: &str = "permission-trap-marker";
+        const ALLOWED_COMMAND: &str = "git status";
+        inject(TRAPPING_MARKER, Fault::Every);
+        let trapping = format!("{ALLOWED_COMMAND} {TRAPPING_MARKER}");
+        let opaque = AuthorizationError::Opaque.to_string();
+        for policy in [
+            policy("version = 1\ndefault = 'allow'\n", false),
+            policy("version = 1\ndeny = ['rm *']\n", true),
+        ] {
+            for _remembered in [false, true] {
+                let (analysis, program, decision) = policy.prepare(&trapping, None);
+                assert!(analysis.opaque && analysis.scopes.is_empty());
+                assert_eq!(program.err(), Some(BashParseError::ParserFailed));
+                assert_eq!(decision.denial_reason(), Some(opaque.as_str()));
+            }
+            let (analysis, program, decision) = policy.prepare(ALLOWED_COMMAND, None);
+            assert!(!analysis.opaque);
+            assert!(program.is_ok());
+            assert!(decision.is_allowed(), "{:?}", decision.denial_reason());
+        }
     }
 
     #[test]
