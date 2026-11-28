@@ -5,12 +5,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use caudra_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{Lua, MultiValue, Value as LuaValue};
 use regex::Regex;
-use tree_sitter::{Query, QueryCursor, QueryPredicateArg, StreamingIterator};
+use workcell_syntax_runtime::{
+    Point, PredicateArg, Query, QueryCapture, QueryErrorKind, QueryOptions, SyntaxError,
+    SyntaxRuntime, abi::QueryError,
+};
 
 use crate::docs::{FnDoc, ParamDoc};
-use crate::language::Language;
+use crate::language::grammar_for_name;
 
 use super::node::LuaNode;
+use super::syntax_error;
+
+const QUERY_PARSE_ERROR_MSG: &str = "query parse error";
+const QUERY_FAILED_MSG: &str = "query failed";
 
 #[allow(non_upper_case_globals)]
 const iter_captures__doc: FnDoc = FnDoc {
@@ -84,7 +91,7 @@ fn query_fields<F: mlua::UserDataFields<LuaQuery>>(fields: &mut F) {
     fields.add_field_method_get("captures", |lua, this| {
         let tbl = lua.create_table()?;
         for (i, name) in this.inner.capture_names().iter().enumerate() {
-            tbl.raw_set(i + 1, *name)?;
+            tbl.raw_set(i + 1, name.as_str())?;
         }
         Ok(tbl)
     });
@@ -131,12 +138,37 @@ lua_class! {
 /// local q = caudra.treesitter.query.parse("lua", "(identifier) @id")
 #[lua_fn]
 fn parse(_lua: &Lua, lang: String, query: String) -> mlua::Result<LuaQuery> {
-    let ts_lang = Language::from_name(&lang)
-        .ok_or_else(|| mlua::Error::runtime(format!("unknown language: {lang}")))?
-        .ts_language();
-    let q = Query::new(&ts_lang, &query)
-        .map_err(|e| mlua::Error::runtime(format!("query parse error: {e}")))?;
+    let grammar = grammar_for_name(&lang)
+        .ok_or_else(|| mlua::Error::runtime(format!("unknown language: {lang}")))?;
+    let q = SyntaxRuntime::shared()
+        .and_then(|runtime| runtime.query(grammar, &query))
+        .map_err(|error| match error {
+            SyntaxError::Query(error) => mlua::Error::runtime(format!(
+                "{QUERY_PARSE_ERROR_MSG}: {}",
+                native_query_error(&error)
+            )),
+            error => syntax_error(QUERY_PARSE_ERROR_MSG, &error),
+        })?;
     Ok(LuaQuery { inner: Arc::new(q) })
+}
+
+/// tree-sitter's own message for a query that does not compile.
+fn native_query_error(error: &QueryError) -> String {
+    let kind = match error.kind {
+        QueryErrorKind::Field => "Invalid field name ",
+        QueryErrorKind::NodeType => "Invalid node type ",
+        QueryErrorKind::Capture => "Invalid capture name ",
+        QueryErrorKind::Predicate => "Invalid predicate: ",
+        QueryErrorKind::Structure => "Impossible pattern:\n",
+        QueryErrorKind::Syntax => "Invalid syntax:\n",
+        QueryErrorKind::Language => return error.message.clone(),
+    };
+    format!(
+        "Query error at {}:{}. {kind}{}",
+        error.row + 1,
+        error.column + 1,
+        error.message
+    )
 }
 
 /// Looks up a named built-in query for {lang} (not yet implemented, always returns nil).
@@ -268,24 +300,33 @@ fn stateful_iter<E: IterEntry>(lua: &mlua::Lua, results: Vec<E>) -> mlua::Result
     })
 }
 
-fn new_cursor(start_row: Option<usize>, stop_row: Option<usize>) -> QueryCursor {
-    let mut cursor = QueryCursor::new();
-    if let Some(start) = start_row {
-        let end = stop_row.unwrap_or(usize::MAX);
-        cursor.set_point_range(tree_sitter::Point::new(start, 0)..tree_sitter::Point::new(end, 0));
+/// tree-sitter's `QueryCursor::set_point_range` from `start_row` to `stop_row`, which ignores a
+/// range that starts after it ends and reads an end at row and column 0 as the end of the tree.
+fn query_options(start_row: Option<usize>, stop_row: Option<usize>) -> QueryOptions {
+    let point_range = start_row
+        .map(|start| {
+            let end = stop_row.filter(|&end| end > 0).unwrap_or(usize::MAX);
+            Point::new(start, 0)..Point::new(end, 0)
+        })
+        .filter(|range| range.start <= range.end);
+    QueryOptions {
+        point_range,
+        ..QueryOptions::default()
     }
-    cursor
 }
 
 fn collect_captures(query: &Query, args: &IterArgs) -> mlua::Result<Vec<CaptureEntry>> {
     let source_bytes = args.source.as_bytes();
-    let mut cursor = new_cursor(args.start_row, args.stop_row);
+    let document = &args.lua_node.tree;
     let mut regex_cache = HashMap::new();
     let mut results = Vec::new();
 
     let node = args.lua_node.ts_node()?;
-    let mut captures = cursor.captures(query, node, source_bytes);
-    while let Some((m, capture_idx)) = captures.next() {
+    let options = query_options(args.start_row, args.stop_row);
+    let captures = document
+        .captures(query, node, &options)
+        .map_err(|error| syntax_error(QUERY_FAILED_MSG, &error))?;
+    for (m, capture_idx) in &captures {
         let mut metadata = HashMap::new();
         if !evaluate_predicates(
             query,
@@ -297,10 +338,12 @@ fn collect_captures(query: &Query, args: &IterArgs) -> mlua::Result<Vec<CaptureE
         ) {
             continue;
         }
-        let capture = &m.captures()[*capture_idx];
+        let Some(capture) = m.captures().get(*capture_idx) else {
+            continue;
+        };
         results.push(CaptureEntry {
             capture_index: capture.index,
-            node: LuaNode::new(capture.node, Arc::clone(&args.lua_node.tree)),
+            node: LuaNode::new(capture.node, Arc::clone(document)),
             metadata,
         });
     }
@@ -309,13 +352,16 @@ fn collect_captures(query: &Query, args: &IterArgs) -> mlua::Result<Vec<CaptureE
 
 fn collect_matches(query: &Query, args: &IterArgs) -> mlua::Result<Vec<MatchEntry>> {
     let source_bytes = args.source.as_bytes();
-    let mut cursor = new_cursor(args.start_row, args.stop_row);
+    let document = &args.lua_node.tree;
     let mut regex_cache = HashMap::new();
     let mut results = Vec::new();
 
     let node = args.lua_node.ts_node()?;
-    let mut matches = cursor.matches(query, node, source_bytes);
-    while let Some(m) = matches.next() {
+    let options = query_options(args.start_row, args.stop_row);
+    let matches = document
+        .matches(query, node, &options)
+        .map_err(|error| syntax_error(QUERY_FAILED_MSG, &error))?;
+    for m in &matches {
         let mut metadata = HashMap::new();
         if !evaluate_predicates(
             query,
@@ -332,7 +378,7 @@ fn collect_matches(query: &Query, args: &IterArgs) -> mlua::Result<Vec<MatchEntr
             captures_map
                 .entry(capture.index)
                 .or_default()
-                .push(LuaNode::new(capture.node, Arc::clone(&args.lua_node.tree)));
+                .push(LuaNode::new(capture.node, Arc::clone(document)));
         }
         results.push(MatchEntry {
             pattern_index: m.pattern_index,
@@ -364,7 +410,7 @@ fn parse_predicate_op(op: &str) -> (PredicateModifiers, &str) {
 fn evaluate_predicates(
     query: &Query,
     pattern_index: usize,
-    captures: &[tree_sitter::QueryCapture<'_>],
+    captures: &[QueryCapture<'_>],
     source: &[u8],
     metadata: &mut HashMap<String, String>,
     regex_cache: &mut HashMap<String, Option<Regex>>,
@@ -376,7 +422,7 @@ fn evaluate_predicates(
     }
 
     for predicate in query.general_predicates(pattern_index) {
-        let (mods, base_op) = parse_predicate_op(predicate.operator.as_ref());
+        let (mods, base_op) = parse_predicate_op(predicate.operator.as_str());
         let args = &predicate.args;
 
         match base_op {
@@ -409,34 +455,26 @@ fn evaluate_predicates(
     true
 }
 
-fn capture_text<'a>(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &'a [u8],
-    idx: u32,
-) -> Option<&'a str> {
+fn capture_text<'a>(captures: &[QueryCapture<'_>], source: &'a [u8], idx: u32) -> Option<&'a str> {
     captures
         .iter()
         .find(|c| c.index == idx)
-        .and_then(|c| std::str::from_utf8(&source[c.node.start_byte()..c.node.end_byte()]).ok())
+        .and_then(|c| source.get(c.node.byte_range()))
+        .and_then(|text| std::str::from_utf8(text).ok())
 }
 
 fn resolve_arg<'a>(
-    captures: &[tree_sitter::QueryCapture<'_>],
+    captures: &[QueryCapture<'_>],
     source: &'a [u8],
-    arg: &'a QueryPredicateArg,
+    arg: &'a PredicateArg,
 ) -> Option<&'a str> {
     match arg {
-        QueryPredicateArg::Capture(idx) => capture_text(captures, source, *idx),
-        QueryPredicateArg::String(s) => Some(s.as_ref()),
+        PredicateArg::Capture(idx) => capture_text(captures, source, *idx),
+        PredicateArg::String(s) => Some(s.as_str()),
     }
 }
 
-fn eval_eq(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &[u8],
-    args: &[QueryPredicateArg],
-    any: bool,
-) -> bool {
+fn eval_eq(captures: &[QueryCapture<'_>], source: &[u8], args: &[PredicateArg], any: bool) -> bool {
     let (Some(lhs), Some(rhs)) = (
         args.first().and_then(|a| resolve_arg(captures, source, a)),
         args.get(1).and_then(|a| resolve_arg(captures, source, a)),
@@ -451,21 +489,21 @@ fn eval_eq(
 }
 
 fn eval_match(
-    captures: &[tree_sitter::QueryCapture<'_>],
+    captures: &[QueryCapture<'_>],
     source: &[u8],
-    args: &[QueryPredicateArg],
+    args: &[PredicateArg],
     any: bool,
     regex_cache: &mut HashMap<String, Option<Regex>>,
 ) -> bool {
     let Some(text) = args.first().and_then(|a| resolve_arg(captures, source, a)) else {
         return false;
     };
-    let Some(QueryPredicateArg::String(pattern)) = args.get(1) else {
+    let Some(PredicateArg::String(pattern)) = args.get(1) else {
         return false;
     };
     let re = regex_cache.entry(pattern.to_string()).or_insert_with(|| {
-        Regex::new(pattern.as_ref())
-            .inspect_err(|_| tracing::debug!(pattern = pattern.as_ref(), "invalid regex predicate"))
+        Regex::new(pattern.as_str())
+            .inspect_err(|_| tracing::debug!(pattern = pattern.as_str(), "invalid regex predicate"))
             .ok()
     });
     let Some(re) = re else { return false };
@@ -477,9 +515,9 @@ fn eval_match(
 }
 
 fn eval_contains(
-    captures: &[tree_sitter::QueryCapture<'_>],
+    captures: &[QueryCapture<'_>],
     source: &[u8],
-    args: &[QueryPredicateArg],
+    args: &[PredicateArg],
     any: bool,
 ) -> bool {
     let Some(text) = args.first().and_then(|a| resolve_arg(captures, source, a)) else {
@@ -495,33 +533,26 @@ fn eval_contains(
     }
 }
 
-fn eval_any_of(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &[u8],
-    args: &[QueryPredicateArg],
-) -> bool {
-    let Some(QueryPredicateArg::Capture(idx)) = args.first() else {
+fn eval_any_of(captures: &[QueryCapture<'_>], source: &[u8], args: &[PredicateArg]) -> bool {
+    let Some(PredicateArg::Capture(idx)) = args.first() else {
         return false;
     };
     let Some(text) = capture_text(captures, source, *idx) else {
         return false;
     };
     args[1..].iter().any(|arg| match arg {
-        QueryPredicateArg::String(s) => text == s.as_ref(),
-        QueryPredicateArg::Capture(idx) => {
+        PredicateArg::String(s) => text == s.as_str(),
+        PredicateArg::Capture(idx) => {
             capture_text(captures, source, *idx).is_some_and(|t| t == text)
         }
     })
 }
 
-fn eval_has_ancestor(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    args: &[QueryPredicateArg],
-) -> bool {
-    let Some(QueryPredicateArg::Capture(idx)) = args.first() else {
+fn eval_has_ancestor(captures: &[QueryCapture<'_>], args: &[PredicateArg]) -> bool {
+    let Some(PredicateArg::Capture(idx)) = args.first() else {
         return false;
     };
-    let Some(QueryPredicateArg::String(type_name)) = args.get(1) else {
+    let Some(PredicateArg::String(type_name)) = args.get(1) else {
         return false;
     };
     let Some(cap) = captures.iter().find(|c| c.index == *idx) else {
@@ -529,7 +560,7 @@ fn eval_has_ancestor(
     };
     let mut current = cap.node.parent();
     while let Some(parent) = current {
-        if parent.kind() == type_name.as_ref() {
+        if parent.kind() == type_name.as_str() {
             return true;
         }
         current = parent.parent();
@@ -537,11 +568,11 @@ fn eval_has_ancestor(
     false
 }
 
-fn eval_has_parent(captures: &[tree_sitter::QueryCapture<'_>], args: &[QueryPredicateArg]) -> bool {
-    let Some(QueryPredicateArg::Capture(idx)) = args.first() else {
+fn eval_has_parent(captures: &[QueryCapture<'_>], args: &[PredicateArg]) -> bool {
+    let Some(PredicateArg::Capture(idx)) = args.first() else {
         return false;
     };
-    let Some(QueryPredicateArg::String(type_name)) = args.get(1) else {
+    let Some(PredicateArg::String(type_name)) = args.get(1) else {
         return false;
     };
     let Some(cap) = captures.iter().find(|c| c.index == *idx) else {
@@ -549,11 +580,11 @@ fn eval_has_parent(captures: &[tree_sitter::QueryCapture<'_>], args: &[QueryPred
     };
     cap.node
         .parent()
-        .is_some_and(|p| p.kind() == type_name.as_ref())
+        .is_some_and(|p| p.kind() == type_name.as_str())
 }
 
-fn eval_set(args: &[QueryPredicateArg], metadata: &mut HashMap<String, String>) {
-    let (Some(QueryPredicateArg::String(key)), Some(QueryPredicateArg::String(value))) =
+fn eval_set(args: &[PredicateArg], metadata: &mut HashMap<String, String>) {
+    let (Some(PredicateArg::String(key)), Some(PredicateArg::String(value))) =
         (args.first(), args.get(1))
     else {
         return;

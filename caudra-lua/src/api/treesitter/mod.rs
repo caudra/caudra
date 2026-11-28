@@ -6,17 +6,23 @@ pub(crate) mod tree;
 
 use caudra_lua_macro::{lua_fn, lua_table};
 use mlua::{AnyUserData, Lua, Result as LuaResult, Table};
+use workcell_syntax_runtime::SyntaxError;
 
 use crate::api::util::pair::{Pair, err_pair};
-use crate::language::Language;
+use crate::language::grammar_for_name;
 use language_tree::LuaLanguageTree;
 use node::LuaNode;
 
+/// The Lua error for a syntax guest call that failed.
+pub(crate) fn syntax_error(context: &str, error: &SyntaxError) -> mlua::Error {
+    mlua::Error::runtime(format!("{context}: {error}"))
+}
+
 fn parse_impl(lua: &Lua, source: String, lang_name: String) -> LuaResult<Pair<AnyUserData>> {
-    let Some(lang) = Language::from_name(&lang_name) else {
+    let Some(grammar) = grammar_for_name(&lang_name) else {
         return Ok(err_pair(format!("no language registered: {lang_name}")));
     };
-    let tree = LuaLanguageTree::new(source.into(), lang_name.into(), lang);
+    let tree = LuaLanguageTree::new(source.into(), lang_name.into(), grammar);
     Ok((Some(lua.create_userdata(tree)?), None))
 }
 
@@ -123,7 +129,7 @@ fn is_ancestor(_lua: &Lua, dest: AnyUserData, source: AnyUserData) -> LuaResult<
     let dest_node = dest.ts_node()?;
     let mut current = Some(source.ts_node()?);
     while let Some(node) = current {
-        if node.id() == dest_node.id() {
+        if node == dest_node {
             return Ok(true);
         }
         current = node.parent();

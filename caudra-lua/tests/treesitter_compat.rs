@@ -436,6 +436,75 @@ assert(found["method_name:greet"], "should find greet method")
 }
 
 #[test]
+fn predicates_filter_captures_and_directives_set_metadata() {
+    const QUERY_ERROR: &str =
+        r#"query parse error: Query error at 1:2. Invalid node type "not_a_node""#;
+    let (_reg, host) = setup();
+    run_lua(
+        &host,
+        "predicates",
+        &format!(
+            r#"
+local source = "fn main() {{ let alpha = 1; let beta = alpha; }}\n"
+local root = caudra.treesitter.get_parser(source, "rust"):parse()[1]:root()
+local query = caudra.treesitter.query.parse("rust", [[
+  ((identifier) @same (#eq? @same "alpha") (#set! kind "repeated"))
+  ((identifier) @letter (#lua-match? @letter "^b"))
+  ((identifier) @outer (#not-has-parent? @outer let_declaration))
+]])
+
+local seen = {{}}
+for id, node, metadata in query:iter_captures(root, source) do
+    local text = caudra.treesitter.get_node_text(node, source)
+    table.insert(seen, query.captures[id] .. ":" .. text .. ":" .. (metadata.kind or ""))
+end
+local got = table.concat(seen, ",")
+assert(got == "outer:main:,same:alpha:repeated,letter:beta:,same:alpha:repeated", got)
+
+local ok, err = pcall(caudra.treesitter.query.parse, "rust", "(not_a_node) @x")
+assert(not ok and string.find(tostring(err), [[{QUERY_ERROR}]], 1, true), tostring(err))
+"#
+        ),
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_parse_that_traps_the_guest_is_a_lua_error_and_earlier_trees_still_answer() {
+    use workcell_syntax_runtime::fault::{Fault, inject};
+
+    const TRAP_MARKER: &str = "lua_treesitter_trap_marker";
+    const TRAPPED_PARSE: &str = "failed to parse rust: the syntax guest trapped";
+    const KEPT_SEXP: &str =
+        "(source_file (function_item name: (identifier) parameters: (parameters) body: (block)))";
+    inject(TRAP_MARKER, Fault::Every);
+    let (_reg, host) = setup();
+    run_lua(
+        &host,
+        "trapped_parse",
+        &format!(
+            r#"
+local source = "fn kept() {{}}\n"
+local root = caudra.treesitter.get_parser(source, "rust"):parse()[1]:root()
+local query = caudra.treesitter.query.parse("rust", "(identifier) @id")
+
+local trapping = caudra.treesitter.get_parser("fn {TRAP_MARKER}() {{}}\n", "rust")
+local ok, err = pcall(function() return trapping:parse() end)
+assert(not ok, "a trapped parse must not return a tree")
+assert(string.find(tostring(err), "{TRAPPED_PARSE}", 1, true), tostring(err))
+
+local names = {{}}
+for _, node in query:iter_captures(root, source) do
+    table.insert(names, caudra.treesitter.get_node_text(node, source))
+end
+assert(#names == 1 and names[1] == "kept", table.concat(names, ","))
+assert(root:sexpr() == "{KEPT_SEXP}", root:sexpr())
+"#
+        ),
+    );
+}
+
+#[test]
 fn children_lists_every_child_and_extra_marks_comments() {
     let (_reg, host) = setup();
     run_lua(
