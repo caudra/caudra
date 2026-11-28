@@ -112,7 +112,7 @@ fn preceding_siblings<'tree>(node: Node<'tree>) -> impl Iterator<Item = Node<'tr
     successors(node.prev_sibling(), Node::prev_sibling).take(siblings)
 }
 
-fn preceding_doc_start(
+pub(super) fn preceding_doc_start(
     node: Node<'_>,
     context: &Context<'_>,
     is_doc: NodePredicate,

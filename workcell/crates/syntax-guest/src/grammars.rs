@@ -41,6 +41,7 @@ pub fn language(grammar: Grammar) -> Language {
         Grammar::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
         Grammar::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         Grammar::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        Grammar::Typst => tree_sitter_typst::LANGUAGE.into(),
         Grammar::Xml => tree_sitter_xml::LANGUAGE_XML.into(),
         Grammar::Yaml => tree_sitter_yaml::LANGUAGE.into(),
         Grammar::Zig => tree_sitter_zig::LANGUAGE.into(),

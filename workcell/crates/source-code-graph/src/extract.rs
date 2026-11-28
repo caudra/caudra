@@ -42,7 +42,8 @@ const MAX_DOC_COMMENTS: usize = 128;
 /// Most wrapper statements climbed from a definition to the node its comments sit above.
 const MAX_DOC_WRAPPERS: usize = 3;
 /// Statements that wrap a definition without being one, so the comments above them document it:
-/// `export function`, a decorated Python `def`, `const f = () => …`, a Go `type` group.
+/// `export function`, a decorated Python `def`, `const f = () => …`, a Go `type` group, Typst's `#`
+/// before a `let`.
 const DOC_WRAPPERS: &[&str] = &[
     "export_statement",
     "decorated_definition",
@@ -54,6 +55,7 @@ const DOC_WRAPPERS: &[&str] = &[
     "type_declaration",
     "const_declaration",
     "var_declaration",
+    "code",
 ];
 /// Node kind fragments of the attributes, decorators and annotations a doc comment may sit above.
 const ANNOTATION_KINDS: &[&str] = &["attribute", "decorator", "annotation"];
@@ -775,7 +777,7 @@ impl DocComments {
             Language::C | Language::Cpp | Language::Cuda | Language::ObjC => {
                 Self::Marked(DOXYGEN_MARKERS)
             }
-            Language::Gleam | Language::Zig => Self::Marked(TRIPLE_SLASH_MARKERS),
+            Language::Gleam | Language::Zig | Language::Typst => Self::Marked(TRIPLE_SLASH_MARKERS),
             Language::Go
             | Language::Python
             | Language::Ruby
@@ -1855,6 +1857,9 @@ fn branchy(value: u32) -> u32 {
     #[test_case(Language::Go, "package p\n\n// Area computes the area.\nfunc Area() int { return 1 }\n", "Area", Some("Area computes the area.") ; "go_comment")]
     #[test_case(Language::Go, "package p\n\nvar a = 1 // trailing\nfunc b() {}\n", "b", None ; "go_trailing_comment")]
     #[test_case(Language::Ruby, "# Greets.\ndef greet\nend\n", "greet", Some("Greets.") ; "ruby_hash_comment")]
+    #[test_case(Language::Typst, "/// Wraps a remark.\n/// - body (content): The remark.\n#let note(body) = box(body)\n", "note", Some("Wraps a remark.\n- body (content): The remark.") ; "typst_triple_slash_over_let")]
+    #[test_case(Language::Typst, "// Not documentation.\n#let accent = red\n", "accent", None ; "typst_plain_comment")]
+    #[test_case(Language::Typst, "/// Orphaned.\n\n#let later = 1\n", "later", None ; "typst_blank_line_gap")]
     fn a_definition_records_the_documentation_above_it(
         language: Language,
         source: &str,

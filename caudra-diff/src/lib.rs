@@ -670,6 +670,7 @@ mod tests {
     #[test_case(Engine::Syntax(Grammar::Language(Language::Markdown)), "FFFF", 0; "markdown")]
     #[test_case(Engine::Syntax(Grammar::Language(Language::Make)), "FFFF", 0; "makefile")]
     #[test_case(Engine::Syntax(Grammar::Language(Language::TlaPlus)), "FFFF", 0; "tla plus")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Typst)), "FFFF", 0; "typst")]
     fn folds_only_long_runs_where_margins_are_layout(engine: Engine, shape: &str, folds: usize) {
         assert_eq!(diff_of(shape, engine).folds()[0].len(), folds, "{FOLDS}");
     }

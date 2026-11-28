@@ -410,6 +410,8 @@ mod tests {
     #[test_case("```rust\nlet x = 1;\n```"; "spaces")]
     #[test_case("```go\n\tx := \"é\"\t// tab\n```"; "tabs")]
     #[test_case("```rust\r\nlet x = 1;\r\n```"; "crlf")]
+    #[test_case("```typst\n#let x = 1\n```"; "typst")]
+    #[test_case("```typ\n= Heading\n```"; "typst_by_extension")]
     fn known_language_body_is_highlighted(text: &str) {
         let body = &source_lines(text)[1];
         assert!(!body.spans.is_empty());

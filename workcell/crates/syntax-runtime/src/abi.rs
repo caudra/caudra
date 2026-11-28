@@ -195,10 +195,11 @@ pub enum Grammar {
     Xml = 37,
     Yaml = 38,
     Zig = 39,
+    Typst = 40,
 }
 
 impl Grammar {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::Astro,
         Self::Bash,
         Self::C,
@@ -239,6 +240,7 @@ impl Grammar {
         Self::Xml,
         Self::Yaml,
         Self::Zig,
+        Self::Typst,
     ];
 
     pub fn from_u32(id: u32) -> Option<Self> {
@@ -292,6 +294,7 @@ impl Grammar {
             Self::Xml => "xml",
             Self::Yaml => "yaml",
             Self::Zig => "zig",
+            Self::Typst => "typst",
         }
     }
 }

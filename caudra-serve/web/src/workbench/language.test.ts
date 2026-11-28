@@ -15,6 +15,7 @@ test.each([
   ["KERNEL.CU", "cpp"],
   ["src/pages/index.astro", "astro"],
   ["A.ASTRO", "astro"],
+  ["paper/report.typ", "typst"],
   ["file.unknownextension", null],
 ])("%p loads the %p syntax", async (path, name) => {
   expect((await language(path))?.language.name ?? null).toBe(name)
@@ -63,6 +64,7 @@ test.each([
   ["Rust", "rs"],
   ["Markdown", "md"],
   ["R", "r"],
+  ["Typst", "typ"],
   ["Plain text", "txt"],
   ["Dockerfile", "txt"],
   [undefined, "txt"],

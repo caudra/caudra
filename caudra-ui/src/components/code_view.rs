@@ -6684,6 +6684,7 @@ mod tests {
     #[test_case("cmake" ; "cmake")]
     #[test_case("proto" ; "proto")]
     #[test_case("xml" ; "xml")]
+    #[test_case("typst" ; "typst")]
     fn index_language_highlights_with_a_real_syntax(language: &str) {
         let plain_text = &caudra_highlight::syntax_set().find_syntax_plain_text().name;
         let syntax = caudra_highlight::syntax_for_token(index_highlight_token(language));

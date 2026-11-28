@@ -854,6 +854,7 @@ fn compare_tags(
 #[test_case(Grammar::Toml ; "toml")]
 #[test_case(Grammar::TypeScript ; "typescript")]
 #[test_case(Grammar::Tsx ; "tsx")]
+#[test_case(Grammar::Typst ; "typst")]
 #[test_case(Grammar::Xml ; "xml")]
 #[test_case(Grammar::Yaml ; "yaml")]
 #[test_case(Grammar::Zig ; "zig")]

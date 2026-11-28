@@ -70,6 +70,7 @@ pub enum Language {
     Protobuf,
     Xml,
     TlaPlus,
+    Typst,
 }
 
 /// What a language contributes to the graph.
@@ -134,6 +135,7 @@ pub const ALL: &[Language] = &[
     Language::Protobuf,
     Language::Xml,
     Language::TlaPlus,
+    Language::Typst,
 ];
 
 impl Language {
@@ -231,6 +233,7 @@ impl Language {
             "xml" | "xsd" | "xsl" | "xslt" | "xaml" | "plist" | "resx" | "wsdl" | "csproj"
             | "fsproj" | "vbproj" | "vcxproj" | "props" | "targets" => Self::Xml,
             "tla" => Self::TlaPlus,
+            "typ" => Self::Typst,
             _ => return None,
         };
         Some(language)
@@ -281,6 +284,7 @@ impl Language {
             Self::Protobuf => "proto",
             Self::Xml => "xml",
             Self::TlaPlus => "tlaplus",
+            Self::Typst => "typst",
         }
     }
 
@@ -338,6 +342,7 @@ impl Language {
             Self::Protobuf => Grammar::Proto,
             Self::Xml => Grammar::Xml,
             Self::TlaPlus => Grammar::TlaPlus,
+            Self::Typst => Grammar::Typst,
         }
     }
 
@@ -374,7 +379,8 @@ impl Language {
             | Self::Cuda
             | Self::ObjC
             | Self::CMake
-            | Self::TlaPlus => LanguageFamily::Code,
+            | Self::TlaPlus
+            | Self::Typst => LanguageFamily::Code,
             Self::Toml
             | Self::Yaml
             | Self::Json
@@ -504,6 +510,7 @@ mod tests {
     #[test_case("a/Info.plist", Some(Language::Xml) ; "a property list is xml")]
     #[test_case("a/Spec.tla", Some(Language::TlaPlus) ; "a tla+ module is tlaplus")]
     #[test_case("a/Spec.cfg", None ; "a tlc model config is unsupported")]
+    #[test_case("a/report.typ", Some(Language::Typst) ; "a typst document is typst")]
     #[test_case("a/icon.svg", None ; "an svg image is unsupported")]
     #[test_case("a/Main.storyboard", None ; "a storyboard is unsupported")]
     #[test_case("a/View.xib", None ; "an interface builder file is unsupported")]

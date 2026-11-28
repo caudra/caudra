@@ -216,6 +216,17 @@ const XML: Support = syntax(
 );
 /// 200 corpus pairs: 10183 -> 10134 non-moved changed lines, but 3.5% of pairs worse than the line engine.
 const TLAPLUS: Support = Support::LineOnly;
+/// 200 corpus pairs: 3310 -> 3304 non-moved changed lines, 0.5% of pairs worse than the line engine.
+const TYPST: Support = syntax(
+    &[
+        "text",
+        "string",
+        "raw_text",
+        "line_comment",
+        "block_comment",
+    ],
+    DELIMITERS,
+);
 /// 200 corpus pairs: 2032 -> 1935 non-moved changed lines, 0% of pairs worse than the line engine.
 const ASTRO: Support = syntax(
     &[
@@ -274,6 +285,7 @@ const RULES: &[(Language, Support)] = &[
     (Language::Protobuf, PROTOBUF),
     (Language::Xml, XML),
     (Language::TlaPlus, TLAPLUS),
+    (Language::Typst, TYPST),
 ];
 
 /// How the syntax engine treats one language: the node kinds it collapses
@@ -330,8 +342,9 @@ impl Grammar {
     /// Whether a line's margin can change what the file means, so a reindent
     /// in it is never only formatting. Python and Starlark nest blocks by
     /// indentation, Scala 3 can too, YAML nests mappings by it, Markdown nests
-    /// lists and opens code blocks by it, a Makefile recipe must start with a
-    /// tab, and TLA+ groups a junction list by its column. Margins inside a
+    /// lists and opens code blocks by it, Typst nests lists by it, a Makefile
+    /// recipe must start with a tab, and TLA+ groups a junction list by its
+    /// column. Margins inside a
     /// string or heredoc belong to that literal's token, so a change to one is
     /// already content in every language.
     pub(crate) fn margin_matters(self) -> bool {
@@ -347,7 +360,8 @@ impl Grammar {
             | Language::Yaml
             | Language::Markdown
             | Language::Make
-            | Language::TlaPlus => true,
+            | Language::TlaPlus
+            | Language::Typst => true,
             Language::Rust
             | Language::TypeScript
             | Language::Tsx
@@ -434,6 +448,7 @@ mod tests {
     #[test_case("a.js", Some(Grammar::Language(Language::JavaScript)); "javascript")]
     #[test_case("a.py", Some(Grammar::Language(Language::Python)); "python")]
     #[test_case("a.go", Some(Grammar::Language(Language::Go)); "go")]
+    #[test_case("a.typ", Some(Grammar::Language(Language::Typst)); "typst")]
     #[test_case("Makefile", Some(Grammar::Language(Language::Make)); "exact filename")]
     #[test_case("src/pages/index.astro", Some(Grammar::Astro); "astro")]
     #[test_case("a.ASTRO", None; "astro is case sensitive")]
