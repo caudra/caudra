@@ -1,4 +1,4 @@
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
 use super::common::{ExtractResult, LanguageSpec, split_path};
 use crate::index::{

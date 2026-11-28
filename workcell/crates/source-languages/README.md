@@ -2,7 +2,8 @@
 
 `workcell-source-languages` owns the single `extension -> {grammar, tags query}` table Workcell
 parses with. It has no protocol dependency and no filesystem access: callers hand it a path or an
-extension and receive a language, a tree-sitter grammar, and a compiled tags query.
+extension and receive a language, the syntax guest grammar that parses it, and a compiled tags
+query.
 
 Two consumers share it. `workcell-mcp-files` needs detection and a grammar for the `file_index` tool.
 `workcell-source-code-graph` additionally needs the tags query and the capture-role mapping. One table is
@@ -12,16 +13,19 @@ what stops the two from disagreeing about what a `.tf` file is.
 
 ```rust,no_run
 use workcell_source_languages::{Language, LanguageFamily};
+use workcell_syntax_runtime::SyntaxRuntime;
 
 let language = Language::from_path(std::path::Path::new("src/main.rs")).expect("rust");
 assert_eq!(language.name(), "rust");
 assert_eq!(language.family(), LanguageFamily::Code);
+let runtime = SyntaxRuntime::shared().expect("the syntax runtime starts");
 let _grammar = language.grammar();
-let _query = language.tags_query();
+let _query = language.tags_query(&runtime).expect("the tags query compiles");
 ```
 
-`ALL` lists every language in declaration order. `tags_query` compiles once per language for the
-life of the process and returns a shared reference; every file of that language reuses it.
+`ALL` lists every language in declaration order. `grammar` names the `workcell-syntax-runtime`
+grammar that parses the language in the syntax guest. `tags_query` compiles once per language for
+the life of the process and returns the shared query; every file of that language reuses it.
 
 ## Extraction Model
 
@@ -71,7 +75,8 @@ than losing to whichever pattern matched second.
 ## Adding a Language
 
 1. Add the variant, and rows in `ALL`, `from_extension` or the exact filenames in `from_path`,
-   `name`, `grammar`, and `family`.
+   `name`, `grammar`, and `family`. `grammar` names a `workcell_syntax_runtime::Grammar`, so a
+   grammar the syntax guest does not ship has to be added there first.
 2. Add `queries/<language>/tags.scm` and a row in `src/queries.rs`. A grammar generated as an
    extension of another shares that grammar's query instead, as CUDA shares C++'s, or appends its
    own layer to it, as Objective-C does to C's. Never repeat a parent's reference pattern in the
@@ -93,8 +98,9 @@ cargo run -p workcell-source-languages --example dump -- path/to/file.rs --captu
 cargo test -p workcell-source-languages
 ```
 
-`every_query_compiles_against_its_grammar` is the grammar-bump canary: a crates.io update that
-renames or removes a node kind fails there with the language named. `Query::new` succeeding proves
+`every_query_compiles_against_its_grammar` is the grammar-bump canary: a grammar update in the syntax
+guest that renames or removes a node kind fails there with the language named. A query compiling
+proves
 only that the node kinds exist, so the fixture-driven tests in `tests/extraction.rs` carry the rest
 of the weight — a query that compiles and captures nothing would otherwise render a confident,
 empty map.

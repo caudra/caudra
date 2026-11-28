@@ -19,7 +19,7 @@ pub struct IndexLimits {
     pub max_output_line_bytes: usize,
     pub max_directory_entries: usize,
     pub max_directory_scan_entries: usize,
-    /// Maximum nodes accepted by post-parse tree inspection before extraction.
+    /// Maximum nodes the syntax guest returns; it refuses a larger tree before extraction.
     pub max_nodes: usize,
     /// Maximum depth accepted by post-parse tree inspection before extraction.
     pub max_depth: usize,

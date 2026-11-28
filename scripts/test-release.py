@@ -57,7 +57,13 @@ GENERATED_ERROR = "generated section"
 PAGE_HEADING_ERROR = "### headings"
 JS_GUEST_ACTION = WORKFLOWS.parent / "actions/js-guest/action.yml"
 JS_GUEST_USE = "uses: ./.github/actions/js-guest"
+SYNTAX_GUEST_ACTION = WORKFLOWS.parent / "actions/syntax-guest/action.yml"
+SYNTAX_GUEST_USE = "uses: ./.github/actions/syntax-guest"
+GUEST_USES = (JS_GUEST_USE, SYNTAX_GUEST_USE)
 GUEST_FETCH = "cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml"
+SYNTAX_GUEST_FETCH = (
+    "cargo fetch --locked --manifest-path workcell/crates/syntax-guest/Cargo.toml"
+)
 CACHE_ACTION_VERSION = "v6.1.0"
 ALPINE_CACHE_PATHS = (
     "${{ runner.temp }}/alpine-cargo/registry/cache",
@@ -145,6 +151,7 @@ class ReleaseTests(unittest.TestCase):
             "policy.json": b"{}\n",
             "graphs/artifact/Cargo.lock": b"version = 4\n",
             "graphs/guest/Cargo.lock": b"version = 4\n",
+            "graphs/syntax-guest/Cargo.lock": b"version = 4\n",
             "rust-runtime/COPYRIGHT-library.html": b"runtime legal report\n",
         }
         graphs = [
@@ -159,6 +166,7 @@ class ReleaseTests(unittest.TestCase):
             for name, package, version in (
                 ("artifact", "caudra", TAG[1:]),
                 ("guest", "workcell-js-guest", "0.1.0"),
+                ("syntax-guest", "workcell-syntax-guest", "0.1.0"),
             )
         ]
         evidence["manifest.json"] = json.dumps(
@@ -176,7 +184,7 @@ class ReleaseTests(unittest.TestCase):
                 ],
                 "rust_runtime": [
                     {
-                        "graphs": ["artifact", "guest"],
+                        "graphs": ["artifact", "guest", "syntax-guest"],
                         "report": "rust-runtime/COPYRIGHT-library.html",
                         "files": [{"path": "rust-runtime/COPYRIGHT-library.html"}],
                     }
@@ -1033,7 +1041,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     continue
                 with self.subTest(workflow=workflow, job=job):
                     self.assertEqual(body.count(setup), 1)
-                    self.assertLess(body.index(setup), body.index(JS_GUEST_USE))
+                    for use in GUEST_USES:
+                        self.assertLess(body.index(setup), body.index(use))
                     for invocation in re.finditer(r"\bpython3\s", body):
                         self.assertLess(body.index(setup), invocation.start())
 
@@ -1121,7 +1130,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     + guards.strip(),
                 )
                 self.assertLess(body.index(provision), body.index(suite))
-                self.assertLess(body.index(suite), body.index(JS_GUEST_USE))
+                for use in GUEST_USES:
+                    self.assertLess(body.index(suite), body.index(use))
 
     def test_release_requires_reusable_rust_nix_and_python_before_drafting(self):
         header, jobs = self.workflow("release")
@@ -1236,7 +1246,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(command, rust["macos"])
         for job in ("lint", "windows"):
-            self.assertIn(JS_GUEST_USE, rust[job])
+            for use in GUEST_USES:
+                self.assertIn(use, rust[job])
             self.assertIn(
                 "cargo clippy --locked --all --tests -- -D warnings", rust[job]
             )
@@ -1285,6 +1296,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         commands = (
             "RUN cargo fetch --locked \\\n",
             GUEST_FETCH,
+            SYNTAX_GUEST_FETCH,
             "cargo build --locked --release --package workcell-mcp",
             "python3 scripts/build-attribution.py",
         )
@@ -1298,6 +1310,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         commands = (
             "cargo fetch --locked --manifest-path Cargo.toml",
             GUEST_FETCH,
+            SYNTAX_GUEST_FETCH,
             (
                 "cargo build --locked --release -p caudra -p caudra-workcell "
                 "--features caudra-serve/web-ui "
@@ -1322,7 +1335,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     if job == "build-linux"
                     else "- name: Build\n"
                 )
-                self.assertLess(jobs[job].index(JS_GUEST_USE), jobs[job].index(build))
+                for use in GUEST_USES:
+                    self.assertLess(jobs[job].index(use), jobs[job].index(build))
 
     def test_built_binary_version_must_match_release_tag(self):
         _, jobs = self.workflow("release")
@@ -1332,20 +1346,46 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("-e GITHUB_REF_NAME", jobs["build-linux"])
 
     def test_guest_cache_is_shared_and_restored_before_any_cargo_build(self):
-        action = JS_GUEST_ACTION.read_text()
-        restore, build_and_save = action.split("    - shell: bash\n      run: |\n", 1)
-        self.assertIn(f"uses: actions/cache/restore@{CACHE_ACTION_VERSION}", restore)
-        self.assertNotIn("restore-keys:", restore)
-        self.assertIn("python3 scripts/build-js-guest.py", build_and_save)
-        for identity in (
-            "rust-toolchain.toml",
-            "scripts/build-js-guest.py",
-            "workcell/crates/js-guest/**",
-            ".github/actions/js-guest/action.yml",
+        shared = ("rust-toolchain.toml", "scripts/wasm_guest_build.py")
+        for action_path, script, sources in (
+            (
+                JS_GUEST_ACTION,
+                "scripts/build-js-guest.py",
+                ("workcell/crates/js-guest/**",),
+            ),
+            (
+                SYNTAX_GUEST_ACTION,
+                "scripts/build-syntax-guest.py",
+                (
+                    "workcell/crates/syntax-guest/**",
+                    "workcell/crates/syntax-runtime/src/abi.rs",
+                ),
+            ),
         ):
-            self.assertIn(identity, restore)
-        for isolated_key in ("github.ref", "github.sha", "github.job", "runner.temp"):
-            self.assertNotIn(isolated_key, action)
+            with self.subTest(action=action_path.parent.name):
+                action = action_path.read_text()
+                restore, build_and_save = action.split(
+                    "    - shell: bash\n      run: |\n", 1
+                )
+                self.assertIn(
+                    f"uses: actions/cache/restore@{CACHE_ACTION_VERSION}", restore
+                )
+                self.assertNotIn("restore-keys:", restore)
+                self.assertIn(f"python3 {script}", build_and_save)
+                for identity in (
+                    *shared,
+                    script,
+                    *sources,
+                    action_path.relative_to(WORKFLOWS.parent.parent).as_posix(),
+                ):
+                    self.assertIn(identity, restore)
+                for isolated_key in (
+                    "github.ref",
+                    "github.sha",
+                    "github.job",
+                    "runner.temp",
+                ):
+                    self.assertNotIn(isolated_key, action)
         _, rust = self.workflow("rust")
         _, release = self.workflow("release")
         for job, body in (
@@ -1353,16 +1393,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
             *((job, rust[job]) for job in ("macos", "windows")),
             ("build-other", release["build-other"]),
         ):
-            with self.subTest(job=job):
-                self.assertEqual(body.count(JS_GUEST_USE), 1)
-                self.assertLess(
-                    body.index("uses: Swatinem/rust-cache@v2"), body.index(JS_GUEST_USE)
-                )
-                compile = re.search(r"(cargo|make) (build|check|clippy|test|-C)", body)
-                if compile is None:
-                    self.fail(f"{job} compiles nothing")
-                self.assertLess(body.index(JS_GUEST_USE), compile.start())
+            for use in GUEST_USES:
+                with self.subTest(job=job, use=use):
+                    self.assertEqual(body.count(use), 1)
+                    self.assertLess(
+                        body.index("uses: Swatinem/rust-cache@v2"), body.index(use)
+                    )
+                    compile = re.search(
+                        r"(cargo|make) (build|check|clippy|test|-C)", body
+                    )
+                    if compile is None:
+                        self.fail(f"{job} compiles nothing")
+                    self.assertLess(body.index(use), compile.start())
         self.assertIn('".github/actions/js-guest/**"', rust["changes"])
+        self.assertIn('".github/actions/syntax-guest/**"', rust["changes"])
         self.assertIn('".cargo/config.toml"', rust["changes"])
 
     def test_native_release_dependency_cache_is_stable_and_survives_failure(self):
@@ -1384,7 +1428,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         for job in ("build-linux", "build-other"):
             self.assertNotIn("permissions:", release[job])
-        for path in (JS_GUEST_ACTION, WORKFLOWS / "release.yml"):
+        for path in (JS_GUEST_ACTION, SYNTAX_GUEST_ACTION, WORKFLOWS / "release.yml"):
             with self.subTest(path=path):
                 text = path.read_text()
                 self.assertEqual(
@@ -1494,14 +1538,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('"$ALPINE_IMAGE" sh -c', body)
         self.assertIn("ALPINE_IMAGE: ${{ steps.alpine.outputs.image }}", body)
         self.assertIn("RUST_TOOLCHAIN: ${{ steps.alpine.outputs.toolchain }}", body)
-        self.assertLess(
-            body.index(JS_GUEST_USE), body.index("Build in Alpine container")
-        )
+        for use in GUEST_USES:
+            self.assertLess(body.index(use), body.index("Build in Alpine container"))
         for variable, file in (
-            ("WORKCELL_JS_GUEST_WASM", "js-guest.wasm"),
-            ("WORKCELL_TYPESCRIPT_JS_GZ", "typescript.js.gz"),
+            ("WORKCELL_JS_GUEST_WASM", "js-guest/js-guest.wasm"),
+            ("WORKCELL_SYNTAX_GUEST_WASM", "syntax-guest/syntax-guest.wasm"),
+            ("WORKCELL_TYPESCRIPT_JS_GZ", "js-guest/typescript.js.gz"),
         ):
-            self.assertIn(f"-e {variable}=/workspace/target/js-guest/{file}", body)
+            self.assertIn(f"-e {variable}=/workspace/target/{file}", body)
 
     def test_alpine_cache_contains_only_downloads_with_compatible_identity(self):
         _, release = self.workflow("release")

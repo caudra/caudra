@@ -1,14 +1,20 @@
-use std::mem::{replace, take};
+use std::{
+    mem::{replace, take},
+    ops::Range,
+    time::Instant,
+};
 
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
+use super::reading::{assigned_name, descriptor, read};
 use super::{
     BASH_ANALYSIS_VERSION, BASH_GRAMMAR_VERSION, BashAssignment, BashCommand, BashCommandPart,
     BashCoverage, BashCoverageKind, BashDiagnostic, BashDiagnosticKind, BashFragmentValue,
-    BashNode, BashNodeId, BashNodeKind, BashOperator, BashOperatorKind, BashPayload,
-    BashPayloadKind, BashProgram, BashQuoting, BashRedirect, BashRedirectKind, BashRegionCommand,
-    BashRegionInventory, BashSpan, BashWord, BashWordFragment, MAX_BASH_REGION_ARGV_BYTES,
-    MAX_BASH_REGION_ARGV_WORDS, MAX_BASH_REGION_COMMANDS, parse_tree_range,
+    BashNode, BashNodeId, BashNodeKind, BashOperator, BashOperatorKind, BashParseError,
+    BashPayload, BashPayloadKind, BashProgram, BashQuoting, BashRedirect, BashRedirectKind,
+    BashRegionCommand, BashRegionInventory, BashSpan, BashWord, BashWordFragment,
+    MAX_BASH_REGION_ARGV_BYTES, MAX_BASH_REGION_ARGV_WORDS, MAX_BASH_REGION_COMMANDS,
+    parse_tree_range,
 };
 
 const HEREDOC_OPERATORS: [&str; 2] = ["<<", "<<-"];
@@ -17,12 +23,22 @@ const HERESTRING_OPERATOR: &str = "<<<";
 const DELIMITER_QUOTES: [char; 3] = ['\'', '"', '\\'];
 const BODY_EXPANSIONS: [char; 3] = ['$', '`', '\\'];
 const BACKTICK: char = '`';
+const NEWLINE: &str = "\n";
 /// Builtins the grammar parses as statements of their own rather than as commands. The keyword is
 /// their command name, and every operand an argument, an assignment included, because the builtin
 /// rather than the shell reads it.
 const BUILTIN_STATEMENTS: [&str; 2] = ["declaration_command", "unset_command"];
 
-pub(super) fn lower(source: &str, root: Node<'_>) -> BashProgram {
+/// Lowers the tree of `source`, refusing one that leaves source unaccounted for, a nested parse
+/// that fails or outlasts `deadline`, and a tree whose comments, words, operators, heredocs or
+/// command names are not where Bash reads them, or a source whose reading this crate does not
+/// follow.
+pub(super) fn lower(
+    source: &str,
+    root: Node<'_>,
+    deadline: Instant,
+) -> Result<BashProgram, BashParseError> {
+    let reading = read(source).ok_or(BashParseError::UnaccountedSource)?;
     let mut program = BashProgram {
         analysis_version: BASH_ANALYSIS_VERSION,
         grammar_version: BASH_GRAMMAR_VERSION,
@@ -35,26 +51,22 @@ pub(super) fn lower(source: &str, root: Node<'_>) -> BashProgram {
             commands: Vec::new(),
             complete: true,
         },
+        reading,
+        failure: None,
+        deadline: Some(deadline),
     };
     program.root = program.lower_node(root);
     program.finish_coverage();
-    program
+    program.deadline = None;
+    match program.failure {
+        Some(failure) => Err(failure),
+        None => Ok(program),
+    }
 }
 
 fn children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.children(&mut cursor).collect()
-}
-
-fn trivia(source: &str) -> bool {
-    let mut bytes = source.as_bytes();
-    while !bytes.is_empty() {
-        bytes = match bytes {
-            [b' ' | b'\t' | b'\n', rest @ ..] | [b'\\', b'\n', rest @ ..] => rest,
-            _ => return false,
-        };
-    }
-    true
 }
 
 fn command_statement(kind: &str) -> bool {
@@ -83,16 +95,6 @@ fn part_span<'a>(command: &'a BashCommand, part: &BashCommandPart) -> &'a BashSp
         BashCommandPart::Redirect(index) => &command.redirects[*index].span,
         BashCommandPart::Payload(index) => &command.payloads[*index].span,
     }
-}
-
-fn finished(node: Node<'_>, mut command: BashCommand) -> Result<BashCommand, BashDiagnosticKind> {
-    if command.words.is_empty() {
-        return Err(unsupported(node));
-    }
-    let mut parts = take(&mut command.parts);
-    parts.sort_by_key(|part| part_span(&command, part).start);
-    command.parts = parts;
-    Ok(command)
 }
 
 /// The line a command occupies. A heredoc body follows it, outside this span.
@@ -171,15 +173,66 @@ impl BashProgram {
         }
     }
 
-    fn gaps_are_trivia(&self, node: Node<'_>) -> bool {
+    /// Whether `source[start..end]` holds only blanks, newlines when `lines`, and line
+    /// continuations Bash reads as such.
+    fn trivia(&self, start: usize, end: usize, lines: bool) -> bool {
+        self.reading
+            .trivia(self.source.as_bytes(), start, end, lines)
+    }
+
+    /// Whether only trivia lies around `node`'s children, newlines only when `lines`.
+    fn gaps_are_trivia(&self, node: Node<'_>, lines: bool) -> bool {
         let mut offset = node.start_byte();
         for child in children(node) {
-            if child.start_byte() < offset || !trivia(&self.source[offset..child.start_byte()]) {
+            if child.start_byte() < offset || !self.trivia(offset, child.start_byte(), lines) {
                 return false;
             }
             offset = child.end_byte();
         }
-        trivia(&self.source[offset..node.end_byte()])
+        self.trivia(offset, node.end_byte(), lines)
+    }
+
+    /// A command, a redirection or an assignment, whose children only blanks and line
+    /// continuations may separate.
+    fn one_line(&mut self, node: Node<'_>) -> Result<(), BashDiagnosticKind> {
+        if self.gaps_are_trivia(node, false) {
+            Ok(())
+        } else {
+            Err(self.untrusted())
+        }
+    }
+
+    /// Records that the tree does not describe what Bash reads, which fails the whole lowering.
+    fn untrusted(&mut self) -> BashDiagnosticKind {
+        self.failure
+            .get_or_insert(BashParseError::UnaccountedSource);
+        BashDiagnosticKind::SourceGap
+    }
+
+    fn read_word(&mut self, node: Node<'_>) -> Result<(), BashDiagnosticKind> {
+        if self.reading.is_word(node.start_byte(), node.end_byte()) {
+            Ok(())
+        } else {
+            Err(self.untrusted())
+        }
+    }
+
+    /// Finishes a command whose first word must be where Bash reads a command's name.
+    fn finished(
+        &mut self,
+        node: Node<'_>,
+        mut command: BashCommand,
+    ) -> Result<BashCommand, BashDiagnosticKind> {
+        let Some(name) = command.words.iter().map(|word| word.span.start).min() else {
+            return Err(unsupported(node));
+        };
+        if !self.reading.names_command(name) {
+            return Err(self.untrusted());
+        }
+        let mut parts = take(&mut command.parts);
+        parts.sort_by_key(|part| part_span(&command, part).start);
+        command.parts = parts;
+        Ok(command)
     }
 
     fn lower_node(&mut self, node: Node<'_>) -> BashNodeId {
@@ -238,7 +291,7 @@ impl BashProgram {
                 let mut command = new_command();
                 self.command_parts(node, id, &mut command)?;
                 Ok(BashNodeKind::Command {
-                    command: finished(node, command)?,
+                    command: self.finished(node, command)?,
                 })
             }
             "list" | "pipeline" => self.chain(node, id),
@@ -274,9 +327,7 @@ impl BashProgram {
                 assignments: vec![self.assignment(node, id)?],
             }),
             "variable_assignments" => {
-                if !self.gaps_are_trivia(node) {
-                    return Err(BashDiagnosticKind::SourceGap);
-                }
+                self.one_line(node)?;
                 let assignments = children(node)
                     .into_iter()
                     .map(|child| self.assignment(child, id))
@@ -293,7 +344,7 @@ impl BashProgram {
         id: BashNodeId,
         delimited: bool,
     ) -> Result<BashNodeKind, BashDiagnosticKind> {
-        if !self.gaps_are_trivia(node) {
+        if !self.gaps_are_trivia(node, true) {
             return Err(BashDiagnosticKind::SourceGap);
         }
         let mut items: Vec<BashNodeId> = Vec::new();
@@ -435,7 +486,7 @@ impl BashProgram {
         operators: &mut Vec<BashOperator>,
     ) -> Result<(), BashDiagnosticKind> {
         if matches!(node.kind(), "list" | "pipeline") {
-            if !self.gaps_are_trivia(node) {
+            if !self.gaps_are_trivia(node, true) {
                 return Err(BashDiagnosticKind::SourceGap);
             }
             return self.link_parts(children(node), owner, elements, operators);
@@ -475,7 +526,7 @@ impl BashProgram {
         if !matches!(body.kind(), "list" | "pipeline") {
             return Ok(body.start_byte());
         }
-        if !self.gaps_are_trivia(body) {
+        if !self.gaps_are_trivia(body, true) {
             return Err(BashDiagnosticKind::SourceGap);
         }
         let mut parts = children(body);
@@ -529,7 +580,7 @@ impl BashProgram {
         }
         let mut command = new_command();
         self.range_command(start, statement.end_byte(), id, &mut command)?;
-        Ok((finished(statement, command)?, Vec::new()))
+        Ok((self.finished(statement, command)?, Vec::new()))
     }
 
     fn heredoc_command<'tree>(
@@ -542,7 +593,7 @@ impl BashProgram {
         if children(statement).last() != Some(&redirect) {
             return Err(unsupported(statement));
         }
-        if !self.gaps_are_trivia(redirect) {
+        if !self.gaps_are_trivia(redirect, true) {
             return Err(BashDiagnosticKind::SourceGap);
         }
         let direct = children(redirect);
@@ -565,7 +616,15 @@ impl BashProgram {
         if self.text(&operator_span) != Some(operator.kind()) {
             return Err(BashDiagnosticKind::SourceGap);
         }
-        let descriptor = redirect.child_by_field_name("descriptor").map(BashSpan::of);
+        let Some(heredoc) = self
+            .reading
+            .heredoc(operator_span.start)
+            .filter(|heredoc| heredoc.operator.end == operator_span.end)
+            .cloned()
+        else {
+            return Err(self.untrusted());
+        };
+        let descriptor = self.descriptor(redirect, operator_span.start)?;
         let line_start = descriptor
             .as_ref()
             .map_or(operator_span.start, |span| span.start);
@@ -585,7 +644,7 @@ impl BashProgram {
                 }
                 (_, Some("argument")) => {
                     reject_substitutions(child)?;
-                    self.command_word(child, id, &mut command);
+                    self.command_word(child, id, &mut command)?;
                 }
                 ("comment", _) => self.claim(BashSpan::of(child), id, BashCoverageKind::Trivia),
                 ("heredoc_start" | "heredoc_body" | "heredoc_end", _) | (_, Some("descriptor")) => {
@@ -594,10 +653,6 @@ impl BashProgram {
                 _ => return Err(unsupported(child)),
             }
         }
-        reject_substitutions(body)?;
-        if self.hides_commands(redirect) {
-            return Err(unsupported(body));
-        }
         let strip_tabs = operator.kind() == TAB_STRIPPING_OPERATOR;
         let (Some(body_start), Some(body_end)) = (
             self.line_start(body.start_byte(), strip_tabs),
@@ -605,11 +660,18 @@ impl BashProgram {
         ) else {
             return Err(BashDiagnosticKind::SourceGap);
         };
-        if body_end < body_start {
-            return Err(BashDiagnosticKind::SourceGap);
+        if delimiter.byte_range() != heredoc.delimiter
+            || (body_start..body_end) != heredoc.body
+            || !self.terminates(end, &heredoc.terminator)
+        {
+            return Err(self.untrusted());
         }
-        let quoted = self.delimiter_quoted(redirect);
+        reject_substitutions(body)?;
+        let quoted = heredoc.quoted;
         let text = &self.source[body_start..body_end];
+        if !quoted && text.contains(BACKTICK) {
+            return Err(unsupported(body));
+        }
         let literal = (quoted || !text.contains(BODY_EXPANSIONS)).then(|| {
             if strip_tabs {
                 strip_leading_tabs(text)
@@ -639,10 +701,11 @@ impl BashProgram {
             kind: BashPayloadKind::Heredoc { quoted },
             literal,
         });
-        Ok((finished(statement, command)?, tail))
+        Ok((self.finished(statement, command)?, tail))
     }
 
-    /// Lowers the source between `start` and `end` as one command from a parse of its own.
+    /// Lowers the source between `start` and `end` as one command from a parse of its own, which
+    /// shares the deadline of the first and is never made once lowering failed.
     /// tree-sitter-bash leaves a bare `-` written just before a heredoc, as in `python3 - <<EOF`,
     /// out of the statement's tree, and attaches a list's redirects to the whole list.
     fn range_command(
@@ -652,8 +715,13 @@ impl BashProgram {
         id: BashNodeId,
         command: &mut BashCommand,
     ) -> Result<(), BashDiagnosticKind> {
-        let tree = parse_tree_range(&self.source, start, end)
-            .map_err(|_| BashDiagnosticKind::SourceGap)?;
+        let (Some(deadline), None) = (self.deadline, &self.failure) else {
+            return Err(BashDiagnosticKind::SourceGap);
+        };
+        let tree = parse_tree_range(&self.source, start, end, deadline).map_err(|error| {
+            self.failure.get_or_insert(error);
+            BashDiagnosticKind::SourceGap
+        })?;
         let root = tree.root_node();
         if root.has_error() {
             return Err(BashDiagnosticKind::SyntaxError);
@@ -661,9 +729,8 @@ impl BashProgram {
         let [statement] = children(root)[..] else {
             return Err(BashDiagnosticKind::SourceGap);
         };
-        if ![start..statement.start_byte(), statement.end_byte()..end]
-            .into_iter()
-            .all(|range| self.source.get(range).is_some_and(trivia))
+        if !self.trivia(start, statement.start_byte(), false)
+            || !self.trivia(statement.end_byte(), end, false)
         {
             return Err(BashDiagnosticKind::SourceGap);
         }
@@ -671,6 +738,15 @@ impl BashProgram {
             return Err(unsupported(statement));
         }
         self.command_parts(statement, id, command)
+    }
+
+    /// Whether a heredoc's end node is its terminator, with the newline that ends the terminator's
+    /// line or without, as the grammar gives either.
+    fn terminates(&self, end: Node<'_>, terminator: &Range<usize>) -> bool {
+        end.start_byte() == terminator.start
+            && (end.end_byte() == terminator.end
+                || end.end_byte() == terminator.end + NEWLINE.len()
+                    && self.source[terminator.end..].starts_with(NEWLINE))
     }
 
     /// Where the line holding `offset` starts, allowing only the tabs `<<-` strips before it.
@@ -705,19 +781,19 @@ impl BashProgram {
         id: BashNodeId,
         command: &mut BashCommand,
     ) -> Result<(), BashDiagnosticKind> {
-        if !self.gaps_are_trivia(node) {
-            return Err(BashDiagnosticKind::SourceGap);
-        }
-        let descriptor = node.child_by_field_name("descriptor").map(BashSpan::of);
+        self.one_line(node)?;
         let direct = children(node);
         let (Some(operator), Some(body)) = (direct.iter().rev().nth(1), direct.last()) else {
             return Err(unsupported(node));
         };
+        let descriptor = self.descriptor(node, operator.start_byte())?;
         if operator.kind() != HERESTRING_OPERATOR
             || direct.len() != usize::from(descriptor.is_some()) + 2
         {
             return Err(unsupported(node));
         }
+        self.read_operator(*operator)?;
+        self.read_word(*body)?;
         let span = BashSpan::of(node);
         let operator = BashSpan::of(*operator);
         let literal = decode_static_word(&self.source[body.byte_range()]).map(|mut value| {
@@ -851,7 +927,11 @@ impl BashProgram {
             .map(|child| (child.start_byte(), child.end_byte()))
             .chain([(node.end_byte(), node.end_byte())])
         {
-            if let Some(text) = self.source.get(offset..start).filter(|text| !trivia(text)) {
+            if let Some(text) = self
+                .source
+                .get(offset..start)
+                .filter(|_| !self.trivia(offset, start, true))
+            {
                 omitted.push(text);
             }
             offset = offset.max(end);
@@ -909,7 +989,22 @@ impl BashProgram {
             "}" => BashOperatorKind::CloseBrace,
             _ => return None,
         };
+        if self.source.get(node.byte_range()) != Some(node.kind()) {
+            return None;
+        }
         let span = BashSpan::of(node);
+        let read = if matches!(
+            kind,
+            BashOperatorKind::OpenBrace | BashOperatorKind::CloseBrace
+        ) {
+            self.reading.is_word(span.start, span.end) && self.reading.is_brace(span.start)
+        } else {
+            self.reading.is_operator(span.start, span.end)
+        };
+        if !read {
+            self.untrusted();
+            return None;
+        }
         self.claim(
             span.clone(),
             owner,
@@ -924,19 +1019,17 @@ impl BashProgram {
         id: BashNodeId,
         command: &mut BashCommand,
     ) -> Result<(), BashDiagnosticKind> {
-        if !self.gaps_are_trivia(node) {
-            return Err(BashDiagnosticKind::SourceGap);
-        }
+        self.one_line(node)?;
         reject_substitutions(node)?;
         let builtin = BUILTIN_STATEMENTS.contains(&node.kind());
         for (index, child) in children(node).into_iter().enumerate() {
             match child.kind() {
                 "comment" => self.claim(BashSpan::of(child), id, BashCoverageKind::Trivia),
-                _ if builtin => self.command_word(child, id, command),
+                _ if builtin => self.command_word(child, id, command)?,
                 kind if command_statement(kind) && node.kind() == "redirected_statement" => {
                     self.command_parts(child, id, command)?
                 }
-                "command_name" => self.command_word(child, id, command),
+                "command_name" => self.command_word(child, id, command)?,
                 "variable_assignment" => {
                     command
                         .parts
@@ -946,7 +1039,7 @@ impl BashProgram {
                 "file_redirect" => self.redirect(child, id, command)?,
                 "herestring_redirect" => self.herestring(child, id, command)?,
                 _ if node.field_name_for_child(index as u32) == Some("argument") => {
-                    self.command_word(child, id, command)
+                    self.command_word(child, id, command)?
                 }
                 _ => return Err(unsupported(child)),
             }
@@ -954,12 +1047,22 @@ impl BashProgram {
         Ok(())
     }
 
-    fn command_word(&mut self, node: Node<'_>, id: BashNodeId, command: &mut BashCommand) {
+    fn command_word(
+        &mut self,
+        node: Node<'_>,
+        id: BashNodeId,
+        command: &mut BashCommand,
+    ) -> Result<(), BashDiagnosticKind> {
+        self.read_word(node)?;
+        if self.reads_as_descriptor(node) {
+            return Err(self.untrusted());
+        }
         self.claim(BashSpan::of(node), id, BashCoverageKind::Word);
         command
             .parts
             .push(BashCommandPart::Word(command.words.len()));
         command.words.push(self.word(node));
+        Ok(())
     }
 
     fn word(&self, node: Node<'_>) -> BashWord {
@@ -1015,8 +1118,19 @@ impl BashProgram {
         let Some(name) = node.child_by_field_name("name") else {
             return Err(unsupported(node));
         };
-        if name.kind() != "variable_name" || !self.gaps_are_trivia(node) {
+        if name.kind() != "variable_name" {
             return Err(unsupported(node));
+        }
+        self.one_line(node)?;
+        self.read_word(node)?;
+        let assigned = self
+            .source
+            .get(node.byte_range())
+            .and_then(|text| assigned_name(text.as_bytes()));
+        if name.start_byte() != node.start_byte()
+            || assigned.map(<[u8]>::len) != Some(name.byte_range().len())
+        {
+            return Err(self.untrusted());
         }
         let direct = children(node);
         if !direct.iter().any(|child| child.kind() == "=") {
@@ -1055,13 +1169,12 @@ impl BashProgram {
         id: BashNodeId,
         command: &mut BashCommand,
     ) -> Result<(), BashDiagnosticKind> {
-        if !self.gaps_are_trivia(node) {
-            return Err(BashDiagnosticKind::SourceGap);
-        }
+        self.one_line(node)?;
         let direct = children(node);
         let Some(operator) = direct.iter().find(|child| !child.is_named()) else {
             return Err(BashDiagnosticKind::AmbiguousRedirect);
         };
+        self.read_operator(*operator)?;
         let kind = match operator.kind() {
             "<" => BashRedirectKind::Read,
             ">" => BashRedirectKind::Write,
@@ -1075,7 +1188,7 @@ impl BashProgram {
             ">&-" => BashRedirectKind::CloseOutput,
             _ => return Err(BashDiagnosticKind::AmbiguousRedirect),
         };
-        let descriptor = node.child_by_field_name("descriptor").map(BashSpan::of);
+        let descriptor = self.descriptor(node, operator.start_byte())?;
         let mut destinations = Vec::new();
         for (index, child) in direct.iter().enumerate() {
             match node.field_name_for_child(index as u32) {
@@ -1091,6 +1204,9 @@ impl BashProgram {
         );
         if close && !destinations.is_empty() || !close && destinations.is_empty() {
             return Err(BashDiagnosticKind::AmbiguousRedirect);
+        }
+        if let Some(target) = destinations.first() {
+            self.read_word(*target)?;
         }
         let target = destinations.first().map(|target| self.word(*target));
         let span = BashSpan {
@@ -1111,9 +1227,53 @@ impl BashProgram {
             target,
         });
         for argument in destinations.into_iter().skip(1) {
-            self.command_word(argument, id, command);
+            self.command_word(argument, id, command)?;
         }
         Ok(())
+    }
+
+    /// An operator node whose text is its kind and which Bash reads as one operator.
+    fn read_operator(&mut self, node: Node<'_>) -> Result<(), BashDiagnosticKind> {
+        if self.source.get(node.byte_range()) == Some(node.kind())
+            && self.reading.is_operator(node.start_byte(), node.end_byte())
+        {
+            Ok(())
+        } else {
+            Err(self.untrusted())
+        }
+    }
+
+    /// A redirection's descriptor: the one child its field names, a word right before the
+    /// operator that Bash reads as a descriptor.
+    fn descriptor(
+        &mut self,
+        redirect: Node<'_>,
+        operator: usize,
+    ) -> Result<Option<BashSpan>, BashDiagnosticKind> {
+        let fielded: Vec<_> = children(redirect)
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| redirect.field_name_for_child(*index as u32) == Some("descriptor"))
+            .map(|(_, child)| child)
+            .collect();
+        let descriptor = match (&fielded[..], redirect.child_by_field_name("descriptor")) {
+            ([], None) => return Ok(None),
+            ([fielded], Some(descriptor)) if *fielded == descriptor => descriptor,
+            _ => return Err(self.untrusted()),
+        };
+        self.read_word(descriptor)?;
+        if descriptor.end_byte() != operator || !self.reads_as_descriptor(descriptor) {
+            return Err(self.untrusted());
+        }
+        Ok(Some(BashSpan::of(descriptor)))
+    }
+
+    /// Whether Bash reads `node`'s text as the descriptor of the redirection right after it.
+    fn reads_as_descriptor(&self, node: Node<'_>) -> bool {
+        let bytes = self.source.as_bytes();
+        bytes
+            .get(node.byte_range())
+            .is_some_and(|text| descriptor(text, bytes.get(node.end_byte())))
     }
 
     fn claim_unknown_with_payloads(&mut self, node: Node<'_>, id: BashNodeId) {
@@ -1151,6 +1311,10 @@ impl BashProgram {
     }
 
     fn finish_coverage(&mut self) {
+        if !self.comments_are_bash_comments() {
+            self.failure
+                .get_or_insert(BashParseError::UnaccountedSource);
+        }
         self.coverage.sort_by_key(|coverage| coverage.span.start);
         let claimed = take(&mut self.coverage);
         let mut offset = 0;
@@ -1176,22 +1340,31 @@ impl BashProgram {
         }
     }
 
+    /// Source no node claimed is whitespace and line continuations, or the tree does not
+    /// account for it.
     fn cover_gap(&mut self, start: usize, end: usize) {
         if start == end {
             return;
         }
-        let span = BashSpan { start, end };
-        if trivia(&self.source[start..end]) {
-            self.claim(span, self.root, BashCoverageKind::Trivia);
+        if self.trivia(start, end, true) {
+            self.claim(BashSpan { start, end }, self.root, BashCoverageKind::Trivia);
         } else {
-            let reason = BashDiagnosticKind::SourceGap;
-            self.diagnostics.push(BashDiagnostic {
-                span: span.clone(),
-                kind: reason.clone(),
-            });
-            let owner = self.add_node(span.clone(), BashNodeKind::Unknown { reason });
-            self.claim(span, owner, BashCoverageKind::Unknown);
+            self.failure
+                .get_or_insert(BashParseError::UnaccountedSource);
         }
+    }
+
+    /// Whether every comment the tree claimed starts where Bash starts one and stays on its line.
+    fn comments_are_bash_comments(&self) -> bool {
+        let read = self.reading.comments();
+        self.coverage
+            .iter()
+            .filter(|covered| covered.role == BashCoverageKind::Trivia)
+            .map(|covered| &covered.span)
+            .all(|span| {
+                read.binary_search_by_key(&span.start, |comment| comment.start)
+                    .is_ok_and(|index| span.end <= read[index].end)
+            })
     }
 }
 
@@ -1416,35 +1589,18 @@ pub(super) fn retained_node_bytes(node: &BashNode) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use crate::bash::{BashCoverageKind, BashDiagnosticKind, parse_bash};
+    use crate::bash::{BashParseError, parse_bash};
 
     #[test]
-    fn an_unclaimed_argument_becomes_unknown_instead_of_trivia() {
+    fn an_unclaimed_argument_fails_lowering_instead_of_becoming_trivia() {
         let mut program = parse_bash("cat retained omitted").unwrap();
         let removed = program
             .coverage
             .iter()
             .position(|covered| program.text(&covered.span) == Some("omitted"))
             .unwrap();
-        let span = program.coverage.remove(removed).span;
+        program.coverage.remove(removed);
         program.finish_coverage();
-        assert!(!program.is_complete());
-        assert!(
-            program
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.kind == BashDiagnosticKind::SourceGap)
-        );
-        assert!(
-            program
-                .coverage()
-                .iter()
-                .any(|covered| covered.span == span && covered.role == BashCoverageKind::Unknown)
-        );
-        assert!(
-            program
-                .commands()
-                .all(|(_, command)| command.static_argv().is_none())
-        );
+        assert_eq!(program.failure, Some(BashParseError::UnaccountedSource));
     }
 }

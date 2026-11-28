@@ -1,8 +1,8 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use tree_sitter::Language as ParserLanguage;
 use workcell_source_languages::Language;
+use workcell_syntax_runtime::Grammar as GuestGrammar;
 
 const ASTRO_EXTENSION: &str = "astro";
 const DELIMITERS: &[&str] = &["(", ")", "[", "]", "{", "}", ",", ";", ":", "."];
@@ -319,9 +319,10 @@ impl Grammar {
         }
     }
 
-    pub(super) fn parser(self) -> ParserLanguage {
+    /// The syntax guest's grammar that parses this one's files.
+    pub(super) const fn guest(self) -> GuestGrammar {
         match self {
-            Self::Astro => tree_sitter_astro_next::LANGUAGE.into(),
+            Self::Astro => GuestGrammar::Astro,
             Self::Language(language) => language.grammar(),
         }
     }
@@ -417,6 +418,7 @@ mod tests {
 
     use test_case::test_case;
     use workcell_source_languages::{ALL, Language};
+    use workcell_syntax_runtime::SyntaxRuntime;
 
     use super::{ASTRO, Grammar, RULES, Support};
 
@@ -451,6 +453,7 @@ mod tests {
 
     #[test]
     fn atom_kinds_exist() {
+        let runtime = SyntaxRuntime::shared().expect("the syntax runtime starts");
         let mut missing = Vec::new();
         let grammars = RULES
             .iter()
@@ -460,7 +463,9 @@ mod tests {
             let Support::Syntax(rules) = support else {
                 continue;
             };
-            let parser = grammar.parser();
+            let parser = runtime
+                .language(grammar.guest())
+                .expect("the guest knows every grammar");
             for kind in rules.atoms {
                 let named = parser.id_for_node_kind(kind, true);
                 let anonymous = parser.id_for_node_kind(kind, false);

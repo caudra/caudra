@@ -1,15 +1,18 @@
 use std::{
     error::Error,
     fmt,
-    ops::ControlFlow,
     time::{Duration, Instant},
 };
 
 use serde::Serialize;
-use tree_sitter::{Node, ParseOptions, ParseState, Parser, Point, Range, Tree};
+use workcell_syntax_runtime::{
+    Grammar, Limits, Node, ParseOptions, Point, Range, SyntaxError, SyntaxRuntime, SyntaxTree,
+    abi::Status,
+};
 
 mod contexts;
 mod lower;
+mod reading;
 mod variables;
 
 pub use contexts::{
@@ -31,6 +34,11 @@ pub const MAX_BASH_PARSE_MILLIS: u64 = 250;
 pub const MAX_BASH_REGION_COMMANDS: usize = 256;
 pub const MAX_BASH_REGION_ARGV_WORDS: usize = 128;
 pub const MAX_BASH_REGION_ARGV_BYTES: usize = 8 * 1024;
+/// The fields lowering and the permission analysis look up by name, the only ones the syntax
+/// guest checks against native tree-sitter.
+const LOOKED_UP_FIELDS: &[&str] = &["body", "descriptor", "name", "value"];
+/// No Bash command can hold it, as the arguments of a process are C strings.
+const NUL: char = '\0';
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BashLimits {
@@ -60,6 +68,12 @@ pub enum BashParseError {
     DepthLimit,
     ParserUnavailable,
     ParseDeadline,
+    /// The sandboxed parser trapped, refused the source or returned output that failed validation.
+    ParserFailed,
+    /// The parser's tree leaves source unaccounted for, or calls source Bash reads as code a
+    /// comment, so it does not describe the command that would run.
+    UnaccountedSource,
+    NulByte,
 }
 
 impl fmt::Display for BashParseError {
@@ -71,11 +85,32 @@ impl fmt::Display for BashParseError {
             Self::DepthLimit => "Bash syntax exceeds the analysis depth limit",
             Self::ParserUnavailable => "Bash grammar is unavailable",
             Self::ParseDeadline => "Bash parsing exceeded its deadline",
+            Self::ParserFailed => "Bash parser failed on this source",
+            Self::UnaccountedSource => "Bash parser output does not account for the whole source",
+            Self::NulByte => "Bash source contains a NUL byte, which no Bash command can hold",
         })
     }
 }
 
 impl Error for BashParseError {}
+
+impl From<SyntaxError> for BashParseError {
+    fn from(error: SyntaxError) -> Self {
+        match error {
+            SyntaxError::Unavailable(_) => Self::ParserUnavailable,
+            SyntaxError::Deadline => Self::ParseDeadline,
+            SyntaxError::Refused(Status::TooManyNodes) => Self::NodeLimit,
+            SyntaxError::Refused(Status::SourceTooLarge) => Self::SourceLimit,
+            SyntaxError::Cancelled
+            | SyntaxError::Trapped { .. }
+            | SyntaxError::Remembered { .. }
+            | SyntaxError::InvalidOutput(_)
+            | SyntaxError::Refused(_)
+            | SyntaxError::Query(_)
+            | SyntaxError::Reparsed => Self::ParserFailed,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BashSpan {
@@ -351,6 +386,15 @@ pub struct BashProgram {
     coverage: Vec<BashCoverage>,
     diagnostics: Vec<BashDiagnostic>,
     regions: BashRegionInventory,
+    /// How Bash itself reads `source`, which lowering checked the tree against.
+    #[serde(skip)]
+    reading: Reading,
+    /// Why lowering could not trust the parser's tree, which [`lower_tree`] answers instead.
+    #[serde(skip)]
+    failure: Option<BashParseError>,
+    /// The deadline every parse lowering makes shares with the first, only while lowering.
+    #[serde(skip)]
+    deadline: Option<Instant>,
 }
 
 impl BashProgram {
@@ -383,6 +427,9 @@ impl BashProgram {
     }
     pub fn text(&self, span: &BashSpan) -> Option<&str> {
         self.source.get(span.start..span.end)
+    }
+    pub(crate) const fn reading(&self) -> &Reading {
+        &self.reading
     }
 
     /// Decodes each word opening with a tilde that names the home directory,
@@ -461,6 +508,7 @@ impl BashProgram {
                     .fold(0, usize::saturating_add),
             )
             .saturating_add(lower::retained_inventory_bytes(&self.regions))
+            .saturating_add(self.reading.retained_bytes())
     }
 }
 
@@ -472,59 +520,16 @@ pub fn parse_bash_with_limits(
     source: &str,
     limits: &BashLimits,
 ) -> Result<BashProgram, BashParseError> {
-    let tree = parse_tree(source, limits)?;
-    Ok(lower_tree(source, &tree))
+    let (tree, deadline) = parse_tree(source, limits)?;
+    lower_tree(source, &tree, deadline)
 }
 
-pub(crate) fn parse_tree(source: &str, limits: &BashLimits) -> Result<Tree, BashParseError> {
-    let started = Instant::now();
-    parse_tree_with_clock(source, limits, || started.elapsed())
-}
-
-/// Parses only `source[start..end]`, with node offsets that still index `source`.
-pub(crate) fn parse_tree_range(
-    source: &str,
-    start: usize,
-    end: usize,
-) -> Result<Tree, BashParseError> {
-    let started = Instant::now();
-    let range = Range {
-        start_byte: start,
-        end_byte: end,
-        start_point: point_at(source, start),
-        end_point: point_at(source, end),
-    };
-    parse_tree_within(source, Some(range), &BashLimits::default(), || {
-        started.elapsed()
-    })
-}
-
-fn point_at(source: &str, offset: usize) -> Point {
-    let before = &source.as_bytes()[..offset];
-    let line_start = before
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |newline| newline + 1);
-    Point::new(
-        before.iter().filter(|byte| **byte == b'\n').count(),
-        offset - line_start,
-    )
-}
-
-fn parse_tree_with_clock(
+/// The tree of `source`, and the deadline its parse ran under, which every parse lowering it makes
+/// shares. The deadline starts once the runtime has loaded, so loading never eats into it.
+pub(crate) fn parse_tree(
     source: &str,
     limits: &BashLimits,
-    elapsed: impl FnMut() -> Duration,
-) -> Result<Tree, BashParseError> {
-    parse_tree_within(source, None, limits, elapsed)
-}
-
-fn parse_tree_within(
-    source: &str,
-    range: Option<Range>,
-    limits: &BashLimits,
-    mut elapsed: impl FnMut() -> Duration,
-) -> Result<Tree, BashParseError> {
+) -> Result<(SyntaxTree, Instant), BashParseError> {
     if limits.max_source_bytes == 0
         || limits.max_source_bytes > MAX_BASH_SOURCE_BYTES
         || limits.max_cst_nodes == 0
@@ -539,38 +544,75 @@ fn parse_tree_within(
     if source.len() > limits.max_source_bytes {
         return Err(BashParseError::SourceLimit);
     }
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .map_err(|_| BashParseError::ParserUnavailable)?;
-    if let Some(range) = range {
-        parser
-            .set_included_ranges(&[range])
-            .map_err(|_| BashParseError::ParserUnavailable)?;
+    if source.contains(NUL) {
+        return Err(BashParseError::NulByte);
     }
-    let mut progress = |_: &ParseState| {
-        if elapsed() >= Duration::from_millis(limits.parse_millis) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+    let runtime = SyntaxRuntime::shared()?;
+    let deadline = Instant::now() + Duration::from_millis(limits.parse_millis);
+    Ok((
+        parse_tree_until(&runtime, source, None, limits, deadline)?,
+        deadline,
+    ))
+}
+
+/// Parses only `source[start..end]`, with node offsets that still index `source`.
+pub(crate) fn parse_tree_range(
+    source: &str,
+    start: usize,
+    end: usize,
+    deadline: Instant,
+) -> Result<SyntaxTree, BashParseError> {
+    let range = Range {
+        start_byte: start,
+        end_byte: end,
+        start_point: point_at(source, start),
+        end_point: point_at(source, end),
     };
-    let mut read = |offset: usize, _| &source.as_bytes()[offset..];
-    let tree = parser
-        .parse_with_options(
-            &mut read,
-            None,
-            Some(ParseOptions::new().progress_callback(&mut progress)),
-        )
-        .ok_or(BashParseError::ParseDeadline)?;
+    let runtime = SyntaxRuntime::shared()?;
+    parse_tree_until(
+        &runtime,
+        source,
+        Some(range),
+        &BashLimits::default(),
+        deadline,
+    )
+}
+
+fn point_at(source: &str, offset: usize) -> Point {
+    let before = &source.as_bytes()[..offset];
+    let line_start = before
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    Point::new(
+        before.iter().filter(|byte| **byte == b'\n').count(),
+        offset - line_start,
+    )
+}
+
+/// Parses in the syntax guest, which stops at `deadline` and past `limits.max_cst_nodes`. Every
+/// guest failure is an error, so a parser that misbehaves can never yield a program.
+fn parse_tree_until(
+    runtime: &SyntaxRuntime,
+    source: &str,
+    range: Option<Range>,
+    limits: &BashLimits,
+    deadline: Instant,
+) -> Result<SyntaxTree, BashParseError> {
+    let options = ParseOptions {
+        included_ranges: range.into_iter().collect(),
+        deadline: Some(deadline),
+        limits: Limits {
+            max_nodes: u32::try_from(limits.max_cst_nodes).unwrap_or(u32::MAX),
+            ..Limits::MAX
+        },
+        fields: Some(LOOKED_UP_FIELDS),
+        ..ParseOptions::default()
+    };
+    let tree = runtime.parse(Grammar::Bash, source.as_bytes(), &options)?;
     let mut cursor = tree.walk();
     let mut depth = 0;
-    let mut visited = 0;
     loop {
-        visited += 1;
-        if visited > limits.max_cst_nodes {
-            return Err(BashParseError::NodeLimit);
-        }
         if depth > limits.max_depth {
             return Err(BashParseError::DepthLimit);
         }
@@ -583,7 +625,6 @@ fn parse_tree_within(
                 break;
             }
             if !cursor.goto_parent() {
-                drop(cursor);
                 return Ok(tree);
             }
             depth -= 1;
@@ -591,24 +632,34 @@ fn parse_tree_within(
     }
 }
 
-pub(crate) fn lower_tree(source: &str, tree: &Tree) -> BashProgram {
-    lower::lower(source, tree.root_node())
+pub(crate) fn lower_tree(
+    source: &str,
+    tree: &SyntaxTree,
+    deadline: Instant,
+) -> Result<BashProgram, BashParseError> {
+    lower::lower(source, tree.root_node(), deadline)
 }
 
 pub(crate) use lower::decode_static_word;
+pub(crate) use reading::{Reading, assigned_name};
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, time::Duration};
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
 
     use serde_json::json;
+    use workcell_syntax_runtime::SyntaxRuntime;
 
     use super::{
         BASH_ANALYSIS_VERSION, BASH_GRAMMAR_VERSION, BashCommand, BashCoverageKind,
         BashDiagnosticKind, BashLimits, BashNodeId, BashNodeKind, BashOperatorKind, BashParseError,
         BashPayloadKind, BashProgram, BashQuoting, BashRedirectKind, MAX_BASH_REGION_ARGV_BYTES,
         MAX_BASH_REGION_ARGV_WORDS, MAX_BASH_REGION_COMMANDS, MAX_BASH_SOURCE_BYTES,
-        decode_static_word, parse_bash, parse_bash_with_limits, parse_tree_with_clock,
+        decode_static_word, lower_tree, parse_bash, parse_bash_with_limits, parse_tree,
+        parse_tree_until,
     };
     use crate::{ShellInput, ShellPermissionPolicy, ShellToolGroup, ShellWord};
     use test_case::test_case;
@@ -664,11 +715,9 @@ mod tests {
         "cat <(pwd)",
         "[ -f note ] && cat note",
         "[[ -f note ]] && cat note",
-        "echo 'unterminated",
         "a &&",
         "cat >",
         "echo a\r\necho b",
-        "echo a\0b",
         "export A=1 B 'C=2' # note",
         "unset -v A 2>/dev/null; declare -a arr=(1 2)",
         "for x in a; do unset X; done",
@@ -676,25 +725,15 @@ mod tests {
     ];
 
     #[test]
-    fn the_real_parser_progress_callback_obeys_an_injected_deadline_without_sleeping() {
+    fn the_sandboxed_parser_obeys_a_deadline_that_already_passed_without_sleeping() {
         let source = "cat note;\n".repeat(DEADLINE_FIXTURE_REPETITIONS);
         let limits = BashLimits::default();
-        let deadline = Duration::from_millis(limits.parse_millis);
-        let mut calls = 0;
-        let result = parse_tree_with_clock(&source, &limits, || {
-            calls += 1;
-            deadline
-        });
-        assert!(calls > 0);
+        let runtime = SyntaxRuntime::shared().expect("the syntax runtime starts");
+        let result = parse_tree_until(&runtime, &source, None, &limits, Instant::now());
         assert_eq!(result.err(), Some(BashParseError::ParseDeadline));
 
-        let mut calls = 0;
-        let result = parse_tree_with_clock(&source, &limits, || {
-            calls += 1;
-            Duration::ZERO
-        });
-        assert!(calls > 0);
-        assert!(result.is_ok());
+        let later = Instant::now() + Duration::from_millis(limits.parse_millis);
+        assert!(parse_tree_until(&runtime, &source, None, &limits, later).is_ok());
     }
 
     fn assert_coverage(program: &BashProgram) {
@@ -814,7 +853,6 @@ mod tests {
             "cat a\"$NAME\"b",
             "cat {a,b}",
             "cat $'escaped'",
-            "cat $\"translated\"",
         ] {
             let program = parse_bash(source).unwrap();
             assert!(
@@ -826,6 +864,17 @@ mod tests {
                 "{source:?}"
             );
         }
+    }
+
+    /// tree-sitter-bash splits these words where Bash reads one, so its tree does not describe
+    /// the command that would run.
+    #[test_case("cat $\"translated\""; "translated_string")]
+    #[test_case("r\\\nm -rf ~"; "continuation_inside_a_word")]
+    fn words_the_parser_splits_are_refused(source: &str) {
+        assert_eq!(
+            parse_bash(source).err(),
+            Some(BashParseError::UnaccountedSource)
+        );
     }
 
     #[test_case("HEAD~3" => Some("HEAD~3".into()) ; "a_revision")]
@@ -1343,7 +1392,7 @@ mod tests {
 
     #[test]
     fn malformed_sources_never_produce_a_complete_program() {
-        for source in ["echo 'unterminated", "a &&", "cat >", "if a; then b"] {
+        for source in ["a &&", "cat >", "if a; then b"] {
             let program = parse_bash(source).unwrap();
             assert!(!program.is_complete(), "{source:?}");
             assert!(
@@ -1353,6 +1402,24 @@ mod tests {
                     .any(|diagnostic| diagnostic.kind == BashDiagnosticKind::SyntaxError)
             );
         }
+    }
+
+    #[test_case("echo 'unterminated", BashParseError::UnaccountedSource; "unterminated_quote")]
+    #[test_case("cat <<EOF\nx\n", BashParseError::UnaccountedSource; "unterminated_heredoc")]
+    #[test_case("echo a\0b", BashParseError::NulByte; "nul_byte")]
+    fn sources_bash_cannot_run_as_read_are_refused(source: &str, error: BashParseError) {
+        assert_eq!(parse_bash(source).err(), Some(error));
+    }
+
+    /// Every parse lowering makes shares the first one's deadline, so a guest that stalls on each
+    /// costs one deadline in all.
+    #[test]
+    fn nested_parses_share_the_first_parse_deadline() {
+        let (tree, _) = parse_tree(HEREDOC, &BashLimits::default()).unwrap();
+        assert_eq!(
+            lower_tree(HEREDOC, &tree, Instant::now()).err(),
+            Some(BashParseError::ParseDeadline)
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
 use super::common::{ExtractResult, plain_skeleton};
 use crate::index::{model::ParsedSkeleton, render::format_range, traversal::Context};

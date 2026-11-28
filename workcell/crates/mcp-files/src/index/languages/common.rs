@@ -1,4 +1,6 @@
-use tree_sitter::Node;
+use std::iter::successors;
+
+use workcell_syntax_runtime::Node;
 
 use crate::index::{
     model::{Child, Entry, LineRange, ParsedSkeleton},
@@ -90,17 +92,24 @@ fn preceding_attrs<'tree>(
         return Ok(Vec::new());
     };
     let mut attrs = Vec::new();
-    let mut previous = node.prev_sibling();
-    while let Some(candidate) = previous {
+    for candidate in preceding_siblings(node) {
         context.check()?;
         if !is_attr(candidate, context) {
             break;
         }
         attrs.push(candidate);
-        previous = candidate.prev_sibling();
     }
     attrs.reverse();
     Ok(attrs)
+}
+
+/// Native tree-sitter can answer `prev_sibling` in a cycle among zero-width missing nodes, so the
+/// walk stops after as many steps as the parent has children.
+fn preceding_siblings<'tree>(node: Node<'tree>) -> impl Iterator<Item = Node<'tree>> {
+    let siblings = node
+        .parent()
+        .map_or(0, |parent| parent.child_count() as usize);
+    successors(node.prev_sibling(), Node::prev_sibling).take(siblings)
 }
 
 fn preceding_doc_start(
@@ -110,17 +119,15 @@ fn preceding_doc_start(
     is_attr: Option<NodePredicate>,
 ) -> ExtractResult<Option<usize>> {
     let mut earliest = None;
-    let mut previous = node.prev_sibling();
-    while let Some(candidate) = previous {
+    for candidate in preceding_siblings(node) {
         context.check()?;
         if predicate(is_attr, candidate, context) {
-            previous = candidate.prev_sibling();
-        } else if is_doc(candidate, context) {
-            earliest = Some(candidate.start_position().row + 1);
-            previous = candidate.prev_sibling();
-        } else {
+            continue;
+        }
+        if !is_doc(candidate, context) {
             break;
         }
+        earliest = Some(candidate.start_position().row + 1);
     }
     Ok(earliest)
 }

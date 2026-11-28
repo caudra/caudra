@@ -60,28 +60,38 @@ NEXTEST_RUN = ["nextest", "run", "--workspace"]
 FULL_SUITE = "running the full suite"
 JOBSERVER = "jobserver"
 JOBSERVER_FLAGS = "-j --jobserver-auth=fifo:/fixture/jobserver.fifo"
+SYNTAX_GUEST = "syntax-guest"
+SYNTAX_GUEST_LINT = "syntax-guest-lint"
+SYNTAX_PARITY_MANIFEST = "workcell/crates/syntax-parity/Cargo.toml"
 PROBE = f"""import json, os, subprocess, sys, tempfile
 from pathlib import Path
 kind, *args = sys.argv[1:]
 guest = os.environ.get('WORKCELL_JS_GUEST_WASM')
+syntax_guest = os.environ.get('WORKCELL_SYNTAX_GUEST_WASM')
 is_guest = kind == 'python' and args == ['scripts/build-js-guest.py']
 is_guest_lint = kind == 'python' and args == ['scripts/build-js-guest.py', '--lint']
+is_syntax_guest = kind == 'python' and args == ['scripts/build-syntax-guest.py']
+is_syntax_guest_lint = kind == 'python' and args == ['scripts/build-syntax-guest.py', '--lint']
 is_sweep = kind == 'python' and args == ['scripts/sweep-target.py']
 is_jobserver = kind == 'python' and args == ['scripts/host-jobserver.py', 'ensure']
 with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
         dir=os.environ['TEST_RECORDS'], suffix='.json', delete=False) as record:
     json.dump({{'kind': 'guest' if is_guest
-        else 'guest-lint' if is_guest_lint else 'sweep' if is_sweep
+        else 'guest-lint' if is_guest_lint
+        else {SYNTAX_GUEST!r} if is_syntax_guest
+        else {SYNTAX_GUEST_LINT!r} if is_syntax_guest_lint else 'sweep' if is_sweep
         else {JOBSERVER!r} if is_jobserver else kind,
-        'args': args, 'guest': guest, 'jobserver': os.environ.get('CARGO_MAKEFLAGS'),
+        'args': args, 'guest': guest, 'syntax_guest': syntax_guest,
+        'jobserver': os.environ.get('CARGO_MAKEFLAGS'),
         'env': {{name: os.environ.get(name) for name in {CACHE_VARIABLES!r}}}}}, record)
 if is_jobserver:
     print({JOBSERVER_FLAGS!r})
-elif is_guest:
+elif is_guest or is_syntax_guest:
     if os.environ.get('TEST_FAIL_GUEST'):
         sys.exit(7)
-    Path(guest).parent.mkdir(parents=True, exist_ok=True)
-    Path(guest).write_text('fixture guest')
+    artifact = Path(guest if is_guest else syntax_guest)
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text('fixture guest')
 elif kind == 'python' and args[:1] in (['scripts/changed-tests.py'], ['scripts/changed-lint.py']):
     sys.exit(subprocess.run([sys.executable, *args]).returncode)
 elif kind == 'cargo' and args[0] == 'metadata':
@@ -89,6 +99,8 @@ elif kind == 'cargo' and args[0] == 'metadata':
 elif kind == 'cargo' and args[0] not in ('machete', 'fmt'):
     if guest and not Path(guest).is_file():
         sys.exit('Cargo ran before the JS guest was ready')
+    if syntax_guest and not Path(syntax_guest).is_file():
+        sys.exit('Cargo ran before the syntax guest was ready')
 """
 
 
@@ -200,15 +212,22 @@ class MakeTests(unittest.TestCase):
                 result = self.run_make(target)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 records = self.records()
-                lint = ["guest-lint"] if target in LINT_TARGETS else []
+                lint = (
+                    ["guest-lint", SYNTAX_GUEST_LINT] if target in LINT_TARGETS else []
+                )
                 script = ["python"] if target in CHANGED_SCRIPT_TARGETS else []
                 self.assertCountEqual(
-                    [r["kind"] for r in records], ["guest", "cargo", *lint, *script]
+                    [r["kind"] for r in records],
+                    ["guest", SYNTAX_GUEST, "cargo", *lint, *script],
                 )
                 for record in records:
                     self.assertEqual(
                         Path(record["guest"]),
                         self.root / "target/js-guest/js-guest.wasm",
+                    )
+                    self.assertEqual(
+                        Path(record["syntax_guest"]),
+                        self.root / "target/syntax-guest/syntax-guest.wasm",
                     )
 
     def test_compiling_targets_sweep_the_target_once(self):
@@ -226,7 +245,7 @@ class MakeTests(unittest.TestCase):
         records = self.records()
         self.assertCountEqual(
             [r["kind"] for r in records],
-            ["guest", "cargo", "cargo", "cargo", "cargo"],
+            ["guest", SYNTAX_GUEST, "cargo", "cargo", "cargo", "cargo"],
         )
         self.assertCountEqual(
             [r["args"] for r in records if r["kind"] == "cargo"],
@@ -327,7 +346,7 @@ class MakeTests(unittest.TestCase):
         (self.root / "probes.mk").write_text(
             f".PHONY: {' '.join(targets)}\n"
             + "".join(
-                f"{target}: js-guest\n\t$(CARGO) {target} '$(ARGS)'\n"
+                f"{target}: js-guest syntax-guest\n\t$(CARGO) {target} '$(ARGS)'\n"
                 for target in targets
             )
         )
@@ -347,7 +366,7 @@ class MakeTests(unittest.TestCase):
                 records = self.records()
                 self.assertCountEqual(
                     [r["kind"] for r in records],
-                    ["guest"] + ["cargo"] * len(targets),
+                    ["guest", SYNTAX_GUEST] + ["cargo"] * len(targets),
                 )
                 self.assertCountEqual(
                     [r["args"] for r in records if r["kind"] == "cargo"],
@@ -373,7 +392,9 @@ class MakeTests(unittest.TestCase):
         result = self.run_make("test-mcp-servers", "ARGS=-E 'test(everything)'")
         self.assertEqual(result.returncode, 0, result.stderr)
         records = self.records()
-        self.assertCountEqual([r["kind"] for r in records], ["guest", "python"])
+        self.assertCountEqual(
+            [r["kind"] for r in records], ["guest", SYNTAX_GUEST, "python"]
+        )
         [script] = [r for r in records if r["kind"] == "python"]
         self.assertEqual(
             script["args"],
@@ -418,7 +439,7 @@ class MakeTests(unittest.TestCase):
         records = self.records()
         self.assertCountEqual(
             [record["kind"] for record in records],
-            ["guest", "cargo", "cargo", "cargo"],
+            ["guest", SYNTAX_GUEST, "cargo", "cargo", "cargo"],
         )
         for record in records:
             if record["kind"] == "cargo":
@@ -431,12 +452,37 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(cargo["kind"], "cargo")
         self.assertEqual(cargo["args"], ["machete"])
 
-    def test_features_lint_runs_the_parity_check_without_the_guest(self):
+    def test_features_lint_runs_the_parity_and_lock_checks_without_the_guest(self):
         result = self.run_make("features-lint")
         self.assertEqual(result.returncode, 0, result.stderr)
-        [script] = self.records()
-        self.assertEqual(script["kind"], "python")
-        self.assertEqual(script["args"], ["scripts/feature-parity.py"])
+        records = self.records()
+        self.assertEqual({record["kind"] for record in records}, {"python"})
+        self.assertCountEqual(
+            [record["args"] for record in records],
+            [["scripts/feature-parity.py"], ["scripts/check-syntax-locks.py"]],
+        )
+
+    def test_syntax_parity_builds_only_the_syntax_guest_outside_the_workspace(self):
+        result = self.run_make("syntax-parity", "ARGS=-E 'test(rust)'")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = self.records()
+        self.assertCountEqual(
+            [record["kind"] for record in records], [SYNTAX_GUEST, "cargo", "cargo"]
+        )
+        isolated = [
+            "--locked",
+            "--manifest-path",
+            SYNTAX_PARITY_MANIFEST,
+            "--target-dir",
+            str(self.root / "target/syntax-parity"),
+        ]
+        self.assertCountEqual(
+            [record["args"] for record in records if record["kind"] == "cargo"],
+            [
+                ["clippy", *isolated, "--tests", "--examples", *CLIPPY_TAIL],
+                ["nextest", "run", *isolated, "-E", "test(rust)"],
+            ],
+        )
 
     def jobserver_runs(self, caller_flags: str | None = None):
         if caller_flags is not None:
@@ -473,7 +519,7 @@ class MakeTests(unittest.TestCase):
     def test_installed_sccache_wraps_guest_and_cargo_without_running_it(self):
         self.env["PATH"] = self.path_with_sccache
         self.assertEqual(self.cache_environments(), [])
-        self.assertEqual(self.cache_environments("build"), [SCCACHE_DEFAULTS] * 2)
+        self.assertEqual(self.cache_environments("build"), [SCCACHE_DEFAULTS] * 3)
 
     def test_missing_sccache_leaves_cargo_unwrapped(self):
         names = ("sccache", "sccache.exe")
@@ -484,7 +530,7 @@ class MakeTests(unittest.TestCase):
         )
         if not shutil.which("bash", path=self.env["PATH"]):
             self.skipTest("sccache shares a directory with bash")
-        self.assertEqual(self.cache_environments("build"), [UNCACHED] * 2)
+        self.assertEqual(self.cache_environments("build"), [UNCACHED] * 3)
         self.assertEqual(self.run_make("build").stderr.count(MISSING_SCCACHE), 1)
         self.assertNotIn(MISSING_SCCACHE, self.run_make("build", "SCCACHE=").stderr)
 
@@ -505,7 +551,7 @@ class MakeTests(unittest.TestCase):
             with self.subTest(arguments=arguments, environment=environment):
                 self.env.update(environment)
                 self.assertEqual(
-                    self.cache_environments("build", *arguments), [expected] * 2
+                    self.cache_environments("build", *arguments), [expected] * 3
                 )
                 for name in environment:
                     del self.env[name]
@@ -519,14 +565,14 @@ class MakeTests(unittest.TestCase):
                     wrapper = value if variable == "RUSTC_WRAPPER" else None
                     self.assertEqual(
                         self.cache_environments("build"),
-                        [UNCACHED | {"RUSTC_WRAPPER": wrapper}] * 2,
+                        [UNCACHED | {"RUSTC_WRAPPER": wrapper}] * 3,
                     )
                     del self.env[variable]
 
     def test_recursive_make_inherits_cache_settings(self):
         self.env["PATH"] = self.path_with_sccache
         self.assertEqual(
-            self.cache_environments("workcell-check-native"), [SCCACHE_DEFAULTS] * 2
+            self.cache_environments("workcell-check-native"), [SCCACHE_DEFAULTS] * 3
         )
 
     def test_workcell_leaves_target_to_cargo_unless_overridden(self):
@@ -536,6 +582,7 @@ class MakeTests(unittest.TestCase):
         self.env |= {
             "PATH": self.path_with_sccache,
             "WORKCELL_JS_GUEST_WASM": str(guest),
+            "WORKCELL_SYNTAX_GUEST_WASM": str(guest),
         }
         for arguments, target in (
             ([], None),

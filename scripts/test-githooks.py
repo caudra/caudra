@@ -146,18 +146,17 @@ class GitHookTests(unittest.TestCase):
         self.assertEqual(check(base).returncode, 0)
         self.assertIn("old.bin", check(NULL_SHA).stderr)
 
-    def test_a_new_worktree_gets_the_js_guest_and_no_code_worker(self):
+    def test_a_new_worktree_gets_both_guests_and_no_code_worker(self):
         target = self.work.root / "target"
-        guest = target / "js-guest" / "js-guest.wasm"
-        guest.parent.mkdir(parents=True)
-        guest.write_bytes(GUEST_BYTES)
+        guests = ("js-guest/js-guest.wasm", "syntax-guest/syntax-guest.wasm")
+        for guest in guests:
+            (target / guest).parent.mkdir(parents=True)
+            (target / guest).write_bytes(GUEST_BYTES)
         (target / "code-worker").mkdir()
         linked = Repository(self.root / "linked")
         self.work.ok("worktree", "add", "--quiet", "-b", "linked", str(linked.root))
-        self.assertEqual(
-            (linked.root / "target" / "js-guest" / "js-guest.wasm").read_bytes(),
-            GUEST_BYTES,
-        )
+        for guest in guests:
+            self.assertEqual((linked.root / "target" / guest).read_bytes(), GUEST_BYTES)
         self.assertFalse((linked.root / "target" / "code-worker").exists())
 
 

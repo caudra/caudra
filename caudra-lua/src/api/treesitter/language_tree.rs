@@ -1,43 +1,56 @@
 use std::sync::Arc;
 
-use crate::language::Language;
 use caudra_lua_macro::{lua_class, lua_fn};
 use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
-use tree_sitter::{Parser, Tree};
+use workcell_syntax_runtime::{Document, Grammar, ParseOptions, SyntaxError, SyntaxRuntime};
 
+use super::syntax_error;
 use super::tree::LuaTree;
 
+/// No `Node` method Lua reaches looks a field up through `child_by_field_name`.
+const LOOKED_UP_FIELDS: &[&str] = &[];
+
 pub(crate) struct LuaLanguageTree {
-    tree: Option<Arc<Tree>>,
+    tree: Option<Arc<Document>>,
     source: Arc<str>,
     lang_name: Arc<str>,
-    lang: Language,
+    grammar: Grammar,
 }
 
 impl LuaLanguageTree {
-    pub(crate) fn new(source: Arc<str>, lang_name: Arc<str>, lang: Language) -> Self {
+    pub(crate) fn new(source: Arc<str>, lang_name: Arc<str>, grammar: Grammar) -> Self {
         Self {
             tree: None,
             source,
             lang_name,
-            lang,
+            grammar,
         }
     }
 
-    fn ensure_parsed(&mut self) -> Result<Arc<Tree>, mlua::Error> {
+    fn ensure_parsed(&mut self) -> LuaResult<Arc<Document>> {
         if let Some(ref tree) = self.tree {
             return Ok(Arc::clone(tree));
         }
-        let mut parser = Parser::new();
-        parser
-            .set_language(&self.lang.ts_language())
-            .map_err(|e| mlua::Error::runtime(format!("failed to set language: {e}")))?;
-        let tree = parser
-            .parse(self.source.as_bytes(), None)
-            .ok_or_else(|| mlua::Error::runtime("parse returned no tree"))?;
-        let tree = Arc::new(tree);
+        let tree = Arc::new(self.parse().map_err(|error| {
+            syntax_error(&format!("failed to parse {}", self.lang_name), &error)
+        })?);
         self.tree = Some(Arc::clone(&tree));
         Ok(tree)
+    }
+
+    fn parse(&self) -> Result<Document, SyntaxError> {
+        let runtime = SyntaxRuntime::shared()?;
+        let language = runtime.language(self.grammar)?;
+        let options = ParseOptions {
+            fields: Some(LOOKED_UP_FIELDS),
+            ..ParseOptions::default()
+        };
+        Document::parse(
+            &runtime,
+            &language,
+            Arc::<[u8]>::from(Arc::clone(&self.source)),
+            &options,
+        )
     }
 }
 

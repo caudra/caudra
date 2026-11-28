@@ -1,0 +1,28 @@
+[package]
+name = "workcell-syntax-runtime"
+description = "tree-sitter parsing confined to a wasm guest under wasmtime, with a tree-sitter-shaped node API"
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+wasmtime.workspace = true
+workcell-wasm-host.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+wasmtime.workspace = true
+workcell-wasm-host.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+test-case.workspace = true
+wasm-encoder.workspace = true
+
+[lints]
+workspace = true

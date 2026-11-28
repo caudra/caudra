@@ -82,6 +82,11 @@ impl Budget {
         Ok(())
     }
 
+    /// When [`Budget::deadline`] fails, or `None` without a clock.
+    pub fn deadline_at(&self) -> Option<Instant> {
+        self.clock.map(|start| start + self.deadline)
+    }
+
     pub fn gate(&mut self, text: &str) -> Result<(), FallbackReason> {
         if text.len() > MAX_SYNTAX_BYTES {
             return Err(FallbackReason::FileTooLarge);

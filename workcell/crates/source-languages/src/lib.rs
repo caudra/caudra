@@ -19,7 +19,7 @@ use std::{
 };
 
 pub use roles::{CaptureRole, ReferenceKind, SymbolKind};
-use tree_sitter::Query;
+use workcell_syntax_runtime::{Grammar, Query, SyntaxError, SyntaxRuntime};
 
 /// A language Workcell can parse.
 ///
@@ -284,7 +284,7 @@ impl Language {
         }
     }
 
-    /// The tree-sitter grammar for this language.
+    /// The syntax guest's tree-sitter grammar for this language.
     ///
     /// TSX and JavaScript are parsed with the TSX grammar, which reads JSX. Plain TypeScript keeps
     /// the TypeScript grammar because TSX cannot read a `<Type>value` assertion. Both grammars
@@ -298,48 +298,46 @@ impl Language {
     /// Objective-C's grammar extends C's rather than C++'s, so an Objective-C++ `.mm` file parses
     /// its Objective-C and C and error-recovers around templates, namespaces, and `::`.
     #[must_use]
-    pub fn grammar(self) -> tree_sitter::Language {
+    pub const fn grammar(self) -> Grammar {
         match self {
-            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Self::Python => tree_sitter_python::LANGUAGE.into(),
-            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Self::Tsx | Self::JavaScript => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Self::Gleam => tree_sitter_gleam::LANGUAGE.into(),
-            Self::Go => tree_sitter_go::LANGUAGE.into(),
-            Self::Html => tree_sitter_html::LANGUAGE.into(),
-            Self::Java => tree_sitter_java::LANGUAGE.into(),
-            Self::C => tree_sitter_c::LANGUAGE.into(),
-            Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-            Self::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
-            Self::Ruby => tree_sitter_ruby::LANGUAGE.into(),
-            Self::Php => tree_sitter_php::LANGUAGE_PHP.into(),
-            Self::Swift => tree_sitter_swift::LANGUAGE.into(),
-            Self::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
-            Self::Scala => tree_sitter_scala::LANGUAGE.into(),
-            Self::Bash => tree_sitter_bash::LANGUAGE.into(),
-            Self::Lua => tree_sitter_lua::LANGUAGE.into(),
-            Self::Elixir => tree_sitter_elixir::LANGUAGE.into(),
-            Self::Markdown => tree_sitter_md::LANGUAGE.into(),
-            Self::BazelBuild | Self::BazelModule | Self::BazelBzl => {
-                tree_sitter_starlark::LANGUAGE.into()
-            }
-            Self::Zig => tree_sitter_zig::LANGUAGE.into(),
-            Self::Nix => tree_sitter_nix::LANGUAGE.into(),
-            Self::Dart => tree_sitter_dart::LANGUAGE.into(),
-            Self::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
-            Self::Yaml => tree_sitter_yaml::LANGUAGE.into(),
-            Self::Sql => tree_sitter_sequel::LANGUAGE.into(),
-            Self::Css => tree_sitter_css::LANGUAGE.into(),
-            Self::Json => tree_sitter_json::LANGUAGE.into(),
-            Self::Hcl => tree_sitter_hcl::LANGUAGE.into(),
-            Self::Containerfile => tree_sitter_containerfile::LANGUAGE.into(),
-            Self::Make => tree_sitter_make::LANGUAGE.into(),
-            Self::Cuda => tree_sitter_cuda::LANGUAGE.into(),
-            Self::ObjC => tree_sitter_objc::LANGUAGE.into(),
-            Self::CMake => tree_sitter_cmake::LANGUAGE.into(),
-            Self::Protobuf => tree_sitter_proto::LANGUAGE.into(),
-            Self::Xml => tree_sitter_xml::LANGUAGE_XML.into(),
-            Self::TlaPlus => tree_sitter_tlaplus::LANGUAGE.into(),
+            Self::Rust => Grammar::Rust,
+            Self::Python => Grammar::Python,
+            Self::TypeScript => Grammar::TypeScript,
+            Self::Tsx | Self::JavaScript => Grammar::Tsx,
+            Self::Gleam => Grammar::Gleam,
+            Self::Go => Grammar::Go,
+            Self::Html => Grammar::Html,
+            Self::Java => Grammar::Java,
+            Self::C => Grammar::C,
+            Self::Cpp => Grammar::Cpp,
+            Self::CSharp => Grammar::CSharp,
+            Self::Ruby => Grammar::Ruby,
+            Self::Php => Grammar::Php,
+            Self::Swift => Grammar::Swift,
+            Self::Kotlin => Grammar::Kotlin,
+            Self::Scala => Grammar::Scala,
+            Self::Bash => Grammar::Bash,
+            Self::Lua => Grammar::Lua,
+            Self::Elixir => Grammar::Elixir,
+            Self::Markdown => Grammar::Markdown,
+            Self::BazelBuild | Self::BazelModule | Self::BazelBzl => Grammar::Starlark,
+            Self::Zig => Grammar::Zig,
+            Self::Nix => Grammar::Nix,
+            Self::Dart => Grammar::Dart,
+            Self::Toml => Grammar::Toml,
+            Self::Yaml => Grammar::Yaml,
+            Self::Sql => Grammar::Sql,
+            Self::Css => Grammar::Css,
+            Self::Json => Grammar::Json,
+            Self::Hcl => Grammar::Hcl,
+            Self::Containerfile => Grammar::Containerfile,
+            Self::Make => Grammar::Make,
+            Self::Cuda => Grammar::Cuda,
+            Self::ObjC => Grammar::ObjectiveC,
+            Self::CMake => Grammar::Cmake,
+            Self::Protobuf => Grammar::Proto,
+            Self::Xml => Grammar::Xml,
+            Self::TlaPlus => Grammar::TlaPlus,
         }
     }
 
@@ -426,49 +424,46 @@ impl Language {
         queries::source(self)
     }
 
-    /// The compiled tags query, built once per language for the life of the process.
+    /// The tags query compiled against [`Language::grammar`], once per language for the life
+    /// of the process. Each guest instance compiles it again from its source on first use, so the
+    /// query serves every runtime.
     ///
-    /// Compilation is not free and every file of a given language reuses the same query, so a
-    /// whole-repository crawl pays for each language once rather than once per file.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the vendored query does not compile against the vendored grammar. That pairing is
-    /// fixed at build time and asserted by `every_query_compiles`, so a panic here means the two
-    /// were updated out of step, which no run-time fallback could paper over honestly.
-    #[must_use]
-    pub fn tags_query(self) -> &'static Query {
-        static COMPILED: OnceLock<Mutex<Vec<Option<&'static Query>>>> = OnceLock::new();
+    /// A failure is returned rather than kept, so a runtime that could not compile it is asked
+    /// again next time.
+    pub fn tags_query(self, runtime: &SyntaxRuntime) -> Result<Query, SyntaxError> {
+        static COMPILED: OnceLock<Mutex<Vec<Option<Query>>>> = OnceLock::new();
         let cache = COMPILED.get_or_init(|| Mutex::new(vec![None; ALL.len()]));
+        let lock = || {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
         let index = self as usize;
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(query) = guard[index] {
-            return query;
+        if let Some(query) = &lock()[index] {
+            return Ok(query.clone());
         }
-        let compiled: &'static Query = Box::leak(Box::new(
-            Query::new(&self.grammar(), self.tags_source())
-                .unwrap_or_else(|error| panic!("{} tags query: {error}", self.name())),
-        ));
-        guard[index] = Some(compiled);
-        compiled
+        let compiled = runtime.query(self.grammar(), self.tags_source())?;
+        Ok(lock()[index].get_or_insert(compiled).clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+    use workcell_syntax_runtime::{Document, ParseOptions};
 
     use super::*;
 
     #[test]
     fn every_query_compiles_against_its_grammar() {
-        // This is the grammar-bump canary. A crates.io grammar update that renames or removes a
-        // node kind fails here with the offending language named, instead of silently extracting
-        // nothing from every file of that language.
+        // This is the grammar-bump canary. A grammar update that renames or removes a node kind
+        // fails here with the offending language named, instead of silently extracting nothing
+        // from every file of that language.
+        let runtime = SyntaxRuntime::shared().expect("the syntax runtime starts");
         for &language in ALL {
-            let _ = language.tags_query();
+            if let Err(error) = language.tags_query(&runtime) {
+                panic!("{} tags query: {error}", language.name());
+            }
         }
     }
 
@@ -581,15 +576,21 @@ mod tests {
     #[test_case("cast.ts", "const width = <number>value;\n" ; "angle bracket assertion in ts")]
     fn each_extension_parses_with_a_grammar_that_accepts_its_syntax(path: &str, source: &str) {
         let language = Language::from_path(Path::new(path)).expect("supported extension");
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&language.grammar())
-            .expect("grammar loads");
-        let tree = parser.parse(source, None).expect("source parses");
+        let runtime = SyntaxRuntime::shared().expect("the syntax runtime starts");
+        let grammar = runtime.language(language.grammar()).expect("grammar loads");
+        let document = Document::parse(
+            &runtime,
+            &grammar,
+            source.as_bytes(),
+            &ParseOptions::default(),
+        )
+        .expect("source parses");
         assert!(
-            !tree.root_node().has_error(),
+            !document.root_node().has_error(),
             "{path}: {}",
-            tree.root_node().to_sexp()
+            document
+                .to_sexp(document.root_node())
+                .expect("the tree renders")
         );
     }
 }

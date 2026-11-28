@@ -3,10 +3,11 @@
 //! code rather than as words.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
-use tree_sitter::{Node as ParsedNode, Parser, Point, Tree as ParsedTree};
 use workcell_source_languages::Language;
+use workcell_syntax_runtime::{Document, Node as ParsedNode, Point, SyntaxRuntime, SyntaxTree};
 
 use super::budget::Budget;
 use super::language::Grammar;
@@ -85,14 +86,14 @@ pub(crate) struct Injection {
     /// Which grammar's node kinds these are, so a kind id of one grammar
     /// never matches the same id of another.
     pub layer: u32,
-    pub tree: ParsedTree,
+    pub tree: Document,
 }
 
 /// A file as parsed: its own grammar's tree and the code embedded in it, in
 /// document order.
 #[derive(Debug)]
 pub(crate) struct Side {
-    pub root: ParsedTree,
+    pub root: Document,
     pub injections: Vec<Injection>,
 }
 
@@ -117,11 +118,14 @@ impl Side {
 }
 
 /// Parses each host `grammar` embeds code in, keeping only clean parses: a
-/// host whose code does not parse stays an atom.
+/// host whose code does not parse stays an atom. Each parse shares `shared`,
+/// the bytes of `source`.
 pub(super) fn collect(
+    runtime: &SyntaxRuntime,
     source: &str,
+    shared: &Arc<[u8]>,
     grammar: Grammar,
-    root: &ParsedTree,
+    root: &Document,
     started: Option<Instant>,
     budget: &mut Budget,
 ) -> Result<Vec<Injection>, FallbackReason> {
@@ -129,28 +133,19 @@ pub(super) fn collect(
     if hosts.is_empty() {
         return Ok(Vec::new());
     }
-    let found = find(source, hosts, root, budget)?;
+    let found = find(source, hosts, root.tree(), budget)?;
     let capped = found.len().saturating_sub(MAX_INJECTIONS);
-    let mut parsers: Vec<(Grammar, Parser)> = Vec::new();
     let mut injections = Vec::new();
     let mut dropped = 0;
     for (node, host) in found.into_iter().take(MAX_INJECTIONS) {
-        let index = match parsers.iter().position(|(own, _)| *own == host.grammar) {
-            Some(index) => index,
-            None => {
-                let mut parser = Parser::new();
-                parser
-                    .set_language(&host.grammar.parser())
-                    .map_err(|_| FallbackReason::Parser)?;
-                parsers.push((host.grammar, parser));
-                parsers.len() - 1
-            }
-        };
-        let parser = &mut parsers[index].1;
-        parser
-            .set_included_ranges(&[node.range()])
-            .map_err(|_| FallbackReason::Parser)?;
-        let tree = run_parser(parser, source, started, budget)?;
+        let tree = run_parser(
+            runtime,
+            host.grammar,
+            shared,
+            vec![node.range()],
+            started,
+            budget,
+        )?;
         if tree.root_node().has_error() {
             dropped += 1;
             continue;
@@ -198,7 +193,7 @@ fn layer(hosts: &[Host], grammar: Grammar) -> u32 {
 fn find<'t>(
     source: &str,
     hosts: &'static [Host],
-    root: &'t ParsedTree,
+    root: &'t SyntaxTree,
     budget: &mut Budget,
 ) -> Result<Vec<(ParsedNode<'t>, &'static Host)>, FallbackReason> {
     let mut found = Vec::new();

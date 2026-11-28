@@ -11,8 +11,8 @@ version.workspace = true
 [features]
 default = ["index"]
 index = [
-  "dep:tree-sitter",
   "dep:workcell-source-languages",
+  "dep:workcell-syntax-runtime",
 ]
 
 [dependencies]
@@ -28,9 +28,9 @@ sha2 = { workspace = true, default-features = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
-tree-sitter = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"] }
 workcell-source-languages = { workspace = true, optional = true }
+workcell-syntax-runtime = { workspace = true, optional = true }
 workcell-tool-contract.workspace = true
 workcell-host-contract.workspace = true
 workspace-hack.workspace = true
@@ -42,6 +42,10 @@ windows-sys.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+
+[[example]]
+name = "index_bench"
+required-features = ["index"]
 
 [lints]
 workspace = true

@@ -46,7 +46,8 @@ Native execution uses `index` with secure defaults or `index_with_configuration`
 (`Traverse`) without opening source content.
 
 Language extraction, import merging, section ordering, formatting, and range metadata are native Rust
-tree-sitter visitors. The feature has no scripting interpreter or runtime-loaded extractor assets.
+visitors over the node table that tree-sitter builds inside the `workcell-syntax-runtime` wasm guest.
+The feature has no scripting interpreter or runtime-loaded extractor assets.
 
 Grep supports common alternation, grouping, classes, anchors, and repetition. Look-around and
 backreferences are rejected because preserving those JavaScript constructs would permit catastrophic
@@ -71,8 +72,9 @@ backtracking controlled by model input.
 - Reads, lines, traversal, regexes, globs, patches, diffs, plans, and MCP responses have independent
   limits.
 - Index source, model text, output lines, directory entries/scans, admission, parser wall time, and
-  process-wide concurrency have independent limits. Node and depth limits apply during post-parse
-  inspection and extraction; they do not cap tree-sitter construction memory.
+  process-wide concurrency have independent limits. The syntax guest refuses a tree past the node
+  limit, stops at the parser deadline or on cancellation, and runs under its own memory limit. The
+  depth limit applies after the parse. A guest trap fails only the index of that file.
 - Index directory `totalCount` is exact for complete scans and a lower bound on processed visible entries
   when `truncated` is true.
 - Write authority is a constructor argument, never tool input. Without it the mutation tools are

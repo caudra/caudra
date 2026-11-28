@@ -1,15 +1,14 @@
-use std::{cell::Cell, ops::ControlFlow};
+use std::time::{Duration, Instant};
 
-use tree_sitter::{Node, ParseOptions, ParseState, Parser};
+use workcell_syntax_runtime::{Grammar, Limits, Node, ParseOptions, SyntaxRuntime};
 
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_ANALYSIS_DEPTH: usize = 32;
-/// Tree-sitter reports progress once per 100 parser operations.
-const MAX_PARSE_PROGRESS_REPORTS: u32 = 64;
-/// Error recovery can relex the rest of the command per operation, so the
-/// input is served in small chunks and every byte handed out counts.
-const MAX_LEXED_BYTES: usize = 16 * MAX_COMMAND_BYTES;
-const INPUT_CHUNK_BYTES: usize = 64;
+/// Bounds the parse work: a command with more syntax than this gets no hint.
+const MAX_PARSED_NODES: u32 = 4096;
+/// Error recovery can take far longer than a clean parse, and a hint is not worth waiting for.
+const PARSE_DEADLINE: Duration = Duration::from_millis(100);
+const LOOKED_UP_FIELDS: &[&str] = &["name"];
 const MILLIS_PER_SECOND: u64 = 1_000;
 const MILLIS_PER_MINUTE: u64 = 60 * MILLIS_PER_SECOND;
 const MILLIS_PER_HOUR: u64 = 60 * MILLIS_PER_MINUTE;
@@ -31,38 +30,19 @@ pub(super) fn analyze(command: &str) -> Option<Analysis<'_>> {
     if command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
         return None;
     }
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
+    let runtime = SyntaxRuntime::shared().ok()?;
+    let options = ParseOptions {
+        deadline: Some(Instant::now() + PARSE_DEADLINE),
+        limits: Limits {
+            max_nodes: MAX_PARSED_NODES,
+            ..Limits::MAX
+        },
+        fields: Some(LOOKED_UP_FIELDS),
+        ..ParseOptions::default()
+    };
+    let tree = runtime
+        .parse(Grammar::Bash, command.as_bytes(), &options)
         .ok()?;
-    let lexed = Cell::new(0);
-    let over_budget = || lexed.get() > MAX_LEXED_BYTES;
-    let mut reports = 0;
-    let mut progress = |state: &ParseState| {
-        reports += 1;
-        if reports > MAX_PARSE_PROGRESS_REPORTS || state.has_error() || over_budget() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    };
-    let mut input = |offset: usize, _| {
-        if over_budget() {
-            return Default::default();
-        }
-        let rest = command.as_bytes().get(offset..).unwrap_or_default();
-        let chunk = &rest[..rest.len().min(INPUT_CHUNK_BYTES)];
-        lexed.set(lexed.get() + chunk.len());
-        chunk
-    };
-    let tree = parser.parse_with_options(
-        &mut input,
-        None,
-        Some(ParseOptions::new().progress_callback(&mut progress)),
-    )?;
-    if over_budget() {
-        return None;
-    }
     let root = tree.root_node();
     if root.has_error() || root.kind() != "program" {
         return None;
@@ -440,6 +420,20 @@ mod tests {
         let command = vec![SLEEP_ONE; sleeps].join(SEQUENCE);
         assert!(command.len() <= MAX_COMMAND_BYTES);
         assert_eq!(analyze(&command).map(|analysis| analysis.timing), timing);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_command_that_traps_the_parser_gets_no_hint_and_the_next_one_does() {
+        use workcell_syntax_runtime::fault::{Fault, inject};
+
+        const TRAPPING_MARKER: &str = "sleep-trap-marker";
+        inject(TRAPPING_MARKER, Fault::Every);
+        assert_eq!(analyze(&format!("{SLEEP_ONE} # {TRAPPING_MARKER}")), None);
+        assert_eq!(
+            analyze(SLEEP_ONE).map(|analysis| analysis.timing),
+            Some(Timing::Exact(1_000))
+        );
     }
 
     #[test_case(MAX_ANALYSIS_DEPTH + 1; "depth_limit")]

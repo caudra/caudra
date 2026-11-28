@@ -134,7 +134,7 @@ pub fn ingest_cached(
 /// implementation extract in parallel. Position `i` of the result must belong to position `i` of the
 /// batch, so the callback cannot reorder anything.
 type Extractor<'a> =
-    dyn FnMut(&[ExtractItem<'_>], ExtractLimits) -> Vec<Option<Arc<FileFacts>>> + 'a;
+    dyn FnMut(&[ExtractItem<'_>], ExtractLimits) -> Vec<Result<Arc<FileFacts>, SkipReason>> + 'a;
 
 fn ingest_with(
     mut inputs: Vec<SourceInput>,
@@ -188,8 +188,8 @@ fn ingest_with(
         let language = language.map_err(skip)?;
         let facts = extracted
             .next()
-            .flatten()
-            .ok_or_else(|| skip(SkipReason::ParserTimeout))?;
+            .unwrap_or(Err(SkipReason::ParserFailed))
+            .map_err(skip)?;
         Ok(FactsInput {
             bytes: input.source.len(),
             lines: input.source.lines().count(),

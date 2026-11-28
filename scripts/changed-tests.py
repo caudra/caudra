@@ -23,7 +23,13 @@ FULL_RUN_NAMES = (
     "clippy.toml",
     "rust-toolchain.toml",
 )
-FULL_RUN_DIRS = (".cargo/", ".config/", "scripts/", "workcell/crates/js-guest/")
+FULL_RUN_DIRS = (
+    ".cargo/",
+    ".config/",
+    "scripts/",
+    "workcell/crates/js-guest/",
+    "workcell/crates/syntax-guest/",
+)
 NEXTEST_RUN = ("nextest", "run", "--workspace")
 PREFIX = "make test:"
 

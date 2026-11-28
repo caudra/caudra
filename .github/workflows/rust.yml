@@ -63,6 +63,9 @@ jobs:
               - "workcell/**"
               - "scripts/build-js-guest.py"
               - "scripts/test-build-js-guest.py"
+              - "scripts/build-syntax-guest.py"
+              - "scripts/test-build-syntax-guest.py"
+              - "scripts/wasm_guest_build.py"
               - "scripts/web-ui-stamp.py"
               - "scripts/test-web-ui-stamp.py"
               - "scripts/web-ui-notices.py"
@@ -81,6 +84,7 @@ jobs:
               - ".config/nextest.toml"
               - ".github/workflows/rust.yml"
               - ".github/actions/js-guest/**"
+              - ".github/actions/syntax-guest/**"
               - ".github/actions/compiler-cache/**"
               - ".github/actions/web-ui/**"
               - "scripts/cargo-cache.mk"
@@ -193,8 +197,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/js-guest
+      - uses: ./.github/actions/syntax-guest
       - uses: ./.github/actions/web-ui
       - run: python3 scripts/build-js-guest.py --lint
+      - run: python3 scripts/build-syntax-guest.py --lint
       - run: cargo clippy --locked --all --tests -- -D warnings
       - run: cargo clippy --locked --all --tests --features caudra-serve/web-ui -- -D warnings
 
@@ -220,7 +226,9 @@ jobs:
         with:
           tool: cargo-nextest
       - uses: ./.github/actions/js-guest
+      - uses: ./.github/actions/syntax-guest
       - run: python3 scripts/test-build-js-guest.py
+      - run: python3 scripts/test-build-syntax-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
       - run: make test-all ARGS=--locked
       - name: Run the authenticated Workcell adapter suite
@@ -267,6 +275,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/compiler-cache
       - uses: ./.github/actions/js-guest
+      - uses: ./.github/actions/syntax-guest
       - run: make -C workcell check-native
       - run: cargo test --locked --doc --package 'workcell*'
 
@@ -288,6 +297,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/compiler-cache
       - uses: ./.github/actions/js-guest
+      - uses: ./.github/actions/syntax-guest
       - uses: ./.github/actions/web-ui
       - run: make check build workcell-build ARGS=--locked
       - name: Keep the debug binaries for the browser specs
@@ -413,6 +423,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/js-guest
+      - uses: ./.github/actions/syntax-guest
       - uses: ./.github/actions/web-ui
       - run: make check ARGS=--locked
       - name: Workcell macOS native filesystem checks
@@ -456,6 +467,7 @@ jobs:
       - run: make --version && bash --version
       - run: python3 scripts/test-make.py
       - uses: ./.github/actions/js-guest
+      - uses: ./.github/actions/syntax-guest
       - uses: ./.github/actions/web-ui
       - run: cargo clippy --locked --all --tests -- -D warnings
       - run: cargo clippy --locked --all --tests --features caudra-serve/web-ui -- -D warnings

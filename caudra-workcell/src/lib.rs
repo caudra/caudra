@@ -7905,6 +7905,24 @@ mod tests {
     #[test_case("export A=1; make", AutoNote::EngineNeeded; "a_declaration_waits_for_an_engine")]
     #[test_case("declare 'a[$(id)]=1'", AutoNote::AlwaysAsks(ShellOpacity::Unparsed); "a_subscript_in_a_declared_name")]
     fn auto_always_asks_for_privilege_indirect_and_unparsed(command: &str, note: AutoNote) {
+        assert_eq!(auto_note(command), Some(note));
+    }
+
+    /// A line whose parse traps the sandboxed parser is unparsed, however plain it reads.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn auto_always_asks_for_a_line_that_traps_the_parser() {
+        use workcell_syntax_runtime::fault::{Fault, inject};
+
+        const TRAPPING_MARKER: &str = "auto-trap-marker";
+        inject(TRAPPING_MARKER, Fault::Every);
+        assert_eq!(
+            auto_note(&format!("git status {TRAPPING_MARKER}")),
+            Some(AutoNote::AlwaysAsks(ShellOpacity::Unparsed))
+        );
+    }
+
+    fn auto_note(command: &str) -> Option<AutoNote> {
         smol::block_on(async {
             let root = TempDir::new().expect("project");
             let (_host, registry) = host_and_registry(root.path());
@@ -7923,8 +7941,8 @@ mod tests {
             .await;
             let offered =
                 prompted_shell_request(&manager, &request, |_| PermissionAnswer::AllowOnce).await;
-            assert_eq!(offered.presentation.auto, Some(note));
-        });
+            offered.presentation.auto
+        })
     }
 
     #[test]

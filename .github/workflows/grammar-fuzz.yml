@@ -1,0 +1,56 @@
+name: Grammar fuzz
+
+on:
+  pull_request:
+    branches: ["main", "release/**"]
+    paths:
+      - "workcell/crates/syntax-guest/Cargo.lock"
+      - "scripts/grammar_fuzzer.c"
+      - "scripts/fuzz-grammars.py"
+      - ".github/workflows/grammar-fuzz.yml"
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PR_SECONDS: 30
+  SCHEDULED_SECONDS: 600
+
+jobs:
+  fuzz:
+    name: Fuzz tree-sitter grammars
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libclang-rt-18-dev
+          test -f "$(clang-18 -print-file-name=libclang_rt.fuzzer-x86_64.a)"
+      - uses: actions/cache/restore@v6.1.0
+        id: corpus
+        with:
+          key: grammar-fuzz-corpus-${{ github.run_id }}
+          restore-keys: grammar-fuzz-corpus-
+          path: target/grammar-fuzz/*/corpus
+      - shell: bash
+        run: |
+          seconds=${{ github.event_name == 'pull_request' && env.PR_SECONDS || env.SCHEDULED_SECONDS }}
+          python3 scripts/fuzz-grammars.py --seconds "$seconds" --jobs "$(nproc)"
+      - uses: actions/cache/save@v6.1.0
+        if: always()
+        with:
+          key: ${{ steps.corpus.outputs.cache-primary-key }}
+          path: target/grammar-fuzz/*/corpus
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: grammar-fuzz-findings
+          path: target/grammar-fuzz/*/findings
+          if-no-files-found: ignore

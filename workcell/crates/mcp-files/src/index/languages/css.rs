@@ -1,4 +1,4 @@
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
 use super::common::{
     ExtractResult, simple_import, strip_keyword_whitespace, trim_ascii_whitespace,

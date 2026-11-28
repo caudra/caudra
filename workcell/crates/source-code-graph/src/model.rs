@@ -229,7 +229,7 @@ pub struct Reference {
 pub enum SkipReason {
     /// No grammar covers the extension.
     UnknownLanguage,
-    /// Larger than the configured per-file ceiling.
+    /// Larger than the configured per-file ceiling, or than the parser's node or output bounds.
     Oversize,
     /// Contains a NUL byte in its leading sample.
     Binary,
@@ -237,6 +237,8 @@ pub enum SkipReason {
     Encoding,
     /// The parser did not finish inside its deadline.
     ParserTimeout,
+    /// The confined parser trapped, returned output that failed validation, or could not run.
+    ParserFailed,
     /// Admitted and parsed, but the tree came back with errors covering the whole file.
     Unparseable,
 }
@@ -250,6 +252,7 @@ impl SkipReason {
             Self::Binary => "binary",
             Self::Encoding => "encoding",
             Self::ParserTimeout => "parser-timeout",
+            Self::ParserFailed => "parser-failed",
             Self::Unparseable => "unparseable",
         }
     }
