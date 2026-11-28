@@ -99,7 +99,6 @@ async function sourceTicket<T extends { url: string }>(
   const base =
     source.type === "media" ? sourcePath.pathname : sourcePath.pathname.replace(/\/read$/, "")
   const path = sourcePath.searchParams.get("path")
-  const includeIgnored = source.type === "file" && !!source.includeIgnored
   const version = kind === "play" && source.type === "file" ? source.version : undefined
   const selected = sourcePath.searchParams.get("instance")
   const response = await send(instancePath(`${base}/${kind}-ticket`, selected ?? undefined), {
@@ -109,7 +108,6 @@ async function sourceTicket<T extends { url: string }>(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         path,
-        include_ignored: includeIgnored,
         ...(version !== undefined && { [VERSION_FIELD]: version })
       })
     })
@@ -120,7 +118,6 @@ async function sourceTicket<T extends { url: string }>(
     url.pathname !== framePath(`${base}/${kind}`) ||
     url.searchParams.get("instance") !== selected ||
     url.searchParams.get("path") !== path ||
-    (url.searchParams.get("include_ignored") === "true") !== includeIgnored ||
     url.searchParams.get(VERSION_FIELD) !== (version ?? null)
   )
     throw new Error("The preview ticket belongs to another media item.")

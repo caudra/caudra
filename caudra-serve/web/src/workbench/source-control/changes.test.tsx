@@ -3,11 +3,14 @@ import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
-import type { CommitRequest, GitRefs, GitStatus } from "@/workbench/schema"
+import { HEAD } from "@/workbench/compare"
+import type { CommitRequest, GitOperation, GitRefs, GitStatus } from "@/workbench/schema"
 import { CHANGES_VIEW } from "./file-view"
 import { SPLIT_LAYOUT } from "."
 import { NESTED_REPOSITORY } from "./change-list"
+import { abortLabel } from "./operation-bar"
 import { mountSourceControl, unmountAll } from "./testing"
+import { COMPARE_BRANCHES } from "./toolbar"
 
 const STATUS: GitStatus = {
   branch: "main",
@@ -16,6 +19,7 @@ const STATUS: GitStatus = {
   unstaged: [{ path: "src/app/main.ts", status: "M" }],
   untracked: [{ path: "notes.txt", status: "U" }],
   truncated: false,
+  operation: null,
 }
 const TAG = "v1.0"
 const BRANCH = "hotfix"
@@ -35,15 +39,16 @@ beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", {
 afterEach(() => { unmountAll(); localStorage.clear() })
 afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
-async function mount(status: GitStatus) {
+async function mount(status: GitStatus, refs = REFS) {
   const client = {
-    refs: async () => REFS,
+    refs: async () => refs,
     graph: () => new Promise(() => undefined),
     stashes: async () => ({ stashes: [] }),
     stage: mock(async (_paths: string[]) => undefined),
     unstage: mock(async (_paths: string[]) => undefined),
     commit: mock(async (_request: CommitRequest) => COMMAND),
     createBranch: mock(async (_name: string, _from?: string) => COMMAND),
+    abort: mock(async (_expected: string) => COMMAND),
   }
   return { client, ...await mountSourceControl(client, status) }
 }
@@ -224,6 +229,22 @@ test("the commit menu offers tracked and amend commits, each off for its own rea
   expect(client.commit).toHaveBeenCalledWith({ message: "", amend: true, all: true })
 })
 
+const UPSTREAM = { name: "origin/main", tip: "c1", ahead: 0, behind: 0, merge_base: "c1" }
+const ON_BRANCH: GitRefs = { ...REFS, branches: [...REFS.branches, { name: BRANCH, target: "c2" }], current: BRANCH }
+
+test.each<[string, GitRefs, string, string]>([
+  ["the branch's upstream", { ...REFS, upstream: UPSTREAM }, UPSTREAM.name, "main"],
+  ["the default branch", { ...ON_BRANCH, branch_states: { default: { name: UPSTREAM.name, target: "c1" }, branches: [] } }, UPSTREAM.name, BRANCH],
+  ["another branch", ON_BRANCH, "main", BRANCH],
+  ["another branch with HEAD detached", { ...REFS, current: null }, "main", HEAD],
+])("Compare Branches compares the checked-out branch with %s", async (_, refs, base, head) => {
+  const { store } = await mount(STATUS, refs)
+  await act(async () => button("More Actions…")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
+  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === COMPARE_BRANCHES)!.click())
+
+  expect(Object.values(store.getState().center.tabs).find(tab => tab.kind === "compare")).toEqual({ kind: "compare", ...WORKTREE, base: { rev: base }, head: { rev: head } })
+})
+
 test("Create new branch from… picks a tag, then names the branch", async () => {
   const { client } = await mount(STATUS)
   await act(async () => button("Branch main, switch branch")!.click())
@@ -328,4 +349,28 @@ test("the split between Changes and the Graph comes back as it was saved", async
   await mount(STATUS)
 
   expect(document.querySelector<HTMLElement>('[data-panel][id="changes"]')!.style.flexGrow).toBe(String(SAVED_CHANGES_SIZE))
+})
+
+test("no operation under way offers no abort", async () => {
+  await mount(STATUS)
+
+  expect(document.body.textContent).not.toContain("in progress")
+})
+
+test.each<[GitOperation, string, string]>([
+  ["merge", "Abort Merge", "A merge is in progress."],
+  ["cherry_pick", "Abort Cherry Pick", "A cherry-pick is in progress."],
+  ["revert", "Abort Revert", "A revert is in progress."],
+  ["rebase", "Abort Rebase", "A rebase is in progress."],
+])("a %s under way offers %s, which asks first", async (operation, label, note) => {
+  const { client } = await mount({ ...STATUS, operation })
+  expect(abortLabel(operation)).toBe(label)
+  expect(document.body.textContent).toContain(note)
+
+  await act(async () => [...document.querySelectorAll("button")].find(element => element.textContent === label)!.click())
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain(`${label}?`)
+  expect(client.abort).not.toHaveBeenCalled()
+  await act(async () => document.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit())
+
+  expect(client.abort.mock.calls).toEqual([[operation]])
 })

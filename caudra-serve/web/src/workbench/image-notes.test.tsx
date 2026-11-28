@@ -99,7 +99,7 @@ function fakeClient(notes: string | null, image: string, type: string) {
 /** `hash` is the image's hash as the tab was given it, and `image` its hash as a read finds it. */
 async function mount(notes: string | null, { hash = IMAGE_HASH, image = IMAGE_HASH, session = false, type = PNG_TYPE } = {}) {
   const client = fakeClient(notes, image, type)
-  const workbench = { batch: BATCH, includeIgnored: false } as unknown as Workbench
+  const workbench = { batch: BATCH } as unknown as Workbench
   const mounted = await mountInApp(<ImageNotes item={ITEM} path={PATH} hash={hash} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} />)
   if (session) await act(() => mounted.router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } } as never))
   await settle()

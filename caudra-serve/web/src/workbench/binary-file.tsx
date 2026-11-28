@@ -17,28 +17,27 @@ export const VIEW_AS_HEX = "View as hex"
 type Props = {
   client: ReturnType<typeof workbenchClient>
   path: string
-  includeIgnored: boolean
   snapshot: Extract<Snapshot, { kind: "binary" }>
 }
 
 /** A file that is not UTF-8 text: its size and type, then its bytes in the hex viewer, or
  * decoded as text in an encoding picked here, read-only either way. */
-export default function BinaryFile({ client, path, includeIgnored, snapshot }: Props) {
+export default function BinaryFile({ client, path, snapshot }: Props) {
   const [asText, setAsText] = useState(false)
   const [bytes, setBytes] = useState<Uint8Array | null>(null)
   const [error, setError] = useState("")
   const [chosen, setChosen] = useState<Encoding | null>(null)
-  const hex = useMemo(() => rangeSource(client.readUrl(path, includeIgnored), snapshot.bytes, client.send), [client, path, includeIgnored, snapshot.bytes, snapshot.hash])
+  const hex = useMemo(() => rangeSource(client.readUrl(path), snapshot.bytes, client.send), [client, path, snapshot.bytes, snapshot.hash])
   useEffect(() => {
     setBytes(null)
     setError("")
     if (!asText) return
     const controller = new AbortController()
-    client.read(path, { include_ignored: includeIgnored, signal: controller.signal }).then(read => {
+    client.read(path, { signal: controller.signal }).then(read => {
       if (!controller.signal.aborted && read.status !== 304) setBytes(new Uint8Array(read.bytes))
     }, problem => { if (!controller.signal.aborted) setError(errorMessage(problem)) })
     return () => controller.abort()
-  }, [asText, client, path, includeIgnored, snapshot.hash])
+  }, [asText, client, path, snapshot.hash])
   const encoding = chosen ?? (bytes ? defaultEncoding(bytes) : null)
   const text = useMemo(() => bytes && encoding && decode(bytes, encoding), [bytes, encoding])
   return <>

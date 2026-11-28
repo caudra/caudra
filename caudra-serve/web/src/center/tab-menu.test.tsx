@@ -14,6 +14,8 @@ import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "#web/workbench/editors"
+import { COMPARE_LABELS } from "#web/workbench/compare-selection"
+import { SHORT_HASH } from "@/workbench/model"
 import { MINIMAP } from "#web/workbench/minimap-button"
 import { WRAP } from "#web/workbench/wrap-button"
 
@@ -23,6 +25,7 @@ const ROOT = "/repo"
 const SESSION = "s1"
 const CHANGED = "src/a.ts"
 const OTHER = "b.ts"
+const COMMIT = "0123456789abcdef0123456789abcdef01234567"
 const file = (path: string): CenterTab => ({ kind: "file", ...WORKTREE, path })
 const SEPARATOR = "---"
 
@@ -34,7 +37,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
 afterEach(() => {
-  for (const root of mounted.splice(0)) act(() => root.unmount())
+  closeMenus()
   retractWorkbench(KEY)
   localStorage.clear()
   document.body.replaceChildren()
@@ -92,6 +95,8 @@ function entries(): string[] {
   })
 }
 
+const closeMenus = () => { for (const root of mounted.splice(0)) act(() => root.unmount()) }
+
 const item = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((element) => element.textContent!.startsWith(label))!
 
 test("a file tab's menu shows its path and groups close, copy, files, editor, pin and split, with hints", async () => {
@@ -113,6 +118,9 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
     "Reveal in Files",
     "Open changes",
     "Add to chat",
+    SEPARATOR,
+    COMPARE_LABELS.select,
+    COMPARE_LABELS.withRevision,
     SEPARATOR,
     `${WRAP} (${EDITOR_KEYS.wordWrap})`,
     MINIMAP,
@@ -145,6 +153,33 @@ test("Open changes opens the file's working tree diff", async () => {
   await act(async () => item("Open changes").click())
 
   expect(store.getState().center.tabs[tabId({ kind: "diff", ...WORKTREE, path: CHANGED, target: "working" })]).toBeDefined()
+})
+
+test("a file tab selected for compare opens as the old side of a diff from another file tab", async () => {
+  const store = setup()
+  await openMenu(store, tabId(file(OTHER)))
+  await act(async () => item(COMPARE_LABELS.select).click())
+  closeMenus()
+  await openMenu(store, tabId(file(CHANGED)))
+
+  await act(async () => item(COMPARE_LABELS.withSelected).click())
+
+  expect(Object.values(store.getState().center.tabs).find((tab) => tab.kind === "diff")).toMatchObject({ path: CHANGED, target: "compare", from: OTHER, label: "b.ts (Working tree) ↔ a.ts (Working tree)" })
+})
+
+test("a commit's diff tab selects its file at the commit, and Compare with revision asks for the revision", async () => {
+  const store = setup()
+  const diff: CenterTab = { kind: "diff", ...WORKTREE, path: CHANGED, target: "commit", revision: COMMIT }
+  store.getState().openCenterTab(diff, { focus: true })
+  await openMenu(store, tabId(diff))
+
+  await act(async () => item(COMPARE_LABELS.select).click())
+  expect(store.getState().compareSelection).toMatchObject({ path: CHANGED, rev: COMMIT, label: `a.ts (${COMMIT.slice(0, SHORT_HASH)})` })
+
+  closeMenus()
+  await openMenu(store, tabId(diff))
+  await act(async () => item(COMPARE_LABELS.withRevision).click())
+  expect(store.getState().comparingRevision).toMatchObject({ path: CHANGED, rev: COMMIT, kind: "file" })
 })
 
 test("a chat's menu closes it like any tab, and notes that bulk closing skips pinned tabs", async () => {

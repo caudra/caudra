@@ -46,18 +46,28 @@ export function remainingLabel(count: number): string {
   return count === 0 ? "No conflicts remaining" : `${count} ${count === 1 ? "conflict" : "conflicts"} remaining`
 }
 
-type EditorProps = {
-  path: string
-  conflict: FileConflict
+export function conflictsLabel(count: number): string {
+  return count === 0 ? "No conflicts" : `${count} ${count === 1 ? "conflict" : "conflicts"}`
+}
+
+/** A merge the user resolves into the file on disk. */
+type Editing = {
   /** The file's text in this page, and whether that is still the file on disk. */
   draft: string
   onDisk: boolean
-  focused: boolean
-  reveal: ConflictReveal | undefined
   busy: boolean
   /** Keeps the Result as the file's draft. */
   update: (draft: string) => void
   complete: (contents: string) => Promise<void>
+}
+
+type EditorProps = {
+  path: string
+  conflict: FileConflict
+  focused: boolean
+  reveal: ConflictReveal | undefined
+  /** Absent for a preview, which shows the merge's own Result and takes no edits. */
+  editing?: Editing
 }
 
 /** Creates an editor for one pane in `parent`, and returns what destroys it. */
@@ -100,17 +110,18 @@ function MergePane({ title, detail, create }: PaneProps) {
 /** A text conflict as Incoming and Current above the Result, with the Base
  * between them on request. Each conflict takes a side, both, or their
  * combination; the panes scroll together, conflict by conflict. */
-export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, busy, update, complete }: EditorProps) {
+export function MergeEditor({ path, conflict, focused, reveal, editing }: EditorProps) {
+  const draft = editing?.draft
   const source = useMemo(() => ({ regions: conflict.regions, lines: inputs(conflict) }), [conflict])
-  const [start] = useState(() => starting(conflict, draft, onDisk))
+  const [start] = useState(() => starting(conflict, draft ?? null, editing?.onDisk ?? true))
   const [located, setLocated] = useState(start.located)
   const [regions, setRegions] = useState<readonly Placed[]>([])
   const [showBase, setShowBase] = useState(false)
   const [confirm, setConfirm] = useState<ActionDialog | null>(null)
   const views = useRef<Partial<Record<PaneKey, EditorView>>>({})
   const written = useRef(start.text === draft)
-  const props = useRef({ update })
-  props.current = { update }
+  const props = useRef({ update: editing?.update })
+  props.current = { update: editing?.update }
   const leader = useRef<{ pane: PaneKey; until: number } | null>(null)
   const outer = useDefaultLayout({ id: MERGE_SPLIT })
   const inner = useDefaultLayout({ id: `${INPUTS_SPLIT}-${showBase ? "base" : "sides"}` })
@@ -174,7 +185,7 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
   }
   const createInput = (pane: Pane) => (parent: HTMLElement) => {
     const text = pane === "current" ? conflict.current : pane === "incoming" ? conflict.incoming : conflict.base
-    const { view, dispose } = mount(parent, path, text ?? "", `${PANE_TITLES[pane]} side of ${path}`, false, wrapping.current, inputExtension(pane, source, accept))
+    const { view, dispose } = mount(parent, path, text ?? "", `${PANE_TITLES[pane]} side of ${path}`, false, wrapping.current, inputExtension(pane, source, editing ? accept : null))
     const detach = attach(pane, view)
     const result = views.current.result
     if (!result) return () => { detach(); dispose() }
@@ -193,9 +204,9 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
       if (before !== after) showRegions(after)
       if (!change.docChanged || change.transactions.some(transaction => transaction.annotation(fromDocument))) return
       written.current = true
-      props.current.update(change.state.sliceDoc())
+      props.current.update?.(change.state.sliceDoc())
     })
-    const { view, dispose } = mount(parent, path, start.text, `Result of ${path}`, true, wrapping.current, [resultExtension(source, place(doc, start.tracked)), listener])
+    const { view, dispose } = mount(parent, path, start.text, `Result of ${path}`, editing !== undefined, wrapping.current, [resultExtension(source, place(doc, start.tracked)), listener])
     const detach = attach("result", view)
     showRegions(view.state.field(placed))
     return () => { detach(); dispose() }
@@ -203,7 +214,7 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
 
   useEffect(() => {
     const view = views.current.result
-    if (!view || !written.current || view.state.sliceDoc() === draft) return
+    if (!view || draft === undefined || !written.current || view.state.sliceDoc() === draft) return
     const next = track(conflict, draft)
     const doc = view.state.toText(draft)
     setLocated(next.located)
@@ -251,7 +262,7 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
     setLocated(true)
     if (view) replaceResult(view, fresh.text, fresh.tracked)
   }
-  const finish = () => {
+  const finish = ({ complete }: Editing) => {
     const contents = views.current.result?.state.sliceDoc()
     if (contents === undefined) return
     if (remaining === 0) {
@@ -272,15 +283,17 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
   return <>
     <div className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
       <span className="min-w-0 flex-1 truncate px-2 text-xs">
-        <span className="max-sm:hidden"><span className="font-mono">{path}</span> · </span><span role="status" data-testid="merge-remaining">{located ? remainingLabel(remaining) : "Your edits moved the conflicts, so they are not marked"}</span>
+        <span className="max-sm:hidden"><span className="font-mono">{path}</span> · </span><span role="status" data-testid="merge-remaining">{!editing ? conflictsLabel(remaining) : located ? remainingLabel(remaining) : "Your edits moved the conflicts, so they are not marked"}</span>
       </span>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous conflict" title={`Previous conflict (${MERGE_KEYS.previous})`} disabled={regions.length === 0} onClick={() => step(false)}><ChevronUpIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next conflict" title={`Next conflict (${MERGE_KEYS.next})`} disabled={regions.length === 0} onClick={() => step(true)}><ChevronDownIcon /></Button>
       <div className="flex items-center max-sm:basis-full max-sm:justify-end">
         <WrapButton />
         <button className="wb-action" aria-pressed={showBase} onClick={() => setShowBase(!showBase)}>{SHOW_BASE}</button>
-        <button className="wb-action" onClick={reset}>{RESET_RESULT}</button>
-        <Button size="sm" className="mx-1 min-h-9" disabled={busy} onClick={finish}>{busy ? "Completing…" : COMPLETE_MERGE}</Button>
+        {editing && <>
+          <button className="wb-action" onClick={reset}>{RESET_RESULT}</button>
+          <Button size="sm" className="mx-1 min-h-9" disabled={editing.busy} onClick={() => finish(editing)}>{editing.busy ? "Completing…" : COMPLETE_MERGE}</Button>
+        </>}
       </div>
     </div>
     <ResizablePanelGroup orientation="vertical" className="min-h-0 flex-1" defaultLayout={outer.defaultLayout} onLayoutChanged={outer.onLayoutChanged}>

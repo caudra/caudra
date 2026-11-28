@@ -1481,7 +1481,6 @@ mod tests {
                 },
                 FIXTURE_WORKTREE,
                 FIXTURE_VIDEO,
-                true,
             )
         } else {
             Delivery::Play.path(SELF_FRAME_PREFIX, &MediaHash::of(FIXTURE_BYTES))
@@ -1542,14 +1541,12 @@ mod tests {
                     SELF_FRAME_PREFIX,
                     FIXTURE_WORKTREE,
                     FIXTURE_VIDEO,
-                    true,
                     None
                 )),
                 play(workbench::play_scope(
                     SELF_FRAME_PREFIX,
                     FIXTURE_WORKTREE,
                     FIXTURE_VIDEO,
-                    false,
                     Some(FIXTURE_VERSION)
                 )),
             ]),
@@ -1559,7 +1556,6 @@ mod tests {
                     workbench::DOWNLOAD_PATH,
                     FIXTURE_WORKTREE,
                     path,
-                    path != FIXTURE_VIDEO
                 ))
             )),
             _ => json!([
@@ -1569,7 +1565,6 @@ mod tests {
                     workbench::SVG_FRAME_PATH,
                     FIXTURE_WORKTREE,
                     FIXTURE_SVG,
-                    false
                 )),
             ]),
         }

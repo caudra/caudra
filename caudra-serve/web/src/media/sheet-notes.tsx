@@ -17,7 +17,7 @@ import { ADD_NOTE, ADD_NOTE_TITLE, NOTES_STALE, SELECT, UNREADABLE_NOTES } from 
 /** The worktree a view's notes live in: its client, and the workbench that hears when they change. */
 export interface NotesHost {
   client: HostedWorkbench["client"]
-  workbench: Pick<Workbench, "batch" | "includeIgnored">
+  workbench: Pick<Workbench, "batch">
 }
 
 const NO_ACTIVE = () => {}

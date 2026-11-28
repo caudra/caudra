@@ -59,7 +59,7 @@ impl ReplaceRequest {
                 case_sensitive: self.case_sensitive,
                 whole_word: self.whole_word,
                 include: self.include.clone(),
-                hidden: self.include_ignored,
+                hidden: true,
             },
             &self.exclude,
             self.replacement.clone(),
@@ -130,8 +130,8 @@ enum SkipReason {
 }
 
 fn read(root: &Root, path: &str, include_ignored: bool) -> Result<String, SkipReason> {
-    let resolved = root.resolve(path, true).map_err(skip)?;
-    if root.resolve(path, include_ignored).is_err() && resolved.exists() {
+    let resolved = root.resolve(path).map_err(skip)?;
+    if !include_ignored && resolved.exists() && root.ignored(path) {
         return Err(SkipReason::Ignored);
     }
     let file = root.open(path).map_err(skip)?;
@@ -230,9 +230,9 @@ pub(super) async fn apply(
             {
                 return Err(ApiError::bad(INVALID_FILES));
             }
-            let resolved = match root.resolve(&target.path, true) {
+            let resolved = match root.resolve(&target.path) {
                 Ok(path) => path,
-                Err(confined::Error::Dangling) => root.entry_path(&target.path, true)?,
+                Err(confined::Error::Dangling) => root.entry_path(&target.path)?,
                 Err(error) => return Err(error.into()),
             };
             if !targets.insert(resolved) {

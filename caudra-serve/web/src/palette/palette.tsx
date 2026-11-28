@@ -24,6 +24,7 @@ import {
 } from "@/sessions/api"
 import { INDEXING, Snippet } from "#web/sessions/session-list"
 import { everyProject, useApp } from "@/store"
+import { useCompareActions } from "#web/workbench/compare-selection"
 import { useOpenInTab } from "#web/workbench/open"
 import { useWorkbenchClient, useWorktree, worktreeRefOf } from "#web/workbench/use-worktree"
 import { activeTab, worktreeKey } from "@/center/model"
@@ -81,6 +82,7 @@ export default function Palette({
   const visits = useMemo(() => readVisits(localStorage), [])
   const api = useMemo(() => sessionsApi(fetch, localStorage, SELF_NODE), [])
   const manual = useMemo(() => docsApi(fetch, localStorage), [])
+  const compareActions = useCompareActions(worktree ? worktreeRefOf(worktree) : null, () => client.refs())
   const actionQuery = query.trimStart().startsWith(">")
   useEffect(() => {
     let disposed = false
@@ -174,7 +176,7 @@ export default function Palette({
     ? [
         {
           label: "Actions",
-          results: actions.filter((action) =>
+          results: [...actions, ...compareActions].filter((action) =>
             action.label.toLowerCase().includes(query.trimStart().slice(1).trim().toLowerCase())
           ),
         },

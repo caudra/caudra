@@ -32,8 +32,6 @@ const HASH: &str = "hash";
 const READ: &str = "read";
 const PATH_FIELD: &str = "path";
 const VERSION_FIELD: &str = "v";
-const INCLUDE_IGNORED_FIELD: &str = "include_ignored";
-const INCLUDED: &str = "true";
 const PDF: &str = "manual.pdf";
 const NEXT_PDF: &str = "manual.next";
 #[cfg(unix)]
@@ -210,18 +208,15 @@ fn only_a_pdf_audio_or_video_streams(path: &str, contents: &str) {
 }
 
 #[test]
-fn an_ignored_file_streams_only_while_ignored_files_show() {
+fn an_ignored_file_streams() {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join(GITIGNORE), format!("{PDF}\n")).unwrap();
     write_pdf(&fixture.root.path().join(PDF), SMALL_BYTES);
-    let ignored = [(INCLUDE_IGNORED_FIELD, INCLUDED)];
-    assert_eq!(probe(&fixture, PDF, &[]).status, StatusCode::NOT_FOUND);
-    let version = version(&fixture, PDF, &ignored);
+    assert_eq!(probe(&fixture, PDF, &[]).status, StatusCode::OK);
+    let version = version(&fixture, PDF, &[]);
     for route in [PREVIEW, HASH] {
-        let hidden = fixture.get(&query(route, PDF, &[(VERSION_FIELD, &version)]));
-        assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{route}");
-        let shown = fixture.get(&query(route, PDF, &[(VERSION_FIELD, &version), ignored[0]]));
-        assert_eq!(shown.status, StatusCode::OK, "{route}");
+        let reply = fixture.get(&query(route, PDF, &[(VERSION_FIELD, &version)]));
+        assert_eq!(reply.status, StatusCode::OK, "{route}");
     }
 }
 

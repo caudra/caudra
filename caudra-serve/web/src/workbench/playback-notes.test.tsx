@@ -54,7 +54,7 @@ const FRAME_SECONDS = 0.02
 const MARKED: Note = { id: "n1", text: "logo flickers", created: CREATED, target: { type: "video", ...STRETCH, box: { x: 10, y: 20, width: 30, height: 40 } }, marks: [BOX] }
 const PLAIN: Note = { id: "n2", created: CREATED, target: { type: "video", start: 6, end: 6 }, marks: [] }
 const SETTLE_ROUNDS = 50
-const WORKBENCH = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false }, includeIgnored: false } as unknown as Workbench
+const WORKBENCH = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false } } as unknown as Workbench
 
 let restore: (() => void)[] = []
 let strokes: unknown[][] = []

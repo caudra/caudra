@@ -57,11 +57,6 @@ const KEY_FACES: Record<KeyRowKey, { label: string; name: string }> = {
 export const SHOW_KEYBOARD = "Show keyboard"
 export const HIDE_KEYBOARD = "Hide keyboard"
 
-/** The keys a touch keyboard lacks. */
-export const KEY_ROW: { key: ExtraKey | "Control"; label: string; name: string }[] = (
-  ["Escape", "Control", "Tab", "ArrowLeft", "ArrowUp", "ArrowDown", "ArrowRight"] as const
-).map((key) => ({ key, ...KEY_FACES[key] }))
-
 /** What a key of the app's rows does: press a key, type text as the keyboard does, under the latches, or scroll to
  * the previous or next prompt. */
 export type KeyPress = { key: KeyRowKey } | { text: string } | { prompt: -1 | 1 }

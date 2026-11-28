@@ -133,7 +133,7 @@ function fakeClient(notes: string | null, bytes: number) {
 
 async function mount(notes: string | null, { stream, changed, session = false, pdf = true, bytes = PDF_BYTES.length }: { stream?: Shown; changed?: () => void; session?: boolean; pdf?: boolean; bytes?: number } = {}) {
   const client = fakeClient(notes, bytes)
-  const workbench = { batch: BATCH, includeIgnored: false } as unknown as Workbench
+  const workbench = { batch: BATCH } as unknown as Workbench
   const mounted = await mountInApp(
     <PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} stream={stream} changed={changed} />,
     (store) => store.setState({ serverFeatures: pdf ? [PDF_FEATURE] : [] })
@@ -179,7 +179,7 @@ test.each<[string, Shown | undefined, string]>([
 
   expect(viewer?.item.source).toMatchObject({ type: "file", path: PATH, version })
   expect(client.probe).toHaveBeenCalledTimes(stream ? 0 : 1)
-  expect(client.hash.mock.calls).toEqual([[PATH, version, false]])
+  expect(client.hash.mock.calls).toEqual([[PATH, version]])
   const [path, contents] = client.createFile.mock.calls[0]!
   expect(path).toBe(NOTES_PATH)
   expect(parseSidecar(contents)?.sidecar).toEqual(sidecar({ source: { name: NAME, sha256: HASHES[version]!, media: "pdf", pages: PAGES }, notes: [] }))
@@ -279,7 +279,7 @@ test("a streamed PDF whose file left the version shown tells the tab", async () 
   const changed = mock(() => {})
   const client = fakeClient(JSON.stringify(sidecar()), LARGE_BYTES)
   client.hash.mockImplementation(async () => { throw new WorkbenchError(CHANGED, "changed") })
-  const workbench = { batch: BATCH, includeIgnored: false } as unknown as Workbench
+  const workbench = { batch: BATCH } as unknown as Workbench
   await mountInApp(<PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} stream={{ version: STREAMED, bytes: LARGE_BYTES }} changed={changed} />)
   await until(() => changed.mock.calls.length > 0)
 
@@ -295,7 +295,7 @@ test("a PDF that left the version a probe found is probed again and shown at the
     if (version === PROBED) throw new WorkbenchError(CHANGED, "changed")
     return { version, bytes: PDF_BYTES.length, sha256: HASHES[version]! }
   })
-  const workbench = { batch: BATCH, includeIgnored: false } as unknown as Workbench
+  const workbench = { batch: BATCH } as unknown as Workbench
   await mountInApp(<PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} />)
   await until(() => status() === PDF_CHANGED)
 

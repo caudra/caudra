@@ -86,7 +86,7 @@ export default function ImageNotes({
             : null
 
   const readPicture = async () => {
-    const read = await client.read(path, { include_ignored: workbench.includeIgnored })
+    const read = await client.read(path)
     if (read.status === 304) throw new Error(IMAGE_UNREADABLE)
     const picture = { mimeType: read.contentType.split(";")[0].trim(), data: toBase64(new Uint8Array(read.bytes)) }
     return { picture, hash: read.hash, size: read.bytes.byteLength }

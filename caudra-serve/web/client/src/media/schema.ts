@@ -4,11 +4,11 @@ import { instancePath } from "@/nodes/routing"
 
 const MEDIA = "media\\/[0-9a-f]{64}\\/"
 const WORKTREE_FILE = "worktrees\\/[A-Za-z0-9_-]+\\/"
-const FILE_QUERY = "\\?path=[^&#]+(&include_ignored=true)?&"
+const FILE_QUERY = "\\?path=[^&#]+&"
 /** The version of a worktree file a play ticket plays alone, when it names one. */
 const VERSION_QUERY = "(v=[a-f0-9]{32}&)?"
 /** A worktree path a download names, which is empty for the whole worktree. */
-const DOWNLOAD_QUERY = "\\?path=[^&#]*(&include_ignored=true)?&"
+const DOWNLOAD_QUERY = "\\?path=[^&#]*&"
 
 /** A ticketed URL of a stored file or a worktree file in any node's frame
  * content. */

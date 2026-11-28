@@ -14,7 +14,6 @@ export type FileSource = {
   type: "file"
   path: string
   worktreeId?: string
-  includeIgnored?: boolean
   /** The version of the file a viewer streams, as a probe of it named. Without one a viewer
    * shows the file as it is. */
   version?: string
@@ -153,7 +152,6 @@ export function fileMedia(
   {
     contentType,
     worktreeId,
-    includeIgnored,
     version,
     node,
     instance
@@ -161,7 +159,7 @@ export function fileMedia(
 ): MediaItem | null {
   const kind = previewKind({ filename: path, contentType })
   if (!kind || kind === "html") return null
-  const source: FileSource = { type: "file", path, worktreeId, includeIgnored, version, node, instance }
+  const source: FileSource = { type: "file", path, worktreeId, version, node, instance }
   const title = path.split("/").at(-1) || path
   return kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
 }
@@ -173,7 +171,7 @@ export function mediaKey(item: MediaItem): string {
     case "media":
       return `${source.node ?? ""}:${source.instance ?? ""}:${source.sha256}`
     case "file":
-      return `${source.version ? `${source.version}:` : ""}${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId ?? ""}:${source.includeIgnored ?? false}:${source.path}`
+      return `${source.version ? `${source.version}:` : ""}${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId ?? ""}:${source.path}`
     case "revision":
       return `revision:${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId}:${source.target}:${source.base ?? ""}:${source.revision ?? ""}:${source.from ?? ""}:${source.path}:${source.side}`
     case "base64":

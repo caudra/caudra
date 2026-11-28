@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { composedSteps, type ComposedStep } from "~/terminal/compose"
+import { composedSteps, type ComposedStep } from "#web/terminal/compose"
 
 const LINE = "git status"
 const LINES = "first line\nsecond line"

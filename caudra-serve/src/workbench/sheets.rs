@@ -77,8 +77,6 @@ pub(super) struct SaveQuery {
     /// The hash of the `.xlsx` file the viewer loaded, which the save replaces. Without one, the
     /// save makes a new file.
     expected_hash: Option<String>,
-    #[serde(default)]
-    include_ignored: bool,
 }
 
 /// `xlsx` in the engine's encoding, once it passed the bounds. Blocks.
@@ -139,7 +137,7 @@ pub(super) async fn sheet(
     Query(query): Query<FileQuery>,
 ) -> Result<Converted, ApiError> {
     let bytes = run(state, id, Access::Read, move |root, _| {
-        require_file(root, &query.path, query.include_ignored)?;
+        require_file(root, &query.path)?;
         Ok(root.read(&query.path)?)
     })
     .await?;
@@ -223,13 +221,13 @@ pub(super) async fn save(
 /// makes a new file where nothing is, below folders it may still have to make. Blocks.
 fn replaced(root: &Root, query: &SaveQuery) -> Result<Option<Vec<u8>>, ApiError> {
     let Some(expected) = &query.expected_hash else {
-        return match fs::symlink_metadata(root.entry_path(&query.path, true)?) {
+        return match fs::symlink_metadata(root.entry_path(&query.path)?) {
             Ok(_) => Err(ApiError::new(StatusCode::CONFLICT, TAKEN)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(confined::Error::Io(error).into()),
         };
     };
-    require_file(root, &query.path, query.include_ignored)?;
+    require_file(root, &query.path)?;
     let original = root.read(&query.path)?;
     if hash(&original) != *expected {
         return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));

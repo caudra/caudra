@@ -50,7 +50,7 @@ function sidecarText(sidecar: Sidecar): string {
  * is written. */
 export function useSidecar(
   client: HostedWorkbench["client"],
-  { batch, includeIgnored }: Pick<Workbench, "batch" | "includeIgnored">,
+  { batch }: Pick<Workbench, "batch">,
   path: string,
   media: Media
 ) {
@@ -67,7 +67,7 @@ export function useSidecar(
   }, [batch, notesPath])
   useEffect(() => {
     let live = true
-    client.read(notesPath, { include_ignored: includeIgnored }).then(
+    client.read(notesPath).then(
       (read) => {
         if (!live || read.status === 304) return
         const parsed = read.binary ? null : parseSidecar(new TextDecoder().decode(read.bytes))
@@ -81,12 +81,12 @@ export function useSidecar(
     return () => {
       live = false
     }
-  }, [client, notesPath, includeIgnored, media, changed, reloads])
+  }, [client, notesPath, media, changed, reloads])
 
   const save = (base: Notes, next: Sidecar) => {
     const turn = writes.current.then(async () => {
       const text = sidecarText(next)
-      const written = base.kind === "read" ? await client.write(notesPath, text, base.hash, includeIgnored) : await client.createFile(notesPath, text)
+      const written = base.kind === "read" ? await client.write(notesPath, text, base.hash) : await client.createFile(notesPath, text)
       latest.current = { kind: "read", hash: written.hash, sidecar: next, readOnly: false }
       setNotes(latest.current)
     })
@@ -103,7 +103,7 @@ export function useSidecar(
       if (base.kind !== "read") return false
       const next = edit(base.sidecar)
       try {
-        const written = await client.write(notesPath, sidecarText(next), base.hash, includeIgnored)
+        const written = await client.write(notesPath, sidecarText(next), base.hash)
         latest.current = { kind: "read", hash: written.hash, sidecar: next, readOnly: false }
         setNotes(latest.current)
         return true

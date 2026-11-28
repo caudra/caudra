@@ -1,10 +1,10 @@
 import { z } from "zod"
 import {
-  caudraMountsSchema, commandSchema, commitDetailSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, streamSchema, ticketSchema,
+  caudraMountsSchema, commandSchema, commitDetailSchema, compareSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  mergeabilitySchema, originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, streamSchema, ticketSchema,
   treeSchema, undoCommitSchema, uploadCheckSchema, VERSION_FIELD, versionHashSchema,
-  type CommitOrigins, type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
-  type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type Stream, type TagRequest, type UploadCheck, type WorkbenchEvent,
+  type CommitOrigins, type CommitRequest, type CompareQuery, type DiffQuery, type MergePreviewQuery, type MergeRequest, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
+  type FileDiff, type GitOperation, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type Stream, type TagRequest, type UploadCheck, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { downloadTicketSchema } from "@/media/schema"
@@ -18,11 +18,19 @@ const UPLOAD_CHECK_LIMIT = 10_000
 /** The `read` reply header that says whether the file holds binary bytes. */
 export const BINARY_HEADER = "x-caudra-binary"
 
+/** The reason a merge refused with 409 gives when it stopped on conflicts. */
+export const MERGE_CONFLICTS = "conflicts"
+
 export class WorkbenchError extends Error {
   readonly status: number
   /** The refusal's JSON body, for a caller that needs more than its message. */
   readonly body: unknown
   constructor(status: number, message: string, body?: unknown) { super(message); this.status = status; this.body = body }
+  /** The refusal's reason, when its body names one. */
+  get reason(): string | undefined {
+    const parsed = errorSchema.safeParse(this.body)
+    return parsed.success ? parsed.data.reason : undefined
+  }
 }
 
 export type FileRead = { status: 304; hash: string } | {
@@ -46,7 +54,7 @@ type Options = {
    * open, and the hub reads the same store. */
   originsFrom?: (commits: string[]) => Promise<CommitOrigins>
 }
-type ReadOptions = { include_ignored?: boolean; etag?: string; range?: string; signal?: AbortSignal }
+type ReadOptions = { etag?: string; range?: string; signal?: AbortSignal }
 /** A diff with the ETag that names it, which a later read sends to skip an unchanged reply. */
 export type CachedDiff = { value: FileDiff; etag: string }
 
@@ -106,7 +114,7 @@ export function workbenchClient(id: string, options: Options) {
     async publish(body: { https_url: string; ssh_url: string | null; remote: string }) {
       return z.object({ remote: z.string(), pushed: z.boolean(), output: z.string() }).parse(await (await post("git/publish", body)).json())
     },
-    tree: (filePath = "", include_ignored = false) => get(treeSchema, "tree", { path: filePath, include_ignored }),
+    tree: (filePath = "") => get(treeSchema, "tree", { path: filePath }),
     caudraMounts: () => get(caudraMountsSchema, "caudra"),
     quickOpen: (q: string, include_ignored = false, limit = 50) => get(quickOpenSchema, "quick-open", { q, include_ignored, limit }),
     status: () => get(statusSchema, "git/status"),
@@ -122,6 +130,10 @@ export function workbenchClient(id: string, options: Options) {
       return detail.origin ? detail : { ...detail, origin: (await hubOrigins([detail.id]))[detail.id] ?? null }
     },
     range: (base: string, head: string) => get(rangeSchema, "git/range", { base, head }),
+    compare: ({ direct, files_only, ...query }: CompareQuery) => get(compareSchema, "git/compare", { ...query, direct: direct || undefined, files_only: files_only || undefined }),
+    /** How merging commit `head` into commit `base` goes, or `checking` while the server still works it out. */
+    mergeability: (base: string, head: string) => get(mergeabilitySchema, "git/mergeability", { base, head }),
+    compareConflict: (query: MergePreviewQuery) => get(conflictSchema, "git/compare/conflict", query),
     stashes: () => get(stashesSchema, "git/stashes"),
     async diff(query: DiffQuery, cached?: CachedDiff): Promise<CachedDiff> {
       const response = await request(path("git/diff", { ...query }), { headers: cached ? { "If-None-Match": cached.etag } : {} })
@@ -141,35 +153,35 @@ export function workbenchClient(id: string, options: Options) {
       const headers = new Headers()
       if (readOptions.etag) headers.set("If-None-Match", readOptions.etag)
       if (readOptions.range) headers.set("Range", readOptions.range)
-      const response = await request(path("read", { path: filePath, include_ignored: readOptions.include_ignored }), { headers, signal: readOptions.signal })
+      const response = await request(path("read", { path: filePath }), { headers, signal: readOptions.signal })
       const hash = hashSchema.parse({ hash: response.headers.get("x-caudra-content-hash") }).hash
       if (response.status === 304) return { status: 304, hash }
       const status = z.union([z.literal(200), z.literal(206)]).parse(response.status)
       return { status, hash, etag: response.headers.get("etag") ?? "", binary: response.headers.get(BINARY_HEADER) === "true", contentType: response.headers.get("content-type") ?? "application/octet-stream", contentRange: response.headers.get("content-range"), bytes: await response.arrayBuffer() }
     },
     /** Where `read` fetches `filePath` from, for a reader that asks for its own ranges through `send`. */
-    readUrl: (filePath: string, include_ignored = false) => path("read", { path: filePath, include_ignored }),
+    readUrl: (filePath: string) => path("read", { path: filePath }),
     /** The type, length and version of the PDF, audio or video file `filePath` names, which a
      * viewer streams at that version from `previewUrl`. */
-    async probe(filePath: string, include_ignored = false): Promise<Stream> {
-      const { headers } = await request(path("preview", { path: filePath, include_ignored }), { method: "HEAD" })
+    async probe(filePath: string): Promise<Stream> {
+      const { headers } = await request(path("preview", { path: filePath }), { method: "HEAD" })
       return streamSchema.parse({ contentType: headers.get("content-type"), bytes: headers.get("content-length"), version: headers.get("etag") })
     },
     /** Where a viewer reads `filePath` in ranges through `send`, refused with 412 once the file has
      * left `version`. */
-    previewUrl: (filePath: string, version: string, include_ignored = false) => path("preview", { path: filePath, include_ignored, [VERSION_FIELD]: version }),
+    previewUrl: (filePath: string, version: string) => path("preview", { path: filePath, [VERSION_FIELD]: version }),
     /** The SHA-256 of `filePath` at `version`, refused with 412 once the file has left it. */
-    hash: (filePath: string, version: string, include_ignored = false) => get(versionHashSchema, "hash", { path: filePath, include_ignored, [VERSION_FIELD]: version }),
+    hash: (filePath: string, version: string) => get(versionHashSchema, "hash", { path: filePath, [VERSION_FIELD]: version }),
     /** A request on this worktree's node as this device, which throws the server's refusal. */
     send: request,
     url: path,
-    async write(path: string, contents: string, expected_hash: string, include_ignored = false) {
-      return hashSchema.parse(await (await post("write", { path, contents, expected_hash, include_ignored })).json())
+    async write(path: string, contents: string, expected_hash: string) {
+      return hashSchema.parse(await (await post("write", { path, contents, expected_hash })).json())
     },
     /** Writes `bytes` to `path` over the file whose hash is `expected_hash`, or, with null, as a
      * new file and the folders above it, refused with 409 when something is there. */
-    async writeBytes(filePath: string, bytes: BodyInit, expected_hash: string | null, include_ignored = false) {
-      const url = path("write-bytes", { path: filePath, expected_hash: expected_hash ?? undefined, include_ignored })
+    async writeBytes(filePath: string, bytes: BodyInit, expected_hash: string | null) {
+      const url = path("write-bytes", { path: filePath, expected_hash: expected_hash ?? undefined })
       return hashSchema.parse(await (await request(url, { method: "PUT", body: bytes })).json())
     },
     async replacePreview(request: ReplaceRequest) {
@@ -185,10 +197,10 @@ export function workbenchClient(id: string, options: Options) {
     },
     async rename(from: string, to: string) { await post("rename", { from, to }) },
     /** A link that downloads the file `path` names, or the folder as a zip archive. */
-    async downloadTicket(path: string, include_ignored = false) {
-      return downloadTicketSchema.parse(await (await post("download-ticket", { path, include_ignored })).json())
+    async downloadTicket(path: string) {
+      return downloadTicketSchema.parse(await (await post("download-ticket", { path })).json())
     },
-    async delete(path: string, include_ignored = false) { await post("delete", { path, include_ignored }) },
+    async delete(path: string) { await post("delete", { path }) },
     /** Where a `PUT` of a file's bytes uploads it to `path`, replacing a file there only with `replace`. */
     uploadUrl: (filePath: string, replace: boolean) => path("upload", { path: filePath, replace }),
     /** Which of `paths` hold a file an upload would replace, and which an upload can never write. */
@@ -222,13 +234,17 @@ export function workbenchClient(id: string, options: Options) {
     checkoutDetached: (commitId: string) => command("checkout-detached", { id: commitId }),
     tag: (request: TagRequest) => command("tag", request),
     cherryPick: (commitId: string) => command("cherry-pick", { id: commitId }),
+    /** Refused with 409 and reason {@link MERGE_CONFLICTS} when the merge stopped on conflicts it left to resolve. */
+    merge: (request: MergeRequest) => command("merge", request),
+    /** Aborts `expected`, the merge, cherry-pick, revert or rebase that stopped partway; refused with 409 when another is under way. */
+    abort: (expected: GitOperation) => command("abort", { expected }),
     stash: (request: StashRequest = {}) => command("stash", request),
     stashApply: (entry: StashEntry) => command("stash/apply", entry),
     stashPop: (entry: StashEntry) => command("stash/pop", entry),
     stashDrop: (entry: StashEntry) => command("stash/drop", entry),
-    async connect(kind: "watch" | "search", onEvent: (event: WorkbenchEvent) => void, origin: string, include_ignored = false) {
+    async connect(kind: "watch" | "search", onEvent: (event: WorkbenchEvent) => void, origin: string) {
       const { ticket } = ticketSchema.parse(await (await post(`${kind}/ticket`)).json())
-      const url = new URL(path(`${kind}/connect`, { include_ignored }), origin)
+      const url = new URL(path(`${kind}/connect`), origin)
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
       const socket = openSocket(url, [PROTOCOL, `caudra.ticket.${ticket}`])
       socket.addEventListener("message", event => {

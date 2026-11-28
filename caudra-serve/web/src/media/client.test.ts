@@ -83,6 +83,6 @@ test("a worktree file downloads through a ticket for the file as it is, whatever
   await downloadFile({ ...STREAMED, version: VERSION }, null)
   const [path, init] = fetch.mock.calls[0]
   expect(path).toBe("/api/n/self/worktrees/tree/download-ticket")
-  expect(JSON.parse(init!.body as string)).toEqual({ path: STREAMED.path, include_ignored: false })
+  expect(JSON.parse(init!.body as string)).toEqual({ path: STREAMED.path })
   expect(click.mock.contexts[0]).toMatchObject({ href: expect.stringContaining(DOWNLOAD) })
 })

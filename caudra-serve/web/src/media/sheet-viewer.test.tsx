@@ -265,7 +265,7 @@ class Disk {
     const path = url.searchParams.get("path") ?? ""
     const base = url.searchParams.get(EXPECTED_HASH_FIELD)
     if (url.pathname.endsWith("/tree"))
-      return Response.json({ entries: [...this.files.keys()].map((name) => ({ path: name, kind: "file", symlink: false, bytes: 1 })), truncated: false })
+      return Response.json({ entries: [...this.files.keys()].map((name) => ({ path: name, kind: "file", symlink: false, bytes: 1, ignored: false })), truncated: false })
     if (url.pathname.includes(MEDIA_ROUTE)) {
       this.fetched.push(`${url.pathname}${url.search}`)
       const stored = this.stored.get(url.pathname.slice(url.pathname.lastIndexOf("/") + 1))
@@ -451,7 +451,7 @@ function notesFile(text: string | null = null) {
     write: keep,
     createFile: keep,
   }
-  const workbench = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false }, includeIgnored: false }
+  const workbench = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), git: false, all: false } }
   const host = { client: client as unknown as HostedWorkbench["client"], workbench } as NotesHost
   return { host, sidecar: (): Sidecar | null => (kept.text === null ? null : (parseSidecar(kept.text)?.sidecar ?? null)) }
 }
@@ -1263,7 +1263,7 @@ test("a prompt sent while a going view's save is on its way is refused when the 
 })
 
 /** Edits the workbook, edits it again while the save of the first edit is held, and shows the file
- * from another source, as Show ignored files does, until the engine shows what it loaded. Answers
+ * from another source, such as another instance of its node, until the engine shows what it loaded. Answers
  * how to let the held saves answer, and how to tell the view the file changed to a version. */
 async function reopenedDuringSave(disk: Disk) {
   const show = await opened(disk)
@@ -1272,10 +1272,10 @@ async function reopenedDuringSave(disk: Disk) {
   await elapse(SAVE_DELAY_MS)
   await edit(8)
   const edited = shownModel()
-  const ignoredShown = { ...FILE, includeIgnored: true }
-  show(disk.hash(), true, ignoredShown)
+  const elsewhere = { ...FILE, instance: "other-instance" }
+  show(disk.hash(), true, elsewhere)
   await settled(() => shownModel() !== edited)
-  return { answer, changed: (version: string) => show(version, true, ignoredShown) }
+  return { answer, changed: (version: string) => show(version, true, elsewhere) }
 }
 
 test("a view shown from another source while its save is on its way saves the edits made since over the version that save wrote", async () => {

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import type { Tree } from "@/workbench/schema"
 import { inWorktree } from "./working-tree"
 
-const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
+const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0, ignored: false })
 const CHILDREN: Record<string, Tree> = {
   "": { entries: [entry("src", "directory"), entry("README.md", "file"), entry("docs", "directory")], truncated: false },
   src: { entries: [entry("src/a.ts", "file"), entry("src/lib", "directory")], truncated: false },

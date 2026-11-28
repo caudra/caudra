@@ -203,7 +203,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
           title={SAVE_TO_PROJECT}
           description={`Pick where a copy of ${saving.item.title} goes. Caudra makes any missing folders.`}
           suggested={artifactFileName(saving.item, saving.blob.type)}
-          write={(client, path, hash) => client.writeBytes(path, saving.blob, hash, true)}
+          write={(client, path, hash) => client.writeBytes(path, saving.blob, hash)}
           saved={(target, path) => {
             setSaving(null)
             toast.success(`Saved ${path}`, { action: { label: "Open", onClick: () => openFile(worktreeRefOf(target), path) } })

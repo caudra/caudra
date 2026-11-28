@@ -86,7 +86,6 @@ export default function PlaybackNotes({
   changed?: () => void
 }) {
   const media = item.kind
-  const { includeIgnored } = workbench
   const { notes, save, change, settled } = useSidecar(client, workbench, path, media)
   const [probed, setProbed] = useState<string | null>(null)
   const [probes, setProbes] = useState(0)
@@ -129,7 +128,7 @@ export default function PlaybackNotes({
   const hashOf = (at: string) => {
     let sha256 = hashes.current.get(at)
     if (!sha256) {
-      sha256 = client.hash(path, at, includeIgnored).then((reply) => reply.sha256)
+      sha256 = client.hash(path, at).then((reply) => reply.sha256)
       hashes.current.set(at, sha256)
       sha256.catch(() => hashes.current.delete(at))
     }
@@ -139,14 +138,14 @@ export default function PlaybackNotes({
   useEffect(() => {
     if (stream) return
     let live = true
-    client.probe(path, includeIgnored).then(
+    client.probe(path).then(
       (probe) => live && setProbed(probe.version),
       (error: unknown) => live && setFailure(errorMessage(error))
     )
     return () => {
       live = false
     }
-  }, [client, path, includeIgnored, stream, probes])
+  }, [client, path, stream, probes])
   useEffect(() => {
     if (!version || notes.kind !== "read") return
     let live = true

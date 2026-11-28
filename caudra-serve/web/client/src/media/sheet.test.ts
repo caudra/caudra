@@ -79,8 +79,8 @@ describe("sheetUrl", () => {
   })
 
   test("a worktree file converts beside where it is read, keeping its query", () => {
-    const source: MediaSource = { type: "file", path: "books/budget.xlsx", worktreeId: TREE.id, includeIgnored: true, instance: INSTANCE }
-    expect(sheetUrl(source, TARGET)).toBe(`/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget.xlsx&include_ignored=true&instance=${INSTANCE}`)
+    const source: MediaSource = { type: "file", path: "books/budget.xlsx", worktreeId: TREE.id, instance: INSTANCE }
+    expect(sheetUrl(source, TARGET)).toBe(`/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget.xlsx&instance=${INSTANCE}`)
   })
 
   test("a workbook in a revision has no converted form", () => {
@@ -206,7 +206,7 @@ describe("a copy's name", () => {
   })
 
   test("a copy takes a name its folder lacks", async () => {
-    const listing = { entries: [RELATIVE_PATH, FIRST_COPY].map((path) => ({ path, kind: "file", symlink: false, bytes: 1 })), truncated: false }
+    const listing = { entries: [RELATIVE_PATH, FIRST_COPY].map((path) => ({ path, kind: "file", symlink: false, bytes: 1, ignored: false })), truncated: false }
     const { send, paths } = server(Response.json(listing))
 
     expect(await freeCopyPath(FILE, TARGET, send)).toBe(SECOND_COPY)

@@ -15,6 +15,7 @@ import { createBrowserSlice, type BrowserState } from "@/store/browser"
 import { createBtwSlice, type BtwState } from "@/store/btw"
 import { createCenterSlice, type CenterState } from "@/store/center"
 import { createChangesSlice, type ChangesState } from "@/store/changes"
+import { createCompareSlice, type CompareState } from "@/store/compare"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createControlsSlice, type ControlsState } from "@/store/controls"
 import { createConnectSlice, type ConnectState, type PageLocation } from "@/store/connect"
@@ -46,6 +47,7 @@ export * from "@/store/browser"
 export * from "@/store/btw"
 export * from "@/store/center"
 export * from "@/store/changes"
+export * from "@/store/compare"
 export * from "@/store/composer"
 export * from "@/store/controls"
 export * from "@/store/devices"
@@ -75,6 +77,7 @@ export type AppState = ShellState &
   BtwState &
   CenterState &
   ChangesState &
+  CompareState &
   ComposerState &
   ControlsState &
   ConnectState &
@@ -135,6 +138,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createBtwSlice()(...slice),
     ...createCenterSlice(deps.storage, deps.tabStorage)(...slice),
     ...createChangesSlice()(...slice),
+    ...createCompareSlice(...slice),
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createControlsSlice()(...slice),
