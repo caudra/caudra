@@ -26,6 +26,7 @@ const FIRST = "Fix the build."
 const SECOND = "Now the tests."
 const END_TURN = "end_turn"
 const DRAFT = { text: FIRST, attachments: [] }
+const UNSAVED = "budget.xlsx changed on disk since it was opened"
 
 function content(text: string): ContentBlock[] {
   return [{ type: "text", text }]
@@ -36,7 +37,12 @@ function sent(promptId: string, text: string): ChatStep {
 }
 
 function sendOf(promptId: string, text: string, channel: number) {
-  return { type: "Send" as const, key: SELF, channel, sessionId: SESSION, promptId, messageId: `m-${promptId}`, content: content(text), steer: false }
+  return { type: "Send" as const, key: SELF, channel, sessionId: SESSION, promptId, messageId: `m-${promptId}`, content: content(text), steer: false, draft: { text, attachments: [] } }
+}
+
+/** The runtime's word that a save prompt `p1` waited for on `channel` failed. */
+function unsaved(channel: number): ChatStep {
+  return message({ type: "PromptPreparationFailed", key: SELF, channel, sessionId: SESSION, promptId: "p1", messageId: "m-p1", steer: false, queued: false, draft: DRAFT, reason: UNSAVED })
 }
 
 /** The socket dropped and waits out its reconnect. */
@@ -241,6 +247,40 @@ test("a prompt already out cannot be taken back", () => {
     effects.none(),
     model((current) => expect(current.outbox.map((entry) => entry.messageId)).toEqual(["m-p1"]))
   )
+})
+
+test("a prompt held while the socket was down whose saves fail as it goes out on the next socket is not kept, and its draft goes back", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    ...lost(),
+    sent("p1", FIRST),
+    ...reloads(),
+    effects.expectExact([sendOf("p1", FIRST, 2)]),
+    unsaved(2),
+    effects.expectExact([{ type: "ReturnDraft", sessionId: SESSION, draft: DRAFT }, { type: "ScheduleFlush" }]),
+    model((current) => expect(current.outbox).toEqual([]))
+  )
+})
+
+test.each<[string, string[], ChatStep[], ChatStep[], (number | null)[]]>([
+  ["waits for the person, so the failure takes it back", [], [], [effects.expect("ReturnDraft", { draft: DRAFT }), effects.ignore("ScheduleFlush")], []],
+  ["was taken back by the person, so the failure changes nothing more", [], [message({ type: "EditedHeld", messageId: "m-p1" }), effects.expect("ReturnDraft", { draft: DRAFT })], [effects.none()], []],
+  ["went out again on the next socket, so the failure leaves that send alone", [PROMPT_RETRY_FEATURE], [effects.expectExact([sendOf("p1", FIRST, 2)])], [effects.none()], [2]],
+])("a prompt whose saves failed after its socket dropped %s", (_, serverFeatures, meanwhile, then, sentOn) => {
+  const final = chatStory(
+    given({}, { serverFeatures }),
+    ...selfReady(),
+    sent("p1", FIRST),
+    effects.expectExact([sendOf("p1", FIRST, 1)]),
+    ...lost(),
+    ...reloads(),
+    ...meanwhile,
+    unsaved(1),
+    ...then
+  )
+
+  expect(final.outbox.map((entry) => entry.sentOn)).toEqual(sentOn)
 })
 
 test("a deleted session takes its waiting prompts with it", () => {

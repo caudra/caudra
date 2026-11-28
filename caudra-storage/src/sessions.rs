@@ -5,7 +5,7 @@
 
 use std::cmp::{self, Reverse};
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
@@ -20,9 +20,11 @@ use rusqlite::{Error as SqliteError, ErrorCode};
 use tracing::warn;
 
 use crate::autopilot::StoredAutopilot;
+use crate::background::TaskRecord;
 use crate::goal_log::StoredGoalCursor;
 use crate::id::OutputId;
 use crate::id::{ItemId, MessageId, SessionId};
+use crate::media::MediaHash;
 use crate::permission_state::PermissionRuleRecord;
 use crate::thinking::StoredThinking;
 use crate::tool_calls::ToolCallRecord;
@@ -677,6 +679,26 @@ pub struct SessionMeta {
     pub record_coverage: Option<RecordCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_run: Option<StoredOpenRun>,
+    #[serde(default, skip_serializing_if = "StoredSheetVersions::is_empty")]
+    pub sheet_seen: StoredSheetVersions,
+}
+
+/// The version of each workbook the session's `sheet` calls last saw, by absolute path: what the
+/// next call merges against, and what the next turn's start compares the file with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSheetVersions {
+    /// The conversation head that had seen them, which tells a conversation that moved since, as
+    /// a revert moves it, from one that stands where they were taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<ItemId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub versions: BTreeMap<String, MediaHash>,
+}
+
+impl StoredSheetVersions {
+    pub fn is_empty(&self) -> bool {
+        self.head.is_none() && self.versions.is_empty()
+    }
 }
 
 /// A main run that started and has not settled. Written as the run starts and cleared when it
@@ -893,6 +915,15 @@ pub struct Session<M, U, T> {
     /// stores the fork copies them in its own transaction.
     #[serde(skip)]
     forked_outputs: Option<Arc<ForkedOutputs>>,
+    /// The ids of the tool outputs the record holds that this build cannot
+    /// read, which the load left out and the next full save drops. A call must
+    /// never go by one of them meanwhile.
+    #[serde(skip)]
+    unreadable_tool_outputs: Vec<String>,
+    /// The fork's records of the source's background tasks it keeps, stored
+    /// by the same save with each one's transcript and receipts.
+    #[serde(skip)]
+    forked_tasks: Option<Arc<ForkedTasks>>,
 }
 
 /// Removing a tool output or stream stamps it too: one re-added under the same
@@ -908,6 +939,12 @@ struct RewriteStamps {
 struct ForkedOutputs {
     source: SessionId,
     ids: Vec<OutputId>,
+}
+
+#[derive(Debug)]
+struct ForkedTasks {
+    source: SessionId,
+    records: Vec<TaskRecord>,
 }
 
 impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
@@ -944,6 +981,8 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             base_write_version: AtomicI64::new(write_version),
             write_version: Arc::clone(&self.write_version),
             forked_outputs: self.forked_outputs.clone(),
+            unreadable_tool_outputs: self.unreadable_tool_outputs.clone(),
+            forked_tasks: self.forked_tasks.clone(),
         }
     }
 }
@@ -1595,6 +1634,8 @@ where
             base_write_version: AtomicI64::new(-1),
             write_version: new_write_version(),
             forked_outputs: None,
+            unreadable_tool_outputs: Vec::new(),
+            forked_tasks: None,
         }
     }
 
@@ -1608,6 +1649,17 @@ where
 
     pub fn tool_outputs(&self) -> &HashMap<String, Arc<T>> {
         &self.tool_outputs
+    }
+
+    pub fn unreadable_tool_outputs(&self) -> &[String] {
+        &self.unreadable_tool_outputs
+    }
+
+    /// Has the session hold `ids` as tool outputs this build cannot read, as
+    /// a load of them leaves them.
+    #[cfg(debug_assertions)]
+    pub fn set_unreadable_tool_outputs(&mut self, ids: Vec<String>) {
+        self.unreadable_tool_outputs = ids;
     }
 
     pub fn tool_records(&self) -> &HashMap<String, ToolCallRecord> {
@@ -1889,6 +1941,14 @@ where
     /// the outputs its history references.
     pub fn copy_saved_outputs_from(&mut self, source: SessionId, ids: Vec<OutputId>) {
         self.forked_outputs = (!ids.is_empty()).then(|| Arc::new(ForkedOutputs { source, ids }));
+    }
+
+    /// Has the save that first stores this session store `records`, its
+    /// versions of `source`'s background task records, with the transcript,
+    /// receipts and result output `source` holds for each.
+    pub fn copy_background_tasks_from(&mut self, source: SessionId, records: Vec<TaskRecord>) {
+        self.forked_tasks =
+            (!records.is_empty()).then(|| Arc::new(ForkedTasks { source, records }));
     }
 
     /// A change under an existing id is not expressible as an append, so it

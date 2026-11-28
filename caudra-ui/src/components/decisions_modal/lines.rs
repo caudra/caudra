@@ -145,6 +145,11 @@ pub(super) fn overview(ctx: &DecisionsModalContext, theme: &Theme) -> Vec<Line<'
         format!("{} ms", config.rerank_timeout_ms),
         theme,
     ));
+    lines.push(field(
+        "Browser timeout",
+        format!("{} ms", config.browser_timeout_ms),
+        theme,
+    ));
 
     lines.push(Line::default());
     lines.push(heading(HEALTH_HEADING, theme));

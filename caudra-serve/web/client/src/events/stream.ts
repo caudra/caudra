@@ -136,6 +136,8 @@ export interface BrowserNews {
   node: NodeId
   project: string
   running: boolean
+  /** The named profile the project uses, `null` while it uses its own. */
+  profile: string | null
   tabs: Tab[]
   install: InstallProgress
 }

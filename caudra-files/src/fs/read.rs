@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::Error as IoError;
 #[cfg(not(unix))]
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::path::absolute;
 use std::path::{Component, Path, PathBuf};
@@ -67,6 +67,9 @@ pub enum SaveError {
     #[error("{0} changed on disk since it was opened")]
     Stale(PathBuf),
     #[cfg(unix)]
+    #[error("another save or program holds a lock on {0}; try again")]
+    Busy(PathBuf),
+    #[cfg(unix)]
     #[error(
         "save may have completed for {path}, but could not be confirmed; reopen and review the source: {source}"
     )]
@@ -81,6 +84,8 @@ pub enum SaveError {
         #[source]
         source: std::io::Error,
     },
+    #[error("the save was stopped before it replaced {0}")]
+    Stopped(PathBuf),
 }
 
 /// Why a file cannot be edited, which is also what its tab says instead of
@@ -188,7 +193,7 @@ pub fn load_local_source(
     }
     #[cfg(unix)]
     {
-        let source = Source::open(path).map_err(io)?;
+        let source = Source::open(path, MAX_EDITABLE_BYTES).map_err(io)?;
         if source.metadata.len() > MAX_EDITABLE_BYTES
             || source.bytes.len() as u64 > MAX_EDITABLE_BYTES
         {
@@ -237,7 +242,8 @@ pub fn save_local_source(
 ) -> Result<Option<SystemTime>, SaveError> {
     #[cfg(unix)]
     {
-        source.save(path, contents)
+        fits(path, contents.as_bytes(), MAX_EDITABLE_BYTES)?;
+        source.save(path, contents.as_bytes(), || false)
     }
     #[cfg(not(unix))]
     {
@@ -246,12 +252,42 @@ pub fn save_local_source(
     }
 }
 
+/// [`replace_snapshot`] for text, within the editable limit.
 pub fn save_snapshot(
     path: &Path,
     contents: &str,
     expected: &str,
     source: Option<&mut Source>,
 ) -> Result<Option<SystemTime>, SaveError> {
+    replace_snapshot(
+        path,
+        contents.as_bytes(),
+        expected.as_bytes(),
+        MAX_EDITABLE_BYTES,
+        source,
+        || false,
+    )
+}
+
+/// Writes `contents` over `path` only while the file holds exactly
+/// `expected`. On Unix the file and the folders above it are checked again
+/// right before the atomic rename, so a write landing in between is refused
+/// as stale instead of lost. Neither `contents` nor `expected` may pass
+/// `limit`, so the file is compared whole without reading past it.
+///
+/// Once `contents` are staged and synced and the file checked, `stop` is asked
+/// right before the rename: when it answers true, the save removes what it
+/// staged and answers [`SaveError::Stopped`], the file untouched.
+pub fn replace_snapshot(
+    path: &Path,
+    contents: &[u8],
+    expected: &[u8],
+    limit: u64,
+    source: Option<&mut Source>,
+    stop: impl Fn() -> bool,
+) -> Result<Option<SystemTime>, SaveError> {
+    fits(path, contents, limit)?;
+    fits(path, expected, limit)?;
     let stale = || SaveError::Stale(path.to_path_buf());
     #[cfg(unix)]
     {
@@ -260,24 +296,38 @@ pub fn save_snapshot(
         let source = match source {
             Some(source) => source,
             None => {
-                opened = Source::open(&absolute).map_err(|_| stale())?;
+                opened = Source::open(&absolute, limit).map_err(|_| stale())?;
                 &mut opened
             }
         };
-        if source.bytes != expected.as_bytes() {
+        if source.bytes != expected {
             return Err(stale());
         }
-        source.save(&absolute, contents)
+        source.save(&absolute, contents, stop)
     }
     #[cfg(not(unix))]
     {
         let _ = source;
         let modified = modified(path).ok_or_else(stale)?;
-        if fs::read(path).map_err(|_| stale())? != expected.as_bytes() {
+        let mut current = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(limit + 1).read_to_end(&mut current))
+            .map_err(|_| stale())?;
+        if current != expected {
             return Err(stale());
         }
-        save(path, contents, Some(modified))
+        save_unless(path, contents, Some(modified), stop)
     }
+}
+
+fn fits(path: &Path, bytes: &[u8], limit: u64) -> Result<(), SaveError> {
+    if bytes.len() as u64 > limit {
+        return Err(SaveError::Io {
+            path: path.to_path_buf(),
+            source: IoError::other(ReadOnly::TooLarge.reason()),
+        });
+    }
+    Ok(())
 }
 
 fn rejected(read_only: ReadOnly, modified: Option<SystemTime>) -> Loaded {
@@ -338,46 +388,61 @@ pub fn encode(lines: &[String], line_ending: LineEnding, trailing_newline: bool)
 /// cannot lose the other writer's work without being asked.
 pub fn save(
     path: &Path,
-    contents: &str,
+    contents: impl AsRef<[u8]>,
     expected: Option<SystemTime>,
 ) -> Result<Option<SystemTime>, SaveError> {
     #[cfg(unix)]
     {
-        anchored::save(path, contents, expected)
+        anchored::save(path, contents.as_ref(), expected)
     }
     #[cfg(not(unix))]
     {
-        if let Some(expected) = expected {
-            let current = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-            if current.is_some_and(|current| current != expected) {
-                return Err(SaveError::Stale(path.to_path_buf()));
-            }
-        }
-        let io = |source| SaveError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
-        let directory = path.parent().unwrap_or(Path::new("."));
-        let mut file = tempfile::Builder::new()
-            .prefix(TEMP_PREFIX)
-            .tempfile_in(directory)
-            .map_err(io)?;
-        file.write_all(contents.as_bytes()).map_err(io)?;
-        if let Ok(metadata) = fs::metadata(path) {
-            file.as_file()
-                .set_permissions(metadata.permissions())
-                .map_err(io)?;
-        }
-        file.as_file().sync_all().map_err(io)?;
-        let file = file.persist(path).map_err(|error| io(error.error))?;
-        Ok(file.metadata().map_err(io)?.modified().ok())
+        save_unless(path, contents.as_ref(), expected, || false)
     }
+}
+
+/// [`save`], which writes nothing when `stop` answers true right before the
+/// rename, as [`replace_snapshot`] asks it.
+#[cfg(not(unix))]
+fn save_unless(
+    path: &Path,
+    contents: &[u8],
+    expected: Option<SystemTime>,
+    stop: impl Fn() -> bool,
+) -> Result<Option<SystemTime>, SaveError> {
+    if let Some(expected) = expected {
+        let current = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        if current.is_some_and(|current| current != expected) {
+            return Err(SaveError::Stale(path.to_path_buf()));
+        }
+    }
+    let io = |source| SaveError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(directory)
+        .map_err(io)?;
+    file.write_all(contents).map_err(io)?;
+    if let Ok(metadata) = fs::metadata(path) {
+        file.as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(io)?;
+    }
+    file.as_file().sync_all().map_err(io)?;
+    if stop() {
+        return Err(SaveError::Stopped(path.to_path_buf()));
+    }
+    let file = file.persist(path).map_err(|error| io(error.error))?;
+    Ok(file.metadata().map_err(io)?.modified().ok())
 }
 
 #[cfg(unix)]
 mod anchored {
     use std::ffi::{OsStr, OsString};
-    use std::fs::{File, Metadata, Permissions};
+    use std::fs::{File, Metadata, Permissions, TryLockError};
     use std::io::{Error, ErrorKind, Read, Write};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf, absolute};
@@ -385,8 +450,9 @@ mod anchored {
 
     use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
     use rustix::io::Errno;
+    use tracing::debug;
 
-    use super::{MAX_EDITABLE_BYTES, ReadOnly, SaveError, TEMP_PREFIX};
+    use super::{SaveError, TEMP_PREFIX};
 
     const ROOT: &str = "/";
     const CHANGED: &str = "local source path or contents changed";
@@ -394,6 +460,9 @@ mod anchored {
     const TEMP_RANDOM_BYTES: usize = 16;
     const TEMP_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
     const TEMP_EXHAUSTED: &str = "could not create a unique workbench temporary file";
+    /// How many files a save locks in turn while renames keep moving another
+    /// file into the place of the one it locked.
+    const LOCK_ATTEMPTS: usize = 16;
     const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
@@ -483,6 +552,36 @@ mod anchored {
             Ok(file)
         }
 
+        /// The file `name` names, locked so that no other save replaces it
+        /// between this save's last check and its rename. Once locked, `name`
+        /// must still name it, or the file now there is locked instead.
+        /// `None` when no regular file is there to lock, which the save's own
+        /// check then judges, or the file system refuses the lock.
+        /// [`ErrorKind::WouldBlock`] while another save or program holds it,
+        /// since a holder may never let go.
+        fn lock(&self, name: &OsStr) -> Result<Option<File>, Error> {
+            for _ in 0..LOCK_ATTEMPTS {
+                let Ok(file) = self.read(name) else {
+                    return Ok(None);
+                };
+                match file.try_lock() {
+                    Ok(()) => {}
+                    Err(error) if saves_unlocked(&error) => {
+                        debug!(?name, %error, "saving without the lock the file system refused");
+                        return Ok(None);
+                    }
+                    Err(_) => break,
+                }
+                let named = self.read(name).and_then(|named| named.metadata());
+                if named
+                    .is_ok_and(|named| file.metadata().is_ok_and(|file| same_file(&file, &named)))
+                {
+                    return Ok(Some(file));
+                }
+            }
+            Err(ErrorKind::WouldBlock.into())
+        }
+
         fn temporary(&self) -> Result<(File, Temporary<'_>), Error> {
             for _ in 0..TEMP_ATTEMPTS {
                 let mut random = [0; TEMP_RANDOM_BYTES];
@@ -517,21 +616,32 @@ mod anchored {
             .map(File::from)
         }
 
+        /// Stages `contents` beside `path` and renames them over it once `validate`, the
+        /// folders above it and then `stop` pass the checks before staging and after the lock,
+        /// so nothing but the rename follows the last time `stop` is asked.
         fn write(
             &self,
             path: &Path,
-            contents: &str,
+            contents: &[u8],
             permissions: Option<Permissions>,
             validate: impl Fn() -> Result<(), SaveError>,
+            stop: impl Fn() -> bool,
         ) -> Result<(File, Metadata), SaveError> {
             let io = |source| SaveError::Io {
                 path: path.to_path_buf(),
                 source,
             };
-            validate()?;
-            self.validate().map_err(io)?;
+            let check = || {
+                validate()?;
+                self.validate().map_err(io)?;
+                match stop() {
+                    true => Err(SaveError::Stopped(path.to_path_buf())),
+                    false => Ok(()),
+                }
+            };
+            check()?;
             let (mut file, mut temporary) = self.temporary().map_err(io)?;
-            file.write_all(contents.as_bytes()).map_err(io)?;
+            file.write_all(contents).map_err(io)?;
             if let Some(permissions) = permissions {
                 file.set_permissions(permissions).map_err(io)?;
             }
@@ -544,8 +654,14 @@ mod anchored {
             {
                 return Err(SaveError::Stale(path.to_path_buf()));
             }
-            validate()?;
-            self.validate().map_err(io)?;
+            let _locked = match self.lock(filename(path).map_err(io)?) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    validate()?;
+                    return Err(SaveError::Busy(path.to_path_buf()));
+                }
+                locked => locked.map_err(io)?,
+            };
+            check()?;
             renameat(
                 self.directory(),
                 &temporary.name,
@@ -572,14 +688,14 @@ mod anchored {
     }
 
     impl Source {
-        pub(super) fn open(path: &Path) -> Result<Self, Error> {
+        /// Reads at most `limit + 1` bytes, so a caller can tell a file past
+        /// its limit from one that fits.
+        pub(super) fn open(path: &Path, limit: u64) -> Result<Self, Error> {
             let parent = Parent::open(path.parent().ok_or_else(changed)?)?;
             let mut file = parent.read(filename(path)?)?;
             let metadata = file.metadata()?;
             let mut bytes = Vec::new();
-            (&mut file)
-                .take(MAX_EDITABLE_BYTES + 1)
-                .read_to_end(&mut bytes)?;
+            (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
             if !same_revision(&metadata, &file.metadata()?) {
                 return Err(changed());
             }
@@ -605,7 +721,7 @@ mod anchored {
             }
             let mut bytes = Vec::new();
             (&mut current)
-                .take(MAX_EDITABLE_BYTES + 1)
+                .take(self.bytes.len() as u64 + 1)
                 .read_to_end(&mut bytes)?;
             if bytes != self.bytes || !same_revision(&self.metadata, &current.metadata()?) {
                 return Err(changed());
@@ -618,33 +734,35 @@ mod anchored {
             Ok(())
         }
 
+        /// Writes `contents` over the file while it still holds what was read,
+        /// unless `stop` answers true at a check, the last of them right
+        /// before the rename.
         pub(super) fn save(
             &mut self,
             path: &Path,
-            contents: &str,
+            contents: &[u8],
+            stop: impl Fn() -> bool,
         ) -> Result<Option<SystemTime>, SaveError> {
-            if contents.len() as u64 > MAX_EDITABLE_BYTES {
-                return Err(SaveError::Io {
-                    path: path.to_path_buf(),
-                    source: Error::other(ReadOnly::TooLarge.reason()),
-                });
-            }
-            let (file, metadata) =
-                self.parent
-                    .write(path, contents, Some(self.metadata.permissions()), || {
-                        self.validate(path)
-                            .map_err(|_| SaveError::Stale(path.to_path_buf()))
-                    })?;
+            let (file, metadata) = self.parent.write(
+                path,
+                contents,
+                Some(self.metadata.permissions()),
+                || {
+                    self.validate(path)
+                        .map_err(|_| SaveError::Stale(path.to_path_buf()))
+                },
+                stop,
+            )?;
             self.file = file;
             self.metadata = metadata;
-            self.bytes = contents.as_bytes().to_vec();
+            self.bytes = contents.to_vec();
             Ok(self.metadata.modified().ok())
         }
     }
 
     pub(super) fn save(
         path: &Path,
-        contents: &str,
+        contents: &[u8],
         expected: Option<SystemTime>,
     ) -> Result<Option<SystemTime>, SaveError> {
         let io = |source| SaveError::Io {
@@ -695,6 +813,7 @@ mod anchored {
                     Err(SaveError::Stale(path.to_path_buf()))
                 }
             },
+            || false,
         )?;
         Ok(metadata.modified().ok())
     }
@@ -711,6 +830,14 @@ mod anchored {
         left.dev() == right.dev() && left.ino() == right.ino()
     }
 
+    /// Whether a save goes on without a lock once `try_lock` failed with `error`: unless another
+    /// save holds the file. A file system may take no locks or refuse this one, as NFS answers
+    /// `EBADF` for an exclusive lock on a file open only for reading, and the lock only narrows
+    /// the race between a save's last check and its rename.
+    fn saves_unlocked(error: &TryLockError) -> bool {
+        !matches!(error, TryLockError::WouldBlock)
+    }
+
     fn same_revision(left: &Metadata, right: &Metadata) -> bool {
         same_file(left, right)
             && left.len() == right.len()
@@ -722,15 +849,16 @@ mod anchored {
 
     #[cfg(test)]
     mod tests {
-        use std::cell::Cell;
+        use std::cell::{Cell, RefCell};
         use std::ffi::OsStr;
-        use std::fs;
+        use std::fs::{self, File, TryLockError};
+        use std::io::ErrorKind;
         use std::os::unix::fs::symlink;
 
         use tempfile::TempDir;
         use test_case::test_case;
 
-        use super::{Errno, Parent, SaveError};
+        use super::{Errno, Parent, SaveError, saves_unlocked};
 
         const FILE: &str = "policy.lua";
         const ORIGINAL: &str = "original policy\n";
@@ -777,29 +905,145 @@ mod anchored {
             fs::write(outside.join(FILE), SENTINEL).unwrap();
             let parent = Parent::open(&path).unwrap();
             let staged = Cell::new(false);
-            let result = parent.write(&path.join(FILE), EDITED, None, || {
-                if staged.replace(true) {
-                    fs::rename(&path, &moved).unwrap();
-                    if link {
-                        symlink(&outside, &path).unwrap();
+            let result = parent.write(
+                &path.join(FILE),
+                EDITED.as_bytes(),
+                None,
+                || {
+                    if staged.replace(true) {
+                        fs::rename(&path, &moved).unwrap();
+                        if link {
+                            symlink(&outside, &path).unwrap();
+                        }
                     }
-                }
-                Ok::<(), SaveError>(())
-            });
+                    Ok::<(), SaveError>(())
+                },
+                || false,
+            );
             assert!(result.is_err());
             assert_eq!(fs::read_to_string(moved.join(FILE)).unwrap(), ORIGINAL);
             assert_eq!(fs::read_to_string(outside.join(FILE)).unwrap(), SENTINEL);
             assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
         }
+
+        /// `stop` is the last thing a save asks before its rename: once the folder above the
+        /// file moved during the file's last check, the save is refused without asking `stop`
+        /// again.
+        #[test]
+        fn a_save_asks_stop_after_it_checked_the_folders_again() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = root.join(PARENT);
+            let moved = root.join(MOVED);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(FILE), ORIGINAL).unwrap();
+            let parent = Parent::open(&path).unwrap();
+            let (checked, asked) = (Cell::new(false), Cell::new(0));
+            let result = parent.write(
+                &path.join(FILE),
+                EDITED.as_bytes(),
+                None,
+                || {
+                    if checked.replace(true) {
+                        fs::rename(&path, &moved).unwrap();
+                    }
+                    Ok::<(), SaveError>(())
+                },
+                || {
+                    asked.set(asked.get() + 1);
+                    false
+                },
+            );
+            assert!(matches!(result, Err(SaveError::Io { .. })), "{result:?}");
+            assert_eq!(asked.get(), 1);
+            assert_eq!(fs::read_to_string(moved.join(FILE)).unwrap(), ORIGINAL);
+            assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+        }
+
+        /// The last check and the rename run with the file locked, so another
+        /// save cannot land its rename in between.
+        #[test]
+        fn only_the_last_check_runs_with_the_file_locked() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = root.join(FILE);
+            fs::write(&path, ORIGINAL).unwrap();
+            let parent = Parent::open(&root).unwrap();
+            let locked = RefCell::new(Vec::new());
+
+            parent
+                .write(
+                    &path,
+                    EDITED.as_bytes(),
+                    None,
+                    || {
+                        let probe = File::open(&path).unwrap().try_lock();
+                        locked
+                            .borrow_mut()
+                            .push(matches!(probe, Err(TryLockError::WouldBlock)));
+                        Ok::<(), SaveError>(())
+                    },
+                    || false,
+                )
+                .unwrap();
+
+            assert_eq!(locked.into_inner(), [false, true]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), EDITED);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        }
+
+        /// A save never waits on a holder that may never let go: a file another
+        /// save or program holds is busy while it still holds what this save
+        /// read, and stale once it changed.
+        #[test_case(false => matches Err(SaveError::Busy(_)) ; "unchanged")]
+        #[test_case(true => matches Err(SaveError::Stale(_)) ; "changed_before_the_lock")]
+        fn a_save_refuses_a_file_another_holds(changed: bool) -> Result<(), SaveError> {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = root.join(FILE);
+            fs::write(&path, ORIGINAL).unwrap();
+            let held = File::open(&path).unwrap();
+            held.lock().unwrap();
+            let parent = Parent::open(&root).unwrap();
+            let checks = Cell::new(0);
+
+            let result = parent.write(
+                &path,
+                EDITED.as_bytes(),
+                None,
+                || {
+                    checks.set(checks.get() + 1);
+                    match changed && checks.get() > 1 {
+                        true => Err(SaveError::Stale(path.clone())),
+                        false => Ok(()),
+                    }
+                },
+                || false,
+            );
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            result.map(drop)
+        }
+
+        #[test_case(TryLockError::WouldBlock, false ; "another_save_holds_the_file")]
+        #[test_case(TryLockError::Error(Errno::BADF.into()), true ; "nfs_refuses_a_descriptor_open_for_reading")]
+        #[test_case(TryLockError::Error(Errno::NOLCK.into()), true ; "no_lock_service")]
+        #[test_case(TryLockError::Error(ErrorKind::Unsupported.into()), true ; "no_locks_on_this_platform")]
+        fn only_a_lock_another_save_holds_stops_a_save(error: TryLockError, unlocked: bool) {
+            assert_eq!(saves_unlocked(&error), unlocked);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::Source;
     use super::{
         LineEnding, LocalSourceError, MAX_EDITABLE_BYTES, ReadOnly, SaveError, encode, load,
-        load_local_source, save,
+        load_local_source, replace_snapshot, save,
     };
     use std::fs;
     #[cfg(unix)]
@@ -819,6 +1063,14 @@ mod tests {
     #[cfg(unix)]
     const SOURCE_CONTENT: &str = "local policy = {}\n";
     const SOURCE_REFUSED: &str = "an unverified local source must not become an editable document";
+    const PICTURE: &str = "picture.png";
+    #[cfg(unix)]
+    const STAGED_EXTENSION: &str = "staged";
+    const BYTES_LIMIT: u64 = 8;
+    const BEFORE: &[u8] = b"\x89PNG\0one";
+    const OTHER: &[u8] = b"\x89PNG\0two";
+    const AFTER: &[u8] = b"\xff\0after";
+    const PAST_LIMIT: &[u8] = b"\x89PNG\0one, and more";
 
     #[cfg(unix)]
     #[test_case(b"\0not text", ReadOnly::Binary ; "binary")]
@@ -1012,5 +1264,83 @@ mod tests {
 
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755, "a script must stay executable");
+    }
+
+    fn names(directory: &Path) -> Vec<String> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn replacing_bytes_writes_them_over_the_file_they_expect() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join(PICTURE);
+        fs::write(&path, BEFORE).unwrap();
+
+        replace_snapshot(&path, AFTER, BEFORE, BYTES_LIMIT, None, || false).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), AFTER, "{ATOMIC}");
+        assert_eq!(names(tmp.path()), [PICTURE], "{ATOMIC}");
+    }
+
+    #[test_case(BEFORE, OTHER, AFTER => matches SaveError::Stale(_) ; "stale")]
+    #[test_case(PAST_LIMIT, &PAST_LIMIT[..BYTES_LIMIT as usize], AFTER => matches SaveError::Stale(_) ; "file_past_the_limit")]
+    #[test_case(BEFORE, BEFORE, PAST_LIMIT => matches SaveError::Io { source, .. } if source.to_string() == ReadOnly::TooLarge.reason() ; "contents_past_the_limit")]
+    fn bytes_never_replace_a_file_that_does_not_hold_what_was_expected(
+        on_disk: &[u8],
+        expected: &[u8],
+        contents: &[u8],
+    ) -> SaveError {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join(PICTURE);
+        fs::write(&path, on_disk).unwrap();
+
+        let error =
+            replace_snapshot(&path, contents, expected, BYTES_LIMIT, None, || false).unwrap_err();
+
+        assert_eq!(fs::read(&path).unwrap(), on_disk, "{STALE}");
+        assert_eq!(names(tmp.path()), [PICTURE], "{STALE}");
+        error
+    }
+
+    #[cfg(unix)]
+    fn replace_with_other(path: &Path) {
+        let staged = path.with_extension(STAGED_EXTENSION);
+        fs::write(&staged, OTHER).unwrap();
+        fs::rename(staged, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn rewrite_with_other(path: &Path) {
+        fs::write(path, OTHER).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn remove(path: &Path) {
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test_case(replace_with_other, Some(OTHER) ; "replaced")]
+    #[test_case(rewrite_with_other, Some(OTHER) ; "rewritten_in_place")]
+    #[test_case(remove, None ; "removed")]
+    fn a_file_changed_between_open_and_save_is_never_overwritten(
+        change: fn(&Path),
+        left: Option<&[u8]>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join(PICTURE);
+        fs::write(&path, BEFORE).unwrap();
+        let mut source = Source::open(&path, BYTES_LIMIT).unwrap();
+
+        change(&path);
+        let result = replace_snapshot(&path, AFTER, BEFORE, BYTES_LIMIT, Some(&mut source), || {
+            false
+        });
+
+        assert!(matches!(result, Err(SaveError::Stale(_))), "{STALE}");
+        assert_eq!(fs::read(&path).ok().as_deref(), left, "{STALE}");
     }
 }

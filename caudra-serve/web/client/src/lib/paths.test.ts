@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { childPath, folderCrumbs, isAbsolute, parentPath, throughDotFolder, within } from "@/lib/paths"
+import { childPath, folderCrumbs, isAbsolute, parentPath, resolvePath, throughDotFolder, within } from "@/lib/paths"
 
 test.each([
   { path: "/", crumbs: ["/"] },
@@ -49,4 +49,15 @@ test.each([
   { path: "/home/me/../code/./app", through: false },
 ])("a path goes through a dot folder only where a name starts with a dot: $path", ({ path, through }) => {
   expect(throughDotFolder(path)).toBe(through)
+})
+
+test.each([
+  { path: "books/budget.xlsx", cwd: "/srv/app", resolved: "/srv/app/books/budget.xlsx" },
+  { path: "./books/../budget.xlsx", cwd: "/srv/app/", resolved: "/srv/app/budget.xlsx" },
+  { path: "/srv//other/./budget.xlsx", cwd: null, resolved: "/srv/other/budget.xlsx" },
+  { path: "budget.xlsx", cwd: null, resolved: null },
+  { path: "../../../budget.xlsx", cwd: "/srv/app", resolved: null },
+  { path: "/", cwd: "/srv/app", resolved: null },
+])("a path resolves against the directory it is relative to: $path in $cwd", ({ path, cwd, resolved }) => {
+  expect(resolvePath(path, cwd)).toBe(resolved)
 })

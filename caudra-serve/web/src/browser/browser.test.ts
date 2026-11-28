@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test"
 import { z } from "zod"
 import { browserClient, decodeFrame, parseMessage } from "./client"
 import {
-  FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, clientMessageSchema, devtoolsTicketReplySchema,
+  FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, assignProfileSchema, clientMessageSchema,
+  cookieImportSchema, cookieReportSchema, createProfileSchema, devtoolsTicketReplySchema, profilesSchema,
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
-  regionHeaderSchema, serverMessageSchema, statusSchema,
+  regionHeaderSchema, runStepStatusSchema, serverMessageSchema, setExtensionsSchema, setFilterListsSchema, statusSchema,
 } from "@/browser/schema"
 
 const PROJECT = "p 1"
@@ -19,17 +20,26 @@ const fixtureSchema = z.strictObject({
   frameFormat: z.literal(FRAME_FORMAT_VERSION),
   server: z.array(serverMessageSchema),
   client: z.array(clientMessageSchema),
+  blankSteers: z.array(z.unknown()),
   frameHeader: frameHeaderSchema,
   frame: z.array(z.number().int().min(0).max(255)),
   regionHeader: regionHeaderSchema,
   region: z.array(z.number().int().min(0).max(255)),
   domInputErrors: z.array(domInputErrorSchema),
   domFallbackReasons: z.array(domFallbackReasonSchema),
+  runStepStatuses: z.array(runStepStatusSchema),
   domFrameTicketRequest: domFrameTicketRequestSchema,
   domFrameTicketReply: domFrameTicketReplySchema,
   devtoolsTicketRequest: devtoolsTicketRequestSchema,
   devtoolsTicketReply: devtoolsTicketReplySchema,
   status: statusSchema,
+  profiles: profilesSchema,
+  createProfile: createProfileSchema,
+  setFilterLists: setFilterListsSchema,
+  setExtensions: setExtensionsSchema,
+  cookieImport: cookieImportSchema,
+  cookieReports: z.array(cookieReportSchema),
+  assignProfile: z.array(assignProfileSchema),
   installRequest: installRequestSchema,
   install: z.array(installProgressSchema),
   ports: z.array(portSchema),
@@ -64,6 +74,11 @@ describe("browser wire contracts", () => {
     expect(clientMessageSchema.safeParse({ type: "domRegions", nodes }).success).toBe(false)
   })
 
+  test("rejects the steer texts the server refuses", () => {
+    expect(golden.blankSteers.length).toBeGreaterThan(0)
+    expect(golden.blankSteers.filter((message) => clientMessageSchema.safeParse(message).success)).toEqual([])
+  })
+
   test("rejects frames and messages that need a client update", () => {
     expect(decodeFrame(new Uint8Array([0, 0, 0, 99, 123]))).toBeNull()
     expect(parseMessage(JSON.stringify({ type: "hello", protocol: 1, frameFormat: 1, kind: "vnc", devtools: false }))).toBeNull()
@@ -88,6 +103,52 @@ describe("browser client", () => {
       { path: "/api/n/self/browser/p%201/devtools-ticket", body: { tab: TAB } },
     ])
     expect(frontend).toBe(`${golden.devtoolsTicketReply.frontend}?wss=${HOST}${golden.devtoolsTicketReply.socket}`)
+  })
+
+  test("lists and makes profiles on the node and gives one to the project", async () => {
+    const sent: { path: string; method: string; body: unknown }[] = []
+    const [profile] = golden.profiles
+    const client = browserClient(PROJECT, async (path, init) => {
+      const method = init?.method ?? "GET"
+      sent.push({ path, method, body: init?.body ? JSON.parse(String(init.body)) : null })
+      if (path.endsWith("/filters") || path.endsWith("/extensions")) return Response.json(profile)
+      if (method === "PUT") return Response.json(golden.status)
+      return Response.json(method === "POST" ? profile : golden.profiles)
+    }, { protocol: "https:", host: HOST })
+
+    expect(await client.profiles()).toEqual(golden.profiles)
+    expect(await client.createProfile(golden.createProfile.name)).toEqual(profile!)
+    expect(await client.setFilterLists(golden.createProfile.name, golden.setFilterLists.filterLists)).toEqual(profile!)
+    expect(await client.setExtensions(golden.createProfile.name, golden.setExtensions.extensions)).toEqual(profile!)
+    expect(await client.useProfile(golden.createProfile.name)).toEqual(golden.status)
+    await client.useProfile(null)
+
+    expect(sent).toEqual([
+      { path: "/api/n/self/browser/profiles", method: "GET", body: null },
+      { path: "/api/n/self/browser/profiles", method: "POST", body: golden.createProfile },
+      { path: "/api/n/self/browser/profiles/work/filters", method: "PUT", body: golden.setFilterLists },
+      { path: "/api/n/self/browser/profiles/work/extensions", method: "PUT", body: golden.setExtensions },
+      { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[0] },
+      { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[1] },
+    ])
+  })
+
+  test("previews and imports cookies into the project's profile", async () => {
+    const sent: { path: string; body: unknown }[] = []
+    const [report] = golden.cookieReports
+    const client = browserClient(PROJECT, async (path, init) => {
+      sent.push({ path, body: JSON.parse(String(init?.body)) })
+      return Response.json(report)
+    }, { protocol: "https:", host: HOST })
+    const { from, domains, declined } = golden.cookieImport
+
+    expect(await client.previewCookies(from, domains)).toEqual(report!)
+    expect(await client.importCookies(from, domains, declined)).toEqual(report!)
+
+    expect(sent).toEqual([
+      { path: "/api/n/self/browser/p%201/cookies/preview", body: { from, domains, declined: [] } },
+      { path: "/api/n/self/browser/p%201/cookies", body: golden.cookieImport },
+    ])
   })
 
   test("a download carries the user's consent", async () => {

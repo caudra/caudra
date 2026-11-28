@@ -24,7 +24,7 @@ use super::board::BoardModule;
 use super::decide::DecisionsModule;
 use super::declarations::declarations;
 use super::history::HistoryModule;
-use super::hosted::HostedCall;
+use super::hosted::{HostedCall, HostedRun};
 use super::messaging::MessagingModule;
 use super::module::{
     AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
@@ -271,6 +271,7 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(DecisionsModule::new(ctx.permissions.decisions())),
         Arc::new(ToolModule::image(ctx)),
         Arc::new(ToolModule::render(ctx)),
+        Arc::new(ToolModule::sheet(ctx)),
         Arc::new(ToolModule::host(ctx)),
         Arc::new(ToolModule::automation(ctx)),
         Arc::new(ToolModule::browser(ctx)),
@@ -442,6 +443,8 @@ struct Inner {
     answers: Mutex<Vec<Answer>>,
     /// The run's change record, `None` until a call that could change files is let through.
     record: AsyncMutex<Option<Recording>>,
+    /// What the run's hosted calls left for the calls after them.
+    hosted: HostedRun,
 }
 
 impl Gateway {
@@ -455,6 +458,7 @@ impl Gateway {
             calls: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             record: AsyncMutex::new(None),
+            hosted: HostedRun::default(),
         }))
     }
 
@@ -770,7 +774,8 @@ impl Gateway {
                 ),
             );
         }
-        let hosted = HostedCall::new(tool, prompt_action(&name, &row.input, None));
+        let hosted = HostedCall::new(tool, prompt_action(&name, &row.input, None))
+            .in_run(self.0.hosted.clone());
         row.title = Some(self.0.ctx.registry.resolve_header(
             tool,
             &input,

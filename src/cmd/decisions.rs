@@ -236,6 +236,7 @@ fn status(decisions: &DecisionsConfig) -> Value {
         "model": endpoint.map(|endpoint| &endpoint.model),
         "timeout_ms": decisions.timeout_ms,
         "rerank_timeout_ms": decisions.rerank_timeout_ms,
+        "browser_timeout_ms": decisions.browser_timeout_ms,
         "logging": decisions.log,
         "retention_days": decisions.log_retention_days,
         "features": decisions.features,
@@ -292,6 +293,7 @@ typesafe  typesafe  jev-latest         (invalid)                          none
                 model: Some(TUNNEL_MODEL.into()),
                 api_key_env: None,
                 allow_http: Some(true),
+                images: None,
             },
         );
         providers

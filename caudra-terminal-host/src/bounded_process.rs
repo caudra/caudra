@@ -4,20 +4,27 @@
 
 mod apart;
 
-use std::io::{self, Read};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::io::{self, Read, Write};
+use std::panic;
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tracing::warn;
 use wait_timeout::ChildExt;
 
+#[cfg(windows)]
+pub use apart::cap_memory;
+use apart::{CHUNK, keep_end};
 pub use apart::{
     GroupHandle, MAX_IN_FLIGHT, OUTPUT_LIMIT, ProcessGroups, STDERR_TAIL, run_apart, run_detached,
 };
 #[cfg(debug_assertions)]
 pub use apart::{KillsIgnored, stderr_tail_of};
+
+/// How often [`run_fed`] asks whether to stop the process it waits for.
+const STOP_CHECK: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
@@ -29,6 +36,8 @@ pub enum ProcessError {
     Wait(#[source] io::Error),
     #[error("not started: its process groups were stopped")]
     Stopped,
+    #[error("stopped before it ended, as its caller asked")]
+    Cancelled,
     #[error("started, then stopped: it could not be put in a job of its own: {0}")]
     Unconfined(#[source] io::Error),
     #[error(
@@ -56,10 +65,86 @@ pub struct Finished {
     pub output_held_open: bool,
 }
 
+/// What [`run_fed`] made of a process that exited.
+pub struct Fed<T> {
+    pub status: ExitStatus,
+    /// What the reader made of standard output.
+    pub stdout: T,
+    /// The last [`STDERR_TAIL`] bytes standard error wrote.
+    pub stderr_tail: Vec<u8>,
+}
+
 /// Runs `command` with stdin closed, stopping it at `timeout`.
 pub fn run(command: &mut Command, timeout: Duration) -> Result<Finished, ProcessError> {
     let child = piped(command).spawn().map_err(ProcessError::Spawn)?;
     finish(child, timeout)
+}
+
+/// Runs `command` while `feed` writes its standard input and `read` reads its standard output,
+/// each on a thread of its own, keeping only the end of standard error, and stops it at
+/// `timeout`, or as [`ProcessError::Cancelled`] once `stop`, asked every [`STOP_CHECK`], answers
+/// true. Standard input closes once `feed` returns, and standard output once `read` does, so a
+/// process still writing then fails with a broken pipe.
+pub fn run_fed<T: Send>(
+    command: &mut Command,
+    timeout: Duration,
+    stop: impl Fn() -> bool,
+    feed: impl FnOnce(&mut dyn Write) + Send,
+    read: impl FnOnce(&mut dyn Read) -> T + Send,
+) -> Result<Fed<T>, ProcessError> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(ProcessError::Spawn)?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (status, stdout, stderr_tail) = thread::scope(|scope| {
+        scope.spawn(move || match stdin {
+            Some(mut stdin) => feed(&mut stdin),
+            None => feed(&mut io::sink()),
+        });
+        let stdout = scope.spawn(move || match stdout {
+            Some(mut stdout) => read(&mut stdout),
+            None => read(&mut io::empty()),
+        });
+        let stderr = scope.spawn(move || tail(stderr));
+        let status = wait_unless(&mut child, timeout, stop);
+        (
+            status,
+            stdout
+                .join()
+                .unwrap_or_else(|panic| panic::resume_unwind(panic)),
+            stderr.join().unwrap_or_default(),
+        )
+    });
+    Ok(Fed {
+        status: status?,
+        stdout,
+        stderr_tail,
+    })
+}
+
+/// The last [`STDERR_TAIL`] bytes `pipe` carries, read to its end.
+fn tail(pipe: Option<ChildStderr>) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let Some(mut pipe) = pipe else {
+        return tail;
+    };
+    let mut chunk = vec![0; CHUNK];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return tail,
+            Ok(read) => keep_end(&mut tail, &chunk[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                warn!(%error, "failed to read child output");
+                return tail;
+            }
+        }
+    }
 }
 
 fn piped(command: &mut Command) -> &mut Command {
@@ -109,11 +194,36 @@ fn wait(child: &mut Child, timeout: Duration) -> Result<ExitStatus, ProcessError
         Ok(None) => ProcessError::Timeout(timeout),
         Err(error) => ProcessError::Wait(error),
     };
+    end(child);
+    Err(error)
+}
+
+/// [`wait`], asking `stop` every [`STOP_CHECK`] whether to end `child` before `timeout`.
+fn wait_unless(
+    child: &mut Child,
+    timeout: Duration,
+    stop: impl Fn() -> bool,
+) -> Result<ExitStatus, ProcessError> {
+    let deadline = Instant::now() + timeout;
+    let error = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match child.wait_timeout(left.min(STOP_CHECK)) {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if left <= STOP_CHECK => break ProcessError::Timeout(timeout),
+            Ok(None) if stop() => break ProcessError::Cancelled,
+            Ok(None) => {}
+            Err(error) => break ProcessError::Wait(error),
+        }
+    };
+    end(child);
+    Err(error)
+}
+
+fn end(child: &mut Child) {
     if let Err(error) = child.kill() {
         warn!(%error, "failed to stop child");
     }
     if let Err(error) = child.wait() {
         warn!(%error, "failed to reap child");
     }
-    Err(error)
 }

@@ -4,8 +4,9 @@ import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { jsonTree, printedPieces } from "@/chat/json-tree"
 import { CodeBlock } from "#web/chat/code-block"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
-import { Caption, Entries, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
+import { Caption, Entries, Text, Unstarted, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { NestedCalls } from "#web/chat/tools/bodies/nested"
+import { SheetDrafts } from "#web/chat/tools/bodies/sheet-drafts"
 import { PRINTED, RETURNED, rowRunner, SNIPPET_LANGUAGE, snippetCalls, snippetEnding, snippetSource } from "@/chat/tools/nested"
 
 /** A value the snippet returned: a tree where it reads as JSON, its text otherwise. */
@@ -14,17 +15,20 @@ function Returned({ text }: { text: string }) {
   return value === null ? <Text text={text} /> : <JsonTree value={value} source={text} />
 }
 
-/** A snippet: its source, the host calls it made as rows of their own, what
- * it printed, what it returned, and how it ended where it did not end well. */
+/** A snippet: its source, the sheet writes it drafts until it starts, the host
+ * calls it made as rows of their own, what it printed, what it returned, and
+ * how it ended where it did not end well. */
 export function CodeBody({ value, depth, scope, runner, input }: BodyProps<OutputOf<"Code">>) {
   const item = useContext(CallDecisionContext)
   const calls = useMemo(() => snippetCalls(value.calls, runner ?? rowRunner(item), item?.decisions), [value.calls, runner, item])
   const prints = useMemo(() => printedPieces(value.stdout ?? ""), [value.stdout])
   const source = value.code || snippetSource(input)
   const outcome = snippetEnding(value.outcome)
+  const unstarted = useContext(Unstarted)
   return (
     <>
       {source && <CodeBlock text={source} language={SNIPPET_LANGUAGE} />}
+      {source && unstarted && <SheetDrafts source={source} />}
       {calls.length > 0 && <NestedCalls calls={calls} depth={depth} scope={scope} />}
       {value.stdout && (
         <>

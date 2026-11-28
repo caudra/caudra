@@ -155,6 +155,7 @@ impl DecisionDraft {
                 model: None,
                 api_key_env: None,
                 allow_http: None,
+                images: None,
             },
         }
     }

@@ -9,6 +9,7 @@ import { setTheme, THEMES, useTheme, type Theme } from "#web/components/theme"
 import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -28,11 +29,13 @@ import { useDocsNavigation } from "#web/docs/navigation"
 import { SHELL_KEYS } from "#web/lib/keybindings"
 import { serverVersion } from "#web/lib/server-status"
 import type { PaletteAction } from "#web/palette/palette"
+import { useArtifactsAutoOpen } from "#web/media/auto-open-setting"
 import { NotificationSetting } from "#web/push/settings-item"
 import { useApp, webhooksOn } from "@/store"
 
 export const SETTINGS = "Settings"
 export const APPEARANCE = "Appearance"
+export const OPEN_ARTIFACTS = "Open new artifacts beside the chat"
 export const RESTART_SERVER = "Restart server…"
 export const RESTARTING = "Restarting the server. This page reconnects once it is back."
 const RESTART_DETAIL = "Sessions stop and resume when it is back. Terminals keep running."
@@ -106,6 +109,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
   const themeHint = <span className="flex-1 pl-3 text-right text-xs text-muted-foreground">{choiceLabel(THEMES, useTheme())}</span>
   const opening = useRef(false)
   const [appearance, setAppearance] = useState(false)
+  const [artifactsOpen, setArtifactsOpen] = useArtifactsAutoOpen()
   const opens = (dialog: () => void) => () => {
     opening.current = true
     dialog()
@@ -204,6 +208,9 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
               </DropdownMenuSub>
             )}
             <NotificationSetting online={online} />
+            <DropdownMenuCheckboxItem checked={artifactsOpen} onCheckedChange={setArtifactsOpen} onSelect={(event) => event.preventDefault()}>
+              {OPEN_ARTIFACTS}
+            </DropdownMenuCheckboxItem>
             <DropdownMenuItem onSelect={opens(openHelp)}>
               <KeyboardIcon />
               Keyboard shortcuts

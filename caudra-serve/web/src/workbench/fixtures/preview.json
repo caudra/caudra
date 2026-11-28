@@ -1,0 +1,12 @@
+{
+  "probe": {
+    "content-type": "application/pdf",
+    "content-length": "1024",
+    "etag": "\"00112233445566778899aabbccddeeff\""
+  },
+  "hash": {
+    "version": "00112233445566778899aabbccddeeff",
+    "bytes": 1024,
+    "sha256": "0d8b94aa729bbe04175357ef42fc077394d0a38a8e4bbc12e12f0e1349fdce33"
+  }
+}

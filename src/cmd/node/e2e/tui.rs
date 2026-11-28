@@ -401,13 +401,21 @@ fn fake_browser() {
         frame.pop();
         let request: Value = serde_json::from_slice(&frame).unwrap();
         let result = if request["method"] == "Target.getTargets" {
-            json!({"targetInfos":[]})
+            json!({"targetInfos":[{
+                "targetId": "launch-page",
+                "type": "page",
+                "url": "about:blank",
+                "browserContextId": "default-context",
+            }]})
         } else {
             json!({})
         };
         let reply = json!({"id":request["id"],"result":result});
         write!(output, "{reply}\0").unwrap();
         output.flush().unwrap();
+        if request["method"] == "Browser.close" {
+            return;
+        }
         frame.clear();
     }
 }

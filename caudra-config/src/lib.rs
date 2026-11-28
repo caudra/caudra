@@ -460,6 +460,7 @@ pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "read_topic",
     "request_secret",
     "send_message",
+    "sheet",
     "skill",
     "task",
     "task_control",
@@ -504,6 +505,7 @@ pub const CODE_HOSTED_TOOLS: &[&str] = &[
     "browser",
     "html_render",
     "image_generate",
+    "sheet",
     "execution_environment",
     "automation",
     "list_sessions",
@@ -608,6 +610,7 @@ pub const FILE_WRITE_TOOLS: &[&str] = &[
     "file_edit",
     "file_write",
     "image_generate",
+    "sheet",
     "write",
     "edit",
     "multiedit",
@@ -1227,7 +1230,11 @@ impl RawConfig {
             agent: AgentConfig {
                 images: self.images.take().unwrap_or_default(),
                 memory: MemoryConfig::from_file(self.memory.take().unwrap_or_default())?,
-                browser: self.browser.take().unwrap_or_default(),
+                browser: self
+                    .browser
+                    .take()
+                    .map(BrowserConfig::from_file)
+                    .unwrap_or_default(),
                 code_intel: CodeIntelConfig::from_file(mem::take(&mut self.code_intel))?,
                 ..AgentConfig::from_file(
                     self.agent,
@@ -2924,6 +2931,7 @@ impl ToolOutputLines {
                 "image_generate",
                 "memory",
                 "plan",
+                "sheet",
             ],
         ),
         ("web", &["webfetch", "websearch"]),
@@ -5713,6 +5721,7 @@ mod tests {
                 }],
                 allow_private_networks: vec![WebNetwork::Loopback],
                 user_agent: WebUserAgent::Auto,
+                render_fallback: false,
             }
         );
     }

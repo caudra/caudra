@@ -936,7 +936,8 @@ fn write_decisions_section(out: &mut String) {
     write_table(out, DecisionsConfig::FIELDS);
     write!(
         out,
-        "\nEvery protocol sends text only. OpenAI maps native boolean questions to predicates, \
+        "\nTypeSafe sends text only. OpenAI and Google endpoints also take the browser feature's \
+         screenshots, unless the endpoint sets `images = false`. OpenAI maps native boolean questions to predicates, \
          retaining the true and false criteria in the instruction text. Google sorts choice \
          options by name before it scores them, and its yes/no probabilities stay between 0.01 \
          and 0.99, so a threshold above 0.99 never matches. Answers normalize to the same typed \
@@ -952,7 +953,8 @@ fn write_decisions_section(out: &mut String) {
          request and use `rerank_timeout_ms` (default {rerank_timeout_ms} ms) for every 16 of them \
          instead. Memory recall \
          keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call \
-         from an MCP snippet may ask for up to the larger of the two.\n\n\
+         from an MCP snippet may ask for up to the larger of the two. The browser feature waits \
+         `browser_timeout_ms` (default {browser_timeout_ms} ms), since a step can carry screenshots.\n\n\
          Redaction is best effort. Decision context can include commands, task text, tool output, \
          and candidate descriptions. Review what you send and any exports before sharing them. \
          See [decision advice and logging](/docs/permissions/#decision-engine-advice).\n\n\
@@ -969,6 +971,7 @@ fn write_decisions_section(out: &mut String) {
          |---------|---------|-----------------|------------------------|\n",
         timeout_ms = DecisionsConfig::default().timeout_ms,
         rerank_timeout_ms = DecisionsConfig::default().rerank_timeout_ms,
+        browser_timeout_ms = DecisionsConfig::default().browser_timeout_ms,
     )
     .unwrap();
     for feature in DecisionFeatures::ALL {

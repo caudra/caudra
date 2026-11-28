@@ -8,6 +8,7 @@ import { RENAME_SESSION } from "../client/src/sessions/rename"
 import { ALL_TABS, APP_MENU, SESSION_MENU, TAB_SWITCHER } from "../src/lib/menu-labels"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
+import { ENTER_LABEL } from "../src/terminal/terminal-keys"
 import { finger } from "./finger"
 import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE, UNSCRIPTED_REPLY } from "./model"
 import { chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
@@ -263,9 +264,11 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await expect(keys.getByRole("button", { name: "Control" })).toHaveAttribute("aria-pressed", "true")
     await page.keyboard.type("c")
     await expect(keys.getByRole("button", { name: "Control" })).toHaveAttribute("aria-pressed", "false")
+    await keys.getByRole("button", { name: ENTER_LABEL, exact: true }).tap()
+    await expect(terminalField).toBeFocused()
     await keys.getByRole("button", { name: "Tab" }).click()
     await keys.getByRole("button", { name: "Up arrow" }).click()
-    await expect.poll(() => Buffer.concat(sent).toString("latin1")).toMatch(/\x1b[\s\S]*\x03[\s\S]*\t[\s\S]*\x1b[[O]A/)
+    await expect.poll(() => Buffer.concat(sent).toString("latin1")).toMatch(/\x1b[\s\S]*\x03[\s\S]*\r[\s\S]*\t[\s\S]*\x1b[[O]A/)
     await toggle.tap()
     await expect(terminalField).not.toBeFocused()
     await expect(toggle).toHaveAccessibleName(SHOW_KEYBOARD)

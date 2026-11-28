@@ -13,7 +13,7 @@ import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../
 import type { CommitDetail, GitGraph, GitStatus, GraphQuery } from "@/workbench/schema"
 import * as format from "../graph/format"
 import { GRAPH_SOURCE_KEY } from "../graph/graph-source"
-import { SHOWN_ONLY, shownNote } from "../graph/row"
+import { OPEN_COMPARISON, SHOWN_ONLY, shownNote } from "../graph/row"
 import { mountSourceControl, unmountAll } from "../testing"
 import { COMMIT_ACTIONS, NOT_CLONED } from "../commit-facts"
 import { SYNC } from "../toolbar"
@@ -63,7 +63,7 @@ const INCOMING: GitGraph = {
   upstream: { name: "origin/main", tip: TIP, ahead: 0, behind: 1, merge_base: C3 },
 }
 const COMMAND_OUTPUT = { stdout: "", stderr: "", truncated: false }
-const CHANGED: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false }
+const CHANGED: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false, operation: null }
 const VIEWPORT_PX = 600
 const STORED_SPLIT = `react-resizable-panels:${GRAPH_SPLIT}-horizontal`
 const SAVED_COMMITS_SIZE = 70
@@ -118,7 +118,7 @@ async function mount(commit?: string, graph: GitGraph | ((query: GraphQuery) => 
     commitDetail: mock(async (id: string) => detailOf(id)),
     range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false, total: 2 })),
   }
-  const workbench = { status: null, listings: new Listings({ "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  const workbench = { status: null, listings: new Listings({ "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0, ignored: false }], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
@@ -447,6 +447,20 @@ test("the incoming changes list their files, and Open All Changes opens the firs
 
   const diff = { kind: "diff" as const, ...WORKTREE, path: "src/b.ts", target: "range" as const, base: C3, revision: TIP }
   expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+})
+
+test("Open Comparison, from the incoming changes' menu or their details, compares the branch with its upstream", async () => {
+  const { store } = await mount(undefined, INCOMING)
+  const incoming = grid().querySelector<HTMLElement>('[aria-label="Incoming Changes (origin/main)"]')!
+  const compared = { kind: "compare" as const, ...WORKTREE, base: { rev: "main" }, head: { rev: INCOMING.upstream!.name } }
+  await act(async () => { incoming.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === OPEN_COMPARISON)!.click())
+  expect(store.getState().center.tabs[tabId(compared)]).toEqual(compared)
+
+  await act(async () => store.getState().dropCenterTab(tabId(compared)))
+  await act(async () => incoming.click())
+  await act(async () => details()!.querySelector<HTMLButtonElement>(`button[aria-label="${OPEN_COMPARISON}"]`)!.click())
+  expect(store.getState().center.tabs[tabId(compared)]).toEqual(compared)
 })
 
 test("a search selects the first match, counts the matches, and Enter and Shift+Enter step through them", async () => {

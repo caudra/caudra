@@ -70,6 +70,7 @@ wire_unit_enum!(WireLedgerPurpose from LedgerPurpose {
     Autopilot,
     CacheWarm,
     Learning,
+    Browser,
 });
 
 wire_unit_enum!(WireGuidanceOrigin from GuidanceOrigin { User, Agent });
@@ -159,6 +160,7 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     MemoryIndex,
     SkillCandidate,
     TodoNudge,
+    Browser,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

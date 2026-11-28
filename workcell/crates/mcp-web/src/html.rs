@@ -32,8 +32,9 @@ const SKIP_TAGS: &[&str] = &[
     "script", "style", "meta", "link", "noscript", "iframe", "object", "embed",
 ];
 
+/// Readable content extracted from an HTML document, as webfetch returns it.
 #[derive(Clone, Debug)]
-pub(crate) struct HtmlExtraction {
+pub struct HtmlExtraction {
     pub output: String,
     pub title: Option<String>,
     pub method: &'static str,
@@ -42,11 +43,7 @@ pub(crate) struct HtmlExtraction {
 
 /// Parse and sanitize HTML. The parsers are panic-contained because malformed
 /// remote markup is untrusted input even after the network body is bounded.
-pub(crate) fn extract_html_for_prompt(
-    html: &str,
-    markdown: bool,
-    base_url: &str,
-) -> HtmlExtraction {
+pub fn extract_html_for_prompt(html: &str, markdown: bool, base_url: &str) -> HtmlExtraction {
     let normalized = normalize_source_text(html);
     let fallback_title = catch_unwind(AssertUnwindSafe(|| extract_title(&normalized)))
         .ok()

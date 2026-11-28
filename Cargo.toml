@@ -40,6 +40,7 @@ mimalloc = { workspace = true }
 caudra-agent = { workspace = true }
 caudra-automation = { workspace = true }
 caudra-acp = { workspace = true }
+caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
 caudra-sandbox = { workspace = true }
 caudra-providers = { workspace = true }
@@ -260,11 +261,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json", "registry"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
+adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "anyhow", "reexport-wasmparser", "parallel-compilation"] }
 ring = "0.17.14"
 snow = { version = "0.10.0", default-features = false, features = ["ring-accelerated", "use-curve25519", "use-chacha20poly1305", "use-sha2"] }
 yamux = "0.14.1"
 hmac = { version = "0.13", default-features = false }
+aes = "0.9"
+cbc = { version = "0.2", features = ["block-padding"] }
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
+zeroize = "1"
 base64 = "0.23"
 url = "2"
 getrandom = "0.4"
@@ -289,6 +295,7 @@ gix = { version = "0.90", default-features = false, features = [
     "index",
     "revision",
     "blob-diff",
+    "merge",
     "max-performance",
 ] }
 globset = "0.4"
@@ -395,6 +402,9 @@ subtle = "2.6.1"
 tower-http = { version = "0.6.11", default-features = false }
 wiremock = "0.6.5"
 zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
+ironcalc = "=0.9.1"
+bitcode = "0.6.9"
+quick-xml = "0.42.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

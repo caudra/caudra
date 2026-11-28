@@ -436,7 +436,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `index` | 3 | `file_index`, `source_code_context`, `source_code_refs`, `code_intel` |
 | `grep` | 3 | `file_grep`, `file_glob` |
 | `read` | 3 | `file_read` |
-| `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan` |
+| `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan`, `sheet` |
 | `web` | 3 | `webfetch`, `websearch` |
 | `other` | 3 | `automation`, `batch`, `browser`, `commission`, `execution_environment`, `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment` |
 
@@ -801,16 +801,17 @@ These settings are global-only. Projects may set individual features to `"off"`,
 |-------|------|---------|-------------|
 | `timeout_ms` | integer | `10000` | Positive decision-request deadline in milliseconds, separate from shell execution timeouts. Tool search and every reranking feature except memory recall use `rerank_timeout_ms` instead. |
 | `rerank_timeout_ms` | integer | `10000` | Positive deadline in milliseconds for tool search and the reranking features, per 16 candidates a request judges. A request holds up to 64, so a full one waits up to four budgets. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from a `code` snippet may ask for up to the larger of the two. |
+| `browser_timeout_ms` | integer | `15000` | Positive deadline in milliseconds for one decision of the `browser` feature, which can carry screenshots. |
 | `log` | boolean | `false` | Retain bounded decision records in the local `caudra.db`. |
 | `log_retention_days` | integer | `90` | Positive retention period for decision records. |
 | `features` | table | `{}` | Per-feature modes below. |
 | `thresholds` | table | `{}` | Probability thresholds, all finite and from 0 to 1 inclusive. |
 
-Every protocol sends text only. OpenAI maps native boolean questions to predicates, retaining the true and false criteria in the instruction text. Google sorts choice options by name before it scores them, and its yes/no probabilities stay between 0.01 and 0.99, so a threshold above 0.99 never matches. Answers normalize to the same typed results, so MCP snippets read the same answers under every protocol. A refusal fails the whole evaluation without applying partial answers. Google refuses an input that its safety filters block.
+TypeSafe sends text only. OpenAI and Google endpoints also take the browser feature's screenshots, unless the endpoint sets `images = false`. OpenAI maps native boolean questions to predicates, retaining the true and false criteria in the instruction text. Google sorts choice options by name before it scores them, and its yes/no probabilities stay between 0.01 and 0.99, so a threshold above 0.99 never matches. Answers normalize to the same typed results, so MCP snippets read the same answers under every protocol. A refusal fails the whole evaluation without applying partial answers. Google refuses an input that its safety filters block.
 
 Caudra retries HTTP 408, 429, and 5xx responses at most twice. Each retry waits for the delay the server requests in `retry-after-ms` or `Retry-After`, or else for an exponential backoff that starts near half a second. No retry waits past the request deadline, so under the default 10000 ms `timeout_ms` most retries need a short server-requested delay. Connection failures, 401, 422, and other client errors fail at once.
 
-Tool search and the [reranking features](#reranking) judge up to 64 candidates in one request and use `rerank_timeout_ms` (default 10000 ms) for every 16 of them instead. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from an MCP snippet may ask for up to the larger of the two.
+Tool search and the [reranking features](#reranking) judge up to 64 candidates in one request and use `rerank_timeout_ms` (default 10000 ms) for every 16 of them instead. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from an MCP snippet may ask for up to the larger of the two. The browser feature waits `browser_timeout_ms` (default 15000 ms), since a step can carry screenshots.
 
 Redaction is best effort. Decision context can include commands, task text, tool output, and candidate descriptions. Review what you send and any exports before sharing them. See [decision advice and logging](/docs/permissions/#decision-engine-advice).
 
@@ -844,6 +845,7 @@ Redaction is best effort. Decision context can include commands, task text, tool
 | `memory_still_true` | `advise` | `off`, `shadow`, `advise`, `enforce` | Before a dream, judge whether a later history item confirms or contradicts a note read since the last dream. `enforce` puts a contradicted note on the dream's worklist. `advise` only logs the judgement. Sends the note's name, a redacted excerpt, and a redacted excerpt of the history item. |
 | `memory_index` | `enforce` | `off`, `shadow`, `enforce` | When `[memory] index` is on, judge which rows of the project's topic index fit a new user message before recall, and add the notes of the rows judged relevant to the notes recall weighs. When the feature is off or the engine fails, the rows that share words with the request add theirs. Sends a redacted excerpt of the request and each row's topic, cue and note names. |
 | `skill_candidate` | `enforce` | `off`, `shadow`, `advise`, `enforce` | Before a learning run or a dream proposes a skill draft in `/learn`, judge whether it holds a reusable procedure rather than a fact, a one-off fix or a status. `enforce` leaves out a draft judged no procedure at `routing_confidence`. `advise` only logs the judgement. Sends the draft's name, description, a redacted excerpt of its steps, and how many sessions it cites. |
+| `browser` | `enforce` | `off`, `shadow`, `enforce` | Let the engine drive the built-in browser, picking each step's action and target on the page. `off` leaves the browser to the agent. Sends the goal, the page URL and title, a redacted excerpt of its elements and text, and, when the endpoint takes images, unredacted screenshots. |
 
 #### `decisions.thresholds`
 
@@ -914,6 +916,7 @@ Limits for [autopilot](/docs/autopilot/). Only the global `caudra.toml` may hold
 | `allow_private_hosts` | string[] | `[]` | Exact `HOST:PORT` targets on loopback or private networks that `webfetch` may reach, such as `"localhost:3000"` or `"[fd7a::1]:80"`. The port is required |
 | `allow_private_networks` | string[] | `[]` | Networks `webfetch` may reach on any port: `loopback`, `private`, `cgnat`, `tailscale`, or a CIDR such as `"10.20.0.0/16"`. Every private address a name resolves to must be inside one |
 | `user_agent` | string | `auto` | The `User-Agent` header `webfetch` and `websearch` send. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires |
+| `render_fallback` | boolean | `false` | Lets `webfetch` load a page with little readable text again in the built-in browser, which may start the project's browser. Off by default: the page's WebRTC traffic leaves the browser directly, outside these network rules |
 
 `webfetch` reaches only the public internet unless this table names private targets as well. This table applies to local sessions. A [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/) keeps the public-internet rule. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point the model at your network.
 

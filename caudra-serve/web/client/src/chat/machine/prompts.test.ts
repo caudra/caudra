@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test"
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { CANCEL_FEATURE, CANCEL_STALE_TEXT, OPTION_APPLIED, OPTION_UNAVAILABLE } from "@/acp/controls"
+import { CANCEL_FEATURE, CANCEL_STALE_TEXT, OPTION_APPLIED, OPTION_UNAVAILABLE, PLAN_CHOICE_FEATURE } from "@/acp/controls"
 import { TRY_AGAIN, TRY_AGAIN_ATTEMPTS, tryAgainDelay } from "@/chat/machine/loads"
+import { notSentText } from "@/chat/machine/prompts"
+import type { Draft } from "@/composer/draft"
 import { NO_CONTROLS } from "@/store/controls"
 import {
   chatStory,
@@ -43,10 +45,15 @@ const OPTION_REQUEST = "option-1"
 const OPTION_ID = "model"
 const OPTION_VALUE = "fast"
 const REFUSED = "That model is not available here."
+const UNSAVED = "budget.xlsx changed on disk since it was opened"
 const changedOption = message({ type: "ChangedOption", request: OPTION_REQUEST, sessionId: SESSION, configId: OPTION_ID, value: OPTION_VALUE })
 
 function content(text: string): ContentBlock[] {
   return [{ type: "text", text }]
+}
+
+function draftOf(text: string): Draft {
+  return { text, attachments: [] }
 }
 
 function sent(promptId: string, text: string): ChatStep {
@@ -146,7 +153,7 @@ test("a prompt during a turn steers it, showing nothing until the server echoes 
     }),
     sent("p1", STEER),
     effects.expectExact([
-      { type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", messageId: "m-p1", content: content(STEER), steer: true },
+      { type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", messageId: "m-p1", content: content(STEER), steer: true, draft: draftOf(STEER) },
     ]),
     model((current) => {
       expect(itemsOf(current.sessions[SESSION]!)).toHaveLength(items)
@@ -292,7 +299,7 @@ test("the originating tab shows sent images before the server replays the prompt
     given(),
     ...selfReady(),
     message({ type: "SentPrompt", sessionId: SESSION, promptId: "p1", messageId: "m-p1", text: FIRST, content: sentContent }),
-    effects.expectExact([{ type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", messageId: "m-p1", content: sentContent, steer: false }]),
+    effects.expectExact([{ type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", messageId: "m-p1", content: sentContent, steer: false, draft: draftOf(FIRST) }]),
     model((current) =>
       expect(itemsOf(current.sessions[SESSION]!)[0]).toMatchObject({
         type: "message",
@@ -312,7 +319,7 @@ test("a prompt queued as the turn ends shows the session busy while its own turn
     effects.expect("Send", { promptId: "p1" }),
     message({ type: "QueuedPrompt", sessionId: SESSION, messageId: QUEUED_ID, content: content(QUEUED), delivery: "queue" }),
     effects.expectExact([
-      { type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: QUEUED_ID, messageId: QUEUED_ID, content: content(QUEUED), steer: false, delivery: "queue" },
+      { type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: QUEUED_ID, messageId: QUEUED_ID, content: content(QUEUED), steer: false, draft: draftOf(QUEUED), delivery: "queue" },
     ]),
     message({ type: "PromptAnswered", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", steer: false, queued: false, stopReason: END_TURN }),
     message({ type: "FlushDue" }),
@@ -365,4 +372,30 @@ test("a prompt sent while a turn runs steers it and shows once the server echoes
     model((current) => expect(transcript(current)).toContainEqual(["user", STEER])),
     effects.ignore("ScheduleFlush")
   )
+})
+
+test.each([
+  ["a prompt takes back the prompt and the turn it showed", "prompt"],
+  ["a steer leaves the running turn as it was", "steer"],
+  ["a queued prompt leaves the running turn as it was", "queued"],
+] as const)("%s when a save it waited for fails, puts its draft back in the composer, keeps nothing to send, and says why", (_, kind) => {
+  const running = kind !== "prompt"
+  const [promptId, messageId, text] = kind === "queued" ? [QUEUED_ID, QUEUED_ID, QUEUED] : ["p1", "m-p1", kind === "steer" ? STEER : FIRST]
+  const final = chatStory(
+    given({}, { sessionControls: { [SESSION]: { ...NO_CONTROLS, features: [PLAN_CHOICE_FEATURE] } } }),
+    ...selfReady(),
+    ...(running ? [message({ type: "TurnStarted", key: SELF, channel: 1, sessionId: SESSION, promptId: "p0" }), message({ type: "FlushDue" }), effects.ignore("ScheduleFlush")] : []),
+    kind === "queued" ? message({ type: "QueuedPrompt", sessionId: SESSION, messageId, content: content(text), delivery: "queue" }) : sent(promptId, text),
+    effects.expect("Send", { promptId, steer: kind === "steer" }),
+    model((current) => expect(Object.keys(current.outgoing)).toEqual([promptId])),
+    message({ type: "PromptPreparationFailed", key: SELF, channel: 1, sessionId: SESSION, promptId, messageId, steer: kind === "steer", queued: kind === "queued", draft: draftOf(text), reason: UNSAVED }),
+    effects.expectExact([{ type: "ReturnDraft", sessionId: SESSION, draft: draftOf(text) }, { type: "ScheduleFlush" }]),
+    message({ type: "FlushDue" })
+  )
+
+  expect(itemsOf(final.sessions[SESSION]!).map((item) => (item.type === "notice" ? [item.text, item.ended] : item.type))).toEqual([[notSentText(UNSAVED), "error"]])
+  expect(final.sessions[SESSION]!.turn?.promptId ?? null).toBe(running ? "p0" : null)
+  expect(final.outbox).toEqual([])
+  expect(final.outgoing).toEqual({})
+  expect(final.chatError).toBeNull()
 })

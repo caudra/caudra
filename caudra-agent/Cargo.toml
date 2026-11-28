@@ -14,6 +14,7 @@ caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
 caudra-decision = { workspace = true }
 caudra-diff = { workspace = true }
+caudra-files = { workspace = true }
 caudra-otel = { workspace = true }
 caudra-emil = { workspace = true }
 caudra-language = { workspace = true }
@@ -34,6 +35,7 @@ caudra-workspace = { workspace = true }
 workcell-tool-contract = { workspace = true }
 workcell-js-runtime = { workspace = true }
 workcell-syntax-runtime = { workspace = true }
+workcell-mcp-web = { workspace = true }
 grep-regex = { workspace = true }
 regex = { workspace = true, features = ["unicode-gencat", "unicode-bool"] }
 globset = { workspace = true }
@@ -60,6 +62,10 @@ libc = { workspace = true }
 sysinfo = { workspace = true }
 open = { workspace = true }
 sha2 = { workspace = true }
+ironcalc = { workspace = true }
+bitcode = { workspace = true }
+quick-xml = { workspace = true }
+zip = { workspace = true }
 serde_yaml = { workspace = true }
 base64 = { workspace = true }
 image = { workspace = true, features = ["jpeg", "gif", "webp"] }
@@ -70,8 +76,12 @@ tempfile = { workspace = true }
 shell-words = { workspace = true }
 workspace-hack.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 test-case = { workspace = true }
+tokio = { workspace = true }
 
 # The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
 [lints.clippy]

@@ -164,7 +164,7 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
         {!panel && (
           <button
             className="media-action"
-            aria-label="Open in Preview"
+            aria-label="Open in Artifacts"
             onClick={() => setPanel("preview", { media: hash })}
           >
             <PanelRightIcon className="size-4" />

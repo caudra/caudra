@@ -7,6 +7,9 @@ import type { GitStatus, Tree, TreeEntry } from "./schema"
 
 const HASH = "a".repeat(64)
 const NEXT_HASH = "b".repeat(64)
+const VERSION = "c".repeat(32)
+const NEXT_VERSION = "d".repeat(32)
+const STREAMED_BYTES = 9 * 1024 * 1024
 const ORIGINAL = "original\n"
 const EDITED = "edited\n"
 const EXTERNAL = "external\n"
@@ -15,9 +18,9 @@ const FIRST_INSTANCE = "first-instance"
 const SECOND_INSTANCE = "second-instance"
 const text = (contents = ORIGINAL, hash = HASH) => ({ kind: "text" as const, contents, hash })
 const doc = (draft = ORIGINAL): Document => ({ path: "src/main.rs", snapshot: text(), draft, revision: 0, saving: false, issue: null, error: null })
-const entry = (path: string, kind: TreeEntry["kind"] = "directory", symlink = false): TreeEntry => ({ path, kind, symlink, bytes: 0 })
+const entry = (path: string, kind: TreeEntry["kind"] = "directory", symlink = false): TreeEntry => ({ path, kind, symlink, bytes: 0, ignored: false })
 const tree = (...entries: TreeEntry[]): Tree => ({ entries, truncated: false })
-const EMPTY_STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
+const EMPTY_STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false, operation: null }
 
 describe("file tree projection", () => {
   test.each(["__proto__", "constructor", "toString"])("an unloaded folder named %s is still a normal path", path => {
@@ -40,6 +43,14 @@ describe("file tree projection", () => {
     const file = (path: string, modified_ms: number) => ({ ...entry(path, "file"), modified_ms })
     const children = { "": tree(entry("drafts"), entry("archive"), file("a.md", 1), file("b.md", 3), file("c.md", 3), file("d.md", 2)) }
     expect(projectTree(children, new Set(), "newest").map(row => row.path)).toEqual(["drafts", "archive", "b.md", "c.md", "d.md", "a.md"])
+  })
+
+  test.each([
+    [true, [["shot.png", true], ["shot.png.caudra.json", false], ["stray.png.caudra.json", false]]],
+    [false, [["shot.png", true], ["stray.png.caudra.json", false]]],
+  ])("a file with notes beside it is marked, and its notes file is listed only when shown (%s)", (sidecars, rows) => {
+    const children = { "": tree(entry("shot.png", "file"), entry("shot.png.caudra.json", "file"), entry("stray.png.caudra.json", "file")) }
+    expect(projectTree(children, new Set(), "name", sidecars).map(row => [row.path, row.annotated === true])).toEqual(rows)
   })
 
   test("decorates ancestors and gives the working tree status precedence", () => {
@@ -91,6 +102,27 @@ describe("file drafts and save conflicts", () => {
 
   test("invalid UTF-8 is not silently decoded and written with replacement characters", () => {
     expect(snapshot({ status: 200, hash: HASH, etag: HASH, binary: false, bytes: new Uint8Array([0xff]).buffer, contentType: "text/plain", contentRange: null }).kind).toBe("binary")
+  })
+})
+
+describe("streamed files", () => {
+  const stream = (version: string) => ({ kind: "stream" as const, contentType: "application/pdf", bytes: STREAMED_BYTES, version })
+  const changed: Document = { ...doc(""), snapshot: stream(VERSION), issue: "external" }
+  const failed: Document = { ...doc(""), snapshot: stream(VERSION), issue: "removed", error: FAILURE }
+
+  test.each<[string, Document, string, boolean, Document["issue"]]>([
+    ["the version it holds keeps a changed file noticed", changed, VERSION, false, "external"],
+    ["the version it holds clears a failed read", failed, VERSION, false, null],
+    ["a new version replaces it", changed, NEXT_VERSION, false, null],
+    ["a reload replaces it at any version", changed, VERSION, true, null],
+  ])("%s", (_, held, version, reload, issue) => {
+    const received = receiveSnapshot(held, stream(version), reload)
+    expect(received.snapshot).toEqual(stream(version))
+    expect(received).toMatchObject({ issue, error: null })
+  })
+
+  test("a draft whose file became a stream keeps its edits and notices the change", () => {
+    expect(receiveSnapshot(doc(EDITED), stream(VERSION))).toMatchObject({ draft: EDITED, snapshot: text(), issue: "external" })
   })
 })
 

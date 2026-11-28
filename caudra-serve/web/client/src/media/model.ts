@@ -3,8 +3,9 @@ import { z } from "zod"
 
 import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import type { ChatItem } from "@/chat/types"
-import { documentSchema, mediaHashSchema, storedMediaSchema, type StoredMedia } from "./schema"
+import { documentSchema, mediaHashSchema, storedMediaSchema, type SheetPreview, type StoredMedia } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import { baseName, resolvePath } from "@/lib/paths"
 import { instancePath } from "@/nodes/routing"
 import type { DiffTarget } from "@/workbench/schema"
 
@@ -13,7 +14,9 @@ export type FileSource = {
   type: "file"
   path: string
   worktreeId?: string
-  includeIgnored?: boolean
+  /** The version of the file a viewer streams, as a probe of it named. Without one a viewer
+   * shows the file as it is. */
+  version?: string
   node?: NodeId
   instance?: string
 }
@@ -44,7 +47,10 @@ export type FileMedia = {
   title: string
   source: MediaSource
 }
-export type MediaItem = ImageMedia | PdfMedia | HtmlMedia | FileMedia
+/** An `.xlsx` workbook: a worktree file, or a version a `sheet` call stored, which also names the
+ * workbook's absolute `path` and the top left of the sheet the call worked on. */
+export type SheetMedia = { kind: "sheet"; title: string; source: MediaSource; path?: string; preview?: SheetPreview }
+export type MediaItem = ImageMedia | PdfMedia | HtmlMedia | FileMedia | SheetMedia
 export type PreviewKind = MediaItem["kind"]
 const EXTENSIONS: Record<string, PreviewKind> = {
   csv: "csv",
@@ -73,7 +79,8 @@ const EXTENSIONS: Record<string, PreviewKind> = {
   webp: "image",
   avif: "image",
   bmp: "image",
-  pdf: "pdf"
+  pdf: "pdf",
+  xlsx: "sheet"
 }
 const CONTENT_TYPES: Record<string, PreviewKind> = {
   "text/csv": "csv",
@@ -82,8 +89,39 @@ const CONTENT_TYPES: Record<string, PreviewKind> = {
   "text/markdown": "markdown",
   "text/x-markdown": "markdown",
   "application/pdf": "pdf",
-  "text/html": "html"
+  "text/html": "html",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "sheet"
 }
+/** Where a note on a file points, as the notes file records it. */
+export type AnchorType = "image" | "pdf" | "audio" | "video" | "sheet"
+/** What the viewers and actions do with one kind of media. */
+export interface MediaCapabilities {
+  /** What a list names the kind. */
+  label: string
+  /** The anchor notes on it use, or null while it takes no notes. */
+  annotate: AnchorType | null
+  /** Whether a viewer edits it in place. */
+  edit: boolean
+  /** How Attach to chat sends it: as an image, as its text, or not at all. */
+  attach: "image" | "text" | null
+  /** Whether Save to project writes a stored copy into a worktree. */
+  save: boolean
+}
+export const MEDIA_CAPABILITIES: Readonly<Record<PreviewKind, MediaCapabilities>> = {
+  image: { label: "Image", annotate: "image", edit: false, attach: "image", save: true },
+  svg: { label: "SVG", annotate: null, edit: false, attach: "text", save: true },
+  html: { label: "Page", annotate: null, edit: false, attach: "text", save: true },
+  pdf: { label: "PDF", annotate: "pdf", edit: false, attach: null, save: true },
+  csv: { label: "CSV", annotate: null, edit: false, attach: "text", save: false },
+  tsv: { label: "TSV", annotate: null, edit: false, attach: "text", save: false },
+  markdown: { label: "Markdown", annotate: null, edit: false, attach: "text", save: false },
+  audio: { label: "Audio", annotate: "audio", edit: false, attach: null, save: true },
+  video: { label: "Video", annotate: "video", edit: false, attach: null, save: true },
+  sheet: { label: "Spreadsheet", annotate: null, edit: false, attach: "text", save: false }
+}
+export const HTML_TITLE = "HTML preview"
+const NO_MEDIA: readonly MediaItem[] = []
+const TOOL_MEDIA = new WeakMap<ChatItem, readonly MediaItem[]>()
 const URL_SCHEME = /^[a-z][a-z\d+.-]*:/i
 const mediaMetaSchema = z.object({
   caudra: z.object({ media: z.unknown().optional(), documents: z.unknown().optional() })
@@ -114,14 +152,14 @@ export function fileMedia(
   {
     contentType,
     worktreeId,
-    includeIgnored,
+    version,
     node,
     instance
   }: Omit<FileSource, "type" | "path"> & { contentType?: string } = {}
 ): MediaItem | null {
   const kind = previewKind({ filename: path, contentType })
   if (!kind || kind === "html") return null
-  const source: FileSource = { type: "file", path, worktreeId, includeIgnored, node, instance }
+  const source: FileSource = { type: "file", path, worktreeId, version, node, instance }
   const title = path.split("/").at(-1) || path
   return kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
 }
@@ -133,7 +171,7 @@ export function mediaKey(item: MediaItem): string {
     case "media":
       return `${source.node ?? ""}:${source.instance ?? ""}:${source.sha256}`
     case "file":
-      return `${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId ?? ""}:${source.includeIgnored ?? false}:${source.path}`
+      return `${source.version ? `${source.version}:` : ""}${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId ?? ""}:${source.path}`
     case "revision":
       return `revision:${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId}:${source.target}:${source.base ?? ""}:${source.revision ?? ""}:${source.from ?? ""}:${source.path}:${source.side}`
     case "base64":
@@ -167,10 +205,14 @@ export function outputMedia(output: ToolOutput, depth = 0): MediaItem[] {
     return [
       {
         kind: "html",
-        title: output.HtmlRender.title || "HTML preview",
+        title: output.HtmlRender.title || HTML_TITLE,
         source: { type: "media", ...output.HtmlRender.media }
       }
     ]
+  if ("Sheet" in output) {
+    const { path, media, preview } = output.Sheet
+    return [{ kind: "sheet", title: baseName(path), source: { type: "media", ...media }, path, preview }]
+  }
   const children =
     "Code" in output
       ? output.Code.calls?.map((call) => call.hosted?.output)
@@ -222,22 +264,24 @@ export function promptMedia(block: ContentBlock, meta?: unknown): MediaItem[] {
     : documents
 }
 
+/** The media one transcript item shows. Items never change in place, so each is read once. */
+export function itemMedia(item: ChatItem): readonly MediaItem[] {
+  if (item.type === "message") return item.media ?? NO_MEDIA
+  if (item.type !== "tool") return NO_MEDIA
+  const known = TOOL_MEDIA.get(item)
+  if (known) return known
+  const structured = item.call.structured
+  const media = [
+    ...(structured?.output && !("deferred" in structured.output) ? outputMedia(structured.output) : []),
+    ...documentMedia(structured?.documents)
+  ]
+  TOOL_MEDIA.set(item, media)
+  return media
+}
+
 export function sessionMedia(items: ChatItem[]): MediaItem[] {
   const unique = new Map<string, MediaItem>()
-  for (const item of items) {
-    const media =
-      item.type === "message"
-        ? (item.media ?? [])
-        : item.type === "tool"
-          ? [
-              ...(item.call.structured?.output && !("deferred" in item.call.structured.output)
-                ? outputMedia(item.call.structured.output)
-                : []),
-              ...documentMedia(item.call.structured?.documents)
-            ]
-          : []
-    for (const entry of media) unique.set(mediaKey(entry), entry)
-  }
+  for (const item of items) for (const entry of itemMedia(item)) unique.set(mediaKey(entry), entry)
   return [...unique.values()]
 }
 
@@ -249,23 +293,11 @@ export function previewLink(pathname: string, hash: string): string {
  * against `cwd`. URLs, and paths that climb above the filesystem root, name none. */
 export function markdownImagePath(src: string, cwd: string | null): string | null {
   if (!src || URL_SCHEME.test(src) || src.startsWith("//")) return null
-  let path: string
   try {
-    path = decodeURIComponent(src.split(/[?#]/)[0])
+    return resolvePath(decodeURIComponent(src.split(/[?#]/)[0]), cwd)
   } catch {
     return null
   }
-  if (!path.startsWith("/")) {
-    if (!cwd) return null
-    path = `${cwd}/${path}`
-  }
-  const parts: string[] = []
-  for (const part of path.split("/")) {
-    if (part === "..") {
-      if (parts.pop() === undefined) return null
-    } else if (part && part !== ".") parts.push(part)
-  }
-  return parts.length > 0 ? `/${parts.join("/")}` : null
 }
 
 export function revisionUrl({

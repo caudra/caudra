@@ -9,10 +9,11 @@ pub mod wire;
 
 pub use client::HttpDecisionClient;
 pub use engine::{
-    Billed, CachedDecisionEngine, Deadlines, DecisionEngine, DecisionError, Meter, Unmetered,
+    Billed, CachedDecisionEngine, Capabilities, Deadlines, DecisionEngine, DecisionError, Meter,
+    Unmetered,
 };
 pub use question_set::QuestionSet;
 pub use wire::{
-    Answer, ChoiceAnswer, DecisionRequest, DecisionResponse, NoulAnswer, Question, QuestionType,
-    Questions, ScoreAnswer, Usage,
+    Answer, ChoiceAnswer, DecisionImage, DecisionRequest, DecisionResponse, ImageDetail, ImageType,
+    NoulAnswer, Question, QuestionType, Questions, ScoreAnswer, Usage,
 };

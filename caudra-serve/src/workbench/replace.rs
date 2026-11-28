@@ -21,6 +21,9 @@ const MAX_QUERY_BYTES: usize = 4096;
 const MAX_APPLY_FILES: usize = 1_000;
 const INVALID_QUERY: &str = "Provide a nonempty query and filters and replacement of at most 4096 bytes each, without NUL bytes";
 const INVALID_FILES: &str = "Provide 1 to 1000 distinct files with SHA-256 expected_hash values";
+/// Why a replacement left a file that another save or program held locked.
+#[cfg(unix)]
+pub(super) const BUSY: &str = "The file is busy. Another save or program holds a lock on it, and nothing was replaced. Try again in a moment.";
 
 #[derive(Deserialize)]
 pub(super) struct ReplaceRequest {
@@ -56,7 +59,7 @@ impl ReplaceRequest {
                 case_sensitive: self.case_sensitive,
                 whole_word: self.whole_word,
                 include: self.include.clone(),
-                hidden: self.include_ignored,
+                hidden: true,
             },
             &self.exclude,
             self.replacement.clone(),
@@ -127,8 +130,8 @@ enum SkipReason {
 }
 
 fn read(root: &Root, path: &str, include_ignored: bool) -> Result<String, SkipReason> {
-    let resolved = root.resolve(path, true).map_err(skip)?;
-    if root.resolve(path, include_ignored).is_err() && resolved.exists() {
+    let resolved = root.resolve(path).map_err(skip)?;
+    if !include_ignored && resolved.exists() && root.ignored(path) {
         return Err(SkipReason::Ignored);
     }
     let file = root.open(path).map_err(skip)?;
@@ -227,9 +230,9 @@ pub(super) async fn apply(
             {
                 return Err(ApiError::bad(INVALID_FILES));
             }
-            let resolved = match root.resolve(&target.path, true) {
+            let resolved = match root.resolve(&target.path) {
                 Ok(path) => path,
-                Err(confined::Error::Dangling) => root.entry_path(&target.path, true)?,
+                Err(confined::Error::Dangling) => root.entry_path(&target.path)?,
                 Err(error) => return Err(error.into()),
             };
             if !targets.insert(resolved) {
@@ -294,6 +297,10 @@ fn apply_file(
             count,
         },
         Err(confined::Error::Save(SaveError::Stale(_))) => Outcome::Stale,
+        #[cfg(unix)]
+        Err(confined::Error::Save(SaveError::Busy(_))) => Outcome::Failed {
+            error: BUSY.to_owned(),
+        },
         Err(error) => Outcome::Failed {
             error: error.to_string(),
         },

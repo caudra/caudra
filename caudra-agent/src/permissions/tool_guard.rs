@@ -59,7 +59,7 @@ pub trait ToolGuard: Send + Sync {
 }
 
 impl PermissionManager {
-    fn tool_guard(&self) -> Option<Arc<dyn ToolGuard>> {
+    pub(crate) fn tool_guard(&self) -> Option<Arc<dyn ToolGuard>> {
         self.plugin_rules.guard().filter(|guard| guard.is_active())
     }
 }

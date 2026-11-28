@@ -4,7 +4,11 @@
     "expiresAt": "2027-01-15T08:00:00Z"
   },
   {
-    "url": "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play?path=recordings%2Frun+1.mp4&include_ignored=true&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "url": "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play?path=recordings%2Frun+1.mp4&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "expiresAt": "2027-01-15T08:00:00Z"
+  },
+  {
+    "url": "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play?path=recordings%2Frun+1.mp4&v=0123456789abcdef0123456789abcdef&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "expiresAt": "2027-01-15T08:00:00Z"
   }
 ]

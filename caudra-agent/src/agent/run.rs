@@ -28,7 +28,7 @@ use caudra_providers::{
 
 use super::budget::CallAllowance;
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
-use super::call_ids::CallIds;
+use super::call_ids::{CallIds, SessionCallIds};
 use super::commit_preamble;
 use super::compaction;
 use super::goal::{
@@ -99,6 +99,7 @@ use crate::tools::ToolFilter;
 use crate::tools::native::peers::WORK_NAME;
 use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::native::report_to_parent::GUIDANCE_PREFIX;
+use crate::tools::native::sheet::{self, ComparedSheets};
 use crate::tools::native::skill;
 use crate::tools::{
     BATCH_TOOL_NAME, CODE_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME,
@@ -506,6 +507,8 @@ pub struct AgentParams {
     pub timeouts: caudra_providers::Timeouts,
     pub file_tracker: Arc<FileReadTracker>,
     pub path_locks: Arc<PathLocks>,
+    /// Every call id the session tree went by, which a child shares like `path_locks`.
+    pub call_ids: Arc<SessionCallIds>,
     pub changes: Option<ChangeRecorder>,
     pub prompt_slots: Arc<crate::prompt::ResolvedSlots>,
     pub prompt_profiles: Arc<crate::prompt::profile::PromptProfileCatalog>,
@@ -524,7 +527,7 @@ pub struct AgentParams {
 impl AgentParams {
     /// A child run of the session `ctx` serves, on `provider` and `model`,
     /// rooted at `root_tool_use_id`. It shares the session's stores, policy,
-    /// workspace, and file locks, but tracks its own reads and holds nothing
+    /// workspace, file locks and call ids, but tracks its own reads and holds nothing
     /// that reaches back into the parent run: no mailbox, context publisher,
     /// change recorder, jobs, prompt profile, or task history. A
     /// caller that shares one of those sets it over this.
@@ -557,6 +560,7 @@ impl AgentParams {
             timeouts: ctx.timeouts,
             file_tracker: FileReadTracker::fresh(),
             path_locks: Arc::clone(&ctx.path_locks),
+            call_ids: Arc::clone(&ctx.call_ids),
             changes: None,
             prompt_slots: Arc::clone(&ctx.prompt_slots),
             prompt_profiles: Arc::clone(&ctx.prompt_profiles),
@@ -734,6 +738,7 @@ pub struct Agent<'h> {
     timeouts: caudra_providers::Timeouts,
     file_tracker: Arc<FileReadTracker>,
     path_locks: Arc<PathLocks>,
+    call_ids: Arc<SessionCallIds>,
     changes: Option<ChangeRecorder>,
     prompt_slots: Arc<crate::prompt::ResolvedSlots>,
     prompt_profiles: Arc<crate::prompt::profile::PromptProfileCatalog>,
@@ -913,6 +918,7 @@ impl<'h> Agent<'h> {
             context_publisher: params.context_publisher,
             file_tracker: params.file_tracker,
             path_locks: params.path_locks,
+            call_ids: params.call_ids,
             changes: params.changes,
             prompt_slots: params.prompt_slots,
             prompt_profiles: params.prompt_profiles,
@@ -1668,13 +1674,29 @@ impl<'h> Agent<'h> {
         {
             autopilot.human_input();
         }
+        let mut compared = None;
         if let Some(store) = media {
+            let (reminders, sheets) = self.changed_sheets(store.clone()).await;
+            standing.extend(reminders);
+            compared = Some(sheets);
             standing = crate::media::stored_message_images(standing, store).await;
         }
         for message in standing {
             self.push_injected(message);
         }
+        if let Some(compared) = compared {
+            compared.delivered();
+        }
         telemetry.join("\n\n")
+    }
+
+    /// A reminder for each workbook a `sheet` call saw whose file changed since, as when the
+    /// user edited it between turns, and the versions they compared, which count as seen once
+    /// the reminders are delivered.
+    async fn changed_sheets(&self, store: MediaStore) -> (Vec<Message>, ComparedSheets) {
+        let (reminders, compared) = sheet::changed_since_seen(&self.tool_context(), store).await;
+        let reminders = reminders.into_iter().map(Message::observation).collect();
+        (reminders, compared)
     }
 
     /// Resolves the caller's mentions into hidden context. A slice gets a
@@ -2935,7 +2957,7 @@ impl<'h> Agent<'h> {
                 self.opts.clone(),
                 self.cache_key.as_ref(),
                 self.speculative.as_ref(),
-                CallIds::new(self.history.call_ids()),
+                CallIds::new(self.history.call_ids(), &self.call_ids),
                 &mut stream_retry,
                 self.live.as_ref(),
                 Some(&self.permissions.project_cwd()),
@@ -5079,6 +5101,7 @@ impl<'h> Agent<'h> {
             timeouts: self.timeouts,
             file_tracker: Arc::clone(&self.file_tracker),
             path_locks: Arc::clone(&self.path_locks),
+            call_ids: Arc::clone(&self.call_ids),
             changes: self.changes.clone(),
             prompt_slots: Arc::clone(&self.prompt_slots),
             prompt_profiles: Arc::clone(&self.prompt_profiles),
@@ -9780,6 +9803,7 @@ mod tests {
             timeouts: caudra_providers::Timeouts::default(),
             file_tracker: FileReadTracker::fresh(),
             path_locks: PathLocks::fresh(),
+            call_ids: Arc::default(),
             changes: None,
             prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
             prompt_profiles: Arc::new(crate::prompt::profile::PromptProfileCatalog::default()),

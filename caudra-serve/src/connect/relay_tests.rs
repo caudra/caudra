@@ -95,11 +95,8 @@ const JSON: &str = "application/json";
 pub(crate) const TICKET_FIELD: &str = "ticket";
 pub(crate) const WEBSOCKET_VERSION: &str = "13";
 const OLDER_WEBSOCKET_VERSION: &str = "8";
-/// What a `CONNECT` no route takes gets: the page's fallback serves only
-/// reads.
-#[cfg(feature = "web-ui")]
-const UNROUTED_CONNECT: StatusCode = StatusCode::METHOD_NOT_ALLOWED;
-#[cfg(not(feature = "web-ui"))]
+/// What a `CONNECT` no route takes gets, with or without the web UI: it has
+/// no path, so the page fallback takes it for no page.
 const UNROUTED_CONNECT: StatusCode = StatusCode::NOT_FOUND;
 const WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 pub(crate) const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;

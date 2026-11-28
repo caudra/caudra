@@ -11,6 +11,7 @@ rust-version.workspace = true
 [dependencies]
 async-io = { workspace = true }
 async-trait = { workspace = true }
+base64 = { workspace = true }
 caudra-proxy = { workspace = true }
 fastrand = { workspace = true }
 futures-lite = { workspace = true }

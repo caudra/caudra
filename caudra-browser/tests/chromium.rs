@@ -3,36 +3,58 @@
 
 #![cfg(target_os = "linux")]
 
+use std::env;
 use std::fs;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use caudra_browser::agent::{self, ActKind, AgentRequest, SCHEME_REFUSED, STALE_REF};
-use caudra_browser::discover::{Places, discover};
-use caudra_browser::dom::{self, ResourceError};
-use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
-use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
-use caudra_browser::viewer::{self, Outgoing};
-use caudra_browser::wire::{
-    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, FrameHeader, MouseButton,
-    MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary, TouchEvent, ViewerKind,
-    decode_frame,
+use caudra_browser::agent::{
+    self, AgentRequest, DownloadedFile, NO_DOWNLOAD, PageHtml, SCHEME_REFUSED,
 };
-use caudra_browser::{Browser, BrowserError, CdpError, Launch, Sandbox, Supervisor};
+use caudra_browser::cookies::{self, Cookies};
+use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
+use caudra_browser::dom::{self, ResourceError};
+use caudra_browser::extensions::HEADLESS_SHELL;
+use caudra_browser::filters::{FilterEngine, FilterLists};
+use caudra_browser::marks::PNG;
+use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
+use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
+use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
+use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
+use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
+use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
+use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
+use caudra_browser::viewer::{self, Outgoing, ProjectView};
+use caudra_browser::wire::{
+    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies, DownloadState,
+    FrameHeader, MouseButton, MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary,
+    TouchEvent, ViewerKind, decode_frame,
+};
+use caudra_browser::{Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor};
+use caudra_config::browser::FilterList;
 use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use workcell_mcp_web::{
+    PageRenderer, PrivateAllowlist, PrivateHost, RenderError, RenderRequest, RenderedPage,
+    SharedAllowlist, UrlPolicy, WebToolDependencies, WebToolGroup, WebfetchFormat, WebfetchInput,
+    WebfetchPdfMode, WebsearchExecutionConfiguration,
+};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Hosts such as containers or Ubuntu's AppArmor forbid the namespaces Chromium's sandbox needs.
@@ -91,6 +113,36 @@ paint.fillRect(0, 0, 200, 100);
 </script>"#;
 const DOM_STYLES: &str = "#go { width: 200px; height: 60px } #pad { width: 200px; height: 100px; background: url(dot.svg) } canvas { display: block }";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8" fill="teal"/></svg>"#;
+const PROJECT: &str = "p1";
+const OTHER_PROJECT: &str = "p2";
+const DOWNLOAD: &str = "/download";
+const DOWNLOAD_BODY: &str = "downloaded";
+const OCTET_STREAM: &str = "application/octet-stream";
+const BLANK: &str = "about:blank";
+const PROFILE: &str = "lab";
+const OTHER_PROFILE: &str = "other";
+const PROFILES: &str = "profiles";
+const FILES: &str = "files";
+const LOCKS: &str = "locks";
+const DOWNLOADS: &str = "downloads";
+const INCOGNITO: &str = "incognito";
+const FILTERS: &str = "filters";
+const STALE_CONTEXT: &str = "stale";
+const SET_COOKIE: &str = "document.cookie = 'visit=1; max-age=3600'";
+const COOKIES: &str = "document.cookie";
+const COOKIE: &str = "visit=1";
+const NO_COOKIES: &str = "";
+const COOKIES_TXT: &str = "cookies.txt";
+const LOOPBACK: &str = "127.0.0.1";
+const IMPORTED_NAME: &str = "imported";
+const EXPORT_JSON: &str = "cookies.json";
+const PARTITIONED_NAME: &str = "partitioned";
+const PARTITIONED_EXPORT: &str = r#"[{ "name": "partitioned", "value": "yes", "domain": "127.0.0.1", "secure": true, "partitionKey": { "topLevelSite": "https://example.org", "hasCrossSiteAncestor": true } }]"#;
+const IMPORTED_COOKIE: &str = "imported=yes";
+/// A session cookie and an expired one for the lab's site, and one for a domain not asked for.
+const IMPORTED_COOKIES: &str = "127.0.0.1\tFALSE\t/\tFALSE\t0\timported\tyes\n\
+    127.0.0.1\tFALSE\t/\tFALSE\t1000\texpired\tno\n\
+    .example.org\tTRUE\t/\tFALSE\t0\tunasked\tno\n";
 const RESOURCES: &str = "/f/self/browser/p1/dom/res";
 const FULL_SNAPSHOT: u64 = 2;
 const PAGE_ONLY: [&str; 4] = ["onclick", "oninput", "addEventListener", "fillRect"];
@@ -179,6 +231,17 @@ const INLINE_LEAD: &str = "<b>Inline:</b>";
 /// A page whose script and stylesheet have maps, whose next script evaluates a module the way
 /// webpack's `eval` builds do (named by `sourceURL`, with its map inline), and whose last script
 /// sits inline, mid-line, with a map of its own.
+/// [`HEAVY_ASSETS`] images and as many scripts, which ask for nothing a filter list blocks.
+static HEAVY_PAGE: LazyLock<String> = LazyLock::new(|| {
+    let mut page = String::from("<!doctype html><title>Heavy</title>");
+    for asset in 0..HEAVY_ASSETS / 2 {
+        page.push_str(&format!(
+            r#"<img src="{HEAVY_ASSET_PREFIX}{asset}.svg" width="4" height="4"><script src="{HEAVY_ASSET_PREFIX}{asset}.js"></script>"#
+        ));
+    }
+    page
+});
+
 static ORIGIN_PAGE: LazyLock<String> = LazyLock::new(|| {
     let inline_map = |source: &str, content: &str| {
         let map = json!({ "version": 3, "sources": [source], "sourcesContent": [content], "mappings": "AAAA" });
@@ -199,15 +262,210 @@ static ORIGIN_PAGE: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+const FORM: &str = "/form";
+/// A form, a scroll container, a button in a shadow root, one in a frame, one a veil covers and a
+/// link.
+const FORM_PAGE: &str = r#"<!doctype html><title>Form</title>
+<style>body { margin: 8px; font: 14px sans-serif } iframe { width: 200px; height: 40px; border: 0 }</style>
+<form onsubmit="event.preventDefault(); const f = this.elements; document.title = ['sent', f.fullname.value, f.plan.value, f.terms.checked].join(':')">
+<label>Full name <input name="fullname"></label>
+<label>Password <input name="secret" type="password" value="hunter2"></label>
+<select name="plan" aria-label="Plan"><option value="free">Free</option><option value="pro">Pro plan</option></select>
+<label><input name="terms" type="checkbox"> Terms</label>
+<button>Send</button>
+</form>
+<p>Fill the form to sign up.</p>
+<div aria-label="Log" style="height:60px;width:200px;overflow:auto"><div style="height:400px">log start</div></div>
+<span id="host"></span>
+<iframe srcdoc="<button onclick=&quot;parent.document.title='framed'&quot;>Inner</button>"></iframe>
+<div style="position:relative;width:120px"><button onclick="document.title='covered'">Hidden</button><div id="veil" style="position:absolute;inset:0;background:#fff">Veil</div></div>
+<a href="/second">Next page</a>
+<script>host.attachShadow({ mode: 'open' }).innerHTML = '<button onclick="document.title=&quot;shadow&quot;">Shadow</button>';</script>"#;
+const FRAME_BOX: &str = "(({ left, top, width, height }) => [left, top, width, height].map(Math.round))(document.querySelector('iframe').getBoundingClientRect())";
+const FORM_TEXT: &str = "Fill the form to sign up.";
+const SENT: &str = "sent:Ada:pro:true";
+const COMBO: &str = "/combo";
+/// A field whose suggestions appear in the list it controls in a task after each keystroke, often
+/// before the settle that follows the typing starts.
+const COMBO_PAGE: &str = r#"<!doctype html><title>Combo</title>
+<input id="city" role="combobox" aria-label="City" aria-autocomplete="list" aria-controls="cities" aria-expanded="false">
+<ul id="cities" role="listbox"></ul>
+<script>
+city.addEventListener('input', () => setTimeout(() => {
+  cities.innerHTML = ['Paris', 'Porto', 'Prague'].filter(name => name.toLowerCase().startsWith(city.value.toLowerCase())).map(name => `<li role="option" onclick="city.value='${name}'; cities.innerHTML=''; document.title='picked:${name}'">${name}</li>`).join('');
+  city.setAttribute('aria-expanded', 'true');
+}));
+</script>"#;
+const PICKED: &str = "picked:Porto";
+const MODAL: &str = "/modal";
+const MODAL_PAGE: &str = r#"<!doctype html><title>Modal</title>
+<button onclick="confirmation.showModal()">Open</button>
+<dialog id="confirmation"><p>Are you sure?</p><button onclick="confirmation.close(); document.title='confirmed'">Confirm</button></dialog>"#;
+const ARTICLE: &str = "/article";
+/// An article only the page's script writes.
+const ARTICLE_PAGE: &str = r#"<!doctype html><title>Article</title><nav><a href="/">Home</a></nav><main id="main"></main>
+<script>main.innerHTML = '<article><h1>Rendered story</h1><p>The script wrote this story.</p></article>'</script>"#;
+const ARTICLE_HEADING: &str = "<h1>Rendered story</h1>";
+const FILTER_LIST_PATH: &str = "/filters.txt";
+/// Blocks the ad page's script and pixel and hides its ad box, on any site.
+const FILTER_LIST: &str = "! Title: Lab filters\n/ads/banner.js\n/ads/pixel.svg\n##.ad-box\n";
+const ADS: &str = "/ads";
+const BANNER_PATH: &str = "/ads/banner.js";
+const PIXEL_PATH: &str = "/ads/pixel.svg";
+const BANNER_SCRIPT: &str = "window.bannerRan = true;";
+const ADS_PAGE: &str = r#"<!doctype html><title>Ads</title>
+<div class="ad-box" id="ad">Buy now</div><p id="story">The story</p>
+<script src="/ads/banner.js"></script><img src="/ads/pixel.svg">"#;
+const BANNER_RAN: &str = "typeof window.bannerRan";
+const NOT_RAN: &str = "undefined";
+const AD_DISPLAY: &str = "getComputedStyle(document.getElementById('ad')).display";
+const STORY_DISPLAY: &str = "getComputedStyle(document.getElementById('story')).display";
+const HIDDEN_DISPLAY: &str = "none";
+const SHOWN_DISPLAY: &str = "block";
+const BLOCKED_ADS: u64 = 2;
+const SHOWS_BANNER_SOURCE: &str = "document.body.innerText.includes('bannerRan')";
+/// Fetches the second page from the tab's own origin, as a page's script would.
+const FETCH_SECOND: &str =
+    "fetch('/second').then(response => response.ok ? 'loaded' : 'failed', () => 'blocked')";
+const FETCHED: &str = "loaded";
+const FETCH_BLOCKED: &str = "blocked";
+const CONTEXT_POLICY: &str = "the context's own policy";
+const HEAVY: &str = "/heavy";
+const HEAVY_ASSET_PREFIX: &str = "/heavy/";
+const HEAVY_ASSETS: usize = 200;
+const OVERHEAD_RUNS: usize = 9;
+const OVERHEAD_DECISIONS: u32 = 10_000;
+/// The load time of the page in its own clock, in milliseconds.
+const LOAD_MILLIS: &str = "performance.getEntriesByType('navigation')[0].duration";
+const SCRIPTED: &str = "/scripted";
+/// A story only the page's script writes, long enough to read as the page's content.
+const SCRIPTED_PAGE: &str = r#"<!doctype html><title>Scripted</title><main id="main"></main>
+<script>main.innerHTML = '<article><h1>Scripted story</h1><p>' + 'The script wrote every word of this story, which the server never sent. '.repeat(6) + '</p></article>'</script>"#;
+const SCRIPTED_TEXT: &str = "The script wrote every word of this story";
+const REDIRECT: &str = "/redirect";
+const REACHING: &str = "/reaching";
+const OTHER_SITE: &str = "{other}";
+/// Reaches for [`OTHER_SITE`] every way a page can: a frame, an image, a fetch and a WebSocket.
+const REACHING_PAGE: &str = r#"<!doctype html><title>Reaching</title><iframe src="{other}/frame"></iframe><img src="{other}/image">
+<script>
+try { new WebSocket('{other}/socket'.replace('http', 'ws')) } catch {}
+fetch('{other}/fetch', { mode: 'no-cors' }).then(() => document.title = 'reached', () => document.title = 'blocked')
+</script>"#;
+const REACHED: &str = "reached";
+const FETCH_PATH: &str = "/fetch";
+const SOCKET_PATH: &str = "/socket";
+const ESCAPING: &str = "/escaping";
+const WORKER_PATH: &str = "/worker.js";
+/// Reaches for [`OTHER_SITE`] where request interception never looks: a preconnect, and the
+/// WebSockets of a worker and a shared worker, which fetch from it too.
+const ESCAPING_PAGE: &str = r#"<!doctype html><title>Escaping</title>
+<link rel="preconnect" href="{other}"><link rel="prefetch" href="{other}/prefetch">
+<script>
+new Worker('/worker.js');
+try { new SharedWorker('/worker.js') } catch {}
+</script>"#;
+const WORKER_SOURCE: &str = "try { new WebSocket('{other}/socket'.replace('http', 'ws')) } catch {}\nfetch('{other}/fetch').catch(() => {})";
+const DOWNLOADING: &str = "/downloading";
+const ATTACHMENT_PATH: &str = "/attachment";
+const DOWNLOADING_PAGE: &str = r#"<!doctype html><title>Downloading</title><script>addEventListener('load', () => location.href = '/attachment')</script>"#;
+const ATTACHMENT: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"kept.bin\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\nkept";
+const DOWNLOADED_NAME: &str = "kept.bin";
+const COOKIE_HEADER: &str = "cookie:";
+const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const EXTENSION: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/extension");
+const EXTENSION_MARK: &str = "document.documentElement.dataset.caudraExt ?? 'none'";
+const MARKED: &str = "loaded";
+const UNMARKED: &str = "none";
+const LOADED: &str = "document.readyState";
+const COMPLETE: &str = "complete";
+const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
+const SHELL_PREFIX: &str = "chromium_headless_shell-";
+const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
+
 struct Lab {
     supervisor: Arc<Supervisor>,
     profile: PathBuf,
     site: String,
-    _state: TempDir,
+    state: TempDir,
+}
+
+impl Lab {
+    /// Another profile's browser beside the lab's, on the same executable.
+    fn other_profile(&self) -> Arc<Supervisor> {
+        supervisor(
+            self.supervisor.executable().clone(),
+            self.state.path(),
+            OTHER_PROFILE,
+        )
+    }
+
+    /// Project [`PROJECT`] as its viewers see it, in the lab's browser only.
+    fn view(&self) -> ProjectView {
+        project_view(&self.supervisor, PROJECT)
+    }
+}
+
+/// Project `project` as its viewers see it, in `supervisor`'s browser only.
+fn project_view(supervisor: &Arc<Supervisor>, project: &str) -> ProjectView {
+    let (listing, holding) = (Arc::clone(supervisor), Arc::clone(supervisor));
+    let (listed, held) = (project.to_owned(), project.to_owned());
+    ProjectView {
+        project: project.to_owned(),
+        retired: CancellationToken::new(),
+        tabs: Arc::new(move || match listing.current() {
+            Some(browser) => browser.tabs_message(&listed),
+            None => ServerMessage::Tabs {
+                tabs: Vec::new(),
+                active: None,
+            },
+        }),
+        holding: Arc::new(move |tab| {
+            holding
+                .current()
+                .filter(|browser| browser.belongs(tab, &held))
+        }),
+        tabs_changed: watch::channel(0).1,
+    }
+}
+
+fn supervisor(executable: Found, state: &Path, name: &str) -> Arc<Supervisor> {
+    supervisor_loading(executable, state, name, Arc::new(|| Ok(Some(Vec::new()))))
+}
+
+/// A supervisor whose profile loads the extensions `extensions` names at each launch.
+fn supervisor_loading(
+    executable: Found,
+    state: &Path,
+    name: &str,
+    extensions: ProfileCheck,
+) -> Arc<Supervisor> {
+    let files = state.join(FILES).join(name);
+    Supervisor::new(Launch {
+        executable,
+        profile: Profile {
+            name: name.to_owned(),
+            dir: state.join(PROFILES).join(name),
+            lock: state.join(LOCKS).join(name),
+        },
+        extensions,
+        files: Files {
+            downloads: files.join(DOWNLOADS),
+            uploads: files.join("uploads"),
+            incognito: files.join(INCOGNITO),
+        },
+        log: state.join(format!("{name}.log")),
+        sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
+    })
 }
 
 /// A browser on a fresh profile and a loopback site, or `None` with the reason printed.
 fn lab() -> Option<Lab> {
+    lab_loading(Arc::new(|| Ok(Some(Vec::new()))))
+}
+
+/// [`lab`] whose profile loads the extensions `extensions` names at each launch, `None` with the
+/// reason printed where the browser found runs none.
+fn lab_loading(extensions: ProfileCheck) -> Option<Lab> {
     let state = TempDir::new().unwrap();
     let found = match discover(&Places::of_this_machine(None, state.path().join("cache"))) {
         Ok(found) => found,
@@ -216,22 +474,15 @@ fn lab() -> Option<Lab> {
             return None;
         }
     };
-    let profile = state.path().join("profile");
-    let supervisor = Supervisor::new(Launch {
-        executable: found,
-        profile: profile.clone(),
-        files: Files {
-            downloads: state.path().join("downloads"),
-            uploads: state.path().join("uploads"),
-        },
-        log: state.path().join("chromium.log"),
-        sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
-    });
+    if found.flavor == Flavor::HeadlessShell {
+        eprintln!("skipped: {HEADLESS_SHELL}");
+        return None;
+    }
     Some(Lab {
-        supervisor,
-        profile,
+        supervisor: supervisor_loading(found, state.path(), PROFILE, extensions),
+        profile: state.path().join(PROFILES).join(PROFILE),
         site: serve_site(),
-        _state: state,
+        state,
     })
 }
 
@@ -263,12 +514,26 @@ fn serve_site() -> String {
 fn page(request: &str) -> (&'static str, &'static str) {
     match request.split_whitespace().nth(1).unwrap_or_default() {
         SECOND => (HTML, SECOND_PAGE),
+        DOWNLOAD => (OCTET_STREAM, DOWNLOAD_BODY),
         DOM => (HTML, DOM_PAGE),
         DOM_STYLES_PATH => (CSS, DOM_STYLES),
         DOT => (SVG, DOT_SVG),
         ALERT => (HTML, ALERT_PAGE),
         SELECT => (HTML, SELECT_PAGE),
         ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
+        FORM => (HTML, FORM_PAGE),
+        COMBO => (HTML, COMBO_PAGE),
+        MODAL => (HTML, MODAL_PAGE),
+        ARTICLE => (HTML, ARTICLE_PAGE),
+        FILTER_LIST_PATH => (CSS, FILTER_LIST),
+        ADS => (HTML, ADS_PAGE),
+        BANNER_PATH => (JAVASCRIPT, BANNER_SCRIPT),
+        PIXEL_PATH => (SVG, DOT_SVG),
+        HEAVY => (HTML, HEAVY_PAGE.as_str()),
+        asset if asset.starts_with(HEAVY_ASSET_PREFIX) && asset.ends_with(".js") => {
+            (JAVASCRIPT, BANNER_SCRIPT)
+        }
+        asset if asset.starts_with(HEAVY_ASSET_PREFIX) => (SVG, DOT_SVG),
         ORIGIN_SCRIPT_PATH => (JAVASCRIPT, ORIGIN_SCRIPT),
         ORIGIN_SCRIPT_MAP_PATH => (JSON, ORIGIN_SCRIPT_MAP),
         ORIGIN_STYLES_PATH => (CSS, ORIGIN_STYLES),
@@ -278,7 +543,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
 }
 
 async fn run(lab: &Lab, request: AgentRequest) -> Result<Value, BrowserError> {
-    agent::run(&lab.supervisor, request).await
+    agent::run(&lab.supervisor, PROJECT, request).await
 }
 
 /// Retries `check` until it yields a value or [`DEADLINE`] passes.
@@ -313,6 +578,8 @@ async fn open(lab: &Lab, path: &str) -> String {
         lab,
         AgentRequest::Open {
             url: format!("{}{path}", lab.site),
+            profile: None,
+            incognito: false,
         },
     )
     .await
@@ -320,18 +587,64 @@ async fn open(lab: &Lab, path: &str) -> String {
     opened["tab"].as_str().unwrap().to_owned()
 }
 
-fn ref_of(snapshot: &Value, name: &str) -> String {
-    let text = snapshot["snapshot"].as_str().unwrap();
-    let line = text
-        .lines()
-        .find(|line| line.contains(&format!("\"{name}\"")))
-        .unwrap_or_else(|| panic!("no {name} in {text}"));
-    let start = line.find("@e").unwrap();
-    line[start..]
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '@')
-        .next()
-        .unwrap()
-        .to_owned()
+async fn open_incognito(lab: &Lab, path: &str) -> String {
+    let opened = run(
+        lab,
+        AgentRequest::Open {
+            url: format!("{}{path}", lab.site),
+            profile: None,
+            incognito: true,
+        },
+    )
+    .await
+    .unwrap();
+    opened["tab"].as_str().unwrap().to_owned()
+}
+
+async fn observe(lab: &Lab, marks: bool, crops: &[&Element]) -> Observation {
+    let observed = run(
+        lab,
+        AgentRequest::Observe {
+            tab: None,
+            marks,
+            crops: crops.iter().map(|element| element.id.clone()).collect(),
+            run: None,
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::from_value(observed).unwrap()
+}
+
+/// The element of `observation` labelled `label`.
+fn element(observation: &Observation, label: &str) -> Element {
+    observation
+        .elements
+        .iter()
+        .find(|element| element.label == label)
+        .unwrap_or_else(|| panic!("no {label} in {:#?}", observation.elements))
+        .clone()
+}
+
+/// Runs `op` on `element`, or on the page when `None`.
+async fn act(
+    lab: &Lab,
+    op: Op,
+    element: Option<&Element>,
+    value: Option<&str>,
+) -> Result<Outcome, BrowserError> {
+    let done = run(
+        lab,
+        AgentRequest::Perform {
+            tab: None,
+            op,
+            element: element.map(|element| element.id.clone()),
+            guard: element.map(|element| element.guard.clone()),
+            value: value.map(str::to_owned),
+        },
+    )
+    .await?;
+    Ok(serde_json::from_value(done).unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -341,6 +654,8 @@ async fn the_agent_reads_and_drives_a_page() {
         &lab,
         AgentRequest::Open {
             url: format!("{}{LAB}", lab.site),
+            profile: None,
+            incognito: false,
         },
     )
     .await
@@ -375,31 +690,23 @@ async fn the_agent_reads_and_drives_a_page() {
         (Some(format!("{}{LAB}", lab.site).as_str()), Some(200))
     );
 
-    let snapshot = run(&lab, AgentRequest::Snapshot { tab: None })
-        .await
-        .unwrap();
-    assert_eq!(snapshot["untrusted"], true);
-    let button = ref_of(&snapshot, "Go");
-    let field = ref_of(&snapshot, "Name");
-    let again = run(&lab, AgentRequest::Snapshot { tab: None })
-        .await
-        .unwrap();
-    assert_eq!(ref_of(&again, "Go"), button);
+    let observed = observe(&lab, false, &[]).await;
+    assert!(observed.untrusted);
+    let button = element(&observed, "Go");
+    let field = element(&observed, "Name");
+    assert_eq!(
+        element(&observe(&lab, false, &[]).await, "Go").id,
+        button.id
+    );
 
-    let act = |reference: &str, kind, value: Option<&str>| AgentRequest::Act {
-        tab: None,
-        reference: reference.to_owned(),
-        kind,
-        value: value.map(str::to_owned),
-    };
-    run(&lab, act(&field, ActKind::Fill, Some(TYPED)))
+    act(&lab, Op::Type, Some(&field), Some(TYPED))
         .await
         .unwrap();
     assert_eq!(
         evaluate(&lab, &tab, "document.querySelector('input').value").await,
         TYPED
     );
-    run(&lab, act(&button, ActKind::Click, None)).await.unwrap();
+    act(&lab, Op::Click, Some(&button), None).await.unwrap();
     assert_eq!(evaluate(&lab, &tab, "document.title").await, CLICKED);
 
     let paused = run(
@@ -435,14 +742,14 @@ async fn the_agent_reads_and_drives_a_page() {
     )
     .await
     .unwrap();
-    let stale = run(&lab, act(&button, ActKind::Click, None))
-        .await
-        .unwrap_err();
-    assert!(stale.to_string().contains(STALE_REF), "{stale}");
+    let stale = act(&lab, Op::Click, Some(&button), None).await.unwrap_err();
+    assert!(stale.to_string().contains(STALE_ELEMENT), "{stale}");
     let refused = run(
         &lab,
         AgentRequest::Open {
             url: "file:///etc/passwd".to_owned(),
+            profile: None,
+            incognito: false,
         },
     )
     .await;
@@ -453,6 +760,273 @@ async fn the_agent_reads_and_drives_a_page() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_observation_lists_a_forms_controls_through_shadow_roots_and_frames() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, FORM).await;
+
+    let observed = observe(&lab, false, &[]).await;
+    let again = observe(&lab, false, &[]).await;
+
+    let name = element(&observed, "Full name");
+    assert_eq!(
+        (name.role.as_str(), name.value.as_deref()),
+        ("textbox", Some(""))
+    );
+    assert_eq!(name.ops, [Op::Click, Op::Type, Op::Press]);
+    let secret = element(&observed, "Password");
+    assert_eq!(
+        (secret.sensitive, secret.value, secret.filled),
+        (true, None, Some(true))
+    );
+    let plan = element(&observed, "Plan");
+    assert_eq!(
+        (plan.role.as_str(), plan.ops.as_slice()),
+        ("combobox", [Op::Select].as_slice())
+    );
+    assert_eq!(
+        plan.options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Free", "Pro plan"]
+    );
+    assert_eq!(element(&observed, "Terms").checked, Some(false));
+    assert_eq!(element(&observed, "Log").ops, [Op::ScrollDown]);
+    assert_eq!(element(&observed, "Next page").role, "link");
+    let inner = element(&observed, "Inner");
+    let shadow = element(&observed, "Shadow");
+    assert!(inner.in_viewport && shadow.in_viewport);
+    let frame = evaluate(&lab, &tab, FRAME_BOX).await;
+    let [x, y, width, height] = inner.bbox;
+    let (left, top) = (frame[0].as_i64().unwrap(), frame[1].as_i64().unwrap());
+    assert!(
+        x >= left
+            && y >= top
+            && x + width <= left + frame[2].as_i64().unwrap()
+            && y + height <= top + frame[3].as_i64().unwrap(),
+        "the frame's button {:?} lies in the frame {frame}",
+        inner.bbox
+    );
+    assert!(observed.text.contains(FORM_TEXT), "{}", observed.text);
+    assert_eq!(observed.left_out.elements, 0);
+    assert_eq!(again.page_key, observed.page_key);
+    assert_eq!(
+        again
+            .elements
+            .iter()
+            .map(|element| (&element.id, &element.guard))
+            .collect::<Vec<_>>(),
+        observed
+            .elements
+            .iter()
+            .map(|element| (&element.id, &element.guard))
+            .collect::<Vec<_>>(),
+        "ids and guards hold while nothing changes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_fills_and_sends_a_form_and_follows_a_link() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, FORM).await;
+    let observed = observe(&lab, false, &[]).await;
+
+    let typed = act(
+        &lab,
+        Op::Type,
+        Some(&element(&observed, "Full name")),
+        Some(TYPED),
+    )
+    .await
+    .unwrap();
+    let chosen = act(
+        &lab,
+        Op::Select,
+        Some(&element(&observed, "Plan")),
+        Some("Pro plan"),
+    )
+    .await
+    .unwrap();
+    act(&lab, Op::Click, Some(&element(&observed, "Terms")), None)
+        .await
+        .unwrap();
+    act(&lab, Op::Click, Some(&element(&observed, "Send")), None)
+        .await
+        .unwrap();
+
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, SENT);
+    assert_eq!(chosen.chosen.as_deref(), Some("Pro plan"));
+    let name = element(&observe(&lab, false, &[]).await, "Full name");
+    assert_eq!(
+        typed.guard,
+        Some(name.guard),
+        "the outcome's guard is the field's new one"
+    );
+    assert_eq!(name.value.as_deref(), Some(TYPED));
+
+    let followed = act(
+        &lab,
+        Op::Click,
+        Some(&element(&observed, "Next page")),
+        None,
+    )
+    .await
+    .unwrap();
+    let navigated = followed.navigated.expect("the link navigated");
+    assert_eq!(followed.settled, Settle::Navigated);
+    assert_eq!(navigated.url, format!("{}{SECOND}", lab.site));
+    assert!(navigated.loaded);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_element_and_a_covered_one_are_refused() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, FORM).await;
+    let observed = observe(&lab, false, &[]).await;
+    evaluate(
+        &lab,
+        &tab,
+        "document.querySelector('form button').textContent = 'Delete'",
+    )
+    .await;
+
+    let stale = act(&lab, Op::Click, Some(&element(&observed, "Send")), None)
+        .await
+        .unwrap_err();
+    let covered = act(&lab, Op::Click, Some(&element(&observed, "Hidden")), None)
+        .await
+        .unwrap_err();
+
+    assert!(stale.to_string().contains(STALE_ELEMENT), "{stale}");
+    assert!(covered.to_string().contains(OCCLUDED), "{covered}");
+    assert!(covered.to_string().contains("div#veil"), "{covered}");
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, "Form");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clicks_reach_into_shadow_roots_and_frames_and_containers_scroll() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, FORM).await;
+    let observed = observe(&lab, false, &[]).await;
+
+    act(&lab, Op::Click, Some(&element(&observed, "Shadow")), None)
+        .await
+        .unwrap();
+    let shadow_title = evaluate(&lab, &tab, "document.title").await;
+    act(&lab, Op::Click, Some(&element(&observed, "Inner")), None)
+        .await
+        .unwrap();
+    let frame_title = evaluate(&lab, &tab, "document.title").await;
+    let scrolled = act(&lab, Op::ScrollDown, Some(&element(&observed, "Log")), None)
+        .await
+        .unwrap()
+        .scrolled
+        .unwrap();
+
+    assert_eq!(
+        (shadow_title, frame_title),
+        (json!("shadow"), json!("framed"))
+    );
+    assert!(scrolled.after > scrolled.before, "{scrolled:?}");
+    assert_eq!(
+        element(&observe(&lab, false, &[]).await, "Log").ops,
+        [Op::ScrollUp, Op::ScrollDown]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_in_a_combobox_waits_for_its_suggestions() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, COMBO).await;
+    let city = element(&observe(&lab, false, &[]).await, "City");
+
+    let typed = act(&lab, Op::Type, Some(&city), Some("P")).await.unwrap();
+    let suggested = observe(&lab, false, &[]).await;
+    let city = Element {
+        guard: typed.guard.clone().unwrap(),
+        ..city
+    };
+    act(&lab, Op::Select, Some(&city), Some("Porto"))
+        .await
+        .unwrap();
+    let waited = act(&lab, Op::Wait, None, Some("2000")).await.unwrap();
+
+    assert_eq!(typed.settled, Settle::Changed);
+    assert_eq!(element(&suggested, "Prague").role, "option");
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, PICKED);
+    assert_eq!(waited.settled, Settle::Quiet);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_modal_leaves_out_the_page_behind_it() {
+    let Some(lab) = lab() else { return };
+    open(&lab, MODAL).await;
+    let before = observe(&lab, false, &[]).await;
+
+    act(&lab, Op::Click, Some(&element(&before, "Open")), None)
+        .await
+        .unwrap();
+    let after = observe(&lab, false, &[]).await;
+
+    assert!(!before.left_out.behind_modal);
+    assert!(after.left_out.behind_modal);
+    assert_eq!(
+        after
+            .elements
+            .iter()
+            .map(|element| element.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Confirm"]
+    );
+    assert!(after.text.contains("Are you sure?"), "{}", after.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn marks_cover_the_viewport_and_crops_the_element() {
+    let Some(lab) = lab() else { return };
+    open(&lab, FORM).await;
+    let send = element(&observe(&lab, false, &[]).await, "Send");
+
+    let observed = observe(&lab, true, &[&send]).await;
+
+    let marks = observed.marks.unwrap();
+    let viewport = observed.viewport;
+    assert_eq!(marks.mime, PNG);
+    assert_eq!(
+        (i64::from(marks.width), i64::from(marks.height)),
+        (viewport.width, viewport.height)
+    );
+    let drawn = image::load_from_memory(&STANDARD.decode(&marks.data).unwrap()).unwrap();
+    assert_eq!(drawn.width(), marks.width);
+    let [crop] = observed.crops.as_slice() else {
+        panic!("one crop expected");
+    };
+    let [_, _, width, height] = send.bbox;
+    assert_eq!(crop.element, send.id);
+    assert!(
+        i64::from(crop.image.width) > width && i64::from(crop.image.height) > height,
+        "the crop holds the button and a margin: {crop:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_html_is_what_the_pages_scripts_left() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, ARTICLE).await;
+
+    let html: PageHtml =
+        serde_json::from_value(run(&lab, AgentRequest::Html { tab: None }).await.unwrap()).unwrap();
+
+    assert_eq!(
+        (html.tab.as_str(), html.title.as_str()),
+        (tab.as_str(), "Article")
+    );
+    assert_eq!(html.url, format!("{}{ARTICLE}", lab.site));
+    assert!(html.html.contains(ARTICLE_HEADING), "{}", html.html);
+    assert!(!html.truncated && html.untrusted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     let Some(lab) = lab() else { return };
     let tab = open(&lab, LAB).await;
@@ -460,7 +1034,12 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     browser.release(&tab);
     let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
     let (out, mut outgoing) = mpsc::unbounded_channel();
-    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
+    tokio::spawn(viewer::run(
+        Arc::clone(&lab.supervisor),
+        lab.view(),
+        incoming,
+        out,
+    ));
     to_viewer
         .send(ClientMessage::Attach {
             id: Some(tab.clone()),
@@ -519,7 +1098,7 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     assert_eq!(refused, Err(BrowserError::UserControls));
 
     eventually(|| async {
-        let summaries = browser.summaries();
+        let summaries = browser.summaries(PROJECT);
         let title = summaries
             .iter()
             .find(|summary| summary.id == tab)?
@@ -579,7 +1158,12 @@ impl Screencast {
         let tab = open(lab, SELECT).await;
         let (input, incoming) = mpsc::channel(INPUT_QUEUE);
         let (out, output) = mpsc::unbounded_channel();
-        tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
+        tokio::spawn(viewer::run(
+            Arc::clone(&lab.supervisor),
+            lab.view(),
+            incoming,
+            out,
+        ));
         let mut viewer = Self {
             input,
             output,
@@ -718,13 +1302,26 @@ async fn only_watched_windows_render() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_crashed_browser_starts_again_with_its_tabs() {
+async fn a_crashed_browser_starts_again_with_each_projects_tabs() {
     let Some(lab) = lab() else { return };
     open(&lab, LAB).await;
-    let url = format!("{}{SECOND}", lab.site);
     open(&lab, SECOND).await;
-    let mut events = lab.supervisor.subscribe();
+    open_incognito(&lab, LAB).await;
     let crashed = lab.supervisor.current().unwrap();
+    let theirs = format!("{}{DOM}", lab.site);
+    crashed
+        .open(&theirs, Owner::User, OTHER_PROJECT, false)
+        .await
+        .unwrap();
+    eventually(|| async {
+        crashed
+            .summaries(OTHER_PROJECT)
+            .iter()
+            .any(|tab| tab.url == theirs)
+            .then_some(())
+    })
+    .await;
+    let mut events = lab.supervisor.subscribe();
 
     kill_browser(&lab.profile);
     time::timeout(DEADLINE, async {
@@ -737,15 +1334,475 @@ async fn a_crashed_browser_starts_again_with_its_tabs() {
     .expect("the browser never restarted");
 
     let restarted = lab.supervisor.current().unwrap();
+    let expected = [
+        (
+            PROJECT.to_owned(),
+            format!("{}{LAB}", lab.site),
+            Owner::Agent,
+            false,
+        ),
+        (
+            PROJECT.to_owned(),
+            format!("{}{SECOND}", lab.site),
+            Owner::Agent,
+            false,
+        ),
+        (OTHER_PROJECT.to_owned(), theirs, Owner::User, false),
+    ];
     assert!(crashed.is_closed());
     eventually(|| async {
-        restarted
-            .summaries()
-            .iter()
-            .any(|tab| tab.url == url && tab.owner == Owner::Agent)
+        let mut restored: Vec<_> = [PROJECT, OTHER_PROJECT]
+            .into_iter()
+            .flat_map(|project| {
+                restarted
+                    .summaries(project)
+                    .into_iter()
+                    .map(move |tab| (project.to_owned(), tab.url, tab.owner, tab.incognito))
+            })
+            .collect();
+        restored.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        (restored == expected).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_racing_a_crash_gets_a_browser_with_the_tabs_reopened() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let crashed = lab.supervisor.current().unwrap();
+
+    kill_browser(&lab.profile);
+    eventually(|| async { crashed.is_closed().then_some(()) }).await;
+    let racing = lab.supervisor.browser().await;
+
+    let restarted = racing.expect("a call racing the crash failed");
+    assert!(!Arc::ptr_eq(&restarted, &crashed));
+    let lab_url = format!("{}{LAB}", lab.site);
+    eventually(|| async {
+        let restored = lab.supervisor.current()?.summaries(PROJECT);
+        restored.iter().any(|tab| tab.url == lab_url).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_page_finds_the_profiles_own_context_and_never_becomes_a_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let found = browser.probe_finds_the_default_context().await.unwrap();
+
+    assert!(found);
+    let listed: Vec<String> = browser
+        .summaries(PROJECT)
+        .into_iter()
+        .map(|summary| summary.id)
+        .collect();
+    assert_eq!(listed, [tab]);
+}
+
+#[test_case(false ; "while_it_starts")]
+#[test_case(true ; "while_it_restarts_after_a_crash")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_profile_never_starts_again(crash: bool) {
+    let Some(lab) = lab() else { return };
+    if crash {
+        open(&lab, LAB).await;
+        kill_browser(&lab.profile);
+    }
+    let supervisor = Arc::clone(&lab.supervisor);
+    let starting = tokio::spawn(async move { supervisor.browser().await });
+    if !crash {
+        eventually(|| async { browser_process(&lab.profile).map(drop) }).await;
+    }
+
+    lab.supervisor.retire().await;
+    let _ = starting.await.unwrap();
+
+    assert!(lab.supervisor.current().is_none());
+    assert!(
+        matches!(lab.supervisor.browser().await, Err(BrowserError::Refused(reason)) if reason == RETIRED)
+    );
+    eventually(|| async { browser_process(&lab.profile).is_none().then_some(()) }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incognito_popup_stays_incognito_and_outlives_its_opener() {
+    let Some(lab) = lab() else { return };
+    let opener = open_incognito(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let popup_url = format!("{}{SECOND}", lab.site);
+
+    evaluate(&lab, &opener, &format!("window.open('{popup_url}'), true")).await;
+    let popup = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|tab| tab.id != opener && tab.url == popup_url)
+    })
+    .await;
+    browser.close_tab(&opener).await.unwrap();
+    eventually(|| async { (!browser.belongs(&opener, PROJECT)).then_some(()) }).await;
+
+    assert!(popup.incognito);
+    assert_eq!(evaluate(&lab, &popup.id, COOKIES).await, NO_COOKIES);
+    assert_eq!(browser.browser_contexts().await.unwrap().len(), 1);
+    browser.close_tab(&popup.id).await.unwrap();
+    eventually(|| async {
+        browser
+            .browser_contexts()
+            .await
+            .unwrap()
+            .is_empty()
             .then_some(())
     })
     .await;
+}
+
+#[test_case(ViewerKind::Screencast ; "screencast")]
+#[test_case(ViewerKind::Dom ; "dom")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_reaches_only_the_project_that_started_it(kind: ViewerKind) {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (mut own, _own_input) = spawn_viewer(&lab, kind, lab.view());
+    let (mut other, _other_input) =
+        spawn_viewer(&lab, kind, project_view(&lab.supervisor, OTHER_PROJECT));
+    next_text(&mut other, |message| {
+        matches!(message, ServerMessage::Tabs { .. })
+    })
+    .await;
+
+    browser
+        .navigate(&tab, &format!("{}{DOWNLOAD}", lab.site))
+        .await
+        .ok();
+    let ServerMessage::Download { download, .. } = next_text(&mut own, |message| {
+        matches!(message, ServerMessage::Download { download, .. } if download.state == DownloadState::Completed)
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let marker = browser
+        .open(BLANK, Owner::User, OTHER_PROJECT, false)
+        .await
+        .unwrap();
+    let heard = next_text(&mut other, |message| {
+        matches!(message, ServerMessage::Download { .. })
+            || matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|tab| tab.id == marker))
+    })
+    .await;
+
+    assert!(matches!(heard, ServerMessage::Tabs { .. }), "{heard:?}");
+    assert!(browser.download(&download.guid, PROJECT).is_some());
+    assert!(browser.download(&download.guid, OTHER_PROJECT).is_none());
+}
+
+#[test_case(ViewerKind::Screencast ; "screencast")]
+#[test_case(ViewerKind::Dom ; "dom")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_neither_closes_nor_shows_another_projects_tab(kind: ViewerKind) {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let theirs = browser
+        .open(BLANK, Owner::User, OTHER_PROJECT, false)
+        .await
+        .unwrap();
+    let (mut outgoing, input) = spawn_viewer(&lab, kind, lab.view());
+    next_text(&mut outgoing, |message| {
+        matches!(message, ServerMessage::Tabs { .. })
+    })
+    .await;
+
+    for message in [
+        ClientMessage::CloseTab { id: theirs.clone() },
+        ClientMessage::SwitchTab { id: theirs.clone() },
+    ] {
+        input.send(message).await.unwrap();
+        let refused = next_text(&mut outgoing, |message| {
+            matches!(message, ServerMessage::Error { .. })
+        })
+        .await;
+        assert_eq!(
+            refused,
+            ServerMessage::Error {
+                message: BrowserError::NoTab(theirs.clone()).to_string()
+            }
+        );
+    }
+    assert!(browser.belongs(&theirs, OTHER_PROJECT));
+}
+
+/// A viewer of `kind` on `view`, its output, and its input.
+fn spawn_viewer(
+    lab: &Lab,
+    kind: ViewerKind,
+    view: ProjectView,
+) -> (
+    mpsc::UnboundedReceiver<Outgoing>,
+    mpsc::Sender<ClientMessage>,
+) {
+    let (input, incoming) = mpsc::channel(INPUT_QUEUE);
+    let (out, outgoing) = mpsc::unbounded_channel();
+    let supervisor = Arc::clone(&lab.supervisor);
+    match kind {
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, view, incoming, out)),
+        ViewerKind::Dom => tokio::spawn(dom::run(
+            supervisor,
+            view,
+            incoming,
+            out,
+            RESOURCES.to_owned(),
+        )),
+    };
+    (outgoing, input)
+}
+
+/// The next text message from a viewer that `wanted` picks.
+async fn next_text(
+    outgoing: &mut mpsc::UnboundedReceiver<Outgoing>,
+    wanted: impl Fn(&ServerMessage) -> bool,
+) -> ServerMessage {
+    time::timeout(DEADLINE, async {
+        loop {
+            if let Outgoing::Text(text) = outgoing.recv().await.expect(VIEWER_ENDED)
+                && let Ok(message) = serde_json::from_str::<ServerMessage>(&text)
+                && wanted(&message)
+            {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect(NO_MESSAGE)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_profiles_keep_their_cookies_apart() {
+    let Some(lab) = lab() else { return };
+    let other = lab.other_profile();
+    let first = open(&lab, LAB).await;
+    evaluate(&lab, &first, SET_COOKIE).await;
+
+    let opened = agent::run(
+        &other,
+        PROJECT,
+        AgentRequest::Open {
+            url: format!("{}{LAB}", lab.site),
+            profile: None,
+            incognito: false,
+        },
+    )
+    .await
+    .unwrap();
+    let seen = agent::run(
+        &other,
+        PROJECT,
+        AgentRequest::Evaluate {
+            tab: opened["tab"].as_str().map(str::to_owned),
+            expression: COOKIES.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(seen["value"], NO_COOKIES);
+    assert_eq!(evaluate(&lab, &first, COOKIES).await, COOKIE);
+    other.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imported_cookies_reach_the_domains_asked_for_only() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let source = lab.state.path().join(COOKIES_TXT);
+    fs::write(&source, IMPORTED_COOKIES).unwrap();
+    let asked = cookies::domains(&[LOOPBACK.to_owned()]).unwrap();
+
+    let read = Cookies::read(&source, asked, &[]).unwrap();
+    let browser = lab.supervisor.browser().await.unwrap();
+    let report = read.import(&browser, cookies::now()).await.unwrap();
+
+    assert_eq!(
+        report.domains,
+        [DomainCookies {
+            domain: LOOPBACK.to_owned(),
+            cookies: 1,
+            expired: 1,
+            ..DomainCookies::default()
+        }]
+    );
+    assert_eq!(evaluate(&lab, &tab, COOKIES).await, IMPORTED_COOKIE);
+    assert_eq!(
+        browser.cookie_names().await.unwrap(),
+        [(LOOPBACK.to_owned(), IMPORTED_NAME.to_owned())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_partitioned_cookie_keeps_its_partition() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let source = lab.state.path().join(EXPORT_JSON);
+    fs::write(&source, PARTITIONED_EXPORT).unwrap();
+    let asked = cookies::domains(&[LOOPBACK.to_owned()]).unwrap();
+
+    let read = Cookies::read(&source, asked, &[]).unwrap();
+    let browser = lab.supervisor.browser().await.unwrap();
+    let report = read.import(&browser, cookies::now()).await.unwrap();
+
+    assert_eq!(
+        report.domains,
+        [DomainCookies {
+            domain: LOOPBACK.to_owned(),
+            cookies: 1,
+            ..DomainCookies::default()
+        }]
+    );
+    assert_eq!(
+        browser.cookie_names().await.unwrap(),
+        [(LOOPBACK.to_owned(), PARTITIONED_NAME.to_owned())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_browser_keeps_the_cookies_it_just_got() {
+    let Some(lab) = lab() else { return };
+    let first = open(&lab, LAB).await;
+    evaluate(&lab, &first, SET_COOKIE).await;
+
+    lab.supervisor.stop().await;
+    let again = open(&lab, LAB).await;
+
+    assert_eq!(evaluate(&lab, &again, COOKIES).await, COOKIE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_another_process_runs_starts_only_once_it_stops() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let rival = supervisor(
+        lab.supervisor.executable().clone(),
+        lab.state.path(),
+        PROFILE,
+    );
+
+    let refused = rival.browser().await.map(drop);
+    lab.supervisor.stop().await;
+    let started = rival.browser().await.map(drop);
+    rival.stop().await;
+
+    assert_eq!(refused, Err(BrowserError::ProfileBusy(PROFILE.to_owned())));
+    assert_eq!(started, Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_no_project_opened_closes_and_no_project_lists_it() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let unowned = browser.open_unowned().await.unwrap();
+
+    eventually(|| async {
+        for project in [PROJECT, OTHER_PROJECT] {
+            assert!(
+                browser
+                    .summaries(project)
+                    .iter()
+                    .all(|tab| tab.id != unowned),
+                "{project} lists a page it never opened"
+            );
+        }
+        (!browser.holds_page(&unowned).await.unwrap()).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incognito_download_stays_in_its_contexts_directory_and_goes_with_it() {
+    let Some(lab) = lab() else { return };
+    let files = lab.state.path().join(FILES).join(PROFILE);
+    let stale = files.join(INCOGNITO).join(STALE_CONTEXT);
+    fs::create_dir_all(&stale).unwrap();
+    let tab = open_incognito(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let mut events = lab.supervisor.subscribe();
+
+    browser
+        .navigate(&tab, &format!("{}{DOWNLOAD}", lab.site))
+        .await
+        .ok();
+    let guid = time::timeout(DEADLINE, async {
+        loop {
+            if let ServerMessage::Download { download, .. } = &*events.recv().await.unwrap()
+                && download.state == DownloadState::Completed
+            {
+                return download.guid.clone();
+            }
+        }
+    })
+    .await
+    .expect("the download never finished");
+    let found: DownloadedFile = serde_json::from_value(
+        run(&lab, AgentRequest::Download { guid: guid.clone() })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+    let path = found.path;
+    let directory = path.parent().unwrap().to_owned();
+    let downloaded = fs::read_to_string(&path).unwrap();
+    browser.close_tab(&tab).await.unwrap();
+    eventually(|| async { (!directory.exists()).then_some(()) }).await;
+
+    assert!(!stale.exists());
+    assert_eq!(directory.parent(), Some(files.join(INCOGNITO).as_path()));
+    assert_eq!(downloaded, DOWNLOAD_BODY);
+    assert_eq!(status["downloads"][0]["guid"], json!(guid));
+    let gone = run(&lab, AgentRequest::Download { guid })
+        .await
+        .unwrap_err();
+    assert!(gone.to_string().contains(NO_DOWNLOAD), "{gone}");
+    assert_eq!(fs::read_dir(files.join(DOWNLOADS)).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incognito_tab_sees_no_cookies_and_its_context_goes_when_it_closes() {
+    let Some(lab) = lab() else { return };
+    let first = open(&lab, LAB).await;
+    evaluate(&lab, &first, SET_COOKIE).await;
+
+    let incognito = open_incognito(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let listed = browser.summaries(PROJECT);
+
+    assert_eq!(evaluate(&lab, &incognito, COOKIES).await, NO_COOKIES);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|tab| (tab.id.as_str(), tab.incognito))
+            .collect::<Vec<_>>(),
+        [(first.as_str(), false), (incognito.as_str(), true)]
+    );
+    assert_eq!(browser.browser_contexts().await.unwrap().len(), 1);
+    browser.close_tab(&incognito).await.unwrap();
+    eventually(|| async {
+        browser
+            .browser_contexts()
+            .await
+            .unwrap()
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+    assert_eq!(evaluate(&lab, &first, COOKIES).await, COOKIE);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -755,6 +1812,8 @@ async fn a_slow_favicon_never_brings_back_an_old_title() {
         &lab,
         AgentRequest::Open {
             url: format!("data:text/html;base64,{}", STANDARD.encode(HELD_ICON_PAGE)),
+            profile: None,
+            incognito: false,
         },
     )
     .await
@@ -763,7 +1822,7 @@ async fn a_slow_favicon_never_brings_back_an_old_title() {
     let browser = lab.supervisor.current().unwrap();
     let summary = || {
         browser
-            .summaries()
+            .summaries(PROJECT)
             .into_iter()
             .find(|summary| summary.id == tab)
             .unwrap()
@@ -786,7 +1845,12 @@ async fn a_capture_a_navigation_overtakes_holds_up_neither_viewer_nor_agent() {
     let browser = lab.supervisor.current().unwrap();
     let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
     let (out, mut outgoing) = mpsc::unbounded_channel();
-    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
+    tokio::spawn(viewer::run(
+        Arc::clone(&lab.supervisor),
+        lab.view(),
+        incoming,
+        out,
+    ));
     to_viewer
         .send(ClientMessage::Attach {
             id: Some(tab.clone()),
@@ -847,9 +1911,21 @@ async fn a_capture_a_navigation_overtakes_holds_up_neither_viewer_nor_agent() {
 
 /// Kills the browser process started on `profile`, the way a crash would.
 fn kill_browser(profile: &Path) {
+    let pid = browser_process(profile).expect("no browser process on this profile");
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// The id of the browser process this test started on `profile`.
+fn browser_process(profile: &Path) -> Option<String> {
     let flag = format!("--user-data-dir={}", profile.display());
     let ours = std::process::id().to_string();
-    let pid = fs::read_dir("/proc")
+    fs::read_dir("/proc")
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
@@ -865,14 +1941,6 @@ fn kill_browser(profile: &Path) {
                     .any(|argument| argument == flag.as_bytes())
         })
         .and_then(|process| process.file_name()?.to_str().map(str::to_owned))
-        .expect("no browser process on this profile");
-    assert!(
-        Command::new("kill")
-            .args(["-KILL", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
 }
 
 /// A full snapshot one DOM viewer received.
@@ -942,6 +2010,7 @@ impl DomViewer {
         let (out, output) = mpsc::unbounded_channel();
         tokio::spawn(dom::run(
             Arc::clone(&lab.supervisor),
+            lab.view(),
             incoming,
             out,
             RESOURCES.to_owned(),
@@ -1183,7 +2252,7 @@ async fn a_grab_names_where_an_element_comes_from_through_source_maps() {
 async fn title_is(browser: &Browser, tab: &str, title: &str) {
     eventually(|| async {
         browser
-            .summaries()
+            .summaries(PROJECT)
             .iter()
             .any(|summary| summary.id == tab && summary.title == title)
             .then_some(())
@@ -1333,8 +2402,14 @@ async fn a_viewer_shows_a_dialog_a_loading_page_opens(kind: ViewerKind) {
     let (out, mut outgoing) = mpsc::unbounded_channel();
     let supervisor = Arc::clone(&lab.supervisor);
     match kind {
-        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, incoming, out)),
-        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, incoming, out, RESOURCES.to_owned())),
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, lab.view(), incoming, out)),
+        ViewerKind::Dom => tokio::spawn(dom::run(
+            supervisor,
+            lab.view(),
+            incoming,
+            out,
+            RESOURCES.to_owned(),
+        )),
     };
     let mut next = async || match outgoing.recv().await.expect(VIEWER_ENDED) {
         Outgoing::Text(text) => Some(serde_json::from_str::<ServerMessage>(&text).unwrap()),
@@ -1344,6 +2419,7 @@ async fn a_viewer_shows_a_dialog_a_loading_page_opens(kind: ViewerKind) {
     to_viewer
         .send(ClientMessage::NewTab {
             url: Some(format!("{}{ALERT}", lab.site)),
+            incognito: false,
         })
         .await
         .unwrap();
@@ -1405,6 +2481,7 @@ async fn a_dom_viewer_keeps_showing_the_tab_it_opened() {
     viewer
         .send(ClientMessage::NewTab {
             url: Some(format!("{}{DOM}", lab.site)),
+            incognito: false,
         })
         .await;
 
@@ -1543,7 +2620,13 @@ async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
     let Some(lab) = lab() else { return };
     let tab = open(&lab, SECOND).await;
     let browser = lab.supervisor.current().unwrap();
-    let tab_ids = || -> Vec<String> { browser.summaries().into_iter().map(|tab| tab.id).collect() };
+    let tab_ids = || -> Vec<String> {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .map(|tab| tab.id)
+            .collect()
+    };
     let tabs = tab_ids();
     let frame = Frame::new(
         Some(RENDER_SIDES.0),
@@ -1558,12 +2641,14 @@ async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
     assert_eq!(centre(&image), BLOCKED_COLOUR, "{RENDER_ESCAPED}");
     assert_eq!((image.width(), image.height()), RENDER_SIDES);
     assert_eq!(tab_ids(), tabs);
-    assert_eq!(browser.active(), Some(tab));
+    assert_eq!(browser.active(PROJECT), Some(tab));
 
     let unframed = run(
         &lab,
         AgentRequest::Open {
             url: format!("data:text/html;base64,{}", STANDARD.encode(CONNECTING_PAGE)),
+            profile: None,
+            incognito: false,
         },
     )
     .await
@@ -1605,4 +2690,699 @@ async fn a_full_page_render_stops_at_its_height_limit() {
     let image = render(&lab, &themed_page(MAX_FULL_PAGE_HEIGHT + 1), frame).await;
 
     assert_eq!(image.height(), MAX_FULL_PAGE_HEIGHT);
+}
+
+/// The engine of the lab site's own filter list, downloaded as a profile's would be.
+async fn lab_filters(lab: &Lab) -> Arc<FilterEngine> {
+    let lists = vec![FilterList::Url(
+        Url::parse(&format!("{}{FILTER_LIST_PATH}", lab.site)).unwrap(),
+    )];
+    let root = lab.state.path().join(FILTERS);
+    tokio::task::spawn_blocking(move || FilterLists::new(&root).engine(&lists))
+        .await
+        .unwrap()
+        .expect("the lab's filter list never loaded")
+}
+
+/// Waits until `expression` evaluates to `expected` in tab `tab`.
+async fn evaluates_to<T: Copy>(lab: &Lab, tab: &str, expression: &str, expected: T)
+where
+    Value: PartialEq<T>,
+{
+    eventually(|| async { (evaluate(lab, tab, expression).await == expected).then_some(()) }).await;
+}
+
+/// How many requests tab `tab` had blocked, once that is `expected`.
+async fn blocked_reaches(lab: &Lab, tab: &str, expected: u64) {
+    let browser = lab.supervisor.current().unwrap();
+    eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .iter()
+            .any(|summary| summary.id == tab && summary.blocked == expected)
+            .then_some(())
+    })
+    .await;
+}
+
+#[test_case(false ; "default_tab")]
+#[test_case(true ; "incognito_tab")]
+#[tokio::test(flavor = "multi_thread")]
+async fn filter_lists_block_ads_and_hide_them_but_never_the_page_itself(incognito: bool) {
+    let Some(lab) = lab() else { return };
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+
+    let tab = match incognito {
+        true => open_incognito(&lab, ADS).await,
+        false => open(&lab, ADS).await,
+    };
+
+    assert_eq!(evaluate(&lab, &tab, BANNER_RAN).await, NOT_RAN);
+    evaluates_to(&lab, &tab, AD_DISPLAY, HIDDEN_DISPLAY).await;
+    assert_eq!(evaluate(&lab, &tab, STORY_DISPLAY).await, SHOWN_DISPLAY);
+    blocked_reaches(&lab, &tab, BLOCKED_ADS).await;
+
+    let browser = lab.supervisor.current().unwrap();
+    browser
+        .navigate(&tab, &format!("{}{BANNER_PATH}", lab.site))
+        .await
+        .unwrap();
+    evaluates_to(&lab, &tab, SHOWS_BANNER_SOURCE, true).await;
+    blocked_reaches(&lab, &tab, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_set_while_the_browser_runs_apply_to_the_next_page_and_go_as_they_are_dropped() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+    eventually(|| async {
+        browser
+            .navigate(&tab, &format!("{}{ADS}", lab.site))
+            .await
+            .unwrap();
+        (evaluate(&lab, &tab, BANNER_RAN).await == NOT_RAN).then_some(())
+    })
+    .await;
+
+    lab.supervisor.set_filters(None);
+    eventually(|| async {
+        browser
+            .navigate(&tab, &format!("{}{ADS}", lab.site))
+            .await
+            .unwrap();
+        (evaluate(&lab, &tab, BANNER_RAN).await != NOT_RAN).then_some(())
+    })
+    .await;
+    assert_eq!(evaluate(&lab, &tab, AD_DISPLAY).await, SHOWN_DISPLAY);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_policy_holds_only_its_own_contexts_tabs() {
+    let Some(lab) = lab() else { return };
+    let incognito = open_incognito(&lab, LAB).await;
+    let default = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let context = browser.context_of_tab(&incognito).unwrap();
+    let policy: Arc<dyn RequestPolicy> = Arc::new(|request: &Paused<'_>| {
+        match request.url.ends_with(SECOND) {
+            true => Verdict::Block(CONTEXT_POLICY.into()),
+            false => Verdict::Allow,
+        }
+    });
+
+    browser.set_context_policy(&context, Some(policy)).await;
+
+    assert_eq!(evaluate(&lab, &incognito, FETCH_SECOND).await, FETCH_BLOCKED);
+    assert_eq!(evaluate(&lab, &default, FETCH_SECOND).await, FETCHED);
+    blocked_reaches(&lab, &incognito, 1).await;
+    browser.set_context_policy(&context, None).await;
+    assert_eq!(evaluate(&lab, &incognito, FETCH_SECOND).await, FETCHED);
+}
+
+/// The page's own load time with nothing intercepted, with every request paused for a policy
+/// that lets it go on, and with EasyList and EasyPrivacy, which it downloads, and what one
+/// decision of theirs takes. Run it by hand: `cargo nextest run -p caudra-browser --run-ignored
+/// only -E 'test(filtering_overhead)' --no-capture`.
+#[ignore = "downloads EasyList and EasyPrivacy, and only prints what it measures"]
+#[tokio::test(flavor = "multi_thread")]
+async fn filtering_overhead_on_a_heavy_page() {
+    let Some(lab) = lab() else { return };
+    let root = lab.state.path().join(FILTERS);
+    let started = Instant::now();
+    let engine = tokio::task::spawn_blocking(move || {
+        FilterLists::new(&root).engine(&[FilterList::EasyList, FilterList::EasyPrivacy])
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    eprintln!("EasyList and EasyPrivacy downloaded and compiled in {:?}", started.elapsed());
+    let page = format!("{}{HEAVY}", lab.site);
+    let asset = format!("{}{HEAVY_ASSET_PREFIX}1.js", lab.site);
+    let request = Paused {
+        url: &asset,
+        method: "GET",
+        resource: "Script",
+        page: &page,
+        navigation: false,
+    };
+    let started = Instant::now();
+    for _ in 0..OVERHEAD_DECISIONS {
+        assert_eq!(engine.decide(&request), Verdict::Allow);
+    }
+    eprintln!("one decision: {:?}", started.elapsed() / OVERHEAD_DECISIONS);
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let context = browser.context_of_tab(&tab).unwrap();
+    let allow_all: Arc<dyn RequestPolicy> = Arc::new(|_: &Paused<'_>| Verdict::Allow);
+    let mut millis: [Vec<f64>; 3] = Default::default();
+    for _ in 0..OVERHEAD_RUNS {
+        for (setup, took) in millis.iter_mut().enumerate() {
+            let (policy, filters) = match setup {
+                0 => (None, None),
+                1 => (Some(Arc::clone(&allow_all)), None),
+                _ => (None, Some(Arc::clone(&engine))),
+            };
+            browser.set_context_policy(&context, policy).await;
+            lab.supervisor.set_filters(filters);
+            time::sleep(SLACK).await;
+            browser.navigate(&tab, &page).await.unwrap();
+            took.push(
+                eventually(|| async {
+                    evaluate(&lab, &tab, LOAD_MILLIS).await.as_f64().filter(|took| *took > 0.0)
+                })
+                .await,
+            );
+        }
+    }
+    let [unfiltered, paused, filtered] = millis.map(|mut took| {
+        took.sort_by(f64::total_cmp);
+        took[OVERHEAD_RUNS / 2]
+    });
+    eprintln!(
+        "{HEAVY_ASSETS} subresources, median of {OVERHEAD_RUNS} loads: {unfiltered:.1} ms not intercepted, {paused:.1} ms paused and let go on, {filtered:.1} ms filtered"
+    );
+}
+
+/// A loopback site that keeps the head of every request it gets, and answers each path `routes`
+/// names with its raw response and any other with a 404.
+struct Recorder {
+    site: String,
+    heads: Arc<Mutex<Vec<String>>>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Recorder {
+    fn new(routes: Vec<(&'static str, String)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (kept, routes) = (Arc::clone(&heads), Arc::new(routes));
+        let counted = Arc::clone(&connections);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let (kept, routes) = (Arc::clone(&kept), Arc::clone(&routes));
+                thread::spawn(move || {
+                    let mut head = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    while reader.read_line(&mut head).is_ok_and(|read| read > 2) {}
+                    let Some(path) = head.split_whitespace().nth(1) else {
+                        return;
+                    };
+                    let answer = routes
+                        .iter()
+                        .find(|(route, _)| *route == path)
+                        .map_or(NOT_FOUND, |(_, answer)| answer.as_str())
+                        .to_owned();
+                    kept.lock().unwrap().push(head);
+                    let _ = stream.write_all(answer.as_bytes());
+                });
+            }
+        });
+        Self {
+            site,
+            heads,
+            connections,
+        }
+    }
+
+    /// How many connections reached the site, whether or not they sent a request.
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    fn paths(&self) -> Vec<String> {
+        let heads = self.heads.lock().unwrap();
+        heads
+            .iter()
+            .filter_map(|head| head.split_whitespace().nth(1).map(str::to_owned))
+            .collect()
+    }
+
+    /// The heads of the requests for `path`.
+    fn heads_for(&self, path: &str) -> Vec<String> {
+        let heads = self.heads.lock().unwrap();
+        heads
+            .iter()
+            .filter(|head| head.split_whitespace().nth(1) == Some(path))
+            .cloned()
+            .collect()
+    }
+
+    /// The rule a `[web]` entry for this site's host and port makes.
+    fn listed(&self) -> PrivateHost {
+        let url = Url::parse(&self.site).unwrap();
+        PrivateHost::new(url.host().unwrap().to_owned(), url.port().unwrap())
+    }
+}
+
+fn html(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {HTML}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Every file below `root`.
+fn files_under(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => files_under(&entry.path()),
+            _ => vec![entry.path()],
+        })
+        .collect()
+}
+
+fn javascript(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {JAVASCRIPT}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn moved(to: &str) -> String {
+    format!(
+        "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
+/// The public internet and the `sites` a `[web]` table lists.
+fn admitting(sites: &[&Recorder]) -> NetworkRules {
+    NetworkRules {
+        policy: UrlPolicy::PublicInternet,
+        allowlist: PrivateAllowlist::new(
+            sites.iter().map(|site| site.listed()).collect(),
+            Vec::new(),
+        ),
+    }
+}
+
+fn prerender_call(url: String, rules: NetworkRules) -> AgentRequest {
+    AgentRequest::Prerender {
+        url,
+        rules,
+        timeout_ms: u64::try_from(MAX_PRERENDER.as_millis()).unwrap(),
+    }
+}
+
+async fn prerender(lab: &Lab, url: String, rules: NetworkRules) -> Result<PageHtml, BrowserError> {
+    let page = run(lab, prerender_call(url, rules)).await?;
+    Ok(serde_json::from_value(page).unwrap())
+}
+
+/// Renders `webfetch`'s pages in the lab's browser, as the server renders them for a session.
+struct LabRenderer(Arc<Supervisor>);
+
+#[async_trait]
+impl PageRenderer for LabRenderer {
+    async fn render(&self, request: RenderRequest) -> Result<RenderedPage, RenderError> {
+        let rules = NetworkRules {
+            policy: request.policy,
+            allowlist: PrivateAllowlist::clone(&request.allowlist),
+        };
+        let page = agent::run(
+            &self.0,
+            PROJECT,
+            prerender_call(request.url.to_string(), rules),
+        )
+        .await
+        .map_err(|error| RenderError(error.to_string()))?;
+        let page: PageHtml = serde_json::from_value(page).unwrap();
+        Ok(RenderedPage {
+            url: Url::parse(&page.url).unwrap(),
+            html: page.html,
+            truncated: page.truncated,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webfetch_reads_what_a_pages_script_writes_in_a_context_nobody_sees() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![(SCRIPTED, html(SCRIPTED_PAGE))]);
+    let allowlist = SharedAllowlist::default();
+    allowlist.replace(admitting(&[&site]).allowlist);
+    let group = WebToolGroup::with_dependencies(
+        WebsearchExecutionConfiguration::unconfigured(),
+        WebToolDependencies::production().with_private_allowlist(allowlist),
+    );
+    let prepared = group
+        .prepare_webfetch(WebfetchInput {
+            url: format!("{}{SCRIPTED}", site.site),
+            format: WebfetchFormat::Markdown,
+            pdf_mode: WebfetchPdfMode::Extract,
+            timeout: None,
+        })
+        .unwrap()
+        .with_page_renderer(Arc::new(LabRenderer(Arc::clone(&lab.supervisor))));
+
+    let fetched = group
+        .execute_webfetch(prepared, CancellationToken::new())
+        .await
+        .unwrap()
+        .output;
+
+    let browser = lab.supervisor.current().unwrap();
+    assert_eq!(fetched.rendered, Some(true));
+    assert!(fetched.output.contains(SCRIPTED_TEXT), "{}", fetched.output);
+    assert!(browser.summaries(PROJECT).is_empty());
+    eventually(|| async {
+        browser
+            .browser_contexts()
+            .await
+            .unwrap()
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+}
+
+#[test_case(true ; "to_a_listed_port")]
+#[test_case(false ; "to_an_unlisted_port")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerender_follows_a_redirect_only_where_the_rules_let_it(listed: bool) {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(vec![(SECOND, html(SECOND_PAGE))]);
+    let site = Recorder::new(vec![(REDIRECT, moved(&format!("{}{SECOND}", other.site)))]);
+    let rules = match listed {
+        true => admitting(&[&site, &other]),
+        false => admitting(&[&site]),
+    };
+
+    let page = prerender(&lab, format!("{}{REDIRECT}", site.site), rules).await;
+
+    let reached = other.paths();
+    assert_eq!(page.is_ok(), listed, "{page:?}");
+    assert_eq!(
+        reached.iter().any(|path| path == SECOND),
+        listed,
+        "{reached:?}"
+    );
+    assert_eq!(reached.is_empty(), !listed, "{reached:?}");
+}
+
+/// Renders and prerenders answer requests in sessions of their own, which the profile's filters
+/// never see: a render's page still draws, and a prerendered page loads what the lists block.
+#[tokio::test(flavor = "multi_thread")]
+async fn renders_and_prerenders_run_outside_the_profiles_filters() {
+    let Some(lab) = lab() else { return };
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+    let site = Recorder::new(vec![
+        (ADS, html(ADS_PAGE)),
+        (BANNER_PATH, html(BANNER_SCRIPT)),
+    ]);
+    let frame = Frame::new(
+        Some(RENDER_SIDES.0),
+        Some(RENDER_SIDES.1),
+        false,
+        Theme::Light,
+    )
+    .unwrap();
+
+    let image = render(&lab, &themed_page(TALL_PAGE), frame).await;
+    let page = prerender(&lab, format!("{}{ADS}", site.site), admitting(&[&site])).await;
+
+    assert_eq!(centre(&image), LIGHT_COLOUR);
+    assert!(page.is_ok(), "{page:?}");
+    let reached = site.paths();
+    assert!(reached.iter().any(|path| path == BANNER_PATH), "{reached:?}");
+}
+
+#[test_case(true, REACHED ; "a_listed_port")]
+#[test_case(false, FETCH_BLOCKED ; "an_unlisted_port")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerendered_page_reaches_another_port_only_where_the_rules_let_it(
+    listed: bool,
+    title: &str,
+) {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let page = REACHING_PAGE.replace(OTHER_SITE, &other.site);
+    let site = Recorder::new(vec![(REACHING, html(&page))]);
+    let rules = match listed {
+        true => admitting(&[&site, &other]),
+        false => admitting(&[&site]),
+    };
+
+    let page = prerender(&lab, format!("{}{REACHING}", site.site), rules)
+        .await
+        .unwrap();
+
+    let reached = other.paths();
+    assert_eq!(page.title, title);
+    assert_eq!(
+        reached.iter().any(|path| path == FETCH_PATH),
+        listed,
+        "{reached:?}"
+    );
+    assert_eq!(reached.is_empty(), !listed, "{reached:?}");
+    assert!(
+        !reached.iter().any(|path| path == SOCKET_PATH),
+        "{reached:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerender_sends_none_of_the_profiles_cookies() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![(LAB, html(LAB_PAGE)), (SCRIPTED, html(SCRIPTED_PAGE))]);
+    let open_lab = || {
+        run(
+            &lab,
+            AgentRequest::Open {
+                url: format!("{}{LAB}", site.site),
+                profile: None,
+                incognito: false,
+            },
+        )
+    };
+    let tab = open_lab().await.unwrap()["tab"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    evaluate(&lab, &tab, SET_COOKIE).await;
+    open_lab().await.unwrap();
+
+    prerender(
+        &lab,
+        format!("{}{SCRIPTED}", site.site),
+        admitting(&[&site]),
+    )
+    .await
+    .unwrap();
+
+    let with_cookie = |head: &String| {
+        head.to_ascii_lowercase()
+            .lines()
+            .any(|line| line.starts_with(COOKIE_HEADER) && line.contains(COOKIE))
+    };
+    let (profile, prerendered) = (site.heads_for(LAB), site.heads_for(SCRIPTED));
+    assert!(profile.iter().any(with_cookie), "{profile:?}");
+    assert!(!prerendered.is_empty());
+    assert!(!prerendered.iter().any(with_cookie), "{prerendered:?}");
+}
+
+/// What request interception never sees still goes through the prerender's proxy, which dials
+/// nothing the rules refuse: the other site sees no connection at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerendered_pages_workers_and_preconnects_never_reach_an_unlisted_port() {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let site = Recorder::new(vec![
+        (
+            ESCAPING,
+            html(&ESCAPING_PAGE.replace(OTHER_SITE, &other.site)),
+        ),
+        (
+            WORKER_PATH,
+            javascript(&WORKER_SOURCE.replace(OTHER_SITE, &other.site)),
+        ),
+    ]);
+
+    let page = prerender(
+        &lab,
+        format!("{}{ESCAPING}", site.site),
+        admitting(&[&site]),
+    )
+    .await;
+
+    assert!(page.is_ok(), "{page:?}");
+    assert!(
+        site.paths().iter().any(|path| path == WORKER_PATH),
+        "{:?}",
+        site.paths()
+    );
+    assert_eq!(other.connections(), 0, "{:?}", other.paths());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerendered_page_downloads_nothing() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![
+        (DOWNLOADING, html(DOWNLOADING_PAGE)),
+        (ATTACHMENT_PATH, ATTACHMENT.to_owned()),
+    ]);
+
+    let page = prerender(
+        &lab,
+        format!("{}{DOWNLOADING}", site.site),
+        admitting(&[&site]),
+    )
+    .await;
+
+    assert!(page.is_ok(), "{page:?}");
+    assert!(
+        site.paths().iter().any(|path| path == ATTACHMENT_PATH),
+        "{:?}",
+        site.paths()
+    );
+    let browser = lab.supervisor.current().unwrap();
+    assert!(browser.downloads(PROJECT).is_empty());
+    let files = files_under(lab.state.path());
+    assert!(
+        !files.iter().any(|file| file.ends_with(DOWNLOADED_NAME)),
+        "{files:?}"
+    );
+}
+
+/// Extensions that load the fixture extension, and the switch that empties them.
+fn fixture_extension(loaded: bool) -> (ProfileCheck, Arc<Mutex<Vec<PathBuf>>>) {
+    let extensions = Arc::new(Mutex::new(match loaded {
+        true => vec![PathBuf::from(EXTENSION)],
+        false => Vec::new(),
+    }));
+    let read = Arc::clone(&extensions);
+    (
+        Arc::new(move || Ok(Some(read.lock().unwrap().clone()))),
+        extensions,
+    )
+}
+
+/// Waits for the next message `supervisor` publishes that `wanted` matches.
+async fn published(
+    events: &mut broadcast::Receiver<Arc<ServerMessage>>,
+    wanted: impl Fn(&ServerMessage) -> bool,
+) -> Arc<ServerMessage> {
+    time::timeout(DEADLINE, async {
+        loop {
+            let message = events.recv().await.unwrap();
+            if wanted(&message) {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("the message never came")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_marks_default_tabs_never_incognito_ones_and_loads_again_after_a_crash() {
+    let (extensions, _) = fixture_extension(true);
+    let Some(lab) = lab_loading(extensions) else {
+        return;
+    };
+
+    let default = open(&lab, LAB).await;
+    let incognito = open_incognito(&lab, LAB).await;
+
+    evaluates_to(&lab, &default, EXTENSION_MARK, MARKED).await;
+    evaluates_to(&lab, &incognito, LOADED, COMPLETE).await;
+    assert_eq!(evaluate(&lab, &incognito, EXTENSION_MARK).await, UNMARKED);
+
+    let mut events = lab.supervisor.subscribe();
+    kill_browser(&lab.profile);
+    published(&mut events, |message| {
+        matches!(message, ServerMessage::Restarted { .. })
+    })
+    .await;
+    let reopened = open(&lab, SECOND).await;
+    evaluates_to(&lab, &reopened, EXTENSION_MARK, MARKED).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_loads_the_extensions_as_they_are_now_with_the_tabs_reopened() {
+    let (extensions, switch) = fixture_extension(false);
+    let Some(lab) = lab_loading(extensions) else {
+        return;
+    };
+    let tab = open(&lab, LAB).await;
+    evaluates_to(&lab, &tab, LOADED, COMPLETE).await;
+    assert_eq!(evaluate(&lab, &tab, EXTENSION_MARK).await, UNMARKED);
+    let before = lab.supervisor.current().unwrap();
+    let mut events = lab.supervisor.subscribe();
+
+    *switch.lock().unwrap() = vec![PathBuf::from(EXTENSION)];
+    lab.supervisor.restart().await;
+
+    let restarted = published(&mut events, |message| {
+        matches!(message, ServerMessage::Restarted { .. })
+    })
+    .await;
+    assert!(
+        matches!(&*restarted, ServerMessage::Restarted { reason } if reason == RELOADED),
+        "{restarted:?}"
+    );
+    assert!(before.is_closed());
+    let browser = lab.supervisor.current().unwrap();
+    let lab_url = format!("{}{LAB}", lab.site);
+    let reopened = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.url == lab_url)
+            .map(|summary| summary.id)
+    })
+    .await;
+    evaluates_to(&lab, &reopened, EXTENSION_MARK, MARKED).await;
+}
+
+/// Playwright's newest headless shell, `None` with the reason printed when there is none.
+fn headless_shell() -> Option<Found> {
+    let root = env::home_dir()?.join(PLAYWRIGHT_SHELLS);
+    let found = fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(SHELL_PREFIX)
+        })
+        .map(|entry| entry.path().join(SHELL_LAYOUT))
+        .filter(|path| path.is_file())
+        .max();
+    if found.is_none() {
+        eprintln!("skipped: no chrome-headless-shell in Playwright's cache");
+    }
+    found.map(|path| Found {
+        path,
+        source: Source::PlaywrightCache,
+        flavor: Flavor::HeadlessShell,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_headless_shell_refuses_to_start_a_profile_with_extensions() {
+    let Some(shell) = headless_shell() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let (extensions, _) = fixture_extension(true);
+    let supervisor = supervisor_loading(shell, state.path(), PROFILE, extensions);
+
+    let refused = supervisor.browser().await.map(drop).unwrap_err();
+
+    assert!(
+        matches!(&refused, BrowserError::Refused(reason) if reason.starts_with(HEADLESS_SHELL)),
+        "{refused}"
+    );
+    assert!(supervisor.current().is_none());
 }

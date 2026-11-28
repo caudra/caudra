@@ -22,6 +22,7 @@ pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
             "file_glob",
             "file_grep",
             "file_index",
+            "sheet",
         ],
     ),
     (

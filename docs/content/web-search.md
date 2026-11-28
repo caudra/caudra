@@ -59,6 +59,16 @@ Fallback can send a query to a backend other than your first choice. When the fi
 
 `backends = []` turns `websearch` off, and so does `WORKCELL_WEBSEARCH_BACKEND=disabled`. `webfetch` keeps working either way.
 
+## Pages that need JavaScript
+
+`webfetch` reads a page's HTML without running its scripts. With [`[web]`](/docs/configuration/#web) `render_fallback = true`, when its extraction finds little readable text and the session can reach the [built-in browser](/docs/serve/#built-in-browser-experimental) of a running `caudra serve`, `webfetch` loads the page there again and runs the same extraction on the HTML that the scripts left. This may start the project's browser. The render gets up to 20 seconds within the fetch's own deadline, and up to 5 MiB of its HTML is read. `webfetch` keeps whichever result reads better, and its output says `rendered: true` when it kept the render. A render that fails leaves the fetched result as it was. A cancelled `webfetch` returns at once, and the server goes on rendering until the render's deadline.
+
+The render runs in a throwaway browser context of the project's browser. It shares no cookie or storage with the profile, never shows in the tab list, downloads nothing, and runs outside the profile's filter lists. These settings never limit the agent's own `browser` calls, which open any `http` or `https` URL.
+
+Every TCP connection the context opens goes through a proxy that the server starts for the render. This covers documents, frames, workers, WebSockets, prefetches, and preconnects. The proxy applies the same private-network checks as `webfetch`, so `allow_private_hosts` and `allow_private_networks` decide what the page may reach. It resolves each name itself, checks every address, and connects only to an address that it checked. Behind a [network proxy](/docs/cli/#network-proxies), it sends each connection through that proxy by `CONNECT`. The network proxy then resolves the name, so the render checks only the name. An `https://` network proxy is not supported here, and connections that would use one fail.
+
+WebRTC sends UDP from the browser itself, outside any proxy. So the render removes `RTCPeerConnection`, `SharedWorker`, and service worker registration from every document before its scripts run. Documents and workers also lose WebSocket and WebTransport. This removal is a script in the page, and another script in the page could find a way past it. That gap is why `render_fallback` is off by default.
+
 ## Edit from Caudra
 
 `/settings` opens on the Web tab. It lists every backend with whether it is ready and where its settings come from: the config, the environment, or nowhere. Check a backend with `Space` to use it, move it up or down with `[` and `]` to change its place in the order, and click a mode or press `m` to switch to it. `d` clears your list so the default applies again. Opening a backend with `Enter` shows a form for its settings. Credentials stay masked, and saving one as plain text asks first, as `/env` does. Caudra writes the global `caudra.toml` and keeps your comments.

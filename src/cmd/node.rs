@@ -128,9 +128,8 @@ fn node_parts(
         Arc::clone(&host) as Arc<dyn HostSessions>,
     )
     .browsing(
-        browser.executable,
+        browser,
         paths::cache_dir().context("resolve the cache directory")?,
-        browser.allow_unsandboxed,
     )
     .with_code_intel(code_intel);
     #[cfg(unix)]

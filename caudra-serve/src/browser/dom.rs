@@ -52,12 +52,7 @@ fn frame_scope(project: &str, capability: &str) -> String {
 }
 
 fn capability(state: &NodeState, project: &str, id: &str) -> Option<Arc<Capability>> {
-    state
-        .projects
-        .browsers()
-        .running(project)?
-        .capabilities()
-        .get(id)
+    state.projects.browsers().capability(project, id)
 }
 
 /// The frame may run only the script that carries this response's nonce, and load only what

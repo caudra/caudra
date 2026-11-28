@@ -36,6 +36,8 @@ export type Effect =
       messageId: string
       content: ContentBlock[]
       steer: boolean
+      /** What goes back to the composer when the prompt cannot go out. */
+      draft: Draft
       delivery?: QueuedDelivery
       planChoice?: PlanChoice
     })

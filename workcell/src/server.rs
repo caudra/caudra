@@ -1715,7 +1715,7 @@ impl WorkcellServer {
                 };
                 let resource = resource_intent(prepared.url().as_str(), ResourceAccess::Connect)?;
                 (
-                    PreparedRemoteOperation::Webfetch(prepared),
+                    PreparedRemoteOperation::Webfetch(*prepared),
                     OperationKind::Read,
                     false,
                     vec![resource],
@@ -1912,7 +1912,10 @@ impl WorkcellServer {
                 self.web
                     .as_ref()
                     .ok_or_else(remote_invalid)?
-                    .execute_prepared(PreparedWebOperation::Webfetch(prepared), cancellation)
+                    .execute_prepared(
+                        PreparedWebOperation::Webfetch(Box::new(prepared)),
+                        cancellation,
+                    )
                     .await,
             ),
             PreparedRemoteOperation::Shell {

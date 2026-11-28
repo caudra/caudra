@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useState } from "react"
 
 import { worktreeKey, type TabId, type WorktreeTab } from "@/center/model"
 import { intelRuntime } from "#web/intel/runtime"
@@ -8,17 +8,22 @@ import { dispatchKey, keyContext } from "#web/lib/keybindings"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
-import { documentMedia, hasTextPreview, useSaveFile } from "./file-tab-tools"
+import { documentMedia, hasTextPreview, takesNotes, useSaveFile } from "./file-tab-tools"
 import { HostedTab } from "./hosted-tab"
 import { errorMessage } from "@/lib/error-message"
-import { dirty, snapshot } from "@/workbench/model"
+import { fileSheet } from "@/media/sheet"
+import { CHANGED_ON_DISK, dirty, snapshot } from "@/workbench/model"
 import { useOpenInTab } from "./open"
 import { useFileChanges } from "./use-file-changes"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
 const Preview = lazy(() => import("#web/media/preview"))
+const SheetViewer = lazy(() => import("#web/media/sheet-viewer"))
 const BinaryFile = lazy(() => import("./binary-file"))
+const ImageNotes = lazy(() => import("./image-notes"))
+const PdfNotes = lazy(() => import("./pdf-notes"))
+const PlaybackNotes = lazy(() => import("./playback-notes"))
 const Breadcrumbs = lazy(() => import("#web/intel/breadcrumbs"))
 const NO_REVEAL = { line: 1, nonce: 0 }
 
@@ -29,7 +34,7 @@ export default function FileTab(props: FileTabProps) {
   return <HostedTab id={props.id} tab={props.tab}>{hosted => <FileEditor {...props} hosted={hosted} />}</HostedTab>
 }
 
-function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: FileTabProps & { hosted: HostedWorkbench }) {
+function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, worktree } }: FileTabProps & { hosted: HostedWorkbench }) {
   const { path } = tab
   const intel = useApp(state => state.intel[worktreeKey(tab)])
   const preferences = useApp(state => state.intelPreferences)
@@ -42,7 +47,9 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const setShownLanguage = useApp(state => state.setShownLanguage)
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
   const find = useApp(state => state.find[id])
-  const media = documentMedia(path, document, client, workbench.includeIgnored)
+  const media = documentMedia(path, document, client)
+  const sheet = media?.kind === "sheet" && document?.snapshot?.kind === "binary" ? fileSheet(media, worktree.root, document.snapshot.hash) : null
+  const keepEdited = useCallback(() => keep(id), [keep, id])
   const textPreview = hasTextPreview(media)
   const [comparison, setComparison] = useState<string | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
@@ -66,7 +73,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
     else void run()
   }
   const compare = () => {
-    void client.read(path, { include_ignored: workbench.includeIgnored }).then(read => {
+    void client.read(path).then(read => {
       if (read.status === 304) return
       const next = snapshot(read)
       if (next.kind !== "text") throw new Error("The file on disk is not UTF-8 text.")
@@ -83,12 +90,14 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
       if (target) open.file(tab, target.path, { line: target.diagnostic.range.start.line + 1, column: target.diagnostic.range.start.character + 1, keep: true, side: false })
     },
   }
+  const streamed = document?.snapshot?.kind === "stream"
+  const changedOnDisk = () => workbench.update(path, current => ({ ...current, issue: "external" }))
   return <>
     {document?.issue && <div role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">
-      <p>{document.issue === "conflict" ? "Save conflict. The file changed on disk. Your edits are safe in this tab." : document.issue === "removed" ? "The file was removed or this worktree is unavailable. Your edits are still in this tab." : "The file changed on disk. Your unsaved edits have been kept."}</p>
+      <p>{document.issue === "conflict" ? "Save conflict. The file changed on disk. Your edits are safe in this tab." : document.issue === "removed" ? "The file was removed or this worktree is unavailable. Your edits are still in this tab." : streamed ? CHANGED_ON_DISK : "The file changed on disk. Your unsaved edits have been kept."}</p>
       <div className="flex flex-wrap">
         <button className="wb-action" disabled={document.saving} onClick={reload}>Reload</button>
-        {document.issue !== "removed" && <>
+        {document.issue !== "removed" && !streamed && <>
           <button className="wb-action" onClick={compare}>Compare</button>
           <button className="wb-action" disabled={document.saving} onClick={() => setAction({ title: "Overwrite disk contents?", description: "Replace the current file on disk with your draft. A concurrent write will still be refused.", action: "Overwrite", destructive: true, run: async () => { await save(true); setComparison(null) } })}>Overwrite</button>
         </>}
@@ -98,14 +107,26 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
     {document && media?.kind === "svg" && !sourceOpen && dirty(document) && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">The SVG preview shows the saved file. Save to preview your edits.</p>}
     {(!document || (!document.snapshot && !document.error)) && <p className="wb-empty">Loading file…</p>}
     {document?.snapshot?.kind === "binary" && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
-      {media && !sourceOpen ? shown && <Preview key={`${path}:${document.snapshot.hash}`} item={media} />
-        : <BinaryFile client={client} path={path} includeIgnored={workbench.includeIgnored} snapshot={document.snapshot} />}
+      {media && !sourceOpen ? media.kind === "sheet" && sheet ? <SheetViewer key={path} item={media} live={sheet} shown={shown} onEdit={keepEdited} notes={{ client, workbench }} /> : shown && (media.kind === "image"
+        ? <ImageNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} hash={document.snapshot.hash} client={client} workbench={workbench} />
+        : takesNotes(media, "pdf") ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
+        : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
+        : <Preview key={`${path}:${document.snapshot.hash}`} item={media} />)
+        : <BinaryFile client={client} path={path} snapshot={document.snapshot} />}
+    </Suspense>}
+    {document?.snapshot?.kind === "stream" && media && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
+      {shown && (takesNotes(media, "pdf")
+        ? <PdfNotes key={`${path}:${document.snapshot.version}`} item={media} path={path} client={client} workbench={workbench} stream={document.snapshot} changed={changedOnDisk} />
+        : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.version}`} item={media} path={path} client={client} workbench={workbench} stream={document.snapshot} changed={changedOnDisk} />
+        : <Preview key={`${path}:${document.snapshot.version}`} item={media} changed={changedOnDisk} />)}
     </Suspense>}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>
       {comparison !== null ? <>
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
-      </> : media && (!sourceOpen || !textPreview) ? shown && <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />
+      </> : media && (!sourceOpen || !textPreview) ? shown && (takesNotes(media, "pdf")
+        ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
+        : <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />)
         : <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}

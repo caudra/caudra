@@ -15,9 +15,10 @@ import { appRouter } from "#web/router"
 import { ATTENTION_LABELS } from "@/sessions/organization"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as settledTransform, tap, type At, type Finger } from "#web/test/touch"
+import { COMPARE_TITLES } from "../../compare-selection"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "@/workbench/schema"
-import { REFS_NOUN, SHOWN_ONLY, shownNote } from "../graph/row"
+import { COMPARE_WITH_WORKING_TREE, REFS_NOUN, SHOWN_ONLY, shownNote } from "../graph/row"
 import { ACTIVE_SESSIONS, COMMIT_ACTIONS, NOT_CLONED } from "../commit-facts"
 import CommitTab from "."
 import { Listings } from "../../listings"
@@ -124,7 +125,7 @@ async function mount(detail = DETAIL, { focused = true, history = [CHILD, ID, PA
     graph: mock(async () => ({ commits: [], next: null, head: null, shallow: false, upstream: null, layout: { rows: history.map(graphRow), max_lanes: 1 } })),
     diff: mock(async (query: DiffQuery) => ({ value: { path: query.path, old: "same\n", new: "same\n", binary: query.path === "a.ts", structure: null }, etag: "" })),
   }
-  const workbench = { status: null, listings: new Listings({ "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  const workbench = { status: null, listings: new Listings({ "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0, ignored: false }], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
@@ -217,6 +218,14 @@ test("a parent opens in a commit tab of its own", async () => {
   expect(store.getState().center.tabs[tabId(parent)]).toEqual(parent)
 })
 
+test("Compare with Working Tree compares what changed since the commit, directly", async () => {
+  const { store } = await mount()
+  await act(async () => button(header(), COMPARE_WITH_WORKING_TREE).click())
+
+  const compared = { kind: "compare" as const, ...WORKTREE, base: { rev: ID }, head: {}, direct: true as const }
+  expect(store.getState().center.tabs[tabId(compared)]).toEqual(compared)
+})
+
 test("a parent past a shallow clone's edge is no link and says so", async () => {
   await mount({ ...DETAIL, boundary: true })
 
@@ -262,6 +271,21 @@ test("a file opens as it is now, revealed in Files, or as its change in a diff t
   await act(async () => button(section(RENAME_TITLE), "Open Changes").click())
   const diff = { kind: "diff" as const, ...WORKTREE, path: "src/new.ts", from: "src/old.ts", target: "commit" as const, revision: ID }
   expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+})
+
+test("a file's menu selects it at the commit for compare, and compares it with a file selected at another commit", async () => {
+  const { store } = await mount()
+  const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)!
+  const fileMenu = () => act(async () => { section("a.ts").firstElementChild!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+  await fileMenu()
+  await act(async () => menuItem(COMPARE_TITLES.select).click())
+  expect(store.getState().compareSelection).toMatchObject({ rev: ID, path: "a.ts", kind: "file", label: `a.ts (${ID.slice(0, 7)})` })
+
+  await act(async () => store.getState().setCompareSelection({ worktree: WORKTREE, rev: PARENT, path: "a.ts", kind: "file" }))
+  await fileMenu()
+  await act(async () => menuItem(COMPARE_TITLES.withSelected).click())
+
+  expect(Object.values(store.getState().center.tabs).find(tab => tab.kind === "diff")).toMatchObject({ path: "a.ts", target: "compare", base: PARENT, revision: ID })
 })
 
 test("a commit with more files than listed gives the total and says which files it shows", async () => {

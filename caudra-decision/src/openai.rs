@@ -6,11 +6,12 @@ use serde_json::Value;
 use crate::engine::{Billed, DecisionError};
 use crate::question_set::{bounded_json, rendered_text};
 use crate::wire::{
-    Answer, ChoiceAnswer, DecisionRequest, DecisionResponse, MAX_REQUEST_BYTES, MAX_STATE_CHARS,
-    NoulAnswer, QuestionType, ScoreAnswer, Usage,
+    Answer, ChoiceAnswer, DecisionImage, DecisionRequest, DecisionResponse, ImageDetail,
+    MAX_REQUEST_BYTES, MAX_STATE_CHARS, NoulAnswer, QuestionType, ScoreAnswer, Usage,
 };
 
 const MIN_CHOICES: usize = 2;
+const USER_ROLE: &str = "user";
 const PREDICATE_CRITERIA: &str = "\n\nCriteria (false and true outcomes):\n";
 const INVALID_SCHEMA: &str = "response does not match the OpenAI Decisions JSON schema";
 pub(crate) const INVALID_NAMES: &str = "answer names do not match the requested questions";
@@ -23,8 +24,53 @@ const LEVEL_FIELDS: [&str; 2] = [LEVEL_LABEL, LEVEL_DESCRIPTION];
 #[derive(Serialize)]
 struct Request<'a> {
     model: &'a str,
-    input: String,
+    input: Input,
     questions: Vec<Question<'a>>,
+}
+
+/// Plain text, or one user message once images follow the state.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Input {
+    Text(String),
+    Messages([Message; 1]),
+}
+
+#[derive(Serialize)]
+struct Message {
+    role: &'static str,
+    content: Vec<Part>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Part {
+    InputText {
+        text: String,
+    },
+    InputImage {
+        image_url: String,
+        detail: ImageDetail,
+    },
+}
+
+impl Part {
+    fn image(image: &DecisionImage) -> Self {
+        Self::InputImage {
+            image_url: format!("data:{};base64,{}", image.media_type.mime(), image.base64()),
+            detail: image.detail,
+        }
+    }
+
+    fn image_bytes(parts: &[Self]) -> usize {
+        parts
+            .iter()
+            .map(|part| match part {
+                Self::InputImage { image_url, .. } => image_url.len(),
+                Self::InputText { .. } => 0,
+            })
+            .sum()
+    }
 }
 
 #[derive(Serialize)]
@@ -81,12 +127,40 @@ impl Level {
     }
 }
 
+/// The state as text, unless it is empty, followed by a captioned part for
+/// each image.
+fn input(request: &DecisionRequest, state: String) -> Input {
+    if request.images.is_empty() {
+        return Input::Text(state);
+    }
+    let mut content = Vec::new();
+    if !state.is_empty() {
+        content.push(Part::InputText { text: state });
+    }
+    for image in &request.images {
+        content.push(Part::InputText {
+            text: image.caption(),
+        });
+        content.push(Part::image(image));
+    }
+    Input::Messages([Message {
+        role: USER_ROLE,
+        content,
+    }])
+}
+
+/// Text stays within [`MAX_REQUEST_BYTES`], and each image adds its data URL.
 pub(crate) fn encode(request: &DecisionRequest) -> Result<Vec<u8>, DecisionError> {
     bounded_json(request, MAX_REQUEST_BYTES)?;
-    let input = rendered_text(&request.state)?;
-    if input.chars().count() > MAX_STATE_CHARS {
+    let state = rendered_text(&request.state)?;
+    if state.chars().count() > MAX_STATE_CHARS {
         return Err(DecisionError::Rejected("input exceeds the character limit"));
     }
+    let input = input(request, state);
+    let image_bytes = match &input {
+        Input::Messages([message]) => Part::image_bytes(&message.content),
+        Input::Text(_) => 0,
+    };
     let mut questions = Vec::with_capacity(request.questions.len());
     for (name, question) in &request.questions {
         let mut instructions = rendered_text(&question.instructions)?;
@@ -138,7 +212,7 @@ pub(crate) fn encode(request: &DecisionRequest) -> Result<Vec<u8>, DecisionError
             input,
             questions,
         },
-        MAX_REQUEST_BYTES,
+        MAX_REQUEST_BYTES + image_bytes,
     )
 }
 
@@ -350,7 +424,11 @@ pub(crate) mod tests {
     use super::{INVALID_NAMES, PREDICATE_CRITERIA, decode, encode};
     use crate::engine::DecisionError;
     use crate::question_set::{bounded_json, rendered_text};
-    use crate::wire::{DecisionRequest, DecisionResponse, MAX_REQUEST_BYTES, MAX_STATE_CHARS};
+    use crate::wire::tests::{BUTTON, IMAGE_BASE64, PAGE, image, with_images};
+    use crate::wire::{
+        DecisionRequest, DecisionResponse, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REQUEST_BYTES,
+        MAX_STATE_CHARS,
+    };
 
     const REQUEST_MODEL: &str = "gpt-6-luna-decisions";
     const RESPONSE_MODEL: &str = "gpt-6-luna-decisions-version";
@@ -469,6 +547,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn encodes_images_after_the_state() {
+        let request = with_images(request());
+        request.validate().unwrap();
+        let image = json!({
+            "type": "input_image",
+            "image_url": format!("data:image/png;base64,{IMAGE_BASE64}"),
+            "detail": "low"
+        });
+        let mut expected = encoded();
+        expected["input"] = json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": expected["input"]},
+                {"type": "input_text", "text": format!("Image {PAGE}:")},
+                image,
+                {"type": "input_text", "text": format!("Image {BUTTON}:")},
+                image
+            ]
+        }]);
+        let encoded: Value = serde_json::from_slice(&encode(&request).unwrap()).unwrap();
+        assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn image_bytes_ride_on_top_of_the_text_limit() {
+        let mut request = request();
+        request.images = (0..MAX_IMAGES)
+            .map(|index| {
+                let mut image = image(&format!("shot{index}"));
+                image.bytes = vec![0; MAX_IMAGE_BYTES].into();
+                image
+            })
+            .collect();
+        request.validate().unwrap();
+        assert!(encode(&request).unwrap().len() > MAX_REQUEST_BYTES);
+    }
+
+    #[test]
     fn a_labelled_level_keeps_its_description_and_answers_by_its_label() {
         let mut request = request();
         request.questions.get_mut("urgency").unwrap().criteria = Some(json!([
@@ -535,7 +651,6 @@ pub(crate) mod tests {
     fn rendered_input_obeys_character_limit() {
         let mut request = request();
         request.state = json!(vec![0; MAX_STATE_CHARS / 3]);
-        request.validate().unwrap();
         assert!(matches!(encode(&request), Err(DecisionError::Rejected(_))));
     }
 

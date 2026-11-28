@@ -12,9 +12,11 @@ import {
   NetworkIcon,
   RotateCwIcon,
   ScanIcon,
+  ShieldIcon,
   SquareIcon,
   SquareTerminalIcon,
   Undo2Icon,
+  VenetianMaskIcon,
   XIcon,
   type LucideIcon
 } from "lucide-react"
@@ -30,6 +32,7 @@ import { useQuietState } from "#web/hooks/use-quiet-state"
 import { useOpenSession } from "#web/router"
 import { useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
+import { randomId } from "@/lib/random-id"
 import type { ConnectionState } from "./connection"
 import { consoleContext, type ConsoleLine } from "./console"
 import { ConsoleButton, ConsolePanel, ConsoleSheet } from "./console-drawer"
@@ -37,10 +40,12 @@ import { Control } from "./control"
 import { fallbackText } from "./dom-messages"
 import { receiveGrab, selectionContext } from "./grab"
 import { ActionItem, BrowserMenu, type MenuAction } from "./menu"
-import { installing } from "./model"
+import { INCOGNITO, blockedLabel, installing } from "./model"
 import { groupPorts, PortSections, useBrowserProject } from "./ports"
+import { ProfilePicker } from "./profile-picker"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { BrowserStatus, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
+import { RunBar, RunStepOverlay } from "./run"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
 import { useSendTarget } from "./send-to"
 import { BrowserHome } from "./home"
@@ -85,6 +90,9 @@ const SHOTS: { label: string; icon: LucideIcon; area: ShotArea | null }[] = [
 ]
 const AGENT_PICKER = "The agent is using this tab. Take over to choose."
 export const NO_PAGE = "Open a page first."
+export const NEW_INCOGNITO_TAB = "New incognito tab"
+const INCOGNITO_TITLE = "This tab shares no cookies or storage with other tabs, and forgets them when it closes"
+const BLOCKED_TITLE = "Requests the profile's filter lists blocked on this page"
 const BLANK_URL = "about:blank"
 
 export type BrowserTab = Extract<CenterTab, { kind: "browser" | "browser-new" }>
@@ -97,6 +105,10 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const addAttachments = useApp((state) => state.addAttachments)
   const focusTab = useApp((state) => state.focusCenterTab)
   const bindTab = useApp((state) => state.bindCenterTab)
+  const bindOrOpenTab = useApp((state) => state.bindOrOpenCenterTab)
+  const openTab = useApp((state) => state.openCenterTab)
+  const openPage = (incognito: boolean) =>
+    openTab({ kind: "browser-new", node, project, nonce: randomId(), ...(incognito ? { incognito: true as const } : {}) }, { focus: true })
   const openSession = useOpenSession()
   const sendTarget = useSendTarget(tab)
   const { target } = sendTarget
@@ -143,6 +155,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     project,
     node,
     tab.kind === "browser" ? tab.page : null,
+    tab.kind === "browser-new" && !!tab.incognito,
     (payload, error) => {
       if (!target) return
       const outcome = receiveGrab(payload, error, (context) => addContext(target.id, context))
@@ -179,7 +192,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const phone = usePhoneLayout()
   const live = connection === "live" && visible
   const devtoolsOpen = !!devtools && devtools.tab === current?.id && live
-  const controlled = current?.owner === "agent"
+  const driving = current?.driving ?? null
+  const controlled = current?.owner === "agent" && !driving
   const away = !visible ? "paused" : connection === "live" ? null : connection
   const offline = away && OFFLINE[away]
   const tabBlocked = offline ?? (current ? null : OPENING)
@@ -261,6 +275,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     <ActionItem key={label} label={label} icon={icon} unavailable={shotBlocked} run={() => area ? screenshot(area) : selectArea(true)} />
   ))
   const menuActions: MenuAction[] = [
+    { label: NEW_INCOGNITO_TAB, icon: VenetianMaskIcon, unavailable: null, run: () => openPage(true) },
     ...(current && !controlled
       ? [
           current.owner === "user"
@@ -294,13 +309,34 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           {current && (
             <StatusPill
               size="sm"
-              tone={controlled ? "busy" : "muted"}
+              tone={current.owner === "agent" ? "busy" : "muted"}
               label={OWNERS[current.owner].chip}
               data-owner={current.owner}
               data-testid="browser-owner"
               title={OWNERS[current.owner].title}
             />
           )}
+          {current?.incognito && (
+            <StatusPill size="sm" tone="muted" label={INCOGNITO} data-testid="browser-incognito" title={INCOGNITO_TITLE} />
+          )}
+          {!!current?.blocked && (
+            <StatusPill
+              size="sm"
+              tone="muted"
+              icon={ShieldIcon}
+              label={blockedLabel(current.blocked)}
+              data-testid="browser-blocked"
+              title={BLOCKED_TITLE}
+            />
+          )}
+          <ProfilePicker
+            profile={status?.profile ?? null}
+            filterLists={status?.filterLists ?? []}
+            extensions={status?.extensions ?? []}
+            client={client}
+            chosen={() => bindOrOpenTab(id, { kind: "browser-new", node, project, nonce: randomId() })}
+            setError={setError}
+          />
           {controlled && (
             <Control unavailable={offline} onClick={() => claim("takeControl")}>
               Take over
@@ -360,6 +396,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           </BrowserMenu>
         </div>
       </div>
+      {driving && <RunBar driving={driving} send={send} unavailable={offline} />}
       {fallback && (
         <Notice tone="info" role="status">
           {fallbackText[fallback]} Showing the screencast until you choose DOM view in
@@ -392,6 +429,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                 <p>{live ? "Opening the tab…" : "Connecting to the project's browser…"}</p>
               </div>
             )}
+            {current && live && driving && <RunStepOverlay feed={feed} tab={current.id} run={driving.run} />}
             {picking && (
               <p className="browser-stage-hint" role="status">
                 {grabbing ? GRABBING : SELECTING}
@@ -633,7 +671,7 @@ function AddressBar({
 function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
   const dialog = tab.dialog!
   const [text, setText] = useState(dialog.defaultPrompt)
-  const controlled = tab.owner === "agent"
+  const controlled = tab.owner === "agent" && !tab.driving
   return (
     <Dialog
       open

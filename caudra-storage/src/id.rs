@@ -131,6 +131,8 @@ id_kinds! {
     Commission / CommissionId => "com",
     /// A durable cursor an ingress token reads the hub's mail events through.
     Subscription / SubscriptionId => "sub",
+    /// A goal the browser driver pursues over several steps, which a later call resumes.
+    BrowserRun / BrowserRunId => "brn",
 }
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,

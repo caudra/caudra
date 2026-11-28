@@ -32,13 +32,13 @@ use jsonschema::Validator;
 use serde_json::Value;
 use tracing::info;
 
-use crate::agent::LoadedInstructions;
 use crate::agent::budget::CallAllowance;
 use crate::agent::change_recording::ChangeRecorder;
 use crate::agent::run::AgentParams;
 use crate::agent::subagent::{
     self, STRUCTURED_OUTPUT_TOOL, Subagent, TaskIdentity, TaskModel, TurnSettings,
 };
+use crate::agent::{LoadedInstructions, SessionCallIds};
 use crate::background::JobScope;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
@@ -615,6 +615,7 @@ pub struct TaskHostContext {
     pub model: ModelResolver,
     pub permissions: Arc<PermissionManager>,
     pub path_locks: Arc<PathLocks>,
+    pub call_ids: Arc<SessionCallIds>,
     pub changes: Option<ChangeRecorder>,
     pub subagent_history: SubagentHistoryStore,
     pub registry: Arc<ToolRegistry>,
@@ -686,6 +687,7 @@ impl TaskHostContext {
                 .clone()
                 .or_else(|| params.background.as_ref().map(|tasks| tasks.main_scope())),
             path_locks: Arc::clone(&params.path_locks),
+            call_ids: Arc::clone(&params.call_ids),
             changes: params.changes.clone(),
             subagent_history: params.subagent_history.clone(),
             registry: Arc::clone(&params.registry),
@@ -732,6 +734,7 @@ impl TaskHostContext {
             permissions: Arc::clone(&ctx.permissions),
             jobs: ctx.job_scope(),
             path_locks: Arc::clone(&ctx.path_locks),
+            call_ids: Arc::clone(&ctx.call_ids),
             changes: ctx.changes.clone(),
             subagent_history: ctx.subagent_history.clone(),
             registry: Arc::clone(&ctx.registry),
@@ -844,6 +847,7 @@ impl TaskHostContext {
             timeouts: self.timeouts,
             file_tracker: FileReadTracker::fresh(),
             path_locks: Arc::clone(&self.path_locks),
+            call_ids: Arc::clone(&self.call_ids),
             changes: self.changes.clone(),
             prompt_slots: Arc::clone(&self.prompt_slots),
             prompt_profiles: Arc::clone(&self.prompt_profiles),

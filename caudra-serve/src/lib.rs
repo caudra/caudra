@@ -149,7 +149,12 @@ use take_over::{Releaser, TakeOvers};
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT, PairingId, PairingState};
-pub use browser::over_socket_reach;
+pub use browser::{
+    BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles,
+    create_browser_profile, delete_browser_profile, import_browser_cookies, over_socket_reach,
+    preview_browser_cookies, set_browser_profile_extensions, set_browser_profile_filter_lists,
+    use_browser_profile,
+};
 pub use caudra_link::{CloseCode, LinkError};
 #[cfg(debug_assertions)]
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR, RELAY_UDP_ADDRESS_VAR};
@@ -751,6 +756,7 @@ impl Server {
                     sockets: Arc::clone(&sockets),
                     feed: status.clone(),
                     links: links.as_ref().ok().cloned(),
+                    browsers: projects.browsers(),
                 }
                 .start(stop.clone());
                 LiveNotifier::new(
@@ -797,6 +803,7 @@ impl Server {
             frame_prefix: SELF_FRAME_PREFIX.to_owned(),
             policy: None,
             diffs: Arc::default(),
+            merges: Arc::default(),
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());

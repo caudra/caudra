@@ -73,7 +73,7 @@ pub fn permission_contract() -> &'static str {
 
 pub(crate) const CODE_FIELD: &str = "code";
 const RESET_FIELD: &str = "reset";
-const TIMEOUT_FIELD: &str = "timeoutSec";
+pub(crate) const TIMEOUT_FIELD: &str = "timeoutSec";
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const ONE_LINE: &str = "1 line";
@@ -181,9 +181,11 @@ impl ToolInvocation for CodeRun {
         Box::pin(async move {
             let output = gateway::run(ctx, self.code, self.reset, self.timeout).await;
             let model_text = output.model_text();
+            let told = output.told();
             let failure = output.outcome.failure();
             let result = ToolExecResult::from(Ok(ToolOutput::Code(output)))
-                .with_model_output(Some(model_text));
+                .with_model_output(Some(model_text))
+                .with_model_suffix(told);
             match failure {
                 Some(failure) => result.with_failure(failure),
                 None => result,

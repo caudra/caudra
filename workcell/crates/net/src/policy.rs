@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -10,7 +11,7 @@ use crate::{HostClassification, IpClassification, classify_hostname, classify_ip
 /// The default is intentionally as strict as public-internet policy. Enabling
 /// an exception is an operator trust decision and must not be driven by URL
 /// input supplied by an untrusted user.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OperatorConfiguredPolicy {
     /// Permit IP literals and DNS answers outside globally routable space.
     pub allow_non_public_ips: bool,
@@ -21,7 +22,8 @@ pub struct OperatorConfiguredPolicy {
 }
 
 /// Policy applied to an HTTP(S) target and every redirect target.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UrlPolicy {
     /// Only public HTTP(S) targets, with no URL credentials.
     #[default]

@@ -6,6 +6,7 @@ pub use answers::AnswerBroker;
 pub mod background;
 mod background_reminder;
 pub use background_reminder::BackgroundReminderContext;
+pub(crate) mod browser_run;
 pub use caudra_terminal_host::bounded_process;
 pub mod cancel;
 pub mod card;

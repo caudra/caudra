@@ -1,8 +1,8 @@
 import type { Send } from "@/lib/api"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import {
-  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, devtoolsTicketReplySchema, domFrameTicketReplySchema,
-  frameHeaderSchema, installProgressSchema, portSchema, regionHeaderSchema, serverMessageSchema,
+  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, cookieReportSchema, devtoolsTicketReplySchema, domFrameTicketReplySchema,
+  frameHeaderSchema, installProgressSchema, portSchema, profileSchema, profilesSchema, regionHeaderSchema, serverMessageSchema,
   statusSchema, ticketReplySchema, type ClientMessage, type Flavor, type FrameHeader,
   type RegionHeader, type ServerMessage, type ViewerKind,
 } from "@/browser/schema"
@@ -72,12 +72,37 @@ export function browserClient(
 ) {
   const browser = `${nodePrefix(node)}/browser`
   const prefix = `${browser}/${encodeURIComponent(project)}/`
-  const post = (path: string, body: unknown) => send(path, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  const json = (method: string) => (path: string, body: unknown) => send(path, {
+    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   })
+  const post = json("POST")
+  const profiles = `${browser}/profiles`
 
   return {
     status: async () => statusSchema.parse(await (await send(`${prefix}status`)).json()),
+    profiles: async () => profilesSchema.parse(await (await send(profiles)).json()),
+    createProfile: async (name: string) => profileSchema.parse(await (await post(profiles, { name })).json()),
+    /** Makes named profile `name` filter with `filterLists`, from its browser's next request on. */
+    setFilterLists: async (name: string, filterLists: string[]) => profileSchema.parse(await (await json("PUT")(
+      `${profiles}/${encodeURIComponent(name)}/filters`, { filterLists },
+    )).json()),
+    /** Makes named profile `name` load the unpacked extensions in `extensions`. Its running browser
+     * starts again with its tabs reopened. */
+    setExtensions: async (name: string, extensions: string[]) => profileSchema.parse(await (await json("PUT")(
+      `${profiles}/${encodeURIComponent(name)}/extensions`, { extensions },
+    )).json()),
+    /** Makes the project use profile `name`, or its own for `null`. Its tabs in the one it used
+     * close, and its viewers' sockets close so they connect again to the new one. */
+    useProfile: async (name: string | null) =>
+      statusSchema.parse(await (await json("PUT")(`${prefix}profile`, { profile: name })).json()),
+    /** Counts the cookies the file or profile directory `from` on the server holds for each of
+     * `domains`, with their subdomains, writing nothing. */
+    previewCookies: async (from: string, domains: string[]) =>
+      cookieReportSchema.parse(await (await post(`${prefix}cookies/preview`, { from, domains, declined: [] })).json()),
+    /** Imports the cookies of `domains` from `from` into the profile the project uses, leaving out
+     * those of the `declined` domains, subdomains of a domain taken among them. */
+    importCookies: async (from: string, domains: string[], declined: string[]) =>
+      cookieReportSchema.parse(await (await post(`${prefix}cookies`, { from, domains, declined })).json()),
     ports: async () => portSchema.array().parse(await (await send(`${browser}/ports`)).json()),
     /** Downloads Chrome for Testing. Call it only from the user's own go-ahead. */
     install: async (flavor: Flavor) =>
@@ -90,10 +115,12 @@ export function browserClient(
     async domFrame(capability: string) {
       return domFrameTicketReplySchema.parse(await (await post(`${prefix}dom/frame-ticket`, { capability })).json()).url
     },
-    async connect(kind: ViewerKind, events: ViewerEvents): Promise<Viewer> {
+    /** Connects a viewer to the browser that holds `tab`, else to the project's own. */
+    async connect(kind: ViewerKind, events: ViewerEvents, tab?: string): Promise<Viewer> {
       const viewer = `${prefix}viewer/${kind}`
       const { ticket } = ticketReplySchema.parse(await (await send(`${viewer}/ticket`, { method: "POST" })).json())
-      const url = `${socketScheme(location)}://${location.host}${viewer}/connect`
+      const query = tab ? `?tab=${encodeURIComponent(tab)}` : ""
+      const url = `${socketScheme(location)}://${location.host}${viewer}/connect${query}`
       const socket = openSocket(url, [VIEWER_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
       socket.binaryType = "arraybuffer"
       socket.addEventListener("message", event => {

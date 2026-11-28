@@ -20,8 +20,8 @@ use url::form_urlencoded;
 use workcell_code_intel::PositionEncoding;
 
 use super::{Fixture, REFUSED_SOCKET, SOCKET_DEADLINE, Socket, frame, socket, socket_request};
-use crate::workbench::intel::MAX_DOCUMENT_BYTES;
 use crate::workbench::intel::stream::MAX_OPEN_DOCUMENTS;
+use crate::workbench::intel::{IGNORED_PATH, MAX_DOCUMENT_BYTES};
 
 const SOURCE: &str = "main.rs";
 const DISK: &str = "fn target() {}\nfn caller() { /*\u{1f600}*/ target(); }\n";
@@ -152,6 +152,20 @@ fn intel_file_says_whether_it_can_be_analysed(path: &str, supported: bool, index
         fixture.json(&format!("intel/file?path={path}")),
         json!({"supported": supported, "indexed": indexed})
     );
+}
+
+#[test_case("ignored.rs"; "intel_ignored_file")]
+#[test_case("target/main.rs"; "intel_file_in_an_ignored_folder")]
+fn intel_skips_ignored_files(path: &str) {
+    let fixture = fixture();
+    let root = fixture.root.path();
+    fs::write(root.join(".gitignore"), "ignored.rs\ntarget/\n").unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join(path), DISK).unwrap();
+    let reply = fixture.get(&format!("intel/document-symbols?path={path}"));
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(body["error"], IGNORED_PATH);
 }
 
 #[test_case("../outside.rs"; "intel_parent_path")]

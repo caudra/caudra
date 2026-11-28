@@ -161,6 +161,14 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 63.
+#[cfg(test)]
+macro_rules! browser_profiles_downgrade {
+    () => {
+        "DROP TABLE browser_project_profiles; DROP TABLE browser_profiles;"
+    };
+}
+
 /// Undoes schema 62.
 #[cfg(test)]
 macro_rules! memory_downgrade {
@@ -219,9 +227,10 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 62 to 60.
+/// Undoes schemas 63 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    browser_profiles_downgrade!(),
     memory_downgrade!(),
     turn_invocations_downgrade!(),
     workflows_downgrade!()
@@ -302,12 +311,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 62 to 52, for the tests here and in the modules below that
+/// Undoes schemas 63 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            browser_profiles_downgrade!(),
             memory_downgrade!(),
             turn_invocations_downgrade!(),
             workflows_downgrade!(),
@@ -353,7 +363,7 @@ use crate::automation::{
     SESSION_AUTOMATION_BYTES, automation_running, automation_totals, relocate_automations,
     trim_automations,
 };
-use crate::background::{JobOwner, accept_owned_job_event};
+use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::board::bump_linked_board_clocks;
 use crate::id::{Id, IdKind, ItemId, MessageId, SessionId};
@@ -379,7 +389,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 62;
+const SCHEMA_VERSION: i64 = 63;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1293,6 +1303,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 62,
         sql: "",
     },
+    Migration {
+        from: 62,
+        to: 63,
+        sql: crate::browser_profiles::TABLES,
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1668,7 +1683,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1700,7 +1715,8 @@ fn full_schema() -> String {
         crate::board::TABLES,
         MESSAGING_SCHEMA.concat(),
         crate::worktree_origins::TABLE,
-        MEMORY_SCHEMA.concat()
+        MEMORY_SCHEMA.concat(),
+        crate::browser_profiles::TABLES
     )
 }
 
@@ -5004,6 +5020,14 @@ impl SessionDatabase {
                 if let Some(forked) = &session.forked_outputs {
                     copy_saved_outputs(&transaction, forked.source, session.id, &forked.ids)?;
                 }
+                if let Some(forked) = &session.forked_tasks {
+                    copy_background_tasks(
+                        &transaction,
+                        forked.source,
+                        session.id,
+                        &forked.records,
+                    )?;
+                }
                 0
             }
         };
@@ -5789,6 +5813,8 @@ where
         base_write_version: AtomicI64::new(root.write_version),
         write_version,
         forked_outputs: None,
+        unreadable_tool_outputs: unreadable_tool_ids.clone(),
+        forked_tasks: None,
     };
     let mut cursor = SessionCursor::new(
         &session,
@@ -8902,13 +8928,16 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
         worktree_origins_downgrade!()
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
-    const MEMORY_DOWNGRADE: &str = memory_downgrade!();
+    const BROWSER_PROFILES_DOWNGRADE: &str = browser_profiles_downgrade!();
+    const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
+    const MEMORY_DOWNGRADE: &str = concat!(browser_profiles_downgrade!(), memory_downgrade!());
     const MEMORY_PREVIOUS_SCHEMA: i64 = 61;
     const BACKFILLED_THROUGH: &str =
         "a line built before schema 62 must know the entries written by then";
@@ -8917,6 +8946,7 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
@@ -8931,6 +8961,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
@@ -8941,6 +8972,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
@@ -8952,6 +8984,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
         workflows_downgrade!(),
@@ -16866,6 +16899,40 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn browser_profiles_migration_adds_the_tables_and_backs_up_the_old_schema() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(BROWSER_PROFILES_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", BROWSER_PROFILES_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{BROWSER_PROFILES_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert!(
+            backup.prepare("SELECT 1 FROM browser_profiles").is_err(),
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+    }
+
+    #[test]
     fn worktree_origins_migration_adds_the_table_and_backs_up_the_old_schema() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -16940,6 +17007,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                browser_profiles_downgrade!(),
                 memory_downgrade!(),
                 turn_invocations_downgrade!(),
                 workflows_downgrade!(),
@@ -17292,7 +17360,11 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database.save(&session, None).unwrap();
         database
             .connection
-            .execute_batch(concat!(memory_downgrade!(), turn_invocations_downgrade!()))
+            .execute_batch(concat!(
+                browser_profiles_downgrade!(),
+                memory_downgrade!(),
+                turn_invocations_downgrade!()
+            ))
             .unwrap();
         database
             .connection
@@ -18080,6 +18152,7 @@ CREATE TABLE subagent_history_items (
             .execute_batch(
                 &full_schema()
                     .replace(&MEMORY_SCHEMA.concat(), "")
+                    .replace(crate::browser_profiles::TABLES, "")
                     .replace(TURN_INVOCATIONS, "")
                     .replace(crate::worktree_origins::TABLE, "")
                     .replace(&MESSAGING_SCHEMA.concat(), "")
@@ -18212,6 +18285,7 @@ CREATE TABLE subagents (
             .execute_batch(
                 &full_schema()
                     .replace(&MEMORY_SCHEMA.concat(), "")
+                    .replace(crate::browser_profiles::TABLES, "")
                     .replace(TURN_INVOCATIONS, "")
                     .replace(crate::worktree_origins::TABLE, "")
                     .replace(&MESSAGING_SCHEMA.concat(), "")
@@ -18494,6 +18568,7 @@ CREATE TABLE subagents (
             outputs,
             [(READABLE_ID, &KnownOutput::Known(READABLE_VALUE))]
         );
+        assert_eq!(loaded.unreadable_tool_outputs(), [RETIRED_ID]);
 
         loaded.insert_tool_output(ADDED_ID.into(), KnownOutput::Known(READABLE_VALUE));
         database.save(&loaded, Some(&cursor)).unwrap();

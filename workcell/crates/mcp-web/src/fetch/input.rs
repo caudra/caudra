@@ -8,6 +8,7 @@ use workcell_net::{PrivateAllowlist, UrlPolicy, UrlPolicyError};
 use super::sites::{self, SitePlan};
 use super::{MAX_PDF_RESPONSE_BYTES, MAX_REDIRECTS, WebfetchError, content};
 use crate::WebHttpRequestKind;
+use crate::renderer::PageRenderer;
 use crate::types::{WebfetchFormat, WebfetchInput, WebfetchPdfMode};
 use crate::user_agent::WebToolUserAgent;
 
@@ -37,6 +38,8 @@ pub(crate) struct NormalizedWebfetchInput {
     /// Where a site rule reads this page instead of `url`. `url` stays the
     /// page the caller named, for permission, output, and source icons.
     pub site: Option<Box<SitePlan>>,
+    /// The browser a low-signal HTML page is rendered in, when the host lends one.
+    pub renderer: Option<Arc<dyn PageRenderer>>,
 }
 
 /// Plain HTTP is upgraded to HTTPS, except for a target `private` admits by its
@@ -98,6 +101,7 @@ pub(crate) fn normalize_input(
         max_body_bytes: MAX_PDF_RESPONSE_BYTES,
         pdf_attachment_page_limit: None,
         site,
+        renderer: None,
     })
 }
 

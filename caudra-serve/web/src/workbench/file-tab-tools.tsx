@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react"
 import { worktreeKey, type TabId, type WorktreeRef } from "@/center/model"
 import { Button } from "#web/components/ui/button"
-import { fileMedia, type MediaItem, type PreviewKind } from "@/media/model"
+import { fileMedia, MEDIA_CAPABILITIES, type MediaItem, type PreviewKind } from "@/media/model"
 import { useApp } from "@/store"
 import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import { CHANGE_LANGUAGE } from "./language-names"
@@ -21,14 +21,24 @@ const TEXT_PREVIEWS: ReadonlySet<PreviewKind> = new Set(["csv", "tsv", "svg", "m
 const TOOL = "min-h-9 text-xs pointer-coarse:min-h-11"
 
 /** The viewer a file tab's document opens in, if any. */
-export function documentMedia(path: string, document: Document | null, client: Pick<HostedWorkbench["client"], "worktreeId" | "node" | "instance">, includeIgnored: boolean): MediaItem | null {
-  if (!document?.snapshot) return null
-  return fileMedia(path, { contentType: document.snapshot.kind === "binary" ? document.snapshot.contentType : undefined, worktreeId: client.worktreeId, node: client.node, instance: client.instance, includeIgnored })
+export function documentMedia(path: string, document: Document | null, client: Pick<HostedWorkbench["client"], "worktreeId" | "node" | "instance">): MediaItem | null {
+  const snapshot = document?.snapshot
+  if (!snapshot) return null
+  return fileMedia(path, {
+    contentType: snapshot.kind === "text" ? undefined : snapshot.contentType,
+    version: snapshot.kind === "stream" ? snapshot.version : undefined,
+    worktreeId: client.worktreeId, node: client.node, instance: client.instance,
+  })
 }
 
 /** Whether `media` is a text format whose source the editor also opens. */
 export function hasTextPreview(media: MediaItem | null): media is MediaItem {
   return media !== null && TEXT_PREVIEWS.has(media.kind)
+}
+
+/** Whether `media` is of one of `kinds` and its tab keeps notes on it. */
+export function takesNotes<Kind extends PreviewKind>(media: MediaItem, ...kinds: Kind[]): media is MediaItem & { kind: Kind } {
+  return kinds.some(kind => media.kind === kind) && MEDIA_CAPABILITIES[media.kind].annotate !== null
 }
 
 /** Saves the file a tab shows, and keeps the tab open. */
@@ -59,7 +69,7 @@ function Tools({ id, path, worktree, workbench, client }: { id: TabId; path: str
   const openFind = useApp(state => state.openFind)
   const save = useSaveFile(id, path, workbench)
   const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
-  const media = documentMedia(path, document, client, workbench.includeIgnored)
+  const media = documentMedia(path, document, client)
   const toggle = (label: string) => <Button variant="ghost" size="sm" className={TOOL} aria-pressed={sourceOpen} onClick={() => setSourceOpen(id, !sourceOpen)}>{sourceOpen ? PREVIEW : label}</Button>
   if (document?.snapshot?.kind === "binary") return media && toggle(HEX)
   if (document?.snapshot?.kind !== "text") return null

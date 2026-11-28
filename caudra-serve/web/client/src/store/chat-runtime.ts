@@ -23,6 +23,7 @@ import { scopedRequestId } from "@/chat/machine/asks"
 import type { InstanceTarget } from "@/nodes/routing"
 import { sessionsApi, type SessionsApi } from "@/sessions/api"
 import type { AppState } from "@/store"
+import { createSendGate, type SendGate } from "@/store/send-gate"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
 
 type Done = Extract<Effect, { type: "Done" }>
@@ -140,6 +141,7 @@ export interface ChatRuntime {
   /** What a failure shows: none once the browser is signed out. */
   shown: (error: unknown) => string | null
   api: (target: InstanceTarget) => SessionsApi
+  flushBeforeSend: SendGate["register"]
 }
 
 function worldOf(state: AppState): World {
@@ -172,8 +174,9 @@ export function createChatRuntime(
   const waiters = new Map<string, { resolve: (done: Done) => void; reject: (error: Error) => void }>()
   const leases = new Map<string, { resolve: (through: AcpChannel) => void; reject: (error: Error) => void }>()
   const apis = new Map<string, SessionsApi>()
-  /** Each session's latest send waiting on `beforePrompt`, which the next waits for. */
+  /** Each session's latest send waiting on its saves or `beforePrompt`, which the next waits for. */
   const sending = new Map<string, Promise<void>>()
+  const gate = createSendGate(deps.setTimeout)
   let requests = 0
   const log = actionLogEnabled(deps.storage, deps.dev ?? false) ? new ActionLog() : null
   if (log !== null) exposeActionLog(globalThis, log)
@@ -341,12 +344,18 @@ export function createChatRuntime(
       .finally(() => open.delete(ask))
   }
 
-  /** Runs `send` after the session's sends before it, and for a prompt that is
-   * no steer after `beforePrompt`, waiting at most `BEFORE_PROMPT_WAIT_MS`. */
-  function inOrder(sessionId: string, steer: boolean, send: () => void) {
+  /** Runs `send` after the session's earlier sends, once its saves are
+   * flushed. A prompt that is no steer also waits for `beforePrompt`, at most
+   * `BEFORE_PROMPT_WAIT_MS`. When a save fails, `refused` runs with the reason
+   * in place of `send`. */
+  function inOrder(sessionId: string, steer: boolean, send: () => void, refused: (reason: string) => void) {
     const before = deps.beforePrompt
-    if (before === undefined) return send()
-    const ready = (sending.get(sessionId) ?? Promise.resolve()).then(() => (steer ? undefined : capped(() => before(sessionId)))).then(send)
+    const earlier = sending.get(sessionId)
+    if (earlier === undefined && before === undefined && !gate.holds(sessionId)) return send()
+    const prepared = () => (steer || before === undefined ? send() : capped(() => before(sessionId)).then(send))
+    const ready = (earlier ?? Promise.resolve()).then(() =>
+      gate.holds(sessionId) ? gate.pass(sessionId).then(prepared, (error: unknown) => refused(message(error))) : prepared()
+    )
     sending.set(sessionId, ready)
     void ready.finally(() => {
       if (sending.get(sessionId) === ready) sending.delete(sessionId)
@@ -447,15 +456,20 @@ export function createChatRuntime(
         return
       case "Send": {
         const tag = { key: effect.key, channel: effect.channel, sessionId: effect.sessionId, promptId: effect.promptId, steer: effect.steer, queued: effect.delivery !== undefined || effect.planChoice !== undefined }
-        inOrder(effect.sessionId, effect.steer, () => {
-          if (!channels.has(effect.channel)) dispatch({ type: "PromptUnsent", key: effect.key, channel: effect.channel, sessionId: effect.sessionId, promptId: effect.promptId })
-          over(
-            effect.channel,
-            (through) => through.prompt(effect.sessionId, effect.promptId, effect.content, effect.steer, effect.messageId, effect.delivery, effect.planChoice),
-            (answered) => ({ type: "PromptAnswered", ...tag, stopReason: answered.stopReason }),
-            (error) => ({ type: "PromptFailed", ...tag, error })
-          )
-        })
+        inOrder(
+          effect.sessionId,
+          effect.steer,
+          () => {
+            if (!channels.has(effect.channel)) dispatch({ type: "PromptUnsent", key: effect.key, channel: effect.channel, sessionId: effect.sessionId, promptId: effect.promptId })
+            over(
+              effect.channel,
+              (through) => through.prompt(effect.sessionId, effect.promptId, effect.content, effect.steer, effect.messageId, effect.delivery, effect.planChoice),
+              (answered) => ({ type: "PromptAnswered", ...tag, stopReason: answered.stopReason }),
+              (error) => ({ type: "PromptFailed", ...tag, error })
+            )
+          },
+          (reason) => dispatch({ type: "PromptPreparationFailed", ...tag, messageId: effect.messageId, draft: effect.draft, reason })
+        )
         return
       }
       case "CancelRun": {
@@ -666,5 +680,6 @@ export function createChatRuntime(
       return message(error)
     },
     api: sessions,
+    flushBeforeSend: gate.register,
   }
 }

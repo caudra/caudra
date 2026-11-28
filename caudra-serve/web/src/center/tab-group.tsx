@@ -4,6 +4,7 @@ import {
   EllipsisIcon,
   FileIcon,
   GitCommitHorizontalIcon,
+  GitCompareArrowsIcon,
   GitGraphIcon,
   GitPullRequestIcon,
   GlobeIcon,
@@ -15,11 +16,13 @@ import {
   PinIcon,
   PlusIcon,
   SquareTerminalIcon,
+  VenetianMaskIcon,
   XIcon,
 } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import { Favicon } from "#web/browser/favicon"
+import { INCOGNITO } from "#web/browser/model"
 import { attachmentsWaiting } from "#web/browser/target"
 import { useCloseTabs } from "#web/center/close-tabs"
 import { useCenter } from "#web/center/context"
@@ -83,6 +86,7 @@ import { terminalLabel } from "@/terminal/api"
 import { PROGRESS_FAILED, PROGRESS_PAUSED, progressLabel, type Progress } from "@/terminal/signals"
 import { useHostedWorkbench } from "#web/workbench/editors"
 import { FileTabTools } from "#web/workbench/file-tab-tools"
+import { compareTitle, mergePreviewNote } from "@/workbench/compare"
 import { dirty, SHORT_HASH } from "@/workbench/model"
 import { useCommitDetail } from "#web/workbench/source-control/commit-detail"
 import { keyOf, useWorktree } from "#web/workbench/use-worktree"
@@ -97,6 +101,9 @@ const ALL_PROJECTS = "All projects"
 const NEW_BROWSER_TAB = "New tab"
 const GRAPH = "Graph"
 const BOARD = "Board"
+const COMPARE = "Compare"
+/** How a diff tab's label names the working tree as a side. */
+const WORKING = "working"
 const ZONE_CLASS: Record<DropZone, string> = {
   left: "inset-y-0 left-0 w-1/2",
   right: "inset-y-0 right-0 w-1/2",
@@ -164,6 +171,7 @@ function diffLabel({ target, revision = "", base = "" }: Extract<CenterTab, { ki
     case "staged": return "staged"
     case "commit": return revision.slice(0, SHORT_HASH)
     case "range": return `${base.slice(0, SHORT_HASH)}..${revision.slice(0, SHORT_HASH)}`
+    case "compare": return `${base.slice(0, SHORT_HASH) || WORKING}..${revision.slice(0, SHORT_HASH) || WORKING}`
     default: return "diff"
   }
 }
@@ -266,12 +274,22 @@ export function useTabFace(tab: CenterTab): TabFace {
           <GlobeIcon aria-hidden />
         ),
         label: page?.title || NEW_BROWSER_TAB,
-        extra: page?.owner === "agent" && <span className="rounded border px-1 text-[0.65rem] text-muted-foreground">Agent</span>,
-        data: { "data-testid": "browser-tab", "data-owner": page?.owner },
+        extra: (
+          <>
+            {page?.incognito && <VenetianMaskIcon role="img" aria-label={INCOGNITO} className="size-3.5 shrink-0 text-muted-foreground" />}
+            {page?.owner === "agent" && <span className="rounded border px-1 text-[0.65rem] text-muted-foreground">Agent</span>}
+          </>
+        ),
+        data: { "data-testid": "browser-tab", "data-owner": page?.owner, "data-incognito": page?.incognito },
         place: [projectRoot && baseName(projectRoot)],
       }
     case "browser-new":
-      return { icon: <GlobeIcon aria-hidden />, label: NEW_BROWSER_TAB, data: { "data-testid": "browser-tab" }, place: [projectRoot && baseName(projectRoot)] }
+      return {
+        icon: tab.incognito ? <VenetianMaskIcon role="img" aria-label={INCOGNITO} /> : <GlobeIcon aria-hidden />,
+        label: NEW_BROWSER_TAB,
+        data: { "data-testid": "browser-tab", "data-incognito": tab.incognito ?? false },
+        place: [projectRoot && baseName(projectRoot)]
+      }
     case "untitled":
       return {
         icon: <FileIcon aria-hidden />,
@@ -320,6 +338,20 @@ export function useTabFace(tab: CenterTab): TabFace {
         label: summary === null ? short : `${short} ${summary}`,
         title: summary === null ? `Commit ${tab.id}` : `${summary}\n${tab.id}`,
         data: { "data-testid": "commit-tab" },
+        place: [worktreeName],
+      }
+    }
+    case "compare": {
+      const title = compareTitle(tab)
+      return { icon: <GitCompareArrowsIcon aria-hidden />, label: title, title: `${COMPARE} ${title}`, data: { "data-testid": "compare-tab" }, place: [worktreeName] }
+    }
+    case "merge-preview": {
+      const name = baseName(tab.path)
+      return {
+        icon: <FileTypeIcon path={tab.path} className="size-3.5 shrink-0" />,
+        label: `${name} (merge preview)`,
+        title: `${tab.path}\n${mergePreviewNote(tab.headLabel, tab.baseLabel)}`,
+        data: { "data-testid": "merge-preview-tab", "data-path": tab.path },
         place: [worktreeName],
       }
     }

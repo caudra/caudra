@@ -5,6 +5,8 @@ import babel from "@rolldown/plugin-babel"
 import react, { reactCompilerPreset } from "@vitejs/plugin-react"
 import { build, defineConfig, type Plugin } from "vite"
 
+import { ENGINE_QUERY, engineFactory, engineId, sharedModule } from "./scripts/ironcalc-engine.ts"
+
 const DEBUG_SERVER = "http://127.0.0.1:22838"
 const server = process.env.CAUDRA_SERVE_URL ?? DEBUG_SERVER
 const XTERM_STYLE_ATTRIBUTE = 'setAttribute("style",`${t.getAttribute("style")||""}${e};`)'
@@ -17,6 +19,7 @@ const WORKSPACE_VERSION = /^\[workspace\.package\][^[]*?^version\s*=\s*"([^"]+)"
 /** The image addon's tile columns in `draw` and `extractTile`, counted on the
  * picture rescaled to the current cell size, and the same counted on the
  * picture as stored, as the tile ids are. */
+const IRONCALC_GLUE = /[\\/]@ironcalc[\\/]wasm[\\/]wasm\.js$/
 const IMAGE_TILE_COLUMNS: [string, string][] = [
   ["h=Math.ceil(c.width/o)", "h=Math.ceil(t.orig.width/t.origCellSize.width)"],
   ["o=Math.ceil(A.width/s)", "o=Math.ceil(t.orig.width/t.origCellSize.width)"],
@@ -87,6 +90,31 @@ function imageTiles(): Plugin {
   }
 }
 
+function ironcalcEngines(): Plugin {
+  return {
+    name: "ironcalc-engines",
+    enforce: "pre",
+    async resolveId(source, importer) {
+      const { file, factory } = engineId(source)
+      if (!factory) return
+      const glue = await this.resolve(file, importer, { skipSelf: true })
+      const path = glue && engineId(glue.id).file
+      return path && IRONCALC_GLUE.test(path) ? `${path}${ENGINE_QUERY}` : undefined
+    },
+    load(id) {
+      const { file, factory } = engineId(id)
+      if (factory && IRONCALC_GLUE.test(file)) return engineFactory(readFileSync(file, "utf8"))
+    },
+    transform(code, id) {
+      const { file, factory } = engineId(id)
+      if (factory || !IRONCALC_GLUE.test(file)) return
+      // A trap leaves a wasm instance unfit to call, so each workbook view gets an engine of its own
+      // from the factory, and IronCalc's workbook calls its free functions on one more.
+      return sharedModule(code, `./wasm.js${ENGINE_QUERY}`)
+    },
+  }
+}
+
 function workspaceVersion(): string {
   const version = WORKSPACE_VERSION.exec(readFileSync(WORKSPACE_MANIFEST, "utf8"))?.[1]
   if (version === undefined) throw new Error(`${WORKSPACE_MANIFEST} names no [workspace.package] version`)
@@ -95,7 +123,7 @@ function workspaceVersion(): string {
 
 export default defineConfig({
   define: { __CAUDRA_VERSION__: JSON.stringify(workspaceVersion()) },
-  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(),
+  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), ironcalcEngines(),
     standalone("CaudraDomFrame", "src/browser/dom-frame/replayer.ts", "dom-frame/replayer.js"),
     standalone("CaudraNotifications", "src/push/sw.ts", "sw.js"), {
     name: "root-service-worker",
@@ -106,7 +134,7 @@ export default defineConfig({
       })
     },
   }],
-  optimizeDeps: { exclude: ["sonner", "@xterm/xterm", "@xterm/addon-image"] },
+  optimizeDeps: { exclude: ["sonner", "@xterm/xterm", "@xterm/addon-image", "@ironcalc/wasm"] },
   // No .env file feeds the bundle; build.rs also clears VITE_* variables.
   envDir: false,
   resolve: { alias },

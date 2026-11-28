@@ -15,7 +15,7 @@ use caudra_providers::model::Model;
 use caudra_providers::{ModelPurpose, RequestOptions, model_registry};
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
-use caudra_storage::id::{CallId, ControllerId, MessageId, SessionRef};
+use caudra_storage::id::{ControllerId, MessageId, SessionRef};
 #[cfg(debug_assertions)]
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionLease, StoredMode};
@@ -2357,7 +2357,7 @@ impl InteractiveHandle {
         expected: TaskCard,
         prompt: String,
     ) -> TaskGuideReceipt {
-        let call_id = CallId::generate().to_string();
+        let call_id = host.call_ids.fresh();
         let (sender, outcome) = ContinuationOutcome::channel();
         let options = {
             let selected = lock_selected(&self.choices.selected);

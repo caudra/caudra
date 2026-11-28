@@ -1,9 +1,10 @@
-use std::fs::File;
+use std::fs::{self, File, Metadata};
+use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -15,7 +16,9 @@ use http::header::{
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
+use url::form_urlencoded;
 
+use super::preview::{VERSION_FIELD, VersionQuery, at_version};
 use super::{Access, ApiError, PLAY_PATH, SVG_FRAME_PATH, file_scope, run};
 use crate::auth::Principal;
 use crate::link::Selection;
@@ -25,9 +28,9 @@ use crate::routes::NO_SNIFF;
 
 pub(super) use caudra_diff::wire::content_hash as hash;
 
-const STALE: &str = "The file changed since it was read; reload it before saving";
+pub(super) const STALE: &str = "The file changed since it was read; reload it before saving";
 pub(super) const DIRECTORY_CONTENTS: &str = "A folder cannot be created with contents";
-const EMPTY_PATH: &str = "A file path is required";
+pub(super) const EMPTY_PATH: &str = "A file path is required";
 const RANGE_ERROR: &str = "Request one satisfiable bytes range";
 pub(crate) const BINARY_HEADER: HeaderName = HeaderName::from_static("x-caudra-binary");
 pub(crate) const HASH_HEADER: HeaderName = HeaderName::from_static("x-caudra-content-hash");
@@ -40,13 +43,13 @@ const SANDBOX: &str = "sandbox; default-src 'none'";
 pub(super) const WEAK_PREFIX: &str = "W/";
 const ANY_TAG: &str = "*";
 const TAG_SEPARATOR: char = ',';
+/// Names the notes the web workbench keeps beside a file: `photo.png.caudra.json`.
+const SIDECAR_SUFFIX: &str = ".caudra.json";
 
 #[derive(Default, Deserialize)]
 pub(super) struct FileQuery {
     #[serde(default)]
     pub path: String,
-    #[serde(default)]
-    pub include_ignored: bool,
 }
 
 #[derive(Serialize)]
@@ -56,6 +59,7 @@ pub(super) struct TreeEntry {
     pub symlink: bool,
     pub bytes: u64,
     pub modified_ms: Option<u64>,
+    pub ignored: bool,
 }
 
 #[derive(Serialize)]
@@ -74,8 +78,22 @@ pub(super) struct WriteRequest {
     path: String,
     contents: String,
     expected_hash: String,
-    #[serde(default)]
-    include_ignored: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PlayRequest {
+    #[serde(flatten)]
+    file: FileQuery,
+    /// The version of the file the ticket plays alone. Without one it plays
+    /// the file as it is at each request.
+    v: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BytesQuery {
+    path: String,
+    /// The hash of the file the bytes replace. Without one they make a new file.
+    expected_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,7 +132,7 @@ pub(super) async fn tree(
     Query(query): Query<FileQuery>,
 ) -> Result<Json<TreeReply>, ApiError> {
     run(state, id, Access::Read, move |root, _| {
-        let (entries, truncated) = root.tree(&query.path, query.include_ignored)?;
+        let (entries, truncated) = root.tree(&query.path)?;
         Ok(Json(TreeReply {
             entries: entries
                 .into_iter()
@@ -124,6 +142,7 @@ pub(super) async fn tree(
                     symlink: entry.symlink,
                     bytes: entry.bytes,
                     modified_ms: entry.modified_ms,
+                    ignored: entry.ignored,
                 })
                 .collect(),
             truncated,
@@ -189,7 +208,7 @@ pub(super) async fn read(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     run(state, id, Access::Read, move |root, _| {
-        require_file(root, &query.path, query.include_ignored)?;
+        require_file(root, &query.path)?;
         let bytes = root.read(&query.path)?;
         let digest = hash(&bytes);
         let binary = binary(&bytes);
@@ -279,11 +298,11 @@ fn byte_range(value: &str, size: usize) -> Option<Range<usize>> {
     (start < end && start < size).then_some(start..end)
 }
 
-fn require_file(root: &Root, path: &str, include_ignored: bool) -> Result<(), ApiError> {
+pub(super) fn require_file(root: &Root, path: &str) -> Result<(), ApiError> {
     if path.is_empty() {
         return Err(ApiError::bad(EMPTY_PATH));
     }
-    root.resolve(path, include_ignored)?;
+    root.resolve(path)?;
     Ok(())
 }
 
@@ -292,17 +311,19 @@ pub(super) async fn play_ticket(
     Path(id): Path<String>,
     Extension(holder): Extension<Principal>,
     Query(selection): Query<Selection>,
-    Json(request): Json<FileQuery>,
+    Json(request): Json<PlayRequest>,
 ) -> Result<Json<PlayTicketReply>, ApiError> {
-    let scope = file_scope(
+    let scope = play_scope(
         &state.frame_prefix,
-        PLAY_PATH,
         &id,
-        &request.path,
-        request.include_ignored,
+        &request.file.path,
+        request.v.as_deref(),
     );
     run(Arc::clone(&state), id, Access::Read, move |root, _| {
-        playable(root, &request).map(drop)
+        let (_, metadata, _) = playable(root, &request.file)?;
+        request
+            .v
+            .map_or(Ok(()), |expected| at_version(&metadata, &expected))
     })
     .await?;
     Ok(Json(media::play_ticket_reply(
@@ -314,47 +335,77 @@ pub(super) async fn play_ticket(
 }
 
 /// A project file's audio or video for a media element that sends a playback
-/// ticket, in the range it asks for, until the ticket's device signs out.
+/// ticket, in the range it asks for, until the ticket's device signs out, and
+/// only while the file is at the version the ticket names, when it names one.
 /// The file is open before the reply streams, so the reply holds no claim on
 /// the worktree.
 pub(super) async fn play(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<FileQuery>,
+    Query(version): Query<VersionQuery>,
     Query(ticket): Query<TicketQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let scope = file_scope(
-        &state.frame_prefix,
-        PLAY_PATH,
-        &id,
-        &query.path,
-        query.include_ignored,
-    );
+    let scope = play_scope(&state.frame_prefix, &id, &query.path, version.v.as_deref());
     let closed = state
         .auth
         .admit_playback_ticket(ticket.ticket(), &scope, Instant::now())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let (file, size, kind) = run(state, id, Access::Read, move |root, _| {
-        playable(root, &query)
+    let (file, metadata, kind) = run(state, id, Access::Read, move |root, _| {
+        let played = playable(root, &query)?;
+        if let Some(expected) = &version.v {
+            at_version(&played.1, expected)?;
+        }
+        Ok(played)
     })
     .await?;
-    let response = media::ranged(file, size, None, &headers, closed.cancelled_owned()).await?;
+    let response = media::ranged(
+        file,
+        metadata.len(),
+        None,
+        &headers,
+        closed.cancelled_owned(),
+    )
+    .await?;
     Ok(media::playback(response, kind))
 }
 
-fn playable(root: &Root, query: &FileQuery) -> Result<(File, u64, Kind), ApiError> {
-    require_file(root, &query.path, query.include_ignored)?;
-    let mut file = root.open(&query.path)?;
-    let size = file.metadata().map_err(confined::Error::from)?.len();
-    let kind = media::sniff(&mut file).map_err(confined::Error::from)?;
-    if !media::playable(kind) {
-        return Err(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            media::NOT_PLAYABLE,
-        ));
+/// Where a play ticket for the file at `path` opens it: at `version` alone,
+/// when it names one.
+pub(crate) fn play_scope(prefix: &str, id: &str, path: &str, version: Option<&str>) -> String {
+    let scope = file_scope(prefix, PLAY_PATH, id, path);
+    match version {
+        Some(version) => format!(
+            "{scope}&{}",
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair(VERSION_FIELD, version)
+                .finish()
+        ),
+        None => scope,
     }
-    Ok((file, size, kind))
+}
+
+fn playable(root: &Root, query: &FileQuery) -> Result<(File, Metadata, Kind), ApiError> {
+    sniffed(root, query, media::playable, media::NOT_PLAYABLE)
+}
+
+/// The file `query` names, open at its start, with its metadata and the kind
+/// it sniffs as, refused with 415 and `refusal` unless `admits` that kind.
+pub(super) fn sniffed(
+    root: &Root,
+    query: &FileQuery,
+    admits: impl Fn(Kind) -> bool,
+    refusal: &'static str,
+) -> Result<(File, Metadata, Kind), ApiError> {
+    require_file(root, &query.path)?;
+    let mut file = root.open(&query.path)?;
+    let metadata = file.metadata().map_err(confined::Error::from)?;
+    let kind = media::sniff(&mut file).map_err(confined::Error::from)?;
+    if !admits(kind) {
+        return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, refusal));
+    }
+    Ok((file, metadata, kind))
 }
 
 pub(super) async fn svg_frame_ticket(
@@ -364,13 +415,7 @@ pub(super) async fn svg_frame_ticket(
     Query(selection): Query<Selection>,
     Json(request): Json<FileQuery>,
 ) -> Result<Json<FrameTicketReply>, ApiError> {
-    let scope = file_scope(
-        &state.frame_prefix,
-        SVG_FRAME_PATH,
-        &id,
-        &request.path,
-        request.include_ignored,
-    );
+    let scope = file_scope(&state.frame_prefix, SVG_FRAME_PATH, &id, &request.path);
     run(Arc::clone(&state), id, Access::Read, move |root, _| {
         svg(root, &request).map(drop)
     })
@@ -389,13 +434,7 @@ pub(super) async fn svg_frame(
     Query(query): Query<FileQuery>,
     Query(ticket): Query<TicketQuery>,
 ) -> Result<Response, ApiError> {
-    let scope = file_scope(
-        &state.frame_prefix,
-        SVG_FRAME_PATH,
-        &id,
-        &query.path,
-        query.include_ignored,
-    );
+    let scope = file_scope(&state.frame_prefix, SVG_FRAME_PATH, &id, &query.path);
     state
         .auth
         .redeem_workbench_ticket(ticket.ticket(), &scope, Instant::now())
@@ -406,7 +445,7 @@ pub(super) async fn svg_frame(
 }
 
 fn svg(root: &Root, query: &FileQuery) -> Result<Vec<u8>, ApiError> {
-    require_file(root, &query.path, query.include_ignored)?;
+    require_file(root, &query.path)?;
     let bytes = root.read(&query.path)?;
     if media::content_type(&bytes) != media::SVG_KIND {
         return Err(ApiError::new(
@@ -423,7 +462,7 @@ pub(super) async fn write(
     Json(request): Json<WriteRequest>,
 ) -> Result<Json<HashReply>, ApiError> {
     run(state, id, Access::Write, move |root, _| {
-        require_file(root, &request.path, request.include_ignored)?;
+        require_file(root, &request.path)?;
         if request.contents.len() as u64 > MAX_FILE_BYTES {
             return Err(caudra_files::fs::confined::Error::TooLarge.into());
         }
@@ -442,6 +481,42 @@ pub(super) async fn write(
         Ok(Json(HashReply {
             hash: hash(request.contents.as_bytes()),
         }))
+    })
+    .await
+}
+
+/// Writes the request body to `path` as it is, the way [`write`] writes text: over the file whose
+/// hash is `expected_hash`, else, without one, as a new file that never replaces an entry there,
+/// with any missing folders made. Either way the file appears whole or not at all.
+pub(super) async fn write_bytes(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<BytesQuery>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<HashReply>), ApiError> {
+    if body.len() as u64 > MAX_FILE_BYTES {
+        return Err(confined::Error::TooLarge.into());
+    }
+    run(state, id, Access::Write, move |root, _| {
+        if query.path.is_empty() {
+            return Err(ApiError::bad(EMPTY_PATH));
+        }
+        let status = match &query.expected_hash {
+            Some(expected) => {
+                require_file(root, &query.path)?;
+                let original = root.read(&query.path)?;
+                if hash(&original) != *expected {
+                    return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
+                }
+                root.replace_bytes(&query.path, &body, &original)?;
+                StatusCode::OK
+            }
+            None => {
+                root.upload(&query.path, body.as_ref(), false)?;
+                StatusCode::CREATED
+            }
+        };
+        Ok((status, Json(HashReply { hash: hash(&body) })))
     })
     .await
 }
@@ -477,10 +552,43 @@ pub(super) async fn rename(
     Json(request): Json<RenameRequest>,
 ) -> Result<StatusCode, ApiError> {
     run(state, id, Access::Write, move |root, _| {
+        let noted = has_sidecar(root, &request.from);
         root.rename(&request.from, &request.to)?;
+        if noted {
+            follow_sidecar(
+                root.rename(&sidecar(&request.from), &sidecar(&request.to)),
+                &request.from,
+            );
+        }
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// The file beside `path` where the web workbench keeps its notes on it.
+fn sidecar(path: &str) -> String {
+    format!("{path}{SIDECAR_SUFFIX}")
+}
+
+/// Whether `path` and the notes beside it are both regular files, neither a folder nor a link,
+/// which is when the notes follow the file as it moves or goes.
+fn has_sidecar(root: &Root, path: &str) -> bool {
+    regular_file(root, path) && regular_file(root, &sidecar(path))
+}
+
+fn regular_file(root: &Root, path: &str) -> bool {
+    root.entry_path(path)
+        .is_ok_and(|entry| fs::symlink_metadata(entry).is_ok_and(|metadata| metadata.is_file()))
+}
+
+/// Logs a sidecar that could not follow its file. The file itself already
+/// moved or went, so the request still succeeds.
+fn follow_sidecar(result: Result<(), confined::Error>, path: &str) {
+    match result {
+        Ok(()) => {}
+        Err(confined::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(path, %error, "the notes beside a file did not follow it"),
+    }
 }
 
 pub(super) async fn delete(
@@ -492,8 +600,12 @@ pub(super) async fn delete(
         if request.path.is_empty() {
             return Err(ApiError::bad(EMPTY_PATH));
         }
-        root.entry_path(&request.path, request.include_ignored)?;
+        root.entry_path(&request.path)?;
+        let noted = has_sidecar(root, &request.path);
         root.delete(&request.path)?;
+        if noted {
+            follow_sidecar(root.delete(&sidecar(&request.path)), &request.path);
+        }
         Ok(StatusCode::NO_CONTENT)
     })
     .await

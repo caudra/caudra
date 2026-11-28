@@ -2,10 +2,10 @@ import { describe, expect, spyOn, test } from "bun:test"
 import { z } from "zod"
 import { sourceUrl } from "@/media/source"
 import { workbenchBinarySource } from "./binary-source"
-import { workbenchClient, WorkbenchError } from "@/workbench/client"
+import { MERGE_CONFLICTS, workbenchClient, WorkbenchError } from "@/workbench/client"
 import {
-  caudraMountsSchema, commandSchema, commitDetailSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  originsSchema, quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
+  caudraMountsSchema, commandSchema, commitDetailSchema, compareSchema, conflictSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  mergeabilitySchema, originsSchema, quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
   undoCommitSchema, type GraphQuery,
 } from "@/workbench/schema"
 
@@ -13,17 +13,21 @@ const HASH = "d".repeat(64)
 const TOKEN = "test-device-token"
 const ETAG = "\"1-etag\""
 const REFUSAL = "The file changed since it was read; reload it before saving"
+const VERSION = "0123456789abcdef0123456789abcdef"
+const PDF_TYPE = "application/pdf"
+const STREAMED = "big report.pdf"
+const STREAMED_BYTES = 9 * 1024 * 1024
 
 const fixtureSchema = z.strictObject({
   tree: treeSchema, caudra: caudraMountsSchema, hash: hashSchema, quick: quickOpenSchema, status: statusSchema,
   graph: graphSchema, origins: originsSchema, refs: refsSchema, commit: commitDetailSchema, range: rangeSchema, stashes: stashesSchema,
-  diff: diffSchema, binaryDiff: diffSchema, command: commandSchema, undo: undoCommitSchema, error: errorSchema, events: z.array(eventSchema),
+  diff: diffSchema, binaryDiff: diffSchema, command: commandSchema, undo: undoCommitSchema, error: errorSchema, mergeConflicts: errorSchema, events: z.array(eventSchema),
 })
 
 describe("workbench wire contracts", () => {
   test("repository remote is nullable and absent on older nodes", () => {
     const status = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
-    expect(statusSchema.parse(status)).toEqual(status)
+    expect(statusSchema.parse(status)).toEqual({ ...status, operation: null })
     expect(statusSchema.parse({ ...status, remote: null }).remote).toBeNull()
     const remote = { host: "forge.example.test", path: "team/project" }
     expect(statusSchema.parse({ ...status, remote }).remote).toEqual(remote)
@@ -39,10 +43,51 @@ describe("workbench wire contracts", () => {
     expect(golden).toEqual(fixtureSchema.parse(golden))
   })
 
+  test("accepts the compare replies written by Rust endpoint tests", async () => {
+    const golden: unknown = await Bun.file(new URL("./fixtures/compare.json", import.meta.url)).json()
+    const schema = z.strictObject({ branches: compareSchema, working: compareSchema })
+    expect(golden).toEqual(schema.parse(golden))
+  })
+
+  test("accepts the mergeability and merge preview replies written by Rust endpoint tests", async () => {
+    const golden: unknown = await Bun.file(new URL("./fixtures/merge.json", import.meta.url)).json()
+    const schema = z.strictObject({ mergeability: z.record(z.string(), mergeabilitySchema), preview: conflictSchema })
+    expect(golden).toEqual(schema.parse(golden))
+  })
+
+  test("asks for a compare by its sides, and a merge preview by its commits", async () => {
+    const golden = await Bun.file(new URL("./fixtures/compare.json", import.meta.url)).json()
+    const merge = await Bun.file(new URL("./fixtures/merge.json", import.meta.url)).json()
+    const paths: string[] = []
+    const replies = [golden.working, golden.branches, merge.mergeability.clean, merge.preview]
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async path => { paths.push(path); return Response.json(replies[paths.length - 1]) } })
+
+    await client.compare({ head: "HEAD", head_path: "src", direct: false })
+    await client.compare({ base: "main", head: "feature", direct: true })
+    expect(await client.mergeability("a1", "b2")).toEqual({ state: "clean" })
+    await client.compareConflict({ base: "a1", head: "b2", path: "new.ts", from: "old.ts", base_label: "main", head_label: "feature" })
+    expect(paths.map(path => path.split("/id/")[1])).toEqual([
+      "git/compare?head=HEAD&head_path=src",
+      "git/compare?base=main&head=feature&direct=true",
+      "git/mergeability?base=a1&head=b2",
+      "git/compare/conflict?base=a1&head=b2&path=new.ts&from=old.ts&base_label=main&head_label=feature",
+    ])
+  })
+
   test("accepts replacement responses written by Rust endpoint tests", async () => {
     const golden: unknown = await Bun.file(new URL("./fixtures/replace.json", import.meta.url)).json()
     const schema = z.strictObject({ preview: replacePreviewSchema, apply: replaceApplySchema })
     expect(golden).toEqual(schema.parse(golden))
+  })
+
+  test("accepts the probe and hash replies written by Rust endpoint tests", async () => {
+    const golden = await Bun.file(new URL("./fixtures/preview.json", import.meta.url)).json()
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (_, init) =>
+      init?.method === "HEAD" ? new Response(null, { headers: golden.probe }) : Response.json(golden.hash) })
+    const stream = await client.probe(STREAMED)
+
+    expect(stream).toEqual({ contentType: golden.probe["content-type"], bytes: golden.hash.bytes, version: golden.hash.version })
+    expect(await client.hash(STREAMED, stream.version)).toEqual(golden.hash)
   })
 
   test("rejects changes that require a client update", () => {
@@ -66,10 +111,10 @@ describe("workbench client", () => {
         return Response.json({ entries: [], truncated: false })
       },
     })
-    await client.tree("src/a & b", true)
+    await client.tree("src/a & b")
     token = "replacement"
     await client.tree()
-    expect(requests[0]?.path).toBe("/api/n/self/worktrees/worktree%20id/tree?path=src%2Fa+%26+b&include_ignored=true")
+    expect(requests[0]?.path).toBe("/api/n/self/worktrees/worktree%20id/tree?path=src%2Fa+%26+b")
     expect(requests[0]?.headers.get("authorization")).toBe(`Bearer ${TOKEN}`)
     expect(requests[1]?.headers.get("authorization")).toBe("Bearer replacement")
   })
@@ -90,7 +135,7 @@ describe("workbench client", () => {
       expect(error).toBeInstanceOf(WorkbenchError)
       expect(error).toMatchObject({ status: 412, message: REFUSAL })
     }
-    expect(sent).toEqual({ path: "a.txt", contents: "edited", expected_hash: HASH, include_ignored: false })
+    expect(sent).toEqual({ path: "a.txt", contents: "edited", expected_hash: HASH })
   })
 
   test.each([200, 206, 304])("reads file responses with status %s", async status => {
@@ -139,6 +184,23 @@ describe("workbench client", () => {
     expect(await source.read!("old", 4, 2, new AbortController().signal)).toEqual(new Uint8Array([1, 2]))
     expect(requests).toEqual([{ path: "/api/n/self/worktrees/id/git/blob?path=b.png&from=a.png&target=commit&revision=HEAD&side=old", range: "bytes=4-5" }])
     expect(sourceUrl(source.media!("old"))).toBe("/api/n/self/worktrees/id/git/blob?path=b.png&target=commit&side=old&from=a.png&revision=HEAD")
+  })
+
+  test("merges and aborts by posting their requests, and a merge that stopped on conflicts says so", async () => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const sent: { path: string; body: unknown }[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (path, init) => {
+      sent.push({ path, body: JSON.parse(String(init?.body)) })
+      return path.endsWith("git/merge") ? Response.json(golden.mergeConflicts, { status: 409 }) : Response.json(golden.command)
+    } })
+    const request = { revision: "b2", name: "feature", expected_branch: "main", expected_head: "a1", strategy: "no_fast_forward" } as const
+
+    const refused = await client.merge(request).catch((error: unknown) => error)
+    await client.abort("merge")
+
+    expect(refused).toBeInstanceOf(WorkbenchError)
+    expect(refused).toMatchObject({ status: 409, message: golden.mergeConflicts.error, reason: MERGE_CONFLICTS })
+    expect(sent).toEqual([{ path: "/api/n/self/worktrees/id/git/merge", body: request }, { path: "/api/n/self/worktrees/id/git/abort", body: { expected: "merge" } }])
   })
 
   test("does not treat an HTTP refusal as a successful empty mutation", async () => {
@@ -196,7 +258,7 @@ describe("workbench client", () => {
     await firstRead
     writing.resolve(new Response(null, { status: 204 }))
     await Promise.all([stage, lastRead])
-    expect(calls.map(path => path.split("/id/")[1])).toEqual(["tree?path=&include_ignored=false", "git/stage", "tree?path=src&include_ignored=false"])
+    expect(calls.map(path => path.split("/id/")[1])).toEqual(["tree?path=", "git/stage", "tree?path=src"])
   })
 
   test.each<[GraphQuery, string]>([
@@ -275,5 +337,29 @@ describe("workbench client", () => {
       { path: "/api/n/self/worktrees/id/replace/apply", body: { ...request, files } },
     ])
     expect(applied.files.map(file => file.status)).toEqual(["replaced", "stale", "skipped", "skipped", "skipped"])
+  })
+
+  test("a file a viewer streams is probed for its version, then read and hashed at that version alone", async () => {
+    const requests: { path: string; method?: string }[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (path, init) => {
+      requests.push({ path, method: init?.method })
+      if (init?.method === "HEAD") return new Response(null, { headers: { "content-type": PDF_TYPE, "content-length": String(STREAMED_BYTES), etag: `"${VERSION}"` } })
+      return Response.json({ version: VERSION, bytes: STREAMED_BYTES, sha256: HASH })
+    } })
+
+    expect(await client.probe(STREAMED)).toEqual({ contentType: PDF_TYPE, bytes: STREAMED_BYTES, version: VERSION })
+    expect(client.previewUrl(STREAMED, VERSION)).toBe(`/api/n/self/worktrees/id/preview?path=big+report.pdf&v=${VERSION}`)
+    expect(await client.hash(STREAMED, VERSION)).toEqual({ version: VERSION, bytes: STREAMED_BYTES, sha256: HASH })
+    expect(requests).toEqual([
+      { path: "/api/n/self/worktrees/id/preview?path=big+report.pdf", method: "HEAD" },
+      { path: `/api/n/self/worktrees/id/hash?path=big+report.pdf&v=${VERSION}`, method: undefined },
+    ])
+  })
+
+  test.each([null, "W/\"weak\"", `"${VERSION.toUpperCase()}"`])("a probe whose entity tag %p names no version is refused", async etag => {
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async () => new Response(null, {
+      headers: { "content-type": PDF_TYPE, "content-length": String(STREAMED_BYTES), ...(etag !== null && { etag }) },
+    }) })
+    await expect(client.probe(STREAMED)).rejects.toThrow()
   })
 })

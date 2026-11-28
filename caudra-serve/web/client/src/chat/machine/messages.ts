@@ -139,6 +139,8 @@ export type Result =
   | (Over & { type: "PromptFailed"; sessionId: string; promptId: string; steer: boolean; queued: boolean; error: Failure })
   /** The channel closed before the prompt was written to it, so the server never saw it; its failure follows. */
   | (Over & { type: "PromptUnsent"; sessionId: string; promptId: string })
+  /** A save the prompt waited for failed, so the prompt never went out. */
+  | (Over & { type: "PromptPreparationFailed"; sessionId: string; promptId: string; messageId: string; steer: boolean; queued: boolean; draft: Draft; reason: string })
   | (Over & { type: "CancelAnswered"; sessionId: string; outcome: CancelOutcome | null })
   | (Over & { type: "CancelFailed"; sessionId: string; error: Failure })
   | { type: "NewSessionAnswered"; request: string; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }

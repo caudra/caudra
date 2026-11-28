@@ -1,20 +1,23 @@
 mod support;
 
-use std::sync::Arc;
+use std::future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode};
 use test_case::test_case;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 use workcell_mcp_web::{
-    NativePdfExtractor, OperatorConfiguredPolicy, PdfExtraction, PdfExtractionError, PdfExtractor,
-    PreparedWebOperation, PrivateAllowlist, PrivateHost, PrivateNetwork,
-    STALE_WEBSEARCH_CONFIGURATION_ERROR, SharedAllowlist, SharedWebToolUserAgent, UrlPolicy,
-    WebExecution, WebHttpError, WebHttpRequestKind, WebOperationError, WebOperationExecution,
-    WebToolGroup, WebToolUserAgent, WebfetchError, WebfetchFormat, WebfetchInput, WebfetchOutput,
-    WebfetchPdfMode, WebsearchBackend, WebsearchConfigurationSource,
-    WebsearchExecutionConfiguration, WebsearchInput,
+    NativePdfExtractor, OperatorConfiguredPolicy, PageRenderer, PdfExtraction, PdfExtractionError,
+    PdfExtractor, PreparedWebOperation, PrivateAllowlist, PrivateHost, PrivateNetwork, RenderError,
+    RenderRequest, RenderedPage, STALE_WEBSEARCH_CONFIGURATION_ERROR, SharedAllowlist,
+    SharedWebToolUserAgent, UrlPolicy, WebExecution, WebHttpError, WebHttpRequestKind,
+    WebOperationError, WebOperationExecution, WebToolGroup, WebToolUserAgent, WebfetchError,
+    WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfMode, WebsearchBackend,
+    WebsearchConfigurationSource, WebsearchExecutionConfiguration, WebsearchInput,
 };
 
 use support::*;
@@ -937,4 +940,206 @@ async fn a_site_rule_keeps_its_own_agent() {
     let agents = sent_agents(&http);
     assert_eq!(agents.len(), 1);
     assert!(agents[0].starts_with(REDDIT_USER_AGENT_PREFIX));
+}
+
+const SHELL_URL: &str = "https://example.test/app";
+
+const RENDERED_URL: &str = "https://example.test/app#/story";
+
+/// What a script-rendered page serves before its scripts run.
+const SHELL_PAGE: &str = "<html><head><title>App</title></head><body><nav><a href=\"/\">Home</a> <a href=\"/docs\">Docs</a> <a href=\"/blog\">Blog</a> <a href=\"/about\">About</a> <a href=\"/jobs\">Jobs</a> <a href=\"/press\">Press</a> <a href=\"/help\">Help</a></nav><div id=\"root\"></div></body></html>";
+
+/// The same page once its scripts wrote the story.
+const RENDERED_PAGE: &str = "<html><head><title>App</title></head><body><main><article><h1>Rendered story</h1><p>The script wrote this story once the page loaded, long after the server sent an empty root element to every reader.</p><p>Readers who fetch the raw page see nothing, while the browser sees every paragraph the script added to the article.</p><p>That is why webfetch asks a browser for the page when the fetched HTML holds so little.</p></article></main></body></html>";
+
+const STORY: &str = "Rendered story";
+
+const SHELL_TEXT: &str = "Home";
+
+const RENDER_FAILED: &str = "no browser runs";
+
+const MAX_RENDER: Duration = Duration::from_secs(20);
+
+const SOURCE_CUT: &str = "the first 5 MiB of the response";
+
+/// A browser that answers each render with `page`, or keeps a cancelled one waiting.
+struct FakeRenderer {
+    page: Result<RenderedPage, RenderError>,
+    cancels: bool,
+    requests: Mutex<Vec<RenderRequest>>,
+}
+
+impl FakeRenderer {
+    fn answering(html: String) -> Arc<Self> {
+        Arc::new(Self {
+            page: Ok(RenderedPage {
+                url: Url::parse(RENDERED_URL).unwrap(),
+                html,
+                truncated: false,
+            }),
+            cancels: false,
+            requests: Mutex::default(),
+        })
+    }
+
+    fn failing(cancels: bool) -> Arc<Self> {
+        Arc::new(Self {
+            page: Err(RenderError(RENDER_FAILED.to_owned())),
+            cancels,
+            requests: Mutex::default(),
+        })
+    }
+
+    fn requests(&self) -> Vec<RenderRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PageRenderer for FakeRenderer {
+    async fn render(&self, request: RenderRequest) -> Result<RenderedPage, RenderError> {
+        self.requests.lock().unwrap().push(request.clone());
+        if self.cancels {
+            request.cancellation.cancel();
+            future::pending::<()>().await;
+        }
+        self.page.clone()
+    }
+}
+
+async fn fetch_rendered(
+    fetched: &str,
+    format: WebfetchFormat,
+    renderer: &Arc<FakeRenderer>,
+) -> Result<WebExecution<WebfetchOutput>, WebfetchError> {
+    let http = Arc::new(FakeHttp::with_responses(vec![Ok(response(
+        SHELL_URL,
+        StatusCode::OK,
+        Some("text/html"),
+        fetched.to_owned(),
+    ))]));
+    let group = allowlisted_group(http, tailnet_allowlist(vec![PrivateNetwork::Loopback]));
+    let prepared = group
+        .prepare_webfetch(WebfetchInput {
+            url: SHELL_URL.into(),
+            format,
+            pdf_mode: WebfetchPdfMode::Extract,
+            timeout: None,
+        })
+        .expect("prepared fetch")
+        .with_page_renderer(Arc::clone(renderer) as Arc<dyn PageRenderer>);
+    group
+        .execute_webfetch(prepared, CancellationToken::new())
+        .await
+}
+
+#[test_case(WebfetchFormat::Markdown ; "markdown")]
+#[test_case(WebfetchFormat::Text ; "text")]
+#[tokio::test]
+async fn a_low_signal_page_is_read_as_the_browser_rendered_it(format: WebfetchFormat) {
+    let renderer = FakeRenderer::answering(RENDERED_PAGE.to_owned());
+
+    let execution = fetch_rendered(SHELL_PAGE, format, &renderer)
+        .await
+        .expect("rendered fetch");
+
+    assert!(
+        execution.model_text.contains(STORY),
+        "{}",
+        execution.model_text
+    );
+    let output = &execution.output;
+    assert_eq!(
+        (
+            output.rendered,
+            output.extraction_low_signal,
+            output.final_url.as_deref()
+        ),
+        (Some(true), Some(false), Some(RENDERED_URL))
+    );
+    let requests = renderer.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.as_str(), SHELL_URL);
+    assert!(requests[0].timeout <= MAX_RENDER);
+    assert_eq!(
+        *requests[0].allowlist,
+        *tailnet_allowlist(vec![PrivateNetwork::Loopback]).current()
+    );
+}
+
+#[test_case(RENDERED_PAGE, WebfetchFormat::Markdown ; "readable_page")]
+#[test_case(SHELL_PAGE, WebfetchFormat::Html ; "raw_html")]
+#[tokio::test]
+async fn only_low_signal_markdown_or_text_is_rendered(fetched: &str, format: WebfetchFormat) {
+    let renderer = FakeRenderer::answering(RENDERED_PAGE.to_owned());
+
+    let execution = fetch_rendered(fetched, format, &renderer)
+        .await
+        .expect("fetch");
+
+    assert!(renderer.requests().is_empty());
+    assert_eq!(execution.output.rendered, None);
+}
+
+#[tokio::test]
+async fn a_failed_render_keeps_what_the_fetch_found() {
+    let renderer = FakeRenderer::failing(false);
+
+    let execution = fetch_rendered(SHELL_PAGE, WebfetchFormat::Text, &renderer)
+        .await
+        .expect("fetched page despite the render");
+
+    assert_eq!(renderer.requests().len(), 1);
+    assert!(execution.model_text.contains(SHELL_TEXT));
+    assert_eq!(
+        (
+            execution.output.rendered,
+            execution.output.extraction_low_signal
+        ),
+        (None, Some(true))
+    );
+}
+
+#[tokio::test]
+async fn a_rendered_page_that_says_even_less_is_dropped() {
+    let renderer = FakeRenderer::answering("<html><body><p>Hi</p></body></html>".to_owned());
+
+    let execution = fetch_rendered(SHELL_PAGE, WebfetchFormat::Text, &renderer)
+        .await
+        .expect("fetch");
+
+    assert!(execution.model_text.contains(SHELL_TEXT));
+    assert_eq!(execution.output.rendered, None);
+}
+
+#[tokio::test]
+async fn a_rendered_page_is_bounded_like_a_fetched_one() {
+    let oversized = format!("{RENDERED_PAGE}<!--{}-->", "x".repeat(6 * 1024 * 1024));
+    let renderer = FakeRenderer::answering(oversized);
+
+    let execution = fetch_rendered(SHELL_PAGE, WebfetchFormat::Text, &renderer)
+        .await
+        .expect("rendered fetch");
+
+    assert!(execution.model_text.contains(STORY));
+    assert!(
+        execution.model_text.contains(SOURCE_CUT),
+        "{}",
+        execution.model_text
+    );
+    assert_eq!(
+        (execution.output.rendered, execution.output.truncated),
+        (Some(true), true)
+    );
+}
+
+#[tokio::test]
+async fn cancelling_during_the_render_cancels_the_fetch() {
+    let renderer = FakeRenderer::failing(true);
+
+    let error = fetch_rendered(SHELL_PAGE, WebfetchFormat::Text, &renderer)
+        .await
+        .expect_err("cancelled fetch");
+
+    assert_eq!(error.code(), CANCELLED_CODE);
 }

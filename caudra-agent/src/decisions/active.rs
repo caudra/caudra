@@ -272,6 +272,7 @@ mod tests {
                 model: None,
                 api_key_env: None,
                 allow_http: Some(true),
+                images: None,
             },
             DecisionPreset::def,
         );

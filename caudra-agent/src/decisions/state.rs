@@ -1,5 +1,7 @@
 use std::sync::LazyLock;
 
+use caudra_decision::wire::{MAX_STATE_CHARS, state_chars};
+use caudra_decision::{QuestionType, Questions};
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -8,12 +10,47 @@ use url::Url;
 use crate::permissions::review::{redact_text, secret_key};
 
 pub(super) const MAX_STATE_BYTES: usize = 1_500;
-const MAX_INPUT_STRING_BYTES: usize = 8_192;
-const MAX_STATE_NODES: usize = 128;
 const MAX_STATE_DEPTH: usize = 8;
+const MAX_UTF8_BYTES: usize = 4;
+/// What every feature but the browser may send.
+pub(super) const DEFAULT_BUDGET: StateBudget = StateBudget {
+    size: StateSize::CompactBytes(MAX_STATE_BYTES),
+    nodes: 128,
+    string_bytes: 8_192,
+};
+/// A page's element table and text, as much as the wire takes.
+pub(super) const BROWSER_BUDGET: StateBudget = StateBudget {
+    size: StateSize::Wire,
+    nodes: 8_192,
+    string_bytes: MAX_STATE_CHARS * MAX_UTF8_BYTES,
+};
 const REDACTED: &str = "[redacted]";
 static URI_PATTERN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'`<>]+"#).ok());
+
+/// How much redacted state one request may carry: its size, its values and
+/// keys, and the bytes of each string and key before redaction.
+pub(super) struct StateBudget {
+    size: StateSize,
+    nodes: usize,
+    string_bytes: usize,
+}
+
+enum StateSize {
+    /// The bytes of its compact JSON.
+    CompactBytes(usize),
+    /// What every protocol takes: [`state_chars`] within [`MAX_STATE_CHARS`].
+    Wire,
+}
+
+impl StateSize {
+    fn fits(&self, state: &Value) -> bool {
+        match self {
+            Self::CompactBytes(bytes) => state.to_string().len() <= *bytes,
+            Self::Wire => state_chars(state).is_ok_and(|chars| chars <= MAX_STATE_CHARS),
+        }
+    }
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DecisionStateError {
@@ -26,17 +63,25 @@ pub struct DecisionState(Value);
 
 impl DecisionState {
     pub fn new(value: &Value) -> Result<Self, DecisionStateError> {
-        Self::bounded(value, true)
+        Self::within(value, &DEFAULT_BUDGET)
+    }
+
+    pub(super) fn within(value: &Value, budget: &StateBudget) -> Result<Self, DecisionStateError> {
+        Self::bounded(value, budget, true)
     }
 
     pub(super) fn label(value: &Value) -> Result<Self, DecisionStateError> {
-        Self::bounded(value, false)
+        Self::bounded(value, &DEFAULT_BUDGET, false)
     }
 
-    fn bounded(value: &Value, redact_fields: bool) -> Result<Self, DecisionStateError> {
-        let mut nodes = MAX_STATE_NODES;
-        let redacted = redact_value(value, 0, &mut nodes, redact_fields)?;
-        if redacted.to_string().len() > MAX_STATE_BYTES {
+    fn bounded(
+        value: &Value,
+        budget: &StateBudget,
+        redact_fields: bool,
+    ) -> Result<Self, DecisionStateError> {
+        let mut nodes = budget.nodes;
+        let redacted = redact_value(value, 0, &mut nodes, budget, redact_fields)?;
+        if !budget.size.fits(&redacted) {
             return Err(DecisionStateError::TooLarge);
         }
         Ok(Self(redacted))
@@ -51,6 +96,7 @@ fn redact_value(
     value: &Value,
     depth: usize,
     nodes: &mut usize,
+    budget: &StateBudget,
     redact_fields: bool,
 ) -> Result<Value, DecisionStateError> {
     if depth >= MAX_STATE_DEPTH || *nodes == 0 {
@@ -61,7 +107,7 @@ fn redact_value(
         Value::Object(values) => {
             let mut output = Map::new();
             for (key, value) in values {
-                if key.len() > MAX_STATE_BYTES || *nodes == 0 {
+                if key.len() > budget.string_bytes || *nodes == 0 {
                     return Err(DecisionStateError::TooLarge);
                 }
                 *nodes -= 1;
@@ -69,7 +115,7 @@ fn redact_value(
                 let value = if redact_fields && secret_key(&key) {
                     Value::String(REDACTED.into())
                 } else {
-                    redact_value(value, depth + 1, nodes, true)?
+                    redact_value(value, depth + 1, nodes, budget, true)?
                 };
                 output.insert(key, value);
             }
@@ -77,11 +123,11 @@ fn redact_value(
         }
         Value::Array(values) => values
             .iter()
-            .map(|value| redact_value(value, depth + 1, nodes, true))
+            .map(|value| redact_value(value, depth + 1, nodes, budget, true))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
         Value::String(value) => {
-            if value.len() > MAX_INPUT_STRING_BYTES {
+            if value.len() > budget.string_bytes {
                 return Err(DecisionStateError::TooLarge);
             }
             Ok(Value::String(redact_decision_text(value)))
@@ -180,6 +226,32 @@ pub(crate) fn redacted_leaves(value: &Value, limit: usize) -> Value {
     }
 }
 
+/// `questions` with the text the engine reads redacted as a state is: the
+/// instructions, a predicate's criteria, choice descriptions and score
+/// levels. Choice labels stay as they are, since answers name them.
+pub(super) fn redacted_questions(questions: &Questions) -> Questions {
+    let redacted = |value: &Value| redacted_leaves(value, usize::MAX);
+    questions
+        .iter()
+        .map(|(name, question)| {
+            let mut question = question.clone();
+            question.instructions = redacted(&question.instructions);
+            question.criteria =
+                question
+                    .criteria
+                    .as_ref()
+                    .map(|criteria| match (&question.kind, criteria) {
+                        (QuestionType::Choice, Value::Object(options)) => options
+                            .iter()
+                            .map(|(label, description)| (label.clone(), redacted(description)))
+                            .collect(),
+                        (_, criteria) => redacted(criteria),
+                    });
+            (name.clone(), question)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::iter;
@@ -187,12 +259,16 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
+    use caudra_decision::Questions;
+    use caudra_decision::wire::{MAX_STATE_CHARS, state_chars};
+
     use super::{
-        DecisionState, DecisionStateError, MAX_STATE_BYTES, REDACTED, push_fitting,
-        redacted_excerpt, redacted_leaves,
+        BROWSER_BUDGET, DecisionState, DecisionStateError, MAX_STATE_BYTES, REDACTED, push_fitting,
+        redacted_excerpt, redacted_leaves, redacted_questions,
     };
 
     const SECRET: &str = "do-not-send-this-value";
+    const PAGE_TEXT: &str = "Sign in ";
     const EVIDENCE: &str = "evidence";
     const COMMAND: &str = "cargo build";
 
@@ -298,6 +374,33 @@ mod tests {
             DecisionState::new(&input).unwrap_err(),
             DecisionStateError::TooLarge
         );
+    }
+
+    #[test_case(0, true; "at_the_wire_limit")]
+    #[test_case(1, false; "past_the_wire_limit")]
+    fn the_browser_budget_is_the_wire_limit(over: usize, fits: bool) {
+        let padding = MAX_STATE_CHARS + over - state_chars(&json!({"page": ""})).unwrap();
+        let page: String = PAGE_TEXT.chars().cycle().take(padding).collect();
+        let state = json!({"page": page});
+        assert_eq!(DecisionState::within(&state, &BROWSER_BUDGET).is_ok(), fits);
+    }
+
+    #[test]
+    fn choice_labels_survive_question_redaction() {
+        let questions: Questions = serde_json::from_value(json!({
+            "target": {
+                "type": "choice",
+                "instructions": format!("Which one? TOKEN={SECRET}"),
+                "criteria": {"e1": format!("Sign in TOKEN={SECRET}"), "none": null}
+            }
+        }))
+        .unwrap();
+        let redacted = redacted_questions(&questions);
+        assert!(!serde_json::to_string(&redacted).unwrap().contains(SECRET));
+        let options = redacted["target"].criteria.as_ref().unwrap();
+        let options = options.as_object().unwrap();
+        assert!(options.keys().eq(["e1", "none"]));
+        assert_eq!(options["none"], Value::Null);
     }
 
     #[test]

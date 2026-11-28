@@ -1,8 +1,9 @@
 import type { NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
 import type { Worktree } from "@/projects/api"
+import { VERSION_FIELD } from "@/workbench/schema"
 import { mediaUrl } from "./schema"
-import { revisionUrl, worktreeImageUrl, type MediaSource } from "./model"
+import { revisionUrl, worktreeImageUrl, type FileSource, type MediaSource } from "./model"
 
 /** The query field naming the root session a stored image shows in. */
 export const SESSION_FIELD = "in_session"
@@ -25,5 +26,20 @@ export function sourceUrl(
     node
   )
   if (!url) throw new Error("This file is outside the current worktree.")
-  return instancePath(source.includeIgnored ? `${url}&include_ignored=true` : url, instance)
+  return instancePath(url, instance)
+}
+
+/** Where a viewer reads the worktree file `source` names in ranges: a preview, which a `HEAD`
+ * probes for the file's version, and which serves the ranges of `version` alone. */
+export function previewSourceUrl(
+  source: FileSource,
+  tree: MediaWorktree | null = null,
+  node?: NodeId,
+  instance?: string,
+  version?: string
+): string {
+  const [read, query] = sourceUrl(source, tree, node, instance).split("?")
+  const parameters = new URLSearchParams(query)
+  if (version !== undefined) parameters.set(VERSION_FIELD, version)
+  return `${read.replace(/\/read$/, "/preview")}?${parameters}`
 }

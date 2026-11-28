@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { SAVE_BUTTON, grabFixture, openBrowserMenu, openBrowserTab, openScreenshotChoices, shot } from "./grab-page"
-import { UNSCRIPTED_REPLY } from "./model"
+import { drawOnImage, recordPrompts, send, type Block, type Point } from "./annotate"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)
@@ -16,9 +16,6 @@ const RED = [239, 68, 68]
 const CHANNEL_TOLERANCE = 40
 const sessionOf = (url: string) => decodeURIComponent(new URL(url).pathname.split("/")[2] ?? "")
 
-type Point = { x: number; y: number }
-type Block = { type: string; text?: string; data?: string; mimeType?: string; resource?: { uri: string; text?: string } }
-
 async function startNamed(page: Page, name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const project = join(runtime.project, name)
@@ -27,38 +24,6 @@ async function startNamed(page: Page, name: string) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, project)
-}
-
-function recordPrompts(page: Page) {
-  const prompts: Block[][] = []
-  page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
-    if (typeof payload !== "string" || !payload.includes("session/prompt")) return
-    const frame = JSON.parse(payload)
-    if (frame.method === "session/prompt") prompts.push(frame.params.prompt)
-  }))
-  return prompts
-}
-
-async function send(page: Page, prompts: Block[][], text: string) {
-  const input = page.getByTestId("prompt")
-  await input.fill(text)
-  await input.press("Enter")
-  await expect(page.getByTestId("agent-message").filter({ hasText: UNSCRIPTED_REPLY })).toBeVisible()
-  await expect.poll(() => prompts.find((prompt) => prompt.some((block) => block.text === text))).toBeTruthy()
-  return prompts.find((prompt) => prompt.some((block) => block.text === text))!
-}
-
-/** Drags across the editor's image between two points in its pixels. */
-async function drawOnImage(page: Page, from: Point, to: Point) {
-  const canvas = page.getByTestId("annotate-canvas")
-  await expect(canvas).toHaveAttribute("width", /\d+/)
-  const box = (await canvas.boundingBox())!
-  const shown = box.width / Number(await canvas.getAttribute("width"))
-  const client = (point: Point) => ({ x: box.x + point.x * shown, y: box.y + point.y * shown })
-  await page.mouse.move(client(from).x, client(from).y)
-  await page.mouse.down()
-  await page.mouse.move(client(to).x, client(to).y, { steps: 4 })
-  await page.mouse.up()
 }
 
 async function pixel(page: Page, image: Block, at: Point) {

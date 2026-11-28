@@ -32,6 +32,7 @@ import { installing, ownership, startable } from "./model"
 import type {
   BrowserStatus,
   ClientMessage,
+  RunStepMessage,
   ScreenshotMessage,
   ServerMessage,
   ShotArea,
@@ -42,6 +43,7 @@ import type { GrabControl } from "./screencast"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]
 type AgentCursor = Extract<ServerMessage, { type: "agentCursor" }>
+export type PageSize = { width: number; height: number }
 const MAX_DOWNLOADS = 30
 const NO_LINES: ConsoleLine[] = []
 const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
@@ -54,11 +56,21 @@ interface Feed {
   console: ConsoleLog
   cursor: AgentCursor | null
   selection: string
+  /** The newest decision of a run that drives a tab, and the page size it is in. */
+  step: RunStepMessage | null
+  viewport: PageSize | null
 }
 export type PageFeed = StoreApi<Feed>
 
 export const pageFeed = (): PageFeed =>
-  createStore<Feed>(() => ({ tabs: [], console: EMPTY_CONSOLE, cursor: null, selection: "" }))
+  createStore<Feed>(() => ({
+    tabs: [],
+    console: EMPTY_CONSOLE,
+    cursor: null,
+    selection: "",
+    step: null,
+    viewport: null
+  }))
 
 export const useConsoleLines = (feed: PageFeed, tab: string) =>
   useStore(feed, (state) => state.console.tabs[tab] ?? NO_LINES)
@@ -68,12 +80,20 @@ export const useAgentCursor = (feed: PageFeed, tab: string) =>
 
 export const usePageSelection = (feed: PageFeed) => useStore(feed, (state) => state.selection)
 
+/** The newest decision of run `run` on tab `tab`. */
+export const useRunStep = (feed: PageFeed, tab: string, run: string | null) =>
+  useStore(feed, (state) => (state.step?.tab === tab && state.step.run === run ? state.step : null))
+
+export const usePageSize = (feed: PageFeed) => useStore(feed, (state) => state.viewport)
+
 /** One page of `project`'s browser, or, while `page` is null, the page it
- * opens once the browser can start, which `onCreated` names. */
+ * opens once the browser can start, in a private context when `incognito`,
+ * which `onCreated` names. */
 export function useBrowserPage(
   project: string,
   node: NodeId,
   page: string | null,
+  incognito: boolean,
   onGrab: (payload: unknown, error: string | null) => void,
   onScreenshot: (message: ScreenshotMessage, shown: Tab | null) => void,
   onCreated: (page: string) => void
@@ -115,8 +135,12 @@ export function useBrowserPage(
   const fallback = useApp((state) => (tabKey ? state.browserFallbacks[tabKey] : undefined))
   const kind: ViewerKind = fallback ? "screencast" : preferredKind
   const currentRef = useRef(current)
+  /** The page a connection opens on: its browser serves the viewer, which matters for a tab the
+   * agent opened in another profile. */
+  const pageRef = useRef(page)
   useLayoutEffect(() => {
     currentRef.current = current
+    pageRef.current = page
   })
 
   const rawSend = useCallback((message: ClientMessage) => viewer.current?.send(message), [])
@@ -140,7 +164,7 @@ export function useBrowserPage(
   const send = useCallback(
     (message: ClientMessage) => {
       const tab = currentRef.current
-      if (tab && ownership(tab.owner, message) === "takeControl") {
+      if (tab && ownership(tab, message) === "takeControl") {
         setError(OWNER_BLOCKED)
         return
       }
@@ -189,7 +213,7 @@ export function useBrowserPage(
      * request, so none of its tabs is a new one asked for on this connection, even one the user
      * owns. */
     let listed = false
-    const socket = connectViewer((events) => client.connect(kind, events), {
+    const socket = connectViewer((events) => client.connect(kind, events, pageRef.current ?? undefined), {
       state: (state, reason) => {
         setConnection(state)
         setError(reason ?? null)
@@ -235,6 +259,12 @@ export function useBrowserPage(
           }
           case "agentCursor":
             feed.setState({ cursor: message })
+            break
+          case "runStep":
+            feed.setState({ step: message })
+            break
+          case "viewport":
+            feed.setState({ viewport: { width: message.width, height: message.height } })
             break
           case "picker":
             setPicker(message)
@@ -295,16 +325,17 @@ export function useBrowserPage(
     if (connection === "live" && page) rawSend({ type: "attach", id: page })
     else if (connection === "live" && !askedForPage.current) {
       askedForPage.current = true
-      send({ type: "newTab" })
+      send({ type: "newTab", incognito })
     }
     setPicker(null)
-    feed.setState({ cursor: null, selection: "" })
+    feed.setState({ cursor: null, selection: "", step: null })
     setGrabbing(false)
     setSelecting(false)
     setShooting(false)
     keepGrabbing.current = false
-  }, [page, connection, rawSend, send, visible, feed])
-  const screencastGrabbing = grabbing && kind === "screencast" && current?.owner === "agent"
+  }, [page, incognito, connection, rawSend, send, visible, feed])
+  const screencastGrabbing =
+    grabbing && kind === "screencast" && current?.owner === "agent" && !current.driving
   useEffect(() => {
     if (!screencastGrabbing) return
     rawSend({ type: "grab", on: false })

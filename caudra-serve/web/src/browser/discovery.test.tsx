@@ -8,7 +8,7 @@ import type { BrowserNews } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { useBrowserDiscovery } from "./discovery"
+import { holdDiscovery, useBrowserDiscovery } from "./discovery"
 import type { BrowserTab } from "./page"
 import type { Tab } from "@/browser/schema"
 
@@ -37,17 +37,21 @@ const page = (id: string): Tab => ({
   loading: false,
   favicon: null,
   owner: "user",
+  incognito: false,
   active: false,
   canBack: false,
   canForward: false,
   dialog: null,
   fileChooser: null,
+  driving: null,
+  blocked: 0,
 })
 
 const news = (pages: string[]): BrowserNews => ({
   node: SELF_NODE,
   project: PROJECT,
   running: true,
+  profile: null,
   tabs: pages.map(page),
   install: { state: "idle" },
 })
@@ -106,4 +110,18 @@ test("a page the event stream no longer tells of loses its tab", async () => {
 
   expect(Object.keys(store.getState().center.tabs)).not.toContain(tabId(OPENED))
   expect(Object.keys(store.getState().center.tabs)).toContain(tabId(SHOWN))
+})
+
+test("a page the event stream tells of while a viewer is open gets its tab", async () => {
+  const { store, asked } = await mount(news([SHOWN.page]))
+  const release = holdDiscovery(SELF_NODE, PROJECT)
+
+  try {
+    act(() => store.getState().hearBrowser(news([SHOWN.page, OPENED.page])))
+
+    expect(Object.keys(store.getState().center.tabs)).toContain(tabId(OPENED))
+    expect(asked()).toBe(0)
+  } finally {
+    release()
+  }
 })

@@ -45,6 +45,7 @@ Every tool the model can call is declared in the request upfront. These built-in
 | `browser` | `await browser.<action>(...)` |
 | `html_render` | `await render.html(html, { title })` |
 | `image_generate` | `await image.generate(prompt, out)` |
+| `sheet` | `await sheet.<action>(...)` |
 | `execution_environment` | `await host.environment()` |
 | `automation` | `await automation.<action>(...)` |
 | `list_sessions` | `await messaging.sessions()` |
@@ -365,6 +366,8 @@ Local sessions send a desktop browser's `User-Agent` and retry once with Caudra'
 Text is decoded in the character set the response declares through a byte-order mark, the `Content-Type` header, or an HTML `<meta>` tag, and as UTF-8 otherwise. Up to 5 MiB of a response is read, and the model receives at most 2,000 lines or 50 KiB. Cut text ends with a line that names the limit, such as `[truncated: showing 1999 of 2105 lines]`.
 
 With the default `pdfMode` of `extract`, a PDF of up to 6 MiB and 200 pages arrives as its text. There is no OCR, so a scanned PDF yields little text. With `pdfMode` set to `attachment`, a model that reads PDFs receives the file itself inside the tool result. That covers Claude through an Anthropic API key, a Claude login, or Bedrock, and a custom model on an `anthropic` or `openai-responses` provider that sets [`supports_pdf`](/docs/providers/#model-fields). The PDFs in one request may use a quarter of the context window, counted at 4,500 tokens a page and capped at 100 pages, and an older PDF that no longer fits is replaced by a note that names it. A PDF over that budget, and every PDF for a model that does not read them, arrives as extracted text whose first line says why. Saved sessions keep only a PDF's URL, name, and page count. See [Fetched PDFs](/docs/sessions/#fetched-pdfs).
+
+When the HTML holds little readable text and the session can reach the built-in browser of a running `caudra serve`, the page loads there again so its scripts can write it, under the same private-network checks. When the render reads better, `webfetch` keeps it and says `rendered: true`. See [Pages that need JavaScript](/docs/web-search/#pages-that-need-javascript).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

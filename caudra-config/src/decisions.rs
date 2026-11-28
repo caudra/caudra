@@ -20,6 +20,7 @@ const GOOGLE_DEFAULT_MODEL: &str = "gemini-decision-1";
 const GOOGLE_DEFAULT_API_KEY_ENV: &str = "GEMINI_API_KEY";
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_RERANK_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_BROWSER_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_LOG_RETENTION_DAYS: u32 = 90;
 const DEFAULT_FLAG_THRESHOLD: f64 = 0.85;
 const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 0.9;
@@ -39,6 +40,7 @@ const INVALID_CREDENTIAL_MESSAGE: &str =
     "credential must be nonempty and contain no control characters";
 const STORED_KEY_FIELD: &str = "api_key";
 const API_KEY_ENV_FIELD: &str = "api_key_env";
+const IMAGES_FIELD: &str = "images";
 
 /// A ready-made endpoint the login flows offer by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,7 @@ impl DecisionPreset {
             model: Some(self.model.into()),
             api_key_env: Some(self.api_key_env.into()),
             allow_http: None,
+            images: None,
         }
     }
 }
@@ -351,6 +354,8 @@ features! {
         "When `[memory] index` is on, judge which rows of the project's topic index fit a new user message before recall, and add the notes of the rows judged relevant to the notes recall weighs. When the feature is off or the engine fails, the rows that share words with the request add theirs. Sends a redacted excerpt of the request and each row's topic, cue and note names.";
     skill_candidate: [Advise, Enforce] = Enforce,
         "Before a learning run or a dream proposes a skill draft in `/learn`, judge whether it holds a reusable procedure rather than a fact, a one-off fix or a status. `enforce` leaves out a draft judged no procedure at `routing_confidence`. `advise` only logs the judgement. Sends the draft's name, description, a redacted excerpt of its steps, and how many sessions it cites.";
+    browser: [Enforce] = Enforce,
+        "Let the engine drive the built-in browser, picking each step's action and target on the page. `off` leaves the browser to the agent. Sends the goal, the page URL and title, a redacted excerpt of its elements and text, and, when the endpoint takes images, unredacted screenshots.";
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -566,6 +571,7 @@ pub enum AutoRestriction {
 pub struct RawDecisionsConfig {
     pub timeout_ms: Option<u64>,
     pub rerank_timeout_ms: Option<u64>,
+    pub browser_timeout_ms: Option<u64>,
     pub log: Option<bool>,
     pub log_retention_days: Option<u32>,
     pub features: RawDecisionFeatures,
@@ -593,6 +599,7 @@ pub struct DecisionsConfig {
     pub endpoint: Option<DecisionEndpoint>,
     pub timeout_ms: u64,
     pub rerank_timeout_ms: u64,
+    pub browser_timeout_ms: u64,
     pub log: bool,
     pub log_retention_days: u32,
     pub features: DecisionFeatures,
@@ -606,6 +613,7 @@ impl Default for DecisionsConfig {
             endpoint: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             rerank_timeout_ms: DEFAULT_RERANK_TIMEOUT_MS,
+            browser_timeout_ms: DEFAULT_BROWSER_TIMEOUT_MS,
             log: false,
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
             features: DecisionFeatures::default(),
@@ -627,6 +635,7 @@ impl RawDecisionsConfig {
         replace!(
             timeout_ms,
             rerank_timeout_ms,
+            browser_timeout_ms,
             log,
             log_retention_days,
             thresholds,
@@ -658,6 +667,7 @@ impl RawDecisionsConfig {
         for (field, present) in [
             ("timeout_ms", overlay.timeout_ms.is_some()),
             ("rerank_timeout_ms", overlay.rerank_timeout_ms.is_some()),
+            ("browser_timeout_ms", overlay.browser_timeout_ms.is_some()),
             ("thresholds", overlay.thresholds.is_some()),
             ("log", overlay.log == Some(true)),
             (
@@ -738,6 +748,7 @@ impl RawDecisionsConfig {
             ),
             allow_http: self.legacy_allow_http.filter(|allow| *allow),
             protocol,
+            images: None,
         };
         Some(DecisionsConfigError::LegacyEndpointKeys {
             keys: keys.join(", "),
@@ -757,6 +768,9 @@ impl RawDecisionsConfig {
             endpoint: None,
             timeout_ms: self.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
             rerank_timeout_ms: self.rerank_timeout_ms.unwrap_or(DEFAULT_RERANK_TIMEOUT_MS),
+            browser_timeout_ms: self
+                .browser_timeout_ms
+                .unwrap_or(DEFAULT_BROWSER_TIMEOUT_MS),
             log: self.log.unwrap_or(false),
             log_retention_days: self
                 .log_retention_days
@@ -791,6 +805,16 @@ impl DecisionsConfig {
             env: None,
             choices: &[],
             description: "Positive deadline in milliseconds for tool search and the reranking features, per 16 candidates a request judges. A request holds up to 64, so a full one waits up to four budgets. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from a `code` snippet may ask for up to the larger of the two.",
+        },
+        ConfigField {
+            name: "browser_timeout_ms",
+            ty: "integer",
+            default: ConfigValue::U64(DEFAULT_BROWSER_TIMEOUT_MS),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Positive deadline in milliseconds for one decision of the `browser` feature, which can carry screenshots.",
         },
         ConfigField {
             name: "log",
@@ -863,6 +887,9 @@ impl DecisionsConfig {
         if self.rerank_timeout_ms == 0 {
             return Err(invalid("rerank_timeout_ms", "must be greater than zero"));
         }
+        if self.browser_timeout_ms == 0 {
+            return Err(invalid("browser_timeout_ms", "must be greater than zero"));
+        }
         if self.log_retention_days == 0 {
             return Err(invalid("log_retention_days", "must be greater than zero"));
         }
@@ -894,6 +921,8 @@ pub struct DecisionEndpointDef {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<bool>,
 }
 
 impl DecisionEndpointDef {
@@ -914,6 +943,7 @@ impl DecisionEndpointDef {
             api_key_env: self.api_key_env.clone(),
             protocol: self.protocol.clone(),
             allow_http,
+            images: self.images,
         };
         endpoint.validate()?;
         Ok(endpoint)
@@ -946,6 +976,8 @@ pub struct DecisionEndpoint {
     pub model: String,
     pub api_key_env: Option<String>,
     pub allow_http: bool,
+    /// `None` sends images when the protocol takes them.
+    pub images: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1043,6 +1075,16 @@ impl DecisionEndpoint {
             choices: &[],
             description: "Opt-in for plain HTTP to a non-loopback host. Use only with transport protection you control, such as a trusted encrypted tunnel.",
         },
+        ConfigField {
+            name: "images",
+            ty: "boolean",
+            default: ConfigValue::Varies("`true` for openai and google, `false` for typesafe"),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Whether features such as `browser` may send screenshots to this endpoint. `false` keeps it to text. TypeSafe takes text only and refuses `true`.",
+        },
     ];
 
     /// An endpoint with the protocol's default model and no credential source.
@@ -1054,7 +1096,14 @@ impl DecisionEndpoint {
             base_url,
             api_key_env: None,
             allow_http: false,
+            images: None,
         }
+    }
+
+    /// Whether the endpoint may receive images: never over TypeSafe, else
+    /// unless its `images` switch is off.
+    pub fn takes_images(&self) -> bool {
+        self.protocol != DecisionProtocol::TypeSafe && self.images.unwrap_or(true)
     }
 
     pub fn endpoint(&self) -> Url {
@@ -1095,6 +1144,9 @@ impl DecisionEndpoint {
                 "model",
                 "must be nonempty and contain no control characters",
             ));
+        }
+        if self.images == Some(true) && self.protocol == DecisionProtocol::TypeSafe {
+            return Err(invalid(IMAGES_FIELD, "typesafe takes text only"));
         }
         Ok(())
     }
@@ -1174,7 +1226,7 @@ mod tests {
         AutoRestriction, DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR, DEFAULT_RERANK_TIMEOUT_MS,
         DecisionApiKey, DecisionEndpoint, DecisionEndpointDef, DecisionKeySource, DecisionPreset,
         DecisionProtocol, DecisionsConfig, DecisionsConfigError, FULL_ENDPOINT_MESSAGE,
-        FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE, INVALID_BASE_URL_MESSAGE,
+        FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE, IMAGES_FIELD, INVALID_BASE_URL_MESSAGE,
         INVALID_CREDENTIAL_MESSAGE, OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE,
         RawDecisionsConfig,
     };
@@ -1208,6 +1260,7 @@ mod tests {
             model: None,
             api_key_env: None,
             allow_http: allow_http.then_some(true),
+            images: None,
         }
     }
 
@@ -1249,6 +1302,8 @@ mod tests {
             super::DEFAULT_QUESTION_TOOL_NUDGE
         );
         assert_eq!(config.rerank_timeout_ms, DEFAULT_RERANK_TIMEOUT_MS);
+        assert_eq!(config.browser_timeout_ms, super::DEFAULT_BROWSER_TIMEOUT_MS);
+        assert_eq!(config.features.browser, FeatureMode::Enforce);
         assert_eq!(config.thresholds.relevance_floor, DEFAULT_RELEVANCE_FLOOR);
         assert_eq!(config.api_key(Some(STORED_KEY.into())), Ok(None));
         assert!(
@@ -1310,6 +1365,30 @@ mod tests {
         let resolved = parsed.resolve(NAME).unwrap();
         assert_eq!(resolved.model, CUSTOM_MODEL);
         assert_eq!(resolved.api_key_env.as_deref(), Some(CUSTOM_API_KEY_ENV));
+    }
+
+    #[test_case("openai", "", Ok((None, true)); "openai_default")]
+    #[test_case("openai", "images = false", Ok((Some(false), false)); "openai_text_only")]
+    #[test_case("google", "images = true", Ok((Some(true), true)); "google_images")]
+    #[test_case("typesafe", "", Ok((None, false)); "typesafe_default")]
+    #[test_case("typesafe", "images = false", Ok((Some(false), false)); "typesafe_text_only")]
+    #[test_case("typesafe", "images = true", Err(IMAGES_FIELD); "typesafe_refuses_images")]
+    fn endpoint_images_switch(
+        protocol: &str,
+        images: &str,
+        expected: Result<(Option<bool>, bool), &'static str>,
+    ) {
+        let parsed: DecisionEndpointDef = toml::from_str(&format!(
+            "protocol = '{protocol}'\nbase_url = '{REMOTE_BASE_URL}'\n{images}"
+        ))
+        .unwrap();
+        let resolved = parsed
+            .resolve(NAME)
+            .map(|endpoint| (endpoint.images, endpoint.takes_images()));
+        assert_eq!(
+            resolved.map_err(|error| invalid_field(error).unwrap()),
+            expected
+        );
     }
 
     #[test_case("protocol = 'unknown'"; "unknown")]
@@ -1659,6 +1738,7 @@ mod tests {
     #[test_case("output_pointers", true, false)]
     #[test_case("source_code_context", false, true)]
     #[test_case("learning_salience", true, true)]
+    #[test_case("browser", false, true)]
     fn feature_modes_are_validated(feature: &str, advise: bool, enforce: bool) {
         for (mode, allowed) in [
             ("off", true),
@@ -1700,6 +1780,7 @@ mod tests {
     #[test_case("timeout_ms = 999999", "timeout_ms")]
     #[test_case("rerank_timeout_ms = 999999", "rerank_timeout_ms")]
     #[test_case("rerank_timeout_ms = 1", "rerank_timeout_ms")]
+    #[test_case("browser_timeout_ms = 1", "browser_timeout_ms")]
     #[test_case("log = true", "log")]
     #[test_case("log_retention_days = 365", "log_retention_days")]
     #[test_case("[decisions.thresholds]\nauto_flag = 1.0", "thresholds")]
@@ -1874,6 +1955,7 @@ mod tests {
 
     #[test_case("timeout_ms = 0", "timeout_ms")]
     #[test_case("rerank_timeout_ms = 0", "rerank_timeout_ms")]
+    #[test_case("browser_timeout_ms = 0", "browser_timeout_ms")]
     #[test_case("log_retention_days = 0", "log_retention_days")]
     #[test_case("[thresholds]\nrelevance_floor = -0.1", "thresholds.relevance_floor")]
     #[test_case("[thresholds]\nrelevance_floor = 1.1", "thresholds.relevance_floor")]

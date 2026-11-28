@@ -1,0 +1,12 @@
+{
+  "output": {
+    "Code": {
+      "code": "6 * 7",
+      "outcome": {
+        "status": "raised",
+        "kind": "TypeError",
+        "message": "book is undefined"
+      }
+    }
+  }
+}

@@ -299,11 +299,7 @@ fn connect(
         Backend::select(&config.worktrees, None),
         Arc::clone(host) as Arc<dyn HostSessions>,
     )
-    .browsing(
-        config.agent.browser.executable.clone(),
-        paths::cache_dir()?,
-        config.agent.browser.allow_unsandboxed,
-    )
+    .browsing(config.agent.browser.clone(), paths::cache_dir()?)
     .with_code_intel(config.agent.code_intel.clone());
     Ok(LinkedProcess::tui(
         store,

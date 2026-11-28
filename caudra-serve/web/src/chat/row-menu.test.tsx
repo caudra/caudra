@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act, type MouseEvent as ReactMouseEvent } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { toast } from "sonner"
+import { toastsFromNow } from "#web/test/toasts"
 
 import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
 import { REVERT_AT_FEATURE, REVERT_FEATURE, REVERT_PENDING, SESSION_REVERT, SESSION_UNREVERT, UNREVERT_FEATURE, pendingRevertOf, restoreText, revertPendingSchema, type RevertAnchor } from "@/acp/controls"
@@ -75,9 +75,9 @@ test.each(ANCHORS)("the revert dialog confirms the selected row %o", async (item
   expect(agent.requests(SESSION_REVERT)).toEqual([{ sessionId: SESSION, at: anchor, mode: "files" }])
   expect(dialog.textContent).toContain(restoreText("preview"))
   agent.answers[SESSION_REVERT] = { status: "applied" }
-  const start = toast.getHistory().length
+  const shown = toastsFromNow()
   await act(async () => confirm.click())
-  const notice = toast.getHistory().slice(start).find((entry) => "title" in entry && entry.title === restoreText("applied"))!
+  const notice = shown().find((entry) => "title" in entry && entry.title === restoreText("applied"))!
   const action = "action" in notice ? notice.action : null
   if (!action || typeof action !== "object" || !("onClick" in action)) throw new Error("Revert toast has no Undo action")
   expect(action.label).toBe("Undo")
@@ -184,10 +184,10 @@ test("the revert dialog and result do not promise Undo when unsupported", async 
   await act(async () => trigger.click())
   const dialog = document.querySelector('[role="dialog"]')!
   expect(dialog.textContent).not.toContain("You can undo it")
-  const start = toast.getHistory().length
+  const shown = toastsFromNow()
   const confirm = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent === "Revert")!
   await act(async () => confirm.click())
-  const notice = toast.getHistory().slice(start).find((entry) => "title" in entry && entry.title === restoreText("applied"))!
+  const notice = shown().find((entry) => "title" in entry && entry.title === restoreText("applied"))!
   expect("action" in notice ? notice.action : null).toBeFalsy()
 })
 
@@ -219,10 +219,10 @@ test("a failed Copy output names the output, not the button", async () => {
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async () => { throw new Error("Refused") } } })
   try {
     await mount(store, TOOL)
-    const start = toast.getHistory().length
+    const shown = toastsFromNow()
     const button = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) => node.textContent === "Copy output")!
     await act(async () => button.click())
-    expect(toast.getHistory().slice(start).some((entry) => "title" in entry && entry.title === couldNotCopy("Output"))).toBe(true)
+    expect(shown().some((entry) => "title" in entry && entry.title === couldNotCopy("Output"))).toBe(true)
   } finally {
     if (original) Object.defineProperty(navigator, "clipboard", original)
     else Reflect.deleteProperty(navigator, "clipboard")

@@ -48,7 +48,8 @@ use caudra_agent::session::persist::{SaveAcknowledgment, SessionRecord};
 use caudra_agent::session::scheduler::WakeSuppression;
 use caudra_agent::session::{RunningBuffers, SessionSnapshot};
 use caudra_agent::session_fork::{
-    BeforePrompt, ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
+    BeforePrompt, ForkTarget, before_prompt, fork_title, forked_task_runs, history_output_ids,
+    last_prompt,
 };
 use caudra_agent::types::LEARNING_EVENT_RUN_ID;
 use caudra_agent::worktree::ClosePlan;
@@ -722,6 +723,7 @@ impl App {
             unrecorded: state.session.meta.unrecorded.clone(),
             record_coverage: state.session.meta.record_coverage.clone(),
             open_run: state.session.meta.open_run.clone(),
+            sheet_seen: state.session.meta.sheet_seen.clone(),
         };
         SessionRecord::keep_runtime(&mut meta, &state.goal, self.automation_handle());
         if let Some(snapshot) = self.conversation_permissions.published() {
@@ -2199,6 +2201,12 @@ impl App {
                 .filter(|subagent| reachable.contains(&subagent.tool_use_id))
                 .cloned()
                 .collect(),
+        );
+        let source = self.state.session.id;
+        child.copy_background_tasks_from(
+            source,
+            forked_task_runs(&self.storage, source, &reachable, &stored_tool_ids)
+                .map_err(|error| format!("Failed to read the session's tasks: {error}"))?,
         );
         child.meta.activity = Some(recover_session_activity(&child));
 

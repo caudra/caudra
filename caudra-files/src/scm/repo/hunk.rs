@@ -271,7 +271,7 @@ fn index_side(repo: &Repository, relative: &str) -> Result<Side, ScmError> {
 }
 
 fn working_side(root: &Root, relative: &str) -> Result<Side, HunkError> {
-    let metadata = match fs::symlink_metadata(root.entry_path(relative, true)?) {
+    let metadata = match fs::symlink_metadata(root.entry_path(relative)?) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Side::default()),
         Err(error) => return Err(confined::Error::Io(error).into()),
         Ok(metadata) => metadata,

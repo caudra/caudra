@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod annotations;
 mod automation_http;
 mod changes;
 mod code_intel_tool;
@@ -52,6 +53,7 @@ use std::fmt::Write;
 use std::future::Future;
 use std::mem;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,6 +70,7 @@ use caudra_agent::permissions::{
     filesystem_permission_resource, prepared_command_binding, shell_permission_scope,
 };
 use caudra_agent::secrets::redact::Redactor;
+use caudra_agent::tools::native::browser;
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
     LockKey, PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
@@ -236,12 +239,6 @@ const ALLOW_WRITE: bool = true;
 /// Source icons are a second fetch per result for decoration the TUI does not
 /// render.
 const SOURCE_ICONS_ENABLED: bool = false;
-/// Read in this order, first value wins, matching what every other HTTP client
-/// on the machine already does.
-const PROXY_ALL_VARS: &[&str] = &["ALL_PROXY", "all_proxy"];
-const PROXY_HTTP_VARS: &[&str] = &["HTTP_PROXY", "http_proxy"];
-const PROXY_HTTPS_VARS: &[&str] = &["HTTPS_PROXY", "https_proxy"];
-const PROXY_BYPASS_VARS: &[&str] = &["NO_PROXY", "no_proxy"];
 /// Where a remote webfetch result carries an attached PDF, as Workcell
 /// serializes it.
 const PDF_ATTACHMENT_FIELD: &str = "pdfAttachment";
@@ -280,6 +277,8 @@ static PRIVATE_WEB_TARGETS: LazyLock<SharedAllowlist> = LazyLock::new(SharedAllo
 /// shared the same way.
 static WEB_USER_AGENT: LazyLock<SharedWebToolUserAgent> =
     LazyLock::new(|| SharedWebToolUserAgent::new(web_tool_user_agent(&WebUserAgent::Auto)));
+/// `[web] render_fallback`: whether `webfetch` renders a low-signal page in the built-in browser.
+static RENDER_FALLBACK: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -1016,17 +1015,7 @@ impl<T: Tool> Tool for PresentedLocalTool<T> {
 /// affects outbound requests, so callers degrade to a direct dial and say so.
 /// The error never carries the value: a proxy URL may hold credentials.
 fn ambient_proxy() -> Result<ProxyConfiguration, ProxyConfigurationError> {
-    let first = |names: &[&str]| {
-        names
-            .iter()
-            .find_map(|name| caudra_config::global_env_value(name).ok().flatten())
-    };
-    ProxyConfiguration::from_values(
-        first(PROXY_HTTP_VARS).as_deref(),
-        first(PROXY_HTTPS_VARS).as_deref(),
-        first(PROXY_ALL_VARS).as_deref(),
-        first(PROXY_BYPASS_VARS).as_deref(),
-    )
+    ProxyConfiguration::from_lookup(|name| caudra_config::global_env_value(name).ok().flatten())
 }
 
 /// Applies `[web]` to every local host's `webfetch`. A fetch already running
@@ -1034,6 +1023,7 @@ fn ambient_proxy() -> Result<ProxyConfiguration, ProxyConfigurationError> {
 pub fn configure_web(config: &WebConfig) {
     PRIVATE_WEB_TARGETS.replace(private_allowlist(config));
     WEB_USER_AGENT.replace(web_tool_user_agent(&config.user_agent));
+    RENDER_FALLBACK.store(config.render_fallback, Ordering::Relaxed);
 }
 
 /// `auto` retries a bot challenge as Caudra. A value the config already
@@ -1158,7 +1148,7 @@ enum PreparedExecution {
     Index(FileToolGroup, FileResource),
     FilePatch(FileToolGroup, PreparedFilePatch),
     Websearch(PreparedWebsearch),
-    Webfetch(PreparedWebfetch),
+    Webfetch(Box<PreparedWebfetch>),
     Shell(ShellToolGroup, Box<PreparedShell>),
     SourceCodeGraph(Arc<SourceCodeGraphToolGroup>),
     Environment(Arc<ExecutionEnvironment>),
@@ -1418,13 +1408,21 @@ impl WorkcellInvocation {
                     .prepare_webfetch(input.clone())
                     .map_err(webfetch_error)?
                     .with_pdf_attachment_page_limit(ctx.model.pdf_page_budget());
+                let renderer = RENDER_FALLBACK
+                    .load(Ordering::Relaxed)
+                    .then(|| browser::page_renderer(ctx))
+                    .flatten();
+                let prepared = match renderer {
+                    Some(renderer) => prepared.with_page_renderer(renderer),
+                    None => prepared,
+                };
                 let intent = editor_adapter::web_intent(
                     PermissionResourceKind::Url,
                     prepared.permission_url.clone(),
                 );
                 PreparedInvocation {
                     intent,
-                    execution: PreparedExecution::Webfetch(prepared),
+                    execution: PreparedExecution::Webfetch(Box::new(prepared)),
                     mutation_targets: Vec::new(),
                     read_targets: Vec::new(),
                 }
@@ -2633,7 +2631,17 @@ fn remote_file_read_result(output: FileReadOutput, model_output: &str) -> ToolEx
             limit_clamped_to,
         },
     };
-    file_read_result(output)
+    let notes = match &output {
+        FileReadOutput::File {
+            path,
+            text,
+            line_start: 1,
+            truncated: false,
+            ..
+        } => annotations::shown_sidecar_notes(path, text),
+        _ => None,
+    };
+    file_read_result(output, notes)
 }
 
 fn remote_index_result(output: WorkcellIndexOutput, model_output: &str) -> ToolExecResult {
@@ -3089,7 +3097,7 @@ impl WorkcellInvocation {
                     })
                     .await
                 {
-                    Ok(Ok(output)) => file_read_result(output),
+                    Ok(Ok(output)) => file_read_result(output, None),
                     Ok(Err(error)) => failed(filesystem_error(error)),
                     Err(error) => failed(error),
                 }
@@ -3103,10 +3111,14 @@ impl WorkcellInvocation {
                     .await
                 {
                     Ok(Ok(output)) => {
-                        if let FileReadOutput::File { path, .. } = &output {
-                            ctx.file_tracker.record_read(Path::new(path));
-                        }
-                        file_read_result(output)
+                        let notes = match &output {
+                            FileReadOutput::File { path, .. } => {
+                                ctx.file_tracker.record_read(Path::new(path));
+                                annotations::sidecar_notes(ctx, path).await
+                            }
+                            FileReadOutput::Directory { .. } => None,
+                        };
+                        file_read_result(output, notes)
                     }
                     Ok(Err(error)) => failed(filesystem_error(error)),
                     Err(error) => failed(error),
@@ -3312,7 +3324,7 @@ impl WorkcellInvocation {
                     .run(ctx, {
                         let web = self.host.web.clone();
                         move |token| async move {
-                            web.execute_webfetch(prepared, token)
+                            web.execute_webfetch(*prepared, token)
                                 .await
                                 .map_err(webfetch_error)
                         }
@@ -4089,13 +4101,17 @@ fn text_result(
 /// `ReadCode` numbers its lines and names the offset that continues the file,
 /// which is the form the tool documents and the form a batched read has always
 /// returned. Serializing the record instead sent the text twice, once escaped
-/// into a JSON string, and dropped the line numbers on the way.
-fn file_read_result(output: FileReadOutput) -> ToolExecResult {
+/// into a JSON string, and dropped the line numbers on the way. A sidecar's
+/// `notes` follow in words.
+fn file_read_result(output: FileReadOutput, notes: Option<String>) -> ToolExecResult {
     let state = serde_json::to_value(&output).expect("file read output serializes");
-    let clamp_notice = match &output {
+    let model_suffix = match &output {
         FileReadOutput::File {
             limit_clamped_to, ..
-        } => limit_clamped_to.map(limit_clamped_notice),
+        } => [limit_clamped_to.map(limit_clamped_notice), notes]
+            .into_iter()
+            .flatten()
+            .reduce(|notice, notes| format!("{notice}\n\n{notes}")),
         FileReadOutput::Directory { .. } => None,
     };
     let tool_output = match output {
@@ -4125,7 +4141,7 @@ fn file_read_result(output: FileReadOutput) -> ToolExecResult {
             instructions: None,
         },
     };
-    ToolExecResult::from(Ok::<_, String>(tool_output)).with_model_suffix(clamp_notice)
+    ToolExecResult::from(Ok::<_, String>(tool_output)).with_model_suffix(model_suffix)
 }
 
 /// A search reports its own truncation notice, so the rendering Workcell writes
@@ -5145,6 +5161,7 @@ impl ShellProgressSink for NativeProgressSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annotations::Original;
     use async_trait::async_trait;
     use caudra_agent::AnswerBroker;
     use caudra_agent::agent::mention_preamble;
@@ -5170,7 +5187,7 @@ mod tests {
     use caudra_agent::tools::OUTPUT_SO_FAR_HEADING;
     use caudra_agent::tools::execution::configure_declared;
     use caudra_agent::tools::{
-        Deadline, FILE_GLOB_TOOL_NAME, FileReadTracker, PLAN_WRITE_RESTRICTED,
+        Deadline, FILE_GLOB_TOOL_NAME, FILE_READ_TOOL_NAME, FileReadTracker, PLAN_WRITE_RESTRICTED,
         READ_ONLY_TOOL_RESTRICTED, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
         STALE_READ_MSG, standalone_tool_ctx,
     };
@@ -5782,7 +5799,7 @@ mod tests {
             limit_clamped_to: None,
         };
         let model_output = output.model_text().into_owned();
-        let embedded = file_read_result(output.clone());
+        let embedded = file_read_result(output.clone(), None);
         let remote = remote_result(
             ToolKind::FileRead,
             &Input::FileRead(FileReadInput {
@@ -5829,6 +5846,7 @@ mod tests {
             pdf_fallback_reason: None,
             extraction_method: None,
             extraction_low_signal: None,
+            rendered: None,
             icon_url: None,
             icon_data_url: None,
         }
@@ -9950,17 +9968,20 @@ mod tests {
 
     #[test]
     fn file_results_use_syntax_aware_presentations() {
-        let read = file_read_result(FileReadOutput::File {
-            path: "/project/src/lib.rs".into(),
-            relative_path: "src/lib.rs".into(),
-            text: "fn main() {}".into(),
-            numbered_text: "1: fn main() {}".into(),
-            line_start: 1,
-            line_end: 1,
-            total_lines: 1,
-            truncated: false,
-            limit_clamped_to: None,
-        })
+        let read = file_read_result(
+            FileReadOutput::File {
+                path: "/project/src/lib.rs".into(),
+                relative_path: "src/lib.rs".into(),
+                text: "fn main() {}".into(),
+                numbered_text: "1: fn main() {}".into(),
+                line_start: 1,
+                line_end: 1,
+                total_lines: 1,
+                truncated: false,
+                limit_clamped_to: None,
+            },
+            None,
+        )
         .output
         .expect("read output");
         assert!(matches!(
@@ -11839,6 +11860,185 @@ mod tests {
             EDITED_CONTENT
         );
         assert!(!launch.path().join(SESSION_FILE).exists());
+    }
+
+    const SIDECAR_FILE: &str = "photo.png.caudra.json";
+    const SIDECAR_NOTE: &str = "- Note 1 on 300×80 at (10, 20): \"button misaligned\"";
+    const PHOTO_FILE: &str = "photo.png";
+    const PHOTO: &str = "a photo";
+    const PHOTO_SHA256: &str = "d4e24d749a4fe2f161af2de913c0402b04e3ae287dafd0f9dbfa4a5c56c69285";
+    const EDITED_PHOTO: &str = "an edited photo";
+    const LARGE_PHOTO_BYTES: u64 = 8 * 1024 * 1024 + 1;
+    /// `PHOTO` padded with zeros to `LARGE_PHOTO_BYTES`.
+    const LARGE_PHOTO_SHA256: &str =
+        "532dd9112117176100852bdf8a4a491f7a15ae7bc1f8955311126a225bc531b9";
+    /// Repeated into a note longer than a read shows of one line.
+    const LONG_NOTE_WORD: &str = "misaligned ";
+    const LONG_NOTE_WORDS: usize = 180;
+
+    /// The file a sidecar's notes are on.
+    enum Photo {
+        Missing,
+        Holding(&'static str),
+        /// The text, then zeros up to `LARGE_PHOTO_BYTES`.
+        Padded(&'static str),
+    }
+
+    impl Photo {
+        fn write(&self, path: &Path) {
+            match self {
+                Self::Missing => {}
+                Self::Holding(text) => fs::write(path, text).unwrap(),
+                Self::Padded(text) => {
+                    fs::write(path, text).unwrap();
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_len(LARGE_PHOTO_BYTES)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    /// The notes say whether the file they are on changed only when this agent
+    /// could read that file without asking, so the check never answers for a
+    /// file the agent may not read.
+    #[test_case(Photo::Holding(PHOTO), PHOTO_SHA256, None, Original::Matches ; "the_file_they_were_made_on")]
+    #[test_case(Photo::Holding(EDITED_PHOTO), PHOTO_SHA256, None, Original::Changed ; "a_file_edited_since")]
+    #[test_case(Photo::Missing, PHOTO_SHA256, None, Original::Unchecked ; "no_file")]
+    #[test_case(Photo::Holding(PHOTO), PHOTO_SHA256, Some(Effect::Deny), Original::Unchecked ; "a_file_reads_are_denied")]
+    #[test_case(Photo::Holding(PHOTO), PHOTO_SHA256, Some(Effect::Ask), Original::Unchecked ; "a_file_reads_ask_about")]
+    #[test_case(Photo::Padded(PHOTO), LARGE_PHOTO_SHA256, None, Original::Matches ; "a_file_past_8_mib_they_were_made_on")]
+    #[test_case(Photo::Padded(EDITED_PHOTO), LARGE_PHOTO_SHA256, None, Original::Changed ; "a_file_past_8_mib_edited_since")]
+    fn reading_a_sidecar_tells_the_model_its_notes_and_whether_their_file_changed(
+        photo: Photo,
+        recorded: &str,
+        photo_rule: Option<Effect>,
+        expected: Original,
+    ) {
+        let sidecar = photo_sidecar(recorded).to_string();
+        let notes = read_sidecar(&sidecar, photo, photo_rule, json!({}));
+        assert!(notes.contains(SIDECAR_NOTE), "{notes}");
+        assert_eq!(
+            Some(notes),
+            annotations::describe_sidecar(&sidecar, expected)
+        );
+    }
+
+    fn its_first_line() -> (String, Value) {
+        let sidecar = serde_json::to_string_pretty(&photo_sidecar(PHOTO_SHA256)).unwrap();
+        (sidecar, json!({"limit": 1}))
+    }
+
+    fn a_line_cut_short() -> (String, Value) {
+        let mut sidecar = photo_sidecar(PHOTO_SHA256);
+        sidecar["notes"][0]["text"] = json!(LONG_NOTE_WORD.repeat(LONG_NOTE_WORDS));
+        (sidecar.to_string(), json!({}))
+    }
+
+    /// The notes come from the whole sidecar, so a read that shows only part
+    /// of it still words them all.
+    #[test_case(its_first_line ; "its_first_line")]
+    #[test_case(a_line_cut_short ; "a_line_cut_short")]
+    fn a_read_of_part_of_a_sidecar_words_all_its_notes(shown: fn() -> (String, Value)) {
+        let (sidecar, page) = shown();
+        let notes = read_sidecar(&sidecar, Photo::Holding(PHOTO), None, page);
+        assert_eq!(
+            Some(notes),
+            annotations::describe_sidecar(&sidecar, Original::Matches)
+        );
+    }
+
+    /// A read on another host reaches neither the rest of the sidecar nor the
+    /// file its notes are on, so only a read that showed it whole words them,
+    /// unchecked.
+    #[test_case(1, false, Some(Original::Unchecked) ; "the_whole_sidecar")]
+    #[test_case(1, true, None ; "its_first_lines")]
+    #[test_case(2, false, None ; "its_last_lines")]
+    fn a_remote_read_words_only_the_notes_of_a_sidecar_it_showed_whole(
+        line_start: usize,
+        truncated: bool,
+        expected: Option<Original>,
+    ) {
+        let sidecar = photo_sidecar(PHOTO_SHA256).to_string();
+        let output = FileReadOutput::File {
+            path: format!("/project/{SIDECAR_FILE}"),
+            relative_path: SIDECAR_FILE.into(),
+            text: sidecar.clone(),
+            numbered_text: String::new(),
+            line_start,
+            line_end: line_start,
+            total_lines: line_start + usize::from(truncated),
+            truncated,
+            limit_clamped_to: None,
+        };
+
+        let read = remote_file_read_result(output, &sidecar);
+
+        assert_eq!(
+            read.model_suffix,
+            expected.and_then(|original| annotations::describe_sidecar(&sidecar, original))
+        );
+    }
+
+    /// A sidecar on `PHOTO_FILE` whose notes were made on the file hashing to
+    /// `recorded`.
+    fn photo_sidecar(recorded: &str) -> Value {
+        json!({
+            "format": "caudra-annotations", "version": 1,
+            "source": { "name": PHOTO_FILE, "sha256": recorded, "media": "image", "width": 1920, "height": 1080 },
+            "notes": [{ "id": "n1", "text": "button misaligned", "created": "2026-11-24T10:00:00Z",
+                "target": { "type": "image", "box": { "x": 10, "y": 20, "width": 300, "height": 80 } },
+                "marks": [{ "kind": "rect", "color": "red", "size": "medium", "x": 10, "y": 20, "width": 300, "height": 80 }] }]
+        })
+    }
+
+    /// What the model reads after the read `page` of `sidecar`, beside `photo`,
+    /// with `photo_rule` on reading the photo.
+    fn read_sidecar(
+        sidecar: &str,
+        photo: Photo,
+        photo_rule: Option<Effect>,
+        mut page: Value,
+    ) -> String {
+        let root = TempDir::new().expect("tempdir");
+        let project = root.path().canonicalize().unwrap();
+        let (_host, registry) = host_and_registry(&project);
+        let mut ctx = context(&project, Arc::clone(&registry), CancelToken::none());
+        ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig {
+                default: DefaultEffect::Allow,
+                rules: photo_rule
+                    .map(|effect| PermissionRule {
+                        tool: ToolKey::native(FILE_READ_TOOL_NAME),
+                        scope: Some(project.join(PHOTO_FILE).to_string_lossy().into_owned()),
+                        effect,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..PermissionsConfig::default()
+            },
+            project.clone(),
+            Arc::default(),
+        ));
+        fs::write(project.join(SIDECAR_FILE), sidecar).unwrap();
+        photo.write(&project.join(PHOTO_FILE));
+        page["filePath"] = json!(SIDECAR_FILE);
+
+        let done = smol::block_on(tool_dispatch::run(
+            &registry,
+            None,
+            "read-sidecar".into(),
+            FILE_READ_TOOL_NAME,
+            &page,
+            &ctx,
+            Emit::Silent,
+        ));
+
+        assert!(!done.is_error);
+        done.model_suffix.unwrap_or_default()
     }
 
     #[test]

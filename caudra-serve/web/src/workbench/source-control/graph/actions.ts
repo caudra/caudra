@@ -1,4 +1,5 @@
-import type { WorktreeRef } from "@/center/model"
+import type { CompareSide, WorktreeRef } from "@/center/model"
+import { HEAD, type CompareItem } from "@/workbench/compare"
 import { copy } from "#web/lib/clipboard"
 import { WorkbenchError } from "@/workbench/client"
 import type { ActionDialog } from "../../dialogs"
@@ -15,6 +16,10 @@ const CONFLICT = 409
 export type CommitActions = {
   /** Reads where the commit's page on the code host is. */
   client: Client
+  /** Where Select for Compare finds the commit and its refs. */
+  worktree: WorktreeRef
+  /** The checked-out branch, which a ref compares with, else null on a detached `HEAD`. */
+  current: string | null
   /** Opens the commit in a tab of its own, kept unless the intent says otherwise. */
   view: (intent?: OpenIntent) => void
   copyId: () => void
@@ -62,6 +67,15 @@ export function changesetOf({ commit, row }: GraphItem, { head, upstream }: Pick
   return base && revision ? { key: `${base}..${revision}`, revision, base } : null
 }
 
+/** The incoming or outgoing changes as a compare tab shows them: what
+ * `upstream` has that the checked-out branch lacks, or the reverse. Null for
+ * a commit, or with no upstream. */
+export function rangeComparison({ commit, row }: GraphItem, upstream: string | undefined, current: string | null): { base: CompareSide; head: CompareSide } | null {
+  if (commit || upstream === undefined || (row.kind !== "incoming" && row.kind !== "outgoing")) return null
+  const branch = { rev: current ?? HEAD }
+  return row.kind === "incoming" ? { base: branch, head: { rev: upstream } } : { base: { rev: upstream }, head: branch }
+}
+
 export function changesetFiles(client: Client, { revision, base }: Changeset): Promise<RangeFiles> {
   return base ? client.range(base, revision) : commitDetail(client, revision)
 }
@@ -74,6 +88,8 @@ export type FileCommands = {
   openFile: (path: string, intent?: OpenIntent) => void
   openAt: (path: string) => void
   present: (path: string) => boolean
+  /** The file as Select for Compare takes it, at `revision`. */
+  compareAt: (path: string) => CompareItem
 }
 
 export function fileCommands(openInTab: ReturnType<typeof useOpenInTab>, worktree: WorktreeRef, { revision, base }: Changeset, present: (path: string) => boolean): FileCommands {
@@ -83,7 +99,13 @@ export function fileCommands(openInTab: ReturnType<typeof useOpenInTab>, worktre
     openFile: (path, intent) => openInTab.reveal(worktree, path, intent),
     openAt: path => openInTab.diff(worktree, path, "revision", { keep: true, revision }),
     present,
+    compareAt: path => ({ worktree, rev: revision, revLabel: revision.slice(0, SHORT_HASH), path, kind: "file" }),
   }
+}
+
+/** The whole worktree at `rev` as Select for Compare takes it. */
+export function rootAt(worktree: WorktreeRef, rev: string, revLabel = rev): CompareItem {
+  return { worktree, rev, revLabel, path: "", kind: "folder" }
 }
 
 export function commitMessage(commit: Pick<GraphCommit, "summary" | "body">): string {
@@ -91,7 +113,7 @@ export function commitMessage(commit: Pick<GraphCommit, "summary" | "body">): st
 }
 
 /** What the commit menu does to `commit`, asking through `confirm` first where it changes the repository. */
-export function commitActions(commit: GraphCommit, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void, open: Pick<CommitActions, "view" | "showInGraph">, context: RefContext): CommitActions {
+export function commitActions(commit: GraphCommit, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void, open: Pick<CommitActions, "worktree" | "view" | "showInGraph">, context: RefContext): CommitActions {
   const short = commit.id.slice(0, SHORT_HASH)
   const checkout = () => confirm({
     title: `Check out ${short}?`, description: "HEAD moves to this commit, detached from any branch. Commits made there belong to no branch until you create one.", action: "Checkout",
@@ -104,6 +126,7 @@ export function commitActions(commit: GraphCommit, client: Client, git: GitRunne
   return {
     ...open,
     client,
+    current: context.states.current,
     copyId: () => copy(commit.id, "Commit ID"),
     copyMessage: () => copy(commitMessage(commit), "Message", true),
     checkout,

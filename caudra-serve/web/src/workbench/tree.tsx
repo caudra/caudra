@@ -1,11 +1,12 @@
 import { memo, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
 import {
-  AtSignIcon, ChevronsDownUpIcon, CopyIcon, DownloadIcon, FileArchiveIcon, FilePlusIcon, FolderPlusIcon, FolderUpIcon, MoreHorizontalIcon,
-  PencilIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UploadIcon,
+  AtSignIcon, ChevronsDownUpIcon, CopyIcon, DownloadIcon, FileArchiveIcon, FilePlusIcon, FolderPlusIcon, FolderUpIcon, GitCompareArrowsIcon, MoreHorizontalIcon,
+  PencilIcon, PlusIcon, RefreshCwIcon, StickyNoteIcon, Trash2Icon, UploadIcon,
 } from "lucide-react"
 import { toast } from "sonner"
 
+import { isSidecar, originalPath } from "@/annotate/sidecar"
 import { worktreeKey } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
 import { FileTypeIcon } from "#web/components/file-icon"
@@ -23,8 +24,11 @@ import { within } from "@/lib/paths"
 import { usePanel } from "#web/router"
 import { downloadUrl } from "#web/media/client"
 import { useApp } from "@/store"
+import type { CompareItem } from "@/workbench/compare"
+import { COMPARE_LABELS, CompareItems, useOpenComparison } from "./compare-selection"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
+import { useNotesFilesShown } from "./files-view-setting"
 import { useFolders } from "./listings"
 import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "@/workbench/model"
 import { useAddToChat, useOpenInTab } from "./open"
@@ -44,6 +48,10 @@ const OWN_MENU = `${TREE_ROW}, [role="menu"]`
 const OUTSIDE_SESSION = "Add to chat works only for files in the session's directory."
 const UNSAVED = "Save or close unsaved tabs before renaming or deleting."
 const UNSAVED_DELETE = "Save or close unsaved tabs before deleting."
+export const HAS_NOTES = "Has notes"
+export const SHOW_NOTES_FILES = "Show notes files"
+/** How a screen reader describes a row git ignores, which the tree draws greyed. */
+export const IGNORED = "Ignored"
 const OVERSCAN = 8
 /** The keys that open a menu button's dropdown, as Radix's trigger takes them. */
 const OPENING_KEYS = new Set(["Enter", " ", "ArrowDown"])
@@ -72,7 +80,7 @@ type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: b
  * A reveal request, or a change of `current`, expands the folders above its file, then selects and scrolls to it once the tree is `shown`.
  * In a `section`, its header holds New and Refresh in place of the toolbar, which otherwise starts with `lead`. */
 export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order, section, lead }: FileTreeProps) {
-  const { listings, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored, settle, refresh } = workbench
+  const { listings, expanded, setExpanded, loadChildren, settle, refresh } = workbench
   const children = useFolders(listings)
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
@@ -80,12 +88,14 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const { sessionId } = usePanel()
   const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd : undefined)
   const addToChat = useAddToChat()
+  const openComparison = useOpenComparison()
   const open = (path: string, keep = false) => openInTab.file(worktreeRefOf(worktree), path, { keep })
   const closeTabs = (from: string) => {
     const key = keyOf(worktree)
     reconcile(tab => tab.kind === "file" && worktreeKey(tab) === key && within(from, tab.path), [])
   }
-  const rows = useMemo(() => projectTree(children, expanded, order ?? "name"), [children, expanded, order])
+  const [notesShown, setNotesShown] = useNotesFilesShown()
+  const rows = useMemo(() => projectTree(children, expanded, order ?? "name", notesShown), [children, expanded, order, notesShown])
   const keys = useMemo(() => rows.map(row => row.path), [rows])
   const decoration = useMemo(() => statusDecorations(workbench.status), [workbench.status])
   const drafted = Object.values(workbench.documents).filter(document => dirty(document) || document.saving).map(document => document.path).join("\n")
@@ -152,16 +162,19 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     await settle(moved)
     undoToast("Renamed", () => { void client.rename(to, from).then(() => settle(moved)).catch(error => toast.error(error.message)) })
   } })
-  /** Deletes `targets` deepest first, so a folder whose every entry is among them is empty by its turn. */
+  /** Deletes `targets` deepest first, so a folder whose every entry is among them is empty by its turn.
+   * A file's notes go with it, so a notes file picked beside its file is left to it. */
   const remove = (targets: TreeRow[]) => setAction({ title: "Delete from disk?", description: `${targets.length === 1 ? targets[0]!.path : counted(targets.length, "item", "items")} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: () => settling(async () => {
-    for (const { path } of targets.toSorted((a, b) => b.depth - a.depth)) {
-      await client.delete(path, includeIgnored)
+    const picked = new Set(targets.map(target => target.path))
+    const deleted = targets.filter(target => !isSidecar(target.path) || !picked.has(originalPath(target.path)))
+    for (const { path } of deleted.toSorted((a, b) => b.depth - a.depth)) {
+      await client.delete(path)
       closeTabs(path)
     }
   }, () => settle(new Set(targets.map(target => target.path)))) })
   /** The rows a command on `row` acts on: every picked row when `row` is one of them, else `row` alone. */
   const targetsOf = (row: TreeRow) => selection.paths.has(row.path) ? rows.filter(listed => selection.paths.has(listed.path)) : [row]
-  const download = (path: string) => client.downloadTicket(path, includeIgnored)
+  const download = (path: string) => client.downloadTicket(path)
     .then(ticket => downloadUrl(ticket.url), (error: unknown) => { toast.error(errorMessage(error)) })
   const uploads = useUploads({
     client, settle, place: placeOf(worktree.root),
@@ -171,6 +184,14 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     (folder, transfer) => { void fromDrop(folder, transfer).then(set => uploads.upload(folder, set)) },
     path => { const row = rows.find(row => row.path === path); if (row && !row.expanded) toggle(row) },
   )
+  const compareTarget = (path: string, kind: CompareItem["kind"]): CompareItem => ({ worktree: worktreeRefOf(worktree), path, kind })
+  /** Two picked rows of one kind as Compare Selected takes them, the one picked first as the old side. */
+  const comparedPair = (targets: TreeRow[]): [CompareItem, CompareItem] | null => {
+    const picked = [...selection.paths]
+    const [old, next] = targets.toSorted((a, b) => picked.indexOf(a.path) - picked.indexOf(b.path))
+    if (targets.length !== 2 || !old || !next || old.kind !== next.kind || old.kind === "unknown") return null
+    return [compareTarget(old.path, compareKind(old.kind)), compareTarget(next.path, compareKind(next.kind))]
+  }
   /** The commands for `row`, or for the tree's root when null, as a right-click menu or as the dropdown of a button. */
   const menuItems = (row: TreeRow | null, kind: MenuKind) => {
     const { Item, Separator, Label: Note, CheckboxItem: Checkbox } = menuParts(kind)
@@ -192,9 +213,11 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         <Item onSelect={() => { void download("") }}><FileArchiveIcon />Download as .zip</Item>
         <Item onSelect={() => copy(worktree.root, "Path")}><CopyIcon />Copy full path</Item>
         <Separator />
+        <CompareItems target={compareTarget("", "folder")} kind={kind} />
+        <Separator />
         <Item onSelect={() => { void refresh() }}><RefreshCwIcon />Refresh</Item>
         <Item disabled={expanded.size === 0} onSelect={() => setExpanded(new Set())}><ChevronsDownUpIcon />Collapse all folders</Item>
-        <Checkbox inset checked={includeIgnored} onCheckedChange={checked => setIncludeIgnored(checked === true)}>Show ignored files</Checkbox>
+        <Checkbox inset checked={notesShown} onCheckedChange={checked => setNotesShown(checked === true)}>{SHOW_NOTES_FILES}</Checkbox>
       </>
     }
     const targets = targetsOf(row)
@@ -202,10 +225,12 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     if (targets.length > 1) {
       const mentions = sessionId && cwd && targets.every(target => target.kind !== "directory") ? targets.map(target => worktreeFileMention(cwd, worktree.root, target.path)) : undefined
       const outside = mentions?.includes(null)
+      const pair = comparedPair(targets)
       return <>
         <Note>{counted(targets.length, "item", "items")} selected</Note>
         {mentions !== undefined && <Item disabled={outside} onSelect={() => addToChat(...mentions.filter(mention => mention !== null))}><AtSignIcon />Add to chat</Item>}
         <Item onSelect={() => copy(targets.map(target => target.path).join("\n"), "Paths")}><CopyIcon />Copy paths</Item>
+        {pair && <Item onSelect={() => openComparison(...pair)}><GitCompareArrowsIcon />{COMPARE_LABELS.selected}</Item>}
         <Separator />
         <Item variant="destructive" disabled={drafts} onSelect={() => remove(targets)}><Trash2Icon />Delete…</Item>
         {outside && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
@@ -220,6 +245,10 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       <Item onSelect={() => copy(row.path, "Path")}><CopyIcon />Copy path</Item>
       {row.kind !== "unknown" && <Item onSelect={() => { void download(row.path) }}>{row.kind === "directory" ? <><FileArchiveIcon />Download as .zip</> : <><DownloadIcon />Download</>}</Item>}
       <Separator />
+      {row.kind !== "unknown" && <>
+        <CompareItems target={compareTarget(row.path, compareKind(row.kind))} kind={kind} revision />
+        <Separator />
+      </>}
       <Item disabled={drafts} onSelect={() => rename(row.path)}><PencilIcon />Rename…</Item>
       <Item variant="destructive" disabled={drafts} onSelect={() => remove([row])}><Trash2Icon />Delete…</Item>
       {mention === null && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
@@ -291,8 +320,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   return <div className="flex min-h-0 flex-1 flex-col">
     <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-2 border-y px-2">
       {lead}
-      <label className="ml-auto flex items-center gap-1.5 text-xs"><input type="checkbox" checked={includeIgnored} onChange={event => setIncludeIgnored(event.target.checked)} />Show ignored</label>
-      {newEntry}
+      <span className="ml-auto flex">{newEntry}</span>
     </div>
     {body}
   </div>
@@ -341,11 +369,11 @@ const sameRow = (before: FileRowProps, after: FileRowProps) => (Object.keys(afte
 const FileRow = memo(function FileRow({ row, index, top, height, status, tabbable, current, selected, menuOpen, actions, drop }: FileRowProps) {
   const { choose, keep, focusRow, rowCount, selectAll, narrow, remove, toggle, setMenu } = actions
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}>
-    <div role="none" data-tree-row data-path={row.path} data-folder={row.kind === "directory" || undefined} data-collapsed={(row.kind === "directory" && !row.expanded) || undefined} data-drop={drop}
+    <div role="none" data-tree-row data-path={row.path} data-folder={row.kind === "directory" || undefined} data-collapsed={(row.kind === "directory" && !row.expanded) || undefined} data-ignored={row.ignored || undefined} data-drop={drop}
       className={cn(ROW, "absolute left-0 w-full", selected ? "bg-primary/10" : current && "bg-accent/50", "data-[drop=inside]:bg-primary/5 data-[drop=target]:bg-primary/10 data-[drop=target]:ring-1 data-[drop=target]:ring-primary data-[drop=target]:ring-inset")} style={{ top, height }}>
       <Indent depth={row.depth} start={TREE_START} />
       <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
-        tabIndex={tabbable ? 0 : -1} aria-current={current ? "true" : undefined} aria-selected={selected}
+        tabIndex={tabbable ? 0 : -1} aria-current={current ? "true" : undefined} aria-selected={selected} aria-description={row.ignored ? IGNORED : undefined}
         className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px] focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" title={row.path}
         onClick={event => choose(row, pickOf(event))}
         onDoubleClick={event => { if (pickOf(event) === "only") keep(row) }}
@@ -363,7 +391,8 @@ const FileRow = memo(function FileRow({ row, index, top, height, status, tabbabl
         }} data-row={index}>
         {row.kind === "directory" ? <Chevron open={row.expanded} /> : <ChevronSpace />}
         <FileTypeIcon path={row.path} folder={row.kind === "directory"} open={row.expanded} />
-        <span className="truncate">{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
+        <span className={cn("truncate", row.ignored && "text-muted-foreground")}>{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
+        {row.annotated && <span role="img" aria-label={HAS_NOTES} title={HAS_NOTES} className="flex shrink-0 text-muted-foreground"><StickyNoteIcon className="size-3" /></span>}
         {status && <span className="ml-auto flex" aria-label={`Git status ${status}`}><StatusLetter status={status} /></span>}
       </button>
       <span className={cn(ON_HOVER, "has-data-[state=open]:opacity-100")}>
@@ -399,6 +428,8 @@ function dropShown(target: string | null, path: string): FileRowProps["drop"] {
   if (!target) return undefined
   return path === target ? "target" : within(target, path) ? "inside" : undefined
 }
+
+const compareKind = (kind: TreeRow["kind"]): CompareItem["kind"] => kind === "directory" ? "folder" : "file"
 
 /** The folders above `path`, outermost first. */
 function ancestors(path: string): string[] {

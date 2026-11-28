@@ -10,33 +10,46 @@ rust-version.workspace = true
 
 [dependencies]
 caudra-config = { workspace = true }
+adblock = { workspace = true }
+aes = { workspace = true }
 base64 = { workspace = true }
+cbc = { workspace = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
+image = { workspace = true, features = ["jpeg"] }
 isahc = { workspace = true }
 lru = { workspace = true }
+ring = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
+workcell-net = { workspace = true }
+zeroize = { workspace = true }
 zip = { workspace = true }
 workspace-hack.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
-image = { workspace = true }
-sha2 = { workspace = true }
+async-trait = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+workcell-mcp-web = { workspace = true }
 
 # The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
 [lints.clippy]

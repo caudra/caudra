@@ -1,4 +1,3 @@
-import json
 import os
 import runpy
 import subprocess
@@ -48,7 +47,6 @@ class SweepTests(unittest.TestCase):
         unit_hash: str,
         used: float,
         built: float | None = None,
-        profile_hash: int = 1,
         size: int = KIB,
     ) -> Path:
         built = used if built is None else built
@@ -58,9 +56,7 @@ class SweepTests(unittest.TestCase):
         (unit / "out").mkdir()
         (unit / "out" / f"lib{package}.rlib").write_bytes(bytes(size))
         record = fingerprint / f"lib-{package}.json"
-        record.write_text(
-            json.dumps({"profile": profile_hash, "features": "[]", "target": 7})
-        )
+        record.write_text("{}")
         self.age(record, built)
         stamp = fingerprint / f"lib-{package}"
         stamp.write_text(unit_hash)
@@ -121,16 +117,14 @@ class SweepTests(unittest.TestCase):
         self.sweep("1G")
         self.assertTrue(read.exists())
 
-    def test_superseded_units_go_before_older_live_ones(self):
-        live_elsewhere = self.unit("heck", "1", 6 * HOUR)
-        superseded = self.unit("dunce", "2", 3 * HOUR, built=5 * HOUR)
-        newest = self.unit("dunce", "3", 2 * HOUR)
-        other_profile = self.unit("dunce", "4", 4 * HOUR, profile_hash=2)
-        self.sweep("4K")
-        self.assertFalse(superseded.exists())
-        self.assertTrue(live_elsewhere.exists())
-        self.assertTrue(newest.exists())
-        self.assertTrue(other_profile.exists())
+    def test_a_newer_unit_of_the_same_package_does_not_doom_a_live_one(self):
+        oldest = self.unit("heck", "1", 6 * HOUR)
+        checked = self.unit("dunce", "2", 3 * HOUR, built=5 * HOUR)
+        clippy = self.unit("dunce", "3", 2 * HOUR)
+        self.sweep("2.5K")
+        self.assertFalse(oldest.exists())
+        self.assertTrue(checked.exists())
+        self.assertTrue(clippy.exists())
 
     @unittest.skipIf(os.name == "nt", "Cargo's build lock is a flock on Unix")
     def test_a_profile_a_running_build_locks_is_left_alone(self):

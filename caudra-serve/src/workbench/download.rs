@@ -70,13 +70,7 @@ pub(super) async fn ticket(
     Query(selection): Query<Selection>,
     Json(request): Json<FileQuery>,
 ) -> Result<Json<PlayTicketReply>, ApiError> {
-    let scope = file_scope(
-        &state.frame_prefix,
-        DOWNLOAD_PATH,
-        &id,
-        &request.path,
-        request.include_ignored,
-    );
+    let scope = file_scope(&state.frame_prefix, DOWNLOAD_PATH, &id, &request.path);
     run(Arc::clone(&state), id, Access::Read, move |root, _| {
         opened(root, &request).map(drop)
     })
@@ -89,8 +83,9 @@ pub(super) async fn ticket(
     )?))
 }
 
-/// The file `path` names as an attachment, or the folder as a zip archive
-/// of what the tree shows, until the ticket's device signs out.
+/// The file `path` names as an attachment, or the folder as a zip archive,
+/// until the ticket's device signs out. The archive leaves out ignored
+/// entries unless the folder itself is ignored.
 pub(super) async fn download(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -98,13 +93,7 @@ pub(super) async fn download(
     Query(ticket): Query<TicketQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let scope = file_scope(
-        &state.frame_prefix,
-        DOWNLOAD_PATH,
-        &id,
-        &query.path,
-        query.include_ignored,
-    );
+    let scope = file_scope(&state.frame_prefix, DOWNLOAD_PATH, &id, &query.path);
     let closed = state
         .auth
         .admit_playback_ticket(ticket.ticket(), &scope, Instant::now())
@@ -148,7 +137,7 @@ pub(super) async fn download(
 /// The file `query` names, opened, or the folder, ready to walk. The whole
 /// worktree is the folder named after its root.
 fn opened(root: &Root, query: &FileQuery) -> Result<Download, ApiError> {
-    let resolved = root.resolve(&query.path, query.include_ignored)?;
+    let resolved = root.resolve(&query.path)?;
     let name = resolved.file_name().map_or_else(
         || UNNAMED.to_owned(),
         |name| name.to_string_lossy().into_owned(),
@@ -157,7 +146,7 @@ fn opened(root: &Root, query: &FileQuery) -> Result<Download, ApiError> {
         return Ok(Download::Folder {
             root: Root::new(root.path())?,
             path: query.path.clone(),
-            include_ignored: query.include_ignored,
+            include_ignored: root.ignored(&query.path),
             name,
         });
     }

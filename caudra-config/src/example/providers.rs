@@ -265,6 +265,7 @@ mod tests {
             model: Some(TEXT.into()),
             api_key_env: Some(TEXT.into()),
             allow_http: Some(true),
+            images: Some(true),
         };
         let image_endpoint = ImageEndpointDef {
             wire: ImageWire::Openai,

@@ -1,8 +1,10 @@
-//! The built-in browser's routes: each project's Chromium, its viewer and DevTools sockets, the
-//! download the user consents to, the ports this user listens on, and the agent calls a terminal
-//! sends over the control socket.
+//! The built-in browser's routes: one Chromium per profile, which profile each project uses, its
+//! viewer and DevTools sockets, the download the user consents to, the ports this user listens
+//! on, and the agent calls a terminal sends over the control socket.
 
+mod command;
 mod dom;
+mod profiles;
 mod reach;
 mod service;
 mod sockets;
@@ -46,7 +48,14 @@ use crate::projects::project_id;
 use crate::routes::attachment;
 use crate::websocket;
 
+pub use command::{
+    BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles,
+    create_browser_profile, delete_browser_profile, import_browser_cookies,
+    preview_browser_cookies, set_browser_profile_extensions, set_browser_profile_filter_lists,
+    use_browser_profile,
+};
 pub use reach::over_socket_reach;
+use service::ServingError;
 pub(crate) use service::{BrowserState, Browsers};
 
 use reach::{AGENT_CALL_TIMEOUT, InProcess};
@@ -106,6 +115,16 @@ impl ApiError {
     }
 }
 
+impl From<ServingError> for ApiError {
+    fn from(error: ServingError) -> Self {
+        let status = match &error {
+            ServingError::Browser(_) => StatusCode::CONFLICT,
+            ServingError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, error)
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
@@ -128,6 +147,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route(DEVTOOLS_TICKET_PATH, post(devtools_ticket))
         .route(dom::FRAME_TICKET_PATH, post(dom::frame_ticket))
         .route(DOWNLOAD_PATH, get(download))
+        .merge(profiles::routes())
 }
 
 /// The routes only the command line's secret opens.
@@ -179,7 +199,7 @@ async fn status(
     Path(project): Path<String>,
 ) -> Result<Json<BrowserStatus>, ApiError> {
     known(&state, &project).await?;
-    Ok(Json(state.projects.browsers().status(&project)))
+    Ok(Json(state.projects.browsers().status(&project).await?))
 }
 
 /// Starts the download the user agreed to in the web UI. The secret is refused: the agent holds
@@ -209,11 +229,7 @@ async fn ticket(
     Path((project, _)): Path<(String, ViewerKind)>,
 ) -> Result<StatusCode, ApiError> {
     known(&state, &project).await?;
-    state
-        .projects
-        .browsers()
-        .supervisor(&project)
-        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
+    state.projects.browsers().supervisor(&project).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -230,14 +246,11 @@ async fn devtools_ticket(
     let browser = state
         .projects
         .browsers()
-        .running(&project)
+        .holding(&project, &request.tab)
         .and_then(|supervisor| supervisor.current())
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, NOT_RUNNING))?;
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_TAB))?;
     if !browser.devtools() {
         return Err(ApiError::new(StatusCode::CONFLICT, NO_FRONTEND));
-    }
-    if browser.owner(&request.tab).is_none() {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_TAB));
     }
     let ticket = state
         .auth
@@ -272,7 +285,6 @@ async fn devtools_asset(
     let browsers = state.projects.browsers();
     let browser = browsers
         .running(&project)
-        .and_then(|supervisor| supervisor.current())
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_RUNNING))?;
     let asset = browsers
         .assets()
@@ -306,9 +318,7 @@ async fn download(
     let (download, path) = state
         .projects
         .browsers()
-        .running(&project)
-        .and_then(|supervisor| supervisor.current())
-        .and_then(|browser| browser.download(&guid))
+        .download(&project, &guid)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_DOWNLOAD))?;
     let file = tokio::fs::File::open(&path)
         .await

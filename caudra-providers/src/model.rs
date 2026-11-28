@@ -993,7 +993,10 @@ impl Model {
             | ModelPurpose::Compact
             | ModelPurpose::Memory
             | ModelPurpose::Learn => Ok(Some(anchor.clone())),
-            ModelPurpose::Title | ModelPurpose::Goal | ModelPurpose::Extract => {
+            ModelPurpose::Title
+            | ModelPurpose::Goal
+            | ModelPurpose::Extract
+            | ModelPurpose::Browser => {
                 Self::resolve_chosen(ModelPurpose::Fast, anchor, policy, seen)
             }
             ModelPurpose::Dream => Self::resolve_chosen(ModelPurpose::Learn, anchor, policy, seen),
@@ -1644,6 +1647,7 @@ mod tests {
     #[test_case(ModelPurpose::Title, "openai/gpt-5.6-luna" ; "title_uses_fast")]
     #[test_case(ModelPurpose::Goal, "openai/gpt-5.6-luna" ; "goal_uses_fast")]
     #[test_case(ModelPurpose::Extract, "openai/gpt-5.6-luna" ; "extract_uses_fast")]
+    #[test_case(ModelPurpose::Browser, "openai/gpt-5.6-luna" ; "browser_uses_fast")]
     #[test_case(ModelPurpose::Memory, OPENAI_CHAT_SPEC ; "memory_keeps_anchor")]
     #[test_case(ModelPurpose::Learn, OPENAI_CHAT_SPEC ; "learn_keeps_anchor")]
     #[test_case(ModelPurpose::Dream, OPENAI_CHAT_SPEC ; "dream_follows_learn")]

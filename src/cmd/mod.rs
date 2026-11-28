@@ -1,6 +1,7 @@
 mod accounts;
 mod acp;
 mod agents;
+mod browser_profiles;
 mod commissions;
 mod config;
 mod connect;
@@ -30,6 +31,7 @@ mod worktree;
 
 use std::any::Any;
 use std::env;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -538,7 +540,8 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
             Command::Serve { .. }
             | Command::Node { .. }
             | Command::Link { .. }
-            | Command::Memory { .. },
+            | Command::Memory { .. }
+            | Command::Browser { .. },
         ) => features.require(Feature::Serve),
         Some(Command::Connect { .. }) => features
             .require(Feature::Serve)
@@ -626,6 +629,7 @@ pub fn dispatch(
         Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
         Some(Command::Memory { action }) => return memory::run(action, &cli).map(Finish::Exit),
+        Some(Command::Browser { action }) => browser_profiles::run(action, &mut io::stdout())?,
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {

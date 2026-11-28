@@ -140,6 +140,9 @@ pub struct WebfetchOutput {
     pub extraction_method: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extraction_low_signal: Option<bool>,
+    /// Set when a browser rendered the page, because its fetched HTML held little readable text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
