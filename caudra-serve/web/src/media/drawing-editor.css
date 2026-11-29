@@ -1,0 +1,9 @@
+/* What the pinned Excalidraw shows without a prop to turn it off: the Library button, the
+   more-tools entries for web embeds and Mermaid (which share one test id), Add to library, and
+   the Help dialog's links to the web. */
+.drawing-editor .default-sidebar-trigger,
+.drawing-editor .dropdown-menu-item[data-testid="toolbar-embeddable"],
+.drawing-editor .context-menu [data-testid="addToLibrary"],
+.drawing-editor .HelpDialog__header {
+  display: none;
+}

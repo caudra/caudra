@@ -1,37 +1,86 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { lazy, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { toast } from "sonner"
 
 import { useResolvedTheme } from "#web/components/theme"
+import { DocsLinks, docsLinkPlace } from "#web/docs/links"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
+import { worktreeRef } from "@/center/model"
+import { linkable } from "@/chat/markdown-blocks"
 import { byteLength } from "@/composer/draft"
-import { readDrawing, type DrawingFile } from "@/drawing/file"
+import { readDrawing, type DrawingFile, type DrawingTarget } from "@/drawing/file"
 import { openDrawing, readOnlyReasons } from "@/drawing/scene"
-import { mediaKey, type DrawingMedia } from "@/media/model"
+import { nodeOf } from "@/lib/node"
+import { mediaKey, type DrawingMedia, type FileSource } from "@/media/model"
+import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
+import { useApp } from "@/store"
+import { EVERY_SESSION } from "@/store/send-gate"
 import type { TextSnapshot } from "@/workbench/model"
 import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
-import { drawingPicture, EmptyDrawing, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
-import { EMPTY_DRAWING, LOADING_DRAWING, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
+import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
+import { DrawingSaver, keptDrawings, type SaveState, type Unsaved } from "./drawing-saver"
+import { DONE, EDIT, EMPTY_DRAWING, LOADING_DRAWING, LOADING_EDITOR, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
+import { conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
 import { images } from "./image-store"
 import { TEXT_CUT, textStart } from "./resource"
+import { COPY_DESCRIPTION, DISCARD, DISCARD_DESCRIPTION, DISCARD_TITLE, editsKept, KEPT_COPY_DESCRIPTION, KEPT_HINT, OPEN, RELOAD, RELOAD_DESCRIPTION, RELOAD_TITLE, SAVE_AS_COPY, SAVE_COPY } from "./sheet-words"
 import { ZoomControls } from "./zoom-controls"
 
+const DrawingEditor = lazy(() => loadExcalidraw().then(() => import("./drawing-editor")))
+const NEW_TAB = "_blank"
+const NO_OPENER = "noopener,noreferrer"
+const NO_PATHS: ReadonlySet<string> = new Set()
+const NOT_EDITING: SaveState = { status: "saved" }
+const NO_UNSUBSCRIBE = () => {}
+const notEditing = () => NOT_EDITING
+const subscribeNone = () => NO_UNSUBSCRIBE
+
 type Failure = { key: string; error: string }
+/** The editor the viewer shows: the file it opened, and the saver of its edits. */
+type Editing = { opened: DrawingFile; saver: DrawingSaver }
+
+/** Numbers the holds that going editors put on prompts, so an editor's second hold never replaces
+ * its first. */
+let holds = 0
 
 /** A drawing as a picture to zoom, with why the editor must leave it as it is, which names what the
  * picture shows as empty boxes; or, when it does not draw, its file's text and why. `snapshot` is
  * the worktree file a Files tab holds; without it the viewer reads the file or stored version
- * `item` names. */
-export default function DrawingViewer({ item, snapshot }: { item: DrawingMedia; snapshot?: TextSnapshot }) {
+ * `item` names.
+ *
+ * A worktree file that draws whole opens in Excalidraw with Edit, unless the tab says it is not
+ * `editable` or the page is laid out for a phone. The editor saves the person's edits to the file a
+ * second after the last, and never over a version of the file it did not open or write: once the
+ * file changes under it, it keeps the edits and offers to save them as a copy or reload the file.
+ * Done saves and shows the saved file as a picture again. */
+export default function DrawingViewer({ item, snapshot, editable = true }: { item: DrawingMedia; snapshot?: TextSnapshot; editable?: boolean }) {
   const worktree = useMediaWorktree()
   const { node, instance } = useMediaTarget()
   const session = useMediaSession()
   const theme = useResolvedTheme()
+  const phone = usePhoneLayout()
+  const openDocs = useContext(DocsLinks)
+  const openFile = useApp((state) => state.openFile)
+  const flushBeforeSend = useApp((state) => state.flushBeforeSend)
   const [read, setRead] = useState<{ key: string; file: DrawingFile } | Failure | null>(null)
   const [failed, setFailed] = useState<{ key: string; error: unknown } | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [zoom, setZoom] = useState(1)
+  const [editing, setEditing] = useState<Editing | null>(null)
+  /** The saver of the last edit, whose saved version the viewer shows while the file it reads is
+   * one that edit opened or wrote. */
+  const [edited, setEdited] = useState<DrawingSaver | null>(null)
+  const [action, setAction] = useState<ActionDialog | null>(null)
+  const gateKey = useId()
+  const save = useSyncExternalStore(editing?.saver.subscribe ?? subscribeNone, editing?.saver.state ?? notEditing)
+  const source = item.source.type === "file" ? item.source : null
+  const fileKey = source && keyOf(source)
+  const kept = useSyncExternalStore(keptDrawings.subscribe, keptDrawings.all).find((entry) => entry.file === fileKey)
   const key = mediaKey(item)
   const shown = useRef(item)
   shown.current = item
+  const target = (): DrawingTarget => ({ tree: worktree(), node, instance, session })
   useEffect(() => {
     if (snapshot) return
     const controller = new AbortController()
@@ -45,7 +94,7 @@ export default function DrawingViewer({ item, snapshot }: { item: DrawingMedia; 
     )
     return () => controller.abort()
   }, [key, snapshot, worktree, node, instance, session, attempt])
-  const file = useMemo(
+  const onDisk = useMemo(
     () =>
       snapshot
         ? { text: snapshot.contents, bytes: byteLength(snapshot.contents), hash: snapshot.hash }
@@ -54,6 +103,7 @@ export default function DrawingViewer({ item, snapshot }: { item: DrawingMedia; 
           : null,
     [snapshot, read, key]
   )
+  const file = useMemo(() => (onDisk && edited?.knows(onDisk.hash) ? savedFile(edited) : onDisk), [onDisk, edited])
   const opened = useMemo(() => file && openDrawing(file.text, file.bytes), [file])
   const drawing = opened && "scene" in opened ? opened : null
   const picture = file && drawing ? pictureKey(file.hash, { theme, pixels: VIEW_PIXELS }) : null
@@ -73,25 +123,188 @@ export default function DrawingViewer({ item, snapshot }: { item: DrawingMedia; 
   const drawn = picture === null || url === undefined ? null : pictureLeftOut(images.peek(picture))
   const readOnly = drawing ? [...(item.source.type === "media" ? [STORED_VERSION] : []), ...(drawn ? readOnlyReasons(drawing, drawn) : drawing.readOnly)] : []
   const status = error ?? (refusal !== null ? shownAsText(refusal) : readOnly.length > 0 ? readOnlyText(readOnly) : "")
+  const canEdit = editable && !phone && source !== null && file !== null && (drawn !== null || empty) && refusal === null && error === null && readOnly.length === 0
   const retry = () => {
     setRead(null)
     setFailed(null)
     setAttempt((count) => count + 1)
   }
+
+  /** Shows the file on disk as a picture again, read anew. */
+  const leave = () => {
+    setEdited(null)
+    setEditing(null)
+    if (!snapshot) retry()
+  }
+
+  const edit = () => {
+    if (source === null || file === null) return
+    const where = target()
+    const write = async (text: string, base: string) => (await writeFileBytes(source, where, encoded(text), base, mediaRequest)).hash
+    setEditing({ opened: file, saver: new DrawingSaver(file.hash, file.text, write) })
+  }
+
+  const done = (saver: DrawingSaver) => {
+    void saver.save().then(
+      () => {
+        setEdited(saver)
+        setEditing(null)
+      },
+      () => {}
+    )
+  }
+
+  const openLink = (href: string) => {
+    const place = openDocs && docsLinkPlace(href)
+    if (openDocs && place) return openDocs(place)
+    const url = linkable(href)
+    if (url !== null) window.open(url, NEW_TAB, NO_OPENER)
+  }
+
+  /** Opens the file at `path` in the worktree that holds the drawing, while the page knows it. */
+  const openerOf = (path: string) => {
+    if (source?.worktreeId === undefined) return undefined
+    const tree = worktreeRef({ node: nodeOf(source), instance: source.instance, worktree: source.worktreeId })
+    return () => openFile(tree, path)
+  }
+
+  /** Asks where beside the file a copy holding `text` goes, under `description`, writes it there as
+   * a new file, then runs `then`. */
+  const saveCopy = (text: string, description: string, then: () => void) => {
+    if (source === null) return
+    const where = target()
+    void freeCopyPath(source, where, mediaRequest)
+      .catch(() => copyPath(source.path, NO_PATHS))
+      .then((suggested) =>
+        setAction({
+          title: SAVE_AS_COPY,
+          description,
+          action: SAVE_COPY,
+          initial: suggested,
+          run: async (value) => {
+            const path = value.trim()
+            await writeFileBytes({ ...source, path }, where, encoded(text), null, mediaRequest)
+            const open = openerOf(path)
+            toast.success(`Saved ${path}`, open && { action: { label: OPEN, onClick: open } })
+            then()
+          },
+        })
+      )
+  }
+
+  /** Holds every prompt, and asks before the page is left, until the save `released` waits for
+   * ends, then keeps the edits the file did not take for the file's next viewer to offer. */
+  const holdUntilSaved = (released: Promise<Unsaved | null>) => {
+    const unregister = flushBeforeSend(EVERY_SESSION, `${gateKey}:${++holds}`, () =>
+      released.then((unsaved) => {
+        if (unsaved) throw new Error(unsavedReason(item.title, unsaved.error))
+      })
+    )
+    const stay = (event: BeforeUnloadEvent) => event.preventDefault()
+    window.addEventListener("beforeunload", stay)
+    void released.then((unsaved) => {
+      unregister()
+      window.removeEventListener("beforeunload", stay)
+      if (!unsaved || fileKey === null) return
+      keptDrawings.keep({ ...unsaved, file: fileKey })
+      const open = source === null ? undefined : openerOf(source.path)
+      toast.error(editsKept(item.title), { description: KEPT_HINT, action: open && { label: OPEN, onClick: open } })
+    })
+  }
+
+  useEffect(() => {
+    if (editing === null) return
+    const { saver } = editing
+    const unregister = flushBeforeSend(EVERY_SESSION, gateKey, () =>
+      saver.save().catch((error: unknown) => {
+        throw new Error(unsavedReason(item.title, error))
+      })
+    )
+    const warn = (event: BeforeUnloadEvent) => {
+      if (saver.clean()) return
+      void saver.save().catch(() => {})
+      event.preventDefault()
+    }
+    window.addEventListener("beforeunload", warn)
+    return () => {
+      unregister()
+      window.removeEventListener("beforeunload", warn)
+      const released = saver.release()
+      if (released) holdUntilSaved(released)
+    }
+  }, [editing])
+
+  const changed = editing !== null && onDisk !== null && !editing.saver.knows(onDisk.hash)
+  useEffect(() => {
+    if (changed && editing?.saver.clean()) leave()
+  }, [changed, save])
+
+  const conflict = editing !== null && save.status === "conflict" ? { saver: editing.saver, error: save.error } : null
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="drawing-viewer">
       <div className="media-toolbar">
         <span className="min-w-0 flex-1 px-1 text-xs break-words" role="status">
-          {status}
+          {editing ? savedText(save) : status}
         </span>
-        {error !== null && (
+        {!editing && error !== null && (
           <button className="media-action" onClick={retry}>
             {RETRY}
           </button>
         )}
-        {url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
+        {editing && save.status === "failed" && (
+          <button className="media-action" onClick={() => void editing.saver.save().catch(() => {})}>
+            {RETRY}
+          </button>
+        )}
+        {!editing && canEdit && (
+          <button className="media-action" onClick={edit}>
+            {EDIT}
+          </button>
+        )}
+        {editing && (
+          <button className="media-action" onClick={() => done(editing.saver)}>
+            {DONE}
+          </button>
+        )}
+        {!editing && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
       </div>
-      {file && refusal !== null ? (
+      {conflict && (
+        <HeldEdits
+          testId="drawing-conflict"
+          reason={conflictText(conflict.error)}
+          copy={() =>
+            saveCopy(conflict.saver.current(), COPY_DESCRIPTION, () => {
+              conflict.saver.discard()
+              leave()
+            })
+          }
+          drop={{
+            title: RELOAD_TITLE,
+            description: RELOAD_DESCRIPTION,
+            action: RELOAD,
+            destructive: true,
+            run: async () => {
+              conflict.saver.discard()
+              leave()
+            },
+          }}
+          confirm={setAction}
+        />
+      )}
+      {kept && (
+        <HeldEdits
+          testId="drawing-kept"
+          reason={keptText(kept.error)}
+          copy={() => saveCopy(kept.text, KEPT_COPY_DESCRIPTION, () => keptDrawings.drop(kept))}
+          drop={{ title: DISCARD_TITLE, description: DISCARD_DESCRIPTION, action: DISCARD, destructive: true, run: async () => keptDrawings.drop(kept) }}
+          confirm={setAction}
+        />
+      )}
+      {editing ? (
+        <Suspense fallback={<p className="media-placeholder flex-1">{LOADING_EDITOR}</p>}>
+          <DrawingEditor key={editing.opened.hash} text={editing.opened.text} title={item.title} theme={theme} saver={editing.saver} openLink={openLink} />
+        </Suspense>
+      ) : file && refusal !== null ? (
         <FileText text={file.text} />
       ) : url !== undefined ? (
         <div className="relative min-h-0 flex-1 overflow-auto bg-muted/30">
@@ -106,6 +319,7 @@ export default function DrawingViewer({ item, snapshot }: { item: DrawingMedia; 
       ) : (
         <p className="media-placeholder flex-1">{error !== null ? item.title : empty ? EMPTY_DRAWING : LOADING_DRAWING}</p>
       )}
+      {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
     </section>
   )
 }
@@ -119,4 +333,17 @@ function FileText({ text }: { text: string }) {
       {start.truncated && <p className="mt-2 text-xs text-muted-foreground">{TEXT_CUT}</p>}
     </div>
   )
+}
+
+function keyOf(file: FileSource): string {
+  return [nodeOf(file), file.instance ?? "", file.worktreeId ?? "", file.path].join("\n")
+}
+
+function savedFile(saver: DrawingSaver): DrawingFile {
+  const { text, hash } = saver.saved
+  return { text, bytes: byteLength(text), hash }
+}
+
+function encoded(text: string): Uint8Array<ArrayBuffer> {
+  return new TextEncoder().encode(text)
 }

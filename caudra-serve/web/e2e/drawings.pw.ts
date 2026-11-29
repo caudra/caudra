@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
 import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } from "../client/src/drawing/scene"
 import type { WorkPart } from "../client/src/drawing/work"
-import { readOnlyText, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
+import { DONE, DROP_REFUSED, EDIT, readOnlyText, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
 import { startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
 import { DRAWING_FILE, DRAWING_PHOTO_FILE, DRAWING_PHOTO_PROMPT, DRAWING_PHOTO_REPLY, DRAWING_PROMPT, DRAWING_REPLY } from "./model"
@@ -103,6 +103,12 @@ const PHOTO_SAMPLES = { across: 8, down: 6 }
 /** How far a channel of a sampled colour may stray from the photo's. Neighbouring pixels of the
  * photo differ by up to 32 in noise, so a picture shifted by a pixel strays further at most points. */
 const COLOUR_TOLERANCE = 2
+const EDITED_FILE = "edited.excalidraw"
+/** A screenshot wider than the editor keeps an image it takes in: the pinned Excalidraw's 1,440 on
+ * the longest side. */
+const SCREENSHOT = { width: 2400, height: 1200 }
+const KEPT_SIDE = 1440
+const DROPPED_LINK = "https://example.com/page"
 
 type Size = { width: number; height: number }
 type Mismatch = { x: number; y: number; photo: number[]; picture: number[] }
@@ -486,6 +492,93 @@ test("a picture names the images the package fails to load, though this browser'
   const viewer = await openInFiles(page, UNLOADED_FILE)
   await expectDrawn(viewer.getByRole("img"))
   await expect(viewer.getByRole("status")).toHaveText(readOnlyText([leftOutText("unread", UNLOADED_PHOTOS.length)]))
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+/** A PNG of `size` shading across, which compresses as a diagram's screenshot does. */
+function shadedUrl({ width, height }: Size): string {
+  const canvas = Object.assign(document.createElement("canvas"), { width, height })
+  const context = canvas.getContext("2d")!
+  const shade = context.createLinearGradient(0, 0, width, height)
+  shade.addColorStop(0, "#1e66f5")
+  shade.addColorStop(1, "#fab387")
+  context.fillStyle = shade
+  context.fillRect(0, 0, width, height)
+  return canvas.toDataURL("image/png")
+}
+
+/** Drops on the middle of `target` what a person drops: the PNG `url` as a file, or else the link
+ * `link`. */
+async function drop(target: Locator, { url, link }: { url?: string; link?: string }) {
+  await target.evaluate(
+    (element, { url, link }) => {
+      const transfer = new DataTransfer()
+      if (url) transfer.items.add(new File([Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (char) => char.charCodeAt(0))], "screenshot.png", { type: "image/png" }))
+      if (link) transfer.setData("text/uri-list", link)
+      const { x, y, width, height } = element.getBoundingClientRect()
+      element.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: x + width / 2, clientY: y + height / 2, dataTransfer: transfer }))
+    },
+    { url, link }
+  )
+}
+
+type Filed = { elements: { type: string; fileId?: string }[]; files: Record<string, { mimeType: string; dataURL: string }> }
+
+async function filed(root: string): Promise<Filed> {
+  return JSON.parse(await readFile(join(root, EDITED_FILE), "utf8"))
+}
+
+test("a drawing in a Files tab opens in the editor, which saves a shape and a dropped screenshot into the file, and the file opens as a picture again", async ({ page, context }, info) => {
+  const { root, errors, external } = await drawFlow(page, context, info, "drawing-edit")
+  const original = drawingFile([BOX])
+  await writeFile(join(root, EDITED_FILE), original)
+  const viewer = await openInFiles(page, EDITED_FILE)
+  await expectDrawn(viewer.getByRole("img"))
+  const edit = viewer.getByRole("button", { name: EDIT, exact: true })
+  if (info.project.name !== "desktop") {
+    await expect(edit, "a phone gets no editor").toHaveCount(0)
+    return
+  }
+
+  await edit.click()
+  const canvas = viewer.locator("canvas.interactive")
+  await expect(canvas).toBeVisible()
+  await expect(page.locator(".default-sidebar-trigger"), "the Library stays out").toBeHidden()
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expectDrawn(viewer.getByRole("img"))
+  expect(await readFile(join(root, EDITED_FILE), "utf8"), "opening and closing the editor writes nothing").toBe(original)
+
+  await edit.click()
+  await expect(canvas).toBeVisible()
+  await viewer.getByTestId("toolbar-rectangle").click()
+  const { x, y } = (await canvas.boundingBox())!
+  await page.mouse.move(x + 300, y + 300)
+  await page.mouse.down()
+  await page.mouse.move(x + 420, y + 380, { steps: 4 })
+  await page.mouse.up()
+  await expect.poll(async () => (await filed(root)).elements.filter(({ type }) => type === "rectangle").length, "the editor saves the shape a second after it").toBe(2)
+
+  await drop(canvas, { link: DROPPED_LINK })
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: DROP_REFUSED })).toBeVisible()
+  await drop(canvas, { url: await page.evaluate(shadedUrl, SCREENSHOT) })
+  await expect.poll(async () => {
+    const { elements, files } = await filed(root)
+    return elements.filter(({ type, fileId }) => type === "image" && fileId !== undefined && files[fileId] !== undefined).length
+  }, "the editor saves the screenshot into the file").toBe(1)
+  const { elements, files } = await filed(root)
+  expect(elements.filter(({ type }) => type === "embeddable"), "a dropped link embeds no page").toEqual([])
+  const [image] = Object.values(files)
+  expect(image!.mimeType).toBe("image/png")
+  expect(pngSize({ data: image!.dataURL.slice(image!.dataURL.indexOf(",") + 1) } as Block), "the editor shrinks a screenshot to its longest side").toEqual({ width: KEPT_SIDE, height: KEPT_SIDE / 2 })
+
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expectDrawn(viewer.getByRole("img"))
+  await expect(viewer.getByRole("status"), "the saved drawing draws whole").toHaveText("")
+  await openInFiles(page, EDITED_FILE)
+  await expectDrawn(viewer.getByRole("img"))
+  await expect(viewer.getByRole("status")).toHaveText("")
+  await shoot(page, info, SHOTS, "edited")
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })

@@ -7,6 +7,14 @@ export const RESTORE_CUTS = "this Excalidraw version would leave out"
 export const NO_EXPORT = "this Excalidraw version could not draw it"
 export const PAINT_FAILED = "this Excalidraw version failed to draw some of its elements"
 export const UNPRICED_SCALE = "this Excalidraw version would draw it larger than this build estimated"
+export const EDIT = "Edit"
+export const DONE = "Done"
+export const LOADING_EDITOR = "Loading editor…"
+export const IMAGE_REFUSED = "Only PNG, JPEG, GIF, and WebP images go into a drawing."
+export const DROP_REFUSED = "You can drop only image files into a drawing."
+export const EMBED_REFUSED = "You cannot paste web embeds or AI frames into a drawing."
+export const WEB_IMAGE_REFUSED = "The pasted content has images that would load from the web. Copy the image itself instead."
+export const SCENE_REFUSED = "This PNG holds a whole Excalidraw drawing, which would replace the one you are editing."
 
 /** Why the editor must not write a drawing back, from the reasons `openDrawing` gives. */
 export function readOnlyText(reasons: readonly string[]): string {

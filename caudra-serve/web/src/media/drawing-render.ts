@@ -88,7 +88,7 @@ const leftOuts = new WeakMap<Blob, LeftOutCounts>()
 /** The Excalidraw package, loaded once, which reads its fonts from this page's assets. It forgets
  * every family whose files this page does not serve, Xiaolai among them, so it never asks for one
  * and draws such text in the system's fonts. */
-function loadExcalidraw(): Promise<Excalidraw> {
+export function loadExcalidraw(): Promise<Excalidraw> {
   excalidraw ??= (async () => {
     window.EXCALIDRAW_ASSET_PATH = __DRAWING_ASSETS__
     const module = await import("@excalidraw/excalidraw")

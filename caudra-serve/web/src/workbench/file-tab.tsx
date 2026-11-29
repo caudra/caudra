@@ -125,9 +125,9 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
       {comparison !== null ? <>
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
-      </> : media && (!sourceOpen || !textPreview) ? shown && (takesNotes(media, "pdf")
+      </> : media && (!sourceOpen || !textPreview) ? media.kind === "drawing" ? <DrawingViewer key={path} item={media} snapshot={document.snapshot} editable={!dirty(document)} />
+        : shown && (takesNotes(media, "pdf")
         ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
-        : media.kind === "drawing" ? <DrawingViewer key={`${path}:${document.snapshot.hash}`} item={media} snapshot={document.snapshot} />
         : <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />)
         : <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>}
     </Suspense>}

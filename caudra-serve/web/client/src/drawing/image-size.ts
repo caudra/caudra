@@ -87,7 +87,8 @@ const WEBP_RECORDS: ReadonlyMap<string, number> = new Map([
 const JPEG_FRAME_HEAD = 8
 
 /** The image types a picture draws. */
-export type ImageType = "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const
+export type ImageType = (typeof IMAGE_TYPES)[number]
 
 /** An image's type, as the bytes it starts with tell it, the most pixels across and down it
  * decodes to: its canvas, or more where one of its frames reaches past it, and what else its
