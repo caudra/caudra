@@ -5,6 +5,7 @@ const CODE_TOOL = "code"
 /** How `caudra-agent` names the call a batch or snippet runs: `<root>:<index>`. */
 const CHILD_SEPARATOR = ":"
 const CHILD_ID = /^(.+):(\d+)$/
+const SCOPE_SEPARATOR = "/"
 
 type Named = Pick<ToolCallState, "toolName" | "structured">
 
@@ -21,6 +22,13 @@ export function runsCalls(call: Named): boolean {
 /** The id the call `root` runs its `index`th call under. */
 export function childCallId(root: string, index: number): string {
   return `${root}${CHILD_SEPARATOR}${index}`
+}
+
+/** The scope the card of the `index`th call that a batch or snippet drawn under `scope` ran is drawn
+ * under. Its row keeps its pin under it, and Artifacts tells apart by it the versions that the calls
+ * of one row showed. */
+export function nestedScope(scope: string, index: number): string {
+  return `${scope}${SCOPE_SEPARATOR}${index}`
 }
 
 /** The indices that lead from the call `root` down to `id`, a call it ran itself or through calls of its own. */

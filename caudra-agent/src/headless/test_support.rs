@@ -18,7 +18,7 @@ use caudra_config::ToolKey;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, FeatureFlags, MessagingConfig, ModelPolicy,
+    AutomationsConfig, AutopilotConfig, FeatureFlags, MessagingConfig, ModelPolicy, PermissionRule,
     ResumeInterrupted, SnapshotsConfig,
 };
 use caudra_providers::model::{Billing, Model};
@@ -534,6 +534,8 @@ pub(super) struct TestSession {
     /// Hands the session over as a front end prepares it, kept in the harness's storage, so
     /// it starts as an attached one does.
     pub(super) handed: bool,
+    /// The configured permission rules the session works under.
+    pub(super) permission_rules: Vec<PermissionRule>,
 }
 
 impl TestSession {
@@ -580,6 +582,7 @@ impl TestSession {
             seed_store: None,
             resume_stored: false,
             handed: false,
+            permission_rules: Vec::new(),
             _temp: temp,
         }
     }
@@ -684,7 +687,10 @@ impl TestSession {
         let mut params = InteractiveParams {
             model: self.model.clone(),
             config: self.config(),
-            permissions_config: PermissionsConfig::default(),
+            permissions_config: PermissionsConfig {
+                rules: self.permission_rules.clone(),
+                ..PermissionsConfig::default()
+            },
             decisions_config: DecisionsConfig::default(),
             snapshots: SnapshotsConfig::default(),
             change_stores: ChangeStores::default(),

@@ -96,6 +96,7 @@ use crate::secrets::SessionSecrets;
 use crate::session::persist::turn_usage;
 use crate::template::Vars;
 use crate::tools::ToolFilter;
+use crate::tools::native::drawing;
 use crate::tools::native::peers::WORK_NAME;
 use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::native::report_to_parent::GUIDANCE_PREFIX;
@@ -1676,7 +1677,7 @@ impl<'h> Agent<'h> {
         }
         let mut compared = None;
         if let Some(store) = media {
-            let (reminders, sheets) = self.changed_sheets(store.clone()).await;
+            let (reminders, sheets) = self.changed_files(store.clone()).await;
             standing.extend(reminders);
             compared = Some(sheets);
             standing = crate::media::stored_message_images(standing, store).await;
@@ -1690,11 +1691,13 @@ impl<'h> Agent<'h> {
         telemetry.join("\n\n")
     }
 
-    /// A reminder for each workbook a `sheet` call saw whose file changed since, as when the
-    /// user edited it between turns, and the versions they compared, which count as seen once
-    /// the reminders are delivered.
-    async fn changed_sheets(&self, store: MediaStore) -> (Vec<Message>, ComparedSheets) {
-        let (reminders, compared) = sheet::changed_since_seen(&self.tool_context(), store).await;
+    /// A reminder for each workbook a `sheet` call and each drawing a `drawing` call saw whose
+    /// file changed since, as when the user edited it between turns, and the workbook versions
+    /// they compared, which count as seen once the reminders are delivered.
+    async fn changed_files(&self, store: MediaStore) -> (Vec<Message>, ComparedSheets) {
+        let ctx = self.tool_context();
+        let (mut reminders, compared) = sheet::changed_since_seen(&ctx, store.clone()).await;
+        reminders.extend(drawing::changed_since_seen(&ctx, store).await);
         let reminders = reminders.into_iter().map(Message::observation).collect();
         (reminders, compared)
     }

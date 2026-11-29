@@ -724,6 +724,7 @@ impl App {
             record_coverage: state.session.meta.record_coverage.clone(),
             open_run: state.session.meta.open_run.clone(),
             sheet_seen: state.session.meta.sheet_seen.clone(),
+            drawing_seen: state.session.meta.drawing_seen.clone(),
         };
         SessionRecord::keep_runtime(&mut meta, &state.goal, self.automation_handle());
         if let Some(snapshot) = self.conversation_permissions.published() {

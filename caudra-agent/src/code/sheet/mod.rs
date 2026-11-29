@@ -11,7 +11,6 @@ pub mod engine;
 pub mod formula;
 pub mod grid;
 pub mod output;
-pub mod versions;
 mod written;
 
 use std::borrow::Cow;
@@ -29,7 +28,6 @@ use formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
 
 pub use book::Book;
 pub use output::{SheetAction, SheetCell, SheetOutput, SheetPreview};
-pub use versions::{SheetVersions, retraced};
 
 const WORKBOOK: &str = "the workbook";
 pub const XLSX_EXTENSION: &str = "xlsx";

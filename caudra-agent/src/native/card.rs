@@ -71,6 +71,7 @@ impl Project for ToolOutput {
             | Self::SavedImage { .. }
             | Self::HtmlRender { .. }
             | Self::Sheet(_)
+            | Self::Drawing(_)
             | Self::Tasks(_)
             | Self::Peers(_) => WireToolOutput::Card(self.clone()),
         }

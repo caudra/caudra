@@ -11,6 +11,7 @@ const SvgPreview = lazy(() => import("./svg-preview"))
 const MarkdownPreview = lazy(() => import("./markdown-preview"))
 const PlaybackPreview = lazy(() => import("./playback-preview"))
 const SheetViewer = lazy(() => import("./sheet-viewer"))
+const DrawingViewer = lazy(() => import("./drawing-viewer"))
 
 /** `item` in the viewer of its kind. A workbook that is `live` shows its file, which the person
  * may edit. `changed` hears when a worktree file whose source names a version has left it. */
@@ -41,6 +42,8 @@ export default function Preview({
         <MarkdownPreview item={item} contents={contents} />
       ) : item.kind === "sheet" ? (
         <SheetViewer item={item} live={live} />
+      ) : item.kind === "drawing" ? (
+        <DrawingViewer item={item} />
       ) : (
         <PlaybackPreview item={item} changed={changed} />
       )}

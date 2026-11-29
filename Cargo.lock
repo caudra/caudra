@@ -1203,6 +1203,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
+ "unicode-normalization",
  "url",
  "workcell-js-runtime",
  "workcell-mcp-web",

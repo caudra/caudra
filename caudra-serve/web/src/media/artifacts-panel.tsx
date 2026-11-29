@@ -9,7 +9,7 @@ import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
 import { MAX_IMAGE_BYTES, MAX_TEXT_BYTES, imageRefusal, textAttachment, type Attachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { randomId } from "@/lib/random-id"
-import { ARTIFACTS_PANEL, artifactFileName, selectArtifact, sessionArtifacts, type Artifact } from "@/media/artifacts"
+import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactFileName, selectArtifact, sessionArtifacts, versionChoice, type Artifact } from "@/media/artifacts"
 import { MEDIA_CAPABILITIES, previewKind, type MediaItem, type MediaSource } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
 import { liveSheet, previewText } from "@/media/sheet"
@@ -22,6 +22,8 @@ import { MediaProvider, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } 
 import { mediaError, mediaRequest } from "./client"
 import { Download } from "./download"
 import { boundedBlob } from "./resource"
+import { attachedPicture, NotDrawn } from "./drawing-render"
+import { notDrawn, pictureNote } from "./drawing-words"
 
 const Preview = lazy(() => import("./preview"))
 
@@ -34,6 +36,7 @@ const SAVE_BYTES = 8 * 1024 * 1024
 const TOO_LARGE_TO_SAVE = "This file is over the 8 MiB a project copy can hold."
 const TOO_LARGE_TO_ATTACH = "This file is too large to attach. Download it instead."
 const NO_TRANSCRIPTS: never[] = []
+const PICTURE_EXTENSION = ".png"
 
 type Saving = { item: MediaItem; blob: Blob }
 type StrayMedia = { item?: MediaItem; error?: string }
@@ -62,7 +65,7 @@ export default function ArtifactsPanel() {
   const live = selection?.pinned === false ? onDisk : null
   const show = (artifact: Artifact) => {
     setListing(false)
-    setPanel(ARTIFACTS_PANEL, { artifact: artifact.id, media: undefined })
+    setPanel(ARTIFACTS_PANEL, { ...CLEARED_ARTIFACT_CHOICE, artifact: artifact.id })
   }
   const body = (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="media-panel" {...{ [ARTIFACTS_PANEL_ATTRIBUTE]: "" }}>
@@ -78,14 +81,10 @@ export default function ArtifactsPanel() {
                 aria-label="Version"
                 className="h-8 rounded-md border bg-background px-2 text-xs"
                 value={selection.version}
-                onChange={(event) => {
-                  const chosen = Number(event.target.value)
-                  const latest = chosen === selection.artifact.versions.length - 1
-                  setPanel(ARTIFACTS_PANEL, { artifact: selection.artifact.id, media: latest ? undefined : (selection.artifact.versions[chosen].hash ?? undefined) })
-                }}
+                onChange={(event) => setPanel(ARTIFACTS_PANEL, versionChoice(selection.artifact, Number(event.target.value)))}
               >
-                {selection.artifact.versions.map((entry, index) => (
-                  <option key={entry.origin} value={index}>
+                {selection.artifact.versions.map((_, index) => (
+                  <option key={index} value={index}>
                     {`Version ${index + 1}${index === selection.artifact.versions.length - 1 ? " (latest)" : ""}`}
                   </option>
                 ))}
@@ -102,7 +101,7 @@ export default function ArtifactsPanel() {
         <ArtifactList artifacts={artifacts} current={selection?.artifact.id ?? null} show={show} />
       ) : item ? (
         <Suspense fallback={<p className="media-placeholder">Loading preview…</p>}>
-          <Preview key={live ? selection?.artifact.id : version ? `${selection?.artifact.id}:${version.origin}` : search.media} item={item} live={live} />
+          <Preview key={live ? selection?.artifact.id : version ? `${selection?.artifact.id}:${selection?.version}:${version.origins[0]}` : search.media} item={item} live={live} />
         </Suspense>
       ) : (
         <p className="media-placeholder" role="status">
@@ -158,7 +157,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
   const run = (action: () => Promise<unknown>) => () => {
     setBusy(true)
     action()
-      .catch((error: unknown) => toast.error(mediaError(error)))
+      .catch((error: unknown) => toast.error(error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)))
       .finally(() => setBusy(false))
   }
   const attach = async () => {
@@ -167,13 +166,17 @@ function ArtifactActions({ item }: { item: MediaItem }) {
       return
     }
     const limit = capabilities.attach === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES
-    const blob = await read(limit + 1, TOO_LARGE_TO_ATTACH)
-    const name = artifactFileName(item, blob.type)
+    const { blob, omitted } =
+      item.kind === "drawing"
+        ? await attachedPicture(item, { tree: worktree(), node, instance, session: sessionId ?? undefined }, limit)
+        : { blob: await read(limit + 1, TOO_LARGE_TO_ATTACH), omitted: [] }
+    const name = item.kind === "drawing" ? `${artifactFileName(item)}${PICTURE_EXTENSION}` : artifactFileName(item, blob.type)
     let attachment: Attachment
     if (capabilities.attach === "image") {
       const refusal = imageRefusal(blob)
       if (refusal) throw new Error(refusal)
-      attachment = { id: randomId(), kind: "image", name, size: blob.size, mimeType: blob.type, data: toBase64(new Uint8Array(await blob.arrayBuffer())) }
+      const data = toBase64(new Uint8Array(await blob.arrayBuffer()))
+      attachment = { id: randomId(), kind: "image", name, size: blob.size, mimeType: blob.type, data, ...(omitted.length > 0 && { note: pictureNote(omitted) }) }
     } else {
       attachment = { ...textAttachment(await blob.text()), name }
     }

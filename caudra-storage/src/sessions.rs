@@ -680,14 +680,19 @@ pub struct SessionMeta {
     pub record_coverage: Option<RecordCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_run: Option<StoredOpenRun>,
-    #[serde(default, skip_serializing_if = "StoredSheetVersions::is_empty")]
-    pub sheet_seen: StoredSheetVersions,
+    /// The workbooks the session's `sheet` calls last saw.
+    #[serde(default, skip_serializing_if = "StoredSeenVersions::is_empty")]
+    pub sheet_seen: StoredSeenVersions,
+    /// The drawings the session's `drawing` calls last saw.
+    #[serde(default, skip_serializing_if = "StoredSeenVersions::is_empty")]
+    pub drawing_seen: StoredSeenVersions,
 }
 
-/// The version of each workbook the session's `sheet` calls last saw, by absolute path: what the
-/// next call merges against, and what the next turn's start compares the file with.
+/// The version of each file of one kind the session's calls last saw, by absolute path: what the
+/// next turn's start compares the file with, and for a workbook what the next call merges
+/// against.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredSheetVersions {
+pub struct StoredSeenVersions {
     /// The conversation head that had seen them, which tells a conversation that moved since, as
     /// a revert moves it, from one that stands where they were taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -696,7 +701,7 @@ pub struct StoredSheetVersions {
     pub versions: BTreeMap<String, MediaHash>,
 }
 
-impl StoredSheetVersions {
+impl StoredSeenVersions {
     pub fn is_empty(&self) -> bool {
         self.head.is_none() && self.versions.is_empty()
     }

@@ -298,7 +298,7 @@ version = 8
 # read = 3
 
 # Rows for `file_write`, `file_edit`, `file_apply_patch`, `image_generate`,
-# `memory`, `plan`, `sheet`.
+# `memory`, `plan`, `sheet`, `drawing`.
 # Type: usize, at least 1.
 # write = 7
 

@@ -41,6 +41,7 @@ use crate::agent::{GoalResult, GoalVerdict};
 use crate::autopilot::{
     AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
 };
+use crate::code::drawing::DrawingOutput;
 use crate::code::hosted::Observed;
 use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
 use crate::code::sheet::SheetOutput;
@@ -2389,6 +2390,9 @@ pub enum ToolOutput {
     },
     /// What a `sheet` call did to a workbook; [`crate::code::sheet::output`] describes the shape.
     Sheet(SheetOutput),
+    /// What a `drawing` call did to a drawing; [`crate::code::drawing::output`] describes the
+    /// shape.
+    Drawing(DrawingOutput),
     Tasks(TaskOutput),
     Peers(PeerOutput),
     /// An MCP tool's answer, block by block.
@@ -2647,6 +2651,7 @@ impl ToolOutput {
                 })
             }
             Self::Environment { headline, .. } => Some(headline.clone().into()),
+            Self::Drawing(output) => output.annotation().map(Into::into),
             Self::Mcp(output) => output.annotation(scale),
             Self::Code(output) => match (
                 output.annotation(),
@@ -3007,6 +3012,7 @@ impl ToolOutput {
                 text.clone()
             }
             Self::Sheet(output) => output.text.clone(),
+            Self::Drawing(output) => output.text.clone(),
             Self::HtmlRender { media, title, .. } => json!({
                 "media": media, "url": crate::tools::native::html_render::url(media), "title": title
             })

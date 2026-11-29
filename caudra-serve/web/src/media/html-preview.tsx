@@ -14,6 +14,7 @@ import { usePanel } from "#web/router"
 import { FollowOutput } from "#web/chat/follow-output"
 import { useMediaTarget } from "./context"
 import { frameTicket, mediaError, mediaRequest } from "./client"
+import { CLEARED_ARTIFACT_CHOICE } from "@/media/artifacts"
 import { previewLink, type HtmlMedia } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
 import { frameHeight, frameTheme, FRAME_DEFAULT_HEIGHT } from "./frame-messages"
@@ -165,7 +166,7 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
           <button
             className="media-action"
             aria-label="Open in Artifacts"
-            onClick={() => setPanel("preview", { media: hash })}
+            onClick={() => setPanel("preview", { ...CLEARED_ARTIFACT_CHOICE, media: hash })}
           >
             <PanelRightIcon className="size-4" />
           </button>

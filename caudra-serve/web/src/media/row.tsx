@@ -101,7 +101,7 @@ export function MediaRow({ item }: { item: MediaItem }) {
           <span className="block text-xs text-muted-foreground">
             {item.kind === "pdf"
               ? `PDF${item.pages > 0 ? ` · ${item.pages} pages` : ""}`
-              : item.kind === "markdown" || item.kind === "sheet"
+              : item.kind === "markdown" || item.kind === "sheet" || item.kind === "drawing"
                 ? MEDIA_CAPABILITIES[item.kind].label
                 : item.kind.toUpperCase()}
           </span>

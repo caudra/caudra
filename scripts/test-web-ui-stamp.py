@@ -15,7 +15,7 @@ STAMP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STAMP)
 
 # `caudra-serve/src/stamp.rs` pins the same digest for the same tree.
-FIXTURE_DIGEST = "e2946386ee0698785bf792f75b4c3ef3efa4cef8afc4ac4efbc2cca8de4cb720"
+FIXTURE_DIGEST = "42988476a9f285c1d9bb50d289c500b69dfd1ab7d878a403cbdfb41e3d18bda4"
 FIXTURE_SOURCES = "src"
 FIXTURE_VERSION = "0.0.0-fixture"
 SOURCES = {"main.tsx": "main\n", "chat/view.tsx": "view\n"}

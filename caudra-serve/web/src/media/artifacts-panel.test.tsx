@@ -3,16 +3,24 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { setTheme } from "#web/components/theme"
 import { appRouter } from "#web/router"
+import { BROKEN_PNG_URL, resetShownDrawings, shownDrawings, STAND_IN_PNG } from "#web/test/excalidraw"
+import { toastsFromNow } from "#web/test/toasts"
 import { emptySession } from "@/chat/reducer"
 import { NO_USAGE } from "@/chat/turns"
 import type { ChatItem } from "@/chat/types"
+import { MAX_IMAGE_BYTES } from "@/composer/draft"
+import { leftOutText, OTHER_FILL } from "@/drawing/scene"
 import { previewText } from "@/media/sheet"
 import type { SheetMedia } from "@/media/model"
 import { SESSION_FIELD } from "@/media/source"
 import type { Project } from "@/projects/api"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import ArtifactsPanel, { ARTIFACTS, ATTACH_TO_CHAT, SAVE_TO_PROJECT, SHOW_LATEST } from "./artifacts-panel"
+import { ATTACHED_SIDE } from "./drawing-render"
+import { notDrawn, pictureNote } from "./drawing-words"
+import { images } from "./image-store"
 
 const SESSION = "session-1"
 const TURN = "turn:1"
@@ -30,6 +38,9 @@ const BOOK: SheetMedia = {
 }
 const PROJECT: Project = { id: "p1", root: ROOT, name: "project", sessions: [], worktrees: [{ id: WORKTREE, root: ROOT, branch: "main", main: true, sessions: [] }] }
 const FILE_ROUTE = `/api/n/self/worktrees/${WORKTREE}/sheet?path=budget.xlsx`
+const DRAWING = "flow.excalidraw"
+/** The bytes a PNG of a photo holds for each pixel, which does not compress. */
+const PHOTO_PIXEL_BYTES = 4
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -43,6 +54,9 @@ afterEach(() => {
   globalThis.fetch = realFetch
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
+  resetShownDrawings()
+  images.clear()
+  setTheme("system")
 })
 
 function tool(key: string, output: unknown): ChatItem {
@@ -145,6 +159,18 @@ test("a chat card's hash pins its version until Show latest", async () => {
   expect(router.state.location.search).not.toHaveProperty("media")
 })
 
+test("a version picked from the menu stays picked when a later version holds the same bytes", async () => {
+  const { router } = await mount("", [sheetCall("1", FIRST), sheetCall("2", SECOND), sheetCall("3", FIRST)])
+  await act(async () => {
+    version()!.value = "0"
+    version()!.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+  await settled(() => router.state.location.search.media === FIRST)
+
+  expect(version()?.value).toBe("0")
+  expect(router.state.location.search).toMatchObject({ artifact: `sheet:${BOOK.path}`, origin: "1" })
+})
+
 test("the list names each artifact once and opens the one picked", async () => {
   const { router } = await mount("")
   await click(`${ARTIFACTS} (2)`)
@@ -161,6 +187,66 @@ test("a workbook attaches the cells its call left, as text", async () => {
   await click(ATTACH_TO_CHAT)
 
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: BOOK.title, text: previewText(BOOK) }])
+})
+
+/** Attaches the drawing whose file holds `elements` and `files` from a page in the dark theme, and
+ * gives what the draft then holds and the pictures drawn in the drawing's own colours. */
+async function attached(elements: object[], files: object = {}) {
+  setTheme("dark")
+  const drawn = tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })
+  const { store } = await mount("", [drawn])
+  expect(buttonNamed(SAVE_TO_PROJECT)).toBeDefined()
+  globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements, files })) as unknown as typeof fetch
+  await click(ATTACH_TO_CHAT)
+  const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
+  await settled(() => attachments().length > 0)
+  return { attachments: attachments(), pictures: shownDrawings.pictures.filter(({ config }) => config.theme === "light") }
+}
+
+test("a drawing attaches a picture of the version shown in its own colours, as a PNG, never enlarged", async () => {
+  const box = { id: "box", type: "rectangle", width: 100, height: 60 }
+  const { attachments, pictures } = await attached([box])
+
+  expect(attachments).toMatchObject([{ kind: "image", name: `${DRAWING}.png`, mimeType: "image/png", data: btoa(String.fromCharCode(...STAND_IN_PNG)) }])
+  expect(pictures.map(({ config }) => config.scale(box.width, box.height))).toEqual([1])
+})
+
+test("a drawing whose picture is over the bytes an image may hold attaches drawn smaller", async () => {
+  shownDrawings.pixelBytes = PHOTO_PIXEL_BYTES
+  const [width, height] = [3000, 2000]
+  const { attachments, pictures } = await attached([{ id: "photo-sized", type: "rectangle", width, height }])
+
+  expect(pictures.map(({ config }) => Math.round(width * config.scale(width, height)))).toEqual([ATTACHED_SIDE, Math.floor(ATTACHED_SIDE * Math.SQRT1_2)])
+  expect(attachments[0].size).toBeLessThanOrEqual(MAX_IMAGE_BYTES)
+})
+
+test("a drawing attaches with a note on what its picture shows as empty boxes or plain frames, which the user reads too", async () => {
+  const shown = toastsFromNow()
+  const { attachments } = await attached([
+    { id: "page", type: "embeddable", width: 100, height: 60, link: "https://example.com" },
+    { id: "ai", type: "magicframe", width: 100, height: 60 }
+  ])
+  const note = pictureNote([leftOutText("embeds", 1), leftOutText("aiFrames", 1)])
+
+  expect(attachments).toMatchObject([{ kind: "image", note }])
+  expect(shown()).toMatchObject([{ type: "success", description: note }])
+})
+
+test("a drawing's attach note counts the images this browser could not decode, as its picture left them out", async () => {
+  const photo = { id: "photo", type: "image", width: 100, height: 60, fileId: "photo" }
+  const { attachments } = await attached([photo], { photo: { id: "photo", mimeType: "image/png", dataURL: BROKEN_PNG_URL } })
+
+  expect(attachments).toMatchObject([{ kind: "image", note: pictureNote([leftOutText("unread", 1)]) }])
+})
+
+test("a drawing that does not draw says why it attaches nothing", async () => {
+  const shown = toastsFromNow()
+  await mount("", [tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })])
+  globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements: [{ id: "dots", type: "rectangle", width: 100, height: 60, fillStyle: "dots" }] })) as unknown as typeof fetch
+  await click(ATTACH_TO_CHAT)
+  await settled(() => shown().length > 0)
+
+  expect(shown()).toMatchObject([{ type: "error", title: notDrawn(`element "dots" ${OTHER_FILL}`) }])
 })
 
 test.each<[string, string, string]>([

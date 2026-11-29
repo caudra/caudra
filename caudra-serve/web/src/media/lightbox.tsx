@@ -4,6 +4,7 @@ import { ChevronLeftIcon, ChevronRightIcon, PanelRightIcon, XIcon } from "lucide
 import { Dialog, DialogContent, DialogTitle } from "#web/components/ui/dialog"
 import { usePanel } from "#web/router"
 import { imageCache } from "./image-cache"
+import { CLEARED_ARTIFACT_CHOICE } from "@/media/artifacts"
 import { mediaKey, type MediaItem } from "@/media/model"
 import ImageViewer from "./image-viewer"
 
@@ -62,7 +63,7 @@ export default function Lightbox({
               aria-label="Open in Artifacts"
               onClick={() => {
                 if (item.source?.type === "media")
-                  setPanel("preview", { media: item.source.sha256 })
+                  setPanel("preview", { ...CLEARED_ARTIFACT_CHOICE, media: item.source.sha256 })
                 close()
               }}
             >

@@ -10,3 +10,4 @@ THIRD_PARTY_LICENSES/** -text
 caudra-serve/web/** text eol=lf
 caudra-serve/web/**/*.png binary
 caudra-serve/web/**/*.ico binary
+caudra-serve/web/**/*.woff2 binary

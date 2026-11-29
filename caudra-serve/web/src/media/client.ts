@@ -2,6 +2,7 @@ import type { z } from "zod"
 
 import { Refused, signedIn, type Send } from "@/lib/api"
 import { fromBase64 } from "@/lib/base64"
+import { clip } from "@/lib/clip"
 import { framePath, type NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
 import { SignedOut } from "@/store/shell"
@@ -32,6 +33,10 @@ const IMAGE_TYPES = new Set([
   "image/bmp"
 ])
 const MAX_BASE64_CHARS = 32 * 1024 * 1024
+/** The most of a refused read's body a viewer reads, past which the refusal gives only its status. */
+export const MAX_REFUSAL_BYTES = 16 * 1024
+/** The most characters of why a read failed that a viewer shows. */
+export const MAX_ERROR_CHARS = 300
 const NO_REVISION_TICKET = "A file from a revision opens from its bytes, not a ticket."
 /** Where an image source is read from: the worktree its file paths resolve
  * in, the node and instance, and the root session that shows it. */
@@ -44,7 +49,7 @@ export type ImageTarget = {
 export type ImageRead = { blob: Blob; etag: string | null }
 
 export function mediaRequest(path: string, init?: RequestInit) {
-  return signedIn(globalThis.fetch.bind(globalThis), localStorage)(path, init)
+  return signedIn(globalThis.fetch.bind(globalThis), localStorage, MAX_REFUSAL_BYTES)(path, init)
 }
 
 function statusOf(error: unknown): unknown {
@@ -64,7 +69,7 @@ export function mediaError(error: unknown): string {
   const status = statusOf(error)
   if (status === 404 || status === 410) return UNAVAILABLE
   if (error instanceof SignedOut || status === 401) return "Sign in to view this media."
-  return error instanceof Error ? error.message : "Could not load this media."
+  return error instanceof Error ? clip(error.message, MAX_ERROR_CHARS) : "Could not load this media."
 }
 
 export async function frameTicket(

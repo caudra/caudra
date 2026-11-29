@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { readdirSync, readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
@@ -26,14 +26,22 @@ import { cutLine, filteredLine, OUTPUT_LIMIT, OUTPUT_REDUCTION, REDUCTION_LABELS
 import { PRINTED, RETURNED } from "@/chat/tools/nested"
 import { MAX_NESTING, PAGE_ENTRIES, TOO_DEEP, type OutputOf } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
+import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, TranscriptContext } from "@/chat/transcript"
 import { EDIT } from "#web/diff/fixtures"
-import type { ChatEvent } from "@/chat/types"
+import type { ChatEvent, ChatItem } from "@/chat/types"
 import { liveTranscript } from "@/test/transcript"
 import { couldNotCopy } from "#web/lib/clipboard"
-import { ARTIFACTS_PANEL } from "@/media/artifacts"
+import { ARTIFACTS_PANEL, selectArtifact, sessionArtifacts } from "@/media/artifacts"
 import { appRouter } from "#web/router"
+import { leftOutText, OTHER_FILL } from "@/drawing/scene"
+import { CARD_PIXELS } from "#web/media/drawing-render"
+import { notDrawn, RETRY } from "#web/media/drawing-words"
+import { UNAVAILABLE } from "#web/media/client"
+import { images } from "#web/media/image-store"
+import { BROKEN_PNG_URL, shownDrawings } from "#web/test/excalidraw"
+import { fakeIntersections, FakeObserver, restoreIntersections } from "#web/test/intersection"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const fixtures = new URL("../../fixtures/structured/", import.meta.url)
@@ -46,6 +54,9 @@ const BACKTRACKING_RUN = 64
 /** Well under the second the engine backtracks for before it gives up on a match. */
 const PROMPT_MS = 500
 const ANSWER_NOTE = "Ship it on Friday."
+const NOT_FOUND = 404
+/** A stored version other than the one a fixture names. */
+const OTHER_VERSION = "f".repeat(64)
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -313,7 +324,133 @@ describe("bodies", () => {
     expect([...grid.querySelectorAll("tbody th")].map((cell) => cell.textContent)).toEqual(["1", "2", "3"])
     expect(container.querySelector("figcaption span")?.textContent).toBe("budget.edited.xlsx · Q1!A1:C3")
     await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
-    expect(router.state.location.search).toMatchObject({ panel: ARTIFACTS_PANEL, media: output.Sheet.media.sha256 })
+    expect(router.state.location.search).toEqual({ panel: ARTIFACTS_PANEL, artifact: `sheet:${output.Sheet.path}`, media: output.Sheet.media.sha256, origin: "sheet" })
+  })
+
+  describe("a call inside a batch", () => {
+    afterEach(restoreIntersections)
+
+    test.each(["Sheet", "Drawing"] as const)("of %s opens the version its own card showed, among versions alike the batch's calls showed", async (kind) => {
+      const output = JSON.parse(readFileSync(new URL(`${kind}.json`, fixtures), "utf8")).output
+      const other = { [kind]: { ...output[kind], media: { ...output[kind].media, sha256: OTHER_VERSION } } } as ToolOutput
+      const batch: ToolOutput = { Batch: { entries: [output, other, output].map((shown) => ({ ...READ_ENTRY, tool: kind.toLowerCase(), output: shown })), text: "" } }
+      const row = { type: "tool", key: "tool:batch", id: "batch", call: { structured: { output: batch } } } as unknown as ChatItem
+      const history = sessionArtifacts([row])
+      fakeIntersections()
+      const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/session"] }))
+      await router.load()
+      const container = mount(
+        <RouterContextProvider router={router}>
+          <CallDecisionContext value={{ key: row.key, id: "batch", decisions: [] }}>
+            <OutputBody output={batch} scope={row.key} />
+          </CallDecisionContext>
+        </RouterContextProvider>
+      )
+      const opened: (number | undefined)[] = []
+      for (const open of [...container.querySelectorAll("button")].filter((found) => found.textContent === OPEN_IN_ARTIFACTS)) {
+        await act(async () => open.click())
+        opened.push(selectArtifact(history, router.state.location.search)?.version)
+      }
+
+      expect(opened).toEqual([0, 1, 2])
+    })
+  })
+
+  describe("a drawing call", () => {
+    const output: { Drawing: OutputOf<"Drawing"> } = JSON.parse(readFileSync(new URL("Drawing.json", fixtures), "utf8")).output
+    const box = { id: "box", type: "rectangle", x: 0, y: 0, width: 100, height: 60 }
+    const settleRounds = 50
+    const spies: { mockRestore: () => void }[] = []
+
+    afterEach(() => {
+      for (const spy of spies.splice(0)) spy.mockRestore()
+      restoreIntersections()
+      shownDrawings.pictures.length = 0
+      images.clear()
+    })
+
+    /** The call's card once it comes near the visible timeline, the stored version it names holding
+     * `file`, which each read gets as `respond` answers. */
+    async function shown(file: object, respond = () => Response.json(file)) {
+      const fetch = spyOn(globalThis, "fetch").mockImplementation((async () => respond()) as unknown as typeof globalThis.fetch)
+      spies.push(fetch)
+      fakeIntersections()
+      const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/session"] }))
+      await router.load()
+      const container = mount(
+        <RouterContextProvider router={router}>
+          <OutputBody output={output} scope="drawing" />
+        </RouterContextProvider>
+      )
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"]') !== null)
+      expect(fetch).not.toHaveBeenCalled()
+      FakeObserver.reportWithin(container, true)
+      return { container, router, fetch }
+    }
+
+    async function settled(check: () => boolean) {
+      for (let round = 0; !check(); round++) {
+        if (round > settleRounds) throw new Error("timed out")
+        await act(async () => {
+          await new Promise((resolve) => setImmediate(resolve))
+        })
+      }
+    }
+
+    test("shows a picture of the version it read or left, framed where it asked, and opens that version in Artifacts", async () => {
+      const { container, router, fetch } = await shown({ type: "excalidraw", version: 2, elements: [box] })
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"] img') !== null)
+      const { x, y, width, height } = output.Drawing.camera!
+      const [{ config }] = shownDrawings.pictures
+
+      expect(String(fetch.mock.calls[0]?.[0])).toBe(`/api/n/self/media/${output.Drawing.media.sha256}`)
+      expect(config).toMatchObject({ x, y, width, height, padding: 0 })
+      expect(width * height * config.scale(width, height) ** 2).toBeCloseTo(CARD_PIXELS)
+      expect(container.querySelector("figcaption span")?.textContent).toBe("flow.excalidraw")
+      await act(async () => button(container, OPEN_IN_ARTIFACTS).click())
+      expect(router.state.location.search).toEqual({ panel: ARTIFACTS_PANEL, artifact: `drawing:${output.Drawing.path}`, media: output.Drawing.media.sha256, origin: "drawing" })
+    })
+
+    test("says why in place of a picture of a version that does not draw", async () => {
+      const { container } = await shown({ type: "excalidraw", version: 2, elements: [{ ...box, fillStyle: "dots" }] })
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"]')?.textContent === notDrawn(`element "box" ${OTHER_FILL}`))
+
+      expect(shownDrawings.pictures).toEqual([])
+    })
+
+    test("a version it could not read yet draws on Retry once the session holds it", async () => {
+      const file = { type: "excalidraw", version: 2, elements: [box] }
+      let saved = false
+      const { container } = await shown(file, () => (saved ? Response.json(file) : new Response(null, { status: NOT_FOUND })))
+      const thumbnail = () => container.querySelector('[data-testid="drawing-thumbnail"]')
+      await settled(() => thumbnail()?.textContent?.startsWith(UNAVAILABLE) === true)
+      saved = true
+
+      await act(async () => button(container, RETRY).click())
+      await settled(() => thumbnail()?.querySelector("img") != null)
+    })
+
+    test("offers no Retry for a version that does not draw", async () => {
+      const { container } = await shown({ type: "excalidraw", version: 2, elements: [{ ...box, fillStyle: "dots" }] })
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"]')?.textContent === notDrawn(`element "box" ${OTHER_FILL}`))
+
+      expect([...container.querySelectorAll("button")].map((found) => found.textContent)).not.toContain(RETRY)
+    })
+
+    test("names what its picture shows as empty boxes or plain frames, images this browser could not decode among them", async () => {
+      const files = {
+        photo: { id: "photo", dataURL: "https://example.com/photo.png" },
+        broken: { id: "broken", dataURL: BROKEN_PNG_URL }
+      }
+      const photos = ["photo", "broken"].map((id) => ({ ...box, id, type: "image", fileId: id }))
+      const frame = { ...box, id: "ai", type: "magicframe" }
+      const { container } = await shown({ type: "excalidraw", version: 2, elements: [box, frame, ...photos], files })
+      await settled(() => container.querySelector('[data-testid="drawing-thumbnail"] img') !== null)
+
+      expect(container.querySelector('[data-testid="drawing-omitted"]')?.textContent).toBe(
+        [leftOutText("aiFrames", 1), leftOutText("elsewhere", 1), leftOutText("unread", 1)].join("; ")
+      )
+    })
   })
 
   test("a call inside a batch reads with the verb the registry gives the same call at the top", () => {

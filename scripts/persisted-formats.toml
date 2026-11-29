@@ -348,6 +348,11 @@ const = "FIRST_VERSION"
 reason = "The first version of every config format, never changes"
 
 [[exempt]]
+path = "caudra-agent/src/code/drawing/scene.rs"
+const = "FILE_VERSION"
+reason = "The `.excalidraw` file format version, set by Excalidraw, which the pinned editor writes and Caudra only matches"
+
+[[exempt]]
 path = "caudra-agent/src/mcp/protocol.rs"
 const = "UNSUPPORTED_PROTOCOL_VERSION"
 reason = "JSON-RPC error code"

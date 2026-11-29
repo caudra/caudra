@@ -353,7 +353,7 @@ pub(super) async fn spawn_prepared_session(
     );
     let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
 
-    let code = CodeSession::new(history.as_slice()).with_sheets(store.sheets.clone());
+    let code = CodeSession::new(history.as_slice()).with_seen(store.seen.clone());
     let mcp = params.mcp_handle.clone().map(|h| {
         McpSession::new(h)
             .with_config_tools(&params.config)
@@ -3931,7 +3931,9 @@ mod tests {
     #[cfg(unix)]
     use caudra_config::CODE_TOOL_NAME;
     use caudra_config::ToolKey;
-    use caudra_config::{AutomationsConfig, FeatureFlags, MessagingConfig, ResumeInterrupted};
+    use caudra_config::{
+        AutomationsConfig, Effect, FeatureFlags, MessagingConfig, PermissionRule, ResumeInterrupted,
+    };
 
     #[cfg(unix)]
     use caudra_providers::PeerAudience;
@@ -3955,7 +3957,7 @@ mod tests {
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, PermissionMode, RuntimeRetry, SessionDatabase, StoredMode, StoredOpenRun,
         StoredPasteRange, StoredPlanTarget, StoredPromptAdmission, StoredQueuedDraft,
-        StoredQueuedPrompt, StoredSheetVersions, StoredSubagent, StoredSubagentOutcome,
+        StoredQueuedPrompt, StoredSeenVersions, StoredSubagent, StoredSubagentOutcome,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -3986,9 +3988,10 @@ mod tests {
     use crate::automation::manager::GOAL_ACTIVE;
     use crate::background::{TaskDelivery, UNDELIVERED_GUIDANCE_FIELD};
     use crate::cancel::CancelToken;
+    use crate::code::drawing::Scene;
     #[cfg(unix)]
     use crate::code::names::AUTOMATION_MODULE;
-    use crate::code::names::SHEET_MODULE;
+    use crate::code::names::{DRAWING_MODULE, SHEET_MODULE};
     use crate::code::output::CANCELLED;
     use crate::code::resume::begin_test_run;
     #[cfg(unix)]
@@ -3997,7 +4000,8 @@ mod tests {
         RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptResume, ScriptRun,
         ScriptRunner, install,
     };
-    use crate::code::sheet::{Book, edit, retraced};
+    use crate::code::sheet::{Book, edit};
+    use crate::code::versions::retraced;
     use crate::context::ContextReadiness;
     #[cfg(debug_assertions)]
     use crate::headless::Refuse;
@@ -4076,6 +4080,7 @@ mod tests {
     };
 
     use crate::tools::native::code::CODE_FIELD;
+    use crate::tools::native::drawing::{self, CHANGED_HEADING as DRAWING_CHANGED};
     use crate::tools::native::sheet::CHANGED_HEADING;
     use crate::tools::registry::BoxFuture;
     #[cfg(unix)]
@@ -9579,19 +9584,22 @@ mod tests {
 
     const SHEET_CALL_RAISED: &str = "a sheet call raised";
 
-    /// Runs each snippet as the `sheet` calls it lists, a JSON array of `[member, options]`, and
-    /// hands the test what any of them raised.
-    struct SheetRunner(flume::Sender<String>);
+    /// Runs each snippet as the calls into `module` it lists, a JSON array of
+    /// `[member, options]`, and hands the test what any of them raised.
+    struct ModuleRunner {
+        module: &'static str,
+        raised: flume::Sender<String>,
+    }
 
-    impl ScriptRunner for SheetRunner {
+    impl ScriptRunner for ModuleRunner {
         fn run(&self, run: ScriptRun) -> RunFuture {
-            let raised = self.0.clone();
+            let (module, raised) = (self.module, self.raised.clone());
             Box::pin(async move {
                 let calls: Vec<(String, Map<String, Value>)> =
                     serde_json::from_str(&run.code).unwrap_or_default();
                 for (name, kwargs) in calls {
                     let call = run.host.call(ScriptCall {
-                        namespace: Some(SHEET_MODULE.to_owned()),
+                        namespace: Some(module.to_owned()),
                         name,
                         args: Vec::new(),
                         kwargs,
@@ -9609,21 +9617,26 @@ mod tests {
         }
     }
 
-    /// A session whose `code` calls run through [`SheetRunner`], resumed from its record at each
-    /// start, with the receiver of what its calls raised.
-    fn sheet_session() -> (TestSession, Receiver<String>) {
+    /// A session under the configured `rules` whose `code` calls run through a [`ModuleRunner`]
+    /// for `module`, resumed from its record at each start, with the receiver of what its calls
+    /// raised.
+    fn module_session(
+        module: &'static str,
+        rules: Vec<PermissionRule>,
+    ) -> (TestSession, Receiver<String>) {
         let (raised, raises) = flume::unbounded();
-        install(Arc::new(SheetRunner(raised)));
+        install(Arc::new(ModuleRunner { module, raised }));
         let session = TestSession {
             resume_stored: true,
+            permission_rules: rules,
             ..TestSession::new(false)
         };
         crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
         (session, raises)
     }
 
-    /// A `code` call whose snippet runs `calls` through the `sheet` module.
-    fn sheet_calls(id: &str, calls: Value) -> StreamResponse {
+    /// A `code` call whose snippet runs `calls` through the module its runner calls.
+    fn module_calls(id: &str, calls: Value) -> StreamResponse {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
@@ -9640,7 +9653,7 @@ mod tests {
     }
 
     fn budget_written() -> StreamResponse {
-        sheet_calls(
+        module_calls(
             WRITE_CALL,
             serde_json::json!([
                 ["create", {"path": BOOK, "sheets": [SHEET]}],
@@ -9659,11 +9672,12 @@ mod tests {
         fs::write(path, saved).unwrap();
     }
 
-    /// Drops the workbook versions from the session's record, which an older build's record or
-    /// a fork's never kept.
-    fn forget_sheet_versions(state_dir: &StateDir) {
+    /// Drops the workbook and drawing versions from the session's record, which an older build's
+    /// record or a fork's never kept.
+    fn forget_seen_versions(state_dir: &StateDir) {
         let mut stored = StoredSession::load(session_id(), state_dir).unwrap();
-        stored.meta.sheet_seen = StoredSheetVersions::default();
+        stored.meta.sheet_seen = StoredSeenVersions::default();
+        stored.meta.drawing_seen = StoredSeenVersions::default();
         stored.save(state_dir).unwrap();
     }
 
@@ -9702,7 +9716,7 @@ mod tests {
         forget: bool,
     ) {
         smol::block_on(async {
-            let (session, raises) = sheet_session();
+            let (session, raises) = module_session(SHEET_MODULE, Vec::new());
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             responses.send(budget_written()).unwrap();
@@ -9724,7 +9738,7 @@ mod tests {
                 if restart {
                     shutdown_interactive(handle).await;
                     if forget && first {
-                        forget_sheet_versions(&session.state_dir);
+                        forget_seen_versions(&session.state_dir);
                     }
                     handle = session.spawn().await;
                 }
@@ -9746,10 +9760,10 @@ mod tests {
     #[test]
     fn a_rewound_conversation_hears_of_the_edit_it_no_longer_holds() {
         smol::block_on(async {
-            let (session, raises) = sheet_session();
+            let (session, raises) = module_session(SHEET_MODULE, Vec::new());
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let edited = sheet_calls(
+            let edited = module_calls(
                 EDIT_CALL,
                 serde_json::json!([["set", {"book": BOOK, "cells": { EDITED_COST: 310 }}]]),
             );
@@ -9784,6 +9798,53 @@ mod tests {
                 [vec![], vec![], vec![], vec![], edited.clone(), edited]
             );
         });
+    }
+
+    const FLOW: &str = "flow.excalidraw";
+
+    const DRAW_CALL: &str = "drawing-create";
+
+    const DRAWN_BOX: &str = "a";
+
+    const DRAWN_LABEL: &str = "Start";
+
+    const SAVED_LABEL: &str = "Begin";
+
+    const DRAWING_CALL_RAISED: &str = "a drawing call raised";
+
+    fn flow_drawn() -> StreamResponse {
+        let labeled = serde_json::json!({ "type": "rectangle", "id": DRAWN_BOX, "label": { "text": DRAWN_LABEL } });
+        module_calls(
+            DRAW_CALL,
+            serde_json::json!([["create", { "path": FLOW, "elements": [labeled] }]]),
+        )
+    }
+
+    /// Saves the drawing at `path` with its box labeled anew, as the user's editor does.
+    fn relabel_in_editor(path: &Path) {
+        let mut scene = Scene::load(&fs::read(path).unwrap()).unwrap();
+        let label = serde_json::json!({ "label": SAVED_LABEL });
+        scene.update(DRAWN_BOX, label.as_object().unwrap()).unwrap();
+        fs::write(path, scene.to_json()).unwrap();
+    }
+
+    /// For each request, how many `drawing` reminders in it name the label the user saved.
+    fn drawing_reminders(session: &TestSession) -> Vec<usize> {
+        let saved = Value::from(SAVED_LABEL).to_string();
+        let requests = session.provider.requests.lock().unwrap();
+        requests
+            .iter()
+            .map(|request| {
+                request
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter(|block| {
+                        matches!(block, ContentBlock::Text { text }
+                            if text.contains(DRAWING_CHANGED) && text.contains(&saved))
+                    })
+                    .count()
+            })
+            .collect()
     }
 
     /// What a provider that numbers each conversation's calls alone, as some local
@@ -9862,6 +9923,7 @@ mod tests {
         retraced(conversation, |call_id| {
             stored.tool_outputs().get(call_id).map(Arc::as_ref)
         })
+        .sheets
         .into_keys()
         .filter_map(|path| {
             Path::new(&path)
@@ -9878,7 +9940,7 @@ mod tests {
     #[test_case(2 ; "sibling_tasks")]
     fn every_call_of_the_session_tree_keeps_its_own_output(tasks: usize) {
         smol::block_on(async {
-            let (session, _raises) = sheet_session();
+            let (session, _raises) = module_session(SHEET_MODULE, Vec::new());
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             let calls = [FIRST_CALL, SECOND_CALL]
@@ -9894,7 +9956,7 @@ mod tests {
                 route(
                     &session,
                     prompt,
-                    vec![sheet_calls(FIRST_CALL, made), text_answer()],
+                    vec![module_calls(FIRST_CALL, made), text_answer()],
                 );
             }
             let handle = session.spawn_session(None, true).await;
@@ -10007,7 +10069,7 @@ mod tests {
     #[test]
     fn a_retraced_conversation_counts_only_its_own_sheet_calls() {
         smol::block_on(async {
-            let (session, raises) = sheet_session();
+            let (session, raises) = module_session(SHEET_MODULE, Vec::new());
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             let written = serde_json::json!([
@@ -10015,7 +10077,7 @@ mod tests {
                 ["write", {"book": BOOK, "at": format!("{SHEET}!A1"), "grid": BUDGET}],
             ]);
             for response in [
-                sheet_calls(FIRST_CALL, written),
+                module_calls(FIRST_CALL, written),
                 calling(vec![task_call(SECOND_CALL, TASK_PROMPTS[0])]),
                 text_answer(),
                 text_answer(),
@@ -10027,13 +10089,13 @@ mod tests {
             route(
                 &session,
                 TASK_PROMPTS[0],
-                vec![sheet_calls(FIRST_CALL, edited), text_answer()],
+                vec![module_calls(FIRST_CALL, edited), text_answer()],
             );
             let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
-            forget_sheet_versions(&session.state_dir);
+            forget_seen_versions(&session.state_dir);
             let handle = session.spawn_session(None, true).await;
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -10082,6 +10144,83 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The agent draws a box and the user relabels it in the editor. The next turn starts with
+    /// that change, and the one after with nothing new, whether the session restarts between
+    /// turns or its record kept no versions.
+    #[test_case(false, false ; "in_one_process")]
+    #[test_case(true, false ; "across_restarts")]
+    #[test_case(true, true ; "from_a_record_that_kept_no_versions")]
+    fn a_turn_starts_with_what_the_user_drew_since_the_agent_did(restart: bool, forget: bool) {
+        smol::block_on(async {
+            let (session, raises) = module_session(DRAWING_MODULE, Vec::new());
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            responses.send(flow_drawn()).unwrap();
+            let mut handle = session.spawn().await;
+            for (turn, text) in [PROMPT, SECOND_PROMPT, RETRIED_PROMPT]
+                .into_iter()
+                .enumerate()
+            {
+                responses.send(text_answer()).unwrap();
+                handle.queue.prompt(prompt(text)).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+                let first = turn == 0;
+                if first {
+                    relabel_in_editor(&session.project.join(FLOW));
+                }
+                if restart {
+                    shutdown_interactive(handle).await;
+                    if forget && first {
+                        forget_seen_versions(&session.state_dir);
+                    }
+                    handle = session.spawn().await;
+                }
+            }
+            shutdown_interactive(handle).await;
+
+            assert_eq!(raises.try_recv().ok(), None, "{DRAWING_CALL_RAISED}");
+            assert_eq!(drawing_reminders(&session), [0, 0, 1, 1]);
+        });
+    }
+
+    /// The agent draws a box, and the user relabels it while the rules ask before the agent reads
+    /// the drawing and the session asks as they say: that turn starts with nothing about it.
+    /// Once the rules no longer ask, the next turn does.
+    #[test]
+    fn a_turn_start_skips_a_drawing_the_rules_ask_about() {
+        smol::block_on(async {
+            let (mut session, raises) = module_session(DRAWING_MODULE, Vec::new());
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            for response in [flow_drawn(), text_answer(), text_answer(), text_answer()] {
+                responses.send(response).unwrap();
+            }
+            let ask = PermissionRule {
+                tool: ToolKey::native(drawing::NAME),
+                scope: Some(FLOW.to_owned()),
+                effect: Effect::Ask,
+            };
+            for (text, rules, mode) in [
+                (PROMPT, Vec::new(), PermissionMode::Yolo),
+                (SECOND_PROMPT, vec![ask], PermissionMode::Ask),
+                (RETRIED_PROMPT, Vec::new(), PermissionMode::Ask),
+            ] {
+                session.permission_rules = rules;
+                let handle = session.spawn().await;
+                handle.set_mode(AgentMode::Build, mode).await.unwrap();
+                handle.queue.prompt(prompt(text)).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+                shutdown_interactive(handle).await;
+                if text == PROMPT {
+                    relabel_in_editor(&session.project.join(FLOW));
+                }
+            }
+
+            assert_eq!(raises.try_recv().ok(), None, "{DRAWING_CALL_RAISED}");
+            assert_eq!(drawing_reminders(&session), [0, 0, 0, 1]);
+        });
     }
 
     /// A user's message continues a failed task under an id the session mints, which the main
