@@ -1373,7 +1373,7 @@ dependencies = [
  "caudra-proxy",
  "fastrand",
  "futures-lite",
- "isahc",
+ "http",
  "jiff",
  "serde",
  "serde_json",
