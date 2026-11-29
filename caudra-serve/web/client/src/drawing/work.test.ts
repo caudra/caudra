@@ -324,11 +324,12 @@ test.each([
   expect(refusal(elements)).toBe(`${TOO_COMPLEX} points`)
 })
 
-test("an arrow is priced alike sharp, rounded, or elbowed", () => {
+test("an arrow is priced alike sharp or rounded, and elbowed for the distances simplify measures on 10 samples a point as well", () => {
   const squareLaps = Array.from({ length: 400 }, (_, index) => [[0, 0], [400, 0], [400, 400], [0, 400]][index % 4])
   const arrow = (fields: object) => sceneWork([{ id: "arrow", type: "arrow", x: 0, y: 0, points: squareLaps, ...fields }])
-  expect(arrow({ ...ROUNDNESS, elbowed: true })).toBe(arrow({}))
-  expect(arrow({ elbowed: true })).toBe(arrow({}))
+  const samples = 10 * squareLaps.length
+  expect(arrow({ elbowed: true }) - arrow({})).toBeCloseTo(((samples * (samples - 1)) / 2) * DRAWING_COSTS.simplifyTest, 6)
+  expect(arrow({ ...ROUNDNESS, elbowed: true })).toBe(arrow({ elbowed: true }))
   expect(arrow(ROUNDNESS)).toBe(arrow({}))
 })
 
@@ -445,6 +446,24 @@ test.each([
 ])("1,206 ellipses 99,000 wide stacked in one place are priced for the points rough.js samples on each when the stroke is a pixel wide or more: %s", (_, strokeWidth, refused) => {
   const ellipses = Array.from({ length: 1_206 }, (_, index) => shape("ellipse", { id: `${index}`, width: 99_000, height: 99_000, strokeWidth, roughness: 10 }))
   expect(refusal(ellipses)).toBe(refused)
+})
+
+test.each([
+  ["an elbow arrow", { elbowed: true }, `${TOO_COMPLEX} outlines`],
+  ["a sharp arrow", {}, null],
+])("2,400 arrows from (0, 0) to (32, 0) to (32, 32) are priced for the distances simplify measures on the points rough.js's path samples, fill or not: %s", (_, fields, refused) => {
+  const arrows = Array.from({ length: 2_400 }, (_, index) => ({ id: `${index}`, type: "arrow", x: 0, y: 0, points: [[0, 0], [32, 0], [32, 32]], ...fields }))
+  expect(refusal(arrows)).toBe(refused)
+})
+
+test.each([
+  ["rounded rectangles", "rectangle", ROUNDNESS, `${TOO_COMPLEX} outlines`],
+  ["rounded diamonds", "diamond", ROUNDNESS, `${TOO_COMPLEX} outlines`],
+  ["sharp rectangles", "rectangle", {}, null],
+  ["sharp diamonds", "diamond", {}, null],
+])("400 %s 99,000 wide stacked in one place are priced for the distances simplify measures on the points rough.js's path samples on each", (_, type, fields, refused) => {
+  const shapes = Array.from({ length: 400 }, (_, index) => shape(type, { id: `${index}`, width: 99_000, height: 99_000, ...fields }))
+  expect(refusal(shapes)).toBe(refused)
 })
 
 test.each([

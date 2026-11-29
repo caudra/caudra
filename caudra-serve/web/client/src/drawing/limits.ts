@@ -108,8 +108,9 @@ export const DRAWING_COSTS = {
   outlineCrossing: 0.000003,
   /** One segment the laser pointer measures as it adds a point of a stroke of constant width. */
   tailMeasure: 0.017,
-  /** One distance the Douglas-Peucker `simplify` measures on the points of a freehand stroke whose
-   * ends meet, which the renderer runs before its fill curve, background or not. */
+  /** One distance the Douglas-Peucker `simplify` measures, background or not: on the points of a
+   * freehand stroke whose ends meet, before the renderer's fill curve, and on the points rough.js's
+   * `path` samples on an elbow arrow or a rounded shape. */
   simplifyTest: 0.05,
   /** One point of a freehand stroke or line whose ends meet times one pixel of its length, for the
    * solid fill the renderer draws through its points: a row of pixels that many of the fill's

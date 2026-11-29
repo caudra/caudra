@@ -19,6 +19,19 @@ const SHAPE_VERTICES = 1
 const ELLIPSE_LEAST_STEPS = 10
 const ELLIPSE_STEP_GROWTH = 0.95
 const ELLIPSE_POINTS_PER_STEP = 4
+/** The shapes the pin draws through rough.js's `path` when they are rounded. `path` samples the
+ * outline at a flatness of 1 and runs `simplify` over the samples, fill or not. */
+const ROUNDED_PATHS: ReadonlySet<string> = new Set(["rectangle", "diamond", "iframe", "embeddable"])
+/** A rounded shape `w` by `h` samples fewer than `ROUNDED_LEAST_SAMPLES + ROUNDED_SAMPLE_GROWTH * sqrt(w + h)`
+ * points, and `simplify` measures fewer than that to the power 1.5 on them, since each split of a
+ * convex outline falls near its middle: at most 0.8 of it over every size from 0.25 to 100,000 on
+ * each side, every roundness, and roughness from -0.9 to 10. */
+const ROUNDED_LEAST_SAMPLES = 13
+const ROUNDED_SAMPLE_GROWTH = 4
+/** An elbow arrow's corners are at most 16 across, so `path` samples fewer than this many points
+ * for each of its points. A staircase splits near one end each time, so `simplify` can measure
+ * close to all `simplifyTests` of them. */
+const ELBOW_SAMPLES_PER_POINT = 10
 /** Each frame type and the name a picture gives a frame that names none. */
 const FRAME_NAMES: ReadonlyMap<string, string> = new Map([["frame", "Frame"], ["magicframe", "AI Frame"]])
 const FREEDRAW = "freedraw"
@@ -189,6 +202,8 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     if (period !== undefined) add("dashed outlines", (length / (period + strokeWidth)) * DRAWING_COSTS.dash)
     if (type === ELLIPSE && strokeWidth * scale >= 1) add("outlines", ellipsePoints(width, height) * DRAWING_COSTS.ellipsePoint)
   }
+  const tests = pathTests(type, element, width, height, points.length)
+  if (tests > 0) add("outlines", tests * DRAWING_COSTS.simplifyTest)
   const text = drawnText(element)
   if (text !== null) add("text", textWork(text.text, text.size, scale, pixels) + (FRAME_NAMES.has(type) ? text.text.length ** 2 * DRAWING_COSTS.frameNameSquared : 0))
   if (type === IMAGE) add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
@@ -226,6 +241,15 @@ function offsetAt(roughness: number, { spread, growth }: Offset): number {
 /** The most points rough.js samples on the outline of an ellipse `width` by `height`. */
 function ellipsePoints(width: number, height: number): number {
   return ELLIPSE_POINTS_PER_STEP * (ELLIPSE_LEAST_STEPS + ELLIPSE_STEP_GROWTH * Math.sqrt(Math.sqrt(width * width + height * height)))
+}
+
+/** The most distances `simplify` measures on the points rough.js's `path` samples on `element`: an
+ * elbow arrow of `count` points or a rounded shape `width` by `height`. */
+function pathTests(type: string, element: Fields, width: number, height: number, count: number): number {
+  if (type === ARROW && element.elbowed) return simplifyTests(ELBOW_SAMPLES_PER_POINT * count)
+  if (!ROUNDED_PATHS.has(type) || !element.roundness) return 0
+  const samples = ROUNDED_LEAST_SAMPLES + ROUNDED_SAMPLE_GROWTH * Math.sqrt(width + height)
+  return samples * Math.sqrt(samples)
 }
 
 /** The most points rough.js samples on the curve through `count` points, a path `length` long along
