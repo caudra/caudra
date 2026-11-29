@@ -9,6 +9,8 @@ import { CLOSE_OUTPUT } from "../client/src/chat/shell-view"
 const RENDERED_PAGE = "Rendered page"
 /** The label of a `sheet` call's workbook, from `Sheet` in `src/chat/tools/bodies/registry.ts`. */
 const SPREADSHEET = "Spreadsheet"
+/** The label of a `drawing` call's drawing, from `Drawing` in `src/chat/tools/bodies/registry.ts`. */
+const DRAWING = "Drawing"
 
 /** The actions a child's or a background task's menu leads with, among the row's own. */
 const CARD_ACTIONS = '[data-testid="stop-child"], [data-testid="background-child"]'
@@ -136,16 +138,26 @@ async function openLatestClosedCall(page: Page): Promise<Locator> {
   return card
 }
 
-/** The workbook the latest open call that left one shows last, scrolled to. */
-export async function latestSheet(page: Page): Promise<Locator> {
-  const sheets = page.getByRole("group", { name: SPREADSHEET, exact: true })
-  await revealEarlier(page, sheets)
-  const index = await sheets.evaluateAll((elements) =>
+/** The output labelled `label` that the latest open call leaving one shows last, scrolled to. */
+async function latestOutput(page: Page, label: string): Promise<Locator> {
+  const outputs = page.getByRole("group", { name: label, exact: true })
+  await revealEarlier(page, outputs)
+  const index = await outputs.evaluateAll((elements) =>
     Math.max(...elements.map((element) => Number(element.closest<HTMLElement>("[data-row-index]")?.dataset.rowIndex)))
   )
-  const sheet = page.locator(`[data-row-index="${index}"]`).getByRole("group", { name: SPREADSHEET, exact: true }).last()
-  await sheet.scrollIntoViewIfNeeded()
-  return sheet
+  const output = page.locator(`[data-row-index="${index}"]`).getByRole("group", { name: label, exact: true }).last()
+  await output.scrollIntoViewIfNeeded()
+  return output
+}
+
+/** The workbook the latest open call that left one shows last, scrolled to. */
+export function latestSheet(page: Page): Promise<Locator> {
+  return latestOutput(page, SPREADSHEET)
+}
+
+/** The drawing the latest open call that read or left one shows last, scrolled to. */
+export function latestDrawing(page: Page): Promise<Locator> {
+  return latestOutput(page, DRAWING)
 }
 
 /** The page the latest closed call rendered, with that call opened and scrolled to: a preview loads only near the view. */

@@ -1,6 +1,6 @@
 [package]
 name = "caudra-proxy"
-description = "Outbound proxy selection and User-Agent for Caudra's own HTTP clients"
+description = "Outbound proxy selection, User-Agent, and the TLS provider for Caudra's own connections"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -9,16 +9,21 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-isahc = { workspace = true }
+bytes = { workspace = true }
+futures-lite = { workspace = true }
+futures-util = { workspace = true, features = ["io"] }
+http = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true, features = ["prefer-post-quantum"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true }
 test-case = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

@@ -16,9 +16,7 @@ use caudra_serve::{LinkStore, pair_hub};
 use caudra_storage::StateDir;
 use clap::Parser;
 use flume::Sender;
-use isahc::HttpClient;
-use isahc::config::Configurable;
-use isahc::http::Method;
+use http::Method;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 use super::{Hub, private_dir};
@@ -149,7 +147,7 @@ fn a_linked_tui_starts_and_exits_within_a_one_mebibyte_stack() {
         &StateDir::from_path(hub_root.path().to_owned()),
         super::ANY_PORT,
     );
-    hub.http = HttpClient::builder().proxy(None).build().unwrap();
+    hub.http = super::loopback_http(None);
     let state = home.path().join("state").join(NAMESPACE);
     mkdir(&state);
     let invitation = hub.json(Method::POST, super::INVITATIONS_PATH, None);

@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_config::client::HttpClient;
 use caudra_storage::accounts::{AccountIdentity, StoredSecret};
 use caudra_storage::auth::{OAuthTokens, now_millis};
-use isahc::ReadResponseExt;
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
+use http::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 use crate::AgentError;
 use crate::accounts::LoginCredential;
 use crate::providers::oauth::{AccountStore, RefreshReason};
-use crate::providers::{ResolvedAuth, urlenc};
+use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -77,21 +77,19 @@ struct CallbackResult {
     error: Option<String>,
 }
 
-fn http_client() -> Result<isahc::HttpClient, AgentError> {
-    caudra_config::https_proxy_route()
-        .apply(isahc::HttpClient::builder())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(TOKEN_TIMEOUT)
-        .redirect_policy(RedirectPolicy::None)
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .map_err(|error| AgentError::Config {
-            message: format!("Anthropic OAuth HTTP client: {error}"),
-        })
+fn http_client() -> Result<HttpClient, AgentError> {
+    exchange_client(
+        &caudra_config::https_proxy_route(),
+        CONNECT_TIMEOUT,
+        TOKEN_TIMEOUT,
+    )
+    .map_err(|error| AgentError::Config {
+        message: format!("Anthropic OAuth HTTP client: {error}"),
+    })
 }
 
 fn post_token(body: &impl Serialize) -> Result<TokenResponse, AgentError> {
-    let request = isahc::Request::builder()
+    let request = Request::builder()
         .method("POST")
         .uri(TOKEN_URL)
         .header("content-type", "application/json")
@@ -101,9 +99,9 @@ fn post_token(body: &impl Serialize) -> Result<TokenResponse, AgentError> {
             format!("claude-cli/{CLAUDE_CODE_VERSION} (external, cli)"),
         )
         .body(serde_json::to_vec(body)?)?;
-    let mut response = http_client()?.send(request)?;
+    let mut response = http_client()?.send_blocking(request)?;
     let status = response.status().as_u16();
-    let text = response.text().unwrap_or_default();
+    let text = io::read_to_string(response.body_mut()).unwrap_or_default();
     if status != 200 {
         return Err(AgentError::api(
             oauth_error_status(status, &text),
@@ -259,7 +257,7 @@ fn login_inner(allow_paste: bool) -> Result<LoginCredential, AgentError> {
 
 /// Who `tokens` sign in as, from the OAuth profile.
 fn fetch_identity(tokens: &OAuthTokens) -> Result<AccountIdentity, AgentError> {
-    let request = isahc::Request::builder()
+    let request = Request::builder()
         .method("GET")
         .uri(format!("{API_ORIGIN}{}", super::PROFILE_PATH))
         .header("authorization", format!("Bearer {}", tokens.access))
@@ -269,10 +267,10 @@ fn fetch_identity(tokens: &OAuthTokens) -> Result<AccountIdentity, AgentError> {
             "user-agent",
             format!("claude-cli/{CLAUDE_CODE_VERSION} (external, cli)"),
         )
-        .body(())?;
-    let mut response = http_client()?.send(request)?;
+        .body(Vec::new())?;
+    let mut response = http_client()?.send_blocking(request)?;
     let status = response.status().as_u16();
-    let text = response.text().unwrap_or_default();
+    let text = io::read_to_string(response.body_mut()).unwrap_or_default();
     if status != 200 {
         return Err(AgentError::api(
             status,

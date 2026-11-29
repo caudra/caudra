@@ -27,10 +27,10 @@ use crate::code::sheet::book::{Book, Format};
 use crate::code::sheet::edit;
 use crate::code::sheet::engine::{Act, CallJob, Edited, Engine, MAX_NOTED_CELLS, Outcome};
 use crate::code::sheet::{
-    MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, SheetVersions,
-    XLSX_EXTENSION, named, open_workbook, quoted, read_opened, read_workbook, require_xlsx,
-    within_bound,
+    MAX_FILE_BYTES, SheetAction, SheetCell, SheetError, SheetOutput, SheetPreview, XLSX_EXTENSION,
+    named, open_workbook, quoted, read_opened, read_workbook, require_xlsx, within_bound,
 };
+use crate::code::versions::SeenVersions;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
@@ -576,7 +576,7 @@ impl ToolInvocation for SheetCall {
 #[cfg_attr(test, derive(Clone))]
 struct Session {
     store: MediaStore,
-    versions: SheetVersions,
+    versions: SeenVersions,
     cwd: PathBuf,
     engine: Engine,
 }
@@ -770,7 +770,7 @@ impl Session {
     }
 
     /// The bytes of the workbook at `path` and their version, unless it holds `seen`, the version
-    /// kept under `seen_as`, or another [`SheetVersions::told`] has nothing to tell of. A file a
+    /// kept under `seen_as`, or another [`SeenVersions::told`] has nothing to tell of. A file a
     /// check opened after `at` and found holding one of those is not read again while it keeps
     /// its size and modification time.
     fn unseen(
@@ -1090,7 +1090,7 @@ enum Comparison {
 /// What a turn start compared, which counts once its reminders are delivered.
 #[must_use]
 pub struct ComparedSheets {
-    versions: SheetVersions,
+    versions: SeenVersions,
     /// The version each compared file holds.
     seen: Vec<(PathBuf, MediaHash)>,
     /// The version each file holds whose comparison the engine refused.
@@ -1278,7 +1278,8 @@ mod tests {
     use crate::code::sheet::engine::{LIMITS, Limits, OTHER_SIDE, UNCOMPARED};
     use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
     use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};
-    use crate::code::sheet::{MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS, retraced};
+    use crate::code::sheet::{MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS};
+    use crate::code::versions::retraced;
     use crate::tools::CODE_TOOL_NAME;
     use crate::tools::native::code::{CODE_FIELD, TIMEOUT_FIELD};
     use crate::tools::test_support::stub_ctx_in;
@@ -2315,7 +2316,7 @@ await Promise.all([
         project.commit(done);
         assert_eq!(project.seen(), Some(tip.clone()));
         assert_eq!(
-            restored,
+            restored.sheets,
             BTreeMap::from([(project.path(BOOK).display().to_string(), tip)])
         );
         assert!(project.changed().is_empty());

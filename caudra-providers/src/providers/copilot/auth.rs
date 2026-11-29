@@ -7,10 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use caudra_config::client::{HttpClient, Response};
 use caudra_storage::accounts::{AccountIdentity, StoredSecret};
 use caudra_storage::auth::ProviderCredentials;
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
-use isahc::{Body, HttpClient, Request, Response};
+use http::Request;
 use keyring::Entry;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
@@ -411,8 +411,8 @@ fn fetch_identity(account: &CopilotAccount, token: &str) -> Result<AccountIdenti
         .header("accept", GITHUB_JSON_CONTENT_TYPE)
         .header("authorization", format!("Bearer {token}"))
         .header("user-agent", crate::providers::user_agent())
-        .body(())?;
-    let mut response = NetworkIo::new()?.client.send(request)?;
+        .body(Vec::new())?;
+    let mut response = NetworkIo::new()?.client.send_blocking(request)?;
     let status = response.status().as_u16();
     if status != HTTP_OK {
         return Err(http_failure(status));
@@ -431,7 +431,7 @@ fn github_identity(body: &str) -> Result<AccountIdentity, serde_json::Error> {
     })
 }
 
-fn read_bounded(response: &mut Response<Body>) -> Result<String, AgentError> {
+fn read_bounded(response: &mut Response) -> Result<String, AgentError> {
     let mut bytes = Vec::new();
     response
         .body_mut()
@@ -461,20 +461,18 @@ struct NetworkIo {
 
 impl NetworkIo {
     fn new() -> Result<Self, AgentError> {
-        let client = caudra_config::https_proxy_route()
-            .apply(HttpClient::builder())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .redirect_policy(RedirectPolicy::None)
-            .version_negotiation(VersionNegotiation::http11())
-            .build()?;
+        let client = crate::providers::exchange_client(
+            &caudra_config::https_proxy_route(),
+            CONNECT_TIMEOUT,
+            REQUEST_TIMEOUT,
+        )?;
         Ok(Self { client })
     }
 }
 
 impl DeviceFlowIo for NetworkIo {
     fn post_json(&self, url: &str, body: &JsonValue) -> Result<HttpReply, AgentError> {
-        let mut response = self.client.send(oauth_request(url, body)?)?;
+        let mut response = self.client.send_blocking(oauth_request(url, body)?)?;
         Ok(HttpReply {
             status: response.status().as_u16(),
             body: read_bounded(&mut response)?,

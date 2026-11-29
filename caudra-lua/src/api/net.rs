@@ -1,13 +1,10 @@
 use std::net::{IpAddr, ToSocketAddrs};
 use std::time::Duration;
 
-use caudra_config::ProxyRoute;
+use caudra_config::{ProxyRoute, client};
 use caudra_lua_macro::{lua_fn, lua_table};
-use futures_lite::io::AsyncReadExt;
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
-use isahc::net::dns::ResolveMap;
-use isahc::{AsyncBody, HttpClient, Request};
 use mlua::{Lua, Result as LuaResult, Table};
+use reqwest::{Client, Request, Response};
 use url::{Host, Url};
 
 use crate::api::util::pair::{Pair, try_pair};
@@ -40,12 +37,6 @@ struct ResponseData {
     content_type: String,
 }
 
-struct ResolvedTarget {
-    host: String,
-    port: u16,
-    addresses: Vec<IpAddr>,
-}
-
 /// Make an HTTP request and return the response body. Plain `http://`
 /// URLs are automatically upgraded to `https://`. Requests to private
 /// or metadata IP addresses are blocked for safety.
@@ -74,7 +65,11 @@ struct ResolvedTarget {
 #[lua_fn(guard = Net)]
 async fn request(lua: Lua, url: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
     let params = try_pair!(extract_request_params(&url, opts.as_ref()));
-    let resp = try_pair!(do_request(params).await);
+    let resp = try_pair!(
+        client::on_runtime(do_request(params))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+    );
     let tbl = lua.create_table()?;
     tbl.set("body", resp.body)?;
     tbl.set("status", resp.status)?;
@@ -151,8 +146,8 @@ fn build_request(
     method: &str,
     headers: &[(String, String)],
     body: Vec<u8>,
-) -> Result<Request<AsyncBody>, String> {
-    let mut builder = Request::builder()
+) -> Result<Request, String> {
+    let mut builder = http::Request::builder()
         .method(method)
         .uri(url)
         .header("User-Agent", user_agent);
@@ -161,9 +156,10 @@ fn build_request(
         builder = builder.header(k.as_str(), v.as_str());
     }
 
-    builder
-        .body(AsyncBody::from(body))
-        .map_err(|e| format!("request build error: {e}"))
+    let request = builder
+        .body(body)
+        .map_err(|e| format!("request build error: {e}"))?;
+    Request::try_from(request).map_err(|e| format!("request build error: {}", client::describe(e)))
 }
 
 async fn do_request(params: RequestParams) -> Result<ResponseData, String> {
@@ -180,8 +176,13 @@ async fn do_request(params: RequestParams) -> Result<ResponseData, String> {
     let mut redirects = 0;
 
     loop {
-        let target = resolve_target(&current_url)?;
-        let client = build_client(&target, &caudra_config::proxy_route(&current_url), timeout)?;
+        let addresses = resolve_addresses(&current_url)?;
+        let client = build_client(
+            &current_url,
+            &addresses,
+            &caudra_config::proxy_route(&current_url),
+            timeout,
+        )?;
         let response = send_with_retries(
             &client,
             current_url.as_str(),
@@ -217,38 +218,33 @@ async fn do_request(params: RequestParams) -> Result<ResponseData, String> {
 }
 
 fn build_client(
-    target: &ResolvedTarget,
+    url: &Url,
+    addresses: &[IpAddr],
     proxy: &ProxyRoute,
     timeout: Duration,
-) -> Result<HttpClient, String> {
-    let resolve_map = target
-        .addresses
-        .iter()
-        .fold(ResolveMap::new(), |map, address| {
-            map.add(&target.host, target.port, *address)
-        });
-    proxy
-        .apply(HttpClient::builder())
+) -> Result<Client, String> {
+    let builder = client::builder(proxy)
+        .map_err(|e| format!("client error: {e}"))?
         .timeout(timeout)
-        .redirect_policy(RedirectPolicy::None)
-        .version_negotiation(VersionNegotiation::http11())
-        .dns_resolve(resolve_map)
+        .http1_only();
+    client::pin(builder, url, addresses)
+        .map_err(|e| format!("client error: {e}"))?
         .build()
-        .map_err(|e| format!("client error: {e}"))
+        .map_err(|e| format!("client error: {}", client::describe(e)))
 }
 
 async fn send_with_retries(
-    client: &HttpClient,
+    client: &Client,
     url: &str,
     method: &str,
     headers: &[(String, String)],
     body: &[u8],
     retries: u32,
-) -> Result<isahc::http::Response<AsyncBody>, String> {
+) -> Result<Response, String> {
     let mut last_err = None;
     for attempt in 0..=retries {
         let request = build_request(url, USER_AGENT, method, headers, body.to_vec())?;
-        match client.send_async(request).await {
+        match client.execute(request).await {
             Ok(response) => {
                 let status = response.status().as_u16();
                 let is_cf_challenge = status == 403
@@ -260,9 +256,11 @@ async fn send_with_retries(
                 if is_cf_challenge && method.eq_ignore_ascii_case("GET") {
                     let request =
                         build_request(url, FALLBACK_USER_AGENT, method, headers, body.to_vec())?;
-                    match client.send_async(request).await {
+                    match client.execute(request).await {
                         Ok(response) => return Ok(response),
-                        Err(error) => last_err = Some(format!("request failed: {error}")),
+                        Err(error) => {
+                            last_err = Some(format!("request failed: {}", client::describe(error)))
+                        }
                     }
                 } else if status >= 500 && attempt < retries {
                     last_err = Some(format!("HTTP {status}"));
@@ -270,16 +268,13 @@ async fn send_with_retries(
                     return Ok(response);
                 }
             }
-            Err(error) => last_err = Some(format!("request failed: {error}")),
+            Err(error) => last_err = Some(format!("request failed: {}", client::describe(error))),
         }
     }
     Err(last_err.unwrap_or_else(|| "request failed".to_string()))
 }
 
-async fn read_response(
-    mut response: isahc::http::Response<AsyncBody>,
-    max_bytes: usize,
-) -> Result<ResponseData, String> {
+async fn read_response(mut response: Response, max_bytes: usize) -> Result<ResponseData, String> {
     let status = response.status().as_u16();
 
     let content_type = response
@@ -300,15 +295,16 @@ async fn read_response(
     }
 
     let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .take(max_bytes.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("read error: {e}"))?;
-
-    if bytes.len() > max_bytes {
-        return Err(format!("response too large: {} bytes", bytes.len()));
+        .map_err(|e| format!("read error: {}", client::describe(e)))?
+    {
+        let read = bytes.len() + chunk.len();
+        if read > max_bytes {
+            return Err(format!("response too large: {read} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     let body = String::from_utf8_lossy(&bytes).into_owned();
@@ -362,7 +358,7 @@ fn path_is_in_subtree(root: &str, candidate: &str) -> bool {
             .is_some_and(|suffix| root.ends_with('/') || suffix.starts_with('/'))
 }
 
-fn resolve_target(url: &Url) -> Result<ResolvedTarget, String> {
+fn resolve_addresses(url: &Url) -> Result<Vec<IpAddr>, String> {
     let host = url.host().ok_or_else(|| "URL has no host".to_string())?;
     let host_name = url
         .host_str()
@@ -379,12 +375,7 @@ fn resolve_target(url: &Url) -> Result<ResolvedTarget, String> {
             .map(|addresses| addresses.map(|address| address.ip()).collect())
             .map_err(|error| error.to_string()),
     };
-    let addresses = validate_resolved_addresses(&host_name, resolved)?;
-    Ok(ResolvedTarget {
-        host: host_name,
-        port,
-        addresses,
-    })
+    validate_resolved_addresses(&host_name, resolved)
 }
 
 fn validate_resolved_addresses(
@@ -672,11 +663,18 @@ mod tests {
         }
     }
 
+    fn body_len(request: &Request) -> Option<usize> {
+        request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .map(<[u8]>::len)
+    }
+
     #[test]
     fn build_request_get_no_opts() {
         let req = build_request("https://example.com", "agent", "GET", &[], vec![]).unwrap();
         assert_eq!(req.method(), "GET");
-        assert_eq!(req.body().len(), Some(0));
+        assert_eq!(body_len(&req), Some(0));
         assert_eq!(req.headers()["User-Agent"], "agent");
     }
 
@@ -692,7 +690,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(req.method(), "POST");
-        assert_eq!(req.body().len(), Some(b"hello world".len() as u64));
+        assert_eq!(body_len(&req), Some(b"hello world".len()));
         assert_eq!(req.headers()["Content-Type"], "application/json");
     }
 

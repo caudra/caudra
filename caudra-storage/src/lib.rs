@@ -37,6 +37,7 @@ pub mod goal_log;
 pub mod history_search;
 pub mod id;
 pub mod images;
+pub mod init_lua_trust;
 pub mod input_history;
 pub mod integrations;
 #[path = "sessions/learning.rs"]

@@ -10,8 +10,8 @@ use crate::{
     StorageError,
     id::SessionId,
     sessions::{
-        MAX_SQLITE_VALUE_BYTES, RuntimeRetry, SessionDatabase, SessionError, compress_payload,
-        decompress_payload,
+        MAX_DECOMPRESSED_PAYLOAD_BYTES, MAX_SQLITE_VALUE_BYTES, RuntimeRetry, SessionDatabase,
+        SessionError, compress_payload, decompress_payload,
         progress::{MIGRATION, MigrationEvent},
     },
     tool_outputs::ToolOutputRef,
@@ -24,7 +24,7 @@ pub const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SESSION_BYTES: usize = 64 * 1024 * 1024;
 /// One task's transcript, kept beside its record so it never counts against
 /// the record's size or the session's resident budget.
-pub const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_TRANSCRIPT_BYTES: usize = MAX_DECOMPRESSED_PAYLOAD_BYTES;
 /// Room a transcript row needs beside its blob: both keys, the byte count and
 /// the record header, all far smaller than this.
 const TRANSCRIPT_ROW_RESERVE_BYTES: usize = 1024 * 1024;

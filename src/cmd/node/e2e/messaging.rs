@@ -19,7 +19,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
 use clap::Parser;
-use isahc::http::Method;
+use http::Method;
 use serde_json::Value;
 
 use super::{

@@ -1,5 +1,6 @@
-//! The version of each workbook an agent last saw: what its next `sheet` call merges against, and
-//! what the turn-start check compares the file with. A session's record keeps its main agent's.
+//! The version of each workbook and each drawing an agent last saw: what its next `sheet` call
+//! merges against, and what a turn's start compares each file with. A session's record keeps its
+//! main agent's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
@@ -19,24 +20,24 @@ use crate::types::ToolOutput;
 /// two seconds, and a change within the step of a check could keep the file's size and time.
 const RACY: Duration = Duration::from_secs(2);
 
-/// The last version of each workbook by its canonical path, as a sheet output names it, which is
-/// the form a session's record keeps, every version seen of each, the only ones a handle may
-/// name, the version a turn start found each file holding, which the next one does not read
-/// again while the file keeps its size and modification time, the versions the engine refused to
-/// compare, and the workbook the next turn start compares first.
+/// The last version of each file by its canonical path, as a call's output names it, which is the
+/// form a session's record keeps, every version seen of each, the only ones a handle may name, the
+/// version a turn start found each file holding, which the next one does not read again while the
+/// file keeps its size and modification time, the versions the engine refused to compare, and the
+/// file the next turn start compares first.
 #[derive(Clone, Default)]
-pub struct SheetVersions(Arc<Mutex<Versions>>);
+pub struct SeenVersions(Arc<Mutex<Versions>>);
 
 #[derive(Default)]
 struct Versions {
     last: BTreeMap<String, MediaHash>,
     every: BTreeMap<String, BTreeSet<MediaHash>>,
-    /// The version a turn start last found each workbook's file holding, and the file's stamp.
+    /// The version a turn start last found each file holding, and the file's stamp.
     checked: BTreeMap<String, (MediaHash, Stamp)>,
-    /// The version of each workbook's file that a turn start told this agent the engine refused
+    /// The version of each file that a turn start told this agent the engine refused
     /// to compare with the version last seen.
     refused: BTreeMap<String, MediaHash>,
-    /// The first workbook the last turn start left to compare.
+    /// The first file the last turn start left to compare.
     next: Option<String>,
 }
 
@@ -69,7 +70,7 @@ impl Versions {
     }
 }
 
-impl SheetVersions {
+impl SeenVersions {
     pub fn restored(stored: BTreeMap<String, MediaHash>) -> Self {
         let versions = Self::default();
         versions.replace(stored);
@@ -83,7 +84,7 @@ impl SheetVersions {
             .cloned()
     }
 
-    /// Whether `version` of the workbook at `path` was seen, last or before.
+    /// Whether `version` of the file at `path` was seen, last or before.
     pub fn saw(&self, path: &Path, version: &MediaHash) -> bool {
         self.lock()
             .every
@@ -99,6 +100,11 @@ impl SheetVersions {
         versions.last.insert(path.into_owned(), version);
     }
 
+    /// Stops comparing the file at `path` with a version, until a call sees it again.
+    pub fn forget(&self, path: &Path) {
+        self.lock().last.remove(path.to_string_lossy().as_ref());
+    }
+
     /// Sees each of `seen`, a path's version, in order, as a committed result's calls left them.
     pub fn see_all(&self, seen: Vec<(String, MediaHash)>) {
         for (path, version) in seen {
@@ -106,7 +112,7 @@ impl SheetVersions {
         }
     }
 
-    /// Every workbook seen, with its version, in the order turn starts compare them: from the
+    /// Every file seen, with its version, in the order turn starts compare them: from the
     /// first one the last turn start left to compare, by path, round to the one before it.
     pub fn all(&self) -> Vec<(PathBuf, MediaHash)> {
         let versions = self.lock();
@@ -176,13 +182,13 @@ impl SheetVersions {
             .insert(path.to_string_lossy().into_owned(), version);
     }
 
-    /// Has the next turn start compare first `next`, the first workbook this one left to
+    /// Has the next turn start compare first `next`, the first file this one left to
     /// compare, or, when it left none, the first by path.
     pub fn resume(&self, next: Option<&Path>) {
         self.lock().next = next.map(|path| path.to_string_lossy().into_owned());
     }
 
-    /// Takes `versions` in place of the last version of each workbook, for each holder of this
+    /// Takes `versions` in place of the last version of each file, for each holder of this
     /// handle. The versions seen before still count as seen. A refusal a turn start told is told
     /// again, as the conversation these versions come from may not hold it.
     pub fn replace(&self, versions: BTreeMap<String, MediaHash>) {
@@ -199,18 +205,54 @@ impl SheetVersions {
     }
 }
 
-/// The version each workbook's last `sheet` call in `transcript` left or read, which is what a
-/// conversation taken back to an earlier point had seen there. `output` finds a call's stored
-/// output. Each result counts what its commit counted, as [`seen_once_committed`] finds it from
-/// the result's text, and a stand-in the harness wrote for a result that never reached the
-/// conversation counts nothing, though the call's output was kept as it finished. A turn-start
-/// reminder leaves no output, so a change one reported after the workbook's last call counts as
-/// unseen again.
+/// The versions an agent's `sheet` and `drawing` calls last saw, shared with each holder.
+#[derive(Clone, Default)]
+pub struct SeenFiles {
+    pub sheets: SeenVersions,
+    pub drawings: SeenVersions,
+}
+
+impl SeenFiles {
+    pub fn restored(versions: FileVersions) -> Self {
+        Self {
+            sheets: SeenVersions::restored(versions.sheets),
+            drawings: SeenVersions::restored(versions.drawings),
+        }
+    }
+
+    pub fn stored(&self) -> FileVersions {
+        FileVersions {
+            sheets: self.sheets.stored(),
+            drawings: self.drawings.stored(),
+        }
+    }
+
+    /// Takes `versions` in place of every last version seen, for each holder of these handles.
+    pub fn replace(&self, versions: FileVersions) {
+        self.sheets.replace(versions.sheets);
+        self.drawings.replace(versions.drawings);
+    }
+}
+
+/// The version of each workbook and each drawing, by its canonical path.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileVersions {
+    pub sheets: BTreeMap<String, MediaHash>,
+    pub drawings: BTreeMap<String, MediaHash>,
+}
+
+/// The version each file's last `sheet` or `drawing` call in `transcript` left or read, which is
+/// what a conversation taken back to an earlier point had seen there. `output` finds a call's
+/// stored output. Each sheet result counts what its commit counted, as [`seen_once_committed`]
+/// finds it from the result's text, and a stand-in the harness wrote for a result that never
+/// reached the conversation counts nothing, though the call's output was kept as it finished. A
+/// turn-start reminder leaves no output, so a change one reported after the file's last call
+/// counts as unseen again.
 pub fn retraced<'o>(
     transcript: &[HistoryItem],
     output: impl Fn(&str) -> Option<&'o ToolOutput>,
-) -> BTreeMap<String, MediaHash> {
-    let mut versions = BTreeMap::new();
+) -> FileVersions {
+    let mut versions = FileVersions::default();
     for item in transcript {
         if let HistoryItemKind::ToolResult {
             call_id,
@@ -222,11 +264,37 @@ pub fn retraced<'o>(
             && let Some(output) = output(call_id)
         {
             for observed in seen_once_committed(output, &|told| holds(content, told)) {
-                versions.insert(observed.path.to_owned(), observed.version.clone());
+                versions
+                    .sheets
+                    .insert(observed.path.to_owned(), observed.version.clone());
             }
+            versions.retrace_drawings(output);
         }
     }
     versions
+}
+
+impl FileVersions {
+    /// Keeps the version of each drawing call in `output`, in the order they ran: the call itself,
+    /// a `code` run's hosted calls, or a batch's children.
+    fn retrace_drawings(&mut self, output: &ToolOutput) {
+        match output {
+            ToolOutput::Drawing(drawing) => {
+                self.drawings
+                    .insert(drawing.path.clone(), drawing.media.sha256.clone());
+            }
+            ToolOutput::Code(run) => run
+                .calls
+                .iter()
+                .filter_map(|call| call.hosted.as_ref()?.output.as_ref())
+                .for_each(|output| self.retrace_drawings(output)),
+            ToolOutput::Batch { entries, .. } => entries
+                .iter()
+                .filter_map(|entry| entry.output.as_ref())
+                .for_each(|output| self.retrace_drawings(output)),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -236,19 +304,25 @@ mod tests {
     use caudra_providers::{ContentBlock, Message, Role, expand_message};
     use test_case::test_case;
 
+    use caudra_storage::media::StoredMedia;
+
     use super::*;
     use crate::agent::{CANCEL_MARKER, History, SHUTDOWN_MARKER, UNAVAILABLE_RESULT};
+    use crate::code::drawing::edit::Change;
+    use crate::code::drawing::{DrawingAction, DrawingOutput};
     use crate::code::output::{CodeCall, CodeOutput, HostedResult};
     use crate::code::sheet::SheetOutput;
     use crate::tools::{CODE_TOOL_NAME, ToolEffect};
     use crate::types::{BatchToolEntry, BatchToolStatus, ToolAccounting, ToolDoneEvent};
 
     const BOOK: &str = "/project/budget.xlsx";
+    const DRAWING: &str = "/project/flow.excalidraw";
     const OTHER_BOOK: &str = "/project/forecast.xlsx";
     const CALL: &str = "code-call";
     const CREATED: &[u8] = b"created";
     const WRITTEN: &[u8] = b"written";
     const FIXED: &[u8] = b"fixed";
+    const DRAWN: &[u8] = b"drawn";
     /// A step no call of a run took.
     const UNTAKEN: u64 = 7;
     /// What one call told and the result shows, and what another told that it does not.
@@ -281,6 +355,36 @@ mod tests {
             SheetOutput::left(BOOK, CREATED, None).at(0),
             SheetOutput::left(BOOK, WRITTEN, None).at(1).following(0),
         ])
+    }
+
+    /// A `code` run whose snippet created the workbook, drew, then wrote to the workbook.
+    fn created_drawn_then_written() -> ToolOutput {
+        let ToolOutput::Code(mut run) = created_then_written() else {
+            unreachable!("created_then_written is a code run");
+        };
+        let drawn = DrawingOutput::of(
+            DrawingAction::Add,
+            DRAWING.to_owned(),
+            StoredMedia {
+                sha256: MediaHash::of(DRAWN),
+                bytes: DRAWN.len() as u64,
+                width: None,
+                height: None,
+            },
+            &Change::default(),
+            String::new(),
+        );
+        run.calls.insert(
+            1,
+            CodeCall {
+                hosted: Some(Box::new(HostedResult {
+                    output: Some(ToolOutput::Drawing(drawn)),
+                    ..HostedResult::default()
+                })),
+                ..CodeCall::default()
+            },
+        );
+        ToolOutput::Code(run)
     }
 
     /// A transcript holding one result of [`CALL`] whose text is `content`.
@@ -319,16 +423,19 @@ mod tests {
         }
     }
 
-    #[test_case(created_then_written() ; "a_code_run")]
-    #[test_case(in_a_batch(created_then_written()) ; "a_code_run_in_a_batch")]
-    fn a_workbook_retraces_to_the_version_its_last_sheet_call_left(output: ToolOutput) {
+    #[test_case(created_drawn_then_written() ; "a_code_run")]
+    #[test_case(in_a_batch(created_drawn_then_written()) ; "a_code_run_in_a_batch")]
+    fn each_file_retraces_to_the_version_its_last_call_left(output: ToolOutput) {
         let versions = retraced(&transcript("", false), |call_id| {
             (call_id == CALL).then_some(&output)
         });
 
         assert_eq!(
             versions,
-            BTreeMap::from([(BOOK.to_owned(), MediaHash::of(WRITTEN))])
+            FileVersions {
+                sheets: BTreeMap::from([(BOOK.to_owned(), MediaHash::of(WRITTEN))]),
+                drawings: BTreeMap::from([(DRAWING.to_owned(), MediaHash::of(DRAWN))]),
+            }
         );
     }
 
@@ -338,11 +445,11 @@ mod tests {
     #[test_case(SHUTDOWN_MARKER ; "a_shutdown")]
     #[test_case(UNAVAILABLE_RESULT ; "a_repaired_transcript")]
     fn a_call_closed_with_a_stand_in_retraces_to_nothing(stand_in: &str) {
-        let output = created_then_written();
+        let output = created_drawn_then_written();
 
         let versions = retraced(&transcript(stand_in, true), |_| Some(&output));
 
-        assert_eq!(versions, BTreeMap::new());
+        assert_eq!(versions, FileVersions::default());
     }
 
     /// A run's calls in the order they began, as calls running at once leave them: the first
@@ -408,12 +515,12 @@ mod tests {
             model_output: Some(shown.to_owned()),
             ..ToolDoneEvent::error(CALL.to_owned(), String::new())
         };
-        let versions = SheetVersions::default();
+        let versions = SeenVersions::default();
         versions.see_all(History::default().record_results(slice::from_ref(&done)));
         let restored = retraced(&transcript(&done.composed_model_output(), false), |_| {
             Some(output)
         });
-        (versions.stored(), restored)
+        (versions.stored(), restored.sheets)
     }
 
     /// A call counts once the result shows what it told and, when it compared the file with the

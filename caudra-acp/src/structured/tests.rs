@@ -121,6 +121,14 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
             "text": "Changed 5 cells in budget.edited.xlsx, a copy of budget.xlsx.",
             "tells": true
         }}),
+        json!({"Drawing": {
+            "action": "add", "path": "/project/flow.excalidraw",
+            "media": {"sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "bytes": 5},
+            "added": ["ab", "ab-label"],
+            "updated": ["a", "b"],
+            "camera": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
+            "text": "Changed flow.excalidraw: 2 added, 2 updated."
+        }}),
         json!({"Tasks": []}),
         json!({"Peers": {"kind": "sessions", "sessions": []}}),
         json!({"Mcp": {"blocks": [{"kind": "text", "text": BODY}, {"kind": "structured", "value": {"answer": 42}}]}}),
@@ -218,6 +226,7 @@ pub(crate) fn variant(output: &ToolOutput) -> &'static str {
         ToolOutput::SavedImage { .. } => "SavedImage",
         ToolOutput::HtmlRender { .. } => "HtmlRender",
         ToolOutput::Sheet(_) => "Sheet",
+        ToolOutput::Drawing(_) => "Drawing",
         ToolOutput::Tasks(_) => "Tasks",
         ToolOutput::Peers(_) => "Peers",
         ToolOutput::Mcp(_) => "Mcp",

@@ -163,8 +163,7 @@ impl LiveSession<'_> {
             }) => self.assembler.rebind_remote(workspace, context, cwd),
             Swap::Local { cwd, mcp } => self.assembler.rebind_local(&cwd, mcp),
         }
-        *self.code =
-            CodeSession::new(self.history.as_slice()).with_sheets(self.code.sheets().clone());
+        *self.code = CodeSession::new(self.history.as_slice()).with_seen(self.code.seen().clone());
         let restarted = self.assembler.restart(self.history).await;
         if relocated.is_some() {
             self.sidecars.on_relocated(self.assembler).await;

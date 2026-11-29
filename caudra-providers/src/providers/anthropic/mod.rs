@@ -9,13 +9,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use caudra_config::client::{HttpClient, RequestTimeoutExt, Response};
 use caudra_storage::accounts::AccountIdentity;
 use caudra_storage::auth::OAuthTokens;
 use caudra_storage::log::{outcome, target};
 use flume::Sender;
 use futures_lite::io::{AsyncBufReadExt, BufReader};
-use isahc::config::Configurable;
-use isahc::{AsyncReadResponseExt, HttpClient, Request};
+use http::Request;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
@@ -820,7 +820,7 @@ impl Anthropic {
         oauth: bool,
         method: &str,
         path: &str,
-    ) -> isahc::http::request::Builder {
+    ) -> http::request::Builder {
         self.build_request_with_session(auth, oauth, method, &api_url(auth, path), None)
     }
 
@@ -831,7 +831,7 @@ impl Anthropic {
         method: &str,
         url: &str,
         session_id: Option<&str>,
-    ) -> isahc::http::request::Builder {
+    ) -> http::request::Builder {
         request_builder(
             auth,
             oauth,
@@ -923,7 +923,7 @@ impl Anthropic {
         if !request.betas.is_empty() {
             builder = builder.header("anthropic-beta", request.betas.join(","));
         }
-        let response = self.client.send_async(builder.body(json_body)?).await?;
+        let response = self.client.send(builder.body(json_body)?).await?;
         let status = response.status().as_u16();
 
         if status == STATUS_OK {
@@ -956,13 +956,15 @@ impl Anthropic {
                 path.push_str(&format!("&after_id={cursor}"));
             }
 
-            let request = self.build_request(auth, oauth, "GET", &path).body(())?;
-            let mut response = self.client.send_async(request).await?;
+            let request = self
+                .build_request(auth, oauth, "GET", &path)
+                .body(Vec::new())?;
+            let mut response = self.client.send(request).await?;
             if response.status().as_u16() != 200 {
                 return Err(AgentError::from_response(response).await);
             }
 
-            let body_text = response.text().await?;
+            let body_text = response.body_mut().text().await?;
             let page: ModelsPage = serde_json::from_str(&body_text)?;
             for m in page.data {
                 if m.max_input_tokens >= shared::LONG_CONTEXT_WINDOW {
@@ -995,12 +997,12 @@ impl Anthropic {
             .timeout(OAUTH_METADATA_TIMEOUT)
             .header("anthropic-beta", OAUTH_BETA)
             .header("content-type", "application/json")
-            .body(())?;
-        let mut response = self.client.send_async(request).await?;
+            .body(Vec::new())?;
+        let mut response = self.client.send(request).await?;
         if response.status().as_u16() != 200 {
             return Err(AgentError::from_response(response).await);
         }
-        Ok(response.text().await?)
+        Ok(response.body_mut().text().await?)
     }
 
     async fn do_fetch_usage(
@@ -1092,7 +1094,7 @@ fn request_builder(
     method: &str,
     url: &str,
     session_id: &str,
-) -> isahc::http::request::Builder {
+) -> http::request::Builder {
     let user_agent = if oauth {
         format!("claude-cli/{} (external, cli)", auth::CLAUDE_CODE_VERSION)
     } else {
@@ -1153,14 +1155,11 @@ impl CacheWarm for AnthropicWarm {
             if !self.betas.is_empty() {
                 builder = builder.header("anthropic-beta", &self.betas);
             }
-            let mut response = self
-                .client
-                .send_async(builder.body(self.body.clone())?)
-                .await?;
+            let mut response = self.client.send(builder.body(self.body.clone())?).await?;
             if response.status().as_u16() != STATUS_OK {
                 return Err(AgentError::from_response(response).await);
             }
-            Ok(shared::reply_usage(&response.bytes().await?)?)
+            Ok(shared::reply_usage(&response.body_mut().read_all().await?)?)
         })
     }
 }
@@ -1384,7 +1383,7 @@ struct ModelsPage {
 }
 
 pub(crate) async fn parse_sse(
-    response: isahc::Response<isahc::AsyncBody>,
+    response: Response,
     event_tx: &Sender<ProviderEvent>,
     stream_timeout: Duration,
 ) -> Result<StreamResponse, AgentError> {
@@ -1392,7 +1391,7 @@ pub(crate) async fn parse_sse(
 }
 
 async fn parse_sse_inner(
-    response: isahc::Response<isahc::AsyncBody>,
+    response: Response,
     event_tx: &Sender<ProviderEvent>,
     stream_timeout: Duration,
     oauth_tool_names: Option<&HashMap<String, String>>,
@@ -1438,6 +1437,7 @@ mod tests {
         ContentBlock, EMPTY_RESPONSE_MARKER, INVALID_TOOL_JSON_KEY, ProviderEvent, Role,
         StopReason, ThinkingConfig, TokenUsage,
     };
+    use caudra_config::client::Body;
     use caudra_storage::id::SessionId;
     use caudra_storage::tool_outputs::ToolOutputRef;
     use serde_json::{Value, json};
@@ -2016,7 +2016,7 @@ mod tests {
                 &api_url(&request_auth, OAUTH_MESSAGES_PATH),
                 Some("session-id"),
             )
-            .body(())
+            .body(Vec::<u8>::new())
             .unwrap();
         assert_eq!(
             request.uri().to_string(),
@@ -2087,9 +2087,9 @@ mod tests {
         assert_eq!(origin(input), expected);
     }
 
-    fn mock_response(data: &'static [u8]) -> isahc::Response<isahc::AsyncBody> {
-        let body = isahc::AsyncBody::from_bytes_static(data);
-        isahc::Response::builder().status(200).body(body).unwrap()
+    fn mock_response(data: &'static [u8]) -> Response {
+        let body = Body::from_bytes(data);
+        http::Response::builder().status(200).body(body).unwrap()
     }
 
     #[test]

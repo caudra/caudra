@@ -102,7 +102,7 @@ export function Attachments({
             key={attachment.id}
             className="flex max-w-full items-center gap-1 rounded-lg border"
             data-testid={attachment.kind === "context" ? "context-chip" : "attachment-chip"}
-            title={attachment.kind === "context" ? attachment.text.slice(0, QUOTE_PREVIEW_CHARS) : undefined}
+            title={attachment.kind === "context" ? attachment.text.slice(0, QUOTE_PREVIEW_CHARS) : attachment.kind === "image" ? attachment.note : undefined}
           >
             {attachment.kind === "image" ? (
               <span className="flex min-w-0 items-center gap-2 pl-1">

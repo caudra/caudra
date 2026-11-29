@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::types::{append_tool_input, parse_tool_input};
+use caudra_config::client::HttpClient;
 use flume::Sender;
 use futures_lite::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
-use isahc::{AsyncReadResponseExt, HttpClient, Request};
+use http::Request;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -86,12 +87,12 @@ impl OpenAiCompatProvider {
                     .uri(url)
                     .header("user-agent", super::user_agent()),
             )
-            .body(())?;
-        let mut response = self.client.send_async(request).await?;
+            .body(Vec::new())?;
+        let mut response = self.client.send(request).await?;
         if response.status().as_u16() != 200 {
             return Err(AgentError::from_response(response).await);
         }
-        Ok(response.text().await?)
+        Ok(response.body_mut().text().await?)
     }
 
     pub(crate) async fn post_text(
@@ -111,11 +112,11 @@ impl OpenAiCompatProvider {
         let request = builder
             .header("content-type", content_type)
             .body(body.to_vec())?;
-        let mut response = self.client.send_async(request).await?;
+        let mut response = self.client.send(request).await?;
         if response.status().as_u16() != 200 {
             return Err(AgentError::from_response(response).await);
         }
-        Ok(response.text().await?)
+        Ok(response.body_mut().text().await?)
     }
 
     pub fn build_body(
@@ -167,7 +168,7 @@ impl OpenAiCompatProvider {
         method: &str,
         url: &str,
         auth: &ResolvedAuth,
-    ) -> isahc::http::request::Builder {
+    ) -> http::request::Builder {
         auth.configure_request(
             Request::builder()
                 .method(method)
@@ -205,12 +206,7 @@ impl OpenAiCompatProvider {
         // bytes flow. Neither bounds a server that accepts the request and
         // then never answers, so the header wait gets the stream budget too.
         let response = futures_lite::future::or(
-            async {
-                self.client
-                    .send_async(request)
-                    .await
-                    .map_err(AgentError::from)
-            },
+            async { self.client.send(request).await.map_err(AgentError::from) },
             async {
                 smol::Timer::after(self.stream_timeout).await;
                 Err(AgentError::Timeout {

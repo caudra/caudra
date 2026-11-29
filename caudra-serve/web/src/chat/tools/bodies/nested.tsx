@@ -1,6 +1,7 @@
 import { useContext, useMemo, type ReactNode } from "react"
 
 import { isOpen } from "@/chat/calls"
+import { nestedScope } from "@/chat/child-calls"
 import { DelegatedCall } from "#web/chat/children/delegated-call"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { CodeBlock } from "#web/chat/code-block"
@@ -74,7 +75,7 @@ export function NestedCalls({ calls, depth, scope }: { calls: readonly NestedCal
           <DelegatedCall
             key={index}
             callId={call.tool === DELEGATING_TOOL ? (call.ranBy?.id ?? null) : null}
-            call={(card) => <NestedRow call={call} depth={depth} scope={`${scope}/${index}`}>{card}</NestedRow>}
+            call={(card) => <NestedRow call={call} depth={depth} scope={nestedScope(scope, index)}>{card}</NestedRow>}
           />
         )}
       </Entries>

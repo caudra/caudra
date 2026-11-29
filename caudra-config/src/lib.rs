@@ -140,7 +140,7 @@ pub mod websearch;
 pub mod workcell;
 
 pub use browser::BrowserConfig;
-pub use caudra_proxy::{ProxyEnv, ProxyRoute, user_agent};
+pub use caudra_proxy::{ProxyEnv, ProxyRoute, client, user_agent};
 pub use code_intel::{CodeIntelConfig, CodeIntelFileConfig, EditFeedback};
 pub use connect::{ConnectConfig, ConnectFileConfig};
 pub use decisions::{DecisionsConfig, FeatureMode};
@@ -450,6 +450,7 @@ pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "browser",
     "code",
     "commission",
+    "drawing",
     "html_render",
     "image_generate",
     "list_sessions",
@@ -506,6 +507,7 @@ pub const CODE_HOSTED_TOOLS: &[&str] = &[
     "html_render",
     "image_generate",
     "sheet",
+    "drawing",
     "execution_environment",
     "automation",
     "list_sessions",
@@ -611,6 +613,7 @@ pub const FILE_WRITE_TOOLS: &[&str] = &[
     "file_write",
     "image_generate",
     "sheet",
+    "drawing",
     "write",
     "edit",
     "multiedit",
@@ -2932,6 +2935,7 @@ impl ToolOutputLines {
                 "memory",
                 "plan",
                 "sheet",
+                "drawing",
             ],
         ),
         ("web", &["webfetch", "websearch"]),

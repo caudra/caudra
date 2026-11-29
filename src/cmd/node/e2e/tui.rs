@@ -13,19 +13,17 @@ use std::time::{Duration, Instant};
 
 use caudra_config::config_file::{CONFIG_VERSION, project_init_lua_path};
 use caudra_config::providers::PROVIDERS_FORMAT;
-use caudra_lua::MANIFEST_FORMAT;
+use caudra_lua::{MANIFEST_FORMAT, ProjectInit};
 use caudra_serve::{
     Claim, Instance, LinkStore, NOT_ON_HUB, READY_LINE, hub_lines, hub_status, pair_hub,
 };
-use caudra_storage::StateDir;
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::{StateDir, init_lua_trust};
 use clap::Parser;
 use flume::{Receiver, Sender};
 use futures_util::{SinkExt, StreamExt};
-use isahc::HttpClient;
-use isahc::config::Configurable;
-use isahc::http::header::{AUTHORIZATION, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
-use isahc::http::{Method, Request, StatusCode};
+use http::header::{AUTHORIZATION, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use http::{Method, Request, StatusCode};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -268,6 +266,12 @@ impl Check {
     }
 }
 
+/// Trusts the project's `init.lua` as the user would after reading it.
+fn trust_project_init(state: &Path, cwd: &Path) {
+    let init = ProjectInit::read(cwd).unwrap().unwrap();
+    init_lua_trust::trust(&StateDir::from_path(state.to_owned()), cwd, init.digest()).unwrap();
+}
+
 fn configure(
     root: &Path,
     name: &str,
@@ -292,6 +296,7 @@ fn configure(
             format!("version = {}\n", MANIFEST_FORMAT.latest),
         )
         .unwrap();
+        trust_project_init(&root.join("state").join(NAMESPACE), &cwd);
     }
     let mode = if broad { "auto" } else { "ask" };
     let services = if broad {
@@ -575,11 +580,7 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     let hub_state = StateDir::from_path(hub_root.path().to_owned());
     super::keep_server_log();
     let mut hub = Hub::start(&hub_state, super::ANY_PORT);
-    hub.http = HttpClient::builder()
-        .proxy(None)
-        .timeout(IO_BUDGET)
-        .build()
-        .unwrap();
+    hub.http = super::loopback_http(Some(IO_BUDGET));
     let state = home.path().join("state").join(NAMESPACE);
     mkdir(&state);
     let store = LinkStore::open(&state).unwrap();
@@ -752,9 +753,9 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     let request = Request::get(format!("{}/api/events", hub.origin()))
         .header(AUTHORIZATION, format!("Bearer {}", hub.token))
         .header(ORIGIN, hub.origin())
-        .body(())
+        .body(Vec::new())
         .unwrap();
-    let mut status = BufReader::new(hub.http.send(request).unwrap().into_body());
+    let mut status = BufReader::new(hub.http.send_blocking(request).unwrap().into_body());
     let mut line = String::new();
     let mut event = String::new();
     let mut statuses: HashMap<String, Value> = HashMap::new();
@@ -1211,11 +1212,7 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
         panic!("{NOT_SERVING}");
     };
     let mut hub = Hub::signed_in(&running.login_url, None);
-    hub.http = HttpClient::builder()
-        .proxy(None)
-        .timeout(IO_BUDGET)
-        .build()
-        .unwrap();
+    hub.http = super::loopback_http(Some(IO_BUDGET));
     let remote_state = remote.path().join("state").join(NAMESPACE);
     mkdir(&remote_state);
     let remote_store = LinkStore::open(&remote_state).unwrap();
@@ -1392,11 +1389,7 @@ impl OneHost {
             panic!("{NOT_SERVING}");
         };
         let mut hub = Hub::signed_in(&running.login_url, None);
-        hub.http = HttpClient::builder()
-            .proxy(None)
-            .timeout(IO_BUDGET)
-            .build()
-            .unwrap();
+        hub.http = super::loopback_http(Some(IO_BUDGET));
         let embedded = Tui::spawn_as(
             EMBEDDED_ROLE,
             ptys.pop().unwrap(),

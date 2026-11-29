@@ -719,12 +719,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
-name = "base64ct"
-version = "1.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
-
-[[package]]
 name = "basic-toml"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1077,9 +1071,9 @@ dependencies = [
  "flume",
  "futures-lite",
  "futures-util",
+ "http",
  "include_dir",
  "indicatif",
- "isahc",
  "jiff",
  "libc",
  "mimalloc",
@@ -1179,11 +1173,11 @@ dependencies = [
  "globset",
  "grep-regex",
  "grep-searcher",
+ "http",
  "humantime",
  "ignore",
  "image",
  "ironcalc",
- "isahc",
  "jiff",
  "jsonrepair",
  "jsonschema",
@@ -1192,6 +1186,7 @@ dependencies = [
  "open",
  "quick-xml 0.42.0",
  "regex",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
@@ -1208,6 +1203,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
+ "unicode-normalization",
  "url",
  "workcell-js-runtime",
  "workcell-mcp-web",
@@ -1247,10 +1243,11 @@ dependencies = [
  "cbc",
  "futures-util",
  "getrandom 0.4.3",
+ "http",
  "image",
- "isahc",
  "libc",
  "lru 0.19.0",
+ "reqwest",
  "ring",
  "rusqlite",
  "secret-service",
@@ -1339,6 +1336,7 @@ version = "0.2.0-preview.17"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "caudra-proxy",
  "futures",
  "http",
  "quinn",
@@ -1372,7 +1370,7 @@ dependencies = [
  "caudra-proxy",
  "fastrand",
  "futures-lite",
- "isahc",
+ "http",
  "jiff",
  "serde",
  "serde_json",
@@ -1527,9 +1525,10 @@ dependencies = [
  "caudra-proxy",
  "caudra-storage",
  "caudra-terminal-host",
- "isahc",
+ "futures-lite",
  "jiff",
  "lru 0.19.0",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -1558,6 +1557,7 @@ dependencies = [
  "async-io",
  "base64 0.23.1",
  "bytes",
+ "caudra-proxy",
  "caudra-storage",
  "caudra-terminal-host",
  "futures",
@@ -1601,14 +1601,15 @@ dependencies = [
  "futures",
  "futures-lite",
  "htmd",
+ "http",
  "humantime",
  "image",
  "include_dir",
- "isahc",
  "jsonschema",
  "mlua",
  "pin-project-lite",
  "regex",
+ "reqwest",
  "rustix",
  "serde_json",
  "smol",
@@ -1716,12 +1717,16 @@ dependencies = [
  "flate2",
  "flume",
  "futures-lite",
- "isahc",
+ "h2",
+ "http",
+ "http-body-util",
  "jiff",
+ "reqwest",
  "serde_json",
  "smol",
  "test-case",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -1744,11 +1749,12 @@ dependencies = [
  "futures-lite",
  "getrandom 0.4.3",
  "hmac",
+ "http",
  "inventory",
- "isahc",
  "jiff",
  "keyring",
  "open",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -1771,9 +1777,16 @@ dependencies = [
 name = "caudra-proxy"
 version = "0.2.0-preview.17"
 dependencies = [
- "isahc",
- "rustix",
+ "bytes",
+ "futures-lite",
+ "futures-util",
+ "http",
+ "rcgen",
+ "reqwest",
+ "rustls",
  "test-case",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "url",
  "workspace-hack",
@@ -1810,6 +1823,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "caudra-connect",
+ "caudra-proxy",
  "clap",
  "color-eyre",
  "http",
@@ -1850,7 +1864,7 @@ dependencies = [
  "caudra-workspace",
  "futures-lite",
  "getrandom 0.4.3",
- "isahc",
+ "http",
  "jiff",
  "libc",
  "serde",
@@ -1971,8 +1985,8 @@ dependencies = [
  "flate2",
  "flume",
  "getrandom 0.4.3",
+ "http",
  "image",
- "isahc",
  "jiff",
  "libc",
  "lru 0.19.0",
@@ -2139,9 +2153,9 @@ dependencies = [
  "futures-lite",
  "globset",
  "image",
- "isahc",
  "jiff",
  "ratatui",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
@@ -2914,35 +2928,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe3e9d21d39e6f39ff46e03d5b621424f88ee23d8a1672c6bfc9ccc7f2da4f6a"
 dependencies = [
  "cmov",
-]
-
-[[package]]
-name = "curl"
-version = "0.4.51"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef3ce06df3ac230a4f5c91bfd3e3961cd66f177bd9964c87deb3cce59a54fb7b"
-dependencies = [
- "curl-sys",
- "libc",
- "schannel",
- "socket2",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "curl-sys"
-version = "0.4.91+curl-8.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd39579123e45bf762716bb893d43886ed1cabe6289455be29a4f1d4e37afb06"
-dependencies = [
- "cc",
- "libc",
- "libnghttp2-sys",
- "libz-sys",
- "pkg-config",
- "rustls-ffi",
- "vcpkg",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5634,31 +5619,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "isahc"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94f6439c61e10f48b1d296b5ff1e6522c1a257a6019fb388143ed52c13f121be"
-dependencies = [
- "async-channel",
- "castaway",
- "crossbeam-utils",
- "curl",
- "curl-sys",
- "encoding_rs",
- "event-listener",
- "futures-lite",
- "http",
- "mime",
- "pem-rfc7468",
- "polling",
- "slab",
- "sluice",
- "tracing",
- "url",
- "waker-fn",
-]
-
-[[package]]
 name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5995,16 +5955,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libnghttp2-sys"
-version = "0.1.13+1.68.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "492e00167f1418c15648144f42bbfc63099806ecee9bf8d09a6353d6b4856b3c"
-dependencies = [
- "cc",
- "libc",
-]
-
-[[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6020,18 +5970,6 @@ name = "libyaml-rs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
-
-[[package]]
-name = "libz-sys"
-version = "1.1.30"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f710a23e6dbf193214fd46ca56a9d6864e550abe86202184532ae7275e46de19"
-dependencies = [
- "cc",
- "libc",
- "pkg-config",
- "vcpkg",
-]
 
 [[package]]
 name = "line-clipping"
@@ -6132,22 +6070,6 @@ name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
-
-[[package]]
-name = "macro_rules_attribute"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3ae8f6d608c795738406608304d30a2dfbdc8e58e44f7ba43236da5208ded3c"
-dependencies = [
- "macro_rules_attribute-proc_macro",
- "pastey",
-]
-
-[[package]]
-name = "macro_rules_attribute-proc_macro"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "markup5ever"
@@ -7045,15 +6967,6 @@ checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
 dependencies = [
  "base64 0.23.1",
  "serde_core",
-]
-
-[[package]]
-name = "pem-rfc7468"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
-dependencies = [
- "base64ct",
 ]
 
 [[package]]
@@ -8068,6 +7981,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -8279,20 +8193,6 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "rustls-ffi"
-version = "0.15.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3aecdfbab945bcfa0370aad902c225448e0c7c002f49304d8bd1a0ad7de6439d"
-dependencies = [
- "libc",
- "log",
- "macro_rules_attribute",
- "rustls",
- "rustls-platform-verifier",
- "rustls-webpki",
 ]
 
 [[package]]
@@ -8908,17 +8808,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
 dependencies = [
  "version_check",
-]
-
-[[package]]
-name = "sluice"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "160b744a45e8261307bcfe03c98e2f8274502207d534c9a64b675c4db1b6bd58"
-dependencies = [
- "async-channel",
- "futures-core",
- "futures-io",
 ]
 
 [[package]]
@@ -10314,12 +10203,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "waker-fn"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "317211a0dc0ceedd78fb2ca9a44aed3d7b9b26f81870d485c07122b4350673b7"
-
-[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11592,14 +11475,12 @@ dependencies = [
  "bumpalo",
  "bytemuck",
  "byteorder",
- "castaway",
  "cbc",
  "cc",
  "chrono",
  "cipher 0.5.2",
  "clap",
  "clap_builder",
- "concurrent-queue",
  "cranelift-bitset",
  "crc32fast",
  "crossbeam-utils",

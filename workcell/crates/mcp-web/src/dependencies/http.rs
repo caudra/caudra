@@ -212,7 +212,9 @@ impl ProductionWebHttpTransport {
         // are HTTPS it observes only the CONNECT target, never the credential.
         let route = self.proxy.route(&request.url);
         let proxied = matches!(route, ProxyRoute::Proxy(_));
-        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .http1_only();
         let builder = match route {
             ProxyRoute::Proxy(endpoint) => endpoint.apply(builder),
             ProxyRoute::Direct => builder.no_proxy(),

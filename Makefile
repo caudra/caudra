@@ -39,9 +39,9 @@ SYNTAX_GUEST_MANIFEST := workcell/crates/syntax-guest/Cargo.toml
 SYNTAX_PARITY := --locked --manifest-path workcell/crates/syntax-parity/Cargo.toml \
 	--target-dir "$(CURDIR)/target/syntax-parity"
 # What the mobile transport must never pull into an Android build: the workspace-hack's
-# desktop crates.
+# desktop crates. AWS-LC is allowed: it gives phones the post-quantum key exchange.
 ANDROID_TARGET := aarch64-linux-android
-ANDROID_FORBIDDEN := aws-lc-sys|aws-lc-rs|crossterm|image|hyper
+ANDROID_FORBIDDEN := crossterm|image|hyper
 
 .PHONY: help hooks js-guest syntax-guest syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 

@@ -51,7 +51,6 @@ use http::StatusCode;
 use jiff::Timestamp;
 use quinn::crypto::rustls::NoInitialCipherSuite;
 use reqwest::Client as HttpClient;
-use rustls::crypto::CryptoProvider;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
@@ -2700,12 +2699,6 @@ fn choice_status(choice: &RelayChoice, locations: &[Location]) -> Option<Connect
         id: location.id.to_owned(),
         name: location.name.to_owned(),
     })
-}
-
-/// Every rustls config connect builds names its provider, because the
-/// workspace builds rustls with two and the process default would panic.
-pub(crate) fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 fn now() -> u64 {

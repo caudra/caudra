@@ -3,10 +3,11 @@ mod json_schema;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use caudra_config::client::{HttpClient, Response};
 use caudra_storage::id::CallId;
 use flume::Sender;
 use futures_lite::io::{AsyncBufReadExt, BufReader};
-use isahc::{AsyncReadResponseExt, HttpClient, Request};
+use http::Request;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -91,7 +92,7 @@ impl Google {
         }
     }
 
-    fn build_request(&self, method: &str, url: &str) -> isahc::http::request::Builder {
+    fn build_request(&self, method: &str, url: &str) -> http::request::Builder {
         let auth = self.auth.lock().unwrap();
         auth.configure_request(
             Request::builder()
@@ -198,7 +199,7 @@ impl Google {
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&wire.body)?)?;
 
-        let response = self.client.send_async(request).await?;
+        let response = self.client.send(request).await?;
         let status = response.status().as_u16();
 
         if status == 200 {
@@ -274,14 +275,14 @@ impl Provider for Google {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
         let url = self.models_url();
-        let request = self.build_request("GET", &url).body(()).unwrap();
+        let request = self.build_request("GET", &url).body(Vec::new()).unwrap();
         let client = self.client.clone();
         Box::pin(async move {
-            let mut response = client.send_async(request).await?;
+            let mut response = client.send(request).await?;
             if response.status().as_u16() != 200 {
                 return Err(AgentError::from_response(response).await);
             }
-            let body_text = response.text().await?;
+            let body_text = response.body_mut().text().await?;
             let models_response: ModelsListResponse = serde_json::from_str(&body_text)?;
             let mut infos: Vec<crate::model::ModelInfo> = models_response
                 .models
@@ -602,7 +603,7 @@ fn push_or_extend_thinking(
 }
 
 async fn parse_sse(
-    response: isahc::Response<isahc::AsyncBody>,
+    response: Response,
     event_tx: &Sender<ProviderEvent>,
     stream_timeout: Duration,
 ) -> Result<StreamResponse, AgentError> {
@@ -735,6 +736,7 @@ mod tests {
         task_observation_with_output_refs, unavailable_note,
     };
     use crate::{ReasoningOptions, StandingReminderKind, SteeringKind};
+    use caudra_config::client::Body;
     use std::sync::Arc;
     use test_case::test_case;
 
@@ -762,8 +764,8 @@ mod tests {
     #[test_case(json!({"name": TOOL_NAME, "args": {}}), json!({}) ; "empty_object")]
     fn parse_sse_preserves_argument_semantics(call: Value, expected: Value) {
         let chunk = json!({"candidates": [{"content": {"parts": [{"functionCall": call}]}, "finishReason": "STOP"}]});
-        let body = isahc::AsyncBody::from(format!("data: {chunk}\n\n"));
-        let response = isahc::Response::builder().status(200).body(body).unwrap();
+        let body = Body::from_bytes(format!("data: {chunk}\n\n"));
+        let response = http::Response::builder().status(200).body(body).unwrap();
         let (tx, _rx) = flume::unbounded();
         let result = smol::block_on(parse_sse(response, &tx, TEST_STREAM_TIMEOUT)).unwrap();
         let tools: Vec<_> = result.message.tool_uses().collect();
@@ -1335,9 +1337,9 @@ mod tests {
         }
     }
 
-    fn mock_response(data: &'static [u8]) -> isahc::Response<isahc::AsyncBody> {
-        let body = isahc::AsyncBody::from_bytes_static(data);
-        isahc::Response::builder().status(200).body(body).unwrap()
+    fn mock_response(data: &'static [u8]) -> Response {
+        let body = Body::from_bytes(data);
+        http::Response::builder().status(200).body(body).unwrap()
     }
 
     #[test]

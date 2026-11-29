@@ -58,13 +58,13 @@ use super::{
     URGENCY_NORMAL, WebPush,
 };
 use crate::Access;
-use crate::connect::provider;
 use crate::devices::{DEVICES_PATH, DeviceId};
 use crate::events::{Activity, StatusFeed};
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::SELF_NODE;
 use crate::notification_policy::{NOTIFICATIONS_PATH, SESSION_NOTIFICATIONS_PATH};
 use crate::test_server::{TestServer, no_status};
+use caudra_proxy::tls::crypto_provider;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const CAPABILITY: &str = "capability";
@@ -181,7 +181,7 @@ impl PushService {
     fn start_with_hold(answers: Vec<StatusCode>, hold: bool) -> Self {
         let certificate = generate_simple_self_signed(vec![LOOPBACK.to_string()]).unwrap();
         let config = Arc::new(
-            ServerConfig::builder_with_provider(provider())
+            ServerConfig::builder_with_provider(crypto_provider())
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()

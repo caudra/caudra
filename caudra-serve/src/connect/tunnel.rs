@@ -15,6 +15,7 @@ use caudra_connect::wire::{
 };
 use caudra_connect::{ConnectError, DeviceKey, Tunnel, TunnelStream};
 use caudra_proxy::ProxyRoute;
+use caudra_proxy::tls::crypto_provider;
 use futures_util::FutureExt;
 use futures_util::future::{Fuse, FusedFuture};
 use http::Uri;
@@ -41,7 +42,7 @@ use super::direct::DirectEndpoint;
 use super::quic::{QuicIngress, TunnelTransport, server_config};
 use super::{
     Backoff, Connect, ConnectFailure, ConnectState, RelayNetwork, Session, TUNNEL_RETRY_FIRST,
-    TUNNEL_RETRY_LAST, provider, stopped,
+    TUNNEL_RETRY_LAST, stopped,
 };
 use crate::{Ingress, Peer, SERVE_LIMITS, serve_connection};
 
@@ -323,7 +324,7 @@ async fn serve_stream(
 }
 
 fn acceptor(certificates: Arc<Certificates>) -> Result<TlsAcceptor, ConnectFailure> {
-    let mut config = ServerConfig::builder_with_provider(provider())
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_cert_resolver(certificates);
@@ -773,7 +774,7 @@ pub(crate) fn client_tls(network: &RelayNetwork) -> Result<Arc<ClientConfig>, Co
 
 fn client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, ConnectFailure> {
     Ok(Arc::new(
-        ClientConfig::builder_with_provider(provider())
+        ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth(),

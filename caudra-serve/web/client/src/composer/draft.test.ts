@@ -348,6 +348,19 @@ test("the text about marks counts toward the message's text limit", () => {
   expect(draftRefusal({ text: `${filler}x`, attachments: [MARKED] })).toBe(TEXT_TOO_LARGE)
 })
 
+const NOTE = "1 web embed shows as an empty box."
+const NOTED: ImageAttachment = { ...IMAGE, note: NOTE }
+
+test("an image with a note sends the image, then the note, which counts toward the text limit", () => {
+  expect(promptBlocks({ text: "", attachments: [NOTED] })).toEqual([
+    { type: "image", mimeType: "image/png", data: "YWJj" },
+    { type: "resource", resource: { uri: "attachment:image/Note%20on%20sample.png", mimeType: "text/plain", text: NOTE } }
+  ])
+  const filler = "x".repeat(MAX_TEXT_BYTES - byteLength(NOTE))
+  expect(draftRefusal({ text: filler, attachments: [NOTED] })).toBeNull()
+  expect(draftRefusal({ text: `${filler}x`, attachments: [NOTED] })).toBe(TEXT_TOO_LARGE)
+})
+
 const QUOTED = { label: "resource.md", text: "quoted text" }
 
 test.each([

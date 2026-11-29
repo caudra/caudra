@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use caudra_storage::version::Release;
+use http::header::CONTENT_LENGTH;
 use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
@@ -77,7 +78,11 @@ fn fetch(url: &str, name: &str, expected: &[u8; 32]) -> Result<Archive, UpdateEr
         .map_err(UpdateError::Download)?
         .join(name);
     let file = File::create_new(&path).map_err(UpdateError::Download)?;
-    let bar = download_bar(response.body().len());
+    let length = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse().ok());
+    let bar = download_bar(length);
     let copied = copy_verified(response.into_body(), file, expected, ARCHIVE_BYTES, &bar);
     bar.finish_and_clear();
     copied?;

@@ -25,6 +25,7 @@ mod grab;
 mod grammar_agreement;
 mod image_paste;
 mod images;
+mod init_lua;
 mod learning;
 mod live_switch;
 mod memory;
@@ -242,7 +243,8 @@ use caudra_config::{
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_lua::{
-    BuiltinAction, EventHandle, HintReader, HintSnapshot, KeymapReader, LuaCommandReader, WinView,
+    BuiltinAction, EventHandle, HintReader, HintSnapshot, KeymapReader, LuaCommandReader,
+    UntrustedInit, WinView,
 };
 use caudra_providers::accounts::{AccountStatus, RoutedAccount};
 use caudra_providers::calibration;
@@ -698,6 +700,9 @@ pub struct App {
     /// Set by the event loop after construction, like `update_notice`: the
     /// config files that failed to load, which every session reports.
     pub(crate) config_problems: Arc<ConfigProblems>,
+    /// Set by the event loop after construction: the project `init.lua`
+    /// startup did not run because its files are not trusted.
+    pub(crate) untrusted_init_lua: Option<UntrustedInit>,
     /// The banner's close control as last drawn, `None` while it is not.
     pub(super) update_close: Option<Rect>,
     /// The banner's text as last drawn, which opens the update prompt.
@@ -1166,6 +1171,7 @@ impl App {
             update_notice: Arc::default(),
             update_banner: Watch::default(),
             config_problems: Arc::default(),
+            untrusted_init_lua: None,
             update_close: None,
             update_text: None,
             stored_session_generation: 0,
@@ -3901,18 +3907,24 @@ impl App {
         PendingTrust {
             permissions,
             mcp: !self.mcp_picker.is_open() && self.mcp_picker.has_awaiting_trust(),
+            init_lua: self.untrusted_init_lua_here().is_some(),
         }
     }
 
     /// Opens whichever picker the trust chip names, MCP first as at startup.
+    /// The project `init.lua` has no picker, so it comes last and says how
+    /// to trust it.
     fn review_pending_trust(&mut self) {
         let pending = self.pending_trust();
         if pending.mcp {
             self.mcp_picker.open();
-        } else if pending.permissions
-            && let Err(error) = self.open_permissions_picker()
-        {
-            self.flash(error.to_string());
+        } else if pending.permissions {
+            if let Err(error) = self.open_permissions_picker() {
+                self.flash(error.to_string());
+            }
+        } else if pending.init_lua {
+            let status = self.init_lua_status();
+            self.flash(status);
         }
     }
 
@@ -6899,6 +6911,7 @@ impl App {
             }
             "/exit" => self.quit(),
             "/reload" => self.quit_with(ExitRequest::Reload),
+            "/init-lua" => self.init_lua_command(&cmd.args, depth),
             "/restart" if self.storage.is_ephemeral() => {
                 self.flash(EPHEMERAL_NO_RESTART.into());
                 vec![]

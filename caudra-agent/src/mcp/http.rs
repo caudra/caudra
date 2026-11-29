@@ -8,24 +8,21 @@ use std::time::{Duration, Instant};
 use async_lock::Mutex;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use caudra_config::{ProxyRoute, user_agent};
+use caudra_config::ProxyRoute;
+use caudra_config::client::{self, Body, HttpClient, Response as HttpResponse, TransportError};
 use caudra_storage::StateDir;
 use caudra_storage::auth::load_mcp_auth;
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, future};
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
-use isahc::http::header::{
+use http::header::{
     ACCEPT, AUTHORIZATION, AsHeaderName, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
-    USER_AGENT,
 };
-use isahc::http::{Method, Request, StatusCode};
-use isahc::net::dns::ResolveMap;
-use isahc::{AsyncBody, HttpClient, Response as HttpResponse};
+use http::{Method, Request, StatusCode};
 use serde::Serialize;
 use serde_json::Value;
 use smol::Timer;
 use tracing::{debug, info, warn};
-use url::{Host, Url};
+use url::Url;
 
 use super::call::{CallScope, CancelOnDrop, lock, with_progress_token};
 use super::config::HTTP_TRANSPORT;
@@ -145,40 +142,30 @@ impl HttpTransport {
         timeout: Duration,
         storage: Option<StateDir>,
     ) -> Result<Self, McpError> {
+        let start_failed = |reason: String| McpError::StartFailed {
+            server: name.into(),
+            reason,
+        };
         let parsed = Url::parse(url);
-        let builder = parsed
+        let route = parsed
             .as_ref()
-            .map_or_else(|_| ProxyRoute::direct(), caudra_config::proxy_route)
-            .apply(HttpClient::builder())
-            .default_header(USER_AGENT, user_agent())
-            // A trusted public endpoint must not redirect MCP traffic or
-            // credentials into a private network target that was never reviewed.
-            .redirect_policy(RedirectPolicy::None)
-            // The workspace enables curl's http2 feature for OTLP over gRPC,
-            // which would otherwise flip this transport to h2 over TLS. Its
-            // streaming responses are tuned for HTTP/1.1, so pin it.
-            .version_negotiation(VersionNegotiation::http11())
+            .map_or_else(|_| ProxyRoute::direct(), caudra_config::proxy_route);
+        // The client follows no redirect: a trusted public endpoint must not
+        // redirect MCP traffic or credentials into a private network target
+        // that was never reviewed.
+        let builder = client::builder(&route)
+            .map_err(|error| start_failed(error.to_string()))?
+            // Its streaming responses are tuned for HTTP/1.1.
+            .http1_only()
             // Only connecting is bounded here: a call's idle timeout, which
             // progress extends, and the GET stream outlive any fixed total.
             .connect_timeout(timeout);
-        let builder = match (parsed, resolved.is_empty()) {
-            (Ok(url), false) => match (url.host(), url.port_or_known_default()) {
-                (Some(Host::Domain(host)), Some(port)) => {
-                    let mappings = resolved.iter().fold(ResolveMap::new(), |map, address| {
-                        map.add(host, port, *address)
-                    });
-                    builder.dns_resolve(mappings)
-                }
-                _ => builder,
-            },
+        let builder = match parsed {
+            Ok(url) if !resolved.is_empty() => client::pin(builder, &url, resolved)
+                .map_err(|error| start_failed(error.to_string()))?,
             _ => builder,
         };
-        let client = builder
-            .build()
-            .map_err(|e: isahc::Error| McpError::StartFailed {
-                server: name.into(),
-                reason: e.to_string(),
-            })?;
+        let client = HttpClient::build(builder).map_err(|error| start_failed(error.to_string()))?;
 
         let mut headers = headers.clone();
         let auth = headers
@@ -225,7 +212,7 @@ impl Shared {
         }
     }
 
-    fn write_failed(&self, error: isahc::Error) -> McpError {
+    fn write_failed(&self, error: TransportError) -> McpError {
         McpError::WriteFailed {
             server: self.server(),
             reason: error.to_string(),
@@ -408,7 +395,7 @@ impl Shared {
             )?;
             let response = self
                 .client
-                .send_async(request)
+                .send(request)
                 .await
                 .map_err(|e| self.write_failed(e))?;
             let status = response.status();
@@ -463,7 +450,7 @@ impl Shared {
 
     /// A modern server explains a refusal with a JSON-RPC error of its own,
     /// which then stands for the status it came with.
-    async fn http_error(&self, mut response: HttpResponse<AsyncBody>) -> McpError {
+    async fn http_error(&self, mut response: HttpResponse) -> McpError {
         let status = response.status();
         let challenge = header(response.headers(), WWW_AUTHENTICATE_HEADER).map(str::to_owned);
         let mut body = String::new();
@@ -600,7 +587,7 @@ impl Shared {
         let request = self.build_request(Method::POST, body, &negotiated, auth.as_deref(), &[])?;
         let sent = async {
             self.client
-                .send_async(request)
+                .send(request)
                 .await
                 .map(|response| response.status())
                 .map_err(|e| self.write_failed(e))
@@ -705,10 +692,7 @@ impl Shared {
         }
     }
 
-    async fn open_stream(
-        &self,
-        last_event_id: Option<&str>,
-    ) -> Result<Option<AsyncBody>, McpError> {
+    async fn open_stream(&self, last_event_id: Option<&str>) -> Result<Option<Body>, McpError> {
         let negotiated = self.negotiated.lock().await.clone();
         let auth = self.auth.lock().await.clone();
         let mut request =
@@ -721,7 +705,7 @@ impl Shared {
         }
         let response = self
             .client
-            .send_async(request)
+            .send(request)
             .await
             .map_err(|e| self.write_failed(e))?;
         match response.status() {
@@ -741,7 +725,7 @@ impl Shared {
     }
 
     /// Whether the stream carried any message before it ended.
-    async fn read_stream(self: &Arc<Self>, body: AsyncBody, events: &mut SseParser) -> bool {
+    async fn read_stream(self: &Arc<Self>, body: Body, events: &mut SseParser) -> bool {
         events.data.clear();
         let mut reader = BufReader::new(body);
         let mut line = String::new();
@@ -806,7 +790,7 @@ impl McpTransport for HttpTransport {
 
             future::or(
                 async {
-                    let _ = shared.client.send_async(req).await;
+                    let _ = shared.client.send(req).await;
                 },
                 async {
                     Timer::after(shared.timeout).await;
@@ -1019,7 +1003,7 @@ mod tests {
 
     use caudra_storage::auth::{McpAuthData, OAuthTokens, save_mcp_auth};
     use std::io::{BufRead, BufReader as StdBufReader, Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::thread;
@@ -1067,6 +1051,8 @@ mod tests {
     const RETRY_MS: u64 = 10;
     const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
     const GET: &str = "GET";
+    /// A name no resolver answers, so only a pin can connect it.
+    const UNRESOLVABLE_HOST: &str = "mcp.pinned.invalid";
     /// How long the fake server waits for the client to do its part, so a
     /// broken client fails the test instead of hanging it.
     const CLIENT_WAIT: Duration = Duration::from_secs(5);
@@ -1484,6 +1470,18 @@ mod tests {
         let err = send(&transport, TOOLS_LIST_METHOD).unwrap_err();
         assert!(matches!(err, McpError::HttpError { status: 401, .. }));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_pinned_name_connects_to_the_vetted_address() {
+        let base = spawn_server(|_| move |req: &Req| (200, rpc_ok(req.id())));
+        let port = base.rsplit(':').next().unwrap();
+        let url = format!("http://{UNRESOLVABLE_HOST}:{port}/mcp");
+        let vetted = [IpAddr::from(Ipv4Addr::LOCALHOST)];
+        let transport =
+            HttpTransport::new("srv", &url, &HashMap::new(), &vetted, CLIENT_WAIT, None).unwrap();
+        let result = send(&transport, TOOLS_LIST_METHOD).unwrap();
+        assert_eq!(result, json!({"ok": true}));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { ToolOutput } from "@/acp/structured"
+import { nestedScope } from "@/chat/child-calls"
 import { NO_USAGE, type Turn } from "@/chat/turns"
 import type { ChatItem } from "@/chat/types"
 import {
@@ -8,11 +9,13 @@ import {
   autoOpens,
   selectArtifact,
   sessionArtifacts,
+  shownChoice,
+  versionChoice,
   watchArtifacts,
   type ArtifactWatch,
   type AutoOpen
 } from "./artifacts"
-import type { MediaItem } from "./model"
+import { itemMedia, type MediaItem } from "./model"
 
 const SESSION = "session"
 const OTHER_SESSION = "other"
@@ -24,6 +27,10 @@ const [FIRST, SECOND, THIRD, FOURTH] = ["a", "b", "c", "d"].map((digit) => digit
 const TABLE_PATH = "/project/chart.csv"
 const BOOK_PATH = "/project/budget.xlsx"
 const OTHER_BOOK_PATH = "/project/forecast.xlsx"
+const FLOW_PATH = "/project/flow.excalidraw"
+const MAP_PATH = "/project/map.excalidraw"
+const ROW = "tool:batch"
+const NESTED_TOOL = "drawing"
 const OPEN: AutoOpen = { enabled: true, phone: false, panel: "chat", busy: false, dismissed: false }
 
 function tool(key: string, output: ToolOutput): ChatItem {
@@ -38,8 +45,29 @@ function image(key: string, sha256: string): ChatItem {
   return tool(key, { Image: { source: { type: "media", media_type: "image/png", sha256, bytes: 1 }, text: "Chart" } })
 }
 
+function sheetOutput(sha256: string, path = BOOK_PATH): ToolOutput {
+  return { Sheet: { action: "set", path, media: { sha256, bytes: 1 }, sheets: ["Q1"], text: "" } }
+}
+
+function drawingOutput(sha256: string, path = FLOW_PATH, action: "add" | "read" = "add"): ToolOutput {
+  return { Drawing: { action, path, media: { sha256, bytes: 1 }, text: "" } }
+}
+
 function sheet(key: string, sha256: string, path = BOOK_PATH): ChatItem {
-  return tool(key, { Sheet: { action: "set", path, media: { sha256, bytes: 1 }, sheets: ["Q1"], text: "" } })
+  return tool(key, sheetOutput(sha256, path))
+}
+
+function drawing(key: string, sha256: string, path = FLOW_PATH, action: "add" | "read" = "add"): ChatItem {
+  return tool(key, drawingOutput(sha256, path, action))
+}
+
+function batch(outputs: ToolOutput[]): ToolOutput {
+  return { Batch: { entries: outputs.map((output) => ({ tool: NESTED_TOOL, effect: "mutating", summary: "", status: "Success", output })), text: "" } }
+}
+
+function snippet(outputs: ToolOutput[]): ToolOutput {
+  const calls = outputs.map((output) => ({ server: NESTED_TOOL, tool: NESTED_TOOL, input: null, status: "success" as const, hosted: { tool: NESTED_TOOL, effect: "mutating" as const, output } }))
+  return { Code: { code: "", calls, outcome: { status: "completed" } } }
 }
 
 function turn(id: string, items: string[]): Turn {
@@ -60,7 +88,7 @@ describe("sessionArtifacts", () => {
   })
 
   test("a page rendered again unchanged adds no version", () => {
-    expect(sessionArtifacts([page("1", FIRST), page("2", FIRST)])[0].versions.map((version) => version.origin)).toEqual(["1"])
+    expect(sessionArtifacts([page("1", FIRST), page("2", FIRST)])[0].versions.map((version) => version.origins)).toEqual([["1", "2"]])
   })
 
   test("untitled pages and stored images each stand alone", () => {
@@ -78,10 +106,19 @@ describe("sessionArtifacts", () => {
     expect(selectArtifact(artifacts, { media: FIRST })).toMatchObject({ artifact: { id: `sheet:${BOOK_PATH}` }, version: 0, pinned: true })
   })
 
+  test("the versions drawing calls read or stored of one drawing are versions of it", () => {
+    const artifacts = sessionArtifacts([drawing("1", FIRST), drawing("2", SECOND, MAP_PATH), drawing("3", THIRD), drawing("4", THIRD, FLOW_PATH, "read")])
+    expect(artifacts.map(({ id, kind, title, versions }) => [id, kind, title, versions.map((version) => version.hash)])).toEqual([
+      [`drawing:${FLOW_PATH}`, "drawing", "flow.excalidraw", [FIRST, THIRD]],
+      [`drawing:${MAP_PATH}`, "drawing", "map.excalidraw", [SECOND]]
+    ])
+    expect(selectArtifact(artifacts, { media: FIRST })).toMatchObject({ artifact: { id: `drawing:${FLOW_PATH}` }, version: 0, pinned: true })
+  })
+
   test("a project file is one artifact without a hash", () => {
     const write = tool("1", { WriteCode: { path: TABLE_PATH } } as unknown as ToolOutput)
     const [artifact] = sessionArtifacts([write, tool("2", { WriteCode: { path: TABLE_PATH } } as unknown as ToolOutput)])
-    expect(artifact).toMatchObject({ kind: "csv", versions: [{ hash: null, origin: "1" }] })
+    expect(artifact).toMatchObject({ kind: "csv", versions: [{ hash: null, origins: ["1", "2"] }] })
   })
 })
 
@@ -101,8 +138,54 @@ describe("selectArtifact", () => {
     expect(selectArtifact(artifacts, {})).toMatchObject({ artifact: { title: REPORT }, version: 1 })
   })
 
-  test.each([{ media: FOURTH }, { artifact: "page:Missing" }])("an unknown choice selects nothing", (choice) => {
+  test.each([{ media: FOURTH }, { artifact: "page:Missing" }, { artifact: `media:${SECOND}`, media: FIRST }])("an unknown choice selects nothing", (choice) => {
     expect(selectArtifact(artifacts, choice)).toBeNull()
+  })
+
+  describe("a version a call showed", () => {
+    const back = [drawing("1", FIRST), drawing("2", SECOND), drawing("3", FIRST), drawing("4", FIRST, FLOW_PATH, "read")]
+    const history = sessionArtifacts(back)
+
+    test.each([
+      ["the first of two alike", "1", 0],
+      ["the one between", "2", 1],
+      ["the second of two alike", "3", 2],
+      ["one read again unchanged", "4", 2]
+    ])("opens at its own place in the history: %s", (_, key, version) => {
+      const entry = back.find((item) => item.key === key)!
+      expect(selectArtifact(history, shownChoice(itemMedia(entry)[0].media, key))).toMatchObject({ version, pinned: true })
+    })
+
+    test("opens in its own artifact when another holds the same bytes", () => {
+      const twins = [drawing("1", FIRST), drawing("2", FIRST, MAP_PATH)]
+      const choice = shownChoice(itemMedia(twins[0])[0].media, "1")
+      expect(selectArtifact(sessionArtifacts(twins), choice)).toMatchObject({ artifact: { id: `drawing:${FLOW_PATH}` }, version: 0 })
+    })
+
+    test("each version chosen in the panel opens again as itself", () => {
+      const [artifact] = history
+      expect(artifact.versions.map((_, version) => selectArtifact(history, versionChoice(artifact, version))?.version)).toEqual([0, 1, 2])
+      expect(versionChoice(artifact, 2)).toEqual({ artifact: artifact.id, media: undefined, origin: undefined })
+    })
+  })
+
+  describe.each([
+    ["drawing", drawingOutput],
+    ["sheet", sheetOutput]
+  ])("a %s version that a call inside a batch or snippet showed", (_, version) => {
+    test.each([
+      ["a batch", batch],
+      ["a snippet", snippet]
+    ])("opens at its own place in the history of %s's calls that showed versions alike", (_, runs) => {
+      const row = tool(ROW, runs([version(FIRST), version(SECOND), runs([version(FIRST)])]))
+      const scopes = [nestedScope(ROW, 0), nestedScope(ROW, 1), nestedScope(nestedScope(ROW, 2), 0)]
+      const history = sessionArtifacts([row])
+      const [artifact] = history
+
+      expect(itemMedia(row).map(({ scope }) => scope)).toEqual(scopes)
+      expect(itemMedia(row).map(({ media }, shown) => selectArtifact(history, shownChoice(media, scopes[shown]))?.version)).toEqual([0, 1, 2])
+      expect(artifact.versions.map((_, shown) => selectArtifact(history, versionChoice(artifact, shown))?.version)).toEqual([0, 1, 2])
+    })
   })
 })
 
@@ -154,6 +237,7 @@ test.each<[MediaItem, string | undefined, string]>([
   [{ kind: "image", title: "chart.png", source: { type: "media", sha256: FIRST, bytes: 1 } }, "image/png", "chart.png"],
   [{ kind: "svg", title: "", source: { type: "media", sha256: FIRST, bytes: 1 } }, undefined, "artifact.svg"],
   [{ kind: "sheet", title: "budget", source: { type: "media", sha256: FIRST, bytes: 1 } }, undefined, "budget.xlsx"],
+  [{ kind: "drawing", title: "flow.excalidraw", source: { type: "media", sha256: FIRST, bytes: 1 } }, "text/plain", "flow.excalidraw"],
   [{ kind: "audio", title: "Attached audio", source: { type: "media", sha256: FIRST, bytes: 1 } }, "audio/wav", "Attached audio.wav"],
   [{ kind: "video", title: "demo.webm", source: { type: "media", sha256: FIRST, bytes: 1 } }, "video/webm", "demo.webm"],
   [{ kind: "video", title: "Clip", source: { type: "media", sha256: FIRST, bytes: 1 } }, "application/octet-stream", "Clip"]

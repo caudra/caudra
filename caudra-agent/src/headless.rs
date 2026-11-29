@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,6 @@ use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAut
 use caudra_storage::goal_log::GoalLogWrite;
 use caudra_storage::id::{ItemId, MessageId, OperationId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
-use caudra_storage::media::MediaHash;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
@@ -42,7 +41,7 @@ use caudra_storage::permission_state::mutation::{
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
-    SessionLease, SessionMeta, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSheetVersions,
+    SessionLease, SessionMeta, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSeenVersions,
     StoredSubagent, StoredSubagentOutcome, normalize_title,
 };
 use caudra_storage::thinking::StoredThinking;
@@ -78,7 +77,7 @@ use crate::background::{BackgroundTasks, BackgroundTransition, SessionWork};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::code::resume::{self as interrupted_code, CodeResume};
-use crate::code::sheet::{self, SheetVersions};
+use crate::code::versions::{self, FileVersions, SeenFiles};
 use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
 use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
@@ -293,11 +292,11 @@ struct SessionStore {
     persisted_subagent_history: SubagentHistorySnapshot,
     /// Restored from the session and written back on every save.
     goal: GoalHandle,
-    /// The workbook versions the session's `sheet` calls last saw, which its code session works
-    /// with. The record takes them only with the conversation that saw them, so a save during a
-    /// run never stores a version a crash would leave its conversation without; see
-    /// [`seen_sheets`].
-    sheets: SheetVersions,
+    /// The workbook and drawing versions the session's `sheet` and `drawing` calls last saw,
+    /// which its code session works with. The record takes them only with the conversation that
+    /// saw them, so a save during a run never stores a version a crash would leave its
+    /// conversation without; see [`seen_files`].
+    seen: SeenFiles,
     /// The runtime serving the session, whose controls every save keeps; `None` leaves the
     /// stored controls as they are.
     automations: Option<AutomationHandle>,
@@ -367,20 +366,27 @@ impl SessionStore {
         })
     }
 
-    /// Keeps in the record the workbook versions the conversation it stages saw.
-    fn keep_sheets(&mut self) {
-        self.session.meta.sheet_seen = StoredSheetVersions {
-            head: self.history_head(),
-            versions: self.sheets.stored(),
+    /// Keeps in the record the workbook and drawing versions the conversation it stages saw.
+    fn keep_seen(&mut self) {
+        let head = self.history_head();
+        let FileVersions { sheets, drawings } = self.seen.stored();
+        let meta = &mut self.session.meta;
+        meta.sheet_seen = StoredSeenVersions {
+            head,
+            versions: sheets,
+        };
+        meta.drawing_seen = StoredSeenVersions {
+            head,
+            versions: drawings,
         };
     }
 
-    /// Takes the workbook versions the selected transcript's `sheet` calls last saw, for the code
-    /// session and the record alike.
-    fn retrace_sheets(&mut self) {
-        let versions = retraced_sheets(&self.session, self.history_head());
-        self.sheets.replace(versions);
-        self.keep_sheets();
+    /// Takes the versions the selected transcript's `sheet` and `drawing` calls last saw, for the
+    /// code session and the record alike.
+    fn retrace_seen(&mut self) {
+        let versions = retraced_files(&self.session, self.history_head());
+        self.seen.replace(versions);
+        self.keep_seen();
     }
 
     /// What the selected transcript's compactions replaced, which no request carries again.
@@ -527,7 +533,7 @@ impl SessionStore {
             unacked: Vec::new(),
             failed: None,
             goal: GoalHandle::from_meta(&session.meta),
-            sheets: SheetVersions::restored(seen_sheets(&session, head)),
+            seen: SeenFiles::restored(seen_files(&session, head)),
             session,
             created,
             subagent_history,
@@ -1071,7 +1077,7 @@ impl SessionStore {
         }
         self.session
             .set_conversation_state(history.item_head(), pending);
-        self.keep_sheets();
+        self.keep_seen();
         self.session.set_model(model_spec);
         let snapshot = self.subagent_history.snapshot();
         if snapshot.revision() != self.persisted_subagent_history.revision() {
@@ -1187,9 +1193,9 @@ impl SessionStore {
 
     /// Makes `history` the stored conversation, in `rewrite_generation`,
     /// with `pending` as the revert it stands in, and returns it with its
-    /// archive and the todo list it last committed. The workbook versions
-    /// become the ones it saw. On failure the record and the versions stay
-    /// as they were.
+    /// archive and the todo list it last committed. The workbook and drawing
+    /// versions become the ones it saw. On failure the record and the
+    /// versions stay as they were.
     async fn restore(
         &mut self,
         history: History,
@@ -1202,18 +1208,18 @@ impl SessionStore {
             self.session.clone(),
             self.persisted_subagent_history.clone(),
         );
-        let seen = self.sheets.stored();
+        let seen = self.seen.stored();
         self.session.meta.rewrite_generation = rewrite_generation;
         let saved = match self.stage(&history, pending, saving.model_spec, saving.permissions) {
             Ok(()) => {
-                self.retrace_sheets();
+                self.retrace_seen();
                 self.barrier().acked().await
             }
             Err(error) => Err(error),
         };
         if let Err(error) = saved {
             (self.session, self.persisted_subagent_history) = previous;
-            self.sheets.replace(seen);
+            self.seen.replace(seen);
             self.publish_revert_pending();
             return Err(error);
         }
@@ -1547,30 +1553,41 @@ impl SessionStore {
     }
 }
 
-/// The workbook versions `session`'s conversation at `head` had seen: the ones its record keeps
-/// when they were taken there, else the ones its transcript's `sheet` calls left. A conversation
-/// moved without its versions, or a fork's, which keeps none, goes by its calls alone, so it
-/// hears again of a change a turn's start reported after its workbook's last call.
-fn seen_sheets(session: &StoredSession, head: Option<ItemId>) -> BTreeMap<String, MediaHash> {
-    let stored = &session.meta.sheet_seen;
-    if stored.head == head {
-        return stored.versions.clone();
+/// The workbook and drawing versions `session`'s conversation at `head` had seen: for each kind,
+/// the ones its record keeps when they were taken there, else the ones its transcript's calls
+/// left. A conversation moved without its versions, or a fork's, which keeps none, goes by its
+/// calls alone, so it hears again of a change a turn's start reported after its file's last call.
+fn seen_files(session: &StoredSession, head: Option<ItemId>) -> FileVersions {
+    let taken_at_head =
+        |stored: &StoredSeenVersions| (stored.head == head).then(|| stored.versions.clone());
+    let meta = &session.meta;
+    match (
+        taken_at_head(&meta.sheet_seen),
+        taken_at_head(&meta.drawing_seen),
+    ) {
+        (Some(sheets), Some(drawings)) => FileVersions { sheets, drawings },
+        (sheets, drawings) => {
+            let retraced = retraced_files(session, head);
+            FileVersions {
+                sheets: sheets.unwrap_or(retraced.sheets),
+                drawings: drawings.unwrap_or(retraced.drawings),
+            }
+        }
     }
-    retraced_sheets(session, head)
 }
 
-/// What the `sheet` calls of `session`'s transcript at `head` last saw of each workbook; see
-/// [`sheet::retraced`]. Empty when the transcript cannot be read.
-fn retraced_sheets(session: &StoredSession, head: Option<ItemId>) -> BTreeMap<String, MediaHash> {
+/// What the `sheet` and `drawing` calls of `session`'s transcript at `head` last saw of each
+/// file; see [`versions::retraced`]. Empty when the transcript cannot be read.
+fn retraced_files(session: &StoredSession, head: Option<ItemId>) -> FileVersions {
     transcript_history_items(session.messages(), head)
         .map(|transcript| {
-            sheet::retraced(&transcript, |call_id| {
+            versions::retraced(&transcript, |call_id| {
                 session.tool_outputs().get(call_id).map(Arc::as_ref)
             })
         })
         .unwrap_or_else(|error| {
-            warn!(%error, "failed to read the transcript for its workbook versions");
-            BTreeMap::new()
+            warn!(%error, "failed to read the transcript for its file versions");
+            FileVersions::default()
         })
 }
 
@@ -2239,7 +2256,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                     return;
                 }
             };
-            let code = CodeSession::new(history.as_slice()).with_sheets(store.sheets.clone());
+            let code = CodeSession::new(history.as_slice()).with_seen(store.seen.clone());
             let mut agent = assembler
                 .build_agent(
                     &mut history,

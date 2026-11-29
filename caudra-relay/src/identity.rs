@@ -365,8 +365,13 @@ mod tests {
         os::unix::fs::PermissionsExt,
     };
 
+    use std::sync::Arc;
+
+    use rustls::{NamedGroup, pki_types::ServerName};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::io::duplex;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     use super::{CertPin, Identity, PinError};
     #[cfg(unix)]
@@ -382,6 +387,7 @@ mod tests {
     const NON_ASCII: &str = "é00000000000000000000000000000000000000000000000000000000000000";
     #[cfg(unix)]
     const GROUP_READABLE: u32 = 0o640;
+    const PIPE: usize = 64 * 1024;
 
     #[test]
     fn an_identity_is_created_once_owner_only_and_reloaded() {
@@ -440,5 +446,27 @@ mod tests {
     #[test_case("" ; "empty")]
     fn a_malformed_pin_is_refused(text: &str) {
         assert_eq!(text.parse::<CertPin>(), Err(PinError));
+    }
+
+    #[tokio::test]
+    async fn relay_and_issuer_agree_on_the_post_quantum_key_exchange() {
+        let (issuer, _) = Identity::generate(NAME).unwrap();
+        let (relay, _) = Identity::generate(NAME).unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(issuer.server_config(&[relay.pin()]).unwrap()));
+        let connector = TlsConnector::from(Arc::new(relay.client_config(issuer.pin()).unwrap()));
+        let (client_io, server_io) = duplex(PIPE);
+
+        let (accepted, connected) = tokio::join!(
+            acceptor.accept(server_io),
+            connector.connect(ServerName::try_from(NAME).unwrap(), client_io)
+        );
+
+        let (accepted, connected) = (accepted.unwrap(), connected.unwrap());
+        let groups = [
+            accepted.get_ref().1.negotiated_key_exchange_group(),
+            connected.get_ref().1.negotiated_key_exchange_group(),
+        ]
+        .map(|group| group.map(|group| group.name()));
+        assert_eq!(groups, [Some(NamedGroup::X25519MLKEM768); 2]);
     }
 }

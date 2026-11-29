@@ -9,14 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use caudra_config::{config_file, user_agent};
+use caudra_config::client::{self, HttpClient, RequestTimeoutExt, Response};
+use caudra_config::config_file;
 use caudra_storage::version::{self, Release, UpdateChannel, VersionError};
 use caudra_storage::{StateDir, StorageError};
 use caudra_ui::update::UpdateFlow;
-use isahc::config::{Configurable, RedirectPolicy};
-use isahc::http::Uri;
-use isahc::http::header::USER_AGENT;
-use isahc::{Body, HttpClient, Request, Response};
+use http::{Request, Uri};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::Builder;
@@ -33,7 +31,7 @@ const INSTALLER_BYTES: u64 = 1024 * 1024;
 const CHECKSUM_BYTES: u64 = 64 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const LOW_SPEED_BYTES: u32 = 1024;
+const LOW_SPEED_BYTES: u64 = 1024;
 const LOW_SPEED_WINDOW: Duration = Duration::from_secs(30);
 const REDIRECT_LIMIT: u32 = 5;
 const CHECKSUM_INVALID: &str = "invalid release checksum manifest";
@@ -232,15 +230,12 @@ fn asset_url(release: &Release, name: &str) -> String {
 
 /// Follows redirects by hand so every hop stays on an allowed HTTPS origin.
 /// `deadline` bounds the whole transfer; without one, only a stall ends it.
-fn open_asset(url: &str, deadline: Option<Duration>) -> io::Result<Response<Body>> {
-    let client = caudra_config::https_proxy_route()
-        .apply(HttpClient::builder())
-        .default_header(USER_AGENT, user_agent())
+fn open_asset(url: &str, deadline: Option<Duration>) -> io::Result<Response> {
+    let builder = client::builder(&caudra_config::https_proxy_route())
+        .map_err(io::Error::other)?
         .connect_timeout(CONNECT_TIMEOUT)
-        .low_speed_timeout(LOW_SPEED_BYTES, LOW_SPEED_WINDOW)
-        .redirect_policy(RedirectPolicy::None)
-        .build()
-        .map_err(io::Error::other)?;
+        .read_timeout(LOW_SPEED_WINDOW);
+    let client = HttpClient::build(builder)?;
     let started = Instant::now();
     let mut next = url.to_owned();
     for _ in 0..=REDIRECT_LIMIT {
@@ -257,8 +252,8 @@ fn open_asset(url: &str, deadline: Option<Duration>) -> io::Result<Response<Body
                 .ok_or_else(|| io::Error::other("release asset download timed out"))?;
             request = request.timeout(timeout);
         }
-        let request = request.body(()).map_err(io::Error::other)?;
-        let response = client.send(request).map_err(io::Error::other)?;
+        let request = request.body(Vec::new()).map_err(io::Error::other)?;
+        let response = client.send_blocking(request)?;
         if response.status().is_redirection() {
             next = response
                 .headers()
@@ -271,24 +266,16 @@ fn open_asset(url: &str, deadline: Option<Duration>) -> io::Result<Response<Body
         if !response.status().is_success() {
             return Err(io::Error::other(format!("HTTP {}", response.status())));
         }
-        return Ok(response);
+        return Ok(
+            response.map(|body| body.with_low_speed_limit(LOW_SPEED_BYTES, LOW_SPEED_WINDOW))
+        );
     }
     Err(io::Error::other("release asset redirect limit exceeded"))
 }
 
 fn fetch_asset(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
     let fetch = || -> io::Result<Vec<u8>> {
-        let response = match open_asset(url, Some(FETCH_TIMEOUT)) {
-            Ok(response) => response,
-            Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|inner| inner.is::<isahc::Error>()) =>
-            {
-                return version::curl_fetch(url, &caudra_config::proxy_env()).map_err(|_| error);
-            }
-            Err(error) => return Err(error),
-        };
+        let response = open_asset(url, Some(FETCH_TIMEOUT))?;
         let mut bytes = Vec::new();
         response
             .into_body()

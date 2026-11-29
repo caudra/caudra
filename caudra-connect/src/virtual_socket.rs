@@ -205,13 +205,13 @@ mod tests {
     };
 
     use bytes::Bytes;
+    use caudra_proxy::tls::crypto_provider;
     use quinn::{
         ClientConfig, Endpoint, EndpointConfig, ServerConfig, TokioRuntime,
         crypto::rustls::{QuicClientConfig, QuicServerConfig},
     };
     use rustls::{
         RootCertStore,
-        crypto::ring::default_provider,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
         version::TLS13,
     };
@@ -345,7 +345,7 @@ mod tests {
 
     #[tokio::test]
     async fn quinn_connects_across_two_virtual_sockets() {
-        let provider = Arc::new(default_provider());
+        let provider = crypto_provider();
         let certified = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
         let certificate = CertificateDer::from(certified.cert);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(

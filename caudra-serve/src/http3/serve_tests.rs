@@ -49,8 +49,8 @@ use super::udp_gate::{Gate, UdpGate};
 use super::{H3_ALPN, H3_NO_ERROR, NO_VALID_HEAD, serve_http3, transport};
 use crate::ConnectPath;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
-use crate::connect::provider;
 use crate::websocket::{self, WEBSOCKET};
+use caudra_proxy::tls::crypto_provider;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const SERVER_NAME: &str = "localhost";
@@ -150,7 +150,7 @@ impl Served {
         setup_within: Duration,
     ) -> Self {
         let certificate = generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
-        let mut tls = ServerConfig::builder_with_provider(provider())
+        let mut tls = ServerConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&TLS13])
             .unwrap()
             .with_no_client_auth()
@@ -167,7 +167,7 @@ impl Served {
 
         let mut roots = RootCertStore::empty();
         roots.add(certificate.cert.der().clone()).unwrap();
-        let mut tls = ClientConfig::builder_with_provider(provider())
+        let mut tls = ClientConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&TLS13])
             .unwrap()
             .with_root_certificates(roots)

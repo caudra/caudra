@@ -94,6 +94,31 @@ without the extension: `lua/browser.lua` is `require("browser")`,
 `lua/acme/tools.lua` is `require("acme.tools")`. `require` is sandboxed to
 that directory, you cannot reach files outside it.
 
+## Project trust
+
+A project's `.caudra/` comes with the repository, so its Lua runs only after
+you trust it. Before running anything, Caudra reads the project `init.lua`,
+its `plugin.toml`, and every `.lua` file under `lua/`. Their SHA-256 digest
+must match one you trusted for this project, or none of the project Lua runs.
+Changing, adding, or removing any of these files makes the project untrusted
+again. A trusted run uses the copies Caudra read and hashed, so a module
+edited after the check never loads.
+
+In the TUI, a skipped project `init.lua` shows a notice with the start of its
+digest and a `[review init.lua]` chip in the status bar. Read the files, then
+run `/init-lua trust`. Caudra trusts the version it skipped and reloads to run
+it. Files that changed since then stay untrusted. `/init-lua revoke` removes
+the trust and reloads without the project Lua. Only a command you type grants
+trust. A plugin that calls `caudra.api.run_command` cannot.
+
+`caudra acp`, `caudra serve`, `--print`, and other runs without the TUI skip an
+untrusted project `init.lua`. They print a warning and log its path and digest.
+Trust lives in Caudra's state database outside the project, so a commit to the
+repository cannot grant it. Another checkout of the same repository accepts
+trust granted at the same place when the files are identical, as
+[Trust across checkouts](/docs/worktrees/#trust-across-checkouts) describes.
+The global `init.lua` needs no trust.
+
 ## Creating a plugin
 
 1. Write the code in `<config>/lua/<name>.lua`, where `<config>` is the global
@@ -143,9 +168,7 @@ runs, an edited plugin is still the old one.
 
 To debug, add `caudra.log.info|warn|error(...)` calls. They write to `caudra.log`
 in the directory `caudra.env.logs_dir()` returns, which [Logging](/docs/logging/)
-describes and `/logs` reads live. When
-a backtrace comes out useless, start caudra with `--no-jit`: plugins then run on
-the interpreter, with full debug info.
+describes and `/logs` reads live.
 
 {AGENT_NOTES}## Conventions
 
@@ -193,9 +216,7 @@ The API tries to mirror Neovim as much as possible (`caudra.fs`, `caudra.uv`,
 `caudra.treesitter`, `caudra.keymap`, `caudra.base64`), signatures are kept identical
 so code can be copy-pasted between the two without too many modifications.
 
-Plugins run compiled to native code (Luau JIT). If you are debugging a
-plugin and want full backtraces, start caudra with `--no-jit`: it runs your
-Lua on the interpreter with complete debug info instead.
+The Luau interpreter runs plugins with full debug information for backtraces.
 
 A small plugin looks like this:
 

@@ -8,6 +8,7 @@ pub mod args;
 pub mod board;
 pub mod decide;
 pub mod declarations;
+pub mod drawing;
 pub mod gateway;
 pub mod history;
 pub mod hosted;
@@ -24,6 +25,7 @@ pub mod runner;
 pub mod sheet;
 pub mod tool_module;
 pub mod types;
+pub mod versions;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -32,7 +34,7 @@ use caudra_providers::{ContentBlock, Message};
 
 use self::module::ModuleDoc;
 use self::runner::{ReplSlot, SharedRepl};
-use self::sheet::SheetVersions;
+use self::versions::{SeenFiles, SeenVersions};
 use crate::tools::CODE_TOOL_NAME;
 
 /// The language a `code` card highlights a snippet as: TypeScript, which plain JavaScript also is.
@@ -49,6 +51,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &tool_module::IMAGE_DOC,
     &tool_module::RENDER_DOC,
     &tool_module::SHEET_DOC,
+    &tool_module::DRAWING_DOC,
     &tool_module::HOST_DOC,
     &tool_module::AUTOMATION_DOC,
     &tool_module::BROWSER_DOC,
@@ -65,8 +68,8 @@ pub struct CodeSession {
     references: Arc<Mutex<HashSet<String>>>,
     /// The ids of the `code` calls in this agent's conversation, oldest first.
     calls: Arc<Mutex<Vec<String>>>,
-    /// The workbook versions this agent's `sheet` calls last saw.
-    sheets: SheetVersions,
+    /// The workbook and drawing versions this agent's `sheet` and `drawing` calls last saw.
+    seen: SeenFiles,
 }
 
 impl CodeSession {
@@ -87,13 +90,13 @@ impl CodeSession {
             repl: ReplSlot::shared(!calls.is_empty()),
             references: Arc::default(),
             calls: Arc::new(Mutex::new(calls)),
-            sheets: SheetVersions::default(),
+            seen: SeenFiles::default(),
         }
     }
 
-    /// Works with `sheets`, the versions a session's record keeps, in place of its own.
-    pub fn with_sheets(mut self, sheets: SheetVersions) -> Self {
-        self.sheets = sheets;
+    /// Works with `seen`, the versions a session's record keeps, in place of its own.
+    pub fn with_seen(mut self, seen: SeenFiles) -> Self {
+        self.seen = seen;
         self
     }
 
@@ -110,8 +113,16 @@ impl CodeSession {
         calls.clone()
     }
 
-    pub fn sheets(&self) -> &SheetVersions {
-        &self.sheets
+    pub fn seen(&self) -> &SeenFiles {
+        &self.seen
+    }
+
+    pub fn sheets(&self) -> &SeenVersions {
+        &self.seen.sheets
+    }
+
+    pub fn drawings(&self) -> &SeenVersions {
+        &self.seen.drawings
     }
 
     pub fn has_read(&self, call: &str) -> bool {

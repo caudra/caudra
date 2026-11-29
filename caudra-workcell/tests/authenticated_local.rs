@@ -34,6 +34,7 @@ use caudra_config::workcell::{
     ExpectedWorkcellId, RemoteWorkcellSelection, WorkcellEndpoint, WorkcellSourceRef,
 };
 use caudra_config::{FeatureFlags, PermissionsConfig};
+use caudra_proxy::client as http_client;
 use caudra_storage::{
     StateDir,
     auth::{WorkcellCredential, WorkcellCredentialName, WorkcellCredentialRef},
@@ -85,7 +86,6 @@ use caudra_workspace::{
 #[cfg(unix)]
 use futures_lite::io::{AsyncReadExt, repeat};
 use image::{DynamicImage, ImageFormat};
-use isahc::AsyncReadResponseExt;
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -100,6 +100,7 @@ use std::{
 };
 use std::{collections::BTreeSet, fmt::Debug, path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 const LIMIT: u32 = 100;
 const EXECUTION_MARKER: &str = "executed\n";
@@ -3560,10 +3561,16 @@ fn authenticated_local() {
         return;
     };
     smol::block_on(async {
-        let probe = isahc::send_async(isahc::Request::post(&endpoint).header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream").header("mcp-protocol-version", "2026-07-28").body(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"integration","version":"1"}}}}"#).unwrap()).await.expect("local TLS trust probe");
-        let status = probe.status();
-        let mut probe = probe;
-        assert_eq!(status, 401, "{}", probe.text().await.unwrap());
+        let route = caudra_config::proxy_route(&Url::parse(&endpoint).unwrap());
+        let http = http_client::builder(&route)
+            .unwrap()
+            .http1_only()
+            .build()
+            .unwrap();
+        http_client::on_runtime(async {
+            let probe = http.post(&endpoint).header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream").header("mcp-protocol-version", "2026-07-28").body(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"integration","version":"1"}}}}"#).send().await.expect("local TLS trust probe");
+            assert_eq!(probe.status(), 401, "{}", probe.text().await.unwrap());
+        }).await.unwrap();
         let root = PathBuf::from(env::var_os("WORKCELL_TEST_ROOT").unwrap());
         let state = StateDir::from_path(PathBuf::from(env::var_os("WORKCELL_TEST_STATE").unwrap()));
         let selection = RemoteWorkcellSelection {
@@ -4180,7 +4187,8 @@ fn authenticated_local() {
                 .unwrap();
             } else {
                 // Evict the real server's tombstone without acknowledging the local journal.
-                let mut response = isahc::send_async(isahc::Request::post(&endpoint)
+                let body = http_client::on_runtime(async {
+                let response = http.post(&endpoint)
                     .header("Content-Type", "application/json")
                     .header("Mcp-Method", "ai.workcell/release")
                     .header("Accept", "application/json, text/event-stream")
@@ -4191,9 +4199,10 @@ fn authenticated_local() {
                         "invocationId":prepared.prepared.operation.invocation_id.as_ref().unwrap().as_str(),
                         "host":original_host,
                         "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{"extensions":{"ai.workcell/remote-host":{"versions":["v1"]}}}, "io.modelcontextprotocol/clientInfo":{"name":"integration", "version":"1"}, "ai.workcell/remote-host":{"versions":["v1"]}}
-                    }}).to_string()).unwrap()).await.unwrap();
+                    }}).to_string()).send().await.unwrap();
                 assert!(response.status().is_success());
-                let body = response.text().await.unwrap();
+                response.text().await.unwrap()
+                }).await.unwrap();
                 let response: Value = serde_json::from_str(&body).unwrap_or_else(|_| {
                     body.lines()
                         .filter_map(|line| line.strip_prefix("data:"))

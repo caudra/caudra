@@ -14,9 +14,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_connect::api::{CertificateOrder, CertificateState, CertificateStatus, ErrorCode};
 use caudra_connect::label::wildcard;
 use caudra_connect::{ConnectError, RelayClient};
+use caudra_proxy::tls::crypto_provider;
 use caudra_storage::private_file::PrivateFileError;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PublicKeyData};
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -26,9 +26,9 @@ use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::parse_x509_certificate;
 use x509_parser::prelude::FromDer;
 
+use super::ConnectFailure;
 use super::store::{PendingOrder, SelfSigned, Store, StoredCertificate};
 use super::transparency::spki_hash;
-use super::{ConnectFailure, provider};
 
 const NO_CHAIN: &str = "the relay issued a certificate without its chain";
 const BAD_CHAIN: &str = "the certificate chain the relay issued does not parse";
@@ -308,7 +308,7 @@ fn certified_key(chain_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>, Co
         .map_err(|_| ConnectFailure::Certificate(BAD_CHAIN))?;
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|_| ConnectFailure::Certificate(BAD_CHAIN))?;
-    let provider: Arc<CryptoProvider> = provider();
+    let provider = crypto_provider();
     Ok(Arc::new(CertifiedKey::from_der(chain, key, &provider)?))
 }
 

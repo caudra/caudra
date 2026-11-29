@@ -21,6 +21,12 @@ test("preview links accept only lowercase SHA-256 selections", () => {
   for (const media of ["A".repeat(64), "../secret", "a".repeat(63), null, {}]) expect(panelSearch({ media })).toEqual({})
 })
 
+test("a preview link names the version a call showed by bounded strings", () => {
+  const version = { artifact: "drawing:/p/flow.excalidraw", media: "a".repeat(64), origin: "tool:call-1" }
+  expect(panelSearch({ panel: "preview", ...version })).toEqual({ panel: "preview", ...version })
+  expect(panelSearch({ origin: "x".repeat(4097) })).toEqual({})
+})
+
 test("task selections are bounded and do not alter the selected session", () => {
   expect(panelSearch({ panel: "tasks", task: "task-7", sessionId: "other" })).toEqual({ panel: "tasks", task: "task-7" })
   expect(panelSearch({ panel: "tasks", task: "x".repeat(4097) })).toEqual({ panel: "tasks" })

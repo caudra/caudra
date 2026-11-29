@@ -1,7 +1,7 @@
 import { LocalImages, Markdown } from "#web/chat/markdown"
 import { Download } from "./download"
 import type { FileMedia } from "@/media/model"
-import { usePreviewText } from "./resource"
+import { TEXT_CUT, usePreviewText } from "./resource"
 
 export function MarkdownPreviewBody({
   text,
@@ -47,7 +47,7 @@ export default function MarkdownPreview({
           <MarkdownPreviewBody text={text} />
         )}
         {truncated && (
-          <p role="status">Showing the first 2 MiB. Download to read the whole file.</p>
+          <p role="status">{TEXT_CUT}</p>
         )}
       </article>
     </>

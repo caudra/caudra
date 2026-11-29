@@ -7,6 +7,7 @@ import { mediaKey, type FileMedia } from "@/media/model"
 
 export const TEXT_PREVIEW_BYTES = 2 * 1024 * 1024
 export const DOWNLOAD_BYTES = 64 * 1024 * 1024
+export const TEXT_CUT = "Showing the first 2 MiB. Download to read the whole file."
 
 export async function boundedBlob(
   response: Response,
@@ -37,6 +38,15 @@ export async function boundedBlob(
   return { blob: new Blob(chunks, { type: response.headers.get("content-type") ?? "" }), truncated }
 }
 
+/** The first `TEXT_PREVIEW_BYTES` of `contents`, and whether that leaves some out. */
+export function textStart(contents: string): { text: string; truncated: boolean } {
+  const bytes = new TextEncoder().encode(contents.slice(0, TEXT_PREVIEW_BYTES))
+  return {
+    text: new TextDecoder().decode(bytes.subarray(0, TEXT_PREVIEW_BYTES)),
+    truncated: contents.length > TEXT_PREVIEW_BYTES || bytes.length > TEXT_PREVIEW_BYTES
+  }
+}
+
 export function usePreviewText(
   item: FileMedia,
   contents?: string
@@ -50,14 +60,7 @@ export function usePreviewText(
     truncated?: boolean
     error?: string
   } | null>(null)
-  const draft = useMemo(() => {
-    if (contents === undefined) return null
-    const bytes = new TextEncoder().encode(contents.slice(0, TEXT_PREVIEW_BYTES))
-    return {
-      text: new TextDecoder().decode(bytes.subarray(0, TEXT_PREVIEW_BYTES)),
-      truncated: contents.length > TEXT_PREVIEW_BYTES || bytes.length > TEXT_PREVIEW_BYTES
-    }
-  }, [contents])
+  const draft = useMemo(() => (contents === undefined ? null : textStart(contents)), [contents])
   const source = item.source
   useEffect(() => {
     if (contents !== undefined) return

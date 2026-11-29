@@ -7,10 +7,10 @@ use std::sync::{Once, OnceLock};
 use std::thread;
 use std::time::Duration;
 
+use caudra_config::client::{self, ClientError};
 use caudra_config::decisions::DECISION_PRESETS;
 use caudra_config::models::{ModelsConfig, ModelsConfigError};
 use caudra_config::providers::{ProvidersConfig, all_builtins, resolve_api_key_env};
-use caudra_config::user_agent;
 use caudra_config::websearch::WebsearchBackendName;
 use caudra_models::sign::{Signature, SignatureError, verify};
 use caudra_models::{
@@ -19,9 +19,12 @@ use caudra_models::{
 };
 use caudra_storage::{StorageError, atomic_write_permissions, paths, try_exclusive_state_lock};
 use flate2::read::GzDecoder;
-use isahc::config::{Configurable, RedirectPolicy};
-use isahc::http::{self, Request, StatusCode};
 use jiff::Timestamp;
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, ETAG, HeaderMap, HeaderName,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+};
+use reqwest::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -40,6 +43,8 @@ const LOCK_FILE: &str = "refresh.lock";
 #[cfg(not(test))]
 const LEGACY_FILE: &str = "models-dev-catalog.json";
 const LOCK_MODE: u32 = 0o600;
+const GZIP: &str = "gzip";
+const IDENTITY: &str = "identity";
 const EXTRA_AUTH_ENV: &[&str] = &[
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -69,9 +74,7 @@ pub enum RefreshError {
     #[error(transparent)]
     Config(#[from] ModelsConfigError),
     #[error("model update request failed: {0}")]
-    Network(#[from] isahc::Error),
-    #[error("invalid model update request: {0}")]
-    Request(#[from] http::Error),
+    Network(String),
     #[error("model update server returned HTTP {0}; keeping the current models")]
     Status(StatusCode),
     #[error("model update exceeds the {0}-byte limit")]
@@ -267,25 +270,25 @@ impl Cache<'_> {
         cached: Option<&Snapshot>,
         persist: bool,
     ) -> Result<(), RefreshError> {
-        let response = get(&config.url, Some(state))?;
-        if response.status() == StatusCode::NOT_MODIFIED {
+        let response = get(&config.url, Some(state), MAX_BYTES)?;
+        if response.status == StatusCode::NOT_MODIFIED {
             return if cached.is_some() {
                 Ok(())
             } else {
                 Err(RefreshError::Status(StatusCode::NOT_MODIFIED))
             };
         }
-        if response.status() != StatusCode::OK {
-            return Err(RefreshError::Status(response.status()));
+        if response.status != StatusCode::OK {
+            return Err(RefreshError::Status(response.status));
         }
-        let etag = header(&response, "etag");
-        let last_modified = header(&response, "last-modified");
-        let bytes = response_bytes(response, MAX_BYTES)?;
-        let signature_response = get(&format!("{}.sig", config.url), None)?;
-        if signature_response.status() != StatusCode::OK {
-            return Err(RefreshError::Status(signature_response.status()));
+        let etag = header(&response.headers, ETAG);
+        let last_modified = header(&response.headers, LAST_MODIFIED);
+        let bytes = response.decoded(MAX_BYTES)?;
+        let signature_response = get(&format!("{}.sig", config.url), None, SMALL_FILE_LIMIT)?;
+        if signature_response.status != StatusCode::OK {
+            return Err(RefreshError::Status(signature_response.status));
         }
-        let signature = response_bytes(signature_response, SMALL_FILE_LIMIT)?;
+        let signature = signature_response.decoded(SMALL_FILE_LIMIT)?;
         let snapshot = verified_snapshot(&bytes, &signature, self.trusted)?;
         let cache_newer = cached.is_none_or(|cached| snapshot.updated_at >= cached.updated_at);
         install_newer(snapshot);
@@ -375,51 +378,89 @@ pub fn start_refresh(config: &ModelsConfig) {
     });
 }
 
-fn get(url: &str, state: Option<&State>) -> Result<http::Response<isahc::Body>, RefreshError> {
-    let parsed = Url::parse(url).map_err(|_| ModelsConfigError::Url)?;
-    let mut request = caudra_config::proxy_route(&parsed)
-        .apply(Request::get(url))
-        .timeout(TIMEOUT)
-        .redirect_policy(RedirectPolicy::None)
-        .automatic_decompression(false)
-        .header("user-agent", user_agent())
-        .header("accept-encoding", "gzip");
-    if let Some(state) = state {
-        if let Some(etag) = &state.etag {
-            request = request.header("if-none-match", etag);
-        }
-        if let Some(modified) = &state.last_modified {
-            request = request.header("if-modified-since", modified);
-        }
-    }
-    Ok(isahc::send(request.body(())?)?)
+/// An answer whose body, read only for a 200 and still encoded, holds at most `limit` bytes.
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
 }
 
-fn header(response: &http::Response<isahc::Body>, name: &str) -> Option<String> {
-    response
-        .headers()
+impl Answer {
+    fn decoded(self, limit: usize) -> Result<Vec<u8>, RefreshError> {
+        match header(&self.headers, CONTENT_ENCODING).as_deref() {
+            None | Some(IDENTITY) => Ok(self.body),
+            Some(GZIP) => read_bounded(GzDecoder::new(self.body.as_slice()), limit),
+            Some(other) => Err(RefreshError::Encoding(other.to_owned())),
+        }
+    }
+}
+
+/// Asks for gzip itself and decodes it after the size check, so the limit bounds what crosses
+/// the network.
+fn get(url: &str, state: Option<&State>, limit: usize) -> Result<Answer, RefreshError> {
+    let parsed = Url::parse(url).map_err(|_| ModelsConfigError::Url)?;
+    let client = client::builder(&caudra_config::proxy_route(&parsed))
+        .map_err(client_error)?
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(network)?;
+    let mut request = client.get(parsed).header(ACCEPT_ENCODING, GZIP);
+    if let Some(state) = state {
+        if let Some(etag) = &state.etag {
+            request = request.header(IF_NONE_MATCH, etag);
+        }
+        if let Some(modified) = &state.last_modified {
+            request = request.header(IF_MODIFIED_SINCE, modified);
+        }
+    }
+    client::block_on(async move {
+        let response = request.send().await.map_err(network)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = if status == StatusCode::OK {
+            response_bytes(response, limit).await?
+        } else {
+            Vec::new()
+        };
+        Ok(Answer {
+            status,
+            headers,
+            body,
+        })
+    })
+    .map_err(client_error)?
+}
+
+fn network(error: reqwest::Error) -> RefreshError {
+    RefreshError::Network(client::describe(error))
+}
+
+fn client_error(error: ClientError) -> RefreshError {
+    RefreshError::Network(error.to_string())
+}
+
+fn header(headers: &HeaderMap, name: HeaderName) -> Option<String> {
+    headers
         .get(name)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)
 }
 
-fn response_bytes(
-    response: http::Response<isahc::Body>,
-    limit: usize,
-) -> Result<Vec<u8>, RefreshError> {
-    if header(&response, "content-length")
+async fn response_bytes(mut response: Response, limit: usize) -> Result<Vec<u8>, RefreshError> {
+    if header(response.headers(), CONTENT_LENGTH)
         .and_then(|length| length.parse::<u64>().ok())
         .is_some_and(|length| length > limit as u64)
     {
         return Err(RefreshError::TooLarge(limit));
     }
-    let encoding = header(&response, "content-encoding");
-    let bytes = read_bounded(response.into_body(), limit)?;
-    match encoding.as_deref() {
-        None | Some("identity") => Ok(bytes),
-        Some("gzip") => read_bounded(GzDecoder::new(bytes.as_slice()), limit),
-        Some(other) => Err(RefreshError::Encoding(other.to_owned())),
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network)? {
+        if bytes.len() + chunk.len() > limit {
+            return Err(RefreshError::TooLarge(limit));
+        }
+        bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
 }
 
 fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, RefreshError> {

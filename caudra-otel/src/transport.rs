@@ -6,15 +6,15 @@ use std::io::Write;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use caudra_config::{ProxyRoute, user_agent};
+use caudra_config::{ProxyRoute, client};
 use flate2::Compression as GzipLevel;
 use flate2::write::GzEncoder;
-use isahc::config::{Configurable, VersionNegotiation};
-use isahc::http::header::USER_AGENT;
-use isahc::{AsyncReadResponseExt, HttpClient, ResponseExt};
+use http_body_util::BodyExt;
+use reqwest::{Body, Client, Response};
 use thiserror::Error;
 use url::Url;
 
+use crate::InitError;
 use crate::encode::otlp::{LogsPayload, MetricsPayload};
 use crate::encode::{json, otlp};
 use crate::settings::{Compression, Protocol, Signal, SignalSettings};
@@ -56,7 +56,7 @@ pub enum ExportError {
     #[error("collector answered gRPC status {code}: {message}")]
     Grpc { code: i64, message: String },
     #[error("request failed: {0}")]
-    Request(#[from] isahc::Error),
+    Request(String),
     #[error("export did not finish within {0:?}")]
     Timeout(Duration),
 }
@@ -95,26 +95,26 @@ impl Transport for ConsoleTransport {
 }
 
 pub struct OtlpTransport {
-    client: HttpClient,
+    client: Client,
     settings: SignalSettings,
 }
 
 impl OtlpTransport {
-    pub fn new(settings: SignalSettings) -> Result<Self, isahc::Error> {
+    pub fn new(settings: SignalSettings) -> Result<Self, InitError> {
         let proxy = Url::parse(&settings.url).map_or_else(
             |_| ProxyRoute::direct(),
             |url| caudra_config::proxy_route(&url),
         );
-        let mut builder = proxy
-            .apply(HttpClient::builder())
-            .default_header(USER_AGENT, user_agent())
+        let mut builder = client::builder(&proxy)
+            .map_err(|error| InitError::Client(error.to_string()))?
             .timeout(settings.timeout);
         if settings.protocol == Protocol::Grpc {
-            // Cleartext h2c needs prior knowledge; curl will not upgrade for us.
-            builder = builder.version_negotiation(VersionNegotiation::http2());
+            builder = builder.http2_prior_knowledge();
         }
         Ok(Self {
-            client: builder.build()?,
+            client: builder
+                .build()
+                .map_err(|error| InitError::Client(client::describe(error)))?,
             settings,
         })
     }
@@ -141,7 +141,7 @@ impl OtlpTransport {
         let grpc = self.settings.protocol == Protocol::Grpc;
         let gzip = self.settings.compression == Compression::Gzip;
 
-        let mut request = isahc::Request::post(&self.settings.url).header(
+        let mut request = self.client.post(&self.settings.url).header(
             HEADER_CONTENT_TYPE,
             match self.settings.protocol {
                 Protocol::Grpc => CONTENT_TYPE_GRPC,
@@ -167,30 +167,47 @@ impl OtlpTransport {
             request = request.header(key.as_str(), value.as_str());
         }
 
-        let request = request.body(body.to_vec()).map_err(isahc::Error::from)?;
-        let mut response = self.client.send_async(request).await?;
+        let response = request
+            .body(body.to_vec())
+            .send()
+            .await
+            .map_err(request_error)?;
 
         let status = response.status().as_u16();
-        let grpc_status_header = header(&response, HEADER_GRPC_STATUS);
-        let grpc_message = header(&response, HEADER_GRPC_MESSAGE);
+        let mut grpc_status = header(&response, HEADER_GRPC_STATUS);
+        let mut grpc_message = header(&response, HEADER_GRPC_MESSAGE);
         let retry_after = header(&response, HEADER_RETRY_AFTER);
 
-        // The body must be drained before trailers are readable, and reading it
-        // also gives us the error text on a plain HTTP failure.
-        let body = response.text().await.unwrap_or_default();
+        let mut frames = Body::from(response);
+        let mut text = Vec::new();
+        while let Some(frame) = frames.frame().await {
+            let frame = frame.map_err(request_error)?;
+            if let Some(data) = frame.data_ref() {
+                let keep = data
+                    .len()
+                    .min((4 * MAX_ERROR_BODY).saturating_sub(text.len()));
+                text.extend_from_slice(&data[..keep]);
+            } else if let Some(trailers) = frame.trailers_ref() {
+                grpc_status = grpc_status.or_else(|| {
+                    trailers
+                        .get(HEADER_GRPC_STATUS)?
+                        .to_str()
+                        .ok()
+                        .map(str::to_owned)
+                });
+                grpc_message = grpc_message.or_else(|| {
+                    trailers
+                        .get(HEADER_GRPC_MESSAGE)?
+                        .to_str()
+                        .ok()
+                        .map(str::to_owned)
+                });
+            }
+        }
+        let body = String::from_utf8_lossy(&text);
 
         if grpc {
-            let code = grpc_status_header
-                .as_deref()
-                .and_then(|v| v.parse::<i64>().ok())
-                .or_else(|| {
-                    response
-                        .trailer()
-                        .try_get()
-                        .and_then(|t| t.get(HEADER_GRPC_STATUS))
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<i64>().ok())
-                });
+            let code = grpc_status.as_deref().and_then(|v| v.parse::<i64>().ok());
             return match code {
                 Some(GRPC_OK) => Ok(()),
                 Some(code) => Err(ExportError::Grpc {
@@ -224,7 +241,10 @@ impl Transport for OtlpTransport {
             let body = self.prepare(payload);
             let mut last = None;
             for attempt in 0..MAX_ATTEMPTS {
-                match self.send_once(&body).await {
+                match client::on_runtime(self.send_once(&body))
+                    .await
+                    .map_err(|error| ExportError::Request(error.to_string()))?
+                {
                     Ok(()) => return Ok(()),
                     Err(err) if !is_retryable(&err) => return Err(err),
                     Err(err) => last = Some(err),
@@ -242,7 +262,11 @@ impl Transport for OtlpTransport {
     }
 }
 
-fn header(response: &isahc::Response<isahc::AsyncBody>, name: &str) -> Option<String> {
+fn request_error(error: reqwest::Error) -> ExportError {
+    ExportError::Request(client::describe(error))
+}
+
+fn header(response: &Response, name: &str) -> Option<String> {
     response
         .headers()
         .get(name)
@@ -387,8 +411,13 @@ mod tests {
 /// and the status handling, without a collector.
 #[cfg(test)]
 mod http_tests {
+    use caudra_config::user_agent;
+    use http::{HeaderMap, HeaderValue, Response as HttpResponse};
+    use std::env::current_exe;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::process::Command;
+    use tokio::net::TcpListener as AsyncListener;
 
     use super::*;
     use crate::attr::AttrSet;
@@ -397,6 +426,9 @@ mod http_tests {
     use crate::settings::{Compression, Protocol, SignalSettings, Temporality};
 
     const OK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+    const GRPC_REFUSED: &str = "invalid export";
+    const POST_TEST: &str = "transport::http_tests::posts_protobuf_with_configured_headers";
+
     const FAIL_RESPONSE: &[u8] = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 3\r\n\r\nbad";
     const RETRYABLE_RESPONSE: &[u8] =
         b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
@@ -489,6 +521,23 @@ mod http_tests {
     }
 
     #[test]
+    fn a_process_proxy_cannot_override_the_direct_collector_route() {
+        let output = Command::new(current_exe().unwrap())
+            .args(["--exact", POST_TEST])
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("http_proxy", "http://127.0.0.1:1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
     fn posts_protobuf_with_configured_headers() {
         let (url, server) = serve_once(OK_RESPONSE);
         export(&transport(url, Compression::None)).expect("export should succeed");
@@ -498,6 +547,44 @@ mod http_tests {
         assert!(has_header(&captured, HEADER_VALUE));
         assert!(has_header(&captured, &user_agent().to_ascii_lowercase()));
         assert!(!captured.body.is_empty());
+    }
+
+    #[test]
+    fn cleartext_grpc_reads_status_and_message_from_trailers() {
+        client::block_on(async {
+            let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+            let transport = OtlpTransport::new(SignalSettings {
+                protocol: Protocol::Grpc,
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                headers: Vec::new(),
+                timeout: EXPORT_DEADLINE,
+                compression: Compression::None,
+            })
+            .unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                let (request, mut reply) = connection.accept().await.unwrap().unwrap();
+                assert_eq!(request.headers()[HEADER_TE], TE_TRAILERS);
+                let mut stream = reply.send_response(HttpResponse::new(()), false).unwrap();
+                let mut trailers = HeaderMap::new();
+                trailers.insert(HEADER_GRPC_STATUS, HeaderValue::from_static("3"));
+                trailers.insert(HEADER_GRPC_MESSAGE, HeaderValue::from_static(GRPC_REFUSED));
+                stream.send_trailers(trailers).unwrap();
+                connection.graceful_shutdown();
+                assert!(connection.accept().await.is_none());
+            });
+            let error = transport
+                .send_once(&grpc_frame(&[], false))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ExportError::Grpc { code: 3, message } if message == GRPC_REFUSED)
+            );
+            drop(transport);
+            server.await.unwrap();
+        })
+        .unwrap();
     }
 
     #[test]

@@ -20,7 +20,7 @@ export const NO_PREVIEW = "No preview for this file type."
 export const LOADING = "Loading…"
 const IMAGE_KINDS: ReadonlySet<PreviewKind> = new Set(["image", "svg"])
 const PLAYED_KINDS: ReadonlySet<PreviewKind> = new Set(["audio", "video"])
-const UNPREVIEWED_KINDS: ReadonlySet<PreviewKind> = new Set(["html", "sheet"])
+const UNPREVIEWED_KINDS: ReadonlySet<PreviewKind> = new Set(["html", "sheet", "drawing"])
 const FULL = 100
 const HALF = 50
 const CHECKERBOARD = "bg-[repeating-conic-gradient(var(--color-muted)_0_25%,transparent_0_50%)] bg-size-[16px_16px]"
@@ -35,7 +35,7 @@ type Loaded = { url?: string; error?: string }
 type Sides<T> = Partial<Record<BinarySideName, T>>
 
 /** The kind of viewer the path or either side's content type calls for. HTML never previews, nor
- * does a workbook, which the viewer reads only as a stored version or a worktree file. */
+ * does a workbook or a drawing, which their viewers read only as a stored version or a worktree file. */
 export function binaryPreviewKind(source: BinarySource): PreviewKind | null {
   const kinds = [
     previewKind({ filename: source.path }),

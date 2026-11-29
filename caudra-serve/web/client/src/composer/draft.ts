@@ -63,7 +63,15 @@ export interface Annotation {
   height: number
 }
 export type Attachment = { id: string; name: string; size: number } & (
-  | { kind: "image"; mimeType: string; data: string; elements?: ShotElement[]; marks?: Annotation }
+  | {
+      kind: "image"
+      mimeType: string
+      data: string
+      elements?: ShotElement[]
+      marks?: Annotation
+      /** What the model reads beside the image, such as what a picture of a drawing leaves out. */
+      note?: string
+    }
   | { kind: "text"; text: string; inline?: true }
   | { kind: "context"; text: string; source?: ContextSource }
   | { kind: "resource"; block: Exclude<ContentBlock, { type: "text" | "image" }> }
@@ -132,7 +140,7 @@ export function draftRefusal(draft: Draft): string | null {
         (item.kind === "resource" && item.block.type === "resource" && "text" in item.block.resource)
           ? item.size
           : item.kind === "image"
-            ? byteLength(marksText(item) ?? "")
+            ? byteLength(marksText(item) ?? "") + byteLength(item.note ?? "")
             : 0),
       0
     )
@@ -178,7 +186,8 @@ export function promptBlocks(draft: Draft): ContentBlock[] {
           const marks = marksText(attachment)
           return [
             { type: "image", mimeType: attachment.mimeType, data: attachment.data },
-            ...(marks ? [textResource(attachmentUri(attachment.id, `Marks on ${attachment.name}`), marks)] : [])
+            ...(marks ? [textResource(attachmentUri(attachment.id, `Marks on ${attachment.name}`), marks)] : []),
+            ...(attachment.note ? [textResource(attachmentUri(attachment.id, `Note on ${attachment.name}`), attachment.note)] : [])
           ]
         }
       }

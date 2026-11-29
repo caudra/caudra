@@ -7,17 +7,15 @@ use std::env::{
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::{ChildStdin, Command, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use caudra_proxy::{ProxyEnv, user_agent};
-use isahc::Request;
-use isahc::config::{Configurable, VersionNegotiation};
-use isahc::http::header::{AUTHORIZATION, USER_AGENT};
-use isahc::http::{HeaderValue, StatusCode};
+use caudra_proxy::ProxyEnv;
+use caudra_proxy::client::{self, HttpClient, RequestTimeoutExt, TransportError};
+use http::header::AUTHORIZATION;
+use http::{HeaderValue, Request, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +41,6 @@ const UNIX_INSTALLER: &str = "install.sh";
 const WINDOWS_INSTALLER: &str = "install.ps1";
 const UPLOADED: &str = "uploaded";
 const TOKEN_VARIABLES: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
-const CURL_HEADERS_FROM_STDIN: &str = "@-";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -122,9 +119,9 @@ pub enum Lookup {
 #[derive(Debug, thiserror::Error)]
 pub enum VersionError {
     #[error("HTTP request failed: {0}")]
-    Http(#[from] isahc::Error),
+    Http(#[from] TransportError),
     #[error("failed to build request: {0}")]
-    Request(#[from] isahc::http::Error),
+    Request(#[from] http::Error),
     #[error("failed to read response: {0}")]
     Io(#[from] io::Error),
     #[error("server returned HTTP {0}")]
@@ -358,19 +355,18 @@ fn status_error(status: StatusCode, authorized: bool) -> VersionError {
 }
 
 fn fetch_page(
-    client: &isahc::HttpClient,
+    client: &HttpClient,
     url: &str,
     timeout: Duration,
     authorization: Option<&HeaderValue>,
 ) -> Result<Vec<u8>, VersionError> {
     let mut request = Request::get(url)
         .header("Accept", "application/vnd.github+json")
-        .header(USER_AGENT, user_agent())
         .timeout(timeout.min(REQUEST_TIMEOUT));
     if let Some(authorization) = authorization {
         request = request.header(AUTHORIZATION, authorization);
     }
-    let response = client.send(request.body(())?)?;
+    let response = client.send_blocking(request.body(Vec::new())?)?;
     if !response.status().is_success() {
         return Err(status_error(response.status(), authorization.is_some()));
     }
@@ -382,102 +378,18 @@ pub fn fetch_release(channel: UpdateChannel, proxies: &ProxyEnv) -> Result<Relea
     let target = current_target()?;
     let authorization = github_authorization(|name| env::var_os(name))?;
     let started = Instant::now();
-    let client = proxies
-        .https_route()
-        .apply(isahc::HttpClient::builder())
+    let builder = client::builder(&proxies.https_route())
+        .map_err(TransportError::from)?
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
-        .version_negotiation(VersionNegotiation::http11())
-        .build()?;
+        .http1_only();
+    let client = HttpClient::build(builder)?;
     let release = discover(channel, target, |page| {
         let url = format!("{RELEASES_URL}?per_page={PAGE_SIZE}&page={page}");
-        let authorization = authorization.as_ref();
-        fetch_page(&client, &url, remaining(started)?, authorization).or_else(|error| {
-            if !matches!(error, VersionError::Http(_)) {
-                return Err(error);
-            }
-            curl_fetch_bounded(
-                &url,
-                remaining(started)?.min(REQUEST_TIMEOUT),
-                authorization,
-                proxies,
-            )
-            .map_err(|_| error)
-        })
+        fetch_page(&client, &url, remaining(started)?, authorization.as_ref())
     })?;
     remaining(started)?;
     Ok(release)
-}
-
-pub fn curl_fetch(url: &str, proxies: &ProxyEnv) -> io::Result<Vec<u8>> {
-    curl_fetch_bounded(url, REQUEST_TIMEOUT, None, proxies)
-}
-
-/// An authorized command reads its header from stdin, so the token never
-/// appears in the process list.
-fn curl_command(url: &str, timeout: Duration, authorized: bool, proxies: &ProxyEnv) -> Command {
-    let mut command = Command::new("curl");
-    proxies.configure_command(&mut command);
-    command
-        .args([
-            "--disable",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-        ])
-        .args(["--max-redirs", "3", "-A", user_agent()])
-        .args(["-H", "Accept: application/vnd.github+json"])
-        .arg("--connect-timeout")
-        .arg(CONNECT_TIMEOUT.min(timeout).as_secs_f64().to_string())
-        .arg("--max-time")
-        .arg(timeout.as_secs_f64().to_string())
-        .arg("--max-filesize")
-        .arg(MAX_RESPONSE_BYTES.to_string())
-        .arg("--url")
-        .arg(url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if authorized {
-        command
-            .args(["-H", CURL_HEADERS_FROM_STDIN])
-            .stdin(Stdio::piped());
-    }
-    command
-}
-
-fn send_authorization(stdin: Option<ChildStdin>, authorization: &HeaderValue) -> io::Result<()> {
-    let mut stdin = stdin.ok_or_else(|| io::Error::other("curl stdin is unavailable"))?;
-    stdin.write_all(format!("{AUTHORIZATION}: ").as_bytes())?;
-    stdin.write_all(authorization.as_bytes())?;
-    stdin.write_all(b"\n")
-}
-
-fn curl_fetch_bounded(
-    url: &str,
-    timeout: Duration,
-    authorization: Option<&HeaderValue>,
-    proxies: &ProxyEnv,
-) -> io::Result<Vec<u8>> {
-    let mut child = curl_command(url, timeout, authorization.is_some(), proxies).spawn()?;
-    let result = authorization
-        .map_or(Ok(()), |authorization| {
-            send_authorization(child.stdin.take(), authorization)
-        })
-        .and_then(|()| match child.stdout.take() {
-            Some(stdout) => read_bounded(stdout, MAX_RESPONSE_BYTES).map_err(io::Error::other),
-            None => Err(io::Error::other("curl stdout is unavailable")),
-        });
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let bytes = result?;
-    if !status.success() {
-        return Err(io::Error::other(format!("curl failed with {status}")));
-    }
-    Ok(bytes)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -602,21 +514,19 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use caudra_proxy::{ProxyEnv, user_agent};
-    use isahc::HttpClient;
-    use isahc::config::Configurable;
-    use isahc::http::HeaderValue;
+    use caudra_proxy::client::{self, HttpClient};
+    use caudra_proxy::{ProxyRoute, user_agent};
+    use http::HeaderValue;
     use serde_json::{Value, json};
     use tempfile::tempdir;
     use test_case::test_case;
 
     use super::{
-        CACHE_SCHEMA, CACHE_TTL, CHECKSUM_ASSET, CURL_HEADERS_FROM_STDIN, CacheEntry,
-        DISCOVERY_TIMEOUT, DOWNLOAD_URL, FAILURE_COOLDOWN, LOCK_MODE, Lookup, MAX_CACHE_BYTES,
-        MAX_PAGES, MAX_RESPONSE_BYTES, PAGE_SIZE, RELEASES_URL, REQUEST_TIMEOUT, Release,
-        UNIX_INSTALLER, UPLOADED, UpdateChannel, VersionError, WINDOWS_INSTALLER, cached_at,
-        curl_command, discover, fetch_page, github_authorization, is_newer, read_bounded,
-        remaining, tag_version, target_for,
+        CACHE_SCHEMA, CACHE_TTL, CHECKSUM_ASSET, CacheEntry, DISCOVERY_TIMEOUT, DOWNLOAD_URL,
+        FAILURE_COOLDOWN, LOCK_MODE, Lookup, MAX_CACHE_BYTES, MAX_PAGES, MAX_RESPONSE_BYTES,
+        PAGE_SIZE, REQUEST_TIMEOUT, Release, UNIX_INSTALLER, UPLOADED, UpdateChannel, VersionError,
+        WINDOWS_INSTALLER, cached_at, discover, fetch_page, github_authorization, is_newer,
+        read_bounded, remaining, tag_version, target_for,
     };
     use crate::try_exclusive_state_lock;
 
@@ -643,7 +553,6 @@ mod tests {
     const REQUEST_END: &[u8] = b"\r\n\r\n";
     const AUTHORIZATION_HEADER: &str = "\r\nauthorization:";
     const USER_AGENT_HEADER: &str = "\r\nuser-agent:";
-    const CURL_USER_AGENT_FLAG: &str = "-A";
 
     fn environment(variables: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
         let variables: Vec<(String, OsString)> = variables
@@ -687,7 +596,7 @@ mod tests {
                 .unwrap();
             String::from_utf8(head).unwrap().to_lowercase()
         });
-        let client = HttpClient::builder().proxy(None).build().unwrap();
+        let client = HttpClient::build(client::builder(&ProxyRoute::direct()).unwrap()).unwrap();
         let result = fetch_page(&client, &url, REQUEST_TIMEOUT, authorization);
         (result, server.join().unwrap())
     }
@@ -1447,17 +1356,6 @@ mod tests {
         assert!(head.contains(&expected), "{head}");
     }
 
-    #[test]
-    fn curl_sends_caudras_user_agent() {
-        let command = curl_command(RELEASES_URL, REQUEST_TIMEOUT, false, &ProxyEnv::direct());
-        let sends = command
-            .get_args()
-            .collect::<Vec<_>>()
-            .windows(2)
-            .any(|pair| pair == [CURL_USER_AGENT_FLAG, user_agent()]);
-        assert!(sends);
-    }
-
     #[test_case(FORBIDDEN, false => matches Err(VersionError::RateLimited(FORBIDDEN)); "forbidden_anonymous")]
     #[test_case(TOO_MANY_REQUESTS, false => matches Err(VersionError::RateLimited(TOO_MANY_REQUESTS)); "too_many_anonymous")]
     #[test_case(FORBIDDEN, true => matches Err(VersionError::Status(FORBIDDEN)); "forbidden_authorized")]
@@ -1468,22 +1366,5 @@ mod tests {
     ) -> Result<Vec<u8>, VersionError> {
         let authorization = authorized.then(|| bearer(TOKEN));
         serve_once(status, authorization.as_ref()).0
-    }
-
-    #[test_case(true; "authorized")]
-    #[test_case(false; "anonymous")]
-    fn curl_reads_headers_from_stdin_only_when_authorized(authorized: bool) {
-        let command = curl_command(
-            RELEASES_URL,
-            REQUEST_TIMEOUT,
-            authorized,
-            &ProxyEnv::direct(),
-        );
-        let reads_stdin = command
-            .get_args()
-            .collect::<Vec<_>>()
-            .windows(2)
-            .any(|pair| pair == ["-H", CURL_HEADERS_FROM_STDIN]);
-        assert_eq!(reads_stdin, authorized);
     }
 }

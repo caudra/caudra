@@ -18,13 +18,15 @@ use caudra_connect::{
     virtual_socket::{DatagramSink, VirtualFeed, virtual_socket},
     wire::{HANDSHAKE_DEADLINE, Packet},
 };
+use caudra_proxy::tls::testing::{Negotiated, classical, recording};
 use quinn::{
     ClientConfig, Connection, ConnectionError, ConnectionId, ConnectionIdGenerator, Endpoint,
     EndpointConfig, Incoming, ServerConfig, TokioRuntime, TransportConfig, TransportErrorCode,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use rustls::{
-    RootCertStore,
+    NamedGroup, RootCertStore,
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
     version::TLS13,
 };
@@ -101,6 +103,7 @@ struct QuicDevice {
     feed: VirtualFeed,
     _endpoint: Endpoint,
     tasks: JoinSet<()>,
+    negotiated: Negotiated,
 }
 
 impl QuicDevice {
@@ -148,11 +151,15 @@ fn roots(relay: &TestRelay) -> RootCertStore {
 }
 
 fn client_config(relay: &TestRelay) -> ClientConfig {
-    client_config_offering(relay, vec![TEST_ALPN.to_vec()])
+    client_config_offering(relay, crypto_provider(), vec![TEST_ALPN.to_vec()])
 }
 
-fn client_config_offering(relay: &TestRelay, alpns: Vec<Vec<u8>>) -> ClientConfig {
-    let mut tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
+fn client_config_offering(
+    relay: &TestRelay,
+    provider: Arc<CryptoProvider>,
+    alpns: Vec<Vec<u8>>,
+) -> ClientConfig {
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .unwrap()
         .with_root_certificates(roots(relay))
@@ -163,12 +170,18 @@ fn client_config_offering(relay: &TestRelay, alpns: Vec<Vec<u8>>) -> ClientConfi
     config
 }
 
-fn quic_device(mut tunnel: Tunnel, chain_pem: &str, key_pkcs8: Vec<u8>) -> QuicDevice {
+fn quic_device(
+    mut tunnel: Tunnel,
+    chain_pem: &str,
+    key_pkcs8: Vec<u8>,
+    provider: &CryptoProvider,
+) -> QuicDevice {
     let chain = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8));
-    let mut tls = rustls::ServerConfig::builder_with_provider(crypto_provider())
+    let (provider, negotiated) = recording(provider);
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .unwrap()
         .with_no_client_auth()
@@ -204,6 +217,7 @@ fn quic_device(mut tunnel: Tunnel, chain_pem: &str, key_pkcs8: Vec<u8>) -> QuicD
         feed,
         _endpoint: endpoint,
         tasks,
+        negotiated,
     }
 }
 
@@ -223,10 +237,19 @@ async fn echo_streams(incoming: Incoming) {
 
 /// A registered device with a certificate, serving QUIC through a tunnel of `kind`.
 async fn quic_device_online(relay: &TestRelay, kind: TunnelKind) -> (Registered, QuicDevice) {
+    quic_device_on(relay, kind, &crypto_provider()).await
+}
+
+/// [`quic_device_online`] with the device's TLS on `provider`.
+async fn quic_device_on(
+    relay: &TestRelay,
+    kind: TunnelKind,
+    provider: &CryptoProvider,
+) -> (Registered, QuicDevice) {
     let registered = register(relay).await;
     let (key_pkcs8, status) = issue(&registered, None).await;
     let tunnel = kind.open(relay, &registered.key).await;
-    let device = quic_device(tunnel, &status.chain_pem.unwrap(), key_pkcs8);
+    let device = quic_device(tunnel, &status.chain_pem.unwrap(), key_pkcs8, provider);
     (registered, device)
 }
 
@@ -282,11 +305,22 @@ impl DatagramSink for Capture {
     }
 }
 
-/// The first datagram a client dialing `host` sends: its Initial with the ClientHello.
+/// A client of a build before post-quantum key exchange, whose whole ClientHello fits its first
+/// Initial.
+fn one_initial_client_config(relay: &TestRelay) -> ClientConfig {
+    client_config_offering(relay, classical(), vec![TEST_ALPN.to_vec()])
+}
+
+/// The first datagram a client dialing `host` sends: its Initial with the whole ClientHello.
 async fn client_initial(relay: &TestRelay, host: &str) -> Bytes {
-    initials(EndpointConfig::default(), client_config(relay), relay, host)
-        .await
-        .0
+    initials(
+        EndpointConfig::default(),
+        one_initial_client_config(relay),
+        relay,
+        host,
+    )
+    .await
+    .0
 }
 
 /// The first two datagrams a client dialing `host` with `endpoint` and `config` sends.
@@ -330,7 +364,7 @@ async fn addressed_initial(relay: &TestRelay, host: &str, dcid: &[u8], scid: &[u
     let mut endpoint = EndpointConfig::default();
     let scid = FixedCid(ConnectionId::new(scid));
     endpoint.cid_generator(move || Box::new(scid.clone()));
-    let mut config = client_config(relay);
+    let mut config = one_initial_client_config(relay);
     let dcid = ConnectionId::new(dcid);
     config.initial_dst_cid_provider(Arc::new(move || dcid));
     initials(endpoint, config, relay, host).await.0
@@ -389,6 +423,35 @@ async fn client_quic_reaches_a_device_on_either_tunnel(kind: TunnelKind) {
 
     within(echo(&connection)).await;
     within(echo(&connection)).await;
+}
+
+/// The relay reads the client's hello without terminating it, so the device's TLS decides: a
+/// post-quantum hello spans two Initials, and an end of an older build still connects.
+#[test_case(crypto_provider(), crypto_provider(), NamedGroup::X25519MLKEM768 ; "both_upgraded")]
+#[test_case(classical(), crypto_provider(), NamedGroup::X25519 ; "classical_client")]
+#[test_case(crypto_provider(), classical(), NamedGroup::X25519 ; "classical_device")]
+#[tokio::test]
+async fn client_quic_through_the_relay_agrees_on(
+    client: Arc<CryptoProvider>,
+    device: Arc<CryptoProvider>,
+    group: NamedGroup,
+) {
+    let relay = TestRelay::start().await.unwrap();
+    let (registered, device) = quic_device_on(&relay, TunnelKind::Quic, &device).await;
+    let mut endpoint = Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    endpoint.set_default_client_config(client_config_offering(
+        &relay,
+        client,
+        vec![TEST_ALPN.to_vec()],
+    ));
+
+    let connecting = endpoint
+        .connect(relay.udp_addr(), &registered.address())
+        .unwrap();
+    let connection = within(connecting).await.unwrap();
+
+    within(echo(&connection)).await;
+    assert_eq!(device.negotiated.group(), Some(group));
 }
 
 #[test_case(TunnelKind::WebSocket, None ; "websocket")]
@@ -887,7 +950,11 @@ async fn an_admission_answers_only_the_handshake_that_asked() {
 async fn a_handshake_has_a_short_deadline_to_send_its_whole_client_hello() {
     let relay = TestRelay::start().await.unwrap();
     let (registered, _tunnel, _packets) = raw_device(&relay).await;
-    let config = client_config_offering(&relay, vec![LONG_ALPN.to_vec(); LONG_ALPNS]);
+    let config = client_config_offering(
+        &relay,
+        crypto_provider(),
+        vec![LONG_ALPN.to_vec(); LONG_ALPNS],
+    );
     let (first, _rest) = initials(
         EndpointConfig::default(),
         config,

@@ -1,0 +1,491 @@
+import { expect, test, type BrowserContext, type Locator, type Page, type TestInfo } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
+import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } from "../client/src/drawing/scene"
+import type { WorkPart } from "../client/src/drawing/work"
+import { readOnlyText, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
+import { startSession } from "./actions"
+import { recordPrompts, type Block } from "./annotate"
+import { DRAWING_FILE, DRAWING_PHOTO_FILE, DRAWING_PHOTO_PROMPT, DRAWING_PHOTO_REPLY, DRAWING_PROMPT, DRAWING_REPLY } from "./model"
+import { latestDrawing, shoot } from "./timeline"
+
+const exec = promisify(execFile)
+const SHOTS = "drawings"
+const OK = 200
+const CSP_VIOLATION = "CSP violation"
+/** Where the page serves the fonts Excalidraw draws text in. */
+const FONT_PATH = /^\/assets\/excalidraw-[0-9a-f]+\/fonts\//
+const PICTURE_EXTENSION = ".png"
+const ATTACHED_PROMPT = "What does the attached picture show?"
+const BOUND_FILE = "bound.excalidraw"
+const UNKNOWN_FILE = "unknown.excalidraw"
+const COMPLEX_FILE = "complex.excalidraw"
+const CUT_FILE = "cut.excalidraw"
+const EMBED_FILE = "embed.excalidraw"
+const ARROW_FILE = "leaving.excalidraw"
+const TEXT_FILE = "cramped.excalidraw"
+const UNKNOWN_TYPE = "hexagon"
+const FILL_PATTERNS: WorkPart = "fill patterns"
+const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 200, height: 100 }
+/** An arrow bound to `BOX` with the binding fields Excalidraw 0.18.1 writes. */
+const OLDER_ARROW = { id: "link", type: "arrow", x: 200, y: 50, width: 120, height: 0, points: [[0, 0], [120, 0]], startBinding: { elementId: BOX.id, focus: 0, gap: 4 }, endBinding: null }
+/** A filled square hatched with lines too thin and close together to draw in time. */
+const FINE_HATCH = { ...BOX, id: "hatch", width: 1000, height: 1000, backgroundColor: "#000000", fillStyle: "hachure", strokeWidth: 0.025 }
+/** A text whose font the pinned Excalidraw cannot read, so restoring the drawing would leave it out. */
+const UNREAD_FONT = { id: "label", type: "text", x: 0, y: 120, text: "Old", font: 20 }
+const EMBED = { ...BOX, id: "site", type: "embeddable", x: 240, link: "https://example.com/" }
+const PHOTO = { id: "photo", type: "image", x: 0, y: 0, width: 1024, height: 768, fileId: "photo-file" }
+const FRAME = { id: "frame", type: "frame", x: 0, y: 0, width: 200, height: 200, name: null }
+/** A straight arrow in `FRAME` that runs out of it, which no frame clips. */
+const LEAVING_ARROW = { id: "out", type: "arrow", frameId: FRAME.id, x: 100, y: 100, width: 300, height: 0, points: [[0, 0], [300, 0]], endArrowhead: "arrow", roughness: 0 }
+/** Three lines of text in a box of 1 by 1, which the editor shows half its font size around at a
+ * device pixel ratio of 1, and more of as the ratio falls. */
+const CRAMPED_TEXT = { id: "cramped", type: "text", x: 0, y: 0, width: 1, height: 1, text: "MMM\nWWW\nHHH", fontSize: 40, fontFamily: 5, lineHeight: 1.25 }
+const NARROW_FILE = "narrow.excalidraw"
+/** A sentence in a box a fifth as wide as its line, which the editor shows whole at a device pixel
+ * ratio of 0.5 or below. */
+const NARROW_TEXT = { id: "narrow", type: "text", x: 0, y: 0, width: 60, height: 25, text: "A long sentence typed in a box", fontSize: 20, fontFamily: 5, lineHeight: 1.25 }
+/** The device pixel ratio of a browser zoomed out to 50 %. */
+const ZOOMED_OUT = 0.5
+const WIDE_FILE = "wide.excalidraw"
+/** A box whose stroke reaches 40 past it, which the editor's canvas cuts at 20 at a device pixel
+ * ratio of 1 and shows whole at a ratio of 0.5. */
+const WIDE_STROKE = { ...BOX, id: "wide", strokeWidth: 80, roughness: 0 }
+const NAMES_FILE = "names.excalidraw"
+/** One name over a frame wide enough for it and over one too narrow, which the export cuts it to
+ * fit, while the editor shows more of it as it zooms in. */
+const FRAME_NAME = "Quarterly planning board"
+const NAMED_FRAMES = [
+  { ...FRAME, id: "roomy", width: 400, height: 100, name: FRAME_NAME },
+  { ...FRAME, id: "narrow", y: 200, width: 60, height: 100, name: FRAME_NAME },
+]
+const UNLOADED_FILE = "unloaded.excalidraw"
+/** A PNG of 2 by 2 pixels whose header fails its checksum, which a browser's image load refuses. */
+const BAD_HEADER_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpyAAAAEUlEQVR4nGP4z8AARAxg8j8AG/ID/fPnS7EAAAAASUVORK5CYII="
+const UNLOADED_IMAGE = { id: "unloaded", mimeType: "image/png", dataURL: BAD_HEADER_PNG }
+const UNLOADED_PHOTOS = [0, 200].map((x) => ({ id: `photo-${x}`, type: "image", x, y: 0, width: 100, height: 100, fileId: UNLOADED_IMAGE.id }))
+/** The scale a viewer draws a drawing this small at. */
+const SMALL_SCALE = 2
+/** The area each picture now frames: the frame and its name with the export's margin of 10, and
+ * the arrow with the editor's margin of 40 for its arrowhead; the text with its three lines of 50
+ * past its box of 1, and half its font size and 3 for its line height around them. And how much of
+ * each picture the export framed before: the frame alone, and the text's box with the export's
+ * margin. */
+const ARROW_AREA = { width: 450, height: 240.5 }
+const ARROW_CROPPED_AT = { width: 220 / 450, height: 1 }
+const TEXT_AREA = { width: 345, height: 345 }
+const TEXT_CROPPED_AT = { width: 183 / 345, height: 183 / 345 }
+/** The area the picture of `WIDE_STROKE` frames: its box and half its stroke width, half a unit for a
+ * dash it does not have, and the edge of its ink. */
+const WIDE_AREA = { width: 283.5, height: 183.5 }
+/** The area the picture of `NAMED_FRAMES` frames: the export's margin of 10 around the frames and
+ * around each name, a line of 17.5 that ends 3 above its frame; where each name draws, from the top
+ * left of that area; and where the narrow frame ends. */
+const NAMES_AREA = { width: 420, height: 340.5 }
+const NAME_ROWS = { roomy: [10, 27.5], narrow: [210, 227.5] } as const
+const NARROW_RIGHT = 70
+/** How many pixels of a picture past where its ink should end antialiasing may still colour. */
+const BLUR = 2
+/** How far a channel strays from the background where a picture draws something. */
+const INK = 60
+/** How many base64 characters hold a PNG's signature and the width and height in its header. */
+const PNG_HEADER_CHARS = 32
+const PNG_WIDTH_AT = 16
+const PNG_HEIGHT_AT = 20
+/** How much wider for its height the first version is than the second, whose mark sits under the check. */
+const WIDER = 1.2
+/** The grid of points an attached picture's colours are compared with the photo's at. */
+const PHOTO_SAMPLES = { across: 8, down: 6 }
+/** How far a channel of a sampled colour may stray from the photo's. Neighbouring pixels of the
+ * photo differ by up to 32 in noise, so a picture shifted by a pixel strays further at most points. */
+const COLOUR_TOLERANCE = 2
+
+type Size = { width: number; height: number }
+type Mismatch = { x: number; y: number; photo: number[]; picture: number[] }
+
+function drawingFile(elements: unknown[], files: Record<string, unknown> = {}): string {
+  return JSON.stringify({ type: "excalidraw", version: 2, source: "e2e", elements, appState: {}, files })
+}
+
+/** Signs in with every request to another origin refused, writes `files` into a new repository
+ * named for `name`, sends `prompt` there and waits for `reply`, and answers the repository, the page
+ * errors and policy violations, the refused requests, the status of each font file the page fetched,
+ * and the prompts it sends. */
+async function drawFlow(page: Page, context: BrowserContext, info: TestInfo, name: string, { prompt = DRAWING_PROMPT, reply = DRAWING_REPLY, files = {} }: { prompt?: string; reply?: string; files?: Record<string, string> } = {}) {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const root = join(runtime.project, `${name}-${info.project.name}-${info.repeatEachIndex}`)
+  await mkdir(root)
+  await exec("git", ["init", "-b", name], { cwd: root, env: runtime.env })
+  for (const [path, text] of Object.entries(files)) await writeFile(join(root, path), text)
+  const errors: string[] = []
+  const external: string[] = []
+  const fonts: { path: string; status: number }[] = []
+  const prompts = recordPrompts(page)
+  page.on("pageerror", (error) => errors.push(error.message))
+  page.on("console", (message) => {
+    if (message.text().startsWith(CSP_VIOLATION) || /Content Security Policy|violates.*directive/i.test(message.text())) errors.push(message.text())
+  })
+  page.on("response", (response) => {
+    const { pathname } = new URL(response.url())
+    if (FONT_PATH.test(pathname)) fonts.push({ path: pathname, status: response.status() })
+  })
+  await context.route("**/*", async (route) => {
+    const url = route.request().url()
+    if (new URL(url).origin === runtime.origin) return route.continue()
+    external.push(url)
+    await route.abort()
+  })
+  await page.addInitScript((prefix) => {
+    document.addEventListener("securitypolicyviolation", (event) => console.error(`${prefix} ${event.violatedDirective} ${event.blockedURI}`))
+  }, CSP_VIOLATION)
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await startSession(page, root)
+  await page.getByTestId("prompt").fill(prompt)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(reply, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  return { root, errors, external, fonts, prompts }
+}
+
+/** Expects `picture` to show an image the page decoded. */
+async function expectDrawn(picture: Locator) {
+  await expect(picture).toBeVisible()
+  await expect.poll(() => picture.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true)
+}
+
+function naturalSize(picture: Locator): Promise<Size> {
+  return picture.evaluate((image: HTMLImageElement) => ({ width: image.naturalWidth, height: image.naturalHeight }))
+}
+
+function aspect({ width, height }: Size): number {
+  return width / height
+}
+
+/** The width and height the header of the PNG in `block` declares. */
+function pngSize({ data }: Block): Size {
+  const header = Buffer.from(data!.slice(0, PNG_HEADER_CHARS), "base64")
+  return { width: header.readUInt32BE(PNG_WIDTH_AT), height: header.readUInt32BE(PNG_HEIGHT_AT) }
+}
+
+/** Attaches the drawing the Artifacts panel shows, sends `ATTACHED_PROMPT` with it, and answers the
+ * images that prompt carried among the `prompts` the page sent. */
+async function attachAndSend(page: Page, prompts: Block[][], panel: Locator, name: string): Promise<Block[]> {
+  await panel.getByRole("button", { name: "Attach to chat", exact: true }).click()
+  const added = page.locator("[data-sonner-toast]").filter({ hasText: `Added ${name}${PICTURE_EXTENSION} to the chat` })
+  await added.getByRole("button", { name: "Open chat", exact: true }).click()
+  await expect(page.getByTestId("attachment-chip").filter({ visible: true }).filter({ hasText: `${name}${PICTURE_EXTENSION}` })).toHaveCount(1)
+  const input = page.getByTestId("prompt")
+  await input.fill(ATTACHED_PROMPT)
+  await input.press("Enter")
+  const sent = () => prompts.find((prompt) => prompt.some((block) => block.text === ATTACHED_PROMPT))
+  await expect.poll(sent).toBeTruthy()
+  return sent()!.filter((block) => block.type === "image")
+}
+
+/** A PNG of `width` by `height` pixels that varies the way a photo does, so it compresses no better
+ * than one: the review's 1,024 by 768 photo made a 2.8 MB drawing. */
+function photoUrl({ width, height }: Size): string {
+  const canvas = Object.assign(document.createElement("canvas"), { width, height })
+  const context = canvas.getContext("2d")!
+  const pixels = context.createImageData(width, height)
+  let seed = 1
+  const noise = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) % 33) - 16
+  for (let y = 0; y < height; y++)
+    for (let x = 0; x < width; x++) {
+      const at = (y * width + x) * 4
+      pixels.data[at] = 120 + 100 * Math.sin(x / 90) + noise()
+      pixels.data[at + 1] = 110 + 80 * Math.cos(y / 70) + noise()
+      pixels.data[at + 2] = 140 + 60 * Math.sin((x + y) / 120) + noise()
+      pixels.data[at + 3] = 255
+    }
+  context.putImageData(pixels, 0, 0)
+  return canvas.toDataURL("image/png")
+}
+
+/** The points of a grid over the photo where the picture draws a colour other than the photo's own,
+ * as the page decodes both PNGs from their base64. The picture holds the photo at its own size,
+ * centred. */
+async function photoMismatches({ photo, picture, across, down, tolerance }: { photo: string; picture: string; across: number; down: number; tolerance: number }): Promise<Mismatch[]> {
+  const decoded = async (base64: string) => {
+    const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(base64), (character) => character.charCodeAt(0))], { type: "image/png" }))
+    const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!
+    context.drawImage(bitmap, 0, 0)
+    return context.getImageData(0, 0, bitmap.width, bitmap.height)
+  }
+  const colour = (image: ImageData, x: number, y: number) => [...image.data.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 3)]
+  const [source, drawn] = await Promise.all([decoded(photo), decoded(picture)])
+  const left = Math.round((drawn.width - source.width) / 2)
+  const top = Math.round((drawn.height - source.height) / 2)
+  const mismatches: Mismatch[] = []
+  for (let row = 0; row < down; row++)
+    for (let column = 0; column < across; column++) {
+      const x = Math.floor(((column + 0.5) * source.width) / across)
+      const y = Math.floor(((row + 0.5) * source.height) / down)
+      const [expected, shown] = [colour(source, x, y), colour(drawn, x + left, y + top)]
+      if (expected.some((value, channel) => Math.abs(value - shown[channel]) > tolerance)) mismatches.push({ x, y, photo: expected, picture: shown })
+    }
+  return mismatches
+}
+
+/** How many pixels of `picture` past `cropped`, a share of its width or of its height, the page
+ * decodes in a colour other than its top left pixel's background. */
+function inkPast(picture: Locator, cropped: Size): Promise<number> {
+  return picture.evaluate(
+    async (image: HTMLImageElement, [share, ink]) => {
+      const bitmap = await createImageBitmap(image)
+      const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!
+      context.drawImage(bitmap, 0, 0)
+      const { data, width, height } = context.getImageData(0, 0, bitmap.width, bitmap.height)
+      let count = 0
+      for (let row = 0; row < height; row++)
+        for (let column = 0; column < width; column++) {
+          const at = (row * width + column) * 4
+          const past = column >= share.width * width || row >= share.height * height
+          if (past && [0, 1, 2].some((channel) => Math.abs(data[at + channel] - data[channel]) > ink)) count++
+        }
+      return count
+    },
+    [cropped, INK] as const
+  )
+}
+
+/** How many pixels on the edges of `picture` the page decodes in a colour other than its top left
+ * pixel's background. */
+function inkOnEdges(picture: Locator): Promise<number> {
+  return picture.evaluate(async (image: HTMLImageElement, ink) => {
+    const bitmap = await createImageBitmap(image)
+    const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!
+    context.drawImage(bitmap, 0, 0)
+    const { data, width, height } = context.getImageData(0, 0, bitmap.width, bitmap.height)
+    let count = 0
+    for (let row = 0; row < height; row++)
+      for (let column = 0; column < width; column++) {
+        const at = (row * width + column) * 4
+        const edge = row === 0 || row === height - 1 || column === 0 || column === width - 1
+        if (edge && [0, 1, 2].some((channel) => Math.abs(data[at + channel] - data[channel]) > ink)) count++
+      }
+    return count
+  }, INK)
+}
+
+/** The rightmost pixel column of `picture` that the page decodes in a colour other than its top left
+ * pixel's background, among the rows from `top` to `bottom` pixels down, or -1. */
+function inkRight(picture: Locator, [top, bottom]: readonly [number, number]): Promise<number> {
+  return picture.evaluate(
+    async (image: HTMLImageElement, [rows, ink]) => {
+      const bitmap = await createImageBitmap(image)
+      const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!
+      context.drawImage(bitmap, 0, 0)
+      const { data, width } = context.getImageData(0, 0, bitmap.width, bitmap.height)
+      let right = -1
+      for (let row = Math.ceil(rows[0]); row <= Math.floor(rows[1]); row++)
+        for (let column = right + 1; column < width; column++) {
+          const at = (row * width + column) * 4
+          if ([0, 1, 2].some((channel) => Math.abs(data[at + channel] - data[channel]) > ink)) right = column
+        }
+      return right
+    },
+    [[top, bottom], INK] as const
+  )
+}
+
+/** Loads the open session's page with `path` in a Files tab, and answers its drawing viewer. */
+async function openInFiles(page: Page, path: string): Promise<Locator> {
+  await page.goto(`${new URL(page.url()).pathname}?file=${path}`)
+  return page.getByTestId("center-pane").getByTestId("drawing-viewer")
+}
+
+/** Expects the page to have drawn text in fonts it serves itself, each fetched whole. */
+function expectFontsServed(fonts: { path: string; status: number }[]) {
+  expect(fonts.length, "a label draws in a font the page serves").toBeGreaterThan(0)
+  expect(fonts.filter(({ status }) => status !== OK)).toEqual([])
+}
+
+test("a drawing the agent draws shows on its chat card, and its stored versions open read-only in Artifacts and attach as a picture", async ({ page, context }, info) => {
+  const { errors, external, fonts, prompts } = await drawFlow(page, context, info, "drawings")
+
+  const card = await latestDrawing(page)
+  await expectDrawn(card.getByTestId("drawing-thumbnail").getByRole("img", { name: DRAWING_FILE, exact: true }))
+  await expect(card.getByText(DRAWING_FILE, { exact: true })).toBeVisible()
+  await shoot(page, info, SHOTS, "card", card)
+
+  await card.getByRole("button", { name: "Open in Artifacts", exact: true }).click()
+  const panel = page.getByTestId("media-panel")
+  const viewer = panel.getByTestId("drawing-viewer")
+  const picture = viewer.getByRole("img", { name: DRAWING_FILE, exact: true })
+  await expect(viewer.getByRole("status"), "a chat card opens the version it shows").toHaveText(readOnlyText([STORED_VERSION]))
+  await expectDrawn(picture)
+  const latest = await naturalSize(picture)
+  const version = panel.getByRole("combobox", { name: "Version" })
+  await expect(version, "create and add each left a version").toHaveValue("1")
+  await shoot(page, info, SHOTS, "artifacts")
+
+  await version.selectOption({ label: "Version 1" })
+  await expect(viewer.getByRole("status")).toHaveText(readOnlyText([STORED_VERSION]))
+  await expectDrawn(picture)
+  await expect.poll(async () => aspect(await naturalSize(picture)), "the first version has no mark under its check").toBeGreaterThan(aspect(latest) * WIDER)
+  const first = await naturalSize(picture)
+
+  const images = await attachAndSend(page, prompts, panel, DRAWING_FILE)
+  expect(images).toHaveLength(1)
+  expect(aspect(pngSize(images[0]!)), "Attach sends the version the panel shows").toBeCloseTo(aspect(first), 1)
+  expectFontsServed(fonts)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a drawing holding a photo shows on its card and attaches at the photo's own size", async ({ page, context }, info) => {
+  const photo = await page.evaluate(photoUrl, { width: PHOTO.width, height: PHOTO.height })
+  const files = { [DRAWING_PHOTO_FILE]: drawingFile([PHOTO], { [PHOTO.fileId]: { id: PHOTO.fileId, mimeType: "image/png", dataURL: photo, created: 1 } }) }
+  const { errors, external, prompts } = await drawFlow(page, context, info, "drawing-photo", { prompt: DRAWING_PHOTO_PROMPT, reply: DRAWING_PHOTO_REPLY, files })
+  await page.locator('[data-testid="nested-call"][data-tool="drawing"] .tool-toggle').click()
+
+  const card = await latestDrawing(page)
+  await expectDrawn(card.getByTestId("drawing-thumbnail").getByRole("img", { name: DRAWING_PHOTO_FILE, exact: true }))
+  await card.getByRole("button", { name: "Open in Artifacts", exact: true }).click()
+  const panel = page.getByTestId("media-panel")
+  await expectDrawn(panel.getByTestId("drawing-viewer").getByRole("img", { name: DRAWING_PHOTO_FILE, exact: true }))
+
+  const images = await attachAndSend(page, prompts, panel, DRAWING_PHOTO_FILE)
+  expect(images).toHaveLength(1)
+  const { width, height } = pngSize(images[0]!)
+  expect(width / PHOTO.width, "the photo is never enlarged").toBeCloseTo(1, 1)
+  expect(height / PHOTO.height).toBeCloseTo(1, 1)
+  expect(Buffer.from(images[0]!.data!, "base64").byteLength).toBeLessThanOrEqual(MAX_IMAGE_BYTES)
+  const mismatches = await page.evaluate(photoMismatches, { photo: photo.slice(photo.indexOf(",") + 1), picture: images[0]!.data!, ...PHOTO_SAMPLES, tolerance: COLOUR_TOLERANCE })
+  expect(mismatches, "the picture draws the photo's own pixels").toEqual([])
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a drawing in the project draws in a Files tab, read-only with why, and as text with why when it cannot draw whole", async ({ page, context }, info) => {
+  const { root, errors, external, fonts } = await drawFlow(page, context, info, "drawing-files")
+  await writeFile(join(root, BOUND_FILE), drawingFile([BOX, OLDER_ARROW]))
+  await writeFile(join(root, UNKNOWN_FILE), drawingFile([BOX, { ...BOX, id: "shape", type: UNKNOWN_TYPE }]))
+  await writeFile(join(root, COMPLEX_FILE), drawingFile([FINE_HATCH]))
+  await writeFile(join(root, CUT_FILE), drawingFile([BOX, UNREAD_FONT]))
+  await writeFile(join(root, EMBED_FILE), drawingFile([BOX, EMBED]))
+  const pane = page.getByTestId("center-pane")
+
+  const viewer = await openInFiles(page, DRAWING_FILE)
+  await expectDrawn(viewer.getByRole("img"))
+  await expect(viewer.getByRole("status"), "the file the agent wrote opens with nothing to say").toHaveText("")
+  await shoot(page, info, SHOTS, "files")
+  await pane.getByRole("button", { name: "Source", exact: true }).click()
+  await expect(viewer).toHaveCount(0)
+  await pane.getByRole("button", { name: "Preview", exact: true }).click()
+  await expectDrawn(viewer.getByRole("img"))
+
+  await openInFiles(page, BOUND_FILE)
+  await expect(viewer.getByRole("status")).toHaveText(readOnlyText([OTHER_BINDINGS]))
+  await expectDrawn(viewer.getByRole("img"))
+
+  await openInFiles(page, EMBED_FILE)
+  await expect(viewer.getByRole("status"), "an embed draws as an empty box, and the viewer says so").toHaveText(readOnlyText([leftOutText("embeds", 1)]))
+  await expectDrawn(viewer.getByRole("img"))
+
+  await openInFiles(page, UNKNOWN_FILE)
+  await expect(viewer.getByRole("status")).toHaveText(shownAsText(`${UNKNOWN_TYPES}: "${UNKNOWN_TYPE}"`))
+  await expect(viewer.getByTestId("drawing-text")).toContainText(`"type":"${UNKNOWN_TYPE}"`)
+  await expect(viewer.getByRole("img"), "a drawing that cannot draw whole never draws in part").toHaveCount(0)
+  await shoot(page, info, SHOTS, "as-text")
+
+  await openInFiles(page, COMPLEX_FILE)
+  await expect(viewer.getByRole("status")).toHaveText(shownAsText(`${TOO_COMPLEX} ${FILL_PATTERNS}`))
+  await expect(viewer.getByTestId("drawing-text")).toContainText(`"id":"${FINE_HATCH.id}"`)
+  await expect(viewer.getByRole("img")).toHaveCount(0)
+
+  await openInFiles(page, CUT_FILE)
+  await expect(viewer.getByRole("status"), "a text the pinned Excalidraw would leave out keeps the drawing from drawing").toHaveText(shownAsText(`element "${UNREAD_FONT.id}" has its font ${UNACCEPTED}`))
+  await expect(viewer.getByTestId("drawing-text")).toContainText(`"id":"${UNREAD_FONT.id}"`)
+  await expect(viewer.getByRole("img")).toHaveCount(0)
+  expectFontsServed(fonts)
+  expect(errors).toEqual([])
+  expect(external, "an embed never loads its page").toEqual([])
+})
+
+test("a picture holds what the editor shows at the scene's edge: an arrow that leaves its frame, and a text past its box", async ({ page, context }, info) => {
+  const { root, errors, external } = await drawFlow(page, context, info, "drawing-edges")
+  await writeFile(join(root, ARROW_FILE), drawingFile([FRAME, LEAVING_ARROW]))
+  await writeFile(join(root, TEXT_FILE), drawingFile([CRAMPED_TEXT]))
+
+  for (const [file, area, cropped] of [[ARROW_FILE, ARROW_AREA, ARROW_CROPPED_AT], [TEXT_FILE, TEXT_AREA, TEXT_CROPPED_AT]] as const) {
+    const viewer = await openInFiles(page, file)
+    const picture = viewer.getByRole("img")
+    await expectDrawn(picture)
+    await expect(viewer.getByRole("status")).toHaveText("")
+    expect(await naturalSize(picture)).toEqual({ width: area.width * SMALL_SCALE, height: area.height * SMALL_SCALE })
+    expect(await inkPast(picture, cropped), `${file} draws past where the export cropped it`).toBeGreaterThan(0)
+  }
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a picture holds what the editor shows below a device pixel ratio of 1, a stroke past the canvas's margin, and names a frame's name the export cuts", async ({ page, context }, info) => {
+  const { root, errors, external } = await drawFlow(page, context, info, "drawing-scales")
+  await writeFile(join(root, WIDE_FILE), drawingFile([WIDE_STROKE]))
+  await writeFile(join(root, NAMES_FILE), drawingFile(NAMED_FRAMES))
+
+  const viewer = await openInFiles(page, WIDE_FILE)
+  const picture = viewer.getByRole("img")
+  await expectDrawn(picture)
+  await expect(viewer.getByRole("status")).toHaveText("")
+  expect(await naturalSize(picture)).toEqual({ width: WIDE_AREA.width * SMALL_SCALE, height: WIDE_AREA.height * SMALL_SCALE })
+  expect(await inkOnEdges(picture), "the stroke's ink ends inside the picture").toBe(0)
+
+  await openInFiles(page, NAMES_FILE)
+  await expectDrawn(picture)
+  await expect(viewer.getByRole("status")).toHaveText(readOnlyText([leftOutText("frameNames", 1)]))
+  expect(await naturalSize(picture)).toEqual({ width: NAMES_AREA.width * SMALL_SCALE, height: NAMES_AREA.height * SMALL_SCALE })
+  const scaled = (rows: readonly [number, number]) => [rows[0] * SMALL_SCALE, rows[1] * SMALL_SCALE] as const
+  const [roomy, narrow] = [await inkRight(picture, scaled(NAME_ROWS.roomy)), await inkRight(picture, scaled(NAME_ROWS.narrow))]
+  expect(narrow, "the narrow frame's name draws cut to fit it").toBeGreaterThan(0)
+  expect(narrow, "the narrow frame's name draws cut to fit it").toBeLessThanOrEqual(NARROW_RIGHT * SMALL_SCALE + BLUR)
+  expect(roomy, "the same name over the roomy frame draws past the narrow frame's width").toBeGreaterThan(NARROW_RIGHT * SMALL_SCALE + BLUR)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test.describe("zoomed out", () => {
+  test.use({ deviceScaleFactor: ZOOMED_OUT })
+
+  test("a picture holds every glyph of a text whose lines pass its box, which the editor shows below a device pixel ratio of 1", async ({ page, context }, info) => {
+    const { root, errors, external } = await drawFlow(page, context, info, "drawing-zoomed")
+    await writeFile(join(root, TEXT_FILE), drawingFile([CRAMPED_TEXT]))
+    await writeFile(join(root, NARROW_FILE), drawingFile([NARROW_TEXT]))
+
+    for (const file of [TEXT_FILE, NARROW_FILE]) {
+      const viewer = await openInFiles(page, file)
+      const picture = viewer.getByRole("img")
+      await expectDrawn(picture)
+      await expect(viewer.getByRole("status")).toHaveText("")
+      expect(await inkOnEdges(picture), `${file}'s glyphs end inside the picture`).toBe(0)
+    }
+    expect(errors).toEqual([])
+    expect(external).toEqual([])
+  })
+})
+
+test("a picture names the images the package fails to load, though this browser's check decoded them", async ({ page, context }, info) => {
+  const { root, errors, external } = await drawFlow(page, context, info, "drawing-unloaded")
+  await writeFile(join(root, UNLOADED_FILE), drawingFile(UNLOADED_PHOTOS, { [UNLOADED_IMAGE.id]: UNLOADED_IMAGE }))
+  await page.addInitScript((url) => {
+    const accepted = atob(url.slice(url.indexOf(",") + 1))
+    const decode = window.createImageBitmap.bind(window)
+    window.createImageBitmap = (async (source: ImageBitmapSource, options?: ImageBitmapOptions) =>
+      source instanceof Blob && String.fromCharCode(...new Uint8Array(await source.arrayBuffer())) === accepted
+        ? ({ width: 2, height: 2, close: () => {} } as ImageBitmap)
+        : decode(source, options)) as typeof createImageBitmap
+  }, BAD_HEADER_PNG)
+
+  const viewer = await openInFiles(page, UNLOADED_FILE)
+  await expectDrawn(viewer.getByRole("img"))
+  await expect(viewer.getByRole("status")).toHaveText(readOnlyText([leftOutText("unread", UNLOADED_PHOTOS.length)]))
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
