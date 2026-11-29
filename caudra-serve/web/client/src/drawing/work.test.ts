@@ -510,7 +510,12 @@ test.each([
   expect(refusal(shapes)).toBe(refused)
 })
 
-test.each(["rectangle", "diamond", "iframe", "embeddable"])("a %s an older file rounds with strokeSharpness is priced as one with a roundness", (type) => {
+test.each([
+  ["a rectangle", "rectangle"],
+  ["a diamond", "diamond"],
+  ["an iframe", "iframe"],
+  ["an embed", "embeddable"],
+])("%s an older file rounds with strokeSharpness is priced as one with a roundness", (_, type) => {
   const work = (fields: object) => sceneWork([shape(type, { width: 500, height: 300, ...fields })])
   const rounded = work(ROUNDNESS)
   expect(rounded).toBeGreaterThan(work({}))
