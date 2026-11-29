@@ -440,6 +440,15 @@ test.each([
 })
 
 test.each([
+  ["with a background", "#fff3bf"],
+  ["with a transparent background", TRANSPARENT],
+])("100 sticky notes 2,000 wide stacked in one place are priced for the passes the pin makes over each one's area: %s", (_, backgroundColor) => {
+  const notes = Array.from({ length: 100 }, (_, index) => shape("stickynote", { id: `${index}`, width: 2_000, height: 2_000, roughness: 1, backgroundColor }))
+  expect(refusal(notes)).toBe(`${TOO_COMPLEX} overlapping fills`)
+  expect(refusal(notes.slice(0, 10))).toBeNull()
+})
+
+test.each([
   ["at roughness 10", { roughness: 10 }, `${TOO_COMPLEX} outlines`],
   ["100 wide", { strokeWidth: 100 }, `${TOO_COMPLEX} outlines`],
   ["at roughness 0", {}, null],

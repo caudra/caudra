@@ -5,7 +5,7 @@ import { DRAWING_COSTS, DRAWING_LIMITS } from "./limits"
 import { boxOf, drawCounts, drawn, fontSizeOf, framed, isFields, kindOf, lineCount, numberOf, pointsOf, rightAngled, roughnessOf, strokeWidthOf, textOf, type Box, type Fields, type Point } from "./restore"
 
 const OUTLINED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "frame", "magicframe"])
-const FILLED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "stickynote", "line", "draw", "freedraw"])
+const FILLED: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable", "line", "draw", "freedraw"])
 const LINEAR: ReadonlySet<string> = new Set(["line", "draw", "arrow"])
 /** The shapes rough.js draws as paths, and the points each is priced as: its corners sit a side
  * apart, which its element and outline prices cover, so the point prices how far rough.js moves
@@ -21,6 +21,7 @@ const WEBP = "image/webp"
 const ARROW = "arrow"
 const IFRAME = "iframe"
 const EMBEDDABLE = "embeddable"
+const STICKY_NOTE = "stickynote"
 const ELEMENT_COSTS: ReadonlyMap<string, number> = new Map(Object.entries(DRAWING_COSTS.element))
 /** The fill patterns rough.js draws line by line, with the passes each takes. */
 const PATTERN_PASSES: ReadonlyMap<string, number> = new Map([["hachure", 1], ["cross-hatch", 2], ["zigzag", 2]])
@@ -182,6 +183,7 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
   const text = drawnText(element)
   if (text !== null) add("text", textWork(text.text, text.size, scale, pixels) + (FRAME_NAMES.has(type) ? text.text.length ** 2 * DRAWING_COSTS.frameNameSquared : 0))
   if (type === IMAGE) add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
+  if (type === STICKY_NOTE) add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.stickyNotePixel)
   if (filled(type, element, points)) {
     add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
     const curve = type === FREEDRAW || LINEAR.has(type)
