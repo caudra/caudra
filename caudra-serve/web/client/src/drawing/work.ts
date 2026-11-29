@@ -25,10 +25,13 @@ const ROUNDED_PATHS: ReadonlySet<string> = new Set(["rectangle", "diamond", "ifr
 /** The `strokeSharpness` older files write for a rounded element, which restore turns into a
  * `roundness` when the element has none. */
 const LEGACY_ROUND = "round"
-/** A rounded shape `w` by `h` samples fewer than `ROUNDED_LEAST_SAMPLES + ROUNDED_SAMPLE_GROWTH * sqrt(w + h)`
- * points, and `simplify` measures fewer than that to the power 1.5 on them, since each split of a
- * convex outline falls near its middle: at most 0.8 of it over every size from 0.25 to 100,000 on
- * each side, every roundness, and roughness from -0.9 to 10. */
+/** A measured envelope, not a proven bound: a rounded shape `w` by `h` samples fewer than
+ * `s = ROUNDED_LEAST_SAMPLES + ROUNDED_SAMPLE_GROWTH * sqrt(w + h)` points, and `simplify` measures
+ * fewer than `s * sqrt(s)` distances on them, since each split of a convex outline falls near its
+ * middle. Over the pin's own outlines, a diamond's corners at `floor(w / 2) + 1` and
+ * `floor(h / 2) + 1`, with sides from 0 to 100,000, sub-unit and very unequal ones included, each
+ * roundness type with radii from 0 to 100,000, and roughness from 0 to 10, it sampled under 0.98 of
+ * `s` and measured under 0.66 of `s * sqrt(s)`. */
 const ROUNDED_LEAST_SAMPLES = 13
 const ROUNDED_SAMPLE_GROWTH = 4
 /** An elbow arrow's corners are at most 16 across, so `path` samples fewer than this many points

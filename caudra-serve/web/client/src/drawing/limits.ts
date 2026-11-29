@@ -171,8 +171,8 @@ export const DRAWING_COSTS = {
   freedrawPixel: 0.037,
   /** One pixel a fill or stroke covers. */
   coverPixel: 0.0005,
-  /** One pixel of a sticky note, whatever its background: the pinned version fills its shadow, fills
-   * the note, then clips to it and strokes its edge, each over the whole note. */
+  /** One pixel of a sticky note, whatever its background: the pinned version fills its shadow and
+   * the note, then strokes its edge clipped to the note, each priced over the whole note. */
   stickyNotePixel: 0.005,
   /** Each embedded image file a picture draws, each byte of it, and each pixel it decodes to, by its type. */
   image: {
