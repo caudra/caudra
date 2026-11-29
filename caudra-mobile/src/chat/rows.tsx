@@ -5,7 +5,6 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native"
 import { ABOUT_FORM, aboutTask, askedFrom, NEW_THREAD } from "@/btw/words"
 import { brief } from "@/chat/budget"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
-import { CHILD_STATES } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
 import { headerDecisions, loudDecisions } from "@/chat/decisions"
 import { noticeStackSummary, observationParts } from "@/chat/observation"
@@ -353,17 +352,6 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
       )
     case "ask":
       return <AskRow ask={item.ask} settled={item.settled} answer={item.answer} />
-    case "subagent":
-      return (
-        <StatusLine
-          testID="subagent-row"
-          icon={icons.subagent}
-          label={item.subagent.label}
-          state={CHILD_STATES[item.subagent.state]}
-          doing={item.subagent.state === "working" ? item.subagent.activity : item.subagent.error}
-          onPress={() => open({ kind: "child", subagentId: item.subagent.id })}
-        />
-      )
     case "deferred-event":
       return <DeferredEventRow item={item} />
     case "task":

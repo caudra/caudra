@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { BTW_TASKS_FEATURE, TASK_QUEUE_FEATURE } from "@/acp/controls"
 import { applyEnd, applyLive, applyPage, applyReadFailed, newConversation, startRead, type ChildConversation, type PageRead } from "@/chat/children/reconcile"
 import { formatElapsed } from "@/chat/clock"
-import { emptySession, reduce } from "@/chat/reducer"
+import { emptySession } from "@/chat/reducer"
 import type { ChatSession, Subagent } from "@/chat/types"
 import { joinedDrafts } from "@/composer/draft"
 import { GUIDE_FEATURE, LIST_FEATURE, REPLACE, REPLACE_CURRENT, SEND_GUIDANCE, TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task, type TranscriptPage } from "@/orchestration/model"
@@ -421,16 +421,6 @@ describe("a conversation read from saved pages", () => {
     expect(reads).toEqual([[PARENT, TASK.task_id]])
   })
 
-  test("a child whose conversation this page cannot read shows the calls its parent was told of", async () => {
-    const parent = reduce({ ...emptySession(PARENT, null), readiness: "ready" }, [
-      { type: "update", update: { sessionUpdate: "tool_call", toolCallId: "read-callers", title: "Read callers", status: "completed", _meta: { caudra: { toolName: "file_read" } } } },
-    ])
-    const { container, shown } = view(undefined, { entities: parent.entities, children: { [TASK.task_id]: ["tool:read-callers"] }, childTier: "vendor" })
-    await act(async () => undefined)
-
-    expect(shown()).toBeNull()
-    expect(container.querySelector('[data-testid="message-list"] [data-row-key]')).not.toBeNull()
-  })
 })
 
 describe("a child's turn footer", () => {

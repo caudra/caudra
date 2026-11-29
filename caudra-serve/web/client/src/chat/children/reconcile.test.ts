@@ -39,6 +39,14 @@ const USAGE = { input_tokens: 120, output_tokens: 40, cache_creation_input_token
 const SAVED_TURN_MS = 7_300
 const MODEL = "model"
 const PROVIDER = "provider"
+const CALL_ID = "call-read"
+const NESTED_ID = `${CALL_ID}:0`
+const BATCH_TOOL = "batch"
+const PRINTED = "compiling caudra\n"
+const BATCH_OUTPUT = { Batch: { entries: [{ tool: "shell", effect: "mutating", summary: "cargo build", status: "Success" }], text: "" } }
+const LIVE_OUTPUT = { Plain: { text: "live" } }
+const SAVED_OUTPUT = { Plain: { text: "saved" } }
+const CHECKED = { type: "decision", feature: "shell_effect", anchor: { tool: CALL_ID }, mode: "enforce", outcome: "acted", summary: "Read only", details: [] } as const satisfies StructuredEvent
 
 type Part = { kind: "user" | "agent" | "thought"; id: string; chunks: string[] } | { kind: "call"; id: string; owner: string } | { kind: "result"; id: string }
 
@@ -61,6 +69,12 @@ function call(id: string, owner: string, index?: number): SessionUpdate {
 
 function result(id: string, index?: number): SessionUpdate {
   return { sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", _meta: { caudra: { toolName: "shell", ...(index === undefined ? {} : { messageIndex: index }) } } }
+}
+
+/** `value` with the structured output `output`, as a call's end carries it. */
+function withOutput(value: SessionUpdate, output: object): SessionUpdate {
+  const meta = (value._meta ?? {}) as { caudra?: object }
+  return { ...value, _meta: { ...meta, caudra: { ...meta.caudra, output } } } as SessionUpdate
 }
 
 function liveFrames(message: Message): SessionUpdate[] {
@@ -377,6 +391,54 @@ describe("a child's conversation from live frames and saved pages", () => {
     conversation = applyPage(startRead(conversation, read), read, { ...answer([PROMPT, FIRST, CALL, RESULT], 4, false, read), settled: ["call-read"] })
     const shown = conversation.shown.entities["tool:call-read"]
     expect(shown?.type === "tool" && shown.call.execution).toBe("succeeded")
+  })
+
+  /** The batch `CALL_ID` after `frames` streamed live and a page saved its end, and the conversation that shows it. */
+  function savedBatch(frames: readonly ChatEvent[]) {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    for (const frame of [update({ ...call(CALL_ID, "asking"), _meta: { caudra: { toolName: BATCH_TOOL, messageId: "asking" } } }), ...frames]) conversation = applyLive(conversation, frame, null)
+    const read = nextRead(conversation)!
+    conversation = applyPage(startRead(conversation, read), read, { ...answer([PROMPT, FIRST, CALL, RESULT], 4, false, read), settled: [CALL_ID] })
+    const shown = conversation.shown.entities[`tool:${CALL_ID}`]
+    if (shown?.type !== "tool") throw new Error(`no row for ${CALL_ID}`)
+    return { conversation, shown }
+  }
+  const printed = (toolCallId: string) => structured({ type: "shellOutput", toolCallId, tail: PRINTED, bytes: PRINTED.length })
+
+  test("a finished saved call keeps the output its live copy ended with and the decisions made on it, never what it printed", () => {
+    const { conversation, shown } = savedBatch([printed(CALL_ID), printed(NESTED_ID), structured(CHECKED), update(withOutput({ ...result(CALL_ID), _meta: { caudra: { toolName: BATCH_TOOL } } }, BATCH_OUTPUT))])
+
+    expect(shown.call.execution).toBe("succeeded")
+    expect(shown.call.structured?.output).toMatchObject(BATCH_OUTPUT)
+    expect(shown.decisions).toMatchObject([{ subject: CALL_ID, summary: CHECKED.summary }])
+    expect([shown.call.tail, shown.call.childTails]).toEqual([undefined, undefined])
+    expect(applyLive(conversation, update(chunk("agent", "later", "Later.")), null).shown.entities[shown.key]).toBe(shown)
+  })
+
+  test("a finished saved call shows none of the progress of a live copy that still runs", () => {
+    const running = structured({ type: "batch_progress", id: CALL_ID, index: 0, entry: { tool: "shell", effect: "mutating", summary: "cargo build", status: "Running" } })
+    const { shown } = savedBatch([running, printed(CALL_ID), printed(NESTED_ID)])
+
+    expect(shown.call.execution).toBe("succeeded")
+    expect([shown.call.structured?.output, shown.call.tail, shown.call.childTails]).toEqual([undefined, undefined, undefined])
+  })
+
+  test("a finished saved call settles the decisions its live copy still waited on", () => {
+    const { shown } = savedBatch([structured(CHECKED), structured({ type: "decision_pending", feature: "recall", anchor: { tool: CALL_ID } })])
+
+    expect(shown.decisions?.map(({ state }) => state)).toEqual(["settled"])
+  })
+
+  test("a finished saved call that holds its own output keeps it over its live copy's", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    for (const frame of [call(CALL_ID, "asking"), withOutput(result(CALL_ID), LIVE_OUTPUT)]) conversation = applyLive(conversation, update(frame), null)
+    const read = nextRead(conversation)!
+    const page = answer([PROMPT, FIRST, CALL, RESULT], 4, false, read)
+    const updates = page.updates.map((saved) => (saved.sessionUpdate === "tool_call_update" ? withOutput(saved as SessionUpdate, SAVED_OUTPUT) : saved))
+    conversation = applyPage(startRead(conversation, read), read, { ...page, updates, settled: [CALL_ID] })
+    const shown = conversation.shown.entities[`tool:${CALL_ID}`]
+
+    expect(shown?.type === "tool" && shown.call.structured?.output).toMatchObject(SAVED_OUTPUT)
   })
 
   test("a live item that arrives while a read is out waits for a page to place it", () => {

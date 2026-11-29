@@ -55,7 +55,7 @@ import { useTaskList } from "@/orchestration/use-task-list"
 import { chatOpenFor, controlsOf, returnedOf, sessionFeatures, shownTaskQueue, StoreContext, taskWaiting, useApp, type AppState } from "@/store"
 import { Buttons, ErrorText, OptionRow, SaidLine, SheetButton, SheetContent, SheetFrame, SheetTitle } from "~/asks/controls"
 import { ChildFacts, ChildStrip, StandingPill } from "~/chat/child-details"
-import { CallList, MessageList } from "~/chat/message-list"
+import { MessageList } from "~/chat/message-list"
 import { RowServices } from "~/chat/services"
 import { OpenSheet, RowScopeContext, type RowScope } from "~/chat/sheets"
 import { ShowInChatButton, useChatReveal } from "~/chat/show-in-chat"
@@ -72,7 +72,6 @@ export const CHILD_MODEL = "Model"
 const CHILD_MODEL_DETAIL = "For this subagent's next request."
 const FILL = { flex: 1 }
 const NO_WAITING: readonly string[] = []
-const NO_CALLS: readonly string[] = []
 const NO_STEPS: readonly Subagent[] = []
 
 /** The guidance `subagentId` has waiting: its task's list where the session keeps one, else what the session said it queued. */
@@ -348,12 +347,9 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
     if (!loadingEarlier) store.getState().readEarlier(sessionId, subagentId)
   }, [store, sessionId, subagentId, loadingEarlier])
   const source = useChildTranscript(sessionId, subagentId)
-  const projected = useApp((state) => state.sessions[sessionId]?.children[subagentId] ?? NO_CALLS)
   const conversationEmpty = useApp((state) => !state.sessions[sessionId]?.childConversations[subagentId]?.shown.turns.order.length)
-  const projectedOnly = conversationEmpty && projected.length > 0
   const childSessionId = subagent?.childSessionId ?? `${sessionId}/${subagentId}`
-  const callSessionId = projectedOnly ? sessionId : childSessionId
-  const scope = useMemo<RowScope>(() => ({ sessionId, callSessionId, nested: true, lane: subagentId }), [sessionId, callSessionId, subagentId])
+  const scope = useMemo<RowScope>(() => ({ sessionId, callSessionId: childSessionId, nested: true, lane: subagentId }), [sessionId, childSessionId, subagentId])
   const reveal = useChatReveal(sessionId, subagentId)
   const { actions, said, switching, endSwitch } = useChildActions(sessionId, run === undefined ? subagent : undefined, childSessionId, ready)
   const [menu, setMenu] = useState(false)
@@ -395,11 +391,9 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
               <SaidLine said={said} />
             </View>
             <RowScopeContext value={scope}>
-              <RowServices rootSessionId={sessionId} sessionId={callSessionId}>
-                {projectedOnly ? <CallList sessionId={sessionId} keys={projected} reveal={reveal.site} onRevealed={reveal.revealed} /> : (
-                  <MessageList sessionId={sessionId} running={working} source={source} footers onStartReached={earlier === null ? undefined : readEarlier} loadingEarlier={loadingEarlier}
-                    reveal={conversationEmpty ? undefined : reveal.site} onRevealed={reveal.revealed} />
-                )}
+              <RowServices rootSessionId={sessionId} sessionId={childSessionId}>
+                <MessageList sessionId={sessionId} running={working} source={source} footers onStartReached={earlier === null ? undefined : readEarlier} loadingEarlier={loadingEarlier}
+                  reveal={conversationEmpty ? undefined : reveal.site} onRevealed={reveal.revealed} />
               </RowServices>
             </RowScopeContext>
             {ending && !working && (

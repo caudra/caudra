@@ -1,9 +1,7 @@
 import { expect, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
-import { vendorCardKey } from "@/chat/children/vendor/ids"
-import { placeVendorCards } from "@/chat/children/vendor/links"
-import { emptySession, reduce, sessionBefore } from "@/chat/reducer"
+import { emptySession, reduce } from "@/chat/reducer"
 import { matchingRows, turnStops } from "@/chat/navigation"
 import { deriveRows, promptMessageId, rowDeriver, rowIds, rowText, type DerivedRows } from "@/chat/timeline"
 import type { ChatEvent, ChatSession, NoticeItem } from "@/chat/types"
@@ -75,13 +73,12 @@ test("every kind of item gets a row of its kind, sized by kind", () => {
   const derived = deriveRows(null, session(
     prompt("u1"), thought("a1", "Hmm."), reply("a1", "Yes."), call("w1", { ...GROUPED, write: true }), call("s1", { ...GROUPED, collapsed: false, window: true }, "python_execution"), call("m1", null, "mcp"),
     { type: "notice", text: "Noted." },
-    { type: "subagent", report: { sessionId: "s", subagentId: "child", state: "working" } },
     { type: "background-task", report: { sessionId: "s", taskId: "job", command: "build" } }
   ))
 
   expect(derived.rows.map((row) => [row.kind, row.size])).toEqual([
     ["prompt", "prompt:0"], ["thinking", "thinking"], ["reply", "reply:0"], ["tool", "tool:open"], ["tool", "tool:open"], ["tool", "tool"],
-    ["notice", "notice"], ["subagent", "subagent"], ["task", "task"],
+    ["notice", "notice"], ["task", "task"],
   ])
 })
 
@@ -203,29 +200,8 @@ test("a stack keeps its key while a second observation joins it, and a search re
   expect(rowText(second.rows[1], after.entities)).toBe("Environment\nBody Mode\nBody")
 })
 
-/** A child's call as each tier names it: a Vendor child's is projected on its
- * parent as `<subagentId>:<callId>`, a child with a session of its own names
- * itself on calls under their own ids. */
-function childCall(id: string, subagentId: string): ChatEvent {
-  return says({ sessionUpdate: "tool_call", toolCallId: id, title: `Child: ${id}`, status: "completed", _meta: { caudra: { toolName: "file_read", subagentId, card: GROUPED } } })
-}
+test("a child's own call takes a row of its own conversation", () => {
+  const own = session(prompt("u1"), says({ sessionUpdate: "tool_call", toolCallId: "r1", title: "Child: r1", status: "completed", _meta: { caudra: { toolName: "file_read", subagentId: "child", card: GROUPED } } }))
 
-test("a Vendor child's call takes no row of the turn it arrived in, and a child's own call in its own conversation does", () => {
-  const parent = session(prompt("u1"), call("delegate", null, "task"), prompt("u2"), childCall("child:r1", "child"), reply("a2", "Done."))
-  const own = session(prompt("u1"), childCall("r1", "child"))
-
-  expect(shape(deriveRows(null, parent))).toEqual([["prompt", "user:u1"], ["tool", "tool:delegate"], ["prompt", "user:u2"], ["reply", "agent:a2"]])
-  expect(parent.children.child).toEqual(["tool:child:r1"])
   expect(shape(deriveRows(null, own))).toEqual([["prompt", "user:u1"], ["work-group", ["tool:r1"]]])
-})
-
-test("a deriver kept across steps shows a Vendor child's card as a row, then under the call that started it, then as a row again once that call is rewound", () => {
-  const rows = rowDeriver()
-  const keys = (shown: ChatSession) => rows(placeVendorCards(shown)).flatMap(rowIds)
-  const spawned = session(prompt("u1"), { type: "subagent", report: { sessionId: "s", subagentId: "child", label: "Child", state: "working" } })
-  const linked = { ...reduce(spawned, [prompt("u2"), call("delegate", null, "task")]), delegations: { delegate: "child" } }
-
-  expect(keys(spawned)).toEqual(["user:u1", vendorCardKey("child")])
-  expect(keys(linked)).toEqual(["user:u1", "user:u2", "tool:delegate"])
-  expect(keys(sessionBefore(placeVendorCards(linked), "user:u2")!)).toEqual(["user:u1", vendorCardKey("child")])
 })

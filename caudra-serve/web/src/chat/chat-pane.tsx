@@ -55,7 +55,7 @@ const CONNECT_AGAIN = "Connect again"
 const RECONNECTING_CHAT = "Reconnecting to the chat…"
 /** What progress frames change, which the meters read on their own. */
 const PREFILL_KEYS: ReadonlySet<keyof ChatSession> = new Set(["prefill", "childPrefill"])
-const TRANSCRIPT_KEYS: Record<keyof Transcript, true> = { entities: true, turns: true, children: true, openCalls: true, revision: true }
+const TRANSCRIPT_KEYS: Record<keyof Transcript, true> = { entities: true, turns: true, openCalls: true, revision: true }
 const STREAMED_KEYS: ReadonlySet<keyof ChatSession> = new Set([...PREFILL_KEYS, ...Object.keys(TRANSCRIPT_KEYS) as (keyof Transcript)[]])
 
 interface DirectoryFormProps {

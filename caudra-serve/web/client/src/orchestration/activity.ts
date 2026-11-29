@@ -123,13 +123,11 @@ function runningAgents(session: ChatSession | undefined, listed: TaskList | null
   return running.sort((a, b) => (a.startedAt ?? Infinity) - (b.startedAt ?? Infinity))
 }
 
-/** The call `callId` in the conversation that ran it: the session's own, else
- * the child `subagentId`'s, or the calls its parent was told it made. */
+/** The call `callId` in the conversation that ran it: the session's own, else the child `subagentId`'s. */
 export function shellCall(session: ChatSession | undefined, callId: string, subagentId: string | null): ToolCallState | null {
   if (session === undefined) return null
   const key = toolKey(callId)
-  const projected = subagentId !== null && session.children[subagentId]?.includes(key)
-  const item = subagentId === null || projected ? session.entities[key] : session.childConversations[subagentId]?.shown.entities[key]
+  const item = subagentId === null ? session.entities[key] : session.childConversations[subagentId]?.shown.entities[key]
   return item?.type === "tool" ? item.call : null
 }
 

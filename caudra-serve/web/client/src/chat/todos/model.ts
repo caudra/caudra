@@ -94,12 +94,8 @@ export function currentTodos(transcript: Pick<Transcript, "entities" | "turns">)
   return null
 }
 
-/** The list of the child `subagentId`: from the calls the server projects on
- * the parent for a Vendor child, else from its own conversation. */
+/** The list of the child `subagentId`, from its own conversation. */
 function childTodos(session: ChatSession, subagentId: string): readonly Todo[] | null {
-  const projected = session.children[subagentId]
-  const live = projected === undefined ? null : latestOf(projected, session.entities)
-  if (live !== null) return live
   const conversation = session.childConversations[subagentId]
   return conversation === undefined ? null : currentTodos(conversation.shown)
 }

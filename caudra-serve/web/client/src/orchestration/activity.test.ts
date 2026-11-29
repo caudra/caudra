@@ -139,13 +139,10 @@ describe("the shells a session runs", () => {
     ])
   })
 
-  const inChild = [
-    { name: "the child's own conversation", session: { childConversations: { [CHILD]: { ...newConversation(CHILD, null, null, false), shown: { ...emptySession(CHILD, null), entities: { [toolKey("call-x")]: shellCall("call-x") } } } } } },
-    { name: "the calls its parent was told it made", session: { entities: { [toolKey("call-x")]: shellCall("call-x") }, children: { [CHILD]: [toolKey("call-x")] } } },
-  ]
-  test.each(inChild)("a shell a subagent runs names the subagent and is read from $name", ({ session }) => {
+  test("a shell a subagent runs names the subagent and is read from the child's own conversation", () => {
+    const conversation = { ...newConversation(CHILD, null, null, false), shown: { ...emptySession(CHILD, null), entities: { [toolKey("call-x")]: shellCall("call-x") } } }
     const said = status({ shells: 1, running_shells: [{ call_id: "call-x", subagent: CHILD }] })
-    const { shells } = activityOf(state({ ...session, subagents: [row(CHILD, CHAT_LABEL)] }, said), SESSION)
+    const { shells } = activityOf(state({ childConversations: { [CHILD]: conversation }, subagents: [row(CHILD, CHAT_LABEL)] }, said), SESSION)
     expect(shells.rows.map(({ owner, command, startedAt }) => ({ owner, command, startedAt }))).toEqual([{ owner: CHAT_LABEL, command: FOREGROUND_COMMAND, startedAt: CALL_STARTED }])
   })
 

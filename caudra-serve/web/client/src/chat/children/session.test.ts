@@ -5,11 +5,10 @@ import type { SubagentReport } from "@/acp/meta"
 import { emptySession, guidanceQueuedText, itemsOf, reduce } from "@/chat/reducer"
 import { turnFacts } from "@/chat/turn/facts"
 import type { ChatEvent, ChatSession, Subagent } from "@/chat/types"
-import type { TranscriptPage } from "@/orchestration/model"
+import type { Task, TranscriptPage } from "@/orchestration/model"
 import { taskListResultSchema } from "@/sessions/meta"
 
 import { childPath, childReads, childShown, delegatedAt, reduceChildren } from "./session"
-import { cardKind } from "./vendor/links"
 
 const PARENT = "parent"
 const CHILD = "tsk_find-the-callers"
@@ -24,7 +23,9 @@ const NOW = 1_000
 const ENDED_AT = 4_500
 const PROMPT_KEY = "user:prompt"
 
-const fixtureTask = taskListResultSchema.parse(JSON.parse(readFileSync(new URL("../../../../src/sessions/fixtures/acp/task-list-result.json", import.meta.url), "utf8"))).tasks[0]
+const listedTask = taskListResultSchema.parse(JSON.parse(readFileSync(new URL("../../../../src/sessions/fixtures/acp/task-list-result.json", import.meta.url), "utf8"))).tasks[0]
+/** A task the root started. */
+const fixtureTask: Task = { ...listedTask, owner: { kind: "main" } }
 
 function spawned(more: Partial<SubagentReport> = {}): ChatEvent {
   return { type: "subagent", report: { sessionId: PARENT, subagentId: CHILD, label: LABEL, state: "working", ...more } }
@@ -58,13 +59,11 @@ function wholePage(read: ChatSession["childConversations"][string]["history"]["r
 }
 
 describe("a parent's children", () => {
-  test("a child with a session of its own draws on the call that started it, and a child without one keeps its row", () => {
+  test("a child draws on the call that started it, with no row of its own", () => {
     const streaming = after([spawned({ childSessionId: `${PARENT}/${CHILD}`, parentToolCallId: DELEGATING_CALL })])
-    const vendor = after([spawned()])
 
-    expect(streaming.entities[`subagent:${CHILD}`]).toBeUndefined()
+    expect(itemsOf(streaming)).toEqual([])
     expect(streaming.delegations[DELEGATING_CALL]).toBe(CHILD)
-    expect(vendor.entities[`subagent:${CHILD}`]?.type).toBe("subagent")
   })
 
   test("a child that ends reads its saved tail again, to learn whether the transcript is whole", () => {
@@ -152,23 +151,46 @@ describe("a parent's children", () => {
     const background = { ...fixtureTask, task_id: "background", call_id: "background-call", background: true }
     const foreground = { ...fixtureTask, task_id: "foreground", call_id: "foreground-call", background: false }
 
-    const session = after([{ type: "tasks", tasks: [background, foreground] }], { ...emptySession(PARENT, null), childTier: "sessions" })
+    const session = after([{ type: "tasks", tasks: [background, foreground] }])
 
     expect(session.delegations).toEqual({ "foreground-call": "foreground" })
     expect(Object.keys(session.childConversations)).toEqual(["foreground"])
   })
 
-  test("a listed child no spawned told of waits for its page, and one whose page cannot be read draws as a Vendor child", () => {
+  test("a listed grandchild is linked to the call of the child that started it, apart from another child's call of the same id", () => {
+    const reused = "call-1"
+    const child = (id: string): Task => ({ ...fixtureTask, task_id: id, call_id: `delegate-${id}`, invocation_id: `invocation-${id}`, background: false })
+    const grandchild = (id: string, owner: string): Task => ({ ...fixtureTask, task_id: id, call_id: reused, invocation_id: `invocation-${id}`, background: false, owner: { kind: "child", invocation_id: `invocation-${owner}` } })
+    const orphan: Task = { ...grandchild("orphan", "unlisted"), call_id: "call-2" }
+    const session = after([{ type: "tasks", tasks: [child(CHILD), child(OTHER), grandchild("first", CHILD), grandchild("second", OTHER), orphan] }])
+    const row = (id: string) => session.subagents.find((candidate) => candidate.id === id)
+
+    expect([delegatedAt(session, `${PARENT}/${CHILD}`, reused), delegatedAt(session, `${PARENT}/${OTHER}`, reused), delegatedAt(session, PARENT, reused)]).toEqual(["first", "second", undefined])
+    expect(row("second")).toMatchObject({ parentSessionId: `${PARENT}/${OTHER}`, parentToolCallId: reused })
+    expect(Object.values(session.delegations)).not.toContain("orphan")
+    expect(row("orphan")?.parentSessionId).toBeUndefined()
+  })
+
+  test("a child only an end report named reads its saved pages once the task list names it", () => {
+    const ready: ChatSession = { ...emptySession(PARENT, null), readiness: "ready" }
+    const ended = after([{ type: "subagent", report: { sessionId: PARENT, subagentId: CHILD, state: "completed" } }], ready)
+    const listed = after([{ type: "tasks", tasks: [{ ...fixtureTask, task_id: CHILD, call_id: DELEGATING_CALL, background: false, state: "succeeded" }] }], ended)
+
+    expect(childReads(ended).reads).toEqual([])
+    expect(childReads(listed).reads.map(({ subagentId }) => subagentId)).toEqual([CHILD])
+    expect(listed.delegations).toEqual({ [DELEGATING_CALL]: CHILD })
+  })
+
+  test("a listed child no spawned told of draws at its call on its own session's pages, and keeps them when a read fails", () => {
     const listed = { ...fixtureTask, task_id: CHILD, call_id: DELEGATING_CALL, background: false, state: "succeeded" }
     const waiting = after([{ type: "tasks", tasks: [listed] }], { ...emptySession(PARENT, null), readiness: "ready" })
     const { session: reading } = childReads(waiting)
 
     const failed = after([{ type: "child-page-failed", subagentId: CHILD }], reading)
 
-    expect(waiting.delegations).toEqual({})
-    expect(failed.delegations).toEqual({ [DELEGATING_CALL]: CHILD })
-    expect(cardKind(failed.subagents[0])).toBe("vendor")
-    expect(failed.childConversations).toEqual({})
+    expect(waiting.delegations).toEqual({ [DELEGATING_CALL]: CHILD })
+    expect(waiting.childConversations[CHILD].sessionId).toBe(`${PARENT}/${CHILD}`)
+    expect(failed.childConversations[CHILD].history.failed).toBe(true)
   })
 })
 
@@ -238,8 +260,7 @@ describe("the path to a child", () => {
 })
 
 describe("what a child's view shows", () => {
-  const opened = (tier: ChatSession["childTier"]) =>
-    childReads(after([{ type: "child-opened", subagentId: CHILD }], { ...emptySession(PARENT, null), readiness: "ready", childTier: tier })).session
+  const opened = () => childReads(after([{ type: "child-opened", subagentId: CHILD }], { ...emptySession(PARENT, null), readiness: "ready" })).session
   const answered = (session: ChatSession, page: Partial<TranscriptPage> = {}) => {
     const event = wholePage(session.childConversations[CHILD].history.reading)
     return after([event.type === "child-page" ? { ...event, page: { ...event.page, ...page } } : event], session)
@@ -247,7 +268,7 @@ describe("what a child's view shows", () => {
   const failed = (session: ChatSession) => after([{ type: "child-page-failed", subagentId: CHILD }], session)
 
   test("a saved conversation loads, then shows its rows, or why it shows none", () => {
-    const loading = opened("sessions")
+    const loading = opened()
 
     expect(childShown(loading, CHILD, true)).toBe("loading")
     expect(childShown(answered(loading), CHILD, true)).toBe("rows")
@@ -255,12 +276,5 @@ describe("what a child's view shows", () => {
     expect(childShown(failed(loading), CHILD, true)).toBe("failed")
     expect(childShown(loading, CHILD, false)).toBe("needs-update")
     expect(childShown(loading, OTHER, true)).toBe("unavailable")
-  })
-
-  test("a Vendor child shows the calls its parent was told of, and is unavailable without them", () => {
-    const unread = failed(opened("vendor"))
-
-    expect(childShown(unread, CHILD, true)).toBe("unavailable")
-    expect(childShown({ ...unread, children: { [CHILD]: ["tool:read"] } }, CHILD, true)).toBe("calls")
   })
 })

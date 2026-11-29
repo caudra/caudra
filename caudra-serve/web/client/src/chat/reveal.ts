@@ -1,6 +1,5 @@
 import { ACTIVE_TASKS } from "@/acp/tasks"
 import { childSessionOf } from "@/chat/children/session"
-import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { nestedChild, toolKey } from "@/chat/draft"
 import type { ShellTarget } from "@/chat/side-view"
 import { rowIds, type TimelineRow } from "@/chat/timeline"
@@ -37,10 +36,6 @@ export type ChatReveal = CallSite | { reopen: ChatTarget }
 
 type Revealed = Pick<ChatSession, "entities" | "openCalls" | "delegations">
 
-function takesRow(item: ChatItem | undefined): boolean {
-  return item !== undefined && !(item.type === "subagent" && item.anchored)
-}
-
 function runsShell(item: ChatItem | undefined): boolean {
   if (item?.type === "tool") return item.call.kind === "execute"
   return item?.type === "task" && ACTIVE_TASKS.has(item.task.state ?? "running")
@@ -63,8 +58,7 @@ function callKey(entities: Revealed["entities"], id: string): string {
 }
 
 function subagentKeys({ entities, delegations }: Revealed, id: string): string[] {
-  const calls = Object.keys(delegations).filter((call) => delegations[call] === id).map((call) => callKey(entities, call))
-  return [...calls, vendorCardKey(id)].filter((key) => takesRow(entities[key]))
+  return Object.keys(delegations).filter((call) => delegations[call] === id).map((call) => callKey(entities, call)).filter((key) => entities[key] !== undefined)
 }
 
 function anyShellKeys({ entities, openCalls }: Revealed): string[] {
@@ -89,9 +83,9 @@ function laneOf(session: ChatSession, sessionId: string | undefined): string | n
   return session.subagents.find((row) => childSessionOf(session, row.id) === sessionId)?.id
 }
 
-/** The items of the conversation `lane` that hold the call `callId`: the session's own where it shows that child's calls itself. */
-function laneEntities(session: ChatSession, lane: string | null, callId: string): ChatSession["entities"] {
-  if (lane === null || session.children[lane]?.includes(toolKey(callId))) return session.entities
+/** The items of the conversation `lane`: the session's own for null. */
+function laneEntities(session: ChatSession, lane: string | null): ChatSession["entities"] {
+  if (lane === null) return session.entities
   return session.childConversations[lane]?.shown.entities ?? {}
 }
 
@@ -101,7 +95,7 @@ function delegationSite(session: ChatSession, id: string): CallSite | null {
   const callId = row?.parentToolCallId
   if (lane === undefined || (lane !== null && callId === undefined)) return null
   if (callId !== undefined) {
-    const key = callKey(laneEntities(session, lane, callId), callId)
+    const key = callKey(laneEntities(session, lane), callId)
     if (lane !== null || session.entities[key] !== undefined) return { lane, keys: [key], expand: key !== toolKey(callId) }
   }
   const keys = subagentKeys(session, id)
@@ -109,7 +103,7 @@ function delegationSite(session: ChatSession, id: string): CallSite | null {
 }
 
 function shellSite(session: ChatSession, { callId, lane, taskId }: ShellTarget): CallSite | null {
-  const entities = laneEntities(session, lane, callId)
+  const entities = laneEntities(session, lane)
   const keys = [callKey(entities, callId), ...(taskId === undefined ? [] : [`task:${taskId}`])]
   const shown = lane === null ? keys.filter((key) => entities[key] !== undefined) : keys
   return shown.length === 0 ? null : { lane, keys: shown, expand: true }

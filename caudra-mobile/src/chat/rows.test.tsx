@@ -31,7 +31,6 @@ const DELEGATION: ToolItem = {
   type: "tool", key: `tool:${CALL}`, id: CALL, early: null,
   call: { title: DELEGATING_TOOL, toolName: DELEGATING_TOOL, kind: "other", wire: { status: "in_progress", stage: null }, execution: "running", provenance: "ordinary", content: [], rawInput: {}, rawOutput: undefined, subagentId: null },
 }
-const SPAWNED: ChatItem = { type: "subagent", key: "subagent:child-1", subagent: CHILD }
 const GRANDCHILD: Subagent = { ...CHILD, id: "grandchild-1", label: "Read the lexer" }
 const CHILD_SESSION = `${SESSION}/${CHILD.id}`
 const ROOT: RowScope = { sessionId: SESSION, callSessionId: SESSION, nested: false }
@@ -69,7 +68,7 @@ function row(kind: TimelineRow["kind"], id: string): TimelineRow {
 async function renderRow(shown: TimelineRow, scope: RowScope = ROOT, item?: ChatItem, child: Subagent = CHILD) {
   const delegations = { [CALL]: CHILD.id, [delegationKey(SESSION, CHILD_SESSION, CALL)]: GRANDCHILD.id }
   const store = openStore(sessionWith([PROMPT], { subagents: [child, GRANDCHILD], delegations }), [])
-  const entities = { [PROMPT.key]: PROMPT, [REPLY.key]: REPLY, [DELEGATION.key]: DELEGATION, [SPAWNED.key]: SPAWNED, ...(item && { [item.key]: item }) }
+  const entities = { [PROMPT.key]: PROMPT, [REPLY.key]: REPLY, [DELEGATION.key]: DELEGATION, ...(item && { [item.key]: item }) }
   const open = jest.fn()
   await render(
     <StoreContext value={store}>
@@ -204,12 +203,6 @@ test("a session a client without child work opened announces no child, so its de
   await renderLive(liveSession([LIVE_DELEGATION]))
   expect(screen.getByTestId("tool-row")).toBeOnTheScreen()
   expect(screen.queryByTestId("open-child")).toBeNull()
-})
-
-test("a child's status line opens its conversation", async () => {
-  const open = await renderRow(row("subagent", SPAWNED.key))
-  await fireEvent.press(screen.getByTestId("subagent-row"))
-  expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
 })
 
 test.each<[string, RowScope, string | null]>([

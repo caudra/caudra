@@ -2,7 +2,6 @@ import { expect, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import { newConversation } from "@/chat/children/reconcile"
-import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { emptySession, reduce } from "@/chat/reducer"
 import { callSite, childOf, lastRowOf, newestShell, revealKeys, type CallSite, type CallTarget, type ChatTarget } from "@/chat/reveal"
 import { deriveRows } from "@/chat/timeline"
@@ -40,11 +39,10 @@ test("a subagent a batch started is found at the batch", () => {
   expect(revealKeys(started, { kind: "shell", shell: { call_id: "batch:0" } })).toEqual(["tool:batch"])
 })
 
-test("a subagent no call started is found at its own card", () => {
+test("a subagent no call started is found nowhere", () => {
   const spawned = session(prompt("u1"), { type: "subagent", report: { sessionId: "s", subagentId: CHILD, state: "working" } })
 
-  expect(revealKeys(spawned, { kind: "subagent", id: CHILD })).toEqual([vendorCardKey(CHILD)])
-  expect(revealKeys(spawned, { kind: "subagent", id: "tsk_other" })).toEqual([])
+  expect(revealKeys(spawned, { kind: "subagent", id: CHILD })).toEqual([])
 })
 
 test("shells are the running shell calls and the background commands that have not ended", () => {

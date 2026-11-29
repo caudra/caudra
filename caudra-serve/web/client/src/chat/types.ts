@@ -154,8 +154,6 @@ export type TimelineEventItem = DecisionHost & (
   | { type: "compaction"; key: string; complete: boolean }
   /** `answer` says what this page answered, where it answered. */
   | { type: "ask"; key: string; ask: Ask; settled: boolean; answer?: string }
-  /** A Vendor child's card, `anchored` while the call that started it shows and draws it, so it takes no row. */
-  | { type: "subagent"; key: string; subagent: Subagent; anchored?: true }
   | { type: "task"; key: string; task: TaskReport }
   | { type: "deferred-event"; key: string; notification: StructuredNotification }
 )
@@ -259,8 +257,6 @@ export interface RunningTurn {
 export interface Transcript {
   entities: Readonly<Record<string, ChatItem>>
   turns: Turns
-  /** The calls each subagent made, as item keys in the order they arrived. */
-  children: Readonly<Record<string, readonly string[]>>
   /** The calls no word of their end has come for, as item keys. */
   openCalls: readonly string[]
   /** Counts every change to an item, so a reader away from the end knows it grew. */
@@ -329,10 +325,6 @@ export interface ChatSession extends Transcript {
   childConversations: Readonly<Record<string, ChildConversation>>
   /** The child each delegating call started, by call id. */
   delegations: Readonly<Record<string, string>>
-  /** Whether the session's children have sessions of their own, which the
-   * connection that opened the session fixed for all of them: a `spawned`
-   * tells, or else the shape of a child's saved page. Null until one does. */
-  childTier: ChildTier | null
   prefill: Prefill
   /** Each working child's prefill, apart from its conversation so a progress frame changes nothing
    * else. A child's own `live.prefill` never takes progress. */
@@ -355,9 +347,6 @@ export interface LiveTaskOutput {
 /** A session apart from its transcript and prefills, which streaming changes
  * frame by frame, for views that never read them. */
 export type SessionFields = Omit<ChatSession, keyof Transcript | "prefill" | "childPrefill" | "taskOutputs">
-
-/** Children with sessions of their own, or Vendor children, whose calls the server projects on the parent. */
-export type ChildTier = "sessions" | "vendor"
 
 export type ChatEvent =
   | { type: "reset" }

@@ -136,8 +136,8 @@ function Steps({ subagentId, depth }: { subagentId: string; depth: number }) {
   return <StepList keys={keys} depth={depth} step={(key) => <Step key={key} subagentId={subagentId} id={key} depth={depth} />} />
 }
 
-/** The frame every card of work done apart shares, a delegation's, a Vendor
- * child's and a background task's: its `head` line, then what it holds one
+/** The frame every card of work done apart shares, a delegation's and a
+ * background task's: its `head` line, then what it holds one
  * level deeper. On the timeline it is a box; under another row, a row whose
  * body hangs on one rail. Its head pins while the frame is in sight. */
 export function ChildFrame({ head, tone, children, ...section }: { head: ReactNode; tone: Standing["tone"]; children: ReactNode } & Omit<ComponentProps<"section">, "className">) {

@@ -326,7 +326,6 @@ function rowParts(row: Element, kind: string, range: Range): Unit[] {
     }
     case "tool":
     case "task":
-    case "subagent":
       return callUnits(row, range)
     default:
       return []

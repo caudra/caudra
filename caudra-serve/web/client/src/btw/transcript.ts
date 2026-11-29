@@ -14,7 +14,6 @@ export interface BtwPart {
   entities: Readonly<Record<string, ChatItem>>
   turns: readonly Turn[]
   revs: Readonly<Record<string, number>>
-  children: Readonly<Record<string, readonly string[]>>
   openCalls: readonly string[]
 }
 
@@ -68,13 +67,11 @@ function partOf(exchange: BtwExchange, threadBreak: boolean, old: BtwPart | unde
     turns.unshift({ id, prompt: prompt.key, items: [], state: "finished", startedAt: null, endedAt: null, usage: NO_USAGE })
     revs[id] = 0
   }
-  const children = Object.fromEntries(Object.entries(answer.children).map(([id, keys]) => [id, keys.map(qualify)]))
-  return { exchange, threadBreak, prompt, entities, turns, revs, children, openCalls: answer.openCalls.map(qualify) }
+  return { exchange, threadBreak, prompt, entities, turns, revs, openCalls: answer.openCalls.map(qualify) }
 }
 
 function joined(parts: readonly BtwPart[], revision: number): BtwTranscript {
   const entities: Record<string, ChatItem> = {}
-  const children: Record<string, readonly string[]> = {}
   const openCalls: string[] = []
   const order: string[] = []
   const byId: Record<string, Turn> = {}
@@ -82,7 +79,6 @@ function joined(parts: readonly BtwPart[], revision: number): BtwTranscript {
   const revs: Record<string, number> = {}
   for (const part of parts) {
     Object.assign(entities, part.entities)
-    Object.assign(children, part.children)
     Object.assign(revs, part.revs)
     openCalls.push(...part.openCalls)
     for (const turn of part.turns) {
@@ -91,7 +87,7 @@ function joined(parts: readonly BtwPart[], revision: number): BtwTranscript {
       for (const key of turnKeys(turn)) owner[key] = turn.id
     }
   }
-  return { parts, entities, children, openCalls, turns: { order, byId, owner, revs, minted: 0 }, revision }
+  return { parts, entities, openCalls, turns: { order, byId, owner, revs, minted: 0 }, revision }
 }
 
 /**
