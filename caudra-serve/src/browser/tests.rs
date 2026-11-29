@@ -37,7 +37,7 @@ use caudra_browser::wire::{
     DomTarget, DomTouchPoint, DomainCookies, Download, DownloadState, FRAME_FORMAT_VERSION,
     FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton,
     MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader, STREAM_PROTOCOL_VERSION,
-    ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea, TabSummary, TouchEvent,
+    ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea, TabHold, TabSummary, TouchEvent,
     TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
 use caudra_browser::{BrowserError, NAVIGATED};
@@ -2387,6 +2387,24 @@ fn tab_summary() -> TabSummary {
         }),
         driving: None,
         blocked: 3,
+        hold: None,
+    }
+}
+
+/// A tab the user took from a session, which waits for them to hand it back.
+fn held_tab_summary() -> TabSummary {
+    TabSummary {
+        id: "8A21".to_owned(),
+        active: false,
+        dialog: None,
+        file_chooser: None,
+        hold: Some(TabHold {
+            session: "7f9c2ba4-e88f-4c3b-9d1e-2a6b0f0c3d55".to_owned(),
+            title: Some("Order the parts".to_owned()),
+            reason: Some("log in to the shop".to_owned()),
+            since: 1_764_400_000_000,
+        }),
+        ..tab_summary()
     }
 }
 
@@ -2418,7 +2436,7 @@ fn server_messages() -> Vec<ServerMessage> {
             devtools: true,
         },
         ServerMessage::Tabs {
-            tabs: vec![tab_summary(), driven_tab_summary()],
+            tabs: vec![tab_summary(), driven_tab_summary(), held_tab_summary()],
             active: Some(tab()),
         },
         ServerMessage::Viewport {
@@ -2747,7 +2765,11 @@ fn client_messages() -> Vec<ClientMessage> {
             }],
         },
         ClientMessage::TakeControl,
-        ClientMessage::Release,
+        ClientMessage::HandBack {
+            note: Some("logged in, the cart is ready".to_owned()),
+        },
+        ClientMessage::HandBack { note: None },
+        ClientMessage::StopWaiting,
         ClientMessage::Steer {
             text: "use the work address".to_owned(),
         },

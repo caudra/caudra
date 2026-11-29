@@ -1,8 +1,11 @@
 import { z } from "zod"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 6
+export const STREAM_PROTOCOL_VERSION = 7
 export const FRAME_FORMAT_VERSION = 1
+
+/** The longest note a hand-back carries: `MAX_NOTE_CHARS` in `caudra-browser/src/hold.rs`. */
+export const MAX_NOTE_CHARS = 500
 
 /** The canvas, video and frame nodes one DOM viewer paints from captures: `MAX_REGIONS` in `caudra-browser/src/dom/mod.rs`. */
 export const MAX_DOM_REGIONS = 16
@@ -33,6 +36,11 @@ export const tabSchema = z.strictObject({
   }).nullable(),
   /** Requests the profile's filter lists stopped since the tab's page loaded. */
   blocked: natural,
+  /** The user took the tab from a session that waits for the hand-back: `TabHold` in `caudra-browser/src/wire.rs`.
+   * `title` is the session's, when the server knows it, and `since` is in Unix epoch milliseconds. */
+  hold: z.strictObject({
+    session: z.string(), title: z.string().nullable(), reason: z.string().nullable(), since: natural,
+  }).nullable(),
 })
 
 export const runStepStatusSchema = z.enum(["acting", "waiting", "stopped", "done"])
@@ -168,7 +176,8 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("dialog"), accept: z.boolean(), text: z.string().optional() }),
   z.strictObject({ type: z.literal("files"), files: z.array(z.strictObject({ name: z.string(), data: z.string() })) }),
   z.strictObject({ type: z.literal("takeControl") }),
-  z.strictObject({ type: z.literal("release") }),
+  z.strictObject({ type: z.literal("handBack"), note: z.string().max(MAX_NOTE_CHARS).nullable().optional() }),
+  z.strictObject({ type: z.literal("stopWaiting") }),
   z.strictObject({ type: z.literal("steer"), text: z.string().refine((text) => text.trim().length > 0) }),
   z.strictObject({ type: z.literal("pause") }),
   z.strictObject({ type: z.literal("resume") }),
@@ -288,3 +297,4 @@ export type ShotArea = z.infer<typeof shotAreaSchema>
 export type ScreenshotMessage = Extract<ServerMessage, { type: "screenshot" }>
 export type RunStepMessage = Extract<ServerMessage, { type: "runStep" }>
 export type Driving = NonNullable<Tab["driving"]>
+export type TabHold = NonNullable<Tab["hold"]>

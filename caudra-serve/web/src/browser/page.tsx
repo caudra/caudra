@@ -45,6 +45,7 @@ import { groupPorts, PortSections, useBrowserProject } from "./ports"
 import { ProfilePicker } from "./profile-picker"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { BrowserStatus, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
+import { HoldBar } from "./hold"
 import { RunBar, RunStepOverlay } from "./run"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
 import { useSendTarget } from "./send-to"
@@ -88,7 +89,6 @@ const SHOTS: { label: string; icon: LucideIcon; area: ShotArea | null }[] = [
   { label: "Visible page", icon: CameraIcon, area: { kind: "visible" } },
   { label: "Full page", icon: FullscreenIcon, area: { kind: "full" } }
 ]
-const AGENT_PICKER = "The agent is using this tab. Take over to choose."
 export const NO_PAGE = "Open a page first."
 export const NEW_INCOGNITO_TAB = "New incognito tab"
 const INCOGNITO_TITLE = "This tab shares no cookies or storage with other tabs, and forgets them when it closes"
@@ -197,11 +197,10 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const away = !visible ? "paused" : connection === "live" ? null : connection
   const offline = away && OFFLINE[away]
   const tabBlocked = offline ?? (current ? null : OPENING)
-  const inputBlocked = tabBlocked ?? (controlled ? AGENT_TAB : null)
   const blank = current?.url === BLANK_URL && !current.loading
   const pageBlocked = blank ? NO_PAGE : null
   const grabBlocked = target
-    ? ((kind === "dom" ? tabBlocked : inputBlocked) ?? pageBlocked)
+    ? (tabBlocked ?? (kind === "screencast" && controlled ? AGENT_TAB : null) ?? pageBlocked)
     : NO_SESSION
   const shotBlocked = target
     ? (tabBlocked ?? pageBlocked ?? (shooting ? SHOOTING : null))
@@ -235,7 +234,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   useEffect(() => {
     setDevtools(null)
   }, [current?.id, visible])
-  const claim = (owner: "release" | "takeControl") => {
+  const claim = (owner: "handBack" | "takeControl") => {
     setError(null)
     send({ type: owner })
   }
@@ -276,17 +275,17 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   ))
   const menuActions: MenuAction[] = [
     { label: NEW_INCOGNITO_TAB, icon: VenetianMaskIcon, unavailable: null, run: () => openPage(true) },
-    ...(current && !controlled
+    ...(current && !controlled && !current.hold
       ? [
           current.owner === "user"
-            ? { label: "Hand back to agent", icon: Undo2Icon, unavailable: offline, run: () => claim("release") }
+            ? { label: "Hand back to agent", icon: Undo2Icon, unavailable: offline, run: () => claim("handBack") }
             : { label: "Take over", icon: HandIcon, unavailable: offline, run: () => claim("takeControl") }
         ]
       : []),
     {
       label: portsLoading ? "Finding ports…" : "Local ports…",
       icon: NetworkIcon,
-      unavailable: inputBlocked,
+      unavailable: tabBlocked,
       run: () => void findPorts()
     },
     {
@@ -301,7 +300,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const browsing = (
     <>
       <div ref={observeToolbar} className="browser-toolbar">
-        <AddressBar current={current} blocked={inputBlocked} send={send} focus={blank && !controlled && !phone} />
+        <AddressBar current={current} blocked={tabBlocked} send={send} focus={blank && !controlled && !phone} />
         <div className="browser-tools">
           <span role="status" className="browser-connection">
             {away && CONNECTION[away]}
@@ -397,6 +396,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
         </div>
       </div>
       {driving && <RunBar driving={driving} send={send} unavailable={offline} />}
+      {current?.hold && <HoldBar key={current.id} hold={current.hold} send={send} unavailable={offline} />}
       {fallback && (
         <Notice tone="info" role="status">
           {fallbackText[fallback]} Showing the screencast until you choose DOM view in
@@ -407,7 +407,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
         page={
           <div className="browser-viewport">
             {current && live && blank ? (
-              <BrowserHome node={node} project={project} scan={client.ports} send={send} blocked={inputBlocked} />
+              <BrowserHome node={node} project={project} scan={client.ports} send={send} blocked={tabBlocked} />
             ) : current && live ? (
               <BrowserView
                 key={`${current.id}:${connection}:${kind}`}
@@ -415,7 +415,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                 subscribe={subscribe}
                 send={send}
                 ack={rawSend}
-                enabled={!controlled}
+                enabled
                 feed={feed}
                 tab={current.id}
                 dom={dom}
@@ -514,7 +514,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               {ports.length ? (
                 <PortSections
                   groups={groupPorts(ports, roots)}
-                  unavailable={inputBlocked}
+                  unavailable={tabBlocked}
                   open={(url) => {
                     send({ type: "navigate", url })
                     setPorts(null)
@@ -552,7 +552,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                   key={index}
                   className="browser-port"
                   disabled={option.disabled}
-                  unavailable={controlled ? AGENT_PICKER : null}
+                  unavailable={null}
                   onClick={() => {
                     send({ type: "pick", index })
                     dismissPicker()

@@ -11,8 +11,7 @@ import {
   touchPoints,
   wheelDelta
 } from "./input"
-import { ownership, selectedProject } from "./model"
-import type { ClientMessage } from "@/browser/schema"
+import { selectedProject } from "./model"
 
 const RECT = { left: 30, top: 60, width: 640, height: 400 }
 const VIEWPORT = { width: 1280, height: 800 }
@@ -103,31 +102,6 @@ describe("browser input coordinates", () => {
 })
 
 describe("server-owned browser state", () => {
-  test.each(["user", "unclaimed"] as const)(
-    "allows input on a %s tab without optimistic ownership",
-    (owner) => {
-      expect(ownership({ owner, driving: null }, { type: "insertText", text: "hello" })).toBe("allow")
-    }
-  )
-  test("lets input through to an agent tab a run drives", () => {
-    const driving = { run: "brn_1", goal: "Sign up", paused: false, waiting: null }
-    expect(ownership({ owner: "agent", driving }, { type: "navigate", url: "about:blank" })).toBe("allow")
-  })
-  test.each([
-    [{ type: "mouse", event: "mouseMoved", x: 1, y: 1 }, "allow"],
-    [{ type: "takeControl" }, "allow"],
-    [{ type: "release" }, "allow"],
-    [{ type: "resize", width: 400, height: 600, dpr: 2 }, "allow"],
-    [{ type: "touch", event: "touchStart", points: [{ x: 1, y: 1, id: 1 }] }, "takeControl"],
-    [{ type: "navigate", url: "about:blank" }, "takeControl"],
-    [{ type: "ime", text: "語", selStart: 1, selEnd: 1 }, "takeControl"],
-    [{ type: "dialog", accept: true }, "takeControl"]
-  ] satisfies [ClientMessage, "allow" | "takeControl"][])(
-    "agent owner gates %j",
-    (message, expected) => {
-      expect(ownership({ owner: "agent", driving: null }, message)).toBe(expected)
-    }
-  )
   test("uses one project browser across linked worktrees, without prefix collisions", () => {
     const project = {
       id: "project",

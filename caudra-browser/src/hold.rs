@@ -3,10 +3,13 @@
 //! where it is now, never what the user did on it.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::tabs::now_millis;
+use crate::wire::TabHold;
 
 /// How long one `await_hand_back` call waits before it answers `waiting`, well within the
 /// longest agent call a server answers.
@@ -59,7 +62,8 @@ pub struct Hold {
     pub run: Option<String>,
     /// Why the agent asked for the handoff, when it did.
     pub reason: Option<String>,
-    pub since: Instant,
+    /// When the user took the tab, in milliseconds since the Unix epoch.
+    pub since: u64,
     pub before: PageMark,
     pub resolution: Option<Resolution>,
 }
@@ -75,7 +79,7 @@ impl Hold {
             waiter,
             run,
             reason,
-            since: Instant::now(),
+            since: u64::try_from(now_millis()).unwrap_or(u64::MAX),
             before,
             resolution: None,
         }
@@ -84,6 +88,16 @@ impl Hold {
     /// Whether the waiter still waits.
     pub fn pending(&self) -> bool {
         self.resolution.is_none()
+    }
+
+    /// The hold as the tab list shows it, before the server names the waiting session.
+    pub(crate) fn summary(&self) -> TabHold {
+        TabHold {
+            session: self.waiter.clone(),
+            title: None,
+            reason: self.reason.clone(),
+            since: self.since,
+        }
     }
 
     /// Whether `session` waits for this hold now.

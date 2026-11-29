@@ -284,6 +284,7 @@ impl Tab {
             file_chooser: self.file_chooser.clone(),
             driving: self.codrive.view(),
             blocked: self.blocked,
+            hold: self.pending_hold().map(Hold::summary),
         }
     }
 }

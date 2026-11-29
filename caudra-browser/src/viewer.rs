@@ -455,9 +455,14 @@ pub(crate) async fn control(
                 browser.take_control(session.tab());
             }
         }
-        ClientMessage::Release => {
+        ClientMessage::HandBack { note } => {
             if let Some(session) = session {
-                browser.hand_back(session.tab(), None)?;
+                browser.hand_back(session.tab(), note)?;
+            }
+        }
+        ClientMessage::StopWaiting => {
+            if let Some(session) = session {
+                browser.stop_waiting(session.tab())?;
             }
         }
         ClientMessage::Steer { text } => steer(browser, session, |codrive| codrive.steer(&text))?,

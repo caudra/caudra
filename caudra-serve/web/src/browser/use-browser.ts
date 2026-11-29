@@ -28,7 +28,7 @@ import {
 } from "./console"
 import { browserFor, holdDiscovery } from "./discovery"
 import type { DomMessage } from "./dom-messages"
-import { installing, ownership, startable } from "./model"
+import { installing, startable } from "./model"
 import type {
   BrowserStatus,
   ClientMessage,
@@ -163,16 +163,11 @@ export function useBrowserPage(
   )
   const send = useCallback(
     (message: ClientMessage) => {
-      const tab = currentRef.current
-      if (tab && ownership(tab, message) === "takeControl") {
-        setError(OWNER_BLOCKED)
-        return
-      }
       if (message.type === "newTab")
         waitingForNewTab.current = new Set(feed.getState().tabs.map((tab) => tab.id))
       rawSend(message)
     },
-    [feed, rawSend, setError]
+    [feed, rawSend]
   )
   const subscribe = useCallback((listener: (frame: Frame) => void) => {
     frameListener.current = listener

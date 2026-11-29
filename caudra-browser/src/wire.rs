@@ -13,7 +13,7 @@ use crate::discover::{Flavor, Found};
 use crate::extensions::Extension;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 6;
+pub const STREAM_PROTOCOL_VERSION: u32 = 7;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -47,6 +47,21 @@ pub struct TabSummary {
     pub driving: Option<Driving>,
     /// Requests the tab's filter lists and policies blocked since its page loaded.
     pub blocked: u64,
+    /// The user took the tab from a session that waits for them to hand it back.
+    pub hold: Option<TabHold>,
+}
+
+/// The user's hold of a tab, while the session that used it waits for the hand-back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabHold {
+    pub session: String,
+    /// The session's title, when the server knows the session.
+    pub title: Option<String>,
+    /// Why the agent asked for the handoff, when it did.
+    pub reason: Option<String>,
+    /// When the user took the tab, in milliseconds since the Unix epoch.
+    pub since: u64,
 }
 
 /// A JavaScript dialog the page opened, which pauses it until answered.
@@ -640,7 +655,13 @@ pub enum ClientMessage {
         files: Vec<UploadFile>,
     },
     TakeControl,
-    Release,
+    /// Gives the tab back, waking the session that waits for it with the user's `note`.
+    HandBack {
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Keeps the tab and tells the session that waits for it to stop using it.
+    StopWaiting,
     /// Text the run that drives the tab reads as guidance before its next step.
     Steer {
         text: String,
