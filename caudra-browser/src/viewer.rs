@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
@@ -19,12 +19,13 @@ use crate::BrowserError;
 use crate::cdp::Event;
 use crate::codrive::CoDrive;
 use crate::origin;
+use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
 use crate::tabs::{Browser, ViewerSession};
 use crate::wire::{
-    ClientMessage, FRAME_FORMAT_VERSION, FrameHeader, KeyEvent, KeyInput, MouseEvent, Owner,
-    STREAM_PROTOCOL_VERSION, ServerMessage, ViewerKind, encode_frame,
+    ClientMessage, DomInputError, DomInputKind, FRAME_FORMAT_VERSION, FrameHeader, KeyEvent,
+    KeyInput, MouseEvent, Owner, STREAM_PROTOCOL_VERSION, ServerMessage, ViewerKind, encode_frame,
 };
 
 /// JPEG quality and scale, best first. The viewer steps down while frames wait for acks.
@@ -102,6 +103,131 @@ pub(crate) async fn tabs_changed(changed: &mut watch::Receiver<u64>) {
 }
 
 pub type Holding = dyn Fn(&str) -> Option<Arc<Browser>> + Send + Sync;
+
+/// A viewer's input held back in order while the agent's action under way on the tab it took
+/// over finishes, so none of it reaches the page before that.
+#[derive(Default)]
+pub(crate) struct InputGate {
+    /// The fence of the tab taken over, and how long the input waits for it.
+    fence: Option<(Arc<AsyncMutex<()>>, time::Instant)>,
+    queued: Vec<ClientMessage>,
+}
+
+impl InputGate {
+    /// `message` when the viewer may handle it now, else `None` with it queued: input behind
+    /// input held back already, or input that takes the tab over while the agent acts on it.
+    /// `take_over` makes the shown tab the user's and answers with its fence.
+    pub(crate) fn admit(
+        &mut self,
+        message: ClientMessage,
+        take_over: impl FnOnce() -> Option<Arc<AsyncMutex<()>>>,
+    ) -> Option<ClientMessage> {
+        if !ordered(&message) {
+            return Some(message);
+        }
+        if self.fence.is_none() {
+            if !takes_over(&message) {
+                return Some(message);
+            }
+            match take_over() {
+                Some(fence) if fence.try_lock().is_err() => {
+                    self.fence = Some((fence, time::Instant::now() + FENCE_WAIT));
+                }
+                _ => return Some(message),
+            }
+        }
+        self.queued.push(message);
+        None
+    }
+
+    /// The input held back once the agent's action finished, or `Err` with it when that took
+    /// longer than [`FENCE_WAIT`]. Pending while nothing is held back.
+    pub(crate) async fn opened(&mut self) -> Result<Vec<ClientMessage>, Vec<ClientMessage>> {
+        let Some((fence, deadline)) = &self.fence else {
+            return future::pending().await;
+        };
+        let opened = time::timeout_at(*deadline, fence.lock()).await.is_ok();
+        self.fence = None;
+        let queued = std::mem::take(&mut self.queued);
+        match opened {
+            true => Ok(queued),
+            false => Err(queued),
+        }
+    }
+}
+
+/// Tells a viewer's user that their input `dropped` never reached the page.
+pub(crate) fn dropped(out: &mpsc::UnboundedSender<Outgoing>, dropped: Vec<ClientMessage>) {
+    for message in dropped {
+        if let ClientMessage::DomInput { seq, .. } = message {
+            let error = Some(DomInputError::Blocked);
+            send(out, &ServerMessage::DomInputResult { seq, error });
+        }
+    }
+    let message = ACTION_STILL_RUNNING.to_owned();
+    send(out, &ServerMessage::Error { message });
+}
+
+/// Whether `message` reaches the page or changes the tab the viewer shows, so it keeps its place
+/// behind input held back.
+fn ordered(message: &ClientMessage) -> bool {
+    !matches!(
+        message,
+        ClientMessage::Ack { .. }
+            | ClientMessage::Resize { .. }
+            | ClientMessage::Ping { .. }
+            | ClientMessage::CloseTab { .. }
+            | ClientMessage::Screenshot { .. }
+            | ClientMessage::TakeControl
+            | ClientMessage::HandBack { .. }
+            | ClientMessage::StopWaiting
+            | ClientMessage::Steer { .. }
+            | ClientMessage::Pause
+            | ClientMessage::Resume
+            | ClientMessage::Step
+            | ClientMessage::DomRegions { .. }
+            | ClientMessage::DomSnapshot
+            | ClientMessage::DomGrab { .. }
+    )
+}
+
+/// Whether `message` takes a tab the agent controls over: a click, a key, a touch, text, a
+/// dialog or picker answer, or the toolbar. A pointer passing over the page or scrolling it
+/// does not.
+fn takes_over(message: &ClientMessage) -> bool {
+    match message {
+        ClientMessage::Mouse { event, .. } => *event != MouseEvent::Moved,
+        ClientMessage::DomInput { input, .. } => !passes_over(input),
+        ClientMessage::Key(_)
+        | ClientMessage::Touch { .. }
+        | ClientMessage::Ime { .. }
+        | ClientMessage::InsertText { .. }
+        | ClientMessage::Paste { .. }
+        | ClientMessage::Navigate { .. }
+        | ClientMessage::Back
+        | ClientMessage::Forward
+        | ClientMessage::Reload
+        | ClientMessage::Stop
+        | ClientMessage::Grab { .. }
+        | ClientMessage::Pick { .. }
+        | ClientMessage::Dialog { .. }
+        | ClientMessage::Files { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a DOM viewer's `input` only passes over the page or scrolls it, which a tab the agent
+/// controls ignores rather than the user taking it over.
+pub(crate) fn passes_over(input: &DomInputKind) -> bool {
+    matches!(
+        input,
+        DomInputKind::Mouse {
+            event: MouseEvent::Moved,
+            ..
+        } | DomInputKind::Wheel { .. }
+            | DomInputKind::Scroll { .. }
+    )
+}
 
 /// What the viewer hands its socket: text JSON, or one binary frame.
 #[derive(Debug, PartialEq)]
@@ -240,6 +366,7 @@ struct Viewer {
     out: mpsc::UnboundedSender<Outgoing>,
     /// The tab list sent last, as sent.
     last_tabs: String,
+    gate: InputGate,
 }
 
 /// Serves one screencast viewer of `view`'s tabs in `supervisor`'s browser until `incoming` ends,
@@ -290,6 +417,7 @@ pub async fn run(
         stats: Stats::default(),
         out,
         last_tabs: String::new(),
+        gate: InputGate::default(),
     };
     viewer.send(&ServerMessage::Hello {
         protocol: STREAM_PROTOCOL_VERSION,
@@ -306,13 +434,28 @@ pub async fn run(
             () = tabs_changed(&mut changed) => viewer.send_tabs(),
             message = incoming.recv() => match message {
                 Some(message) => {
-                    viewer.handle(message).await;
+                    viewer.take(message).await;
                     if viewer.moved {
                         break;
                     }
                 }
                 None => break,
             },
+            opened = viewer.gate.opened() => {
+                match opened {
+                    Ok(queued) => {
+                        for message in queued {
+                            if !viewer.moved {
+                                viewer.take(message).await;
+                            }
+                        }
+                    }
+                    Err(queued) => dropped(&viewer.out, queued),
+                }
+                if viewer.moved {
+                    break;
+                }
+            }
             event = next_event(&mut viewer.session) => match event {
                 Some(event) => viewer.on_cdp(&event).await,
                 None => viewer.session = None,
@@ -861,12 +1004,22 @@ impl Viewer {
         }
     }
 
-    /// A pointer passing over the page claims nothing, and a tab the agent drives ignores it.
+    /// A pointer passing over the page or scrolling it claims nothing, and a tab the agent drives
+    /// ignores it.
     fn hover(&self, params: Value) {
         if let Some(session) = &self.session
             && self.browser.owner(session.tab()) != Some(Owner::Agent)
         {
             session.notify(MOUSE_EVENT, params);
+        }
+    }
+
+    /// Handles `message` now, unless the input gate holds it back.
+    async fn take(&mut self, message: ClientMessage) {
+        let (browser, session) = (&self.browser, &self.session);
+        let take_over = || browser.take_over(session.as_ref()?.tab());
+        if let Some(message) = self.gate.admit(message, take_over) {
+            self.handle(message).await;
         }
     }
 
@@ -933,10 +1086,9 @@ impl Viewer {
                 dx,
                 dy,
                 modifiers,
-            } => self.input(
-                MOUSE_EVENT,
+            } => self.hover(
                 json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": modifiers }),
-            ).await,
+            ),
             ClientMessage::Key(key) => self.input(KEY_EVENT, key_params(&key)).await,
             ClientMessage::Touch { event, points } => self.input(
                 TOUCH_EVENT,
@@ -1047,11 +1199,113 @@ pub(crate) fn grab_error(error: String) -> ServerMessage {
 
 #[cfg(test)]
 mod tests {
-    use test_case::test_case;
+    use std::sync::Arc;
 
-    use super::{LADDER, concerns};
+    use test_case::test_case;
+    use tokio::sync::Mutex as AsyncMutex;
+    use tokio::time;
+
+    use super::{FENCE_WAIT, InputGate, LADDER, concerns, takes_over};
     use crate::codrive::StepStatus;
-    use crate::wire::{Download, DownloadState, ServerMessage};
+    use crate::wire::{
+        ClientMessage, DomInputKind, DomTarget, Download, DownloadState, MouseButton, MouseEvent,
+        ServerMessage,
+    };
+
+    fn mouse(event: MouseEvent) -> ClientMessage {
+        ClientMessage::Mouse {
+            event,
+            x: 1.0,
+            y: 1.0,
+            button: MouseButton::Left,
+            buttons: 1,
+            click_count: 1,
+            modifiers: 0,
+        }
+    }
+
+    fn wheel() -> ClientMessage {
+        ClientMessage::Wheel {
+            x: 1.0,
+            y: 1.0,
+            dx: 0.0,
+            dy: 100.0,
+            modifiers: 0,
+        }
+    }
+
+    fn dom_scroll() -> ClientMessage {
+        ClientMessage::DomInput {
+            seq: 1,
+            input: DomInputKind::Scroll {
+                target: DomTarget {
+                    doc: "d".to_owned(),
+                    generation: 1,
+                    node: 1,
+                    fx: 0.5,
+                    fy: 0.5,
+                },
+                left: 0.0,
+                top: 100.0,
+            },
+        }
+    }
+
+    const PING: ClientMessage = ClientMessage::Ping { t: 1.0 };
+
+    fn untouched() -> Option<Arc<AsyncMutex<()>>> {
+        panic!("only input that takes the tab over takes it")
+    }
+
+    #[test_case(mouse(MouseEvent::Pressed), true ; "a_click")]
+    #[test_case(ClientMessage::Reload, true ; "the_toolbar")]
+    #[test_case(mouse(MouseEvent::Moved), false ; "a_hover")]
+    #[test_case(wheel(), false ; "a_wheel")]
+    #[test_case(dom_scroll(), false ; "a_dom_scroll")]
+    fn only_deliberate_input_takes_a_tab_over(message: ClientMessage, taken: bool) {
+        assert_eq!(takes_over(&message), taken);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_that_takes_a_tab_over_waits_in_order_for_the_agents_action() {
+        let fence = Arc::new(AsyncMutex::new(()));
+        let acting = Arc::clone(&fence).lock_owned().await;
+        let mut gate = InputGate::default();
+
+        let click = gate.admit(mouse(MouseEvent::Pressed), || Some(Arc::clone(&fence)));
+        let scroll = gate.admit(wheel(), untouched);
+        let ping = gate.admit(PING, untouched);
+        drop(acting);
+        let opened = gate.opened().await;
+
+        assert_eq!((click, scroll, ping), (None, None, Some(PING)));
+        assert_eq!(opened, Ok(vec![mouse(MouseEvent::Pressed), wheel()]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_the_agents_action_outlasts_never_reaches_the_page() {
+        let fence = Arc::new(AsyncMutex::new(()));
+        let _acting = fence.lock().await;
+        let mut gate = InputGate::default();
+        let started = time::Instant::now();
+
+        gate.admit(mouse(MouseEvent::Pressed), || Some(Arc::clone(&fence)));
+        let opened = gate.opened().await;
+
+        assert_eq!(opened, Err(vec![mouse(MouseEvent::Pressed)]));
+        assert!(started.elapsed() >= FENCE_WAIT);
+        assert_eq!(gate.admit(wheel(), untouched), Some(wheel()));
+    }
+
+    #[test]
+    fn input_on_a_tab_no_action_holds_goes_at_once() {
+        let fence = Arc::new(AsyncMutex::new(()));
+        let mut gate = InputGate::default();
+
+        let click = gate.admit(mouse(MouseEvent::Pressed), || Some(Arc::clone(&fence)));
+
+        assert_eq!(click, Some(mouse(MouseEvent::Pressed)));
+    }
 
     const PROJECT: &str = "p1";
     const OTHER_PROJECT: &str = "p2";

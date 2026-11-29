@@ -37,9 +37,9 @@ use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
 use caudra_browser::viewer::{self, Outgoing, ProjectView};
 use caudra_browser::wire::{
-    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies, DownloadState,
-    FrameHeader, MouseButton, MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary,
-    TouchEvent, ViewerKind, decode_frame,
+    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
+    DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, RegionHeader,
+    ServerMessage, ShotArea, TabSummary, TouchEvent, ViewerKind, decode_frame,
 };
 use caudra_browser::{Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor};
 use caudra_config::browser::FilterList;
@@ -128,6 +128,10 @@ const HANDOFF_REASON: &str = "solve the captcha";
 const SHORT_SLICE: Duration = Duration::from_millis(50);
 const UNKNOWN_TAB: &str = "unknown";
 const NEVER_SHOWN: &str = "never shown";
+const RECORD_KEYS: &str = "window.keys = 0; addEventListener('keydown', () => window.keys++); 1";
+const KEYS_TYPED: &str = "window.keys";
+const AWAIT_FINISH: &str = "new Promise(resolve => window.finish = resolve)";
+const FINISH: &str = "window.finish(1)";
 const OTHER_PROJECT: &str = "p2";
 const DOWNLOAD: &str = "/download";
 const DOWNLOAD_BODY: &str = "downloaded";
@@ -1499,6 +1503,77 @@ async fn the_users_input_waits_for_the_agents_action_under_way() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+fn key_a() -> KeyInput {
+    KeyInput {
+        event: KeyEvent::KeyDown,
+        key: "a".to_owned(),
+        code: "KeyA".to_owned(),
+        key_code: 65,
+        text: "a".to_owned(),
+        modifiers: 0,
+        location: 0,
+        repeat: false,
+        commands: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_during_the_agents_action_reaches_the_page_only_after_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    evaluate(&lab, &tab, RECORD_KEYS).await;
+    let watcher = browser.attach(&tab).await.unwrap();
+    let page = |expression: &str| {
+        watcher.call(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true }),
+        )
+    };
+    let (mut outgoing, to_viewer) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
+    to_viewer
+        .send(ClientMessage::Attach {
+            id: Some(tab.clone()),
+        })
+        .await
+        .unwrap();
+    let supervisor = Arc::clone(&lab.supervisor);
+    let acting = tokio::spawn({
+        let tab = tab.clone();
+        async move {
+            let request = AgentRequest::Evaluate {
+                tab: Some(tab),
+                expression: AWAIT_FINISH.to_owned(),
+            };
+            agent::run(&supervisor, PROJECT, Some(SESSION), request).await
+        }
+    });
+    let fence = browser.fence(&tab).unwrap();
+    eventually(|| async { fence.try_lock().is_err().then_some(()) }).await;
+
+    to_viewer.send(ClientMessage::Key(key_a())).await.unwrap();
+    to_viewer
+        .send(ClientMessage::Ping { t: 1.0 })
+        .await
+        .unwrap();
+    next_text(&mut outgoing, |message| {
+        matches!(message, ServerMessage::Pong { .. })
+    })
+    .await;
+    let typed_during = page(KEYS_TYPED).await.unwrap();
+    page(FINISH).await.unwrap();
+    let answer = time::timeout(DEADLINE, acting).await.unwrap().unwrap();
+
+    assert_eq!(typed_during["result"]["value"], 0);
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
+    assert!(
+        matches!(answer, Err(BrowserError::UserHolds(_))),
+        "{answer:?}"
+    );
+    eventually(|| async { (page(KEYS_TYPED).await.ok()?["result"]["value"] == 1).then_some(()) })
+        .await;
 }
 
 /// Where a step of a gesture points: the left edge of a character of `#first`, or the bottom edge

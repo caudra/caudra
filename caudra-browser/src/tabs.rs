@@ -29,7 +29,7 @@ use crate::hold::{
 };
 use crate::launch::Launched;
 use crate::origin::sources::{RECORD_STACKS, Sources};
-use crate::perform::FENCE_WAIT;
+use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
 use crate::profile::ProfileLock;
 use crate::wire::{
@@ -834,7 +834,7 @@ impl Browser {
     }
 
     /// Makes `id` the user's and returns its fence, `None` when the tab is gone.
-    fn take_over(&self, id: &str) -> Option<Arc<AsyncMutex<()>>> {
+    pub(crate) fn take_over(&self, id: &str) -> Option<Arc<AsyncMutex<()>>> {
         let (fence, taken) = self.with_tab(id, |tab| {
             let taken = tab.owner != Owner::User;
             tab.take(None);
@@ -918,14 +918,16 @@ impl Browser {
     }
 
     /// Lets a viewer's input reach `id`: a tab the agent controls becomes the user's, its session
-    /// waiting for it, and the input goes once the agent's action under way finished, waiting
-    /// for it [`FENCE_WAIT`] at most.
+    /// waiting for it, and the input goes once the agent's action under way finished. Refused
+    /// when that took longer than [`FENCE_WAIT`].
     pub async fn claim_for_user(&self, id: &str) -> Result<(), BrowserError> {
         let fence = self
             .take_over(id)
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
-        let _ = time::timeout(FENCE_WAIT, fence.lock()).await;
-        Ok(())
+        time::timeout(FENCE_WAIT, fence.lock())
+            .await
+            .map(drop)
+            .map_err(|_| refused(ACTION_STILL_RUNNING))
     }
 
     /// The fence the agent's actions on `id` hold while they act.

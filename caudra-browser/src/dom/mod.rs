@@ -27,8 +27,8 @@ use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
 use crate::tabs::{Browser, CAPTURE_DEADLINE, ViewerSession};
 use crate::viewer::{
-    self, GRAB_FAILED, IME_EVENT, INSERT_TEXT, KEY_EVENT, MOUSE_EVENT, Outgoing, ProjectView,
-    TOUCH_EVENT, Viewport, clipped, key_params,
+    self, GRAB_FAILED, IME_EVENT, INSERT_TEXT, InputGate, KEY_EVENT, MOUSE_EVENT, Outgoing,
+    ProjectView, TOUCH_EVENT, Viewport, clipped, key_params,
 };
 use crate::wire::{
     ClientMessage, DomFallbackReason, DomInputError, DomInputKind, DomTarget, FRAME_FORMAT_VERSION,
@@ -225,6 +225,7 @@ struct DomViewer {
     out: mpsc::UnboundedSender<Outgoing>,
     /// The tab list sent last, as sent.
     last_tabs: String,
+    gate: InputGate,
 }
 
 /// Serves one DOM viewer of `view`'s tabs in `supervisor`'s browser until `incoming` ends, the
@@ -270,6 +271,7 @@ pub async fn run(
         shooting: None,
         out,
         last_tabs: String::new(),
+        gate: InputGate::default(),
     };
     dom.send(&ServerMessage::Hello {
         protocol: STREAM_PROTOCOL_VERSION,
@@ -286,13 +288,28 @@ pub async fn run(
             () = viewer::tabs_changed(&mut changed) => dom.send_tabs(),
             message = incoming.recv() => match message {
                 Some(message) => {
-                    dom.handle(message).await;
+                    dom.take(message).await;
                     if dom.moved {
                         break;
                     }
                 }
                 None => break,
             },
+            opened = dom.gate.opened() => {
+                match opened {
+                    Ok(queued) => {
+                        for message in queued {
+                            if !dom.moved {
+                                dom.take(message).await;
+                            }
+                        }
+                    }
+                    Err(queued) => viewer::dropped(&dom.out, queued),
+                }
+                if dom.moved {
+                    break;
+                }
+            }
             event = next_event(&mut dom.attached) => match event {
                 Some(event) => dom.on_cdp(&event),
                 None => dom.attached = None,
@@ -670,6 +687,15 @@ impl DomViewer {
         }
     }
 
+    /// Handles `message` now, unless the input gate holds it back.
+    async fn take(&mut self, message: ClientMessage) {
+        let (browser, attached) = (&self.browser, &self.attached);
+        let take_over = || browser.take_over(attached.as_ref()?.session.tab());
+        if let Some(message) = self.gate.admit(message, take_over) {
+            self.handle(message).await;
+        }
+    }
+
     async fn handle(&mut self, message: ClientMessage) {
         let session = self.attached.as_ref().map(|attached| &attached.session);
         let handled =
@@ -777,18 +803,15 @@ impl DomViewer {
         self.attached.as_ref()?.copy.as_ref()?.recorder.caller()
     }
 
-    /// Whether `input` may reach the tab: a pointer passing over it claims nothing, and anything
-    /// else makes the tab the user's.
+    /// Whether `input` may reach the tab: a pointer passing over it or scrolling it claims
+    /// nothing, and anything else makes the tab the user's.
     async fn may_input(&self, input: &DomInputKind) -> bool {
         let session = self.attached.as_ref().map(|attached| &attached.session);
-        match input {
-            DomInputKind::Mouse {
-                event: MouseEvent::Moved,
-                ..
-            } => self
+        match viewer::passes_over(input) {
+            true => self
                 .tab()
                 .is_some_and(|tab| self.browser.owner(tab) != Some(Owner::Agent)),
-            _ => viewer::claim(&self.browser, session).await.is_some(),
+            false => viewer::claim(&self.browser, session).await.is_some(),
         }
     }
 
