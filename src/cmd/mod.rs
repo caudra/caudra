@@ -123,7 +123,6 @@ fn permission_mode_seed(config: &Config) -> PermissionMode {
 /// `ui` is set only where the TUI drains the host's UI actions.
 fn plugin_host(
     runs_lua: bool,
-    no_jit: bool,
     registry: Arc<ToolRegistry>,
     session_dir: Option<PathBuf>,
     ui: bool,
@@ -131,12 +130,12 @@ fn plugin_host(
     if !runs_lua {
         return Ok(PluginHost::disabled());
     }
-    PluginHost::with_jit(registry, !no_jit, session_dir, ui).context("initialize lua plugin host")
+    PluginHost::for_session(registry, session_dir, ui).context("initialize lua plugin host")
 }
 
 /// The Lua host of a command without an interactive UI.
 fn cli_plugin_host(cli: &Cli, registry: Arc<ToolRegistry>) -> Result<PluginHost> {
-    plugin_host(cli.runs_lua(), cli.no_jit, registry, None, false)
+    plugin_host(cli.runs_lua(), registry, None, false)
 }
 
 /// What the `init.lua` files contributed to the settings, kept so a reload

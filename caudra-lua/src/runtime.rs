@@ -94,7 +94,6 @@ pub const KILL_GRACE: Duration = Duration::from_millis(500);
 /// enough for cleanup that waits on children, short enough that the next
 /// prompt is not stuck behind abandoned work.
 const CANCEL_ABANDON_AFTER: Duration = Duration::from_secs(5);
-const OPT_LEVEL_JIT: u8 = 2;
 const OPT_LEVEL_DEBUGGABLE: u8 = 1;
 const DEBUG_INFO_FULL: u8 = 2;
 const ASYNC_RUN_DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
@@ -172,9 +171,6 @@ pub(crate) type PromptHintCallbacks = BTreeMap<Arc<str>, Vec<PromptHintRegistrat
 /// Load/clear drain in-flight tools first so we never mutate a
 /// plugin environment while a tool call is still running.
 pub enum Request {
-    /// Plugins are loaded, so native codegen may start using idle time. Sent
-    /// last so it never interleaves with the loads themselves.
-    WarmJit,
     LoadSource {
         name: Arc<str>,
         source: String,
@@ -614,24 +610,10 @@ fn resolve_root_buf(handle: &TaskHandle) -> Option<Arc<SharedBuf>> {
         .or_else(|| cell.bufs.live_buf().cloned())
 }
 
-/// Sole place the `--no-jit` flag touches VM state. Called once at VM
-/// creation, before any chunk (init.lua included) is compiled, and hands back
-/// the compiler so bundled modules compile the same way. Jit off drops to the
-/// O1 interpreter with full debug info, the combination that keeps the most
-/// usable backtraces.
-///
-/// Native codegen stays off at load time either way: mlua runs it inline from
-/// `Lua::load`, and doing that for every plugin was the single largest cost of
-/// startup. Loaded chunks go to a [`CodegenQueue`] instead.
-fn install_compiler(lua: &Lua, jit: bool) -> Compiler {
-    lua.enable_jit(false);
-    let compiler = if jit {
-        Compiler::new().set_optimization_level(OPT_LEVEL_JIT)
-    } else {
-        Compiler::new()
-            .set_optimization_level(OPT_LEVEL_DEBUGGABLE)
-            .set_debug_level(DEBUG_INFO_FULL)
-    };
+fn install_compiler(lua: &Lua) -> Compiler {
+    let compiler = Compiler::new()
+        .set_optimization_level(OPT_LEVEL_DEBUGGABLE)
+        .set_debug_level(DEBUG_INFO_FULL);
     lua.set_compiler(compiler.clone());
     compiler
 }
@@ -662,23 +644,10 @@ impl BundledModules {
     }
 }
 
-/// Chunks awaiting native codegen, `None` when jit is off. Compiling a chunk's
-/// main function also compiles every function nested in it, and the native code
-/// lives on the shared proto, so closures already handed to the tool registry
-/// get faster too.
-type CodegenQueue = Option<Arc<Mutex<Vec<Function>>>>;
-
-fn queue_codegen(queue: &CodegenQueue, func: &Function) {
-    if let Some(queue) = queue {
-        queue.lock().expect("codegen queue").push(func.clone());
-    }
-}
-
 struct ModuleLoader {
     bundled: BundledModules,
     lua_dir: Option<PathBuf>,
     env: Table,
-    codegen: CodegenQueue,
     loaded: Table,
     loading: Table,
 }
@@ -737,7 +706,6 @@ impl ModuleLoader {
                 self.bind(lua.load(source.as_str()), modname)?
             }
         };
-        queue_codegen(&self.codegen, &func);
         func.call(())
     }
 
@@ -797,10 +765,8 @@ fn store_interrupt(state: *mut ffi::lua_State, cb: Option<InterruptFn>) {
 /// re-check it on the Lua thread.
 struct ShutdownFlag(Arc<AtomicBool>);
 
-/// Cancellation watchdog. A resident mlua interrupt fires at every
-/// safepoint and costs ~100ns a pop, which ate most of the codegen win
-/// (see `benches/luau_perf.rs`). So the VM runs with no interrupt at
-/// all, and this thread arms a one-shot native one every poll tick.
+/// The watchdog arms a one-shot interrupt each poll tick so the VM does
+/// not have to call a resident interrupt at every safepoint.
 /// Luau documents `lua_callbacks(L)->interrupt` as safe to assign from
 /// another thread, and the VM only pays a null check per safepoint.
 /// The callback re-checks shutdown/cancel/deadline on the Lua thread
@@ -1646,7 +1612,6 @@ struct LuaRuntime {
     tx: flume::Sender<Request>,
     shutdown: Arc<AtomicBool>,
     bundled: BundledModules,
-    codegen_queue: CodegenQueue,
     ui_action_tx: Option<flume::Sender<UiAction>>,
 }
 
@@ -1661,12 +1626,11 @@ impl LuaRuntime {
         command_writer: LuaCommandWriter,
         keymap_writer: KeymapWriter,
         hint_writer: HintWriter,
-        jit: bool,
         plugin_rules: Arc<PluginRuleStore>,
         session_dir: Option<PathBuf>,
     ) -> Result<Self, PluginError> {
         let lua = Lua::new();
-        let compiler = install_compiler(&lua, jit);
+        let compiler = install_compiler(&lua);
         lua.set_memory_limit(LUA_MEMORY_LIMIT)
             .map_err(|e| PluginError::Lua {
                 plugin: "<init>".to_owned(),
@@ -1748,28 +1712,8 @@ impl LuaRuntime {
                 compiler,
                 bytecode: Arc::default(),
             },
-            codegen_queue: jit.then(Arc::default),
             ui_action_tx,
         })
-    }
-
-    /// Returns false when there is nothing left to compile, so the caller can
-    /// stop polling.
-    fn codegen_step(&self) -> bool {
-        let Some(queue) = self.codegen_queue.as_ref() else {
-            return false;
-        };
-        let Some(func) = queue.lock().expect("codegen queue").pop() else {
-            return false;
-        };
-        let compiled = unsafe {
-            self.lua
-                .exec_raw::<()>(func, |state| ffi::luau_codegen_compile(state, -1))
-        };
-        if let Err(e) = compiled {
-            tracing::debug!(error = %e, "native codegen failed");
-        }
-        true
     }
 
     fn drop_plugin_keys(&mut self, name: &str) {
@@ -2026,7 +1970,6 @@ impl LuaRuntime {
             bundled: self.bundled.clone(),
             lua_dir: require_root.map(|r| r.canonicalize().unwrap_or(r)),
             env: env.clone(),
-            codegen: self.codegen_queue.clone(),
             loaded: self.lua.create_table()?,
             loading: self.lua.create_table()?,
         };
@@ -2107,19 +2050,13 @@ impl LuaRuntime {
 
         self.drop_plugin_keys(&name);
 
-        let main_fn = self
+        let exec_result = self
             .lua
             .load(source)
             .set_name(name.as_ref())
             .set_environment(env)
-            .into_function();
-        let exec_result = match main_fn {
-            Ok(func) => {
-                queue_codegen(&self.codegen_queue, &func);
-                func.call_async::<()>(()).await
-            }
-            Err(e) => Err(e),
-        };
+            .exec_async()
+            .await;
 
         let exec_result = exec_result.and_then(|()| self.check_opts_consumed(&name, &opts));
         if let Err(e) = exec_result {
@@ -3036,7 +2973,6 @@ pub fn spawned_runtimes() -> u64 {
 pub fn spawn(
     registry: Arc<ToolRegistry>,
     lib: &'static Dir<'static>,
-    jit: bool,
     plugin_rules: Arc<PluginRuleStore>,
     session_dir: Option<PathBuf>,
     ui: bool,
@@ -3066,7 +3002,6 @@ pub fn spawn(
                 command_writer,
                 keymap_writer,
                 hint_writer,
-                jit,
                 plugin_rules,
                 session_dir,
             ) {
@@ -3117,24 +3052,10 @@ pub fn spawn(
                 .rx
                 .clone();
 
-            let mut codegen_armed = false;
-
             smol::block_on(ex.run(async {
                 loop {
                     while let Ok(task) = spawn_rx.try_recv() {
                         spawn_async_task(&rt.lua, &ex, &gate, task);
-                    }
-                    // Nothing to serve, so spend the lull on native codegen.
-                    // One chunk per pass with a yield in between, so no request
-                    // or spawned task ever waits for more than a single chunk.
-                    if codegen_armed
-                        && prio_rx.is_empty()
-                        && rx.is_empty()
-                        && spawn_rx.is_empty()
-                        && rt.codegen_step()
-                    {
-                        smol::future::yield_now().await;
-                        continue;
                     }
                     // Biased: user-initiated requests (commands, keybinds) jump
                     // ahead of bulk work like session restores so the UI stays
@@ -3162,7 +3083,6 @@ pub fn spawn(
                     };
                     match msg {
                         Request::Shutdown => break,
-                        Request::WarmJit => codegen_armed = true,
                         Request::LoadSource {
                             name,
                             source,
@@ -3966,7 +3886,7 @@ mod tests {
     /// broken watchdog gets here.
     const WATCHDOG_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-    const JIT_DEADLINE: Duration = Duration::from_millis(20);
+    const BUSY_LOOP_DEADLINE: Duration = Duration::from_millis(20);
 
     /// `while true do end` only stops if the watchdog kills it, so run it on
     /// a helper thread with a bounded wait: a broken watchdog then fails the
@@ -4734,23 +4654,20 @@ mod tests {
         );
     }
 
-    /// JIT-compiled code must still hit the interrupt, and the timeout
-    /// path gets the same cleanup grace as the cancel path: a timed-out
-    /// handler also has children to settle and a buf to rerender.
     #[test]
-    fn jit_busy_loop_killed_a_grace_after_the_deadline() {
+    fn busy_loop_killed_a_grace_after_the_deadline() {
         let (lua, _watchdog) = watchdog_lua(false);
-        install_compiler(&lua, true);
+        install_compiler(&lua);
 
-        let deadline = Instant::now() + JIT_DEADLINE;
+        let deadline = Instant::now() + BUSY_LOOP_DEADLINE;
         let cell = TaskCell::new(CancelToken::none(), Some(deadline), None);
         lua.set_app_data::<TaskHandle>(Arc::new(Mutex::new(cell)));
 
-        let (err, elapsed) = hot_loop_expecting_kill(&lua);
+        let (err, _) = hot_loop_expecting_kill(&lua);
 
         assert!(err.to_string().contains(INTERRUPT_DEADLINE_MSG));
         assert!(
-            elapsed >= JIT_DEADLINE + KILL_GRACE,
+            Instant::now() >= deadline + KILL_GRACE,
             "kill skipped the cleanup grace"
         );
     }

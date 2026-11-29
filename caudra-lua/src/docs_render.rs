@@ -143,9 +143,7 @@ runs, an edited plugin is still the old one.
 
 To debug, add `caudra.log.info|warn|error(...)` calls. They write to `caudra.log`
 in the directory `caudra.env.logs_dir()` returns, which [Logging](/docs/logging/)
-describes and `/logs` reads live. When
-a backtrace comes out useless, start caudra with `--no-jit`: plugins then run on
-the interpreter, with full debug info.
+describes and `/logs` reads live.
 
 {AGENT_NOTES}## Conventions
 
@@ -193,9 +191,7 @@ The API tries to mirror Neovim as much as possible (`caudra.fs`, `caudra.uv`,
 `caudra.treesitter`, `caudra.keymap`, `caudra.base64`), signatures are kept identical
 so code can be copy-pasted between the two without too many modifications.
 
-Plugins run compiled to native code (Luau JIT). If you are debugging a
-plugin and want full backtraces, start caudra with `--no-jit`: it runs your
-Lua on the interpreter with complete debug info instead.
+The Luau interpreter runs plugins with full debug information for backtraces.
 
 A small plugin looks like this:
 

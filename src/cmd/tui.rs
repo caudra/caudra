@@ -729,7 +729,6 @@ fn build_stack(
 
     let plugin_host = super::plugin_host(
         cli.runs_lua(),
-        cli.no_jit,
         Arc::clone(ToolRegistry::global_arc()),
         None,
         !cli.print && !cli.is_sdk_mode(),
@@ -784,8 +783,6 @@ fn build_stack(
     }
     super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd, &config.agent.memory);
     skill::refresh(ToolRegistry::global());
-
-    plugin_host.warm_jit();
 
     let commands = discover_commands(
         cli.no_commands || remote,

@@ -44,7 +44,6 @@ const FORWARDED: &[&str] = &[
     "no_commands",
     "no_rtk",
     "no_plugins",
-    "no_jit",
     "yolo",
     "auto",
     "allowed_tools",

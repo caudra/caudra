@@ -68,13 +68,9 @@ impl Drop for PluginHost {
 impl PluginHost {
     /// A host with an interactive UI attached, as the TUI runs it.
     pub fn new(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
-        Self::with_jit(registry, true, None, true)
+        Self::for_session(registry, None, true)
     }
 
-    /// `jit: false` (the `--no-jit` flag) runs plugin Lua on the O1
-    /// interpreter with full debug info. Applied at VM creation, so
-    /// every chunk gets it, init.lua files included.
-    ///
     /// `session_dir` names the one session a host serves, as each `caudra
     /// acp` and `caudra serve` session has its own. Plugin code outside a
     /// tool call resolves relative paths there; with `None` it uses the
@@ -82,9 +78,8 @@ impl PluginHost {
     ///
     /// `ui` is set only by a host whose interactive UI drains
     /// [`Self::ui_action_rx`]. Elsewhere UI calls fail at once.
-    pub fn with_jit(
+    pub fn for_session(
         registry: Arc<ToolRegistry>,
-        jit: bool,
         session_dir: Option<PathBuf>,
         ui: bool,
     ) -> Result<Self, PluginError> {
@@ -92,7 +87,6 @@ impl PluginHost {
         let lua = runtime::spawn(
             registry,
             &LUA_LIB,
-            jit,
             Arc::clone(&plugin_rules),
             session_dir,
             ui,
@@ -231,13 +225,6 @@ impl PluginHost {
             rule_policy,
             local_source,
         )
-    }
-
-    /// Every plugin is loaded, so native codegen may start using idle time.
-    pub fn warm_jit(&self) {
-        if let Some(lua) = &self.lua {
-            let _ = lua.tx.send(Request::WarmJit);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -782,29 +769,6 @@ mod tests {
         assert!(entry.verified_local_source_locator.is_none());
     }
 
-    /// jit=true is exercised by the whole integration suite
-    /// (`tests/plugin_host.rs` boots hosts via `new`); only the O1
-    /// interpreter path needs its own coverage, bundled modules included.
-    #[test]
-    fn with_jit_off_requires_bundled_modules_and_registers_tools() {
-        let reg = Arc::new(ToolRegistry::new());
-        let host = PluginHost::with_jit(Arc::clone(&reg), false, None, true).unwrap();
-        host.load_source(
-            "jit_off",
-            r#"
-            local truncate = require("caudra.truncate")
-            caudra.api.register_tool({
-                name = "jit_off_tool",
-                description = "t",
-                schema = { type = "object", properties = {} },
-                handler = function() return truncate("ok", 10, 10) end,
-            })
-            "#,
-        )
-        .unwrap();
-        assert!(reg.get("jit_off_tool").is_some());
-    }
-
     #[test]
     fn dynamically_loaded_tools_are_not_marked_as_bundled() {
         let reg = Arc::new(ToolRegistry::new());
@@ -1003,7 +967,7 @@ mod tests {
     "#;
 
     fn hint_host(ui: bool, source: &str) -> PluginHost {
-        let host = PluginHost::with_jit(Arc::new(ToolRegistry::new()), true, None, ui).unwrap();
+        let host = PluginHost::for_session(Arc::new(ToolRegistry::new()), None, ui).unwrap();
         host.load_source(HINT_PLUGIN, source).unwrap();
         host
     }
@@ -1407,7 +1371,6 @@ mod tests {
         assert!(!restoring.load(Ordering::Relaxed));
         assert!(host.ui_action_rx().is_disconnected());
         assert!(host.command_reader().load().commands.is_empty());
-        host.warm_jit();
         assert!(matches!(
             host.load_source("disabled", ""),
             Err(PluginError::Disabled)
