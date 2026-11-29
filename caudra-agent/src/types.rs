@@ -3153,6 +3153,15 @@ impl ToolDoneEvent {
         }
     }
 
+    /// A call that succeeded with `text` alone.
+    pub fn success(id: String, tool: Arc<str>, text: impl Into<String>) -> Self {
+        Self {
+            tool,
+            is_error: false,
+            ..Self::error(id, text)
+        }
+    }
+
     pub fn error(id: String, message: impl Into<String>) -> Self {
         let message: String = message.into();
         Self {

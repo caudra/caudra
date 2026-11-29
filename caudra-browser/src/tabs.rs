@@ -257,9 +257,10 @@ impl Tab {
 
     /// Why `session`'s agent may not use the tab, which the user controls.
     fn held_refusal(&self, session: Option<&str>) -> BrowserError {
-        match self.held_for(session) {
-            Some(held) => BrowserError::UserHolds(held),
-            None => BrowserError::UserControls(self.id.clone()),
+        match (self.held_for(session), session) {
+            (Some(held), _) => BrowserError::UserHolds(held),
+            (None, Some(_)) => BrowserError::UserControls(self.id.clone()),
+            (None, None) => BrowserError::UserUses(self.id.clone()),
         }
     }
 
@@ -838,13 +839,9 @@ impl Browser {
         locked(&self.registry).tab(id).map(|tab| tab.owner)
     }
 
-    /// The user takes `id` over, from the agent too, whose session then waits for it.
-    pub fn take_control(&self, id: &str) {
-        self.take_over(id);
-    }
-
-    /// Makes `id` the user's and returns its fence, `None` when the tab is gone.
-    pub(crate) fn take_over(&self, id: &str) -> Option<Arc<AsyncMutex<()>>> {
+    /// Makes `id` the user's, from the agent too, whose session then waits for it, and returns
+    /// its fence: `None` when the tab is gone.
+    pub fn take_over(&self, id: &str) -> Option<Arc<AsyncMutex<()>>> {
         let (fence, taken) = self.with_tab(id, |tab| {
             let taken = tab.owner != Owner::User;
             tab.take(None);
@@ -860,7 +857,7 @@ impl Browser {
     /// it from then on and hears of it only once the hand-back is recorded. A tab nobody waits
     /// for goes back to nobody.
     pub fn hand_back(&self, id: &str, note: Option<String>) -> Result<(), BrowserError> {
-        let note = hold::note(note).map_err(refused)?;
+        let note = hold::note(note).map_err(BrowserError::Refused)?;
         let resolved = self
             .with_tab(id, |tab| {
                 let after = PageMark::of(&tab.url, &tab.title);
@@ -2851,14 +2848,14 @@ mod tests {
         );
     }
 
-    #[test_case(Some(WAITER), None, true ; "the_waiter_is_told_to_wait")]
-    #[test_case(Some(OTHER_SESSION), None, false ; "another_session_is_told_to_use_another_tab")]
-    #[test_case(None, None, false ; "no_session")]
-    #[test_case(Some(WAITER), Some(Resolution::Stopped), false ; "the_waiter_the_user_stopped")]
+    #[test_case(Some(WAITER), None, BrowserError::UserHolds ; "the_waiter_is_told_to_wait")]
+    #[test_case(Some(OTHER_SESSION), None, |held: Held| BrowserError::UserControls(held.tab) ; "another_session_is_told_to_use_another_tab")]
+    #[test_case(None, None, |held: Held| BrowserError::UserUses(held.tab) ; "no_session_is_told_to_ask_the_user")]
+    #[test_case(Some(WAITER), Some(Resolution::Stopped), |held: Held| BrowserError::UserControls(held.tab) ; "the_waiter_the_user_stopped")]
     fn a_held_tab_refuses_each_session_as_it_relates_to_the_hold(
         session: Option<&str>,
         resolution: Option<Resolution>,
-        waits: bool,
+        refusal: fn(Held) -> BrowserError,
     ) {
         let mut taken = driven(Owner::Agent);
         taken.take(None);
@@ -2867,14 +2864,11 @@ mod tests {
             taken.resolve_hold(resolution);
         }
 
-        let refusal = match waits {
-            true => BrowserError::UserHolds(Held {
-                tab: TAB.to_owned(),
-                hold,
-            }),
-            false => BrowserError::UserControls(TAB.to_owned()),
+        let held = Held {
+            tab: TAB.to_owned(),
+            hold,
         };
-        assert_eq!(taken.held_refusal(session), refusal);
+        assert_eq!(taken.held_refusal(session), refusal(held));
     }
 
     #[test_case(Some(WAITER), false ; "the_waiter_forgets_it")]
@@ -2899,7 +2893,10 @@ mod tests {
         taken.take(None);
 
         let stopped = taken.resolve_hold(Resolution::Stopped);
-        let again = taken.resolve_hold(Resolution::Closed);
+        let again = taken.resolve_hold(Resolution::HandedBack {
+            note: None,
+            after: PageMark::of(PAGE, ""),
+        });
 
         assert!(stopped && !again);
         assert_eq!(

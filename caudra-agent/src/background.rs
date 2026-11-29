@@ -154,7 +154,7 @@ const TRANSCRIPT_UNAVAILABLE: &str =
     "the task's saved transcript is unavailable, so it cannot be continued";
 const QUESTION_INTERRUPTED: &str =
     "The session closed before the user answered; ask again if you still need the answer.";
-const BROWSER_WAIT_INTERRUPTED: &str = "The session closed while it waited for the user to hand a browser tab back. Check `browser.status` before you use that tab again.";
+pub(crate) const BROWSER_WAIT_INTERRUPTED: &str = "The session closed while it waited for the user to hand a browser tab back. Check `browser.status` before you use that tab again.";
 const RESUME_NOT_BACKGROUND: &str = "a failed task resumed in the background came back waiting";
 const TASK_PROMOTION: &str = "task promotion requires an agent task";
 const OUTCOME_MODEL_FIELD: &str = "model";

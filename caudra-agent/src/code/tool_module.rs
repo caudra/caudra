@@ -755,7 +755,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Hands the tab to the user for a step only they can do, such as a login, 2FA or a captcha, and shows them `reason`. Returns `{ tab, state, task }`, where `task` is the wait for them. Then end your turn. Caudra wakes you once they hand the tab back, tell you to stop, or close it.",
+            page: "Hands the tab to the user for a step only they can do, such as a login, 2FA or a captcha, and shows them `reason`. Returns `{ tab, hold, state: \"waiting\", task, untrusted }`, where `task` is the wait for them. Then end your turn. Caudra wakes you once they hand the tab back, tell you to stop, or close it. If the user ended an earlier hold of the tab that you have not heard about, it returns how that hold ended instead, with no `task`: `state` is `handed_back`, `stopped` or `closed`, and a hand-back adds `note`, `changed`, `origin`, `title` (page text) and `run`, each when known.",
         },
     ],
 };

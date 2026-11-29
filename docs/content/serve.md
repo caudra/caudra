@@ -977,7 +977,7 @@ A paused run waits up to 30 seconds per call for you to resume it. It then retur
 
 Your first click, tap, key, paste, or toolbar navigation on a tab that the agent uses makes the tab yours, and that input still reaches the page. Scrolling does not, and the agent's page stays where it is. When the agent is in the middle of an action, your input waits until the action finishes. After about 10 seconds the panel says **The agent's action is still running. Try again in a moment.** and drops that input, and the tab stays yours. **Take over** in the browser menu takes the tab without sending input. Nothing hands the tab back by itself, however long you leave it.
 
-The session that last used the tab then waits for it. Its next call on the tab fails and tells it to end its turn, and Caudra wakes the session when you are done. While it waits, the session cannot open another tab for the same work. Other sessions are told to use another tab. A subagent's wait wakes the main agent.
+The session that last used the tab then waits for it. Its next call on the tab fails and tells it to end its turn, and Caudra wakes the session when you are done. While it waits, the session cannot open another tab for the same work. Other sessions are told to use another tab, and a caller outside any session to ask you for it. A subagent's wait wakes the main agent.
 
 The agent asks for a tab itself with `browser.handoff(reason, { tab })` when a step needs you, such as a login, a 2FA code, or a captcha. A run that meets such a check does the same. The tab becomes yours, and with push notifications on, your devices get **Waits for you in the browser**.
 

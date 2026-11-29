@@ -584,7 +584,7 @@ pub(crate) async fn control(
         },
         ClientMessage::TakeControl => {
             if let Some(session) = session {
-                browser.take_control(session.tab());
+                browser.take_over(session.tab());
             }
         }
         ClientMessage::HandBack { note } => {

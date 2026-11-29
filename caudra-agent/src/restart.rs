@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tracing::warn;
 
+use crate::background::BROWSER_WAIT_INTERRUPTED;
 use crate::code::resume::{self, CodeResume};
 
 pub const NUDGE_OPEN: &str = "<system-reminder>\n# Resumed after interruption";
@@ -936,10 +937,7 @@ pub fn job_line(job: &InterruptedJob, resumed: bool) -> String {
             "question `{}`: closed unanswered; ask again if you still need the answer",
             job.label
         ),
-        JobKind::BrowserWait => format!(
-            "browser wait `{}`: closed before the user handed the tab back; check `browser.status` before you use it",
-            job.label
-        ),
+        JobKind::BrowserWait => format!("browser wait `{}`: {BROWSER_WAIT_INTERRUPTED}", job.label),
     }
 }
 

@@ -15,7 +15,7 @@ use crate::wire::TabHold;
 /// longest agent call a server answers.
 pub const AWAIT_SLICE: Duration = Duration::from_secs(90);
 pub const MAX_NOTE_CHARS: usize = 500;
-pub const NOTE_TOO_LONG: &str = "a note to the agent takes at most 500 characters";
+const NOTE_TOO_LONG: &str = "a note to the agent takes at most";
 pub const NOT_WAITER: &str = "another session waits for this tab";
 pub const HANDOFF_NEEDS_SESSION: &str = "a handoff needs a session to wait for the tab";
 pub const USED_MEANWHILE: &str = "The user took this tab over while your call ran, so its answer is dropped. Observe the tab again.";
@@ -58,7 +58,6 @@ pub enum Resolution {
     },
     /// The user keeps the tab and wants the waiter to stop using it.
     Stopped,
-    Closed,
 }
 
 /// The user's hold of a tab, and the session that waits for it.
@@ -131,7 +130,6 @@ impl Hold {
                 state: HandBackState::Stopped,
                 ..HandBack::waiting(tab)
             },
-            Resolution::Closed => HandBack::closed(tab),
         };
         Some(HandBack {
             run: self.run.clone(),
@@ -205,15 +203,20 @@ impl HandBack {
 }
 
 /// `note` as the waiter gets it: trimmed, `None` when blank, refused over [`MAX_NOTE_CHARS`].
-pub(crate) fn note(note: Option<String>) -> Result<Option<String>, &'static str> {
+pub(crate) fn note(note: Option<String>) -> Result<Option<String>, String> {
     let Some(note) = note.map(|note| note.trim().to_owned()) else {
         return Ok(None);
     };
     match note.chars().count() {
         0 => Ok(None),
-        count if count > MAX_NOTE_CHARS => Err(NOTE_TOO_LONG),
+        count if count > MAX_NOTE_CHARS => Err(note_too_long()),
         _ => Ok(Some(note)),
     }
+}
+
+/// Why a note over [`MAX_NOTE_CHARS`] is refused.
+fn note_too_long() -> String {
+    format!("{NOTE_TOO_LONG} {MAX_NOTE_CHARS} characters")
 }
 
 #[cfg(test)]
@@ -270,34 +273,27 @@ mod tests {
         assert!(!hold.waits(None));
     }
 
-    #[test_case(Resolution::Stopped, HandBackState::Stopped ; "stopped")]
-    #[test_case(Resolution::Closed, HandBackState::Closed ; "closed")]
-    fn a_hold_that_ended_without_a_hand_back_says_how(
-        resolution: Resolution,
-        state: HandBackState,
-    ) {
+    #[test]
+    fn a_hold_the_user_stopped_says_so_without_a_note() {
         let mut hold = held();
-        hold.resolution = Some(resolution);
+        hold.resolution = Some(Resolution::Stopped);
 
         let answer = hold.answer(TAB).unwrap();
 
         assert_eq!(
             (answer.state, answer.note, answer.title),
-            (state, None, None)
+            (HandBackState::Stopped, None, None)
         );
         assert!(!hold.waits(Some(WAITER)));
     }
 
-    #[test_case(None, Ok(None) ; "none")]
-    #[test_case(Some("  "), Ok(None) ; "blank")]
-    #[test_case(Some(" logged in "), Ok(Some(NOTE)) ; "trimmed")]
-    fn a_note_reaches_the_waiter_trimmed(
-        given: Option<&str>,
-        expected: Result<Option<&str>, &str>,
-    ) {
+    #[test_case(None, None ; "none")]
+    #[test_case(Some("  "), None ; "blank")]
+    #[test_case(Some(" logged in "), Some(NOTE) ; "trimmed")]
+    fn a_note_reaches_the_waiter_trimmed(given: Option<&str>, expected: Option<&str>) {
         assert_eq!(
             note(given.map(str::to_owned)),
-            expected.map(|note| note.map(str::to_owned))
+            Ok(expected.map(str::to_owned))
         );
     }
 
@@ -306,7 +302,7 @@ mod tests {
         let at_cap = "x".repeat(MAX_NOTE_CHARS);
 
         assert_eq!(note(Some(at_cap.clone())), Ok(Some(at_cap.clone())));
-        assert_eq!(note(Some(format!("{at_cap}x"))), Err(NOTE_TOO_LONG));
+        assert_eq!(note(Some(format!("{at_cap}x"))), Err(note_too_long()));
     }
 
     #[test]
