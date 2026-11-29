@@ -68,7 +68,6 @@ smol = { workspace = true }
 futures-lite = { workspace = true }
 tempfile = { workspace = true }
 http = { workspace = true }
-isahc = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
 uuid = { workspace = true }
