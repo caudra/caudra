@@ -46,6 +46,7 @@ const ZIGZAG = Array.from({ length: 9_999 }, (_, index) => [index % 2, 0])
 const THIN = { strokeWidth: 0.1, roughness: 0 }
 const LEGACY_BINDING = { elementId: "line", focus: 0, gap: 1 }
 const NO_FILE: FileBytes = { tokens: 0, whitespace: 0 }
+const TRANSPARENT = "transparent"
 
 function refusal(elements: unknown[], fields: object = {}): string | null {
   return textRefusal(JSON.stringify({ type: "excalidraw", version: 2, elements, ...fields }))
@@ -418,16 +419,24 @@ test.each([
 const shape = (type: string, fields: object = {}) => ({ id: "shape", type, x: 0, y: 0, width: 60, height: 60, strokeWidth: 1, roughness: 0, ...fields })
 
 test.each([
-  ["a rectangle", shape("rectangle")],
-  ["a rounded rectangle", shape("rectangle", { roundness: { type: 3 } })],
-  ["a diamond", shape("diamond")],
-  ["an ellipse", shape("ellipse")],
-  ["an embed", shape("embeddable")],
-])("a shape is priced as a path of one point: %s", (_, element) => {
+  ["a rectangle", shape("rectangle"), STROKE_OFFSET_AT_10],
+  ["a rounded rectangle", shape("rectangle", { roundness: { type: 3 } }), STROKE_OFFSET_AT_10],
+  ["a diamond", shape("diamond"), STROKE_OFFSET_AT_10],
+  ["an ellipse", shape("ellipse"), STROKE_OFFSET_AT_10],
+  ["an embed, priced as filled whatever its background", shape("embeddable"), STROKE_OFFSET_AT_10 + FILL_OFFSET_AT_10],
+])("a shape is priced as a path of one point: %s", (_, element, transparentOffset) => {
   const scale = scaleOf([element])
   const work = (fields: object) => pathWork([{ ...element, ...fields }]).total
-  expect(work({ roughness: 10 }) - work({})).toBeCloseTo(STROKE_OFFSET_AT_10 * scale * DRAWING_COSTS.roughOffset, 6)
+  expect(work({ roughness: 10 }) - work({})).toBeCloseTo(transparentOffset * scale * DRAWING_COSTS.roughOffset, 6)
   expect(work({ roughness: 10, backgroundColor: "#a5d8ff" }) - work({ backgroundColor: "#a5d8ff" })).toBeCloseTo((STROKE_OFFSET_AT_10 + FILL_OFFSET_AT_10) * scale * DRAWING_COSTS.roughOffset, 6)
+})
+
+test.each([
+  ["an iframe", "iframe", {}],
+  ["an embed whose stroke is transparent", "embeddable", { strokeColor: "transparent" }],
+])("%s is priced for the fill the export paints on its transparent background", (_, type, fields) => {
+  const work = (backgroundColor: string) => pathWork([shape(type, { fillStyle: "cross-hatch", roughness: 1, backgroundColor, ...fields })]).total
+  expect(work(TRANSPARENT)).toBe(work("#f4f4f6"))
 })
 
 test.each([

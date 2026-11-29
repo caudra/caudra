@@ -344,9 +344,11 @@ function patternCost({ width, height }: Box, edges: number, strokeWidth: number,
   return passes * (scan + lines + paint)
 }
 
-/** Whether the pinned version fills an element: a shape with a background, or a line or freehand
- * stroke whose ends meet. */
+/** Whether the pinned version may fill an element: a shape with a background, a line or freehand
+ * stroke whose ends meet, or any iframe or embed: the export fills an iframe whose background is
+ * transparent, and an embed whose background and stroke both are. */
 function filled(type: string, element: Fields, points: readonly Point[]): boolean {
+  if (type === IFRAME || type === EMBEDDABLE) return true
   const background = element.backgroundColor
   if (!background || background === TRANSPARENT || !FILLED.has(type)) return false
   return (!LINEAR.has(type) && type !== FREEDRAW) || closed(points)
