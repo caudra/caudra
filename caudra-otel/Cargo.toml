@@ -8,7 +8,8 @@ license.workspace = true
 
 [dependencies]
 caudra-config = { workspace = true }
-isahc = { workspace = true }
+http-body-util = { workspace = true }
+reqwest = { workspace = true }
 url = { workspace = true }
 serde_json = { workspace = true }
 smol = { workspace = true }
@@ -23,6 +24,9 @@ fastrand = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+h2 = { workspace = true }
+http = { workspace = true }
+tokio = { workspace = true }
 test-case = { workspace = true }
 
 [lints]
