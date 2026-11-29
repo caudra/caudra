@@ -3,11 +3,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_io::Timer;
 use async_trait::async_trait;
-use caudra_proxy::{ProxyRoute, user_agent};
+use caudra_proxy::ProxyRoute;
+use caudra_proxy::client::{self, HttpClient, RequestTimeoutExt, Response};
 use futures_lite::{future, io::AsyncReadExt};
-use isahc::config::{Configurable, RedirectPolicy};
-use isahc::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
-use isahc::{AsyncBody, HttpClient, Request, Response};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header};
 use jiff::fmt::rfc2822::DateTimeParser;
 use serde::Deserialize;
 use url::Url;
@@ -116,12 +115,11 @@ impl HttpDecisionClient {
             .parse()
             .map_err(|_| DecisionError::Rejected("endpoint is not a valid HTTP URI"))?;
         let credential = api_key.map(|key| protocol.credential(key)).transpose()?;
-        let client = proxy
-            .apply(HttpClient::builder())
-            .redirect_policy(RedirectPolicy::None)
-            .default_header(header::USER_AGENT, user_agent())
-            .build()
-            .map_err(|_| DecisionError::Unreachable)?;
+        let client = client::builder(proxy)
+            .map_err(|_| DecisionError::Unreachable)
+            .and_then(|builder| {
+                HttpClient::build(builder).map_err(|_| DecisionError::Unreachable)
+            })?;
         Ok(Self {
             client,
             endpoint,
@@ -161,7 +159,6 @@ impl HttpDecisionClient {
             }
             let mut builder = Request::post(self.endpoint.clone())
                 .timeout(deadlines.linger.saturating_duration_since(Instant::now()))
-                .redirect_policy(RedirectPolicy::None)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "application/json");
             if let Some((name, value)) = &self.credential {
@@ -170,17 +167,13 @@ impl HttpDecisionClient {
             let http_request = builder
                 .body(body.clone())
                 .map_err(|_| DecisionError::Rejected("request cannot be constructed"))?;
-            let response = self
-                .client
-                .send_async(http_request)
-                .await
-                .map_err(|error| {
-                    if error.is_timeout() {
-                        DecisionError::Timeout
-                    } else {
-                        DecisionError::Unreachable
-                    }
-                })?;
+            let response = self.client.send(http_request).await.map_err(|error| {
+                if error.is_timeout() {
+                    DecisionError::Timeout
+                } else {
+                    DecisionError::Unreachable
+                }
+            })?;
             let status = response.status();
             if !status.is_success() {
                 let asked = server_delay(response.headers(), SystemTime::now());
@@ -243,10 +236,7 @@ impl HttpDecisionClient {
     }
 }
 
-async fn read_body(
-    response: Response<AsyncBody>,
-    deadline: Instant,
-) -> Result<Vec<u8>, DecisionError> {
+async fn read_body(response: Response, deadline: Instant) -> Result<Vec<u8>, DecisionError> {
     if response
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -378,7 +368,7 @@ mod tests {
     use async_io::{Async, Timer};
     use caudra_proxy::ProxyRoute;
     use futures_lite::future;
-    use isahc::http::{HeaderMap, HeaderName, HeaderValue};
+    use http::{HeaderMap, HeaderName, HeaderValue};
     use serde_json::{Value, json};
     use test_case::test_case;
 

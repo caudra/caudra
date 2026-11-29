@@ -1,11 +1,11 @@
 use std::fmt;
 use std::path::Path;
 
-use caudra_config::migration::{self, ConfigFormat};
+use caudra_config::migration::{self, ConfigFormat, Loaded};
 use mlua::{Error as LuaError, Function, IntoLuaMulti, Lua, Result as LuaResult};
 use tracing::warn;
 
-const MANIFEST_FILE: &str = "plugin.toml";
+pub(crate) const MANIFEST_FILE: &str = "plugin.toml";
 const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST_FORMAT: ConfigFormat = ConfigFormat {
     file: MANIFEST_FILE,
@@ -137,7 +137,34 @@ pub(crate) fn load_plugin_permissions_with_trust(
         return (PluginPermissions::denied(), false);
     };
     let manifest_path = dir.join(MANIFEST_FILE);
-    match migration::read(&manifest_path, &MANIFEST_FORMAT) {
+    permissions_from(
+        dir,
+        &manifest_path,
+        migration::read(&manifest_path, &MANIFEST_FORMAT),
+    )
+}
+
+/// The grants of a `plugin.toml` read earlier as `manifest`, so a pinned run
+/// never reads the file again.
+pub(crate) fn pinned_plugin_permissions(
+    dir: &Path,
+    manifest: Option<&str>,
+) -> (PluginPermissions, bool) {
+    permissions_from(
+        dir,
+        &dir.join(MANIFEST_FILE),
+        manifest
+            .map(|text| migration::upgrade_text(text.to_owned(), &MANIFEST_FORMAT))
+            .transpose(),
+    )
+}
+
+fn permissions_from(
+    dir: &Path,
+    manifest_path: &Path,
+    loaded: Result<Option<Loaded>, impl fmt::Display>,
+) -> (PluginPermissions, bool) {
+    match loaded {
         Ok(Some(loaded)) => match toml::from_str::<toml::Value>(&loaded.text) {
             Ok(val) => (PluginPermissions::from_manifest(&val), true),
             Err(e) => {
@@ -258,6 +285,25 @@ mod tests {
         assert!(trusted);
         assert!(!permissions.is_allowed(Permission::Net));
         assert!(permissions.is_allowed(Permission::Run));
+    }
+
+    #[test]
+    fn a_pinned_manifest_grants_what_it_says_without_reading_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILE),
+            "[permissions]\nnet = true\n",
+        )
+        .unwrap();
+
+        let (permissions, trusted) =
+            pinned_plugin_permissions(dir.path(), Some("[permissions]\nnet = false\n"));
+        assert!(trusted);
+        assert!(!permissions.is_allowed(Permission::Net));
+
+        let (permissions, trusted) = pinned_plugin_permissions(dir.path(), None);
+        assert!(!trusted);
+        assert!(!permissions.is_allowed(Permission::Net));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use caudra_agent::permissions::{PluginRuleStore, VerifiedLocalSourceLocator};
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::config_file::{global_init_lua_path, project_init_lua_path};
 use caudra_config::{AgentConfig, RawConfig};
+use caudra_storage::StateDir;
 use include_dir::{Dir, include_dir};
 
 use crate::api::keymap::KeymapReader;
@@ -19,12 +20,14 @@ use crate::api::tool::PermissionRulePolicy;
 use crate::api::util::command::{CompletionRequest, HintReader, LuaCommandReader, UiAction};
 use crate::error::PluginError;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions_with_trust};
+use crate::project_init::{PinnedSources, ProjectInit, UntrustedInit};
 use crate::runtime::{self, ClickFallback, LuaThread, Request, RestoreItem};
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::session::hooks::SessionHooks;
 use caudra_agent::session::turn::{PromptSlotSource, SlotContext};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const PROJECT_INIT_LABEL: &str = "project/init.lua";
 /// How often a blocked caller looks up to check the runtime still exists.
 /// Only a caller whose request died with the host ever waits a whole one: a
 /// live runtime's reply wakes the receive the moment it is sent.
@@ -35,6 +38,15 @@ static LUA_LIB: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/lua");
 
 pub(crate) fn lib_dir() -> &'static Dir<'static> {
     &LUA_LIB
+}
+
+/// What became of a project `init.lua`.
+#[derive(Debug)]
+pub enum ProjectInitRun {
+    /// It ran, with the settings it set up, or there was none.
+    Ran(Option<Box<RawConfig>>),
+    /// Its exact files are not trusted, so nothing of it ran.
+    Untrusted(UntrustedInit),
 }
 
 pub struct PluginHost {
@@ -68,13 +80,9 @@ impl Drop for PluginHost {
 impl PluginHost {
     /// A host with an interactive UI attached, as the TUI runs it.
     pub fn new(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
-        Self::with_jit(registry, true, None, true)
+        Self::for_session(registry, None, true)
     }
 
-    /// `jit: false` (the `--no-jit` flag) runs plugin Lua on the O1
-    /// interpreter with full debug info. Applied at VM creation, so
-    /// every chunk gets it, init.lua files included.
-    ///
     /// `session_dir` names the one session a host serves, as each `caudra
     /// acp` and `caudra serve` session has its own. Plugin code outside a
     /// tool call resolves relative paths there; with `None` it uses the
@@ -82,9 +90,8 @@ impl PluginHost {
     ///
     /// `ui` is set only by a host whose interactive UI drains
     /// [`Self::ui_action_rx`]. Elsewhere UI calls fail at once.
-    pub fn with_jit(
+    pub fn for_session(
         registry: Arc<ToolRegistry>,
-        jit: bool,
         session_dir: Option<PathBuf>,
         ui: bool,
     ) -> Result<Self, PluginError> {
@@ -92,7 +99,6 @@ impl PluginHost {
         let lua = runtime::spawn(
             registry,
             &LUA_LIB,
-            jit,
             Arc::clone(&plugin_rules),
             session_dir,
             ui,
@@ -192,13 +198,46 @@ impl PluginHost {
         )
     }
 
-    /// Runs `.caudra/init.lua` under `cwd`, if there is one. It may only add
-    /// deny rules, and its settings apply as a project layer.
-    pub fn run_project_init(&self, cwd: &Path) -> Result<Option<RawConfig>, PluginError> {
-        self.run_init_file(
-            &project_init_lua_path(cwd),
-            "project/init.lua",
+    /// Runs `.caudra/init.lua` under `cwd`, if there is one and the user
+    /// trusted its exact files in `state_dir`. It runs on the snapshot the
+    /// trust was checked against, may only add deny rules, and its settings
+    /// apply as a project layer.
+    pub fn run_project_init(
+        &self,
+        cwd: &Path,
+        state_dir: &StateDir,
+    ) -> Result<ProjectInitRun, PluginError> {
+        self.lua()?;
+        let Some(init) = ProjectInit::read(cwd).map_err(|source| PluginError::Io {
+            path: project_init_lua_path(cwd),
+            source,
+        })?
+        else {
+            return Ok(ProjectInitRun::Ran(None));
+        };
+        if let Some(untrusted) = init.untrusted(state_dir) {
+            tracing::warn!(
+                path = %untrusted.path.display(),
+                project = %untrusted.project.display(),
+                digest = %untrusted.digest,
+                "project init.lua not run: these exact files are not trusted"
+            );
+            return Ok(ProjectInitRun::Untrusted(untrusted));
+        }
+        self.run_pinned_project_init(init)
+            .map(|config| ProjectInitRun::Ran(config.map(Box::new)))
+    }
+
+    fn run_pinned_project_init(&self, init: ProjectInit) -> Result<Option<RawConfig>, PluginError> {
+        let local_source = loaded_entrypoint(&init.source_path, &init.source);
+        let plugin_dir = init.path.parent().map(Path::to_path_buf);
+        self.send_run_init_lua_with_policy(
+            init.source,
+            PROJECT_INIT_LABEL.to_owned(),
+            plugin_dir,
             PermissionRulePolicy::DenyOnly,
+            local_source,
+            Some(init.pinned),
         )
     }
 
@@ -230,14 +269,8 @@ impl PluginHost {
             plugin_dir,
             rule_policy,
             local_source,
+            None,
         )
-    }
-
-    /// Every plugin is loaded, so native codegen may start using idle time.
-    pub fn warm_jit(&self) {
-        if let Some(lua) = &self.lua {
-            let _ = lua.tx.send(Request::WarmJit);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -280,6 +313,7 @@ impl PluginHost {
             plugin_dir,
             PermissionRulePolicy::DenyOnly,
             None,
+            None,
         )
     }
 
@@ -290,6 +324,7 @@ impl PluginHost {
         plugin_dir: Option<PathBuf>,
         rule_policy: PermissionRulePolicy,
         local_source: Option<VerifiedLocalSourceLocator>,
+        pinned: Option<PinnedSources>,
     ) -> Result<Option<RawConfig>, PluginError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.lua()?
@@ -300,6 +335,7 @@ impl PluginHost {
                 plugin_dir,
                 rule_policy,
                 local_source,
+                pinned,
                 reply: reply_tx,
             })
             .map_err(|_| PluginError::HostDead)?;
@@ -734,10 +770,15 @@ mod tests {
     use caudra_agent::tools::ToolRegistry;
     use caudra_config::decisions::DecisionsConfigError;
     use caudra_config::{ConfigError, FeatureMode, PermissionsConfig, ToolKey};
+    use caudra_storage::init_lua_trust;
     use std::time::Instant;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     const REMOVED_ENDPOINT_MESSAGE: &str = "unknown field `endpoint`";
+    const PROBE_LINES: usize = 4321;
+    const UNTRUSTED_SKIPPED: &str = "a project init.lua must run only as the exact files trusted";
+    const PINNED_SOURCES_RUN: &str = "a trusted run must require the modules trust was checked on";
 
     #[test_case(false; "plugin_file")]
     #[test_case(true; "init_file")]
@@ -782,29 +823,6 @@ mod tests {
         assert!(entry.verified_local_source_locator.is_none());
     }
 
-    /// jit=true is exercised by the whole integration suite
-    /// (`tests/plugin_host.rs` boots hosts via `new`); only the O1
-    /// interpreter path needs its own coverage, bundled modules included.
-    #[test]
-    fn with_jit_off_requires_bundled_modules_and_registers_tools() {
-        let reg = Arc::new(ToolRegistry::new());
-        let host = PluginHost::with_jit(Arc::clone(&reg), false, None, true).unwrap();
-        host.load_source(
-            "jit_off",
-            r#"
-            local truncate = require("caudra.truncate")
-            caudra.api.register_tool({
-                name = "jit_off_tool",
-                description = "t",
-                schema = { type = "object", properties = {} },
-                handler = function() return truncate("ok", 10, 10) end,
-            })
-            "#,
-        )
-        .unwrap();
-        assert!(reg.get("jit_off_tool").is_some());
-    }
-
     #[test]
     fn dynamically_loaded_tools_are_not_marked_as_bundled() {
         let reg = Arc::new(ToolRegistry::new());
@@ -837,6 +855,7 @@ mod tests {
             "global/init.lua".into(),
             Some(directory.path().to_path_buf()),
             PermissionRulePolicy::Trusted,
+            None,
             None,
         );
 
@@ -1003,7 +1022,7 @@ mod tests {
     "#;
 
     fn hint_host(ui: bool, source: &str) -> PluginHost {
-        let host = PluginHost::with_jit(Arc::new(ToolRegistry::new()), true, None, ui).unwrap();
+        let host = PluginHost::for_session(Arc::new(ToolRegistry::new()), None, ui).unwrap();
         host.load_source(HINT_PLUGIN, source).unwrap();
         host
     }
@@ -1372,10 +1391,18 @@ mod tests {
         )
         .unwrap();
 
+        let state_dir = StateDir::from_path(dir.path().join("state"));
+        let digest = ProjectInit::read(dir.path())
+            .unwrap()
+            .unwrap()
+            .digest()
+            .to_owned();
+        init_lua_trust::trust(&state_dir, dir.path(), &digest).unwrap();
+
         let disabled = PluginHost::disabled();
         assert!(!disabled.is_enabled());
         assert!(matches!(
-            disabled.run_project_init(dir.path()),
+            disabled.run_project_init(dir.path(), &state_dir),
             Err(PluginError::Disabled)
         ));
         assert!(matches!(
@@ -1389,9 +1416,99 @@ mod tests {
 
         let live = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
         assert!(matches!(
-            live.run_project_init(dir.path()),
+            live.run_project_init(dir.path(), &state_dir),
             Err(PluginError::Lua { .. })
         ));
+    }
+
+    /// A project whose `init.lua` requires `lua/probe.lua`, which sets
+    /// `max_output_lines` to `lines`.
+    fn probe_project(lines: usize) -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".caudra/lua")).unwrap();
+        fs::write(
+            dir.path().join(".caudra/init.lua"),
+            "caudra.setup({ agent = { max_output_lines = require('probe') } })",
+        )
+        .unwrap();
+        write_probe(dir.path(), lines);
+        dir
+    }
+
+    fn write_probe(project: &Path, lines: usize) {
+        fs::write(
+            project.join(".caudra/lua/probe.lua"),
+            format!("return {lines}"),
+        )
+        .unwrap();
+    }
+
+    fn ran_lines(run: ProjectInitRun) -> Option<usize> {
+        match run {
+            ProjectInitRun::Ran(config) => config?.agent.max_output_lines,
+            ProjectInitRun::Untrusted(_) => None,
+        }
+    }
+
+    enum TrustStep {
+        None,
+        Trusted,
+        TrustedThenModuleEdited,
+        TrustedThenRevoked,
+    }
+
+    #[test_case(TrustStep::None, None; "untrusted_is_skipped")]
+    #[test_case(TrustStep::Trusted, Some(PROBE_LINES); "trusted_runs")]
+    #[test_case(TrustStep::TrustedThenModuleEdited, None; "one_byte_changed_is_skipped")]
+    #[test_case(TrustStep::TrustedThenRevoked, None; "revoked_is_skipped")]
+    fn a_project_init_lua_runs_only_when_trusted(step: TrustStep, expected: Option<usize>) {
+        let dir = probe_project(PROBE_LINES);
+        let state_dir = StateDir::from_path(dir.path().join("state"));
+        let digest = ProjectInit::read(dir.path())
+            .unwrap()
+            .unwrap()
+            .digest()
+            .to_owned();
+        match step {
+            TrustStep::None => {}
+            TrustStep::Trusted => {
+                init_lua_trust::trust(&state_dir, dir.path(), &digest).unwrap();
+            }
+            TrustStep::TrustedThenModuleEdited => {
+                init_lua_trust::trust(&state_dir, dir.path(), &digest).unwrap();
+                write_probe(dir.path(), PROBE_LINES + 1);
+            }
+            TrustStep::TrustedThenRevoked => {
+                init_lua_trust::trust(&state_dir, dir.path(), &digest).unwrap();
+                init_lua_trust::revoke(&state_dir, dir.path()).unwrap();
+            }
+        }
+        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+
+        let run = host.run_project_init(dir.path(), &state_dir).unwrap();
+
+        assert_eq!(
+            matches!(run, ProjectInitRun::Untrusted(_)),
+            expected.is_none(),
+            "{UNTRUSTED_SKIPPED}: {run:?}"
+        );
+        assert_eq!(ran_lines(run), expected, "{UNTRUSTED_SKIPPED}");
+    }
+
+    #[test]
+    fn a_trusted_run_requires_the_snapshot_not_the_disk() {
+        let dir = probe_project(PROBE_LINES);
+        let init = ProjectInit::read(dir.path()).unwrap().unwrap();
+        write_probe(dir.path(), PROBE_LINES + 1);
+        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+
+        let config = host.run_pinned_project_init(init).unwrap();
+
+        assert_eq!(
+            config.unwrap().agent.max_output_lines,
+            Some(PROBE_LINES),
+            "{PINNED_SOURCES_RUN}"
+        );
     }
 
     #[test]
@@ -1407,7 +1524,6 @@ mod tests {
         assert!(!restoring.load(Ordering::Relaxed));
         assert!(host.ui_action_rx().is_disconnected());
         assert!(host.command_reader().load().commands.is_empty());
-        host.warm_jit();
         assert!(matches!(
             host.load_source("disabled", ""),
             Err(PluginError::Disabled)

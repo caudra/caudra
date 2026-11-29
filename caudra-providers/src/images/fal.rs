@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use isahc::http::HeaderMap;
+use http::HeaderMap;
 use serde_json::{Map, Value, json};
 
 use super::http::{BAD_GATEWAY, Backoff, fetch, get_json, ignored, image, post_json, text};
@@ -121,7 +121,7 @@ fn billable_units(headers: &HeaderMap) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use isahc::http::{HeaderMap, HeaderValue};
+    use http::{HeaderMap, HeaderValue};
     use serde_json::{Value, json};
     use test_case::test_case;
 

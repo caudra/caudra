@@ -149,6 +149,7 @@ impl HttpTransport for ReqwestTransport {
         // only proxy reachable from here is the one selected by policy above.
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .http1_only()
             .no_proxy()
             .timeout(request.timeout);
         match &request.route {

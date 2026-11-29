@@ -140,7 +140,7 @@ pub mod websearch;
 pub mod workcell;
 
 pub use browser::BrowserConfig;
-pub use caudra_proxy::{ProxyEnv, ProxyRoute, user_agent};
+pub use caudra_proxy::{ProxyEnv, ProxyRoute, client, user_agent};
 pub use code_intel::{CodeIntelConfig, CodeIntelFileConfig, EditFeedback};
 pub use connect::{ConnectConfig, ConnectFileConfig};
 pub use decisions::{DecisionsConfig, FeatureMode};

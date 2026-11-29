@@ -729,7 +729,6 @@ fn build_stack(
 
     let plugin_host = super::plugin_host(
         cli.runs_lua(),
-        cli.no_jit,
         Arc::clone(ToolRegistry::global_arc()),
         None,
         !cli.print && !cli.is_sdk_mode(),
@@ -784,8 +783,6 @@ fn build_stack(
     }
     super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd, &config.agent.memory);
     skill::refresh(ToolRegistry::global());
-
-    plugin_host.warm_jit();
 
     let commands = discover_commands(
         cli.no_commands || remote,
@@ -2040,6 +2037,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 sessions: std::mem::take(&mut tabs),
                 focused,
                 startup_warnings: std::mem::take(&mut warnings),
+                untrusted_init_lua: stack.lua_layers.untrusted_project.clone(),
                 joined_groups: std::mem::take(&mut joined_groups),
                 launch_automations: std::mem::take(&mut launch_automations),
                 launch_autopilot: std::mem::take(&mut launch_autopilot),

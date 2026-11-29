@@ -1,11 +1,11 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use caudra_config::client::{self, HttpClient, TransportError};
 use caudra_config::{ProxyRoute, user_agent};
 use futures_lite::StreamExt;
 use futures_lite::io::AsyncBufRead;
-use isahc::config::{Configurable, VersionNegotiation};
-use isahc::http::request::Builder;
+use http::request::Builder;
 use serde::Deserialize;
 use url::Url;
 
@@ -32,8 +32,6 @@ pub(crate) mod synthetic;
 pub(crate) mod tensorx;
 pub(crate) mod xai;
 pub(crate) mod zai;
-
-const LOW_SPEED_BYTES_PER_SEC: u32 = 1;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
@@ -191,22 +189,33 @@ pub(crate) fn auth_proxy_route(auth: &Mutex<ResolvedAuth>) -> ProxyRoute {
     proxy_route(auth.lock().unwrap().base_url.as_deref())
 }
 
-pub(crate) fn http_client(timeouts: Timeouts, proxy: &ProxyRoute) -> isahc::HttpClient {
-    proxy
-        .apply(isahc::HttpClient::builder())
+pub(crate) fn http_client(timeouts: Timeouts, proxy: &ProxyRoute) -> HttpClient {
+    let builder = client::builder(proxy)
+        .expect("failed to configure the HTTP client's proxy")
         .connect_timeout(timeouts.connect)
         // A server that accepts a request and then computes in silence is
         // normal: a cold prefill of a long conversation sends nothing for a
         // minute or more. `stream` is the one budget for that silence, and the
-        // SSE reader enforces the same figure per payload line, so curl must
-        // not abort earlier on a shorter one of its own.
-        .low_speed_timeout(LOW_SPEED_BYTES_PER_SEC, timeouts.stream)
-        // The workspace enables curl's http2 feature for OTLP over gRPC, which
-        // would otherwise flip provider streaming to h2 over TLS. Streaming is
-        // tuned for HTTP/1.1, so pin it.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .expect("failed to build HTTP client")
+        // SSE reader enforces the same figure per payload line, so the client
+        // must not abort earlier on a shorter one of its own.
+        .read_timeout(timeouts.stream)
+        // Streaming is tuned for HTTP/1.1.
+        .http1_only();
+    HttpClient::build(builder).expect("failed to build HTTP client")
+}
+
+/// A client for short exchanges such as sign-in: `route`, HTTP/1.1, and one deadline for each
+/// whole request.
+pub(crate) fn exchange_client(
+    route: &ProxyRoute,
+    connect: Duration,
+    timeout: Duration,
+) -> Result<HttpClient, TransportError> {
+    let builder = client::builder(route)?
+        .connect_timeout(connect)
+        .timeout(timeout)
+        .http1_only();
+    HttpClient::build(builder)
 }
 
 #[cfg(test)]

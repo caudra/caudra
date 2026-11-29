@@ -14,17 +14,14 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_config::proxy_route;
-use caudra_proxy::{ProxyRoute, user_agent};
-#[cfg(debug_assertions)]
-use isahc::HttpClientBuilder;
-use isahc::config::{Configurable, RedirectPolicy};
-use isahc::http::header::{
-    ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH, USER_AGENT,
+use caudra_proxy::{ProxyRoute, client};
+use futures_lite::io::BlockOn;
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, IF_NONE_MATCH,
 };
-use isahc::http::{HeaderValue, Method as HttpMethod, Response as HttpResponse};
 #[cfg(debug_assertions)]
-use isahc::tls::{TlsConfig, TrustStore};
-use isahc::{Body, HttpClient};
+use reqwest::{Certificate, ClientBuilder};
+use reqwest::{Client, Method as HttpMethod, Response as HttpResponse};
 use serde::Serialize;
 use thiserror::Error;
 use url::Url;
@@ -292,26 +289,24 @@ impl ApiBase {
     }
 }
 
-/// isahc clients by proxy route: each keeps its own connection pool and
-/// thread, so one is made per route rather than per request.
+/// Each proxy route has its own connection pool.
 #[derive(Default)]
 pub struct HttpTransport {
-    clients: Mutex<Vec<(ProxyRoute, HttpClient)>>,
+    clients: Mutex<Vec<(ProxyRoute, Client)>>,
 }
 
 impl HttpTransport {
-    fn client(&self, route: ProxyRoute) -> Result<HttpClient, TransportError> {
+    fn client(&self, route: ProxyRoute) -> Result<Client, TransportError> {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, client)) = clients.iter().find(|(known, _)| *known == route) {
             return Ok(client.clone());
         }
-        let builder = route
-            .apply(HttpClient::builder())
+        let builder = client::builder(&route)
+            .map_err(unreachable)?
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .redirect_policy(RedirectPolicy::None);
+            .timeout(REQUEST_TIMEOUT);
         #[cfg(debug_assertions)]
-        let builder = trusting_test_ca(builder);
+        let builder = trusting_test_ca(builder)?;
         let client = builder
             .build()
             .map_err(|error| TransportError::Unreachable(error.to_string()))?;
@@ -323,21 +318,18 @@ impl HttpTransport {
     /// answers once the headers arrived, refusing a body declared larger
     /// than `max_body`. A `HEAD` answer declares the length of a body it
     /// never sends. A streamed exchange asks for the body undecoded.
-    fn exchange(
+    async fn exchange(
         &self,
         request: &Request,
         streamed: bool,
-    ) -> Result<HttpResponse<Body>, TransportError> {
+    ) -> Result<StreamResponse, TransportError> {
         let client = self.client(proxy_route(&request.url))?;
-        let mut builder = isahc::Request::builder()
-            .method(request.method.http())
-            .uri(request.url.as_str())
-            .header(ACCEPT, request.accept)
-            .header(USER_AGENT, user_agent());
+        let mut builder = client
+            .request(request.method.http(), request.url.clone())
+            .header(ACCEPT, request.accept);
         if streamed {
             builder = builder
                 .header(ACCEPT_ENCODING, IDENTITY)
-                .automatic_decompression(false)
                 .timeout(STREAM_TIMEOUT);
         }
         for (name, value) in request.headers {
@@ -356,19 +348,15 @@ impl HttpTransport {
         if let Some(etag) = &request.if_none_match {
             builder = builder.header(IF_NONE_MATCH, etag.as_str());
         }
-        let body = match &request.body {
-            Some(body) => {
-                builder = builder.header(CONTENT_TYPE, JSON_CONTENT_TYPE);
-                Body::from(body.clone())
-            }
-            None => Body::empty(),
-        };
-        let built = builder
-            .body(body)
-            .map_err(|error| TransportError::Unreachable(error.to_string()))?;
-        let response = client
-            .send(built)
-            .map_err(|error| TransportError::Unreachable(error.to_string()))?;
+        if let Some(body) = &request.body {
+            builder = builder
+                .header(CONTENT_TYPE, JSON_CONTENT_TYPE)
+                .body(body.clone());
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|error| unreachable(client::describe(error)))?;
         let declared = response
             .headers()
             .get(CONTENT_LENGTH)
@@ -379,18 +367,20 @@ impl HttpTransport {
         {
             return Err(TransportError::TooLarge(request.max_body));
         }
-        Ok(response)
+        Ok(StreamResponse {
+            status: response.status().as_u16(),
+            headers: header_pairs(&response),
+            body: Box::new(BlockOn::new(client::response_reader(response))),
+        })
     }
 }
 
 impl Transport for HttpTransport {
     fn send(&self, request: &Request) -> Result<Response, TransportError> {
-        let response = self.exchange(request, false)?;
-        let status = response.status().as_u16();
-        let headers = header_pairs(&response);
+        let response = client::block_on(self.exchange(request, false)).map_err(unreachable)??;
         let mut body = Vec::new();
         response
-            .into_body()
+            .body
             .take(request.max_body as u64 + 1)
             .read_to_end(&mut body)
             .map_err(|error| TransportError::Unreachable(error.to_string()))?;
@@ -398,38 +388,35 @@ impl Transport for HttpTransport {
             return Err(TransportError::TooLarge(request.max_body));
         }
         Ok(Response {
-            status,
-            headers,
+            status: response.status,
+            headers: response.headers,
             body,
         })
     }
 
     fn stream(&self, request: &Request) -> Result<StreamResponse, TransportError> {
-        let response = self.exchange(request, true)?;
-        Ok(StreamResponse {
-            status: response.status().as_u16(),
-            headers: header_pairs(&response),
-            body: Box::new(response.into_body()),
-        })
+        client::block_on(self.exchange(request, true)).map_err(unreachable)?
     }
 }
 
 /// Trusts only the certificate authority [`CA_FILE_VAR`] names, so a debug
 /// build can reach a test server with a certificate of its own.
 #[cfg(debug_assertions)]
-fn trusting_test_ca(builder: HttpClientBuilder) -> HttpClientBuilder {
+fn trusting_test_ca(builder: ClientBuilder) -> Result<ClientBuilder, TransportError> {
     let Some(file) = env::var_os(CA_FILE_VAR).filter(|file| !file.is_empty()) else {
-        return builder;
+        return Ok(builder);
     };
     tracing::warn!(file = %Path::new(&file).display(), "integrations trust a test certificate authority");
-    builder.tls_config(
-        TlsConfig::builder()
-            .trust_store(TrustStore::from_file(file))
-            .build(),
-    )
+    let pem = std::fs::read(file).map_err(unreachable)?;
+    let certs = Certificate::from_pem_bundle(&pem).map_err(unreachable)?;
+    Ok(builder.tls_certs_only(certs))
 }
 
-fn header_pairs(response: &HttpResponse<Body>) -> Vec<(String, String)> {
+fn unreachable(reason: impl fmt::Display) -> TransportError {
+    TransportError::Unreachable(reason.to_string())
+}
+
+fn header_pairs(response: &HttpResponse) -> Vec<(String, String)> {
     response
         .headers()
         .iter()
@@ -441,11 +428,67 @@ fn header_pairs(response: &HttpResponse<Body>) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use std::env::current_exe;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::thread;
+
     use test_case::test_case;
 
     use super::*;
 
     const ENTERPRISE_BASE: &str = "https://ghe.example.com/api/v3";
+    const MEDIA_TEST: &str = "transport::tests::streams_ranges_unchanged";
+    const MEDIA: &[u8] = b"\x1f\x8b\x00";
+
+    #[test]
+    fn streams_ranges_unchanged() {
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/media", origin.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .map(|line| line.to_ascii_lowercase())
+                .collect();
+            assert!(
+                headers
+                    .iter()
+                    .any(|line| line == "accept-encoding: identity")
+            );
+            assert!(headers.iter().any(|line| line == "range: bytes=0-2"));
+            write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", MEDIA.len()).unwrap();
+            socket.write_all(MEDIA).unwrap();
+        });
+        let mut request = Request::get(url, "application/octet-stream");
+        request.forwarded.push(("range", "bytes=0-2".into()));
+        let mut response = HttpTransport::default().stream(&request).unwrap();
+        assert_eq!(response.status, 206);
+        let mut bytes = Vec::new();
+        response.body.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, MEDIA);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_process_proxy_cannot_override_the_direct_media_route() {
+        let output = Command::new(current_exe().unwrap())
+            .args(["--exact", MEDIA_TEST])
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("http_proxy", "http://127.0.0.1:1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 
     #[test_case("https://ghe.example.com/api/v3/repos/a/b", true; "under_the_root")]
     #[test_case("https://ghe.example.com/api/v3", true; "the_root")]

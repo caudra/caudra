@@ -6565,6 +6565,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use caudra_config::client::{TransportError, TransportErrorKind};
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
     use caudra_config::steering::SteeringConfig;
     use caudra_config::{
@@ -6590,7 +6591,6 @@ mod tests {
         AuthenticatedPrincipalId, AuthorityIdentity, PlanRef, ProjectIdentity, ProjectKey,
         ResourceId, ResourceRevision, SourceTrustAnchor, WorkspacePath,
     };
-    use isahc::error::ErrorKind as HttpErrorKind;
     use serde_json::Value;
     use smol::Timer;
     use test_case::test_case;
@@ -6630,6 +6630,7 @@ mod tests {
     use caudra_storage::id::SessionId;
 
     const AUTH_ERROR_STATUS: u16 = 401;
+    const CONNECTION_FAILED: &str = "connection refused";
     const REFRESHED_SYSTEM: &str = "fresh system prefix";
     const REFRESH_FAILED: &str = "context refresh failed";
     const REFRESHED_ENVIRONMENT: &str = "<system-reminder>\n# Environment\n\n- Working directory: /current\n- Date: 2026-10-26\n</system-reminder>";
@@ -14493,7 +14494,10 @@ mod tests {
     #[test_case(true; "cancel_during_http_backoff")]
     fn partial_stream_http_recovery_respects_user_control(cancelled: bool) {
         smol::block_on(async {
-            let error = AgentError::Http(HttpErrorKind::ConnectionFailed.into());
+            let error = AgentError::Http(TransportError::new(
+                TransportErrorKind::Connect,
+                CONNECTION_FAILED,
+            ));
             let provider = PartialStreamProvider::new(
                 vec![
                     (true, Err(error)),

@@ -36,10 +36,9 @@ caudra acp
 caudra acp -m anthropic/claude-sonnet-4-6
 caudra --yolo acp
 caudra --auto acp
-caudra --no-jit acp
 ```
 
-`-m` / `--model` picks the model new sessions open on. `--yolo` and `--auto` set the starting [permission mode](#config-options) and work on either side of `acp`. `--login` signs in as `caudra auth login` does and exits instead of serving. Other flags go before the subcommand, and [`caudra acp`](/docs/cli/#caudra-acp) lists the ones that also work after it. `--automation` and `--autopilot` are refused with `acp`. `--no-jit` has an effect only when `experimental.lua_plugins` is on.
+`-m` / `--model` picks the model new sessions open on. `--yolo` and `--auto` set the starting [permission mode](#config-options) and work on either side of `acp`. `--login` signs in as `caudra auth login` does and exits instead of serving. Other flags go before the subcommand, and [`caudra acp`](/docs/cli/#caudra-acp) lists the ones that also work after it. `--automation` and `--autopilot` are refused with `acp`.
 
 Providers and permissions come from your normal Caudra config, and accounts from `caudra auth login`. See [providers](/docs/providers/).
 

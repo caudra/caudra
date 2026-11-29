@@ -3,11 +3,11 @@ use std::fmt;
 use std::process::Command;
 use std::sync::Mutex;
 
-use isahc::config::Configurable;
-use isahc::http::Uri;
+use http::Uri;
 use tracing::warn;
 use url::{Host, Url};
 
+pub mod client;
 mod user_agent;
 
 pub use user_agent::user_agent;
@@ -26,7 +26,7 @@ const HTTPS_SCHEME: &str = "https";
 static WARNED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 
 /// The proxies Caudra's own requests use, read from a lookup the caller
-/// trusts instead of from libcurl's view of the process environment.
+/// trusts instead of from the process environment.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProxyEnv {
     http: Option<Uri>,
@@ -133,8 +133,8 @@ impl fmt::Debug for ProxyEnv {
     }
 }
 
-/// The proxy for one endpoint, set explicitly on an isahc client so libcurl
-/// never consults the process environment.
+/// The proxy for one endpoint, set explicitly on every client so none
+/// consults the process environment.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProxyRoute {
     proxy: Option<Uri>,
@@ -150,19 +150,11 @@ impl ProxyRoute {
         self.proxy.is_none()
     }
 
-    /// The proxy and its bypass list, for a client that is not isahc.
+    /// The proxy and its bypass list.
     pub fn proxy(&self) -> Option<(&Uri, &[String])> {
         self.proxy
             .as_ref()
             .map(|proxy| (proxy, self.bypass.as_slice()))
-    }
-
-    /// Sets the bypass list even when it is empty: an unset one would let
-    /// libcurl read `no_proxy` from the process environment.
-    pub fn apply<C: Configurable>(&self, builder: C) -> C {
-        builder
-            .proxy(self.proxy.clone())
-            .proxy_blacklist(self.bypass.clone())
     }
 }
 
@@ -216,16 +208,17 @@ mod tests {
     use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::io::{self, BufRead, BufReader, Write};
-    use std::net::TcpListener;
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
     use std::process::Command;
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use isahc::config::Configurable;
-    use isahc::{HttpClient, ReadResponseExt};
+    use rustls::NamedGroup;
+    use rustls::crypto::aws_lc_rs;
     use test_case::test_case;
     use url::Url;
 
+    use super::client::{self, ClientError};
     use super::{ProxyEnv, ProxyRoute};
 
     const HTTP_PROXY: &str = "http://http-proxy.test:3128/";
@@ -237,6 +230,10 @@ mod tests {
     const PROXIED_TARGET: &str = "http://example.test/path?query=1";
     const BYPASSED_HOST: &str = "localhost";
     const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const REDIRECT: &str = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const REDIRECT_STATUS: u16 = 302;
+    /// `.invalid` never resolves, so reaching it proves the pin was used.
+    const PINNED_HOST: &str = "pinned.invalid";
     const IO_TIMEOUT: Duration = Duration::from_secs(10);
     const PROXY_USER: &str = "user";
     const PROXY_PASSWORD: &str = "secret";
@@ -357,6 +354,10 @@ mod tests {
     }
 
     fn serve_once(listener: TcpListener) -> JoinHandle<String> {
+        serve(listener, RESPONSE)
+    }
+
+    fn serve(listener: TcpListener, response: &'static str) -> JoinHandle<String> {
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -370,17 +371,20 @@ mod tests {
                 }
                 head.push_str(&line);
             }
-            reader.get_mut().write_all(RESPONSE.as_bytes()).unwrap();
+            reader.get_mut().write_all(response.as_bytes()).unwrap();
             head.to_ascii_lowercase()
         })
     }
 
     fn get(route: &ProxyRoute, url: &str) -> String {
-        let client = route
-            .apply(HttpClient::builder().timeout(IO_TIMEOUT))
+        let client = client::builder(route)
+            .unwrap()
+            .timeout(IO_TIMEOUT)
             .build()
             .unwrap();
-        client.get(url).unwrap().text().unwrap()
+        client::block_on(async { client.get(url).send().await?.text().await })
+            .unwrap()
+            .unwrap()
     }
 
     fn route(pairs: &[(&str, &str)], url: &str) -> ProxyRoute {
@@ -440,50 +444,70 @@ mod tests {
         assert!(matches!(proxy.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
     }
 
-    #[cfg(target_os = "linux")]
-    mod descriptors {
-        use std::fs::File;
-        use std::os::fd::AsRawFd;
+    #[test]
+    fn a_pinned_name_connects_only_to_its_addresses() {
+        let (origin, address) = listener();
+        let port = address.rsplit_once(':').unwrap().1;
+        let target = Url::parse(&format!("http://{PINNED_HOST}:{port}/pinned")).unwrap();
+        let server = serve_once(origin);
+        let client = client::pin(
+            client::builder(&ProxyRoute::direct()).unwrap(),
+            &target,
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        )
+        .unwrap()
+        .timeout(IO_TIMEOUT)
+        .build()
+        .unwrap();
+        let body =
+            client::block_on(async { client.get(target.as_str()).send().await?.text().await });
+        assert_eq!(body.unwrap().unwrap(), "ok");
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .starts_with("get /pinned http/1.1\r\n")
+        );
+    }
 
-        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    #[test]
+    fn an_empty_pin_is_refused() {
+        let target = Url::parse(&format!("https://{PINNED_HOST}/")).unwrap();
+        let pinned = client::pin(
+            client::builder(&ProxyRoute::direct()).unwrap(),
+            &target,
+            &[],
+        );
+        assert!(matches!(pinned, Err(ClientError::NoAddress(host)) if host == PINNED_HOST));
+    }
 
-        use super::{get, listener, serve_once};
-        use crate::ProxyRoute;
+    /// reqwest uses AWS-LC's default provider when none is installed, and
+    /// rustls sends a key share only for the first group it lists.
+    #[test]
+    fn tls_offers_the_post_quantum_key_exchange_first() {
+        assert_eq!(
+            aws_lc_rs::default_provider().kx_groups[0].name(),
+            NamedGroup::X25519MLKEM768
+        );
+    }
 
-        /// `FD_SETSIZE`: the first descriptor `select()` cannot watch.
-        const SELECT_LIMIT: usize = 1024;
-        const OPEN_FILES_NEEDED: u64 = 2 * SELECT_LIMIT as u64;
-        const FILLER: &str = "/dev/null";
-        const RAISE_LIMIT: &str = "the hard open-file limit leaves room past select()'s";
-
-        /// A long-running `caudra serve` holds more than a thousand
-        /// descriptors, so the sockets its requests open are numbered past
-        /// what `select()` can watch. A libcurl built without `poll()`
-        /// refuses those connections.
-        #[test]
-        fn a_socket_numbered_past_select_limit_still_connects() {
-            let limit = getrlimit(Resource::Nofile);
-            if limit
-                .current
-                .is_some_and(|current| current < OPEN_FILES_NEEDED)
-            {
-                let raised = Rlimit {
-                    current: Some(OPEN_FILES_NEEDED),
-                    maximum: limit.maximum,
-                };
-                setrlimit(Resource::Nofile, raised).expect(RAISE_LIMIT);
-            }
-            let held: Vec<File> = (0..SELECT_LIMIT)
-                .map(|_| File::open(FILLER).unwrap())
-                .collect();
-            assert!(held.last().unwrap().as_raw_fd() >= SELECT_LIMIT as i32);
-            let (origin, address) = listener();
-            let server = serve_once(origin);
-            assert_eq!(
-                get(&ProxyRoute::direct(), &format!("http://{address}/")),
-                "ok"
-            );
-            server.join().unwrap();
-        }
+    #[test]
+    fn redirects_are_not_followed() {
+        let (origin, address) = listener();
+        let server = serve(origin, REDIRECT);
+        let client = client::builder(&ProxyRoute::direct())
+            .unwrap()
+            .timeout(IO_TIMEOUT)
+            .build()
+            .unwrap();
+        let status = client::block_on(async {
+            client
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .map(|response| response.status().as_u16())
+        });
+        assert_eq!(status.unwrap().unwrap(), REDIRECT_STATUS);
+        server.join().unwrap();
     }
 }

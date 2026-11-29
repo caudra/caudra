@@ -58,7 +58,6 @@ struct HostReach {
 
 /// What the command line turned off for every session.
 struct Skipped {
-    jit: bool,
     snapshots: bool,
     commands: bool,
 }
@@ -218,13 +217,8 @@ fn runtime_resolver(
                         runtime.stored_binding(),
                     )?;
                 }
-                let plugin_host = super::plugin_host(
-                    runs_lua,
-                    skipped.jit,
-                    Arc::clone(&registry),
-                    Some(cwd.clone()),
-                    false,
-                )?;
+                let plugin_host =
+                    super::plugin_host(runs_lua, Arc::clone(&registry), Some(cwd.clone()), false)?;
                 let mut config =
                     super::load_settings(&plugin_host, &startup, &cwd, runtime.is_remote())?
                         .into_config_with_plugin_tools(false, &plugin_host.tool_names())?;
@@ -242,7 +236,6 @@ fn runtime_resolver(
                 }
                 super::configure_native_tools(&config);
                 super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd, &config.agent.memory);
-                plugin_host.warm_jit();
                 let seed_permission_mode = Some(super::permission_mode_seed(&config));
                 let packs = config.agent.builtin_skills.packs();
                 let custom_commands = match runtime.remote_project_context() {
@@ -388,8 +381,6 @@ pub(super) fn prepare(
     caudra_providers::accounts::start_account_refresh();
     super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd, &config.agent.memory);
 
-    plugin_host.warm_jit();
-
     let timeouts = Timeouts {
         connect: config.provider.connect_timeout,
         stream: config.provider.stream_timeout,
@@ -442,7 +433,6 @@ pub(super) fn prepare(
                 cli.startup.clone(),
                 cli.runs_lua(),
                 Skipped {
-                    jit: cli.no_jit,
                     snapshots: cli.no_snapshots,
                     commands: cli.no_commands,
                 },

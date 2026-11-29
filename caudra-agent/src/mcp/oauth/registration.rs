@@ -1,7 +1,4 @@
-use std::io::Read;
-
-use isahc::HttpClient;
-use isahc::http::Request;
+use reqwest::Client;
 use serde_json::{Value, json};
 
 use super::OAuthError;
@@ -16,40 +13,16 @@ pub struct ClientRegistration {
 }
 
 pub async fn register_client(
-    client: &HttpClient,
+    client: &Client,
     registration_endpoint: &str,
     redirect_uri: &str,
 ) -> Result<ClientRegistration, OAuthError> {
     let body = registration_body(redirect_uri);
-    let req = Request::post(registration_endpoint)
+    let request = client
+        .post(registration_endpoint)
         .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&body).map_err(|e| OAuthError::Other(e.to_string()))?)
-        .map_err(|e| OAuthError::Other(e.to_string()))?;
-
-    let mut response = smol::unblock({
-        let client = client.clone();
-        move || {
-            client
-                .send(req)
-                .map_err(|e| OAuthError::Network(e.to_string()))
-        }
-    })
-    .await?;
-
-    if !response.status().is_success() {
-        let mut body_str = String::new();
-        let _ = response.body_mut().read_to_string(&mut body_str);
-        return Err(OAuthError::ServerRejected {
-            status: response.status().as_u16(),
-            body: body_str,
-        });
-    }
-
-    let mut body_str = String::new();
-    response
-        .body_mut()
-        .read_to_string(&mut body_str)
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
+        .body(serde_json::to_vec(&body).map_err(|e| OAuthError::Other(e.to_string()))?);
+    let body_str = super::send(request).await?;
 
     let resp: serde_json::Value =
         serde_json::from_str(&body_str).map_err(|e| OAuthError::InvalidResponse(e.to_string()))?;

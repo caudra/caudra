@@ -15,8 +15,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use caudra_config::client::{self, HttpClient};
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
-use caudra_config::{Feature, FeatureDisabled};
+use caudra_config::{Feature, FeatureDisabled, ProxyRoute};
 use caudra_serve::{
     HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, NO_SERVER_LINE, PAIR_LINE,
     READY_LINE, RECORD_FILE, RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE,
@@ -24,10 +25,8 @@ use caudra_serve::{
 };
 use caudra_terminal_holder::{close_all, holders as held, socket_path};
 use futures_util::{SinkExt, StreamExt};
-use isahc::config::Configurable;
-use isahc::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
-use isahc::http::{Method, Request, StatusCode};
-use isahc::{HttpClient, ReadResponseExt};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use tempfile::{Builder, TempDir};
 use test_case::test_case;
@@ -595,10 +594,8 @@ impl Browser {
     /// before, which the state directory still knows.
     fn signed_in(login: &str, token: Option<&str>) -> Self {
         let (origin, code) = login.split_once(LOGIN_FRAGMENT).expect(login);
-        let http = HttpClient::builder()
-            .proxy(None)
-            .build()
-            .expect("http client");
+        let builder = client::builder(&ProxyRoute::direct()).expect("http client builder");
+        let http = HttpClient::build(builder).expect("http client");
         let mut browser = Self {
             origin: origin.to_owned(),
             token: token.unwrap_or_default().to_owned(),
@@ -624,8 +621,9 @@ impl Browser {
             .header(CONTENT_TYPE, JSON_TYPE)
             .body(body.map(|body| body.to_string()).unwrap_or_default())
             .expect("request");
-        let mut reply = self.http.send(request).expect("reply");
-        (reply.status(), reply.text().expect("reply text"))
+        let mut reply = self.http.send_blocking(request).expect("reply");
+        let text = io::read_to_string(reply.body_mut()).expect("reply text");
+        (reply.status(), text)
     }
 
     fn json(&self, method: Method, path: &str, body: Option<Value>) -> Value {

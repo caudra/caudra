@@ -1,14 +1,11 @@
-use std::io::Read;
-
 use caudra_storage::auth::{OAuthTokens, now_millis};
-use isahc::HttpClient;
-use isahc::http::Request;
+use reqwest::Client;
 
 use super::OAuthError;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn exchange_code(
-    client: &HttpClient,
+    client: &Client,
     token_endpoint: &str,
     code: &str,
     redirect_uri: &str,
@@ -32,7 +29,7 @@ pub async fn exchange_code(
 }
 
 pub async fn refresh_token(
-    client: &HttpClient,
+    client: &Client,
     token_endpoint: &str,
     refresh_token: &str,
     client_id: &str,
@@ -56,7 +53,7 @@ pub async fn refresh_token(
 }
 
 async fn token_request(
-    client: &HttpClient,
+    client: &Client,
     token_endpoint: &str,
     params: &[(&str, &str)],
 ) -> Result<OAuthTokens, OAuthError> {
@@ -66,37 +63,11 @@ async fn token_request(
         .collect::<Vec<_>>()
         .join("&");
 
-    let req = Request::post(token_endpoint)
+    let request = client
+        .post(token_endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(body.into_bytes())
-        .map_err(|e| OAuthError::Other(e.to_string()))?;
-
-    let mut response = smol::unblock({
-        let client = client.clone();
-        move || {
-            client
-                .send(req)
-                .map_err(|e| OAuthError::Network(e.to_string()))
-        }
-    })
-    .await?;
-
-    if !response.status().is_success() {
-        let mut body_str = String::new();
-        let _ = response.body_mut().read_to_string(&mut body_str);
-        return Err(OAuthError::ServerRejected {
-            status: response.status().as_u16(),
-            body: body_str,
-        });
-    }
-
-    let mut body_str = String::new();
-    response
-        .body_mut()
-        .read_to_string(&mut body_str)
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
-
-    parse_token_response(&body_str)
+        .body(body);
+    parse_token_response(&super::send(request).await?)
 }
 
 fn parse_token_response(body: &str) -> Result<OAuthTokens, OAuthError> {

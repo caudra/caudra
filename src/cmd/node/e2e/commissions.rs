@@ -27,7 +27,7 @@ use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, WakeLimits};
 use clap::Parser;
 use flume::{Receiver, Sender};
-use isahc::http::Method;
+use http::Method;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

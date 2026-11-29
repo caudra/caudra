@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use caudra_config::client::{HttpClient, Response};
 use caudra_config::user_agent;
 use caudra_storage::media::dimensions;
 use futures_lite::AsyncReadExt;
-use isahc::http::HeaderMap;
-use isahc::http::request::Builder;
-use isahc::{AsyncBody, AsyncReadResponseExt, HttpClient, Request, Response};
+use http::HeaderMap;
+use http::Request;
+use http::request::Builder;
 use serde_json::Value;
 use smol::Timer;
 use tracing::debug;
@@ -66,20 +67,20 @@ pub(super) async fn post_json(
     let request = signed(endpoint, "POST", url)
         .header("content-type", "application/json")
         .body(serde_json::to_vec(body)?)?;
-    reply(client(url).send_async(request).await?).await
+    reply(client(url).send(request).await?).await
 }
 
 pub(super) async fn get_json(endpoint: &ImageEndpoint, url: &str) -> Result<Reply, AgentError> {
-    let request = signed(endpoint, "GET", url).body(())?;
-    reply(client(url).send_async(request).await?).await
+    let request = signed(endpoint, "GET", url).body(Vec::new())?;
+    reply(client(url).send(request).await?).await
 }
 
-async fn reply(mut response: Response<AsyncBody>) -> Result<Reply, AgentError> {
+async fn reply(mut response: Response) -> Result<Reply, AgentError> {
     if !response.status().is_success() {
         return Err(AgentError::from_response(response).await);
     }
     let headers = response.headers().clone();
-    let text = response.text().await?;
+    let text = response.body_mut().text().await?;
     let body = serde_json::from_str(&text)
         .map_err(|error| AgentError::api(BAD_GATEWAY, format!("unreadable reply: {error}")))?;
     Ok(Reply { body, headers })
@@ -90,9 +91,9 @@ async fn reply(mut response: Response<AsyncBody>) -> Result<Reply, AgentError> {
 pub(super) async fn download(url: &str) -> Result<Vec<u8>, AgentError> {
     let request = Request::get(url)
         .header("user-agent", user_agent())
-        .body(())?;
+        .body(Vec::new())?;
     let client = http_client(DOWNLOAD_TIMEOUTS, &proxy_route(Some(url)));
-    let response = client.send_async(request).await?;
+    let response = client.send(request).await?;
     if !response.status().is_success() {
         return Err(AgentError::from_response(response).await);
     }

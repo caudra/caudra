@@ -109,7 +109,7 @@ A session goes to the checkout git moved the worktree to, if it was moved rather
 
 ## Trust across checkouts
 
-A checkout inherits trust that you granted at the same place in another checkout of the repository when the trusted content is identical. Inheritance works in both directions between the main checkout and its worktrees. It covers project permission config and project MCP servers. Each kind compares its own digest, so an edit in one checkout needs fresh trust there and leaves the other checkouts trusted.
+A checkout inherits trust that you granted at the same place in another checkout of the repository when the trusted content is identical. Inheritance works in both directions between the main checkout and its worktrees. It covers project permission config, project MCP servers, and the [project `init.lua`](/docs/plugins/#project-trust) with its Lua modules. Each kind compares its own digest, so an edit in one checkout needs fresh trust there and leaves the other checkouts trusted.
 
 Grants stay on the exact path where you made them. Revoking trust in any checkout also revokes it at the same place in every other checkout, since each of them could otherwise still inherit it.
 

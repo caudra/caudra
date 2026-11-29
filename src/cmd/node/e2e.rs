@@ -24,7 +24,8 @@ use caudra_acp::AcpParams;
 use caudra_agent::prompt::TITLE_SYSTEM;
 use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_agent::worktree::Backend;
-use caudra_config::WorktreesConfig;
+use caudra_config::client::{self, HttpClient};
+use caudra_config::{ProxyRoute, WorktreesConfig};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
@@ -42,10 +43,8 @@ use caudra_storage::sessions::OpenSession;
 use clap::Parser;
 use flume::{Receiver, Sender};
 use futures_util::{SinkExt, StreamExt};
-use isahc::config::Configurable;
-use isahc::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
-use isahc::http::{Method, Request, StatusCode};
-use isahc::{HttpClient, ReadResponseExt};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
@@ -403,6 +402,16 @@ impl AcpConnector for NoSessions {
     }
 }
 
+/// A client for the hub on loopback, never through a proxy, and bounded by `timeout` when set.
+fn loopback_http(timeout: Option<Duration>) -> HttpClient {
+    let builder = client::builder(&ProxyRoute::direct()).unwrap();
+    let builder = match timeout {
+        Some(timeout) => builder.timeout(timeout),
+        None => builder,
+    };
+    HttpClient::build(builder).unwrap()
+}
+
 /// `caudra serve`'s server on `state`, with a browser signed in to it. `server` is `None` for
 /// a server another process runs.
 struct Hub {
@@ -446,14 +455,14 @@ impl Hub {
     fn signed_in(login: &str, server: Option<Server>) -> Self {
         let (origin, code) = login.split_once(LOGIN_FRAGMENT).unwrap();
         let address = origin.strip_prefix(HTTP_SCHEME).unwrap().parse().unwrap();
-        let http = HttpClient::builder().proxy(None).build().unwrap();
+        let http = loopback_http(None);
         let request = Request::post(format!("{origin}{LOGIN_PATH}"))
             .header(ORIGIN, origin)
             .header(CONTENT_TYPE, JSON_TYPE)
             .body(json!({ LOGIN_CODE_FIELD: code }).to_string())
             .unwrap();
         let signed_in: Value =
-            serde_json::from_str(&http.send(request).unwrap().text().unwrap()).unwrap();
+            serde_json::from_reader(http.send_blocking(request).unwrap().into_body()).unwrap();
         Self {
             server,
             address,
@@ -471,8 +480,9 @@ impl Hub {
             .header(CONTENT_TYPE, JSON_TYPE)
             .body(body.map(|body| body.to_string()).unwrap_or_default())
             .unwrap();
-        let mut reply = self.http.send(request).unwrap();
-        (reply.status(), reply.text().unwrap())
+        let mut reply = self.http.send_blocking(request).unwrap();
+        let text = io::read_to_string(reply.body_mut()).unwrap();
+        (reply.status(), text)
     }
 
     fn origin(&self) -> String {

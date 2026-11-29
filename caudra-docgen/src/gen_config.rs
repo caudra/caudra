@@ -1168,7 +1168,7 @@ A tab that works in another directory, such as one a linked hub opened, has its 
 | Custom commands | At once. |
 | Automations | Caudra reads them again each time it lists or arms one. |
 | `workcell.toml` and `sandboxes.toml` | After `/reload`. |
-| `init.lua` | After `/reload`, which runs it again. A changed script never runs by itself. |
+| `init.lua` | After `/reload`, which runs it again. A changed script never runs by itself. A changed project script runs only after you [trust it](/docs/plugins/#project-trust) again. |
 | Global `.env` | `{env:NAME}` references follow it at once. `[websearch]` takes up both its references and the backend variables it leaves to the environment, such as `SEARXNG_URL`. Shell commands and other keys read from the environment keep their startup values until a restart. |
 | Files that `{file:PATH}` reads | When the config file that names them reloads. Caudra does not watch them. |
 | Project `.env` | After a restart. |
@@ -1223,7 +1223,7 @@ An edit that fails to load keeps the last valid version in force, and the footer
 
 ### Project files that grant access
 
-The agent and the repository can both write `.caudra/`, so a project change that grants access waits for you. An edit to the project rules in `permissions.toml` invalidates [project trust](/docs/permissions/#toml-policy), and its allows stay off until you review them in `/permissions`. A [project MCP server that needs review](/docs/mcp/#project-server-trust) waits in `/mcp` until you approve the changed definition. No dialog opens by itself while you work. A `[review permissions]` or `[review MCP]` chip in the status bar opens the review when you are ready. A change that only removes access applies at once.
+The agent and the repository can both write `.caudra/`, so a project change that grants access waits for you. An edit to the project rules in `permissions.toml` invalidates [project trust](/docs/permissions/#toml-policy), and its allows stay off until you review them in `/permissions`. A [project MCP server that needs review](/docs/mcp/#project-server-trust) waits in `/mcp` until you approve the changed definition. A changed [project `init.lua`](/docs/plugins/#project-trust) does not run until you trust it again with `/init-lua trust`. No dialog opens by itself while you work. A `[review permissions]`, `[review MCP]`, or `[review init.lua]` chip in the status bar opens the review when you are ready. For `init.lua`, it says which files to read and how to trust them. A change that only removes access applies at once.
 
 ### Examples
 
@@ -1465,7 +1465,7 @@ Settings apply in this order, and each layer overrides the ones before it:
 2. Global `caudra.toml`
 3. Global `init.lua`, only with Lua plugins turned on
 4. Project `.caudra/caudra.toml`
-5. Project `.caudra/init.lua`, only with Lua plugins turned on
+5. Project `.caudra/init.lua`, only with Lua plugins turned on and once you [trust its files](/docs/plugins/#project-trust)
 6. Command-line flags
 
 Remote sessions load only the client's global configuration. They skip both project layers, project environment files, and project MCP configuration. Remote project context uses a bounded declarative asset manifest instead. See [Remote Workspaces](/docs/remote-workspaces/#project-context-and-trust).

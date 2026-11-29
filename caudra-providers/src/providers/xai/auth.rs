@@ -8,10 +8,10 @@ use std::{env, fs, thread};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_config::client::HttpClient;
 use caudra_storage::accounts::{AccountIdentity, StoredSecret};
 use caudra_storage::auth::{OAuthTokens, now_millis};
-use isahc::ReadResponseExt;
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
+use http::Request;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, warn};
@@ -19,7 +19,7 @@ use tracing::{debug, error, warn};
 use crate::AgentError;
 use crate::accounts::{AccountSecret, LoginCredential};
 use crate::providers::oauth::{AccountStore, RefreshReason, jwt_claims};
-use crate::providers::{ResolvedAuth, urlenc};
+use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 use super::catalog;
 
@@ -119,18 +119,15 @@ struct DeviceTokenError {
     interval: Option<u64>,
 }
 
-fn http_client(timeout: Duration) -> Result<isahc::HttpClient, AgentError> {
-    caudra_config::https_proxy_route()
-        .apply(isahc::HttpClient::builder())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .redirect_policy(RedirectPolicy::None)
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("http client: {e}"),
-        })
+fn http_client(timeout: Duration) -> Result<HttpClient, AgentError> {
+    exchange_client(
+        &caudra_config::https_proxy_route(),
+        CONNECT_TIMEOUT,
+        timeout,
+    )
+    .map_err(|e| AgentError::Config {
+        message: format!("http client: {e}"),
+    })
 }
 
 fn oauth_form_headers() -> Vec<(&'static str, String)> {
@@ -159,16 +156,18 @@ fn post_form(url: &str, body: &str, timeout: Duration) -> Result<(u16, String), 
         });
     }
     let client = http_client(timeout)?;
-    let mut builder = isahc::Request::builder().method("POST").uri(url);
+    let mut builder = Request::builder().method("POST").uri(url);
     for (key, value) in oauth_form_headers() {
         builder = builder.header(key, value);
     }
     let request = builder.body(body.as_bytes().to_vec())?;
-    let mut resp = client.send(request).map_err(|e| AgentError::Config {
-        message: format!("xAI OAuth request: {e}"),
-    })?;
+    let mut resp = client
+        .send_blocking(request)
+        .map_err(|e| AgentError::Config {
+            message: format!("xAI OAuth request: {e}"),
+        })?;
     let status = resp.status().as_u16();
-    let text = resp.text().unwrap_or_default();
+    let text = io::read_to_string(resp.body_mut()).unwrap_or_default();
     Ok((status, text))
 }
 
