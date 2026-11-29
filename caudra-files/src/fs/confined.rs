@@ -61,29 +61,53 @@ pub enum Error {
     Save(#[from] SaveError),
 }
 
-/// The most bytes the file at `relative` may hold when the workbench reads or writes it whole:
-/// [`MAX_DRAWING_BYTES`] for an `.excalidraw` drawing, else [`MAX_FILE_BYTES`].
+/// The most bytes a file named `relative` may hold when the workbench reads or writes it whole:
+/// [`MAX_DRAWING_BYTES`] for an `.excalidraw` drawing, else [`MAX_FILE_BYTES`]. [`Root`] holds a
+/// link to the lower bound of its own name and its target's.
 pub fn file_limit(relative: &str) -> u64 {
-    if drawing(relative) {
-        MAX_DRAWING_BYTES
-    } else {
-        MAX_FILE_BYTES
-    }
+    Bound::named(Path::new(relative)).bytes()
 }
 
-/// The refusal of a file at `relative` past its [`file_limit`].
+/// The refusal of a file named `relative` past its [`file_limit`].
 pub fn too_large(relative: &str) -> Error {
-    if drawing(relative) {
-        Error::DrawingTooLarge
-    } else {
-        Error::TooLarge
-    }
+    Bound::named(Path::new(relative)).exceeded()
 }
 
-fn drawing(relative: &str) -> bool {
-    Path::new(relative)
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(DRAWING_EXTENSION))
+/// How many bytes a file the workbench reads or writes whole may hold, the lower first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Bound {
+    File,
+    Drawing,
+}
+
+impl Bound {
+    fn named(path: &Path) -> Self {
+        let drawing = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(DRAWING_EXTENSION));
+        if drawing { Self::Drawing } else { Self::File }
+    }
+
+    /// The bound of the file named `relative` that resolves to `target`: a drawing's only when both
+    /// names are a drawing's, so a link never lends a drawing's bound to another file, nor takes one
+    /// from the drawing it leads to.
+    fn of(relative: &str, target: &Path) -> Self {
+        Self::named(Path::new(relative)).min(Self::named(target))
+    }
+
+    fn bytes(self) -> u64 {
+        match self {
+            Self::File => MAX_FILE_BYTES,
+            Self::Drawing => MAX_DRAWING_BYTES,
+        }
+    }
+
+    fn exceeded(self) -> Error {
+        match self {
+            Self::File => Error::TooLarge,
+            Self::Drawing => Error::DrawingTooLarge,
+        }
+    }
 }
 
 pub struct Root {
@@ -348,23 +372,33 @@ impl Root {
     }
 
     pub fn read(&self, relative: &str) -> Result<Vec<u8>, Error> {
-        self.read_within(relative, MAX_FILE_BYTES, Error::TooLarge)
+        self.read_within(relative, |_| Bound::File)
     }
 
-    /// [`Root::read`] up to the [`file_limit`] of `relative`, so a drawing may hold more.
+    /// [`Root::read`] up to the [`file_limit`] of `relative` and of the file it resolves to, so a
+    /// drawing may hold more.
     pub fn read_whole(&self, relative: &str) -> Result<Vec<u8>, Error> {
-        self.read_within(relative, file_limit(relative), too_large(relative))
+        self.read_within(relative, |target| Bound::of(relative, target))
     }
 
-    fn read_within(&self, relative: &str, limit: u64, too_large: Error) -> Result<Vec<u8>, Error> {
-        let file = self.open(relative)?;
-        if file.metadata()?.len() > limit {
-            return Err(too_large);
+    fn read_within(
+        &self,
+        relative: &str,
+        bound: impl FnOnce(&Path) -> Bound,
+    ) -> Result<Vec<u8>, Error> {
+        let path = self.resolve(relative)?;
+        if relative.is_empty() {
+            return Err(Error::Path);
+        }
+        let bound = bound(&path);
+        let file = open_no_follow(&path)?;
+        if file.metadata()?.len() > bound.bytes() {
+            return Err(bound.exceeded());
         }
         let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(too_large);
+        file.take(bound.bytes() + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > bound.bytes() {
+            return Err(bound.exceeded());
         }
         Ok(bytes)
     }
@@ -389,8 +423,8 @@ impl Root {
     /// exactly `expected`, checked again right before the file is atomically
     /// replaced, so another write landing in between is refused as
     /// [`SaveError::Stale`] instead of lost. `contents` and the file are
-    /// bounded by the [`file_limit`] of `relative`, the most [`Root::read_whole`]
-    /// returns, so any file a caller could read can be compared whole.
+    /// bounded as [`Root::read_whole`] bounds what it returns, so any file a
+    /// caller could read can be compared whole.
     pub fn replace_bytes(
         &self,
         relative: &str,
@@ -401,11 +435,11 @@ impl Root {
         if relative.is_empty() {
             return Err(Error::Path);
         }
-        let limit = file_limit(relative);
-        if contents.len() as u64 > limit {
-            return Err(too_large(relative));
+        let bound = Bound::of(relative, &path);
+        if contents.len() as u64 > bound.bytes() {
+            return Err(bound.exceeded());
         }
-        read::replace_snapshot(&path, contents, expected, limit, None, || false)?;
+        read::replace_snapshot(&path, contents, expected, bound.bytes(), None, || false)?;
         Ok(())
     }
 
@@ -426,14 +460,16 @@ impl Root {
     }
 
     /// Creates `relative` holding `contents`, never replacing an entry already
-    /// there. On Linux and macOS the file appears whole or not at all.
+    /// there, and bounded as [`Root::read_whole`] would read it. On Linux and macOS the file
+    /// appears whole or not at all.
     pub fn create_file(&self, relative: &str, contents: &str) -> Result<(), Error> {
         let path = self.entry_path(relative)?;
         if relative.is_empty() {
             return Err(Error::Path);
         }
-        if contents.len() as u64 > MAX_FILE_BYTES {
-            return Err(Error::TooLarge);
+        let bound = Bound::of(relative, &path);
+        if contents.len() as u64 > bound.bytes() {
+            return Err(bound.exceeded());
         }
         if contents.contains('\0') {
             return Err(Error::Binary);
@@ -541,20 +577,31 @@ impl Root {
         }
     }
 
+    /// Renames `from` to `to`, never over an entry already there, nor to a name that holds a file
+    /// the workbench reads whole now to a bound it is past.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
-        let from = self.entry_path(from)?;
-        let to = self.entry_path(to)?;
-        if from == self.path || to == self.path {
+        let source = self.entry_path(from)?;
+        let destination = self.entry_path(to)?;
+        if source == self.path || destination == self.path {
             return Err(Error::Path);
         }
+        if let Ok(target) = self.canonical(&source)
+            && let Ok(metadata) = fs::metadata(&target)
+            && metadata.is_file()
+        {
+            let (now, then) = (Bound::of(from, &target), Bound::of(to, &target));
+            if metadata.len() <= now.bytes() && metadata.len() > then.bytes() {
+                return Err(then.exceeded());
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        unix::rename(&from, &to)?;
+        unix::rename(&source, &destination)?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            if to.try_exists()? {
+            if destination.try_exists()? {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
             }
-            fs::rename(from, to)?;
+            fs::rename(source, destination)?;
         }
         Ok(())
     }
@@ -992,6 +1039,9 @@ mod tests {
     const MISSING: &str = "missing.png";
     const DRAWING: &str = "flow.excalidraw";
     const SHOUTED_DRAWING: &str = "flow.EXCALIDRAW";
+    const OTHER_DRAWING: &str = "renamed.excalidraw";
+    #[cfg(unix)]
+    const LINKED_DRAWING: &str = "linked.excalidraw";
     const PICTURE: &[u8] = b"\x89PNG\0\xff";
     const EARLIER: &[u8] = b"what the file held earlier";
     const NESTED: &str = "a/b/new.txt";
@@ -1045,6 +1095,18 @@ mod tests {
         root.create_file(relative, contents)
     }
 
+    #[test]
+    fn create_file_writes_a_drawing_up_to_its_bound() {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let contents = "x".repeat(MAX_DRAWING_BYTES as usize);
+        create(&root, DRAWING, &contents).unwrap();
+        assert_eq!(
+            fs::read_to_string(directory.path().join(DRAWING)).unwrap(),
+            contents
+        );
+    }
+
     #[test_case(FILE; "top_level")]
     #[test_case(NESTED; "missing_parents")]
     fn create_file_writes_the_contents(relative: &str) {
@@ -1079,6 +1141,7 @@ mod tests {
     }
 
     #[test_case(FILE, &"x".repeat(MAX_FILE_BYTES as usize + 1) => matches Err(Error::TooLarge); "too_large")]
+    #[test_case(DRAWING, &"x".repeat(MAX_DRAWING_BYTES as usize + 1) => matches Err(Error::DrawingTooLarge); "drawing_too_large")]
     #[test_case(FILE, "a\0b" => matches Err(Error::Binary); "nul_byte")]
     #[test_case("../new.txt", CONTENTS => matches Err(Error::Path); "parent")]
     #[test_case("/tmp/new.txt", CONTENTS => matches Err(Error::Path); "absolute")]
@@ -1338,6 +1401,58 @@ mod tests {
         root.replace_bytes(DRAWING, &contents, &original).unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), contents);
+    }
+
+    #[cfg(unix)]
+    #[test_case(LINKED_DRAWING, FILE => matches Err(Error::TooLarge); "drawing_link_to_another_file")]
+    #[test_case(LINKED_FILE, DRAWING => matches Err(Error::TooLarge); "other_link_to_a_drawing")]
+    #[test_case(LINKED_DRAWING, DRAWING => matches Ok(()); "drawing_link_to_a_drawing")]
+    fn a_link_reads_and_writes_whole_to_the_lower_bound_of_its_names(
+        link: &str,
+        target: &str,
+    ) -> Result<(), Error> {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let original = "a".repeat(MAX_FILE_BYTES as usize + 1);
+        fs::write(directory.path().join(target), &original).unwrap();
+        symlink(target, directory.path().join(link)).unwrap();
+        let read = root.read_whole(link).map(drop);
+        let replaced = root.replace_bytes(
+            link,
+            original.to_uppercase().as_bytes(),
+            original.as_bytes(),
+        );
+        let held = fs::read_to_string(directory.path().join(target)).unwrap();
+        let written = root.write(link, &original, &held);
+        assert_eq!(read.is_ok(), replaced.is_ok());
+        assert_eq!(read.is_ok(), written.is_ok());
+        assert_eq!(
+            held != original,
+            read.is_ok(),
+            "a refused write leaves the file"
+        );
+        read
+    }
+
+    #[test_case(DRAWING, OTHER_DRAWING, MAX_FILE_BYTES + 1 => matches Ok(()); "drawing_to_a_drawing")]
+    #[test_case(DRAWING, FILE, MAX_FILE_BYTES + 1 => matches Err(Error::TooLarge); "drawing_past_the_bound_of_its_new_name")]
+    #[test_case(DRAWING, FILE, MAX_FILE_BYTES => matches Ok(()); "drawing_within_the_bound_of_its_new_name")]
+    #[test_case(FILE, OTHER_DRAWING, MAX_DRAWING_BYTES + 1 => matches Ok(()); "file_past_every_bound")]
+    fn rename_never_holds_a_file_to_a_bound_it_is_past(
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<(), Error> {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        File::create(directory.path().join(from))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let result = root.rename(from, to);
+        let kept = if result.is_ok() { to } else { from };
+        assert_eq!(names(directory.path()), [kept]);
+        result
     }
 
     #[test]
