@@ -40,8 +40,7 @@ const FORM_PAGE: &str = r#"<!doctype html><title>Newsletter</title>
 </form>"#;
 const LIVE_ENDPOINT: &str = "http://100.64.0.2:8080/v1";
 const LIVE_MODEL: &str = "qwen3.8-27b-decision-2";
-const LIVE_GOAL: &str =
-    "Subscribe to the weekly digest with the name and email in inputs, accepting the terms";
+const LIVE_GOAL: &str = "Subscribe to the weekly digest with the name and email in inputs, accepting the terms";
 
 /// The project's browser, reached as a session would reach the server's.
 struct Lab {
@@ -343,8 +342,5 @@ fn calibrate_against_the_live_engine() {
     runtime.block_on(supervisor.stop());
     assert_eq!(result["status"], "done");
     let page = shown["value"].as_str().unwrap();
-    assert!(
-        page.contains(&format!("{NAME} | {EMAIL} | weekly | true")),
-        "{page}"
-    );
+    assert!(page.contains(&format!("{NAME} | {EMAIL} | weekly | true")), "{page}");
 }

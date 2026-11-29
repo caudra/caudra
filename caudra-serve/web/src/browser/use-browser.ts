@@ -46,7 +46,6 @@ type AgentCursor = Extract<ServerMessage, { type: "agentCursor" }>
 export type PageSize = { width: number; height: number }
 const MAX_DOWNLOADS = 30
 const NO_LINES: ConsoleLine[] = []
-const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
 const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
 
 /** What the page's socket tells most often. Only the parts that show a value read it, so a console
@@ -289,10 +288,6 @@ export function useBrowserPage(
                 message.download
               ].slice(-MAX_DOWNLOADS)
             )
-            break
-          case "ownerBlocked":
-            setGrabbing(false)
-            setError(OWNER_BLOCKED)
             break
           case "error":
             waitingForNewTab.current = null

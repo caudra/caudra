@@ -778,7 +778,7 @@ impl DomViewer {
     }
 
     /// Whether `input` may reach the tab: a pointer passing over it claims nothing, and anything
-    /// else claims an unclaimed tab for the user.
+    /// else makes the tab the user's.
     async fn may_input(&self, input: &DomInputKind) -> bool {
         let session = self.attached.as_ref().map(|attached| &attached.session);
         match input {
@@ -788,9 +788,7 @@ impl DomViewer {
             } => self
                 .tab()
                 .is_some_and(|tab| self.browser.owner(tab) != Some(Owner::Agent)),
-            _ => viewer::claim(&self.browser, session, &self.out)
-                .await
-                .is_some(),
+            _ => viewer::claim(&self.browser, session).await.is_some(),
         }
     }
 

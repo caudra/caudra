@@ -357,21 +357,11 @@ pub(crate) fn send(out: &mpsc::UnboundedSender<Outgoing>, message: &ServerMessag
     }
 }
 
-/// Whether input from a viewer showing `session`'s tab may reach it: an unclaimed tab becomes the
-/// user's, and a tab the agent drives refuses it.
-pub(crate) async fn claim(
-    browser: &Browser,
-    session: Option<&ViewerSession>,
-    out: &mpsc::UnboundedSender<Outgoing>,
-) -> Option<String> {
+/// The tab of `session` once input from its viewer may reach it, which makes the tab the user's:
+/// `None` when it is gone.
+pub(crate) async fn claim(browser: &Browser, session: Option<&ViewerSession>) -> Option<String> {
     let tab = session?.tab().to_owned();
-    match browser.claim_for_user(&tab).await {
-        Ok(()) => Some(tab),
-        Err(_) => {
-            send(out, &ServerMessage::OwnerBlocked { tab });
-            None
-        }
-    }
+    browser.claim_for_user(&tab).await.ok().map(|()| tab)
 }
 
 /// Whether a viewer of project `project` showing `shown` passes `event` on: news of another tab
@@ -385,7 +375,6 @@ pub(crate) fn concerns(project: &str, shown: Option<&str>, event: &ServerMessage
         ServerMessage::Console { tab, .. }
         | ServerMessage::Picker { tab, .. }
         | ServerMessage::Selection { tab, .. }
-        | ServerMessage::OwnerBlocked { tab }
         | ServerMessage::AgentCursor { tab, .. }
         | ServerMessage::RunStep { tab, .. } => shown == Some(tab.as_str()),
         _ => true,
@@ -443,7 +432,7 @@ pub(crate) async fn control(
     out: &mpsc::UnboundedSender<Outgoing>,
     message: ClientMessage,
 ) -> Result<Option<ClientMessage>, BrowserError> {
-    let claimed = || claim(browser, session, out);
+    let claimed = || claim(browser, session);
     match message {
         ClientMessage::Ping { t } => send(out, &ServerMessage::Pong { t }),
         ClientMessage::CloseTab { id } => match (view.holding)(&id) {
@@ -861,7 +850,7 @@ impl Viewer {
     }
 
     async fn may_input(&self) -> Option<String> {
-        claim(&self.browser, self.session.as_ref(), &self.out).await
+        claim(&self.browser, self.session.as_ref()).await
     }
 
     async fn input(&self, method: &str, params: Value) {

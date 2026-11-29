@@ -368,10 +368,7 @@ enum Request {
     Agent(AgentRequest),
     Read(Read),
     /// `run`, or `step` when `once`: the decision engine drives the page toward a goal.
-    Run {
-        spec: RunSpec,
-        once: bool,
-    },
+    Run { spec: RunSpec, once: bool },
 }
 
 /// A `read`: the agent extracts what the page or PDF says, after the server sent it over.
@@ -477,13 +474,17 @@ impl ToolInvocation for BrowserCall {
 /// Sends `request` to the browser of the session's project and returns the server's answer.
 pub(crate) async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Value, String> {
     let reach = reach().ok_or(UNAVAILABLE)?;
-    let call = AgentCall {
+    reach.call(agent_call(ctx, request)).await.into()
+}
+
+/// `request` as the session of `ctx` makes it.
+fn agent_call(ctx: &ToolContext, request: AgentRequest) -> AgentCall {
+    AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: ctx.permissions.project_cwd(),
         session: ctx.session_id.as_ref().map(ToString::to_string),
         request,
-    };
-    reach.call(call).await.into()
+    }
 }
 
 /// Hands a tab to the user, and the session waits for them to hand it back.
@@ -531,12 +532,7 @@ async fn wait(ctx: &ToolContext, tab: String, run: Option<String>) -> Result<Tas
         .ok_or(NO_WAIT)?;
     let call_id = ctx.tool_use_id.clone().ok_or(NO_WAIT)?;
     let reach = reach().ok_or(UNAVAILABLE)?;
-    let call = AgentCall {
-        version: AGENT_PROTOCOL_VERSION,
-        directory: ctx.permissions.project_cwd(),
-        session: ctx.session_id.as_ref().map(ToString::to_string),
-        request: AgentRequest::AwaitHandBack { tab: tab.clone() },
-    };
+    let call = agent_call(ctx, AgentRequest::AwaitHandBack { tab: tab.clone() });
     let metadata = BrowserWaitMetadata {
         root_call_id: ctx
             .root_tool_use_id
@@ -891,17 +887,9 @@ fn header(request: &Request) -> String {
         }),
     };
     let action = value[ACTION_FIELD].as_str().unwrap_or(NAME);
-    match [
-        "goal",
-        "resume",
-        "url",
-        "element",
-        "expression",
-        "download",
-        TAB_FIELD,
-    ]
-    .iter()
-    .find_map(|field| value[*field].as_str())
+    match ["goal", "resume", "url", "element", "expression", "download", TAB_FIELD]
+        .iter()
+        .find_map(|field| value[*field].as_str())
     {
         Some(detail) => format!("{action} {detail}"),
         None => action.to_owned(),
@@ -1603,11 +1591,7 @@ mod tests {
         let rendered = smol::block_on(renderer.render(render_request())).unwrap();
 
         assert_eq!(
-            (
-                rendered.url.as_str(),
-                rendered.html.as_str(),
-                rendered.truncated
-            ),
+            (rendered.url.as_str(), rendered.html.as_str(), rendered.truncated),
             (URL, RENDERED_ARTICLE, true)
         );
         let calls = fake.calls.lock().unwrap();

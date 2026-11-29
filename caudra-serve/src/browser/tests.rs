@@ -666,18 +666,15 @@ async fn the_configured_filter_lists_filter_a_projects_own_profile_and_seed_new_
         FilterList::EasyPrivacy,
         FilterList::Url(Url::parse(LIST_URL).unwrap()),
     ];
-    let browsers =
-        Browsers::new(&StateDir::from_path(state.path().to_owned())).filtering(configured.clone());
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
+        .filtering(configured.clone());
 
     let own = browsers.status(PROJECT_ID).await.unwrap();
     let created = browsers.create_profile(WORK_PROFILE).unwrap();
     browsers
         .set_filter_lists(WORK_PROFILE, vec![FilterList::EasyList])
         .unwrap();
-    browsers
-        .assign(PROJECT_ID, Some(WORK_PROFILE))
-        .await
-        .unwrap();
+    browsers.assign(PROJECT_ID, Some(WORK_PROFILE)).await.unwrap();
     let named = browsers.status(PROJECT_ID).await.unwrap();
 
     assert_eq!(own.filter_lists, configured);
@@ -971,7 +968,11 @@ fn a_named_profile_keeps_the_filter_lists_it_is_given_each_once() {
 #[test_case(WORK_PROFILE, StatusCode::NOT_FOUND, NO_SUCH_PROFILE ; "a_missing_profile")]
 #[test_case("project-p1", StatusCode::CONFLICT, OWN_FILTER_LISTS ; "a_projects_own_profile")]
 #[test_case("Work", StatusCode::BAD_REQUEST, NAME_INVALID ; "an_invalid_name")]
-fn filter_lists_go_only_to_a_named_profile_that_exists(name: &str, status: StatusCode, why: &str) {
+fn filter_lists_go_only_to_a_named_profile_that_exists(
+    name: &str,
+    status: StatusCode,
+    why: &str,
+) {
     let fixture = Fixture::without_browser();
 
     let set = fixture.set_filter_lists(name, vec![FilterList::EasyPrivacy]);
@@ -1230,12 +1231,7 @@ fn a_cookie_source_that_is_not_there_is_named() {
         Some(json!(request)),
     );
 
-    assert_eq!(
-        reply.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{}",
-        reply.body
-    );
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", reply.body);
     assert!(error_of(&reply).contains(NO_BROWSER), "{}", reply.body);
 }
 
@@ -1250,12 +1246,7 @@ fn a_cookie_import_without_a_browser_says_so() {
         Some(json!(request)),
     );
 
-    assert_eq!(
-        reply.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        reply.body
-    );
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.body);
 }
 
 #[test]
@@ -1272,10 +1263,7 @@ fn a_cookie_import_writes_the_confirmed_domains_into_the_profiles_browser() {
         Some(json!(request)),
     );
 
-    assert_eq!(
-        report_of(&reply).domains,
-        one_cookie_for(OTHER_COOKIE_DOMAIN)
-    );
+    assert_eq!(report_of(&reply).domains, one_cookie_for(OTHER_COOKIE_DOMAIN));
     assert!(fixture.profiles()[0].running);
 }
 
@@ -2487,7 +2475,6 @@ fn server_messages() -> Vec<ServerMessage> {
             },
             project: String::new(),
         },
-        ServerMessage::OwnerBlocked { tab: tab() },
         ServerMessage::AgentCursor {
             tab: tab(),
             x: 120.5,
@@ -2824,26 +2811,11 @@ fn golden_wire_fixtures_match() {
         source: Source::Config,
         flavor: Flavor::Full,
     };
-    let cookie_reports = [
-        CookieFormat::Chrome,
-        CookieFormat::Netscape,
-        CookieFormat::Json,
-    ]
-    .map(|format| CookieReport {
+    let cookie_reports = [CookieFormat::Chrome, CookieFormat::Netscape, CookieFormat::Json].map(|format| CookieReport {
         format,
         domains: vec![
-            DomainCookies {
-                domain: COOKIE_DOMAIN.to_owned(),
-                cookies: 12,
-                expired: 2,
-                undecryptable: 3,
-                unsupported: 1,
-                refused: 1,
-            },
-            DomainCookies {
-                domain: OTHER_COOKIE_DOMAIN.to_owned(),
-                ..DomainCookies::default()
-            },
+            DomainCookies { domain: COOKIE_DOMAIN.to_owned(), cookies: 12, expired: 2, undecryptable: 3, unsupported: 1, refused: 1 },
+            DomainCookies { domain: OTHER_COOKIE_DOMAIN.to_owned(), ..DomainCookies::default() },
         ],
         notes: vec!["Skipped 3 encrypted cookies: the Secret Service gave no key".to_owned()],
     });

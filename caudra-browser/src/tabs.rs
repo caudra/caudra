@@ -22,18 +22,14 @@ use crate::BrowserError;
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
 use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
-use crate::filters::{
-    COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer,
-};
+use crate::filters::{COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer};
 use crate::hold::{
     self, HANDOFF_NEEDS_SESSION, HandBack, Hold, NOT_HELD, NOT_WAITER, PageMark, Resolution,
 };
 use crate::launch::Launched;
 use crate::origin::sources::{RECORD_STACKS, Sources};
 use crate::perform::FENCE_WAIT;
-use crate::policy::{
-    self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict,
-};
+use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
 use crate::profile::ProfileLock;
 use crate::wire::{
     ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry, Owner, Picker,
@@ -766,16 +762,20 @@ impl Browser {
 
     /// The user takes `id` over, from the agent too, whose session then waits for it.
     pub fn take_control(&self, id: &str) {
-        let changed = self
-            .with_tab(id, |tab| {
-                let taken = tab.owner != Owner::User;
-                tab.take(None);
-                taken
-            })
-            .unwrap_or(false);
-        if changed {
+        self.take_over(id);
+    }
+
+    /// Makes `id` the user's and returns its fence, `None` when the tab is gone.
+    fn take_over(&self, id: &str) -> Option<Arc<AsyncMutex<()>>> {
+        let (fence, taken) = self.with_tab(id, |tab| {
+            let taken = tab.owner != Owner::User;
+            tab.take(None);
+            (Arc::clone(&tab.fence), taken)
+        })?;
+        if taken {
             self.publish_tabs();
         }
+        Some(fence)
     }
 
     /// The user hands `id` back with `note` for the session waiting for it, which hears of it
@@ -833,16 +833,9 @@ impl Browser {
     /// waiting for it, and the input goes once the agent's action under way finished, waiting
     /// for it [`FENCE_WAIT`] at most.
     pub async fn claim_for_user(&self, id: &str) -> Result<(), BrowserError> {
-        let (fence, taken) = self
-            .with_tab(id, |tab| {
-                let taken = tab.owner != Owner::User;
-                tab.take(None);
-                (Arc::clone(&tab.fence), taken)
-            })
+        let fence = self
+            .take_over(id)
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
-        if taken {
-            self.publish_tabs();
-        }
         let _ = time::timeout(FENCE_WAIT, fence.lock()).await;
         Ok(())
     }
@@ -860,7 +853,7 @@ impl Browser {
         }
     }
 
-    /// Why `session`'s agent may not read or change `id`, which the user controls: `None` when
+    /// Why `session`'s agent may not read or change `id`, which the user controls: `Ok` when
     /// the user does not.
     pub(crate) fn held(&self, id: &str, session: Option<&str>) -> Result<(), BrowserError> {
         match locked(&self.registry).tab(id) {

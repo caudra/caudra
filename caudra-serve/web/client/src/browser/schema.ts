@@ -121,7 +121,6 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("picker"), tab: z.string(), picker: pickerSchema }),
   z.strictObject({ type: z.literal("selection"), tab: z.string(), text: z.string() }),
   z.strictObject({ type: z.literal("download"), download: downloadSchema }),
-  z.strictObject({ type: z.literal("ownerBlocked"), tab: z.string() }),
   z.strictObject({ type: z.literal("agentCursor"), tab: z.string(), x: z.number(), y: z.number(), action: z.string() }),
   z.strictObject({
     type: z.literal("runStep"), tab: z.string(), run: z.string(), op: z.string().nullable(), target: rectSchema.nullable(),

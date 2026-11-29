@@ -6,8 +6,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-pub const RUN_PAUSED: &str =
-    "the user paused the run on this tab; observe again once they resume it";
+pub const RUN_PAUSED: &str = "the user paused the run on this tab; observe again once they resume it";
 pub const NOT_DRIVEN: &str = "no run drives this tab";
 pub const ANOTHER_RUN: &str = "another run drives this tab; open another tab or wait for it to end";
 pub const EMPTY_STEER: &str = "write what the run should do";
@@ -433,10 +432,6 @@ mod tests {
         let step = bounded(step);
 
         assert_eq!(step.top.len(), MAX_LIKELY);
-        assert!(
-            step.top
-                .iter()
-                .all(|likely| likely.label.chars().count() == MAX_LIKELY_CHARS)
-        );
+        assert!(step.top.iter().all(|likely| likely.label.chars().count() == MAX_LIKELY_CHARS));
     }
 }

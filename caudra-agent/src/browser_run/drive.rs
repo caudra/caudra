@@ -33,7 +33,8 @@ const MAX_STALE_RETRIES: usize = 3;
 const MAX_FAILED_ACTIONS: usize = 3;
 /// Actions in a row the user's pause may hold back once the run saw it lifted.
 const MAX_HELD_ACTIONS: usize = 10;
-/// How long one call of a run waits in all for the user to resume it before it stops for them. It fits well within the `code` call that runs it.
+/// How long one call of a run waits in all for the user to resume it before it stops for them.
+/// It fits well within the `code` call that runs it.
 pub(super) const HOLD_WAIT: Duration = Duration::from_secs(30);
 /// How often a held run looks again.
 pub(super) const HOLD_POLL: Duration = Duration::from_millis(250);
@@ -435,10 +436,7 @@ impl<'a> Drive<'a> {
         candidates: Vec<Action>,
     ) -> Result<Action, Halt> {
         let mut ids: Vec<String> = Vec::new();
-        for id in candidates
-            .iter()
-            .filter_map(|action| action.target.element())
-        {
+        for id in candidates.iter().filter_map(|action| action.target.element()) {
             if !ids.iter().any(|seen| seen == id) {
                 ids.push(id.to_owned());
             }
@@ -482,9 +480,9 @@ impl<'a> Drive<'a> {
 
     async fn act(&mut self, observation: &Observation, action: Action) -> Result<Took, Halt> {
         let element = match action.target.element() {
-            Some(id) => {
-                Some(find(observation, id).ok_or(Ending::needs(Need::Guidance, ask::MALFORMED))?)
-            }
+            Some(id) => Some(
+                find(observation, id).ok_or(Ending::needs(Need::Guidance, ask::MALFORMED))?,
+            ),
             None => None,
         };
         let (value, source) = match (action.op, element) {
@@ -657,7 +655,10 @@ impl<'a> Drive<'a> {
 }
 
 fn find<'a>(observation: &'a Observation, id: &str) -> Option<&'a Element> {
-    observation.elements.iter().find(|element| element.id == id)
+    observation
+        .elements
+        .iter()
+        .find(|element| element.id == id)
 }
 
 /// How a refused observation ends the run: waiting for the user when they took the tab over.
@@ -775,10 +776,7 @@ fn outcome(reply: &Value) -> String {
     if reply["dialog"].is_object() {
         said.push("opened a dialog".to_owned());
     }
-    if reply["new_tabs"]
-        .as_array()
-        .is_some_and(|tabs| !tabs.is_empty())
-    {
+    if reply["new_tabs"].as_array().is_some_and(|tabs| !tabs.is_empty()) {
         said.push("opened a new tab".to_owned());
     }
     if reply["downloads"]

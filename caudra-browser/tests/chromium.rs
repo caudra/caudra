@@ -37,9 +37,9 @@ use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
 use caudra_browser::viewer::{self, Outgoing, ProjectView};
 use caudra_browser::wire::{
-    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
-    DownloadState, FrameHeader, MouseButton, MouseEvent, Owner, RegionHeader, ServerMessage,
-    ShotArea, TabSummary, TouchEvent, ViewerKind, decode_frame,
+    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies, DownloadState,
+    FrameHeader, MouseButton, MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary,
+    TouchEvent, ViewerKind, decode_frame,
 };
 use caudra_browser::{Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor};
 use caudra_config::browser::FilterList;
@@ -3079,18 +3079,16 @@ async fn a_context_policy_holds_only_its_own_contexts_tabs() {
     let default = open(&lab, LAB).await;
     let browser = lab.supervisor.current().unwrap();
     let context = browser.context_of_tab(&incognito).unwrap();
-    let policy: Arc<dyn RequestPolicy> =
-        Arc::new(|request: &Paused<'_>| match request.url.ends_with(SECOND) {
+    let policy: Arc<dyn RequestPolicy> = Arc::new(|request: &Paused<'_>| {
+        match request.url.ends_with(SECOND) {
             true => Verdict::Block(CONTEXT_POLICY.into()),
             false => Verdict::Allow,
-        });
+        }
+    });
 
     browser.set_context_policy(&context, Some(policy)).await;
 
-    assert_eq!(
-        evaluate(&lab, &incognito, FETCH_SECOND).await,
-        FETCH_BLOCKED
-    );
+    assert_eq!(evaluate(&lab, &incognito, FETCH_SECOND).await, FETCH_BLOCKED);
     assert_eq!(evaluate(&lab, &default, FETCH_SECOND).await, FETCHED);
     blocked_reaches(&lab, &incognito, 1).await;
     browser.set_context_policy(&context, None).await;
@@ -3113,10 +3111,7 @@ async fn filtering_overhead_on_a_heavy_page() {
     .await
     .unwrap()
     .unwrap();
-    eprintln!(
-        "EasyList and EasyPrivacy downloaded and compiled in {:?}",
-        started.elapsed()
-    );
+    eprintln!("EasyList and EasyPrivacy downloaded and compiled in {:?}", started.elapsed());
     let page = format!("{}{HEAVY}", lab.site);
     let asset = format!("{}{HEAVY_ASSET_PREFIX}1.js", lab.site);
     let request = Paused {
@@ -3149,10 +3144,7 @@ async fn filtering_overhead_on_a_heavy_page() {
             browser.navigate(&tab, &page).await.unwrap();
             took.push(
                 eventually(|| async {
-                    evaluate(&lab, &tab, LOAD_MILLIS)
-                        .await
-                        .as_f64()
-                        .filter(|took| *took > 0.0)
+                    evaluate(&lab, &tab, LOAD_MILLIS).await.as_f64().filter(|took| *took > 0.0)
                 })
                 .await,
             );
@@ -3415,10 +3407,7 @@ async fn renders_and_prerenders_run_outside_the_profiles_filters() {
     assert_eq!(centre(&image), LIGHT_COLOUR);
     assert!(page.is_ok(), "{page:?}");
     let reached = site.paths();
-    assert!(
-        reached.iter().any(|path| path == BANNER_PATH),
-        "{reached:?}"
-    );
+    assert!(reached.iter().any(|path| path == BANNER_PATH), "{reached:?}");
 }
 
 #[test_case(true, REACHED ; "a_listed_port")]

@@ -394,10 +394,6 @@ pub enum ServerMessage {
         #[serde(skip)]
         project: String,
     },
-    /// The agent drives this tab; input was dropped until the user takes control.
-    OwnerBlocked {
-        tab: String,
-    },
     /// Where the agent is about to act, in page CSS pixels.
     AgentCursor {
         tab: String,
