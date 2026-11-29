@@ -16,6 +16,11 @@ const LINE_HEIGHT = 10
 const NESTED_RUST = "mod outer {\n    impl Thing {\n        fn method(&self) {\n            work();\n        }\n    }\n}\nfn one() {}\n"
 const TYPST_SECTIONS = "= One\n\n== Two\ntext\n=== Three\ntext\n== Four\ntext\n"
 const NESTED_TYPST = "#let outer(x) = {\n  let inner(y) = {\n    y + 1\n  }\n  inner(x)\n}\ntext\n"
+const TYPST_CALLS = "#cvEntry(\n  title: [A],\n  description: list(\n    [one],\n    [two],\n  ),\n)\n#cvEntry(title: [B])\n"
+const LATEX_SECTIONS = "\\documentclass{article}\n\\begin{document}\n\\part{P}\n\\chapter{C}\n\\section{One}\ntext\n\\subsection*{Sub}\ntext\n"
+  + "\\subsubsection{Deep}\n\\paragraph{Para}\n\\subparagraph{Sp}\ntext\n\\section{Two}\ntext\n\\end{document}\n"
+const LATEX_ENVIRONMENTS = "\\begin{figure}\n  \\centering\n  \\begin{tabular}{ll}\n    a & b \\\\\n  \\end{tabular}\n  \\caption{x}\n\\end{figure}\n"
+  + "\\begin{center}x\\end{center}\n\\begin{itemize}\\item a\n\\end{itemize} done\n"
 const NESTED: Scope[] = [{ line: 1, end: 30, depth: 0 }, { line: 2, end: 20, depth: 1 }, { line: 3, end: 10, depth: 2 }]
 
 function parsed(doc: string, language: Extension): EditorState {
@@ -31,6 +36,7 @@ async function loaded(path: string): Promise<Extension> {
 }
 
 const TYPST = await loaded("main.typ")
+const LATEX = await loaded("main.tex")
 
 function lineRange(state: EditorState, first: number, last: number): [number, number] {
   return [state.doc.line(first).from, state.doc.line(last).to]
@@ -108,9 +114,41 @@ test.each<[string, string, Extension, Scope[]]>([
   ["typst definitions and show rules under headings",
     "= Setup\n#let f(x) = {\n  x\n}\n== Use\n#show heading: it => [\n  #it.body\n]\n", TYPST,
     [{ line: 1, end: 9, depth: 0 }, { line: 2, end: 3, depth: 1 }, { line: 5, end: 9, depth: 1 }, { line: 6, end: 7, depth: 2 }]],
-  ["typst heading markers in raw and in brackets", "```\n= raw\n```\n#figure[\n= Inside\n]\n", TYPST, []],
+  ["typst heading markers in raw and in a bracket, which pins as a call", "```\n= raw\n```\n#figure[\n= Inside\n]\n", TYPST,
+    [{ line: 4, end: 5, depth: 0 }]],
   ["a typst definition on its parent's line", "#let a = 1; #let b = {\n  let c() = {\n    2\n  }\n}\n", TYPST,
     [{ line: 1, end: 4, depth: 0 }, { line: 2, end: 3, depth: 1 }]],
+  ["multi-line typst calls and named arguments, but not one-line items or calls", TYPST_CALLS, TYPST,
+    [{ line: 1, end: 6, depth: 0 }, { line: 3, end: 5, depth: 1 }]],
+  ["a typst figure holding a table, and a content block",
+    "#figure(\n  table(\n    columns: 2,\n    [a], [b],\n  ),\n  caption: [T],\n)\n#block[\n  text\n]\n", TYPST,
+    [{ line: 1, end: 6, depth: 0 }, { line: 2, end: 4, depth: 1 }, { line: 8, end: 9, depth: 0 }]],
+  ["a typst list item that opens a multi-line call", "#list(\n  [one],\n  [two #f(\n    x,\n  )],\n)\n", TYPST,
+    [{ line: 1, end: 5, depth: 0 }, { line: 3, end: 4, depth: 1 }]],
+  ["a typst line that closes one call and opens another", "#f(\n  a,\n)[\n  body\n]\n", TYPST,
+    [{ line: 1, end: 3, depth: 0 }, { line: 3, end: 4, depth: 0 }]],
+  ["typst calls under a heading", "= CV\n#cvEntry(\n  a: 1,\n)\n", TYPST,
+    [{ line: 1, end: 5, depth: 0 }, { line: 2, end: 3, depth: 1 }]],
+  ["typst brackets in one-line calls, strings, comments, raw and markup",
+    "#f(a, \"(\")\n#g(\"[\", [x])\n// #h(\n/* #h( */\n`#h(`\n```typ\n#h(\n```\ntext ( and { in markup\n", TYPST, []],
+  ["latex sections nested by level, starred too, ending before the document's end", LATEX_SECTIONS, LATEX,
+    [{ line: 3, end: 14, depth: 0 }, { line: 4, end: 14, depth: 1 }, { line: 5, end: 12, depth: 2 }, { line: 7, end: 12, depth: 3 },
+      { line: 9, end: 12, depth: 4 }, { line: 10, end: 12, depth: 5 }, { line: 11, end: 12, depth: 6 }, { line: 13, end: 14, depth: 2 }]],
+  ["nested latex environments, leaving out one-line ones", LATEX_ENVIRONMENTS, LATEX,
+    [{ line: 1, end: 6, depth: 0 }, { line: 3, end: 4, depth: 1 }, { line: 9, end: 10, depth: 0 }]],
+  ["latex sections inside an environment, ending with it",
+    "\\begin{document}\n\\section{A}\n\\begin{frame}\n\\subsection{B}\ntext\n\\end{frame}\ntext\n\\end{document}\n", LATEX,
+    [{ line: 2, end: 7, depth: 0 }, { line: 3, end: 5, depth: 1 }, { line: 4, end: 5, depth: 2 }]],
+  ["latex commands in comments, verbatim and \\verb, after an escaped percent",
+    "% \\section{No}\n50\\% done \\begin{itemize}\n\\item x\n\\end{itemize}\n\\begin{verbatim}\n\\section{No} % \\end{itemize}\n\\end{verbatim}\n"
+      + "\\verb|\\begin{quote}| text\n\\begin{quote} % \\end{quote}\nq\n\\end{quote}\n", LATEX,
+    [{ line: 2, end: 3, depth: 0 }, { line: 5, end: 6, depth: 0 }, { line: 9, end: 10, depth: 0 }]],
+  ["multi-line latex definitions, but not one-line ones or the commands in their bodies",
+    "\\newcommand{\\one}{x}\n\\newcommand{\\two}[1]{%\n  \\section{#1}\n}\n\\newenvironment{box}{%\n  \\begin{center}\n}{%\n  \\end{center}\n}\n\\section{After}\ntext\n",
+    LATEX, [{ line: 2, end: 3, depth: 0 }, { line: 5, end: 8, depth: 0 }, { line: 10, end: 12, depth: 0 }]],
+  ["a latex environment on its parent's line", "\\begin{figure}\\begin{center}\n  x\n\\end{center}\\end{figure}\n", LATEX,
+    [{ line: 1, end: 2, depth: 0 }]],
+  ["a latex \\end that matches no \\begin", "\\begin{a}\n\\end{b}\nx\n\\end{a}\n", LATEX, [{ line: 1, end: 3, depth: 0 }]],
   ["plain text", "fn f() {\n    x();\n}\n", [], []],
 ])("scopes of %s", (_, doc, language, expected) => {
   const state = parsed(doc, language)
@@ -124,6 +162,10 @@ test.each<[string, string, Extension, [number, number], number[]]>([
   ["typst inside the inner function", NESTED_TYPST, TYPST, [3, 3], [1, 2]],
   ["typst below the outer function", NESTED_TYPST, TYPST, [7, 7], []],
   ["typst inside a nested section", TYPST_SECTIONS, TYPST, [6, 6], [1, 3, 5]],
+  ["typst inside a call's argument", TYPST_CALLS, TYPST, [4, 4], [1, 3]],
+  ["latex inside a nested environment", LATEX_ENVIRONMENTS, LATEX, [4, 4], [1, 3]],
+  ["latex inside a nested section", LATEX_SECTIONS, LATEX, [12, 12], [3, 4, 5, 7, 9, 10, 11]],
+  ["latex below every section", LATEX_SECTIONS, LATEX, [15, 15], []],
 ])("scopes overlapping a range of %s include its enclosing scopes", (_, doc, language, [first, last], lines) => {
   const state = parsed(doc, language)
   expect(scopes(state, ...lineRange(state, first, last)).map(scope => scope.line)).toEqual(lines)

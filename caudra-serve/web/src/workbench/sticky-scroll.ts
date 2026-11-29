@@ -12,9 +12,22 @@ const CLOSING_LINE = /^(?:\s|[)\]}>;,]|<\/[^\s>]*>)*$/
 const HEADING = /^(?:ATX|Setext)Heading(\d)$/
 const INDENT = /^\s*/
 const TYPST_HEADING = /^\s*(=+)/
-const TYPST_DEFINITION = /^#?(?:let|show)$/
 const TYPST_BRACKETS = new Set(["paren", "squareBracket", "brace"])
 const OPENING_BRACKETS = "([{"
+/** A LaTeX environment boundary, a command, an escaped character, a comment, or a brace. */
+const LATEX_TOKEN = /\\(?:(begin|end)\s*\{([^{}]*)\}|([a-zA-Z@]+)|.?)|%|[{}]/g
+/** A last line holding only closing brackets, `\end{…}`s, and a comment ends the scope on the line before it. */
+const LATEX_CLOSING_LINE = /^(?:\s|[)\]}>;,]|\\end\s*\{[^{}]*\})*(?:%.*)?$/
+/** The level of each sectioning command, outermost first. */
+const LATEX_LEVELS = new Map(["part", "chapter", "section", "subsection", "subsubsection", "paragraph", "subparagraph"]
+  .map((name, level) => [name, level] as const))
+const LATEX_DEFINITIONS = new Set(["newcommand", "renewcommand", "providecommand", "def", "gdef", "edef", "xdef",
+  "newenvironment", "renewenvironment", "NewDocumentCommand", "RenewDocumentCommand", "ProvideDocumentCommand",
+  "DeclareDocumentCommand", "NewDocumentEnvironment", "RenewDocumentEnvironment"])
+/** Environments whose body LaTeX reads as text up to their exact `\end{…}`. */
+const LATEX_VERBATIM = /^(?:verbatim|Verbatim|BVerbatim|LVerbatim|lstlisting|minted|comment|filecontents)\*?$/
+/** Spans the whole body, so pinning it would only take a slot. */
+const LATEX_DOCUMENT = "document"
 /** A header must scroll this far above its slot to pin, so a line placed exactly at its slot
  * does not pin on a fractional scroll position. */
 const SUBPIXEL = 1
@@ -71,6 +84,7 @@ export function scopes(state: EditorState, from: number, to: number): Scope[] {
   const name = state.facet(language)?.name
   if (name === "markdown") return sections(state, from, to)
   if (name === "typst") return typstScopes(state, from, to)
+  if (name === "stex") return latexScopes(state, from, to)
   const definitions = name === undefined ? undefined : DEFINITIONS.get(name)
   if (!definitions) return []
   const { doc } = state
@@ -106,35 +120,44 @@ function sections(state: EditorState, from: number, to: number): Scope[] {
   return overlapping(state, all, from, to)
 }
 
-/** Typst headings outside brackets nest like Markdown sections. A `let` or `show` whose brackets
- * stay open past its line runs to the line where they close again. Brackets count only where the
- * highlighter tokens them as brackets, so those in strings, raw, comments, and markup text do not. */
+/** Typst headings outside brackets nest like Markdown sections. A line that leaves a bracket open,
+ * such as `#cvEntry(`, `description: list(`, `#block[`, or `#let f(x) = {`, runs to the line where
+ * the brackets open before it close again. Brackets count only where the highlighter tokens them
+ * as brackets, so those in strings, raw, comments, and markup text do not. */
 function typstScopes(state: EditorState, from: number, to: number): Scope[] {
   const { doc } = state
   const all: Scope[] = []
   const headings: { level: number; scope: Scope }[] = []
-  const definitions: { brackets: number; scope: Scope }[] = []
+  /** Each open group keeps how many brackets were open outside it. */
+  const groups: { brackets: number; scope: Scope }[] = []
   const last = doc.lineAt(to).number
   const lines = doc.iterLines()
   let text = lines.next().value
   let number = 1
   let lineFrom = 0
   let brackets = 0
-  const closeDefinitions = () => {
-    while (definitions.length && definitions[definitions.length - 1].brackets >= brackets)
-      definitions.pop()!.scope.end = CLOSING_LINE.test(text) ? number - 1 : number
+  /** The fewest brackets open anywhere on the current line. */
+  let low = 0
+  const endLine = () => {
+    while (groups.length && groups[groups.length - 1].brackets >= low)
+      groups.pop()!.scope.end = CLOSING_LINE.test(text) ? number - 1 : number
+    if (brackets <= low || number > last || all.at(-1)?.line === number) return
+    const scope = { line: number, end: doc.lines, depth: headings.length + groups.length }
+    all.push(scope)
+    groups.push({ brackets: low, scope })
   }
   const cursor = syntaxTree(state).cursor()
   while (cursor.next()) {
     const { name, from: start, to: end } = cursor
     if (start > lineFrom + text.length) {
-      closeDefinitions()
-      if (number > last && !headings.length && !definitions.length) break
+      endLine()
+      if (number > last && !headings.length && !groups.length) break
       while (start > lineFrom + text.length) {
         lineFrom += text.length + 1
         text = lines.next().value
         number++
       }
+      low = brackets
     }
     const level = name === "heading" && start === lineFrom && !brackets ? TYPST_HEADING.exec(text)?.[1].length : undefined
     if (level) {
@@ -143,16 +166,120 @@ function typstScopes(state: EditorState, from: number, to: number): Scope[] {
       const scope = { line: number, end: doc.lines, depth: headings.length }
       all.push(scope)
       headings.push({ level, scope })
-    } else if (name === "keyword" && number <= last && definitions.at(-1)?.scope.line !== number
-      && TYPST_DEFINITION.test(text.slice(start - lineFrom, end - lineFrom))) {
-      const scope = { line: number, end: doc.lines, depth: headings.length + definitions.length }
-      all.push(scope)
-      definitions.push({ brackets, scope })
     } else if (TYPST_BRACKETS.has(name))
       for (let at = start - lineFrom; at < end - lineFrom; at++)
-        brackets = OPENING_BRACKETS.includes(text[at]) ? brackets + 1 : Math.max(brackets - 1, 0)
+        if (OPENING_BRACKETS.includes(text[at])) brackets++
+        else low = Math.min(low, brackets = Math.max(brackets - 1, 0))
   }
-  closeDefinitions()
+  endLine()
+  return overlapping(state, all, from, to)
+}
+
+/** An open LaTeX environment, section, or definition, and the scope of the nearest open entry
+ * around it that pins. */
+type LatexEntry = { scope: Scope | null; outer: Scope | null; environment?: string; level?: number }
+
+/** LaTeX sections nest like Markdown sections by level, from `\part` to `\subparagraph`, and end
+ * with the environment around them. An environment pins from its `\begin` to its `\end`, except
+ * `document`. A `\newcommand`, `\def`, or similar whose braces stay open past its line runs to the
+ * line where they close, and nothing in its body pins. Text after a `%`, the argument of `\verb`,
+ * and the body of a verbatim environment do not count. */
+function latexScopes(state: EditorState, from: number, to: number): Scope[] {
+  const { doc } = state
+  const all: Scope[] = []
+  const stack: LatexEntry[] = []
+  const last = doc.lineAt(to).number
+  /** How many open entries pin. */
+  let pinned = 0
+  let number = 0
+  let text = ""
+  let definition: LatexEntry | null = null
+  /** How many braces are open since the open definition's command. */
+  let braces = 0
+  /** The `\end{…}` that closes the open verbatim environment. */
+  let verbatim: string | null = null
+  const push = (entry: { environment?: string; level?: number }): LatexEntry => {
+    const top = stack.at(-1)
+    const outer = top ? top.scope ?? top.outer : null
+    const scope = number <= last && outer?.line !== number && entry.environment !== LATEX_DOCUMENT
+      ? { line: number, end: doc.lines, depth: outer ? outer.depth + 1 : 0 } : null
+    if (scope) {
+      all.push(scope)
+      pinned++
+    }
+    const opened = { ...entry, scope, outer }
+    stack.push(opened)
+    return opened
+  }
+  /** Ends the entry at `index` on line `end`, and the entries inside it on the line before this one. */
+  const close = (index: number, end: number) => {
+    while (stack.length > index) {
+      const entry = stack.pop()!
+      if (entry === definition) definition = null
+      if (!entry.scope) continue
+      entry.scope.end = stack.length === index ? end : number - 1
+      pinned--
+    }
+  }
+  const closingEnd = () => LATEX_CLOSING_LINE.test(text) ? number - 1 : number
+  for (const line of doc.iterLines()) {
+    number++
+    if (number > last && !pinned) break
+    text = line
+    /** Whether this line continues a definition's body. */
+    const body = definition !== null && braces > 0
+    LATEX_TOKEN.lastIndex = 0
+    if (verbatim !== null) {
+      const end = text.indexOf(verbatim)
+      if (end < 0) continue
+      LATEX_TOKEN.lastIndex = end + verbatim.length
+      verbatim = null
+      close(stack.length - 1, closingEnd())
+    }
+    if (!body && !text.includes("\\", LATEX_TOKEN.lastIndex)) continue
+    for (let match; (match = LATEX_TOKEN.exec(text));) {
+      const [token, boundary, name = "", command] = match
+      if (token === "%") break
+      if (token === "{") braces++
+      else if (token === "}") braces = Math.max(braces - 1, 0)
+      else if (command === "verb") {
+        let at = LATEX_TOKEN.lastIndex
+        if (text[at] === "*") at++
+        const end = at < text.length ? text.indexOf(text[at], at + 1) : -1
+        if (end < 0) break
+        LATEX_TOKEN.lastIndex = end + 1
+      } else if (body) continue
+      else if (boundary === "begin") {
+        push({ environment: name })
+        if (!LATEX_VERBATIM.test(name)) continue
+        const marker = `\\end{${name}}`
+        const end = text.indexOf(marker, LATEX_TOKEN.lastIndex)
+        if (end < 0) {
+          verbatim = marker
+          break
+        }
+        close(stack.length - 1, number)
+        LATEX_TOKEN.lastIndex = end + marker.length
+      } else if (boundary === "end") {
+        let index = stack.length - 1
+        while (index >= 0 && stack[index].environment !== name) index--
+        if (index >= 0) close(index, closingEnd())
+      } else if (command !== undefined) {
+        const level = LATEX_LEVELS.get(command)
+        if (level !== undefined) {
+          let index = stack.length
+          while (index > 0 && (stack[index - 1].level ?? -1) >= level) index--
+          close(index, number - 1)
+          push({ level })
+        } else if (LATEX_DEFINITIONS.has(command) && !(definition && braces > 0)) {
+          if (definition) close(stack.indexOf(definition), number)
+          definition = push({})
+          braces = 0
+        }
+      }
+    }
+    if (definition && !braces) close(stack.indexOf(definition), closingEnd())
+  }
   return overlapping(state, all, from, to)
 }
 
