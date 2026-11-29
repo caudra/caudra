@@ -3,8 +3,7 @@ use std::fmt;
 use std::process::Command;
 use std::sync::Mutex;
 
-use isahc::config::Configurable;
-use isahc::http::Uri;
+use http::Uri;
 use tracing::warn;
 use url::{Host, Url};
 
@@ -27,7 +26,7 @@ const HTTPS_SCHEME: &str = "https";
 static WARNED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 
 /// The proxies Caudra's own requests use, read from a lookup the caller
-/// trusts instead of from libcurl's view of the process environment.
+/// trusts instead of from the process environment.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProxyEnv {
     http: Option<Uri>,
@@ -134,8 +133,8 @@ impl fmt::Debug for ProxyEnv {
     }
 }
 
-/// The proxy for one endpoint, set explicitly on an isahc client so libcurl
-/// never consults the process environment.
+/// The proxy for one endpoint, set explicitly on every client so none
+/// consults the process environment.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProxyRoute {
     proxy: Option<Uri>,
@@ -151,19 +150,11 @@ impl ProxyRoute {
         self.proxy.is_none()
     }
 
-    /// The proxy and its bypass list, for a client that is not isahc.
+    /// The proxy and its bypass list.
     pub fn proxy(&self) -> Option<(&Uri, &[String])> {
         self.proxy
             .as_ref()
             .map(|proxy| (proxy, self.bypass.as_slice()))
-    }
-
-    /// Sets the bypass list even when it is empty: an unset one would let
-    /// libcurl read `no_proxy` from the process environment.
-    pub fn apply<C: Configurable>(&self, builder: C) -> C {
-        builder
-            .proxy(self.proxy.clone())
-            .proxy_blacklist(self.bypass.clone())
     }
 }
 
@@ -222,8 +213,8 @@ mod tests {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use isahc::config::Configurable;
-    use isahc::{HttpClient, ReadResponseExt};
+    use rustls::NamedGroup;
+    use rustls::crypto::aws_lc_rs;
     use test_case::test_case;
     use url::Url;
 
@@ -386,14 +377,6 @@ mod tests {
     }
 
     fn get(route: &ProxyRoute, url: &str) -> String {
-        let client = route
-            .apply(HttpClient::builder().timeout(IO_TIMEOUT))
-            .build()
-            .unwrap();
-        client.get(url).unwrap().text().unwrap()
-    }
-
-    fn reqwest_get(route: &ProxyRoute, url: &str) -> String {
         let client = client::builder(route)
             .unwrap()
             .timeout(IO_TIMEOUT)
@@ -408,9 +391,8 @@ mod tests {
         env(pairs).route(&Url::parse(url).unwrap())
     }
 
-    #[test_case(get; "curl")]
-    #[test_case(reqwest_get; "reqwest")]
-    fn requests_go_through_the_proxy(get: fn(&ProxyRoute, &str) -> String) {
+    #[test]
+    fn requests_go_through_the_proxy() {
         let (proxy, address) = listener();
         let server = serve_once(proxy);
         let route = route(
@@ -426,9 +408,8 @@ mod tests {
         );
     }
 
-    #[test_case(get; "curl")]
-    #[test_case(reqwest_get; "reqwest")]
-    fn proxy_credentials_reach_the_proxy(get: fn(&ProxyRoute, &str) -> String) {
+    #[test]
+    fn proxy_credentials_reach_the_proxy() {
         let (proxy, address) = listener();
         let server = serve_once(proxy);
         let proxy_url = format!("http://{PROXY_USER}:{PROXY_PASSWORD}@{address}");
@@ -437,9 +418,8 @@ mod tests {
         assert!(server.join().unwrap().contains(PROXY_BASIC));
     }
 
-    #[test_case(get; "curl")]
-    #[test_case(reqwest_get; "reqwest")]
-    fn a_bypassed_host_dials_directly(get: fn(&ProxyRoute, &str) -> String) {
+    #[test]
+    fn a_bypassed_host_dials_directly() {
         let (proxy, proxy_address) = listener();
         let (origin, origin_address) = listener();
         let port = origin_address.rsplit_once(':').unwrap().1;
@@ -501,6 +481,16 @@ mod tests {
         assert!(matches!(pinned, Err(ClientError::NoAddress(host)) if host == PINNED_HOST));
     }
 
+    /// reqwest uses AWS-LC's default provider when none is installed, and
+    /// rustls sends a key share only for the first group it lists.
+    #[test]
+    fn tls_offers_the_post_quantum_key_exchange_first() {
+        assert_eq!(
+            aws_lc_rs::default_provider().kx_groups[0].name(),
+            NamedGroup::X25519MLKEM768
+        );
+    }
+
     #[test]
     fn redirects_are_not_followed() {
         let (origin, address) = listener();
@@ -519,52 +509,5 @@ mod tests {
         });
         assert_eq!(status.unwrap().unwrap(), REDIRECT_STATUS);
         server.join().unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    mod descriptors {
-        use std::fs::File;
-        use std::os::fd::AsRawFd;
-
-        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-
-        use super::{get, listener, serve_once};
-        use crate::ProxyRoute;
-
-        /// `FD_SETSIZE`: the first descriptor `select()` cannot watch.
-        const SELECT_LIMIT: usize = 1024;
-        const OPEN_FILES_NEEDED: u64 = 2 * SELECT_LIMIT as u64;
-        const FILLER: &str = "/dev/null";
-        const RAISE_LIMIT: &str = "the hard open-file limit leaves room past select()'s";
-
-        /// A long-running `caudra serve` holds more than a thousand
-        /// descriptors, so the sockets its requests open are numbered past
-        /// what `select()` can watch. A libcurl built without `poll()`
-        /// refuses those connections.
-        #[test]
-        fn a_socket_numbered_past_select_limit_still_connects() {
-            let limit = getrlimit(Resource::Nofile);
-            if limit
-                .current
-                .is_some_and(|current| current < OPEN_FILES_NEEDED)
-            {
-                let raised = Rlimit {
-                    current: Some(OPEN_FILES_NEEDED),
-                    maximum: limit.maximum,
-                };
-                setrlimit(Resource::Nofile, raised).expect(RAISE_LIMIT);
-            }
-            let held: Vec<File> = (0..SELECT_LIMIT)
-                .map(|_| File::open(FILLER).unwrap())
-                .collect();
-            assert!(held.last().unwrap().as_raw_fd() >= SELECT_LIMIT as i32);
-            let (origin, address) = listener();
-            let server = serve_once(origin);
-            assert_eq!(
-                get(&ProxyRoute::direct(), &format!("http://{address}/")),
-                "ok"
-            );
-            server.join().unwrap();
-        }
     }
 }

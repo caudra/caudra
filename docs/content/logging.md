@@ -67,7 +67,7 @@ The `session_id` field tells them apart.
 explicitly logs use one of `caudra::agent`, `caudra::provider`, `caudra::tool`, `caudra::mcp`,
 `caudra::permission`, or `caudra::session`, and those are the ones worth
 filtering on. Anything else, including records from dependencies, carries the
-Rust module path it came from, such as `isahc::handler`.
+Rust module path it came from, such as `reqwest::connect`.
 
 `fields.event` names what happened, and `fields.outcome` is
 one of `ok`, `error`, `cancelled`, or `timeout`.

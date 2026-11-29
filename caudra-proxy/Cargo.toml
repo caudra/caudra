@@ -11,9 +11,10 @@ rust-version.workspace = true
 [dependencies]
 bytes = { workspace = true }
 futures-lite = { workspace = true }
+futures-util = { workspace = true, features = ["io"] }
 http = { workspace = true }
-isahc = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true, features = ["prefer-post-quantum"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -22,9 +23,6 @@ workspace-hack.workspace = true
 
 [dev-dependencies]
 test-case = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

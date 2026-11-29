@@ -6,15 +6,16 @@
 //! signature, so nothing ties the bytes to Google beyond the HTTPS connection to its host.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use isahc::config::{Configurable, RedirectPolicy};
-use isahc::http::{StatusCode, header};
-use isahc::{HttpClient, Request};
+use caudra_config::client;
+use reqwest::redirect::Policy;
+use reqwest::{RequestBuilder, Response, StatusCode, header};
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 use url::Url;
 
 use crate::discover::{self, Flavor};
@@ -27,13 +28,12 @@ const FULL: &str = "chrome";
 const ZIP_SUFFIX: &str = ".zip";
 const PARTIAL_SUFFIX: &str = ".partial";
 const UNPACKING_PREFIX: &str = ".unpacking-";
-const CHUNK_BYTES: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A download slower than this many bytes a second for [`STALL_TIMEOUT`] is given up.
-const STALL_BYTES_PER_SECOND: u32 = 1024;
+const STALL_BYTES_PER_SECOND: u64 = 1024;
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: u64 = 4 << 20;
-const MAX_REDIRECTS: u32 = 5;
+const MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DownloadError {
@@ -46,7 +46,9 @@ pub enum DownloadError {
     #[error("{url} answered {status}")]
     Status { url: String, status: StatusCode },
     #[error(transparent)]
-    Http(#[from] isahc::Error),
+    Http(#[from] reqwest::Error),
+    #[error(transparent)]
+    Client(#[from] client::ClientError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("the archive is damaged: {0}")]
@@ -86,8 +88,7 @@ pub fn install(
     let platform = platform().ok_or(DownloadError::Unsupported)?;
     let name = download_name(flavor);
     progress.send_replace(InstallProgress::Resolving);
-    let client = client()?;
-    let (version, url) = resolve(&client, index, name, platform)?;
+    let (version, url) = resolve(index, name, platform)?;
     let directory = root.join(format!("{name}-{version}"));
     if let Some(path) = discover::executable_in(&directory, flavor) {
         progress.send_replace(InstallProgress::Done {
@@ -99,13 +100,13 @@ pub fn install(
     fs::create_dir_all(root)?;
     let archive = root.join(format!("{name}-{version}{ZIP_SUFFIX}"));
     let partial = root.join(format!("{name}-{version}{ZIP_SUFFIX}{PARTIAL_SUFFIX}"));
-    fetch(&client, &url, &partial, |received, total| {
+    client::block_on(fetch(&url, &partial, |received, total| {
         progress.send_replace(InstallProgress::Downloading {
             version: version.clone(),
             received,
             total,
         });
-    })?;
+    }))??;
     fs::rename(&partial, &archive)?;
     progress.send_replace(InstallProgress::Unpacking {
         version: version.clone(),
@@ -131,42 +132,65 @@ pub fn install(
     Ok(executable)
 }
 
-pub(crate) fn client() -> Result<HttpClient, DownloadError> {
-    Ok(HttpClient::builder()
+fn get(url: &str) -> Result<RequestBuilder, DownloadError> {
+    let parsed = Url::parse(url).map_err(|error| DownloadError::Index(error.to_string()))?;
+    Ok(client::builder(&caudra_config::proxy_route(&parsed))?
         .connect_timeout(CONNECT_TIMEOUT)
-        .low_speed_timeout(STALL_BYTES_PER_SECOND, STALL_TIMEOUT)
-        .redirect_policy(RedirectPolicy::Limit(MAX_REDIRECTS))
-        .build()?)
+        .read_timeout(STALL_TIMEOUT)
+        .redirect(Policy::limited(MAX_REDIRECTS))
+        .build()?
+        .get(parsed))
 }
 
-/// A GET of `url` through the proxy Caudra picks for it.
-pub(crate) fn get(url: &str) -> Result<isahc::http::request::Builder, DownloadError> {
-    let parsed = Url::parse(url).map_err(|error| DownloadError::Index(error.to_string()))?;
-    Ok(caudra_config::proxy_route(&parsed).apply(Request::get(url)))
+/// Stop a slow trickle as well as a completely idle connection.
+async fn copy(
+    mut response: Response,
+    mut limit: u64,
+    mut write: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<(), DownloadError> {
+    let mut deadline = Instant::now() + STALL_TIMEOUT;
+    let mut bytes = 0;
+    while limit > 0 {
+        let Some(chunk) = timeout_at(deadline, response.chunk())
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
+        else {
+            break;
+        };
+        let keep = limit.min(chunk.len() as u64);
+        write(&chunk[..keep as usize])?;
+        limit -= keep;
+        bytes += keep;
+        if bytes >= STALL_BYTES_PER_SECOND * STALL_TIMEOUT.as_secs() {
+            deadline = Instant::now() + STALL_TIMEOUT;
+            bytes = 0;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn bounded_get(url: &str, limit: u64) -> Result<Vec<u8>, DownloadError> {
+    client::block_on(async {
+        let response = get(url)?.send().await?;
+        if !response.status().is_success() {
+            return Err(DownloadError::Status {
+                url: url.to_owned(),
+                status: response.status(),
+            });
+        }
+        let mut bytes = Vec::new();
+        copy(response, limit, |chunk| bytes.write_all(chunk)).await?;
+        Ok(bytes)
+    })?
 }
 
 /// The newest stable version and the URL of its `name` archive for `platform`.
 fn resolve(
-    client: &HttpClient,
     index: &str,
     name: &'static str,
     platform: &'static str,
 ) -> Result<(String, String), DownloadError> {
-    let request = get(index)?
-        .body(())
-        .map_err(|error| DownloadError::Index(error.to_string()))?;
-    let mut response = client.send(request)?;
-    if !response.status().is_success() {
-        return Err(DownloadError::Status {
-            url: index.to_owned(),
-            status: response.status(),
-        });
-    }
-    let mut body = Vec::new();
-    response
-        .body_mut()
-        .take(MAX_INDEX_BYTES)
-        .read_to_end(&mut body)?;
+    let body = bounded_get(index, MAX_INDEX_BYTES)?;
     let index: Value =
         serde_json::from_slice(&body).map_err(|error| DownloadError::Index(error.to_string()))?;
     let channel = &index["channels"][CHANNEL];
@@ -189,8 +213,7 @@ fn resolve(
 }
 
 /// Downloads `url` into `partial`, continuing from what an earlier attempt left there.
-fn fetch(
-    client: &HttpClient,
+async fn fetch(
     url: &str,
     partial: &Path,
     mut report: impl FnMut(u64, Option<u64>),
@@ -200,10 +223,7 @@ fn fetch(
     if had > 0 {
         request = request.header(header::RANGE, format!("bytes={had}-"));
     }
-    let request = request
-        .body(())
-        .map_err(|error| DownloadError::Index(error.to_string()))?;
-    let mut response = client.send(request)?;
+    let response = request.send().await?;
     let resumed = response.status() == StatusCode::PARTIAL_CONTENT;
     if !resumed && !response.status().is_success() {
         return Err(DownloadError::Status {
@@ -221,17 +241,13 @@ fn fetch(
         .get(header::CONTENT_LENGTH)
         .and_then(|length| length.to_str().ok()?.parse::<u64>().ok())
         .map(|length| length + received);
-    let body = response.body_mut();
-    let mut chunk = vec![0; CHUNK_BYTES];
-    loop {
-        let read = body.read(&mut chunk)?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&chunk[..read])?;
-        received += read as u64;
+    copy(response, u64::MAX, |chunk| {
+        file.write_all(chunk)?;
+        received += chunk.len() as u64;
         report(received, total);
-    }
+        Ok(())
+    })
+    .await?;
     file.sync_all()?;
     match total {
         Some(total) if total != received => Err(DownloadError::Io(io::Error::new(
@@ -262,6 +278,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
+    use futures_util::stream;
+    use http::Response as HttpResponse;
+    use reqwest::Body;
     use serde_json::json;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
@@ -275,6 +294,26 @@ mod tests {
     const EXECUTABLE_MODE: u32 = 0o755;
     const INDEX_PATH: &str = "/index.json";
     const ARCHIVE_PATH: &str = "/shell.zip";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_trickles_without_going_idle_still_times_out() {
+        let trickle = stream::unfold((), |()| async {
+            tokio::time::sleep(STALL_TIMEOUT / 4).await;
+            Some((Ok::<_, io::Error>(&b"x"[..]), ()))
+        });
+        let response = Response::from(HttpResponse::new(Body::wrap_stream(trickle)));
+        let mut received = 0;
+        let error = copy(response, STALL_BYTES_PER_SECOND, |bytes| {
+            received += bytes.len();
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(received > 0);
+        assert!(
+            matches!(error, DownloadError::Io(error) if error.kind() == io::ErrorKind::TimedOut)
+        );
+    }
 
     /// Stored uncompressed, so the executable's bytes sit in the archive as they are.
     fn archive() -> Vec<u8> {
