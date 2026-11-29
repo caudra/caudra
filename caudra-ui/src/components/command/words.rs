@@ -55,3 +55,5 @@ pub(crate) const AUTO_ARG: &str = "auto";
 pub(crate) const ACCEPT_ARG: &str = "accept";
 pub(crate) const HOLD_ARG: &str = "hold";
 pub(crate) const REFUSE_ARG: &str = "refuse";
+pub(crate) const TRUST_ARG: &str = "trust";
+pub(crate) const REVOKE_ARG: &str = "revoke";

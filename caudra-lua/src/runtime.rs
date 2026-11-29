@@ -58,7 +58,10 @@ use crate::api::util::ctx::LuaCtx;
 use crate::api::util::setup::ConfigStore;
 use crate::docs_render;
 use crate::error::PluginError;
-use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions_with_trust};
+use crate::plugin_permissions::{
+    PluginPermissions, load_plugin_permissions_with_trust, pinned_plugin_permissions,
+};
+use crate::project_init::{PinnedModules, PinnedSources, module_key};
 use crate::tool_guard::{ToolGuards, run_tool_guards};
 
 const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
@@ -216,6 +219,8 @@ pub enum Request {
         plugin_dir: Option<PathBuf>,
         rule_policy: PermissionRulePolicy,
         local_source: Option<VerifiedLocalSourceLocator>,
+        /// Set for a project `init.lua`, which runs only these sources.
+        pinned: Option<PinnedSources>,
         reply: flume::Sender<Result<Option<RawConfig>, PluginError>>,
     },
     RunCommand {
@@ -647,6 +652,9 @@ impl BundledModules {
 struct ModuleLoader {
     bundled: BundledModules,
     lua_dir: Option<PathBuf>,
+    /// The only module sources `require` may load, when set. A project
+    /// `init.lua` runs on these, never on the files under `lua_dir`.
+    pinned: Option<Arc<PinnedModules>>,
     env: Table,
     loaded: Table,
     loading: Table,
@@ -677,7 +685,14 @@ impl ModuleLoader {
                 "require: '{modname}' outside sandbox"
             )));
         }
-        Ok(std::fs::read_to_string(&normalized).ok())
+        Ok(match &self.pinned {
+            Some(modules) => normalized
+                .strip_prefix(dir)
+                .ok()
+                .and_then(module_key)
+                .and_then(|key| modules.get(&key).cloned()),
+            None => std::fs::read_to_string(&normalized).ok(),
+        })
     }
 
     fn bind(&self, chunk: Chunk<'_>, modname: &str) -> Result<Function, mlua::Error> {
@@ -1946,11 +1961,12 @@ impl LuaRuntime {
         &self,
         caudra: mlua::Table,
         require_root: Option<PathBuf>,
+        pinned: Option<Arc<PinnedModules>>,
     ) -> Result<mlua::Table, mlua::Error> {
         let env = self.lua.create_table()?;
         env.set("caudra", caudra)?;
 
-        let require_fn = self.create_require_fn(&env, require_root)?;
+        let require_fn = self.create_require_fn(&env, require_root, pinned)?;
         env.set("require", require_fn)?;
 
         let meta = self.lua.create_table()?;
@@ -1965,10 +1981,12 @@ impl LuaRuntime {
         &self,
         env: &mlua::Table,
         require_root: Option<PathBuf>,
+        pinned: Option<Arc<PinnedModules>>,
     ) -> Result<Function, mlua::Error> {
         let loader = ModuleLoader {
             bundled: self.bundled.clone(),
             lua_dir: require_root.map(|r| r.canonicalize().unwrap_or(r)),
+            pinned,
             env: env.clone(),
             loaded: self.lua.create_table()?,
             loading: self.lua.create_table()?,
@@ -2008,6 +2026,7 @@ impl LuaRuntime {
         opts: PluginOpts,
         config_store: Option<&ConfigStore>,
         local_source: Option<VerifiedLocalSourceLocator>,
+        pinned: Option<Arc<PinnedModules>>,
     ) -> LoadResult {
         let map_err = |e: mlua::Error| PluginError::Lua {
             plugin: name.to_string(),
@@ -2046,7 +2065,9 @@ impl LuaRuntime {
             caudra.set("setup", setup_fn).map_err(map_err)?;
         }
 
-        let env = self.build_env(caudra, require_root).map_err(map_err)?;
+        let env = self
+            .build_env(caudra, require_root, pinned)
+            .map_err(map_err)?;
 
         self.drop_plugin_keys(&name);
 
@@ -2280,9 +2301,13 @@ impl LuaRuntime {
         plugin_dir: Option<PathBuf>,
         rule_policy: PermissionRulePolicy,
         local_source: Option<VerifiedLocalSourceLocator>,
+        pinned: Option<PinnedSources>,
     ) -> Result<Option<RawConfig>, PluginError> {
         let config_store: ConfigStore = Arc::new(Mutex::new(None));
-        let (perms, trusted) = load_plugin_permissions_with_trust(plugin_dir.as_deref());
+        let (perms, trusted) = match (&pinned, plugin_dir.as_deref()) {
+            (Some(pinned), Some(dir)) => pinned_plugin_permissions(dir, pinned.manifest.as_deref()),
+            _ => load_plugin_permissions_with_trust(plugin_dir.as_deref()),
+        };
         let rule_policy = if trusted {
             rule_policy
         } else {
@@ -2297,6 +2322,7 @@ impl LuaRuntime {
             PluginOpts::default(),
             Some(&config_store),
             local_source,
+            pinned.map(|pinned| pinned.modules),
         )
         .await?;
         Ok(config_store.lock().unwrap().take())
@@ -3094,7 +3120,7 @@ pub fn spawn(
                             reply,
                         } => {
                             drain_barrier(&rt.lua, &ex, &gate, &spawn_rx).await;
-                            let res = rt.load_source(Arc::clone(&name), &source, plugin_dir, &permissions, rule_policy, opts, None, local_source).await;
+                            let res = rt.load_source(Arc::clone(&name), &source, plugin_dir, &permissions, rule_policy, opts, None, local_source, None).await;
                             let _ = reply.send(res);
                         }
                         Request::CallTool {
@@ -3237,10 +3263,11 @@ pub fn spawn(
                             plugin_dir,
                             rule_policy,
                             local_source,
+                            pinned,
                             reply,
                         } => {
                             drain_barrier(&rt.lua, &ex, &gate, &spawn_rx).await;
-                            let res = rt.run_init_lua(&source, &source_name, plugin_dir, rule_policy, local_source).await;
+                            let res = rt.run_init_lua(&source, &source_name, plugin_dir, rule_policy, local_source, pinned).await;
                             let _ = reply.send(res);
                         }
                         Request::CollectPromptSlots {

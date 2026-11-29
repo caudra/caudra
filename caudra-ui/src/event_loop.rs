@@ -131,7 +131,7 @@ use caudra_config::{
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_lua::{
     EventHandle, HintReader, KeymapReader, LuaCommandReader, ModelRequest, SessionRequest,
-    TaskRequest, UiAction, UiReply,
+    TaskRequest, UiAction, UiReply, UntrustedInit,
 };
 use caudra_providers::Timeouts;
 use caudra_providers::accounts::{Reroute, save_login};
@@ -428,6 +428,9 @@ pub struct EventLoopParams {
     pub sessions: Vec<SessionTab>,
     pub focused: usize,
     pub startup_warnings: Vec<String>,
+    /// The project `init.lua` startup did not run because its files are not
+    /// trusted, which `/init-lua trust` grants.
+    pub untrusted_init_lua: Option<UntrustedInit>,
     /// The launch joined the focused session to consumer groups, so it warns
     /// once registered if its inbound policy skips some of their work.
     pub joined_groups: bool,
@@ -1583,6 +1586,7 @@ struct SpawnCtx {
     update_notice: Arc<UpdateNotice>,
     update_flow: UpdateFlow,
     config_problems: Arc<ConfigProblems>,
+    untrusted_init_lua: Option<UntrustedInit>,
     workspace_session: Option<WorkspaceSession>,
     websearch: Option<WebsearchControl>,
     /// The directory Caudra itself runs in, kept only for a sandbox session:
@@ -2141,6 +2145,7 @@ impl SpawnCtx {
         app.live_sessions = Arc::clone(&self.live_sessions);
         app.update_notice = Arc::clone(&self.update_notice);
         app.config_problems = Arc::clone(&self.config_problems);
+        app.untrusted_init_lua.clone_from(&self.untrusted_init_lua);
         app.state.system_prompt_profile_name = system_prompt_profile_name;
         app.state.system_prompt_profile = system_prompt_profile;
         app.state.system_prompt_profile_override = self.prompt_profile_override.is_some();
@@ -2825,6 +2830,7 @@ impl<'t> EventLoop<'t> {
             sessions,
             focused,
             mut startup_warnings,
+            untrusted_init_lua,
             joined_groups,
             launch_automations,
             launch_autopilot,
@@ -2990,6 +2996,7 @@ impl<'t> EventLoop<'t> {
             update_notice: crate::update::notice(),
             update_flow,
             config_problems: Arc::default(),
+            untrusted_init_lua,
             host_cwd: workspace_session.as_ref().map(|_| cwd.clone()),
             workspace_session,
             remote_platform,
@@ -7607,6 +7614,7 @@ mod tests {
             update_notice: Arc::default(),
             update_flow: UpdateFlow::default(),
             config_problems: Arc::default(),
+            untrusted_init_lua: None,
             workspace_session: None,
             websearch: None,
             host_cwd: None,

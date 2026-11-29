@@ -13,12 +13,12 @@ use std::time::{Duration, Instant};
 
 use caudra_config::config_file::{CONFIG_VERSION, project_init_lua_path};
 use caudra_config::providers::PROVIDERS_FORMAT;
-use caudra_lua::MANIFEST_FORMAT;
+use caudra_lua::{MANIFEST_FORMAT, ProjectInit};
 use caudra_serve::{
     Claim, Instance, LinkStore, NOT_ON_HUB, READY_LINE, hub_lines, hub_status, pair_hub,
 };
-use caudra_storage::StateDir;
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::{StateDir, init_lua_trust};
 use clap::Parser;
 use flume::{Receiver, Sender};
 use futures_util::{SinkExt, StreamExt};
@@ -268,6 +268,12 @@ impl Check {
     }
 }
 
+/// Trusts the project's `init.lua` as the user would after reading it.
+fn trust_project_init(state: &Path, cwd: &Path) {
+    let init = ProjectInit::read(cwd).unwrap().unwrap();
+    init_lua_trust::trust(&StateDir::from_path(state.to_owned()), cwd, init.digest()).unwrap();
+}
+
 fn configure(
     root: &Path,
     name: &str,
@@ -292,6 +298,7 @@ fn configure(
             format!("version = {}\n", MANIFEST_FORMAT.latest),
         )
         .unwrap();
+        trust_project_init(&root.join("state").join(NAMESPACE), &cwd);
     }
     let mode = if broad { "auto" } else { "ask" };
     let services = if broad {

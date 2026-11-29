@@ -280,6 +280,19 @@ const AUTOMATIONS_SUBS: &[Subcommand] = &[
     ),
 ];
 
+const INIT_LUA_SUBS: &[Subcommand] = &[
+    Subcommand::new(
+        words::TRUST_ARG,
+        "Trust the project init.lua that did not run, and reload to run it",
+        LEAF,
+    ),
+    Subcommand::new(
+        words::REVOKE_ARG,
+        "Stop trusting this project's init.lua, and reload without it",
+        LEAF,
+    ),
+];
+
 const DESTINATION: &[Arg] = &[Arg::text(
     "directory",
     "The destination; leave it out to pick one",
@@ -712,6 +725,12 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/fast", "Toggle fast mode (models that sell a fast tier)", LEAF),
     BuiltinCommand::new("/exit", "Exit the application", LEAF),
     BuiltinCommand::new("/reload", "Reload plugins and config", LEAF),
+    BuiltinCommand::new(
+        "/init-lua",
+        "Show whether the project init.lua runs, or trust or revoke its exact files",
+        Node::with(INIT_LUA_SUBS, &[]),
+    )
+    .requires(&[Feature::LuaPlugins]),
     BuiltinCommand::new(
         "/restart",
         "Start Caudra again on these sessions with the same flags, such as on a new build",
