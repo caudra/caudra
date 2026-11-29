@@ -1,4 +1,4 @@
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
 use super::common::{ExtractResult, simple_import, trim_ascii_whitespace};
 use crate::index::{

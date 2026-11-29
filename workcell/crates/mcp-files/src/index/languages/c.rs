@@ -1,7 +1,10 @@
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
-use super::common::{
-    ExtractResult, LanguageSpec, extract_enum_variants, extract_fields_truncated, split_path,
+use super::{
+    DECLARATOR_FIELD,
+    common::{
+        ExtractResult, LanguageSpec, extract_enum_variants, extract_fields_truncated, split_path,
+    },
 };
 use crate::index::{
     model::{ChildKind, Entry, Section},
@@ -71,7 +74,7 @@ fn function_declarator<'tree>(mut node: Node<'tree>) -> Option<Node<'tree>> {
     loop {
         match node.kind() {
             "function_declarator" => return Some(node),
-            "pointer_declarator" => node = node.child_by_field_name("declarator")?,
+            "pointer_declarator" => node = node.child_by_field_name(DECLARATOR_FIELD)?,
             _ => return None,
         }
     }
@@ -100,7 +103,7 @@ fn function_signature(node: Node<'_>, context: &Context<'_>) -> ExtractResult<Op
 /// The declarator a wrapper declarator decorates. A `reference_declarator` names it with no field,
 /// and its first child is the anonymous `&` token, so the fallback is the first named child.
 pub(super) fn inner_declarator(node: Node<'_>) -> Option<Node<'_>> {
-    node.child_by_field_name("declarator")
+    node.child_by_field_name(DECLARATOR_FIELD)
         .or_else(|| node.named_child(0))
 }
 

@@ -27,6 +27,12 @@ const PARENT_IS_FILE: &str = "A file is already there where the path needs a fol
 const TEMPORARY_PREFIX: &str = ".caudra-tmp-";
 const BINARY: &str = "Binary files cannot be edited as text";
 const GIT_DIR: &str = ".git";
+/// How many folders deep [`Root::delete_tree`] goes, so a hostile tree cannot
+/// run the recursion out of stack.
+#[cfg(unix)]
+const MAX_DELETE_DEPTH: usize = 256;
+#[cfg(unix)]
+const TOO_DEEP: &str = "Folders nested more than 256 levels deep cannot be deleted here";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -528,6 +534,23 @@ impl Root {
         Ok(())
     }
 
+    /// Removes `relative`, and everything under it when it is a folder,
+    /// following no link on the way down.
+    pub fn delete_tree(&self, relative: &str) -> Result<(), Error> {
+        let path = self.entry_path(relative)?;
+        if relative.is_empty() {
+            return Err(Error::Path);
+        }
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return self.delete(relative);
+        }
+        #[cfg(unix)]
+        unix::delete_tree(&path)?;
+        #[cfg(not(unix))]
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
     pub fn restore(&self, relative: &str, contents: &[u8]) -> Result<(), Error> {
         let path = self.entry_path(relative)?;
         if relative.is_empty() {
@@ -684,11 +707,15 @@ mod unix {
     use std::path::{Component, Path};
 
     use rustix::fs::{
-        AtFlags, Mode, OFlags, mkdirat, open, openat, readlinkat, renameat, symlinkat, unlinkat,
+        AtFlags, Dir, FileType, Mode, OFlags, mkdirat, open, openat, readlinkat, renameat, statat,
+        symlinkat, unlinkat,
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use rustix::fs::{RenameFlags, renameat_with};
     use rustix::io::Errno;
+    use rustix::path::Arg;
+
+    use super::{MAX_DELETE_DEPTH, TOO_DEEP};
 
     const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -767,6 +794,50 @@ mod unix {
                 AtFlags::empty()
             },
         )?;
+        Ok(())
+    }
+
+    pub(super) fn delete_tree(path: &Path) -> io::Result<()> {
+        let parent = parent(path)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        empty(&open_directory(&parent, name)?, 0)?;
+        unlinkat(&parent, name, AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+
+    fn open_directory(parent: &File, name: impl Arg) -> io::Result<File> {
+        Ok(File::from(openat(parent, name, DIRECTORY, Mode::empty())?))
+    }
+
+    /// Removes everything in `directory`, `depth` folders below the one being
+    /// deleted. The names are read before any goes, since a listing that
+    /// changes under its reader may skip entries.
+    fn empty(directory: &File, depth: usize) -> io::Result<()> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name != c"." && name != c".." {
+                names.push((name.to_owned(), entry.file_type()));
+            }
+        }
+        for (name, kind) in names {
+            let kind = match kind {
+                FileType::Unknown => FileType::from_raw_mode(
+                    statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+                ),
+                kind => kind,
+            };
+            if kind != FileType::Directory {
+                unlinkat(directory, &name, AtFlags::empty())?;
+                continue;
+            }
+            if depth == MAX_DELETE_DEPTH {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, TOO_DEEP));
+            }
+            empty(&open_directory(directory, &name)?, depth + 1)?;
+            unlinkat(directory, &name, AtFlags::REMOVEDIR)?;
+        }
         Ok(())
     }
 
@@ -866,6 +937,8 @@ mod tests {
         Error, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, SaveError, TEMPORARY_PREFIX,
         Target, WalkedKind, open_no_follow,
     };
+    #[cfg(unix)]
+    use super::{MAX_DELETE_DEPTH, TOO_DEEP};
 
     const FILE: &str = "new.txt";
     #[cfg(unix)]
@@ -1315,5 +1388,72 @@ mod tests {
         let root = Root::new(directory.path()).unwrap();
         assert!(root.resolve(&path).is_err());
         assert!(root.read(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_tree_removes_a_folder_without_following_its_links() {
+        let directory = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let kept = outside.path().join(FILE);
+        fs::write(&kept, CONTENTS).unwrap();
+        let folder = directory.path().join(FOLDER);
+        fs::create_dir_all(folder.join("a/b")).unwrap();
+        fs::write(folder.join(NESTED), CONTENTS).unwrap();
+        fs::write(folder.join(FILE), CONTENTS).unwrap();
+        symlink(outside.path(), folder.join(LINK)).unwrap();
+        symlink(&kept, folder.join(LINKED_FILE)).unwrap();
+
+        Root::new(directory.path())
+            .unwrap()
+            .delete_tree(FOLDER)
+            .unwrap();
+
+        assert!(names(directory.path()).is_empty());
+        assert_eq!(fs::read_to_string(kept).unwrap(), CONTENTS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_tree_on_a_link_to_a_folder_removes_only_the_link() {
+        let directory = TempDir::new().unwrap();
+        fs::create_dir(directory.path().join(FOLDER)).unwrap();
+        fs::write(directory.path().join(FOLDER).join(FILE), CONTENTS).unwrap();
+        symlink(FOLDER, directory.path().join(LINKED_FOLDER)).unwrap();
+
+        Root::new(directory.path())
+            .unwrap()
+            .delete_tree(LINKED_FOLDER)
+            .unwrap();
+
+        assert_eq!(names(directory.path()), [FOLDER]);
+        assert_eq!(names(&directory.path().join(FOLDER)), [FILE]);
+    }
+
+    #[test]
+    fn delete_tree_refuses_the_root() {
+        let directory = TempDir::new().unwrap();
+        fs::write(directory.path().join(FILE), CONTENTS).unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        assert!(matches!(root.delete_tree(""), Err(Error::Path)));
+        assert_eq!(names(directory.path()), [FILE]);
+    }
+
+    #[cfg(unix)]
+    #[test_case(MAX_DELETE_DEPTH, false; "as_deep_as_it_deletes")]
+    #[test_case(MAX_DELETE_DEPTH + 1, true; "deeper_than_it_deletes")]
+    fn delete_tree_stops_at_its_depth(levels: usize, kept: bool) {
+        let directory = TempDir::new().unwrap();
+        let mut deepest = directory.path().join(FOLDER);
+        for _ in 0..levels {
+            deepest.push("d");
+        }
+        fs::create_dir_all(&deepest).unwrap();
+        let result = Root::new(directory.path()).unwrap().delete_tree(FOLDER);
+        match kept {
+            true => assert_eq!(result.unwrap_err().to_string(), TOO_DEEP),
+            false => result.unwrap(),
+        }
+        assert_eq!(directory.path().join(FOLDER).exists(), kept);
     }
 }

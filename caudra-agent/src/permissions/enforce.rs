@@ -1,3 +1,4 @@
+use super::command_readings::RecordedReadings;
 use super::decisions::{advisories, label_answer};
 use super::diagnostics::{answer_scope_kind, bounded_log_value, resource_kind_name};
 use super::diagnostics::{prompt_reason, prompt_reason_message};
@@ -381,6 +382,7 @@ impl PermissionManager {
     pub(super) fn builtin_command_ask(resource: &PermissionResource) -> Option<ResourceCoverage> {
         (resource.kind == PermissionResourceKind::Command)
             .then(|| {
+                let readings = RecordedReadings::of(resource);
                 command_pattern::BUILTIN_ASK_PATTERNS
                     .iter()
                     .find(|pattern| {
@@ -391,6 +393,7 @@ impl PermissionManager {
                                 .is_some_and(|normalized| {
                                     command_pattern::matches(pattern, normalized)
                                 })
+                            || readings.certainly_match(pattern)
                     })
             })
             .flatten()
@@ -1689,6 +1692,8 @@ pub(super) mod tests {
     };
     use crate::decisions::Decisions;
     use crate::mcp::kind::{McpCallFacts, McpServerKind, PausedRuns};
+    use crate::permissions::command_readings::{COMMAND_READINGS_ATTRIBUTE, CommandReadings};
+    use crate::permissions::executables::{HOST_PLATFORM, Words};
     use crate::permissions::tests::{
         CONTROLLED_REQUEST, FIRST_COMMAND, SECOND_COMMAND, controlled_enforcement,
         opaque_line_intent, remember_command,
@@ -1788,6 +1793,8 @@ pub(super) mod tests {
     const HISTORY_PROJECT: &str = "/work/project";
     const IMPOSTOR_PLUGIN: &str = "impostor";
     const PRIVILEGED_LINE: &str = "sudo cargo build";
+    const WRAPPED_PUSH: &str = "env git push origin";
+    const PUSH_PATTERN: &str = "git push *";
     const DENY_GUIDANCE: &str = "run the narrower test instead";
     #[cfg(unix)]
     const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
@@ -4781,6 +4788,45 @@ pub(super) mod tests {
             (decision.action, decision.reason.clone()),
             (ActionName::Escalate, refused.to_string())
         );
+    }
+
+    /// A deny on a command the line runs past a wrapper refuses the call before
+    /// autopilot is asked, so its allow once never reaches it. Without the
+    /// shell's readings the deny names nothing and autopilot allows it.
+    #[test_case(true; "the_deny_reads_the_wrapped_command")]
+    #[test_case(false; "without_readings_autopilot_decides")]
+    fn autopilot_never_allows_what_a_deny_reads(read: bool) {
+        let provider = ScriptedProvider::new(vec![Step::Answer(DELEGATE_ALLOW)]);
+        let manager = mgr_with(
+            make_config(vec![
+                shell_policy_rule(FIRST_COMMAND, Effect::Ask),
+                shell_policy_rule(PUSH_PATTERN, Effect::Deny),
+            ]),
+            PathBuf::from(SHELL_WORKDIR),
+        );
+        manager.set_autopilot(Some(engaged_handle(provider.clone())));
+        let mut intent = opaque_line_intent(WRAPPED_PUSH, ShellOpacity::Wrapper);
+        if read {
+            let mut readings = CommandReadings::default();
+            let words: Vec<_> = WRAPPED_PUSH.split(' ').map(Some).collect();
+            readings.add(Words::from(&words[..]), HOST_PLATFORM);
+            intent.resources[1].attributes.insert(
+                COMMAND_READINGS_ATTRIBUTE.into(),
+                readings.attribute().unwrap(),
+            );
+        }
+        let (event_tx, _events) = flume::unbounded();
+
+        let result = smol::block_on(delegated_call(
+            &manager,
+            &intent,
+            &EventSender::new(event_tx, 0),
+            &CancelToken::none(),
+            true,
+        ));
+
+        assert_eq!(result.is_err(), read);
+        assert_eq!(provider.prompts().is_empty(), read);
     }
 
     /// Taint reserves a request no class reserves, yet autopilot still reads it.

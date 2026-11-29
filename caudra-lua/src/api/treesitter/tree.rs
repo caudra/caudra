@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use caudra_lua_macro::{lua_class, lua_fn};
 use mlua::{Lua, Result as LuaResult};
-use tree_sitter::Tree;
+use workcell_syntax_runtime::Document;
 
 use super::node::LuaNode;
 
 pub(crate) struct LuaTree {
-    pub(crate) inner: Arc<Tree>,
+    pub(crate) inner: Arc<Document>,
 }
 
 /// Returns the root node of this tree. This is where you start walking
@@ -31,8 +31,10 @@ fn root(_lua: &Lua, this: &LuaTree) -> LuaResult<LuaNode> {
 /// @return (Tree) A new Tree with the same content.
 #[lua_fn]
 fn copy(_lua: &Lua, this: &LuaTree) -> LuaResult<LuaTree> {
+    // Lua cannot edit a tree, so sharing it is a copy that keeps native node identity: nodes of
+    // the copy equal the original's, as tree-sitter's shared subtrees make them.
     Ok(LuaTree {
-        inner: Arc::new(this.inner.as_ref().clone()),
+        inner: Arc::clone(&this.inner),
     })
 }
 

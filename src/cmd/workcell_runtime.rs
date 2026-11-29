@@ -385,6 +385,9 @@ impl WorkcellRuntime {
     }
 
     fn ready(self) -> Self {
+        // Every shell call parses its command locally, for the permission check and the ETA, so
+        // the sandboxed parser loads now rather than on the first call.
+        workcell_syntax_runtime::warm();
         tracing::debug!(
             remote = self.is_remote(),
             source = %self.display().label,

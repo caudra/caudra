@@ -3,65 +3,34 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use caudra_lua_macro::{lua_class, lua_fn};
 use mlua::{AnyUserData, Error, Function, Lua, MultiValue, Result as LuaResult, Value};
-use tree_sitter::{Node, Point, Tree};
+use workcell_syntax_runtime::{Document, Node, Point};
 
+use super::syntax_error;
 use super::tree::LuaTree;
 
 const NODE_NOT_FOUND_MSG: &str = "node not found in tree";
+const SEXP_FAILED_MSG: &str = "failed to render the node";
 
+/// A node as its tree and its index there, which keeps the tree alive.
 #[derive(Clone)]
 pub(crate) struct LuaNode {
-    pub(crate) tree: Arc<Tree>,
-    start: usize,
-    end: usize,
-    id: usize,
+    pub(crate) tree: Arc<Document>,
+    index: usize,
 }
 
 impl LuaNode {
-    pub(crate) fn new(node: Node<'_>, tree: Arc<Tree>) -> Self {
+    pub(crate) fn new(node: Node<'_>, tree: Arc<Document>) -> Self {
         Self {
             tree,
-            start: node.start_byte(),
-            end: node.end_byte(),
-            id: node.id(),
+            index: node.id(),
         }
     }
 
     pub(crate) fn ts_node(&self) -> LuaResult<Node<'_>> {
-        let root = self.tree.root_node();
-
-        // Any node spanning exactly [start, end] is an ancestor of the
-        // smallest node containing that range, so climbing resolves every
-        // node the descendant lookup can see.
-        if let Some(mut node) = root.descendant_for_byte_range(self.start, self.end) {
-            loop {
-                if node.id() == self.id {
-                    return Ok(node);
-                }
-                match node.parent() {
-                    Some(parent) => node = parent,
-                    None => break,
-                }
-            }
-        }
-
-        // Zero-width nodes (e.g. MISSING ones) are invisible to
-        // `descendant_for_byte_range`; descend only through nodes whose
-        // range contains ours, so this stays O(depth), not a tree walk.
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if node.id() == self.id {
-                return Ok(node);
-            }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.start_byte() <= self.start && child.end_byte() >= self.end {
-                    stack.push(child);
-                }
-            }
-        }
-
-        Err(Error::runtime(NODE_NOT_FOUND_MSG))
+        self.tree
+            .tree()
+            .node(self.index)
+            .ok_or_else(|| Error::runtime(NODE_NOT_FOUND_MSG))
     }
 
     fn wrap(&self, node: Node) -> Self {
@@ -96,7 +65,7 @@ fn symbol(_lua: &Lua, this: &LuaNode) -> LuaResult<i64> {
 /// @return (string) Node identity string.
 #[lua_fn]
 fn id(_lua: &Lua, this: &LuaNode) -> LuaResult<String> {
-    Ok(format!("{}", this.ts_node()?.id()))
+    Ok(this.index.to_string())
 }
 
 /// Returns the range of this node as multiple return values.
@@ -430,7 +399,7 @@ fn has_changes(_lua: &Lua, this: &LuaNode) -> LuaResult<bool> {
 #[lua_fn]
 fn equal(_lua: &Lua, this: &LuaNode, other: AnyUserData) -> LuaResult<bool> {
     let other = other.borrow::<LuaNode>()?;
-    Ok(this.id == other.id)
+    Ok(Arc::ptr_eq(&this.tree, &other.tree) && this.index == other.index)
 }
 
 /// Returns the S-expression (lisp-like) string for this node and its children.
@@ -441,7 +410,9 @@ fn equal(_lua: &Lua, this: &LuaNode, other: AnyUserData) -> LuaResult<bool> {
 /// print(node:sexpr()) -- e.g. "(identifier)"
 #[lua_fn]
 fn sexpr(_lua: &Lua, this: &LuaNode) -> LuaResult<String> {
-    Ok(this.ts_node()?.to_sexp())
+    this.tree
+        .to_sexp(this.ts_node()?)
+        .map_err(|error| syntax_error(SEXP_FAILED_MSG, &error))
 }
 
 /// Returns the Tree that this node belongs to.

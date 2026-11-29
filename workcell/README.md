@@ -97,10 +97,11 @@ fails to load.
 ## Requirements
 
 - Rust 1.100 for source builds
-- Python 3.11 or later for `scripts/build-js-guest.py`, which `make -C workcell js-guest` and every
-  compiling target run
+- Python 3.11 or later for `scripts/build-js-guest.py` and `scripts/build-syntax-guest.py`, which
+  `make -C workcell js-guest`, `make -C workcell syntax-guest` and every compiling target run
 - The `wasm32-unknown-unknown` Rust target and clang with the WebAssembly backend plus `llvm-ar`, to
-  build the QuickJS guest (`apt install clang llvm`, `brew install llvm`, or `nix develop`)
+  build the QuickJS and tree-sitter guests (`apt install clang llvm`, `brew install llvm`, or
+  `nix develop`)
 - Linux is the primary production target
 - Bash is required for the shell tool in the production container
 
@@ -356,6 +357,20 @@ Patterns are exact strings or prefix globs with a single trailing `*`. Unmatched
 which is `deny` when omitted. `--yolo` or `WORKCELL_MCP_YOLO=true` permits unmatched scopes while
 preserving explicit denies. `WORKCELL_MCP_SHELL_POLICY` is the environment equivalent of
 `--shell-policy`. See [`shell-policy.example.toml`](shell-policy.example.toml).
+
+Allow rules match the command as written. Deny rules also match the words Bash passes after it
+removes quotes and escapes, so `git "push" origin` and `git pu\sh origin` match `git push *`. A word
+Workcell cannot decode, such as `"$name"` or `$'push'`, may stand for any words, so a deny rule
+matches if some value of it would match. `git "$name" origin` matches `git push *`, while
+`git status "$name"` does not.
+
+A command that runs what its arguments name, or changes what a later word runs, is opaque. This
+covers shells, `eval`, `exec`, `trap`, and wrappers such as `xargs`, `timeout`, `nohup`, and `sudo`,
+`find` with `-exec`, `alias` definitions, `shopt` and `set` forms that can turn alias expansion
+on, `hash -p`, and builtins that assign variables through input or arithmetic, such as `read`,
+`let`, and `printf -v`. Bash evaluates a subscript such as `a[$(id)]` as arithmetic, so a
+declaration, `unset`, `test -v`, or `wait -p` that names anything but a plain variable is
+opaque too. These builtins are also opaque when one of their words cannot be decoded.
 
 Malformed or opaque shell syntax is denied by default. `--yolo` admits fully classified unmatched
 scopes. It admits opaque syntax only when no deny rules are configured; otherwise Workcell cannot prove
@@ -1169,6 +1184,11 @@ that every tool crate builds without its optional default features.
 the compiler that `make -C workcell js-guest` writes to `target/js-guest/`. Every compiling Make
 target builds them and exports both; export the same paths before running Cargo directly.
 
+Every tree-sitter parse runs in `workcell-syntax-runtime`, which embeds the tree-sitter runtime and
+grammars compiled to WebAssembly with no imports, so a grammar bug cannot reach files, the network
+or processes. Building it needs `WORKCELL_SYNTAX_GUEST_WASM` to name the module that
+`make -C workcell syntax-guest` writes to `target/syntax-guest/`.
+
 ## Development
 
 ```bash
@@ -1185,8 +1205,8 @@ Set `CARGO_PROFILE_RELEASE_STRIP=none` to keep them. `make -C workcell release-f
 `target/release-fast/workcell-mcp` at the same optimization level without LTO and with parallel,
 incremental codegen. It is for local iteration rather than distribution: the binary is larger and
 less optimized across crates, and the incremental cache under `target/release-fast` costs extra disk
-space. `make -C workcell js-guest` rebuilds the guest only when its sources, the
-toolchain, or clang change.
+space. `make -C workcell js-guest` and `make -C workcell syntax-guest` rebuild their guest only when
+its sources, the toolchain, or clang change.
 
 The conformance fixtures under `workcell/fixtures/mcp-conformance` are committed compatibility contracts for
 tool schemas and bounded behavior. Update fixtures deliberately when a public tool contract changes.
@@ -1201,6 +1221,10 @@ crates/workcell/       Protocol-neutral embedding facade for native hosts
 crates/tool-contract/  Protocol-neutral tool contracts shared by every group
 crates/js-guest/       QuickJS guest compiled to wasm32-unknown-unknown, with its own lockfile
 crates/js-runtime/     Wasmtime host for the guest: limits, replay, and the TypeScript checker
+crates/syntax-guest/   tree-sitter and its grammars compiled to wasm32-unknown-unknown, with its own lockfile
+crates/syntax-runtime/ Wasmtime host for the syntax guest: limits, deadlines, and a tree-sitter-like API
+crates/syntax-parity/  The guest checked against native tree-sitter, outside the workspace with its own lockfile
+crates/wasm-host/      Epoch ticker and precompiled-module loading the two runtimes share
 crates/mcp-files/      Filesystem tools
 crates/mcp-shell/      Shell tool and progress streaming
 crates/mcp-code/       Code execution tool on js-runtime
@@ -1402,8 +1426,8 @@ delete sections.
   It does not add or hide harness-specific instruction files.
 - Supported families are Rust, Python, TypeScript/JavaScript, Gleam, Go, HTML, Java,
   C/C++/CUDA/Objective-C/C#, Ruby, PHP, Swift, Kotlin, Scala, Bash, Lua, Elixir, Markdown,
-  Bazel/Starlark, Zig, Nix, Dart, TOML, YAML, SQL, CSS, JSON, HCL, Containerfile, Make, CMake,
-  Protobuf, XML, and TLA+.
+  Typst, Bazel/Starlark, Zig, Nix, Dart, TOML, YAML, SQL, CSS, JSON, HCL, Containerfile, Make,
+  CMake, Protobuf, XML, and TLA+.
 - A `.h` header is parsed as C++. A C header parses acceptably under the C++ grammar, while a C++
   header under the C grammar loses its namespaces, classes, and templates; the code map resolves C,
   C++, CUDA, and Objective-C symbols against each other so a `.c`, `.cu`, or `.m` definition still

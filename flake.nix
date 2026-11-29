@@ -205,6 +205,45 @@
             }
           );
 
+          # Own Cargo.lock outside the workspace. scripts/build-syntax-guest.py runs the build, so its
+          # links override, C flags and import check live in one place. The guest compiles C from
+          # c/ and includes the syntax runtime's abi.rs, which cleanCargoSource would drop.
+          syntaxGuestVendorDeps = craneLib.vendorCargoDeps {
+            cargoLock = ./workcell/crates/syntax-guest/Cargo.lock;
+          };
+          syntaxGuestAttributionVendor = pkgs.runCommandLocal "syntax-guest-attribution-vendor" { } (
+            materializeVendor syntaxGuestVendorDeps
+          );
+          syntaxGuest = craneLib.mkCargoDerivation (
+            wasmCompiler pkgs
+            // {
+              pname = "workcell-syntax-guest";
+              version = "0.1.0";
+              src = lib.fileset.toSource {
+                root = ./.;
+                fileset = lib.fileset.unions [
+                  ./workcell/crates/syntax-guest
+                  ./workcell/crates/syntax-runtime/src/abi.rs
+                  ./scripts/build-syntax-guest.py
+                  ./scripts/wasm_guest_build.py
+                ];
+              };
+              cargoArtifacts = null;
+              doInstallCargoArtifacts = false;
+              cargoVendorDir = syntaxGuestVendorDeps;
+              nativeBuildInputs = [ pkgs.python3 ];
+              strictDeps = true;
+              doCheck = false;
+              buildPhaseCargoCommand = ''
+                python3 scripts/build-syntax-guest.py --root "$PWD/guest" --target-dir "$PWD/target"
+              '';
+              installPhaseCommand = ''
+                mkdir -p $out
+                cp guest/syntax-guest.wasm $out/syntax-guest.wasm
+              '';
+            }
+          );
+
           # The pinned tarball scripts/build-js-guest.py fetches, gzipped the same way.
           typescriptJs =
             pkgs.runCommandLocal "typescript-js-5.9.3"
@@ -320,6 +359,7 @@
             inherit cargoVendorDir;
             WORKCELL_BASH_EXECUTABLE = "${pkgs.bash}/bin/bash";
             WORKCELL_JS_GUEST_WASM = "${jsGuest}/js-guest.wasm";
+            WORKCELL_SYNTAX_GUEST_WASM = "${syntaxGuest}/syntax-guest.wasm";
             WORKCELL_TYPESCRIPT_JS_GZ = "${typescriptJs}/typescript.js.gz";
             CARGO_PROFILE_RELEASE_STRIP = "none";
           };
@@ -336,6 +376,7 @@
         in
         {
           js-guest = jsGuest;
+          syntax-guest = syntaxGuest;
           typescript-js = typescriptJs;
           web-ui = webUi;
           default = craneLib.buildPackage (
@@ -351,10 +392,11 @@
                 "out"
                 "debug"
               ];
-              # The guest graph resolves from its own lockfile, so point its directory at its vendor.
+              # Each guest graph resolves from its own lockfile, so point its directory at its vendor.
               postBuild = ''
-                mkdir -p workcell/crates/js-guest/.cargo
+                mkdir -p workcell/crates/js-guest/.cargo workcell/crates/syntax-guest/.cargo
                 cp ${jsGuestAttributionVendor}/config.toml workcell/crates/js-guest/.cargo/config.toml
+                cp ${syntaxGuestAttributionVendor}/config.toml workcell/crates/syntax-guest/.cargo/config.toml
                 ln -s ${webUiDeps} caudra-serve/web/node_modules
                 CARGO_NET_OFFLINE=true python3 scripts/build-attribution.py \
                   --manifest-path Cargo.toml --package ${packageName} --features web-ui \
@@ -487,6 +529,13 @@
         let
           craneLib = mkCraneLib pkgs;
           certs = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+          # scripts/fuzz-grammars.py looks for clang-18 first. The wrapped clang's resource root
+          # carries compiler-rt, so libFuzzer and the sanitizers link, and the names leave cc alone.
+          fuzzCompiler =
+            name: tool:
+            pkgs.writeShellScriptBin name ''
+              exec ${pkgs.llvmPackages_18.clang}/bin/${tool} "$@"
+            '';
         in
         {
           default = craneLib.devShell (
@@ -506,6 +555,8 @@
                 ruff
                 stylua
                 ty
+                (fuzzCompiler "clang-18" "clang")
+                (fuzzCompiler "clang++-18" "clang++")
               ];
 
               SSL_CERT_FILE = certs;

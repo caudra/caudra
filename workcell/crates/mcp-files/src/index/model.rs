@@ -1,4 +1,4 @@
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Section {

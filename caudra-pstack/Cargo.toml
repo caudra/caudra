@@ -18,10 +18,9 @@ serde_json = { workspace = true }
 smol = { workspace = true }
 thiserror = { workspace = true }
 tla-checker = { workspace = true }
-tree-sitter = { workspace = true }
-tree-sitter-javascript = { workspace = true }
 unicode-normalization = { workspace = true }
 workcell-js-runtime = { workspace = true }
+workcell-syntax-runtime = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]

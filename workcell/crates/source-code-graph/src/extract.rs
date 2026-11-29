@@ -12,17 +12,28 @@
 //! would not fit any bound worth committing to.
 
 use std::collections::BTreeSet;
+use std::iter::successors;
 
-use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator as _, Tree};
 use workcell_source_languages::{CaptureRole, Language, LanguageFamily, ReferenceKind, SymbolKind};
+use workcell_syntax_runtime::abi::Status;
+use workcell_syntax_runtime::{
+    Node, ParseOptions, Query, QueryMatch, QueryOptions, SyntaxError as ParseError, SyntaxRuntime,
+    SyntaxTree,
+};
 
-use crate::model::{ByteSpan, CallForm, LineSpan, Metrics, SyntaxError, SyntaxErrorKind};
+use crate::model::{
+    ByteSpan, CallForm, LineSpan, Metrics, SkipReason, SyntaxError, SyntaxErrorKind,
+};
 
 /// Path roots that are never this tree: the standard library's three crates.
 pub(crate) const STANDARD_CRATE_ROOTS: &[&str] = &["std", "core", "alloc"];
 const PATH_SEPARATOR: &str = "::";
 /// The grammar field most languages use to separate a definition's head from its body.
 const BODY_FIELD: &str = "body";
+const PARAMETERS_FIELD: &str = "parameters";
+const PARAMETER_LIST_FIELD: &str = "parameter_list";
+/// Every field extraction looks up, the only ones the guest checks against native tree-sitter.
+const LOOKED_UP_FIELDS: &[&str] = &[BODY_FIELD, PARAMETERS_FIELD, PARAMETER_LIST_FIELD];
 const TRUNCATION_MARK: char = '…';
 /// Most lines of documentation retained per definition. The opening lines carry the summary.
 const MAX_DOCUMENTATION_LINES: usize = 40;
@@ -31,7 +42,8 @@ const MAX_DOC_COMMENTS: usize = 128;
 /// Most wrapper statements climbed from a definition to the node its comments sit above.
 const MAX_DOC_WRAPPERS: usize = 3;
 /// Statements that wrap a definition without being one, so the comments above them document it:
-/// `export function`, a decorated Python `def`, `const f = () => …`, a Go `type` group.
+/// `export function`, a decorated Python `def`, `const f = () => …`, a Go `type` group, Typst's `#`
+/// before a `let`.
 const DOC_WRAPPERS: &[&str] = &[
     "export_statement",
     "decorated_definition",
@@ -43,6 +55,7 @@ const DOC_WRAPPERS: &[&str] = &[
     "type_declaration",
     "const_declaration",
     "var_declaration",
+    "code",
 ];
 /// Node kind fragments of the attributes, decorators and annotations a doc comment may sit above.
 const ANNOTATION_KINDS: &[&str] = &["attribute", "decorator", "annotation"];
@@ -170,22 +183,35 @@ pub fn worker_threads(ceiling: usize, items: usize) -> usize {
 /// two orders of magnitude and a static split would leave every worker but one idle.
 ///
 /// Memory is bounded by `threads` live parse trees, since [`extract`] drops each tree before it
-/// returns.
+/// returns, and by the syntax runtime's instances, which each worker leases one parse at a time.
 #[must_use]
 pub fn extract_batch(
     items: &[ExtractItem<'_>],
     limits: ExtractLimits,
     threads: usize,
-) -> Vec<Option<FileFacts>> {
+) -> Vec<Result<FileFacts, SkipReason>> {
+    match SyntaxRuntime::shared() {
+        Ok(runtime) => extract_batch_in(&runtime, items, limits, threads),
+        Err(error) => {
+            let reason = skip_reason(&error);
+            items.iter().map(|_| Err(reason)).collect()
+        }
+    }
+}
+
+fn extract_batch_in(
+    runtime: &SyntaxRuntime,
+    items: &[ExtractItem<'_>],
+    limits: ExtractLimits,
+    threads: usize,
+) -> Vec<Result<FileFacts, SkipReason>> {
+    let extract = |item: &ExtractItem<'_>| extract_in(runtime, item.source, item.language, limits);
     if threads <= 1 || items.len() <= 1 {
-        return items
-            .iter()
-            .map(|item| extract(item.source, item.language, limits))
-            .collect();
+        return items.iter().map(extract).collect();
     }
 
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let collected: Vec<Vec<(usize, Option<FileFacts>)>> = std::thread::scope(|scope| {
+    let collected: Vec<Vec<(usize, Result<FileFacts, SkipReason>)>> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
@@ -193,7 +219,7 @@ pub fn extract_batch(
                     loop {
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(item) = items.get(index) else { break };
-                        local.push((index, extract(item.source, item.language, limits)));
+                        local.push((index, extract(item)));
                     }
                     local
                 })
@@ -209,31 +235,85 @@ pub fn extract_batch(
             .collect()
     });
 
-    let mut facts: Vec<Option<FileFacts>> =
-        std::iter::repeat_with(|| None).take(items.len()).collect();
+    let mut facts: Vec<Result<FileFacts, SkipReason>> =
+        std::iter::repeat_with(|| Err(SkipReason::ParserFailed))
+            .take(items.len())
+            .collect();
     for (index, extracted) in collected.into_iter().flatten() {
         facts[index] = extracted;
     }
     facts
 }
 
-/// Parses one file and extracts its facts.
+/// Parses one file in the syntax guest and extracts its facts.
 ///
-/// Returns `None` when the parser did not produce a tree, which the caller records as a skip rather
-/// than a silent omission.
+/// Returns why the file could not be parsed when the guest trapped, returned invalid output, ran
+/// out of time, or refused it, which the caller records as a skip rather than a silent omission.
+pub fn extract(
+    source: &str,
+    language: Language,
+    limits: ExtractLimits,
+) -> Result<FileFacts, SkipReason> {
+    let runtime = SyntaxRuntime::shared().map_err(|error| skip_reason(&error))?;
+    extract_in(&runtime, source, language, limits)
+}
+
+fn extract_in(
+    runtime: &SyntaxRuntime,
+    source: &str,
+    language: Language,
+    limits: ExtractLimits,
+) -> Result<FileFacts, SkipReason> {
+    let parse = || {
+        let query = language.tags_query(runtime)?;
+        let parsed = runtime.parse_with_matches(
+            source.as_bytes(),
+            &parse_options(),
+            &query,
+            &QueryOptions::default(),
+        )?;
+        Ok((query, parsed))
+    };
+    let (query, parsed) = parse().map_err(|error| skip_reason(&error))?;
+    Ok(extract_from_tree(
+        parsed.tree(),
+        parsed.matches(),
+        &query,
+        source,
+        language,
+        limits,
+    ))
+}
+
+/// How extraction parses, which a caller that keeps a tree for [`extract_from_tree`] parses with
+/// too: the guest checks only the fields extraction looks up.
 #[must_use]
-pub fn extract(source: &str, language: Language, limits: ExtractLimits) -> Option<FileFacts> {
-    let mut parser = Parser::new();
-    parser.set_language(&language.grammar()).ok()?;
-    let tree = parser.parse(source, None)?;
-    Some(extract_from_tree(&tree, source, language, limits))
+pub fn parse_options() -> ParseOptions {
+    ParseOptions {
+        fields: Some(LOOKED_UP_FIELDS),
+        ..ParseOptions::default()
+    }
+}
+
+/// Why a file the syntax guest did not parse is skipped. The runtime logs each trap itself.
+const fn skip_reason(error: &ParseError) -> SkipReason {
+    match error {
+        ParseError::Deadline | ParseError::Cancelled => SkipReason::ParserTimeout,
+        ParseError::Refused(
+            Status::SourceTooLarge | Status::TooManyNodes | Status::OutputLimit,
+        ) => SkipReason::Oversize,
+        _ => SkipReason::ParserFailed,
+    }
 }
 
 /// Extracts facts from a tree the caller parsed and keeps, such as an open editor document that
-/// reparses incrementally. `tree` must be `source` parsed with `language`'s grammar.
+/// reparses incrementally. `tree` must be `source` parsed with `language`'s grammar, and `matches`
+/// the matches of `query`, its tags query, over the whole tree.
 #[must_use]
-pub fn extract_from_tree(
-    tree: &Tree,
+pub fn extract_from_tree<'tree>(
+    tree: &'tree SyntaxTree,
+    matches: impl IntoIterator<Item = QueryMatch<'tree>>,
+    query: &Query,
     source: &str,
     language: Language,
     limits: ExtractLimits,
@@ -250,15 +330,11 @@ pub fn extract_from_tree(
         );
     }
     let bytes = source.as_bytes();
-    let query = language.tags_query();
     let capture_names = query.capture_names();
     let emits_calls = language.family() == LanguageFamily::Code;
     let doc_comments = DocComments::of(language);
     let docstrings = has_docstrings(language);
     let mut comment_run: Vec<Node<'_>> = Vec::new();
-
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), bytes);
 
     // Collected first, sorted second. A query yields matches in tree order per pattern, not in
     // document order across patterns, so nothing downstream may assume ordering here.
@@ -272,7 +348,7 @@ pub fn extract_from_tree(
         }
     };
 
-    while let Some(matched) = matches.next() {
+    for matched in matches {
         let mut anchor: Option<(CaptureRole, Node<'_>)> = None;
         let mut name_node: Option<Node<'_>> = None;
         let mut qualifier_node: Option<Node<'_>> = None;
@@ -281,7 +357,7 @@ pub fn extract_from_tree(
         let mut doc_node: Option<Node<'_>> = None;
 
         for capture in matched.captures() {
-            match CaptureRole::classify(capture_names[capture.index as usize]) {
+            match CaptureRole::classify(&capture_names[capture.index as usize]) {
                 role @ (CaptureRole::Definition(_) | CaptureRole::Reference(_)) => {
                     anchor = Some((role, capture.node));
                 }
@@ -701,7 +777,7 @@ impl DocComments {
             Language::C | Language::Cpp | Language::Cuda | Language::ObjC => {
                 Self::Marked(DOXYGEN_MARKERS)
             }
-            Language::Gleam | Language::Zig => Self::Marked(TRIPLE_SLASH_MARKERS),
+            Language::Gleam | Language::Zig | Language::Typst => Self::Marked(TRIPLE_SLASH_MARKERS),
             Language::Go
             | Language::Python
             | Language::Ruby
@@ -822,8 +898,13 @@ fn leading_comments<'tree>(
     let mut anchor = node;
     for _ in 0..=MAX_DOC_WRAPPERS {
         let mut below = anchor;
-        let mut previous = anchor.prev_named_sibling();
-        while let Some(sibling) = previous {
+        // Native tree-sitter can answer siblings in a cycle among zero-width missing nodes.
+        let siblings = anchor
+            .parent()
+            .map_or(0, |parent| parent.named_child_count());
+        for sibling in
+            successors(anchor.prev_named_sibling(), Node::prev_named_sibling).take(siblings)
+        {
             if below.start_position().row > last_row(sibling) + 1 {
                 return;
             }
@@ -842,7 +923,6 @@ fn leading_comments<'tree>(
                 return;
             }
             below = sibling;
-            previous = sibling.prev_named_sibling();
         }
         if !run.is_empty() {
             return;
@@ -1046,8 +1126,8 @@ fn measure(node: Node<'_>, source: &str, limits: ExtractLimits) -> Metrics {
     };
 
     if let Some(parameters) = node
-        .child_by_field_name("parameters")
-        .or_else(|| node.child_by_field_name("parameter_list"))
+        .child_by_field_name(PARAMETERS_FIELD)
+        .or_else(|| node.child_by_field_name(PARAMETER_LIST_FIELD))
     {
         metrics.parameters = u32::try_from(parameters.named_child_count()).unwrap_or(u32::MAX);
     }
@@ -1138,8 +1218,17 @@ fn in_test_scope(node: Node<'_>, bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+    use workcell_syntax_runtime::RuntimeOptions;
 
     use super::*;
+
+    /// Room for a fresh guest instance and a small parse, not for parsing [`HUGE_FUNCTION`]
+    /// [`HUGE_FUNCTIONS`] times, which runs the guest out of memory.
+    const TRAPPING_MEMORY_LIMIT_BYTES: usize = 80 << 20;
+    const HUGE_FUNCTION: &str = "fn a() {}\n";
+    /// Fewer nodes than the guest's node ceiling, so only memory stops the parse.
+    const HUGE_FUNCTIONS: usize = 100_000;
+    const SMALL_SOURCE: &str = "fn small() { helper(); }\n";
 
     fn facts(source: &str, language: Language) -> FileFacts {
         extract(source, language, ExtractLimits::default()).expect("parses")
@@ -1768,6 +1857,9 @@ fn branchy(value: u32) -> u32 {
     #[test_case(Language::Go, "package p\n\n// Area computes the area.\nfunc Area() int { return 1 }\n", "Area", Some("Area computes the area.") ; "go_comment")]
     #[test_case(Language::Go, "package p\n\nvar a = 1 // trailing\nfunc b() {}\n", "b", None ; "go_trailing_comment")]
     #[test_case(Language::Ruby, "# Greets.\ndef greet\nend\n", "greet", Some("Greets.") ; "ruby_hash_comment")]
+    #[test_case(Language::Typst, "/// Wraps a remark.\n/// - body (content): The remark.\n#let note(body) = box(body)\n", "note", Some("Wraps a remark.\n- body (content): The remark.") ; "typst_triple_slash_over_let")]
+    #[test_case(Language::Typst, "// Not documentation.\n#let accent = red\n", "accent", None ; "typst_plain_comment")]
+    #[test_case(Language::Typst, "/// Orphaned.\n\n#let later = 1\n", "later", None ; "typst_blank_line_gap")]
     fn a_definition_records_the_documentation_above_it(
         language: Language,
         source: &str,
@@ -1808,6 +1900,32 @@ fn branchy(value: u32) -> u32 {
         assert!(documentation.starts_with("line 0\nline 1\n"));
         assert_eq!(documentation.lines().count(), MAX_DOCUMENTATION_LINES);
         assert!(documentation.ends_with(TRUNCATION_MARK));
+    }
+
+    #[test]
+    fn a_file_that_traps_the_parser_is_skipped_while_the_rest_of_its_batch_extracts() {
+        let runtime = SyntaxRuntime::new(RuntimeOptions {
+            memory_limit_bytes: TRAPPING_MEMORY_LIMIT_BYTES,
+            ..RuntimeOptions::default()
+        })
+        .expect("the runtime starts");
+        let huge = HUGE_FUNCTION.repeat(HUGE_FUNCTIONS);
+        let items = [SMALL_SOURCE, &huge, SMALL_SOURCE].map(|source| ExtractItem {
+            path: "",
+            source,
+            language: Language::Rust,
+        });
+        let extracted = extract_batch_in(&runtime, &items, ExtractLimits::default(), items.len());
+        assert_eq!(
+            extracted.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert_eq!(extracted[1].as_ref().err(), Some(&SkipReason::ParserFailed));
+        for facts in [&extracted[0], &extracted[2]] {
+            let facts = facts.as_ref().expect("extracts");
+            assert_eq!(facts.definitions[0].name, "small");
+            assert_eq!(facts.references[0].name, "helper");
+        }
     }
 
     #[test]

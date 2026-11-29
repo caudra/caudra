@@ -52,6 +52,7 @@ caudra-workbench = { workspace = true }
 image = { workspace = true }
 ratatui = { workspace = true }
 test-case = { workspace = true }
+workcell-syntax-runtime = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["fs"] }

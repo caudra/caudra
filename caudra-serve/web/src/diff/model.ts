@@ -33,6 +33,7 @@ const LINE_REASONS: Record<string, string> = {
   diff_deadline: "the comparison took too long",
   error_ratio: "the file did not parse cleanly",
   parser: "the file did not parse",
+  parser_fault: "the parser failed on this file",
 }
 
 export type DiffStructure = NonNullable<FileDiff["structure"]>

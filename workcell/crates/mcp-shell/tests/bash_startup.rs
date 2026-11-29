@@ -316,6 +316,9 @@ async fn the_running_bash_builtin_surface_is_not_mistaken_for_external_commands(
                 | "set"
                 | "typeset"
                 | "unset"
+                | "test"
+                | "["
+                | "printf"
         );
         assert_eq!(contexts.complete, supported, "{builtin}");
         assert_eq!(

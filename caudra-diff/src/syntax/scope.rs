@@ -3,10 +3,10 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use tree_sitter::{
-    CaptureQuantifier, Node, Point, Query, QueryCursor, StreamingIterator as _, Tree as ParsedTree,
-};
 use workcell_source_languages::{CaptureRole, Language, SymbolKind};
+use workcell_syntax_runtime::{
+    Document, Node, Point, Query, QueryOptions, SyntaxError, SyntaxRuntime,
+};
 
 use super::inject::Side;
 use super::language::Grammar;
@@ -25,9 +25,11 @@ const RUST_IMPL: &str = "impl_item";
 
 type QueryKey = (Grammar, Language);
 
-/// Both sides as tree-sitter parsed them, kept so scopes cost no second parse.
+/// Both sides as tree-sitter parsed them, kept so scopes cost no second parse,
+/// and the runtime that compiles the queries naming them.
 #[derive(Debug)]
 pub(crate) struct Parsed {
+    pub runtime: SyntaxRuntime,
     pub grammar: Grammar,
     pub before: Side,
     pub after: Side,
@@ -46,8 +48,9 @@ impl Parsed {
     /// code embedded in it, with one tags-query pass per tree over only the
     /// top-level items the hunks touch.
     pub(crate) fn annotate(&self, path: &Path, before: &str, after: &str, hunks: &mut [DiffHunk]) {
+        let scope_query = |grammar, language| query(&self.runtime, grammar, language);
         let root_query =
-            Language::from_path(path).and_then(|language| query(self.grammar, language));
+            Language::from_path(path).and_then(|language| scope_query(self.grammar, language));
         let anchors: Vec<Option<Anchor>> = hunks.iter().map(anchor).collect();
         for (is_after, side, source) in [(false, &self.before, before), (true, &self.after, after)]
         {
@@ -68,7 +71,7 @@ impl Parsed {
                         let query = injection
                             .grammar
                             .language()
-                            .and_then(|language| query(injection.grammar, language));
+                            .and_then(|language| scope_query(injection.grammar, language));
                         (&injection.tree, query, injection.start)
                     }
                 };
@@ -84,7 +87,7 @@ impl Parsed {
 /// starts at `start`.
 fn name_scopes(
     query: &Query,
-    tree: &ParsedTree,
+    tree: &Document,
     source: &str,
     start: Point,
     members: &[(usize, &Anchor)],
@@ -105,7 +108,9 @@ fn name_scopes(
     else {
         return;
     };
-    let definitions = definitions(query, tree, source, range);
+    let Some(definitions) = definitions(query, tree, range) else {
+        return;
+    };
     for (index, node, first_shown) in targets {
         hunks[index].scope =
             enclosing(node, &definitions, first_shown).map(|definition| header(source, definition));
@@ -147,25 +152,24 @@ fn top_level(node: Node<'_>) -> Range<usize> {
     current.byte_range()
 }
 
-fn definitions(
-    query: &Query,
-    tree: &ParsedTree,
-    source: &str,
-    range: Range<usize>,
-) -> HashSet<usize> {
+fn definitions(query: &Query, tree: &Document, range: Range<usize>) -> Option<HashSet<usize>> {
     let names = query.capture_names();
-    let mut cursor = QueryCursor::new();
-    cursor.set_byte_range(range);
-    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
-    let mut found = HashSet::new();
-    while let Some(matched) = matches.next() {
-        for capture in matched.captures() {
-            if is_scope(names[capture.index as usize]) {
-                found.insert(capture.node.id());
-            }
-        }
-    }
-    found
+    let options = QueryOptions {
+        byte_range: Some(range),
+        ..QueryOptions::default()
+    };
+    let matches = tree
+        .matches(query, tree.root_node(), &options)
+        .inspect_err(|error| tracing::debug!(%error, "the scope query did not run"))
+        .ok()?;
+    Some(
+        matches
+            .iter()
+            .flat_map(|matched| matched.captures())
+            .filter(|capture| is_scope(&names[capture.index as usize]))
+            .map(|capture| capture.node.id())
+            .collect(),
+    )
 }
 
 fn enclosing<'tree>(
@@ -200,33 +204,30 @@ fn is_scope(capture: &str) -> bool {
 }
 
 /// The language's tags query compiled against the parser the syntax engine
-/// used, which differs for TSX and JSX, with every pattern that cannot name a
-/// scope disabled. Built once per pairing for the life of the process.
-fn query(grammar: Grammar, language: Language) -> Option<&'static Query> {
+/// used, which differs for TSX and JSX. Built once per pairing for the life of
+/// the process, or tried again on the next diff when the guest failed rather
+/// than the query. Patterns that cannot name a scope stay enabled. Disabling
+/// them makes each guest instance compile the query twice, which doubled the
+/// golden pairs' first-use time (3.3 s to 6.3 s) to save about 2% per diff.
+fn query(runtime: &SyntaxRuntime, grammar: Grammar, language: Language) -> Option<&'static Query> {
     static COMPILED: OnceLock<Mutex<HashMap<QueryKey, Option<&'static Query>>>> = OnceLock::new();
     let mut cache = COMPILED
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *cache.entry((grammar, language)).or_insert_with(|| {
-        let mut query = Query::new(&grammar.parser(), language.tags_source()).ok()?;
-        let scopes: Vec<bool> = query
-            .capture_names()
-            .iter()
-            .map(|name| is_scope(name))
-            .collect();
-        for pattern in 0..query.pattern_count() {
-            let names_scope = query
-                .capture_quantifiers(pattern)
-                .iter()
-                .zip(&scopes)
-                .any(|(quantifier, &scope)| scope && *quantifier != CaptureQuantifier::Zero);
-            if !names_scope {
-                query.disable_pattern(pattern);
-            }
+    if let Some(&compiled) = cache.get(&(grammar, language)) {
+        return compiled;
+    }
+    let compiled = match runtime.query(grammar.guest(), language.tags_source()) {
+        Ok(query) => Some(&*Box::leak(Box::new(query))),
+        Err(SyntaxError::Query(_)) => None,
+        Err(error) => {
+            tracing::debug!(%error, ?language, "the scope query did not compile");
+            return None;
         }
-        Some(&*Box::leak(Box::new(query)))
-    })
+    };
+    cache.insert((grammar, language), compiled);
+    compiled
 }
 
 #[cfg(test)]

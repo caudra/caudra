@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::{
     BashCommand, BashNodeId, BashNodeKind, BashOperatorKind, BashParseError, BashProgram,
-    variable_effect,
+    tests_or_prints, variable_effect,
 };
 
 pub const MAX_CWD_STATES: usize = 32;
@@ -419,6 +419,7 @@ impl ContextBuilder {
                 ":" | "true" | "false" | "echo" => Outcomes::unchanged(incoming),
                 "pwd" if argv.len() == 1 => Outcomes::unchanged(incoming),
                 "command" | "type" if looks_up_names(&argv) => Outcomes::unchanged(incoming),
+                _ if tests_or_prints(&argv) => Outcomes::unchanged(incoming),
                 _ if variable_effect(&argv).is_some_and(|effect| effect.keeps(CD_VARIABLES)) => {
                     Outcomes::unchanged(incoming)
                 }
@@ -548,6 +549,9 @@ mod tests {
                     | "set"
                     | "typeset"
                     | "unset"
+                    | "test"
+                    | "["
+                    | "printf"
             );
             assert_eq!(result.complete, supported, "{builtin}");
             assert_eq!(

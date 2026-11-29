@@ -274,6 +274,12 @@ const LANGUAGE_CASES: &[LanguageCase] = &[
         language: "tlaplus",
         expected: "imports: [2]\n  Naturals\n\nmod: [1-23]\n  OutputFolder\n\nconsts:\n  VARIABLES [7]\n    pc, out\n\nfns:\n  Runs [4]\n  NoRun [5]\n  Init [9-11]\n  Go(r, to) [13]\n  Start(r) [15-18]\n  Next [20]\n  Spec [22]",
     },
+    LanguageCase {
+        filename: "case.typ",
+        source: "#let run(x) = x\n= Main\n== Detail\n",
+        language: "typst",
+        expected: "fns:\n  run(x) [1]\n\nheadings:\n  = Main [2-4]\n  == Detail [3-4]",
+    },
 ];
 
 const NATIVE_CONSTRUCT_CASES: &[NativeConstructCase] = &[
@@ -790,6 +796,16 @@ const NATIVE_CONSTRUCT_CASES: &[NativeConstructCase] = &[
             "a \\oplus b [9]",
             "Bump(r) [10-12]",
             "classes:\n  --algorithm Transfer [15-32]\n    variables total = 0\n    define Busy [18]\n    macro Reset() [20-22]\n    procedure Add(n) [23-26]\n      AddStep [24]\n    process Worker \\in Runs [27-31]\n      Work [29], Done [30]",
+        ],
+    },
+    NativeConstructCase {
+        filename: "native.typ",
+        source: "#import \"@preview/cetz:0.3.4\": canvas, draw as d\n#import \"theme.typ\" as theme\n#import \"all.typ\": *\n#include \"appendix.typ\"\n/// Wraps a remark.\n#let note(kind: \"info\", body) = {\n  let local = 1\n  box(body)\n}\n#let shout = word => upper(word)\n#let (rows, gap) = (2, 1em)\n= Intro\n#block[== Inner]\n",
+        required: &[
+            "imports: [1-4]\n  \"@preview/cetz:0.3.4\": canvas, draw as d\n  \"all.typ\": *\n  \"theme.typ\" as theme\n  include: \"appendix.typ\"",
+            "consts:\n  (rows, gap) [11]",
+            "fns:\n  note(kind: \"info\", body) [5-9]\n  shout(word) [10]",
+            "headings:\n  = Intro [12-14]\n  == Inner [13-14]",
         ],
     },
 ];
@@ -1632,6 +1648,7 @@ async fn every_extension_and_exact_filename_mapping_is_preserved() {
         ("props", "xml"),
         ("targets", "xml"),
         ("tla", "tlaplus"),
+        ("typ", "typst"),
     ];
     const FILENAMES: &[(&str, &str)] = &[
         ("MODULE.bazel", "bazel_module"),

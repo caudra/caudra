@@ -91,4 +91,6 @@ typescript/string_literal.js	0
 typescript/syntax_error.ts	2
 typescript/unicode.ts	0
 typescript/wrap_in_conditional.ts	0
+typst/prose.typ	0
+typst/rename.typ	0
 xml/text.xml	0

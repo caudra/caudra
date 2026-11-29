@@ -1,5 +1,6 @@
-# The QuickJS guest is a separate stage so that editing server sources does not rebuild it. It
-# resolves from its own lockfile, and the stage also fetches the pinned TypeScript compiler.
+# The QuickJS and tree-sitter guests are separate stages so that editing server sources does not
+# rebuild them. Each resolves from its own lockfile, and the QuickJS stage also fetches the pinned
+# TypeScript compiler.
 #
 # Build from the repository root: docker build -f workcell/Dockerfile .
 FROM rust:1.100.0-trixie AS toolchain
@@ -8,17 +9,28 @@ RUN apt-get update \
     && apt-get upgrade --yes --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
-FROM toolchain AS guest
+FROM toolchain AS guest-toolchain
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends clang llvm python3 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY rust-toolchain.toml ./
+RUN rustup target add wasm32-unknown-unknown
+COPY scripts/wasm_guest_build.py scripts/wasm_guest_build.py
+
+FROM guest-toolchain AS guest
+
 COPY scripts/build-js-guest.py scripts/build-js-guest.py
 COPY workcell/crates/js-guest workcell/crates/js-guest
-RUN rustup target add wasm32-unknown-unknown \
-    && python3 scripts/build-js-guest.py --root /out --target-dir /build/target/js-guest-build
+RUN python3 scripts/build-js-guest.py --root /out --target-dir /build/target/js-guest-build
+
+FROM guest-toolchain AS syntax-guest
+
+COPY scripts/build-syntax-guest.py scripts/build-syntax-guest.py
+COPY workcell/crates/syntax-guest workcell/crates/syntax-guest
+COPY workcell/crates/syntax-runtime/src/abi.rs workcell/crates/syntax-runtime/src/abi.rs
+RUN python3 scripts/build-syntax-guest.py --root /out --target-dir /build/target/syntax-guest-build
 
 FROM toolchain AS builder
 
@@ -29,8 +41,11 @@ RUN apt-get update \
 WORKDIR /build
 COPY . .
 COPY --from=guest /usr/local/cargo/registry /usr/local/cargo/registry
+COPY --from=syntax-guest /usr/local/cargo/registry /usr/local/cargo/registry
 COPY --from=guest /out/js-guest.wasm /out/typescript.js.gz /js-guest/
+COPY --from=syntax-guest /out/syntax-guest.wasm /syntax-guest/
 ENV WORKCELL_JS_GUEST_WASM=/js-guest/js-guest.wasm \
+    WORKCELL_SYNTAX_GUEST_WASM=/syntax-guest/syntax-guest.wasm \
     WORKCELL_TYPESCRIPT_JS_GZ=/js-guest/typescript.js.gz
 
 # Built as a single package rather than `--workspace`, because the workspace build is only used
@@ -38,6 +53,7 @@ ENV WORKCELL_JS_GUEST_WASM=/js-guest/js-guest.wasm \
 # copy the runtime ships.
 RUN cargo fetch --locked \
     && cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml \
+    && cargo fetch --locked --manifest-path workcell/crates/syntax-guest/Cargo.toml \
     && CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release --package workcell-mcp \
     && mkdir -p /out/bin \
     && strip -o /out/bin/workcell-mcp target/release/workcell-mcp \

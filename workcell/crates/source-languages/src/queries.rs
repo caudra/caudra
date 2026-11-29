@@ -53,6 +53,7 @@ pub(crate) const fn source(language: Language) -> &'static str {
         Language::Protobuf => include_str!("../queries/proto/tags.scm"),
         Language::Xml => include_str!("../queries/xml/tags.scm"),
         Language::TlaPlus => include_str!("../queries/tlaplus/tags.scm"),
+        Language::Typst => include_str!("../queries/typst/tags.scm"),
         Language::ObjC => concat!(
             include_str!("../queries/c/tags.scm"),
             include_str!("../queries/objc/tags.scm")

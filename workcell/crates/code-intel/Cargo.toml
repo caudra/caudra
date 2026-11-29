@@ -11,9 +11,9 @@ version.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tree-sitter.workspace = true
 workcell-source-code-graph.workspace = true
 workcell-source-languages.workspace = true
+workcell-syntax-runtime.workspace = true
 workspace-hack.workspace = true
 
 [dev-dependencies]

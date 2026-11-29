@@ -74,6 +74,7 @@ LANGUAGES = {
     "mm": "objc",
     "kts": "kotlin",
     "tla": "tlaplus",
+    "typ": "typst",
     "astro": "astro",
 }
 FILENAMES = {

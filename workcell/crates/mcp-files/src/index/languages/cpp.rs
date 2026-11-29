@@ -1,7 +1,7 @@
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
 use super::{
-    c,
+    NAME_FIELD, c,
     common::{ExtractResult, LanguageSpec, extract_enum_variants, split_path},
 };
 use crate::index::{
@@ -123,7 +123,7 @@ fn declarator_name<'a>(node: Node<'_>, context: &'a Context<'_>) -> &'a str {
     ) {
         return context.text(node);
     }
-    node.child_by_field_name("name")
+    node.child_by_field_name(NAME_FIELD)
         .or_else(|| c::inner_declarator(node))
         .map_or("_", |inner| declarator_name(inner, context))
 }

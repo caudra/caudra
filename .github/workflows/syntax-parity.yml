@@ -1,0 +1,59 @@
+name: Syntax parity
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "workcell/crates/source-languages/**"
+      - "workcell/crates/syntax-guest/**"
+      - "workcell/crates/syntax-parity/**"
+      - "workcell/crates/syntax-runtime/**"
+      - "workcell/crates/wasm-host/**"
+      - "scripts/build-syntax-guest.py"
+      - "scripts/wasm_guest_build.py"
+      - ".github/actions/syntax-guest/**"
+      - ".github/workflows/syntax-parity.yml"
+  pull_request:
+    branches: ["main", "release/**"]
+    paths:
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "workcell/crates/source-languages/**"
+      - "workcell/crates/syntax-guest/**"
+      - "workcell/crates/syntax-parity/**"
+      - "workcell/crates/syntax-runtime/**"
+      - "workcell/crates/wasm-host/**"
+      - "scripts/build-syntax-guest.py"
+      - "scripts/wasm_guest_build.py"
+      - ".github/actions/syntax-guest/**"
+      - ".github/workflows/syntax-parity.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  parity:
+    name: Syntax guest against native tree-sitter
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: workcell/crates/syntax-parity -> ../../../target/syntax-parity
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/compiler-cache
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: ./.github/actions/syntax-guest
+      - run: make syntax-parity

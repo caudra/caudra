@@ -29,6 +29,7 @@ use workcell_source_languages::Language;
 use crate::extract::{
     ExtractItem, ExtractLimits, FileFacts, extract, extract_batch, worker_threads,
 };
+use crate::model::SkipReason;
 
 /// A content digest of one file's source text.
 type Digest = [u8; 32];
@@ -121,27 +122,27 @@ impl FactsCache {
 
     /// Returns the extraction result for `source`, extracting only on a miss.
     ///
-    /// `None` propagates an extraction failure and is never cached: a failure is a property of the
-    /// parser run, not of the content, and caching it would make one bad run permanent.
+    /// An extraction failure is returned and never cached: a failure is a property of the parser
+    /// run, not of the content, and caching it would make one bad run permanent.
     pub fn facts(
         &mut self,
         path: &str,
         source: &str,
         language: Language,
         limits: ExtractLimits,
-    ) -> Option<Arc<FileFacts>> {
+    ) -> Result<Arc<FileFacts>, SkipReason> {
         let digest: Digest = Sha256::digest(source.as_bytes()).into();
         if let Some(entry) = self.entries.get(path)
             && entry.digest == digest
         {
             self.stats.hits += 1;
-            return Some(Arc::clone(&entry.facts));
+            return Ok(Arc::clone(&entry.facts));
         }
         self.stats.misses += 1;
 
         let facts = Arc::new(extract(source, language, limits)?);
         self.store(path, digest, &facts);
-        Some(facts)
+        Ok(facts)
     }
 
     /// [`FactsCache::facts`] for a whole batch, extracting the misses together.
@@ -154,8 +155,8 @@ impl FactsCache {
         items: &[ExtractItem<'_>],
         limits: ExtractLimits,
         thread_ceiling: usize,
-    ) -> Vec<Option<Arc<FileFacts>>> {
-        let mut resolved: Vec<Option<Arc<FileFacts>>> = Vec::with_capacity(items.len());
+    ) -> Vec<Result<Arc<FileFacts>, SkipReason>> {
+        let mut resolved: Vec<Result<Arc<FileFacts>, SkipReason>> = Vec::with_capacity(items.len());
         let mut misses: Vec<usize> = Vec::new();
         let mut digests: Vec<Digest> = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
@@ -172,7 +173,8 @@ impl FactsCache {
                 misses.push(index);
             }
             digests.push(digest);
-            resolved.push(hit);
+            // A miss is overwritten below with its own extraction result.
+            resolved.push(hit.ok_or(SkipReason::ParserFailed));
         }
 
         let pending: Vec<ExtractItem<'_>> = misses.iter().map(|index| items[*index]).collect();
@@ -181,11 +183,12 @@ impl FactsCache {
 
         // Insertion order follows input order, not completion order, so the eviction the byte
         // ceiling forces is the same at any thread count.
-        for (index, facts) in misses.into_iter().zip(extracted) {
-            let Some(facts) = facts else { continue };
-            let facts = Arc::new(facts);
-            self.store(items[index].path, digests[index], &facts);
-            resolved[index] = Some(facts);
+        for (index, extracted) in misses.into_iter().zip(extracted) {
+            resolved[index] = extracted.map(|facts| {
+                let facts = Arc::new(facts);
+                self.store(items[index].path, digests[index], &facts);
+                facts
+            });
         }
         resolved
     }

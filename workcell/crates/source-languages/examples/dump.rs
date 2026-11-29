@@ -11,8 +11,8 @@
 
 use std::{path::Path, process::ExitCode};
 
-use tree_sitter::StreamingIterator as _;
 use workcell_source_languages::{CaptureRole, Language};
+use workcell_syntax_runtime::{Node, ParseOptions, QueryOptions, SyntaxRuntime};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -31,30 +31,44 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language.grammar()).is_err() {
-        eprintln!("cannot load the {} grammar", language.name());
-        return ExitCode::FAILURE;
-    }
-    let Some(tree) = parser.parse(&source, None) else {
-        eprintln!("parse failed");
-        return ExitCode::FAILURE;
+    let runtime = match SyntaxRuntime::shared() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("cannot start the syntax runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let query = match language.tags_query(&runtime) {
+        Ok(query) => query,
+        Err(error) => {
+            eprintln!("cannot compile the {} tags query: {error}", language.name());
+            return ExitCode::FAILURE;
+        }
+    };
+    let parsed = match runtime.parse_with_matches(
+        source.as_bytes(),
+        &ParseOptions::default(),
+        &query,
+        &QueryOptions::default(),
+    ) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("parse failed: {error}");
+            return ExitCode::FAILURE;
+        }
     };
 
     println!("language: {}", language.name());
     if !captures_only {
-        print_tree(tree.root_node(), &source, 0);
+        print_tree(parsed.tree().root_node(), &source, 0);
         println!("---");
     }
 
-    let query = language.tags_query();
     let names = query.capture_names();
-    let mut cursor = tree_sitter::QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
     let mut total = 0usize;
-    while let Some(matched) = matches.next() {
+    for matched in parsed.matches() {
         for capture in matched.captures() {
-            let name = names[capture.index as usize];
+            let name = &names[capture.index as usize];
             let role = CaptureRole::classify(name);
             let text = capture.node.utf8_text(source.as_bytes()).unwrap_or("<?>");
             let line = capture.node.start_position().row + 1;
@@ -66,7 +80,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn print_tree(node: tree_sitter::Node<'_>, source: &str, depth: usize) {
+fn print_tree(node: Node<'_>, source: &str, depth: usize) {
     if depth > 40 {
         return;
     }

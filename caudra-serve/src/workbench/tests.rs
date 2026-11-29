@@ -776,8 +776,10 @@ fn files_support_hashes_ranges_and_conditional_saves(_: ()) {
     );
     assert_eq!(fixture.json("quick-open?q=moved")[0], "src/moved.rs");
     assert_eq!(
-        fixture.post("delete", json!({"path": "src"})).status,
-        StatusCode::CONFLICT
+        fixture
+            .post("create", json!({"path": "src/kept.rs"}))
+            .status,
+        StatusCode::CREATED
     );
     assert_eq!(
         fixture
@@ -785,10 +787,12 @@ fn files_support_hashes_ranges_and_conditional_saves(_: ()) {
             .status,
         StatusCode::NO_CONTENT
     );
+    assert!(fixture.root.path().join("src/kept.rs").exists());
     assert_eq!(
         fixture.post("delete", json!({"path": "src"})).status,
         StatusCode::NO_CONTENT
     );
+    assert!(!fixture.root.path().join("src").exists());
 }
 
 #[test_case(json!({"path": NEW_FILE, "contents": CHANGED}), Some(CHANGED); "contents")]

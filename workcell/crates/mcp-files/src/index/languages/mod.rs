@@ -32,14 +32,31 @@ mod swift;
 mod tlaplus;
 mod toml;
 mod typescript;
+mod typst;
 mod xml;
 mod yaml;
 mod zig;
 
-use tree_sitter::Node;
+use workcell_syntax_runtime::Node;
 
 use super::{Language, model::ParsedSkeleton, traversal::Context};
 use common::{ExtractResult, LanguageSpec, extract_default};
+
+const DECLARATOR_FIELD: &str = "declarator";
+const NAME_FIELD: &str = "name";
+const OPERAND_FIELD: &str = "operand";
+const OPERATOR_FIELD: &str = "operator";
+const TARGET_FIELD: &str = "target";
+/// Every field an extractor looks up with `Node::child_by_field_name`, the only lookups whose
+/// native answers the syntax guest checks. `Context::field` reads the fields a cursor reports and
+/// needs no check.
+pub(super) const LOOKED_UP_FIELDS: &[&str] = &[
+    DECLARATOR_FIELD,
+    NAME_FIELD,
+    OPERAND_FIELD,
+    OPERATOR_FIELD,
+    TARGET_FIELD,
+];
 
 pub(super) fn extract(
     language: Language,
@@ -62,6 +79,7 @@ pub(super) fn extract(
         Language::Make => make::extract(root, context),
         Language::Xml => xml::extract(root, context),
         Language::TlaPlus => tlaplus::extract(root, context),
+        Language::Typst => typst::extract(root, context),
         _ => extract_default(root, context, spec(language)),
     }
 }
@@ -105,6 +123,7 @@ fn spec(language: Language) -> LanguageSpec {
         | Language::Containerfile
         | Language::Make
         | Language::Xml
-        | Language::TlaPlus => unreachable!("custom extractor requested as a default extractor"),
+        | Language::TlaPlus
+        | Language::Typst => unreachable!("custom extractor requested as a default extractor"),
     }
 }

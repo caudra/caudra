@@ -18,8 +18,10 @@ ARGS ?=
 JS_GUEST_ROOT ?= $(CARGO_TARGET_DIR)/js-guest
 export WORKCELL_JS_GUEST_WASM ?= $(JS_GUEST_ROOT)/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ ?= $(JS_GUEST_ROOT)/typescript.js.gz
+SYNTAX_GUEST_ROOT ?= $(CARGO_TARGET_DIR)/syntax-guest
+export WORKCELL_SYNTAX_GUEST_WASM ?= $(SYNTAX_GUEST_ROOT)/syntax-guest.wasm
 
-.PHONY: help js-guest fmt fmt-check check check-native clippy test build release release-fast ci install run run-web clean docker-build docker-smoke docker-run
+.PHONY: help js-guest syntax-guest fmt fmt-check check check-native clippy test build release release-fast ci install run run-web clean docker-build docker-smoke docker-run
 
 # Cargo wants one comma-separated `--features` value; Make can only build that from a word list.
 comma := ,
@@ -35,6 +37,7 @@ help:
 	@printf '%s\n' \
 		'Workcell MCP targets:' \
 		'  make js-guest      Build the QuickJS guest wasm that workcell-js-runtime embeds' \
+		'  make syntax-guest  Build the tree-sitter guest wasm that workcell-syntax-runtime embeds' \
 		'  make fmt           Format the Rust workspace' \
 		'  make fmt-check     Verify formatting without changing files' \
 		'  make check         Type-check all Workcell targets' \
@@ -59,19 +62,24 @@ js-guest:
 	$(PYTHON) "$(REPO_ROOT)/scripts/build-js-guest.py" \
 		--root "$(JS_GUEST_ROOT)" --target-dir "$(CARGO_TARGET_DIR)/js-guest-build"
 
+# workcell-syntax-runtime embeds the tree-sitter guest through WORKCELL_SYNTAX_GUEST_WASM.
+syntax-guest:
+	$(PYTHON) "$(REPO_ROOT)/scripts/build-syntax-guest.py" \
+		--root "$(SYNTAX_GUEST_ROOT)" --target-dir "$(CARGO_TARGET_DIR)/syntax-guest-build"
+
 fmt:
 	$(CARGO) fmt --all
 
 fmt-check:
 	$(CARGO) fmt --all --check
 
-check: js-guest
+check: js-guest syntax-guest
 	$(CARGO) check --package 'workcell*' --all-targets --locked
 
 # The MCP adapters live in workcell-mcp, so no tool crate, and so no native host, links `rmcp`. The
 # facade checks cover each group's feature gates, and the per-crate checks keep the optional
 # default features optional.
-check-native: js-guest
+check-native: js-guest syntax-guest
 	@for group in $(NATIVE_GROUPS); do \
 		printf '%s\n' "checking facade group: $$group"; \
 		$(CARGO) check --locked --package workcell --no-default-features --features "$$group" || exit 1; \
@@ -101,31 +109,31 @@ check-native: js-guest
 		|| { printf '%s\n' 'the native index contains bundled Lua implementation assets'; exit 2; }
 	@printf '%s\n' 'every facade group builds without rmcp, and every optional default feature is optional'
 
-clippy: js-guest
+clippy: js-guest syntax-guest
 	$(CARGO) clippy --package 'workcell*' --all-targets --locked -- -D warnings
 
-test: js-guest
+test: js-guest syntax-guest
 	$(CARGO) test --package 'workcell*' --locked
 
-build: js-guest
+build: js-guest syntax-guest
 	$(CARGO) build --package workcell-mcp --locked
 
-release: js-guest
+release: js-guest syntax-guest
 	$(CARGO) build --release --locked --package workcell-mcp
 
-release-fast: js-guest
+release-fast: js-guest syntax-guest
 	$(CARGO) build --profile release-fast --locked --package workcell-mcp
 
 ci: fmt-check check check-native clippy test release
 
-install: js-guest
+install: js-guest syntax-guest
 	$(CARGO) install --path . --locked
 
-run: js-guest
+run: js-guest syntax-guest
 	@test -n "$(ROOT)" || { printf '%s\n' 'ROOT is required, for example: make run ROOT=/absolute/workspace'; exit 2; }
 	$(CARGO) run --locked --package workcell-mcp -- $(ARGS) "$(ROOT)"
 
-run-web: js-guest
+run-web: js-guest syntax-guest
 	$(CARGO) run --locked --package workcell-mcp -- --tool-group web $(ARGS)
 
 clean:

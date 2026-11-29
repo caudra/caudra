@@ -1,8 +1,9 @@
 """Build a fail-closed, offline-readable attribution bundle using Cargo and stdlib.
 
-Both graphs use default features: the artifact for its release target, and the
-separately locked QuickJS guest for wasm32-unknown-unknown, matching
-build-js-guest.py. The mobile transport embeds no guest, so it has the first only.
+Every graph uses default features: the artifact for its release target, and the
+separately locked QuickJS and tree-sitter guests for wasm32-unknown-unknown, matching
+build-js-guest.py and build-syntax-guest.py. The mobile transport embeds no guest, so it
+has the first only.
 This inventories distributed dependency source and Rust standard-library/runtime
 notices, not system libraries or compiler build tools, and is not legal clearance.
 """
@@ -26,10 +27,16 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = Path(__file__).with_name("attribution-policy.json")
-GUEST_MANIFEST = Path("workcell/crates/js-guest/Cargo.toml")
-GUEST_PACKAGE = "workcell-js-guest"
+GUESTS = (
+    ("guest", Path("workcell/crates/js-guest/Cargo.toml"), "workcell-js-guest"),
+    (
+        "syntax-guest",
+        Path("workcell/crates/syntax-guest/Cargo.toml"),
+        "workcell-syntax-guest",
+    ),
+)
 GUEST_TARGET = "wasm32-unknown-unknown"
-# The Android app's native library, which embeds no QuickJS guest.
+# The Android app's native library, which embeds no guest.
 MOBILE_PACKAGE = "caudra-mobile-transport"
 EXCLUDED_DIRS = {".git", "target", "__pycache__", ".venv", "node_modules"}
 BINARY_DISTRIBUTION = "binary-artifact"
@@ -1166,7 +1173,7 @@ def write_bundle(
         "schema_version": 1,
         "target": target,
         "distribution": distribution,
-        "scope": "Selected normal/build dependencies, separately locked QuickJS guest, and Rust standard-library/runtime notices; excludes system libraries and compiler build tools.",
+        "scope": "Selected normal/build dependencies, separately locked QuickJS and tree-sitter guests, and Rust standard-library/runtime notices; excludes system libraries and compiler build tools.",
         "policy": {
             "sha256": policy_file["sha256"],
             "path": policy_file["path"],
@@ -1634,12 +1641,10 @@ def main():
             ),
         ]
         if args.package != MOBILE_PACKAGE:
-            graphs.append(
-                (
-                    "guest",
-                    load_graph(ROOT / GUEST_MANIFEST, GUEST_PACKAGE, GUEST_TARGET),
-                )
-            )
+            graphs += [
+                (label, load_graph(ROOT / manifest, package, GUEST_TARGET))
+                for label, manifest, package in GUESTS
+            ]
         args.output_dir.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
             prefix="attribution-", dir=args.output_dir.parent

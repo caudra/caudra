@@ -272,16 +272,6 @@
       "sha256": "52ec8a1bf8256511e2a92613e0bb41ffefba3897f16fa958d7bb28c466dd4804"
     },
     {
-      "path": "THIRD_PARTY_LICENSES/additional/tree-sitter-sequel-0.3.11/LICENSE",
-      "kind": "license",
-      "repository": "https://github.com/derekstride/tree-sitter-sql",
-      "revision": "7b51ecda191d36b92f5a90a8d1bc3faef1c7b8b8",
-      "upstream_path": "LICENSE",
-      "url": "https://raw.githubusercontent.com/derekstride/tree-sitter-sql/7b51ecda191d36b92f5a90a8d1bc3faef1c7b8b8/LICENSE",
-      "git_blob_sha1": "b976c9b4c70b2aad4bb31de3d6504193dc0be83c",
-      "sha256": "3b3e4e4252d5d7d1c18e1257005f23242bf0580ad619204fd093c99b8c56748d"
-    },
-    {
       "path": "THIRD_PARTY_LICENSES/additional/tree-sitter-starlark-1.3.0/LICENSE",
       "kind": "license",
       "repository": "https://github.com/tree-sitter-grammars/tree-sitter-starlark",
@@ -1162,41 +1152,6 @@
       ],
       "notice_files": [],
       "status": "collected"
-    },
-    {
-      "name": "tree-sitter-sequel",
-      "version": "0.3.11",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "9d198ad3c319c02e43c21efa1ec796b837afcb96ffaef1a40c1978fbdcec7d17",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/derekstride/tree-sitter-sql.git",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "7b51ecda191d36b92f5a90a8d1bc3faef1c7b8b8",
-          "dirty": true
-        },
-        "path_in_vcs": ""
-      },
-      "revision": "7b51ecda191d36b92f5a90a8d1bc3faef1c7b8b8",
-      "path_in_vcs": "",
-      "manifest_git_blob_sha1": "5d368835f7477b79982294a726ead4a7607421ea",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "Cargo.lock"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/additional/tree-sitter-sequel-0.3.11/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "notes": [
-        "The published archive records git.dirty=true. Cargo.toml.orig matches the pinned revision exactly, and that revision supplies this license text. This does not establish that every published source file equals the clean revision."
-      ]
     },
     {
       "name": "tree-sitter-starlark",

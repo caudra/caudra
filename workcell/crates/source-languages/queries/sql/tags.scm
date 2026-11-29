@@ -1,4 +1,4 @@
-; Workcell SQL tags — written against tree-sitter-sequel 0.3.11 (`grammar()` returns
+; Workcell SQL tags — written against tree-sitter-sequel 0.3.13 (`grammar()` returns
 ; `tree_sitter_sequel::LANGUAGE`), verified against an AST dump of tests/fixtures/sample.sql with
 ; `cargo run -p workcell-source-languages --example dump`.
 ;

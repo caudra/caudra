@@ -9,6 +9,7 @@ import os
 import tarfile
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,10 +20,11 @@ if SPEC is None or SPEC.loader is None:
     raise ImportError("Cannot load build-js-guest.py")
 GUEST = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GUEST)
+SHARED = GUEST.wasm_guest_build
 
 TOOLCHAIN = "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu\n"
 CLANG_VERSION = "clang version 18.1.3\n"
-WASM = GUEST.WASM_MAGIC + b"guest body"
+WASM = SHARED.WASM_MAGIC + b"guest body"
 CLANG = "/llvm/bin/clang"
 ARCHIVER = "/llvm/bin/llvm-ar"
 TYPESCRIPT = b"var ts = {};\n"
@@ -47,12 +49,15 @@ class BuildJsGuestTests(unittest.TestCase):
         (self.guest / "Cargo.toml").write_text('[package]\nname = "guest"\n')
         (self.guest / "Cargo.lock").write_text("version = 4\n")
         (self.guest / "src/lib.rs").write_text("pub fn guest() {}\n")
+        self.spec = replace(GUEST.GUEST, crate=self.guest)
         self.root = base / "out"
         self.target_dir = base / "target"
-        self.artifact = self.target_dir / GUEST.TARGET / "release" / GUEST.ARTIFACT
+        self.artifact = (
+            self.target_dir / SHARED.TARGET / "release" / GUEST.GUEST.artifact
+        )
 
     def fingerprint(self):
-        return GUEST.fingerprint(self.guest, TOOLCHAIN, CLANG_VERSION)
+        return SHARED.fingerprint(self.spec, TOOLCHAIN, CLANG_VERSION)
 
     def test_fingerprint_follows_sources_but_not_build_output(self):
         original = self.fingerprint()
@@ -65,26 +70,26 @@ class BuildJsGuestTests(unittest.TestCase):
     def test_fingerprint_follows_toolchain_and_compiler(self):
         original = self.fingerprint()
         self.assertNotEqual(
-            GUEST.fingerprint(self.guest, TOOLCHAIN + "x", CLANG_VERSION), original
+            SHARED.fingerprint(self.spec, TOOLCHAIN + "x", CLANG_VERSION), original
         )
         self.assertNotEqual(
-            GUEST.fingerprint(self.guest, TOOLCHAIN, CLANG_VERSION + "x"), original
+            SHARED.fingerprint(self.spec, TOOLCHAIN, CLANG_VERSION + "x"), original
         )
 
     def test_cache_requires_matching_fingerprint_and_bytes(self):
         self.root.mkdir()
-        wasm = self.root / GUEST.OUTPUT
-        stamp = self.root / GUEST.STAMP
+        wasm = self.root / GUEST.GUEST.output
+        stamp = self.root / SHARED.STAMP
         wasm.write_bytes(WASM)
         stamp.write_text(
-            json.dumps({"fingerprint": "expected", "sha256": GUEST.sha256(wasm)})
+            json.dumps({"fingerprint": "expected", "sha256": SHARED.sha256(wasm)})
         )
-        self.assertTrue(GUEST.cached(wasm, stamp, "expected"))
-        self.assertFalse(GUEST.cached(wasm, stamp, "other"))
+        self.assertTrue(SHARED.cached(wasm, stamp, "expected"))
+        self.assertFalse(SHARED.cached(wasm, stamp, "other"))
         wasm.write_bytes(WASM + b"tampered")
-        self.assertFalse(GUEST.cached(wasm, stamp, "expected"))
+        self.assertFalse(SHARED.cached(wasm, stamp, "expected"))
         wasm.unlink()
-        self.assertFalse(GUEST.cached(wasm, stamp, "expected"))
+        self.assertFalse(SHARED.cached(wasm, stamp, "expected"))
 
     def run_build(self, force=False):
         def cargo(*_args, **_kwargs):
@@ -93,15 +98,15 @@ class BuildJsGuestTests(unittest.TestCase):
 
         outputs = {"rustc": TOOLCHAIN, CLANG: CLANG_VERSION}
         with (
-            patch.object(GUEST, "compiler", return_value=(CLANG, ARCHIVER)),
+            patch.object(SHARED, "compiler", return_value=(CLANG, ARCHIVER)),
             patch.object(
-                GUEST.subprocess,
+                SHARED.subprocess,
                 "check_output",
                 side_effect=lambda command, **_: outputs[command[0]],
             ),
-            patch.object(GUEST.subprocess, "run", side_effect=cargo) as run,
+            patch.object(SHARED.subprocess, "run", side_effect=cargo) as run,
         ):
-            wasm, digest = GUEST.build(self.guest, self.root, self.target_dir, force)
+            wasm, digest = SHARED.build(self.spec, self.root, self.target_dir, force)
         return wasm, digest, run.call_count
 
     def test_second_build_is_a_cache_hit(self):
@@ -112,10 +117,10 @@ class BuildJsGuestTests(unittest.TestCase):
 
     def test_a_non_wasm_artifact_is_refused(self):
         with (
-            patch.object(GUEST, "compiler", return_value=(CLANG, ARCHIVER)),
-            patch.object(GUEST.subprocess, "check_output", return_value=TOOLCHAIN),
+            patch.object(SHARED, "compiler", return_value=(CLANG, ARCHIVER)),
+            patch.object(SHARED.subprocess, "check_output", return_value=TOOLCHAIN),
             patch.object(
-                GUEST.subprocess,
+                SHARED.subprocess,
                 "run",
                 side_effect=lambda *_a, **_k: (
                     self.artifact.parent.mkdir(parents=True, exist_ok=True),
@@ -124,8 +129,8 @@ class BuildJsGuestTests(unittest.TestCase):
             ),
             self.assertRaisesRegex(RuntimeError, "not a WebAssembly module"),
         ):
-            GUEST.build(self.guest, self.root, self.target_dir, False)
-        self.assertFalse((self.root / GUEST.STAMP).exists())
+            SHARED.build(self.spec, self.root, self.target_dir, False)
+        self.assertFalse((self.root / SHARED.STAMP).exists())
 
     def test_build_environment_drops_ambient_flags_and_remaps_paths(self):
         ambient = {
@@ -135,35 +140,35 @@ class BuildJsGuestTests(unittest.TestCase):
             "CARGO_HOME": str(self.root / "cargo home"),
         }
         with patch.dict(os.environ, ambient):
-            environment = GUEST.build_environment(
-                CLANG, ARCHIVER, self.guest, self.target_dir
+            environment = SHARED.build_environment(
+                CLANG, ARCHIVER, self.spec, self.target_dir
             )
         self.assertNotIn("RUSTFLAGS", environment)
         self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", environment)
         self.assertNotIn("CARGO_BUILD_TARGET", environment)
-        self.assertEqual(environment[GUEST.CC_VARIABLE], CLANG)
-        self.assertEqual(environment[GUEST.AR_VARIABLE], ARCHIVER)
+        self.assertEqual(environment[SHARED.CC_VARIABLE], CLANG)
+        self.assertEqual(environment[SHARED.AR_VARIABLE], ARCHIVER)
         rustflags = environment["CARGO_ENCODED_RUSTFLAGS"].split(
-            GUEST.RUSTFLAGS_SEPARATOR
+            SHARED.RUSTFLAGS_SEPARATOR
         )
         self.assertIn(f"--remap-path-prefix={self.guest}=/guest", rustflags)
         self.assertIn(
             f"-ffile-prefix-map={self.target_dir}=/target",
-            environment[GUEST.CFLAGS_VARIABLE],
+            environment[SHARED.CFLAGS_VARIABLE],
         )
 
     def test_configured_compiler_wins(self):
-        configured = {GUEST.CC_VARIABLE: CLANG, GUEST.AR_VARIABLE: ARCHIVER}
+        configured = {SHARED.CC_VARIABLE: CLANG, SHARED.AR_VARIABLE: ARCHIVER}
         with patch.dict(os.environ, configured):
-            self.assertEqual(GUEST.compiler(), (CLANG, ARCHIVER))
+            self.assertEqual(SHARED.compiler(GUEST.GUEST.label), (CLANG, ARCHIVER))
 
     def test_missing_wasm_compiler_names_the_fix(self):
         with (
-            patch.dict(os.environ, {GUEST.CC_VARIABLE: "", GUEST.AR_VARIABLE: ""}),
-            patch.object(GUEST.shutil, "which", return_value=None),
-            self.assertRaisesRegex(RuntimeError, GUEST.CC_VARIABLE),
+            patch.dict(os.environ, {SHARED.CC_VARIABLE: "", SHARED.AR_VARIABLE: ""}),
+            patch.object(SHARED.shutil, "which", return_value=None),
+            self.assertRaisesRegex(RuntimeError, SHARED.CC_VARIABLE),
         ):
-            GUEST.compiler()
+            SHARED.compiler(GUEST.GUEST.label)
 
 
 class PrepareTypescriptTests(unittest.TestCase):

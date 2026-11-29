@@ -157,6 +157,7 @@ jobs:
 
       # The guest is wasm32 whatever the release target, so the runner builds it outside Alpine.
       - uses: ./.github/actions/js-guest
+      - uses: ./.github/actions/syntax-guest
 
       # The release-profile workspace crates peak near the hosted runner's 16 GB at four jobs, and
       # a runner out of memory stops without an error. Extra swap turns that into a slower build.
@@ -185,6 +186,7 @@ jobs:
             -e CARGO_INCREMENTAL=0 \
             -e CARGO_NET_RETRY \
             -e WORKCELL_JS_GUEST_WASM=/workspace/target/js-guest/js-guest.wasm \
+            -e WORKCELL_SYNTAX_GUEST_WASM=/workspace/target/syntax-guest/syntax-guest.wasm \
             -e WORKCELL_TYPESCRIPT_JS_GZ=/workspace/target/js-guest/typescript.js.gz \
             -e CAUDRA_ENABLE_UPDATE_CHECK=0 \
             -e GITHUB_REF_NAME \
@@ -199,6 +201,7 @@ jobs:
               . "$CARGO_HOME/env"
               python3 scripts/time-command.py application-fetch cargo fetch --locked --manifest-path Cargo.toml
               python3 scripts/time-command.py guest-fetch cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml
+              python3 scripts/time-command.py syntax-guest-fetch cargo fetch --locked --manifest-path workcell/crates/syntax-guest/Cargo.toml
               export CARGO_PROFILE_RELEASE_STRIP=none
               python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin js-runtime-smoke --target ${{ matrix.target }} --timings
               python3 scripts/time-command.py attribution python3 scripts/build-attribution.py \
@@ -331,6 +334,7 @@ jobs:
           cache-on-failure: true
 
       - uses: ./.github/actions/js-guest
+      - uses: ./.github/actions/syntax-guest
 
       - uses: ./.github/actions/web-ui
         with:
@@ -341,6 +345,7 @@ jobs:
         run: |
           python3 scripts/time-command.py application-fetch cargo fetch --locked --manifest-path Cargo.toml
           python3 scripts/time-command.py guest-fetch cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml
+          python3 scripts/time-command.py syntax-guest-fetch cargo fetch --locked --manifest-path workcell/crates/syntax-guest/Cargo.toml
           export CARGO_PROFILE_RELEASE_STRIP=none
           python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin js-runtime-smoke --target ${{ matrix.target }} --timings
           python3 scripts/time-command.py attribution python3 scripts/build-attribution.py \

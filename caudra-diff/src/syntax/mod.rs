@@ -10,6 +10,7 @@ pub(crate) use budget::Budget;
 use language::Grammar;
 use scope::Parsed;
 use tree::Tree;
+use workcell_syntax_runtime::{SyntaxError, SyntaxRuntime};
 
 use crate::{Diff, Engine, FallbackReason};
 
@@ -25,17 +26,20 @@ mod spans;
 mod tree;
 
 /// The syntax diff, or why it fell back, plus both parsed sides whenever
-/// parsing itself succeeded, so line-engine hunks still get scopes.
+/// parsing itself succeeded, so line-engine hunks still get scopes. Only a
+/// file with a grammar asks for `runtime`.
 pub(crate) fn diff(
     path: Option<&Path>,
     before: &str,
     after: &str,
     budget: &mut Budget,
+    runtime: impl FnOnce() -> Result<SyntaxRuntime, SyntaxError>,
 ) -> (Result<Diff, FallbackReason>, Option<Parsed>) {
     let started = Instant::now();
     let grammar = path.and_then(Grammar::from_path);
-    let (result, parsed) = match grammar {
-        Some(grammar) => run(grammar, before, after, budget),
+    let (result, parsed) = match grammar.map(|grammar| (grammar, runtime())) {
+        Some((grammar, Ok(runtime))) => run(&runtime, grammar, before, after, budget),
+        Some((_, Err(error))) => (Err(tree::fallback(&error, budget)), None),
         None => (Err(FallbackReason::NoGrammar), None),
     };
     if let Err(reason) = &result {
@@ -47,16 +51,18 @@ pub(crate) fn diff(
 }
 
 fn run(
+    runtime: &SyntaxRuntime,
     grammar: Grammar,
     before: &str,
     after: &str,
     budget: &mut Budget,
 ) -> (Result<Diff, FallbackReason>, Option<Parsed>) {
-    let parsed = tree::parse(before, grammar, budget).and_then(|before_tree| {
+    let parsed = tree::parse(runtime, before, grammar, budget).and_then(|before_tree| {
         Ok(Parsed {
+            runtime: runtime.clone(),
             grammar,
             before: before_tree,
-            after: tree::parse(after, grammar, budget)?,
+            after: tree::parse(runtime, after, grammar, budget)?,
         })
     });
     match parsed {
@@ -90,8 +96,9 @@ mod tests {
 
     use test_case::test_case;
     use workcell_source_languages::Language;
+    use workcell_syntax_runtime::SyntaxRuntime;
 
-    use super::{Budget, Grammar, run};
+    use super::{Budget, Grammar, Parsed};
     use crate::{ChangeKind, Diff, DiffLine, FallbackReason, SpanKind, emphasis_ranges, span_text};
 
     const PARSE: &str = "the syntax engine must handle the supported source";
@@ -106,6 +113,16 @@ mod tests {
     const ATOM_LINES: usize = 240;
     const RUST: Grammar = Grammar::Language(Language::Rust);
     const RECOVERY: &str = "an inserted sibling must not steal an edited container's match";
+
+    fn run(
+        grammar: Grammar,
+        before: &str,
+        after: &str,
+        budget: &mut Budget,
+    ) -> (Result<Diff, FallbackReason>, Option<Parsed>) {
+        let runtime = SyntaxRuntime::shared().expect("the syntax runtime starts");
+        super::run(&runtime, grammar, before, after, budget)
+    }
 
     fn syntax(grammar: Grammar, before: &str, after: &str) -> Diff {
         run(grammar, before, after, &mut Budget::deterministic())
