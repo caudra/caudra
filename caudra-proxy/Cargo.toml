@@ -1,6 +1,6 @@
 [package]
 name = "caudra-proxy"
-description = "Outbound proxy selection and User-Agent for Caudra's own HTTP clients"
+description = "Outbound proxy selection, User-Agent, and the TLS provider for Caudra's own connections"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -22,6 +22,7 @@ url = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true }
 test-case = { workspace = true }
 
 [lints]

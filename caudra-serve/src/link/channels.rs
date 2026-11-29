@@ -995,12 +995,13 @@ mod tests {
         Acting, AddressKind, ChannelKind, CloseCode, HubAddress, HubPin, HubPins, HubTrust,
         Invitation, Link, LinkError, LinkOptions, NodeIdentity, OpenHeader, Session,
     };
+    use caudra_proxy::tls::crypto_provider;
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{PermissionMode, SessionName};
     use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
     use futures_util::{FutureExt, future::BoxFuture};
     use rcgen::generate_simple_self_signed;
-    use rustls::{ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::net::TcpListener;
@@ -1140,7 +1141,7 @@ mod tests {
 
     async fn connect_endpoint(hub: Arc<LinkHub>) -> (Url, JoinHandle<Session>) {
         let certificate = generate_simple_self_signed(vec![CERTIFICATE_NAME.into()]).unwrap();
-        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        let config = ServerConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()

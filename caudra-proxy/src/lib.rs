@@ -8,6 +8,7 @@ use tracing::warn;
 use url::{Host, Url};
 
 pub mod client;
+pub mod tls;
 mod user_agent;
 
 pub use user_agent::user_agent;

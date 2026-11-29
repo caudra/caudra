@@ -20,7 +20,7 @@ quinn = { workspace = true }
 quinn-proto = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
-rustls = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 subtle = { workspace = true }
@@ -34,6 +34,7 @@ yamux = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+caudra-proxy = { workspace = true }
 rcgen = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["macros", "test-util"] }

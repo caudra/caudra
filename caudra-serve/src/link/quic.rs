@@ -699,6 +699,7 @@ pub(super) mod testing {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
+    use caudra_proxy::tls::crypto_provider;
     use quinn::crypto::rustls::QuicServerConfig;
     use quinn::{
         Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig, VarInt,
@@ -708,7 +709,6 @@ pub(super) mod testing {
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use rustls::version::TLS13;
 
-    use crate::connect::provider;
     use crate::http3::H3_ALPN;
 
     const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -729,7 +729,7 @@ pub(super) mod testing {
     /// what it read.
     pub(crate) fn scripted_hub(host: &str, window: u32) -> Endpoint {
         let certificate = generate_simple_self_signed(vec![host.to_owned()]).unwrap();
-        let mut tls = TlsServerConfig::builder_with_provider(provider())
+        let mut tls = TlsServerConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&TLS13])
             .unwrap()
             .with_no_client_auth()

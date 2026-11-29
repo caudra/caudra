@@ -15,6 +15,7 @@ workspace = true
 async-io = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
+caudra-proxy = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
 futures = { workspace = true }

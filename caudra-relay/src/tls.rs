@@ -15,7 +15,6 @@ use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair};
 use ring::digest::SHA256_OUTPUT_LEN;
 use rustls::{
     ServerConfig,
-    crypto::{CryptoProvider, ring::default_provider},
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -25,15 +24,11 @@ use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 use crate::issuer::IssueError;
 
+pub use caudra_proxy::tls::crypto_provider;
+
 pub(crate) const ALPN_HTTP1: &[u8] = b"http/1.1";
 /// The protocol a CA validating TLS-ALPN-01 offers, and nothing else (RFC 8737).
 pub(crate) const ALPN_ACME_TLS: &[u8] = b"acme-tls/1";
-
-/// Every rustls config here names ring, because the workspace also builds aws-lc-rs and the
-/// implicit process default would panic.
-pub fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(default_provider())
-}
 
 pub fn certified_key(chain_pem: &str, key_pkcs8: &[u8]) -> Result<CertifiedKey, rustls::Error> {
     let chain = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
@@ -180,12 +175,21 @@ pub fn quic_server_config(slot: Arc<CertificateSlot>) -> Result<QuinnServerConfi
 
 #[cfg(test)]
 mod tests {
-    use std::{net::Ipv4Addr, sync::Arc};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::Arc,
+    };
 
+    use caudra_connect::wire::QUIC_ALPN;
+    use caudra_proxy::tls::testing::{classical, post_quantum_only};
+    use quinn::{ClientConfig as QuinnClientConfig, Endpoint, crypto::rustls::QuicClientConfig};
+    use rcgen::{CertificateParams, KeyPair};
     use rustls::{
-        ClientConfig, DigitallySignedStruct, SignatureScheme,
+        ClientConfig, DigitallySignedStruct, NamedGroup, SignatureScheme,
         client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        crypto::CryptoProvider,
         pki_types::{CertificateDer, ServerName, UnixTime},
+        version::TLS13,
     };
     use tempfile::TempDir;
     use test_case::test_case;
@@ -202,7 +206,8 @@ mod tests {
     };
 
     use super::{
-        ALPN_ACME_TLS, ALPN_HTTP1, AlpnChallenges, CertificateSlot, crypto_provider, server_config,
+        ALPN_ACME_TLS, ALPN_HTTP1, AlpnChallenges, CertificateSlot, certified_key, crypto_provider,
+        quic_server_config, server_config,
     };
     use crate::{
         Authority, AuthorityConfig, DeferredIssuer, DeviceAuthority, OwnCertificate, Registry,
@@ -264,14 +269,15 @@ mod tests {
         }
     }
 
-    /// Handshakes with `slot` as `host` offering `alpn`. Returns the certificate presented and
-    /// the protocol agreed.
+    /// Handshakes with `slot` as `host` offering `alpn`, on `client`. Returns the certificate
+    /// presented, the protocol agreed, and the key exchange.
     async fn handshake(
+        client: Arc<CryptoProvider>,
         slot: Arc<CertificateSlot>,
         host: &str,
         alpn: &[u8],
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
-        let mut client = ClientConfig::builder_with_provider(crypto_provider())
+    ) -> Option<(Vec<u8>, Vec<u8>, NamedGroup)> {
+        let mut client = ClientConfig::builder_with_provider(client)
             .with_safe_default_protocol_versions()
             .unwrap()
             .dangerous()
@@ -288,7 +294,62 @@ mod tests {
         Some((
             connection.peer_certificates()?[0].to_vec(),
             connection.alpn_protocol()?.to_vec(),
+            connection.negotiated_key_exchange_group()?.name(),
         ))
+    }
+
+    /// A slot holding a self-signed certificate for [`HOST`].
+    fn own_certificate() -> Arc<CertificateSlot> {
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(vec![HOST.to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let slot = Arc::new(CertificateSlot::default());
+        slot.replace(
+            HOST,
+            certified_key(&certificate.pem(), &key.serialize_der()).unwrap(),
+        );
+        slot
+    }
+
+    #[test_case(crypto_provider(), NamedGroup::X25519MLKEM768 ; "upgraded_client")]
+    #[test_case(classical(), NamedGroup::X25519 ; "classical_client")]
+    #[tokio::test]
+    async fn relay_tls_agrees_on(client: Arc<CryptoProvider>, group: NamedGroup) {
+        let (_, _, agreed) = handshake(client, own_certificate(), HOST, ALPN_HTTP1)
+            .await
+            .unwrap();
+        assert_eq!(agreed, group);
+    }
+
+    /// quinn does not say which group a handshake agreed on, so the post-quantum client offers
+    /// nothing else.
+    #[test_case(post_quantum_only() ; "post_quantum_only_client")]
+    #[test_case(classical() ; "classical_client")]
+    #[tokio::test]
+    async fn relay_quic_accepts(client: Arc<CryptoProvider>) {
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let server =
+            Endpoint::server(quic_server_config(own_certificate()).unwrap(), loopback).unwrap();
+        let mut tls = ClientConfig::builder_with_provider(client)
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Validator))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+        let config = QuinnClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let client = Endpoint::client(loopback).unwrap();
+        let connecting = client
+            .connect_with(config, server.local_addr().unwrap(), HOST)
+            .unwrap();
+
+        let (connected, accepted) =
+            tokio::join!(connecting, async { server.accept().await.unwrap().await });
+
+        connected.unwrap();
+        accepted.unwrap();
     }
 
     #[test_case(HOST, ALPN_ACME_TLS, true ; "validation")]
@@ -304,10 +365,10 @@ mod tests {
         challenges.insert(HOST, &DIGEST).unwrap();
         let slot = Arc::new(CertificateSlot::new(challenges));
 
-        let presented = handshake(slot, host, alpn).await;
+        let presented = handshake(crypto_provider(), slot, host, alpn).await;
 
         assert_eq!(presented.is_some(), answered);
-        let Some((der, protocol)) = presented else {
+        let Some((der, protocol, _)) = presented else {
             return;
         };
         assert_eq!(protocol, ALPN_ACME_TLS);
@@ -398,6 +459,10 @@ mod tests {
         challenges.remove(HOST);
         let slot = Arc::new(CertificateSlot::new(challenges));
 
-        assert!(handshake(slot, HOST, ALPN_ACME_TLS).await.is_none());
+        assert!(
+            handshake(crypto_provider(), slot, HOST, ALPN_ACME_TLS)
+                .await
+                .is_none()
+        );
     }
 }

@@ -65,14 +65,13 @@ impl Handshake {
 mod tests {
     use std::sync::Arc;
 
-    use rustls::{
-        ClientConfig, ClientConnection, RootCertStore, crypto::ring::default_provider,
-        pki_types::ServerName,
-    };
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, pki_types::ServerName};
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use caudra_connect::client_hello::valid_host;
+
+    use crate::tls::crypto_provider;
 
     use super::{
         CONTENT_HANDSHAKE, ClientHello, Handshake, MAX_RECORD, RECORD_HEADER, TLS_MAJOR_VERSION,
@@ -86,7 +85,7 @@ mod tests {
     const FUZZ_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
     fn client_hello_for(server_name: ServerName<'static>) -> Vec<u8> {
-        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        let config = ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(RootCertStore::empty())
