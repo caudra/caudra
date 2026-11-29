@@ -18,7 +18,7 @@ use caudra_h3::{
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{AsyncUdpSocket, ClientConfig, Endpoint, Runtime as _, TokioRuntime};
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::{ClientConfig as TlsConfig, RootCertStore};
 use tokio::net::lookup_host;
 use tokio::runtime::{Builder, Handle, Runtime};

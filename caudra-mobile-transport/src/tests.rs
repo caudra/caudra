@@ -9,7 +9,7 @@ use std::future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,8 +29,11 @@ use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, ServerConfig, TransportConfig, VarInt};
 use rcgen::generate_simple_self_signed;
 use rustls::crypto::ring::default_provider;
+use rustls::crypto::{
+    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SupportedKxGroup, aws_lc_rs,
+};
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use rustls::{RootCertStore, ServerConfig as TlsServerConfig};
+use rustls::{Error as TlsError, NamedGroup, RootCertStore, ServerConfig as TlsServerConfig};
 use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::net::UdpSocket;
@@ -229,8 +232,15 @@ fn server_with(extended: bool, transport: TransportConfig) -> Server {
 /// A server's configuration for [`SERVER_NAME`], bounded by `transport`,
 /// and the root that trusts it.
 fn server_config(transport: TransportConfig) -> (ServerConfig, RootCertStore) {
+    server_config_with_provider(transport, default_provider())
+}
+
+fn server_config_with_provider(
+    transport: TransportConfig,
+    provider: CryptoProvider,
+) -> (ServerConfig, RootCertStore) {
     let certificate = generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
-    let mut tls = TlsServerConfig::builder_with_provider(Arc::new(default_provider()))
+    let mut tls = TlsServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -245,6 +255,58 @@ fn server_config(transport: TransportConfig) -> (ServerConfig, RootCertStore) {
     let mut roots = RootCertStore::empty();
     roots.add(certificate.cert.der().clone()).unwrap();
     (config, roots)
+}
+
+/// Quinn doesn't expose the negotiated group. Observe the expected group's server-side
+/// exchange without changing the selection or order of either peer's groups.
+#[derive(Debug)]
+struct ObservedGroup {
+    inner: &'static dyn SupportedKxGroup,
+    completed: AtomicBool,
+}
+
+impl SupportedKxGroup for ObservedGroup {
+    fn name(&self) -> NamedGroup {
+        self.inner.name()
+    }
+
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, TlsError> {
+        self.inner.start()
+    }
+
+    fn start_and_complete(&self, share: &[u8]) -> Result<CompletedKeyExchange, TlsError> {
+        let exchange = self.inner.start_and_complete(share)?;
+        self.completed.store(true, Ordering::Release);
+        Ok(exchange)
+    }
+}
+
+#[test_case(aws_lc_rs::default_provider(), NamedGroup::X25519MLKEM768; "desktop")]
+#[test_case(default_provider(), NamedGroup::X25519; "classical")]
+#[tokio::test]
+async fn dialer_negotiates_with_server(mut provider: CryptoProvider, expected: NamedGroup) {
+    let group = provider
+        .kx_groups
+        .iter_mut()
+        .find(|group| group.name() == expected)
+        .unwrap();
+    let observed = Box::leak(Box::new(ObservedGroup {
+        inner: *group,
+        completed: AtomicBool::new(false),
+    }));
+    *group = observed;
+    let (config, roots) = server_config_with_provider(TransportConfig::default(), provider);
+    let endpoint = Endpoint::server(config, SocketAddr::new(LOOPBACK, 0)).unwrap();
+    let dialer = Dialer::trusting(roots, Handle::current())
+        .unwrap()
+        .reaching(vec![endpoint.local_addr().unwrap()]);
+    let (_socket, _heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    let _peer = time::timeout(WAIT, async {
+        endpoint.accept().await.unwrap().await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(observed.completed.load(Ordering::Acquire));
 }
 
 /// How a test's server takes punch requests.

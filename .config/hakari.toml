@@ -31,7 +31,7 @@ platforms = [
 workspace-hack-line-style = "workspace-dotted"
 
 # The mobile app's Rust library cross-compiles for Android and iOS with only the features it needs:
-# the workspace-hack would bring host-only crates such as aws-lc-rs and crossterm along. The syntax
+# the workspace-hack would bring host-only crates such as crossterm and image along. The syntax
 # runtime and the crates under it are path dependencies of workcell/crates/syntax-parity, which
 # resolves outside this workspace and must not build the workspace-hack's 400 crates.
 [final-excludes]
