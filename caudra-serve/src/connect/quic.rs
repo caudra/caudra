@@ -19,6 +19,7 @@ use caudra_connect::quic::{Route, RoutedCidGenerator};
 use caudra_connect::virtual_socket::{DatagramSink, VirtualFeed, virtual_socket};
 use caudra_connect::wire::HANDSHAKE_DEADLINE;
 use caudra_connect::{PacketReceiver, PacketSender, Tunnel};
+use caudra_proxy::tls::crypto_provider;
 use http::HeaderValue;
 use http::header::ALT_SVC;
 use quinn::crypto::rustls::QuicServerConfig;
@@ -31,8 +32,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
+use super::ConnectFailure;
 use super::certificate::Certificates;
-use super::{ConnectFailure, provider};
 use crate::http3::{H3_ALPN, serve_http3, transport};
 use crate::{ConnectPath, DRAIN_BUDGET, SERVE_LIMITS};
 
@@ -298,7 +299,7 @@ fn reported(enabled: bool, attached: Http3State) -> Http3State {
 pub(super) fn server_config(
     certificates: Arc<Certificates>,
 ) -> Result<ServerConfig, ConnectFailure> {
-    let mut tls = TlsServerConfig::builder_with_provider(provider())
+    let mut tls = TlsServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&TLS13])?
         .with_no_client_auth()
         .with_cert_resolver(certificates);

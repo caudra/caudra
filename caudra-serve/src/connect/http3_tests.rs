@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
 use caudra_mobile_transport::{Dialer, QuicSocket, SocketEvent};
+use caudra_proxy::tls::testing::{classical, post_quantum_only};
 use caudra_relay::testing::TestRelay;
 use futures_util::{SinkExt, StreamExt};
 use h3::client::{RequestStream, SendRequest};
@@ -23,16 +24,19 @@ use quinn::{
     ClientConfig as QuinnClientConfig, Connection, ConnectionError as QuicConnectionError,
     Endpoint, TransportErrorCode,
 };
-use rustls::pki_types::CertificateDer;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, NamedGroup, RootCertStore};
 use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time;
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -123,6 +127,10 @@ impl H3Client {
         host: &str,
     ) -> Self {
         let (endpoint, connection) = quic_connect_from(relay, from, address, host).await.unwrap();
+        Self::over(endpoint, connection).await
+    }
+
+    async fn over(endpoint: Endpoint, connection: Connection) -> Self {
         let (mut driver, requests) = h3::client::new(h3_quinn::Connection::new(connection))
             .await
             .unwrap();
@@ -327,6 +335,63 @@ fn a_browser_reaches_the_server_over_http3_through_either_tunnel(
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert_eq!(page.headers[REFERRER_POLICY], NO_REFERRER);
     assert_eq!(without_nonces(&page.body), without_nonces(&tcp.body));
+}
+
+/// The relay forwards a client's TLS and QUIC to the server unopened, so the server's own TLS
+/// decides the key exchange. quinn does not say which it agreed on, so the post-quantum client
+/// offers nothing else.
+#[test_case(post_quantum_only(), NamedGroup::X25519MLKEM768 ; "post_quantum_only_client")]
+#[test_case(classical(), NamedGroup::X25519 ; "classical_client")]
+fn a_client_reaches_the_server_through_the_relay_agreeing_on(
+    client: Arc<CryptoProvider>,
+    group: NamedGroup,
+) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On)
+        .host
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    for root in CertificateDer::pem_slice_iter(relay.relay().root_pem().as_bytes()) {
+        roots.add(root.unwrap()).unwrap();
+    }
+    let mut tls = ClientConfig::builder_with_provider(client)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from(host.clone()).unwrap();
+
+    let agreed = relay.block_on(async {
+        let tcp = TcpStream::connect(relay.addr()).await.unwrap();
+        let stream = TlsConnector::from(Arc::new(tls.clone()))
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name()
+    });
+    tls.alpn_protocols = vec![H3_ALPN.to_vec()];
+    let config = QuinnClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    let page = relay.block_on(async {
+        let endpoint = Endpoint::client(SocketAddr::new(LOOPBACK, 0)).unwrap();
+        let connection = endpoint
+            .connect_with(config, relay.relay().udp_addr(), &host)
+            .unwrap()
+            .await
+            .unwrap();
+        H3Client::over(endpoint, connection)
+            .await
+            .get(&host, PAGE_PATH, None)
+            .await
+    });
+
+    assert_eq!(agreed, group);
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
 }
 
 #[test_case(true ; "relay_without_udp")]

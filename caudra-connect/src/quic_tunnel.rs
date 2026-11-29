@@ -144,13 +144,13 @@ pub(crate) mod tests {
         sync::Arc,
     };
 
+    use caudra_proxy::tls::crypto_provider;
     use quinn::{
         ClientConfig, Connection, ConnectionError, Endpoint, ServerConfig, TransportConfig, VarInt,
         crypto::rustls::{QuicClientConfig, QuicServerConfig},
     };
     use rustls::{
         RootCertStore,
-        crypto::{CryptoProvider, ring::default_provider},
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
         version::TLS13,
     };
@@ -182,10 +182,6 @@ pub(crate) mod tests {
         _device: Endpoint,
     }
 
-    pub(crate) fn provider() -> Arc<CryptoProvider> {
-        Arc::new(default_provider())
-    }
-
     /// The tunnel transport without path MTU discovery, so which packets fit a DATAGRAM frame
     /// stays fixed.
     fn test_transport(side: TunnelSide) -> Arc<TransportConfig> {
@@ -205,7 +201,7 @@ pub(crate) mod tests {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certified.signing_key.serialize_der(),
         ));
-        let mut server = rustls::ServerConfig::builder_with_provider(provider())
+        let mut server = rustls::ServerConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&TLS13])
             .unwrap()
             .with_no_client_auth()
@@ -219,7 +215,7 @@ pub(crate) mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(certificate).unwrap();
-        let mut client = rustls::ClientConfig::builder_with_provider(provider())
+        let mut client = rustls::ClientConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&TLS13])
             .unwrap()
             .with_root_certificates(roots)

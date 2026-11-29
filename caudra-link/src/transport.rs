@@ -1,4 +1,5 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use caudra_proxy::tls::crypto_provider;
 use futures::{
     Sink, Stream, StreamExt,
     future::BoxFuture,
@@ -8,7 +9,7 @@ use rustls::{
     ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as TlsError, RootCertStore,
     SignatureScheme, WantsVerifier,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{ring::default_provider, verify_tls12_signature, verify_tls13_signature},
+    crypto::{verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use std::{
@@ -348,7 +349,7 @@ where
 }
 
 fn tls_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
-    ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|_| LinkError::Authentication)
 }
@@ -398,7 +399,7 @@ impl ServerCertVerifier for NoiseAuthenticated {
             message,
             cert,
             dss,
-            &default_provider().signature_verification_algorithms,
+            &crypto_provider().signature_verification_algorithms,
         )
     }
 
@@ -412,12 +413,12 @@ impl ServerCertVerifier for NoiseAuthenticated {
             message,
             cert,
             dss,
-            &default_provider().signature_verification_algorithms,
+            &crypto_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        default_provider()
+        crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -494,8 +495,9 @@ impl<S: TokioRead + TokioWrite + Unpin> AsyncWrite for WebSocketIo<S> {
 mod tests {
     use std::sync::Arc;
 
+    use caudra_proxy::tls::{crypto_provider, testing::classical};
     use rcgen::generate_simple_self_signed;
-    use rustls::{ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer};
+    use rustls::{NamedGroup, ServerConfig, crypto::CryptoProvider, pki_types::PrivatePkcs8KeyDer};
     use test_case::test_case;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
@@ -508,13 +510,18 @@ mod tests {
     const LOOPBACK: &str = "127.0.0.1:0";
     const CERTIFICATE_NAME: &str = "untrusted.example";
 
-    #[test_case(AddressKind::Direct, false; "direct_requires_webpki")]
-    #[test_case(AddressKind::Tailnet, false; "tailnet_requires_webpki")]
-    #[test_case(AddressKind::Connect, true; "connect_uses_noise_identity")]
-    #[tokio::test]
-    async fn only_connect_accepts_a_self_signed_certificate(kind: AddressKind, accepted: bool) {
+    async fn listen() -> (TcpListener, Url) {
+        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+        let address =
+            Url::parse(&format!("wss://{}/link", listener.local_addr().unwrap())).unwrap();
+        (listener, address)
+    }
+
+    /// Serves one link over TLS on `provider` with a self-signed certificate. Answers the key
+    /// exchange agreed, once the WebSocket opened.
+    async fn serve_one(listener: TcpListener, provider: Arc<CryptoProvider>) -> Option<NamedGroup> {
         let certificate = generate_simple_self_signed(vec![CERTIFICATE_NAME.into()]).unwrap();
-        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -523,21 +530,42 @@ mod tests {
                 PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
             )
             .unwrap();
-        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
-        let address =
-            Url::parse(&format!("wss://{}/link", listener.local_addr().unwrap())).unwrap();
-        let server = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let Ok(stream) = TlsAcceptor::from(Arc::new(config)).accept(stream).await else {
-                return false;
-            };
-            accept_async_with_config(stream, Some(WebSocketTransport::config()))
-                .await
-                .is_ok()
-        };
-        let (dialed, served) =
-            tokio::join!(WebSocketTransport.dial_address(&address, &kind), server);
+        let (stream, _) = listener.accept().await.unwrap();
+        let stream = TlsAcceptor::from(Arc::new(config))
+            .accept(stream)
+            .await
+            .ok()?;
+        let group = stream.get_ref().1.negotiated_key_exchange_group()?.name();
+        accept_async_with_config(stream, Some(WebSocketTransport::config()))
+            .await
+            .ok()?;
+        Some(group)
+    }
+
+    #[test_case(AddressKind::Direct, false; "direct_requires_webpki")]
+    #[test_case(AddressKind::Tailnet, false; "tailnet_requires_webpki")]
+    #[test_case(AddressKind::Connect, true; "connect_uses_noise_identity")]
+    #[tokio::test]
+    async fn only_connect_accepts_a_self_signed_certificate(kind: AddressKind, accepted: bool) {
+        let (listener, address) = listen().await;
+        let (dialed, served) = tokio::join!(
+            WebSocketTransport.dial_address(&address, &kind),
+            serve_one(listener, crypto_provider())
+        );
         assert_eq!(dialed.is_ok(), accepted);
-        assert_eq!(served, accepted);
+        assert_eq!(served.is_some(), accepted);
+    }
+
+    #[test_case(crypto_provider(), NamedGroup::X25519MLKEM768 ; "upgraded_hub")]
+    #[test_case(classical(), NamedGroup::X25519 ; "classical_hub")]
+    #[tokio::test]
+    async fn a_connect_dial_agrees_on(hub: Arc<CryptoProvider>, group: NamedGroup) {
+        let (listener, address) = listen().await;
+        let (dialed, served) = tokio::join!(
+            WebSocketTransport.dial_address(&address, &AddressKind::Connect),
+            serve_one(listener, hub)
+        );
+        assert!(dialed.is_ok());
+        assert_eq!(served, Some(group));
     }
 }

@@ -21,7 +21,7 @@ use ring::{
 };
 use rustls::{
     Side,
-    crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
     quic::{DirectionalKeys, Keys, Version},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
@@ -778,6 +778,7 @@ mod tests {
         sync::Arc,
     };
 
+    use caudra_proxy::tls::{crypto_provider, testing::classical};
     use quinn::{
         ClientConfig, Connection, ConnectionError, ConnectionIdGenerator, Endpoint, EndpointConfig,
         ServerConfig, TokioRuntime, TransportErrorCode,
@@ -785,7 +786,7 @@ mod tests {
     };
     use rustls::{
         RootCertStore, Side,
-        crypto::ring::default_provider,
+        crypto::CryptoProvider,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
         quic::{ClientConnection, Version},
         version::TLS13,
@@ -874,8 +875,8 @@ mod tests {
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
     }
 
-    fn client_tls(alpns: u8) -> rustls::ClientConfig {
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    fn client_tls(provider: Arc<CryptoProvider>, alpns: u8) -> rustls::ClientConfig {
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])
             .unwrap()
             .with_root_certificates(RootCertStore::empty())
@@ -888,8 +889,17 @@ mod tests {
 
     /// The handshake bytes of a ClientHello offering `alpns` long protocol names.
     fn hello(alpns: u8) -> Vec<u8> {
+        hello_on(crypto_provider(), alpns)
+    }
+
+    /// The hello of a build before post-quantum key exchange, which fits one Initial.
+    fn classical_hello() -> Vec<u8> {
+        hello_on(classical(), 0)
+    }
+
+    fn hello_on(provider: Arc<CryptoProvider>, alpns: u8) -> Vec<u8> {
         let mut connection = ClientConnection::new(
-            Arc::new(client_tls(alpns)),
+            Arc::new(client_tls(provider, alpns)),
             Version::V1,
             ServerName::try_from(HOST).unwrap(),
             Vec::new(),
@@ -1051,7 +1061,7 @@ mod tests {
     /// One datagram coalescing `count` Initials that together carry a small hello, the last
     /// padded so the datagram is a whole client datagram.
     fn coalesced(count: usize) -> Vec<u8> {
-        let hello = hello(0);
+        let hello = classical_hello();
         let packet = |index: usize, padding: usize| {
             let range = index * hello.len() / count..(index + 1) * hello.len() / count;
             let mut frames = crypto_frame(range.start, &hello[range]);
@@ -1239,7 +1249,7 @@ mod tests {
     fn a_new_handshake_from_the_same_address_is_a_new_admission() {
         let datagrams = initials(Order::Sequential);
         let (mut pending, _) = InitialAssembler::start(&datagrams[0]).unwrap();
-        let other = client_initial(&OTHER_DCID, 0, &crypto_frame(0, &hello(0)));
+        let other = client_initial(&OTHER_DCID, 0, &crypto_frame(0, &classical_hello()));
         let Classified::Initial { dcid, routed, .. } = classify(&other) else {
             panic!("expected an Initial");
         };
@@ -1495,11 +1505,11 @@ mod tests {
     }
 
     /// A quinn client dialling a bare UDP socket that plays the relay.
-    async fn quinn_client(version: u32) -> QuinnClient {
+    async fn quinn_client(version: u32, alpns: u8) -> QuinnClient {
         let socket = UdpSocket::bind(loopback()).await.unwrap();
         let endpoint = Endpoint::client(loopback()).unwrap();
         let mut config = ClientConfig::new(Arc::new(
-            QuicClientConfig::try_from(client_tls(LARGE_HELLO_ALPNS)).unwrap(),
+            QuicClientConfig::try_from(client_tls(crypto_provider(), alpns)).unwrap(),
         ));
         config.version(version);
         let connecting = endpoint
@@ -1537,9 +1547,11 @@ mod tests {
         (assembler, answer, from, datagrams, smallest)
     }
 
+    #[test_case(0 ; "post_quantum_hello_alone")]
+    #[test_case(LARGE_HELLO_ALPNS ; "with_long_protocol_names")]
     #[tokio::test]
-    async fn reads_the_server_name_from_quinn_initials() {
-        let client = quinn_client(QUIC_V1).await;
+    async fn reads_the_server_name_from_quinn_initials(alpns: u8) {
+        let client = quinn_client(QUIC_V1, alpns).await;
         let (_, answer, _, datagrams, _) = within(assemble_from(&client.socket)).await;
         assert_eq!(answer, ClientHello::ServerName(HOST.into()));
         assert!(datagrams > 1);
@@ -1547,7 +1559,7 @@ mod tests {
 
     #[tokio::test]
     async fn refusal_fails_a_quinn_client_with_access_denied() {
-        let client = quinn_client(QUIC_V1).await;
+        let client = quinn_client(QUIC_V1, LARGE_HELLO_ALPNS).await;
         let (mut assembler, _, from, _, smallest) = within(assemble_from(&client.socket)).await;
         let refusal = assembler.refusal().unwrap();
         assert!(refusal.len() < smallest);
@@ -1562,7 +1574,7 @@ mod tests {
 
     #[tokio::test]
     async fn version_negotiation_fails_a_quinn_client_with_a_version_mismatch() {
-        let client = quinn_client(DRAFT_29).await;
+        let client = quinn_client(DRAFT_29, LARGE_HELLO_ALPNS).await;
         let (datagram, from) = within(receive(&client.socket)).await;
         assert_eq!(classify(&datagram), Classified::VersionNegotiate);
         let answer = version_negotiation(&datagram).unwrap();
@@ -1604,7 +1616,7 @@ mod tests {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certified.signing_key.serialize_der(),
         ));
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        let tls = rustls::ServerConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&TLS13])
             .unwrap()
             .with_no_client_auth()
@@ -1629,7 +1641,7 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(certificate).unwrap();
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        let tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&TLS13])
             .unwrap()
             .with_root_certificates(roots)

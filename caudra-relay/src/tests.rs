@@ -29,7 +29,7 @@ use reqwest::{
     header::{CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION, STRICT_TRANSPORT_SECURITY},
 };
 use rustls::{
-    ServerConfig,
+    NamedGroup, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, pem::PemObject},
 };
 use serde_json::json;
@@ -1006,6 +1006,14 @@ async fn browser_tls_reaches_the_device_and_only_the_device_holds_the_key(topolo
     let open = opened.recv().await.unwrap();
     assert_eq!(open.sni, registered.address());
     assert_eq!(open.client_addr, stream.get_ref().0.local_addr().unwrap());
+    assert_eq!(
+        stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
 
     let presented = &stream.get_ref().1.peer_certificates().unwrap()[0];
     let (_, certificate) = parse_x509_certificate(presented).unwrap();
