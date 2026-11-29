@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, c_int};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io;
+use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 #[cfg(unix)]
@@ -55,6 +55,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
+use zstd::stream::read::Decoder;
 
 /// The run tables schema 5 created and schema 60 drops.
 macro_rules! workflow_tables {
@@ -451,6 +452,13 @@ const DEFAULT_MAX_EAGER_LOAD_BYTES: usize = 1024 * 1024 * 1024;
 /// buys under 0.4x more ratio for a 30x slower compress.
 const PAYLOAD_COMPRESSION_LEVEL: i32 = 3;
 const PAYLOAD_DECOMPRESSION_FAILED: &str = "payload could not be decompressed";
+/// The longest text [`compress_payload`] stores, a background task's transcript being the longest
+/// any writer keeps, so decoding a damaged or planted row stops here rather than filling memory.
+pub(crate) const MAX_DECOMPRESSED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// A window as long as the longest payload: no frame [`compress_payload`] writes needs more, and
+/// the decoder would otherwise accept one of 128 MiB.
+const MAX_PAYLOAD_WINDOW_LOG: u32 = MAX_DECOMPRESSED_PAYLOAD_BYTES.ilog2();
+const PAYLOAD_FIELD: &str = "payload";
 /// Rows between progress reports during a payload rewrite.
 const PAYLOAD_PROGRESS_INTERVAL: u64 = 512;
 /// Pages between progress reports while a freelist is being reclaimed.
@@ -7543,12 +7551,20 @@ pub(crate) fn deserialize_json<T: DeserializeOwned>(
 /// uncompressed length for `byte_count`, which `logical_bytes`, the trim
 /// threshold and the history-discovery bounds all read.
 pub(crate) fn compress_payload(payload: &str) -> Result<Vec<u8>, SessionError> {
+    validate_len(PAYLOAD_FIELD, payload.len(), MAX_DECOMPRESSED_PAYLOAD_BYTES)?;
     zstd::bulk::compress(payload.as_bytes(), PAYLOAD_COMPRESSION_LEVEL).map_err(|error| {
         SessionError::CorruptDatabaseValue {
-            field: "payload",
+            field: PAYLOAD_FIELD,
             reason: error.to_string(),
         }
     })
+}
+
+/// Decodes the frames in `stored` with the window [`compress_payload`] could have written.
+pub(crate) fn payload_decoder(stored: &[u8]) -> io::Result<Decoder<'static, &[u8]>> {
+    let mut decoder = Decoder::with_buffer(stored)?;
+    decoder.window_log_max(MAX_PAYLOAD_WINDOW_LOG)?;
+    Ok(decoder)
 }
 
 /// A payload that fails to decode is a named error rather than a panic: before
@@ -7558,10 +7574,23 @@ pub(crate) fn decompress_payload(
     stored: &[u8],
     field: &'static str,
 ) -> Result<String, SessionError> {
-    let decoded = zstd::decode_all(stored).map_err(|error| SessionError::CorruptDatabaseValue {
+    let corrupt = |reason: String| SessionError::CorruptDatabaseValue {
         field,
-        reason: format!("{PAYLOAD_DECOMPRESSION_FAILED}: {error}"),
-    })?;
+        reason: format!("{PAYLOAD_DECOMPRESSION_FAILED}: {reason}"),
+    };
+    let mut decoded = Vec::new();
+    payload_decoder(stored)
+        .and_then(|decoder| {
+            decoder
+                .take(MAX_DECOMPRESSED_PAYLOAD_BYTES as u64 + 1)
+                .read_to_end(&mut decoded)
+        })
+        .map_err(|error| corrupt(error.to_string()))?;
+    if decoded.len() > MAX_DECOMPRESSED_PAYLOAD_BYTES {
+        return Err(corrupt(format!(
+            "decodes past {MAX_DECOMPRESSED_PAYLOAD_BYTES} bytes"
+        )));
+    }
     String::from_utf8(decoded).map_err(|error| SessionError::CorruptDatabaseValue {
         field,
         reason: error.to_string(),
@@ -18591,6 +18620,26 @@ CREATE TABLE subagents (
         assert_eq!(
             decompress_payload(&stored, LEGACY_PAYLOAD_FIELD).unwrap(),
             payload
+        );
+    }
+
+    #[test]
+    fn a_payload_that_decodes_past_the_cap_is_refused() {
+        let stored = zstd::bulk::compress(
+            &vec![b' '; MAX_DECOMPRESSED_PAYLOAD_BYTES + 1],
+            PAYLOAD_COMPRESSION_LEVEL,
+        )
+        .unwrap();
+
+        let error = decompress_payload(&stored, LEGACY_PAYLOAD_FIELD).unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                SessionError::CorruptDatabaseValue { reason, .. }
+                    if reason.starts_with(PAYLOAD_DECOMPRESSION_FAILED)
+            ),
+            "{error:?}"
         );
     }
 
