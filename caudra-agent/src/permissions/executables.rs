@@ -2,6 +2,8 @@
 //! arguments allows anything.
 
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::ops::Deref;
 
 pub const SOURCE_DOT: &str = ".";
@@ -37,7 +39,6 @@ pub const OPAQUE_RUNNERS: &[&str] = &[
 ];
 pub const PAYLOAD_EXECUTABLES: &[&str] = &[
     "cd",
-    "exec",
     "ash",
     "dash",
     "zsh",
@@ -157,40 +158,112 @@ const GIT_RUNNING_GLOBALS: &[&str] = &["-c", "--config-env", "--exec-path="];
 const FD_EXEC_FLAGS: &[&str] = &["-x", "--exec", "-X", "--exec-batch"];
 /// The one-letter options of fd that take a value, which ends a cluster.
 const FD_VALUED: &str = "cdEejoStxX";
-/// Flags that make a program run another command, or write or delete the files
-/// it lists, keyed by the executable, with the one-letter options whose value
-/// is the rest of a cluster. A prefix rule for the program says nothing about
-/// either.
-const COMMAND_FLAGS: &[(&str, &[&str], &str)] = &[
-    (
-        "find",
-        &[
+/// How a program that writes or deletes the files it lists, or runs another
+/// command, takes the flags that make it: those that take the command as the
+/// words after them or write or delete, those whose value is a command line,
+/// and the one-letter options whose value is the rest of a cluster. A prefix
+/// rule for the program says nothing about any of them.
+struct CommandFlags {
+    name: &'static str,
+    flags: &'static [&'static str],
+    command_lines: &'static [&'static str],
+    valued: &'static str,
+}
+
+const COMMAND_FLAGS: &[CommandFlags] = &[
+    CommandFlags {
+        name: "find",
+        flags: &[
             "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0",
             "-fprintf",
         ],
-        "",
-    ),
-    ("fd", FD_EXEC_FLAGS, FD_VALUED),
-    ("fdfind", FD_EXEC_FLAGS, FD_VALUED),
-    ("rg", &["--pre", "--hostname-bin"], ""),
-    ("sort", &["--compress-program"], ""),
-    (
-        TAR,
-        &[
+        command_lines: &[],
+        valued: "",
+    },
+    CommandFlags {
+        name: "fd",
+        flags: FD_EXEC_FLAGS,
+        command_lines: &[],
+        valued: FD_VALUED,
+    },
+    CommandFlags {
+        name: "fdfind",
+        flags: FD_EXEC_FLAGS,
+        command_lines: &[],
+        valued: FD_VALUED,
+    },
+    CommandFlags {
+        name: "rg",
+        flags: &[],
+        command_lines: &["--pre", "--hostname-bin"],
+        valued: "",
+    },
+    CommandFlags {
+        name: "sort",
+        flags: &[],
+        command_lines: &["--compress-program"],
+        valued: "",
+    },
+    CommandFlags {
+        name: TAR,
+        flags: &["--checkpoint-action"],
+        command_lines: &[
             "-I",
             "--use-compress-program",
             "--to-command",
-            "--checkpoint-action",
             "-F",
             "--info-script",
             "--new-volume-script",
             "--rsh-command",
             "--rmt-command",
         ],
-        "bCfFgHIKLNTVX",
-    ),
-    ("rsync", &["-e", "--rsh", "--rsync-path"], "@BefMT"),
+        valued: "bCfFgHIKLNTVX",
+    },
+    CommandFlags {
+        name: "rsync",
+        flags: &[],
+        command_lines: &["-e", "--rsh", "--rsync-path"],
+        valued: "@BefMT",
+    },
 ];
+/// Words a program that runs a command for each file or line it finds puts
+/// that file or line in place of.
+const PLACEHOLDERS: &[&str] = &["{}", "{/}", "{//}", "{.}", "{/.}"];
+/// Programs that take shell code as the value of a flag anywhere among their
+/// words: the flag letters and long flags.
+const CODE_FLAGS: &[(&str, &str, &[&str])] = &[
+    ("su", "c", &["--command"]),
+    ("runuser", "c", &["--command"]),
+    ("script", "c", &["--command"]),
+];
+const EVAL: &str = "eval";
+const WATCH: &str = "watch";
+/// The options of `watch` that take the next word as their value, and those
+/// that make it run its words as a command rather than a shell string.
+const WATCH_VALUED: &str = "nq";
+const WATCH_LONG_VALUED: &[&str] = &["--interval", "--equexit"];
+const WATCH_EXEC: char = 'x';
+const WATCH_LONG_EXEC: &str = "--exec";
+const CODE_SEPARATOR: &str = " ";
+const SSH: &str = "ssh";
+/// The one-letter options of `ssh` that take a value, the one whose value
+/// is a configuration line, and the keys of those whose value is a command
+/// it or the remote host runs.
+const SSH_VALUED: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+const SSH_CONFIGURATION: char = 'o';
+const SSH_COMMAND_KEYS: &[&str] = &[
+    "ProxyCommand",
+    "LocalCommand",
+    "RemoteCommand",
+    "KnownHostsCommand",
+];
+pub const XARGS: &str = "xargs";
+/// The `xargs` options that name the word it replaces with each line, and
+/// the word `-i` and `--replace` replace when they name none.
+const XARGS_REPLACE: char = 'I';
+const XARGS_OPTIONAL_REPLACE: char = 'i';
+const XARGS_LONG_REPLACE: &str = "--replace";
+const XARGS_DEFAULT_REPLACE: &str = "{}";
 
 /// How a platform finds a program by name: macOS and Windows look it up on
 /// file systems that ignore case by default, and Windows also runs `git.exe`
@@ -265,6 +338,10 @@ pub struct Runner {
     long_optional: &'static [&'static str],
     shell: &'static str,
     long_shell: &'static [&'static str],
+    /// Options that write a file or hand the command's environment something
+    /// it does not show, so a rule for the command no longer covers it.
+    effects: &'static str,
+    long_effects: &'static [&'static str],
     operands: usize,
     assignments: bool,
     numeric_switches: bool,
@@ -285,10 +362,20 @@ impl Runner {
             long_optional: &[],
             shell: "",
             long_shell: &[],
+            effects: "",
+            long_effects: &[],
             operands: 0,
             assignments: false,
             numeric_switches: false,
             lone_dash: false,
+        }
+    }
+
+    const fn effects(self, effects: &'static str, long: &'static [&'static str]) -> Self {
+        Self {
+            effects,
+            long_effects: long,
+            ..self
         }
     }
 
@@ -355,15 +442,34 @@ impl Runner {
 
     /// Where the command it runs starts in `words`, whose first is the
     /// runner's own name. A value or operand that does not decode is still
-    /// one word it takes, unless it may become several, and where an option
-    /// or an operand may stand, one that does not decode is the operand.
+    /// one word it takes, unless it may become several. Where an option or an
+    /// operand may stand, one that does not decode is read as the operand, and
+    /// the command may also start anywhere past it.
     pub fn inner(&self, words: Words<'_, '_>) -> Inner {
+        self.scan(words).0
+    }
+
+    /// Where the command starts when the runner only changes how it runs and
+    /// none of its options writes a file or hands the command anything, so a
+    /// rule for the command covers the whole line.
+    pub fn passes_to(&self, words: Words<'_, '_>) -> Option<usize> {
+        match self.scan(words) {
+            (Inner::At(start), false) if self.transparent => Some(start),
+            _ => None,
+        }
+    }
+
+    /// `inner`, and whether an option with an effect of its own came first.
+    fn scan(&self, words: Words<'_, '_>) -> (Inner, bool) {
         let mut index = 1;
+        let mut effects = false;
+        let mut undecoded = None;
         while let Some(&word) = words.get(index) {
             let Some(word) = word else {
                 if self.operands == 0 {
-                    return Inner::Undecoded(index);
+                    return (Inner::Undecoded(index), effects);
                 }
+                undecoded = Some(index);
                 break;
             };
             if word == END_OF_OPTIONS {
@@ -373,19 +479,23 @@ impl Runner {
             if !word.starts_with(OPTION) || word.len() == 1 && !self.lone_dash {
                 break;
             }
+            if self.hands_shell_code(word) {
+                return (Inner::Code(index), effects);
+            }
             let Some(taken) = self.option_words(word) else {
-                return Inner::Unknown;
+                return (Inner::Unknown, effects);
             };
+            effects |= self.has_effect(word);
             if let Some(value) = (index + 1..index + taken).find(|&value| words.spreads(value)) {
-                return Inner::Spread(value);
+                return (Inner::Spread(value), effects);
             }
             index += taken;
         }
         for _ in 0..self.operands {
             match words.get(index) {
-                Some(_) if words.spreads(index) => return Inner::Spread(index),
+                Some(_) if words.spreads(index) => return (Inner::Spread(index), effects),
                 Some(_) => index += 1,
-                None => return Inner::Absent,
+                None => return (Inner::Absent, effects),
             }
         }
         if words
@@ -394,18 +504,40 @@ impl Runner {
             .flatten()
             .is_some_and(|word| self.hands_shell_code(word))
         {
-            return Inner::Unknown;
+            return (Inner::Code(index), effects);
         }
         if self.assignments {
             while words.get(index).copied().flatten().is_some_and(assignment) {
                 index += 1;
             }
         }
-        match words.get(index) {
-            Some(Some(_)) => Inner::At(index),
-            Some(None) => Inner::Undecoded(index),
-            None => Inner::Absent,
+        let inner = match (words.get(index), undecoded) {
+            (Some(Some(_)), Some(from)) => Inner::Operand { at: index, from },
+            (Some(Some(_)), None) => Inner::At(index),
+            (Some(None), _) => Inner::Undecoded(index),
+            (None, _) => Inner::Absent,
+        };
+        (inner, effects)
+    }
+
+    /// Whether an option the runner takes is one with an effect of its own.
+    fn has_effect(&self, word: &str) -> bool {
+        if let Some(long) = word.strip_prefix(LONG_OPTION) {
+            let flag = long.split_once(OPTION_VALUE).map_or(long, |(flag, _)| flag);
+            return self
+                .long_effects
+                .iter()
+                .any(|effect| effect.strip_prefix(LONG_OPTION) == Some(flag));
         }
+        for letter in word.chars().skip(1) {
+            if self.effects.contains(letter) {
+                return true;
+            }
+            if self.valued.contains(letter) || self.optional.contains(letter) {
+                return false;
+            }
+        }
+        false
     }
 
     /// How many words an option takes, itself included, or `None` when the
@@ -473,8 +605,18 @@ pub enum Inner {
     /// A value it takes at this word may become any number of words, so the
     /// command starts in it or past it.
     Spread(usize),
-    /// An option it does not know, or shell code, hides the command among
-    /// the words after its name.
+    /// The command starts at `at` when the word at `from`, which does not
+    /// decode, is the operand it stands where. As an option, it may start
+    /// anywhere past it.
+    Operand {
+        at: usize,
+        from: usize,
+    },
+    /// The option at this word hands it shell code, so the command is hidden
+    /// among the words after its name.
+    Code(usize),
+    /// An option it does not know hides the command among the words after
+    /// its name.
     Unknown,
 }
 
@@ -483,6 +625,9 @@ const RUNNERS: &[Runner] = &[
         .switches("v", &["--preserve-status", "--foreground", "--verbose"])
         .valued("ks", &["--kill-after", "--signal"])
         .operands(1),
+    Runner::new("exec", false)
+        .switches("cl", &[])
+        .valued("a", &[]),
     Runner::new("nohup", true),
     Runner::new("nice", true)
         .valued("n", &["--adjustment"])
@@ -554,6 +699,15 @@ const RUNNERS: &[Runner] = &[
                 "--xauth-protocol",
                 "--server-args",
                 "--wait",
+            ],
+        )
+        .effects(
+            "efls",
+            &[
+                "--error-file",
+                "--auth-file",
+                "--listen-tcp",
+                "--server-args",
             ],
         ),
     Runner::new("env", false)
@@ -655,8 +809,10 @@ pub fn restrained_name(executable: &str, platform: Platform) -> Cow<'_, str> {
     folded_name(name, platform)
 }
 
-/// A name as `platform` compares it: on macOS and Windows without case or a
-/// `.exe` suffix.
+/// A name as `platform` compares it: on macOS and Windows without case, and
+/// on Windows without a `.exe` suffix. Folding by Unicode lowercase can join
+/// names a file system keeps apart, which only makes a rule that restrains
+/// one reach the other.
 pub fn folded_name(name: &str, platform: Platform) -> Cow<'_, str> {
     if platform == Platform::Unix {
         return Cow::Borrowed(name);
@@ -664,7 +820,7 @@ pub fn folded_name(name: &str, platform: Platform) -> Cow<'_, str> {
     let stem = name
         .len()
         .checked_sub(EXECUTABLE_SUFFIX.len())
-        .filter(|&stem| stem > 0)
+        .filter(|&stem| stem > 0 && platform == Platform::Windows)
         .filter(|&stem| {
             name.get(stem..)
                 .is_some_and(|suffix| suffix.eq_ignore_ascii_case(EXECUTABLE_SUFFIX))
@@ -700,18 +856,312 @@ pub fn command_flag(executable: &str, arguments: &[Option<&str>]) -> Option<usiz
             })
             .map(|position| globals[..position].iter().map(GitGlobal::words).sum());
     }
-    let (_, flags, valued) = COMMAND_FLAGS
-        .iter()
-        .find(|(name, ..)| *name == executable)?;
+    let program = command_flags(executable)?;
     arguments.iter().enumerate().find_map(|(index, word)| {
         let word = (*word)?;
-        let names = if executable == TAR && index == 0 && !word.starts_with(OPTION) {
-            names_flag(&format!("{OPTION}{word}"), flags, "")
-        } else {
-            names_flag(word, flags, valued)
+        let names = |flags| {
+            if executable == TAR && index == 0 && !word.starts_with(OPTION) {
+                names_flag(&format!("{OPTION}{word}"), flags, "")
+            } else {
+                names_flag(word, flags, program.valued)
+            }
         };
-        names.then_some(index)
+        (names(program.flags) || names(program.command_lines)).then_some(index)
     })
+}
+
+fn command_flags(executable: &str) -> Option<&'static CommandFlags> {
+    COMMAND_FLAGS
+        .iter()
+        .find(|program| program.name == executable)
+}
+
+/// Each piece of shell code `words` hand the program they start, whose name
+/// is `name`: the value of a flag that takes code or a command line, the
+/// command string `watch` runs, the words `eval` joins, or the command `ssh`
+/// hands the remote host and those its configuration options run. `None`
+/// stands for code that does not decode.
+pub fn handed_code<'a>(name: &str, words: Words<'_, 'a>) -> Vec<Option<Cow<'a, str>>> {
+    if name == SSH {
+        return ssh_code(words);
+    }
+    if name == EVAL || name == WATCH {
+        let start = if name == WATCH {
+            watch_command(words)
+        } else {
+            Some(1)
+        };
+        return start
+            .filter(|&start| start < words.len())
+            .map(|start| joined(&words[start..]))
+            .into_iter()
+            .collect();
+    }
+    if let Some(runner) = runner(name) {
+        return match runner.inner(words) {
+            Inner::Code(index) => vec![flag_value(words, index, runner.shell)],
+            _ => Vec::new(),
+        };
+    }
+    if let Some((_, letters, long)) = CODE_FLAGS.iter().find(|(program, ..)| *program == name) {
+        return code_flags(words, letters, long, "");
+    }
+    let Some(program) = command_flags(name) else {
+        return Vec::new();
+    };
+    let letters: String = program
+        .command_lines
+        .iter()
+        .filter_map(|flag| flag.strip_prefix(OPTION))
+        .filter(|letter| letter.len() == 1)
+        .collect();
+    code_flags(words, &letters, program.command_lines, program.valued)
+}
+
+/// The values of the flags among `words` that take code: one of `letters`
+/// in a cluster, where a letter of `valued` before it takes the rest, or one
+/// of the `long` flags, which GNU tools accept cut short. Every word is read,
+/// past `--` too, which can only find more code.
+fn code_flags<'a>(
+    words: Words<'_, 'a>,
+    letters: &str,
+    long: &[&str],
+    valued: &str,
+) -> Vec<Option<Cow<'a, str>>> {
+    words
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, word)| {
+            word.is_some_and(|word| match word.strip_prefix(LONG_OPTION) {
+                Some(_) => names_flag(word, long, ""),
+                None => code_letter(word, letters, valued).is_some(),
+            })
+        })
+        .map(|(index, _)| flag_value(words, index, letters))
+        .collect()
+}
+
+/// Where in a one-letter cluster a letter of `letters` stands, unless a
+/// letter of `valued` before it takes the rest of the cluster.
+fn code_letter(word: &str, letters: &str, valued: &str) -> Option<usize> {
+    let cluster = word.strip_prefix(OPTION)?;
+    for (offset, letter) in cluster.char_indices() {
+        if letters.contains(letter) {
+            return Some(OPTION.len_utf8() + offset);
+        }
+        if valued.contains(letter) {
+            return None;
+        }
+    }
+    None
+}
+
+/// The value of the flag at `index`: after its `=`, the rest of its cluster
+/// after the letter of `letters`, or the next word.
+fn flag_value<'a>(words: Words<'_, 'a>, index: usize, letters: &str) -> Option<Cow<'a, str>> {
+    let word = words.get(index).copied().flatten()?;
+    let next = || words.get(index + 1).copied().flatten().map(Cow::Borrowed);
+    if word.starts_with(LONG_OPTION) {
+        return match word.split_once(OPTION_VALUE) {
+            Some((_, value)) => Some(Cow::Borrowed(value)),
+            None => next(),
+        };
+    }
+    let attached = code_letter(word, letters, "")
+        .map(|offset| &word[offset + 1..])
+        .unwrap_or_default();
+    if attached.is_empty() {
+        next()
+    } else {
+        Some(Cow::Borrowed(attached))
+    }
+}
+
+/// The code `ssh` runs: the value of a configuration option that names a
+/// command, and the words after the destination, which the remote shell
+/// runs. An option that does not decode may be either, or move the
+/// destination anywhere.
+fn ssh_code<'a>(words: Words<'_, 'a>) -> Vec<Option<Cow<'a, str>>> {
+    let mut code = Vec::new();
+    let mut index = 1;
+    while let Some(&word) = words.get(index) {
+        let Some(word) = word else {
+            code.push(None);
+            return code;
+        };
+        if word == END_OF_OPTIONS {
+            index += 1;
+            break;
+        }
+        let Some(cluster) = word
+            .strip_prefix(OPTION)
+            .filter(|cluster| !cluster.is_empty())
+        else {
+            break;
+        };
+        index += 1;
+        let Some((offset, letter)) = cluster
+            .char_indices()
+            .find(|(_, letter)| SSH_VALUED.contains(*letter))
+        else {
+            continue;
+        };
+        let attached = &cluster[offset + letter.len_utf8()..];
+        let value = if attached.is_empty() {
+            index += 1;
+            words.get(index - 1).copied().flatten()
+        } else {
+            Some(attached)
+        };
+        if letter == SSH_CONFIGURATION {
+            match value {
+                Some(line) => {
+                    code.extend(configured_command(line).map(|code| Some(Cow::Borrowed(code))))
+                }
+                None => code.push(None),
+            }
+        }
+    }
+    if index + 1 < words.len() {
+        code.push(joined(&words[index + 1..]));
+    }
+    code
+}
+
+/// The command an `ssh` configuration line names, when its key is one whose
+/// value is a command.
+fn configured_command(line: &str) -> Option<&str> {
+    let (key, value) =
+        line.split_once(|character: char| character == OPTION_VALUE || character.is_whitespace())?;
+    SSH_COMMAND_KEYS
+        .iter()
+        .any(|command| command.eq_ignore_ascii_case(key))
+        .then(|| {
+            value.trim_start_matches(|character: char| {
+                character == OPTION_VALUE || character.is_whitespace()
+            })
+        })
+}
+
+/// Where the command string `watch` hands its shell starts, or `None` when
+/// an option makes it run its words as a command.
+fn watch_command(words: Words<'_, '_>) -> Option<usize> {
+    let mut index = 1;
+    while let Some(Some(word)) = words.get(index).copied() {
+        if word == END_OF_OPTIONS {
+            return Some(index + 1);
+        }
+        if word.len() == 1 || !word.starts_with(OPTION) {
+            break;
+        }
+        index += 1;
+        if let Some(long) = word.strip_prefix(LONG_OPTION) {
+            if word == WATCH_LONG_EXEC {
+                return None;
+            }
+            if !long.contains(OPTION_VALUE) && WATCH_LONG_VALUED.contains(&word) {
+                index += 1;
+            }
+            continue;
+        }
+        for (offset, letter) in word.char_indices().skip(1) {
+            if letter == WATCH_EXEC {
+                return None;
+            }
+            if WATCH_VALUED.contains(letter) {
+                index += usize::from(offset + letter.len_utf8() == word.len());
+                break;
+            }
+        }
+    }
+    Some(index)
+}
+
+/// Words joined as a shell joins them for `eval` or `sh -c`, or `None` when
+/// one does not decode.
+fn joined<'a>(words: &[Option<&'a str>]) -> Option<Cow<'a, str>> {
+    match words {
+        [word] => word.map(Cow::Borrowed),
+        _ => words
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()
+            .map(|words| Cow::Owned(words.join(CODE_SEPARATOR))),
+    }
+}
+
+/// Whether `xargs` or a flag that runs a command for each file it finds puts
+/// that file in place of part of `word`.
+pub fn holds_placeholder(word: &str) -> bool {
+    PLACEHOLDERS
+        .iter()
+        .any(|placeholder| word.contains(placeholder))
+}
+
+/// Where `xargs` puts the words it reads from its input in the command it
+/// runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XargsInput<'a> {
+    /// After the command's own words.
+    Appended,
+    /// In place of this text in each word, `None` when it does not decode.
+    Replaces(Option<&'a str>),
+}
+
+/// How `xargs`, when `name` is it, places its input in the command it runs,
+/// from the options before that command.
+pub fn xargs_input<'a>(name: &str, options: &[Option<&'a str>]) -> Option<XargsInput<'a>> {
+    let xargs = runner(name).filter(|runner| runner.name == XARGS)?;
+    let mut replacement = None;
+    let mut words = options.iter().copied();
+    while let Some(word) = words.next() {
+        let Some(word) = word else { continue };
+        if let Some(long) = word.strip_prefix(XARGS_LONG_REPLACE) {
+            if long.is_empty() || long.starts_with(OPTION_VALUE) {
+                replacement = Some(Some(
+                    long.strip_prefix(OPTION_VALUE)
+                        .unwrap_or(XARGS_DEFAULT_REPLACE),
+                ));
+            }
+            continue;
+        }
+        if word.starts_with(LONG_OPTION) {
+            continue;
+        }
+        let Some(cluster) = word.strip_prefix(OPTION) else {
+            continue;
+        };
+        for (offset, letter) in cluster.char_indices() {
+            let rest = &cluster[offset + letter.len_utf8()..];
+            if letter == XARGS_REPLACE {
+                replacement = Some(if rest.is_empty() {
+                    words.next().flatten()
+                } else {
+                    Some(rest)
+                });
+                break;
+            }
+            if letter == XARGS_OPTIONAL_REPLACE {
+                replacement = Some(Some(if rest.is_empty() {
+                    XARGS_DEFAULT_REPLACE
+                } else {
+                    rest
+                }));
+                break;
+            }
+            if xargs.optional.contains(letter) {
+                break;
+            }
+            if xargs.valued.contains(letter) {
+                if rest.is_empty() {
+                    words.next();
+                }
+                break;
+            }
+        }
+    }
+    Some(replacement.map_or(XargsInput::Appended, XargsInput::Replaces))
 }
 
 /// One of git's global options: the flag, whether its value is attached with
@@ -853,14 +1303,46 @@ pub fn name_lookup(executable: &str, arguments: &[&str]) -> bool {
             .all(|name| !name.is_empty() && !name.starts_with(OPTION))
 }
 
-/// `name_lookup` for words that may not decode, which never only look up.
+/// `name_lookup` for words that may not decode, which never only look up. It
+/// reads past the first argument only when that could start a lookup, so a
+/// chain of `command` costs its length.
 pub fn looks_up_names(executable: &str, arguments: &[Option<&str>]) -> bool {
-    matches!(executable, LOOKUP_COMMAND | LOOKUP_TYPE)
+    let lookup = match executable {
+        LOOKUP_COMMAND => arguments
+            .first()
+            .copied()
+            .flatten()
+            .is_some_and(|flag| LOOKUP_FLAGS.contains(&flag)),
+        LOOKUP_TYPE => true,
+        _ => false,
+    };
+    lookup
         && arguments
             .iter()
             .copied()
+            .inspect(|_| step())
             .collect::<Option<Vec<_>>>()
             .is_some_and(|arguments| name_lookup(executable, &arguments))
+}
+
+#[cfg(test)]
+thread_local! {
+    static STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts one step over a word of a line, so a test can bound the work a
+/// line costs without timing it.
+pub(crate) fn step() {
+    #[cfg(test)]
+    STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+/// How many steps `run` takes.
+#[cfg(test)]
+pub(crate) fn steps_of(run: impl FnOnce()) -> usize {
+    STEPS.with(|steps| steps.set(0));
+    run();
+    STEPS.with(Cell::get)
 }
 
 fn decimal(value: &str) -> bool {
@@ -883,7 +1365,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Inner, Platform, Words, command_flag, git_globals, restrained_name, runner,
+        Inner, Platform, Words, command_flag, git_globals, handed_code, restrained_name, runner,
         runs_given_code, versioned_interpreter,
     };
 
@@ -945,15 +1427,15 @@ mod tests {
     #[test_case("stdbuf -oL make", Inner::At(2); "stdbuf")]
     #[test_case("flock /tmp/lock make", Inner::At(2); "a_lock_file")]
     #[test_case("flock -n -w 5 /tmp/lock make", Inner::At(5); "lock_options")]
-    #[test_case("flock /tmp/lock -c make", Inner::Unknown; "a_shell_string_after_the_file")]
-    #[test_case("flock -c make /tmp/lock", Inner::Unknown; "a_shell_string_flag")]
+    #[test_case("flock /tmp/lock -c make", Inner::Code(2); "a_shell_string_after_the_file")]
+    #[test_case("flock -c make /tmp/lock", Inner::Code(1); "a_shell_string_flag")]
     #[test_case("flock 9", Inner::Absent; "a_descriptor")]
     #[test_case("ionice -c3 make", Inner::At(2); "an_io_class")]
     #[test_case("ionice -p 1", Inner::Unknown; "a_process")]
     #[test_case("chrt -o 0 make", Inner::At(3); "a_priority")]
     #[test_case("taskset -c 0 make", Inner::At(3); "a_cpu_list")]
     #[test_case("env -i FOO=1 git push", Inner::At(3); "an_environment")]
-    #[test_case("env -S 'git push'", Inner::Unknown; "a_split_string")]
+    #[test_case("env -S 'git push'", Inner::Code(1); "a_split_string")]
     #[test_case("xargs -n1 -I {} git push", Inner::At(4); "xargs")]
     #[test_case("env - git push", Inner::At(2); "env_with_a_lone_dash")]
     #[test_case("xargs --max-lines git status", Inner::At(2); "an_optional_long_value_left_out")]
@@ -966,12 +1448,13 @@ mod tests {
     #[test_case("xargs --eof=x git status", Inner::At(2); "an_optional_end_of_file")]
     #[test_case("eatmydata make", Inner::At(1); "eatmydata")]
     #[test_case("xvfb-run -a -s -ac make", Inner::At(4); "xvfb_run")]
-    #[test_case("timeout ! cargo test", Inner::At(2); "a_duration_built_at_run_time")]
+    #[test_case("timeout ! cargo test", Inner::Operand { at: 2, from: 1 }; "a_duration_built_at_run_time")]
     #[test_case("timeout ? cargo test", Inner::Spread(1); "a_duration_that_may_split")]
     #[test_case("nice -n ! cargo test", Inner::At(3); "a_value_built_at_run_time")]
     #[test_case("nice -n ? cargo test", Inner::Spread(2); "a_value_that_may_split")]
-    #[test_case("timeout ! 60 cargo", Inner::At(2); "an_operand_built_at_run_time")]
-    #[test_case("timeout -k ! ! cargo", Inner::At(4); "a_value_and_an_operand_built_at_run_time")]
+    #[test_case("timeout ! 60 cargo", Inner::Operand { at: 2, from: 1 }; "an_operand_built_at_run_time")]
+    #[test_case("timeout -k ! ! cargo", Inner::Operand { at: 4, from: 3 }; "a_value_and_an_operand_built_at_run_time")]
+    #[test_case("exec -a name git push", Inner::At(3); "exec_with_a_name")]
     #[test_case("nice ! cargo", Inner::Undecoded(1); "an_option_that_does_not_decode")]
     #[test_case("timeout 60 !", Inner::Undecoded(2); "a_command_that_does_not_decode")]
     fn a_runner_finds_the_command_it_runs(command: &str, expected: Inner) {
@@ -986,6 +1469,31 @@ mod tests {
         assert_eq!(
             runner("nice").unwrap().inner(Words::from(&texts[..])),
             Inner::Spread(2)
+        );
+    }
+
+    #[test_case("ssh host git push", &[Some("git push")]; "a_remote_command")]
+    #[test_case("ssh -p 22 -t host 'git push'", &[Some("'git push'")]; "a_remote_command_past_options")]
+    #[test_case("ssh host", &[]; "a_login")]
+    #[test_case("ssh -o ProxyCommand=nc host", &[Some("nc")]; "a_proxy_command")]
+    #[test_case("ssh -oproxycommand=nc host", &[Some("nc")]; "an_attached_proxy_command")]
+    #[test_case("ssh -o Port=22 host", &[]; "another_configuration")]
+    #[test_case("ssh ! host x", &[None]; "an_option_that_does_not_decode")]
+    #[test_case("su -c x root", &[Some("x")]; "su_code")]
+    #[test_case("su root -- -c x", &[Some("x")]; "su_code_past_the_end_of_options")]
+    #[test_case("watch -n 1 git status", &[Some("git status")]; "a_watched_command")]
+    #[test_case("watch -x git status", &[]; "a_watched_command_run_as_words")]
+    #[test_case("eval git push", &[Some("git push")]; "eval")]
+    #[test_case("eval git !", &[None]; "eval_of_a_word_that_does_not_decode")]
+    #[test_case("flock lk -c x", &[Some("x")]; "a_runner_shell_flag")]
+    #[test_case("rsync -e 'ssh -i k' a b", &[Some("'ssh")]; "a_remote_shell_flag")]
+    fn handed_code_is_every_piece_of_code_a_program_runs(command: &str, expected: &[Option<&str>]) {
+        let texts = words(command);
+        let name = texts[0].unwrap();
+        let code = handed_code(name, Words::from(&texts[..]));
+        assert_eq!(
+            code.iter().map(|code| code.as_deref()).collect::<Vec<_>>(),
+            expected
         );
     }
 
@@ -1040,6 +1548,7 @@ mod tests {
     #[test_case("C:\\x\\git.exe", Platform::Windows, "git"; "a_windows_path")]
     #[test_case(".exe", Platform::Windows, ".exe"; "a_suffix_alone")]
     #[test_case("git", Platform::MacOs, "git"; "already_folded")]
+    #[test_case("Git.exe", Platform::MacOs, "git.exe"; "an_executable_suffix_off_windows")]
     fn executable_names_fold_where_the_platform_ignores_case(
         executable: &str,
         platform: Platform,

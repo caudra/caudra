@@ -7,25 +7,30 @@
 //! for any words at all, so a rule the user wrote may name it, while Caudra's
 //! own asks only name words that decode. Rules that allow stay bound to the
 //! reviewed text.
+//!
+//! A command's words are recorded once, each marked where a command it may
+//! run starts, so a line whose every word may start one costs its length.
 
 use std::collections::BTreeSet;
+use std::iter;
 use std::ops::Range;
 
 use super::command_pattern::{MAX_PATTERN_TOKENS, PatternParts, decoded_tokens};
 use super::executables::{
-    HOST_PLATFORM, Inner, OPAQUE_RUNNERS, PRIVILEGED_EXECUTABLES, Platform, WRAPPERS, Words,
-    command_flag, folded_name, git_globals, looks_up_names, restrained_name, runner,
+    HOST_PLATFORM, Inner, OPAQUE_RUNNERS, PRIVILEGED_EXECUTABLES, Platform, WRAPPERS, Words, XARGS,
+    XargsInput, command_flag, git_globals, holds_placeholder, looks_up_names, restrained_name,
+    runner, xargs_input,
 };
 use super::structured::{PermissionResource, PermissionResourceKind, PermissionResourceSelector};
 
 /// Set by the shell tool on a command resource: the commands it may run.
 pub const COMMAND_READINGS_ATTRIBUTE: &str = "command_readings";
-/// A reading keeps no more words than the longest pattern can name, and one
-/// that does not decode in place of the rest.
-const MAX_READING_WORDS: usize = MAX_PATTERN_TOKENS + 1;
-/// Past this many commands, the rest are recorded as one whose executable
-/// does not decode, which any rule the user wrote may name.
-const MAX_READINGS: usize = 256;
+/// git's subcommand keeps no more words than the longest pattern can name,
+/// and one that does not decode in place of the rest.
+const MAX_SUBCOMMAND_WORDS: usize = MAX_PATTERN_TOKENS + 1;
+/// How many replacement strings of `xargs` a line's words are searched for.
+/// Past it, every word of the next one's command may be anything.
+const MAX_REPLACEMENTS: usize = 8;
 const GIT: &str = "git";
 const WORD_SEPARATOR: char = ' ';
 /// Ends each recorded word. Bash words never hold a NUL, so no text needs
@@ -37,22 +42,75 @@ const READING_END: &str = "\0\0";
 const DECODED: char = 'w';
 /// A recorded word that did not decode.
 const UNDECODED: char = '?';
+/// Comes first in a recorded word at which a command the line may run starts.
+const START: char = '>';
+/// Starts a recorded name: the name the next word's executable is found by,
+/// when it differs from the word.
+const NAME: char = 'n';
+
+/// One recorded word: its text, `None` when it does not decode, whether a
+/// command starts at it, and then the name its executable is found by when
+/// that differs from the text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RecordedWord {
+    text: Option<String>,
+    start: bool,
+    name: Option<String>,
+}
+
+impl RecordedWord {
+    fn new(text: Option<&str>) -> Self {
+        Self {
+            text: text.map(str::to_owned),
+            start: false,
+            name: None,
+        }
+    }
+
+    fn starting(text: Option<&str>, platform: Platform) -> Self {
+        let name = text
+            .map(|text| restrained_name(text, platform))
+            .filter(|name| Some(name.as_ref()) != text)
+            .map(|name| name.into_owned());
+        Self {
+            start: true,
+            name,
+            ..Self::new(text)
+        }
+    }
+}
 
 /// Each command a resource may run, its executable by the name it is found by.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct CommandReadings(BTreeSet<Vec<Option<String>>>);
+pub struct CommandReadings(BTreeSet<Vec<RecordedWord>>);
 
 impl CommandReadings {
     /// Adds every command `words` may run: the command itself, the one a
     /// runner or wrapper starts, any a wrapper, a privileged command, or a
     /// flag that runs commands may start, and git's subcommand past its
     /// global options, each executable named as `platform` finds it. Returns
-    /// where those commands start.
-    pub fn add(&mut self, words: Words<'_, '_>, platform: Platform) -> CommandStarts {
+    /// where those commands start, in the words as they receive them.
+    pub fn add<'a>(&mut self, words: Words<'_, 'a>, platform: Platform) -> CommandStarts<'a> {
         let starts = CommandStarts::of(words, platform);
+        let received = starts.words();
+        let mut starting = vec![false; received.len()];
         for start in starts.iter() {
-            let command = words.after(start);
-            self.insert(&command, platform);
+            starting[start] = true;
+        }
+        let reading = received
+            .iter()
+            .zip(&starting)
+            .map(|(&word, &start)| {
+                if start {
+                    RecordedWord::starting(word, platform)
+                } else {
+                    RecordedWord::new(word)
+                }
+            })
+            .collect();
+        self.0.insert(reading);
+        for start in starts.iter() {
+            let command = received.after(start);
             if command
                 .first()
                 .copied()
@@ -68,13 +126,12 @@ impl CommandReadings {
     /// Adds a command whose executable does not decode, which any rule the
     /// user wrote may name.
     pub fn add_unknown(&mut self) {
-        self.keep(vec![None]);
+        self.0
+            .insert(vec![RecordedWord::starting(None, HOST_PLATFORM)]);
     }
 
     pub fn merge(&mut self, other: &Self) {
-        for reading in &other.0 {
-            self.keep(reading.clone());
-        }
+        self.0.extend(other.0.iter().cloned());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -87,7 +144,15 @@ impl CommandReadings {
             let mut attribute = String::new();
             for reading in &self.0 {
                 for word in reading {
-                    match word {
+                    if let Some(name) = &word.name {
+                        attribute.push(NAME);
+                        attribute.push_str(name);
+                        attribute.push(WORD_END);
+                    }
+                    if word.start {
+                        attribute.push(START);
+                    }
+                    match &word.text {
                         Some(text) => {
                             attribute.push(DECODED);
                             attribute.push_str(text);
@@ -114,7 +179,7 @@ impl CommandReadings {
             .chain(&command[1 + consumed..])
             .copied()
             .collect();
-        self.insert(&subcommand, platform);
+        self.insert_subcommand(&subcommand, platform);
         if (1..=consumed).any(|index| command.spreads(index)) {
             let uncertain: Vec<_> = command[..1]
                 .iter()
@@ -122,98 +187,218 @@ impl CommandReadings {
                 .chain([None])
                 .chain(command[1 + consumed..].iter().copied())
                 .collect();
-            self.insert(&uncertain, platform);
+            self.insert_subcommand(&uncertain, platform);
         }
     }
 
-    fn insert(&mut self, words: &[Option<&str>], platform: Platform) {
+    fn insert_subcommand(&mut self, words: &[Option<&str>], platform: Platform) {
         let Some((executable, arguments)) = words.split_first() else {
             return;
         };
-        let mut reading: Vec<Option<String>> = Vec::with_capacity(MAX_READING_WORDS + 1);
-        reading
-            .push(executable.map(|executable| restrained_name(executable, platform).into_owned()));
-        reading.extend(
-            arguments
-                .iter()
-                .take(MAX_READING_WORDS - 1)
-                .map(|word| word.map(str::to_owned)),
-        );
-        if words.len() > MAX_READING_WORDS {
-            reading.push(None);
-        }
-        self.keep(reading);
-    }
-
-    fn keep(&mut self, reading: Vec<Option<String>>) {
-        if self.0.len() < MAX_READINGS || self.0.contains(&reading) {
-            self.0.insert(reading);
-        } else {
-            self.0.insert(vec![None]);
-        }
+        let reading = iter::once(RecordedWord::starting(*executable, platform))
+            .chain(
+                arguments
+                    .iter()
+                    .take(MAX_SUBCOMMAND_WORDS - 1)
+                    .map(|word| RecordedWord::new(*word)),
+            )
+            .chain((words.len() > MAX_SUBCOMMAND_WORDS).then(|| RecordedWord::new(None)))
+            .collect();
+        self.0.insert(reading);
     }
 }
 
 /// Where the commands that a command's words may run start: the first word,
 /// each later one a runner places, and every word from where a wrapper, a
 /// privileged command, or a flag that runs a command hides what it runs.
+///
+/// It also holds the words as those commands receive them. A word that
+/// `xargs` or a flag that runs a command for each file fills in from what it
+/// finds does not decode, and `xargs` adds one that does not decode after
+/// the words of a command it appends its input to. A filled word after the
+/// command it belongs to is an argument, so it starts no command.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandStarts {
+pub struct CommandStarts<'a> {
     placed: Vec<usize>,
     hidden: Range<usize>,
+    texts: Vec<Option<&'a str>>,
+    spreads: Vec<bool>,
+    filled: Vec<bool>,
 }
 
-impl CommandStarts {
+impl<'a> CommandStarts<'a> {
     /// A runner places at most one command, so the placed starts are a chain
     /// that ends at a word that does not decode, a command that runs none, or
     /// the first that hides it. A name lookup runs nothing.
-    fn of(words: Words<'_, '_>, platform: Platform) -> Self {
-        let end = words.len();
-        let mut placed = Vec::new();
+    fn of(words: Words<'_, 'a>, platform: Platform) -> Self {
+        let mut starts = Self {
+            placed: Vec::new(),
+            hidden: 0..0,
+            texts: words.to_vec(),
+            spreads: (0..words.len()).map(|index| words.spreads(index)).collect(),
+            filled: vec![false; words.len()],
+        };
+        let mut fills = Fills::default();
         let mut start = 0;
         let hidden = loop {
-            let Some(&word) = words.get(start) else {
-                break end;
+            let Some(&word) = starts.texts.get(start) else {
+                break None;
             };
-            placed.push(start);
+            starts.placed.push(start);
             let Some(executable) = word else {
-                break end;
+                break None;
             };
             let name = restrained_name(executable, platform);
-            let command = words.after(start);
+            if name == XARGS {
+                let (input, from) = xargs_placement(starts.words(), start);
+                fills.xargs(&mut starts, input, from);
+            }
+            let command = starts.words().after(start);
             if looks_up_names(&name, &command[1..]) {
-                break end;
+                break None;
             }
             match runner(&name).map(|runner| runner.inner(command)) {
                 Some(Inner::At(offset)) => start += offset,
-                Some(Inner::Absent) => break end,
-                Some(Inner::Undecoded(offset) | Inner::Spread(offset)) => break start + offset,
-                Some(Inner::Unknown) => break start + 1,
+                Some(Inner::Absent) => break None,
+                Some(Inner::Operand { from, .. }) => break Some(start + from + 1),
+                Some(Inner::Undecoded(offset) | Inner::Spread(offset)) => {
+                    break Some(start + offset);
+                }
+                Some(Inner::Code(_) | Inner::Unknown) => break Some(start + 1),
                 None if [OPAQUE_RUNNERS, PRIVILEGED_EXECUTABLES, WRAPPERS]
                     .iter()
                     .any(|names| names.contains(&name.as_ref())) =>
                 {
-                    break start + 1;
+                    break Some(start + 1);
                 }
                 None => {
-                    break command_flag(&name, &command[1..])
-                        .map_or(end, |position| start + position + 2);
+                    let position = command_flag(&name, &command[1..]);
+                    break position.map(|position| {
+                        fills.placeholders(&mut starts, start + position + 2);
+                        start + position + 2
+                    });
                 }
             }
         };
-        Self {
-            placed,
-            hidden: hidden.min(end)..end,
+        let end = starts.texts.len();
+        starts.hidden = hidden.map_or(end, |hidden| hidden.min(end))..end;
+        for index in starts.hidden.clone() {
+            let Some(name) = starts.texts[index].map(|word| restrained_name(word, platform)) else {
+                continue;
+            };
+            if name == XARGS {
+                let (input, from) = xargs_placement(starts.words(), index);
+                fills.xargs(&mut starts, input, from);
+            } else if !fills.searched_placeholders
+                && let Some(position) = command_flag(&name, &starts.texts[index + 1..])
+            {
+                fills.placeholders(&mut starts, index + position + 2);
+            }
         }
+        starts
     }
 
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.placed.iter().copied().chain(self.hidden.clone())
+        self.placed.iter().copied().chain(
+            self.hidden
+                .clone()
+                .filter(|&index| index == self.hidden.start || !self.filled[index]),
+        )
     }
 
     /// The words at which a command its words do not place may start.
     pub fn hidden(&self) -> Range<usize> {
         self.hidden.clone()
+    }
+
+    /// The words as the commands they start receive them.
+    pub fn words(&self) -> Words<'_, 'a> {
+        Words::new(&self.texts, &self.spreads)
+    }
+
+    /// Makes each word from `from` on that `filled` holds one that does not
+    /// decode and may become any number of words.
+    fn fill(&mut self, from: usize, filled: impl Fn(&str) -> bool) {
+        for ((text, spreads), was_filled) in self
+            .texts
+            .iter_mut()
+            .zip(&mut self.spreads)
+            .zip(&mut self.filled)
+            .skip(from)
+        {
+            if text.is_some_and(&filled) {
+                *text = None;
+                *spreads = true;
+                *was_filled = true;
+            }
+        }
+        if let Some(command) = self.filled.get_mut(from) {
+            *command = false;
+        }
+    }
+}
+
+/// What the words of a line are searched for so far: the placeholders of a
+/// flag that runs a command for each file, which the first such search finds
+/// all of, the replacement strings of `xargs`, and whether one appends its
+/// input.
+#[derive(Debug, Default)]
+struct Fills {
+    searched_placeholders: bool,
+    replacements: usize,
+    /// Every word from here on may be anything.
+    unknown_from: Option<usize>,
+    appended: bool,
+}
+
+impl Fills {
+    fn placeholders(&mut self, starts: &mut CommandStarts<'_>, from: usize) {
+        if !self.searched_placeholders {
+            self.searched_placeholders = true;
+            starts.fill(from, holds_placeholder);
+        }
+    }
+
+    /// Fills in the words of the command `xargs` runs from `from`, as `input`
+    /// says it places what it reads, or, when that is unknown, appends it.
+    fn xargs(
+        &mut self,
+        starts: &mut CommandStarts<'_>,
+        input: Option<XargsInput<'_>>,
+        from: usize,
+    ) {
+        if self.unknown_from.is_some_and(|unknown| unknown <= from) {
+            return;
+        }
+        match input {
+            Some(XargsInput::Replaces(Some(replaced))) if self.replacements < MAX_REPLACEMENTS => {
+                self.replacements += 1;
+                starts.fill(from, |word| word.contains(replaced));
+            }
+            Some(XargsInput::Replaces(_)) => {
+                self.unknown_from = Some(from);
+                starts.fill(from, |_| true);
+            }
+            Some(XargsInput::Appended) | None => {
+                if !self.appended {
+                    self.appended = true;
+                    starts.filled.push(from < starts.texts.len());
+                    starts.texts.push(None);
+                    starts.spreads.push(true);
+                }
+            }
+        }
+    }
+}
+
+/// How the `xargs` at `index` of `words` places what it reads in the command
+/// it runs, and where that command starts, or nothing and the end of the
+/// words when its options do not say.
+fn xargs_placement<'a>(words: Words<'_, 'a>, index: usize) -> (Option<XargsInput<'a>>, usize) {
+    let command = words.after(index);
+    match runner(XARGS).map(|xargs| xargs.inner(command)) {
+        Some(Inner::At(offset)) => (xargs_input(XARGS, &command[1..offset]), index + offset),
+        _ => (None, words.len()),
     }
 }
 
@@ -243,14 +428,14 @@ impl<'a> RecordedReadings<'a> {
             PermissionResourceSelector::Exact { value } => {
                 decoded_tokens(value).is_some_and(|literals| {
                     let literals: Vec<&str> = literals.iter().map(String::as_str).collect();
-                    self.readings().any(|reading| {
-                        may_match(&literals, None, false, reading, Certainty::Possible)
+                    self.any_command(|command| {
+                        may_match(&literals, None, false, command, Certainty::Possible)
                     })
                 })
             }
-            PermissionResourceSelector::Prefix { value } => self
-                .readings()
-                .any(|reading| may_start_with(value, reading, HOST_PLATFORM)),
+            PermissionResourceSelector::Prefix { value } => {
+                self.any_command(|command| may_start_with(value, command, HOST_PLATFORM))
+            }
             _ => false,
         }
     }
@@ -263,15 +448,24 @@ impl<'a> RecordedReadings<'a> {
 
     fn matches_pattern(self, pattern: &str, certainty: Certainty) -> bool {
         PatternParts::parse(pattern).is_some_and(|parts| {
-            self.readings().any(|reading| {
+            self.any_command(|command| {
                 may_match(
                     &parts.literals,
                     parts.component,
                     parts.wildcard,
-                    reading,
+                    command,
                     certainty,
                 )
             })
+        })
+    }
+
+    /// Whether `test` holds for one of the commands, given its words from
+    /// where it starts.
+    fn any_command(self, mut test: impl FnMut(&[Entry<'a>]) -> bool) -> bool {
+        self.readings().any(|reading| {
+            let entries = reading.entries();
+            (0..entries.len()).any(|start| entries[start].start && test(&entries[start..]))
         })
     }
 
@@ -280,17 +474,51 @@ impl<'a> RecordedReadings<'a> {
     }
 }
 
-/// One recorded command.
+/// One recorded line of words.
 #[derive(Debug, Clone, Copy)]
 struct Reading<'a>(&'a str);
 
 impl<'a> Reading<'a> {
-    /// Its words, `None` for one that did not decode.
-    fn words(self) -> impl Iterator<Item = Option<&'a str>> {
-        self.0
-            .split(WORD_END)
-            .map(|word| word.strip_prefix(DECODED))
+    fn entries(self) -> Vec<Entry<'a>> {
+        let mut entries = Vec::new();
+        let mut name = None;
+        for word in self.0.split(WORD_END) {
+            if let Some(found) = word.strip_prefix(NAME) {
+                name = Some(found);
+                continue;
+            }
+            let (start, word) = match word.strip_prefix(START) {
+                Some(word) => (true, word),
+                None => (false, word),
+            };
+            entries.push(Entry {
+                text: word.strip_prefix(DECODED),
+                start,
+                name: name.take(),
+            });
+        }
+        entries
     }
+}
+
+/// One recorded word read back.
+#[derive(Debug, Clone, Copy)]
+struct Entry<'a> {
+    text: Option<&'a str>,
+    start: bool,
+    name: Option<&'a str>,
+}
+
+/// The words of the command that starts at the first of `command`, its
+/// executable by the name it is found by.
+fn command_words<'e, 'a>(command: &'e [Entry<'a>]) -> impl Iterator<Item = Option<&'a str>> + 'e {
+    command
+        .split_first()
+        .into_iter()
+        .flat_map(|(executable, arguments)| {
+            iter::once(executable.name.or(executable.text))
+                .chain(arguments.iter().map(|argument| argument.text))
+        })
 }
 
 /// What a word that did not decode may match.
@@ -302,17 +530,17 @@ enum Certainty {
     Decoded,
 }
 
-/// Whether a pattern's fixed words match the reading, a word that did not
+/// Whether a pattern's fixed words match the command, a word that did not
 /// decode standing for any words where `certainty` allows it.
 fn may_match(
     literals: &[&str],
     component: Option<&str>,
     wildcard: bool,
-    reading: Reading<'_>,
+    command: &[Entry<'_>],
     certainty: Certainty,
 ) -> bool {
     let uncertain = certainty == Certainty::Possible;
-    let mut words = reading.words();
+    let mut words = command_words(command);
     for (index, literal) in literals.iter().enumerate() {
         match words.next() {
             None => return false,
@@ -345,17 +573,17 @@ fn may_match(
         }
 }
 
-/// Whether the reading's words, joined by blanks, may start with `prefix`,
-/// whose first word is compared as `platform` compares executable names.
-fn may_start_with(prefix: &str, reading: Reading<'_>, platform: Platform) -> bool {
+/// Whether the command's words, joined by blanks, may start with `prefix`,
+/// whose first word names an executable as `platform` finds it.
+fn may_start_with(prefix: &str, command: &[Entry<'_>], platform: Platform) -> bool {
     let mut remaining = prefix;
-    for (index, word) in reading.words().enumerate() {
+    for (index, word) in command_words(command).enumerate() {
         let Some(word) = word else {
             return true;
         };
         if index == 0 {
             let end = remaining.find(WORD_SEPARATOR).unwrap_or(remaining.len());
-            let executable = folded_name(&remaining[..end], platform);
+            let executable = restrained_name(&remaining[..end], platform);
             if end == remaining.len() {
                 return word.starts_with(executable.as_ref());
             }
@@ -385,9 +613,13 @@ mod tests {
 
     use test_case::test_case;
 
-    use super::{CommandReadings, MAX_READINGS, RecordedReadings, Words};
-    use crate::permissions::executables::{HOST_PLATFORM, Platform};
+    use super::{CommandReadings, RecordedReadings, Words, command_words};
+    use crate::permissions::executables::{HOST_PLATFORM, Platform, steps_of};
     use crate::permissions::structured::PermissionResourceSelector;
+
+    const MANY_COMMANDS: usize = 300;
+    const CHAIN: usize = 1000;
+    const STEPS_PER_WORD: usize = 8;
 
     /// Stands for a word that does not decode and may become any number of words.
     const SPREAD: &str = "?";
@@ -426,10 +658,17 @@ mod tests {
             .collect()
     }
 
+    /// Each command recorded, from the word it starts at.
     fn read_back(attribute: &str) -> BTreeSet<Vec<Option<&str>>> {
         RecordedReadings(attribute)
             .readings()
-            .map(|reading| reading.words().collect())
+            .flat_map(|reading| {
+                let entries = reading.entries();
+                (0..entries.len())
+                    .filter(|&start| entries[start].start)
+                    .map(|start| command_words(&entries[start..]).collect())
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 
@@ -439,11 +678,11 @@ mod tests {
     #[test_case("env FOO=1 git push", &[0, 2]; "a_wrapper_that_reads")]
     #[test_case("env -S x git push", &[0, 1, 2, 3, 4]; "a_wrapper_that_hides_its_command")]
     #[test_case("sudo -u root git push", &[0, 1, 2, 3, 4]; "a_privileged_command")]
-    #[test_case("find . -exec rm -rf {} ;", &[0, 3, 4, 5, 6]; "a_flag_that_runs_a_command")]
+    #[test_case("find . -exec rm -rf {} ;", &[0, 3, 4, 6]; "a_flag_that_runs_a_command")]
     #[test_case("find . -name x", &[0]; "a_search")]
     #[test_case("command -v rm", &[0]; "a_name_lookup")]
-    #[test_case("xargs ? push", &[0, 1, 2]; "an_undecodable_word_may_start_a_command")]
-    #[test_case("timeout ! git push", &[0, 2]; "a_runner_operand_built_at_run_time")]
+    #[test_case("xargs ? push", &[0, 1, 2, 3]; "an_undecodable_word_may_start_a_command")]
+    #[test_case("timeout ! git push", &[0, 2, 3]; "a_runner_operand_built_at_run_time")]
     #[test_case("timeout ? git push", &[0, 1, 2, 3]; "a_runner_operand_that_may_split")]
     fn commands_start_where_their_runners_say(command: &str, expected: &[usize]) {
         assert_eq!(starts(command), expected);
@@ -475,6 +714,22 @@ mod tests {
     #[test_case("xargs -l git push", "git push *", true; "xargs_with_an_optional_letter")]
     #[test_case("git status !", "git push *", false; "another_subcommand_with_a_word_built_at_run_time")]
     #[test_case("git -C ! rev-parse HEAD", "git push *", false; "another_subcommand_past_a_git_directory_built_at_run_time")]
+    #[test_case("timeout ! 60 git push", "git push *", true; "a_runner_option_built_at_run_time")]
+    #[test_case("taskset ! 0 git push", "git push *", true; "a_taskset_option_built_at_run_time")]
+    #[test_case("flock ! 5 lk git push", "git push *", true; "a_flock_option_built_at_run_time")]
+    #[test_case("chrt ! 0 git push", "git push *", true; "a_chrt_option_built_at_run_time")]
+    #[test_case("find push -maxdepth 0 -exec git {} origin --force ;", "git push *", true; "a_find_placeholder")]
+    #[test_case("fd -x git {}", "git push *", true; "an_fd_placeholder")]
+    #[test_case("xargs -I{} git {} --force", "git push *", true; "an_xargs_replacement")]
+    #[test_case("xargs -I @ git x@y", "git push *", true; "an_xargs_replacement_inside_a_word")]
+    #[test_case("xargs -i git {}", "git push *", true; "an_xargs_default_replacement")]
+    #[test_case("xargs --replace=R git R", "git push *", true; "a_long_xargs_replacement")]
+    #[test_case("xargs git", "git push *", true; "xargs_appends_its_input")]
+    #[test_case("xargs -n1 git", "git push *", true; "xargs_appends_its_input_after_options")]
+    #[test_case("xargs -I{} git status {}", "git push *", false; "another_subcommand_with_a_replacement")]
+    #[test_case("exec git push", "git push *", true; "exec")]
+    #[test_case("exec -a name git push", "git push *", true; "exec_with_a_name")]
+    #[test_case("exec -cl git push", "git push *", true; "exec_with_switches")]
     fn a_pattern_reaches_every_command_a_line_may_run(
         command: &str,
         pattern: &str,
@@ -541,16 +796,93 @@ mod tests {
         );
     }
 
-    /// `sudo` may start its command at any later word, so each is a reading,
-    /// until the rest collapse into one any rule the user wrote may name.
+    /// `sudo` may start its command at any later word, and its words are
+    /// still recorded once.
     #[test]
-    fn many_hidden_commands_stay_bounded() {
-        let arguments: Vec<_> = (0..5000).map(|argument| argument.to_string()).collect();
+    fn a_line_of_hidden_commands_is_recorded_once() {
+        let arguments: Vec<_> = (0..MANY_COMMANDS)
+            .map(|argument| argument.to_string())
+            .collect();
         let long = format!("sudo {} git push", arguments.join(" "));
         let recorded = recorded(&long);
-        let readings = read_back(&recorded);
-        assert!(readings.len() <= MAX_READINGS + 1);
-        assert!(readings.contains(&vec![None]));
+        assert_eq!(RecordedReadings(&recorded).readings().count(), 1);
+        assert_eq!(read_back(&recorded).len(), MANY_COMMANDS + 3);
+    }
+
+    /// Distinct commands are each kept, so none that one of Caudra's own asks
+    /// names is lost among the rest.
+    #[test]
+    fn every_distinct_command_is_kept() {
+        let mut readings = CommandReadings::default();
+        let numbers: Vec<String> = (0..MANY_COMMANDS)
+            .map(|number| number.to_string())
+            .collect();
+        for number in &numbers {
+            readings.add(
+                Words::from(&[Some("echo"), Some(number.as_str())][..]),
+                HOST_PLATFORM,
+            );
+        }
+        readings.add(
+            Words::from(&[Some("curl"), Some("--version")][..]),
+            HOST_PLATFORM,
+        );
+        let attribute = readings.attribute().unwrap();
+        let readings = RecordedReadings(&attribute);
+        assert!(readings.certainly_match("curl *"));
+        assert!(
+            !readings.restrained_by(&PermissionResourceSelector::CommandPattern {
+                pattern: "rm *".into()
+            })
+        );
+    }
+
+    /// Any later word of a `sudo` line may start its command, however long
+    /// the line, and a rule matches only a command one of them starts.
+    #[test_case("rm *", false; "a_command_no_word_starts")]
+    #[test_case("git push *", true; "the_command_at_the_end")]
+    fn a_long_hidden_line_matches_only_what_its_words_start(pattern: &str, expected: bool) {
+        let packages: Vec<_> = (0..MANY_COMMANDS)
+            .map(|package| format!("package{package}"))
+            .collect();
+        let line = format!("sudo apt-get install -y {} git push", packages.join(" "));
+        assert_eq!(
+            RecordedReadings(&recorded(&line)).restrained_by(
+                &PermissionResourceSelector::CommandPattern {
+                    pattern: pattern.into()
+                }
+            ),
+            expected
+        );
+    }
+
+    #[test_case("timeout 5 /usr/bin/git push", "/usr/bin/git push", true; "a_path_behind_a_runner")]
+    #[test_case("sudo /usr/bin/git push", "/usr/bin/git push", true; "a_path_behind_sudo")]
+    #[test_case("timeout 5 git push", "/usr/bin/git pu", true; "a_path_to_the_start_of_a_subcommand")]
+    #[test_case("timeout 5 /usr/bin/git push", "/usr/bin/git pull", false; "a_path_to_another_subcommand")]
+    fn a_prefix_names_the_executable_by_its_last_component(
+        command: &str,
+        prefix: &str,
+        expected: bool,
+    ) {
+        assert_eq!(
+            RecordedReadings(&recorded(command)).restrained_by(
+                &PermissionResourceSelector::Prefix {
+                    value: prefix.into()
+                }
+            ),
+            expected
+        );
+    }
+
+    /// Each runner in a chain of lookups is read once.
+    #[test]
+    fn a_chain_of_runners_costs_its_length() {
+        let line = format!("{}git push", "command ".repeat(CHAIN));
+        let steps = steps_of(|| {
+            assert!(RecordedReadings(&recorded(&line)).certainly_match("git push *"));
+        });
+        assert!(steps <= STEPS_PER_WORD * CHAIN, "{steps} steps");
     }
 
     #[test_case(PermissionResourceSelector::Exact { value: "git push".into() }, true; "an_exact_command")]

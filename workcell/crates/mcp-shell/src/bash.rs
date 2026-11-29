@@ -830,6 +830,31 @@ mod tests {
         assert_coverage(&program);
     }
 
+    /// A region lists its bracket tests among its commands, with every word.
+    #[test_case("if [ -f note ]; then :; fi", &["[ -f note ]", ":"]; "a_branch")]
+    #[test_case("while [ \"$a\" = b ]; do :; done", &["[ ? = b ]", ":"]; "a_loop")]
+    #[test_case("if [ ! -d x -a -n y ]; then :; fi", &["[ ! -d x -a -n y ]", ":"]; "a_compound_test")]
+    fn bracket_tests_in_regions_are_commands(source: &str, expected: &[&str]) {
+        let program = parse_bash(source).unwrap();
+        let inventory = program.region_inventory();
+        assert!(inventory.complete, "{source:?}");
+        let listed: Vec<_> = inventory
+            .commands
+            .iter()
+            .map(|command| {
+                command
+                    .words
+                    .as_ref()
+                    .expect("every word")
+                    .iter()
+                    .map(|word| word.literal.as_deref().unwrap_or(UNDECODED_WORD))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert_eq!(listed, expected);
+    }
+
     /// The builtin, not the shell, reads a declaration's operands, so `A=1` after `export` is an
     /// argument rather than an assignment the shell makes before running a command.
     #[test]

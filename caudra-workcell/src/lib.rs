@@ -7968,6 +7968,8 @@ mod tests {
     }
 
     const PUSH_PATTERN: &str = "git push *";
+    const WHOAMI_PATTERN: &str = "whoami *";
+    const LONG_LINE_PACKAGES: usize = 300;
 
     /// How a prepared shell call settled before anyone answered.
     #[derive(Debug, PartialEq)]
@@ -8060,6 +8062,31 @@ mod tests {
     #[test_case("timeout \"$T\" git push"; "a_runner_operand_built_at_run_time")]
     #[test_case("timeout $T git push"; "a_runner_operand_that_may_split")]
     #[test_case("nice -n 1* git push"; "a_runner_value_that_may_glob")]
+    #[test_case("timeout \"$V\" 60 git push"; "a_runner_option_built_at_run_time")]
+    #[test_case("taskset \"$C\" 0 git push"; "a_taskset_option_built_at_run_time")]
+    #[test_case("flock \"$O\" 5 lk git push"; "a_flock_option_built_at_run_time")]
+    #[test_case("chrt \"$P\" 0 git push"; "a_chrt_option_built_at_run_time")]
+    #[test_case("find push -maxdepth 0 -exec git {} origin --force ';'"; "a_find_placeholder")]
+    #[test_case("echo push | xargs -I{} git {} --force"; "an_xargs_replacement")]
+    #[test_case("printf push | xargs git"; "xargs_appends_its_input")]
+    #[test_case("echo 'git push --force' | bash"; "a_shell_reading_a_pipe")]
+    #[test_case("echo 'git push' | sudo bash"; "sudo_of_a_shell_reading_a_pipe")]
+    #[test_case("env bash <<'SH'\ngit push\nSH\n"; "a_heredoc_behind_env")]
+    #[test_case("sudo sh <<'SH'\ngit push\nSH\n"; "a_heredoc_behind_sudo")]
+    #[test_case("command bash <<'SH'\ngit push\nSH\n"; "a_heredoc_behind_command")]
+    #[test_case("env bash <<< \"$script\""; "a_here_string_built_at_run_time")]
+    #[test_case("exec git push"; "exec")]
+    #[test_case("eval 'git push'"; "eval")]
+    #[test_case("eval \"$x\""; "eval_of_code_built_at_run_time")]
+    #[test_case("source ./ship.sh"; "a_sourced_script")]
+    #[test_case(". ./ship.sh"; "a_dotted_script")]
+    #[test_case("let 'x=a[$(git push)]'"; "let")]
+    #[test_case("printf -v 'a[$(git push)]' x"; "printf_into_a_subscript")]
+    #[test_case("ssh host 'git push --force'"; "a_remote_command")]
+    #[test_case("ssh -o 'ProxyCommand=git push' host"; "an_ssh_proxy_command")]
+    #[test_case("bash -s origin <<'SH'\ngit push \"$1\"\nSH\n"; "a_shell_reading_stdin_with_arguments")]
+    #[test_case("bash < ship.sh"; "a_shell_reading_a_file")]
+    #[test_case("sudo xargs git <<< push"; "xargs_behind_sudo")]
     fn yolo_still_obeys_a_deny_on_what_a_line_runs(command: &str) {
         assert_eq!(
             settle_shell(
@@ -8080,10 +8107,82 @@ mod tests {
     #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "for r in a; do git status \"$r\"; done"; "another_subcommand_in_a_loop")]
     #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "f() { git log \"$1\"; }; f x"; "another_subcommand_in_a_function")]
     #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "x=$(git -C \"$d\" rev-parse HEAD)"; "another_subcommand_in_a_substitution")]
+    #[test_case(vec![shell_rule(Some("rm -rf *"), Effect::Deny)], "git -c commit.gpgsign=false commit -m \"rm -rf build is gone\""; "a_message_that_reads_like_a_command")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo bash script.sh"; "a_shell_running_a_script")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo apt-get install -y bash"; "a_shell_named_as_a_package")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo find . -name x"; "a_directory_named_dot")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "exec 3>&1"; "exec_without_a_command")]
     fn yolo_runs_what_no_deny_names(rules: Vec<PermissionRule>, command: &str) {
         assert_eq!(
             settle_shell(rules, PermissionMode::Yolo, command),
             Settled::Allowed
+        );
+    }
+
+    /// However long a line after `sudo`, a deny refuses only a command one of
+    /// its words may start.
+    #[test]
+    fn yolo_runs_a_long_line_no_deny_names() {
+        let packages: Vec<_> = (0..LONG_LINE_PACKAGES)
+            .map(|package| format!("package{package}"))
+            .collect();
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)],
+                PermissionMode::Yolo,
+                &format!("sudo apt-get install -y {}", packages.join(" "))
+            ),
+            Settled::Allowed
+        );
+    }
+
+    /// Code a program hands a shell is read as shell code, whatever it holds.
+    #[test_case("watch 'pwd;whoami'"; "watch")]
+    #[test_case("watch -n 1 'pwd;whoami'"; "watch_with_an_interval")]
+    #[test_case("su -c 'pwd;whoami' root"; "su")]
+    #[test_case("runuser -c 'pwd;whoami' root"; "runuser")]
+    #[test_case("flock lk -c 'pwd;whoami'"; "flock")]
+    #[test_case("script -qc 'pwd;whoami' /dev/null"; "script")]
+    #[test_case("tar -cf a.tar --to-command='pwd;whoami' x"; "tar_to_command")]
+    fn yolo_obeys_a_deny_on_code_a_program_hands_its_shell(command: &str) {
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some(WHOAMI_PATTERN), Effect::Deny)],
+                PermissionMode::Yolo,
+                command
+            ),
+            Settled::Denied
+        );
+    }
+
+    #[test]
+    fn yolo_obeys_a_deny_on_a_remote_shell_a_flag_names() {
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some("ssh *"), Effect::Deny)],
+                PermissionMode::Yolo,
+                "rsync -e 'ssh -p 22' a b"
+            ),
+            Settled::Denied
+        );
+    }
+
+    /// A word filled in from what a command finds is an argument of the
+    /// command it belongs to, so a deny on another command never reaches it.
+    #[test_case("find . -exec rm {} +"; "find_exec")]
+    #[test_case("xargs -I{} rm {}"; "xargs_replacement")]
+    #[test_case("sudo find . -exec rm {} +"; "behind_a_privileged_command")]
+    fn a_filled_in_argument_starts_no_command(command: &str) {
+        assert_eq!(
+            settle_shell(
+                vec![
+                    shell_rule(Some(PUSH_PATTERN), Effect::Deny),
+                    shell_rule(Some("rm *"), Effect::Ask),
+                ],
+                PermissionMode::Ask,
+                command
+            ),
+            Settled::Asked(None)
         );
     }
 
@@ -8155,6 +8254,8 @@ mod tests {
     #[test_case("cargo test *", "timeout \"$T\" cargo test", Settled::Asked(None); "a_runner_operand_built_at_run_time")]
     #[test_case("make *", "flock build.lock make", Settled::Asked(None); "flock")]
     #[test_case("make *", "setsid -f make", Settled::Asked(None); "setsid")]
+    #[test_case("echo *", "xvfb-run -e run.log echo ok", Settled::Asked(None); "xvfb_run_writes_an_error_file")]
+    #[test_case("cargo test *", "nohup cargo test", Settled::Allowed; "nohup")]
     fn an_allow_covers_only_what_its_text_runs(pattern: &str, command: &str, expected: Settled) {
         assert_eq!(
             settle_shell(

@@ -19,6 +19,9 @@ const WAIT: &str = "wait";
 /// `test` and `[` read the operand of these as a variable name, subscript included.
 const TEST_BUILTINS: [&str; 2] = ["test", "["];
 const TEST_NAME_OPERATORS: [&str; 2] = ["-v", "-R"];
+/// Opens the subscript of a variable name. An operator that does not decode can be one of
+/// `TEST_NAME_OPERATORS`, so the operand after it is read as a name when it can hold one.
+const SUBSCRIPT: char = '[';
 /// `printf -v NAME` and `printf -vNAME` assign the output to a variable.
 const PRINTF_VARIABLE_FLAG: &str = "-v";
 /// The flag letter with which `wait -p NAME` assigns a variable.
@@ -119,8 +122,9 @@ pub fn plain_identifier(name: &str) -> bool {
 /// `mapfile` or `compgen` calls back or a word list `compgen` expands, an integer declaration
 /// whose values Bash evaluates as arithmetic, or a variable name `read`, `printf -v`, `test -v`,
 /// or `wait -p` assigns or tests that is not a plain identifier, whose subscript runs any
-/// substitution inside. A word that does not decode, given as `None`, can be any such name, and
-/// as `printf`'s first word it can be `-v` itself.
+/// substitution inside. A word that does not decode, given as `None`, can be any such name, as
+/// `printf`'s first word it can be `-v` itself, and as an operator of `test` it can be `-v` or
+/// `-R`.
 pub fn evaluates_code(argv: &[Option<&str>]) -> bool {
     let Some((Some(builtin), operands)) = argv.split_first() else {
         return false;
@@ -149,10 +153,12 @@ pub fn evaluates_code(argv: &[Option<&str>]) -> bool {
                 .is_some_and(|letters| letters.ends_with(NAME_FLAG))
                 && !plain_name(pair[1])
         }),
-        builtin if TEST_BUILTINS.contains(&builtin) => operands.windows(2).any(|pair| {
-            pair[0].is_some_and(|operator| TEST_NAME_OPERATORS.contains(&operator))
-                && !plain_name(pair[1])
-        }),
+        builtin if TEST_BUILTINS.contains(&builtin) => {
+            operands.windows(2).any(|pair| match pair[0] {
+                Some(operator) => TEST_NAME_OPERATORS.contains(&operator) && !plain_name(pair[1]),
+                None => pair[1].is_none_or(|name| name.contains(SUBSCRIPT)),
+            })
+        }
         _ => false,
     }
 }
@@ -440,6 +446,8 @@ mod tests {
     #[test_case("printf ? x", true; "printf_with_an_undecodable_first_word")]
     #[test_case("test -v a[$(id)]", true; "test_of_a_subscript")]
     #[test_case("[ -R a[$(id)] ]", true; "bracket_test_of_a_subscript")]
+    #[test_case("[ ? a[$(id)] ]", true; "bracket_test_with_an_undecodable_operator")]
+    #[test_case("test ? a[$(id)]", true; "test_with_an_undecodable_operator")]
     #[test_case("wait -n -p a[$(id)]", true; "wait_into_a_subscript")]
     #[test_case("mapfile -C cb arr", true; "mapfile_callback")]
     #[test_case("readarray -tC cb arr", true; "readarray_clustered_callback")]
@@ -455,6 +463,10 @@ mod tests {
     #[test_case("printf %s ?", false; "printf_of_an_undecodable_argument")]
     #[test_case("test -v name", false; "test_of_a_name")]
     #[test_case("test -f a[0]", false; "test_of_a_file")]
+    #[test_case("[ ? = b ]", false; "bracket_test_of_an_undecodable_string")]
+    #[test_case("[ ? -eq 1 ]", false; "bracket_test_of_an_undecodable_number")]
+    #[test_case("[ -n ? ]", false; "bracket_test_of_an_undecodable_operand")]
+    #[test_case("[ ? ]", false; "bracket_test_of_an_undecodable_word")]
     #[test_case("wait -n -p pid", false; "wait_into_a_name")]
     #[test_case("wait 1", false; "wait_for_a_job")]
     #[test_case("mapfile -t arr", false; "mapfile_without_a_callback")]

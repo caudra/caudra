@@ -845,6 +845,7 @@ impl BashProgram {
                 kind if kind == "command" || BUILTIN_STATEMENTS.contains(&kind) => {
                     self.record_region_command(current, region)
                 }
+                TEST_COMMAND if bracket_test(current) => self.record_region_test(current, region),
                 "heredoc_redirect" if self.hides_commands(current) => {
                     self.regions.complete = false;
                 }
@@ -885,6 +886,46 @@ impl BashProgram {
             executable,
             words,
         });
+    }
+
+    /// A `[ … ]` inside a region, which Bash runs as a builtin, with each part of the expression
+    /// it reads as one word.
+    fn record_region_test(&mut self, node: Node<'_>, region: BashNodeId) {
+        if self.regions.commands.len() == MAX_BASH_REGION_COMMANDS {
+            self.regions.complete = false;
+            return;
+        }
+        let mut words = Vec::new();
+        let listed = self.test_word_nodes(node, &mut words);
+        let bounded = words.len() <= MAX_BASH_REGION_ARGV_WORDS
+            && words
+                .iter()
+                .map(|word| word.byte_range().len())
+                .sum::<usize>()
+                <= MAX_BASH_REGION_ARGV_BYTES;
+        self.regions.complete &= bounded;
+        let words =
+            (listed && bounded).then(|| words.iter().map(|word| self.word(*word)).collect());
+        self.regions.commands.push(BashRegionCommand {
+            region,
+            span: BashSpan::of(node),
+            executable: Some(BRACKET_TEST.to_owned()),
+            words,
+        });
+    }
+
+    /// The parts of a test expression Bash reads as one word each, as `test_words` lowers them,
+    /// or `false` when a part holds none.
+    fn test_word_nodes<'tree>(&self, node: Node<'tree>, words: &mut Vec<Node<'tree>>) -> bool {
+        if self.reading.is_word(node.start_byte(), node.end_byte()) {
+            words.push(node);
+            return true;
+        }
+        let parts = children(node);
+        !parts.is_empty()
+            && parts
+                .into_iter()
+                .all(|part| self.test_word_nodes(part, words))
     }
 
     /// A region command's words in source order, with those the grammar attaches to redirects
@@ -1427,6 +1468,7 @@ pub(crate) fn decode_static_word(word: &str) -> Option<String> {
     let mut quote = None;
     let mut has_word = false;
     let mut previous = None;
+    let last_close = word.rfind(']');
     while let Some(character) = characters.next() {
         let after = previous.replace(character);
         match (quote, character) {
@@ -1468,7 +1510,10 @@ pub(crate) fn decode_static_word(word: &str) -> Option<String> {
                 decoded.push_str(EMPTY_BRACES);
                 has_word = true;
             }
-            (None, '[') if !characters.as_str().contains(']') => {
+            (None, '[')
+                if last_close
+                    .is_none_or(|close| close < word.len() - characters.as_str().len()) =>
+            {
                 decoded.push(character);
                 has_word = true;
             }
