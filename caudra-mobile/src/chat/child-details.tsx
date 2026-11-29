@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react"
 import { Text, View } from "react-native"
 
-import { childFacts, childUsage, stepKeys } from "@/chat/children/facts"
+import { childFacts, childUsage } from "@/chat/children/facts"
+import { historyOf } from "@/chat/children/history"
 import type { Standing } from "@/chat/children/standing"
 import { formatElapsed } from "@/chat/clock"
 import { percentOf, rateLabel, type PrefillProgress } from "@/chat/prefill"
@@ -30,7 +31,7 @@ export function StandingPill({ standing, testID }: { standing: Standing; testID?
 }
 
 export function ChildFacts({ sessionId, subagent }: { sessionId: string; subagent: Subagent }) {
-  const steps = useApp(state => stepKeys(state.sessions[sessionId]?.childConversations[subagent.id]?.shown).length)
+  const steps = useApp(state => historyOf(state.sessions[sessionId]?.childConversations[subagent.id]?.shown).calls)
   const totals = useApp(state => state.sessions[sessionId]?.childConversations[subagent.id]?.live.totals)
   const working = subagent.state === "working"
   const facts = [...childFacts(subagent, steps), ...childUsage(subagent, totals)]

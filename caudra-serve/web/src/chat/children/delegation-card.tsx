@@ -1,4 +1,4 @@
-import { BotIcon, MessagesSquareIcon, SquareIcon, type LucideIcon } from "lucide-react"
+import { BotIcon, BrainIcon, MessagesSquareIcon, SquareIcon, type LucideIcon } from "lucide-react"
 import { memo, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
@@ -12,13 +12,16 @@ import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { Details } from "#web/chat/tools/bodies/kit"
 import { Qualifier, StateSlot } from "#web/chat/tools/header"
 import { useHeldHeight } from "#web/chat/tools/held-height"
-import { headerOf, toolDetails } from "@/chat/tools/model"
+import { EARLY_NOTE, headerOf, PROVENANCE_LABELS, STATE_LABELS, toolDetails, type HeaderParts } from "@/chat/tools/model"
+import { innerCalls, nestedHeader, parsedOutput, rowCalls, type NestedCall } from "@/chat/tools/nested"
+import { runsCalls } from "@/chat/child-calls"
 import { Nest, useNestingDepth } from "#web/chat/tools/nesting"
 import { toolIcons } from "#web/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
 import { headerDecisions } from "@/chat/decisions"
 import { DecisionChips } from "#web/chat/tools/decisions"
-import { childFacts, childUsage, stepKeys } from "@/chat/children/facts"
+import { childFacts, childUsage } from "@/chat/children/facts"
+import { currentStep, displacedHeader, historyOf, isDisplaced, phaseOf, samePhase, type Phase } from "@/chat/children/history"
 import type { Subagent, ToolCallState, ToolItem } from "@/chat/types"
 import { GUIDANCE_CAME_BACK } from "@/composer/task-lanes"
 import { RowMenu } from "#web/components/surfaces/list-card"
@@ -28,8 +31,8 @@ import { cn } from "#web/lib/utils"
 import { openChildOf, returnedOf, useApp } from "@/store"
 
 import { childSessionOf } from "@/chat/children/session"
-import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
-import { childEnding, type Standing } from "@/chat/children/standing"
+import { ParentContext, useDelegatedAt, useParent, useStanding, useSubagent } from "./source"
+import { childEnding, DELEGATING_TOOL, type Standing } from "@/chat/children/standing"
 import { BRIEF, CHILD_DETAILS, earlierSteps, ENDINGS, OPEN_CONVERSATION, SUBAGENT } from "@/chat/children/words"
 import "./children.css"
 
@@ -39,10 +42,7 @@ export const SHOWN_STEPS = 6
 export const NESTED_DEPTH = 2
 /** Names the button that opened a child's conversation, for focus to return to. */
 export const OPENS_CHILD = "data-opens-child"
-
-function sameKeys(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((key, index) => key === b[index])
-}
+const NO_CALLS: readonly NestedCall[] = []
 
 /** A line of facts about a child or a task, leaving out the ones it does not know. */
 export function Facts({ facts }: { facts: readonly (string | undefined)[] }) {
@@ -59,7 +59,7 @@ export function Facts({ facts }: { facts: readonly (string | undefined)[] }) {
 
 /** Who the child is: its model, its thinking where it thinks, and how many calls it made. */
 export function ChildFacts({ subagent }: { subagent: Subagent }) {
-  const steps = useParent((session) => stepKeys(session?.childConversations[subagent.id]?.shown).length)
+  const steps = useParent((session) => historyOf(session?.childConversations[subagent.id]?.shown).calls)
   return <Facts facts={childFacts(subagent, steps)} />
 }
 
@@ -87,18 +87,22 @@ export function StandingIcons({ standing }: { standing: Standing }) {
   )
 }
 
-/** One call of a child, as a line of its card, with what goes under it. */
-export function StepLine({ call, children }: { call: ToolCallState; children?: ReactNode }) {
-  const parts = useMemo(() => headerOf(call), [call])
-  const Icon = toolIcons[toolEntry(call.structured?.card?.family, call.toolName).icon]
+/** One step of a child as a line of its card, a call's header in `parts`,
+ * with what goes under it. A `stateless` step draws no state. */
+function StepRow({ parts, icon: Icon, stateless = false, children }: { parts: HeaderParts; icon: LucideIcon; stateless?: boolean; children?: ReactNode }) {
   return (
-    <li data-testid="delegation-step" data-status={call.execution}>
+    <li data-testid="delegation-step" data-status={parts.execution} data-displaced={stateless || undefined}>
       <div className="tool-header delegation-step" data-tone={parts.tone ?? undefined}>
-        <StateSlot execution={parts.execution} label={parts.state} problem={parts.problem !== null} abandoned={parts.abandoned} />
+        {stateless ? <span className="tool-state" aria-hidden /> : <StateSlot execution={parts.execution} label={parts.state} problem={parts.problem !== null} abandoned={parts.abandoned} />}
         <Icon className="tool-icon" aria-hidden />
         <span className="tool-verb">{parts.verb}</span>
         <span className={cn("tool-target", parts.literal && "font-mono")} title={parts.target}>{parts.target}</span>
         {parts.qualifier && <Qualifier text={parts.qualifier} hidden={parts.qualifier === parts.state} />}
+        {parts.chips.map((chip) => (
+          <span key={chip} className="tool-chip" data-chip={chip} title={EARLY_NOTE}>
+            {PROVENANCE_LABELS[chip]}
+          </span>
+        ))}
         <span className="tool-clock" aria-hidden />
       </div>
       {children}
@@ -106,7 +110,23 @@ export function StepLine({ call, children }: { call: ToolCallState; children?: R
   )
 }
 
-/** The latest of a child's calls `keys` names, each a line `step` draws, and how many came before them. */
+/** A phase of a child that is not a call, in the columns of its calls: the
+ * spinner only while the child is in it, and an icon only for a thought, as in the TUI. */
+function PhaseLine({ phase }: { phase: Phase }) {
+  return (
+    <li data-testid="delegation-step" data-phase={phase.kind} data-now={phase.now || undefined}>
+      <div className="tool-header delegation-step">
+        {phase.now ? <StateSlot execution="running" label={STATE_LABELS.running} /> : <span className="tool-state" aria-hidden />}
+        {phase.kind === "thought" ? <BrainIcon className="tool-icon" aria-hidden /> : <span className="tool-icon" aria-hidden />}
+        <span className="tool-verb">{phase.verb}</span>
+        <span className="tool-target" title={phase.target}>{phase.target}</span>
+        <span className="tool-clock" aria-hidden />
+      </div>
+    </li>
+  )
+}
+
+/** The latest of a child's steps `keys` names, each a line `step` draws, and how many came before them. */
 export function StepList({ keys, depth, step }: { keys: readonly string[]; depth: number; step: (key: string) => ReactNode }) {
   if (keys.length === 0) return null
   const earlier = Math.max(0, keys.length - SHOWN_STEPS)
@@ -118,22 +138,84 @@ export function StepList({ keys, depth, step }: { keys: readonly string[]; depth
   )
 }
 
-const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string; id: string; depth: number }) {
-  const item = useParent((session) => session?.childConversations[subagentId]?.shown.entities[id])
-  const nested = useDelegated(item, useParent((session) => (session === undefined ? undefined : childSessionOf(session, subagentId))))
-  if (item?.type !== "tool") return null
+/** Where a step of a child stands: the child, the session that shows its calls, and how deep its card nests it. */
+interface StepPlace {
+  subagentId: string
+  callSession: string | undefined
+  depth: number
+}
+
+/** The steps of the child the delegating call `callId` of `place` started, as deep as the card goes. */
+function DelegatedSteps({ place, callId }: { place: StepPlace; callId: string }) {
+  const nested = useDelegatedAt(callId, place.callSession)
+  return nested !== undefined && nested !== place.subagentId && place.depth < NESTED_DEPTH ? <Steps subagentId={nested} depth={place.depth + 1} /> : null
+}
+
+/** The calls a batch or snippet ran, each with its own state, under the step that ran them. */
+function NestedSteps({ calls, place }: { calls: readonly NestedCall[]; place: StepPlace }) {
+  if (calls.length === 0) return null
   return (
-    <StepLine call={item.call}>
-      {nested !== undefined && nested !== subagentId && depth < NESTED_DEPTH && <Steps subagentId={nested} depth={depth + 1} />}
-    </StepLine>
+    <ol className="delegation-steps" data-calls>
+      {calls.map((call, index) => <NestedStep key={index} call={call} place={place} />)}
+    </ol>
+  )
+}
+
+/** A call a batch or snippet made, with the calls it ran in turn and the steps of a child it started. */
+const NestedStep = memo(function NestedStep({ call, place }: { call: NestedCall; place: StepPlace }) {
+  const parts = useMemo(() => nestedHeader(call, parsedOutput(call.output)), [call])
+  const calls = useMemo(() => innerCalls(call), [call])
+  return (
+    <StepRow parts={parts} icon={toolIcons[toolEntry(null, call.tool).icon]}>
+      <NestedSteps calls={calls} place={place} />
+      {call.tool === DELEGATING_TOOL && call.ranBy && <DelegatedSteps place={place} callId={call.ranBy.id} />}
+    </StepRow>
   )
 })
 
-/** The latest calls of the child `subagentId`, each a row, with the calls of
- * any child it started under the call that started it. */
+/** A call of a child, in the past where a later step took its place, with
+ * the calls it ran where it runs calls, and the steps of a child it started. */
+function CallStep({ item, current, place }: { item: ToolItem; current: boolean; place: StepPlace }) {
+  const { call } = item
+  const parts = useMemo(() => headerOf(call), [call])
+  const displaced = isDisplaced(call, parts, current)
+  const shown = useMemo(() => (displaced ? displacedHeader(call, parts) : parts), [displaced, call, parts])
+  const runs = runsCalls(call)
+  const calls = useMemo(() => (runs ? rowCalls(item) : NO_CALLS), [runs, item])
+  return (
+    <StepRow parts={shown} icon={toolIcons[toolEntry(call.structured?.card?.family, call.toolName).icon]} stateless={displaced}>
+      <NestedSteps calls={calls} place={place} />
+      {call.toolName === DELEGATING_TOOL && <DelegatedSteps place={place} callId={item.id} />}
+    </StepRow>
+  )
+}
+
+/** A thought, reply or compaction of the child `subagentId`, in the present only where it is the step the child is in. */
+function PhaseStep({ subagentId, id, current }: { subagentId: string; id: string; current: boolean }) {
+  const phase = useParent((session) => {
+    const shown = session?.childConversations[subagentId]?.shown
+    return shown === undefined ? null : phaseOf(shown, id, current)
+  }, samePhase)
+  return phase && <PhaseLine phase={phase} />
+}
+
+const Step = memo(function Step({ id, current, place }: { id: string; current: boolean; place: StepPlace }) {
+  const call = useParent((session) => {
+    const item = session?.childConversations[place.subagentId]?.shown.entities[id]
+    return item?.type === "tool" ? item : undefined
+  })
+  return call ? <CallStep item={call} current={current} place={place} /> : <PhaseStep subagentId={place.subagentId} id={id} current={current} />
+})
+
+/** The latest steps of the child `subagentId` as the TUI's history draws
+ * them: each call with the calls it ran and the steps of any child it
+ * started, each thought, reply and compaction, and the one it is in now last. */
 function Steps({ subagentId, depth }: { subagentId: string; depth: number }) {
-  const keys = useParent((session) => stepKeys(session?.childConversations[subagentId]?.shown), sameKeys)
-  return <StepList keys={keys} depth={depth} step={(key) => <Step key={key} subagentId={subagentId} id={key} depth={depth} />} />
+  const keys = useParent((session) => historyOf(session?.childConversations[subagentId]?.shown).keys)
+  const current = useParent((session) => currentStep(session?.childConversations[subagentId]?.shown, (session?.subagents.find((row) => row.id === subagentId)?.state ?? "working") === "working"))
+  const callSession = useParent((session) => (session === undefined ? undefined : childSessionOf(session, subagentId)))
+  const place = useMemo(() => ({ subagentId, callSession, depth }), [subagentId, callSession, depth])
+  return <StepList keys={keys} depth={depth} step={(key) => <Step key={key} id={key} current={key === current} place={place} />} />
 }
 
 /** The frame every card of work done apart shares, a delegation's and a
@@ -170,7 +252,7 @@ export function Ending({ subagent }: { subagent: Subagent }) {
 
 /** What the child runs on and what it used, as one line. */
 export function ChildMeta({ subagent }: { subagent: Subagent }) {
-  const steps = useParent((session) => stepKeys(session?.childConversations[subagent.id]?.shown).length)
+  const steps = useParent((session) => historyOf(session?.childConversations[subagent.id]?.shown).calls)
   const totals = useParent((session) => session?.childConversations[subagent.id]?.live.totals)
   return <Facts facts={[...childFacts(subagent, steps), ...childUsage(subagent, totals)]} />
 }
@@ -259,7 +341,7 @@ export function ChildDetails({ subagent, steps, meta, children }: { subagent: Su
 function useActivity(subagentId: string, subagent: Subagent | undefined): string | null {
   const call = useParent((session) => {
     const shown = session?.childConversations[subagentId]?.shown
-    const item = shown?.entities[stepKeys(shown).at(-1) ?? ""]
+    const item = shown?.entities[historyOf(shown).lastCall ?? ""]
     return item?.type === "tool" ? item.call : undefined
   })
   const working = subagent === undefined || subagent.state === "working"
