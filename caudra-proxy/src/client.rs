@@ -14,8 +14,10 @@ use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
 use futures_lite::Stream;
+use futures_lite::io::AsyncRead;
+use futures_util::{StreamExt, TryStreamExt};
 use reqwest::redirect::Policy;
-use reqwest::{Client, ClientBuilder, NoProxy, Proxy};
+use reqwest::{Client, ClientBuilder, NoProxy, Proxy, Response};
 use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
 use url::{Host, Url};
@@ -87,6 +89,16 @@ pub fn on_runtime<T>(inner: T) -> OnRuntime<T> {
     OnRuntime {
         inner: Some(Box::pin(inner)),
     }
+}
+
+/// A streaming response reader usable on smol or through `futures_lite::io::BlockOn`.
+pub fn response_reader(response: Response) -> impl AsyncRead + Unpin + Send {
+    on_runtime(response.bytes_stream())
+        .map(|item| {
+            item.map_err(io::Error::other)?
+                .map_err(|error| io::Error::other(describe(error)))
+        })
+        .into_async_read()
 }
 
 /// Runs `future` to completion on the calling thread, for callers outside any async runtime.
