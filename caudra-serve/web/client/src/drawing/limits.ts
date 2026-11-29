@@ -57,6 +57,8 @@ export const DRAWING_LIMITS = {
   pictureSide: 16_384,
   /** The most a picture enlarges a drawing. */
   pictureScale: 2,
+  /** How far the scale the export asks for may pass the one the estimate priced, for rounding. */
+  scaleSlack: 1.01,
 } as const
 
 /** What drawing costs the pinned Excalidraw in microseconds, measured in headless Chromium and
@@ -84,8 +86,8 @@ export const DRAWING_COSTS = {
   } as Readonly<Record<string, number>>,
   /** One point of a line or arrow, drawn as two rough curves. */
   linearPoint: 25,
-  /** One point rough.js samples on an ellipse's outline whose stroke is a pixel wide or more at the
-   * picture's scale, which the stroker widens. */
+  /** One point rough.js samples on an ellipse's outline whose stroke, as wide as the pin draws it,
+   * may be a pixel wide or more at the picture's scale, which the stroker widens. */
   ellipsePoint: 2,
   /** One point of a freehand stroke, which restore copies and perfect-freehand moves. */
   freedrawPoint: 0.6,

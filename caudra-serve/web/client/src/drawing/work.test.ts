@@ -392,6 +392,8 @@ const scaleOf = (elements: Record<string, unknown>[]) => {
   const { area } = pathWork(elements)
   return pictureScale(area.width, area.height, DRAWING_LIMITS.pixels)
 }
+/** How far either side of a cutoff a test's stroke widths sit, as a share of it. */
+const EDGE_STEP = 1e-9
 
 test.each([
   ["a sharp line", {}],
@@ -449,6 +451,20 @@ test.each([
 ])("1,206 ellipses 99,000 wide stacked in one place are priced for the points rough.js samples on each when the stroke is a pixel wide or more: %s", (_, strokeWidth, refused) => {
   const ellipses = Array.from({ length: 1_206 }, (_, index) => shape("ellipse", { id: `${index}`, width: 99_000, height: 99_000, strokeWidth, roughness: 10 }))
   expect(refusal(ellipses)).toBe(refused)
+})
+
+test.each([
+  ["solid", 0],
+  ["dashed", 0.5],
+  ["dotted", 0.5],
+])("an ellipse is priced for its sampled points once its %s stroke, as wide as the pin draws it, may be a pixel wide at the scale the export may draw at", (strokeStyle, widening) => {
+  const ellipse = (strokeWidth: number) => [shape("ellipse", { width: 99_000, height: 99_000, strokeStyle, strokeWidth })]
+  const edge = 1 / (scaleOf(ellipse(1)) * DRAWING_LIMITS.scaleSlack) - widening
+  const work = (strokeWidth: number) => sceneWork(ellipse(strokeWidth))
+  const sampled = 4 * (10 + 0.95 * Math.sqrt(Math.sqrt(2 * 99_000 * 99_000))) * DRAWING_COSTS.ellipsePoint
+  expect(work(edge * (1 + EDGE_STEP)) - work(edge * (1 - EDGE_STEP))).toBeCloseTo(sampled, 3)
+  expect(work(edge * (1 - EDGE_STEP)) - work(edge * (1 - 2 * EDGE_STEP))).toBeCloseTo(0, 3)
+  expect(work(edge * (1 + 2 * EDGE_STEP)) - work(edge * (1 + EDGE_STEP))).toBeCloseTo(0, 3)
 })
 
 test.each([

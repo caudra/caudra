@@ -43,8 +43,6 @@ const MIN_ATTACHED_SIDE = 256
 const MAX_WAITING = 8
 /** The elements a reason names before it counts the rest. */
 const MAX_NAMED_ELEMENTS = 5
-/** How far the scale the export asks for may pass the one the estimate priced, for rounding. */
-const PRICED_SCALE_SLACK = 1.01
 const KEY_PREFIX = "drawing:"
 const TEXT = "text"
 const NO_UNSUBSCRIBE = () => {}
@@ -140,7 +138,7 @@ async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge,
   const priced = camera ? pictureScale(camera.width, camera.height, pixels) : pictureScale(area.width, area.height, DRAWING_LIMITS.pixels)
   const scale = (width: number, height: number) => {
     const drawn = pictureScale(width, height, pixels, side, enlarge)
-    if (!(drawn <= priced * PRICED_SCALE_SLACK)) throw new NotDrawn(UNPRICED_SCALE)
+    if (!(drawn <= priced * DRAWING_LIMITS.scaleSlack)) throw new NotDrawn(UNPRICED_SCALE)
     return drawn
   }
   const unloaded = new Set<string>()

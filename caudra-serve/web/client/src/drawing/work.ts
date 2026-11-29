@@ -50,6 +50,8 @@ const ELEMENT_COSTS: ReadonlyMap<string, number> = new Map(Object.entries(DRAWIN
 /** The fill patterns rough.js draws line by line, with the passes each takes. */
 const PATTERN_PASSES: ReadonlyMap<string, number> = new Map([["hachure", 1], ["cross-hatch", 2], ["zigzag", 2]])
 const DASH_PERIODS: ReadonlyMap<string, number> = new Map([["dashed", 16], ["dotted", 7.5]])
+/** How much wider than its `strokeWidth` the pin strokes a dashed or dotted outline, in scene units. */
+const DASHED_WIDENING = 0.5
 const TRANSPARENT = "transparent"
 /** rough.js spaces fill lines four stroke widths apart, and never closer than this. */
 const GAP_PER_STROKE_WIDTH = 4
@@ -203,7 +205,8 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     add("outlines", drawn * DRAWING_COSTS.strokePixel + drawn * Math.max(1, strokeWidth * scale) * DRAWING_COSTS.coverPixel + vertices * vertex)
     const period = typeof element.strokeStyle === "string" ? DASH_PERIODS.get(element.strokeStyle) : undefined
     if (period !== undefined) add("dashed outlines", (length / (period + strokeWidth)) * DRAWING_COSTS.dash)
-    if (type === ELLIPSE && strokeWidth * scale >= 1) add("outlines", ellipsePoints(width, height) * DRAWING_COSTS.ellipsePoint)
+    const stroked = period === undefined ? strokeWidth : strokeWidth + DASHED_WIDENING
+    if (type === ELLIPSE && stroked * scale * DRAWING_LIMITS.scaleSlack >= 1) add("outlines", ellipsePoints(width, height) * DRAWING_COSTS.ellipsePoint)
   }
   const tests = pathTests(type, element, width, height, points.length)
   if (tests > 0) add("outlines", tests * DRAWING_COSTS.simplifyTest)
