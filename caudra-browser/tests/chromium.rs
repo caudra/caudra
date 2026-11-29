@@ -26,7 +26,7 @@ use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
 use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::filters::{FilterEngine, FilterLists};
-use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, NOT_WAITER};
+use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held, NOT_WAITER};
 use caudra_browser::marks::PNG;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
@@ -126,6 +126,7 @@ const HAND_BACK_NOTE: &str = "signed in";
 const SECOND_TITLE: &str = "Second";
 const HANDOFF_REASON: &str = "solve the captcha";
 const SHORT_SLICE: Duration = Duration::from_millis(50);
+const UNKNOWN_TAB: &str = "unknown";
 const OTHER_PROJECT: &str = "p2";
 const DOWNLOAD: &str = "/download";
 const DOWNLOAD_BODY: &str = "downloaded";
@@ -1129,24 +1130,30 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     .await;
 }
 
-/// A tab the agent of [`SESSION`] opened, which the user then took over.
-async fn taken_over(lab: &Lab) -> (Arc<Browser>, String) {
-    let tab = open(lab, LAB).await;
-    let browser = lab.supervisor.current().unwrap();
-    browser.claim_for_user(&tab).await.unwrap();
-    (browser, tab)
+/// The hold [`SESSION`] waits for once the user takes over `tab`, which its agent drove.
+async fn take_over(browser: &Browser, tab: &str) -> Held {
+    browser.claim_for_user(tab).await.unwrap();
+    browser.awaited_by(PROJECT, Some(SESSION)).unwrap()
 }
 
-/// Awaits [`SESSION`]'s hand-back of `tab` on a task of its own.
-fn awaiting(lab: &Lab, tab: &str) -> tokio::task::JoinHandle<HandBack> {
+/// A tab the agent of [`SESSION`] opened, which the user then took over, and the hold of it.
+async fn taken_over(lab: &Lab) -> (Arc<Browser>, String, Held) {
+    let tab = open(lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let held = take_over(&browser, &tab).await;
+    (browser, tab, held)
+}
+
+/// Awaits the end of [`SESSION`]'s hold `held` on a task of its own.
+fn awaiting(lab: &Lab, held: &Held) -> tokio::task::JoinHandle<HandBack> {
     let supervisor = Arc::clone(&lab.supervisor);
-    let tab = tab.to_owned();
+    let Held { tab, hold } = held.clone();
     tokio::spawn(async move {
         let answer = agent::run(
             &supervisor,
             PROJECT,
             Some(SESSION),
-            AgentRequest::AwaitHandBack { tab },
+            AgentRequest::AwaitHandBack { tab, hold },
         )
         .await
         .unwrap();
@@ -1172,8 +1179,8 @@ fn opening(lab: &Lab) -> AgentRequest {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hand_back_wakes_the_waiting_session_with_the_note_and_whether_the_page_changed() {
     let Some(lab) = lab() else { return };
-    let (browser, tab) = taken_over(&lab).await;
-    let waiting = awaiting(&lab, &tab);
+    let (browser, tab, held) = taken_over(&lab).await;
+    let waiting = awaiting(&lab, &held);
 
     browser
         .navigate(&tab, &format!("{}{SECOND}", lab.site))
@@ -1206,14 +1213,69 @@ async fn a_hand_back_wakes_the_waiting_session_with_the_note_and_whether_the_pag
             Some(SECOND_TITLE)
         )
     );
-    assert_eq!(browser.owner(&tab), Some(Owner::Unclaimed));
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
     assert_eq!(evaluate(&lab, &tab, "1").await, json!(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_takeover_keeps_the_first_hand_back_for_its_waiter() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, first) = taken_over(&lab).await;
+    browser
+        .hand_back(&tab, Some(HAND_BACK_NOTE.to_owned()))
+        .unwrap();
+
+    let second = take_over(&browser, &tab).await;
+    let ended = time::timeout(DEADLINE, awaiting(&lab, &first))
+        .await
+        .unwrap()
+        .unwrap();
+    let again = awaiting(&lab, &first).await.unwrap();
+    let pending = browser
+        .await_hand_back(&tab, &second.hold, Some(SESSION), SHORT_SLICE)
+        .await
+        .unwrap();
+
+    assert_ne!(first.hold, second.hold);
+    assert_eq!(
+        (ended.state, ended.note.as_deref()),
+        (HandBackState::HandedBack, Some(HAND_BACK_NOTE))
+    );
+    assert_eq!(again, HandBack::closed(&tab));
+    assert_eq!(pending, HandBack::waiting(&tab));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_after_a_hand_back_answers_it_and_leaves_the_tab_to_the_agent() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, held) = taken_over(&lab).await;
+    browser.hand_back(&tab, None).unwrap();
+
+    let answer: HandBack = serde_json::from_value(
+        run(
+            &lab,
+            AgentRequest::Handoff {
+                tab: Some(tab.clone()),
+                reason: HANDOFF_REASON.to_owned(),
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(answer.state, HandBackState::HandedBack);
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+    assert_eq!(
+        awaiting(&lab, &held).await.unwrap().state,
+        HandBackState::HandedBack
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_tab_keeps_its_page_from_the_agent_and_its_waiter_from_opening_tabs() {
     let Some(lab) = lab() else { return };
-    let (_browser, tab) = taken_over(&lab).await;
+    let (_browser, tab, held) = taken_over(&lab).await;
 
     let status = run(&lab, AgentRequest::Status).await.unwrap();
     let listed = status["tabs"]
@@ -1227,7 +1289,7 @@ async fn a_held_tab_keeps_its_page_from_the_agent_and_its_waiter_from_opening_ta
     assert!(listed.get("url").is_none() && listed.get("title").is_none());
     assert_eq!(
         run(&lab, evaluating(&tab)).await,
-        Err(BrowserError::UserHolds(tab.clone()))
+        Err(BrowserError::UserHolds(held.clone()))
     );
     assert_eq!(
         run_as(&lab, Some(OTHER_SESSION), evaluating(&tab)).await,
@@ -1235,7 +1297,7 @@ async fn a_held_tab_keeps_its_page_from_the_agent_and_its_waiter_from_opening_ta
     );
     assert_eq!(
         run(&lab, opening(&lab)).await,
-        Err(BrowserError::UserHolds(tab.clone()))
+        Err(BrowserError::UserHolds(held))
     );
     assert!(
         run_as(&lab, Some(OTHER_SESSION), opening(&lab))
@@ -1247,10 +1309,10 @@ async fn a_held_tab_keeps_its_page_from_the_agent_and_its_waiter_from_opening_ta
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_the_wait_keeps_the_tab_the_users_and_frees_the_session() {
     let Some(lab) = lab() else { return };
-    let (browser, tab) = taken_over(&lab).await;
+    let (browser, tab, held) = taken_over(&lab).await;
 
     browser.stop_waiting(&tab).unwrap();
-    let answer = awaiting(&lab, &tab).await.unwrap();
+    let answer = awaiting(&lab, &held).await.unwrap();
 
     assert_eq!(answer.state, HandBackState::Stopped);
     assert_eq!(browser.owner(&tab), Some(Owner::User));
@@ -1264,24 +1326,28 @@ async fn stopping_the_wait_keeps_the_tab_the_users_and_frees_the_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_tab_that_goes_answers_closed() {
     let Some(lab) = lab() else { return };
-    let (browser, tab) = taken_over(&lab).await;
-    let waiting = awaiting(&lab, &tab);
+    let (browser, tab, held) = taken_over(&lab).await;
+    let waiting = awaiting(&lab, &held);
+    let unknown = Held {
+        tab: UNKNOWN_TAB.to_owned(),
+        hold: held.hold.clone(),
+    };
 
     browser.close_tab(&tab).await.unwrap();
 
     let answer = time::timeout(DEADLINE, waiting).await.unwrap().unwrap();
     assert_eq!(answer, HandBack::closed(&tab));
     assert_eq!(
-        awaiting(&lab, "unknown").await.unwrap(),
-        HandBack::closed("unknown")
+        awaiting(&lab, &unknown).await.unwrap(),
+        HandBack::closed(UNKNOWN_TAB)
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_browser_that_stops_ends_the_wait_as_closed() {
     let Some(lab) = lab() else { return };
-    let (_browser, tab) = taken_over(&lab).await;
-    let waiting = awaiting(&lab, &tab);
+    let (_browser, tab, held) = taken_over(&lab).await;
+    let waiting = awaiting(&lab, &held);
 
     lab.supervisor.stop().await;
 
@@ -1292,14 +1358,14 @@ async fn a_browser_that_stops_ends_the_wait_as_closed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_await_answers_waiting_after_its_slice_and_only_to_the_waiter() {
     let Some(lab) = lab() else { return };
-    let (browser, tab) = taken_over(&lab).await;
+    let (browser, tab, held) = taken_over(&lab).await;
 
     let answer = browser
-        .await_hand_back(&tab, Some(SESSION), SHORT_SLICE)
+        .await_hand_back(&tab, &held.hold, Some(SESSION), SHORT_SLICE)
         .await
         .unwrap();
     let other = browser
-        .await_hand_back(&tab, Some(OTHER_SESSION), SHORT_SLICE)
+        .await_hand_back(&tab, &held.hold, Some(OTHER_SESSION), SHORT_SLICE)
         .await;
 
     assert_eq!(answer, HandBack::waiting(&tab));
@@ -1328,7 +1394,15 @@ async fn the_agent_hands_a_tab_over_for_a_reason_the_alert_carries() {
     );
     let answer: HandBack = serde_json::from_value(handoff(Some(SESSION)).await.unwrap()).unwrap();
 
-    assert_eq!(answer, HandBack::waiting(&tab));
+    assert_eq!(
+        (answer.state, answer.hold),
+        (
+            HandBackState::Waiting,
+            browser
+                .awaited_by(PROJECT, Some(SESSION))
+                .map(|held| held.hold)
+        )
+    );
     assert_eq!(browser.owner(&tab), Some(Owner::User));
     let alerts = browser.waiting();
     assert!(

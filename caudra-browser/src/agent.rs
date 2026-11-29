@@ -13,7 +13,7 @@ use tokio::time;
 use url::Url;
 
 use crate::codrive::{CoDrive, RunEvent};
-use crate::hold::{AWAIT_SLICE, HandBack};
+use crate::hold::{AWAIT_SLICE, HandBack, Held};
 use crate::observe::{self, Op};
 use crate::perform::{self, Action};
 use crate::prerender::{self, NetworkRules};
@@ -186,16 +186,18 @@ pub enum AgentRequest {
         timeout_ms: u64,
     },
     /// Hands the tab to the user for `reason`, such as a login or a human check, and the calling
-    /// session waits for it from then on. Answers with [`HandBack`]'s shape, `waiting`.
+    /// session waits for it from then on. Answers with [`HandBack`]'s shape: `waiting` with the
+    /// hold to await, or how the user ended the hold the session has not heard of yet.
     Handoff {
         #[serde(default)]
         tab: Option<String>,
         reason: String,
     },
-    /// Waits up to [`AWAIT_SLICE`] for the user to hand back the tab the calling session waits
-    /// for, answered with [`HandBack`]'s shape: `waiting` when they have not yet.
+    /// Waits up to [`AWAIT_SLICE`] for the user to end hold `hold` of `tab`, which the calling
+    /// session waits for, answered with [`HandBack`]'s shape: `waiting` when they have not yet.
     AwaitHandBack {
         tab: String,
+        hold: String,
     },
 }
 
@@ -210,12 +212,6 @@ pub struct AgentCall {
     #[serde(default)]
     pub session: Option<String>,
     pub request: AgentRequest,
-}
-
-/// The tab the user took from the calling session, which waits for them to hand it back.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Held {
-    pub tab: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -238,7 +234,7 @@ pub enum AgentError {
 impl fmt::Display for AgentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Held(held) => BrowserError::UserHolds(held.tab.clone()).fmt(formatter),
+            Self::Held(held) => BrowserError::UserHolds(held.clone()).fmt(formatter),
             Self::Refused(message) => formatter.write_str(message),
         }
     }
@@ -247,7 +243,7 @@ impl fmt::Display for AgentError {
 impl From<BrowserError> for AgentError {
     fn from(error: BrowserError) -> Self {
         match error {
-            BrowserError::UserHolds(tab) => Self::Held(Held { tab }),
+            BrowserError::UserHolds(held) => Self::Held(held),
             error => Self::Refused(error.to_string()),
         }
     }
@@ -337,7 +333,7 @@ impl AgentRequest {
             | Self::WaitFor { tab, .. }
             | Self::Dialog { tab, .. }
             | Self::Handoff { tab, .. } => tab.as_deref(),
-            Self::AwaitHandBack { tab } => Some(tab),
+            Self::AwaitHandBack { tab, .. } => Some(tab),
             Self::Status
             | Self::Open { .. }
             | Self::Render { .. }
@@ -357,7 +353,7 @@ pub async fn run(
 ) -> Result<Value, BrowserError> {
     match &request {
         AgentRequest::Status => return Ok(status(supervisor, project)),
-        AgentRequest::AwaitHandBack { tab }
+        AgentRequest::AwaitHandBack { tab, .. }
             if !supervisor
                 .current()
                 .is_some_and(|browser| browser.belongs(tab, project)) =>
@@ -374,8 +370,10 @@ pub async fn run(
     }
     match request {
         AgentRequest::Status => Ok(status(supervisor, project)),
-        AgentRequest::AwaitHandBack { tab } => Ok(json!(
-            browser.await_hand_back(&tab, session, AWAIT_SLICE).await?
+        AgentRequest::AwaitHandBack { tab, hold } => Ok(json!(
+            browser
+                .await_hand_back(&tab, &hold, session, AWAIT_SLICE)
+                .await?
         )),
         AgentRequest::Open { url, incognito, .. } => {
             let tab = browser
@@ -437,17 +435,13 @@ pub async fn run(
             Ok(json!(outcome))
         }
         AgentRequest::Drive { tab, event } => {
-            let tab = match event {
-                RunEvent::Start { .. } => agents(&browser, project, session, tab.as_deref())?,
-                _ => browser.resolve(project, tab.as_deref())?,
-            };
-            browser.on_run(&tab, event)?;
+            let tab = browser.resolve(project, tab.as_deref())?;
+            browser.on_run(&tab, session, event)?;
             Ok(json!({ "tab": tab }))
         }
         AgentRequest::Handoff { tab, reason } => {
             let tab = browser.resolve(project, tab.as_deref())?;
-            browser.handoff(&tab, session, &reason)?;
-            Ok(json!(HandBack::waiting(&tab)))
+            Ok(json!(browser.handoff(&tab, session, &reason)?))
         }
         AgentRequest::Evaluate { tab, expression } => {
             let tab = agents(&browser, project, session, tab.as_deref())?;

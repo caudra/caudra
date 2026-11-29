@@ -15,10 +15,10 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
-    AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentReply, AgentRequest, DownloadedFile, Held,
+    AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentReply, AgentRequest, DownloadedFile,
     MAX_HTML_BYTES, PageHtml,
 };
-use caudra_browser::hold::{HandBack, HandBackState};
+use caudra_browser::hold::{HandBack, HandBackState, Held};
 use caudra_browser::marks::JPEG;
 use caudra_browser::prerender::NetworkRules;
 use caudra_config::Feature;
@@ -53,6 +53,7 @@ const PATH_FIELD: &str = "path";
 const PNG_FIELD: &str = "png";
 const BYTES_FIELD: &str = "bytes";
 const TAB_FIELD: &str = "tab";
+const HOLD_FIELD: &str = "hold";
 const SCREENSHOT_ACTION: &str = "screenshot";
 const PATH_REQUIRED: &str = "screenshot needs `path`, where to save the PNG";
 const PATH_ONLY_FOR_SCREENSHOT: &str = "`path` is for screenshot only";
@@ -487,20 +488,32 @@ fn agent_call(ctx: &ToolContext, request: AgentRequest) -> AgentCall {
     }
 }
 
-/// Hands a tab to the user, and the session waits for them to hand it back.
+/// Hands a tab to the user, and the session waits for them to hand it back. A hold the user
+/// ended already answers how, with no wait.
 async fn handoff(ctx: &ToolContext, request: AgentRequest) -> Result<Value, AgentError> {
     let mut answer = ask(ctx, request).await?;
-    let tab = answer[TAB_FIELD].as_str().ok_or(NO_WAIT)?.to_owned();
-    let card = wait(ctx, tab, None).await?;
+    let back: HandBack = serde_json::from_value(answer.clone())
+        .map_err(|error| format!("{UNREADABLE_HAND_BACK}: {error}"))?;
+    if back.state != HandBackState::Waiting {
+        return Ok(answer);
+    }
+    let held = Held {
+        tab: back.tab,
+        hold: back.hold.ok_or(NO_WAIT)?,
+    };
+    let card = wait(ctx, held, None).await?;
     answer[TASK_FIELD] = json!(card.task_id);
     Ok(answer)
 }
 
 /// What a run that stopped for the user answers once the session waits for them.
 async fn run_waits(ctx: &ToolContext, result: Value) -> Result<Value, String> {
-    let tab = result[TAB_FIELD].as_str().ok_or(NO_WAIT)?.to_owned();
+    let held = Held {
+        tab: result[TAB_FIELD].as_str().ok_or(NO_WAIT)?.to_owned(),
+        hold: result[HOLD_FIELD].as_str().ok_or(NO_WAIT)?.to_owned(),
+    };
     let run = result[RUN_FIELD].as_str().map(str::to_owned);
-    let card = wait(ctx, tab, run).await?;
+    let card = wait(ctx, held, run).await?;
     Ok(json!({
         STATUS_FIELD: WAITING_STATUS,
         RUN_FIELD: result[RUN_FIELD],
@@ -510,19 +523,19 @@ async fn run_waits(ctx: &ToolContext, result: Value) -> Result<Value, String> {
     }))
 }
 
-/// The refusal of a call on tab `held`, which the user took over, once the session waits for it.
+/// The refusal of a call on a tab the user took over, once the session waits for hold `held`.
 async fn waits_on(ctx: &ToolContext, held: Held) -> String {
     let refusal = AgentError::Held(held.clone()).to_string();
-    match wait(ctx, held.tab, None).await {
+    match wait(ctx, held, None).await {
         Ok(_) => refusal,
         Err(error) => format!("{refusal}\n{error}"),
     }
 }
 
-/// Starts the session's wait for the user to hand `tab` back, which wakes the main agent with
+/// Starts the session's wait for the user to end hold `held`, which wakes the main agent with
 /// what they did. A subagent's wait wakes the main agent too, since the subagent may be gone by
 /// then.
-async fn wait(ctx: &ToolContext, tab: String, run: Option<String>) -> Result<TaskCard, String> {
+async fn wait(ctx: &ToolContext, held: Held, run: Option<String>) -> Result<TaskCard, String> {
     let scope = ctx
         .background
         .as_ref()
@@ -530,17 +543,24 @@ async fn wait(ctx: &ToolContext, tab: String, run: Option<String>) -> Result<Tas
         .ok_or(NO_WAIT)?;
     let call_id = ctx.tool_use_id.clone().ok_or(NO_WAIT)?;
     let reach = reach().ok_or(UNAVAILABLE)?;
-    let call = agent_call(ctx, AgentRequest::AwaitHandBack { tab: tab.clone() });
     let metadata = BrowserWaitMetadata {
         root_call_id: ctx
             .root_tool_use_id
             .clone()
             .unwrap_or_else(|| call_id.clone()),
         call_id: call_id.clone(),
-        label: format!("tab {tab}"),
-        tab,
+        label: format!("tab {}", held.tab),
+        tab: held.tab.clone(),
+        hold: held.hold.clone(),
         run: run.clone(),
     };
+    let call = agent_call(
+        ctx,
+        AgentRequest::AwaitHandBack {
+            tab: held.tab,
+            hold: held.hold,
+        },
+    );
     let card = scope
         .admit_browser_wait(
             metadata,
@@ -1010,6 +1030,7 @@ mod tests {
     const SHOT_FILE: &str = "shots/page.png";
     const PNG: &[u8] = b"\x89PNG fixture";
     const TAB: &str = "8A1F";
+    const HOLD: &str = "hld_1";
     const CALLED_AS: &str = "browser.screenshot";
     const URL: &str = "https://example.com/";
     const PROFILE: &str = "work";
@@ -1071,10 +1092,23 @@ mod tests {
         }
     }
 
-    fn held() -> AgentReply {
-        AgentReply::Held(Held {
+    fn held_tab() -> Held {
+        Held {
             tab: TAB.to_owned(),
-        })
+            hold: HOLD.to_owned(),
+        }
+    }
+
+    fn held() -> AgentReply {
+        AgentReply::Held(held_tab())
+    }
+
+    /// What a handoff answers once the user holds the tab.
+    fn handed_over() -> HandBack {
+        HandBack {
+            hold: Some(HOLD.to_owned()),
+            ..HandBack::waiting(TAB)
+        }
     }
 
     fn hand_back(state: HandBackState) -> HandBack {
@@ -1089,7 +1123,7 @@ mod tests {
         smol::block_on(async {
             let session = Session::new().await;
             let thrown =
-                BrowserError::Page(BrowserError::UserHolds(TAB.to_owned()).to_string()).to_string();
+                BrowserError::Page(BrowserError::UserHolds(held_tab()).to_string()).to_string();
             let (_fake, _turn) = installed(None, AgentReply::Error(thrown.clone()));
 
             let result = BrowserTool
@@ -1126,7 +1160,7 @@ mod tests {
                 assert!(result.is_error);
                 assert_eq!(
                     result.output.unwrap_err(),
-                    BrowserError::UserHolds(TAB.to_owned()).to_string()
+                    BrowserError::UserHolds(held_tab()).to_string()
                 );
             }
             assert_eq!(session.waits().len(), 1, "{ONE_WAIT}");
@@ -1134,7 +1168,8 @@ mod tests {
             assert_eq!(
                 awaited.request,
                 AgentRequest::AwaitHandBack {
-                    tab: TAB.to_owned()
+                    tab: TAB.to_owned(),
+                    hold: HOLD.to_owned()
                 }
             );
             assert_eq!(awaited.session, Some(session.id.to_string()));
@@ -1146,10 +1181,7 @@ mod tests {
     fn a_handoff_answers_with_the_wait_for_the_user() {
         smol::block_on(async {
             let session = Session::new().await;
-            let (fake, _turn) = installed(
-                None,
-                AgentReply::Ok(serde_json::to_value(HandBack::waiting(TAB)).unwrap()),
-            );
+            let (fake, _turn) = installed(None, AgentReply::Ok(json!(handed_over())));
             let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
             let mut ctx = session.ctx(CALL);
             ctx.hosted = Some(hosted.clone());
@@ -1217,6 +1249,7 @@ mod tests {
             session: None,
             request: AgentRequest::AwaitHandBack {
                 tab: TAB.to_owned(),
+                hold: HOLD.to_owned(),
             },
         }
     }

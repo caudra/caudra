@@ -62,8 +62,8 @@ pub enum BrowserError {
     NoTabOpen,
     #[error("the user is using tab {0}; {USER_CONTROLS}")]
     UserControls(String),
-    #[error("the user took over tab {0}; {USER_HOLDS}")]
-    UserHolds(String),
+    #[error("the user took over tab {}; {USER_HOLDS}", .0.tab)]
+    UserHolds(hold::Held),
     #[error("{NAVIGATED}")]
     Navigated,
     #[error("{0}")]

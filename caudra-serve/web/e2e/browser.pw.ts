@@ -167,8 +167,8 @@ async function canvasClick(page: Page, x: number, y: number, phone: boolean) {
   else await canvas.click({ position })
 }
 
-/** Makes the agent's call `request`, as the agent of `session` when one is given. */
-async function agent(runtime: Runtime, request: object, session?: string) {
+/** The server's reply to the agent's call `request`, as the agent of `session` when one is given. */
+async function agentReply(runtime: Runtime, request: object, session?: string) {
   const path = join(runtime.env.XDG_STATE_HOME, runtime.env.CAUDRA_NAMESPACE, "serve.json")
   const record = JSON.parse(await readFile(path, "utf8"))
   const response = await fetch(`${record.url}/api/n/self/browser/agent`, {
@@ -177,9 +177,21 @@ async function agent(runtime: Runtime, request: object, session?: string) {
     body: JSON.stringify({ version: AGENT_PROTOCOL_VERSION, directory: runtime.project, session, request })
   })
   expect(response.ok).toBe(true)
-  const reply = await response.json()
+  return response.json()
+}
+
+/** Makes the agent's call `request`, as the agent of `session` when one is given. */
+async function agent(runtime: Runtime, request: object, session?: string) {
+  const reply = await agentReply(runtime, request, session)
   expect(reply.error).toBeUndefined()
   return reply.ok
+}
+
+/** The hold of `tab` that `session` waits for, which a call of its agent on the tab names. */
+async function heldFor(runtime: Runtime, tab: string, session: string): Promise<string> {
+  const reply = await agentReply(runtime, { action: "evaluate", tab, expression: "1" }, session)
+  expect(reply.held?.tab).toBe(tab)
+  return reply.held.hold
 }
 
 test("browser navigates, forwards input, follows agent ownership, and restores tabs", async ({
@@ -438,25 +450,27 @@ test("input on an agent tab takes it over, and the user hands it back with a not
       animations: "disabled"
     })
 
+    const taken = await heldFor(runtime, opened.tab, WAITER)
     await banner.getByRole("textbox", { name: NOTE_FIELD }).fill(NOTE)
     await banner.getByRole("button", { name: "Hand back", exact: true }).click()
 
     await expect(banner).toHaveCount(0)
-    await expect(owner).toHaveText("Free")
+    await expect(owner).toHaveText("Agent")
     expect(sent).toContainEqual({ type: "handBack", note: NOTE })
-    expect(await agent(runtime, { action: "await_hand_back", tab: opened.tab }, WAITER)).toMatchObject({
+    expect(await agent(runtime, { action: "await_hand_back", tab: opened.tab, hold: taken }, WAITER)).toMatchObject({
       state: "handed_back",
       note: NOTE
     })
 
-    await agent(runtime, { action: "handoff", tab: opened.tab, reason: HANDOFF_REASON }, WAITER)
+    const asked = await agent(runtime, { action: "handoff", tab: opened.tab, reason: HANDOFF_REASON }, WAITER)
+    expect(asked).toMatchObject({ state: "waiting", hold: expect.any(String) })
     await expect(banner.getByRole("status")).toHaveText(`${THE_AGENT} asks: ${HANDOFF_REASON}`)
     await banner.getByRole("button", { name: "Stop the agent here", exact: true }).click()
 
     await expect(banner).toHaveCount(0)
     await expect(owner).toHaveText("You")
     expect(sent).toContainEqual({ type: "stopWaiting" })
-    expect(await agent(runtime, { action: "await_hand_back", tab: opened.tab }, WAITER)).toMatchObject({
+    expect(await agent(runtime, { action: "await_hand_back", tab: opened.tab, hold: asked.hold }, WAITER)).toMatchObject({
       state: "stopped"
     })
     const closeBrowser = (await tabsOf(page)).getByTestId("browser-tab").locator("..").getByTestId("close-tab")

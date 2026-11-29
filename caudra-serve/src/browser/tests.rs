@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::browser::BrowserReach;
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{
-    AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, Held, NO_DOWNLOAD,
+    AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, NO_DOWNLOAD,
 };
 use caudra_browser::codrive::{BLANK_STEERS, Driving, Likely, StepStatus};
 use caudra_browser::cookies::NO_DOMAINS;
@@ -25,6 +25,7 @@ use caudra_browser::dom::GRAB_CHANGED;
 use caudra_browser::extensions::Extension;
 #[cfg(unix)]
 use caudra_browser::extensions::HEADLESS_SHELL;
+use caudra_browser::hold::Held;
 use caudra_browser::ports::ListeningPort;
 use caudra_browser::profile::{self, NAME_INVALID, NAME_RESERVED};
 use caudra_browser::render::{Frame, Theme};
@@ -1462,7 +1463,10 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_f
         (&json!(true), None, None),
         "{held}"
     );
-    assert_eq!(reopened, AgentReply::Held(Held { tab: tab.clone() }));
+    assert!(
+        matches!(&reopened, AgentReply::Held(Held { tab: held, .. }) if *held == tab),
+        "{reopened:?}"
+    );
     assert_eq!(
         listed["tabs"]
             .as_array()

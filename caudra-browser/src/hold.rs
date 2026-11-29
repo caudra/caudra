@@ -17,8 +17,14 @@ pub const AWAIT_SLICE: Duration = Duration::from_secs(90);
 pub const MAX_NOTE_CHARS: usize = 500;
 pub const NOTE_TOO_LONG: &str = "a note to the agent takes at most 500 characters";
 pub const NOT_WAITER: &str = "another session waits for this tab";
-pub const NOT_HELD: &str = "no session waits for this tab";
 pub const HANDOFF_NEEDS_SESSION: &str = "a handoff needs a session to wait for the tab";
+
+/// A hold of a tab the user took from the calling session, which waits for them to end it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub tab: String,
+    pub hold: String,
+}
 
 /// Where a page is, kept to tell whether it changed while the user held it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +63,8 @@ pub enum Resolution {
 /// The user's hold of a tab, and the session that waits for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hold {
+    /// Tells this hold apart from the tab's other holds, which a waiter awaits by it.
+    pub id: String,
     pub waiter: String,
     /// The run that drove the tab when the user took it.
     pub run: Option<String>,
@@ -70,12 +78,14 @@ pub struct Hold {
 
 impl Hold {
     pub(crate) fn new(
+        id: String,
         waiter: String,
         run: Option<String>,
         reason: Option<String>,
         before: PageMark,
     ) -> Self {
         Self {
+            id,
             waiter,
             run,
             reason,
@@ -105,7 +115,7 @@ impl Hold {
         self.pending() && session == Some(self.waiter.as_str())
     }
 
-    /// The answer an await of tab `tab` gets, `None` while the hold is pending.
+    /// The answer an await of this hold of tab `tab` gets, `None` while the hold is pending.
     pub(crate) fn answer(&self, tab: &str) -> Option<HandBack> {
         let resolved = match self.resolution.as_ref()? {
             Resolution::HandedBack { note, after } => HandBack {
@@ -127,6 +137,14 @@ impl Hold {
             ..resolved
         })
     }
+
+    /// What a handoff of tab `tab` answers while this hold is pending.
+    pub(crate) fn waiting(&self, tab: &str) -> HandBack {
+        HandBack {
+            hold: Some(self.id.clone()),
+            ..HandBack::waiting(tab)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +160,9 @@ pub enum HandBackState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandBack {
     pub tab: String,
+    /// The hold a `waiting` answer to a handoff started, which the waiter awaits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
     pub state: HandBackState,
     /// What the user wrote to the agent as they handed the tab back, in their own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +184,7 @@ impl HandBack {
     pub fn waiting(tab: &str) -> Self {
         Self {
             tab: tab.to_owned(),
+            hold: None,
             state: HandBackState::Waiting,
             note: None,
             changed: false,
@@ -200,6 +222,7 @@ mod tests {
     use super::*;
 
     const TAB: &str = "T1";
+    const HOLD: &str = "hld_1";
     const WAITER: &str = "s1";
     const OTHER: &str = "s2";
     const LOGIN: &str = "https://shop.example/login";
@@ -208,6 +231,7 @@ mod tests {
 
     fn held() -> Hold {
         Hold::new(
+            HOLD.to_owned(),
             WAITER.to_owned(),
             Some("brn_1".to_owned()),
             None,

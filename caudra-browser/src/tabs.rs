@@ -24,7 +24,7 @@ use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, RunControl, RunEvent, RunS
 use crate::discover::Flavor;
 use crate::filters::{COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer};
 use crate::hold::{
-    self, HANDOFF_NEEDS_SESSION, HandBack, Hold, NOT_HELD, NOT_WAITER, PageMark, Resolution,
+    self, HANDOFF_NEEDS_SESSION, HandBack, Held, Hold, NOT_WAITER, PageMark, Resolution,
 };
 use crate::launch::Launched;
 use crate::origin::sources::{RECORD_STACKS, Sources};
@@ -85,6 +85,9 @@ const FAVICON_SCRIPT: &str = r#"(async () => {
 const NO_CONTEXT: &str = "Chromium made a browser context without naming it";
 const NO_DEFAULT_CONTEXT: &str = "Chromium did not name the profile's own browser context";
 const ALLOW_AND_NAME: &str = "allowAndName";
+/// Ended holds a tab keeps until their waiters hear how they ended.
+const MAX_ENDED_HOLDS: usize = 4;
+const HOLD_PREFIX: &str = "hld_";
 const PICK_SCRIPT: &str = "function(index) { const select = document.activeElement; if (!(select instanceof HTMLSelectElement)) return false; select.selectedIndex = index; select.dispatchEvent(new Event('input', { bubbles: true })); select.dispatchEvent(new Event('change', { bubbles: true })); return true; }";
 
 /// The browser context a tab's cookies and storage live in.
@@ -109,6 +112,8 @@ enum ContextUse {
 
 /// Orders activations across every browser, so a project with tabs in several knows its newest.
 static ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
+/// Numbers holds across every browser, so no two holds of this process share an id.
+static HOLDS: AtomicU64 = AtomicU64::new(0);
 
 /// Who a tab [`Browser::open`] is creating belongs to, until the registry adopts it.
 struct Claim {
@@ -168,8 +173,9 @@ pub(crate) struct Tab {
     /// The session whose agent last claimed or drove the tab, which waits for it once the user
     /// takes it over.
     last_agent_session: Option<String>,
-    /// The user's hold of the tab, and how it ended once it did.
-    hold: Option<Hold>,
+    /// The user's holds of the tab, newest last: the one its waiter waits for, and the ended ones
+    /// whose waiters have not heard how yet.
+    holds: Vec<Hold>,
     /// Held by the agent's action under way, so the user's input taking the tab over reaches the
     /// page only after it.
     fence: Arc<AsyncMutex<()>>,
@@ -223,21 +229,31 @@ impl Tab {
             blocked: 0,
             intercepting: false,
             last_agent_session: None,
-            hold: None,
+            holds: Vec::new(),
             fence: Arc::default(),
         }
     }
 
     /// The user's hold of the tab while its waiter still waits.
     fn pending_hold(&self) -> Option<&Hold> {
-        self.hold.as_ref().filter(|hold| hold.pending())
+        self.holds.last().filter(|hold| hold.pending())
+    }
+
+    /// The hold `session` waits for, as its refusals name it.
+    fn held_for(&self, session: Option<&str>) -> Option<Held> {
+        self.pending_hold()
+            .filter(|hold| hold.waits(session))
+            .map(|hold| Held {
+                tab: self.id.clone(),
+                hold: hold.id.clone(),
+            })
     }
 
     /// Why `session`'s agent may not use the tab, which the user controls.
     fn held_refusal(&self, session: Option<&str>) -> BrowserError {
-        match self.hold.as_ref().is_some_and(|hold| hold.waits(session)) {
-            true => BrowserError::UserHolds(self.id.clone()),
-            false => BrowserError::UserControls(self.id.clone()),
+        match self.held_for(session) {
+            Some(held) => BrowserError::UserHolds(held),
+            None => BrowserError::UserControls(self.id.clone()),
         }
     }
 
@@ -247,21 +263,46 @@ impl Tab {
         if self.owner == Owner::Agent
             && let Some(waiter) = self.last_agent_session.clone()
         {
+            let id = format!("{HOLD_PREFIX}{}", HOLDS.fetch_add(1, Ordering::Relaxed) + 1);
             let run = self.codrive.run_id().map(str::to_owned);
             let before = PageMark::of(&self.url, &self.title);
-            self.hold = Some(Hold::new(waiter, run, reason, before));
+            self.holds.push(Hold::new(id, waiter, run, reason, before));
+            while self.holds.len() > MAX_ENDED_HOLDS + 1 {
+                self.holds.remove(0);
+            }
         }
         self.owner = Owner::User;
     }
 
     fn resolve_hold(&mut self, resolution: Resolution) -> bool {
-        match self.hold.as_mut().filter(|hold| hold.pending()) {
+        match self.holds.last_mut().filter(|hold| hold.pending()) {
             Some(hold) => {
                 hold.resolution = Some(resolution);
                 true
             }
             None => false,
         }
+    }
+
+    /// Run `run` drives the tab for the agent of `session`, unless the user controls it or another
+    /// run's call drives it: then nothing changes.
+    fn start_run(
+        &mut self,
+        run: String,
+        goal: &str,
+        session: Option<&str>,
+    ) -> Result<(), BrowserError> {
+        if self.owner == Owner::User {
+            return Err(self.held_refusal(session));
+        }
+        self.codrive
+            .start(run, goal, session.map(str::to_owned))
+            .map_err(refused)?;
+        self.owner = Owner::Agent;
+        if let Some(session) = session {
+            self.last_agent_session = Some(session.to_owned());
+        }
+        Ok(())
     }
 
     fn summary(&self, active: bool) -> TabSummary {
@@ -778,15 +819,20 @@ impl Browser {
         Some(fence)
     }
 
-    /// The user hands `id` back with `note` for the session waiting for it, which hears of it
-    /// only once the hand-back is recorded.
+    /// The user hands `id` back with `note` for the session waiting for it, whose agent controls
+    /// it from then on and hears of it only once the hand-back is recorded. A tab nobody waits
+    /// for goes back to nobody.
     pub fn hand_back(&self, id: &str, note: Option<String>) -> Result<(), BrowserError> {
         let note = hold::note(note).map_err(refused)?;
         let resolved = self
             .with_tab(id, |tab| {
-                tab.owner = Owner::Unclaimed;
                 let after = PageMark::of(&tab.url, &tab.title);
-                tab.resolve_hold(Resolution::HandedBack { note, after })
+                let resolved = tab.resolve_hold(Resolution::HandedBack { note, after });
+                tab.owner = match resolved {
+                    true => Owner::Agent,
+                    false => Owner::Unclaimed,
+                };
+                resolved
             })
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
         self.holds_changed(resolved);
@@ -804,29 +850,44 @@ impl Browser {
         Ok(())
     }
 
-    /// The agent of `session` hands `id` to the user for `reason`, and waits for it from then on.
+    /// The agent of `session` hands `id` to the user for `reason`, and waits for it from then on:
+    /// answered with the hold to await. A tab the user holds for the session already keeps that
+    /// hold, and one they handed back that the session has not heard of yet stays its agent's,
+    /// answered with how the hold ended.
     pub(crate) fn handoff(
         &self,
         id: &str,
         session: Option<&str>,
         reason: &str,
-    ) -> Result<(), BrowserError> {
-        if session.is_none() {
+    ) -> Result<HandBack, BrowserError> {
+        let Some(waiter) = session else {
             return Err(refused(HANDOFF_NEEDS_SESSION));
-        }
-        let waits = self
-            .with_tab(id, |tab| {
-                tab.hold.as_ref().is_some_and(|hold| hold.waits(session))
-            })
-            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
-        if waits {
-            return Ok(());
-        }
-        self.claim_for_agent(id, session)?;
-        let reason = codrive::clip(reason, MAX_REASON_CHARS);
-        self.with_tab(id, |tab| tab.take(Some(reason)));
+        };
+        let answer = {
+            let mut registry = locked(&self.registry);
+            let tab = registry
+                .tab_mut(id)
+                .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+            let latest = tab.holds.last().filter(|hold| hold.waiter == waiter);
+            if let Some(hold) = latest.filter(|hold| hold.pending()) {
+                return Ok(hold.waiting(id));
+            }
+            if tab.owner == Owner::Agent
+                && tab.last_agent_session.as_deref() == Some(waiter)
+                && let Some(ended) = latest.and_then(|hold| hold.answer(id))
+            {
+                return Ok(ended);
+            }
+            if tab.owner == Owner::User {
+                return Err(tab.held_refusal(session));
+            }
+            tab.owner = Owner::Agent;
+            tab.last_agent_session = Some(waiter.to_owned());
+            tab.take(Some(codrive::clip(reason, MAX_REASON_CHARS)));
+            tab.pending_hold().map(|hold| hold.waiting(id))
+        };
         self.publish_tabs();
-        Ok(())
+        answer.ok_or_else(|| BrowserError::NoTab(id.to_owned()))
     }
 
     /// Lets a viewer's input reach `id`: a tab the agent controls becomes the user's, its session
@@ -863,12 +924,11 @@ impl Browser {
         }
     }
 
-    /// A tab of project `project` the user holds while `session` waits for it.
-    pub fn awaited_by(&self, project: &str, session: Option<&str>) -> Option<String> {
+    /// A hold of a tab of project `project` that `session` waits for.
+    pub fn awaited_by(&self, project: &str, session: Option<&str>) -> Option<Held> {
         locked(&self.registry)
             .project_tabs(project)
-            .find(|tab| tab.hold.as_ref().is_some_and(|hold| hold.waits(session)))
-            .map(|tab| tab.id.clone())
+            .find_map(|tab| tab.held_for(session))
     }
 
     /// Project `project`'s tabs the user holds while a session waits for them, which the agent
@@ -881,11 +941,14 @@ impl Browser {
             .collect()
     }
 
-    /// How the user's hold of `id` that `session` waits for ended, waiting `within` at most for
-    /// it to end. A tab that went, or a browser that stopped, answers that the tab closed.
+    /// How the user's hold `hold` of `id` that `session` waits for ended, waiting `within` at
+    /// most for it to end. The answer that tells how is the session's to hear once: the hold goes
+    /// with it. A tab that went, a browser that stopped, or a hold the tab no longer keeps
+    /// answers that the tab closed.
     pub async fn await_hand_back(
         &self,
         id: &str,
+        hold: &str,
         session: Option<&str>,
         within: Duration,
     ) -> Result<HandBack, BrowserError> {
@@ -896,15 +959,21 @@ impl Browser {
                 return Ok(HandBack::closed(id));
             }
             let answer = {
-                let registry = locked(&self.registry);
-                let Some(tab) = registry.tab(id) else {
+                let mut registry = locked(&self.registry);
+                let Some(tab) = registry.tab_mut(id) else {
                     return Ok(HandBack::closed(id));
                 };
-                let hold = tab.hold.as_ref().ok_or_else(|| refused(NOT_HELD))?;
-                if session != Some(hold.waiter.as_str()) {
+                let Some(index) = tab.holds.iter().position(|kept| kept.id == hold) else {
+                    return Ok(HandBack::closed(id));
+                };
+                if session != Some(tab.holds[index].waiter.as_str()) {
                     return Err(refused(NOT_WAITER));
                 }
-                hold.answer(id)
+                let answer = tab.holds[index].answer(id);
+                if answer.is_some() {
+                    tab.holds.remove(index);
+                }
+                answer
             };
             if let Some(answer) = answer {
                 return Ok(answer);
@@ -939,15 +1008,22 @@ impl Browser {
         Ok(result)
     }
 
-    /// What the run driving tab `id` tells its viewers.
-    pub(crate) fn on_run(&self, id: &str, event: RunEvent) -> Result<(), BrowserError> {
+    /// What the run of `session` driving tab `id` tells its viewers. A start the tab refuses
+    /// changes nothing.
+    pub(crate) fn on_run(
+        &self,
+        id: &str,
+        session: Option<&str>,
+        event: RunEvent,
+    ) -> Result<(), BrowserError> {
         match event {
-            RunEvent::Start { run, goal, session } => {
-                if let Some(session) = &session {
-                    self.with_tab(id, |tab| tab.last_agent_session = Some(session.clone()));
-                }
-                self.co_drive(id, |codrive| codrive.start(run, &goal, session))?
-                    .map_err(refused)
+            RunEvent::Start { run, goal } => {
+                locked(&self.registry)
+                    .tab_mut(id)
+                    .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?
+                    .start_run(run, &goal, session)?;
+                self.publish_tabs();
+                Ok(())
             }
             RunEvent::End { run, waiting } => self
                 .co_drive(id, |codrive| codrive.end(&run, waiting.as_deref()))?
@@ -2530,13 +2606,17 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{ContextUse, Owner, Registry, Reopen, Tab, TabContext, normalize_url, upload_name};
+    use super::{
+        ContextUse, MAX_ENDED_HOLDS, Owner, Registry, Reopen, Tab, TabContext, normalize_url,
+        upload_name,
+    };
     use crate::BrowserError;
-    use crate::hold::Resolution;
+    use crate::hold::{Held, PageMark, Resolution};
 
     const PROJECT: &str = "p1";
     const TAB: &str = "t1";
     const RUN: &str = "brn_1";
+    const OTHER_RUN: &str = "brn_2";
     const WAITER: &str = "s1";
     const OTHER_SESSION: &str = "s2";
     const REASON: &str = "solve the check";
@@ -2699,21 +2779,29 @@ mod tests {
         );
     }
 
-    #[test_case(Some(WAITER), None, BrowserError::UserHolds(TAB.to_owned()) ; "the_waiter_is_told_to_wait")]
-    #[test_case(Some(OTHER_SESSION), None, BrowserError::UserControls(TAB.to_owned()) ; "another_session_is_told_to_use_another_tab")]
-    #[test_case(None, None, BrowserError::UserControls(TAB.to_owned()) ; "no_session")]
-    #[test_case(Some(WAITER), Some(Resolution::Stopped), BrowserError::UserControls(TAB.to_owned()) ; "the_waiter_the_user_stopped")]
+    #[test_case(Some(WAITER), None, true ; "the_waiter_is_told_to_wait")]
+    #[test_case(Some(OTHER_SESSION), None, false ; "another_session_is_told_to_use_another_tab")]
+    #[test_case(None, None, false ; "no_session")]
+    #[test_case(Some(WAITER), Some(Resolution::Stopped), false ; "the_waiter_the_user_stopped")]
     fn a_held_tab_refuses_each_session_as_it_relates_to_the_hold(
         session: Option<&str>,
         resolution: Option<Resolution>,
-        refusal: BrowserError,
+        waits: bool,
     ) {
         let mut taken = driven(Owner::Agent);
         taken.take(None);
+        let hold = taken.holds[0].id.clone();
         if let Some(resolution) = resolution {
             taken.resolve_hold(resolution);
         }
 
+        let refusal = match waits {
+            true => BrowserError::UserHolds(Held {
+                tab: TAB.to_owned(),
+                hold,
+            }),
+            false => BrowserError::UserControls(TAB.to_owned()),
+        };
         assert_eq!(taken.held_refusal(session), refusal);
     }
 
@@ -2727,8 +2815,62 @@ mod tests {
 
         assert!(stopped && !again);
         assert_eq!(
-            taken.hold.and_then(|hold| hold.resolution),
+            taken.holds.last().and_then(|hold| hold.resolution.clone()),
             Some(Resolution::Stopped)
+        );
+    }
+
+    /// The user hands the tab back, which goes to its waiter's agent.
+    fn handed_back(tab: &mut Tab) {
+        tab.resolve_hold(Resolution::HandedBack {
+            note: None,
+            after: PageMark::of(PAGE, ""),
+        });
+        tab.owner = Owner::Agent;
+    }
+
+    #[test]
+    fn a_takeover_after_a_hand_back_keeps_the_ending_its_waiter_has_not_heard() {
+        let mut taken = driven(Owner::Agent);
+        taken.take(None);
+        handed_back(&mut taken);
+
+        taken.take(None);
+
+        let [first, second] = taken.holds.as_slice() else {
+            panic!("{:?}", taken.holds);
+        };
+        assert_ne!(first.id, second.id);
+        assert!(!first.pending() && second.pending());
+        assert_eq!(
+            taken.held_for(Some(WAITER)).map(|held| held.hold),
+            Some(second.id.clone())
+        );
+    }
+
+    #[test]
+    fn a_tab_keeps_few_ended_holds() {
+        let mut taken = driven(Owner::Agent);
+        for _ in 0..MAX_ENDED_HOLDS + 2 {
+            taken.take(None);
+            handed_back(&mut taken);
+        }
+
+        assert_eq!(taken.holds.len(), MAX_ENDED_HOLDS + 1);
+    }
+
+    #[test]
+    fn a_refused_run_start_leaves_the_tab_to_the_run_that_drives_it() {
+        let mut driving = driven(Owner::Agent);
+
+        let refused = driving.start_run(OTHER_RUN.to_owned(), REASON, Some(OTHER_SESSION));
+        driving.take(None);
+
+        assert!(refused.is_err());
+        assert_eq!(driving.codrive.run_id(), Some(RUN));
+        assert_eq!(
+            driving.pending_hold().map(|hold| hold.waiter.as_str()),
+            Some(WAITER)
         );
     }
 

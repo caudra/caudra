@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use caudra_browser::BrowserError;
-use caudra_browser::agent::{AgentCall, AgentError, AgentReply, Held};
+use caudra_browser::agent::{AgentCall, AgentError, AgentReply};
 use caudra_browser::codrive::{RunControl, RunEvent, RunStep};
+use caudra_browser::hold::Held;
 use caudra_browser::marks::{Image, PNG};
 use caudra_browser::observe::{Challenge, Crop, Op};
 use caudra_config::browser::BrowserDriver;
@@ -46,6 +47,7 @@ const STEER: &str = "use the work address";
 const SESSION: &str = "s1";
 const ELSEWHERE: &str = "https://elsewhere.example/";
 const OTHER_PAGE: &str = "k2";
+const HOLD: &str = "hld_1";
 
 /// A signup form: an email field and a button, and a thank-you page once it is sent.
 #[derive(Default)]
@@ -121,6 +123,7 @@ impl Page {
                 if form.taken {
                     return Err(AgentError::Held(Held {
                         tab: TAB.to_owned(),
+                        hold: HOLD.to_owned(),
                     }));
                 }
                 if let Some(refusal) = &form.refusal {
@@ -200,6 +203,7 @@ impl Page {
                 if form.taken_before_start && matches!(event, RunEvent::Start { .. }) {
                     return Err(AgentError::Held(Held {
                         tab: TAB.to_owned(),
+                        hold: HOLD.to_owned(),
                     }));
                 }
                 form.events.push(event);
@@ -207,7 +211,7 @@ impl Page {
             }
             AgentRequest::Handoff { tab, reason } => {
                 form.handoffs.push((tab, reason));
-                Ok(json!({ "tab": TAB, "state": "waiting" }))
+                Ok(json!({ "tab": TAB, "hold": HOLD, "state": "waiting", "untrusted": true }))
             }
             other => Err(format!("unexpected {other:?}").into()),
         }
@@ -905,6 +909,7 @@ fn a_human_check_hands_the_tab_to_the_user() {
     assert_eq!(result["status"], "waiting", "{result}");
     assert_eq!(result["needs"], "user");
     assert_eq!(result["reason"], CHALLENGE_HANDOFF);
+    assert_eq!(result["hold"], HOLD);
     let statuses: Vec<StepStatus> = shown_steps(&harness).iter().map(|step| step.status).collect();
     assert_eq!(statuses, [StepStatus::Waiting]);
     assert_eq!(
@@ -932,7 +937,10 @@ fn a_tab_the_user_took_over_waits_for_them_without_a_new_handoff(driver: Browser
     assert_eq!(result["status"], "waiting", "{result}");
     assert_eq!(result["needs"], "user");
     assert_eq!(result["reason"], TAKEN_OVER);
-    assert_eq!(result["tab"], TAB);
+    assert_eq!(
+        (&result["tab"], &result["hold"]),
+        (&json!(TAB), &json!(HOLD))
+    );
     assert!(harness.requests.lock().unwrap().is_empty());
     assert!(handoffs(&harness).is_empty());
 }
@@ -949,7 +957,10 @@ fn a_run_that_starts_on_a_tab_the_user_took_over_waits_for_them() {
 
     assert_eq!(result["status"], "waiting", "{result}");
     assert_eq!(result["reason"], TAKEN_OVER);
-    assert_eq!(result["tab"], TAB);
+    assert_eq!(
+        (&result["tab"], &result["hold"]),
+        (&json!(TAB), &json!(HOLD))
+    );
     assert!(handoffs(&harness).is_empty());
 }
 

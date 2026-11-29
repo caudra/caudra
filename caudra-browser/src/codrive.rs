@@ -27,14 +27,8 @@ pub const MAX_LIKELY_CHARS: usize = 80;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunEvent {
-    /// The run drives the tab from now on, which the agent controls then.
-    Start {
-        run: String,
-        goal: String,
-        /// The session the run belongs to, which a notification of the tab waiting names.
-        #[serde(default)]
-        session: Option<String>,
-    },
+    /// The run drives the tab from now on, which the calling session's agent controls then.
+    Start { run: String, goal: String },
     /// One decision of run `run`, which the tab's viewers draw.
     Step { run: String, step: RunStep },
     /// Run `run`'s call ended: the tab waits for the user while `waiting` says why, else it is

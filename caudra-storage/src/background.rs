@@ -215,13 +215,15 @@ pub struct QuestionJobMetadata {
     pub label: String,
 }
 
-/// A browser tab the user took over, which the session waits to get back.
-/// `run` names the browser run the takeover paused, if one did.
+/// A browser tab the user took over, which the session waits to get back: their hold `hold` of
+/// it. `run` names the browser run the takeover paused, if one did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserWaitMetadata {
     pub call_id: String,
     pub root_call_id: String,
     pub tab: String,
+    #[serde(default)]
+    pub hold: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
     pub label: String,

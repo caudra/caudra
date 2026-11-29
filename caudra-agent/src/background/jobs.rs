@@ -687,7 +687,7 @@ impl JobScope {
         {
             let state = self.tasks.lock();
             if let JobPayload::BrowserWait(wait) = &spec.payload
-                && let Some(record) = browser_wait(&state, &wait.tab)
+                && let Some(record) = browser_wait(&state, wait)
             {
                 return Ok(TaskCard::from(record));
             }
@@ -1193,12 +1193,12 @@ fn open_questions(state: &State, owner: &JobOwner) -> usize {
         .count()
 }
 
-/// The job of this generation still waiting for the user to hand `tab` back.
-fn browser_wait<'a>(state: &'a State, tab: &str) -> Option<&'a TaskRecord> {
+/// The job of this generation still waiting for the hold `waited` waits for to end.
+fn browser_wait<'a>(state: &'a State, waited: &BrowserWaitMetadata) -> Option<&'a TaskRecord> {
     state.records.values().find(|record| {
         record.generation == state.generation
             && record.active()
-            && matches!(&record.payload, JobPayload::BrowserWait(wait) if wait.tab == tab)
+            && matches!(&record.payload, JobPayload::BrowserWait(wait) if wait.tab == waited.tab && wait.hold == waited.hold)
     })
 }
 
@@ -3087,26 +3087,29 @@ mod tests {
     const SECOND_CALL: &str = "second-call";
     const WAITED_TAB: &str = "8A1F";
     const OTHER_TAB: &str = "9B2E";
-    const ONE_WAIT_PER_TAB: &str = "a tab already waited for keeps its one wait";
+    const HOLD: &str = "hld_1";
+    const OTHER_HOLD: &str = "hld_2";
+    const ONE_WAIT_PER_HOLD: &str = "a hold already waited for keeps its one wait";
 
-    fn browser_wait(call: &str, tab: &str) -> BrowserWaitMetadata {
+    fn browser_wait(call: &str, tab: &str, hold: &str) -> BrowserWaitMetadata {
         BrowserWaitMetadata {
             call_id: call.into(),
             root_call_id: call.into(),
             tab: tab.into(),
+            hold: hold.into(),
             run: None,
             label: format!("tab {tab}"),
         }
     }
 
-    /// Admits a wait for `tab` that lasts until it is cancelled.
-    async fn wait_for(fixture: &Fixture, call: &str, tab: &str) -> TaskCard {
+    /// Admits a wait for hold `hold` of `tab` that lasts until it is cancelled.
+    async fn wait_for(fixture: &Fixture, call: &str, tab: &str, hold: &str) -> TaskCard {
         let call_id = call.to_owned();
         fixture
             .tasks
             .main_scope()
             .admit_browser_wait(
-                browser_wait(call, tab),
+                browser_wait(call, tab, hold),
                 &fixture.history,
                 &CancelToken::none(),
                 Deadline::None,
@@ -3119,19 +3122,24 @@ mod tests {
             .unwrap()
     }
 
-    #[test_case(WAITED_TAB, true ; "the_same_tab")]
-    #[test_case(OTHER_TAB, false ; "another_tab")]
-    fn a_tab_has_one_wait_however_often_it_is_refused(second_tab: &str, shared: bool) {
+    #[test_case(WAITED_TAB, HOLD, true ; "the_same_hold")]
+    #[test_case(WAITED_TAB, OTHER_HOLD, false ; "a_later_hold_of_the_tab")]
+    #[test_case(OTHER_TAB, HOLD, false ; "another_tab")]
+    fn a_hold_has_one_wait_however_often_it_is_refused(
+        second_tab: &str,
+        second_hold: &str,
+        shared: bool,
+    ) {
         smol::block_on(async {
             let fixture = Fixture::new().await;
-            let first = wait_for(&fixture, CALL, WAITED_TAB).await;
+            let first = wait_for(&fixture, CALL, WAITED_TAB, HOLD).await;
 
-            let second = wait_for(&fixture, SECOND_CALL, second_tab).await;
+            let second = wait_for(&fixture, SECOND_CALL, second_tab, second_hold).await;
 
             assert_eq!(
                 first.task_id == second.task_id,
                 shared,
-                "{ONE_WAIT_PER_TAB}"
+                "{ONE_WAIT_PER_HOLD}"
             );
             assert_eq!(second.kind, JobKind::BrowserWait);
             assert_eq!(fixture.tasks.active_count(), if shared { 1 } else { 2 });
@@ -3147,7 +3155,7 @@ mod tests {
                 .tasks
                 .main_scope()
                 .admit_browser_wait(
-                    browser_wait(CALL, WAITED_TAB),
+                    browser_wait(CALL, WAITED_TAB, HOLD),
                     &fixture.history,
                     &CancelToken::none(),
                     Deadline::None,

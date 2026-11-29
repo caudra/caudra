@@ -5687,6 +5687,7 @@ mod tests {
     fn a_hand_back_wakes_the_idle_session_once_with_the_users_note() {
         const CALL: &str = "handoff-call";
         const TAB: &str = "8A1F";
+        const HOLD: &str = "hld_1";
         const NOTE: &str = "Logged in, carry on";
         smol::block_on(async {
             let session = TestSession::new(false);
@@ -5695,9 +5696,13 @@ mod tests {
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let first = handle.run_rx.recv_async().await.unwrap();
+            let handed_over = HandBack {
+                hold: Some(HOLD.to_owned()),
+                ..HandBack::waiting(TAB)
+            };
             let (fake, _turn) = installed(
                 None,
-                AgentReply::Ok(serde_json::to_value(HandBack::waiting(TAB)).unwrap()),
+                AgentReply::Ok(serde_json::to_value(handed_over).unwrap()),
             );
             let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(CALL));
             ctx.background = Some(tasks.clone());

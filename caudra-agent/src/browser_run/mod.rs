@@ -14,8 +14,9 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentRequest, Held};
+use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentRequest};
 use caudra_browser::codrive::RunEvent;
+use caudra_browser::hold::{HandBack, HandBackState, Held};
 use caudra_browser::observe::Op;
 use caudra_config::browser::BrowserDriver;
 use caudra_storage::id::BrowserRunId;
@@ -543,10 +544,10 @@ impl Driver {
                 lease.driving = true;
                 match self.start(&id, lease.run).await {
                     Ok(()) => {
-                        let ending = drive::Drive::new(self, &decisions, id, lease.run, once)
+                        let mut ending = drive::Drive::new(self, &decisions, id, lease.run, once)
                             .go()
                             .await;
-                        self.end(&id, lease.run, &ending).await;
+                        self.end(&id, lease.run, &mut ending).await;
                         ending
                     }
                     Err(error) => Ending::refused(error),
@@ -585,7 +586,6 @@ impl Driver {
                 event: RunEvent::Start {
                     run: id.to_string(),
                     goal: run.goal.clone(),
-                    session: self.session.clone(),
                 },
             })
             .await?;
@@ -595,20 +595,35 @@ impl Driver {
         Ok(())
     }
 
-    /// Hands the run's tab to the user when the run stopped for them to act on it, else leaves
-    /// it waiting for them when the run stopped for them otherwise, else undriven.
-    async fn end(&self, id: &BrowserRunId, run: &Run, ending: &Ending) {
+    /// Hands the run's tab to the user when the run stopped for them to act on it, the ending
+    /// then naming the hold the session waits for, else leaves it waiting for them when the run
+    /// stopped for them otherwise, else undriven.
+    async fn end(&self, id: &BrowserRunId, run: &Run, ending: &mut Ending) {
         if ending.handoff
             && let Some(reason) = ending.reason.clone()
         {
             let handed = self
                 .ask(AgentRequest::Handoff {
                     tab: run.tab.clone(),
-                    reason,
+                    reason: reason.clone(),
                 })
-                .await;
-            if let Err(error) = handed {
-                tracing::warn!(%error, run = %id, "a run's tab was not handed to the user");
+                .await
+                .and_then(|answer| {
+                    serde_json::from_value::<HandBack>(answer)
+                        .map_err(|error| AgentError::Refused(error.to_string()))
+                });
+            match handed {
+                Ok(HandBack {
+                    tab,
+                    hold: Some(hold),
+                    state: HandBackState::Waiting,
+                    ..
+                }) => ending.held = Some(Held { tab, hold }),
+                Ok(_) => *ending = Ending::needs(Need::User, reason),
+                Err(error) => {
+                    tracing::warn!(%error, run = %id, "a run's tab was not handed to the user");
+                    *ending = Ending::blocked(error.to_string());
+                }
             }
         }
         let waiting = ending.reason.clone().filter(|_| {
@@ -676,6 +691,7 @@ fn result(id: &BrowserRunId, run: &Run, first: usize, ending: &Ending) -> Value 
         "untrusted": true,
     });
     let extra = [
+        ("hold", ending.held.as_ref().map(|held| json!(held.hold))),
         ("needs", ending.need.map(|need| json!(need))),
         ("reason", ending.reason.as_ref().map(|reason| json!(reason))),
         ("field", ending.field.clone()),
