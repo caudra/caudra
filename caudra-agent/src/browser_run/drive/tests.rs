@@ -82,6 +82,8 @@ struct Form {
     away_after: Option<usize>,
     /// Told when a perform comes, which then never answers.
     block: Option<Sender<()>>,
+    /// The user took the tab over, so observations are refused.
+    taken: bool,
 }
 
 impl Form {
@@ -112,6 +114,9 @@ impl Page {
             AgentRequest::Observe {
                 marks, crops, run, ..
             } => {
+                if form.taken {
+                    return Err(USER_CONTROLS.to_owned());
+                }
                 let mut page = observation();
                 if form
                     .away_after
@@ -906,6 +911,27 @@ fn a_human_check_hands_the_tab_to_the_user_and_leaves_it_waiting() {
     let statuses: Vec<StepStatus> = shown_steps(&harness).iter().map(|step| step.status).collect();
     assert_eq!(statuses, [StepStatus::Waiting]);
     assert_eq!(ended(&harness), Some(Some(CHALLENGE_HANDOFF.to_owned())));
+}
+
+#[test_case(BrowserDriver::Decisions ; "engine")]
+#[test_case(BrowserDriver::Agent ; "agent")]
+fn a_tab_the_user_took_over_waits_for_them(driver: BrowserDriver) {
+    let form = Form {
+        taken: true,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+    let driven = RunSpec {
+        driver: Some(driver),
+        ..spec(&[])
+    };
+
+    let result = run(&harness, driven, false);
+
+    assert_eq!(result["status"], "needs", "{result}");
+    assert_eq!(result["needs"], "user");
+    assert_eq!(result["reason"], TAKEN_OVER);
+    assert!(harness.requests.lock().unwrap().is_empty());
 }
 
 #[test]

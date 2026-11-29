@@ -39,7 +39,7 @@ pub use supervisor::{Launch, Supervisor};
 pub use tabs::Browser;
 
 pub const USER_CONTROLS: &str =
-    "tab is controlled by the user; ask them to hand it back or open a new tab";
+    "the user controls this tab; end your turn and ask them to hand it back";
 pub const NO_TAB_OPEN: &str = "no tab is open; open one with browser.open(url)";
 pub const NAVIGATED: &str = "the page navigated while it was being captured";
 

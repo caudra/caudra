@@ -310,7 +310,7 @@ impl<'a> Drive<'a> {
             crops,
             run: Some(self.id.to_string()),
         };
-        let observed = self.driver.ask(request).await.map_err(Ending::blocked)?;
+        let observed = self.driver.ask(request).await.map_err(refusal)?;
         let mut observation: Observation = serde_json::from_value(observed)
             .map_err(|error| Ending::blocked(error.to_string()))?;
         self.run.tab = Some(observation.tab.clone());
@@ -667,6 +667,14 @@ fn find<'a>(observation: &'a Observation, id: &str) -> Option<&'a Element> {
         .elements
         .iter()
         .find(|element| element.id == id)
+}
+
+/// How a refused observation ends the run: waiting for the user when they took the tab over.
+pub(super) fn refusal(message: String) -> Ending {
+    match message.contains(USER_CONTROLS) {
+        true => Ending::needs(Need::User, TAKEN_OVER),
+        false => Ending::blocked(message),
+    }
 }
 
 /// The page handed to the calling agent without its images.

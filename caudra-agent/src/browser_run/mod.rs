@@ -610,7 +610,7 @@ impl Driver {
                 }
                 Ending::agent(observation, reason)
             }
-            Err(error) => Ending::blocked(error),
+            Err(error) => drive::refusal(error),
         }
     }
 }
