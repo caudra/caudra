@@ -779,7 +779,7 @@ impl DomViewer {
 
     /// Whether `input` may reach the tab: a pointer passing over it claims nothing, and anything
     /// else claims an unclaimed tab for the user.
-    fn may_input(&self, input: &DomInputKind) -> bool {
+    async fn may_input(&self, input: &DomInputKind) -> bool {
         let session = self.attached.as_ref().map(|attached| &attached.session);
         match input {
             DomInputKind::Mouse {
@@ -788,13 +788,15 @@ impl DomViewer {
             } => self
                 .tab()
                 .is_some_and(|tab| self.browser.owner(tab) != Some(Owner::Agent)),
-            _ => viewer::claim(&self.browser, session, &self.out).is_some(),
+            _ => viewer::claim(&self.browser, session, &self.out)
+                .await
+                .is_some(),
         }
     }
 
     async fn input(&mut self, input: DomInputKind) -> Result<(), DomInputError> {
         let caller = self.caller().ok_or(DomInputError::Document)?;
-        if !self.may_input(&input) {
+        if !self.may_input(&input).await {
             return Err(DomInputError::Blocked);
         }
         let Some(attached) = &self.attached else {

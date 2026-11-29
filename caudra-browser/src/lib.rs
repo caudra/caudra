@@ -14,6 +14,7 @@ pub mod download;
 pub mod extensions;
 mod fetch;
 pub mod filters;
+pub mod hold;
 mod launch;
 pub mod marks;
 pub mod observe;
@@ -38,8 +39,10 @@ pub use sandbox::{Sandbox, SandboxBlocker};
 pub use supervisor::{Launch, Supervisor};
 pub use tabs::Browser;
 
-pub const USER_CONTROLS: &str =
-    "the user controls this tab; end your turn and ask them to hand it back";
+/// The end of the refusal a session gets on a tab the user holds for another session or for none.
+pub const USER_CONTROLS: &str = "use another tab";
+/// The end of the refusal the session waiting for a tab the user holds gets.
+pub const USER_HOLDS: &str = "Caudra wakes you when they hand it back, so end your turn now";
 pub const NO_TAB_OPEN: &str = "no tab is open; open one with browser.open(url)";
 pub const NAVIGATED: &str = "the page navigated while it was being captured";
 
@@ -57,10 +60,10 @@ pub enum BrowserError {
     NoTab(String),
     #[error("{NO_TAB_OPEN}")]
     NoTabOpen,
-    #[error("{USER_CONTROLS}")]
-    UserControls,
-    #[error("the agent controls this tab")]
-    AgentControls,
+    #[error("the user is using tab {0}; {USER_CONTROLS}")]
+    UserControls(String),
+    #[error("the user took over tab {0}; {USER_HOLDS}")]
+    UserHolds(String),
     #[error("{NAVIGATED}")]
     Navigated,
     #[error("{0}")]

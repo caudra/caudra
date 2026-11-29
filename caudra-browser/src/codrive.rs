@@ -1,17 +1,13 @@
-//! Co-driving: a run the agent drives on a tab while the user watches it. The user's input still
-//! reaches a tab a run drives, and holds the run's actions back until the user goes idle. The user
-//! can also pause the run, let one step through, and steer it with text the run reads as guidance.
-//! A run that stops for the user leaves the tab waiting, with why, until it goes on.
+//! Co-driving: a run the agent drives on a tab while the user watches it. The user can pause the
+//! run, let one step through, and steer it with text the run reads as guidance, without taking
+//! the tab over. A run that stops for the user leaves the tab waiting, with why, until it goes on.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-/// How long after the user's last input a driven tab refuses the run's actions.
-pub const USER_IDLE: Duration = Duration::from_secs(2);
-pub const USER_ACTIVE: &str = "the user is using this tab; observe again once they stop";
-pub const RUN_PAUSED: &str = "the user paused the run on this tab; observe again once they resume it";
+pub const RUN_PAUSED: &str =
+    "the user paused the run on this tab; observe again once they resume it";
 pub const NOT_DRIVEN: &str = "no run drives this tab";
 pub const ANOTHER_RUN: &str = "another run drives this tab; open another tab or wait for it to end";
 pub const EMPTY_STEER: &str = "write what the run should do";
@@ -89,8 +85,6 @@ pub struct RunControl {
     pub paused: bool,
     /// The user let one step through the pause.
     pub step: bool,
-    /// The user's input holds the run's actions back.
-    pub user_active: bool,
     /// What the user wrote to the run since it last looked, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steer: Vec<String>,
@@ -130,7 +124,6 @@ pub(crate) struct CoDrive {
     run: Option<Run>,
     paused: bool,
     step: bool,
-    user_until: Option<Instant>,
     steer: VecDeque<String>,
     waiting: Option<String>,
 }
@@ -183,14 +176,6 @@ impl CoDrive {
         }
     }
 
-    /// Notes the user's input at `now`, which a driven tab takes: `false` when no run drives it.
-    pub(crate) fn user_input(&mut self, now: Instant) -> bool {
-        if self.run.is_some() {
-            self.user_until = Some(now + USER_IDLE);
-        }
-        self.run.is_some()
-    }
-
     pub(crate) fn pause(&mut self) -> Result<(), &'static str> {
         self.driven_or_refuse()?;
         self.paused = true;
@@ -230,7 +215,7 @@ impl CoDrive {
 
     /// What the run reads before a step. Only run `reader` takes the steer texts, when it drives
     /// the tab.
-    pub(crate) fn control(&mut self, now: Instant, reader: Option<&str>) -> Option<RunControl> {
+    pub(crate) fn control(&mut self, reader: Option<&str>) -> Option<RunControl> {
         let run = self.run.as_ref()?;
         let steer = match reader == Some(run.id.as_str()) {
             true => self.steer.drain(..).collect(),
@@ -239,17 +224,12 @@ impl CoDrive {
         Some(RunControl {
             paused: self.paused,
             step: self.step,
-            user_active: self.user_active(now),
             steer,
         })
     }
 
-    /// Whether the run may act at `now`: not while the user is active, nor while paused unless
-    /// the user let a step through.
-    pub(crate) fn admit(&self, now: Instant) -> Result<(), &'static str> {
-        if self.user_active(now) {
-            return Err(USER_ACTIVE);
-        }
+    /// Whether the run may act: not while paused unless the user let a step through.
+    pub(crate) fn admit(&self) -> Result<(), &'static str> {
         match self.paused && !self.step {
             true => Err(RUN_PAUSED),
             false => Ok(()),
@@ -259,6 +239,11 @@ impl CoDrive {
     /// The run took the step the user let through.
     pub(crate) fn stepped(&mut self) {
         self.step = false;
+    }
+
+    /// The run that drives the tab.
+    pub(crate) fn run_id(&self) -> Option<&str> {
+        self.run.as_ref().map(|run| run.id.as_str())
     }
 
     pub(crate) fn view(&self) -> Option<Driving> {
@@ -281,10 +266,6 @@ impl CoDrive {
         })
     }
 
-    fn user_active(&self, now: Instant) -> bool {
-        self.user_until.is_some_and(|until| now < until)
-    }
-
     fn driven_or_refuse(&self) -> Result<(), &'static str> {
         match self.run {
             Some(_) => Ok(()),
@@ -302,7 +283,7 @@ pub(crate) fn bounded(mut step: RunStep) -> RunStep {
     step
 }
 
-fn clip(text: &str, limit: usize) -> String {
+pub(crate) fn clip(text: &str, limit: usize) -> String {
     text.trim().chars().take(limit).collect()
 }
 
@@ -325,25 +306,10 @@ mod tests {
     }
 
     #[test]
-    fn user_input_holds_the_run_back_until_the_user_goes_idle() {
-        let mut codrive = driven();
-        let now = Instant::now();
-
-        assert!(codrive.user_input(now));
-
-        assert_eq!(codrive.admit(now), Err(USER_ACTIVE));
-        assert_eq!(codrive.admit(now + USER_IDLE / 2), Err(USER_ACTIVE));
-        assert_eq!(codrive.admit(now + USER_IDLE), Ok(()));
-        assert!(codrive.control(now, None).unwrap().user_active);
-        assert!(!codrive.control(now + USER_IDLE, None).unwrap().user_active);
-    }
-
-    #[test]
     fn a_tab_no_run_drives_takes_no_co_drive_input() {
         let mut codrive = CoDrive::default();
 
-        assert!(!codrive.user_input(Instant::now()));
-        assert_eq!(codrive.control(Instant::now(), Some(RUN)), None);
+        assert_eq!(codrive.control(Some(RUN)), None);
         assert_eq!(codrive.pause(), Err(NOT_DRIVEN));
         assert_eq!(codrive.steer(STEER), Err(NOT_DRIVEN));
     }
@@ -351,20 +317,19 @@ mod tests {
     #[test]
     fn a_paused_run_acts_only_on_the_step_let_through() {
         let mut codrive = driven();
-        let now = Instant::now();
 
         codrive.pause().unwrap();
-        let paused = codrive.admit(now);
+        let paused = codrive.admit();
         codrive.step().unwrap();
-        let stepping = codrive.admit(now);
+        let stepping = codrive.admit();
         codrive.stepped();
-        let after = codrive.admit(now);
+        let after = codrive.admit();
         codrive.resume().unwrap();
 
         assert_eq!(paused, Err(RUN_PAUSED));
         assert_eq!(stepping, Ok(()));
         assert_eq!(after, Err(RUN_PAUSED));
-        assert_eq!(codrive.admit(now), Ok(()));
+        assert_eq!(codrive.admit(), Ok(()));
         assert!(!codrive.view().unwrap().paused);
     }
 
@@ -375,23 +340,14 @@ mod tests {
             codrive.steer(&format!("{STEER} {index}")).unwrap();
         }
 
-        let unread = codrive.control(Instant::now(), None).unwrap().steer;
-        let other = codrive
-            .control(Instant::now(), Some(OTHER_RUN))
-            .unwrap()
-            .steer;
-        let read = codrive.control(Instant::now(), Some(RUN)).unwrap().steer;
+        let unread = codrive.control(None).unwrap().steer;
+        let other = codrive.control(Some(OTHER_RUN)).unwrap().steer;
+        let read = codrive.control(Some(RUN)).unwrap().steer;
 
         assert!(unread.is_empty() && other.is_empty());
         assert_eq!(read.len(), MAX_STEERS);
         assert_eq!(read[0], format!("{STEER} 1"));
-        assert!(
-            codrive
-                .control(Instant::now(), Some(RUN))
-                .unwrap()
-                .steer
-                .is_empty()
-        );
+        assert!(codrive.control(Some(RUN)).unwrap().steer.is_empty());
     }
 
     #[test]
@@ -401,13 +357,7 @@ mod tests {
         for blank in BLANK_STEERS {
             assert_eq!(codrive.steer(blank), Err(EMPTY_STEER));
         }
-        assert!(
-            codrive
-                .control(Instant::now(), Some(RUN))
-                .unwrap()
-                .steer
-                .is_empty()
-        );
+        assert!(codrive.control(Some(RUN)).unwrap().steer.is_empty());
     }
 
     #[test_case(Some(HANDOFF), true ; "waiting_keeps_the_run")]
@@ -483,6 +433,10 @@ mod tests {
         let step = bounded(step);
 
         assert_eq!(step.top.len(), MAX_LIKELY);
-        assert!(step.top.iter().all(|likely| likely.label.chars().count() == MAX_LIKELY_CHARS));
+        assert!(
+            step.top
+                .iter()
+                .all(|likely| likely.label.chars().count() == MAX_LIKELY_CHARS)
+        );
     }
 }

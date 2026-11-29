@@ -536,8 +536,10 @@ impl Notifier {
                 () = wake_at(wake) => {}
                 () = self.device_sessions.notifications_changed() => {}
                 () = tabs_changed(&mut tabs) => {
+                    let hosts = self.linked();
                     for session in newly_waiting(&mut told, self.browsers.waiting()) {
-                        self.alert(session, SELF_NODE, Alert::Browser, &mut outbox, &stop);
+                        let node = hosts.get(&session).map_or(SELF_NODE, |seen| seen.node.as_str());
+                        self.alert(session, node, Alert::Browser, &mut outbox, &stop);
                     }
                 }
                 () = stop.cancelled() => break,

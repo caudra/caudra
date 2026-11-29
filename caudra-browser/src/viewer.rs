@@ -359,13 +359,13 @@ pub(crate) fn send(out: &mpsc::UnboundedSender<Outgoing>, message: &ServerMessag
 
 /// Whether input from a viewer showing `session`'s tab may reach it: an unclaimed tab becomes the
 /// user's, and a tab the agent drives refuses it.
-pub(crate) fn claim(
+pub(crate) async fn claim(
     browser: &Browser,
     session: Option<&ViewerSession>,
     out: &mpsc::UnboundedSender<Outgoing>,
 ) -> Option<String> {
     let tab = session?.tab().to_owned();
-    match browser.claim_for_user(&tab) {
+    match browser.claim_for_user(&tab).await {
         Ok(()) => Some(tab),
         Err(_) => {
             send(out, &ServerMessage::OwnerBlocked { tab });
@@ -457,7 +457,7 @@ pub(crate) async fn control(
         }
         ClientMessage::Release => {
             if let Some(session) = session {
-                browser.release(session.tab());
+                browser.hand_back(session.tab(), None)?;
             }
         }
         ClientMessage::Steer { text } => steer(browser, session, |codrive| codrive.steer(&text))?,
@@ -465,25 +465,25 @@ pub(crate) async fn control(
         ClientMessage::Resume => steer(browser, session, CoDrive::resume)?,
         ClientMessage::Step => steer(browser, session, CoDrive::step)?,
         ClientMessage::InsertText { text } | ClientMessage::Paste { text } => {
-            if claimed().is_some()
+            if claimed().await.is_some()
                 && let Some(session) = session
             {
                 session.notify(INSERT_TEXT, json!({ "text": clipped(&text) }));
             }
         }
         ClientMessage::Navigate { url } => {
-            if let Some(tab) = claimed() {
+            if let Some(tab) = claimed().await {
                 browser.navigate(&tab, &url).await?;
             }
         }
         ClientMessage::Back | ClientMessage::Forward => {
-            if let Some(tab) = claimed() {
+            if let Some(tab) = claimed().await {
                 let forward = matches!(message, ClientMessage::Forward);
                 browser.history_step(&tab, forward).await?;
             }
         }
         ClientMessage::Reload | ClientMessage::Stop => {
-            if let Some(tab) = claimed() {
+            if let Some(tab) = claimed().await {
                 let method = match message {
                     ClientMessage::Reload => "Page.reload",
                     _ => "Page.stopLoading",
@@ -492,17 +492,17 @@ pub(crate) async fn control(
             }
         }
         ClientMessage::Dialog { accept, text } => {
-            if let Some(tab) = claimed() {
+            if let Some(tab) = claimed().await {
                 browser.answer_dialog(&tab, accept, &text).await?;
             }
         }
         ClientMessage::Files { files } => {
-            if let Some(tab) = claimed() {
+            if let Some(tab) = claimed().await {
                 browser.choose_files(&tab, &files).await?;
             }
         }
         ClientMessage::Pick { index } => {
-            if let Some(tab) = claimed() {
+            if let Some(tab) = claimed().await {
                 browser.pick(&tab, index).await?;
             }
         }
@@ -855,12 +855,12 @@ impl Viewer {
         self.last_frame_at = Instant::now();
     }
 
-    fn may_input(&self) -> Option<String> {
-        claim(&self.browser, self.session.as_ref(), &self.out)
+    async fn may_input(&self) -> Option<String> {
+        claim(&self.browser, self.session.as_ref(), &self.out).await
     }
 
-    fn input(&self, method: &str, params: Value) {
-        if self.may_input().is_some()
+    async fn input(&self, method: &str, params: Value) {
+        if self.may_input().await.is_some()
             && let Some(session) = &self.session
         {
             session.notify(method, params);
@@ -930,7 +930,7 @@ impl Viewer {
                 let params = json!({ "type": event, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": click_count, "modifiers": modifiers });
                 match event {
                     MouseEvent::Moved => self.hover(params),
-                    MouseEvent::Pressed | MouseEvent::Released => self.input(MOUSE_EVENT, params),
+                    MouseEvent::Pressed | MouseEvent::Released => self.input(MOUSE_EVENT, params).await,
                 }
             }
             ClientMessage::Wheel {
@@ -942,12 +942,12 @@ impl Viewer {
             } => self.input(
                 MOUSE_EVENT,
                 json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": modifiers }),
-            ),
-            ClientMessage::Key(key) => self.input(KEY_EVENT, key_params(&key)),
+            ).await,
+            ClientMessage::Key(key) => self.input(KEY_EVENT, key_params(&key)).await,
             ClientMessage::Touch { event, points } => self.input(
                 TOUCH_EVENT,
                 json!({ "type": event, "touchPoints": points, "modifiers": 0 }),
-            ),
+            ).await,
             ClientMessage::Ime {
                 text,
                 sel_start,
@@ -955,9 +955,9 @@ impl Viewer {
             } => self.input(
                 IME_EVENT,
                 json!({ "text": text, "selectionStart": sel_start, "selectionEnd": sel_end }),
-            ),
+            ).await,
             ClientMessage::Grab { on } => {
-                if self.may_input().is_some()
+                if self.may_input().await.is_some()
                     && let Some(session) = &self.session
                 {
                     let mode = match on {

@@ -4,7 +4,7 @@
 //! live in its profile's browser and in any other profile the agent opened one in, and every
 //! listing of them spans those browsers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -814,12 +814,22 @@ impl Browsers {
     /// browser holds it; any other on the browser holding the project's active tab, else the
     /// project's own. A `status` lists the project's tabs and downloads in every browser and the
     /// named profiles. An `open` holds the project's switch and
-    /// its profile's guard, so neither a switch nor a deletion strands its tab.
+    /// its profile's guard, so neither a switch nor a deletion strands its tab. Session `session`
+    /// opens no tab while it waits for one the user holds in any browser.
     pub(crate) async fn agent(
         &self,
         project: &str,
+        session: Option<&str>,
         request: AgentRequest,
     ) -> Result<Value, String> {
+        if agent::opens_without_a_tab(&request)
+            && let Some(held) = self
+                .running_browsers()
+                .iter()
+                .find_map(|browser| browser.awaited_by(project, session))
+        {
+            return Err(BrowserError::UserHolds(held).to_string());
+        }
         if let AgentRequest::Download { guid } = &request {
             return agent::downloaded(self.download(project, guid), guid)
                 .map_err(|error| error.to_string());
@@ -861,13 +871,18 @@ impl Browsers {
             },
         };
         let listing = matches!(request, AgentRequest::Status);
-        let mut answer = agent::run(&supervisor, project, request)
+        let mut answer = agent::run(&supervisor, project, session, request)
             .await
             .map_err(|error| error.to_string())?;
         if listing {
             let (running, tabs, active) = self.project_state(project, &supervisor.profile().name);
             answer[RUNNING_FIELD] = json!(running);
-            answer[TABS_FIELD] = json!(tabs);
+            let held: HashSet<String> = self
+                .running_browsers()
+                .iter()
+                .flat_map(|browser| browser.held_tabs(project))
+                .collect();
+            answer[TABS_FIELD] = json!(agent::listed(&tabs, &held));
             answer[ACTIVE_FIELD] = json!(active);
             answer[PROFILES_FIELD] = json!(self.names().await?);
             answer[DOWNLOADS_FIELD] = json!(

@@ -62,11 +62,7 @@ struct Form {
     paused: usize,
     /// Steps the user let through the pause.
     steps: usize,
-    /// Observations that show the user active.
-    active: usize,
-    /// Observations after each action that show the user active again.
-    active_after: usize,
-    /// Performs the user's input holds back, though the observation before showed them idle.
+    /// Performs the user's pause holds back, though the observation before showed none.
     hold: usize,
     /// What the user steered the run with, which the next observation carries.
     steer: Vec<String>,
@@ -84,6 +80,10 @@ struct Form {
     block: Option<Sender<()>>,
     /// The user took the tab over, so observations are refused.
     taken: bool,
+    /// The tab and reason of each handoff the driver asked for.
+    handoffs: Vec<(Option<String>, String)>,
+    /// The session each call named.
+    sessions: Vec<Option<String>>,
 }
 
 impl Form {
@@ -91,11 +91,11 @@ impl Form {
         let control = RunControl {
             paused: self.paused > 0,
             step: self.steps > 0,
-            user_active: self.active > 0,
             steer: std::mem::take(&mut self.steer),
         };
-        self.paused = self.paused.saturating_sub(usize::from(self.paused != usize::MAX));
-        self.active = self.active.saturating_sub(1);
+        self.paused = self
+            .paused
+            .saturating_sub(usize::from(self.paused != usize::MAX));
         control
     }
 }
@@ -110,12 +110,13 @@ impl Page {
 
     fn reply(&self, call: AgentCall) -> Result<Value, String> {
         let mut form = self.0.lock().unwrap();
+        form.sessions.push(call.session);
         match call.request {
             AgentRequest::Observe {
                 marks, crops, run, ..
             } => {
                 if form.taken {
-                    return Err(USER_CONTROLS.to_owned());
+                    return Err(format!("the user took over tab {TAB}; {USER_HOLDS}"));
                 }
                 let mut page = observation();
                 if form
@@ -138,7 +139,8 @@ impl Page {
                     false => {
                         let mut email = element("e1", "textbox", "Email", &[Op::Type, Op::Press]);
                         email.value = form.email.clone();
-                        page.elements = vec![email, element("e2", "button", "Subscribe", &[Op::Click])];
+                        page.elements =
+                            vec![email, element("e2", "button", "Subscribe", &[Op::Click])];
                         if form.password {
                             let mut password = element("e3", "textbox", "Password", &[Op::Type]);
                             password.sensitive = true;
@@ -171,7 +173,7 @@ impl Page {
                 }
                 if form.hold > 0 {
                     form.hold -= 1;
-                    return Err(USER_ACTIVE.to_owned());
+                    return Err(RUN_PAUSED.to_owned());
                 }
                 if form.paused > 0 {
                     if form.steps == 0 {
@@ -180,7 +182,6 @@ impl Page {
                     form.steps -= 1;
                 }
                 form.performs.push((op, value.clone()));
-                form.active = form.active_after;
                 match (op, element.as_deref()) {
                     (Op::Type, Some("e1")) => form.email = value,
                     (Op::Click, Some("e2")) => form.sent = true,
@@ -191,6 +192,10 @@ impl Page {
             AgentRequest::Drive { event, .. } => {
                 form.events.push(event);
                 Ok(json!({ "tab": TAB }))
+            }
+            AgentRequest::Handoff { tab, reason } => {
+                form.handoffs.push((tab, reason));
+                Ok(json!({ "tab": TAB, "state": "waiting" }))
             }
             other => Err(format!("unexpected {other:?}")),
         }
@@ -436,6 +441,12 @@ fn a_run_fills_the_form_from_its_inputs_and_confirms_the_goal() {
     let requests = harness.requests.lock().unwrap();
     assert!(!requests[0].state.to_string().contains(EMAIL));
     assert_eq!(harness.writer.calls.load(Ordering::SeqCst), 0);
+    let sessions = &harness.page.0.lock().unwrap().sessions;
+    assert!(
+        sessions
+            .iter()
+            .all(|session| session.as_deref() == Some(SESSION))
+    );
 }
 
 #[test_case(0.95, 0.97, SURE, "stepped", 0 ; "sure_acts")]
@@ -454,7 +465,10 @@ fn confidence_routes_a_step(
             true => reply(request, &[], candidate_p),
             false => reply(
                 request,
-                &[(ask::OPERATION, "click", op_p), ("click_target", "e2", target_p)],
+                &[
+                    (ask::OPERATION, "click", op_p),
+                    ("click_target", "e2", target_p),
+                ],
                 0.0,
             ),
         })
@@ -525,7 +539,12 @@ fn a_run_without_text_stops_for_it_and_resumes_with_it() {
 
 #[test]
 fn the_side_model_writes_text_no_input_holds() {
-    let harness = harness(Form::default(), false, filling(ask::COMPOSE, SURE), Some(EMAIL));
+    let harness = harness(
+        Form::default(),
+        false,
+        filling(ask::COMPOSE, SURE),
+        Some(EMAIL),
+    );
 
     let result = run(&harness, spec(&[]), false);
 
@@ -590,7 +609,11 @@ fn an_endpoint_that_refuses_images_gets_text_only_for_the_rest_of_the_run() {
     assert_eq!(result["status"], "done", "{result}");
     let requests = harness.requests.lock().unwrap();
     assert_eq!(requests[0].images.len(), 1);
-    assert!(requests[1..].iter().all(|request| request.images.is_empty()));
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|request| request.images.is_empty())
+    );
 }
 
 #[test]
@@ -735,6 +758,10 @@ fn ended(harness: &Harness) -> Option<Option<String>> {
         })
 }
 
+fn handoffs(harness: &Harness) -> Vec<(Option<String>, String)> {
+    harness.page.0.lock().unwrap().handoffs.clone()
+}
+
 fn slept(harness: &Harness) -> Duration {
     *harness.clock.0.lock().unwrap()
 }
@@ -800,37 +827,7 @@ fn a_step_the_user_lets_through_takes_one_action_and_pauses_again() {
 }
 
 #[test]
-fn a_run_waits_while_the_user_is_active() {
-    let form = Form {
-        active: 2,
-        ..Form::default()
-    };
-    let harness = harness(form, false, filling("i1", SURE), None);
-
-    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
-
-    assert_eq!(result["status"], "done", "{result}");
-    assert_eq!(slept(&harness), HOLD_POLL * 2);
-}
-
-#[test]
-fn the_waits_of_one_call_share_one_budget() {
-    let polls = HOLD_WAIT.div_duration_f64(HOLD_POLL) as usize;
-    let form = Form {
-        active_after: polls * 2 / 3,
-        ..Form::default()
-    };
-    let harness = harness(form, false, filling("i1", SURE), None);
-
-    let result = run(&harness, spec(&[(EMAIL_KEY, EMAIL)]), false);
-
-    assert_eq!(result["reason"], USER_BUSY, "{result}");
-    assert_eq!(slept(&harness), HOLD_WAIT);
-    assert_eq!(ops(&result), ["type", "click"]);
-}
-
-#[test]
-fn an_action_the_users_input_held_back_is_decided_again() {
+fn an_action_the_users_pause_held_back_is_decided_again() {
     let form = Form {
         hold: 1,
         ..Form::default()
@@ -857,7 +854,11 @@ fn what_the_user_steers_with_joins_the_goal() {
     assert_eq!(result["status"], "done", "{result}");
     let requests = harness.requests.lock().unwrap();
     assert!(state(&requests[0]).contains(&format!("Guidance: {STEER}")));
-    assert!(requests.iter().all(|request| state(request).contains(STEER)));
+    assert!(
+        requests
+            .iter()
+            .all(|request| state(request).contains(STEER))
+    );
     let run = result["run"].as_str().map(str::to_owned);
     assert!(
         harness
@@ -894,10 +895,9 @@ fn guidance_the_engine_cannot_act_on_stops_quoting_it() {
 }
 
 #[test]
-fn a_human_check_hands_the_tab_to_the_user_and_leaves_it_waiting() {
-    let answers: Box<Answers> = Box::new(|request| {
-        Ok(reply(request, &[(ask::CHALLENGE, ask::HANDOFF, SURE)], 0.0))
-    });
+fn a_human_check_hands_the_tab_to_the_user() {
+    let answers: Box<Answers> =
+        Box::new(|request| Ok(reply(request, &[(ask::CHALLENGE, ask::HANDOFF, SURE)], 0.0)));
     let form = Form {
         challenge: true,
         ..Form::default()
@@ -908,14 +908,21 @@ fn a_human_check_hands_the_tab_to_the_user_and_leaves_it_waiting() {
 
     assert_eq!(result["needs"], "user", "{result}");
     assert_eq!(result["reason"], CHALLENGE_HANDOFF);
-    let statuses: Vec<StepStatus> = shown_steps(&harness).iter().map(|step| step.status).collect();
+    let statuses: Vec<StepStatus> = shown_steps(&harness)
+        .iter()
+        .map(|step| step.status)
+        .collect();
     assert_eq!(statuses, [StepStatus::Waiting]);
-    assert_eq!(ended(&harness), Some(Some(CHALLENGE_HANDOFF.to_owned())));
+    assert_eq!(
+        handoffs(&harness),
+        [(Some(TAB.to_owned()), CHALLENGE_HANDOFF.to_owned())]
+    );
+    assert_eq!(ended(&harness), Some(None));
 }
 
-#[test_case(BrowserDriver::Decisions ; "engine")]
-#[test_case(BrowserDriver::Agent ; "agent")]
-fn a_tab_the_user_took_over_waits_for_them(driver: BrowserDriver) {
+#[test_case(BrowserDriver::Decisions, true ; "engine")]
+#[test_case(BrowserDriver::Agent, false ; "agent")]
+fn a_tab_the_user_took_over_waits_for_them(driver: BrowserDriver, handed: bool) {
     let form = Form {
         taken: true,
         ..Form::default()
@@ -932,6 +939,7 @@ fn a_tab_the_user_took_over_waits_for_them(driver: BrowserDriver) {
     assert_eq!(result["needs"], "user");
     assert_eq!(result["reason"], TAKEN_OVER);
     assert!(harness.requests.lock().unwrap().is_empty());
+    assert_eq!(!handoffs(&harness).is_empty(), handed);
 }
 
 #[test]
@@ -942,7 +950,10 @@ fn each_decision_shows_its_target_and_the_likeliest_actions() {
 
     let shown = shown_steps(&harness);
     let statuses: Vec<StepStatus> = shown.iter().map(|step| step.status).collect();
-    assert_eq!(statuses, [StepStatus::Acting, StepStatus::Acting, StepStatus::Done]);
+    assert_eq!(
+        statuses,
+        [StepStatus::Acting, StepStatus::Acting, StepStatus::Done]
+    );
     assert_eq!(shown[0].op.as_deref(), Some("type"));
     assert_eq!(shown[0].target, Some([0.0, 0.0, 10.0, 10.0]));
     assert_eq!(shown[0].top[0].label, "type \"Email\"");

@@ -1,6 +1,7 @@
 //! What the agent asks of the browser, as the `browser` module of `code` sends it, and what it
 //! gets back. Anything the page wrote comes back marked `untrusted`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,13 +12,14 @@ use tokio::time;
 use url::Url;
 
 use crate::codrive::{CoDrive, RunEvent};
+use crate::hold::{AWAIT_SLICE, HandBack};
 use crate::observe::{self, Op};
 use crate::perform::{self, Action};
 use crate::prerender::{self, NetworkRules};
 use crate::render::{self, Frame};
 use crate::supervisor::Supervisor;
 use crate::tabs::{Browser, CAPTURE_DEADLINE, Settled, normalize_url};
-use crate::wire::{Download, Owner};
+use crate::wire::{Download, Owner, TabSummary};
 use crate::{BrowserError, CdpError, Flavor};
 
 pub const DIALOG_OPEN: &str =
@@ -27,7 +29,7 @@ pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or 
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 7;
+pub const AGENT_PROTOCOL_VERSION: u32 = 8;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -41,6 +43,9 @@ const WAIT_POLL: Duration = Duration::from_millis(100);
 /// Chromium can hold the capture after an overtaken one for about 10 s.
 const RETRY_CAPTURE_DEADLINE: Duration = Duration::from_secs(15);
 const LOADED: &str = "document.readyState === 'complete'";
+const HELD_BY_USER: &str = "held_by_user";
+/// What `status` leaves out of a tab the user holds: what its page says and where it is.
+const HELD_HIDES: &[&str] = &["url", "title", "favicon", "dialog"];
 
 /// A page's HTML after its scripts ran, for the agent to extract what it says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,15 +184,30 @@ pub enum AgentRequest {
         rules: NetworkRules,
         timeout_ms: u64,
     },
+    /// Hands the tab to the user for `reason`, such as a login or a human check, and the calling
+    /// session waits for it from then on. Answers with [`HandBack`]'s shape, `waiting`.
+    Handoff {
+        #[serde(default)]
+        tab: Option<String>,
+        reason: String,
+    },
+    /// Waits up to [`AWAIT_SLICE`] for the user to hand back the tab the calling session waits
+    /// for, answered with [`HandBack`]'s shape: `waiting` when they have not yet.
+    AwaitHandBack {
+        tab: String,
+    },
 }
 
 /// One agent call a terminal sends the running server: `request` on the browser of the project
-/// `directory` belongs to.
+/// `directory` belongs to, made by session `session`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCall {
     pub version: u32,
     pub directory: PathBuf,
+    /// The session whose agent makes the call, which waits for a tab the user takes from it.
+    #[serde(default)]
+    pub session: Option<String>,
     pub request: AgentRequest,
 }
 
@@ -231,6 +251,7 @@ impl AgentRequest {
                 | Self::WaitFor { .. }
                 | Self::Render { .. }
                 | Self::Prerender { .. }
+                | Self::AwaitHandBack { .. }
         )
     }
 
@@ -247,7 +268,9 @@ impl AgentRequest {
             | Self::Console { tab }
             | Self::Network { tab }
             | Self::WaitFor { tab, .. }
-            | Self::Dialog { tab, .. } => tab.as_deref(),
+            | Self::Dialog { tab, .. }
+            | Self::Handoff { tab, .. } => tab.as_deref(),
+            Self::AwaitHandBack { tab } => Some(tab),
             Self::Status
             | Self::Open { .. }
             | Self::Render { .. }
@@ -257,28 +280,46 @@ impl AgentRequest {
     }
 }
 
-/// Runs `request` on project `project`'s tabs of `supervisor`'s browser, starting it unless the
-/// request only asks for status.
+/// Runs `request` of session `session` on project `project`'s tabs of `supervisor`'s browser,
+/// starting it unless the request only asks for status or awaits a hand-back.
 pub async fn run(
     supervisor: &Arc<Supervisor>,
     project: &str,
+    session: Option<&str>,
     request: AgentRequest,
 ) -> Result<Value, BrowserError> {
-    if let AgentRequest::Status = request {
-        return Ok(status(supervisor, project));
+    match &request {
+        AgentRequest::Status => return Ok(status(supervisor, project)),
+        AgentRequest::AwaitHandBack { tab }
+            if !supervisor
+                .current()
+                .is_some_and(|browser| browser.belongs(tab, project)) =>
+        {
+            return Ok(json!(HandBack::closed(tab)));
+        }
+        _ => {}
     }
     let browser = supervisor.browser().await?;
+    if opens_without_a_tab(&request)
+        && let Some(held) = browser.awaited_by(project, session)
+    {
+        return Err(BrowserError::UserHolds(held));
+    }
     match request {
         AgentRequest::Status => Ok(status(supervisor, project)),
+        AgentRequest::AwaitHandBack { tab } => Ok(json!(
+            browser.await_hand_back(&tab, session, AWAIT_SLICE).await?
+        )),
         AgentRequest::Open { url, incognito, .. } => {
             let tab = browser
                 .open(&reachable(&url)?, Owner::Agent, project, incognito)
                 .await?;
+            browser.claim_for_agent(&tab, session)?;
             loaded(&browser, &tab).await
         }
         AgentRequest::Navigate { tab, url } => {
             let url = reachable(&url)?;
-            let tab = agents(&browser, project, tab.as_deref())?;
+            let tab = agents(&browser, project, session, tab.as_deref())?;
             browser.navigate(&tab, &url).await?;
             loaded(&browser, &tab).await
         }
@@ -288,17 +329,21 @@ pub async fn run(
             crops,
             run,
         } => {
-            let tab = readable(&browser, project, tab.as_deref())?;
+            let tab = readable(&browser, project, session, tab.as_deref())?;
             let mut observation = observe::observe(&browser, &tab, marks, &crops).await?;
             observation.run = browser.run_control(&tab, run.as_deref());
             Ok(json!(observation))
         }
         AgentRequest::Html { tab } => {
-            html(&browser, &readable(&browser, project, tab.as_deref())?).await
+            html(
+                &browser,
+                &readable(&browser, project, session, tab.as_deref())?,
+            )
+            .await
         }
         AgentRequest::Download { guid } => downloaded(browser.download(&guid, project), &guid),
         AgentRequest::Screenshot { tab } => {
-            let tab = readable(&browser, project, tab.as_deref())?;
+            let tab = readable(&browser, project, session, tab.as_deref())?;
             let shot = screenshot(&browser, &tab, json!({ "format": "png" })).await?;
             Ok(json!({ "tab": tab, "png": shot["data"] }))
         }
@@ -309,7 +354,10 @@ pub async fn run(
             guard,
             value,
         } => {
-            let tab = agents(&browser, project, tab.as_deref())?;
+            let tab = agents(&browser, project, session, tab.as_deref())?;
+            let fence = browser.fence(&tab)?;
+            let _acting = fence.lock().await;
+            browser.claim_for_agent(&tab, session)?;
             browser.admit_action(&tab)?;
             let action = Action {
                 op,
@@ -323,23 +371,28 @@ pub async fn run(
         }
         AgentRequest::Drive { tab, event } => {
             let tab = match event {
-                RunEvent::Start { .. } => agents(&browser, project, tab.as_deref())?,
+                RunEvent::Start { .. } => agents(&browser, project, session, tab.as_deref())?,
                 _ => browser.resolve(project, tab.as_deref())?,
             };
             browser.on_run(&tab, event)?;
             Ok(json!({ "tab": tab }))
         }
+        AgentRequest::Handoff { tab, reason } => {
+            let tab = browser.resolve(project, tab.as_deref())?;
+            browser.handoff(&tab, session, &reason)?;
+            Ok(json!(HandBack::waiting(&tab)))
+        }
         AgentRequest::Evaluate { tab, expression } => {
-            let tab = agents(&browser, project, tab.as_deref())?;
+            let tab = agents(&browser, project, session, tab.as_deref())?;
             evaluate(&browser, &tab, &expression).await
         }
         AgentRequest::Console { tab } => {
-            let tab = readable(&browser, project, tab.as_deref())?;
+            let tab = readable(&browser, project, session, tab.as_deref())?;
             let entries = browser.with_tab(&tab, |tab| json!(tab.console));
             Ok(json!({ "tab": tab, "entries": entries, "untrusted": true }))
         }
         AgentRequest::Network { tab } => {
-            let tab = readable(&browser, project, tab.as_deref())?;
+            let tab = readable(&browser, project, session, tab.as_deref())?;
             let requests = browser.with_tab(&tab, |tab| {
                 let current: Vec<_> = tab
                     .network
@@ -358,7 +411,7 @@ pub async fn run(
             url,
             timeout_ms,
         } => {
-            let tab = readable(&browser, project, tab.as_deref())?;
+            let tab = readable(&browser, project, session, tab.as_deref())?;
             let condition = match (text, selector, url) {
                 (Some(text), _, _) => format!(
                     "!!document.body && document.body.innerText.includes({})",
@@ -375,7 +428,7 @@ pub async fn run(
             Ok(json!({ "tab": tab, "waited_ms": waited.as_millis() as u64 }))
         }
         AgentRequest::Dialog { tab, accept, text } => {
-            let tab = agents(&browser, project, tab.as_deref())?;
+            let tab = agents(&browser, project, session, tab.as_deref())?;
             browser
                 .answer_dialog(&tab, accept, text.as_deref().unwrap_or_default())
                 .await?;
@@ -402,7 +455,7 @@ fn status(supervisor: &Supervisor, project: &str) -> Value {
         "executable": supervisor.executable(),
         "devtools": supervisor.executable().flavor == Flavor::Full,
         "profile": supervisor.profile().name,
-        "tabs": browser.as_ref().map(|browser| browser.summaries(project)).unwrap_or_default(),
+        "tabs": browser.as_ref().map(|browser| listed(&browser.summaries(project), &browser.held_tabs(project))).unwrap_or_default(),
         "active": browser.as_ref().and_then(|browser| browser.active(project)),
         "downloads": browser.map(|browser| browser.downloads(project)).unwrap_or_default(),
         "untrusted": true,
@@ -421,19 +474,59 @@ fn reachable(url: &str) -> Result<String, BrowserError> {
     }
 }
 
-/// A tab of project `project` the agent may read: any but one the user controls.
-fn readable(browser: &Browser, project: &str, tab: Option<&str>) -> Result<String, BrowserError> {
-    let tab = browser.resolve(project, tab)?;
-    match browser.owner(&tab) {
-        Some(Owner::User) => Err(BrowserError::UserControls),
-        _ => Ok(tab),
-    }
+/// Whether `request` opens a tab or starts a run on the active one, which a session waiting for
+/// a tab the user holds may not until the user stops it.
+pub fn opens_without_a_tab(request: &AgentRequest) -> bool {
+    matches!(
+        request,
+        AgentRequest::Open { .. }
+            | AgentRequest::Drive {
+                tab: None,
+                event: RunEvent::Start { .. },
+            }
+    )
 }
 
-/// A tab of project `project` the agent may change, which it controls from then on.
-fn agents(browser: &Browser, project: &str, tab: Option<&str>) -> Result<String, BrowserError> {
+/// Project `project`'s tabs as `status` lists them to the agent: one the user holds while a
+/// session waits for it shows as `held_by_user`, without its title, URL or icon.
+pub fn listed(tabs: &[TabSummary], held: &HashSet<String>) -> Vec<Value> {
+    tabs.iter()
+        .map(|summary| {
+            let mut listed = json!(summary);
+            if held.contains(&summary.id)
+                && let Some(fields) = listed.as_object_mut()
+            {
+                for hidden in HELD_HIDES {
+                    fields.remove(*hidden);
+                }
+                fields.insert(HELD_BY_USER.to_owned(), json!(true));
+            }
+            listed
+        })
+        .collect()
+}
+
+/// A tab of project `project` the agent of `session` may read: any but one the user controls.
+fn readable(
+    browser: &Browser,
+    project: &str,
+    session: Option<&str>,
+    tab: Option<&str>,
+) -> Result<String, BrowserError> {
     let tab = browser.resolve(project, tab)?;
-    browser.claim_for_agent(&tab)?;
+    browser.held(&tab, session)?;
+    Ok(tab)
+}
+
+/// A tab of project `project` the agent of `session` may change, which it controls from then on.
+fn agents(
+    browser: &Browser,
+    project: &str,
+    session: Option<&str>,
+    tab: Option<&str>,
+) -> Result<String, BrowserError> {
+    let tab = browser.resolve(project, tab)?;
+    browser.claim_for_agent(&tab, session)?;
     Ok(tab)
 }
 

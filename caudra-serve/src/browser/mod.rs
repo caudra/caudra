@@ -366,7 +366,10 @@ async fn answer(browsers: Arc<Browsers>, call: AgentCall) -> AgentReply {
     let Ok(Some(project)) = task::spawn_blocking(move || project_id(&directory)).await else {
         return AgentReply::Error(NOT_A_PROJECT.to_owned());
     };
-    browsers.agent(&project, call.request).await.into()
+    browsers
+        .agent(&project, call.session.as_deref(), call.request)
+        .await
+        .into()
 }
 
 /// Makes this server's browsers the ones the sessions this process hosts reach.

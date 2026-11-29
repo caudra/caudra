@@ -250,6 +250,8 @@ pub(crate) struct Ending {
     pub reason: Option<String>,
     pub field: Option<Value>,
     pub observation: Option<Value>,
+    /// The tab goes to the user, whose hand-back the session waits for.
+    pub handoff: bool,
 }
 
 impl Ending {
@@ -260,6 +262,7 @@ impl Ending {
             reason,
             field: None,
             observation: None,
+            handoff: false,
         }
     }
 
@@ -283,6 +286,14 @@ impl Ending {
         Self {
             need: Some(need),
             ..Self::of(Status::Needs, Some(reason.into()))
+        }
+    }
+
+    /// Waits for the user, who holds the tab until they hand it back.
+    fn handoff(reason: &str) -> Self {
+        Self {
+            handoff: true,
+            ..Self::needs(Need::User, reason)
         }
     }
 
@@ -535,6 +546,7 @@ impl Driver {
         AgentCall {
             version: AGENT_PROTOCOL_VERSION,
             directory: self.directory.clone(),
+            session: self.session.clone(),
             request,
         }
     }
@@ -557,12 +569,26 @@ impl Driver {
         Ok(())
     }
 
-    /// Leaves the run's tab waiting for the user when the run stopped for them, else undriven.
+    /// Hands the run's tab to the user when the run stopped for them to act on it, else leaves
+    /// it waiting for them when the run stopped for them otherwise, else undriven.
     async fn end(&self, id: &BrowserRunId, run: &Run, ending: &Ending) {
+        if ending.handoff
+            && let Some(reason) = ending.reason.clone()
+        {
+            let handed = self
+                .ask(AgentRequest::Handoff {
+                    tab: run.tab.clone(),
+                    reason,
+                })
+                .await;
+            if let Err(error) = handed {
+                tracing::warn!(%error, run = %id, "a run's tab was not handed to the user");
+            }
+        }
         let waiting = ending
             .reason
             .clone()
-            .filter(|_| ending.need == Some(Need::User));
+            .filter(|_| ending.need == Some(Need::User) && !ending.handoff);
         let ended = self
             .ask(AgentRequest::Drive {
                 tab: run.tab.clone(),

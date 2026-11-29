@@ -43,7 +43,7 @@ pub struct TabSummary {
     pub can_forward: bool,
     pub dialog: Option<Dialog>,
     pub file_chooser: Option<FileChooser>,
-    /// The run that drives the tab, whose actions the user's input holds back.
+    /// The run that drives the tab, which the user can pause, step and steer.
     pub driving: Option<Driving>,
     /// Requests the tab's filter lists and policies blocked since its page loaded.
     pub blocked: u64,

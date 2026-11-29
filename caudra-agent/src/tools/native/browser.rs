@@ -349,7 +349,10 @@ enum Request {
     Agent(AgentRequest),
     Read(Read),
     /// `run`, or `step` when `once`: the decision engine drives the page toward a goal.
-    Run { spec: RunSpec, once: bool },
+    Run {
+        spec: RunSpec,
+        once: bool,
+    },
 }
 
 /// A `read`: the agent extracts what the page or PDF says, after the server sent it over.
@@ -446,6 +449,7 @@ pub(crate) async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Valu
     let call = AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: ctx.permissions.project_cwd(),
+        session: ctx.session_id.as_ref().map(ToString::to_string),
         request,
     };
     reach.call(call).await.into()
@@ -472,6 +476,7 @@ impl PageRenderer for Prerenderer {
         let call = AgentCall {
             version: AGENT_PROTOCOL_VERSION,
             directory: self.directory.clone(),
+            session: None,
             request: AgentRequest::Prerender {
                 url: request.url.to_string(),
                 rules: NetworkRules {
@@ -702,9 +707,17 @@ fn header(request: &Request) -> String {
         }),
     };
     let action = value[ACTION_FIELD].as_str().unwrap_or(NAME);
-    match ["goal", "resume", "url", "element", "expression", "download", TAB_FIELD]
-        .iter()
-        .find_map(|field| value[*field].as_str())
+    match [
+        "goal",
+        "resume",
+        "url",
+        "element",
+        "expression",
+        "download",
+        TAB_FIELD,
+    ]
+    .iter()
+    .find_map(|field| value[*field].as_str())
     {
         Some(detail) => format!("{action} {detail}"),
         None => action.to_owned(),
@@ -1087,7 +1100,11 @@ mod tests {
         let rendered = smol::block_on(renderer.render(render_request())).unwrap();
 
         assert_eq!(
-            (rendered.url.as_str(), rendered.html.as_str(), rendered.truncated),
+            (
+                rendered.url.as_str(),
+                rendered.html.as_str(),
+                rendered.truncated
+            ),
             (URL, RENDERED_ARTICLE, true)
         );
         let calls = fake.calls.lock().unwrap();

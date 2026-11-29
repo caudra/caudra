@@ -32,13 +32,13 @@ use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::wire::{
     AssignProfile, BrowserStatus, ClientMessage, ConsoleEntry, CookieFormat, CookieImport,
-    CookieReport, CreateProfile, DevtoolsTicketReply, DomainCookies,
-    DevtoolsTicketRequest, Dialog, DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest,
-    DomInputError, DomInputKind, DomTarget, DomTouchPoint, Download, DownloadState,
-    FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent,
-    KeyInput, MouseButton, MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader,
-    STREAM_PROTOCOL_VERSION, ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea,
-    TabSummary, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
+    CookieReport, CreateProfile, DevtoolsTicketReply, DevtoolsTicketRequest, Dialog,
+    DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest, DomInputError, DomInputKind,
+    DomTarget, DomTouchPoint, DomainCookies, Download, DownloadState, FRAME_FORMAT_VERSION,
+    FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton,
+    MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader, STREAM_PROTOCOL_VERSION,
+    ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea, TabSummary, TouchEvent,
+    TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
@@ -138,6 +138,7 @@ const SKIPPED: &str = "skipped: no Chrome or Chromium on this machine";
 const CAPABILITY: &str = "c00112233445566778899aabbccddeeff";
 const DOC: &str = "d1";
 const PROJECT_ID: &str = "p1";
+const SESSION: &str = "s1";
 const OTHER_PROJECT_ID: &str = "p2";
 const WORK_PROFILE: &str = "work";
 const QA_PROFILE: &str = "qa";
@@ -431,6 +432,7 @@ fn call_in(directory: &Path, request: AgentRequest) -> AgentCall {
     AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: directory.to_owned(),
+        session: Some(SESSION.to_owned()),
         request,
     }
 }
@@ -664,15 +666,18 @@ async fn the_configured_filter_lists_filter_a_projects_own_profile_and_seed_new_
         FilterList::EasyPrivacy,
         FilterList::Url(Url::parse(LIST_URL).unwrap()),
     ];
-    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
-        .filtering(configured.clone());
+    let browsers =
+        Browsers::new(&StateDir::from_path(state.path().to_owned())).filtering(configured.clone());
 
     let own = browsers.status(PROJECT_ID).await.unwrap();
     let created = browsers.create_profile(WORK_PROFILE).unwrap();
     browsers
         .set_filter_lists(WORK_PROFILE, vec![FilterList::EasyList])
         .unwrap();
-    browsers.assign(PROJECT_ID, Some(WORK_PROFILE)).await.unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
     let named = browsers.status(PROJECT_ID).await.unwrap();
 
     assert_eq!(own.filter_lists, configured);
@@ -841,6 +846,7 @@ fn a_terminal_without_a_server_is_told_to_start_one() {
     let call = AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
+        session: None,
         request: AgentRequest::Status,
     };
 
@@ -965,11 +971,7 @@ fn a_named_profile_keeps_the_filter_lists_it_is_given_each_once() {
 #[test_case(WORK_PROFILE, StatusCode::NOT_FOUND, NO_SUCH_PROFILE ; "a_missing_profile")]
 #[test_case("project-p1", StatusCode::CONFLICT, OWN_FILTER_LISTS ; "a_projects_own_profile")]
 #[test_case("Work", StatusCode::BAD_REQUEST, NAME_INVALID ; "an_invalid_name")]
-fn filter_lists_go_only_to_a_named_profile_that_exists(
-    name: &str,
-    status: StatusCode,
-    why: &str,
-) {
+fn filter_lists_go_only_to_a_named_profile_that_exists(name: &str, status: StatusCode, why: &str) {
     let fixture = Fixture::without_browser();
 
     let set = fixture.set_filter_lists(name, vec![FilterList::EasyPrivacy]);
@@ -1228,7 +1230,12 @@ fn a_cookie_source_that_is_not_there_is_named() {
         Some(json!(request)),
     );
 
-    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", reply.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
     assert!(error_of(&reply).contains(NO_BROWSER), "{}", reply.body);
 }
 
@@ -1243,7 +1250,12 @@ fn a_cookie_import_without_a_browser_says_so() {
         Some(json!(request)),
     );
 
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
 }
 
 #[test]
@@ -1260,7 +1272,10 @@ fn a_cookie_import_writes_the_confirmed_domains_into_the_profiles_browser() {
         Some(json!(request)),
     );
 
-    assert_eq!(report_of(&reply).domains, one_cookie_for(OTHER_COOKIE_DOMAIN));
+    assert_eq!(
+        report_of(&reply).domains,
+        one_cookie_for(OTHER_COOKIE_DOMAIN)
+    );
     assert!(fixture.profiles()[0].running);
 }
 
@@ -1392,7 +1407,7 @@ fn a_shared_profile_keeps_each_projects_tabs_to_itself() {
 }
 
 #[test]
-fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it() {
+fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_from_the_session() {
     let Some(fixture) = Fixture::with_real_browser() else {
         return;
     };
@@ -1446,9 +1461,23 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it()
             .body,
     )
     .unwrap();
+    let AgentReply::Ok(held) = fixture.agent(&fixture.call(AgentRequest::Status)) else {
+        panic!("no status for the project once the user took its tab");
+    };
+    let reopened = fixture.agent(&fixture.call(open(PAGE.to_owned())));
 
     assert!(matches!(observed, AgentReply::Ok(_)), "{observed:?}");
     assert_eq!(listed["profile"], profile::auto_name(&fixture.id));
+    let held = &held["tabs"][0];
+    assert_eq!(
+        (&held["held_by_user"], held.get("title"), held.get("url")),
+        (&json!(true), None, None),
+        "{held}"
+    );
+    assert_eq!(
+        reopened,
+        AgentReply::Error(BrowserError::UserHolds(tab.clone()).to_string())
+    );
     assert_eq!(
         listed["tabs"]
             .as_array()
@@ -2773,11 +2802,26 @@ fn golden_wire_fixtures_match() {
         source: Source::Config,
         flavor: Flavor::Full,
     };
-    let cookie_reports = [CookieFormat::Chrome, CookieFormat::Netscape, CookieFormat::Json].map(|format| CookieReport {
+    let cookie_reports = [
+        CookieFormat::Chrome,
+        CookieFormat::Netscape,
+        CookieFormat::Json,
+    ]
+    .map(|format| CookieReport {
         format,
         domains: vec![
-            DomainCookies { domain: COOKIE_DOMAIN.to_owned(), cookies: 12, expired: 2, undecryptable: 3, unsupported: 1, refused: 1 },
-            DomainCookies { domain: OTHER_COOKIE_DOMAIN.to_owned(), ..DomainCookies::default() },
+            DomainCookies {
+                domain: COOKIE_DOMAIN.to_owned(),
+                cookies: 12,
+                expired: 2,
+                undecryptable: 3,
+                unsupported: 1,
+                refused: 1,
+            },
+            DomainCookies {
+                domain: OTHER_COOKIE_DOMAIN.to_owned(),
+                ..DomainCookies::default()
+            },
         ],
         notes: vec!["Skipped 3 encrypted cookies: the Secret Service gave no key".to_owned()],
     });
