@@ -283,6 +283,9 @@ const blob = (count: number, radius: number) => Array.from({ length: count }, (_
 })
 const filledLoop = (points: number[][], fillStyle: string, fields: object = {}) => [{ id: "loop", type: "freedraw", x: 0, y: 0, points, backgroundColor: "#a5d8ff", fillStyle, roughness: 0, strokeWidth: 1, ...fields }]
 const ROUNDNESS = { roundness: { type: 2 } }
+/** The spellings older files use for a rounded or sharp element in place of `roundness`. */
+const LEGACY_ROUND = { strokeSharpness: "round" }
+const LEGACY_SHARP = { strokeSharpness: "sharp" }
 const ROUND_LINE = { type: "line", ...ROUNDNESS }
 const SHARP_LINE = { type: "line" }
 
@@ -459,11 +462,23 @@ test.each([
 test.each([
   ["rounded rectangles", "rectangle", ROUNDNESS, `${TOO_COMPLEX} outlines`],
   ["rounded diamonds", "diamond", ROUNDNESS, `${TOO_COMPLEX} outlines`],
+  ["rectangles an older file rounds", "rectangle", LEGACY_ROUND, `${TOO_COMPLEX} outlines`],
+  ["diamonds an older file rounds", "diamond", { ...LEGACY_ROUND, roundness: null }, `${TOO_COMPLEX} outlines`],
   ["sharp rectangles", "rectangle", {}, null],
   ["sharp diamonds", "diamond", {}, null],
+  ["rectangles an older file keeps sharp", "rectangle", LEGACY_SHARP, null],
 ])("400 %s 99,000 wide stacked in one place are priced for the distances simplify measures on the points rough.js's path samples on each", (_, type, fields, refused) => {
   const shapes = Array.from({ length: 400 }, (_, index) => shape(type, { id: `${index}`, width: 99_000, height: 99_000, ...fields }))
   expect(refusal(shapes)).toBe(refused)
+})
+
+test.each(["rectangle", "diamond", "iframe", "embeddable"])("a %s an older file rounds with strokeSharpness is priced as one with a roundness", (type) => {
+  const work = (fields: object) => sceneWork([shape(type, { width: 500, height: 300, ...fields })])
+  const rounded = work(ROUNDNESS)
+  expect(rounded).toBeGreaterThan(work({}))
+  for (const legacy of [LEGACY_ROUND, { ...LEGACY_ROUND, roundness: null }, { ...LEGACY_ROUND, roundness: false }]) expect(work(legacy)).toBe(rounded)
+  expect(work({ ...ROUNDNESS, ...LEGACY_SHARP })).toBe(rounded)
+  expect(work(LEGACY_SHARP)).toBe(work({}))
 })
 
 test.each([

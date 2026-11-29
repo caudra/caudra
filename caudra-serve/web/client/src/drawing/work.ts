@@ -22,6 +22,9 @@ const ELLIPSE_POINTS_PER_STEP = 4
 /** The shapes the pin draws through rough.js's `path` when they are rounded. `path` samples the
  * outline at a flatness of 1 and runs `simplify` over the samples, fill or not. */
 const ROUNDED_PATHS: ReadonlySet<string> = new Set(["rectangle", "diamond", "iframe", "embeddable"])
+/** The `strokeSharpness` older files write for a rounded element, which restore turns into a
+ * `roundness` when the element has none. */
+const LEGACY_ROUND = "round"
 /** A rounded shape `w` by `h` samples fewer than `ROUNDED_LEAST_SAMPLES + ROUNDED_SAMPLE_GROWTH * sqrt(w + h)`
  * points, and `simplify` measures fewer than that to the power 1.5 on them, since each split of a
  * convex outline falls near its middle: at most 0.8 of it over every size from 0.25 to 100,000 on
@@ -247,7 +250,7 @@ function ellipsePoints(width: number, height: number): number {
  * elbow arrow of `count` points or a rounded shape `width` by `height`. */
 function pathTests(type: string, element: Fields, width: number, height: number, count: number): number {
   if (type === ARROW && element.elbowed) return simplifyTests(ELBOW_SAMPLES_PER_POINT * count)
-  if (!ROUNDED_PATHS.has(type) || !element.roundness) return 0
+  if (!ROUNDED_PATHS.has(type) || !(element.roundness || element.strokeSharpness === LEGACY_ROUND)) return 0
   const samples = ROUNDED_LEAST_SAMPLES + ROUNDED_SAMPLE_GROWTH * Math.sqrt(width + height)
   return samples * Math.sqrt(samples)
 }
