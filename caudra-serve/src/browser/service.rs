@@ -4,7 +4,7 @@
 //! live in its profile's browser and in any other profile the agent opened one in, and every
 //! listing of them spans those browsers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -853,7 +853,11 @@ impl Browsers {
             return Err(BrowserError::UserHolds(held).into());
         }
         if let AgentRequest::Download { guid } = &request {
-            return Ok(agent::downloaded(self.download(project, guid), guid)?);
+            let found = self
+                .running_browsers()
+                .iter()
+                .find_map(|browser| browser.agent_download(guid, project));
+            return Ok(agent::downloaded(found, guid)?);
         }
         let switch = self.switches.of(project);
         let _switching = match request {
@@ -895,12 +899,7 @@ impl Browsers {
         if listing {
             let (running, tabs, active) = self.project_state(project, &supervisor.profile().name);
             answer[RUNNING_FIELD] = json!(running);
-            let held: HashSet<String> = self
-                .running_browsers()
-                .iter()
-                .flat_map(|browser| browser.held_tabs(project))
-                .collect();
-            answer[TABS_FIELD] = json!(agent::listed(&tabs, &held));
+            answer[TABS_FIELD] = json!(agent::listed(&tabs));
             answer[ACTIVE_FIELD] = json!(active);
             answer[PROFILES_FIELD] = json!(self.names().await?);
             answer[DOWNLOADS_FIELD] = json!(

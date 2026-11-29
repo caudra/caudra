@@ -25,6 +25,7 @@ use crate::discover::Flavor;
 use crate::filters::{COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer};
 use crate::hold::{
     self, HANDOFF_NEEDS_SESSION, HandBack, Held, Hold, NOT_WAITER, PageMark, Resolution,
+    USED_MEANWHILE,
 };
 use crate::launch::Launched;
 use crate::origin::sources::{RECORD_STACKS, Sources};
@@ -126,6 +127,8 @@ struct Started {
     download: Download,
     project: String,
     context: TabContext,
+    /// Whether the agent may see it: the user did not control its tab when it started.
+    agents: bool,
 }
 
 /// A tab to open again after a restart.
@@ -176,6 +179,8 @@ pub(crate) struct Tab {
     /// The user's holds of the tab, newest last: the one its waiter waits for, and the ended ones
     /// whose waiters have not heard how yet.
     holds: Vec<Hold>,
+    /// The user's takeovers of the tab, so an agent's call that one overtook drops its answer.
+    takeovers: u64,
     /// Held by the agent's action under way, so the user's input taking the tab over reaches the
     /// page only after it.
     fence: Arc<AsyncMutex<()>>,
@@ -230,6 +235,7 @@ impl Tab {
             intercepting: false,
             last_agent_session: None,
             holds: Vec::new(),
+            takeovers: 0,
             fence: Arc::default(),
         }
     }
@@ -257,6 +263,24 @@ impl Tab {
         }
     }
 
+    /// The user's takeovers of the tab so far, when `session`'s agent may read it: why not when
+    /// the user controls it.
+    fn readable(&self, session: Option<&str>) -> Result<u64, BrowserError> {
+        match self.owner {
+            Owner::User => Err(self.held_refusal(session)),
+            _ => Ok(self.takeovers),
+        }
+    }
+
+    /// Why what `session`'s agent read of or did to the tab since the user's `takeovers`
+    /// takeovers of it may not reach the agent: the user controls the tab, or took it over since.
+    fn kept(&self, session: Option<&str>, takeovers: u64) -> Result<(), BrowserError> {
+        match self.readable(session)? == takeovers {
+            true => Ok(()),
+            false => Err(refused(USED_MEANWHILE)),
+        }
+    }
+
     /// Hands the tab to the user. A tab the agent controlled starts a hold its last agent session
     /// waits on; one held already keeps its hold.
     fn take(&mut self, reason: Option<String>) {
@@ -270,6 +294,9 @@ impl Tab {
             while self.holds.len() > MAX_ENDED_HOLDS + 1 {
                 self.holds.remove(0);
             }
+        }
+        if self.owner != Owner::User {
+            self.takeovers += 1;
         }
         self.owner = Owner::User;
     }
@@ -914,14 +941,25 @@ impl Browser {
         }
     }
 
-    /// Why `session`'s agent may not read or change `id`, which the user controls: `Ok` when
-    /// the user does not.
-    pub(crate) fn held(&self, id: &str, session: Option<&str>) -> Result<(), BrowserError> {
-        match locked(&self.registry).tab(id) {
-            None => Err(BrowserError::NoTab(id.to_owned())),
-            Some(tab) if tab.owner == Owner::User => Err(tab.held_refusal(session)),
-            Some(_) => Ok(()),
-        }
+    /// [`Tab::readable`] of `id`.
+    pub(crate) fn readable(&self, id: &str, session: Option<&str>) -> Result<u64, BrowserError> {
+        locked(&self.registry)
+            .tab(id)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?
+            .readable(session)
+    }
+
+    /// [`Tab::kept`] of `id`.
+    pub(crate) fn kept(
+        &self,
+        id: &str,
+        session: Option<&str>,
+        takeovers: u64,
+    ) -> Result<(), BrowserError> {
+        locked(&self.registry)
+            .tab(id)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?
+            .kept(session, takeovers)
     }
 
     /// A hold of a tab of project `project` that `session` waits for.
@@ -929,16 +967,6 @@ impl Browser {
         locked(&self.registry)
             .project_tabs(project)
             .find_map(|tab| tab.held_for(session))
-    }
-
-    /// Project `project`'s tabs the user holds while a session waits for them, which the agent
-    /// sees neither the title nor the URL of.
-    pub fn held_tabs(&self, project: &str) -> HashSet<String> {
-        locked(&self.registry)
-            .project_tabs(project)
-            .filter(|tab| tab.owner == Owner::User && tab.pending_hold().is_some())
-            .map(|tab| tab.id.clone())
-            .collect()
     }
 
     /// How the user's hold `hold` of `id` that `session` waits for ended, waiting `within` at
@@ -1083,13 +1111,14 @@ impl Browser {
             .collect()
     }
 
-    /// Gives `id` to the agent of `session`, which waits for it should the user take it over.
+    /// Gives `id` to the agent of `session`, which waits for it should the user take it over:
+    /// answered with the user's takeovers of it so far.
     pub(crate) fn claim_for_agent(
         &self,
         id: &str,
         session: Option<&str>,
-    ) -> Result<(), BrowserError> {
-        let claimed = {
+    ) -> Result<u64, BrowserError> {
+        let (claimed, takeovers) = {
             let mut registry = locked(&self.registry);
             let tab = registry
                 .tab_mut(id)
@@ -1100,12 +1129,13 @@ impl Browser {
             if let Some(session) = session {
                 tab.last_agent_session = Some(session.to_owned());
             }
-            std::mem::replace(&mut tab.owner, Owner::Agent) != Owner::Agent
+            let claimed = std::mem::replace(&mut tab.owner, Owner::Agent) != Owner::Agent;
+            (claimed, tab.takeovers)
         };
         if claimed {
             self.publish_tabs();
         }
-        Ok(())
+        Ok(takeovers)
     }
 
     fn on_browser_event(self: &Arc<Self>, event: &Value) {
@@ -1173,11 +1203,14 @@ impl Browser {
                 let frame = params["frameId"].as_str().unwrap_or_default();
                 let project = {
                     let mut registry = locked(&self.registry);
-                    let (project, context) = registry
+                    let (project, context, agents) = registry
                         .tabs
                         .iter()
                         .find(|tab| tab.id == frame || tab.frames.contains(frame))
-                        .map(|tab| (tab.project.clone(), tab.context.clone()))
+                        .map(|tab| {
+                            let agents = tab.owner != Owner::User;
+                            (tab.project.clone(), tab.context.clone(), agents)
+                        })
                         .unwrap_or_default();
                     registry.downloads.insert(
                         download.guid.clone(),
@@ -1185,6 +1218,7 @@ impl Browser {
                             download: download.clone(),
                             project: project.clone(),
                             context,
+                            agents,
                         },
                     );
                     project
@@ -1214,12 +1248,13 @@ impl Browser {
         }
     }
 
-    /// Project `project`'s downloads, finished or not.
+    /// Project `project`'s downloads the agent may see, finished or not: none that started in a
+    /// tab the user controlled.
     pub fn downloads(&self, project: &str) -> Vec<Download> {
         locked(&self.registry)
             .downloads
             .values()
-            .filter(|started| started.project == project)
+            .filter(|started| started.project == project && started.agents)
             .map(|started| started.download.clone())
             .collect()
     }
@@ -1227,10 +1262,24 @@ impl Browser {
     /// The file a finished download of project `project` wrote, named by its guid: in the
     /// profile's downloads, or in its incognito context's own directory.
     pub fn download(&self, guid: &str, project: &str) -> Option<(Download, PathBuf)> {
+        self.download_where(guid, project, |_| true)
+    }
+
+    /// [`Self::download`] when the agent may see it.
+    pub fn agent_download(&self, guid: &str, project: &str) -> Option<(Download, PathBuf)> {
+        self.download_where(guid, project, |started| started.agents)
+    }
+
+    fn download_where(
+        &self,
+        guid: &str,
+        project: &str,
+        seen: impl FnOnce(&Started) -> bool,
+    ) -> Option<(Download, PathBuf)> {
         let (download, context) = locked(&self.registry)
             .downloads
             .get(guid)
-            .filter(|started| started.project == project)
+            .filter(|started| started.project == project && seen(started))
             .map(|started| (started.download.clone(), started.context.clone()))?;
         let directory = match context {
             TabContext::Default => self.files.downloads.clone(),
@@ -2611,7 +2660,7 @@ mod tests {
         upload_name,
     };
     use crate::BrowserError;
-    use crate::hold::{Held, PageMark, Resolution};
+    use crate::hold::{Held, PageMark, Resolution, USED_MEANWHILE};
 
     const PROJECT: &str = "p1";
     const TAB: &str = "t1";
@@ -2857,6 +2906,36 @@ mod tests {
         }
 
         assert_eq!(taken.holds.len(), MAX_ENDED_HOLDS + 1);
+    }
+
+    #[test_case(false, Ok(()) ; "untouched")]
+    #[test_case(true, Err(BrowserError::Refused(USED_MEANWHILE.to_owned())) ; "taken_and_handed_back")]
+    fn a_read_the_user_overtook_never_reaches_the_agent(
+        taken_meanwhile: bool,
+        expected: Result<(), BrowserError>,
+    ) {
+        let mut read = driven(Owner::Agent);
+        let takeovers = read.readable(Some(WAITER)).unwrap();
+
+        if taken_meanwhile {
+            read.take(None);
+            handed_back(&mut read);
+        }
+
+        assert_eq!(read.kept(Some(WAITER), takeovers), expected);
+    }
+
+    #[test]
+    fn a_read_of_a_tab_the_user_still_holds_is_refused_as_held() {
+        let mut read = driven(Owner::Agent);
+        let takeovers = read.readable(Some(WAITER)).unwrap();
+
+        read.take(None);
+
+        assert!(matches!(
+            read.kept(Some(WAITER), takeovers),
+            Err(BrowserError::UserHolds(_))
+        ));
     }
 
     #[test]

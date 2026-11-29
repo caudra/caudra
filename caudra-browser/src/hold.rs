@@ -18,6 +18,7 @@ pub const MAX_NOTE_CHARS: usize = 500;
 pub const NOTE_TOO_LONG: &str = "a note to the agent takes at most 500 characters";
 pub const NOT_WAITER: &str = "another session waits for this tab";
 pub const HANDOFF_NEEDS_SESSION: &str = "a handoff needs a session to wait for the tab";
+pub const USED_MEANWHILE: &str = "The user took this tab over while your call ran, so its answer is dropped. Observe the tab again.";
 
 /// A hold of a tab the user took from the calling session, which waits for them to end it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

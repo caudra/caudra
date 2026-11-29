@@ -127,6 +127,7 @@ const SECOND_TITLE: &str = "Second";
 const HANDOFF_REASON: &str = "solve the captcha";
 const SHORT_SLICE: Duration = Duration::from_millis(50);
 const UNKNOWN_TAB: &str = "unknown";
+const NEVER_SHOWN: &str = "never shown";
 const OTHER_PROJECT: &str = "p2";
 const DOWNLOAD: &str = "/download";
 const DOWNLOAD_BODY: &str = "downloaded";
@@ -1303,6 +1304,69 @@ async fn a_held_tab_keeps_its_page_from_the_agent_and_its_waiter_from_opening_ta
         run_as(&lab, Some(OTHER_SESSION), opening(&lab))
             .await
             .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_ends_the_agents_wait_on_the_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let supervisor = Arc::clone(&lab.supervisor);
+    let waiting = tokio::spawn({
+        let tab = tab.clone();
+        async move {
+            let request = AgentRequest::WaitFor {
+                tab: Some(tab),
+                text: Some(NEVER_SHOWN.to_owned()),
+                selector: None,
+                url: None,
+                timeout_ms: Some(2 * DEADLINE.as_millis() as u64),
+            };
+            agent::run(&supervisor, PROJECT, Some(SESSION), request).await
+        }
+    });
+
+    let held = take_over(&browser, &tab).await;
+
+    let answer = time::timeout(DEADLINE, waiting).await.unwrap().unwrap();
+    assert_eq!(answer, Err(BrowserError::UserHolds(held)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_the_user_started_stays_from_the_agent() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, _held) = taken_over(&lab).await;
+    let (mut viewer, _input) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
+
+    browser
+        .navigate(&tab, &format!("{}{DOWNLOAD}", lab.site))
+        .await
+        .ok();
+    let ServerMessage::Download { download, .. } = next_text(&mut viewer, |message| {
+        matches!(message, ServerMessage::Download { download, .. } if download.state == DownloadState::Completed)
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+
+    assert!(browser.download(&download.guid, PROJECT).is_some());
+    assert!(browser.agent_download(&download.guid, PROJECT).is_none());
+    assert_eq!(status["downloads"], json!([]));
+    assert_eq!(
+        run(
+            &lab,
+            AgentRequest::Download {
+                guid: download.guid.clone()
+            }
+        )
+        .await,
+        Err(BrowserError::Refused(format!(
+            "{NO_DOWNLOAD}: {}",
+            download.guid
+        )))
     );
 }
 
