@@ -10,7 +10,7 @@ use crate::transfer::PrivateStaging;
 use async_trait::async_trait;
 use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_config::workcell::{RemoteWorkcellSelection, WorkcellEndpoint};
-use caudra_proxy::{numeric_loopback, user_agent};
+use caudra_proxy::{client, numeric_loopback};
 use caudra_storage::auth::{WorkcellCredential, WorkcellCredentialName};
 use caudra_storage::id::OperationId as StoredOperationId;
 use caudra_storage::remote_operation_journal::{
@@ -47,11 +47,9 @@ use caudra_workspace::{PreparedTransferPublication, WorkspaceTransferService};
 use event_listener::{Event, EventListener};
 use flume::{Receiver, Sender};
 use futures_lite::future;
-use futures_lite::io::{AsyncReadExt, Cursor};
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
-use isahc::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
-use isahc::http::{Method, Request, StatusCode};
-use isahc::{AsyncBody, HttpClient, ResponseExt};
+use futures_lite::io::{AsyncRead, AsyncReadExt};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::{Client, Response, StatusCode, retry};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -401,7 +399,7 @@ struct RequestFailure {
 
 struct RemoteTransport {
     endpoint: Url,
-    client: HttpClient,
+    client: Client,
     bearer: Option<Arc<str>>,
     next_id: AtomicU64,
     status: AtomicU8,
@@ -425,11 +423,11 @@ impl RemoteTransport {
         if endpoint_url.scheme() == "http" && !numeric_loopback(endpoint_url) {
             return Err(RemoteWorkcellError::InsecureTransport);
         }
-        let client = caudra_config::proxy_route(endpoint_url)
-            .apply(HttpClient::builder())
-            .default_header(USER_AGENT, user_agent())
-            .redirect_policy(RedirectPolicy::None)
-            .version_negotiation(VersionNegotiation::http11())
+        let client = client::builder(&caudra_config::proxy_route(endpoint_url))
+            .map_err(|_| RemoteWorkcellError::Transport)?
+            .http1_only()
+            // Recover a dispatched operation from its journal, never by replaying its POST.
+            .retry(retry::never())
             .timeout(DEFAULT_TIMEOUT)
             .build()
             .map_err(|_| RemoteWorkcellError::Transport)?;
@@ -539,6 +537,11 @@ impl RemoteTransport {
             timeout_override,
             before_dispatch,
         );
+        let operation = async {
+            client::on_runtime(operation)
+                .await
+                .map_err(|_| RemoteWorkcellError::Transport)?
+        };
         let cancelled = async {
             cancellation.cancelled().await;
             Err(RemoteWorkcellError::Cancelled)
@@ -568,9 +571,9 @@ impl RemoteTransport {
             method,
             started: Instant::now(),
         };
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri(self.endpoint.as_str())
+        let mut builder = self
+            .client
+            .post(self.endpoint.clone())
             .header(CONTENT_TYPE, JSON_CONTENT_TYPE)
             .header(ACCEPT, ACCEPT_VALUE)
             .header("mcp-method", method)
@@ -584,15 +587,13 @@ impl RemoteTransport {
         if let Some(bearer) = &self.bearer {
             builder = builder.header(AUTHORIZATION, format!("Bearer {bearer}"));
         }
-        // A reused connection can die after dispatch. Libcurl retries rewindable
-        // bodies even for POST; recovery must use operation status, not replay.
-        let length = body.len() as u64;
         let request = builder
-            .body(AsyncBody::from_reader_sized(Cursor::new(body), length))
+            .body(body)
+            .build()
             .map_err(|_| RemoteWorkcellError::InvalidProtocol)?;
         before_dispatch()?;
         dispatched.store(true, Ordering::Release);
-        let mut response = self.client.send_async(request).await.map_err(|error| {
+        let response = self.client.execute(request).await.map_err(|error| {
             self.status
                 .store(CONNECTION_DISCONNECTED, Ordering::Release);
             if error.is_timeout() {
@@ -601,7 +602,7 @@ impl RemoteTransport {
                 RemoteWorkcellError::Transport
             }
         })?;
-        if !same_origin(&self.endpoint, response.effective_uri()) {
+        if !same_url_origin(&self.endpoint, response.url()) {
             self.status
                 .store(CONNECTION_DISCONNECTED, Ordering::Release);
             return Err(RemoteWorkcellError::OriginMismatch);
@@ -621,8 +622,8 @@ impl RemoteTransport {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(';').next());
         let result = match content_type {
-            Some(SSE_CONTENT_TYPE) => self.read_sse(&mut response, &context).await,
-            Some(JSON_CONTENT_TYPE) => self.read_json(&mut response, &context).await,
+            Some(SSE_CONTENT_TYPE) => self.read_sse(response, &context).await,
+            Some(JSON_CONTENT_TYPE) => self.read_json(response, &context).await,
             _ => Err(RemoteWorkcellError::InvalidProtocol),
         };
         match result {
@@ -645,10 +646,14 @@ impl RemoteTransport {
 
     async fn read_json(
         &self,
-        response: &mut isahc::Response<isahc::AsyncBody>,
+        response: Response,
         context: &RpcCallContext<'_>,
     ) -> Result<Value, RemoteWorkcellError> {
-        let bytes = read_bounded(response.body_mut(), MAX_HTTP_RESPONSE_BYTES).await?;
+        let bytes = read_bounded(
+            &mut client::response_reader(response),
+            MAX_HTTP_RESPONSE_BYTES,
+        )
+        .await?;
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| RemoteWorkcellError::InvalidProtocol)?;
         self.find_response(value, context)
@@ -656,16 +661,16 @@ impl RemoteTransport {
 
     async fn read_sse(
         &self,
-        response: &mut isahc::Response<isahc::AsyncBody>,
+        response: Response,
         context: &RpcCallContext<'_>,
     ) -> Result<Value, RemoteWorkcellError> {
+        let mut body = client::response_reader(response);
         let mut buffer = Vec::new();
         let mut chunk = [0_u8; 8192];
         let mut total = 0_usize;
         let mut searched = 0;
         loop {
-            let read = response
-                .body_mut()
+            let read = body
                 .read(&mut chunk)
                 .await
                 .map_err(|_| RemoteWorkcellError::Transport)?;
@@ -4889,7 +4894,7 @@ fn request_metadata() -> Value {
 }
 
 async fn read_bounded(
-    body: &mut isahc::AsyncBody,
+    body: &mut (impl AsyncRead + Unpin),
     limit: usize,
 ) -> Result<Vec<u8>, RemoteWorkcellError> {
     let mut bytes = Vec::new();
@@ -4942,13 +4947,6 @@ fn source_trust_anchor(
     origin.set_fragment(None);
     SourceTrustAnchor::new(origin.origin().ascii_serialization())
         .map_err(|_| RemoteWorkcellError::IdentityMismatch)
-}
-
-fn same_origin(endpoint: &Url, effective: Option<&isahc::http::Uri>) -> bool {
-    let Some(effective) = effective.and_then(|uri| Url::parse(&uri.to_string()).ok()) else {
-        return false;
-    };
-    same_url_origin(endpoint, &effective)
 }
 
 fn same_url_origin(left: &Url, right: &Url) -> bool {
