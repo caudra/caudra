@@ -1,10 +1,20 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    mem,
+    path::Path,
+};
 
 use caudra_agent::permissions::{
     ScriptLanguage, ShellOpacity, canonical_json_sha256,
+    command_readings::{CommandReadings, CommandStarts},
     executables::{
-        INDIRECT_EXECUTABLES, PARSED_SHELLS, PAYLOAD_EXECUTABLES, PRIVILEGED_EXECUTABLES,
-        SOURCE_DOT, WRAPPERS, versioned_interpreter,
+        CODE_BUILTINS, CodeSource, HOST_PLATFORM, INDIRECT_EXECUTABLES, Inner, OPAQUE_RUNNERS,
+        PARALLEL, PARSED_SHELLS, PAYLOAD_EXECUTABLES, PRIVILEGED_EXECUTABLES, SOURCE_DOT,
+        UNPARSED_SHELLS, WINDOWS_SHELLS, WRAPPERS, Words, code_source, command_flag, handed_code,
+        is_runner, looks_up_names, may_read_commands, parallel_separator, reads_commands,
+        restrained_name, runner, step, transparent_runner, versioned_interpreter,
     },
     pattern_recognition::{
         CommandObservation, InvocationOutcome, OBSERVATION_SCHEMA_VERSION, ObservationProvenance,
@@ -17,14 +27,15 @@ use serde_json::json;
 use workcell::shell::{
     ShellCommandScope, ShellWord,
     bash::{
-        BashCommand, BashCommandContext, BashCommandContexts, BashCoverageKind, BashCwdSet,
-        BashDiagnosticKind, BashNodeKind, BashParseError, BashProgram, BashRedirect,
-        BashRedirectKind, BashRegionCommand, names_variables, parse_bash, plain_identifier,
+        BashCommand, BashCommandContext, BashCommandContexts, BashCommandPart, BashCoverageKind,
+        BashCwdSet, BashDiagnosticKind, BashFragmentValue, BashNodeId, BashNodeKind,
+        BashParseError, BashProgram, BashQuoting, BashRedirect, BashRedirectKind,
+        BashRegionCommand, BashWord, evaluates_code, names_variables, parse_bash, plain_identifier,
         variable_builtin, variable_effect, variable_name,
     },
 };
 
-use crate::read_only_shell::{SHELL_STATE_VARIABLES, decimal, name_lookup};
+use crate::read_only_shell::{SHELL_STATE_VARIABLES, decimal};
 use crate::shell_glob::safe_glob;
 
 pub use caudra_agent::permissions::COMMAND_OBSERVATION_ATTRIBUTE;
@@ -41,12 +52,51 @@ const NULL_DEVICE: &str = "/dev/null";
 const DEVICE_DIRECTORY: &str = "/dev/";
 const END_OF_OPTIONS: &str = "--";
 const SHELL_CODE_FLAG: char = 'c';
+const SHELL_STDIN_FLAG: char = 's';
 const SHELL_VALUE_OPTIONS: &[&str] = &["--rcfile", "--init-file"];
 const SHELL_VALUE_FLAGS: [char; 2] = ['o', 'O'];
 const SHELL_OPTION_PREFIXES: [char; 2] = ['-', '+'];
 const STDIN_OPERAND: &str = "-";
+/// Paths through which a script operand names stdin, or another descriptor
+/// a heredoc or a pipe may feed.
+const STDIN_PATHS: &[&str] = &[
+    "/dev/stdin",
+    "/dev/fd/",
+    "/proc/self/fd/",
+    "/proc/thread-self/fd/",
+];
+/// Bash writes a heredoc or here-string with no descriptor to stdin.
+const STDIN_DESCRIPTOR: &str = "0";
+/// Programs that run the job they read on stdin with `/bin/sh`.
+const STDIN_JOBS: &[&str] = &["at", "batch"];
+/// The options of a shell outside `PARSED_SHELLS` that only print and run
+/// nothing.
+const INFORMATIONAL_OPTIONS: &[&str] = &["--version", "--help"];
+/// The one-letter options with which such a shell takes code, those of the
+/// shells that take it with more, fish's `-C` and nu's `-e`, and words in the
+/// names of its long ones that do.
+const UNPARSED_CODE_FLAGS: &str = "c";
+const UNPARSED_SHELL_CODE_FLAGS: &[(&str, &str)] = &[("fish", "cC"), ("nu", "ce")];
+const UNPARSED_CODE_OPTIONS: &[&str] = &["command", "exec"];
+/// How `cmd` and PowerShell switches start, the switches with which they
+/// take code, which PowerShell takes cut short, and those short forms that
+/// are no such cut.
+const WINDOWS_SWITCH_PREFIXES: [char; 2] = ['-', '/'];
+const OPTION_PREFIX: char = '-';
+const WINDOWS_CODE_SWITCHES: &[&str] = &["command", "encodedcommand", "commandwithargs"];
+const WINDOWS_CODE_ALIASES: &[&str] = &["k", "ec", "cwa"];
+/// What starts an expansion in shell code.
+const EXPANSION_MARKS: [char; 2] = ['$', '`'];
+/// How many commands a command may hide whose own words place the code they
+/// are handed are read for it. Past it, the rest could run anything.
+const MAX_HIDDEN_HANDED: usize = 16;
 const ASSIGNMENT: char = '=';
+/// In a quoted expansion, names every element of a list, each its own word.
+const EVERY_ELEMENT: char = '@';
 const MAX_SHELL_NESTING: usize = 2;
+/// How many pieces of shell code one line parses, nested code included.
+const MAX_SHELL_PARSES: usize = 64;
+const SOURCE: &str = "source";
 const INLINE_SHELL: ShellOpacity = ShellOpacity::InlineScript {
     language: ScriptLanguage::Shell,
 };
@@ -395,6 +445,8 @@ pub(crate) struct CommandFacts<'a> {
     pub globs: Vec<Option<&'a str>>,
     /// The files its redirects read.
     pub reads: Vec<&'a str>,
+    /// The commands it may run, for rules that deny or ask.
+    pub readings: CommandReadings,
 }
 
 pub(crate) struct ShellFacts<'a> {
@@ -418,6 +470,9 @@ pub(crate) struct ShellFacts<'a> {
     /// redirect to a file it can name, or fixed text a heredoc or here-string
     /// feeds, leaves the line accounted for.
     pub unaccounted: bool,
+    /// Every command the line may run, those the parser left in regions it
+    /// did not lower and those of code it hands a shell included.
+    pub readings: CommandReadings,
 }
 
 /// What a redirect reaches beyond the descriptors the command already holds.
@@ -441,24 +496,35 @@ pub(crate) fn shell_facts<'a>(
         .map(|context| (context.command.0, context))
         .collect();
     let mut commands = Vec::new();
-    let regions = region_opacity(program);
+    let parses = Parses::default();
+    let piped = piped_nodes(program);
+    let regions = region_opacity(program, &parses);
     let mut opaque_cause = line_opacity(program, contexts, regions);
     let mut read_cause = opaque_cause;
     let mut inline_code = None;
     let mut unaccounted = !program.is_complete() || !contexts.complete;
+    let mut line_readings = CommandReadings::default();
+    add_unlowered_readings(&mut line_readings, program, 0, &parses);
     for (id, command) in program.commands() {
-        let words = literal_words(command);
-        let sources: Vec<_> = command
-            .words
-            .iter()
-            .map(|word| program.text(&word.span))
-            .collect();
-        let cause = command_opacity(&words, 0)
-            .max(fed_shell(command, &words))
-            .max(variable_opacity(&words, &sources));
+        let texts = literal_words(&command.words);
+        let spreads = spreading_words(program, &command.words);
+        let words = Words::new(&texts, &spreads);
+        let sources = source_words(program, &command.words);
+        let mut readings = CommandReadings::default();
+        add_readings(
+            &mut readings,
+            words,
+            &sources,
+            &Stdin::of(program, command, piped[id.0]),
+            0,
+            &parses,
+        );
+        line_readings.merge(&readings);
+        let cause =
+            command_opacity(words, &sources, 0, &parses).max(fed_shell(command, words, &parses));
         inline_code = inline_code
-            .max(inline_script(&words))
-            .max(fed_script(command, &words));
+            .max(inline_script(words))
+            .max(fed_script(command, words));
         let Some(scope) = command_scope(program, command) else {
             opaque_cause = opaque_cause.max(cause.or(Some(ShellOpacity::Unparsed)));
             read_cause = read_cause.max(cause.or(Some(ShellOpacity::Unparsed)));
@@ -498,6 +564,7 @@ pub(crate) fn shell_facts<'a>(
             scope,
             globs,
             reads,
+            readings,
         });
     }
     commands.sort_by_key(|command| command.span.start);
@@ -513,6 +580,7 @@ pub(crate) fn shell_facts<'a>(
         read_opacity: read_cause.max(inline_code),
         opaque: opaque_cause.is_some(),
         unaccounted,
+        readings: line_readings,
     }
 }
 
@@ -546,7 +614,7 @@ fn line_opacity(
                     None
                 }
                 (BashContextIssue::UnknownStateEffect, Some(BashNodeKind::Command { command }))
-                    if looks_up_names(&literal_words(command)) =>
+                    if looks_up(&literal_words(&command.words)) =>
                 {
                     None
                 }
@@ -567,7 +635,7 @@ fn line_opacity(
 /// the construct's own cause, or what a command inside runs when that is worse.
 /// `None` when nothing was left unlowered, or anything else left the line
 /// incomplete.
-fn region_opacity(program: &BashProgram) -> Option<ShellOpacity> {
+fn region_opacity(program: &BashProgram, parses: &Parses) -> Option<ShellOpacity> {
     let inventory = program.region_inventory();
     if !inventory.complete {
         return None;
@@ -586,31 +654,44 @@ fn region_opacity(program: &BashProgram) -> Option<ShellOpacity> {
     constructs
         .into_iter()
         .map(Some)
-        .chain(inventory.commands.iter().map(region_command_opacity))
+        .chain(
+            inventory
+                .commands
+                .iter()
+                .map(|command| region_command_opacity(program, command, parses)),
+        )
         .max()
         .flatten()
 }
 
-/// What a command inside an unlowered region runs. Its words are listed only
-/// when all are literal; otherwise one unknown word stands for the rest, which
-/// a wrapper or a shell reads as an unknown command.
-fn region_command_opacity(command: &BashRegionCommand) -> Option<ShellOpacity> {
-    let Some(executable) = command.executable.as_deref() else {
-        return Some(ShellOpacity::Unparsed);
+/// What a command inside an unlowered region runs. When the tree does not
+/// expose all its words, one unknown word stands for the rest, which a wrapper
+/// or a shell reads as an unknown command.
+fn region_command_opacity(
+    program: &BashProgram,
+    command: &BashRegionCommand,
+    parses: &Parses,
+) -> Option<ShellOpacity> {
+    let (texts, spreads) = region_words(program, command);
+    let words = Words::new(&texts, &spreads);
+    let sources = match &command.words {
+        Some(words) => source_words(program, words),
+        None => texts.clone(),
     };
-    match &command.argv {
-        Some(argv) => {
-            let words: Vec<_> = argv.iter().map(|word| Some(word.as_str())).collect();
-            command_opacity(&words, 0)
-                .max(inline_script(&words))
-                .max(variable_opacity(&words, &words))
-        }
-        None => {
-            let words = [Some(executable), None];
-            command_opacity(&words, 0)
-                .max(variable_opacity(&words, &words))
-                .max(Some(ShellOpacity::Dynamic))
-        }
+    command_opacity(words, &sources, 0, parses)
+        .max(inline_script(words))
+        .max(texts.contains(&None).then_some(ShellOpacity::Dynamic))
+}
+
+/// A region command's words and which may become any number of words, or its
+/// name and one unknown word when the tree does not expose them all.
+fn region_words<'a>(
+    program: &BashProgram,
+    command: &'a BashRegionCommand,
+) -> (Vec<Option<&'a str>>, Vec<bool>) {
+    match &command.words {
+        Some(words) => (literal_words(words), spreading_words(program, words)),
+        None => (vec![command.executable.as_deref(), None], Vec::new()),
     }
 }
 
@@ -624,7 +705,27 @@ fn variable_opacity(words: &[Option<&str>], sources: &[Option<&str>]) -> Option<
     if !variable_builtin(builtin) {
         return None;
     }
-    let hides_code = names_variables(builtin)
+    if names_hide_code(words, sources) {
+        return Some(ShellOpacity::Unparsed);
+    }
+    let inert = words
+        .iter()
+        .copied()
+        .collect::<Option<Vec<_>>>()
+        .is_some_and(|argv| {
+            variable_effect(&argv).is_some_and(|effect| effect.keeps(SHELL_STATE_VARIABLES))
+        });
+    (!inert).then_some(ShellOpacity::Dynamic)
+}
+
+/// Whether a builtin whose operands name variables names one that is not a
+/// plain identifier, or that the source does not spell out, whose subscript
+/// Bash evaluates as arithmetic and so runs any substitution inside.
+fn names_hide_code(words: &[Option<&str>], sources: &[Option<&str>]) -> bool {
+    let Some(builtin) = words.first().copied().flatten() else {
+        return false;
+    };
+    names_variables(builtin)
         && words
             .iter()
             .zip(sources)
@@ -636,18 +737,7 @@ fn variable_opacity(words: &[Option<&str>], sources: &[Option<&str>]) -> Option<
                     !source.contains(ASSIGNMENT)
                         || !plain_identifier(variable_name(builtin, source))
                 }),
-            });
-    if hides_code {
-        return Some(ShellOpacity::Unparsed);
-    }
-    let inert = words
-        .iter()
-        .copied()
-        .collect::<Option<Vec<_>>>()
-        .is_some_and(|argv| {
-            variable_effect(&argv).is_some_and(|effect| effect.keeps(SHELL_STATE_VARIABLES))
-        });
-    (!inert).then_some(ShellOpacity::Dynamic)
+            })
 }
 
 /// A command runs where the analysis says, somewhere a state change before it
@@ -731,99 +821,822 @@ fn safe_globs<'a>(program: &'a BashProgram, command: &BashCommand) -> Vec<Option
 }
 
 /// What running `words` hands to code the line does not show, `depth` shells
-/// deep. An executable that is not literal could be anything.
-fn command_opacity(words: &[Option<&str>], depth: usize) -> Option<ShellOpacity> {
-    let Some(executable) = executable_name(words) else {
-        return Some(ShellOpacity::Unparsed);
+/// deep, with `sources` the text of each word. Each command a runner places is
+/// read in turn, with the builtins `command` and `builtin` run; from where a
+/// wrapper, a runner, or a flag hides what it runs, `hidden_opacity` reads
+/// every later word once. An executable that is not literal could be anything.
+fn command_opacity(
+    words: Words<'_, '_>,
+    sources: &[Option<&str>],
+    depth: usize,
+    parses: &Parses,
+) -> Option<ShellOpacity> {
+    let mut cause = None;
+    let mut wrapped = false;
+    let mut start = 0;
+    let hidden = loop {
+        let command = words.after(start);
+        let Some(name) = executable_name(&command) else {
+            return Some(ShellOpacity::Unparsed);
+        };
+        cause = cause
+            .max(variable_opacity(
+                &command,
+                sources.get(start..).unwrap_or_default(),
+            ))
+            .max(evaluating_opacity(&command));
+        if wrapped {
+            cause = cause.max(script_code(&command));
+        }
+        let name = name.as_ref();
+        if PRIVILEGED_EXECUTABLES.contains(&name) {
+            return cause.max(Some(ShellOpacity::Privilege));
+        }
+        if INDIRECT_EXECUTABLES.contains(&name) {
+            return cause.max(Some(ShellOpacity::Indirect));
+        }
+        if PARSED_SHELLS.contains(&name) {
+            return cause.max(Some(shell_opacity(
+                shell_operands(&command)[1],
+                depth,
+                parses,
+            )));
+        }
+        if looks_up_names(name, &command[1..]) {
+            return cause;
+        }
+        let Some(runner) = runner(name) else {
+            if WRAPPERS.contains(&name) || OPAQUE_RUNNERS.contains(&name) {
+                break start + 1;
+            }
+            match command_flag(name, &command[1..]) {
+                Some(position) => break start + position + 2,
+                None => return cause,
+            }
+        };
+        let inner = runner.inner(command);
+        if !runner.transparent() && inner != Inner::Absent {
+            wrapped = true;
+            cause = cause.max(Some(ShellOpacity::Wrapper));
+        }
+        match inner {
+            Inner::At(offset) | Inner::Operand { at: offset, .. } => start += offset,
+            Inner::Absent => return cause,
+            Inner::Undecoded(_) => return Some(ShellOpacity::Unparsed),
+            Inner::Spread(offset) => break start + offset + 1,
+            Inner::Code(_) | Inner::Unknown => break start + 1,
+        }
     };
-    if PRIVILEGED_EXECUTABLES.contains(&executable) {
-        Some(ShellOpacity::Privilege)
-    } else if INDIRECT_EXECUTABLES.contains(&executable) {
-        Some(ShellOpacity::Indirect)
-    } else if PARSED_SHELLS.contains(&executable) {
-        Some(shell_opacity(words, depth))
-    } else if WRAPPERS.contains(&executable) && !looks_up_names(words) {
-        (1..words.len())
-            .map(|start| wrapped_opacity(&words[start..], depth))
-            .max()
-            .flatten()
-            .max(Some(ShellOpacity::Wrapper))
-    } else {
-        None
-    }
+    cause
+        .max(hidden_opacity(
+            words.get(hidden..).unwrap_or_default(),
+            depth,
+            parses,
+        ))
+        .max(Some(ShellOpacity::Wrapper))
 }
 
 /// Any word a wrapper passes on may be the command it runs, so each is read as
-/// one, and a word that is not literal could be any command. `.` is skipped:
-/// handed to a wrapper it is far more often a directory than a script. Later
-/// wrappers are skipped too, because this scan already reads their words.
-fn wrapped_opacity(words: &[Option<&str>], depth: usize) -> Option<ShellOpacity> {
-    if words.first().is_some_and(Option::is_none) {
-        return Some(ShellOpacity::Unparsed);
+/// one, and a word that is not literal could be any command. A builtin such
+/// as `eval` or `source` runs only where the line itself starts it, never
+/// from a word a wrapper is handed. A runner or wrapper among them adds
+/// nothing, since the scan reads its words too. Every shell among them reads
+/// its options in one pass, and code that several of them would run is parsed
+/// once.
+fn hidden_opacity(words: &[Option<&str>], depth: usize, parses: &Parses) -> Option<ShellOpacity> {
+    let operands = shell_operands(words);
+    let mut parsed = BTreeSet::new();
+    (0..words.len())
+        .map(|start| {
+            let command = &words[start..];
+            let Some(name) = executable_name(command) else {
+                return Some(ShellOpacity::Unparsed);
+            };
+            let name = name.as_ref();
+            let cause = if PRIVILEGED_EXECUTABLES.contains(&name) {
+                Some(ShellOpacity::Privilege)
+            } else if PARSED_SHELLS.contains(&name) {
+                let operand = operands[start + 1];
+                (!matches!(operand.input(), ShellInput::Code(_)) || parsed.insert(operand.at))
+                    .then(|| shell_opacity(operand, depth, parses))
+            } else {
+                None
+            };
+            cause.max(script_code(command))
+        })
+        .max()
+        .flatten()
+}
+
+/// A builtin that evaluates code its words carry, which no reading of the
+/// line can screen.
+fn evaluating_opacity(words: &[Option<&str>]) -> Option<ShellOpacity> {
+    evaluates_code(words).then_some(ShellOpacity::Unparsed)
+}
+
+/// The words of the command a line runs once each transparent runner at its
+/// start has started the next.
+fn launched<'s, 'a>(words: Words<'s, 'a>) -> Words<'s, 'a> {
+    let mut words = words;
+    while let Some(Inner::At(start) | Inner::Operand { at: start, .. }) = executable_name(&words)
+        .and_then(|name| transparent_runner(&name))
+        .map(|runner| runner.inner(words))
+    {
+        words = words.after(start);
     }
-    executable_name(words)
-        .filter(|name| *name != SOURCE_DOT && !WRAPPERS.contains(name))
-        .and_then(|_| command_opacity(words, depth).max(inline_script(words)))
+    words
 }
 
 /// Bash or sh. Code given with `-c` is parsed for the causes that always ask;
-/// without `-c` the shell runs a script file, or whatever arrives on stdin.
-fn shell_opacity(words: &[Option<&str>], depth: usize) -> ShellOpacity {
-    let mut takes_code = false;
-    let mut arguments = words.iter().skip(1).copied();
-    let operand = loop {
-        let Some(word) = arguments.next() else {
-            break None;
-        };
-        let Some(option) = word.filter(|word| word.starts_with(SHELL_OPTION_PREFIXES)) else {
-            break Some(word);
-        };
-        if option == END_OF_OPTIONS || option == STDIN_OPERAND {
-            break arguments.next();
-        }
-        if let Some(cluster) = option
-            .strip_prefix(SHELL_OPTION_PREFIXES)
-            .filter(|cluster| !cluster.starts_with(SHELL_OPTION_PREFIXES))
-        {
-            takes_code |= option.starts_with('-') && cluster.contains(SHELL_CODE_FLAG);
-            if cluster.ends_with(SHELL_VALUE_FLAGS) {
-                arguments.next();
-            }
-        } else if SHELL_VALUE_OPTIONS.contains(&option) {
-            arguments.next();
-        }
-    };
-    match operand {
-        Some(Some(code)) if takes_code => script_opacity(code, depth),
-        Some(None) => ShellOpacity::Unparsed,
-        None if takes_code => ShellOpacity::Unparsed,
-        _ => ShellOpacity::Wrapper,
+/// otherwise the shell runs a script file, or whatever arrives on stdin.
+fn shell_opacity(operand: ShellOperand<'_>, depth: usize, parses: &Parses) -> ShellOpacity {
+    match operand.input() {
+        ShellInput::Code(code) => script_opacity(code, depth, parses),
+        ShellInput::Unknown => ShellOpacity::Unparsed,
+        ShellInput::Stdin | ShellInput::Script => ShellOpacity::Wrapper,
     }
+}
+
+/// What a shell's words say it runs, read from one word on: whether a `-c`
+/// among its options takes code, whether `-s` has it read code from stdin,
+/// and its first operand and where that stands. `Some(None)` is an operand
+/// that does not decode.
+#[derive(Debug, Clone, Copy, Default)]
+struct ShellOperand<'a> {
+    takes_code: bool,
+    reads_stdin: bool,
+    operand: Option<Option<&'a str>>,
+    at: usize,
+}
+
+/// Where a shell finds the code it runs.
+enum ShellInput<'a> {
+    /// Given with `-c`.
+    Code(&'a str),
+    /// Code or a script that does not decode, or `-c` with nothing after it.
+    Unknown,
+    Stdin,
+    Script,
+}
+
+impl<'a> ShellOperand<'a> {
+    fn input(self) -> ShellInput<'a> {
+        match (self.takes_code, self.operand) {
+            (true, Some(Some(code))) => ShellInput::Code(code),
+            (true, _) => ShellInput::Unknown,
+            (false, _) if self.reads_stdin => ShellInput::Stdin,
+            (false, None) => ShellInput::Stdin,
+            (false, Some(None)) => ShellInput::Unknown,
+            (false, Some(Some(script))) => script_input(script),
+        }
+    }
+}
+
+/// A script a shell is told to run, which it reads from stdin when its path
+/// names that or another descriptor.
+fn script_input(path: &str) -> ShellInput<'static> {
+    if STDIN_PATHS.iter().any(|prefix| path.starts_with(prefix)) {
+        ShellInput::Stdin
+    } else {
+        ShellInput::Script
+    }
+}
+
+/// For each word of `words`, what the words of a shell whose options start
+/// there say it runs, and past the last word, a shell with no options. Read
+/// from the last word back, so every shell a hiding runner may start costs
+/// one pass.
+fn shell_operands<'a>(words: &[Option<&'a str>]) -> Vec<ShellOperand<'a>> {
+    let mut operands = vec![ShellOperand::default(); words.len() + 1];
+    for index in (0..words.len()).rev() {
+        step();
+        let word = words[index];
+        let operand = match word.filter(|word| word.starts_with(SHELL_OPTION_PREFIXES)) {
+            None => ShellOperand {
+                operand: Some(word),
+                at: index,
+                ..ShellOperand::default()
+            },
+            Some(option) if option == END_OF_OPTIONS || option == STDIN_OPERAND => ShellOperand {
+                operand: words.get(index + 1).copied(),
+                at: index + 1,
+                ..ShellOperand::default()
+            },
+            Some(option) => {
+                let cluster = option
+                    .strip_prefix(SHELL_OPTION_PREFIXES)
+                    .filter(|cluster| !cluster.starts_with(SHELL_OPTION_PREFIXES));
+                let (letters, taken) = match cluster {
+                    Some(cluster) => (
+                        option.starts_with('-').then_some(cluster),
+                        if cluster.ends_with(SHELL_VALUE_FLAGS) {
+                            2
+                        } else {
+                            1
+                        },
+                    ),
+                    None => (
+                        None,
+                        if SHELL_VALUE_OPTIONS.contains(&option) {
+                            2
+                        } else {
+                            1
+                        },
+                    ),
+                };
+                let rest = operands.get(index + taken).copied().unwrap_or_default();
+                ShellOperand {
+                    takes_code: rest.takes_code
+                        || letters.is_some_and(|letters| letters.contains(SHELL_CODE_FLAG)),
+                    reads_stdin: rest.reads_stdin
+                        || letters.is_some_and(|letters| letters.contains(SHELL_STDIN_FLAG)),
+                    ..rest
+                }
+            }
+        };
+        operands[index] = operand;
+    }
+    operands
 }
 
 /// Literal shell code, parsed only for the causes that always ask, since every
 /// other cause ranks below the script itself. Code that does not parse
-/// completely, or sits more than `MAX_SHELL_NESTING` shells deep, is unparsed.
-fn script_opacity(code: &str, depth: usize) -> ShellOpacity {
+/// completely, sits more than `MAX_SHELL_NESTING` shells deep, or comes past
+/// the line's parse bound, is unparsed.
+fn script_opacity(code: &str, depth: usize, parses: &Parses) -> ShellOpacity {
     let depth = depth + 1;
     if depth > MAX_SHELL_NESTING {
         return ShellOpacity::Unparsed;
     }
-    let Some(program) = parse_bash(code).ok().filter(BashProgram::is_complete) else {
+    let Some(program) = parses.parse(code).filter(BashProgram::is_complete) else {
         return ShellOpacity::Unparsed;
     };
     program
         .commands()
-        .filter_map(|(_, command)| command_opacity(&literal_words(command), depth))
+        .filter_map(|(_, command)| {
+            let texts = literal_words(&command.words);
+            let spreads = spreading_words(&program, &command.words);
+            command_opacity(
+                Words::new(&texts, &spreads),
+                &source_words(&program, &command.words),
+                depth,
+                parses,
+            )
+        })
         .filter(|cause| !cause.screenable())
         .max()
         .unwrap_or(INLINE_SHELL)
 }
 
+/// How many pieces of shell code a line has parsed, nested code included.
+/// Past `MAX_SHELL_PARSES`, the rest could run anything.
+#[derive(Debug, Default)]
+struct Parses(Cell<usize>);
+
+impl Parses {
+    fn parse(&self, code: &str) -> Option<BashProgram> {
+        let parsed = self.0.get();
+        if parsed >= MAX_SHELL_PARSES {
+            return None;
+        }
+        self.0.set(parsed + 1);
+        step();
+        parse_bash(code).ok()
+    }
+}
+
+/// What one descriptor of a command reads.
+enum Input<'a> {
+    /// The text of a heredoc or here-string, `None` when it is not literal.
+    Payload(Option<&'a str>),
+    /// A file or descriptor a redirect opens, which could hold anything.
+    Opened,
+    Closed,
+}
+
+/// What a command's stdin may carry: what each descriptor its heredocs,
+/// here-strings, and redirects feed reads, the last of them on each, whether
+/// one of them sets stdin itself, which a pipe then does not feed, and
+/// whether a pipe may feed it.
+struct Stdin<'a> {
+    inputs: Vec<Input<'a>>,
+    replaces_pipe: bool,
+    piped: bool,
+}
+
+impl<'a> Stdin<'a> {
+    fn of(program: &'a BashProgram, command: &'a BashCommand, piped: bool) -> Self {
+        let descriptor = |span: &Option<BashSpan>| {
+            span.as_ref()
+                .map_or(Some(STDIN_DESCRIPTOR), |span| program.text(span))
+        };
+        let mut inputs = BTreeMap::new();
+        for part in &command.parts {
+            let fed = match part {
+                BashCommandPart::Payload(index) => command.payloads.get(*index).map(|payload| {
+                    (
+                        descriptor(&payload.descriptor),
+                        Input::Payload(payload.literal.as_deref()),
+                    )
+                }),
+                BashCommandPart::Redirect(index) => {
+                    command
+                        .redirects
+                        .get(*index)
+                        .and_then(|redirect| match redirect.kind {
+                            BashRedirectKind::Read | BashRedirectKind::DuplicateInput => {
+                                Some((descriptor(&redirect.descriptor), Input::Opened))
+                            }
+                            BashRedirectKind::CloseInput => {
+                                Some((descriptor(&redirect.descriptor), Input::Closed))
+                            }
+                            _ => None,
+                        })
+                }
+                BashCommandPart::Word(_) | BashCommandPart::Assignment(_) => None,
+            };
+            if let Some((descriptor, input)) = fed {
+                inputs.insert(descriptor, input);
+            }
+        }
+        Self {
+            replaces_pipe: inputs.contains_key(&Some(STDIN_DESCRIPTOR)),
+            inputs: inputs.into_values().collect(),
+            piped,
+        }
+    }
+
+    /// Whatever a pipe may feed it.
+    fn fed() -> Self {
+        Self {
+            inputs: Vec::new(),
+            replaces_pipe: false,
+            piped: true,
+        }
+    }
+
+    /// Whether anything may feed it.
+    fn fed_at_all(&self) -> bool {
+        (self.piped && !self.replaces_pipe)
+            || self
+                .inputs
+                .iter()
+                .any(|input| !matches!(input, Input::Closed))
+    }
+
+    /// Adds the commands of the code a shell reading it runs, `depth` shells
+    /// deep: what each descriptor reads, and whatever a pipe that nothing on
+    /// stdin replaces feeds, which could be anything.
+    fn add_readings(&self, readings: &mut CommandReadings, depth: usize, parses: &Parses) {
+        for input in &self.inputs {
+            match input {
+                Input::Payload(Some(code)) => {
+                    add_script_readings(readings, code, depth + 1, parses, true);
+                }
+                Input::Payload(None) | Input::Opened => readings.add_unknown(),
+                Input::Closed => {}
+            }
+        }
+        if self.piped && !self.replaces_pipe {
+            readings.add_unknown();
+        }
+    }
+}
+
+/// Each node of `program`, marked when a pipe feeds it: every element of a
+/// pipeline after the first, and everything inside one.
+fn piped_nodes(program: &BashProgram) -> Vec<bool> {
+    let nodes = program.nodes();
+    let mut piped = vec![false; nodes.len()];
+    let mut pending: Vec<BashNodeId> = nodes
+        .iter()
+        .flat_map(|node| match &node.structure {
+            BashNodeKind::Pipeline { commands, .. } => commands.get(1..).unwrap_or_default(),
+            _ => &[][..],
+        })
+        .copied()
+        .collect();
+    while let Some(id) = pending.pop() {
+        if mem::replace(&mut piped[id.0], true) {
+            continue;
+        }
+        match &nodes[id.0].structure {
+            BashNodeKind::Sequence { items, .. } => pending.extend(items),
+            BashNodeKind::AndOr { left, right, .. } => pending.extend([*left, *right]),
+            BashNodeKind::Pipeline { commands, .. } => pending.extend(commands),
+            BashNodeKind::Background { body, .. }
+            | BashNodeKind::Subshell { body, .. }
+            | BashNodeKind::BraceGroup { body, .. } => pending.push(*body),
+            BashNodeKind::Command { .. }
+            | BashNodeKind::Assignments { .. }
+            | BashNodeKind::Unknown { .. } => {}
+        }
+    }
+    piped
+}
+
+/// Adds the commands `words` may run, `depth` shells deep, with `sources`
+/// the text of each word, and those of any code one of them runs: code
+/// handed to a shell, read from its stdin, or given to a program that runs
+/// it, and any a builtin evaluates or a sourced file holds, which could be
+/// anything. Code that several of the commands would run is read once.
+///
+/// A word a wrapper may start is never a builtin, and a shell there runs
+/// code only when a flag of its own hands it some or the command is fed
+/// what it reads. Any other operand is a script, as is a file a flag fills
+/// in. `parallel` there runs commands only with arguments after a separator.
+/// Each such word whose own words place the code it is handed is read on its
+/// own, up to `MAX_HIDDEN_HANDED`, and its code counts only when it shows it
+/// is code. Code there that does not decode adds nothing, since each of its
+/// words that does not decode may start a command of its own, unless `xargs`
+/// fills one in with what it reads.
+fn add_readings(
+    readings: &mut CommandReadings,
+    words: Words<'_, '_>,
+    sources: &[Option<&str>],
+    stdin: &Stdin<'_>,
+    depth: usize,
+    parses: &Parses,
+) {
+    let starts = readings.add(words, HOST_PLATFORM);
+    let received = starts.words();
+    let hidden = starts.hidden();
+    let fed = stdin.fed_at_all();
+    let mut operands = None;
+    let mut shells = ShellScans::default();
+    let mut last_separator = None;
+    let mut parsed = BTreeSet::new();
+    let mut flagged = BTreeSet::new();
+    let mut hidden_handed = 0;
+    let mut hidden_readers = 0;
+    let mut reads_stdin = false;
+    for start in starts.iter() {
+        let command = received.after(start);
+        let Some(name) = executable_name(&command) else {
+            continue;
+        };
+        let placed = !hidden.contains(&start);
+        if placed
+            && (evaluates_code(&command)
+                || names_hide_code(&command, sources.get(start..).unwrap_or_default())
+                || name == SOURCE
+                || name == SOURCE_DOT)
+        {
+            readings.add_unknown();
+        }
+        if PARSED_SHELLS.contains(&name.as_ref()) {
+            let operand = operands.get_or_insert_with(|| shell_operands(&received))[start + 1];
+            match operand.input() {
+                _ if starts.fills_path(operand.at) => {}
+                ShellInput::Code(code) if parsed.insert(operand.at) => {
+                    add_script_readings(readings, code, depth + 1, parses, fed);
+                }
+                ShellInput::Code(_) | ShellInput::Script => {}
+                ShellInput::Unknown => readings.add_unknown(),
+                ShellInput::Stdin => reads_stdin = true,
+            }
+        } else if STDIN_JOBS.contains(&name.as_ref()) {
+            reads_stdin = true;
+        } else if fed && may_read_commands(&name) && (placed || name != PARALLEL) {
+            hidden_readers += usize::from(!placed);
+            reads_stdin |= hidden_readers > MAX_HIDDEN_HANDED || reads_commands(&name, command);
+        } else if let Some(input) = shells.input(&name, start, placed, &starts) {
+            match input {
+                ShellInput::Code(_) | ShellInput::Unknown => readings.add_unknown(),
+                ShellInput::Stdin if fed => readings.add_unknown(),
+                ShellInput::Stdin | ShellInput::Script => {}
+            }
+        }
+        let source = match code_source(&name) {
+            Some(_) if !placed && CODE_BUILTINS.contains(&name.as_ref()) => continue,
+            Some(CodeSource::AnyFlag) if !flagged.insert(name.clone()) => continue,
+            Some(_)
+                if !placed
+                    && name == PARALLEL
+                    && last_separator
+                        .get_or_insert_with(|| {
+                            received
+                                .iter()
+                                .rposition(|word| word.is_some_and(parallel_separator))
+                        })
+                        .is_none_or(|separator| separator < start) =>
+            {
+                continue;
+            }
+            Some(source) => source,
+            None => continue,
+        };
+        if !placed && source == CodeSource::Placed {
+            hidden_handed += 1;
+            if hidden_handed > MAX_HIDDEN_HANDED {
+                if hidden_handed == MAX_HIDDEN_HANDED + 1 {
+                    readings.add_unknown();
+                }
+                continue;
+            }
+        }
+        for code in handed_code(&name, command) {
+            match code {
+                Some(code) if placed || source == CodeSource::AnyFlag => {
+                    add_script_readings(readings, &code, depth + 1, parses, fed);
+                }
+                Some(code) => add_hidden_code(readings, &code, depth, parses, fed),
+                None if placed
+                    || source == CodeSource::AnyFlag
+                    || (start..received.len()).any(|index| starts.fills_input(index)) =>
+                {
+                    readings.add_unknown();
+                }
+                None => {}
+            }
+        }
+    }
+    if reads_stdin {
+        stdin.add_readings(readings, depth, parses);
+    }
+}
+
+/// Adds the commands of the code `code` that a command its words do not
+/// place is handed, `depth` shells deep, when the code shows it is one: it
+/// names a command or holds an expansion. Code such as a pattern a search
+/// is given, which only shares its word with the command's, runs nothing.
+fn add_hidden_code(
+    readings: &mut CommandReadings,
+    code: &str,
+    depth: usize,
+    parses: &Parses,
+    fed: bool,
+) {
+    let mut code_readings = CommandReadings::default();
+    add_script_readings(&mut code_readings, code, depth + 1, parses, fed);
+    if code.contains(EXPANSION_MARKS) || code_readings.names_a_command() {
+        readings.merge(&code_readings);
+    }
+}
+
+/// What the shells outside `PARSED_SHELLS` a command's words may start run,
+/// read for every word at once, so a line of their names costs its length:
+/// the words from each one on as each set of code flags reads them, and
+/// from each on whether a word hands a Windows shell code.
+#[derive(Default)]
+struct ShellScans<'a> {
+    unparsed: Vec<(&'static str, Vec<ShellScan<'a>>)>,
+    windows_code: Option<Vec<bool>>,
+}
+
+impl<'a> ShellScans<'a> {
+    /// What the shell named `name` at word `start` of `starts`' words runs,
+    /// `None` when `name` is no such shell. A Windows shell its words place
+    /// may run code given any word, and one they do not only when a word
+    /// hands it some.
+    fn input(
+        &mut self,
+        name: &str,
+        start: usize,
+        placed: bool,
+        starts: &CommandStarts<'a>,
+    ) -> Option<ShellInput<'static>> {
+        let words = starts.words();
+        let after = start + 1;
+        if WINDOWS_SHELLS.contains(&name) {
+            let handed = if placed {
+                after < words.len()
+            } else {
+                self.windows_code
+                    .get_or_insert_with(|| windows_code(&words, |index| starts.fills_path(index)))
+                    [after]
+            };
+            return Some(if handed {
+                ShellInput::Unknown
+            } else if after < words.len() {
+                ShellInput::Script
+            } else {
+                ShellInput::Stdin
+            });
+        }
+        if !UNPARSED_SHELLS.contains(&name) {
+            return None;
+        }
+        let flags = UNPARSED_SHELL_CODE_FLAGS
+            .iter()
+            .find(|(shell, _)| *shell == name)
+            .map_or(UNPARSED_CODE_FLAGS, |&(_, flags)| flags);
+        let position = self
+            .unparsed
+            .iter()
+            .position(|(read, _)| *read == flags)
+            .unwrap_or_else(|| {
+                let scans = unparsed_scans(&words, flags, |index| starts.fills_path(index));
+                self.unparsed.push((flags, scans));
+                self.unparsed.len() - 1
+            });
+        Some(self.unparsed[position].1[after].input())
+    }
+}
+
+/// What a shell outside `PARSED_SHELLS` reads from one of its words on: where
+/// its options end, and whether `-s` among them has it read stdin.
+#[derive(Debug, Clone, Copy)]
+struct ShellScan<'a> {
+    end: ShellEnd<'a>,
+    reads_stdin: bool,
+}
+
+/// Where such a shell's options end.
+#[derive(Debug, Clone, Copy)]
+enum ShellEnd<'a> {
+    /// At an option that hands it code, or a word that does not decode, which
+    /// may be one.
+    Code,
+    /// At a script operand, empty for a file a flag fills in.
+    Script(&'a str),
+    /// Past the last word.
+    Stdin,
+}
+
+impl ShellScan<'_> {
+    fn input(self) -> ShellInput<'static> {
+        match self.end {
+            ShellEnd::Code => ShellInput::Unknown,
+            ShellEnd::Script(_) if self.reads_stdin => ShellInput::Stdin,
+            ShellEnd::Script(script) => script_input(script),
+            ShellEnd::Stdin => ShellInput::Stdin,
+        }
+    }
+}
+
+/// For each word of `words`, and past the last, what a shell outside
+/// `PARSED_SHELLS` whose options start there reads, with `flags` its
+/// one-letter options that take code, read from the last word back. A word
+/// that `fills_path` says a flag fills in with a file it finds is always a
+/// script.
+fn unparsed_scans<'a>(
+    words: &[Option<&'a str>],
+    flags: &str,
+    fills_path: impl Fn(usize) -> bool,
+) -> Vec<ShellScan<'a>> {
+    let ends = |end| ShellScan {
+        end,
+        reads_stdin: false,
+    };
+    let operand = |index: usize| match words.get(index) {
+        _ if fills_path(index) => ShellEnd::Script(""),
+        None => ShellEnd::Stdin,
+        Some(None) => ShellEnd::Code,
+        Some(Some(script)) => ShellEnd::Script(script),
+    };
+    let mut scans = vec![ends(ShellEnd::Stdin); words.len() + 1];
+    for (index, &word) in words.iter().enumerate().rev() {
+        step();
+        let rest = scans[index + 1];
+        scans[index] = match word {
+            _ if fills_path(index) => ends(ShellEnd::Script("")),
+            None => ends(ShellEnd::Code),
+            Some(word) if INFORMATIONAL_OPTIONS.contains(&word) => rest,
+            Some(word) if word == END_OF_OPTIONS || word == STDIN_OPERAND => {
+                ends(operand(index + 1))
+            }
+            Some(word) => match word.strip_prefix(SHELL_OPTION_PREFIXES) {
+                Some(long) if long.starts_with(SHELL_OPTION_PREFIXES) => {
+                    if UNPARSED_CODE_OPTIONS.iter().any(|code| long.contains(code)) {
+                        ends(ShellEnd::Code)
+                    } else {
+                        rest
+                    }
+                }
+                Some(cluster) if cluster.contains(|letter| flags.contains(letter)) => {
+                    ends(ShellEnd::Code)
+                }
+                Some(cluster) => ShellScan {
+                    reads_stdin: rest.reads_stdin || cluster.contains(SHELL_STDIN_FLAG),
+                    ..rest
+                },
+                None => ends(ShellEnd::Script(word)),
+            },
+        };
+    }
+    scans
+}
+
+/// For each word of `words`, and past the last, whether one from there on
+/// hands a Windows shell code: a switch that takes it, or a word that does
+/// not decode, which may be one, unless `fills_path` says a flag fills it in
+/// with a file it finds.
+fn windows_code(words: &[Option<&str>], fills_path: impl Fn(usize) -> bool) -> Vec<bool> {
+    let mut code = vec![false; words.len() + 1];
+    for (index, &word) in words.iter().enumerate().rev() {
+        step();
+        code[index] = code[index + 1]
+            || match word {
+                Some(word) => windows_code_switch(word),
+                None => !fills_path(index),
+            };
+    }
+    code
+}
+
+/// Whether `word` is a switch with which `cmd` or PowerShell takes code:
+/// `/c` or `/k`, or `-Command`, `-EncodedCommand`, or `-CommandWithArgs`,
+/// which PowerShell takes cut short, in any case, and after `/` or `--` too.
+fn windows_code_switch(word: &str) -> bool {
+    let Some(switch) = word.strip_prefix(WINDOWS_SWITCH_PREFIXES) else {
+        return false;
+    };
+    let switch = switch.strip_prefix(OPTION_PREFIX).unwrap_or(switch);
+    !switch.is_empty()
+        && (WINDOWS_CODE_ALIASES
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(switch))
+            || WINDOWS_CODE_SWITCHES.iter().any(|full| {
+                full.get(..switch.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(switch))
+            }))
+}
+
+/// Adds the commands of shell code whose stdin `fed` says may carry
+/// something. Code that sits more than `MAX_SHELL_NESTING` shells deep, does
+/// not parse, or comes past the line's parse bound, could run anything.
+fn add_script_readings(
+    readings: &mut CommandReadings,
+    code: &str,
+    depth: usize,
+    parses: &Parses,
+    fed: bool,
+) {
+    let Some(program) = (depth <= MAX_SHELL_NESTING)
+        .then(|| parses.parse(code))
+        .flatten()
+    else {
+        readings.add_unknown();
+        return;
+    };
+    add_program_readings(readings, &program, depth, parses, fed);
+}
+
+/// Adds the commands of a program `depth` shells deep, whose stdin `fed`
+/// says may carry something.
+fn add_program_readings(
+    readings: &mut CommandReadings,
+    program: &BashProgram,
+    depth: usize,
+    parses: &Parses,
+    fed: bool,
+) {
+    let piped = piped_nodes(program);
+    for (id, command) in program.commands() {
+        let texts = literal_words(&command.words);
+        let spreads = spreading_words(program, &command.words);
+        add_readings(
+            readings,
+            Words::new(&texts, &spreads),
+            &source_words(program, &command.words),
+            &Stdin::of(program, command, fed || piped[id.0]),
+            depth,
+            parses,
+        );
+    }
+    add_unlowered_readings(readings, program, depth, parses);
+}
+
+/// Adds the commands inside the regions the parser left unlowered, and one
+/// that could be anything when part of the program is beyond them: a syntax
+/// error, or a region whose commands the inventory could not list.
+fn add_unlowered_readings(
+    readings: &mut CommandReadings,
+    program: &BashProgram,
+    depth: usize,
+    parses: &Parses,
+) {
+    let inventory = program.region_inventory();
+    for command in &inventory.commands {
+        let (texts, spreads) = region_words(program, command);
+        let sources = match &command.words {
+            Some(words) => source_words(program, words),
+            None => texts.clone(),
+        };
+        add_readings(
+            readings,
+            Words::new(&texts, &spreads),
+            &sources,
+            &Stdin::fed(),
+            depth,
+            parses,
+        );
+    }
+    if !inventory.complete
+        || program
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| !matches!(diagnostic.kind, BashDiagnosticKind::UnsupportedSyntax(_)))
+    {
+        readings.add_unknown();
+    }
+}
+
 /// Bash or sh reading its script from a heredoc or here-string, parsed like
 /// `-c` code. Text with expansions in it could be any script.
-fn fed_shell(command: &BashCommand, words: &[Option<&str>]) -> Option<ShellOpacity> {
-    executable_name(words).filter(|name| PARSED_SHELLS.contains(name))?;
+fn fed_shell(command: &BashCommand, words: Words<'_, '_>, parses: &Parses) -> Option<ShellOpacity> {
+    executable_name(&launched(words)).filter(|name| PARSED_SHELLS.contains(&&**name))?;
     command
         .payloads
         .iter()
@@ -831,34 +1644,41 @@ fn fed_shell(command: &BashCommand, words: &[Option<&str>]) -> Option<ShellOpaci
             payload
                 .literal
                 .as_deref()
-                .map_or(ShellOpacity::Unparsed, |code| script_opacity(code, 0))
+                .map_or(ShellOpacity::Unparsed, |code| {
+                    script_opacity(code, 0, parses)
+                })
         })
         .max()
 }
 
 /// An interpreter handed a heredoc or here-string, which it reads as its
 /// program unless a file operand names another.
-fn fed_script(command: &BashCommand, words: &[Option<&str>]) -> Option<ShellOpacity> {
+fn fed_script(command: &BashCommand, words: Words<'_, '_>) -> Option<ShellOpacity> {
     if command.payloads.is_empty() {
         return None;
     }
-    script_language(words).map(|(language, _)| ShellOpacity::InlineScript { language })
+    script_language(&launched(words)).map(|(language, _)| ShellOpacity::InlineScript { language })
 }
 
 /// The language an interpreter runs and the one-letter flags that carry its
 /// code inline.
 fn script_language(words: &[Option<&str>]) -> Option<(ScriptLanguage, &'static str)> {
     let name = executable_name(words)?;
-    let name = versioned_interpreter(name).unwrap_or(name);
+    let name = versioned_interpreter(&name).unwrap_or(&name);
     SCRIPT_LANGUAGES
         .iter()
         .find(|(interpreter, ..)| *interpreter == name)
         .map(|&(_, language, flags)| (language, flags))
 }
 
+/// Code the interpreter a line launches is handed in its arguments.
+fn inline_script(words: Words<'_, '_>) -> Option<ShellOpacity> {
+    script_code(&launched(words))
+}
+
 /// Code an interpreter is handed in its arguments: a code flag among the
 /// options before its first operand.
-fn inline_script(words: &[Option<&str>]) -> Option<ShellOpacity> {
+fn script_code(words: &[Option<&str>]) -> Option<ShellOpacity> {
     let (language, flags) = script_language(words)?;
     words
         .iter()
@@ -874,31 +1694,47 @@ fn inline_script(words: &[Option<&str>]) -> Option<ShellOpacity> {
         .then_some(ShellOpacity::InlineScript { language })
 }
 
-fn looks_up_names(words: &[Option<&str>]) -> bool {
-    let Some((_, arguments)) = words.split_first() else {
-        return false;
-    };
-    let arguments: Option<Vec<&str>> = arguments.iter().copied().collect();
-    executable_name(words)
-        .zip(arguments)
-        .is_some_and(|(executable, arguments)| name_lookup(executable, &arguments))
+/// Whether the words only look up what names resolve to.
+fn looks_up(words: &[Option<&str>]) -> bool {
+    executable_name(words).is_some_and(|name| looks_up_names(&name, &words[1..]))
 }
 
-fn literal_words(command: &BashCommand) -> Vec<Option<&str>> {
-    command
-        .words
+fn literal_words(words: &[BashWord]) -> Vec<Option<&str>> {
+    words.iter().map(|word| word.literal.as_deref()).collect()
+}
+
+/// Each word's text as the source spells it.
+fn source_words<'a>(program: &'a BashProgram, words: &[BashWord]) -> Vec<Option<&'a str>> {
+    words.iter().map(|word| program.text(&word.span)).collect()
+}
+
+/// Whether each word may become any number of words: one that is not literal
+/// and holds an unquoted expansion or glob, or a quoted one that names every
+/// element, as `"$@"` and `"${list[@]}"` do.
+fn spreading_words(program: &BashProgram, words: &[BashWord]) -> Vec<bool> {
+    words
         .iter()
-        .map(|word| word.literal.as_deref())
+        .map(|word| {
+            word.literal.is_none()
+                && (word.fragments.is_empty()
+                    || word.fragments.iter().any(|fragment| {
+                        matches!(fragment.value, BashFragmentValue::Dynamic(_))
+                            && (fragment.quoting == BashQuoting::Unquoted
+                                || program
+                                    .text(&fragment.span)
+                                    .is_none_or(|text| text.contains(EVERY_ELEMENT)))
+                    }))
+        })
         .collect()
 }
 
-/// The name a literal executable runs by, `.` included.
-fn executable_name<'a>(words: &[Option<&'a str>]) -> Option<&'a str> {
-    let executable = words.first().copied().flatten()?;
-    executable
-        .rsplit('/')
-        .next()
-        .filter(|name| !name.is_empty())
+/// The name a literal executable is found by, `.` included.
+fn executable_name<'a>(words: &[Option<&'a str>]) -> Option<Cow<'a, str>> {
+    words
+        .first()
+        .copied()
+        .flatten()
+        .map(|executable| restrained_name(executable, HOST_PLATFORM))
 }
 
 fn command_scope(program: &BashProgram, command: &BashCommand) -> Option<ShellCommandScope> {
@@ -1122,6 +1958,7 @@ fn check_executable(argv: &[&str], scope: &ShellCommandScope) -> Result<(), Patt
     ]
     .iter()
     .any(|names| names.contains(&name))
+        || is_runner(name)
     {
         return Err(PatternOmissionReason::OpaqueWrapper);
     }
@@ -1134,10 +1971,12 @@ fn check_executable(argv: &[&str], scope: &ShellCommandScope) -> Result<(), Patt
     {
         return Err(PatternOmissionReason::InterpretedExecutable);
     }
+    let arguments: Vec<_> = argv.iter().skip(1).copied().map(Some).collect();
     if argv
         .iter()
         .skip(1)
         .any(|argument| payload_argument(argument))
+        || command_flag(name, &arguments).is_some()
     {
         return Err(PatternOmissionReason::PotentialPayloadArgument);
     }
@@ -1215,8 +2054,11 @@ fn sensitive(value: &str) -> bool {
 mod tests {
     use std::{collections::BTreeMap, path::Path};
 
-    use caudra_agent::permissions::pattern_recognition::{
-        InvocationOutcome, ObservationProvenance,
+    use caudra_agent::permissions::{
+        PermissionResource, PermissionResourceKind, PermissionResourceSelector,
+        command_readings::{COMMAND_READINGS_ATTRIBUTE, RecordedReadings},
+        executables::steps_of,
+        pattern_recognition::{InvocationOutcome, ObservationProvenance},
     };
     use caudra_storage::permission_patterns::ArgumentRole;
     use test_case::test_case;
@@ -1239,6 +2081,13 @@ mod tests {
     const PAYLOAD_COMMAND: &str = "python3 -c 'print(1)'";
     const INTERPRETER_SIBLING: &str = "cargo check && python3 -c 'print(1)'";
     const DIAGNOSTIC_OVERFLOW: usize = 3;
+    const MANY_COMMANDS: usize = 300;
+    /// More shells than a line parses, and fewer than were ever kept.
+    const MANY_SHELLS: usize = 100;
+    const CHAIN: usize = 1000;
+    const STEPS_PER_WORD: usize = 8;
+    /// Each word a command may hide reads a bounded number of words after it.
+    const HIDDEN_STEPS_PER_WORD: usize = 64;
 
     fn assumptions() -> BashContextAssumptions {
         BashContextAssumptions {
@@ -1731,7 +2580,7 @@ mod tests {
     #[test_case("unset -f f", Some(ShellOpacity::Dynamic); "clearing_a_function")]
     #[test_case("export A=1; make", Some(ShellOpacity::Dynamic); "exporting_a_variable")]
     #[test_case("export PATH=\"$PATH:/opt/bin\"; make", Some(ShellOpacity::Dynamic); "extending_the_search_path")]
-    #[test_case("declare -i n=1", Some(ShellOpacity::Dynamic); "declaring_an_integer")]
+    #[test_case("declare -i n=1", Some(ShellOpacity::Unparsed); "declaring_an_integer")]
     #[test_case("readonly A", Some(ShellOpacity::Dynamic); "a_readonly_variable")]
     #[test_case("local x=1", Some(ShellOpacity::Dynamic); "a_local_variable")]
     #[test_case("set -k; make", Some(ShellOpacity::Dynamic); "an_option_that_moves_assignments")]
@@ -1742,11 +2591,185 @@ mod tests {
     #[test_case("unset \"$name\"", Some(ShellOpacity::Unparsed); "an_unset_name_built_at_run_time")]
     #[test_case("export \"$assignment\"", Some(ShellOpacity::Unparsed); "a_declaration_built_at_run_time")]
     #[test_case("for f in a; do unset 'a[$(id)]'; done", Some(ShellOpacity::Unparsed); "a_subscript_in_a_loop")]
+    #[test_case("let n=1", Some(ShellOpacity::Unparsed); "let")]
+    #[test_case("read -r 'a[$(id)]'", Some(ShellOpacity::Unparsed); "read_into_a_subscript")]
+    #[test_case("printf -v 'a[$(id)]' x", Some(ShellOpacity::Unparsed); "printf_into_a_subscript")]
+    #[test_case("test -v 'a[$(id)]'", Some(ShellOpacity::Unparsed); "testing_a_subscript")]
+    #[test_case("wait -p 'a[$(id)]'", Some(ShellOpacity::Unparsed); "waiting_into_a_subscript")]
+    #[test_case("mapfile -C callback lines", Some(ShellOpacity::Unparsed); "a_mapfile_callback")]
+    #[test_case("compgen -W '$(id)' x", Some(ShellOpacity::Unparsed); "compgen_words")]
+    #[test_case("bash -c 'let n=1'", Some(ShellOpacity::Unparsed); "an_evaluating_builtin_in_shell_code")]
+    #[test_case("bash -c \"unset 'a[1]'\"", Some(ShellOpacity::Unparsed); "a_subscript_in_shell_code")]
+    #[test_case("test -f notes.md", None; "a_file_test")]
+    #[test_case("printf '%s' notes", None; "printing")]
+    #[test_case("timeout 60 cargo test", None; "a_runner")]
+    #[test_case("nice -n 5 nohup cargo test", None; "nested_runners")]
+    #[test_case("nohup sudo ls", Some(ShellOpacity::Privilege); "privilege_behind_a_runner")]
+    #[test_case("timeout 5 bash -c 'eval x'", Some(ShellOpacity::Indirect); "shell_code_behind_a_runner")]
+    #[test_case("runuser -u nobody ls", Some(ShellOpacity::Privilege); "runuser")]
+    #[test_case("flock build.lock -c make", Some(ShellOpacity::Wrapper); "a_runner_given_a_shell_string")]
+    #[test_case("timeout $LIMIT cargo test", Some(ShellOpacity::Wrapper); "a_runner_operand_that_may_split")]
+    #[test_case("timeout \"$LIMIT\" cargo test", Some(ShellOpacity::Dynamic); "a_runner_operand_built_at_run_time")]
+    #[test_case("nice -n 1* cargo test", Some(ShellOpacity::Wrapper); "a_runner_value_that_may_glob")]
+    #[test_case("timeout $LIMIT sudo ls", Some(ShellOpacity::Privilege); "privilege_past_a_runner_operand_that_may_split")]
+    #[test_case("flock build.lock make", Some(ShellOpacity::Wrapper); "flock")]
+    #[test_case("setsid -f make", Some(ShellOpacity::Wrapper); "setsid")]
+    #[test_case("builtin let '1+1'", Some(ShellOpacity::Unparsed); "let_behind_builtin")]
+    #[test_case("command printf -v 'a[$(id)]' x", Some(ShellOpacity::Unparsed); "printf_behind_command")]
+    #[test_case("builtin declare 'a[$(id)]=1'", Some(ShellOpacity::Unparsed); "a_subscript_behind_builtin")]
+    #[test_case("printf \"$format\" x", Some(ShellOpacity::Unparsed); "printf_with_a_format_built_at_run_time")]
+    #[test_case("find . -exec rm {} +", Some(ShellOpacity::Wrapper); "find_exec_batch")]
+    #[test_case("[ -f notes.md ]", None; "a_bracket_test")]
+    #[test_case("for f in a; do printf '%s' \"$f\"; done", Some(ShellOpacity::Dynamic); "printing_in_a_loop")]
+    #[test_case("watch ls", Some(ShellOpacity::Wrapper); "a_runner_that_hides_its_command")]
+    #[test_case("watch sudo ls", Some(ShellOpacity::Privilege); "privilege_behind_a_hiding_runner")]
+    #[test_case("find . -exec rm x ';'", Some(ShellOpacity::Wrapper); "find_exec")]
+    #[test_case("find . -name x", None; "find_name")]
+    #[test_case("rg --pre cat x", Some(ShellOpacity::Wrapper); "rg_pre")]
+    #[test_case("fd -X rm", Some(ShellOpacity::Wrapper); "fd_exec_batch")]
+    #[test_case("sort --compress=sh notes", Some(ShellOpacity::Wrapper); "an_abbreviated_compress_program")]
+    #[test_case("git -c core.pager=sh log", Some(ShellOpacity::Wrapper); "git_config")]
+    #[test_case("git -C . log", None; "a_git_directory")]
+    #[test_case("if [ -v 'a[$(id)]' ]; then :; fi", Some(ShellOpacity::Unparsed); "a_bracket_test_in_a_region_that_evaluates_a_subscript")]
     fn opacity_takes_the_most_severe_cause(source: &str, expected: Option<ShellOpacity>) {
         let program = parse_bash(source).expect(ANALYSIS_EXPECTED);
         let contexts =
             program.command_contexts_with_assumptions(Path::new(HISTORICAL_ROOT), assumptions());
         assert_eq!(shell_facts(&program, &contexts).opacity, expected);
+    }
+
+    /// Each word a hiding runner passes on is read once, so a chain of them
+    /// costs time in proportion to its length rather than doubling with each.
+    #[test]
+    fn a_chain_of_hiding_runners_is_read_in_linear_time() {
+        const REPEATS: usize = 200;
+        let source = format!("{}sudo ls", "watch strace ".repeat(REPEATS));
+        let program = parse_bash(&source).expect(ANALYSIS_EXPECTED);
+        let contexts =
+            program.command_contexts_with_assumptions(Path::new(HISTORICAL_ROOT), assumptions());
+        assert_eq!(
+            shell_facts(&program, &contexts).opacity,
+            Some(ShellOpacity::Privilege)
+        );
+    }
+
+    fn line_readings(source: &str) -> PermissionResource {
+        let program = parse_bash(source).expect(ANALYSIS_EXPECTED);
+        let contexts =
+            program.command_contexts_with_assumptions(Path::new(HISTORICAL_ROOT), assumptions());
+        PermissionResource {
+            kind: PermissionResourceKind::Command,
+            value: source.to_owned(),
+            access: None,
+            protected: false,
+            requires_prompt: false,
+            attributes: shell_facts(&program, &contexts)
+                .readings
+                .attribute()
+                .map(|readings| (COMMAND_READINGS_ATTRIBUTE.to_owned(), readings))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// A bracket test inside a loop or a branch is one of the commands the
+    /// line runs.
+    #[test_case("if [ -f note ]; then :; fi"; "a_branch")]
+    #[test_case("while [ -f note ]; do :; done"; "a_loop")]
+    fn a_bracket_test_in_a_region_is_read(source: &str) {
+        let resource = line_readings(source);
+        assert!(RecordedReadings::of(&resource).restrained_by(
+            &PermissionResourceSelector::Prefix {
+                value: "[ -f".into()
+            }
+        ));
+    }
+
+    /// However many commands shell code runs, one that Caudra's own asks name
+    /// stays among them.
+    #[test]
+    fn a_builtin_ask_survives_many_nested_commands() {
+        let echoes: Vec<_> = (0..MANY_COMMANDS)
+            .map(|number| format!("echo {number}"))
+            .collect();
+        let resource = line_readings(&format!("bash -c '{}; curl --version'", echoes.join("; ")));
+        assert!(RecordedReadings::of(&resource).certainly_match("curl *"));
+    }
+
+    /// Past a bound on how much shell code a line parses, the rest could run
+    /// anything.
+    #[test]
+    fn shell_code_past_the_parse_bound_could_run_anything() {
+        let shells: Vec<_> = (0..MANY_SHELLS)
+            .map(|number| format!("bash -c 'echo {number}'"))
+            .collect();
+        let resource = line_readings(&shells.join("; "));
+        assert!(RecordedReadings::of(&resource).restrained_by(
+            &PermissionResourceSelector::CommandPattern {
+                pattern: "rm *".into()
+            }
+        ));
+    }
+
+    /// Each shell a hiding runner may start reads its options once, so a chain
+    /// of them costs its length.
+    #[test]
+    fn a_chain_of_hidden_shells_costs_its_length() {
+        let source = format!("sudo {}-c true", "bash -o ".repeat(CHAIN));
+        let steps = steps_of(|| {
+            line_readings(&source);
+        });
+        assert!(steps <= STEPS_PER_WORD * CHAIN, "{steps} steps");
+    }
+
+    /// However many runners or remote shells after `sudo` read options that
+    /// take the next one's name, the line costs its length.
+    #[test_case(" env -u"; "env_unsetting_env")]
+    #[test_case(" flock -w"; "flock_waiting")]
+    #[test_case(" ssh -p"; "ssh_ports_named_ssh")]
+    #[test_case(" nsenter -t"; "nsenter_targets_named_nsenter")]
+    #[test_case(" sudo -u"; "sudo_users_named_sudo")]
+    #[test_case(" parallel -j"; "parallel_jobs_named_parallel")]
+    #[test_case(" zsh -o"; "zsh_options_named_zsh")]
+    #[test_case(" systemd-run -p"; "systemd_properties_named_systemd_run")]
+    fn a_line_of_hidden_runners_costs_its_length(repeated: &str) {
+        let source = format!("sudo{} true", repeated.repeat(CHAIN));
+        let words = source.split(' ').count();
+        let steps = steps_of(|| {
+            line_readings(&source);
+        });
+        assert!(steps <= HIDDEN_STEPS_PER_WORD * words, "{steps} steps");
+    }
+
+    /// However many words after `sudo` a shell's name ends, each read as that
+    /// shell with every later word its option, the line costs its length.
+    #[test_case("sudo echo", " -/dash"; "dash_paths_behind_echo")]
+    #[test_case("sudo", " -/zsh"; "zsh_paths")]
+    #[test_case("sudo", " +/zsh"; "zsh_paths_after_a_plus")]
+    #[test_case("sudo", " --x/zsh"; "zsh_paths_after_two_dashes")]
+    #[test_case("sudo", " -/pwsh"; "pwsh_paths")]
+    #[test_case("sudo", " /cmd"; "cmd_paths")]
+    fn a_line_of_hidden_shell_names_costs_its_length(start: &str, repeated: &str) {
+        let source = format!("{start}{} true", repeated.repeat(CHAIN));
+        let words = source.split(' ').count();
+        let steps = steps_of(|| {
+            line_readings(&source);
+        });
+        assert!(steps <= HIDDEN_STEPS_PER_WORD * words, "{steps} steps");
+    }
+
+    /// However many programs after `sudo` may read their commands from a
+    /// pipe that feeds the line, it costs its length.
+    #[test_case(" nsenter -t"; "nsenter_targets_named_nsenter")]
+    #[test_case(" sudo -u"; "sudo_users_named_sudo")]
+    #[test_case(" parallel -j"; "parallel_jobs_named_parallel")]
+    fn a_fed_line_of_hidden_readers_costs_its_length(repeated: &str) {
+        let source = format!("echo x | sudo{} true", repeated.repeat(CHAIN));
+        let words = source.split(' ').count();
+        let steps = steps_of(|| {
+            line_readings(&source);
+        });
+        assert!(steps <= HIDDEN_STEPS_PER_WORD * words, "{steps} steps");
     }
 
     /// Every line here asks as a whole. Pattern learning still reads it command

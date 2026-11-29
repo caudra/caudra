@@ -8,6 +8,7 @@ use super::{
     WORKDIR_ATTRIBUTE, canonical_json_sha256, normalized_filesystem_path, remote_scope,
     resource_value_digest, strict_http_url,
 };
+use crate::permissions::command_readings::COMMAND_READINGS_ATTRIBUTE;
 use caudra_config::{FILE_WRITE_TOOLS, ToolKey};
 use caudra_storage::permission_state::REVIEW_MAX_STRING_BYTES;
 use serde::Deserialize;
@@ -468,6 +469,7 @@ pub(super) fn resource_constraint(resource: &PermissionResource) -> PermissionRe
                 !matches!(
                     name.as_str(),
                     NORMALIZED_COMMAND_ATTRIBUTE
+                        | COMMAND_READINGS_ATTRIBUTE
                         | COMMAND_OBSERVATION_ATTRIBUTE
                         | COMMAND_OBSERVATION_BINDING_ATTRIBUTE
                         | OPACITY_ATTRIBUTE

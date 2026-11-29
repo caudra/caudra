@@ -62,6 +62,7 @@ use caudra_agent::decisions::{
 };
 use caudra_agent::origin_capture::OriginCapture;
 use caudra_agent::patch;
+use caudra_agent::permissions::command_readings::{COMMAND_READINGS_ATTRIBUTE, CommandReadings};
 use caudra_agent::permissions::pattern_recognition::ObservationProvenance;
 use caudra_agent::permissions::{
     COMMAND_OBSERVATION_BINDING_ATTRIBUTE, CONFINED_READ_ATTRIBUTE, CONFINED_READ_VALUE,
@@ -3894,6 +3895,7 @@ fn shell_prepared(
     let raw_input = raw_input
         .filter(|input| input.get("command").and_then(Value::as_str) == Some(shell.command()));
     let mut opacity = Some(ShellOpacity::Unparsed);
+    let line_readings;
     let mut resources = Vec::new();
     let mut scopes = Vec::new();
     if let Ok(program) = shell.bash_program() {
@@ -3912,6 +3914,7 @@ fn shell_prepared(
             .unwrap_or_else(|_| program.command_contexts(shell.workdir()));
         let facts = pattern_analysis::shell_facts(program, &contexts);
         opacity = facts.opacity;
+        line_readings = facts.readings.attribute();
         if !facts.opaque
             && redirect != ShellNativeRedirect::Off
             && let Some(natives) = native_redirect::detect(&facts.commands)
@@ -3970,6 +3973,9 @@ fn shell_prepared(
                 NORMALIZED_COMMAND_ATTRIBUTE.into(),
                 command.scope.normalized.clone(),
             );
+            if let Some(readings) = command.readings.attribute() {
+                attributes.insert(COMMAND_READINGS_ATTRIBUTE.into(), readings);
+            }
             if opacity.is_none() && confined {
                 attributes.insert(CONFINED_READ_ATTRIBUTE.into(), CONFINED_READ_VALUE.into());
             }
@@ -4003,22 +4009,30 @@ fn shell_prepared(
                 attributes,
             });
         }
+    } else {
+        let mut unreadable = CommandReadings::default();
+        unreadable.add_unknown();
+        line_readings = unreadable.attribute();
     }
     if let Some(opacity) = opacity {
         scopes.push(shell_permission_scope(shell.command(), shell.workdir()));
+        let mut attributes = BTreeMap::from([
+            (
+                "workdir".into(),
+                shell.workdir().to_string_lossy().into_owned(),
+            ),
+            (OPACITY_ATTRIBUTE.into(), opacity.to_string()),
+        ]);
+        if let Some(readings) = line_readings {
+            attributes.insert(COMMAND_READINGS_ATTRIBUTE.into(), readings);
+        }
         resources.push(PermissionResource {
             kind: PermissionResourceKind::Command,
             value: shell.command().into(),
             access: Some(PermissionResourceAccess::Execute),
             protected: true,
             requires_prompt: true,
-            attributes: BTreeMap::from([
-                (
-                    "workdir".into(),
-                    shell.workdir().to_string_lossy().into_owned(),
-                ),
-                (OPACITY_ATTRIBUTE.into(), opacity.to_string()),
-            ]),
+            attributes,
         });
     }
     Ok(PreparedInvocation {
@@ -5170,6 +5184,7 @@ mod tests {
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::code::hosted::HostedCall;
     use caudra_agent::decisions::{Decisions, RERANK_POOL};
+    use caudra_agent::permissions::executables::{PARSED_SHELLS, UNPARSED_SHELLS, WINDOWS_SHELLS};
     use caudra_agent::permissions::pattern_recognition::{CommandObservation, ShellEffectStatus};
     use caudra_agent::permissions::{
         AutoNote, COMMAND_EXACT_PREFIX, COMMAND_TEMPLATE_PREFIX, ComposedRow, PermissionAnswer,
@@ -7904,6 +7919,14 @@ mod tests {
     #[test_case("git status > status.txt", AutoNote::EngineNeeded; "a_screenable_line_waits_for_an_engine")]
     #[test_case("export A=1; make", AutoNote::EngineNeeded; "a_declaration_waits_for_an_engine")]
     #[test_case("declare 'a[$(id)]=1'", AutoNote::AlwaysAsks(ShellOpacity::Unparsed); "a_subscript_in_a_declared_name")]
+    #[test_case("let n=1+2", AutoNote::AlwaysAsks(ShellOpacity::Unparsed); "let")]
+    #[test_case("read -r 'a[$(id)]'", AutoNote::AlwaysAsks(ShellOpacity::Unparsed); "read_into_a_subscript")]
+    #[test_case("bash -c 'let n=1'", AutoNote::AlwaysAsks(ShellOpacity::Unparsed); "an_evaluating_builtin_in_shell_code")]
+    #[test_case("timeout 5 sudo ls", AutoNote::AlwaysAsks(ShellOpacity::Privilege); "privilege_behind_a_runner")]
+    #[test_case("pkexec ls", AutoNote::AlwaysAsks(ShellOpacity::Privilege); "pkexec")]
+    #[test_case("builtin let '1+1'", AutoNote::AlwaysAsks(ShellOpacity::Unparsed); "let_behind_builtin")]
+    #[test_case("command printf -v 'a[$(id)]' x", AutoNote::AlwaysAsks(ShellOpacity::Unparsed); "printf_behind_command")]
+    #[test_case("builtin declare 'a[$(id)]=1'", AutoNote::AlwaysAsks(ShellOpacity::Unparsed); "a_subscript_behind_builtin")]
     fn auto_always_asks_for_privilege_indirect_and_unparsed(command: &str, note: AutoNote) {
         assert_eq!(auto_note(command), Some(note));
     }
@@ -7943,6 +7966,470 @@ mod tests {
                 prompted_shell_request(&manager, &request, |_| PermissionAnswer::AllowOnce).await;
             offered.presentation.auto
         })
+    }
+
+    const PUSH_PATTERN: &str = "git push *";
+    const WHOAMI_PATTERN: &str = "whoami *";
+    const PWD_PATTERN: &str = "pwd *";
+    const LONG_LINE_PACKAGES: usize = 300;
+
+    /// How a prepared shell call settled before anyone answered.
+    #[derive(Debug, PartialEq)]
+    enum Settled {
+        Allowed,
+        Denied,
+        Asked(Option<AutoNote>),
+    }
+
+    fn shell_rule(scope: Option<&str>, effect: Effect) -> PermissionRule {
+        PermissionRule {
+            tool: ToolKey::native(SHELL_TOOL_NAME),
+            scope: scope.map(String::from),
+            effect,
+        }
+    }
+
+    fn settle_shell(rules: Vec<PermissionRule>, mode: PermissionMode, command: &str) -> Settled {
+        smol::block_on(async {
+            let root = TempDir::new().expect("project");
+            let (_host, registry) = host_and_registry(root.path());
+            let manager = PermissionManager::new_nonpersistent(
+                PermissionsConfig {
+                    rules,
+                    ..PermissionsConfig::default()
+                },
+                root.path().to_path_buf(),
+                Arc::default(),
+            );
+            manager.set_session_mode(Some(mode));
+            let request = prepared_shell_request(
+                root.path(),
+                &registry,
+                json!({"command": command}),
+                command,
+            )
+            .await;
+            let (events, received) = flume::unbounded();
+            let events = EventSender::new(events, 0);
+            let mut enforcement = Box::pin(enforce_shell_request(&manager, &request, &events));
+            match future::poll_once(&mut enforcement).await {
+                Some(Ok(())) => Settled::Allowed,
+                Some(Err(_)) => Settled::Denied,
+                None => match received.try_recv().map(|envelope| envelope.event) {
+                    Ok(AgentEvent::PermissionRequest(offered)) => {
+                        Settled::Asked(offered.presentation.auto)
+                    }
+                    other => panic!("neither settled nor asked: {other:?}"),
+                },
+            }
+        })
+    }
+
+    /// A deny reaches every command a line may run, under YOLO too: the one a
+    /// runner or wrapper starts, git's subcommand past its global options, and
+    /// the commands of code handed to a shell, a loop, a function, or a
+    /// substitution. A word that does not decode may be the denied one.
+    #[test_case("timeout 60 git push --force origin main"; "a_runner")]
+    #[test_case("nohup git push"; "nohup")]
+    #[test_case("nice -n 5 timeout -s KILL 9 git push"; "nested_runners")]
+    #[test_case("env FOO=1 git push"; "env")]
+    #[test_case("command git push"; "command")]
+    #[test_case("time git push"; "time")]
+    #[test_case("echo x | xargs -n1 git push"; "xargs")]
+    #[test_case("git -C . push origin"; "a_git_directory")]
+    #[test_case("git --no-pager -c color.ui=never push"; "git_options")]
+    #[test_case("bash -c 'git push origin'"; "shell_code")]
+    #[test_case("bash <<'SH'\ngit push\nSH\n"; "a_heredoc_script")]
+    #[test_case("for remote in a; do git push \"$remote\"; done"; "a_loop")]
+    #[test_case("echo $(git push)"; "a_substitution")]
+    #[test_case("ship() { git push; }; ship"; "a_function")]
+    #[test_case("find . -exec git push ';'"; "find_exec")]
+    #[test_case("sudo git push"; "sudo")]
+    #[test_case("git \"$SUBCOMMAND\" origin"; "an_undecodable_subcommand")]
+    #[test_case("git -C \"$dir\" push"; "a_git_directory_built_at_run_time")]
+    #[test_case("git --git-dir=\"$G\" push"; "a_git_dir_built_at_run_time")]
+    #[test_case("git -C . -C \"$x\" push"; "a_second_git_directory_built_at_run_time")]
+    #[test_case("git -C $dir push"; "a_git_directory_that_may_split")]
+    #[test_case("env - git push"; "env_with_a_lone_dash")]
+    #[test_case("\"$G\" push"; "an_executable_built_at_run_time")]
+    #[test_case("xargs \"$G\" push"; "xargs_of_an_executable_built_at_run_time")]
+    #[test_case("sudo \"$G\" push"; "sudo_of_an_executable_built_at_run_time")]
+    #[test_case("bash -c \"cd $d && git push\""; "shell_code_built_at_run_time")]
+    #[test_case("bash <<EOF\necho $X\ngit push\nEOF\n"; "a_heredoc_script_with_expansions")]
+    #[test_case("bash -c 'bash -c \"bash -c \\\"git push\\\"\"'"; "shell_code_nested_too_deep")]
+    #[test_case("bash -c 'git status; if'"; "shell_code_that_does_not_parse")]
+    #[test_case("xargs --max-lines git push"; "xargs_with_an_optional_value")]
+    #[test_case("watch 'git push'"; "a_shell_string_a_runner_runs")]
+    #[test_case("flock build.lock git push"; "flock")]
+    #[test_case("timeout \"$T\" git push"; "a_runner_operand_built_at_run_time")]
+    #[test_case("timeout $T git push"; "a_runner_operand_that_may_split")]
+    #[test_case("nice -n 1* git push"; "a_runner_value_that_may_glob")]
+    #[test_case("timeout \"$V\" 60 git push"; "a_runner_option_built_at_run_time")]
+    #[test_case("taskset \"$C\" 0 git push"; "a_taskset_option_built_at_run_time")]
+    #[test_case("flock \"$O\" 5 lk git push"; "a_flock_option_built_at_run_time")]
+    #[test_case("chrt \"$P\" 0 git push"; "a_chrt_option_built_at_run_time")]
+    #[test_case("find push -maxdepth 0 -exec git {} origin --force ';'"; "a_find_placeholder")]
+    #[test_case("echo push | xargs -I{} git {} --force"; "an_xargs_replacement")]
+    #[test_case("printf push | xargs git"; "xargs_appends_its_input")]
+    #[test_case("echo 'git push --force' | bash"; "a_shell_reading_a_pipe")]
+    #[test_case("echo 'git push' | sudo bash"; "sudo_of_a_shell_reading_a_pipe")]
+    #[test_case("env bash <<'SH'\ngit push\nSH\n"; "a_heredoc_behind_env")]
+    #[test_case("sudo sh <<'SH'\ngit push\nSH\n"; "a_heredoc_behind_sudo")]
+    #[test_case("command bash <<'SH'\ngit push\nSH\n"; "a_heredoc_behind_command")]
+    #[test_case("env bash <<< \"$script\""; "a_here_string_built_at_run_time")]
+    #[test_case("exec git push"; "exec")]
+    #[test_case("eval 'git push'"; "eval")]
+    #[test_case("eval \"$x\""; "eval_of_code_built_at_run_time")]
+    #[test_case("source ./ship.sh"; "a_sourced_script")]
+    #[test_case(". ./ship.sh"; "a_dotted_script")]
+    #[test_case("let 'x=a[$(git push)]'"; "let")]
+    #[test_case("printf -v 'a[$(git push)]' x"; "printf_into_a_subscript")]
+    #[test_case("ssh host 'git push --force'"; "a_remote_command")]
+    #[test_case("ssh -o 'ProxyCommand=git push' host"; "an_ssh_proxy_command")]
+    #[test_case("bash -s origin <<'SH'\ngit push \"$1\"\nSH\n"; "a_shell_reading_stdin_with_arguments")]
+    #[test_case("bash < ship.sh"; "a_shell_reading_a_file")]
+    #[test_case("sudo xargs git <<< push"; "xargs_behind_sudo")]
+    #[test_case("ssh host -o 'ProxyCommand=git push'"; "an_ssh_option_after_the_destination")]
+    #[test_case("ssh host -p 2222 'git push'"; "an_ssh_value_after_the_destination")]
+    #[test_case("ssh host -t 'git push'"; "an_ssh_switch_after_the_destination")]
+    #[test_case("eval -- 'git push'"; "eval_past_the_end_of_options")]
+    #[test_case("sg docker 'git push'"; "sg")]
+    #[test_case("sg docker -c 'git push'"; "sg_with_c")]
+    #[test_case("hyperfine 'git push'"; "hyperfine")]
+    #[test_case("hyperfine -p 'git push' true"; "hyperfine_prepare")]
+    #[test_case("hyperfine --prepare 'git push' true"; "hyperfine_long_prepare")]
+    #[test_case("hyperfine --conclude 'git push' true"; "hyperfine_conclude")]
+    #[test_case("hyperfine --cleanup 'git push' true"; "hyperfine_cleanup")]
+    #[test_case("hyperfine -s 'git push' true"; "hyperfine_setup")]
+    #[test_case("ls | entr -s 'git push'"; "entr_shell")]
+    #[test_case("su --session-command 'git push' root"; "su_session_command")]
+    #[test_case("echo 'git push' | at now"; "at_reading_a_pipe")]
+    #[test_case("at now <<< 'git push'"; "at_reading_a_here_string")]
+    #[test_case("trap 'git push --force' EXIT"; "trap")]
+    #[test_case("declare 'a[$(git push)]=1'"; "declare_of_a_subscript")]
+    #[test_case("unset 'a[$(git push)]'"; "unset_of_a_subscript")]
+    #[test_case("sudo bash <<< 'echo hi' < ship.sh"; "a_here_string_then_a_file")]
+    #[test_case("echo 'git push' | bash 3<<< 'echo hi'"; "a_pipe_beside_a_payload_on_another_descriptor")]
+    #[test_case("zsh -c 'git push'"; "zsh_code")]
+    #[test_case("echo 'git push' | sudo zsh"; "zsh_reading_a_pipe")]
+    #[test_case("env dash <<< 'git push'"; "dash_reading_a_here_string")]
+    #[test_case("fish -C 'git push'"; "fish_init_command")]
+    #[test_case("pwsh -Command 'git push'"; "pwsh_command")]
+    #[test_case("busybox ash -c 'git push'"; "busybox_ash")]
+    #[test_case("bash /dev/stdin <<< 'git push'"; "a_script_named_stdin")]
+    #[test_case("bash /proc/self/fd/0 <<< 'git push'"; "a_script_named_by_proc")]
+    #[test_case("bash /dev/fd/0 <<< 'git push'"; "a_script_named_by_its_descriptor")]
+    #[test_case("echo 'git push' | sh /dev/stdin"; "a_pipe_read_as_a_script")]
+    #[test_case("strace -o ssh ssh host 'git push --force'"; "ssh_after_a_file_named_ssh")]
+    #[test_case("flatpak-spawn --host git push"; "flatpak_spawn")]
+    #[test_case("toolbox run git push"; "toolbox")]
+    #[test_case("distrobox-enter box -- git push"; "distrobox_enter")]
+    #[test_case("parallel ::: 'git push'"; "parallel_arguments_as_commands")]
+    #[test_case("parallel 'git push' ::: a"; "a_parallel_command")]
+    #[test_case("parallel 'git {}' ::: push"; "a_parallel_replacement_string")]
+    #[test_case("parallel git ::: push"; "a_parallel_argument_appended")]
+    #[test_case("parallel --pipe 'git push' < x"; "a_parallel_pipe")]
+    #[test_case("echo 'git push' | parallel -j 4"; "parallel_reading_commands_from_a_pipe")]
+    #[test_case("systemd-run -p ExecStartPre='/usr/bin/git push' true"; "a_systemd_exec_property")]
+    #[test_case("sudo -s 'git push'"; "sudo_shell_command")]
+    #[test_case("sudo -u me -i 'git push'"; "sudo_login_shell_command")]
+    #[test_case("echo 'git push' | su root"; "su_reading_a_pipe")]
+    #[test_case("echo 'git push' | sudo -s"; "sudo_shell_reading_a_pipe")]
+    #[test_case("echo 'git push' | nsenter -t 1 -m"; "nsenter_reading_a_pipe")]
+    #[test_case("echo 'git push' | unshare -r"; "unshare_reading_a_pipe")]
+    #[test_case("echo 'git push' | chroot /"; "chroot_reading_a_pipe")]
+    #[test_case("echo 'git push' | sg docker"; "sg_reading_a_pipe")]
+    #[test_case("echo 'git push' | script -q /dev/null"; "script_reading_a_pipe")]
+    #[test_case("echo 'git push' | runuser -u me"; "runuser_reading_a_pipe")]
+    #[test_case("echo 'git push' | toolbox enter"; "toolbox_enter_reading_a_pipe")]
+    #[test_case("fakeroot <<< 'git push'"; "fakeroot_reading_a_here_string")]
+    #[test_case("echo 'git push' | sudo su"; "su_behind_sudo_reading_a_pipe")]
+    #[test_case("sudo zsh -c 'git push'"; "zsh_code_behind_sudo")]
+    #[test_case("sudo fish -C 'git push'"; "fish_init_command_behind_sudo")]
+    #[test_case("sudo cmd /c 'git push'"; "cmd_code_behind_sudo")]
+    #[test_case("sudo pwsh -ExecutionPolicy Bypass -Command 'git push'"; "pwsh_command_after_a_policy")]
+    #[test_case("sudo powershell -EncodedCommand ZwBpAHQA"; "powershell_encoded_command")]
+    #[test_case("find . -exec parallel git ::: push ';'"; "parallel_arguments_behind_find")]
+    #[test_case("find . -exec nu -e 'git push' ';'"; "nu_execute_behind_find")]
+    #[test_case("echo 'git push' | sudo pwsh"; "powershell_reading_a_pipe")]
+    #[test_case("sudo -u me watch -n 5 'eval \"$PUSH\"'"; "an_expansion_watch_is_handed")]
+    #[test_case("echo 'git push' | sudo xargs -I{} watch {}"; "watch_handed_what_xargs_reads")]
+    #[test_case("< commands.sh bash <<< 'git push'"; "a_here_string_after_a_file_wins")]
+    #[test_case("bash < commands.sh <<'EOF'\ngit push\nEOF\n"; "a_heredoc_after_a_file_wins")]
+    #[test_case("sudo bash /dev/fd/3 3<<< 'git push'"; "a_script_on_another_descriptor")]
+    fn yolo_still_obeys_a_deny_on_what_a_line_runs(command: &str) {
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)],
+                PermissionMode::Yolo,
+                command
+            ),
+            Settled::Denied
+        );
+    }
+
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "git status"; "another_subcommand")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "echo git push"; "an_argument")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "timeout 60 cargo test"; "another_command_behind_a_runner")]
+    #[test_case(Vec::new(), "timeout 60 git push"; "no_rules_and_a_runner")]
+    #[test_case(Vec::new(), "bash -c 'git push'"; "no_rules_and_shell_code")]
+    #[test_case(Vec::new(), "\"$G\" push"; "no_rules_and_an_executable_built_at_run_time")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "for r in a; do git status \"$r\"; done"; "another_subcommand_in_a_loop")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "f() { git log \"$1\"; }; f x"; "another_subcommand_in_a_function")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "x=$(git -C \"$d\" rev-parse HEAD)"; "another_subcommand_in_a_substitution")]
+    #[test_case(vec![shell_rule(Some("rm -rf *"), Effect::Deny)], "git -c commit.gpgsign=false commit -m \"rm -rf build is gone\""; "a_message_that_reads_like_a_command")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo bash script.sh"; "a_shell_running_a_script")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo apt-get install -y bash"; "a_shell_named_as_a_package")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo find . -name x"; "a_directory_named_dot")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "exec 3>&1"; "exec_without_a_command")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo cp -r source /opt/app"; "a_directory_named_source")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find . -name '*.py' -exec grep -l source {} +"; "a_search_for_source")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "git -c color.ui=never grep -n source"; "git_grep_for_source")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo apt-get install -y bash 2>&1 | tail -5"; "a_shell_package_piped_onward")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find . -name '*.sh' -exec grep -l bash {} +"; "a_search_for_bash")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo apt-get install -y zsh fish 2>&1 | tail -5"; "other_shell_packages_piped_onward")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "zsh --version"; "another_shells_version")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "trap - INT"; "a_trap_reset")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "export PATH=\"$HOME/bin:$PATH\""; "an_export_built_at_run_time")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "cat list | parallel gzip"; "parallel_reading_arguments_from_a_pipe")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "parallel gzip {} ::: a b"; "parallel_filling_in_arguments")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "cat notes | sudo tee /etc/notes"; "sudo_running_a_command_that_reads_a_pipe")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "echo y | sudo -u me apt-get install foo"; "sudo_with_a_user_reading_a_pipe")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo -s"; "a_root_shell_fed_nothing")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "echo x | su -c 'cat' root"; "su_with_code_reading_a_pipe")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find . -name '*.go' -exec grep -l cmd {} +"; "a_search_for_cmd")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "git -c color.ui=never grep -n cmd -- '*.go'"; "git_grep_for_cmd")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo snap install powershell --classic"; "powershell_named_as_a_package")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo chown -R me ./cmd ./internal"; "a_directory_named_cmd")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find . -name '*.md' -exec grep -n zsh -C 2 {} +"; "a_search_for_zsh_with_context")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find src -exec grep -l parallel {} +"; "a_search_for_parallel")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo zsh -C ./setup.zsh"; "zsh_without_clobbering")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "git -c color.ui=never grep -n watch -- '*.sh'"; "git_grep_for_watch")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "< commands.sh bash <<< 'pwd'"; "a_here_string_after_a_file")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "bash < commands.sh <<'EOF'\npwd\nEOF\n"; "a_heredoc_after_a_file")]
+    fn yolo_runs_what_no_deny_names(rules: Vec<PermissionRule>, command: &str) {
+        assert_eq!(
+            settle_shell(rules, PermissionMode::Yolo, command),
+            Settled::Allowed
+        );
+    }
+
+    /// Everyday lines whose words only share a name with a shell or a
+    /// program that runs code, where nothing says that word runs any.
+    #[test]
+    fn yolo_runs_lines_that_only_name_a_program_that_runs_code() {
+        const NAME_SLOT: &str = "{name}";
+        const FORMS: &[&str] = &[
+            "find . -name '*.go' -exec grep -l {name} {} +",
+            "git -c color.ui=never grep -n {name} -- '*.go'",
+            "sudo apt-get install -y {name}",
+            "sudo chown -R me ./{name} ./internal",
+        ];
+        const PROGRAMS: &[&str] = &[
+            "parallel",
+            "source",
+            "eval",
+            "trap",
+            "exec",
+            "watch",
+            "ssh",
+            "sg",
+            "hyperfine",
+            "entr",
+        ];
+        let names = [PARSED_SHELLS, UNPARSED_SHELLS, WINDOWS_SHELLS, PROGRAMS].concat();
+        let refused: Vec<_> = names
+            .iter()
+            .flat_map(|name| FORMS.iter().map(move |form| form.replace(NAME_SLOT, name)))
+            .filter(|command| {
+                settle_shell(
+                    vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)],
+                    PermissionMode::Yolo,
+                    command,
+                ) != Settled::Allowed
+            })
+            .collect();
+        assert!(refused.is_empty(), "refused: {refused:?}");
+    }
+
+    /// The last heredoc, here-string, or redirect to stdin is what a shell
+    /// reads, so the code an earlier one carries never runs.
+    #[test_case("bash <<< 'curl --version' < commands.sh"; "a_file_after_a_here_string")]
+    #[test_case("bash <<< 'curl --version' <<< 'cat notes'"; "a_second_here_string")]
+    fn auto_reads_only_the_stdin_a_shell_gets(command: &str) {
+        assert_eq!(auto_note(command), Some(AutoNote::EngineNeeded));
+    }
+
+    /// A word a flag may start is never a builtin, so `source` or `eval`
+    /// there is screened like any other word.
+    #[test_case("find src -exec grep -l source {} +"; "a_search_for_source")]
+    #[test_case("find src -exec grep -l eval {} +"; "a_search_for_eval")]
+    fn auto_screens_a_builtin_name_a_flag_may_start(command: &str) {
+        assert_eq!(auto_note(command), Some(AutoNote::EngineNeeded));
+    }
+
+    /// However long a line after `sudo`, a deny refuses only a command one of
+    /// its words may start.
+    #[test]
+    fn yolo_runs_a_long_line_no_deny_names() {
+        let packages: Vec<_> = (0..LONG_LINE_PACKAGES)
+            .map(|package| format!("package{package}"))
+            .collect();
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)],
+                PermissionMode::Yolo,
+                &format!("sudo apt-get install -y {}", packages.join(" "))
+            ),
+            Settled::Allowed
+        );
+    }
+
+    /// The input of a shell whose code Bash's parser cannot read faithfully
+    /// could run anything, so an ask on it keeps Auto from screening it.
+    #[test_case("env dash <<< 'pwd'"; "dash_behind_env")]
+    #[test_case("zsh <<< 'pwd'"; "zsh")]
+    #[test_case("echo pwd | fish"; "fish_reading_a_pipe")]
+    fn auto_does_not_screen_input_another_shell_reads(command: &str) {
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some(PWD_PATTERN), Effect::Ask)],
+                PermissionMode::Auto,
+                command
+            ),
+            Settled::Asked(Some(AutoNote::RuleAsks))
+        );
+    }
+
+    /// Code a program hands a shell is read as shell code, whatever it holds.
+    #[test_case("watch 'pwd;whoami'"; "watch")]
+    #[test_case("watch -n 1 'pwd;whoami'"; "watch_with_an_interval")]
+    #[test_case("su -c 'pwd;whoami' root"; "su")]
+    #[test_case("runuser -c 'pwd;whoami' root"; "runuser")]
+    #[test_case("flock lk -c 'pwd;whoami'"; "flock")]
+    #[test_case("script -qc 'pwd;whoami' /dev/null"; "script")]
+    #[test_case("tar -cf a.tar --to-command='pwd;whoami' x"; "tar_to_command")]
+    fn yolo_obeys_a_deny_on_code_a_program_hands_its_shell(command: &str) {
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some(WHOAMI_PATTERN), Effect::Deny)],
+                PermissionMode::Yolo,
+                command
+            ),
+            Settled::Denied
+        );
+    }
+
+    #[test]
+    fn yolo_obeys_a_deny_on_a_remote_shell_a_flag_names() {
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some("ssh *"), Effect::Deny)],
+                PermissionMode::Yolo,
+                "rsync -e 'ssh -p 22' a b"
+            ),
+            Settled::Denied
+        );
+    }
+
+    /// A word filled in from what a command finds is an argument of the
+    /// command it belongs to, so a deny on another command never reaches it.
+    #[test_case("find . -exec rm {} +"; "find_exec")]
+    #[test_case("xargs -I{} rm {}"; "xargs_replacement")]
+    #[test_case("sudo find . -exec rm {} +"; "behind_a_privileged_command")]
+    fn a_filled_in_argument_starts_no_command(command: &str) {
+        assert_eq!(
+            settle_shell(
+                vec![
+                    shell_rule(Some(PUSH_PATTERN), Effect::Deny),
+                    shell_rule(Some("rm *"), Effect::Ask),
+                ],
+                PermissionMode::Ask,
+                command
+            ),
+            Settled::Asked(None)
+        );
+    }
+
+    /// With no rules, a word only known when the line runs never turns a line
+    /// into one of Caudra's own asks, so Auto still screens it.
+    #[test_case("for r in a; do git status \"$r\"; done"; "a_loop")]
+    #[test_case("f() { git log \"$1\"; }; f x"; "a_function")]
+    #[test_case("x=$(git -C \"$d\" rev-parse HEAD)"; "a_substitution")]
+    #[test_case("git \"$SUBCOMMAND\" origin"; "an_undecodable_subcommand")]
+    #[test_case("timeout $T cargo test"; "a_runner_operand_that_may_split")]
+    fn auto_screens_what_only_uncertainty_could_make_a_builtin_ask(command: &str) {
+        assert_eq!(
+            settle_shell(Vec::new(), PermissionMode::Auto, command),
+            Settled::Asked(Some(AutoNote::EngineNeeded))
+        );
+    }
+
+    /// A grant of every shell command does not outrank a deny on what a line
+    /// runs.
+    #[test_case("env git push", Settled::Denied; "env")]
+    #[test_case("bash -c 'git push'", Settled::Denied; "shell_code")]
+    #[test_case("git -C . push", Settled::Denied; "a_git_directory")]
+    #[test_case("git status", Settled::Allowed; "another_subcommand")]
+    fn an_unrestricted_shell_grant_still_obeys_a_deny(command: &str, expected: Settled) {
+        assert_eq!(
+            settle_shell(
+                vec![
+                    shell_rule(None, Effect::Allow),
+                    shell_rule(Some(PUSH_PATTERN), Effect::Deny),
+                ],
+                PermissionMode::Ask,
+                command
+            ),
+            expected
+        );
+    }
+
+    /// An ask on what a line runs keeps Auto from screening it.
+    #[test_case("env git push"; "env")]
+    #[test_case("bash -c 'git push'"; "shell_code")]
+    #[test_case("nohup git push"; "nohup")]
+    #[test_case("git -C . push"; "a_git_directory")]
+    fn auto_does_not_screen_what_an_ask_names(command: &str) {
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some(PUSH_PATTERN), Effect::Ask)],
+                PermissionMode::Auto,
+                command
+            ),
+            Settled::Asked(Some(AutoNote::RuleAsks))
+        );
+    }
+
+    /// An allow reaches past a runner that only changes how the command runs,
+    /// but never what a flag or wrapper runs, and never code handed to a shell.
+    #[test_case("cargo test *", "timeout 60 cargo test", Settled::Allowed; "a_runner")]
+    #[test_case("cargo test *", "nice -n 5 cargo test -p alpha", Settled::Allowed; "nice")]
+    #[test_case("find *", "find . -name x", Settled::Allowed; "a_search")]
+    #[test_case("find *", "find . -exec rm {} +", Settled::Asked(None); "find_exec")]
+    #[test_case("rg *", "rg --pre cat x", Settled::Asked(None); "rg_pre")]
+    #[test_case("fd *", "fd -X rm", Settled::Asked(None); "fd_exec_batch")]
+    #[test_case("sort *", "sort --compress-program=sh notes", Settled::Asked(None); "sort_compress_program")]
+    #[test_case("git *", "git -c alias.x=!sh x", Settled::Asked(None); "git_config")]
+    #[test_case("tar *", "tar -cf a.tar --to-command=sh notes", Settled::Asked(None); "tar_to_command")]
+    #[test_case("git push *", "env git push", Settled::Asked(None); "an_allow_stays_with_the_text")]
+    #[test_case("git status", "bash -c 'git status'", Settled::Asked(None); "an_allow_skips_shell_code")]
+    #[test_case("git push *", "watch git push", Settled::Asked(None); "an_opaque_runner")]
+    #[test_case("cargo test *", "nice -n 1* cargo test", Settled::Asked(None); "a_runner_value_that_may_glob")]
+    #[test_case("cargo test *", "timeout \"$T\" cargo test", Settled::Asked(None); "a_runner_operand_built_at_run_time")]
+    #[test_case("make *", "flock build.lock make", Settled::Asked(None); "flock")]
+    #[test_case("make *", "setsid -f make", Settled::Asked(None); "setsid")]
+    #[test_case("echo *", "xvfb-run -e run.log echo ok", Settled::Asked(None); "xvfb_run_writes_an_error_file")]
+    #[test_case("cargo test *", "nohup cargo test", Settled::Allowed; "nohup")]
+    fn an_allow_covers_only_what_its_text_runs(pattern: &str, command: &str, expected: Settled) {
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some(pattern), Effect::Allow)],
+                PermissionMode::Ask,
+                command
+            ),
+            expected
+        );
     }
 
     #[test]

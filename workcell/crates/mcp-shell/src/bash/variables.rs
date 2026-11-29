@@ -5,7 +5,36 @@ const UNSET: &str = "unset";
 const SET: &str = "set";
 const EXPORT: &str = "export";
 const READONLY: &str = "readonly";
-const DECLARATIONS: &[&str] = &[EXPORT, "declare", "typeset", READONLY, "local"];
+const DECLARE: &str = "declare";
+const TYPESET: &str = "typeset";
+const LOCAL: &str = "local";
+const DECLARATIONS: &[&str] = &[EXPORT, DECLARE, TYPESET, READONLY, LOCAL];
+const LET: &str = "let";
+const READ: &str = "read";
+const MAPFILE: &str = "mapfile";
+const READARRAY: &str = "readarray";
+const COMPGEN: &str = "compgen";
+const PRINTF: &str = "printf";
+const WAIT: &str = "wait";
+/// `test` and `[` read the operand of these as a variable name, subscript included.
+const TEST_BUILTINS: [&str; 2] = ["test", "["];
+const TEST_NAME_OPERATORS: [&str; 2] = ["-v", "-R"];
+/// Opens the subscript of a variable name. An operator that does not decode can be one of
+/// `TEST_NAME_OPERATORS`, so the operand after it is read as a name when it can hold one.
+const SUBSCRIPT: char = '[';
+/// `printf -v NAME` and `printf -vNAME` assign the output to a variable.
+const PRINTF_VARIABLE_FLAG: &str = "-v";
+/// The flag letter with which `wait -p NAME` assigns a variable.
+const NAME_FLAG: char = 'p';
+/// The attribute whose values Bash evaluates as arithmetic on every assignment.
+const INTEGER_FLAG: char = 'i';
+/// The `mapfile` flag letter that names a command it calls back.
+const MAPFILE_CALLBACK_FLAGS: &str = "C";
+/// The `compgen` flag letters that name a command or function it runs, or a word list it expands.
+const COMPGEN_CODE_FLAGS: &str = "CFW";
+/// The `read` flag letters that take a value, and the one whose value names an array.
+const READ_VALUED_FLAGS: &str = "adinNptu";
+const READ_ARRAY_FLAG: char = 'a';
 const PRINT_FLAG: &str = "-p";
 const UNSET_VARIABLE_FLAG: &str = "-v";
 const END_OF_OPTIONS: &str = "--";
@@ -89,6 +118,112 @@ pub fn plain_identifier(name: &str) -> bool {
         && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
 
+/// Whether a builtin evaluates code its words carry: `let`'s arithmetic, a command or function
+/// `mapfile` or `compgen` calls back or a word list `compgen` expands, an integer declaration
+/// whose values Bash evaluates as arithmetic, or a variable name `read`, `printf -v`, `test -v`,
+/// or `wait -p` assigns or tests that is not a plain identifier, whose subscript runs any
+/// substitution inside. A word that does not decode, given as `None`, can be any such name, as
+/// `printf`'s first word it can be `-v` itself, and as an operator of `test` it can be `-v` or
+/// `-R`.
+pub fn evaluates_code(argv: &[Option<&str>]) -> bool {
+    let Some((Some(builtin), operands)) = argv.split_first() else {
+        return false;
+    };
+    match *builtin {
+        LET => true,
+        MAPFILE | READARRAY => option_letters_in(operands, MAPFILE_CALLBACK_FLAGS),
+        COMPGEN => option_letters_in(operands, COMPGEN_CODE_FLAGS),
+        DECLARE | TYPESET | LOCAL => operands.iter().any(|operand| {
+            operand
+                .and_then(|operand| operand.strip_prefix('-'))
+                .is_some_and(|letters| letters.contains(INTEGER_FLAG))
+        }),
+        READ => read_names_code(operands),
+        PRINTF => match operands {
+            [Some(PRINTF_VARIABLE_FLAG), name, ..] => !plain_name(*name),
+            [Some(flag), ..] => flag
+                .strip_prefix(PRINTF_VARIABLE_FLAG)
+                .is_some_and(|name| !name.is_empty() && !plain_identifier(name)),
+            [None, ..] => true,
+            [] => false,
+        },
+        WAIT => operands.windows(2).any(|pair| {
+            pair[0]
+                .and_then(|flag| flag.strip_prefix('-'))
+                .is_some_and(|letters| letters.ends_with(NAME_FLAG))
+                && !plain_name(pair[1])
+        }),
+        builtin if TEST_BUILTINS.contains(&builtin) => {
+            operands.windows(2).any(|pair| match pair[0] {
+                Some(operator) => TEST_NAME_OPERATORS.contains(&operator) && !plain_name(pair[1]),
+                None => pair[1].is_none_or(|name| name.contains(SUBSCRIPT)),
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `test`, `[`, or `printf` with these words only tests or prints: no name `test` reads
+/// can hold a subscript, and `printf` assigns no variable.
+pub fn tests_or_prints(argv: &[&str]) -> bool {
+    match argv.split_first() {
+        Some((&PRINTF, operands)) => !operands
+            .first()
+            .is_some_and(|format| format.starts_with(PRINTF_VARIABLE_FLAG)),
+        Some((builtin, _)) if TEST_BUILTINS.contains(builtin) => {
+            !evaluates_code(&argv.iter().copied().map(Some).collect::<Vec<_>>())
+        }
+        _ => false,
+    }
+}
+
+fn plain_name(name: Option<&str>) -> bool {
+    name.is_some_and(plain_identifier)
+}
+
+fn option_letters_in(operands: &[Option<&str>], letters: &str) -> bool {
+    operands.iter().any(|operand| {
+        operand
+            .and_then(|operand| operand.strip_prefix('-'))
+            .is_some_and(|cluster| cluster.chars().any(|letter| letters.contains(letter)))
+    })
+}
+
+/// Whether `read` names a variable, through `-a` or as an operand, that is not a plain identifier.
+fn read_names_code(operands: &[Option<&str>]) -> bool {
+    let mut operands = operands.iter().copied();
+    while let Some(operand) = operands.next() {
+        let Some(operand) = operand else {
+            return true;
+        };
+        if operand == END_OF_OPTIONS {
+            break;
+        }
+        let Some(cluster) = operand
+            .strip_prefix('-')
+            .filter(|cluster| !cluster.is_empty())
+        else {
+            return !plain_identifier(operand) || operands.any(|name| !plain_name(name));
+        };
+        for (offset, letter) in cluster.char_indices() {
+            if !READ_VALUED_FLAGS.contains(letter) {
+                continue;
+            }
+            let attached = &cluster[offset + letter.len_utf8()..];
+            let value = if attached.is_empty() {
+                operands.next().flatten()
+            } else {
+                Some(attached)
+            };
+            if letter == READ_ARRAY_FLAG && !plain_name(value) {
+                return true;
+            }
+            break;
+        }
+    }
+    operands.any(|name| !plain_name(name))
+}
+
 fn unset_effect<'a>(operands: &[&'a str]) -> VariableEffect<'a> {
     let mut operands = operands.iter().copied().peekable();
     while let Some(option) = operands.next_if(|operand| operand.starts_with('-')) {
@@ -153,10 +288,14 @@ fn declaration_effect(operands: &[&str]) -> VariableEffect<'static> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::{
-        VariableEffect, names_variables, plain_identifier, variable_builtin, variable_effect,
-        variable_name,
+        VariableEffect, evaluates_code, names_variables, plain_identifier, tests_or_prints,
+        variable_builtin, variable_effect, variable_name,
     };
+
+    const UNDECODABLE: &str = "?";
 
     fn effect(source: &str) -> Option<VariableEffect<'_>> {
         variable_effect(&source.split_whitespace().collect::<Vec<_>>())
@@ -292,6 +431,71 @@ mod tests {
             );
         }
         assert!(!variable_builtin("env"));
+    }
+
+    /// `?` stands for a word that does not decode.
+    #[test_case("let x=1+2", true; "let")]
+    #[test_case("read a[$(id)]", true; "read_into_a_subscript")]
+    #[test_case("read -r line a[0]", true; "read_into_a_second_subscript")]
+    #[test_case("read -a a[$(id)]", true; "read_into_an_array_subscript")]
+    #[test_case("read -ra a[$(id)]", true; "read_into_a_clustered_array_subscript")]
+    #[test_case("read ?", true; "read_into_an_undecodable_name")]
+    #[test_case("printf -v a[$(id)] x", true; "printf_into_a_subscript")]
+    #[test_case("printf -va[$(id)] x", true; "printf_into_an_attached_subscript")]
+    #[test_case("printf -v ? x", true; "printf_into_an_undecodable_name")]
+    #[test_case("printf ? x", true; "printf_with_an_undecodable_first_word")]
+    #[test_case("test -v a[$(id)]", true; "test_of_a_subscript")]
+    #[test_case("[ -R a[$(id)] ]", true; "bracket_test_of_a_subscript")]
+    #[test_case("[ ? a[$(id)] ]", true; "bracket_test_with_an_undecodable_operator")]
+    #[test_case("test ? a[$(id)]", true; "test_with_an_undecodable_operator")]
+    #[test_case("wait -n -p a[$(id)]", true; "wait_into_a_subscript")]
+    #[test_case("mapfile -C cb arr", true; "mapfile_callback")]
+    #[test_case("readarray -tC cb arr", true; "readarray_clustered_callback")]
+    #[test_case("compgen -C cb x", true; "compgen_command")]
+    #[test_case("compgen -F f x", true; "compgen_function")]
+    #[test_case("compgen -W $(id) x", true; "compgen_words")]
+    #[test_case("declare -i n=y", true; "declare_integer")]
+    #[test_case("local -ri n", true; "local_clustered_integer")]
+    #[test_case("read -r line", false; "read_into_a_name")]
+    #[test_case("read -p ? -r line", false; "read_with_an_undecodable_prompt")]
+    #[test_case("read -a arr", false; "read_into_an_array")]
+    #[test_case("printf -v out %s x", false; "printf_into_a_name")]
+    #[test_case("printf %s ?", false; "printf_of_an_undecodable_argument")]
+    #[test_case("test -v name", false; "test_of_a_name")]
+    #[test_case("test -f a[0]", false; "test_of_a_file")]
+    #[test_case("[ ? = b ]", false; "bracket_test_of_an_undecodable_string")]
+    #[test_case("[ ? -eq 1 ]", false; "bracket_test_of_an_undecodable_number")]
+    #[test_case("[ -n ? ]", false; "bracket_test_of_an_undecodable_operand")]
+    #[test_case("[ ? ]", false; "bracket_test_of_an_undecodable_word")]
+    #[test_case("wait -n -p pid", false; "wait_into_a_name")]
+    #[test_case("wait 1", false; "wait_for_a_job")]
+    #[test_case("mapfile -t arr", false; "mapfile_without_a_callback")]
+    #[test_case("compgen -c x", false; "compgen_of_commands")]
+    #[test_case("declare -x a=b", false; "declare_exported")]
+    #[test_case("declare +i n", false; "declare_integer_removed")]
+    #[test_case("echo let", false; "echo")]
+    fn builtins_that_evaluate_their_words_are_told_apart(source: &str, evaluates: bool) {
+        let argv: Vec<_> = source
+            .split(' ')
+            .map(|word| (word != UNDECODABLE).then_some(word))
+            .collect();
+        assert_eq!(evaluates_code(&argv), evaluates);
+    }
+
+    #[test_case("test -f x", true; "test_of_a_file")]
+    #[test_case("[ -d x ]", true; "bracket_test_of_a_directory")]
+    #[test_case("test -v name", true; "test_of_a_name")]
+    #[test_case("printf %s x", true; "printf")]
+    #[test_case("printf", true; "printf_alone")]
+    #[test_case("test -v a[$(id)]", false; "test_of_a_subscript")]
+    #[test_case("printf -v out x", false; "printf_into_a_name")]
+    #[test_case("printf -vout x", false; "printf_into_an_attached_name")]
+    #[test_case("echo x", false; "echo")]
+    fn only_tests_and_prints_leave_the_shell_alone(source: &str, leaves_alone: bool) {
+        assert_eq!(
+            tests_or_prints(&source.split(' ').collect::<Vec<_>>()),
+            leaves_alone
+        );
     }
 
     #[test]

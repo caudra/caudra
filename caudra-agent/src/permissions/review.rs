@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use url::Url;
 
+use crate::permissions::command_readings::COMMAND_READINGS_ATTRIBUTE;
 use crate::permissions::editor::SelectorValue;
 
 use super::arguments::decode_json_pointer;
@@ -297,7 +298,9 @@ pub fn review_for_rule(
                     .filter(|(name, _)| {
                         !matches!(
                             name.as_str(),
-                            COMMAND_OBSERVATION_ATTRIBUTE | COMMAND_OBSERVATION_BINDING_ATTRIBUTE
+                            COMMAND_OBSERVATION_ATTRIBUTE
+                                | COMMAND_OBSERVATION_BINDING_ATTRIBUTE
+                                | COMMAND_READINGS_ATTRIBUTE
                         )
                     })
                     .map(|(_, value)| value.clone()),

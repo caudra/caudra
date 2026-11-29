@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 
 use caudra_storage::permission_state::wildcard_component;
 use caudra_workspace::path_components::component_prefixes;
 use thiserror::Error;
 
-use super::executables::runs_given_code;
+use super::executables::{Words, runs_given_code, step, transparent_runner};
 use super::structured::{BROAD_SHELL_PHRASE, PermissionCaution};
 
 pub(super) const MAX_PATTERN_TOKENS: usize = 8;
@@ -17,6 +18,13 @@ const WILDCARD_SUFFIX: &str = " *";
 const PARENT_COMPONENT: &str = "..";
 const COMPONENT_SEPARATORS: [char; 2] = ['/', '\\'];
 const SED: &str = "sed";
+/// The only characters that separate Bash's words. A no-break space, a form
+/// feed, or a vertical tab stays inside the word it is written in.
+const BASH_BLANKS: [char; 2] = [' ', '\t'];
+/// The characters `decode_static_token` reads as anything but themselves.
+const DECODED_CHARACTERS: &[char] = &[
+    '\'', '"', '\\', '$', '`', '*', '?', '[', '{', '~', '(', ')', '<', '>',
+];
 
 pub(crate) const BUILTIN_ASK_PATTERNS: &[&str] = &[
     "rm *",
@@ -61,7 +69,10 @@ pub struct PatternParts<'a> {
 
 impl<'a> PatternParts<'a> {
     pub fn parse(pattern: &'a str) -> Option<Self> {
-        let mut tokens: Vec<_> = pattern.split_whitespace().collect();
+        let mut tokens: Vec<_> = pattern
+            .split(BASH_BLANKS)
+            .filter(|token| !token.is_empty())
+            .collect();
         if tokens.is_empty() || tokens.len() > MAX_PATTERN_TOKENS {
             return None;
         }
@@ -100,8 +111,9 @@ pub(crate) fn tokenize(command: &str) -> Option<Vec<&str>> {
     while let Some((index, character)) = chars.next() {
         match quote {
             None if matches!(character, '\n' | '\r') => return None,
-            None if character.is_whitespace() => {
+            None if BASH_BLANKS.contains(&character) => {
                 if let Some(start) = token_start.take() {
+                    step();
                     tokens.push(&command[start..index]);
                 }
             }
@@ -149,13 +161,73 @@ pub(crate) fn tokenize(command: &str) -> Option<Vec<&str>> {
     Some(tokens)
 }
 
+/// Whether a pattern matches a command, or the command a transparent runner at
+/// its start runs, so `cargo test *` covers `timeout 60 cargo test`.
 pub(crate) fn matches(pattern: &str, command: &str) -> bool {
-    let Some(pattern) = PatternParts::parse(pattern) else {
-        return false;
-    };
-    let Some(command_tokens) = tokenize(command) else {
-        return false;
-    };
+    PatternParts::parse(pattern).is_some_and(|pattern| {
+        RunnerChain::of(command).is_some_and(|chain| chain.matches(&pattern))
+    })
+}
+
+/// A command's tokens and where each command starts that a chain of
+/// transparent runners at its start runs, the command itself first. Each
+/// token is decoded once, so a chain costs its length.
+struct RunnerChain<'a> {
+    tokens: Vec<&'a str>,
+    starts: Vec<usize>,
+}
+
+impl<'a> RunnerChain<'a> {
+    fn of(command: &'a str) -> Option<Self> {
+        let tokens = tokenize(command)?;
+        let decoded: Vec<Option<Cow<'_, str>>> = tokens
+            .iter()
+            .map(|token| {
+                step();
+                (!contains_unquoted_shell_operator(token))
+                    .then(|| static_token(token))
+                    .flatten()
+            })
+            .collect();
+        let words: Vec<Option<&str>> = decoded.iter().map(Option::as_deref).collect();
+        let mut starts = vec![0];
+        let mut start = 0;
+        while let Some(offset) = words
+            .get(start)
+            .copied()
+            .flatten()
+            .and_then(|name| transparent_runner(name)?.passes_to(Words::from(&words[start..])))
+        {
+            start += offset;
+            starts.push(start);
+        }
+        Some(Self { tokens, starts })
+    }
+
+    fn matches(&self, pattern: &PatternParts<'_>) -> bool {
+        self.starts
+            .iter()
+            .any(|&start| tokens_match(pattern, &self.tokens[start..]))
+    }
+
+    /// The command the innermost runner runs, as text.
+    fn innermost(&self, command: &'a str) -> Cow<'a, str> {
+        match self.starts.last() {
+            Some(&start) if start > 0 => Cow::Owned(self.tokens[start..].join(" ")),
+            _ => Cow::Borrowed(command),
+        }
+    }
+}
+
+/// Every token of a command decoded, or `None` when one does not decode.
+pub(super) fn decoded_tokens(command: &str) -> Option<Vec<String>> {
+    tokenize(command)?
+        .iter()
+        .map(|token| decode_static_token(token))
+        .collect()
+}
+
+fn tokens_match(pattern: &PatternParts<'_>, command_tokens: &[&str]) -> bool {
     let fixed = pattern.literals.len() + usize::from(pattern.component.is_some());
     if command_tokens.len() < fixed || (!pattern.wildcard && command_tokens.len() != fixed) {
         return false;
@@ -164,8 +236,8 @@ pub(crate) fn matches(pattern: &str, command: &str) -> bool {
     let prefix_matches = pattern
         .literals
         .iter()
-        .zip(&command_tokens)
-        .all(|(literal, token)| decode_static_token(token).as_deref() == Some(*literal));
+        .zip(command_tokens)
+        .all(|(literal, token)| static_token(token).as_deref() == Some(*literal));
     prefix_matches
         && pattern
             .component
@@ -220,8 +292,13 @@ pub(crate) fn builtin_allow_pattern(command: &str) -> Option<&'static str> {
 /// prefix is derived from what came before it. `matches` is then the acceptance
 /// boundary, exactly as it is at enforcement, so a suggestion is never offered
 /// that the rule it becomes could not cover.
+///
+/// A transparent runner's command is offered its own prefix, which the rule
+/// then covers under the runner too.
 pub(crate) fn reusable_prefix(command: &str) -> Option<String> {
-    let tokens = tokenize(command)?;
+    let chain = RunnerChain::of(command)?;
+    let inner = chain.innermost(command);
+    let tokens = tokenize(&inner)?;
     let prefix: Vec<String> = tokens
         .iter()
         .map_while(|token| decode_static_token(token))
@@ -239,7 +316,9 @@ pub(crate) fn reusable_prefix(command: &str) -> Option<String> {
     }
 
     let pattern = format!("{}{WILDCARD_SUFFIX}", literals.join(" "));
-    matches(&pattern, command).then_some(pattern)
+    PatternParts::parse(&pattern)
+        .is_some_and(|parts| chain.matches(&parts))
+        .then_some(pattern)
 }
 
 /// Every prefix of a command a rung can widen to, longest first, so a scope
@@ -257,8 +336,15 @@ pub(crate) fn reusable_prefix(command: &str) -> Option<String> {
 /// `repos/a/` and `repos/`. Each start is offered for that word alone and with
 /// any arguments after it. An executable that runs code gets none, because a
 /// start of its word is a start of the code.
+///
+/// A transparent runner's command climbs its own ladder, so no rung names the
+/// runner and its arguments with any command after them.
 pub(crate) fn ancestor_prefixes(command: &str) -> Vec<String> {
-    let Some(tokens) = tokenize(command) else {
+    let Some(chain) = RunnerChain::of(command) else {
+        return Vec::new();
+    };
+    let inner = chain.innermost(command);
+    let Some(tokens) = tokenize(&inner) else {
         return Vec::new();
     };
     let decoded: Vec<String> = tokens
@@ -309,7 +395,7 @@ pub(crate) fn ancestor_prefixes(command: &str) -> Vec<String> {
             }
         }
     }
-    rungs.retain(|pattern| matches(pattern, command));
+    rungs.retain(|pattern| PatternParts::parse(pattern).is_some_and(|parts| chain.matches(&parts)));
     rungs.sort_by_key(|pattern| Reverse(ladder_rank(pattern)));
     rungs
 }
@@ -551,6 +637,16 @@ fn contains_unquoted_shell_operator(token: &str) -> bool {
     false
 }
 
+/// `decode_static_token`, borrowing a token that quoting, escapes, and
+/// expansion leave as written.
+fn static_token(token: &str) -> Option<Cow<'_, str>> {
+    if token.contains(DECODED_CHARACTERS) {
+        decode_static_token(token).map(Cow::Owned)
+    } else {
+        Some(Cow::Borrowed(token))
+    }
+}
+
 fn decode_static_token(token: &str) -> Option<String> {
     let mut decoded = String::with_capacity(token.len());
     let mut quote = None;
@@ -606,6 +702,10 @@ mod tests {
         PatternFault, PatternGrade, PatternParts, PermissionCaution, ancestor_prefixes,
         builtin_allowed, grade_command_pattern, matches, reusable_prefix, specificity, tokenize,
     };
+    use crate::permissions::executables::steps_of;
+
+    const CHAIN: usize = 1000;
+    const STEPS_PER_WORD: usize = 32;
 
     const SED_SLICE: &str = "sed -n 1,140p src/main.rs";
     const TIMELINE: &str = "gh api repos/tensorninja/ninfer-4090/issues/1/timeline";
@@ -662,6 +762,62 @@ mod tests {
                 "{UNSTORABLE}: {rung}"
             );
         }
+    }
+
+    #[test_case("cargo test *", "timeout 60 cargo test", true; "timeout")]
+    #[test_case("cargo test *", "timeout -s KILL 60 cargo test -p alpha", true; "timeout_with_a_signal")]
+    #[test_case("cargo test *", "nice -n 5 nohup cargo test", true; "nested_runners")]
+    #[test_case("cargo test *", "stdbuf -oL cargo test", true; "a_glued_option")]
+    #[test_case("cargo test *", "timeout $LIMIT cargo test", false; "an_option_built_at_run_time")]
+    #[test_case("cargo test *", "flock build.lock -c 'cargo test'", false; "a_shell_string")]
+    #[test_case("cargo test *", "watch cargo test", false; "a_runner_that_hides_its_command")]
+    #[test_case("cargo test *", "env cargo test", false; "a_wrapper")]
+    #[test_case("timeout *", "timeout 60 cargo test", true; "the_runner_itself")]
+    #[test_case("git push *", "git\tpush origin", true; "a_tab_splits_words")]
+    #[test_case("git push *", "git\u{a0}push origin", false; "a_no_break_space_does_not")]
+    #[test_case("git\u{a0}push *", "git push origin", false; "a_no_break_space_in_a_pattern_does_not")]
+    #[test_case("cargo test *", "nice -n 1* cargo test", false; "a_value_that_may_glob")]
+    #[test_case("cargo test *", "nice -n \"$N\" cargo test", false; "a_value_built_at_run_time")]
+    #[test_case("make *", "flock build.lock make", false; "flock_takes_a_lock_file")]
+    #[test_case("make *", "setsid -f make", false; "setsid_detaches")]
+    #[test_case("make *", "eatmydata make", true; "eatmydata")]
+    #[test_case("cargo test *", "xvfb-run -a cargo test", true; "xvfb_run")]
+    #[test_case("echo *", "xvfb-run -e run.log echo ok", false; "xvfb_run_writes_an_error_file")]
+    #[test_case("echo *", "xvfb-run --error-file=run.log echo ok", false; "xvfb_run_writes_a_long_error_file")]
+    #[test_case("echo *", "xvfb-run -f auth echo ok", false; "xvfb_run_writes_an_auth_file")]
+    #[test_case("echo *", "xvfb-run -s '-fbdir /tmp' echo ok", false; "xvfb_run_passes_server_arguments")]
+    #[test_case("cargo test *", "nohup cargo test", true; "nohup_writes_no_file_without_a_terminal")]
+    fn a_pattern_reaches_past_a_runner_that_only_changes_how_a_command_runs(
+        pattern: &str,
+        command: &str,
+        expected: bool,
+    ) {
+        assert_eq!(matches(pattern, command), expected);
+    }
+
+    #[test]
+    fn a_runner_that_writes_a_file_is_no_builtin_allow() {
+        assert!(!builtin_allowed("xvfb-run -e run.log echo ok"));
+    }
+
+    /// A chain of runners is decoded once, so its cost grows with its length.
+    #[test]
+    fn a_chain_of_runners_costs_its_length() {
+        let command = format!("{}echo ok", "nice ".repeat(CHAIN));
+        let steps = steps_of(|| {
+            assert!(matches("echo *", &command));
+            reusable_prefix(&command);
+            ancestor_prefixes(&command);
+        });
+        assert!(steps <= STEPS_PER_WORD * CHAIN, "{steps} steps");
+    }
+
+    #[test_case("timeout 60 cargo test -p alpha", "cargo test -p alpha"; "timeout")]
+    #[test_case("nice -n 5 git log -1 --oneline", "git log -1 --oneline"; "nice")]
+    fn a_runner_offers_the_rules_of_its_command(command: &str, inner: &str) {
+        assert_eq!(reusable_prefix(command), reusable_prefix(inner));
+        assert_eq!(ancestor_prefixes(command), ancestor_prefixes(inner));
+        assert!(!ancestor_prefixes(inner).is_empty());
     }
 
     #[test]
