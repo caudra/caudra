@@ -18,6 +18,7 @@ use aes::Aes128;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use ring::pbkdf2;
+use rusqlite::config::DbConfig;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, Row};
 use sha2::{Digest, Sha256};
@@ -207,7 +208,8 @@ pub(super) fn read(
 
 /// Copies `store`, and what SQLite keeps beside it, into an owner-only temporary directory that
 /// goes with the first value, and opens the copy. On Windows the user's own temporary directory
-/// keeps it to the user.
+/// keeps it to the user. The copy is another program's file, so its schema is never trusted: views
+/// and triggers cannot call functions with side effects, and nothing can write through it.
 fn open_copy(store: &Path) -> Result<(TempDir, Connection), CookieError> {
     let mut builder = Builder::new();
     #[cfg(unix)]
@@ -225,6 +227,9 @@ fn open_copy(store: &Path) -> Result<(TempDir, Connection), CookieError> {
         }
     }
     let connection = Connection::open(&copy)?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    connection.pragma_update(None, "query_only", true)?;
     Ok((directory, connection))
 }
 
