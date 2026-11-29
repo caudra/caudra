@@ -143,6 +143,14 @@ impl CommandReadings {
         self.0.is_empty()
     }
 
+    /// Whether a command it holds starts with a word that decodes.
+    pub fn names_a_command(&self) -> bool {
+        self.0
+            .iter()
+            .flatten()
+            .any(|word| word.start && word.text.is_some())
+    }
+
     /// The attribute's value, or `None` when there is nothing to record.
     pub fn attribute(&self) -> Option<String> {
         (!self.is_empty()).then(|| {
@@ -347,6 +355,12 @@ impl<'a> CommandStarts<'a> {
     /// runs a script.
     pub fn fills_path(&self, index: usize) -> bool {
         self.filled.get(index) == Some(&Some(Fill::Path))
+    }
+
+    /// Whether `xargs` fills in the word at `index` with what it reads, which
+    /// may be any words.
+    pub fn fills_input(&self, index: usize) -> bool {
+        self.filled.get(index) == Some(&Some(Fill::Input))
     }
 
     /// The words at which a command its words do not place may start.

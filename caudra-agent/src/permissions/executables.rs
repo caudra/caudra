@@ -325,7 +325,7 @@ const TOOLBOX_ENTER: &str = "enter";
 /// shell command, each argument in place of a replacement string or after
 /// the command, and each argument as a command when there is none. It reads
 /// arguments from stdin unless a separator or `-a` names others.
-const PARALLEL: &str = "parallel";
+pub const PARALLEL: &str = "parallel";
 const PARALLEL_VALUED: &str = "adEIjLnNPsSC";
 const PARALLEL_LONG_VALUED: &[&str] = &[
     "--arg-file",
@@ -1767,12 +1767,10 @@ fn parallel<'a>(words: Words<'_, 'a>) -> Parallel<'a> {
             }
         }
     }
-    let separator =
-        |word: &&str| PARALLEL_ARGUMENTS.contains(word) || PARALLEL_FILES.contains(word);
     let rest = words.get(index..).unwrap_or_default();
     let command_end = rest
         .iter()
-        .position(|word| word.as_ref().is_some_and(separator))
+        .position(|word| word.is_some_and(parallel_separator))
         .unwrap_or(rest.len());
     let command = &rest[..command_end];
     if !command.is_empty() {
@@ -1785,7 +1783,7 @@ fn parallel<'a>(words: Words<'_, 'a>) -> Parallel<'a> {
     let mut files = false;
     for &word in &rest[command_end..] {
         step();
-        if let Some(separator) = word.filter(separator) {
+        if let Some(separator) = word.filter(|word| parallel_separator(word)) {
             arguments = true;
             files = PARALLEL_FILES.contains(&separator);
             if files && command.is_empty() {
@@ -1797,6 +1795,12 @@ fn parallel<'a>(words: Words<'_, 'a>) -> Parallel<'a> {
     }
     parallel.reads_stdin = command.is_empty() && !arguments && !pipes;
     parallel
+}
+
+/// Whether `word` ends `parallel`'s command, starting the arguments after it
+/// or the files that list them.
+pub fn parallel_separator(word: &str) -> bool {
+    PARALLEL_ARGUMENTS.contains(&word) || PARALLEL_FILES.contains(&word)
 }
 
 /// A `parallel` command template with each replacement string in it, a

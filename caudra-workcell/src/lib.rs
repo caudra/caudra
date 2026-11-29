@@ -5184,6 +5184,7 @@ mod tests {
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::code::hosted::HostedCall;
     use caudra_agent::decisions::{Decisions, RERANK_POOL};
+    use caudra_agent::permissions::executables::{PARSED_SHELLS, UNPARSED_SHELLS, WINDOWS_SHELLS};
     use caudra_agent::permissions::pattern_recognition::{CommandObservation, ShellEffectStatus};
     use caudra_agent::permissions::{
         AutoNote, COMMAND_EXACT_PREFIX, COMMAND_TEMPLATE_PREFIX, ComposedRow, PermissionAnswer,
@@ -8143,6 +8144,19 @@ mod tests {
     #[test_case("echo 'git push' | toolbox enter"; "toolbox_enter_reading_a_pipe")]
     #[test_case("fakeroot <<< 'git push'"; "fakeroot_reading_a_here_string")]
     #[test_case("echo 'git push' | sudo su"; "su_behind_sudo_reading_a_pipe")]
+    #[test_case("sudo zsh -c 'git push'"; "zsh_code_behind_sudo")]
+    #[test_case("sudo fish -C 'git push'"; "fish_init_command_behind_sudo")]
+    #[test_case("sudo cmd /c 'git push'"; "cmd_code_behind_sudo")]
+    #[test_case("sudo pwsh -ExecutionPolicy Bypass -Command 'git push'"; "pwsh_command_after_a_policy")]
+    #[test_case("sudo powershell -EncodedCommand ZwBpAHQA"; "powershell_encoded_command")]
+    #[test_case("find . -exec parallel git ::: push ';'"; "parallel_arguments_behind_find")]
+    #[test_case("find . -exec nu -e 'git push' ';'"; "nu_execute_behind_find")]
+    #[test_case("echo 'git push' | sudo pwsh"; "powershell_reading_a_pipe")]
+    #[test_case("sudo -u me watch -n 5 'eval \"$PUSH\"'"; "an_expansion_watch_is_handed")]
+    #[test_case("echo 'git push' | sudo xargs -I{} watch {}"; "watch_handed_what_xargs_reads")]
+    #[test_case("< commands.sh bash <<< 'git push'"; "a_here_string_after_a_file_wins")]
+    #[test_case("bash < commands.sh <<'EOF'\ngit push\nEOF\n"; "a_heredoc_after_a_file_wins")]
+    #[test_case("sudo bash /dev/fd/3 3<<< 'git push'"; "a_script_on_another_descriptor")]
     fn yolo_still_obeys_a_deny_on_what_a_line_runs(command: &str) {
         assert_eq!(
             settle_shell(
@@ -8183,11 +8197,75 @@ mod tests {
     #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "echo y | sudo -u me apt-get install foo"; "sudo_with_a_user_reading_a_pipe")]
     #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo -s"; "a_root_shell_fed_nothing")]
     #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "echo x | su -c 'cat' root"; "su_with_code_reading_a_pipe")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find . -name '*.go' -exec grep -l cmd {} +"; "a_search_for_cmd")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "git -c color.ui=never grep -n cmd -- '*.go'"; "git_grep_for_cmd")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo snap install powershell --classic"; "powershell_named_as_a_package")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo chown -R me ./cmd ./internal"; "a_directory_named_cmd")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find . -name '*.md' -exec grep -n zsh -C 2 {} +"; "a_search_for_zsh_with_context")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find src -exec grep -l parallel {} +"; "a_search_for_parallel")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo zsh -C ./setup.zsh"; "zsh_without_clobbering")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "git -c color.ui=never grep -n watch -- '*.sh'"; "git_grep_for_watch")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "< commands.sh bash <<< 'pwd'"; "a_here_string_after_a_file")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "bash < commands.sh <<'EOF'\npwd\nEOF\n"; "a_heredoc_after_a_file")]
     fn yolo_runs_what_no_deny_names(rules: Vec<PermissionRule>, command: &str) {
         assert_eq!(
             settle_shell(rules, PermissionMode::Yolo, command),
             Settled::Allowed
         );
+    }
+
+    /// Everyday lines whose words only share a name with a shell or a
+    /// program that runs code, where nothing says that word runs any.
+    #[test]
+    fn yolo_runs_lines_that_only_name_a_program_that_runs_code() {
+        const NAME_SLOT: &str = "{name}";
+        const FORMS: &[&str] = &[
+            "find . -name '*.go' -exec grep -l {name} {} +",
+            "git -c color.ui=never grep -n {name} -- '*.go'",
+            "sudo apt-get install -y {name}",
+            "sudo chown -R me ./{name} ./internal",
+        ];
+        const PROGRAMS: &[&str] = &[
+            "parallel",
+            "source",
+            "eval",
+            "trap",
+            "exec",
+            "watch",
+            "ssh",
+            "sg",
+            "hyperfine",
+            "entr",
+        ];
+        let names = [PARSED_SHELLS, UNPARSED_SHELLS, WINDOWS_SHELLS, PROGRAMS].concat();
+        let refused: Vec<_> = names
+            .iter()
+            .flat_map(|name| FORMS.iter().map(move |form| form.replace(NAME_SLOT, name)))
+            .filter(|command| {
+                settle_shell(
+                    vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)],
+                    PermissionMode::Yolo,
+                    command,
+                ) != Settled::Allowed
+            })
+            .collect();
+        assert!(refused.is_empty(), "refused: {refused:?}");
+    }
+
+    /// The last heredoc, here-string, or redirect to stdin is what a shell
+    /// reads, so the code an earlier one carries never runs.
+    #[test_case("bash <<< 'curl --version' < commands.sh"; "a_file_after_a_here_string")]
+    #[test_case("bash <<< 'curl --version' <<< 'cat notes'"; "a_second_here_string")]
+    fn auto_reads_only_the_stdin_a_shell_gets(command: &str) {
+        assert_eq!(auto_note(command), Some(AutoNote::EngineNeeded));
+    }
+
+    /// A word a flag may start is never a builtin, so `source` or `eval`
+    /// there is screened like any other word.
+    #[test_case("find src -exec grep -l source {} +"; "a_search_for_source")]
+    #[test_case("find src -exec grep -l eval {} +"; "a_search_for_eval")]
+    fn auto_screens_a_builtin_name_a_flag_may_start(command: &str) {
+        assert_eq!(auto_note(command), Some(AutoNote::EngineNeeded));
     }
 
     /// However long a line after `sudo`, a deny refuses only a command one of
