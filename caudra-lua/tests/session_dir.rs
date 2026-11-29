@@ -255,9 +255,8 @@ fn session_host(session: &TempDir) -> (Arc<ToolRegistry>, PluginHost) {
         "{OUTSIDE_PROCESS_DIR}"
     );
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_jit(
+    let host = PluginHost::for_session(
         Arc::clone(&registry),
-        true,
         Some(session.path().to_path_buf()),
         true,
     )

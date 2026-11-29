@@ -333,7 +333,7 @@ portable-pty = "0.9"
 futures = "0.3"
 isahc = { version = "2.0", default-features = false, features = ["text-decoding", "static-curl", "rustls-tls", "http2"] }
 flate2 = "1"
-zstd = "0.14.2"
+zstd = { version = "0.14.2", default-features = false, features = ["zdict_builder"] }
 indicatif = "0.18"
 libc = "0.2"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
@@ -347,7 +347,7 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 etcetera = "0.11"
 dotenvy = "0.15"
 include_dir = "0.7"
-mlua = { version = "0.12", features = ["luau", "luau-jit", "async", "send", "serde", "macros"] }
+mlua = { version = "0.12", features = ["luau", "async", "send", "serde", "macros"] }
 # The fork carries optional `mcp`/`cli` features, the disjunctive-action label fix and `keep_graph` until upstream takes them.
 tla-checker = { git = "https://github.com/tensorninja/tla-rs", rev = "807f334a2825cd6f225fc9a61870d1ab6e4acd86", default-features = false }
 notify = { version = "=9.0.0-rc.6", default-features = false, features = ["flume", "macos_fsevent"] }

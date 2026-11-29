@@ -1,5 +1,5 @@
 //! Measures Luau VM speed under the three cancellation strategies, with the
-//! Lua configured like the plugin runtime (sandbox, memory limit, O2):
+//! Lua configured like the plugin runtime (sandbox, memory limit, O1):
 //! - `mlua_hook`: mlua `set_interrupt` closure, fires at every safepoint
 //!   (what the runtime used before the watchdog)
 //! - `watchdog`: no resident interrupt; a thread arms a one-shot native
@@ -19,7 +19,8 @@ use mlua::chunk::Compiler;
 use mlua::{Lua, VmState, ffi};
 
 const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
-const OPT_LEVEL: u8 = 2;
+const OPT_LEVEL: u8 = 1;
+const DEBUG_INFO_FULL: u8 = 2;
 const HOOK_CHECK_INTERVAL: u32 = 128;
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -101,12 +102,15 @@ fn spawn_watchdog(lua: &Lua) -> WatchdogGuard {
     }
 }
 
-fn runtime_like_lua(jit: bool, cancellation: Cancellation) -> (Lua, Option<WatchdogGuard>) {
+fn runtime_like_lua(cancellation: Cancellation) -> (Lua, Option<WatchdogGuard>) {
     let lua = Lua::new();
-    lua.set_compiler(Compiler::new().set_optimization_level(OPT_LEVEL));
+    lua.set_compiler(
+        Compiler::new()
+            .set_optimization_level(OPT_LEVEL)
+            .set_debug_level(DEBUG_INFO_FULL),
+    );
     lua.set_memory_limit(MEMORY_LIMIT).unwrap();
     lua.sandbox(true).unwrap();
-    lua.enable_jit(jit);
     let guard = match cancellation {
         Cancellation::MluaHook => {
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -129,15 +133,12 @@ fn runtime_like_lua(jit: bool, cancellation: Cancellation) -> (Lua, Option<Watch
 
 fn bench_source(c: &mut Criterion, group: &str, src: &'static str) {
     let mut g = c.benchmark_group(group);
-    for (label, jit, cancellation) in [
-        ("jit_mlua_hook", true, Cancellation::MluaHook),
-        ("jit_watchdog", true, Cancellation::Watchdog),
-        ("jit_none", true, Cancellation::None),
-        ("interp_mlua_hook", false, Cancellation::MluaHook),
-        ("interp_watchdog", false, Cancellation::Watchdog),
-        ("interp_none", false, Cancellation::None),
+    for (label, cancellation) in [
+        ("interp_mlua_hook", Cancellation::MluaHook),
+        ("interp_watchdog", Cancellation::Watchdog),
+        ("interp_none", Cancellation::None),
     ] {
-        let (lua, _guard) = runtime_like_lua(jit, cancellation);
+        let (lua, _guard) = runtime_like_lua(cancellation);
         let f = lua.load(src).into_function().unwrap();
         g.bench_function(label, |b| b.iter(|| f.call::<i64>(()).unwrap()));
     }

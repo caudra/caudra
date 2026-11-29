@@ -86,6 +86,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/fast` |  | Toggle fast mode (models that sell a fast tier) |  |  |
 | `/exit` |  | Exit the application |  |  |
 | `/reload` |  | Reload plugins and config |  |  |
+| `/init-lua` | `[trust\|revoke]` | Show whether the project init.lua runs, or trust or revoke its exact files |  | `lua_plugins` |
 | `/restart` |  | Start Caudra again on these sessions with the same flags, such as on a new build |  |  |
 | `/workbench` |  | Open the file explorer, editor and source control view |  |  |
 | `/remote` | `[status\|pending\|reconnect\|reconcile\|acknowledge]` | Remote status, pending operations, reconnect, reconcile or explicit acknowledgement | Main only | `remote_workcell` or `sandboxes` |

@@ -15,9 +15,7 @@ The API tries to mirror Neovim as much as possible (`caudra.fs`, `caudra.uv`,
 `caudra.treesitter`, `caudra.keymap`, `caudra.base64`), signatures are kept identical
 so code can be copy-pasted between the two without too many modifications.
 
-Plugins run compiled to native code (Luau JIT). If you are debugging a
-plugin and want full backtraces, start caudra with `--no-jit`: it runs your
-Lua on the interpreter with complete debug info instead.
+The Luau interpreter runs plugins with full debug information for backtraces.
 
 A small plugin looks like this:
 

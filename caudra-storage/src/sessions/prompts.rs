@@ -8,13 +8,12 @@ use std::io::Read;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value;
-use zstd::stream::read::Decoder;
 
 use crate::history_search::strip_reminders;
 use crate::id::SessionId;
 use crate::sessions::{
     DEFAULT_TITLE, SessionDatabase, SessionError, decompress_payload, derived_title,
-    deserialize_json, split_fork_title,
+    deserialize_json, payload_decoder, split_fork_title,
 };
 
 /// The longest prompt preview, in characters.
@@ -166,7 +165,7 @@ impl SessionDatabase {
 /// kind tag is found before any nested value and is complete.
 fn known_not(stored: &[u8], kind: &str) -> bool {
     let mut head = Vec::new();
-    let probed = Decoder::with_buffer(stored)
+    let probed = payload_decoder(stored)
         .and_then(|decoder| decoder.take(KIND_PROBE_BYTES).read_to_end(&mut head));
     if probed.is_err() {
         return false;

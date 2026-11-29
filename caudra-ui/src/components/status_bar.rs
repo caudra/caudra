@@ -84,9 +84,12 @@ const QUESTIONS_MARK: &str = "?";
 /// `[permissions.toml invalid]` names the one file; past one, the count.
 const CONFIG_INVALID_LABEL: &str = "invalid";
 const CONFIG_FILES_INVALID_LABEL: &str = "config files invalid";
-const REVIEW_PERMISSIONS_LABEL: &str = "[review permissions]";
-const REVIEW_MCP_LABEL: &str = "[review MCP]";
-const REVIEW_BOTH_LABEL: &str = "[review permissions, MCP]";
+const REVIEW_PREFIX: &str = "[review ";
+const REVIEW_SEPARATOR: &str = ", ";
+const REVIEW_SUFFIX: &str = "]";
+const REVIEW_PERMISSIONS: &str = "permissions";
+const REVIEW_MCP: &str = "MCP";
+const REVIEW_INIT_LUA: &str = "init.lua";
 /// Says the transcript has stopped following, and clicking it starts again.
 const AUTO_SCROLL_PAUSED_LABEL: &str = "auto-scroll paused";
 /// A level narrower than this is already its own shortest unambiguous form, so
@@ -207,16 +210,26 @@ pub struct AutopilotChip {
 pub struct PendingTrust {
     pub permissions: bool,
     pub mcp: bool,
+    /// A project `init.lua` that did not run because it is not trusted.
+    pub init_lua: bool,
 }
 
 impl PendingTrust {
-    fn label(&self) -> Option<&'static str> {
-        match (self.permissions, self.mcp) {
-            (true, true) => Some(REVIEW_BOTH_LABEL),
-            (true, false) => Some(REVIEW_PERMISSIONS_LABEL),
-            (false, true) => Some(REVIEW_MCP_LABEL),
-            (false, false) => None,
-        }
+    fn label(&self) -> Option<String> {
+        let waiting: Vec<&str> = [
+            (self.permissions, REVIEW_PERMISSIONS),
+            (self.mcp, REVIEW_MCP),
+            (self.init_lua, REVIEW_INIT_LUA),
+        ]
+        .into_iter()
+        .filter_map(|(pending, name)| pending.then_some(name))
+        .collect();
+        (!waiting.is_empty()).then(|| {
+            format!(
+                "{REVIEW_PREFIX}{}{REVIEW_SUFFIX}",
+                waiting.join(REVIEW_SEPARATOR)
+            )
+        })
     }
 }
 
@@ -2850,6 +2863,11 @@ mod tests {
     use test_case::test_case;
 
     const FLASH_TTL: Duration = Duration::from_secs(3600);
+    const REVIEW_PERMISSIONS_LABEL: &str = "[review permissions]";
+    const REVIEW_MCP_LABEL: &str = "[review MCP]";
+    const REVIEW_INIT_LUA_LABEL: &str = "[review init.lua]";
+    const REVIEW_BOTH_LABEL: &str = "[review permissions, MCP]";
+    const REVIEW_ALL_LABEL: &str = "[review permissions, MCP, init.lua]";
     const FLASH_MSG: &str = "Copied";
     const LINK_LABEL: &str = "ADE · 2 clients";
     const LINK_DETAIL: &str = "work: connected, 2 clients";
@@ -5034,16 +5052,28 @@ mod tests {
         assert_eq!(config_problems_label(&problems).as_deref(), expected);
     }
 
-    #[test_case(true, false, Some(REVIEW_PERMISSIONS_LABEL); "permissions")]
-    #[test_case(false, true, Some(REVIEW_MCP_LABEL); "mcp")]
-    #[test_case(true, true, Some(REVIEW_BOTH_LABEL); "both")]
-    #[test_case(false, false, None; "neither")]
+    #[test_case(true, false, false, Some(REVIEW_PERMISSIONS_LABEL); "permissions")]
+    #[test_case(false, true, false, Some(REVIEW_MCP_LABEL); "mcp")]
+    #[test_case(false, false, true, Some(REVIEW_INIT_LUA_LABEL); "init_lua")]
+    #[test_case(true, true, false, Some(REVIEW_BOTH_LABEL); "both")]
+    #[test_case(true, true, true, Some(REVIEW_ALL_LABEL); "all")]
+    #[test_case(false, false, false, None; "none")]
     fn the_trust_review_chip_names_what_waits(
         permissions: bool,
         mcp: bool,
+        init_lua: bool,
         expected: Option<&str>,
     ) {
-        assert_eq!(PendingTrust { permissions, mcp }.label(), expected);
+        assert_eq!(
+            PendingTrust {
+                permissions,
+                mcp,
+                init_lua
+            }
+            .label()
+            .as_deref(),
+            expected
+        );
     }
 
     #[test_case(SINGLE_ROW; "single_row")]
@@ -5055,6 +5085,7 @@ mod tests {
             pending_trust: PendingTrust {
                 permissions: true,
                 mcp: true,
+                init_lua: false,
             },
             ..Default::default()
         }
@@ -6212,6 +6243,7 @@ mod tests {
             pending_trust: PendingTrust {
                 permissions: true,
                 mcp: true,
+                init_lua: false,
             },
             waiting_questions: 2,
             decisions: decisions_chip(false),

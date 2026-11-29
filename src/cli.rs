@@ -197,10 +197,6 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_plugins: bool,
 
-    /// Run plugin Lua on the interpreter with full debug info (no native codegen)
-    #[arg(long, global = true)]
-    pub no_jit: bool,
-
     /// Skip all permission prompts (allow everything)
     #[arg(
         long,
@@ -382,7 +378,6 @@ impl Cli {
             })
             .mut_arg("automations", |arg| arg.hide(off(Feature::Automations)))
             .mut_arg("link", |arg| arg.hide(off(Feature::Serve)))
-            .mut_arg("no_jit", |arg| arg.hide(off(Feature::LuaPlugins)))
             .mut_subcommand("sandbox", |command| command.hide(sandboxes_off))
             .mut_subcommand("remote", |command| {
                 command.hide(sandboxes_off && direct_off)
