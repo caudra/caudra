@@ -12,7 +12,6 @@ rust-version.workspace = true
 futures-lite = { workspace = true }
 isahc = { workspace = true }
 reqwest = { workspace = true }
-rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

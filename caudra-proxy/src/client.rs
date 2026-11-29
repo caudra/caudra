@@ -1,4 +1,5 @@
-//! Caudra's own reqwest clients: TLS on rustls with ring, the proxy route set explicitly, no
+//! Caudra's own reqwest clients: TLS on rustls with AWS-LC, which negotiates the post-quantum
+//! X25519MLKEM768 key exchange that ring lacks, the proxy route set explicitly, no
 //! redirects, and Caudra's User-Agent. reqwest needs a Tokio runtime while the agent runs on smol,
 //! so every reqwest future and stream is polled through [`on_runtime`], which enters a runtime of
 //! its own for each poll and for the drop. A response must be read inside the same wrapped future
@@ -9,13 +10,12 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{LazyLock, Once};
+use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
 use futures_lite::Stream;
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, NoProxy, Proxy};
-use rustls::crypto::ring;
 use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
 use url::{Host, Url};
@@ -29,7 +29,6 @@ const RUNTIME_WORKERS: usize = 2;
 const URL_PORT: u16 = 0;
 const SOURCE_SEPARATOR: &str = ": ";
 
-static CRYPTO_PROVIDER: Once = Once::new();
 static RUNTIME: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
     Builder::new_multi_thread()
         .worker_threads(RUNTIME_WORKERS)
@@ -53,18 +52,9 @@ pub struct OnRuntime<T> {
     inner: Option<Pin<Box<T>>>,
 }
 
-/// Installs ring as the process's rustls provider, which reqwest reads when it builds a client.
-/// A provider something else installed first stays.
-pub fn install_crypto_provider() {
-    CRYPTO_PROVIDER.call_once(|| {
-        let _ = ring::default_provider().install_default();
-    });
-}
-
 /// A client builder that dials through `route` only, follows no redirect, and sends Caudra's
 /// User-Agent unless a request sets its own.
 pub fn builder(route: &ProxyRoute) -> Result<ClientBuilder, ClientError> {
-    install_crypto_provider();
     route.configure(
         Client::builder()
             .redirect(Policy::none())
