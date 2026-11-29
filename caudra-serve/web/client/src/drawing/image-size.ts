@@ -137,7 +137,11 @@ export function dataBytes(url: string): Uint8Array<ArrayBuffer> | null {
  * grows with its bytes. SVG counts as unreadable, as its size needs the whole document. */
 export function imageSize(url: string): ImageSize | null {
   const bytes = dataBytes(url)
-  if (bytes === null) return null
+  return bytes && fileSize(bytes)
+}
+
+/** The size of the image file `bytes`, as `imageSize` reads it. */
+export function fileSize(bytes: Uint8Array<ArrayBuffer>): ImageSize | null {
   const size = structureSize(bytes)
   return size && size.width > 0 && size.height > 0 ? { ...size, bytes: bytes.length } : null
 }

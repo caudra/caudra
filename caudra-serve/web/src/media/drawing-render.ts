@@ -5,7 +5,8 @@ import { useCallback, useLayoutEffect, useSyncExternalStore } from "react"
 import { readDrawing, type DrawingTarget } from "@/drawing/file"
 import { DRAWING_LIMITS } from "@/drawing/limits"
 import { kindOf, textOf, type Fields } from "@/drawing/restore"
-import { capped, omissions, openDrawing, overBudget, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
+import { byteLength } from "@/composer/draft"
+import { capped, omissions, openDrawing, overBudget, readOnlyReasons, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
 import { pictureScale } from "@/drawing/work"
 import { turns } from "#web/lib/turns"
 import type { DrawingMedia } from "@/media/model"
@@ -14,7 +15,7 @@ import { mediaRequest } from "./client"
 import { cutFrameNames, shownArea } from "./drawing-area"
 import { DRAWING_FONT_FOLDERS } from "./drawing-fonts"
 import { undecodedImages } from "./drawing-images"
-import { BUSY, EMPTY_DRAWING, NO_EXPORT, PAINT_FAILED, RESTORE_CUTS, UNPRICED_SCALE } from "./drawing-words"
+import { BUSY, EMPTY_DRAWING, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, NO_EXPORT, PAINT_FAILED, RESTORE_CUTS, UNPRICED_SCALE } from "./drawing-words"
 import { images } from "./image-store"
 
 declare const __DRAWING_ASSETS__: string
@@ -208,6 +209,21 @@ function lostElements(elements: readonly Fields[], restored: readonly Excalidraw
   const named = lost.flatMap(({ id }) => (typeof id === "string" ? [JSON.stringify(capped(id))] : [])).slice(0, MAX_NAMED_ELEMENTS)
   const rest = count - named.length
   return `${RESTORE_CUTS} ${count === 1 ? "1 element" : `${count} elements`}${named.length > 0 ? `: ${named.join(", ")}` : ""}${named.length > 0 && rest > 0 ? `, and ${rest} more` : ""}`
+}
+
+/** Why an editor leaves out the images it added to the drawing file `text`, or null when a viewer
+ * would still picture the drawing whole in `theme` and let you edit it, as it checks a drawing it
+ * opens: within the gate, and drawn by the package with every image loaded. */
+export async function editRefusal(text: string, theme: PictureOptions["theme"]): Promise<string | null> {
+  const drawing = openDrawing(text, byteLength(text))
+  if ("refused" in drawing) return IMAGE_TOO_HEAVY
+  if (readOnlyReasons(drawing).length > 0) return drawing.leftOut.has("unread") ? IMAGE_UNREADABLE : IMAGE_TOO_HEAVY
+  try {
+    const { leftOut } = await picture(drawing, { theme, pixels: VIEW_PIXELS })
+    return readOnlyReasons(drawing, leftOut).length === 0 ? null : leftOut.has("unread") ? IMAGE_UNREADABLE : IMAGE_TOO_HEAVY
+  } catch (error) {
+    return error instanceof EmptyDrawing ? null : IMAGE_UNREADABLE
+  }
 }
 
 /** The key the page keeps the picture of the drawing whose file hashes to `hash` under. */

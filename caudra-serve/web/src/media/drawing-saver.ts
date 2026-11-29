@@ -33,7 +33,7 @@ export class DrawingSaver {
   private text: string
   /** The versions of the file this editor opened or wrote. */
   private readonly versions: Set<string>
-  private scene: (() => string) | null = null
+  private scene: (() => Promise<string>) | null = null
   private touched = false
   /** The signature of the scene the file holds, as far as the saver knows. */
   private filed: string | null = null
@@ -76,8 +76,9 @@ export class DrawingSaver {
     return this.versions.has(hash)
   }
 
-  /** Reads the editor's scene as the file's text whenever a save starts. */
-  attach(scene: () => string) {
+  /** Reads the editor's scene as the file's text whenever a save starts, once the editor has
+   * admitted what the scene holds. */
+  attach(scene: () => Promise<string>) {
     this.scene = scene
   }
 
@@ -114,9 +115,16 @@ export class DrawingSaver {
     return this.queued
   }
 
-  /** The file's text for the scene the editor shows now. */
-  current(): string {
-    return this.scene?.() ?? this.text
+  /** Saves until the file holds every edit, those made while a save runs among them. Resolves once
+   * it does, and rejects with why a save failed. */
+  async drain(): Promise<void> {
+    do await this.save()
+    while (this.scene !== null && !this.clean())
+  }
+
+  /** The file's text for the scene the editor admitted last. */
+  current(): Promise<string> {
+    return this.scene?.() ?? Promise.resolve(this.text)
   }
 
   /** Drops the edits the file lacks, as the person asked, and saves nothing more. */
@@ -139,7 +147,7 @@ export class DrawingSaver {
     const saved = saveConflict(this.failure) ? Promise.reject(this.failure) : this.save()
     return saved.then(
       () => null,
-      (error: unknown) => ({ text, error })
+      async (error: unknown) => ({ text: await text, error })
     )
   }
 
@@ -151,34 +159,32 @@ export class DrawingSaver {
     const { scene, base } = this
     if (!this.edited || scene === null) return Promise.resolve()
     clearTimeout(this.delay)
-    const text = scene()
     this.edited = false
     this.filed = this.latest
-    if (text === this.text) {
-      this.failure = null
+    this.flight = this.written(scene, base).finally(() => {
+      this.flight = null
       this.publish()
-      return Promise.resolve()
-    }
-    this.flight = this.write(text, base)
-      .then(
-        (hash) => {
-          this.versions.add(hash)
-          this.base = hash
-          this.text = text
-          this.failure = null
-        },
-        (error: unknown) => {
-          this.edited = true
-          this.failure = error
-          throw error
-        }
-      )
-      .finally(() => {
-        this.flight = null
-        this.publish()
-      })
+    })
     this.publish()
     return this.flight
+  }
+
+  /** Writes the text `scene` answers over the file version `base`, unless the file holds it. */
+  private async written(scene: () => Promise<string>, base: string): Promise<void> {
+    try {
+      const text = await scene()
+      if (text !== this.text) {
+        const hash = await this.write(text, base)
+        this.versions.add(hash)
+        this.base = hash
+        this.text = text
+      }
+      this.failure = null
+    } catch (error) {
+      this.edited = true
+      this.failure = error
+      throw error
+    }
   }
 
   private publish() {

@@ -42,7 +42,7 @@ type Family = { metadata: { local?: boolean }; fontFaces: { urls: (URL | string)
 type Restore = { ids: string[]; options: unknown }
 /** The props the editor draws Excalidraw with, which a test drives the stand-in editor through. */
 export type EditorProps = Record<string, unknown> & {
-  initialData: { elements: readonly Element[]; appState: Record<string, unknown>; files: Record<string, unknown> }
+  initialData: { elements: readonly Element[]; appState: Record<string, unknown>; files: Record<string, unknown>; scrollToContent?: boolean }
   onChange: (elements: readonly Element[], appState: Record<string, unknown>, files: Record<string, unknown>) => void
   children?: ReactNode
 }
@@ -179,6 +179,7 @@ void mock.module("@excalidraw/excalidraw", () => ({
       ["LoadScene", "SaveToActiveFile", "SaveAsImage", "Export", "CommandPalette", "SearchMenu", "Help", "ClearCanvas", "ToggleTheme", "ChangeCanvasBackground", "Socials", "LiveCollaborationTrigger", "Preferences"].map((name) => [name, menuItem(name)])
     ),
   }),
+  viewportCoordsToSceneCoords: ({ clientX, clientY }: { clientX: number; clientY: number }) => ({ x: clientX, y: clientY }),
   getNonDeletedElements: (elements: readonly Element[]) => elements.filter(({ isDeleted }) => !isDeleted),
   newElementWith: (element: Element & { version?: number }, updates: Partial<Element>) => ({ ...element, ...updates, version: (element.version ?? 0) + 1 }),
   CaptureUpdateAction: { IMMEDIATELY: "IMMEDIATELY", NEVER: "NEVER", EVENTUALLY: "EVENTUALLY" },

@@ -14,8 +14,10 @@ export const IMAGE_REFUSED = "Only PNG, JPEG, GIF, and WebP images go into a dra
 export const DROP_REFUSED = "You can drop only image files into a drawing."
 export const EMBED_REFUSED = "You cannot paste web embeds or AI frames into a drawing."
 export const WEB_IMAGE_REFUSED = "The pasted content has images that would load from the web. Copy the image itself instead."
-export const SCENE_REFUSED = "This PNG holds a whole Excalidraw drawing, which would replace the one you are editing."
+export const PASTE_REFUSED = "The editor could not read what you pasted, so it left it out."
+export const UNFILED_IMAGE = "The pasted images came without their image files."
 export const IMAGE_TOO_HEAVY = "The editor left out this image. With it, the drawing would be too heavy to show, and you could no longer edit it here."
+export const IMAGE_UNREADABLE = "The editor left out this image. This browser or Excalidraw could not read it, so the drawing would no longer show whole, and you could no longer edit it here."
 
 /** Why the editor must not write a drawing back, from the reasons `openDrawing` gives. */
 export function readOnlyText(reasons: readonly string[]): string {
@@ -35,4 +37,9 @@ export function notDrawn(reason: string): string {
 /** What an attached picture of a drawing tells the model and the user it shows as empty boxes. */
 export function pictureNote(omitted: readonly string[]): string {
   return `In this picture of the drawing, ${omitted.join("; ")}.`
+}
+
+/** Why the editor refuses a pasted image over `bytes`. */
+export function imageTooLarge(bytes: number): string {
+  return `Pasted images over ${bytes / 1024 / 1024} MiB do not go into a drawing.`
 }

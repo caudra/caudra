@@ -9,7 +9,7 @@ import { worktreeRef } from "@/center/model"
 import { linkable } from "@/chat/markdown-blocks"
 import { byteLength } from "@/composer/draft"
 import { readDrawing, type DrawingFile, type DrawingTarget } from "@/drawing/file"
-import { openDrawing, readOnlyReasons } from "@/drawing/scene"
+import { openDrawing, readOnlyReasons, type DrawingScene } from "@/drawing/scene"
 import { nodeOf } from "@/lib/node"
 import { mediaKey, type DrawingMedia, type FileSource } from "@/media/model"
 import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
@@ -37,8 +37,12 @@ const notEditing = () => NOT_EDITING
 const subscribeNone = () => NO_UNSUBSCRIBE
 
 type Failure = { key: string; error: string }
-/** The editor the viewer shows: the file it opened, and the saver of its edits. */
-type Editing = { opened: DrawingFile; saver: DrawingSaver }
+/** The editor the viewer shows: the hash of the file it opened, the drawing the viewer admitted
+ * from it, and the saver of its edits. */
+type Editing = { hash: string; drawing: DrawingScene; saver: DrawingSaver }
+/** What the viewer shows once an editor saved and went, until the file is read anew: the saver's
+ * saved version, in place of `over`, the version the viewer held then. */
+type Edited = { saver: DrawingSaver; over: DrawingFile | null }
 
 /** Numbers the holds that going editors put on prompts, so an editor's second hold never replaces
  * its first. */
@@ -46,15 +50,15 @@ let holds = 0
 
 /** A drawing as a picture to zoom, with why the editor must leave it as it is, which names what the
  * picture shows as empty boxes; or, when it does not draw, its file's text and why. `snapshot` is
- * the worktree file a Files tab holds; without it the viewer reads the file or stored version
- * `item` names.
+ * the worktree file a Files tab holds, which `reread` has the tab read from disk again; without it
+ * the viewer reads the file or stored version `item` names.
  *
  * A worktree file that draws whole opens in Excalidraw with Edit, unless the tab says it is not
  * `editable` or the page is laid out for a phone. The editor saves the person's edits to the file a
  * second after the last, and never over a version of the file it did not open or write: once the
  * file changes under it, it keeps the edits and offers to save them as a copy or reload the file.
  * Done saves and shows the saved file as a picture again. */
-export default function DrawingViewer({ item, snapshot, editable = true }: { item: DrawingMedia; snapshot?: TextSnapshot; editable?: boolean }) {
+export default function DrawingViewer({ item, snapshot, reread, editable = true }: { item: DrawingMedia; snapshot?: TextSnapshot; reread?: () => Promise<unknown>; editable?: boolean }) {
   const worktree = useMediaWorktree()
   const { node, instance } = useMediaTarget()
   const session = useMediaSession()
@@ -68,9 +72,7 @@ export default function DrawingViewer({ item, snapshot, editable = true }: { ite
   const [attempt, setAttempt] = useState(0)
   const [zoom, setZoom] = useState(1)
   const [editing, setEditing] = useState<Editing | null>(null)
-  /** The saver of the last edit, whose saved version the viewer shows while the file it reads is
-   * one that edit opened or wrote. */
-  const [edited, setEdited] = useState<DrawingSaver | null>(null)
+  const [edited, setEdited] = useState<Edited | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
   const gateKey = useId()
   const save = useSyncExternalStore(editing?.saver.subscribe ?? subscribeNone, editing?.saver.state ?? notEditing)
@@ -103,7 +105,7 @@ export default function DrawingViewer({ item, snapshot, editable = true }: { ite
           : null,
     [snapshot, read, key]
   )
-  const file = useMemo(() => (onDisk && edited?.knows(onDisk.hash) ? savedFile(edited) : onDisk), [onDisk, edited])
+  const file = useMemo(() => (onDisk && edited?.over === onDisk ? savedFile(edited.saver) : onDisk), [onDisk, edited])
   const opened = useMemo(() => file && openDrawing(file.text, file.bytes), [file])
   const drawing = opened && "scene" in opened ? opened : null
   const picture = file && drawing ? pictureKey(file.hash, { theme, pixels: VIEW_PIXELS }) : null
@@ -130,25 +132,36 @@ export default function DrawingViewer({ item, snapshot, editable = true }: { ite
     setAttempt((count) => count + 1)
   }
 
+  /** Reads the file from disk again: through the Files tab that holds it, or else here. */
+  const readAnew = (): Promise<unknown> => {
+    if (snapshot) return reread?.() ?? Promise.resolve()
+    retry()
+    return Promise.resolve()
+  }
+
   /** Shows the file on disk as a picture again, read anew. */
   const leave = () => {
     setEdited(null)
     setEditing(null)
-    if (!snapshot) retry()
+    void readAnew()
   }
 
   const edit = () => {
-    if (source === null || file === null) return
+    if (source === null || file === null || drawing === null) return
     const where = target()
     const write = async (text: string, base: string) => (await writeFileBytes(source, where, encoded(text), base, mediaRequest)).hash
-    setEditing({ opened: file, saver: new DrawingSaver(file.hash, file.text, write) })
+    setEditing({ hash: file.hash, drawing: drawing.scene, saver: new DrawingSaver(file.hash, file.text, write) })
   }
 
+  /** Saves every edit, then shows the saved drawing until the file is read anew, and the file as it
+   * is from then on. */
   const done = (saver: DrawingSaver) => {
-    void saver.save().then(
+    void saver.drain().then(
       () => {
-        setEdited(saver)
+        const shown = { saver, over: onDisk }
+        setEdited(shown)
         setEditing(null)
+        void readAnew().finally(() => setEdited((current) => (current === shown ? null : current)))
       },
       () => {}
     )
@@ -216,7 +229,7 @@ export default function DrawingViewer({ item, snapshot, editable = true }: { ite
     if (editing === null) return
     const { saver } = editing
     const unregister = flushBeforeSend(EVERY_SESSION, gateKey, () =>
-      saver.save().catch((error: unknown) => {
+      saver.drain().catch((error: unknown) => {
         throw new Error(unsavedReason(item.title, error))
       })
     )
@@ -273,10 +286,12 @@ export default function DrawingViewer({ item, snapshot, editable = true }: { ite
           testId="drawing-conflict"
           reason={conflictText(conflict.error)}
           copy={() =>
-            saveCopy(conflict.saver.current(), COPY_DESCRIPTION, () => {
-              conflict.saver.discard()
-              leave()
-            })
+            void conflict.saver.current().then((text) =>
+              saveCopy(text, COPY_DESCRIPTION, () => {
+                conflict.saver.discard()
+                leave()
+              })
+            )
           }
           drop={{
             title: RELOAD_TITLE,
@@ -302,7 +317,7 @@ export default function DrawingViewer({ item, snapshot, editable = true }: { ite
       )}
       {editing ? (
         <Suspense fallback={<p className="media-placeholder flex-1">{LOADING_EDITOR}</p>}>
-          <DrawingEditor key={editing.opened.hash} text={editing.opened.text} title={item.title} theme={theme} saver={editing.saver} openLink={openLink} />
+          <DrawingEditor key={editing.hash} drawing={editing.drawing} title={item.title} theme={theme} saver={editing.saver} openLink={openLink} />
         </Suspense>
       ) : file && refusal !== null ? (
         <FileText text={file.text} />

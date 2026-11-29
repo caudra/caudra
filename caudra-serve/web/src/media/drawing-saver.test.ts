@@ -23,7 +23,7 @@ beforeEach(() => {
   calls = []
   scene = OPENED_TEXT
   saver = new DrawingSaver(LOADED, OPENED_TEXT, (text, base) => new Promise((resolve, reject) => calls.push({ text, base, answer: resolve, refuse: reject })))
-  saver.attach(() => scene)
+  saver.attach(async () => scene)
 })
 
 afterEach(() => {
@@ -100,6 +100,42 @@ test("a save asked for, as a prompt asks before it goes, writes at once and reso
   jest.advanceTimersByTime(SAVE_DELAY_MS)
   await settle()
   expect(calls, "the flush takes the place of the save the edit put off").toHaveLength(1)
+})
+
+test("a prompt's flush drains through an edit made while the save it waits for runs", async () => {
+  draw("one", "8")
+  let drained = false
+  const drain = saver.drain().then(() => (drained = true))
+  await settle()
+  draw("two", "9")
+  calls[0].answer(FIRST_SAVE)
+  await settle()
+
+  expect([drained, calls.map(({ text, base }) => [text, base])]).toEqual([
+    false,
+    [
+      ["one", LOADED],
+      ["two", FIRST_SAVE],
+    ],
+  ])
+  calls[1].answer(SECOND_SAVE)
+  await drain
+  expect(saver.clean()).toBe(true)
+})
+
+test("a save writes the scene once the editor admits it, and only what it admits", async () => {
+  let admit = (_text: string) => {}
+  saver.attach(() => new Promise((resolve) => (admit = resolve)))
+  draw("held", "8")
+  const flush = saver.save()
+  await settle()
+  expect([calls, saver.state()]).toEqual([[], { status: "saving" }])
+
+  admit("admitted")
+  await settle()
+  calls[0].answer(FIRST_SAVE)
+  await flush
+  expect(calls.map(({ text }) => text)).toEqual(["admitted"])
 })
 
 test("an edit undone back to the text the file holds writes nothing", async () => {
