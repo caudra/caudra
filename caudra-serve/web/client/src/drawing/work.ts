@@ -12,6 +12,13 @@ const LINEAR: ReadonlySet<string> = new Set(["line", "draw", "arrow"])
  * them. */
 const SHAPES: ReadonlySet<string> = new Set(["rectangle", "diamond", "ellipse", "iframe", "embeddable"])
 const SHAPE_VERTICES = 1
+/** rough.js samples an ellipse `w` by `h` in `ceil(max(9, 9 / sqrt(200) * sqrt(2 * PI * sqrt((w * w + h * h) / 8))))`
+ * steps, under `ELLIPSE_LEAST_STEPS - 1 + ELLIPSE_STEP_GROWTH * sqrt(sqrt(w * w + h * h))`. It draws
+ * one pass of four points a step at roughness 0, else two of a point a step with three more each:
+ * at most four points a step and four more. */
+const ELLIPSE_LEAST_STEPS = 10
+const ELLIPSE_STEP_GROWTH = 0.95
+const ELLIPSE_POINTS_PER_STEP = 4
 /** Each frame type and the name a picture gives a frame that names none. */
 const FRAME_NAMES: ReadonlyMap<string, string> = new Map([["frame", "Frame"], ["magicframe", "AI Frame"]])
 const FREEDRAW = "freedraw"
@@ -22,6 +29,7 @@ const ARROW = "arrow"
 const IFRAME = "iframe"
 const EMBEDDABLE = "embeddable"
 const STICKY_NOTE = "stickynote"
+const ELLIPSE = "ellipse"
 const ELEMENT_COSTS: ReadonlyMap<string, number> = new Map(Object.entries(DRAWING_COSTS.element))
 /** The fill patterns rough.js draws line by line, with the passes each takes. */
 const PATTERN_PASSES: ReadonlyMap<string, number> = new Map([["hachure", 1], ["cross-hatch", 2], ["zigzag", 2]])
@@ -179,6 +187,7 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     add("outlines", drawn * DRAWING_COSTS.strokePixel + drawn * Math.max(1, strokeWidth * scale) * DRAWING_COSTS.coverPixel + vertices * vertex)
     const period = typeof element.strokeStyle === "string" ? DASH_PERIODS.get(element.strokeStyle) : undefined
     if (period !== undefined) add("dashed outlines", (length / (period + strokeWidth)) * DRAWING_COSTS.dash)
+    if (type === ELLIPSE && strokeWidth * scale >= 1) add("outlines", ellipsePoints(width, height) * DRAWING_COSTS.ellipsePoint)
   }
   const text = drawnText(element)
   if (text !== null) add("text", textWork(text.text, text.size, scale, pixels) + (FRAME_NAMES.has(type) ? text.text.length ** 2 * DRAWING_COSTS.frameNameSquared : 0))
@@ -212,6 +221,11 @@ function fillOffset(roughness: number): number {
 
 function offsetAt(roughness: number, { spread, growth }: Offset): number {
   return roughness * spread * (1 + growth * roughness)
+}
+
+/** The most points rough.js samples on the outline of an ellipse `width` by `height`. */
+function ellipsePoints(width: number, height: number): number {
+  return ELLIPSE_POINTS_PER_STEP * (ELLIPSE_LEAST_STEPS + ELLIPSE_STEP_GROWTH * Math.sqrt(Math.sqrt(width * width + height * height)))
 }
 
 /** The most points rough.js samples on the curve through `count` points, a path `length` long along

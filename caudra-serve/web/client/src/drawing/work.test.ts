@@ -440,6 +440,14 @@ test.each([
 })
 
 test.each([
+  ["100 wide, 2 pixels at the picture's scale", 100, `${TOO_COMPLEX} outlines`],
+  ["1 wide, a fiftieth of a pixel", 1, null],
+])("1,206 ellipses 99,000 wide stacked in one place are priced for the points rough.js samples on each when the stroke is a pixel wide or more: %s", (_, strokeWidth, refused) => {
+  const ellipses = Array.from({ length: 1_206 }, (_, index) => shape("ellipse", { id: `${index}`, width: 99_000, height: 99_000, strokeWidth, roughness: 10 }))
+  expect(refusal(ellipses)).toBe(refused)
+})
+
+test.each([
   ["with a background", "#fff3bf"],
   ["with a transparent background", TRANSPARENT],
 ])("100 sticky notes 2,000 wide stacked in one place are priced for the passes the pin makes over each one's area: %s", (_, backgroundColor) => {
