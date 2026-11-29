@@ -8792,12 +8792,16 @@ mod tests {
         AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
         SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor,
     };
+    use rusqlite::config::DbConfig;
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 
     const CWD: &str = "/project";
+    /// Names a column that does not exist, which a lenient build reads as the string `missing`.
+    const DOUBLE_QUOTED_STRING: &str = r#"SELECT "missing""#;
+    const FTS3_TABLE: &str = "CREATE VIRTUAL TABLE unused USING fts3(body)";
     #[cfg(target_os = "linux")]
     const PROC_FD: &str = "/proc/self/fd";
     #[cfg(target_os = "linux")]
@@ -19230,5 +19234,27 @@ CREATE TABLE subagents (
         assert_eq!(here.len(), 1);
         assert_eq!(here[0].id, reverting.id);
         assert!(here[0].pending_revert);
+    }
+
+    #[test]
+    fn bundled_sqlite_distrusts_every_database_it_opens() {
+        let connection = Connection::open_in_memory().unwrap();
+
+        assert!(
+            connection
+                .db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE)
+                .unwrap()
+        );
+        assert!(
+            !connection
+                .db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA)
+                .unwrap()
+        );
+        assert!(
+            connection
+                .query_row(DOUBLE_QUOTED_STRING, [], |_| Ok(()))
+                .is_err()
+        );
+        assert!(connection.execute_batch(FTS3_TABLE).is_err());
     }
 }

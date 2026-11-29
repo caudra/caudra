@@ -12,3 +12,8 @@ CFLAGS_x86_64-unknown-linux-gnu = "-DHAVE_POLL"
 CFLAGS_aarch64-unknown-linux-gnu = "-DHAVE_POLL"
 CFLAGS_x86_64-unknown-linux-musl = "-DHAVE_POLL"
 CFLAGS_aarch64-unknown-linux-musl = "-DHAVE_POLL"
+
+# The bundled SQLite opens every connection in defensive mode with an untrusted
+# schema, and leaves out the extension loader and the modules Caudra never uses.
+# A database file can come from elsewhere, such as a Chrome cookie store.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_DEFENSIVE=1 -DSQLITE_TRUSTED_SCHEMA=0 -DSQLITE_DQS=0 -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_SOUNDEX"
