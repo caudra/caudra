@@ -58,7 +58,7 @@ pub enum InitError {
     #[error(transparent)]
     Settings(#[from] SettingsError),
     #[error("could not build the OTLP HTTP client: {0}")]
-    Client(#[from] isahc::Error),
+    Client(String),
 }
 
 pub(crate) struct Handle {
@@ -147,7 +147,7 @@ pub fn init(config: &TelemetryConfig) -> Result<(), InitError> {
 fn build_transports(
     kinds: &[Exporter],
     signal_settings: Option<&SignalSettings>,
-) -> Result<Vec<Box<dyn Transport>>, isahc::Error> {
+) -> Result<Vec<Box<dyn Transport>>, InitError> {
     let mut out: Vec<Box<dyn Transport>> = Vec::with_capacity(kinds.len());
     for kind in kinds {
         match kind {

@@ -17,7 +17,6 @@ use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use caudra_config::browser::FilterList;
-use isahc::http::StatusCode;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -57,10 +56,6 @@ pub type Fetch = Arc<dyn Fn(&str) -> Result<Vec<u8>, FilterError> + Send + Sync>
 pub enum FilterError {
     #[error(transparent)]
     Download(#[from] DownloadError),
-    #[error(transparent)]
-    Http(#[from] isahc::Error),
-    #[error("{url} answered {status}")]
-    Status { url: String, status: StatusCode },
     #[error("the list is larger than {MAX_LIST_BYTES} bytes")]
     TooLarge,
     #[error(transparent)]
@@ -405,20 +400,7 @@ fn read_list(path: &Path) -> Result<String, FilterError> {
 
 /// Downloads the list at `url` through the proxy Caudra picks for it.
 fn fetch(url: &str) -> Result<Vec<u8>, FilterError> {
-    let client = download::client()?;
-    let request = download::get(url)?.body(()).map_err(isahc::Error::from)?;
-    let mut response = client.send(request)?;
-    if !response.status().is_success() {
-        return Err(FilterError::Status {
-            url: url.to_owned(),
-            status: response.status(),
-        });
-    }
-    let mut body = Vec::new();
-    response
-        .body_mut()
-        .take(MAX_LIST_BYTES + 1)
-        .read_to_end(&mut body)?;
+    let body = download::bounded_get(url, MAX_LIST_BYTES + 1)?;
     if body.len() as u64 > MAX_LIST_BYTES {
         return Err(FilterError::TooLarge);
     }

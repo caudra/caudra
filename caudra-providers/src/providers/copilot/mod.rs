@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use caudra_config::client::HttpClient;
 use flume::Sender;
 use futures_lite::io::BufReader;
-use isahc::{AsyncReadResponseExt, HttpClient, Request};
+use http::Request;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -204,12 +205,12 @@ impl Copilot {
 
     async fn fetch_models(&self) -> Result<Vec<CopilotModel>, AgentError> {
         let auth = self.auth().await?;
-        let mut response = self.client.send_async(models_request(&auth)?).await?;
+        let mut response = self.client.send(models_request(&auth)?).await?;
         if !response.status().is_success() {
             return Err(AgentError::from_response(response).await);
         }
 
-        let body: CopilotModelsResponse = serde_json::from_str(&response.text().await?)?;
+        let body: CopilotModelsResponse = serde_json::from_str(&response.body_mut().text().await?)?;
         let mut models = body
             .data
             .into_iter()
@@ -242,7 +243,7 @@ impl Copilot {
         let request = self
             .build_post(auth, wire)?
             .body(serde_json::to_vec(&wire.body)?)?;
-        let response = self.client.send_async(request).await?;
+        let response = self.client.send(request).await?;
         if response.status().is_success() {
             openai_compat::parse_sse(
                 BufReader::new(response.into_body()),
@@ -287,7 +288,7 @@ impl Copilot {
             .build_post(auth, wire)?
             .header("anthropic-version", anthropic::API_VERSION)
             .body(serde_json::to_vec(&wire.body)?)?;
-        let response = self.client.send_async(request).await?;
+        let response = self.client.send(request).await?;
         if response.status().is_success() {
             anthropic::parse_sse(response, event_tx, self.stream_timeout).await
         } else {
@@ -299,7 +300,7 @@ impl Copilot {
         &self,
         auth: &CopilotAuth,
         wire: &WireRequest,
-    ) -> Result<isahc::http::request::Builder, AgentError> {
+    ) -> Result<http::request::Builder, AgentError> {
         debug!(
             url = %wire.url,
             body_bytes = serde_json::to_vec(&wire.body)?.len(),
@@ -553,7 +554,7 @@ async fn resolve_endpoint(client: &HttpClient, creds: &auth::CopilotCredentials)
     }
 }
 
-fn models_request(auth: &CopilotAuth) -> Result<Request<()>, AgentError> {
+fn models_request(auth: &CopilotAuth) -> Result<Request<Vec<u8>>, AgentError> {
     Ok(copilot_request(
         Request::builder()
             .method("GET")
@@ -561,7 +562,7 @@ fn models_request(auth: &CopilotAuth) -> Result<Request<()>, AgentError> {
         auth,
         None,
     )
-    .body(())?)
+    .body(Vec::new())?)
 }
 
 async fn discover_api_endpoint(client: &HttpClient, token: &str, graphql_url: &str) -> String {
@@ -588,12 +589,12 @@ async fn try_discover_api_endpoint(
         .header("user-agent", super::user_agent())
         .body(serde_json::to_vec(&body)?)?;
 
-    let mut response = client.send_async(request).await?;
+    let mut response = client.send(request).await?;
     if !response.status().is_success() {
         return Err(AgentError::from_response(response).await);
     }
 
-    let parsed: GraphQlResponse = serde_json::from_str(&response.text().await?)?;
+    let parsed: GraphQlResponse = serde_json::from_str(&response.body_mut().text().await?)?;
     parsed
         .data
         .map(|data| data.viewer.copilot_endpoints.api)
@@ -603,10 +604,10 @@ async fn try_discover_api_endpoint(
 }
 
 fn copilot_request(
-    builder: isahc::http::request::Builder,
+    builder: http::request::Builder,
     auth: &CopilotAuth,
     interaction_type: Option<&str>,
-) -> isahc::http::request::Builder {
+) -> http::request::Builder {
     let builder = builder
         .header("authorization", format!("Bearer {}", auth.token))
         .header("content-type", "application/json")

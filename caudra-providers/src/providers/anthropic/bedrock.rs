@@ -1,16 +1,16 @@
 use std::env;
+use std::io;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use caudra_config::client::HttpClient;
 use caudra_config::{ProxyRoute, user_agent};
 use flume::Sender;
 use hmac::{Hmac, KeyInit, Mac};
-use isahc::config::{Configurable, VersionNegotiation};
-use isahc::http::header::USER_AGENT;
-use isahc::{HttpClient, ReadResponseExt, Request};
+use http::Request;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
@@ -177,17 +177,14 @@ fn fetch_container_credentials(
 
     // The container credential endpoint is node-local and the token it takes
     // must never reach a proxy.
-    let client = ProxyRoute::direct()
-        .apply(HttpClient::builder())
-        .default_header(USER_AGENT, user_agent())
-        .connect_timeout(CONTAINER_METADATA_TIMEOUT)
-        .timeout(CONTAINER_METADATA_TIMEOUT)
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("container creds http client: {e}"),
-        })?;
+    let client = super::super::exchange_client(
+        &ProxyRoute::direct(),
+        CONTAINER_METADATA_TIMEOUT,
+        CONTAINER_METADATA_TIMEOUT,
+    )
+    .map_err(|e| AgentError::Config {
+        message: format!("container creds http client: {e}"),
+    })?;
 
     let mut builder = Request::builder().method("GET").uri(url);
     if let Some(token) = &auth_header {
@@ -195,12 +192,15 @@ fn fetch_container_credentials(
     }
     let request = builder.body(Vec::<u8>::new())?;
 
-    let mut resp = client.send(request).map_err(|e| AgentError::Config {
-        message: format!("container creds request: {e}"),
-    })?;
+    let mut resp = client
+        .send_blocking(request)
+        .map_err(|e| AgentError::Config {
+            message: format!("container creds request: {e}"),
+        })?;
 
     if resp.status().as_u16() != 200 {
-        let body_text = resp.text().unwrap_or_else(|_| "unknown error".into());
+        let body_text =
+            io::read_to_string(resp.body_mut()).unwrap_or_else(|_| "unknown error".into());
         return Err(AgentError::Config {
             message: format!(
                 "container creds endpoint returned {}: {body_text}",
@@ -209,7 +209,7 @@ fn fetch_container_credentials(
         });
     }
 
-    let body_text = resp.text()?;
+    let body_text = io::read_to_string(resp.body_mut())?;
     parse_container_credentials_response(&body_text)
 }
 
@@ -631,7 +631,7 @@ impl Provider for Bedrock {
                 "sending Bedrock request"
             );
 
-            let mut response = self.client.send_async(request).await?;
+            let mut response = self.client.send(request).await?;
             let status = response.status().as_u16();
             if status != 200 {
                 return Err(AgentError::from_response(response).await);

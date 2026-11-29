@@ -24,9 +24,11 @@ use caudra_agent::tools::ToolContext;
 use caudra_agent::tools::test_support::stub_ctx_asking;
 use caudra_agent::{AgentEvent, AgentMode, Envelope, EventSender};
 use caudra_config::PermissionsConfig;
-use isahc::{ReadResponseExt, Request, RequestExt};
+use caudra_proxy::client;
+use reqwest::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use url::Url;
 
 pub const EVERYTHING: &str = "everything";
 pub const EVERYTHING_IMAGE: &str = "caudra-mcp-it/everything";
@@ -78,7 +80,7 @@ pub fn stdio(name: &'static str, image: &str) -> Server {
 
 /// The Home Assistant `scripts/mcp-servers.py up` started, over streamable HTTP.
 pub fn home_assistant() -> Server {
-    let HomeAssistant { url, token } = HomeAssistant::running();
+    let HomeAssistant { url, token, .. } = HomeAssistant::running();
     Server {
         name: HOME_ASSISTANT,
         transport: RawTransport::Http(RawHttpFields {
@@ -213,31 +215,36 @@ pub fn completed(output: &CodeOutput) -> &str {
 /// The Home Assistant `scripts/mcp-servers.py up` started, and its REST API, which checks what
 /// a snippet changed.
 pub struct HomeAssistant {
+    client: Client,
     url: String,
     token: String,
 }
 
 impl HomeAssistant {
     pub fn running() -> Self {
+        let url = env::var(HOME_ASSISTANT_URL_ENV).expect(NO_HOME_ASSISTANT);
+        let route = caudra_config::proxy_route(&Url::parse(&url).unwrap());
         Self {
-            url: env::var(HOME_ASSISTANT_URL_ENV).expect(NO_HOME_ASSISTANT),
+            client: client::builder(&route).unwrap().build().unwrap(),
+            url,
             token: env::var(HOME_ASSISTANT_TOKEN_ENV).expect(NO_HOME_ASSISTANT),
         }
     }
 
     pub fn call(&self, domain: &str, service: &str, entity: &str) {
-        let response = Request::post(format!("{}/api/services/{domain}/{service}", self.url))
-            .header(AUTHORIZATION, format!("Bearer {}", self.token))
-            .header(CONTENT_TYPE, JSON_TYPE)
-            .body(json!({"entity_id": entity}).to_string())
-            .expect("service request")
-            .send()
-            .expect("Home Assistant answers");
-        assert!(
-            response.status().is_success(),
-            "{domain}.{service}: {}",
-            response.status()
-        );
+        let status = client::block_on(async {
+            self.client
+                .post(format!("{}/api/services/{domain}/{service}", self.url))
+                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .header(CONTENT_TYPE, JSON_TYPE)
+                .body(json!({"entity_id": entity}).to_string())
+                .send()
+                .await
+                .expect("Home Assistant answers")
+                .status()
+        })
+        .unwrap();
+        assert!(status.is_success(), "{domain}.{service}: {status}");
     }
 
     /// Calls `service` on `entity` and waits for it to reach `state`.
@@ -264,14 +271,18 @@ impl HomeAssistant {
     }
 
     pub fn state(&self, entity: &str) -> String {
-        let mut response = Request::get(format!("{}/api/states/{entity}", self.url))
-            .header(AUTHORIZATION, format!("Bearer {}", self.token))
-            .body(())
-            .expect("state request")
-            .send()
-            .expect("Home Assistant answers");
-        let body: Value =
-            serde_json::from_str(&response.text().expect("state body")).expect("state JSON");
+        let body: Value = client::block_on(async {
+            self.client
+                .get(format!("{}/api/states/{entity}", self.url))
+                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .send()
+                .await
+                .expect("Home Assistant answers")
+                .json()
+                .await
+                .expect("state JSON")
+        })
+        .unwrap();
         body["state"].as_str().expect("a state").to_owned()
     }
 }

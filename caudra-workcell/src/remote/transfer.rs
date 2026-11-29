@@ -1,6 +1,7 @@
 use std::{future::Future, time::Duration};
 
 use async_trait::async_trait;
+use caudra_proxy::client;
 use caudra_workspace::{
     ByteContent, ByteRange, DirectoryPublicationRequest, DirectoryPublicationStatus,
     DownloadedTransfer, LocalTransferSource, Mutation, MutationCondition, MutationEntryResult,
@@ -16,20 +17,18 @@ use futures_lite::{
     future,
     io::{AsyncReadExt, Cursor},
 };
-use isahc::{
-    AsyncBody, Response, ResponseExt,
-    config::Configurable,
-    http::{
-        Method, Request, StatusCode,
-        header::{
-            ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName,
-            IF_MATCH, RANGE,
-        },
+use reqwest::{
+    Body, Response, StatusCode,
+    header::{
+        ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName,
+        IF_MATCH, RANGE,
     },
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use smol::Unblock;
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use workcell::{CatalogRevision, host_contract as contract};
@@ -44,7 +43,7 @@ use super::{
     CursorRecord, MAX_HTTP_RESPONSE_BYTES, OCTET_STREAM, PreparedWorkspaceContext,
     RecoveryOperation, RemoteTransport, RemoteWorkcellClient, RemoteWorkcellError,
     contract_identifier, contract_path, contract_revision, cwd_handle, invalid_response,
-    operation_id, parse_content_range, read_bounded, resource_id, resource_revision, same_origin,
+    operation_id, parse_content_range, read_bounded, resource_id, resource_revision,
     same_url_origin, unix_millis, validate_fixed_contract, validate_v1,
 };
 use crate::transfer::{
@@ -147,9 +146,9 @@ impl RemoteTransport {
         source: StagedFile,
         timeout: Duration,
     ) -> Result<(), WorkspaceError> {
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri(url.as_str())
+        let mut builder = self
+            .client
+            .post(url.clone())
             .header(CONTENT_TYPE, OCTET_STREAM)
             .header(ACCEPT, "application/json")
             .header(CWD_HEADER, stage.cursor.cwd_handle().as_str())
@@ -157,24 +156,34 @@ impl RemoteTransport {
         if let Some(bearer) = &self.bearer {
             builder = builder.header(AUTHORIZATION, format!("Bearer {bearer}"));
         }
+        let reader = Unblock::with_capacity(STREAM_BUFFER_BYTES, source).compat();
         let request = builder
-            .body(AsyncBody::from_reader_sized(
-                Unblock::with_capacity(STREAM_BUFFER_BYTES, source),
-                stage.content.size_bytes,
-            ))
+            .header(CONTENT_LENGTH, stage.content.size_bytes)
+            .body(Body::wrap_stream(ReaderStream::with_capacity(
+                reader,
+                STREAM_BUFFER_BYTES,
+            )))
+            .build()
             .map_err(|_| invalid_response())?;
-        let mut response = self
-            .client
-            .send_async(request)
+        let bytes = client::on_runtime(async {
+            let response = self
+                .client
+                .execute(request)
+                .await
+                .map_err(|_| WorkspaceError::Unavailable)?;
+            validate_http(&response, url)?;
+            if response.status() != StatusCode::OK {
+                return Err(invalid_response());
+            }
+            read_bounded(
+                &mut client::response_reader(response),
+                UPLOAD_RESPONSE_LIMIT,
+            )
             .await
-            .map_err(|_| WorkspaceError::Unavailable)?;
-        validate_http(&response, url)?;
-        if response.status() != StatusCode::OK {
-            return Err(invalid_response());
-        }
-        let bytes = read_bounded(response.body_mut(), UPLOAD_RESPONSE_LIMIT)
-            .await
-            .map_err(WorkspaceError::from)?;
+            .map_err(WorkspaceError::from)
+        })
+        .await
+        .map_err(|_| WorkspaceError::Unavailable)??;
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_response())?;
         if value["version"] != "v1" || value["staged"] != true || value["published"] != false {
             return Err(invalid_response());
@@ -183,8 +192,8 @@ impl RemoteTransport {
     }
 }
 
-fn validate_http(response: &Response<AsyncBody>, url: &Url) -> Result<(), WorkspaceError> {
-    if !same_origin(url, response.effective_uri()) {
+fn validate_http(response: &Response, url: &Url) -> Result<(), WorkspaceError> {
+    if !same_url_origin(url, response.url()) {
         return Err(RemoteWorkcellError::OriginMismatch.into());
     }
     match response.status() {
@@ -925,9 +934,11 @@ impl WorkspaceTransferService for RemoteWorkcellClient {
                 let length = selected.end_exclusive - selected.start;
                 let whole =
                     selected.start == 0 && selected.end_exclusive == file.content.size_bytes;
-                let mut builder = Request::builder()
-                    .method(Method::GET)
-                    .uri(url.as_str())
+                let mut builder = self
+                    .0
+                    .transport
+                    .client
+                    .get(url.clone())
                     .timeout(IO_TIMEOUT)
                     .header(ACCEPT, OCTET_STREAM)
                     .header(CWD_HEADER, file.cursor.cwd_handle().as_str())
@@ -941,55 +952,57 @@ impl WorkspaceTransferService for RemoteWorkcellClient {
                 if let Some(bearer) = &self.0.transport.bearer {
                     builder = builder.header(AUTHORIZATION, format!("Bearer {bearer}"));
                 }
-                let mut http = self
-                    .0
-                    .transport
-                    .client
-                    .send_async(builder.body(()).map_err(|_| invalid_response())?)
-                    .await
-                    .map_err(|_| WorkspaceError::Unavailable)?;
-                validate_http(&http, &url)?;
-                let header = |name| {
-                    http.headers()
-                        .get(name)
-                        .and_then(|value| value.to_str().ok())
-                };
-                if http.status()
-                    != if range.is_some() {
-                        StatusCode::PARTIAL_CONTENT
-                    } else {
-                        StatusCode::OK
-                    }
-                    || header(CONTENT_TYPE) != Some(OCTET_STREAM)
-                    || header(CONTENT_LENGTH).and_then(|length| length.parse::<u64>().ok())
-                        != Some(length)
-                    || header(ETAG) != Some(format!("\"{}\"", file.revision.as_str()).as_str())
-                    || header(HeaderName::from_static(DIGEST_HEADER))
-                        != Some(file.content.digest.as_str())
-                {
-                    return Err(invalid_response());
-                }
-                if let Some(value) = header(CONTENT_RANGE) {
-                    let (start, end, total) =
-                        parse_content_range(value).map_err(WorkspaceError::from)?;
-                    if range.is_none()
-                        || start != selected.start
-                        || end != selected.end_exclusive
-                        || total != Some(file.content.size_bytes)
+                let request = builder.build().map_err(|_| invalid_response())?;
+                let mut body = client::on_runtime(async {
+                    let http = self
+                        .0
+                        .transport
+                        .client
+                        .execute(request)
+                        .await
+                        .map_err(|_| WorkspaceError::Unavailable)?;
+                    validate_http(&http, &url)?;
+                    let header = |name| {
+                        http.headers()
+                            .get(name)
+                            .and_then(|value| value.to_str().ok())
+                    };
+                    if http.status()
+                        != if range.is_some() {
+                            StatusCode::PARTIAL_CONTENT
+                        } else {
+                            StatusCode::OK
+                        }
+                        || header(CONTENT_TYPE) != Some(OCTET_STREAM)
+                        || header(CONTENT_LENGTH).and_then(|length| length.parse::<u64>().ok())
+                            != Some(length)
+                        || header(ETAG) != Some(format!("\"{}\"", file.revision.as_str()).as_str())
+                        || header(HeaderName::from_static(DIGEST_HEADER))
+                            != Some(file.content.digest.as_str())
                     {
                         return Err(invalid_response());
                     }
-                } else if range.is_some() {
-                    return Err(invalid_response());
-                }
+                    if let Some(value) = header(CONTENT_RANGE) {
+                        let (start, end, total) =
+                            parse_content_range(value).map_err(WorkspaceError::from)?;
+                        if range.is_none()
+                            || start != selected.start
+                            || end != selected.end_exclusive
+                            || total != Some(file.content.size_bytes)
+                        {
+                            return Err(invalid_response());
+                        }
+                    } else if range.is_some() {
+                        return Err(invalid_response());
+                    }
+                    Ok(client::response_reader(http))
+                })
+                .await
+                .map_err(|_| WorkspaceError::Unavailable)??;
                 let (staged, digest) = self
                     .0
                     .staging
-                    .receive(
-                        http.body_mut(),
-                        length,
-                        whole.then_some(&file.content.digest),
-                    )
+                    .receive(&mut body, length, whole.then_some(&file.content.digest))
                     .await?;
                 Ok(DownloadedTransfer {
                     source: LocalTransferSource::new(Unblock::with_capacity(

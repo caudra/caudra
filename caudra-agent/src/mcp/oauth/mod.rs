@@ -10,17 +10,14 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use caudra_config::user_agent;
+use caudra_config::client;
 use caudra_storage::StateDir;
 use caudra_storage::auth::{McpAuthData, load_mcp_auth, save_mcp_auth};
 use futures_lite::future;
-use isahc::HttpClient;
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
-use isahc::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT, WWW_AUTHENTICATE};
-use isahc::http::{Request, StatusCode};
-use isahc::net::dns::ResolveMap;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use tracing::{debug, info, warn};
-use url::{Host, Url};
+use url::Url;
 
 use self::callback::{CallbackResult, CallbackServer};
 use self::discovery::{issuer_matches, parse_www_authenticate};
@@ -45,6 +42,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// In-band refresh blocks requests waiting on the transport's auth lock, so it
 /// gets a much tighter budget than the interactive flow.
 const SILENT_REFRESH_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RESPONSE_BODY: usize = 1_048_576;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
@@ -464,27 +462,69 @@ async fn probe(
         Some(initialize_params()),
     ))
     .ok()?;
-    let mut request = Request::post(server_url)
+    let mut request = client
+        .post(server_url)
         .header(CONTENT_TYPE, CT_JSON)
         .header(ACCEPT, ACCEPT_VALUE);
     if let Some(token) = bearer {
         request = request.header(AUTHORIZATION, format!("{BEARER_PREFIX}{token}"));
     }
-    let request = request.body(body).ok()?;
-    let response = smol::unblock(move || client.send(request))
-        .await
-        .inspect_err(|error| debug!(%error, "OAuth probe failed"))
-        .ok()?;
-    if response.status() != StatusCode::UNAUTHORIZED {
-        debug!(status = %response.status(), "OAuth probe got no 401");
+    let answer = client::on_runtime(async move {
+        let response = request.body(body).send().await?;
+        let challenge = response
+            .headers()
+            .get(WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+            .map(String::from);
+        Ok::<_, reqwest::Error>((response.status(), challenge))
+    })
+    .await;
+    let (status, challenge) = match answer {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(error)) => {
+            debug!(error = %client::describe(error), "OAuth probe failed");
+            return None;
+        }
+        Err(error) => {
+            debug!(%error, "OAuth probe failed");
+            return None;
+        }
+    };
+    if status != StatusCode::UNAUTHORIZED {
+        debug!(%status, "OAuth probe got no 401");
         return None;
     }
-    let challenge = response
-        .headers()
-        .get(WWW_AUTHENTICATE)
-        .and_then(|value| value.to_str().ok())
-        .map(String::from);
     Some(Unauthorized { challenge })
+}
+
+/// Sends `request` and reads its answer, up to `MAX_RESPONSE_BODY`. An answer
+/// that is not a success is `ServerRejected`.
+async fn send(request: RequestBuilder) -> Result<String, OAuthError> {
+    let network = |error| OAuthError::Network(client::describe(error));
+    client::on_runtime(async move {
+        let response = request.send().await.map_err(network)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(OAuthError::ServerRejected {
+                status: status.as_u16(),
+                body: read_bounded(response).await.unwrap_or_default(),
+            });
+        }
+        read_bounded(response).await.map_err(network)
+    })
+    .await
+    .map_err(|error| OAuthError::Network(error.to_string()))?
+}
+
+async fn read_bounded(mut response: Response) -> Result<String, reqwest::Error> {
+    let mut bytes = Vec::new();
+    while bytes.len() < MAX_RESPONSE_BODY
+        && let Some(chunk) = response.chunk().await?
+    {
+        bytes.extend_from_slice(&chunk);
+    }
+    bytes.truncate(MAX_RESPONSE_BODY);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn auth_timeout() -> Result<CallbackResult, String> {
@@ -506,7 +546,7 @@ fn build_http_client(
     server_url: &str,
     server_addresses: Option<&[IpAddr]>,
     timeout: Duration,
-) -> Result<HttpClient, OAuthError> {
+) -> Result<Client, OAuthError> {
     let endpoint_url =
         Url::parse(endpoint).map_err(|error| OAuthError::Other(error.to_string()))?;
     if !endpoint_url.username().is_empty() || endpoint_url.password().is_some() {
@@ -538,24 +578,16 @@ fn build_http_client(
             "OAuth endpoint resolves to a private or reserved address".into(),
         ));
     }
-    let mut builder = caudra_config::proxy_route(&endpoint_url)
-        .apply(HttpClient::builder())
-        .default_header(USER_AGENT, user_agent())
-        .redirect_policy(RedirectPolicy::None)
+    let other = |error: client::ClientError| OAuthError::Other(error.to_string());
+    let builder = client::builder(&caudra_config::proxy_route(&endpoint_url))
+        .map_err(other)?
         // Same pin as mcp::http, so oauth and data traffic match.
-        .version_negotiation(VersionNegotiation::http11())
+        .http1_only()
         .timeout(timeout);
-    if let (Some(Host::Domain(host)), Some(port)) =
-        (endpoint_url.host(), endpoint_url.port_or_known_default())
-    {
-        let mappings = addresses.iter().fold(ResolveMap::new(), |map, address| {
-            map.add(host, port, *address)
-        });
-        builder = builder.dns_resolve(mappings);
-    }
-    builder
+    client::pin(builder, &endpoint_url, &addresses)
+        .map_err(other)?
         .build()
-        .map_err(|error| OAuthError::Other(error.to_string()))
+        .map_err(|error| OAuthError::Other(client::describe(error)))
 }
 
 fn same_origin(endpoint: &Url, server_url: &str) -> bool {

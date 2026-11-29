@@ -13,7 +13,7 @@ caudra-workspace = { workspace = true }
 flume = { workspace = true }
 getrandom = { workspace = true }
 image = { workspace = true, features = ["jpeg", "gif", "webp"] }
-isahc = { workspace = true }
+http = { workspace = true }
 jiff = { workspace = true }
 lru = { workspace = true }
 memchr = { workspace = true }
@@ -41,7 +41,6 @@ windows-sys = { workspace = true }
 [dev-dependencies]
 test-case = { workspace = true }
 tempfile = { workspace = true }
-isahc = { workspace = true }
 serde_json = { workspace = true }
 criterion = { workspace = true }
 flate2 = { workspace = true }
