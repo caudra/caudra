@@ -7,7 +7,8 @@ import { promisify } from "node:util"
 import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
 import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } from "../client/src/drawing/scene"
 import type { WorkPart } from "../client/src/drawing/work"
-import { DONE, DROP_REFUSED, EDIT, IMAGE_TOO_HEAVY, readOnlyText, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
+import { DONE, DROP_REFUSED, EDIT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { RELOAD, SAVED, UNSAVED } from "../src/media/sheet-words"
 import { startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
 import { DRAWING_FILE, DRAWING_PHOTO_FILE, DRAWING_PHOTO_PROMPT, DRAWING_PHOTO_REPLY, DRAWING_PROMPT, DRAWING_REPLY } from "./model"
@@ -116,6 +117,7 @@ const PHOTO_SIZE = { width: 1440, height: 960 }
 const MOST_PHOTOS = 40
 /** The most bytes a file other than a drawing may hold. */
 const FILE_BYTES = 8 * 1024 * 1024
+const STORED_COPY = "stored.excalidraw"
 
 type Size = { width: number; height: number }
 type Mismatch = { x: number; y: number; photo: number[]; picture: number[] }
@@ -529,23 +531,39 @@ function shadedUrl({ width, height }: Size): string {
   return canvas.toDataURL("image/png")
 }
 
-/** Drops on the middle of `target` what a person drops: the image the data URL `url` holds as a
- * file, or else the link `link`. */
-async function drop(target: Locator, { url, link }: { url?: string; link?: string }) {
+/** Drops on the middle of `target` what a person drops: the bytes the data URL `url` holds as a
+ * file named `name`, of the type `type` or else the URL's, or else the link `link`. */
+async function drop(target: Locator, { url, link, name = "dropped", type }: { url?: string; link?: string; name?: string; type?: string }) {
   await target.evaluate(
-    (element, { url, link }) => {
+    (element, { url, link, name, type }) => {
       const transfer = new DataTransfer()
-      const type = url?.slice("data:".length, url.indexOf(";"))
-      if (url) transfer.items.add(new File([Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (char) => char.charCodeAt(0))], "dropped", { type }))
+      if (url) transfer.items.add(new File([Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (char) => char.charCodeAt(0))], name, { type: type ?? url.slice("data:".length, url.indexOf(";")) }))
       if (link) transfer.setData("text/uri-list", link)
       const { x, y, width, height } = element.getBoundingClientRect()
       element.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: x + width / 2, clientY: y + height / 2, dataTransfer: transfer }))
     },
-    { url, link }
+    { url, link, name, type }
   )
 }
 
-type Filed = { elements: { type: string; fileId?: string; isDeleted?: boolean }[]; files: Record<string, { mimeType: string; dataURL: string }> }
+/** Pastes `text` on the middle of `canvas`, where the pointer rests, as the system clipboard hands
+ * it to the page. */
+async function paste(page: Page, canvas: Locator, text: string) {
+  const { x, y, width, height } = (await canvas.boundingBox())!
+  await page.mouse.move(x + width / 2, y + height / 2)
+  await canvas.evaluate((element, text) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.setData("text/plain", text)
+    element.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }))
+  }, text)
+}
+
+/** What Excalidraw puts on the clipboard when it copies `elements` showing `files`. */
+function clipboard(elements: unknown[], files: Record<string, unknown> = {}): string {
+  return JSON.stringify({ type: "excalidraw/clipboard", elements, files })
+}
+
+type Filed = { elements: { type: string; fileId?: string; isDeleted?: boolean; status?: string }[]; files: Record<string, { mimeType: string; dataURL: string }> }
 
 async function filed(root: string, name = EDITED_FILE): Promise<Filed> {
   return JSON.parse(await readFile(join(root, name), "utf8"))
@@ -596,6 +614,7 @@ test("a drawing in a Files tab opens in the editor, which saves a shape and a dr
   }, "the editor saves the screenshot into the file").toBe(1)
   const { elements, files } = await filed(root)
   expect(elements.filter(({ type }) => type === "embeddable"), "a dropped link embeds no page").toEqual([])
+  expect(elements.find(({ type }) => type === "image")?.status, "the file holds the image, so it is saved").toBe("saved")
   const [image] = Object.values(files)
   expect(image!.mimeType).toBe("image/png")
   expect(pngSize({ data: image!.dataURL.slice(image!.dataURL.indexOf(",") + 1) } as Block), "the editor shrinks a screenshot to its longest side").toEqual({ width: KEPT_SIDE, height: KEPT_SIDE / 2 })
@@ -640,6 +659,236 @@ test("the editor takes dropped photos into a drawing past 8 MiB until one would 
   await expectDrawn(viewer.getByRole("img"))
   await expect(viewer.getByRole("status"), "the drawing draws whole").toHaveText("")
   await expect(edit, "and stays editable").toBeVisible()
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+/** Opens the drawing `name`, which holds `elements`, in the editor of a Files tab, and has the person
+ * point on its canvas. Answers nothing on a phone, which gets no editor. */
+async function editing(page: Page, context: BrowserContext, info: TestInfo, name: string, elements: unknown[] = [BOX]) {
+  const flow = await drawFlow(page, context, info, name)
+  const original = drawingFile(elements)
+  await writeFile(join(flow.root, EDITED_FILE), original)
+  const viewer = await openInFiles(page, EDITED_FILE)
+  await expectDrawn(viewer.getByRole("img"))
+  if (info.project.name !== "desktop") return null
+  await viewer.getByRole("button", { name: EDIT, exact: true }).click()
+  const canvas = viewer.locator("canvas.interactive")
+  await expect(canvas).toBeVisible()
+  await canvas.click({ position: { x: 10, y: 10 } })
+  return { ...flow, original, viewer, canvas }
+}
+
+/** What the page's style policy reports of the inline styles in the SVG previews the pinned
+ * Excalidraw draws of a pasted spreadsheet's charts. */
+const CHART_PREVIEW_STYLES = /style-src/
+const toast = (page: Page, text: string) => page.locator("[data-sonner-toast]").filter({ hasText: text })
+const LINKED = { ...BOX, backgroundColor: "#a5d8ff", fillStyle: "solid", link: "https://example.com/spec" }
+const PAGE_LINKED = { ...LINKED, id: "page-link", x: 300, link: "/api/workbench/tree" }
+
+test("the editor's Search sidebar, context menu, and keys reach no library, export, or file opening, and a link's anchor holds only a URL it may open", async ({ page, context }, info) => {
+  await page.addInitScript(() => {
+    const reached: string[] = ((window as unknown as { __reached: string[] }).__reached = [])
+    for (const name of ["showSaveFilePicker", "showOpenFilePicker"]) Object.assign(window, { [name]: async () => (reached.push(name), Promise.reject(new DOMException("", "AbortError"))) })
+    navigator.clipboard.write = async () => void reached.push("clipboard.write")
+  })
+  const opened = await editing(page, context, info, "drawing-lockdown", [LINKED, PAGE_LINKED])
+  if (!opened) return
+  const { root, original, viewer, canvas, errors, external } = opened
+  const downloads: string[] = []
+  page.on("download", (download) => downloads.push(download.suggestedFilename()))
+
+  await page.keyboard.press("Control+F")
+  const sidebar = viewer.locator(".default-sidebar")
+  await expect(sidebar, "Search opens the default sidebar").toBeVisible()
+  await expect(sidebar.locator(".sidebar-tab-trigger"), "whose header offers Search alone").toHaveCount(1)
+  await expect(viewer.locator(".layer-ui__library")).toHaveCount(0)
+  await page.keyboard.press("Escape")
+
+  await page.keyboard.press("Control+A")
+  const { x, y, width, height } = (await canvas.boundingBox())!
+  await canvas.click({ button: "right", position: { x: width / 2 - 150, y: height / 2 } })
+  const menu = viewer.locator(".context-menu")
+  await expect(menu.locator('[data-testid="copy"]'), "the context menu still copies").toBeVisible()
+  await expect(menu.locator('[data-testid="copyAsPng"], [data-testid="copyAsSvg"], [data-testid="addToLibrary"]')).toHaveCount(0)
+  await page.keyboard.press("Escape")
+
+  for (const keys of ["Control+S", "Control+Shift+S", "Control+O", "Shift+Alt+C"]) await page.keyboard.press(keys)
+  const showLink = async (at: number) => {
+    await canvas.click({ position: { x: width / 2 + at, y: height / 2 } })
+    await page.mouse.move(x + width / 2 + at + 10, y + height / 2, { steps: 4 })
+  }
+  await showLink(-150)
+  const anchor = viewer.locator("a.excalidraw-hyperlinkContainer-link")
+  await expect(anchor).toHaveAttribute("href", LINKED.link)
+  await page.keyboard.press("Escape")
+  await showLink(150)
+  await expect(anchor).toHaveText(PAGE_LINKED.link)
+  await expect(anchor, "a link no tab may open has no URL to open in one").not.toHaveAttribute("href")
+  const pages = context.pages().length
+  await anchor.click({ button: "middle" })
+  await anchor.click({ modifiers: ["Control"] })
+
+  expect(context.pages(), "no link opened a tab").toHaveLength(pages)
+  expect(await page.evaluate(() => (window as unknown as { __reached: string[] }).__reached), "nothing saved, opened, or copied a picture").toEqual([])
+  expect(downloads).toEqual([])
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expectDrawn(viewer.getByRole("img"))
+  expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("the editor puts a dropped file in as an image only when its bytes are one of the type it claims, whatever its name, and a refused drop leaves the drawing and its file as they were", async ({ page, context }, info) => {
+  const opened = await editing(page, context, info, "drawing-dropped")
+  if (!opened) return
+  const { root, original, viewer, canvas, errors, external } = opened
+  const png = await page.evaluate(shadedUrl, { width: 40, height: 20 })
+
+  await drop(canvas, { url: `data:image/png;base64,${Buffer.from(original).toString("base64")}`, name: "flow.png" })
+  await expect(toast(page, IMAGE_REFUSED), "a drawing that claims to be a PNG").toBeVisible()
+  await drop(canvas, { url: png, name: "photo.jpg", type: "image/jpeg" })
+  await expect(toast(page, IMAGE_REFUSED).nth(1), "a PNG that claims to be a JPEG").toBeVisible()
+  await expect(viewer.getByRole("status")).toHaveText(SAVED)
+  expect(await readFile(join(root, EDITED_FILE), "utf8"), "a refused drop changes nothing").toBe(original)
+
+  await drop(canvas, { url: png, name: "scene.excalidraw" })
+  await expect.poll(() => shownImages(root, EDITED_FILE), "a PNG named as a drawing goes in as an image").toBe(1)
+  expect((await filed(root)).elements.map(({ type }) => type)).toEqual(["rectangle", "image"])
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a paste goes in only when the editor reads it whole: text and a spreadsheet do, and images without their files, from a URL, or over the bytes do not", async ({ page, context }, info) => {
+  const requested: string[] = []
+  page.on("request", (request) => requested.push(new URL(request.url()).pathname))
+  const opened = await editing(page, context, info, "drawing-pasted")
+  if (!opened) return
+  const { root, original, canvas, errors, external } = opened
+  const photo = { ...BOX, id: "pasted", type: "image", fileId: "pasted-file" }
+  const big = await page.evaluate(photoUrl, { width: 1600, height: 1200 })
+
+  await paste(page, canvas, clipboard([photo]))
+  await expect(toast(page, UNFILED_IMAGE)).toBeVisible()
+  await paste(page, canvas, clipboard([photo], { [photo.fileId]: { id: photo.fileId, mimeType: "image/png", dataURL: "/e2e/pasted.png" } }))
+  await expect(toast(page, IMAGE_REFUSED)).toBeVisible()
+  await paste(page, canvas, clipboard([photo], { [photo.fileId]: { id: photo.fileId, mimeType: "image/png", dataURL: big } }))
+  await expect(toast(page, imageTooLarge(4 * 1024 * 1024))).toBeVisible()
+  expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
+  expect(requested.filter((path) => path.startsWith("/e2e/")), "no pasted image loads from a URL").toEqual([])
+
+  await paste(page, canvas, "a pasted note")
+  await expect.poll(async () => (await filed(root)).elements.map(({ type }) => type), "plain text goes in as a text").toEqual(["rectangle", "text"])
+  expect(errors).toEqual([])
+
+  await canvas.click({ position: { x: 10, y: 10 } })
+  await paste(page, canvas, "a\t1\nb\t2")
+  const charts = page.locator(".PasteChartDialog")
+  await expect(charts, "a spreadsheet offers its chart").toBeVisible()
+  await charts.getByRole("button", { name: "Plain text", exact: true }).click()
+  await expect.poll(async () => (await filed(root)).elements.map(({ type }) => type), "or goes in as its text").toEqual(["rectangle", "text", "text"])
+  expect(errors.filter((error) => !CHART_PREVIEW_STYLES.test(error)), "the page refuses only the inline styles of the package's chart previews").toEqual([])
+  expect(external).toEqual([])
+})
+
+test("an image pasted with elements that the package cannot load, though this browser decodes it, goes again with why, and the drawing stays editable", async ({ page, context }, info) => {
+  await page.addInitScript((url) => {
+    const accepted = atob(url.slice(url.indexOf(",") + 1))
+    const decode = window.createImageBitmap.bind(window)
+    window.createImageBitmap = (async (source: ImageBitmapSource, options?: ImageBitmapOptions) =>
+      source instanceof Blob && String.fromCharCode(...new Uint8Array(await source.arrayBuffer())) === accepted
+        ? ({ width: 2, height: 2, close: () => {} } as ImageBitmap)
+        : decode(source, options)) as typeof createImageBitmap
+  }, BAD_HEADER_PNG)
+  const opened = await editing(page, context, info, "drawing-unloadable")
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+
+  await paste(page, canvas, clipboard([{ ...UNLOADED_PHOTOS[0], x: 300 }], { [UNLOADED_IMAGE.id]: UNLOADED_IMAGE }))
+  await expect(toast(page, IMAGE_UNREADABLE)).toBeVisible()
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expectDrawn(viewer.getByRole("img"))
+  await expect(viewer.getByRole("status"), "the drawing draws whole").toHaveText("")
+  await expect(viewer.getByRole("button", { name: EDIT, exact: true }), "and stays editable").toBeVisible()
+  expect(await shownImages(root, EDITED_FILE)).toBe(0)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("Done right after an image goes in waits for the editor to admit it, and saves it", async ({ page, context }, info) => {
+  const opened = await editing(page, context, info, "drawing-done")
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+
+  await drop(canvas, { url: await page.evaluate(shadedUrl, SCREENSHOT) })
+  await expect(viewer.getByRole("status")).toHaveText(UNSAVED)
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expectDrawn(viewer.getByRole("img"))
+  expect(await shownImages(root, EDITED_FILE)).toBe(1)
+  await expect(viewer.getByRole("status")).toHaveText("")
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("Reload after a conflict shows the file as another program wrote it, and the viewer after Done shows the file as it is once read, though another program put back the version the editor opened", async ({ page, context }, info) => {
+  const opened = await editing(page, context, info, "drawing-reload")
+  if (!opened) return
+  const { root, original, viewer, canvas, errors, external } = opened
+  const picture = viewer.getByRole("img")
+  const rectangle = async () => {
+    await viewer.getByTestId("toolbar-rectangle").click()
+    const { x, y } = (await canvas.boundingBox())!
+    await page.mouse.move(x + 300, y + 300)
+    await page.mouse.down()
+    await page.mouse.move(x + 420, y + 380, { steps: 4 })
+    await page.mouse.up()
+  }
+
+  await writeFile(join(root, EDITED_FILE), drawingFile([BOX, EMBED]))
+  await rectangle()
+  const conflict = viewer.getByTestId("drawing-conflict")
+  await conflict.getByRole("button", { name: RELOAD, exact: true }).click()
+  await page.getByRole("dialog").getByRole("button", { name: RELOAD, exact: true }).click()
+  await expect(viewer.getByRole("status"), "Reload reads the file from disk").toHaveText(readOnlyText([leftOutText("embeds", 1)]))
+
+  await writeFile(join(root, EDITED_FILE), original)
+  await expect(viewer.getByRole("status")).toHaveText("")
+  await expectDrawn(picture)
+  const opening = await naturalSize(picture)
+  await viewer.getByRole("button", { name: EDIT, exact: true }).click()
+  await canvas.click({ position: { x: 10, y: 10 } })
+  await rectangle()
+  await expect.poll(async () => (await filed(root)).elements.length).toBe(2)
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expectDrawn(picture)
+  await expect.poll(async () => aspect(await naturalSize(picture)), "the viewer shows the saved drawing").not.toBeCloseTo(aspect(opening), 1)
+  await writeFile(join(root, EDITED_FILE), original)
+  await expect.poll(async () => aspect(await naturalSize(picture)), "and the file another program put back").toBeCloseTo(aspect(opening), 1)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("an agent's drawing between 8 and 16 MiB keeps a whole stored version, which opens in Artifacts as its text and Save to project copies whole", async ({ page, context }, info) => {
+  test.slow()
+  const photo = await page.evaluate(photoUrl, { width: PHOTO.width, height: PHOTO.height })
+  const photos = [0, 1, 2, 3].map((at) => ({ ...PHOTO, id: `photo-${at}`, x: at * PHOTO.width, fileId: `photo-file-${at}` }))
+  const text = drawingFile(photos, Object.fromEntries(photos.map(({ fileId }) => [fileId, { id: fileId, mimeType: "image/png", dataURL: photo, created: 1 }])))
+  expect(Buffer.byteLength(text), "the drawing holds more than any other file may").toBeGreaterThan(FILE_BYTES)
+  const files = { [DRAWING_PHOTO_FILE]: text }
+  const { root, errors, external } = await drawFlow(page, context, info, "drawing-stored", { prompt: DRAWING_PHOTO_PROMPT, reply: DRAWING_PHOTO_REPLY, files })
+  await page.locator('[data-testid="nested-call"][data-tool="drawing"] .tool-toggle').click()
+
+  const card = await latestDrawing(page)
+  await card.getByRole("button", { name: "Open in Artifacts", exact: true }).click()
+  const panel = page.getByTestId("media-panel")
+  const viewer = panel.getByTestId("drawing-viewer")
+  await expect(viewer.getByRole("status"), "too heavy to draw, it shows as its text").toHaveText(shownAsText(`${TOO_COMPLEX} images`))
+  await panel.getByRole("button", { name: "Save to project", exact: true }).click()
+  const dialog = page.getByTestId("save-as")
+  await dialog.getByRole("textbox", { name: "File name" }).fill(STORED_COPY)
+  await dialog.getByRole("button", { name: "Save", exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(await readFile(join(root, STORED_COPY), "utf8"), "the copy is the drawing, whole").toBe(text)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
