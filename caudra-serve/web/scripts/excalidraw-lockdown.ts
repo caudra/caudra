@@ -1,0 +1,70 @@
+/** The pinned Excalidraw's actions that open, save, or export a drawing, or reach a library, which
+ * no prop turns off everywhere: the keyboard and the text editor run some of them directly, and the
+ * context menu offers the clipboard exports whatever the props say. Each stays registered under its
+ * name, so code that runs it directly finds it, but never runs, matches no key, and shows nowhere. */
+export const LOCKED_ACTIONS = ["saveToActiveFile", "saveFileToDisk", "loadScene", "copyAsPng", "copyAsSvg", "addToLibrary"]
+/** What the editor names on `window` to give a link element the URL its anchor opens, or none. */
+export const LINK_HREF = "EXCALIDRAW_LINK_HREF"
+/** What the drawing editor calls on the package's API to put image files into the drawing as images,
+ * and only as images. */
+export const INSERT_IMAGES = "insertImages"
+const PACKAGE_ENTRY = /[\\/]@excalidraw[\\/]excalidraw[\\/]dist[\\/](dev|prod)[\\/]index\.js$/
+const LOCK = "__caudraLocked"
+const PRELUDE = `const ${LOCK} = (action) => {
+  if (!${JSON.stringify(LOCKED_ACTIONS)}.includes(action.name)) return action;
+  const { PanelComponent, ...locked } = action;
+  return { ...locked, perform: () => false, keyTest: () => false, predicate: () => false };
+};
+`
+
+export type Build = "dev" | "prod"
+type Edit = { what: string } & Record<Build, readonly [string, string]>
+
+/** Each edit, as the development and the production build of the pin spell it. */
+const EDITS: readonly Edit[] = [
+  {
+    what: "registers each action through the lock",
+    dev: ["var register = (action) => {\n  actions = actions.concat(action);", `var register = (action) => {\n  action = ${LOCK}(action);\n  actions = actions.concat(action);`],
+    prod: ["G=t=>(Lm=Lm.concat(t),t)", `G=t=>(t=${LOCK}(t),Lm=Lm.concat(t),t)`],
+  },
+  {
+    what: "drops the Library tab from the default sidebar's header",
+    dev: ["/* @__PURE__ */ jsx122(Sidebar.TabTrigger, { tab: LIBRARY_SIDEBAR_TAB2, children: LibraryIcon }),", ""],
+    prod: ["ho(Hn.TabTrigger,{tab:L3,children:gm}),", ""],
+  },
+  {
+    what: "drops the Library from the default sidebar",
+    dev: ["/* @__PURE__ */ jsx122(Sidebar.Tab, { tab: LIBRARY_SIDEBAR_TAB2, children: /* @__PURE__ */ jsx122(LibraryMenu, {}) }),", ""],
+    prod: ["ho(Hn.Tab,{tab:L3,children:ho(Ck,{})}),", ""],
+  },
+  {
+    what: "never opens files the operating system launches the page with",
+    dev: ['if ("launchQueue" in this.ownerWindow && "LaunchParams" in this.ownerWindow) {', "if (false) {"],
+    prod: ['"launchQueue"in this.ownerWindow&&"LaunchParams"in this.ownerWindow&&this.ownerWindow.launchQueue.setConsumer(', "!1&&this.ownerWindow.launchQueue.setConsumer("],
+  },
+  {
+    what: "gives a link's anchor only the URL the editor approves",
+    dev: ['href: normalizeLink(element.link || ""),', `href: window.${LINK_HREF}?.(element.link || ""),`],
+    prod: ['ss("a",{href:xb(t.link||""),', `ss("a",{href:window.${LINK_HREF}?.(t.link||""),`],
+  },
+  {
+    what: "lets the editor insert image files as images",
+    dev: ["addFiles: this.addFiles,", `addFiles: this.addFiles,\n      ${INSERT_IMAGES}: this.insertImages,`],
+    prod: ["addFiles:this.addFiles,", `addFiles:this.addFiles,${INSERT_IMAGES}:this.insertImages,`],
+  },
+]
+
+/** Which build of the pinned Excalidraw the module `id` is the entry of, if it is one. */
+export function excalidrawBuild(id: string): Build | null {
+  return (PACKAGE_ENTRY.exec(id.split("?", 1)[0])?.[1] as Build | undefined) ?? null
+}
+
+/** The entry `code` of the pinned Excalidraw's `build`, locked down. Throws when an edit does not
+ * find exactly one place to make it, as in another version, so it never ships unlocked. */
+export function lockedDown(code: string, build: Build): string {
+  return EDITS.reduce((edited, { what, [build]: [found, replaced] }) => {
+    const at = edited.indexOf(found)
+    if (at < 0 || edited.indexOf(found, at + 1) >= 0) throw new Error(`The pinned Excalidraw no longer ${what} where the lockdown expects`)
+    return edited.slice(0, at) + replaced + edited.slice(at + found.length)
+  }, PRELUDE + code)
+}

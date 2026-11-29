@@ -1,0 +1,39 @@
+import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+
+import { excalidrawBuild, INSERT_IMAGES, LINK_HREF, lockedDown, type Build } from "./excalidraw-lockdown"
+
+const PACKAGE = resolve(import.meta.dirname, "../node_modules/@excalidraw/excalidraw/dist")
+const BUILDS: readonly Build[] = ["dev", "prod"]
+/** How each build names the Library's tab in the default sidebar. */
+const LIBRARY_TAB: Record<Build, string> = { dev: "tab: LIBRARY_SIDEBAR_TAB2", prod: "tab:L3" }
+const LAUNCH_CONSUMER: Record<Build, string> = {
+  dev: '"launchQueue" in this.ownerWindow && "LaunchParams" in this.ownerWindow',
+  prod: '"launchQueue"in this.ownerWindow&&"LaunchParams"in this.ownerWindow',
+}
+
+function entry(build: Build): string {
+  return readFileSync(`${PACKAGE}/${build}/index.js`, "utf8")
+}
+
+test.each(BUILDS)("the pinned %s build locks down whole", (build) => {
+  const locked = lockedDown(entry(build), build)
+  expect(locked).not.toContain(LIBRARY_TAB[build])
+  expect(locked).not.toContain(LAUNCH_CONSUMER[build])
+  expect(locked).toContain(`window.${LINK_HREF}?.(`)
+  expect(locked).toContain(`${INSERT_IMAGES}:`)
+})
+
+test.each(BUILDS)("a %s build without a place an edit expects fails the lockdown", (build) => {
+  expect(() => lockedDown(entry(build).replace(LIBRARY_TAB[build], ""), build)).toThrow("Library")
+})
+
+test.each([
+  ["/web/node_modules/@excalidraw/excalidraw/dist/prod/index.js", "prod"],
+  ["/web/node_modules/@excalidraw/excalidraw/dist/dev/index.js?v=1a2b", "dev"],
+  ["/web/node_modules/@excalidraw/excalidraw/dist/prod/chunk-QGKI6IJO.js", null],
+  ["/web/src/media/drawing-editor.tsx", null],
+])("%s is the entry of the %s build", (id, build) => {
+  expect(excalidrawBuild(id)).toBe(build as Build | null)
+})
