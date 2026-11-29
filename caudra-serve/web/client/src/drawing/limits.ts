@@ -89,6 +89,9 @@ export const DRAWING_COSTS = {
   /** One point rough.js samples on an ellipse's outline whose stroke, as wide as the pin draws it,
    * may be a pixel wide or more at the picture's scale, which the stroker widens. */
   ellipsePoint: 2,
+  /** One point of a solid fill on an ellipse, which rough.js samples again for the fill whatever the
+   * stroke. */
+  ellipseFillPoint: 0.5,
   /** One point of a freehand stroke, which restore copies and perfect-freehand moves. */
   freedrawPoint: 0.6,
   /** One point of a line or arrow times one pixel of its length: a row of pixels that many of one

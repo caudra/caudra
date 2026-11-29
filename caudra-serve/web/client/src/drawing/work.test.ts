@@ -468,6 +468,28 @@ test.each([
 })
 
 test.each([
+  ["a thin stroke at roughness 0", { strokeWidth: 1, roughness: 0 }],
+  ["a thin stroke at roughness 1", { strokeWidth: 1, roughness: 1 }],
+  ["a stroke a pixel wide and more", { strokeWidth: 100, roughness: 0 }],
+])("an ellipse's solid fill is priced for the points rough.js samples again for it, and a pattern's is not, with %s", (_, fields) => {
+  const fill = (type: string, fillStyle: string) => {
+    const work = (backgroundColor: string) => sceneWork([shape(type, { width: 99_000, height: 99_000, fillStyle, backgroundColor, ...fields })])
+    return work("#a5d8ff") - work(TRANSPARENT)
+  }
+  const sampled = 4 * (10 + 0.95 * Math.sqrt(Math.sqrt(2 * 99_000 * 99_000))) * DRAWING_COSTS.ellipseFillPoint
+  expect(fill("ellipse", "solid") - fill("rectangle", "solid")).toBeCloseTo(sampled, 6)
+  expect(fill("ellipse", "hachure") - fill("rectangle", "hachure")).toBeCloseTo(0, 6)
+})
+
+test.each([
+  ["a solid fill", "#a5d8ff", `${TOO_COMPLEX} overlapping fills`],
+  ["no fill", TRANSPARENT, null],
+])("400 ellipses 99,000 wide stacked in one place, with a stroke under a pixel, are priced for the points rough.js samples for a solid fill: %s", (_, backgroundColor, refused) => {
+  const ellipses = Array.from({ length: 400 }, (_, index) => shape("ellipse", { id: `${index}`, width: 99_000, height: 99_000, backgroundColor }))
+  expect(refusal(ellipses)).toBe(refused)
+})
+
+test.each([
   ["an elbow arrow", { elbowed: true }, `${TOO_COMPLEX} outlines`],
   ["a sharp arrow", {}, null],
 ])("2,400 arrows from (0, 0) to (32, 0) to (32, 32) are priced for the distances simplify measures on the points rough.js's path samples, fill or not: %s", (_, fields, refused) => {

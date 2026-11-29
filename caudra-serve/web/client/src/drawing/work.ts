@@ -218,8 +218,10 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     add("overlapping fills", width * height * scale * scale * DRAWING_COSTS.coverPixel)
     const curve = type === FREEDRAW || LINEAR.has(type)
     const passes = typeof element.fillStyle === "string" ? PATTERN_PASSES.get(element.fillStyle) : undefined
-    if (passes === undefined) add("overlapping fills", vertices * length * scale * DRAWING_COSTS.fillCrossing + vertices * fillOffset(roughnessOf(element)) * scale * DRAWING_COSTS.roughOffset)
-    else {
+    if (passes === undefined) {
+      add("overlapping fills", vertices * length * scale * DRAWING_COSTS.fillCrossing + vertices * fillOffset(roughnessOf(element)) * scale * DRAWING_COSTS.roughOffset)
+      if (type === ELLIPSE) add("overlapping fills", ellipsePoints(width, height) * DRAWING_COSTS.ellipseFillPoint)
+    } else {
       const edges = curve ? curveSamples(points.length, length) : points.length
       if (curve) add("fill patterns", simplifyTests(edges) * DRAWING_COSTS.simplifyTest)
       add("fill patterns", patternCost(box, edges, strokeWidth, passes, scale))
