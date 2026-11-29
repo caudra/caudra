@@ -209,7 +209,7 @@ function elementWork(element: Fields, scale: number, pixels: number, add: Add): 
     const period = typeof element.strokeStyle === "string" ? DASH_PERIODS.get(element.strokeStyle) : undefined
     if (period !== undefined) add("dashed outlines", (length / (period + strokeWidth)) * DRAWING_COSTS.dash)
     const stroked = period === undefined ? strokeWidth : strokeWidth + DASHED_WIDENING
-    if (type === ELLIPSE && stroked * scale * DRAWING_LIMITS.scaleSlack >= 1) add("outlines", ellipsePoints(width, height) * DRAWING_COSTS.ellipsePoint)
+    if (type === ELLIPSE && stroked * (scale * DRAWING_LIMITS.scaleSlack) >= 1) add("outlines", ellipsePoints(width, height) * DRAWING_COSTS.ellipsePoint)
   }
   const tests = pathTests(type, element, width, height, points.length)
   if (tests > 0) add("outlines", tests * DRAWING_COSTS.simplifyTest)

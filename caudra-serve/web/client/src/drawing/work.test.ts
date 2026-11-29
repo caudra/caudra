@@ -467,6 +467,17 @@ test.each([
   expect(work(edge * (1 + 2 * EDGE_STEP)) - work(edge * (1 + EDGE_STEP))).toBeCloseTo(0, 3)
 })
 
+test("an ellipse's sampled points are priced for the stroke that reaches a pixel at the bound the renderer rounds as `priced * scaleSlack`, not one bit later", () => {
+  const strokeWidth = 0.5465346534653465
+  const side = 1_084
+  const ellipse = (width: number) => [shape("ellipse", { width: side, height: side, strokeWidth: width })]
+  const scale = scaleOf(ellipse(strokeWidth))
+  expect(strokeWidth * (scale * DRAWING_LIMITS.scaleSlack)).toBe(1)
+  expect(strokeWidth * scale * DRAWING_LIMITS.scaleSlack).toBeLessThan(1)
+  const sampled = 4 * (10 + 0.95 * Math.sqrt(Math.sqrt(2 * side * side))) * DRAWING_COSTS.ellipsePoint
+  expect(sceneWork(ellipse(strokeWidth)) - sceneWork(ellipse(strokeWidth * (1 - EDGE_STEP)))).toBeCloseTo(sampled, 3)
+})
+
 test.each([
   ["a thin stroke at roughness 0", { strokeWidth: 1, roughness: 0 }],
   ["a thin stroke at roughness 1", { strokeWidth: 1, roughness: 1 }],
