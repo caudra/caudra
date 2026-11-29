@@ -9,7 +9,12 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+futures-lite = { workspace = true }
 isahc = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 workspace-hack.workspace = true

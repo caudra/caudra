@@ -8,6 +8,7 @@ use isahc::http::Uri;
 use tracing::warn;
 use url::{Host, Url};
 
+pub mod client;
 mod user_agent;
 
 pub use user_agent::user_agent;
@@ -216,7 +217,7 @@ mod tests {
     use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::io::{self, BufRead, BufReader, Write};
-    use std::net::TcpListener;
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
     use std::process::Command;
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -226,6 +227,7 @@ mod tests {
     use test_case::test_case;
     use url::Url;
 
+    use super::client::{self, ClientError};
     use super::{ProxyEnv, ProxyRoute};
 
     const HTTP_PROXY: &str = "http://http-proxy.test:3128/";
@@ -237,6 +239,10 @@ mod tests {
     const PROXIED_TARGET: &str = "http://example.test/path?query=1";
     const BYPASSED_HOST: &str = "localhost";
     const RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const REDIRECT: &str = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const REDIRECT_STATUS: u16 = 302;
+    /// `.invalid` never resolves, so reaching it proves the pin was used.
+    const PINNED_HOST: &str = "pinned.invalid";
     const IO_TIMEOUT: Duration = Duration::from_secs(10);
     const PROXY_USER: &str = "user";
     const PROXY_PASSWORD: &str = "secret";
@@ -357,6 +363,10 @@ mod tests {
     }
 
     fn serve_once(listener: TcpListener) -> JoinHandle<String> {
+        serve(listener, RESPONSE)
+    }
+
+    fn serve(listener: TcpListener, response: &'static str) -> JoinHandle<String> {
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -370,7 +380,7 @@ mod tests {
                 }
                 head.push_str(&line);
             }
-            reader.get_mut().write_all(RESPONSE.as_bytes()).unwrap();
+            reader.get_mut().write_all(response.as_bytes()).unwrap();
             head.to_ascii_lowercase()
         })
     }
@@ -383,12 +393,24 @@ mod tests {
         client.get(url).unwrap().text().unwrap()
     }
 
+    fn reqwest_get(route: &ProxyRoute, url: &str) -> String {
+        let client = client::builder(route)
+            .unwrap()
+            .timeout(IO_TIMEOUT)
+            .build()
+            .unwrap();
+        client::block_on(async { client.get(url).send().await?.text().await })
+            .unwrap()
+            .unwrap()
+    }
+
     fn route(pairs: &[(&str, &str)], url: &str) -> ProxyRoute {
         env(pairs).route(&Url::parse(url).unwrap())
     }
 
-    #[test]
-    fn requests_go_through_the_proxy() {
+    #[test_case(get; "curl")]
+    #[test_case(reqwest_get; "reqwest")]
+    fn requests_go_through_the_proxy(get: fn(&ProxyRoute, &str) -> String) {
         let (proxy, address) = listener();
         let server = serve_once(proxy);
         let route = route(
@@ -404,8 +426,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_credentials_reach_the_proxy() {
+    #[test_case(get; "curl")]
+    #[test_case(reqwest_get; "reqwest")]
+    fn proxy_credentials_reach_the_proxy(get: fn(&ProxyRoute, &str) -> String) {
         let (proxy, address) = listener();
         let server = serve_once(proxy);
         let proxy_url = format!("http://{PROXY_USER}:{PROXY_PASSWORD}@{address}");
@@ -414,8 +437,9 @@ mod tests {
         assert!(server.join().unwrap().contains(PROXY_BASIC));
     }
 
-    #[test]
-    fn a_bypassed_host_dials_directly() {
+    #[test_case(get; "curl")]
+    #[test_case(reqwest_get; "reqwest")]
+    fn a_bypassed_host_dials_directly(get: fn(&ProxyRoute, &str) -> String) {
         let (proxy, proxy_address) = listener();
         let (origin, origin_address) = listener();
         let port = origin_address.rsplit_once(':').unwrap().1;
@@ -438,6 +462,63 @@ mod tests {
         );
         proxy.set_nonblocking(true).unwrap();
         assert!(matches!(proxy.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn a_pinned_name_connects_only_to_its_addresses() {
+        let (origin, address) = listener();
+        let port = address.rsplit_once(':').unwrap().1;
+        let target = Url::parse(&format!("http://{PINNED_HOST}:{port}/pinned")).unwrap();
+        let server = serve_once(origin);
+        let client = client::pin(
+            client::builder(&ProxyRoute::direct()).unwrap(),
+            &target,
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        )
+        .unwrap()
+        .timeout(IO_TIMEOUT)
+        .build()
+        .unwrap();
+        let body =
+            client::block_on(async { client.get(target.as_str()).send().await?.text().await });
+        assert_eq!(body.unwrap().unwrap(), "ok");
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .starts_with("get /pinned http/1.1\r\n")
+        );
+    }
+
+    #[test]
+    fn an_empty_pin_is_refused() {
+        let target = Url::parse(&format!("https://{PINNED_HOST}/")).unwrap();
+        let pinned = client::pin(
+            client::builder(&ProxyRoute::direct()).unwrap(),
+            &target,
+            &[],
+        );
+        assert!(matches!(pinned, Err(ClientError::NoAddress(host)) if host == PINNED_HOST));
+    }
+
+    #[test]
+    fn redirects_are_not_followed() {
+        let (origin, address) = listener();
+        let server = serve(origin, REDIRECT);
+        let client = client::builder(&ProxyRoute::direct())
+            .unwrap()
+            .timeout(IO_TIMEOUT)
+            .build()
+            .unwrap();
+        let status = client::block_on(async {
+            client
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .map(|response| response.status().as_u16())
+        });
+        assert_eq!(status.unwrap().unwrap(), REDIRECT_STATUS);
+        server.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]
