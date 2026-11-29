@@ -1,13 +1,8 @@
+use caudra_config::client::{self, HttpClient, TransportError, TransportErrorKind};
 use caudra_config::sandbox::{LeaseSeconds, Revision, SandboxName, SandboxOrigin};
-use caudra_config::user_agent;
 use caudra_storage::sandbox_auth::SandboxApiKey;
 use futures_lite::io::AsyncReadExt;
-use isahc::{
-    HttpClient, Request,
-    config::{Configurable, RedirectPolicy, VersionNegotiation},
-    error::ErrorKind,
-    http::{HeaderValue, Method, header::USER_AGENT},
-};
+use http::{HeaderValue, Method, Request};
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
 use url::{Url, form_urlencoded};
@@ -34,20 +29,14 @@ const SETUP_UNAVAILABLE: &str =
     "client unavailable; no request sent; check local HTTP client configuration";
 const BODY_FAILURE: &str = "response body read failed";
 
-fn transport_failure(kind: &ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::ConnectionFailed => "connection failed (daemon, proxy, or TLS handshake)",
-        ErrorKind::NameResolution => "name resolution failed",
-        ErrorKind::BadClientCertificate => "TLS client certificate rejected",
-        ErrorKind::BadServerCertificate => "TLS server certificate validation failed",
-        ErrorKind::InvalidTlsConfiguration | ErrorKind::TlsEngine => {
-            "TLS configuration or engine failed"
+fn transport_failure(error: &TransportError) -> &'static str {
+    match error.kind() {
+        TransportErrorKind::Connect => {
+            "connection failed (daemon, proxy, name resolution, or TLS handshake)"
         }
-        ErrorKind::Timeout => "request timed out",
-        ErrorKind::Io => "request/response I/O failed",
-        ErrorKind::ClientInitialization => "HTTP client initialization failed",
-        ErrorKind::ProtocolViolation => "HTTP transport protocol failed",
-        _ => "HTTP request failed",
+        TransportErrorKind::Timeout => "request timed out",
+        TransportErrorKind::InvalidRequest => "HTTP client or request configuration rejected",
+        TransportErrorKind::Transport => "request/response I/O failed",
     }
 }
 
@@ -94,24 +83,24 @@ impl LifecycleClient {
             return Err(Error::Credential);
         }
         let url = Url::parse(origin.as_str()).map_err(|_| Error::Protocol)?;
-        let builder = caudra_config::proxy_route(&url)
-            .apply(HttpClient::builder())
-            .default_header(USER_AGENT, user_agent())
-            .redirect_policy(RedirectPolicy::None)
-            .version_negotiation(VersionNegotiation::http11())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(timeout);
-        Ok(Self {
-            origin,
-            key,
-            http: builder.build().map_err(|error| {
+        let http = client::builder(&caudra_config::proxy_route(&url))
+            .map_err(TransportError::from)
+            .and_then(|builder| {
+                HttpClient::build(
+                    builder
+                        .http1_only()
+                        .connect_timeout(CONNECT_TIMEOUT)
+                        .timeout(timeout),
+                )
+            })
+            .map_err(|error| {
                 Error::Transport(TransportDiagnostic {
                     operation: "client setup",
-                    failure: transport_failure(error.kind()),
+                    failure: transport_failure(&error),
                     guidance: SETUP_UNAVAILABLE,
                 })
-            })?,
-        })
+            })?;
+        Ok(Self { origin, key, http })
     }
 
     async fn request<T: DeserializeOwned>(
@@ -154,10 +143,10 @@ impl LifecycleClient {
             request = request.header("Idempotency-Key", key);
         }
         let request = request.body(body).map_err(|_| Error::Protocol)?;
-        let mut response = self.http.send_async(request).await.map_err(|error| {
+        let mut response = self.http.send(request).await.map_err(|error| {
             Error::Transport(TransportDiagnostic {
                 operation,
-                failure: transport_failure(error.kind()),
+                failure: transport_failure(&error),
                 guidance,
             })
         })?;
@@ -465,8 +454,9 @@ mod tests {
         generate_api_key, transport_failure, transport_operation,
     };
     use crate::{Error, TransportDiagnostic};
+    use caudra_config::client::{TransportError, TransportErrorKind};
     use caudra_config::sandbox::SandboxOrigin;
-    use isahc::{error::ErrorKind, http::Method};
+    use http::Method;
     use serde_json::Value;
     use std::{
         io::{BufRead, BufReader, Write},
@@ -482,7 +472,8 @@ mod tests {
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
     const CANCEL_PATH: &str = "/operations/0199650a-9e00-7000-8000-000000000001/cancel";
     const TIMEOUT_FAILURE: &str = "request timed out";
-    const TLS_FAILURE: &str = "TLS server certificate validation failed";
+    const CONNECT_FAILURE: &str = "connection failed";
+    const UNREACHABLE: &str = "connection refused";
 
     fn read_headers(stream: &TcpStream) {
         stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -606,7 +597,10 @@ mod tests {
         assert_eq!(diagnostic.operation, "discovery");
         assert_eq!(
             diagnostic.failure,
-            transport_failure(&ErrorKind::ConnectionFailed)
+            transport_failure(&TransportError::new(
+                TransportErrorKind::Connect,
+                UNREACHABLE
+            ))
         );
         assert!(error.to_string().contains(UNAVAILABLE));
         assert!(!error.to_string().contains("unknown"));
@@ -651,13 +645,13 @@ mod tests {
         assert!(!rendered.contains("http://"));
     }
 
-    #[test_case(ErrorKind::Timeout, TIMEOUT_FAILURE; "timeout")]
-    #[test_case(ErrorKind::BadServerCertificate, TLS_FAILURE; "tls")]
-    fn transport_metadata_is_allowlisted(kind: ErrorKind, expected: &str) {
+    #[test_case(TransportErrorKind::Timeout, TIMEOUT_FAILURE; "timeout")]
+    #[test_case(TransportErrorKind::Connect, CONNECT_FAILURE; "connect")]
+    fn transport_metadata_is_allowlisted(kind: TransportErrorKind, expected: &str) {
         let path = format!("/instances/{SECRET}/policy?token={SECRET}");
         let error = Error::Transport(TransportDiagnostic {
             operation: transport_operation(&Method::PUT, &path),
-            failure: transport_failure(&kind),
+            failure: transport_failure(&TransportError::new(kind, SECRET)),
             guidance: UNKNOWN_OUTCOME,
         });
         assert!(error.to_string().contains(expected));
