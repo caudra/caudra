@@ -17,8 +17,8 @@ pub const AWAIT_SLICE: Duration = Duration::from_secs(90);
 pub const MAX_NOTE_CHARS: usize = 500;
 pub const NOTE_TOO_LONG: &str = "a note to the agent takes at most 500 characters";
 pub const NOT_WAITER: &str = "another session waits for this tab";
-pub const NOT_HELD: &str = "the user holds this tab for no session to wait on";
-pub const HANDOFF_NEEDS_SESSION: &str = "a handoff needs the session that waits for it";
+pub const NOT_HELD: &str = "no session waits for this tab";
+pub const HANDOFF_NEEDS_SESSION: &str = "a handoff needs a session to wait for the tab";
 
 /// Where a page is, kept to tell whether it changed while the user held it.
 #[derive(Debug, Clone, PartialEq, Eq)]

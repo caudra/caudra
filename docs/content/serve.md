@@ -865,9 +865,9 @@ A blank page lists the HTTP servers that you run on the machine running the proj
 
 A tab shows its page's title, whether it is loading, and **Agent** while the agent controls it. Back, forward, reload, and stop work on the shown page. A reload reattaches each tab to its page while the server still has it.
 
-The toolbar keeps the address, **Grab**, **Screenshot**, and **Console** in one row, or two when the panel is narrow. The browser menu holds **Send to**, the view, **Local ports**, **DevTools**, and **Hand back to agent**. On a panel 480 pixels wide or less, the **Screenshot** choices and **Console** move into the browser menu too.
+The toolbar keeps the address, **Grab**, **Screenshot**, and **Console** in one row, or two when the panel is narrow. The browser menu holds **Send to**, the view, **Local ports**, **DevTools**, and **Take over** or **Hand back to agent**. On a panel 480 pixels wide or less, the **Screenshot** choices and **Console** move into the browser menu too.
 
-The toolbar shows whether a tab is **Agent**, **You**, or **Free**. An agent-controlled tab stays read-only until you choose **Take over** beside it. **Hand back to agent** in the browser menu makes a user-controlled tab available again. While you control it, the agent cannot read or act on it. Title changes appear live while a page shows. A page the agent opens gets its tab at once while another page of the project shows, and within five seconds otherwise. Hiding a page's tab or the browser window disconnects its viewer and leaves the project's browser running. When you return, the viewer reattaches without replaying earlier clicks or keystrokes.
+The toolbar shows whether a tab is **Agent**, **You**, or **Free**. Your first click or key on an agent's tab makes the tab yours, and the session that used it [waits for you to hand it back](#take-over-and-hand-back). **Hand back to agent** in the browser menu makes a tab you control free again when no session waits for it. While you control a tab, the agent cannot read or act on it. Title changes appear live while a page shows. A page the agent opens gets its tab at once while another page of the project shows, and within five seconds otherwise. Hiding a page's tab or the browser window disconnects its viewer and leaves the project's browser running. When you return, the viewer reattaches without replaying earlier clicks or keystrokes.
 
 Click the page to send it mouse and keyboard input. Drag across text to select it. Double-click selects a word, and triple-click selects a paragraph. `Mod+C` copies the selection. Press Escape twice to release the keyboard. On a touch screen, touch input reaches the page, and **Keyboard** in the corner of the screencast types into its focused field. Text paste and IME composition work through the viewer. Page alerts, confirmations, prompts, and select menus appear as controls above the viewer. The download list shows transfers on the server. File upload is not available in the viewer yet.
 
@@ -896,11 +896,11 @@ The server looks for a browser in this order: `[browser] executable` in the glob
 
 When the server finds no browser, a browser tab shows **Download browser** and downloads nothing until you choose it. **Download options** picks the headless shell, the default, or full Chrome, which has DevTools. It also says why the server found no browser. The download is 100 to 200 MB, depending on platform and version, and the tab shows its progress.
 
-A profile's browser starts with the first agent call or viewer of a project that uses it. It stops when no viewer has been open and no agent call has come for 5 minutes. The agent may open `http`, `https`, `data:`, and `about:blank` URLs only. Every tab has an owner. A tab the agent opens is the agent's, and input from a viewer on an unclaimed tab makes it the user's. The agent's calls on a tab the user controls fail until the user hands it back. Page text, titles, and console lines reach the model marked as untrusted.
+A profile's browser starts with the first agent call or viewer of a project that uses it. It stops when no viewer has been open and no agent call has come for 5 minutes. The agent may open `http`, `https`, `data:`, and `about:blank` URLs only. Every tab has an owner. A tab the agent opens is the agent's, and input from a viewer makes a tab the user's. The agent's calls on a tab the user controls fail until the user hands it back. Page text, titles, and console lines reach the model marked as untrusted.
 
 The browser runs inside Chromium's sandbox. On Linux, the sandbox cannot run when Caudra runs as root, or when the system forbids unprivileged user namespaces, as AppArmor does on Ubuntu 23.10 and later and many containers do. The browser then does not start. Agent calls, `render.screenshot`, and browser tabs give the cause and the fix. To run the browser without the sandbox, set `allow_unsandboxed = true` under `[browser]` in the global `caudra.toml`. A page that exploits a Chromium bug then runs with the rights of the user who runs the server. While the setting is in effect, browser tabs show a warning with the cause.
 
-A screenshot needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size. `status`, `observe`, `read`, `console`, `network`, and `wait_for` ask for approval like other reads. `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, and a screenshot ask like edits.
+A screenshot needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size. `status`, `observe`, `read`, `console`, `network`, and `wait_for` ask for approval like other reads. `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff`, and a screenshot ask like edits.
 
 **DevTools** in the browser menu opens the shown page's tools inside its tab, through the server's scoped proxy. It needs a full Chrome or Chromium, because `chrome-headless-shell` ships without the DevTools frontend. The viewer draws streamed frames and raster favicons without loading the page's images or scripts into Caudra's own origin. Date, color, and other pickers that the browser draws itself never appear in the stream, so type into those fields instead. Over plain `http` from another device, copy and paste work only through the page's own copy and paste events. Windows is untested.
 
@@ -941,7 +941,8 @@ A result has a `status`:
 | Status | Meaning |
 |--------|---------|
 | `done` | The page shows the goal met. |
-| `needs` | The run waits for `text` for a field, `guidance`, or the `user`, such as for a human check, a dialog, or a pause. |
+| `needs` | The run waits for `text` for a field, `guidance`, or the `user`, such as for a dialog or a pause. |
+| `waiting` | You hold the tab, because you took it over or the run met a human check such as a captcha. The session waits for you to [hand it back](#take-over-and-hand-back). |
 | `blocked` | The run cannot go on, and `reason` says why. |
 | `limit` | The call used its steps or decisions. |
 | `agent` | No engine drives the run, and `observation` holds the page for the agent to drive with `observe` and `perform`. |
@@ -968,9 +969,24 @@ A password or one-time code takes only text that the caller passed in `inputs` o
 
 ### Co-drive a run
 
-A tab that a run drives shows **Agent is driving. Your input pauses it.** above the page. Your clicks and keystrokes still reach the page, and the run holds its next action until you stop for 2 seconds. **Pause** stops the run before its next action, **Step** lets one action through, and **Resume** lets it go on. The steer box sends the run up to 500 characters that join its goal as guidance. When the engine cannot act on what you said, the run stops for guidance and quotes your words. Over the page, a box marks the element that the run acts on next, and a list shows the five likeliest actions with their probabilities. One run drives a tab at a time: another run cannot start on it until the first ends or waits for you, and only the run that drives the tab reads what you steer it with.
+A tab that a run drives shows **Agent is driving. Click or type to take over.** above the page. A click or key [takes the tab over](#take-over-and-hand-back) and ends the run's call with `status: "waiting"`. To guide the run and leave the tab to it, use the controls instead. **Pause** stops the run before its next action, **Step** lets one action through, and **Resume** lets it go on. The steer box sends the run up to 500 characters that join its goal as guidance. When the engine cannot act on what you said, the run stops for guidance and quotes your words. Over the page, a box marks the element that the run acts on next, and a list shows the five likeliest actions with their probabilities. One run drives a tab at a time: another run cannot start on it until the first ends or waits for you, and only the run that drives the tab reads what you steer it with.
 
-A run waits up to 30 seconds per call for you to stop using the tab or to resume it. It then returns `needs: "user"`. When a run stops for you, the tab shows why with **Resume** until the agent resumes it, and with [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**. **Take over** stops the run, which returns `needs: "user"` until you hand the tab back. The server keeps this state in memory, so a restart forgets why a tab waits.
+A paused run waits up to 30 seconds per call for you to resume it. It then returns `needs: "user"`. When a run stops for you, the tab shows why with **Resume** until the agent resumes it, and with [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**. The server keeps this state in memory, so a restart forgets why a tab waits.
+
+### Take over and hand back
+
+Your first click, tap, or key on a tab that the agent uses makes the tab yours, and that input still reaches the page. When the agent is in the middle of an action, the action finishes first. **Take over** in the browser menu takes the tab without sending input. Nothing hands the tab back by itself, however long you leave it.
+
+The session that last used the tab then waits for it. Its next call on the tab fails and tells it to end its turn, and Caudra wakes the session when you are done. While it waits, the session cannot open another tab for the same work. Other sessions are told to use another tab. A subagent's wait wakes the main agent.
+
+The agent asks for a tab itself with `browser.handoff(reason, { tab })` when a step needs you, such as a login, a 2FA code, or a captcha. A run that meets such a check does the same. The tab becomes yours, and with push notifications on, your devices get **Waits for you in the browser**.
+
+While a session waits, a banner above the page says **You're driving. The agent is waiting for this tab.** When the agent asked, the banner says **The agent asks:** and its reason. The banner names the session by its title when it has one. Choose one of its controls when you are done:
+
+- **Hand back** returns the tab and starts a new turn in the waiting session. Type up to 500 characters in the note field first to tell the agent what you did. The agent learns whether the page changed and which origin and title it shows now, never what you typed in the page. It observes the page again before it acts, and resumes a waiting run with `browser.run({ resume })`.
+- **Stop the agent here** keeps the tab yours and tells the session to stop using it.
+
+When the tab closes or the browser stops, the session hears that the tab closed. When the session closes while it waits, its wait ends as interrupted, and **Hand back** only frees the tab. The server keeps who waits for a tab in memory, so a server restart ends every wait.
 
 ### Filter lists
 
@@ -1018,7 +1034,7 @@ Imported cookies are live sessions. Every project that uses the profile, and the
 - `observe` lists frames from other sites in `left_out.frames` and does not reach into them.
 - A guard covers an element's value and nearby text, so on a page that updates often, `perform` may refuse as stale and ask for a fresh observation.
 - Chromium does not slow the timers of hidden tabs, so a page in a tab nobody watches uses as much CPU as a shown one.
-- Waiting runs and the reason a tab waits live in memory and do not survive a restart.
+- Waiting runs, the reason a tab waits, and the session that waits for a tab live in memory and do not survive a restart.
 
 ### DOM view (experimental)
 
