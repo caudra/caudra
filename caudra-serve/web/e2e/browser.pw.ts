@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 
 import { finger } from "./finger"
 import { openBrowserMenu, showScreencast } from "./grab-page"
-import { chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
+import { chooseTab, closeTabList, expectTabCount, openNewTab, tabsOf } from "./tabs"
 import { startSession } from "./actions"
 
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
@@ -432,6 +432,7 @@ test("input on an agent tab takes it over, and the user hands it back with a not
     const banner = page.getByTestId("browser-hold")
     await expect(owner).toHaveText("You")
     await expect(banner.getByRole("status")).toHaveText(`You're driving. ${THE_AGENT} is waiting for this tab.`)
+    await expectTabCount(page, (scope) => scope.getByRole("tab", { name: new RegExp(HANDOFF_TITLE) }), 1)
     await page.screenshot({
       path: join(process.env.E2E_ARTIFACTS!, `browser-${info.project.name}-hold.png`),
       animations: "disabled"

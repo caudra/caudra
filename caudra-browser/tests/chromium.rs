@@ -91,6 +91,11 @@ const ICON_REQUESTED: &str = "typeof releaseIcon == 'function'";
 const RENAME: &str = "document.title = 'After'";
 const RENAMED: &str = "After";
 const RELEASE_ICON: &str = "releaseIcon()";
+const FRAMED_PAGE: &str = "<!doctype html><title>Outer</title><body>";
+const OUTER_TITLE: &str = "Outer";
+/// Adds a frame with a title of its own and alerts once it loaded, so the dialog reaches the
+/// browser after anything the frame reported.
+const ADD_TITLED_FRAME: &str = "const frame = document.createElement('iframe'); frame.srcdoc = '<title>Inner</title>'; frame.onload = () => setTimeout(() => alert('framed')); document.body.append(frame)";
 const HTML: &str = "text/html";
 const CSS: &str = "text/css";
 const SVG: &str = "image/svg+xml";
@@ -2090,6 +2095,35 @@ async fn a_slow_favicon_never_brings_back_an_old_title() {
     evaluate(&lab, &tab, RELEASE_ICON).await;
     eventually(|| async { summary().favicon.is_some().then_some(()) }).await;
     assert_eq!(summary().title, RENAMED);
+}
+
+/// A frame's document, such as the blank one the DOM recorder adds, never renames its tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_title_never_renames_its_tab() {
+    let Some(lab) = lab() else { return };
+    let opened = run(
+        &lab,
+        AgentRequest::Open {
+            url: format!("data:text/html;base64,{}", STANDARD.encode(FRAMED_PAGE)),
+            profile: None,
+            incognito: false,
+        },
+    )
+    .await
+    .unwrap();
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    let browser = lab.supervisor.current().unwrap();
+    title_is(&browser, &tab, OUTER_TITLE).await;
+
+    evaluate(&lab, &tab, ADD_TITLED_FRAME).await;
+    let summary = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.id == tab && summary.dialog.is_some())
+    })
+    .await;
+    assert_eq!(summary.title, OUTER_TITLE);
 }
 
 /// Chromium never answers a capture, clipped ones above all, that a navigation overtakes.

@@ -1,6 +1,8 @@
 // Runs in an isolated world of every page the built-in browser shows. It reports the selected
 // text, for the viewer's copy event, the options of a `<select>` the user clicks, which Chromium
 // draws outside the screencast, and title changes, which Chromium announces only on navigation.
+// Only the top document reports its title: a frame's, such as the blank one the DOM recorder
+// makes, is not the tab's.
 (() => {
   const sendSelection = globalThis.__caudraSelection;
   const sendPicker = globalThis.__caudraPicker;
@@ -20,10 +22,12 @@
       new MutationObserver(reportTitle).observe(document.head, { subtree: true, childList: true, characterData: true });
     }
   };
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', watchTitle, { once: true });
-  } else {
-    watchTitle();
+  if (window === window.top) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', watchTitle, { once: true });
+    } else {
+      watchTitle();
+    }
   }
   let last = '';
   const selected = () => {
