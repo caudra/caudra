@@ -27,7 +27,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use caudra_agent::code::sheet::MAX_ENGINE_BYTES;
 use caudra_config::LinkService;
-use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
+use caudra_files::fs::confined::{self, MAX_DRAWING_BYTES, Root};
 use caudra_files::fs::read::SaveError;
 use caudra_files::fs::watch::Reach;
 use caudra_files::scm::ops::{OpsError, Refusal};
@@ -70,7 +70,8 @@ const PATH_FIELD: &str = "path";
 const BUSY: &str = "This worktree is busy or being removed; retry after the operation finishes";
 const STOPPING: &str = "The server is stopping";
 const NOT_FOUND: &str = "No file or folder is at this path";
-const BODY_LIMIT: usize = MAX_FILE_BYTES as usize * 2;
+/// Room for a whole drawing's text written as a JSON string, whose escapes may double it.
+const BODY_LIMIT: usize = MAX_DRAWING_BYTES as usize * 2;
 /// The reason a merge refused with 409 gives when it stopped on conflicts.
 const MERGE_CONFLICTS_REASON: &str = "conflicts";
 
@@ -122,9 +123,9 @@ impl From<confined::Error> for ApiError {
         let status = match &error {
             confined::Error::Path | confined::Error::Escape => StatusCode::FORBIDDEN,
             confined::Error::Dangling => StatusCode::NOT_FOUND,
-            confined::Error::TooLarge | confined::Error::UploadTooLarge => {
-                StatusCode::PAYLOAD_TOO_LARGE
-            }
+            confined::Error::TooLarge
+            | confined::Error::DrawingTooLarge
+            | confined::Error::UploadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             confined::Error::Binary => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             confined::Error::Save(SaveError::Stale(_)) => StatusCode::PRECONDITION_FAILED,
             #[cfg(unix)]

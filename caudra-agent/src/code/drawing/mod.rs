@@ -31,9 +31,9 @@ pub use scene::Scene;
 pub use skeleton::Unbound;
 
 pub const EXCALIDRAW_EXTENSION: &str = "excalidraw";
-/// The largest drawing file a call reads or writes: the workbench's file bound, so a drawing the
-/// agent can edit is one the web workbench can read and save too.
-pub const MAX_FILE_BYTES: u64 = confined::MAX_FILE_BYTES;
+/// The largest drawing file a call reads or writes: the workbench's bound for drawings, so a
+/// drawing the agent can edit is one the web workbench can read and save too.
+pub const MAX_FILE_BYTES: u64 = confined::MAX_DRAWING_BYTES;
 /// The most elements a drawing may hold.
 pub const MAX_ELEMENTS: usize = 20_000;
 /// The most skeletons one `add` or `create` takes.
@@ -127,5 +127,49 @@ pub fn within_bound(size: u64) -> Result<(), DrawingError> {
     match size > MAX_FILE_BYTES {
         true => Err(DrawingError::TooLarge { size }),
         false => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+
+    use caudra_files::fs::confined;
+    use serde_json::Value;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::{DrawingError, MAX_FILE_BYTES, read_drawing, within_bound};
+
+    /// The cases the web gate opens too, `bytes` the size of each file it pads.
+    const LIMIT_CASES: &str = include_str!("testdata/drawing-limits.json");
+    const PAST_BYTES: &str = "bytes";
+    const DRAWING: &str = "flow.excalidraw";
+
+    #[test]
+    fn byte_bound_matches_the_web_gate() {
+        let cases: Vec<Value> = serde_json::from_str(LIMIT_CASES).unwrap();
+        let sized: Vec<(u64, &str)> = cases
+            .iter()
+            .filter_map(|case| Some((case["bytes"].as_u64()?, case["expect"].as_str()?)))
+            .collect();
+        assert!(sized.iter().any(|&(_, expect)| expect == PAST_BYTES));
+        for (bytes, expect) in sized {
+            assert_eq!(
+                within_bound(bytes).is_ok(),
+                expect != PAST_BYTES,
+                "{bytes} bytes {expect}"
+            );
+        }
+    }
+
+    #[test_case(confined::MAX_FILE_BYTES + 1 => matches Ok(_); "past_the_bound_of_other_files")]
+    #[test_case(MAX_FILE_BYTES => matches Ok(_); "at_its_bound")]
+    #[test_case(MAX_FILE_BYTES + 1 => matches Err(DrawingError::TooLarge { .. }); "past_its_bound")]
+    fn read_drawing_reads_within_its_bound(size: u64) -> Result<usize, DrawingError> {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(DRAWING);
+        File::create(&path).unwrap().set_len(size).unwrap();
+        read_drawing(&path).map(|bytes| bytes.len())
     }
 }

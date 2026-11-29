@@ -15,11 +15,16 @@ use serde::Serialize;
 use super::read::{self, SaveError};
 
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// The largest Excalidraw drawing the workbench reads or writes. A drawing keeps its images inside
+/// the file, so it may hold more than [`MAX_FILE_BYTES`].
+pub const MAX_DRAWING_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES: u64 = 1 << 30;
+const DRAWING_EXTENSION: &str = "excalidraw";
 pub const MAX_TREE_ENTRIES: usize = 10_000;
 const INVALID_PATH: &str =
     "Use a relative path without dot components, .git entries, or names starting with .caudra-tmp-";
 const TOO_LARGE: &str = "File exceeds the 8 MiB limit";
+const DRAWING_TOO_LARGE: &str = "Drawing exceeds the 16 MiB limit";
 const UPLOAD_TOO_LARGE: &str = "File exceeds the 1 GiB upload limit";
 const NOT_A_FILE: &str =
     "A folder or special file is already there, and only files can be replaced";
@@ -46,12 +51,39 @@ pub enum Error {
     Dangling,
     #[error("{TOO_LARGE}")]
     TooLarge,
+    #[error("{DRAWING_TOO_LARGE}")]
+    DrawingTooLarge,
     #[error("{UPLOAD_TOO_LARGE}")]
     UploadTooLarge,
     #[error("{0}")]
     Io(#[from] io::Error),
     #[error("{0}")]
     Save(#[from] SaveError),
+}
+
+/// The most bytes the file at `relative` may hold when the workbench reads or writes it whole:
+/// [`MAX_DRAWING_BYTES`] for an `.excalidraw` drawing, else [`MAX_FILE_BYTES`].
+pub fn file_limit(relative: &str) -> u64 {
+    if drawing(relative) {
+        MAX_DRAWING_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
+
+/// The refusal of a file at `relative` past its [`file_limit`].
+pub fn too_large(relative: &str) -> Error {
+    if drawing(relative) {
+        Error::DrawingTooLarge
+    } else {
+        Error::TooLarge
+    }
+}
+
+fn drawing(relative: &str) -> bool {
+    Path::new(relative)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(DRAWING_EXTENSION))
 }
 
 pub struct Root {
@@ -316,14 +348,23 @@ impl Root {
     }
 
     pub fn read(&self, relative: &str) -> Result<Vec<u8>, Error> {
+        self.read_within(relative, MAX_FILE_BYTES, Error::TooLarge)
+    }
+
+    /// [`Root::read`] up to the [`file_limit`] of `relative`, so a drawing may hold more.
+    pub fn read_whole(&self, relative: &str) -> Result<Vec<u8>, Error> {
+        self.read_within(relative, file_limit(relative), too_large(relative))
+    }
+
+    fn read_within(&self, relative: &str, limit: u64, too_large: Error) -> Result<Vec<u8>, Error> {
         let file = self.open(relative)?;
-        if file.metadata()?.len() > MAX_FILE_BYTES {
-            return Err(Error::TooLarge);
+        if file.metadata()?.len() > limit {
+            return Err(too_large);
         }
         let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(Error::TooLarge);
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(too_large);
         }
         Ok(bytes)
     }
@@ -348,8 +389,8 @@ impl Root {
     /// exactly `expected`, checked again right before the file is atomically
     /// replaced, so another write landing in between is refused as
     /// [`SaveError::Stale`] instead of lost. `contents` and the file are
-    /// bounded by [`MAX_FILE_BYTES`], the most [`Root::read`] returns, so any
-    /// file a caller could read can be compared whole.
+    /// bounded by the [`file_limit`] of `relative`, the most [`Root::read_whole`]
+    /// returns, so any file a caller could read can be compared whole.
     pub fn replace_bytes(
         &self,
         relative: &str,
@@ -360,10 +401,11 @@ impl Root {
         if relative.is_empty() {
             return Err(Error::Path);
         }
-        if contents.len() as u64 > MAX_FILE_BYTES {
-            return Err(Error::TooLarge);
+        let limit = file_limit(relative);
+        if contents.len() as u64 > limit {
+            return Err(too_large(relative));
         }
-        read::replace_snapshot(&path, contents, expected, MAX_FILE_BYTES, None, || false)?;
+        read::replace_snapshot(&path, contents, expected, limit, None, || false)?;
         Ok(())
     }
 
@@ -922,7 +964,7 @@ mod unix {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     use std::io::{self, ErrorKind, Read};
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -934,8 +976,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Error, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, SaveError, TEMPORARY_PREFIX,
-        Target, WalkedKind, open_no_follow,
+        Error, MAX_DRAWING_BYTES, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, SaveError,
+        TEMPORARY_PREFIX, Target, WalkedKind, open_no_follow,
     };
     #[cfg(unix)]
     use super::{MAX_DELETE_DEPTH, TOO_DEEP};
@@ -948,6 +990,8 @@ mod tests {
     #[cfg(unix)]
     const LINKED_FOLDER: &str = "linked";
     const MISSING: &str = "missing.png";
+    const DRAWING: &str = "flow.excalidraw";
+    const SHOUTED_DRAWING: &str = "flow.EXCALIDRAW";
     const PICTURE: &[u8] = b"\x89PNG\0\xff";
     const EARLIER: &[u8] = b"what the file held earlier";
     const NESTED: &str = "a/b/new.txt";
@@ -1266,6 +1310,36 @@ mod tests {
         assert!(names(directory.path()).is_empty());
     }
 
+    #[test_case(DRAWING, MAX_DRAWING_BYTES => matches Ok(()); "drawing_at_its_limit")]
+    #[test_case(SHOUTED_DRAWING, MAX_FILE_BYTES + 1 => matches Ok(()); "drawing_in_capitals")]
+    #[test_case(DRAWING, MAX_DRAWING_BYTES + 1 => matches Err(Error::DrawingTooLarge); "drawing_past_its_limit")]
+    #[test_case(FILE, MAX_FILE_BYTES + 1 => matches Err(Error::TooLarge); "other_file_past_the_file_limit")]
+    fn read_whole_reads_up_to_the_file_limit(relative: &str, size: u64) -> Result<(), Error> {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        File::create(directory.path().join(relative))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let bytes = root.read_whole(relative)?;
+        assert_eq!(bytes.len() as u64, size);
+        Ok(())
+    }
+
+    #[test]
+    fn replace_bytes_writes_a_drawing_past_the_file_limit() {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let path = directory.path().join(DRAWING);
+        let original = vec![b'a'; MAX_FILE_BYTES as usize + 1];
+        let contents = vec![b'b'; MAX_DRAWING_BYTES as usize];
+        fs::write(&path, &original).unwrap();
+
+        root.replace_bytes(DRAWING, &contents, &original).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), contents);
+    }
+
     #[test]
     fn replace_bytes_writes_over_the_file_it_expects() {
         let directory = TempDir::new().unwrap();
@@ -1290,6 +1364,7 @@ mod tests {
     #[test_case(FILE, PICTURE, EARLIER => matches Err(Error::Save(SaveError::Stale(_))); "stale")]
     #[test_case(MISSING, PICTURE, ORIGINAL.as_bytes() => matches Err(Error::Save(SaveError::Stale(_))); "missing")]
     #[test_case(FILE, &vec![0; MAX_FILE_BYTES as usize + 1], ORIGINAL.as_bytes() => matches Err(Error::TooLarge); "too_large")]
+    #[test_case(DRAWING, &vec![0; MAX_DRAWING_BYTES as usize + 1], ORIGINAL.as_bytes() => matches Err(Error::DrawingTooLarge); "drawing_too_large")]
     #[test_case("", PICTURE, ORIGINAL.as_bytes() => matches Err(Error::Path); "empty")]
     #[test_case("../new.txt", PICTURE, ORIGINAL.as_bytes() => matches Err(Error::Path); "parent")]
     fn replace_bytes_refuses_and_leaves_the_file(

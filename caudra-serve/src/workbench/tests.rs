@@ -74,6 +74,7 @@ mod board;
 mod caudra;
 mod compare;
 mod conflict;
+mod drawings;
 mod hunk;
 mod intel;
 mod merge;
