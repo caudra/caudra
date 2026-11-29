@@ -1159,7 +1159,7 @@ impl CacheWarm for AnthropicWarm {
             if response.status().as_u16() != STATUS_OK {
                 return Err(AgentError::from_response(response).await);
             }
-            Ok(shared::reply_usage(&response.body_mut().bytes().await?)?)
+            Ok(shared::reply_usage(&response.body_mut().read_all().await?)?)
         })
     }
 }

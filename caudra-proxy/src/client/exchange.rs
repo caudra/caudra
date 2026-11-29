@@ -5,7 +5,7 @@ use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use futures_lite::io::{AsyncBufRead, AsyncRead, AsyncReadExt};
@@ -17,6 +17,8 @@ use thiserror::Error;
 use super::{ClientError, describe, on_runtime};
 
 pub type Response = http::Response<Body>;
+
+const TOO_SLOW: &str = "the response body arrived slower than the transfer's lowest speed";
 
 type Chunks = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 
@@ -170,7 +172,31 @@ impl Body {
         }
     }
 
-    pub async fn bytes(&mut self) -> io::Result<Vec<u8>> {
+    /// Fails the read once a `window` passes with fewer than `bytes` arriving in it, the way
+    /// curl's low-speed limit does. Only arriving bytes are checked, so the client's read
+    /// timeout must end a body that sends nothing at all.
+    pub fn with_low_speed_limit(self, bytes: u64, window: Duration) -> Self {
+        let mut window_start = Instant::now();
+        let mut received = 0;
+        let chunks = self.chunks.map(move |chunk| {
+            let chunk = chunk?;
+            received += chunk.len() as u64;
+            if window_start.elapsed() >= window {
+                if received < bytes {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, TOO_SLOW));
+                }
+                window_start = Instant::now();
+                received = 0;
+            }
+            Ok(chunk)
+        });
+        Self {
+            chunks: Box::pin(chunks),
+            chunk: self.chunk,
+        }
+    }
+
+    pub async fn read_all(&mut self) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         self.read_to_end(&mut bytes).await?;
         Ok(bytes)
@@ -178,23 +204,7 @@ impl Body {
 
     /// The body as text, with any invalid UTF-8 replaced.
     pub async fn text(&mut self) -> io::Result<String> {
-        Ok(String::from_utf8_lossy(&self.bytes().await?).into_owned())
-    }
-
-    /// At most `limit` bytes, or an error naming the limit when the body is longer.
-    pub async fn bytes_within(&mut self, limit: u64) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        (&mut *self)
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > limit {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                format!("the response body is larger than {limit} bytes"),
-            ));
-        }
-        Ok(bytes)
+        Ok(String::from_utf8_lossy(&self.read_all().await?).into_owned())
     }
 }
 
@@ -280,7 +290,9 @@ mod tests {
     const CHUNKED_ANSWER: &str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n6\r\nfirst\n\r\n7\r\nsecond\n\r\n0\r\n\r\n";
     const SILENT_HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n";
     const LINES: [&str; 2] = ["first", "second"];
-    const BODY: &[u8] = b"0123456789";
+    const CHUNK_BYTES: usize = 3;
+    /// Three chunks of `CHUNK_BYTES` each.
+    const EVEN_CHUNKS: &[u8] = b"012345678";
     const UNSUPPORTED_URL: &str = "ftp://example.test/";
 
     fn serve_once(answer: &'static str) -> (SocketAddr, JoinHandle<()>) {
@@ -333,7 +345,7 @@ mod tests {
             .unwrap();
         let read = block_on(async {
             let mut response = client().send(request).await.unwrap();
-            response.body_mut().bytes().await
+            response.body_mut().read_all().await
         });
         assert_eq!(read.unwrap_err().kind(), io::ErrorKind::TimedOut);
         server.join().unwrap();
@@ -358,11 +370,23 @@ mod tests {
         assert!(!error.is_transient());
     }
 
-    #[test_case(BODY.len() as u64, true; "a_body_at_the_limit")]
-    #[test_case(BODY.len() as u64 - 1, false; "a_body_over_the_limit")]
-    fn bounded_reads_refuse_only_bodies_over_the_limit(limit: u64, fits: bool) {
-        let chunks = iter(BODY.chunks(3).map(|chunk| Ok(Bytes::from_static(chunk))));
-        let read = block_on(Body::from_chunks(chunks).bytes_within(limit));
-        assert_eq!(read.is_ok(), fits);
+    #[test_case(CHUNK_BYTES as u64, true; "a_window_that_meets_the_speed")]
+    #[test_case(CHUNK_BYTES as u64 + 1, false; "a_window_below_the_speed")]
+    fn the_low_speed_limit_fails_only_a_slow_window(lowest: u64, fits: bool) {
+        let chunks = iter(
+            EVEN_CHUNKS
+                .chunks(CHUNK_BYTES)
+                .map(|chunk| Ok(Bytes::from_static(chunk))),
+        );
+        let mut body = Body::from_chunks(chunks).with_low_speed_limit(lowest, Duration::ZERO);
+        let read = block_on(body.read_all()).map_err(|error| error.kind());
+        assert_eq!(
+            read,
+            if fits {
+                Ok(EVEN_CHUNKS.to_vec())
+            } else {
+                Err(io::ErrorKind::TimedOut)
+            }
+        );
     }
 }
