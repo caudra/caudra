@@ -15,7 +15,6 @@ import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
 import { useAddToChat } from "#web/workbench/open"
 import { worktreeRef } from "@/center/model"
 import { textAttachment } from "@/composer/draft"
-import { Refused } from "@/lib/api"
 import { nodeOf } from "@/lib/node"
 import { useKept } from "@/lib/use-kept"
 import { mediaKey, type SheetMedia } from "@/media/model"
@@ -33,15 +32,15 @@ import { SheetChanges } from "./sheet-changes"
 import { remeasure, reveal, selection, sheetCells } from "./sheet-engine"
 import { sharedEngine, stopping } from "./sheet-faults"
 import { gated, settingRefused, type Refusal } from "./sheet-gate"
+import { changedOnDisk, conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
 import { ViewEngine } from "./sheet-instance"
 import { forgetStop, hold, release, rememberStop, settle, stoppedBefore } from "./sheet-stops"
-import { keptEdits, SheetSaver, type SaveState, type Unsaved, type WriteSheet } from "./sheet-saver"
+import { keptEdits, SheetSaver, type Unsaved, type WriteSheet } from "./sheet-saver"
 import {
   AGENT_EDITING,
   ASK_ABOUT_SELECTION,
-  CHANGED_ON_DISK,
   COPY_DESCRIPTION,
   COPY_FORMULA,
   DISCARD,
@@ -49,14 +48,11 @@ import {
   DISCARD_TITLE,
   DISMISS,
   FORMULA_REFUSED,
-  KEPT_CHANGED,
   KEPT_COPY_DESCRIPTION,
   KEPT_HINT,
-  KEPT_NOT_SAVED,
   LOADING_WORKBOOK,
   NOT_ATTACHED,
   NOT_OPENED,
-  NOT_SAVED,
   ON_A_PHONE,
   OPEN,
   OPEN_ANYWAY,
@@ -73,8 +69,6 @@ import {
   SAVE_AS_COPY,
   SAVE_COPY,
   SAVE_REFUSED,
-  SAVED,
-  SAVING,
   SHOWN_WITHOUT,
   STOP,
   STOPPED,
@@ -85,7 +79,6 @@ import {
   STOPPED_RELOAD,
   STORED_VERSION,
   UNNOTED,
-  UNSAVED,
   WOULD_LOSE,
   cellsName,
   editsKept,
@@ -95,7 +88,6 @@ import {
  * once. */
 export const RELOAD_DELAY_MS = 300
 const LANGUAGE = "en"
-const PRECONDITION_FAILED = 412
 const NO_PATHS: ReadonlySet<string> = new Set()
 /** Resolves in a later task, by which Chromium has taken the page storage writes made before. */
 function nextTask(): Promise<void> {
@@ -683,24 +675,6 @@ class EngineBoundary extends Component<{ onFault: () => void; children: ReactNod
   }
 }
 
-/** Edits the file lacks and why, with Save as copy, and `drop`, which lets them go once the person
- * confirms it. */
-function HeldEdits({ testId, reason, copy, drop, confirm }: { testId: string; reason: string; copy: () => void; drop: ActionDialog; confirm: (dialog: ActionDialog) => void }) {
-  return (
-    <div role="alert" className="shrink-0 border-b bg-muted px-3 py-2 text-xs" data-testid={testId}>
-      <p>{reason}</p>
-      <div className="flex flex-wrap">
-        <button className="media-action" onClick={copy}>
-          {SAVE_AS_COPY}
-        </button>
-        <button className="media-action" onClick={() => confirm(drop)}>
-          {drop.action}
-        </button>
-      </div>
-    </div>
-  )
-}
-
 /** Selects on `model` what `view` selected, scrolled as it was, while `model` still has that sheet. */
 function keepView(model: Model, { sheet, row, column, range, top_row, left_column }: SelectedView) {
   if (sheet >= model.getWorksheetsProperties().length) return
@@ -723,39 +697,4 @@ function liveWrite(live: LiveSheet, where: SheetTarget, saver: SheetSaver): Writ
     for (const hear of pageSaves) hear(pageKey(live), hash)
     return hash
   }
-}
-
-function savedText(save: SaveState): string {
-  switch (save.status) {
-    case "saved":
-      return SAVED
-    case "unsaved":
-      return UNSAVED
-    case "saving":
-      return SAVING
-    case "stopped":
-      return STOPPED
-    case "conflict":
-      return NOT_SAVED
-    case "failed":
-      return `${NOT_SAVED}: ${mediaError(save.error)}`
-  }
-}
-
-function changedOnDisk(error: unknown): boolean {
-  return error instanceof Refused && error.status === PRECONDITION_FAILED
-}
-
-function conflictText(error: unknown): string {
-  return changedOnDisk(error) ? CHANGED_ON_DISK : mediaError(error)
-}
-
-/** Why the file lacks the edits a closed view of it kept. */
-function keptText(error: unknown): string {
-  return changedOnDisk(error) ? KEPT_CHANGED : `${KEPT_NOT_SAVED}: ${mediaError(error)}`
-}
-
-/** Why a prompt waits in vain for the edits to the workbook `title`, as the chat says it. */
-function unsavedReason(title: string, error: unknown): string {
-  return changedOnDisk(error) ? `${title} changed on disk since it was opened` : `${title}: ${mediaError(error)}`
 }

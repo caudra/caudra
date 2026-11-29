@@ -1,5 +1,6 @@
 import { saveConflict } from "@/media/sheet"
 
+import { KeptList } from "./kept-list"
 import { EngineStopped } from "./sheet-faults"
 
 /** How long after the last edit its save starts. */
@@ -243,33 +244,6 @@ export class SheetSaver {
   }
 }
 
-class KeptEdits {
-  private kept: readonly Kept[] = []
-  private readonly listeners = new Set<() => void>()
-
-  readonly subscribe = (listener: () => void) => {
-    this.listeners.add(listener)
-    return () => {
-      this.listeners.delete(listener)
-    }
-  }
-
-  readonly all = (): readonly Kept[] => this.kept
-
-  keep(kept: Kept) {
-    this.set([...this.kept, kept])
-  }
-
-  drop(kept: Kept) {
-    this.set(this.kept.filter((other) => other !== kept))
-  }
-
-  private set(kept: readonly Kept[]) {
-    this.kept = kept
-    for (const listener of this.listeners) listener()
-  }
-}
-
 /** The unsaved edits the page's views let go of, oldest first, which wait for the person to save
  * them as a copy or discard them. They last until the page reloads. */
-export const keptEdits = new KeptEdits()
+export const keptEdits = new KeptList<Kept>()

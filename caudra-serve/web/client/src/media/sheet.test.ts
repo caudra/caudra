@@ -252,6 +252,13 @@ test("bytes written as they are replace the version they name, and answer the ha
   expect(sent[0]).toMatchObject({ method: "PUT", body: bytes })
 })
 
+test("bytes written without a version to replace go to a new file", async () => {
+  const { send, paths } = server(Response.json({ hash: OTHER_HASH }))
+
+  expect(await writeFileBytes(FILE, TARGET, new Uint8Array(BYTES), null, send)).toEqual({ hash: OTHER_HASH })
+  expect(paths).toEqual(["/api/n/self/worktrees/tree%201/write-bytes?path=books%2Fbudget.xlsx"])
+})
+
 test.each<[string, ReturnType<typeof rangeAt>]>([
   ["Q1!B2:D9", { sheet: "Q1", rect: { top: 2, left: 2, bottom: 9, right: 4 } }],
   ["'Bob''s'!$C$3", { sheet: "Bob's", rect: { top: 3, left: 3, bottom: 3, right: 3 } }],
