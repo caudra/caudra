@@ -21,11 +21,11 @@ pub use contexts::{
     MAX_CWD_STATES, logical_path,
 };
 pub use variables::{
-    VariableEffect, names_variables, plain_identifier, variable_builtin, variable_effect,
-    variable_name,
+    VariableEffect, evaluates_code, names_variables, plain_identifier, tests_or_prints,
+    variable_builtin, variable_effect, variable_name,
 };
 
-pub const BASH_ANALYSIS_VERSION: u16 = 2;
+pub const BASH_ANALYSIS_VERSION: u16 = 3;
 pub const BASH_GRAMMAR_VERSION: &str = "tree-sitter-bash-0.25.1";
 pub const MAX_BASH_SOURCE_BYTES: usize = 64 * 1024;
 pub const MAX_BASH_CST_NODES: usize = 4096;
@@ -361,8 +361,9 @@ pub struct BashRegionCommand {
     pub span: BashSpan,
     /// The decoded command name, or `None` when it is not literal.
     pub executable: Option<String>,
-    /// Every word including the executable, present only when all of them are literal.
-    pub argv: Option<Vec<String>>,
+    /// Every word including the executable, present only when the tree exposes all of them within
+    /// the bounds.
+    pub words: Option<Vec<BashWord>>,
 }
 
 /// Commands inside every `UnsupportedSyntax` region, nested regions included, in source order.
@@ -668,6 +669,7 @@ mod tests {
     const HOME: &str = "/home/dev";
     const REDIRECT_TAILS: &str = "cat first >out second 2>&1 third";
     const DEADLINE_FIXTURE_REPETITIONS: usize = 256;
+    const UNDECODED_WORD: &str = "?";
     const COVERAGE_FIXTURES: &[&str] = &[
         "",
         " \t\n# only a comment\n",
@@ -803,6 +805,29 @@ mod tests {
                 .iter()
                 .any(|covered| matches!(covered.role, BashCoverageKind::Operator(_)))
         );
+    }
+
+    /// `[` is a builtin like `test`, so its operands are words Bash passes it, and a `[` with no
+    /// `]` after it or braces with nothing between them are text, not a glob or an expansion.
+    #[test_case("[ -f note ]", &["[", "-f", "note", "]"]; "a_bracket_test")]
+    #[test_case("[ \"$a\" = b ] > out", &["[", "?", "=", "b", "]"]; "a_redirected_bracket_test")]
+    #[test_case("[ ! -d x -a -n y ]", &["[", "!", "-d", "x", "-a", "-n", "y", "]"]; "a_compound_bracket_test")]
+    #[test_case("find . -exec rm {} +", &["find", ".", "-exec", "rm", "{}", "+"]; "empty_braces")]
+    #[test_case("echo a[ x{}y", &["echo", "a[", "x{}y"]; "an_unclosed_bracket")]
+    fn bracket_tests_lower_to_commands(source: &str, words: &[&str]) {
+        let program = parse_bash(source).unwrap();
+        assert!(
+            program.is_complete(),
+            "{source:?}: {:?}",
+            program.diagnostics()
+        );
+        let lowered: Vec<_> = first_command(&program)
+            .words
+            .iter()
+            .map(|word| word.literal.as_deref().unwrap_or(UNDECODED_WORD))
+            .collect();
+        assert_eq!(lowered, words);
+        assert_coverage(&program);
     }
 
     /// The builtin, not the shell, reads a declaration's operands, so `A=1` after `export` is an
@@ -1253,7 +1278,13 @@ mod tests {
                 .map(|command| {
                     (
                         command.executable.clone(),
-                        command.argv.as_ref().map(|argv| argv.join(" ")),
+                        command.words.as_ref().map(|words| {
+                            words
+                                .iter()
+                                .map(|word| word.literal.as_deref().unwrap_or(UNDECODED_WORD))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        }),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1264,17 +1295,20 @@ mod tests {
         for (source, expected) in [
             (
                 "for x in a b; do sudo cat $x; done",
-                vec![named("sudo", None)],
+                vec![named("sudo", Some("sudo cat ?"))],
             ),
             (
                 "echo $(sudo id) `whoami`",
                 vec![
-                    named("echo", None),
+                    named("echo", Some("echo ? ?")),
                     named("sudo", Some("sudo id")),
                     named("whoami", Some("whoami")),
                 ],
             ),
-            ("f() { \"$runner\" x; }", vec![(None, None)]),
+            (
+                "f() { \"$runner\" x; }",
+                vec![(None, Some("? x".to_owned()))],
+            ),
             (
                 "if true; then env >/dev/null sudo id; fi",
                 vec![
@@ -1296,7 +1330,10 @@ mod tests {
             ),
             (
                 "while read -r line; do echo \"$line\"; done <<EOF\nx\nEOF\n",
-                vec![named("read", Some("read -r line")), named("echo", None)],
+                vec![
+                    named("read", Some("read -r line")),
+                    named("echo", Some("echo ?")),
+                ],
             ),
             (
                 "cat <<EOF\n$(sudo id)\nEOF\n",
@@ -1308,7 +1345,10 @@ mod tests {
             ),
             (
                 "export A=$(id) B=1",
-                vec![named("export", None), named("id", Some("id"))],
+                vec![
+                    named("export", Some("export ? B=1")),
+                    named("id", Some("id")),
+                ],
             ),
         ] {
             let program = parse_bash(source).unwrap();
@@ -1367,7 +1407,6 @@ mod tests {
             "cat <(cat secret)",
             "cat $((x=1))",
             "[[ -f note ]]",
-            "[ -f note ]",
             "cat <<EOF\n$(cat secret)\nEOF\n",
             "cat <<EOF\n`cat secret`\nEOF\n",
             "cat <<< \"$(cat secret)\"",

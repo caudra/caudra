@@ -24,10 +24,16 @@ const DELIMITER_QUOTES: [char; 3] = ['\'', '"', '\\'];
 const BODY_EXPANSIONS: [char; 3] = ['$', '`', '\\'];
 const BACKTICK: char = '`';
 const NEWLINE: &str = "\n";
+/// Braces with nothing between them, which Bash never expands, as `find -exec` takes them.
+const EMPTY_BRACES: &str = "{}";
 /// Builtins the grammar parses as statements of their own rather than as commands. The keyword is
 /// their command name, and every operand an argument, an assignment included, because the builtin
 /// rather than the shell reads it.
 const BUILTIN_STATEMENTS: [&str; 2] = ["declaration_command", "unset_command"];
+/// The grammar's node for `[ … ]`, `[[ … ]]`, and `(( … ))`, whose operands it parses as an
+/// expression.
+const TEST_COMMAND: &str = "test_command";
+const BRACKET_TEST: &str = "[";
 
 /// Lowers the tree of `source`, refusing one that leaves source unaccounted for, a nested parse
 /// that fails or outlasts `deadline`, and a tree whose comments, words, operators, heredocs or
@@ -70,7 +76,14 @@ fn children(node: Node<'_>) -> Vec<Node<'_>> {
 }
 
 fn command_statement(kind: &str) -> bool {
-    matches!(kind, "command" | "redirected_statement") || BUILTIN_STATEMENTS.contains(&kind)
+    matches!(kind, "command" | "redirected_statement" | TEST_COMMAND)
+        || BUILTIN_STATEMENTS.contains(&kind)
+}
+
+/// `[ … ]`, which Bash runs as a builtin like `test`, unlike the `[[ … ]]` keyword.
+fn bracket_test(node: Node<'_>) -> bool {
+    node.child(0)
+        .is_some_and(|open| open.kind() == BRACKET_TEST)
 }
 
 fn unsupported(node: Node<'_>) -> BashDiagnosticKind {
@@ -858,14 +871,8 @@ impl BashProgram {
                 .sum::<usize>()
                 <= MAX_BASH_REGION_ARGV_BYTES;
         self.regions.complete &= bounded && !hides_commands;
-        let argv = (bounded && !hides_words)
-            .then(|| {
-                words
-                    .iter()
-                    .map(|word| decode_static_word(&self.source[word.byte_range()]))
-                    .collect()
-            })
-            .flatten();
+        let words =
+            (bounded && !hides_words).then(|| words.iter().map(|word| self.word(*word)).collect());
         let name = if BUILTIN_STATEMENTS.contains(&node.kind()) {
             node.child(0)
         } else {
@@ -876,7 +883,7 @@ impl BashProgram {
             region,
             span: BashSpan::of(node),
             executable,
-            argv,
+            words,
         });
     }
 
@@ -1019,8 +1026,15 @@ impl BashProgram {
         id: BashNodeId,
         command: &mut BashCommand,
     ) -> Result<(), BashDiagnosticKind> {
+        let test = node.kind() == TEST_COMMAND;
+        if test && !bracket_test(node) {
+            return Err(unsupported(node));
+        }
         self.one_line(node)?;
         reject_substitutions(node)?;
+        if test {
+            return self.test_words(node, id, command);
+        }
         let builtin = BUILTIN_STATEMENTS.contains(&node.kind());
         for (index, child) in children(node).into_iter().enumerate() {
             match child.kind() {
@@ -1043,6 +1057,28 @@ impl BashProgram {
                 }
                 _ => return Err(unsupported(child)),
             }
+        }
+        Ok(())
+    }
+
+    /// The words of `[ … ]`: each part of the expression the grammar parses that Bash reads as one
+    /// word, `[` and `]` included.
+    fn test_words(
+        &mut self,
+        node: Node<'_>,
+        id: BashNodeId,
+        command: &mut BashCommand,
+    ) -> Result<(), BashDiagnosticKind> {
+        if self.reading.is_word(node.start_byte(), node.end_byte()) {
+            return self.command_word(node, id, command);
+        }
+        self.one_line(node)?;
+        let parts = children(node);
+        if parts.is_empty() {
+            return Err(unsupported(node));
+        }
+        for part in parts {
+            self.test_words(part, id, command)?;
         }
         Ok(())
     }
@@ -1426,6 +1462,16 @@ pub(crate) fn decode_static_word(word: &str) -> Option<String> {
                     has_word = true;
                 }
             }
+            (None, '{') if characters.as_str().starts_with('}') => {
+                characters.next();
+                previous = Some('}');
+                decoded.push_str(EMPTY_BRACES);
+                has_word = true;
+            }
+            (None, '[') if !characters.as_str().contains(']') => {
+                decoded.push(character);
+                has_word = true;
+            }
             (
                 None,
                 '$' | '`' | '*' | '?' | '[' | '{' | '~' | '(' | ')' | '<' | '>' | ';' | '&' | '|',
@@ -1500,12 +1546,14 @@ pub(super) fn retained_inventory_bytes(inventory: &BashRegionInventory) -> usize
                         .executable
                         .as_ref()
                         .map_or(0, String::capacity)
-                        .saturating_add(command.argv.as_ref().map_or(0, |argv| {
-                            argv.capacity()
-                                .saturating_mul(size_of::<String>())
+                        .saturating_add(command.words.as_ref().map_or(0, |words| {
+                            words
+                                .capacity()
+                                .saturating_mul(size_of::<BashWord>())
                                 .saturating_add(
-                                    argv.iter()
-                                        .map(String::capacity)
+                                    words
+                                        .iter()
+                                        .map(retained_word_bytes)
                                         .fold(0, usize::saturating_add),
                                 )
                         }))

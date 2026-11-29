@@ -10,7 +10,11 @@
 use std::path::{Component, Path, PathBuf};
 
 use caudra_agent::permissions::{
-    ReadRoots, ShellOpacity, executables::versioned_interpreter, sed_only_prints,
+    ReadRoots, ShellOpacity,
+    executables::{
+        command_flag, denies, git_globals, hides_in_cluster, name_lookup, versioned_interpreter,
+    },
+    sed_only_prints,
 };
 #[cfg(test)]
 use workcell::shell::ShellCommandAnalysis;
@@ -59,8 +63,6 @@ const VERSION_PROBES: &[(&str, &[&str])] = &[
 ];
 const LOOKUP_COMMAND: &str = "command";
 const LOOKUP_TYPE: &str = "type";
-const LOOKUP_FLAGS: &[&str] = &["-v", "-V"];
-const TYPE_FLAGS: &str = "afptP";
 const GIT: &str = "git";
 const GIT_READ_SUBCOMMANDS: &[&str] = &[
     "blame",
@@ -245,15 +247,9 @@ const GIT_SIGNATURE_PLACEHOLDER: &str = "%G";
 const GIT_LIST_FLAGS: &[&str] = &["--list", "-l", "--no-color", "--color=never"];
 const GIT_BRANCH_FLAGS: &[&str] = &["--all", "-a", "--remotes", "-r", "--verbose", "-v", "-vv"];
 const RG: &str = "rg";
-const RG_DENIED_FLAGS: &[&str] = &[
-    "--hostname-bin",
-    "--pre",
-    "--pre-glob",
-    "--search-zip",
-    "--follow",
-    "-L",
-    "-z",
-];
+/// Flags that read past what a rule reviewed, beside those that run a command,
+/// which `command_flag` finds.
+const RG_DENIED_FLAGS: &[&str] = &["--pre-glob", "--search-zip", "--follow", "-L", "-z"];
 const GREP: &str = "grep";
 /// grep's flag set is small and settled, so it is read as an allow-list: a flag
 /// a future release adds costs a prompt instead of quietly widening what a
@@ -384,20 +380,9 @@ const RG_OPTIONS: Options = Options::switches(
 /// all, so that its first operand is a path.
 const PATTERN_SOURCES: &[&str] = &["-e", "-f", "--regexp", "--file", "--files", "--type-list"];
 const FIND: &str = "find";
-const FIND_DENIED_FLAGS: &[&str] = &[
-    "-delete",
-    "-exec",
-    "-execdir",
-    "-fls",
-    "-fprint",
-    "-fprint0",
-    "-fprintf",
-    "-ok",
-    "-okdir",
-    "-L",
-    "-H",
-    "-files0-from",
-];
+/// Flags that follow links or read a list of paths nobody reviewed, beside
+/// those that run a command or write, which `command_flag` finds.
+const FIND_DENIED_FLAGS: &[&str] = &["-L", "-H", "-files0-from"];
 const SORT: &str = "sort";
 /// `-o`, `-T`, and `--compress-program` write or run something, and
 /// `--files0-from` and `--random-source` read a path nobody reviewed, so all
@@ -838,7 +823,11 @@ pub(crate) fn shell_read_only_verdict(
     let read_only = match scope.executable.as_str() {
         executable if version_probe(executable, &arguments) => true,
         GIT => git_is_read_only(&arguments),
-        RG => !denies(&arguments, RG_DENIED_FLAGS) && no_attached_pattern_file(&arguments),
+        RG => {
+            !runs_flagged_command(RG, &arguments)
+                && !denies(&arguments, RG_DENIED_FLAGS)
+                && no_attached_pattern_file(&arguments)
+        }
         GREP => GREP_OPTIONS.admits(&arguments),
         executable if let Some(options) = reader_options(executable) => {
             options.admits(&arguments)
@@ -847,7 +836,7 @@ pub(crate) fn shell_read_only_verdict(
                         .parse(&arguments)
                         .is_some_and(|parsed| parsed.operands.len() <= UNIQ_MAX_OPERANDS))
         }
-        FIND => !denies(&arguments, FIND_DENIED_FLAGS),
+        FIND => !runs_flagged_command(FIND, &arguments) && !denies(&arguments, FIND_DENIED_FLAGS),
         SED => sed_only_prints(&arguments),
         "date" => arguments.iter().all(|argument| {
             matches!(*argument, "-u" | "--utc" | "--universal") || argument.starts_with('+')
@@ -961,56 +950,45 @@ pub(crate) fn inert_variables(executable: &str, arguments: &[&str]) -> bool {
     })
 }
 
-/// `command -v|-V NAME…` and `type [-afptP] NAME…` only report what each name
-/// resolves to.
-pub(crate) fn name_lookup(executable: &str, arguments: &[&str]) -> bool {
-    let names = match executable {
-        LOOKUP_COMMAND => match arguments {
-            [flag, names @ ..] if LOOKUP_FLAGS.contains(flag) => names,
-            _ => return false,
-        },
-        LOOKUP_TYPE => {
-            let flags = arguments
-                .iter()
-                .take_while(|argument| {
-                    argument.strip_prefix('-').is_some_and(|flags| {
-                        !flags.is_empty() && flags.chars().all(|flag| TYPE_FLAGS.contains(flag))
-                    })
-                })
-                .count();
-            &arguments[flags..]
-        }
-        _ => return false,
-    };
-    !names.is_empty()
-        && names
-            .iter()
-            .all(|name| !name.is_empty() && !name.starts_with('-'))
-}
+/// The global options a read-only git call may take, and the one of them
+/// that moves it to another directory.
+const GIT_READ_GLOBALS: &[&str] = &[
+    "--no-pager",
+    "-P",
+    "--literal-pathspecs",
+    "--no-optional-locks",
+    GIT_DIRECTORY,
+];
+const GIT_DIRECTORY: &str = "-C";
 
 /// Splits git's global options from its subcommand and what follows, and
-/// returns the directories its `-C` options move it to, in order.
-fn git_globals<'a, 'b>(mut arguments: &'b [&'a str]) -> (Vec<&'a str>, &'b [&'a str]) {
-    let mut directories = Vec::new();
-    loop {
-        match arguments {
-            [
-                "--no-pager" | "-P" | "--literal-pathspecs" | "--no-optional-locks",
-                rest @ ..,
-            ] => {
-                arguments = rest;
-            }
-            ["-C", directory, rest @ ..] => {
-                directories.push(*directory);
-                arguments = rest;
-            }
-            _ => return (directories, arguments),
-        }
-    }
+/// returns the directories its `-C` options move it to, in order, or `None`
+/// when it takes a global option a read does not.
+fn read_git_globals<'a, 'b>(arguments: &'b [&'a str]) -> Option<(Vec<&'a str>, &'b [&'a str])> {
+    let words: Vec<_> = arguments.iter().copied().map(Some).collect();
+    let (globals, consumed) = git_globals(&words);
+    globals
+        .iter()
+        .all(|global| GIT_READ_GLOBALS.contains(&global.flag))
+        .then(|| {
+            let directories = globals
+                .iter()
+                .filter(|global| global.flag == GIT_DIRECTORY)
+                .filter_map(|global| global.value.flatten())
+                .collect();
+            (directories, &arguments[consumed..])
+        })
+}
+
+fn runs_flagged_command(executable: &str, arguments: &[&str]) -> bool {
+    let words: Vec<_> = arguments.iter().copied().map(Some).collect();
+    command_flag(executable, &words).is_some()
 }
 
 fn git_is_read_only(arguments: &[&str]) -> bool {
-    let (_, arguments) = git_globals(arguments);
+    let Some((_, arguments)) = read_git_globals(arguments) else {
+        return false;
+    };
     let Some((&subcommand, arguments)) = arguments.split_first() else {
         return false;
     };
@@ -1156,7 +1134,9 @@ fn git_stays_in_checkouts(
     let Some(arguments) = reviewed_arguments(scope, globs) else {
         return false;
     };
-    let (directories, rest) = git_globals(&arguments);
+    let Some((directories, rest)) = read_git_globals(&arguments) else {
+        return false;
+    };
     let mut directory = workdir.to_path_buf();
     for moved in directories {
         if moved.starts_with('~') {
@@ -1346,44 +1326,14 @@ fn stays_inside(operand: &str, workdir: &Path) -> bool {
             })
 }
 
-fn denies(arguments: &[&str], denied: &[&str]) -> bool {
-    arguments.iter().any(|argument| {
-        denied.iter().any(|flag| {
-            argument == flag
-                || argument
-                    .strip_prefix(flag)
-                    .is_some_and(|rest| rest.starts_with('='))
-                || (argument.starts_with("--")
-                    && argument.len() > 2
-                    && flag.starts_with(argument.split('=').next().unwrap_or(argument)))
-                || hides_in_cluster(argument, flag)
-        })
-    })
-}
-
-/// A one-letter flag can travel inside a cluster, where `rg -iz` is `rg -i -z`.
-/// Matching whole words would read the cluster as a word of its own and miss it.
-///
-/// A cluster is only a cluster for a single-letter flag, so no long flag is
-/// tested this way, and a pattern that happens to carry the letter costs a
-/// prompt rather than an allowance.
-fn hides_in_cluster(argument: &str, flag: &str) -> bool {
-    let Some(letter) = flag.strip_prefix('-').filter(|rest| rest.len() == 1) else {
-        return false;
-    };
-    argument
-        .strip_prefix('-')
-        .is_some_and(|cluster| !cluster.starts_with('-') && cluster.contains(letter))
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
         CODE_TOOL, DYNAMIC_REFUSAL, FILE_TOOLS, FIND, GIT, NotReadOnly, REDIRECT_REFUSAL,
-        REFUSAL_LEAD, RG, ReadRoots, SED, WEB_TOOL, WRAPPER_REFUSAL, confined_read, is_read_only,
-        refusal, scope_is_read_only, shell_read_only_verdict,
+        REFUSAL_LEAD, RG, ReadRoots, SED, UNPARSED_REFUSAL, WEB_TOOL, WRAPPER_REFUSAL,
+        confined_read, is_read_only, refusal, scope_is_read_only, shell_read_only_verdict,
     };
     use crate::pattern_analysis::shell_facts;
     use test_case::test_case;
@@ -1456,6 +1406,15 @@ mod tests {
     #[test_case("cat $(ls)", Some(DYNAMIC_REFUSAL); "a_command_substitution")]
     #[test_case("ls | xargs cat", Some(WRAPPER_REFUSAL); "xargs")]
     #[test_case("cat notes.md && git log", None; "a_read")]
+    #[test_case("test -f notes.md", None; "test")]
+    #[test_case("[ -f notes.md ]", None; "a_bracket_test")]
+    #[test_case("printf '%s' notes", None; "printf")]
+    #[test_case("test -v 'a[$(id)]'", Some(UNPARSED_REFUSAL); "a_test_that_evaluates")]
+    #[test_case("let n=1", Some(UNPARSED_REFUSAL); "let")]
+    #[test_case("find . -exec rm x ';'", Some(WRAPPER_REFUSAL); "find_exec")]
+    #[test_case("find . -exec rm {} +", Some(WRAPPER_REFUSAL); "find_exec_on_each_match")]
+    #[test_case("rg --pre cat x", Some(WRAPPER_REFUSAL); "rg_pre")]
+    #[test_case("timeout 5 cat notes.md", Some(FILE_TOOLS); "a_runner")]
     fn a_refusal_says_why(command: &str, reason: Option<&str>) {
         let program = parse_bash(command).unwrap();
         let contexts = assumed_contexts(&program, Path::new(PROJECT));

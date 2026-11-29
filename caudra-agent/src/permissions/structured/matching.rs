@@ -17,6 +17,7 @@ use super::{
     resources::PreparedWorkdirs,
 };
 use crate::permissions::{
+    command_readings::{COMMAND_READINGS_ATTRIBUTE, RecordedReadings},
     pattern_matching::CompiledPattern,
     pattern_recognition::{CommandObservation, InvocationOutcome, ObservationProvenance},
     policy::SHELL_EXECUTION_CONTRACT,
@@ -155,7 +156,11 @@ pub(super) fn constraint_covers_resource(
                     .and_then(|compiled| compiled.matches(&observation).ok())
                     .is_some_and(|report| report.is_match())
             }),
-        selector => selector_matches(selector, &resource.value, &resource.kind),
+        selector => {
+            selector_matches(selector, &resource.value, &resource.kind)
+                || intent == RuleIntent::Restrain
+                    && RecordedReadings::of(resource).restrained_by(selector)
+        }
     };
     if !matches_selector {
         return false;
@@ -274,6 +279,7 @@ pub(super) fn protected_coverage_allowed(
                         name.as_str(),
                         COMMAND_OBSERVATION_ATTRIBUTE
                             | COMMAND_OBSERVATION_BINDING_ATTRIBUTE
+                            | COMMAND_READINGS_ATTRIBUTE
                             | NORMALIZED_COMMAND_ATTRIBUTE
                             | OPACITY_ATTRIBUTE
                     )
