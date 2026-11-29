@@ -3928,6 +3928,8 @@ mod tests {
     use caudra_automation::limits::ROLLING_WINDOW_MS;
     use caudra_automation::snapshot::{FiringStatus, WaitReason};
     use caudra_automation::untrusted::Untrusted;
+    use caudra_browser::agent::AgentReply;
+    use caudra_browser::hold::{HandBack, HandBackState};
     #[cfg(unix)]
     use caudra_config::CODE_TOOL_NAME;
     use caudra_config::ToolKey;
@@ -4075,9 +4077,10 @@ mod tests {
         tools::{DescriptionContext, native::peers::TOOL_NAMES as PEER_TOOL_NAMES},
     };
 
+    use crate::tools::native::browser::{BrowserTool, testing::installed};
     use crate::tools::native::code::CODE_FIELD;
     use crate::tools::native::sheet::CHANGED_HEADING;
-    use crate::tools::registry::BoxFuture;
+    use crate::tools::registry::{BoxFuture, Tool};
     #[cfg(unix)]
     use crate::tools::test_support::MOCK_TOOL_OUTPUT;
     use crate::tools::test_support::{NamedMock, stub_ctx_with};
@@ -5669,6 +5672,74 @@ mod tests {
             assert_eq!(tasks.resident_status(&task_id).unwrap().state, FAILED_STATE);
             assert_eq!(session.provider.user_prompts(), vec![PROMPT, PROMPT]);
             shutdown_interactive(handle).await;
+            let database = SessionDatabase::open(&session.state_dir).unwrap();
+            assert!(
+                database
+                    .background_event_accepted(session_id(), &origin.event_id)
+                    .unwrap()
+            );
+        });
+    }
+
+    /// The user handing back a tab the agent handed them wakes the idle session once, with their
+    /// note.
+    #[test]
+    fn a_hand_back_wakes_the_idle_session_once_with_the_users_note() {
+        const CALL: &str = "handoff-call";
+        const TAB: &str = "8A1F";
+        const NOTE: &str = "Logged in, carry on";
+        smol::block_on(async {
+            let session = TestSession::new(false);
+            let handle = session.spawn_session(None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let first = handle.run_rx.recv_async().await.unwrap();
+            let (fake, _turn) = installed(
+                None,
+                AgentReply::Ok(serde_json::to_value(HandBack::waiting(TAB)).unwrap()),
+            );
+            let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(CALL));
+            ctx.background = Some(tasks.clone());
+            let handoff = BrowserTool
+                .parse(&serde_json::json!({"action": "handoff", "reason": "log in"}))
+                .unwrap()
+                .execute(&ctx)
+                .await;
+            assert!(!handoff.is_error, "{:?}", handoff.output);
+            tasks
+                .settle_launches(&[Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: CALL.into(),
+                        content: String::new(),
+                        is_error: false,
+                        output_ref: None,
+                    }],
+                    ..Default::default()
+                }])
+                .await
+                .unwrap();
+            fake.awaited.recv_async().await.unwrap();
+
+            let back = HandBack {
+                state: HandBackState::HandedBack,
+                note: Some(NOTE.to_owned()),
+                ..HandBack::waiting(TAB)
+            };
+            fake.hand_back
+                .send(AgentReply::Ok(serde_json::to_value(back).unwrap()))
+                .unwrap();
+
+            let (text, origin) = wait_for_task_injection(&handle.event_rx).await;
+            wait_for_turn(&handle.event_rx).await;
+            let woken = handle.run_rx.recv_async().await.unwrap();
+            assert!(woken.automatic);
+            assert!(woken.run_id > first.run_id);
+            assert_eq!(woken.task_event_ids, [origin.event_id.as_str()]);
+            assert!(text.contains(NOTE), "{text}");
+            shutdown_interactive(handle).await;
+            assert_eq!(session.provider.user_prompts(), vec![PROMPT, PROMPT]);
             let database = SessionDatabase::open(&session.state_dir).unwrap();
             assert!(
                 database

@@ -232,6 +232,8 @@ pub(crate) enum Status {
     Limit,
     /// `browser.step` took its one action.
     Stepped,
+    /// The user holds the run's tab, and the session waits for them to hand it back.
+    Waiting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -292,6 +294,7 @@ impl Ending {
     /// Waits for the user, who holds the tab until they hand it back.
     fn handoff(reason: &str) -> Self {
         Self {
+            status: Status::Waiting,
             handoff: true,
             ..Self::needs(Need::User, reason)
         }

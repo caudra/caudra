@@ -10,8 +10,8 @@ use caudra_providers::Message;
 use caudra_storage::{
     StateDir,
     background::{
-        BackgroundCursor, JobKind, JobOwner, JobPayload, MAX_INVOCATIONS, QuestionJobMetadata,
-        ShellJobMetadata, TaskEvent, TaskRecord, TranscriptWrite,
+        BackgroundCursor, BrowserWaitMetadata, JobKind, JobOwner, JobPayload, MAX_INVOCATIONS,
+        QuestionJobMetadata, ShellJobMetadata, TaskEvent, TaskRecord, TranscriptWrite,
     },
     id::{EventId, InvocationId, OperationId, SessionId},
     now_epoch,
@@ -47,6 +47,10 @@ const QUESTION_MODE: &str = "question";
 const QUESTION_OUTPUT_LABEL: &str = "output-question";
 const QUESTION_OUTCOME_FIELD: &str = "answers";
 const SHELL_OUTCOME_FIELD: &str = "shell";
+const BROWSER_WAIT_IDENTITY: &str = "browser-wait";
+const BROWSER_WAIT_MODE: &str = "browser";
+const BROWSER_WAIT_OUTPUT_LABEL: &str = "output-browser-wait";
+const BROWSER_WAIT_OUTCOME_FIELD: &str = "hand_back";
 const RETRY_MISMATCH: &str = "job retry differs from the admitted request";
 const FOREIGN_JOB: &str = "job does not belong to this invocation";
 const JOB_PANIC: &str =
@@ -599,6 +603,34 @@ impl JobScope {
             .await
     }
 
+    /// Admits the wait for the user to hand a browser tab back. `execute` waits
+    /// for them and answers what they did. A tab already waited for keeps its
+    /// job, whose card this answers instead.
+    pub async fn admit_browser_wait<F, Fut>(
+        &self,
+        metadata: BrowserWaitMetadata,
+        history: &SubagentHistoryStore,
+        cancel: &CancelToken,
+        deadline: Deadline,
+        execute: F,
+    ) -> Result<TaskCard, String>
+    where
+        F: FnOnce(CancelToken, TaskProvenance) -> Fut + Send + 'static,
+        Fut: Future<Output = ToolDoneEvent> + Send + 'static,
+    {
+        let spec = JobSpec {
+            call_id: metadata.call_id.clone(),
+            root_call_id: metadata.root_call_id.clone(),
+            label: metadata.label.clone(),
+            identity: BROWSER_WAIT_IDENTITY.into(),
+            mode: BROWSER_WAIT_MODE.into(),
+            payload: JobPayload::BrowserWait(metadata),
+            wait_nudge: None,
+        };
+        self.admit_job(spec, history, cancel, deadline, execute)
+            .await
+    }
+
     async fn admit_job<F, Fut>(
         &self,
         spec: JobSpec,
@@ -654,6 +686,11 @@ impl JobScope {
         admission.check()?;
         {
             let state = self.tasks.lock();
+            if let JobPayload::BrowserWait(wait) = &spec.payload
+                && let Some(record) = browser_wait(&state, &wait.tab)
+            {
+                return Ok(TaskCard::from(record));
+            }
             if state.transition.is_some() {
                 return Err(TRANSITION.into());
             }
@@ -888,12 +925,14 @@ impl JobScope {
                         format!("output-{}", shell_output_label(&metadata.command))
                     }
                     JobPayload::Question(_) => QUESTION_OUTPUT_LABEL.into(),
+                    JobPayload::BrowserWait(_) => BROWSER_WAIT_OUTPUT_LABEL.into(),
                     JobPayload::Agent => "output-shell".into(),
                 },
             }),
         };
         let output_field = match record.kind() {
             JobKind::Question => QUESTION_OUTCOME_FIELD,
+            JobKind::BrowserWait => BROWSER_WAIT_OUTCOME_FIELD,
             JobKind::Agent | JobKind::Shell => SHELL_OUTCOME_FIELD,
         };
         let mut outcome = json!({"output": bounded(&terminal, MAX_RESULT_BYTES), "is_error": done.is_error, TASK_DURATION_FIELD: done.accounting.duration_ms, "outcome": done.accounting.outcome});
@@ -1154,6 +1193,15 @@ fn open_questions(state: &State, owner: &JobOwner) -> usize {
         .count()
 }
 
+/// The job of this generation still waiting for the user to hand `tab` back.
+fn browser_wait<'a>(state: &'a State, tab: &str) -> Option<&'a TaskRecord> {
+    state.records.values().find(|record| {
+        record.generation == state.generation
+            && record.active()
+            && matches!(&record.payload, JobPayload::BrowserWait(wait) if wait.tab == tab)
+    })
+}
+
 impl BackgroundTasks {
     /// Deferred questions the main agent is still waiting on.
     pub fn open_questions(&self) -> usize {
@@ -1177,15 +1225,15 @@ mod tests {
         sessions::SessionDatabase,
         tool_outputs::ToolOutputStore,
     };
-    use futures_lite::future::poll_once;
+    use futures_lite::future::{self, poll_once};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        BackgroundTasks, CLOSED, FOREIGN_JOB, JobScope, MAX_DEFERRED_QUESTIONS, QUESTION_CAPACITY,
-        QuestionJobMetadata, RETRY_MISMATCH, RunningShell, STALE_INVOCATION, ShellJobMetadata,
-        WaitNudge,
+        BackgroundTasks, BrowserWaitMetadata, CLOSED, FOREIGN_JOB, JobScope,
+        MAX_DEFERRED_QUESTIONS, QUESTION_CAPACITY, QuestionJobMetadata, RETRY_MISMATCH,
+        RunningShell, STALE_INVOCATION, ShellJobMetadata, WaitNudge,
     };
     use crate::{
         AgentEvent, AgentMode, Envelope, History, SharedBuf, SnapshotLine, StoredSession,
@@ -1198,8 +1246,9 @@ mod tests {
             task_runner::{ModelResolver, TaskHostContext},
         },
         background::{
-            ADMISSION_CANCELLED, DELIVERY_CUE, MAX_BATCH_BYTES, MAX_HISTORY_PAGE, MAX_INVOCATIONS,
-            MAX_RESULT_BYTES, MAX_SHELL_COMMAND_BYTES, QUESTION_INTERRUPTED,
+            ADMISSION_CANCELLED, BROWSER_WAIT_INTERRUPTED, DELIVERY_CUE, MAX_BATCH_BYTES,
+            MAX_HISTORY_PAGE, MAX_INVOCATIONS, MAX_RESULT_BYTES, MAX_SHELL_COMMAND_BYTES,
+            QUESTION_INTERRUPTED,
             tests::{
                 ARCHIVE_LIFECYCLE_COUNT, assert_archive_count, hold_writer, seed_archived_tasks,
             },
@@ -3030,6 +3079,101 @@ mod tests {
                     .as_ref()
                     .and_then(|result| result["error"].as_str()),
                 Some(QUESTION_INTERRUPTED)
+            );
+            restored.shutdown().await.unwrap();
+        });
+    }
+
+    const SECOND_CALL: &str = "second-call";
+    const WAITED_TAB: &str = "8A1F";
+    const OTHER_TAB: &str = "9B2E";
+    const ONE_WAIT_PER_TAB: &str = "a tab already waited for keeps its one wait";
+
+    fn browser_wait(call: &str, tab: &str) -> BrowserWaitMetadata {
+        BrowserWaitMetadata {
+            call_id: call.into(),
+            root_call_id: call.into(),
+            tab: tab.into(),
+            run: None,
+            label: format!("tab {tab}"),
+        }
+    }
+
+    /// Admits a wait for `tab` that lasts until it is cancelled.
+    async fn wait_for(fixture: &Fixture, call: &str, tab: &str) -> TaskCard {
+        let call_id = call.to_owned();
+        fixture
+            .tasks
+            .main_scope()
+            .admit_browser_wait(
+                browser_wait(call, tab),
+                &fixture.history,
+                &CancelToken::none(),
+                Deadline::None,
+                move |cancel, _| async move {
+                    let _ = cancel.race(future::pending::<()>()).await;
+                    ToolDoneEvent::error(call_id, WITHDRAWN_TEXT)
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    #[test_case(WAITED_TAB, true ; "the_same_tab")]
+    #[test_case(OTHER_TAB, false ; "another_tab")]
+    fn a_tab_has_one_wait_however_often_it_is_refused(second_tab: &str, shared: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let first = wait_for(&fixture, CALL, WAITED_TAB).await;
+
+            let second = wait_for(&fixture, SECOND_CALL, second_tab).await;
+
+            assert_eq!(
+                first.task_id == second.task_id,
+                shared,
+                "{ONE_WAIT_PER_TAB}"
+            );
+            assert_eq!(second.kind, JobKind::BrowserWait);
+            assert_eq!(fixture.tasks.active_count(), if shared { 1 } else { 2 });
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_browser_wait_open_at_a_crash_restores_as_interrupted() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let card = fixture
+                .tasks
+                .main_scope()
+                .admit_browser_wait(
+                    browser_wait(CALL, WAITED_TAB),
+                    &fixture.history,
+                    &CancelToken::none(),
+                    Deadline::None,
+                    |_, _| async { ToolDoneEvent::error(CALL.into(), WITHDRAWN_TEXT) },
+                )
+                .await
+                .unwrap();
+            fixture.tasks.join_jobs().await.unwrap();
+            let mut record = fixture.tasks.record(&card.invocation_id).unwrap();
+            record.state = "running".into();
+            record.outcome = None;
+            record.events.clear();
+            fixture.tasks.persist(record).await.unwrap();
+
+            let restored = BackgroundTasks::spawn(fixture.dir.clone(), fixture.session.id)
+                .await
+                .unwrap();
+
+            let status = restored.status(&card.task_id).unwrap();
+            assert_eq!(status.state, "interrupted");
+            assert_eq!(
+                status
+                    .result
+                    .as_ref()
+                    .and_then(|result| result["error"].as_str()),
+                Some(BROWSER_WAIT_INTERRUPTED)
             );
             restored.shutdown().await.unwrap();
         });

@@ -154,6 +154,7 @@ const TRANSCRIPT_UNAVAILABLE: &str =
     "the task's saved transcript is unavailable, so it cannot be continued";
 const QUESTION_INTERRUPTED: &str =
     "The session closed before the user answered; ask again if you still need the answer.";
+const BROWSER_WAIT_INTERRUPTED: &str = "The session closed while it waited for the user to hand a browser tab back. Check `browser.status` before you use that tab again.";
 const RESUME_NOT_BACKGROUND: &str = "a failed task resumed in the background came back waiting";
 const TASK_PROMOTION: &str = "task promotion requires an agent task";
 const OUTCOME_MODEL_FIELD: &str = "model";
@@ -181,7 +182,7 @@ mod snapshot;
 mod wait_nudge;
 mod work;
 
-pub use caudra_storage::background::{QuestionJobMetadata, ShellJobMetadata};
+pub use caudra_storage::background::{BrowserWaitMetadata, QuestionJobMetadata, ShellJobMetadata};
 pub use jobs::{JobScope, JobView, MAX_DEFERRED_QUESTIONS};
 pub(crate) use jobs::{RunningShell, Unsettled};
 pub use shells::{
@@ -237,7 +238,7 @@ impl TaskCard {
             owner: record.owner.clone(),
             shell: match &record.payload {
                 JobPayload::Shell(metadata) => Some(Box::new(metadata.clone())),
-                JobPayload::Agent | JobPayload::Question(_) => None,
+                JobPayload::Agent | JobPayload::Question(_) | JobPayload::BrowserWait(_) => None,
             },
             task_id: record.task_id.clone(),
             invocation_id: record.invocation_id.clone(),
@@ -818,6 +819,7 @@ impl BackgroundTasks {
                     if record.active() {
                         let error = match record.kind() {
                             JobKind::Question => QUESTION_INTERRUPTED,
+                            JobKind::BrowserWait => BROWSER_WAIT_INTERRUPTED,
                             JobKind::Agent | JobKind::Shell => INTERRUPTED,
                         };
                         record.state = INTERRUPTED_STATE.into();
@@ -2448,7 +2450,11 @@ impl BackgroundTasks {
                     && record.request.get("call_id").and_then(Value::as_str)
                         == Some(child.parent_tool_use_id.as_str())
             }),
-            (JobPayload::Shell(_) | JobPayload::Question(_), JobOwner::Main, None) => true,
+            (
+                JobPayload::Shell(_) | JobPayload::Question(_) | JobPayload::BrowserWait(_),
+                JobOwner::Main,
+                None,
+            ) => true,
             (JobPayload::Shell(_), JobOwner::Child { invocation_id }, Some(child)) => {
                 record
                     .request
@@ -2603,6 +2609,7 @@ impl BackgroundTasks {
         {
             let execution = match (record.kind(), record.state.as_str()) {
                 (JobKind::Question, "queued" | "running") => "awaiting answer",
+                (JobKind::BrowserWait, "queued" | "running") => "awaiting hand-back",
                 (_, "queued") => "queued",
                 (_, "running") => "running",
                 (_, "cancelling") => "cancelling",
@@ -2617,6 +2624,7 @@ impl BackgroundTasks {
                 JobKind::Agent => "task",
                 JobKind::Shell => "shell",
                 JobKind::Question => "question",
+                JobKind::BrowserWait => "browser wait",
             };
             snapshot.add(kind, &record.task_id, execution, label, None);
         }
@@ -4018,6 +4026,7 @@ fn delivery_text<'a>(
             command_block(&metadata.command)
         ),
         JobPayload::Question(_) => question::delivery_text(&record.task_id, kind, &body),
+        JobPayload::BrowserWait(_) => format!("Browser wait {}: {kind}.\n\n{body}", record.task_id),
         JobPayload::Agent => {
             let ran_on = match event.terminal {
                 true => ran_on(record.outcome.as_ref()),
@@ -4612,6 +4621,7 @@ fn mark_shutdown_interrupted(record: &mut TaskRecord, outcome: &mut Value) {
         JobKind::Agent => SHUTDOWN_INTERRUPTED,
         JobKind::Shell => SHUTDOWN_JOB_INTERRUPTED,
         JobKind::Question => QUESTION_INTERRUPTED,
+        JobKind::BrowserWait => BROWSER_WAIT_INTERRUPTED,
     };
     outcome["error"] = json!(error);
     outcome[RESTART_PENDING_FIELD] = json!(true);

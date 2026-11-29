@@ -906,7 +906,8 @@ fn a_human_check_hands_the_tab_to_the_user() {
 
     let result = run(&harness, spec(&[]), false);
 
-    assert_eq!(result["needs"], "user", "{result}");
+    assert_eq!(result["status"], "waiting", "{result}");
+    assert_eq!(result["needs"], "user");
     assert_eq!(result["reason"], CHALLENGE_HANDOFF);
     let statuses: Vec<StepStatus> = shown_steps(&harness)
         .iter()
@@ -935,7 +936,7 @@ fn a_tab_the_user_took_over_waits_for_them(driver: BrowserDriver, handed: bool) 
 
     let result = run(&harness, driven, false);
 
-    assert_eq!(result["status"], "needs", "{result}");
+    assert_eq!(result["status"], "waiting", "{result}");
     assert_eq!(result["needs"], "user");
     assert_eq!(result["reason"], TAKEN_OVER);
     assert!(harness.requests.lock().unwrap().is_empty());

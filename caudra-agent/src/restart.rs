@@ -936,6 +936,10 @@ pub fn job_line(job: &InterruptedJob, resumed: bool) -> String {
             "question `{}`: closed unanswered; ask again if you still need the answer",
             job.label
         ),
+        JobKind::BrowserWait => format!(
+            "browser wait `{}`: closed before the user handed the tab back; check `browser.status` before you use it",
+            job.label
+        ),
     }
 }
 
