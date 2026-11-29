@@ -47,7 +47,7 @@ use caudra_config::config_file::{
 };
 use caudra_config::providers::slugify;
 use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
-use caudra_lua::PluginHost;
+use caudra_lua::{PluginHost, ProjectInit, ProjectInitRun, UntrustedInit};
 use caudra_providers::accounts::{parse_account_overrides, set_process_selection};
 use caudra_storage::accounts::{AccountSelection, ensure_legacy_auth_migrated};
 use caudra_storage::paths;
@@ -69,6 +69,9 @@ pub use restart::{Finish, restart};
 /// command it runs. Windows reads the last two, Unix the first.
 const TEMP_DIR_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 const INIT_LUA_SKIPPED: &str = "init.lua not loaded, because Lua plugins are experimental and turned off; move its settings to caudra.toml (`caudra config example` lists them all), or set `experimental.lua_plugins = true` in the global caudra.toml and restart Caudra";
+const INIT_LUA_UNTRUSTED: &str = "project init.lua not run, because these exact files are not trusted; read .caudra/init.lua, .caudra/lua/ and .caudra/plugin.toml, then trust them with /init-lua trust in the TUI";
+/// Enough of a digest for the user to tell two versions apart.
+const SHORT_DIGEST_LEN: usize = 12;
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
 const ACCOUNT_ENV: &str = "CAUDRA_ACCOUNT";
@@ -148,6 +151,9 @@ struct LuaLayers {
     project: Option<(PathBuf, RawConfig)>,
     /// The tools they registered, which the tool lists may name.
     tools: Vec<String>,
+    /// The project `init.lua` that did not run because its files are not
+    /// trusted, which the TUI offers to trust.
+    untrusted_project: Option<UntrustedInit>,
 }
 
 enum InitLua<'a> {
@@ -215,13 +221,20 @@ fn load_recorded_settings(
                 layers.global.clone_from(&lua);
                 lua
             }
-            InitLua::Project => {
-                let lua = plugin_host
-                    .run_project_init(cwd)
-                    .context("run the project init.lua")?;
-                layers.project = lua.clone().map(|lua| (cwd.to_path_buf(), lua));
-                lua
-            }
+            InitLua::Project => match plugin_host
+                .run_project_init(cwd, &StateDir::resolve()?)
+                .context("run the project init.lua")?
+            {
+                ProjectInitRun::Ran(lua) => {
+                    let lua = lua.map(|lua| *lua);
+                    layers.project = lua.clone().map(|lua| (cwd.to_path_buf(), lua));
+                    lua
+                }
+                ProjectInitRun::Untrusted(untrusted) => {
+                    layers.untrusted_project = Some(untrusted);
+                    None
+                }
+            },
         })
     })?;
     layers.tools = plugin_host.tool_names();
@@ -266,10 +279,31 @@ fn settings_notices(cli: &Cli, cwd: &Path, remote: bool) -> Vec<String> {
             notices.push(format!("{INIT_LUA_SKIPPED}: {}", skipped.join(", ")));
         }
     }
+    if let Some(untrusted) = untrusted_project_init(cli, cwd, remote) {
+        notices.push(format!(
+            "{INIT_LUA_UNTRUSTED}: {} (sha256 {})",
+            untrusted.path.display(),
+            &untrusted.digest[..SHORT_DIGEST_LEN]
+        ));
+    }
     if cli.startup.features_changed() {
         notices.push(FEATURES_CHANGED.to_owned());
     }
     notices
+}
+
+/// Reads the project Lua to check its trust, without running any of it. A
+/// project whose Lua cannot be read reports nothing here, since the run
+/// itself refuses it with the reason.
+fn untrusted_project_init(cli: &Cli, cwd: &Path, remote: bool) -> Option<UntrustedInit> {
+    if remote || !cli.runs_lua() {
+        return None;
+    }
+    let state_dir = StateDir::resolve().ok()?;
+    ProjectInit::read(cwd)
+        .ok()
+        .flatten()
+        .and_then(|init| init.untrusted(&state_dir))
 }
 
 /// Settles what only the startup policy decides, once the permissions are
@@ -853,14 +887,17 @@ mod tests {
 
     use caudra_agent::tools::{ToolFilter, ToolRegistry};
     use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
+    use caudra_lua::ProjectInit;
     use caudra_storage::sessions::PermissionMode;
+    use caudra_storage::{StateDir, init_lua_trust};
     use clap::Parser;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        INIT_LUA_SKIPPED, Result, cli_plugin_host, load_config, load_settings,
-        permission_mode_seed, require_requested_features, settings_notices,
+        INIT_LUA_SKIPPED, INIT_LUA_UNTRUSTED, Result, cli_plugin_host, load_config,
+        load_recorded_settings, load_settings, permission_mode_seed, require_requested_features,
+        settings_notices,
     };
     use crate::cli::Cli;
     use crate::startup::Startup;
@@ -874,6 +911,8 @@ mod tests {
     const PROJECT_TOML: &str = "project/.caudra/caudra.toml";
     const PROJECT_LUA: &str = "project/.caudra/init.lua";
     const BROKEN_LUA: &str = "error('init.lua ran')";
+    const EMPTY_LUA: &str = "-- nothing to set up";
+    const TRUSTED_ONLY: &str = "a project init.lua must run only once its files are trusted";
     const LUA_ON: FeatureFlags = FeatureFlags::NONE.with(Feature::LuaPlugins);
     const PLUGIN_TOOL: &str = "probe_tool";
     const CAPITALIZED_PLUGIN_TOOL: &str = "ProbeTool";
@@ -940,6 +979,17 @@ mod tests {
             cli
         }
 
+        /// Trusts the project's `init.lua` as the user would after reading it.
+        fn trust_project_init(&self) {
+            let init = ProjectInit::read(&self.project()).unwrap().unwrap();
+            init_lua_trust::trust(
+                &StateDir::resolve().unwrap(),
+                &self.project(),
+                init.digest(),
+            )
+            .unwrap();
+        }
+
         fn settings(&self, remote: bool) -> Result<RawConfig> {
             let cli = self.cli(&["caudra"]);
             let mut host = cli_plugin_host(&cli, Arc::new(ToolRegistry::new()))?;
@@ -996,11 +1046,38 @@ mod tests {
         assert_eq!(config.agent.features, features);
     }
 
-    #[test_case(false; "local")]
-    #[test_case(true; "remote")]
-    fn a_live_host_runs_only_the_applicable_init_lua(remote: bool) {
+    #[test_case(false, false, false; "untrusted_local_is_skipped")]
+    #[test_case(false, true, true; "trusted_local_runs")]
+    #[test_case(true, true, false; "remote_skips_the_project")]
+    fn a_live_host_runs_only_a_trusted_project_init_lua(remote: bool, trusted: bool, runs: bool) {
         let fixture = Fixture::new(LUA_ON, &[(PROJECT_LUA, BROKEN_LUA)]);
-        assert_eq!(fixture.settings(remote).is_err(), !remote);
+        if trusted {
+            fixture.trust_project_init();
+        }
+        assert_eq!(fixture.settings(remote).is_err(), runs, "{TRUSTED_ONLY}");
+    }
+
+    #[test_case(false, true; "untrusted")]
+    #[test_case(true, false; "trusted")]
+    fn an_untrusted_project_init_lua_is_reported(trusted: bool, reported: bool) {
+        let fixture = Fixture::new(LUA_ON, &[(PROJECT_LUA, EMPTY_LUA)]);
+        if trusted {
+            fixture.trust_project_init();
+        }
+        let cli = fixture.cli(&["caudra"]);
+        let notices = settings_notices(&cli, &fixture.project(), false);
+        assert_eq!(
+            notices
+                .iter()
+                .any(|notice| notice.starts_with(INIT_LUA_UNTRUSTED)),
+            reported,
+            "{notices:?}"
+        );
+        let mut host = cli_plugin_host(&cli, Arc::new(ToolRegistry::new())).unwrap();
+        let (_, layers) =
+            load_recorded_settings(&host, &fixture.startup, &fixture.project(), false).unwrap();
+        host.shutdown_checked().unwrap();
+        assert_eq!(layers.untrusted_project.is_some(), reported);
     }
 
     #[test]

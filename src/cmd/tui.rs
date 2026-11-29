@@ -2040,6 +2040,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 sessions: std::mem::take(&mut tabs),
                 focused,
                 startup_warnings: std::mem::take(&mut warnings),
+                untrusted_init_lua: stack.lua_layers.untrusted_project.clone(),
                 joined_groups: std::mem::take(&mut joined_groups),
                 launch_automations: std::mem::take(&mut launch_automations),
                 launch_autopilot: std::mem::take(&mut launch_autopilot),

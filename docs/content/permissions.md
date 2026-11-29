@@ -587,7 +587,7 @@ Project shell allows require trust before they become active. On startup, the TU
 
 The TUI also reloads both files when they change on disk, before further tool calls. Deny and ask rules apply at once. An edit to the project rules invalidates trust, so project allows stay inactive until you review them in `/permissions`. A `[review permissions]` chip in the status bar opens the review. Neither the agent nor a repository can grant access by writing the file. A file that fails to load denies every tool call until it loads again, as at startup, and a red `[permissions.toml invalid]` chip stays in the status bar meanwhile. See [Hot reload](/docs/configuration/#hot-reload).
 
-A checkout of a git repository also accepts trust granted at the same place in a linked worktree or other checkout of that repository, as long as the digest is identical. The grant itself stays with the checkout where you made it. Revoking trust in any checkout revokes it at the same place in all of them. Project MCP servers follow the same rule. See [Trust across checkouts](/docs/worktrees/#trust-across-checkouts).
+A checkout of a git repository also accepts trust granted at the same place in a linked worktree or other checkout of that repository, as long as the digest is identical. The grant itself stays with the checkout where you made it. Revoking trust in any checkout revokes it at the same place in all of them. Project MCP servers and the [project `init.lua`](/docs/plugins/#project-trust) follow the same rule. See [Trust across checkouts](/docs/worktrees/#trust-across-checkouts).
 
 An unreadable or malformed permissions file fails closed. Caudra disables inherited allows and denies tool calls until the file is fixed.
 
