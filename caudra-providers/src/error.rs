@@ -5,8 +5,9 @@
 
 use std::time::Duration;
 
+use caudra_config::client::{Body, Response, TransportError};
 use futures_lite::io::AsyncReadExt;
-use isahc::http::HeaderMap;
+use http::HeaderMap;
 use serde_json::Value;
 
 use crate::accounts::Reroute;
@@ -98,9 +99,9 @@ pub enum AgentError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("http: {0}")]
-    Http(#[from] isahc::Error),
+    Http(#[from] TransportError),
     #[error("http request: {0}")]
-    HttpRequest(#[from] isahc::http::Error),
+    HttpRequest(#[from] http::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("channel send failed")]
@@ -177,7 +178,8 @@ impl AgentError {
                     || *status >= 500
                     || (!NEVER_TRANSIENT_STATUSES.contains(status) && is_transient_message(message))
             }
-            Self::Io(_) | Self::Http(_) | Self::Timeout { .. } => true,
+            Self::Io(_) | Self::Timeout { .. } => true,
+            Self::Http(error) => error.is_transient(),
             Self::Config { .. }
             | Self::Tool { .. }
             | Self::Channel
@@ -199,7 +201,8 @@ impl AgentError {
             return false;
         }
         match self {
-            Self::Io(_) | Self::Http(_) | Self::Timeout { .. } => true,
+            Self::Io(_) | Self::Timeout { .. } => true,
+            Self::Http(error) => error.is_transient(),
             Self::Api {
                 status, message, ..
             } => {
@@ -336,6 +339,7 @@ impl AgentError {
             } => api_user_message(*status, message),
             Self::Tool { tool, message } => format!("{tool}: {message}"),
             Self::Io(e) => format!("I/O error: {e}"),
+            Self::Http(error) if !error.is_transient() => format!("request error: {error}"),
             Self::Http(_) => "connection error, check your network".into(),
             Self::Timeout { .. } => "stream timed out, retrying".into(),
             Self::HttpRequest(e) => format!("request error: {e}"),
@@ -353,7 +357,7 @@ impl AgentError {
         }
     }
 
-    pub async fn from_response(response: isahc::Response<isahc::AsyncBody>) -> Self {
+    pub async fn from_response(response: Response) -> Self {
         let status = response.status().as_u16();
         let retry_after = parse_retry_after(response.headers());
         let message = read_error_body(response.into_body()).await;
@@ -553,7 +557,7 @@ fn positive_secs(secs: f64) -> Option<Duration> {
 /// misbehaved, so it gets both a size cap and its own deadline. Without them a
 /// server that accepts the request and then dribbles forever parks the agent
 /// task with no stream timeout covering it.
-async fn read_error_body(body: isahc::AsyncBody) -> String {
+async fn read_error_body(body: Body) -> String {
     let read = async {
         let mut buf = Vec::new();
         match body.take(ERROR_BODY_CAP).read_to_end(&mut buf).await {
@@ -588,11 +592,12 @@ impl From<caudra_storage::StorageError> for AgentError {
 mod tests {
     use super::*;
     use crate::retry::{DelaySource, RetryDecision, RetryState};
-    use isahc::http::{HeaderName, HeaderValue};
-    use isahc::{AsyncBody, Response};
+    use caudra_config::client::{Body, TransportErrorKind};
+    use http::{HeaderName, HeaderValue, Response};
     use test_case::test_case;
 
     const BODY: &str = "bad input";
+    const TRANSPORT_FAILURE: &str = "connection reset";
     const STEERING_RULE: &str = "empty_output";
     const STEERING_KIND: &str = "steering_exhausted";
     const STEERING_MESSAGE: &str = "automatic recovery limit reached for empty_output; review the partial output and resume or adjust steering limits";
@@ -690,6 +695,19 @@ mod tests {
         assert_eq!(api(status).is_retryable(), expected);
     }
 
+    #[test_case(TransportErrorKind::Connect, true ; "connect")]
+    #[test_case(TransportErrorKind::Timeout, true ; "timeout")]
+    #[test_case(TransportErrorKind::Transport, true ; "transport")]
+    #[test_case(TransportErrorKind::InvalidRequest, false ; "invalid_request")]
+    fn transport_errors_retry_unless_the_request_is_invalid(
+        kind: TransportErrorKind,
+        expected: bool,
+    ) {
+        let error = AgentError::Http(TransportError::new(kind, TRANSPORT_FAILURE));
+        assert_eq!(error.is_retryable(), expected);
+        assert_eq!(error.is_outage(), expected);
+    }
+
     #[test_case(FREE_USAGE_EXHAUSTED_BODY ; "top_level_code")]
     #[test_case(NESTED_FREE_USAGE_EXHAUSTED_BODY ; "nested_code")]
     fn free_usage_exhaustion_preserves_response_without_retrying(body: &str) {
@@ -697,7 +715,7 @@ mod tests {
             let response = Response::builder()
                 .status(429)
                 .header(HEADER_RETRY_AFTER, QUOTA_RESET_HEADER)
-                .body(AsyncBody::from(body.to_owned()))
+                .body(Body::from_bytes(body.to_owned()))
                 .unwrap();
             let error = AgentError::from_response(response).await;
             assert!(error.is_free_usage_exhausted());
@@ -915,7 +933,7 @@ mod tests {
             let response = Response::builder()
                 .status(429)
                 .header(HEADER_RETRY_AFTER, header)
-                .body(AsyncBody::from(QUOTA_RESET_BODY))
+                .body(Body::from_bytes(QUOTA_RESET_BODY))
                 .unwrap();
             let error = AgentError::from_response(response).await;
             assert!(error.is_retryable());

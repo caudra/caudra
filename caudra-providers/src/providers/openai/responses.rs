@@ -2,10 +2,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use caudra_config::client::HttpClient;
 use caudra_storage::auth::now_millis;
 use flume::Sender;
 use futures_lite::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
-use isahc::{HttpClient, Request};
+use http::Request;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
@@ -314,7 +315,7 @@ pub(crate) async fn do_stream(
         "sending Responses API request"
     );
 
-    let response = client.send_async(request).await?;
+    let response = client.send(request).await?;
     let status = response.status().as_u16();
 
     if status == 200 {

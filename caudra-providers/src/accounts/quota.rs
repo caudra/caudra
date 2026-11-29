@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use isahc::http::HeaderMap;
+use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 const FIVE_HOURS_SECS: u64 = 5 * 60 * 60;
@@ -250,7 +250,7 @@ pub fn from_codex_headers(headers: &HeaderMap, now_ms: u64) -> Vec<QuotaWindow> 
 
 #[cfg(test)]
 mod tests {
-    use isahc::http::HeaderValue;
+    use http::HeaderValue;
     use test_case::test_case;
 
     use super::*;

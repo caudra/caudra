@@ -1,12 +1,11 @@
+use std::io;
 use std::thread;
 use std::time::Duration;
 
-use caudra_config::user_agent;
+use caudra_config::client::HttpClient;
 use caudra_storage::accounts::{AccountIdentity, StoredSecret};
 use caudra_storage::auth::{OAuthTokens, now_millis};
-use isahc::ReadResponseExt;
-use isahc::config::{Configurable, VersionNegotiation};
-use isahc::http::header::USER_AGENT;
+use http::Request;
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, error};
@@ -14,7 +13,7 @@ use tracing::{debug, error};
 use crate::AgentError;
 use crate::accounts::{AccountSecret, LoginCredential};
 use crate::providers::oauth::{AccountStore, RefreshReason, jwt_claims};
-use crate::providers::{ResolvedAuth, urlenc};
+use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const PROVIDER: &str = "openai";
@@ -55,18 +54,15 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
-fn http_client(timeout: Duration) -> Result<isahc::HttpClient, AgentError> {
-    caudra_config::https_proxy_route()
-        .apply(isahc::HttpClient::builder())
-        .default_header(USER_AGENT, user_agent())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("http client: {e}"),
-        })
+fn http_client(timeout: Duration) -> Result<HttpClient, AgentError> {
+    exchange_client(
+        &caudra_config::https_proxy_route(),
+        CONNECT_TIMEOUT,
+        timeout,
+    )
+    .map_err(|e| AgentError::Config {
+        message: format!("http client: {e}"),
+    })
 }
 
 fn extract_account_id(token: &str) -> Option<String> {
@@ -124,24 +120,27 @@ fn request_device_code() -> Result<DeviceCodeResponse, AgentError> {
     let body = serde_json::json!({"client_id": CLIENT_ID});
     let json_body = serde_json::to_vec(&body)?;
 
-    let request = isahc::Request::builder()
+    let request = Request::builder()
         .method("POST")
         .uri(DEVICE_CODE_URL)
         .header("content-type", "application/json")
         .body(json_body)?;
 
-    let mut resp = client.send(request).map_err(|e| AgentError::Config {
-        message: format!("device code request: {e}"),
-    })?;
+    let mut resp = client
+        .send_blocking(request)
+        .map_err(|e| AgentError::Config {
+            message: format!("device code request: {e}"),
+        })?;
 
     if resp.status().as_u16() != 200 {
-        let body_text = resp.text().unwrap_or_else(|_| "unknown error".into());
+        let body_text =
+            io::read_to_string(resp.body_mut()).unwrap_or_else(|_| "unknown error".into());
         return Err(AgentError::Config {
             message: format!("device code request failed: {body_text}"),
         });
     }
 
-    let body_text = resp.text()?;
+    let body_text = io::read_to_string(resp.body_mut())?;
     serde_json::from_str(&body_text).map_err(Into::into)
 }
 
@@ -166,24 +165,27 @@ fn poll_device_token(device: &DeviceCodeResponse) -> Result<DeviceTokenResponse,
 
         thread::sleep(poll_interval);
 
-        let request = isahc::Request::builder()
+        let request = Request::builder()
             .method("POST")
             .uri(DEVICE_TOKEN_URL)
             .header("content-type", "application/json")
             .body(json_body.clone())?;
 
-        let mut resp = client.send(request).map_err(|e| AgentError::Config {
-            message: format!("device token poll: {e}"),
-        })?;
+        let mut resp = client
+            .send_blocking(request)
+            .map_err(|e| AgentError::Config {
+                message: format!("device token poll: {e}"),
+            })?;
 
         if resp.status().as_u16() == 200 {
-            let body_text = resp.text()?;
+            let body_text = io::read_to_string(resp.body_mut())?;
             return serde_json::from_str(&body_text).map_err(Into::into);
         }
 
         let status = resp.status().as_u16();
         if status != 403 && status != 404 {
-            let body_text = resp.text().unwrap_or_else(|_| "unknown error".into());
+            let body_text =
+                io::read_to_string(resp.body_mut()).unwrap_or_else(|_| "unknown error".into());
             return Err(AgentError::Config {
                 message: format!("device token poll failed ({status}): {body_text}"),
             });
@@ -206,24 +208,27 @@ fn exchange_device_token(device_token: &DeviceTokenResponse) -> Result<TokenResp
         urlenc(&device_token.code_verifier),
     );
 
-    let request = isahc::Request::builder()
+    let request = Request::builder()
         .method("POST")
         .uri(OAUTH_TOKEN_URL)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(form_body.into_bytes())?;
 
-    let mut resp = client.send(request).map_err(|e| AgentError::Config {
-        message: format!("token exchange: {e}"),
-    })?;
+    let mut resp = client
+        .send_blocking(request)
+        .map_err(|e| AgentError::Config {
+            message: format!("token exchange: {e}"),
+        })?;
 
     if resp.status().as_u16() != 200 {
-        let body_text = resp.text().unwrap_or_else(|_| "unknown error".into());
+        let body_text =
+            io::read_to_string(resp.body_mut()).unwrap_or_else(|_| "unknown error".into());
         return Err(AgentError::Config {
             message: format!("token exchange failed: {body_text}"),
         });
     }
 
-    let body_text = resp.text()?;
+    let body_text = io::read_to_string(resp.body_mut())?;
     serde_json::from_str(&body_text).map_err(Into::into)
 }
 
@@ -271,24 +276,25 @@ pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentE
         urlenc(CLIENT_ID),
     );
 
-    let request = isahc::Request::builder()
+    let request = Request::builder()
         .method("POST")
         .uri(OAUTH_TOKEN_URL)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(form_body.into_bytes())?;
 
-    let mut resp = client.send(request)?;
+    let mut resp = client.send_blocking(request)?;
 
     let status = resp.status().as_u16();
     if status != 200 {
-        let body_text = resp.text().unwrap_or_else(|_| "unknown error".into());
+        let body_text =
+            io::read_to_string(resp.body_mut()).unwrap_or_else(|_| "unknown error".into());
         return Err(AgentError::api(
             oauth_error_status(status, &body_text),
             format!("OpenAI token refresh failed ({status}): {body_text}"),
         ));
     }
 
-    let body_text = resp.text()?;
+    let body_text = io::read_to_string(resp.body_mut())?;
     let token_resp: TokenResponse = serde_json::from_str(&body_text)?;
     into_oauth_tokens(token_resp, Some(tokens))
 }

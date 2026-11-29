@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use caudra_config::user_agent;
 use caudra_storage::StateDir;
 use futures_lite::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
-use isahc::Request;
+use http::Request;
 use serde_json::{Value, json};
 use tracing::debug;
 
@@ -113,7 +113,7 @@ pub(super) async fn generate(
         "requesting image generation"
     );
 
-    let response = client.send_async(http_request).await?;
+    let response = client.send(http_request).await?;
     if !response.status().is_success() {
         return Err(AgentError::from_response(response).await);
     }

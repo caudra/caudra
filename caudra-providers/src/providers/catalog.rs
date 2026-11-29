@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_models::{ALLOWED_NPM, BLOCKED_CATALOG_PROVIDERS, npm_endpoint};
 use flume::Sender;
-use isahc::Request;
+use http::Request;
 use serde_json::Value;
 use tracing::debug;
 
@@ -534,7 +534,7 @@ pub(crate) async fn send_catalog_request(
                 )
                 .body(serde_json::to_vec(&wire.body)?)?;
             debug!(model = %model.id, "sending Anthropic-format request via catalog");
-            let response = chat_compat.client().send_async(request).await?;
+            let response = chat_compat.client().send(request).await?;
             if response.status().as_u16() == 200 {
                 anthropic::parse_sse(response, event_tx, chat_compat.stream_timeout()).await
             } else {

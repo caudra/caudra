@@ -1,12 +1,11 @@
 use std::fs;
-use std::io::Error;
+use std::io::{self, Error};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use caudra_storage::auth::now_millis;
 use caudra_storage::paths;
-use isahc::ReadResponseExt;
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
+use http::Request;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -228,20 +227,16 @@ fn curated_fallback() -> Vec<CachedModel> {
 }
 
 fn fetch_catalog(access: &str) -> FetchOutcome {
-    let client = match caudra_config::https_proxy_route()
-        .apply(isahc::HttpClient::builder())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(FETCH_TIMEOUT)
-        .redirect_policy(RedirectPolicy::None)
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-    {
+    let client = match crate::providers::exchange_client(
+        &caudra_config::https_proxy_route(),
+        CONNECT_TIMEOUT,
+        FETCH_TIMEOUT,
+    ) {
         Ok(client) => client,
         Err(_) => return FetchOutcome::Transient,
     };
 
-    let request = match isahc::Request::builder()
+    let request = match Request::builder()
         .method("GET")
         .uri(CLI_MODELS_URL)
         .header("accept", "application/json")
@@ -252,13 +247,13 @@ fn fetch_catalog(access: &str) -> FetchOutcome {
         .header("x-grok-client-identifier", auth::CLIENT_IDENTIFIER)
         .header("x-grok-client-version", auth::client_version())
         .header("x-grok-client-mode", "headless")
-        .body(())
+        .body(Vec::new())
     {
         Ok(request) => request,
         Err(_) => return FetchOutcome::Transient,
     };
 
-    let mut resp = match client.send(request) {
+    let mut resp = match client.send_blocking(request) {
         Ok(resp) => resp,
         Err(e) => {
             debug!(error = %e, "xAI catalog request failed");
@@ -277,7 +272,7 @@ fn fetch_catalog(access: &str) -> FetchOutcome {
         return FetchOutcome::Permanent;
     }
 
-    let body = match resp.text() {
+    let body = match io::read_to_string(resp.body_mut()) {
         Ok(body) => body,
         Err(_) => return FetchOutcome::Invalid,
     };

@@ -1746,8 +1746,8 @@ dependencies = [
  "futures-lite",
  "getrandom 0.4.3",
  "hmac",
+ "http",
  "inventory",
- "isahc",
  "jiff",
  "keyring",
  "open",
@@ -1774,7 +1774,9 @@ dependencies = [
 name = "caudra-proxy"
 version = "0.2.0-preview.17"
 dependencies = [
+ "bytes",
  "futures-lite",
+ "http",
  "isahc",
  "reqwest",
  "rustix",
