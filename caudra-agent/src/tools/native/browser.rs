@@ -34,7 +34,7 @@ use workcell_mcp_web::{
 };
 
 use crate::background::BrowserWaitMetadata;
-use crate::browser_run::{Driver, RunSpec, SideComposer, Sleep};
+use crate::browser_run::{Clock, Driver, RunSpec, SideComposer, Sleep};
 use crate::cancel::CancelToken;
 use crate::scratch;
 use crate::tools::registry::{
@@ -82,6 +82,15 @@ const REASON_FIELD: &str = "reason";
 const WAITING_STATUS: &str = "waiting";
 const NO_WAIT: &str = "Caudra cannot wait for the user to hand the tab back in this session, so do not end your turn for it";
 const WAIT_FAILED: &str = "Caudra stopped waiting for the user to hand the tab back";
+/// What a wait that could not reach the browser server ends with. The server forgets who waits
+/// for its tabs when it stops.
+const LOST_SERVER: &str = "Caudra could not reach the browser server, which forgets who waits for its tabs when it stops. Check `browser.status` before you use that tab again.";
+/// Failures in a row to reach the browser server after which a wait gives up.
+const MAX_WAIT_FAILURES: u32 = 6;
+/// The pause after a wait's first failure to reach the server, doubling with each one after.
+const WAIT_RETRY: Duration = Duration::from_secs(1);
+/// How long a cancelled wait tries to tell the server it stopped waiting.
+const FORGET_DEADLINE: Duration = Duration::from_secs(5);
 const UNREADABLE_HAND_BACK: &str = "the browser answered the wait in a form Caudra does not read";
 const WAIT_CANCELLED: &str = "the wait for the user to hand the tab back was cancelled";
 const ACTIONS: &[&str] = &[
@@ -567,7 +576,7 @@ async fn wait(ctx: &ToolContext, held: Held, run: Option<String>) -> Result<Task
             &ctx.subagent_history,
             &ctx.cancel,
             ctx.deadline,
-            move |cancel, _| await_hand_back(reach, call, run, cancel, call_id),
+            move |cancel, _| await_hand_back(reach, call, run, cancel, call_id, Arc::new(Sleep)),
         )
         .await
         .map_err(|error| format!("{NO_WAIT}: {error}"))?;
@@ -577,43 +586,82 @@ async fn wait(ctx: &ToolContext, held: Held, run: Option<String>) -> Result<Task
 }
 
 /// Asks again each slice until the user hands the tab back, stops the agent, or the tab goes.
-/// `run` is the run to resume when the hold does not name one.
+/// `run` is the run to resume when the hold does not name one. A server it cannot reach it asks
+/// again after a pause that doubles each time, until [`MAX_WAIT_FAILURES`] in a row. Cancelled,
+/// it tells the server the session no longer waits.
 async fn await_hand_back(
     reach: Arc<dyn BrowserReach>,
     call: AgentCall,
     run: Option<String>,
     cancel: CancelToken,
     call_id: String,
+    clock: Arc<dyn Clock>,
 ) -> ToolDoneEvent {
+    let cancelled = |call_id| {
+        ToolDoneEvent::error(call_id, WAIT_CANCELLED).with_failure(ToolFailure::Cancelled)
+    };
+    let mut failures = 0;
     loop {
-        let reply = match cancel.race(reach.call(call.clone())).await {
-            Ok(reply) => reply,
-            Err(_) => {
-                return ToolDoneEvent::error(call_id, WAIT_CANCELLED)
-                    .with_failure(ToolFailure::Cancelled);
-            }
+        let Ok(reply) = cancel.race(reach.call(call.clone())).await else {
+            forget(&*reach, &call, &*clock).await;
+            return cancelled(call_id);
         };
-        let text = match Result::<Value, String>::from(reply) {
-            Ok(answer) => match serde_json::from_value::<HandBack>(answer) {
-                Ok(back) if back.state == HandBackState::Waiting => continue,
-                Ok(mut back) => {
-                    back.run = back.run.or(run);
-                    hand_back_text(&back)
-                }
-                Err(error) => {
+        let answer = match Result::<Value, String>::from(reply) {
+            Ok(answer) => answer,
+            Err(error) => {
+                failures += 1;
+                if failures == MAX_WAIT_FAILURES {
                     return ToolDoneEvent::error(
                         call_id,
-                        format!("{UNREADABLE_HAND_BACK}: {error}"),
+                        format!("{WAIT_FAILED}: {LOST_SERVER} ({error})"),
                     );
                 }
-            },
-            Err(error) => return ToolDoneEvent::error(call_id, format!("{WAIT_FAILED}: {error}")),
+                let pause = WAIT_RETRY * 2u32.pow(failures - 1);
+                if cancel.race(clock.sleep(pause)).await.is_err() {
+                    forget(&*reach, &call, &*clock).await;
+                    return cancelled(call_id);
+                }
+                continue;
+            }
+        };
+        failures = 0;
+        let text = match serde_json::from_value::<HandBack>(answer) {
+            Ok(back) if back.state == HandBackState::Waiting => continue,
+            Ok(mut back) => {
+                back.run = back.run.or(run);
+                hand_back_text(&back)
+            }
+            Err(error) => {
+                return ToolDoneEvent::error(call_id, format!("{UNREADABLE_HAND_BACK}: {error}"));
+            }
         };
         let mut done = ToolDoneEvent::error(call_id, text);
         done.tool = Arc::from(NAME);
         done.is_error = false;
         return done;
     }
+}
+
+/// Tells the server that the session of `waiting`, a wait for a hand-back, stopped waiting,
+/// giving up after [`FORGET_DEADLINE`].
+async fn forget(reach: &dyn BrowserReach, waiting: &AgentCall, clock: &dyn Clock) {
+    let AgentRequest::AwaitHandBack { tab, hold } = &waiting.request else {
+        return;
+    };
+    let forget = AgentCall {
+        request: AgentRequest::ForgetWait {
+            tab: tab.clone(),
+            hold: hold.clone(),
+        },
+        ..waiting.clone()
+    };
+    future::or(
+        async {
+            reach.call(forget).await;
+        },
+        clock.sleep(FORGET_DEADLINE),
+    )
+    .await;
 }
 
 /// What the main agent reads once a wait for a tab ends. The note is the user's own words, and
@@ -1276,6 +1324,7 @@ mod tests {
             Some(RUN.to_owned()),
             CancelToken::none(),
             CALL.to_owned(),
+            Arc::new(Paused::default()),
         ));
 
         assert!(!done.is_error);
@@ -1285,8 +1334,19 @@ mod tests {
         assert_eq!(fake.awaited.len(), 2);
     }
 
+    /// A clock whose sleeps end at once, each kept.
+    #[derive(Default)]
+    struct Paused(std::sync::Mutex<Vec<Duration>>);
+
+    #[async_trait]
+    impl Clock for Paused {
+        async fn sleep(&self, duration: Duration) {
+            self.0.lock().unwrap().push(duration);
+        }
+    }
+
     #[test]
-    fn cancelling_the_wait_stops_asking() {
+    fn cancelling_the_wait_stops_asking_and_tells_the_server() {
         let (fake, _turn) = installed(None, AgentReply::Ok(json!({})));
         let reach = Arc::clone(&fake) as Arc<dyn BrowserReach>;
         let (trigger, cancel) = CancelToken::new();
@@ -1296,6 +1356,7 @@ mod tests {
             None,
             cancel,
             CALL.to_owned(),
+            Arc::new(Paused::default()),
         ));
         assert!(smol::block_on(future::poll_once(&mut waiting)).is_none());
         assert_eq!(fake.awaiting(), 1);
@@ -1306,6 +1367,49 @@ mod tests {
         assert!(done.is_error);
         assert_eq!(done.output.as_text(), WAIT_CANCELLED);
         assert_eq!(fake.awaiting(), 0);
+        assert_eq!(
+            fake.calls.lock().unwrap().last().map(|call| &call.request),
+            Some(&AgentRequest::ForgetWait {
+                tab: TAB.to_owned(),
+                hold: HOLD.to_owned()
+            })
+        );
+    }
+
+    #[test_case(MAX_WAIT_FAILURES - 1, false ; "the_server_answers_again_in_time")]
+    #[test_case(MAX_WAIT_FAILURES, true ; "the_server_stays_out_of_reach")]
+    fn a_wait_asks_an_unreachable_server_again_a_bounded_number_of_times(
+        failures: u32,
+        lost: bool,
+    ) {
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!({})));
+        for _ in 0..failures {
+            fake.hand_back
+                .send(AgentReply::Error(NO_SERVER.to_owned()))
+                .unwrap();
+        }
+        fake.hand_back
+            .send(AgentReply::Ok(json!(hand_back(HandBackState::Stopped))))
+            .unwrap();
+        let clock = Arc::new(Paused::default());
+
+        let done = smol::block_on(await_hand_back(
+            Arc::clone(&fake) as Arc<dyn BrowserReach>,
+            await_call(),
+            None,
+            CancelToken::none(),
+            CALL.to_owned(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ));
+
+        let paused = clock.0.lock().unwrap().clone();
+        assert_eq!(done.is_error, lost);
+        assert_eq!(done.output.as_text().contains(LOST_SERVER), lost);
+        assert_eq!(paused.len() as u32, MAX_WAIT_FAILURES - 1);
+        assert_eq!(
+            paused.last(),
+            Some(&(WAIT_RETRY * 2u32.pow(paused.len() as u32 - 1)))
+        );
     }
 
     #[test_case(hand_back(HandBackState::HandedBack), &["did not change", "Observe it again"], &[NOTE, "resume"] ; "handed_back_unchanged")]

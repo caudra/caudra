@@ -986,7 +986,7 @@ While a session waits, a banner above the page says **You're driving. The agent 
 - **Hand back** gives the tab to the waiting session and starts a new turn in it. Type up to 500 characters in the note field first to tell the agent what you did. The agent learns whether the page changed and which origin and title it shows now, never what you typed in the page. It observes the page again before it acts, and resumes a waiting run with `browser.run({ resume })`.
 - **Stop the agent here** keeps the tab yours and tells the session to stop using it.
 
-When the tab closes or the browser stops, the session hears that the tab closed. When the session closes while it waits, its wait ends as interrupted, and **Hand back** only frees the tab. The server keeps who waits for a tab in memory, so a server restart ends every wait.
+When the tab closes or the browser stops, the session hears that the tab closed. When you cancel the wait in the session, or the session closes while it waits, the session tells the server. The tab stays yours, the banner names no waiting session, the session may open tabs again, and **Hand back** only frees the tab. The server keeps who waits for a tab in memory, so a server restart ends every wait. A session in a terminal that cannot reach the server for about 30 seconds stops waiting and hears why.
 
 ### Filter lists
 

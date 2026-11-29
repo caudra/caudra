@@ -198,6 +198,12 @@ pub enum AgentRequest {
         tab: String,
         hold: String,
     },
+    /// The calling session stops waiting for hold `hold` of `tab`, which stays the user's as a
+    /// tab nobody waits for.
+    ForgetWait {
+        tab: String,
+        hold: String,
+    },
 }
 
 /// One agent call a terminal sends the running server: `request` on the browser of the project
@@ -332,7 +338,7 @@ impl AgentRequest {
             | Self::WaitFor { tab, .. }
             | Self::Dialog { tab, .. }
             | Self::Handoff { tab, .. } => tab.as_deref(),
-            Self::AwaitHandBack { tab, .. } => Some(tab),
+            Self::AwaitHandBack { tab, .. } | Self::ForgetWait { tab, .. } => Some(tab),
             Self::Status
             | Self::Open { .. }
             | Self::Render { .. }
@@ -359,6 +365,15 @@ pub async fn run(
         {
             return Ok(json!(HandBack::closed(tab)));
         }
+        AgentRequest::ForgetWait { tab, hold } => {
+            if let Some(browser) = supervisor
+                .current()
+                .filter(|browser| browser.belongs(tab, project))
+            {
+                browser.forget_wait(tab, hold, session);
+            }
+            return Ok(json!({ "tab": tab }));
+        }
         _ => {}
     }
     let browser = supervisor.browser().await?;
@@ -369,6 +384,7 @@ pub async fn run(
     }
     match request {
         AgentRequest::Status => Ok(status(supervisor, project)),
+        AgentRequest::ForgetWait { tab, .. } => Ok(json!({ "tab": tab })),
         AgentRequest::AwaitHandBack { tab, hold } => Ok(json!(
             browser
                 .await_hand_back(&tab, &hold, session, AWAIT_SLICE)

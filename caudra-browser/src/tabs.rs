@@ -301,6 +301,16 @@ impl Tab {
         self.owner = Owner::User;
     }
 
+    /// Forgets `session`'s hold `hold`, which it no longer waits for: whether the hold was
+    /// still pending, which the tab list shows.
+    fn forget_wait(&mut self, hold: &str, session: Option<&str>) -> bool {
+        let pending = self.pending_hold().is_some_and(|kept| kept.id == hold);
+        let before = self.holds.len();
+        self.holds
+            .retain(|kept| kept.id != hold || session != Some(kept.waiter.as_str()));
+        pending && self.holds.len() < before
+    }
+
     fn resolve_hold(&mut self, resolution: Resolution) -> bool {
         match self.holds.last_mut().filter(|hold| hold.pending()) {
             Some(hold) => {
@@ -865,6 +875,17 @@ impl Browser {
         self.holds_changed(resolved);
         self.publish_tabs();
         Ok(())
+    }
+
+    /// Session `session` stops waiting for hold `hold` of `id`: the tab stays the user's, and
+    /// nobody waits for it.
+    pub fn forget_wait(&self, id: &str, hold: &str, session: Option<&str>) {
+        if self
+            .with_tab(id, |tab| tab.forget_wait(hold, session))
+            .unwrap_or_default()
+        {
+            self.publish_tabs();
+        }
     }
 
     /// The user keeps `id` and tells the session waiting for it to stop.
@@ -2854,6 +2875,22 @@ mod tests {
             false => BrowserError::UserControls(TAB.to_owned()),
         };
         assert_eq!(taken.held_refusal(session), refusal);
+    }
+
+    #[test_case(Some(WAITER), false ; "the_waiter_forgets_it")]
+    #[test_case(Some(OTHER_SESSION), true ; "another_session_cannot")]
+    fn a_forgotten_wait_leaves_the_tab_the_users_with_nobody_waiting(
+        session: Option<&str>,
+        still_waits: bool,
+    ) {
+        let mut taken = driven(Owner::Agent);
+        taken.take(None);
+        let hold = taken.holds[0].id.clone();
+
+        taken.forget_wait(&hold, session);
+
+        assert_eq!(taken.owner, Owner::User);
+        assert_eq!(taken.held_for(Some(WAITER)).is_some(), still_waits);
     }
 
     #[test]

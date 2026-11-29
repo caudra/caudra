@@ -1375,6 +1375,33 @@ async fn a_download_the_user_started_stays_from_the_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_wait_keeps_the_tab_the_users_and_frees_the_session() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, held) = taken_over(&lab).await;
+
+    run(
+        &lab,
+        AgentRequest::ForgetWait {
+            tab: tab.clone(),
+            hold: held.hold.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let summary = browser
+        .summaries(PROJECT)
+        .into_iter()
+        .find(|summary| summary.id == tab)
+        .unwrap();
+    assert_eq!((summary.owner, summary.hold), (Owner::User, None));
+    assert_eq!(awaiting(&lab, &held).await.unwrap(), HandBack::closed(&tab));
+    assert!(run(&lab, opening(&lab)).await.is_ok());
+    browser.hand_back(&tab, None).unwrap();
+    assert_eq!(browser.owner(&tab), Some(Owner::Unclaimed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stopping_the_wait_keeps_the_tab_the_users_and_frees_the_session() {
     let Some(lab) = lab() else { return };
     let (browser, tab, held) = taken_over(&lab).await;
