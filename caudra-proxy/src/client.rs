@@ -22,6 +22,12 @@ use url::{Host, Url};
 
 use crate::{ProxyRoute, user_agent};
 
+mod exchange;
+
+pub use exchange::{
+    Body, HttpClient, RequestTimeoutExt, Response, TransportError, TransportErrorKind,
+};
+
 const RUNTIME_THREAD_NAME: &str = "caudra-http";
 /// Requests spend their time waiting on the network, so two workers serve the whole process.
 const RUNTIME_WORKERS: usize = 2;
