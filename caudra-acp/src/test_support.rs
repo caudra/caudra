@@ -898,12 +898,6 @@ impl TestServer {
             boolean_options: false,
             show_decisions: true,
             updates: ClientUpdates::default(),
-            child_tier: self
-                .server
-                .client()
-                .as_ref()
-                .map(|client| client.child_tier)
-                .unwrap_or_default(),
             children: Children::default(),
             announced: Vec::new(),
             commands: Vec::new(),

@@ -1,9 +1,9 @@
-//! Subagents and background tasks, shown to the client in the richest shape
-//! it said it reads: ACP's own subagent sessions, Caudra's `_caudra/*`
-//! notifications, or else the child's tool calls on the parent's transcript.
+//! Subagents and background tasks, built once as child sessions and shown to
+//! each connection in the shape it said it reads: child sessions with
+//! Caudra's `_caudra/*` notifications, ACP's own subagent sessions, or else
+//! the child's tool calls on the parent's transcript.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::mem;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use caudra_agent::background::{self, BackgroundTasks, TaskSnapshot};
 use caudra_agent::card::Tense;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
-use caudra_agent::types::AgentEvent;
+use caudra_agent::types::{AgentEvent, QuestionEvent};
 use caudra_agent::{SubagentActivity, SubagentEnd, SubagentInfo, TaskCard, ToolOutput};
 use caudra_storage::background::JobKind;
 use caudra_storage::id::{MessageId, Task, canonical_slug};
@@ -28,17 +28,17 @@ use serde_json::{Map, Value, json};
 use smol::{Timer, future};
 
 use crate::asks::{
-    NATIVE_PERMISSION_RESOLVED, NATIVE_QUESTION_RESOLVED, PermissionAsker,
+    NATIVE_PERMISSION_RESOLVED, NATIVE_QUESTION_RESOLVED, PermissionAsker, ProjectedTarget,
     ask_permission_with_card, present_native_question_with_card,
     present_permission_update_with_card, resolve_presented_permission, resolve_presented_question,
     shown_call,
 };
 use crate::errors::{internal, invalid_request, invalid_target};
 use crate::locked;
-use crate::outbound::{ChildFrame, Outbound, PendingState};
+use crate::outbound::{ChildFrame, Outbound, PendingState, Projection};
 use crate::session::{Calls, unstaged};
 use crate::structured::{self, EVENT_METHOD};
-use crate::tasks::TranscriptSaves;
+use crate::tasks::{TranscriptSaves, plain_save};
 use crate::translate::{self, META_NAMESPACE, MessageCursor, OpenCalls};
 
 /// The client `_meta` key that asks for the `_caudra/*` notifications.
@@ -86,43 +86,36 @@ const QUESTION_ANSWERED: &str = "answered";
 const QUESTION_CLOSED: &str = "closed";
 const PERCENT: u64 = 100;
 
-/// How a client sees child work, picked once from its `initialize`.
+/// How a connection reads child work, picked from its own `initialize`.
+/// Child work is built one way, and each connection attached to a session
+/// is sent it as its own view shows it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ChildTier {
+pub(crate) enum ChildView {
+    /// Each child on a session of its own, with `_caudra/*` notices.
+    Sessions,
     /// ACP subagent sessions: the client advertised `subagents`.
     Standard,
-    /// `_caudra/*` notifications beside the projected calls.
-    Vendor,
-    Sessions,
     /// The child's tool calls on the parent's transcript, and nothing else.
     #[default]
     Projected,
 }
 
-impl ChildTier {
-    pub(crate) fn vendor(self) -> bool {
-        matches!(self, Self::Vendor | Self::Sessions)
-    }
+impl ChildView {
+    pub(crate) const ALL: [Self; 3] = [Self::Sessions, Self::Standard, Self::Projected];
 
     pub(crate) fn of(capabilities: &ClientCapabilities) -> Self {
-        let vendor = capabilities
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get(CLIENT_CHILD_WORK))
-            .and_then(Value::as_bool)
-            == Some(true);
         if capabilities.subagents.is_some() {
-            Self::Standard
-        } else if vendor {
-            if capabilities.meta.as_ref().is_some_and(|meta| {
-                meta.get(CLIENT_CHILD_SESSIONS).and_then(Value::as_bool) == Some(true)
-                    && meta.get(structured::CAPABILITY).and_then(Value::as_u64)
-                        == Some(STRUCTURED_REVISION)
-            }) {
-                Self::Sessions
-            } else {
-                Self::Vendor
-            }
+            return Self::Standard;
+        }
+        let sessions = capabilities.meta.as_ref().is_some_and(|meta| {
+            let flag = |name| meta.get(name).and_then(Value::as_bool) == Some(true);
+            flag(CLIENT_CHILD_WORK)
+                && flag(CLIENT_CHILD_SESSIONS)
+                && meta.get(structured::CAPABILITY).and_then(Value::as_u64)
+                    == Some(STRUCTURED_REVISION)
+        });
+        if sessions {
+            Self::Sessions
         } else {
             Self::Projected
         }
@@ -180,7 +173,16 @@ impl Children {
     }
 }
 
-/// The `_caudra/subagent/finished` notices of subagents the task registry
+/// How a subagent ended, as each view of child work shows it: the
+/// `_caudra/subagent/finished` params, and the ACP idle update on the
+/// parent.
+struct SubagentEnded {
+    params: Value,
+    idle: SubagentUpdate,
+    meta: Option<Meta>,
+}
+
+/// The ends of subagents the task registry
 /// still lists running, by subagent id. The registry records how a task
 /// ended only once its save commits, after the subagent's own end, so each
 /// notice waits for that: a `_caudra/task/list` read after it then agrees.
@@ -189,7 +191,8 @@ impl Children {
 #[derive(Clone)]
 pub(crate) struct TaskEnds {
     tasks: BackgroundTasks,
-    held: Arc<Mutex<HashMap<String, Value>>>,
+    parent: SessionId,
+    held: Arc<Mutex<HashMap<String, SubagentEnded>>>,
     saves: Arc<Mutex<TranscriptSaves>>,
 }
 
@@ -197,39 +200,37 @@ impl TaskEnds {
     pub(crate) fn new(tasks: BackgroundTasks, parent: SessionId) -> Self {
         Self {
             tasks,
+            saves: Arc::new(Mutex::new(TranscriptSaves::new(parent.clone()))),
+            parent,
             held: Arc::default(),
-            saves: Arc::new(Mutex::new(TranscriptSaves::new(parent))),
         }
     }
 
-    pub(crate) fn child_sessions(self, enabled: bool) -> Self {
-        if enabled {
-            locked(&self.saves).child_sessions();
-        }
-        self
-    }
-
-    /// Sends `params`, the end of `subagent`, unless the registry still
+    /// Sends `ended`, the end of `subagent`, unless the registry still
     /// lists it running. Checked under the lock [`Self::release`] takes, so
     /// a flip in between is never missed.
-    fn finish(&self, outbound: &Outbound, subagent: &str, params: Value) {
+    fn finish(&self, outbound: &Outbound, subagent: &str, ended: SubagentEnded) {
         let mut held = locked(&self.held);
         if running(&self.tasks.snapshot(), subagent) {
-            held.insert(subagent.to_owned(), params);
+            held.insert(subagent.to_owned(), ended);
         } else {
-            self.send_end(outbound, subagent, params);
+            self.send_end(outbound, subagent, ended);
         }
     }
 
     /// Sends every held end the registry no longer lists running.
     pub(crate) fn release(&self, outbound: &Outbound, snapshot: &TaskSnapshot) {
-        locked(&self.held).retain(|subagent, params| {
-            let waiting = running(snapshot, subagent);
-            if !waiting {
-                self.send_end(outbound, subagent, mem::take(params));
+        let mut held = locked(&self.held);
+        let ended: Vec<String> = held
+            .keys()
+            .filter(|subagent| !running(snapshot, subagent))
+            .cloned()
+            .collect();
+        for subagent in ended {
+            if let Some(end) = held.remove(&subagent) {
+                self.send_end(outbound, &subagent, end);
             }
-            waiting
-        });
+        }
     }
 
     /// [`Self::release`] against the registry as it stands, for the pump to
@@ -251,24 +252,37 @@ impl TaskEnds {
 
     /// Sends the held end of `subagent` at once, before anything newer of it.
     fn release_now(&self, outbound: &Outbound, subagent: &str) {
-        if let Some(params) = locked(&self.held).remove(subagent) {
-            self.send_end(outbound, subagent, params);
+        if let Some(ended) = locked(&self.held).remove(subagent) {
+            self.send_end(outbound, subagent, ended);
         }
     }
 
     /// Sends every held end, for a session whose agent stopped.
     pub(crate) fn release_all(&self, outbound: &Outbound) {
-        for (subagent, params) in locked(&self.held).drain() {
-            self.send_end(outbound, &subagent, params);
+        for (subagent, ended) in locked(&self.held).drain() {
+            self.send_end(outbound, &subagent, ended);
         }
     }
 
     /// Sends the end of `subagent` behind every save the registry recorded
     /// so far, so its last save reaches the client first.
-    fn send_end(&self, outbound: &Outbound, subagent: &str, params: Value) {
+    fn send_end(&self, outbound: &Outbound, subagent: &str, ended: SubagentEnded) {
         tell_saves(&self.tasks, &self.saves, outbound);
-        outbound.child_notice(subagent, ChildFrame::Ended, SUBAGENT_FINISHED, params);
+        send_ended(outbound, &self.parent, subagent, ended);
     }
+}
+
+fn send_ended(outbound: &Outbound, parent: &SessionId, subagent: &str, ended: SubagentEnded) {
+    let idle = SessionUpdate::SubagentUpdate(ended.idle);
+    outbound.show_subagent(
+        subagent,
+        ChildFrame::Ended,
+        Some((
+            SUBAGENT_FINISHED,
+            fit_frame(SUBAGENT_FINISHED, ended.params),
+        )),
+        Some((parent, idle, ended.meta)),
+    );
 }
 
 fn running(snapshot: &TaskSnapshot, task_id: &str) -> bool {
@@ -287,7 +301,12 @@ fn tell_saves(
     let (saved, snapshots) = background.transcript_state();
     let (notices, due) = saves.observe_snapshots(&saved, snapshots, Instant::now());
     for notice in notices {
-        outbound.notify_ext(EVENT_METHOD, notice);
+        outbound.notify_views(
+            EVENT_METHOD,
+            plain_save(&notice),
+            &[ChildView::Standard, ChildView::Projected],
+        );
+        outbound.notify_views(EVENT_METHOD, notice, &[ChildView::Sessions]);
     }
     due
 }
@@ -365,7 +384,7 @@ pub(crate) fn unknown_task(task_id: &str) -> AcpError {
     invalid_target(&format!("{UNKNOWN_TASK}: {task_id}"))
 }
 
-/// The session a standard-tier client knows a subagent by.
+/// The session a client reading child sessions knows a subagent by.
 pub(crate) fn child_session_id(parent: &SessionId, subagent_id: &str) -> SessionId {
     SessionId::from(format!("{parent}{CHILD_SESSION_SEPARATOR}{subagent_id}"))
 }
@@ -396,44 +415,60 @@ pub(crate) struct ChildContext<'a> {
     /// The parent's calls in flight, where a child's ask lands when none of
     /// its own calls was shown.
     pub(crate) announced: &'a OpenCalls,
+    /// Whether the session is a tab's, which asks every question as
+    /// `_caudra/question`.
+    pub(crate) tab: bool,
+    /// Whether the client that opened the session answers the agent's own
+    /// questions as `_caudra/question`.
+    pub(crate) native_questions: bool,
 }
 
 impl ChildContext<'_> {
-    fn parent_update(&self, sid: &SessionId, info: &SubagentInfo, update: SessionUpdate) {
-        let meta = locked(self.pending).turns.meta();
-        self.outbound
-            .subagent_update(&info.task_id, sid, update, meta);
+    fn meta(&self) -> Option<Meta> {
+        locked(self.pending).turns.meta()
     }
 
-    /// Shows the parent `sid` the subagent `info` as `frame` of it.
-    fn show_child(
-        &self,
-        sid: &SessionId,
-        info: &SubagentInfo,
-        frame: ChildFrame,
-        update: SubagentUpdate,
-    ) {
-        let meta = locked(self.pending).turns.meta();
-        let update = SessionUpdate::SubagentUpdate(update);
-        self.outbound
-            .child_update(sid, &info.task_id, frame, update, meta);
+    /// Whether a connection that reads the child's calls on the parent's
+    /// transcript is asked `question` there as `_caudra/question`, as it
+    /// would be asked the parent's.
+    fn asks_natively(&self, question: &QuestionEvent) -> bool {
+        self.tab || (self.native_questions && question.source.is_none())
     }
+}
 
-    /// Notifies `method` about the subagent `info` as `frame` of it.
-    fn notice(&self, info: &SubagentInfo, frame: ChildFrame, method: &str, params: Value) {
-        self.outbound
-            .child_notice(&info.task_id, frame, method, fit_frame(method, params));
-    }
+/// Where a child's permission request was asked, so a change to it and its
+/// end are shown there too.
+struct AskedPermission {
+    sid: SessionId,
+    card: ToolCallUpdate,
+    projected: ProjectedTarget,
+}
+
+/// Where a child's question was asked: the session the child-session form
+/// names, and whether a connection reading the child's calls on the
+/// parent's transcript was asked it there too.
+struct PresentedQuestion {
+    sid: SessionId,
+    projected: bool,
 }
 
 struct SessionCalls {
     calls: Calls,
     cards: structured::Stream,
-    questions: HashMap<String, SessionId>,
-    permissions: HashMap<String, (SessionId, ToolCallUpdate)>,
+    questions: HashMap<String, PresentedQuestion>,
+    permissions: HashMap<String, AskedPermission>,
 }
 
 impl SessionCalls {
+    fn new(cwd: &Path) -> Self {
+        Self {
+            calls: Calls::default(),
+            cards: structured::Stream::new(cwd),
+            questions: HashMap::new(),
+            permissions: HashMap::new(),
+        }
+    }
+
     fn ask_card(
         ctx: &ChildContext,
         info: &SubagentInfo,
@@ -458,7 +493,7 @@ impl SessionCalls {
 }
 
 struct Tracked {
-    session: Option<SessionCalls>,
+    session: SessionCalls,
     label: String,
     started: Instant,
     turns: u32,
@@ -482,9 +517,10 @@ impl Tracked {
         now: Instant,
         delegator: Option<String>,
         root_call: String,
+        cwd: &Path,
     ) -> Self {
         Self {
-            session: None,
+            session: SessionCalls::new(cwd),
             label: capped(&info.name),
             started: now,
             turns: 0,
@@ -500,11 +536,6 @@ impl Tracked {
         }
     }
 
-    fn open_call(&mut self, id: &str, name: &str) -> bool {
-        interrupt_reply(&mut self.reply);
-        self.open.insert(id.to_owned(), Arc::from(name)).is_none()
-    }
-
     fn streamed(&mut self) -> &mut MessageCursor {
         self.reply
             .get_or_insert_with(|| MessageCursor::new(MessageId::generate().to_string()))
@@ -517,28 +548,21 @@ fn interrupt_reply(reply: &mut Option<MessageCursor>) {
     }
 }
 
-/// One session's child work, fed every stamped event by the pump.
+/// One session's child work, fed every stamped event by the pump. Each
+/// child is built as a session of its own, and each connection attached is
+/// sent it as its own [`ChildView`] reads it.
 pub(crate) struct ChildWork {
     route: Route,
     children: Children,
     tracked: HashMap<String, Tracked>,
-    /// Where a vendor-tier client's subagent ends wait for the registry.
+    /// Where subagent ends wait for the registry.
     ends: Option<TaskEnds>,
 }
 
 impl ChildWork {
-    pub(crate) fn sessions(&self) -> bool {
-        self.route.tier == ChildTier::Sessions
-    }
-
-    pub(crate) fn new(
-        tier: ChildTier,
-        parent: SessionId,
-        children: Children,
-        ends: Option<TaskEnds>,
-    ) -> Self {
+    pub(crate) fn new(parent: SessionId, children: Children, ends: Option<TaskEnds>) -> Self {
         Self {
-            route: Route { tier, parent },
+            route: Route { parent },
             children,
             tracked: HashMap::new(),
             ends,
@@ -550,12 +574,7 @@ impl ChildWork {
     }
 
     pub(crate) fn replace_background(&mut self, background: Option<BackgroundTasks>) {
-        self.ends = background
-            .filter(|_| self.route.tier.vendor())
-            .map(|tasks| {
-                TaskEnds::new(tasks, self.route.parent.clone())
-                    .child_sessions(self.route.tier == ChildTier::Sessions)
-            });
+        self.ends = background.map(|tasks| TaskEnds::new(tasks, self.route.parent.clone()));
     }
 
     /// The first event of a subagent announces it, so nothing of it reaches
@@ -578,9 +597,7 @@ impl ChildWork {
                 ends.release_now(ctx.outbound, &info.task_id);
             }
             children.insert(&info.task_id);
-            if route.tier == ChildTier::Sessions {
-                ctx.outbound.sessions_child_started(&info.task_id);
-            }
+            ctx.outbound.sessions_child_started(&info.task_id);
             ctx.outbound.subagent_started(&info.task_id, &info.name);
             let delegator = (!ctx.announced.contains_key(&info.parent_tool_use_id))
                 .then(|| {
@@ -590,11 +607,10 @@ impl ChildWork {
                         .map(|(task_id, _)| task_id.clone())
                 })
                 .flatten();
-            let started_at = (route.tier == ChildTier::Sessions).then(|| {
-                ends.as_ref()
-                    .and_then(|ends| ends.started_at(&info.task_id))
-                    .unwrap_or_else(now_epoch)
-            });
+            let started_at = ends
+                .as_ref()
+                .and_then(|ends| ends.started_at(&info.task_id))
+                .unwrap_or_else(now_epoch);
             route.announce(ctx, info, delegator.as_deref(), started_at);
             let root_call = delegator
                 .as_ref()
@@ -603,15 +619,7 @@ impl ChildWork {
                     || info.parent_tool_use_id.clone(),
                     |delegator| delegator.root_call.clone(),
                 );
-            let mut child = Tracked::new(info, now, delegator, root_call);
-            if route.tier == ChildTier::Sessions {
-                child.session = Some(SessionCalls {
-                    calls: Calls::default(),
-                    cards: structured::Stream::new(ctx.cwd),
-                    questions: HashMap::new(),
-                    permissions: HashMap::new(),
-                });
-            }
+            let child = Tracked::new(info, now, delegator, root_call, ctx.cwd);
             tracked.insert(info.task_id.clone(), child);
         }
         if let AgentEvent::SubagentFinished { end } = &event {
@@ -626,67 +634,60 @@ impl ChildWork {
             {
                 orphan.delegator = None;
             }
-            if route.tier == ChildTier::Sessions {
-                ctx.outbound.sessions_child_ended(&info.task_id);
-            }
+            ctx.outbound.sessions_child_ended(&info.task_id);
             return;
         }
         let Some(child) = tracked.get_mut(&info.task_id) else {
             return;
         };
-        let standard = matches!(route.tier, ChildTier::Standard | ChildTier::Sessions);
-        if let Some(session) = &mut child.session {
-            let fields = session.cards.observe_child(
-                &event,
-                ctx.registry,
-                ctx.outbound,
-                &route.child(info),
-                &info.task_id,
-            );
-            let waiting = match &event {
-                AgentEvent::PermissionRequest(request) => session.calls.asked(&request.id),
-                AgentEvent::PermissionRequestResolved { request_id, .. } => {
-                    session.calls.answered(request_id)
+        let session = &mut child.session;
+        let fields = session.cards.observe_child(
+            &event,
+            ctx.registry,
+            ctx.outbound,
+            &route.child(info),
+            &info.task_id,
+        );
+        let waiting = match &event {
+            AgentEvent::PermissionRequest(request) => session.calls.asked(&request.id),
+            AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                session.calls.answered(request_id)
+            }
+            _ => None,
+        };
+        if let Some(update) = waiting {
+            route.send_call(ctx, info, &child.label, update);
+        }
+        if let Some(updates) =
+            session
+                .calls
+                .project(ctx.registry, ctx.cwd, ctx.home, &event, &fields)
+        {
+            if matches!(
+                event,
+                AgentEvent::ToolStart(_)
+                    | AgentEvent::ToolInputDelta {
+                        preview: Some(_),
+                        ..
+                    }
+            ) {
+                interrupt_reply(&mut child.reply);
+            }
+            child.open.clone_from(&session.calls.announced);
+            child.open.extend(session.calls.drafts.clone());
+            for mut update in updates {
+                structured::extend(&mut update, fields.clone());
+                if matches!(update, SessionUpdate::ToolCall(_))
+                    && let Some(reply) = &child.reply
+                {
+                    structured::extend(&mut update, json!({ translate::MESSAGE_ID: reply.id() }));
                 }
-                _ => None,
-            };
-            if let Some(update) = waiting {
                 route.send_call(ctx, info, &child.label, update);
             }
-            if let Some(updates) =
-                session
-                    .calls
-                    .project(ctx.registry, ctx.cwd, ctx.home, &event, &fields)
-            {
-                if matches!(
-                    event,
-                    AgentEvent::ToolStart(_)
-                        | AgentEvent::ToolInputDelta {
-                            preview: Some(_),
-                            ..
-                        }
-                ) {
-                    interrupt_reply(&mut child.reply);
-                }
-                child.open.clone_from(&session.calls.announced);
-                child.open.extend(session.calls.drafts.clone());
-                for mut update in updates {
-                    structured::extend(&mut update, fields.clone());
-                    if matches!(update, SessionUpdate::ToolCall(_))
-                        && let Some(reply) = &child.reply
-                    {
-                        structured::extend(
-                            &mut update,
-                            json!({ translate::MESSAGE_ID: reply.id() }),
-                        );
-                    }
-                    route.send_call(ctx, info, &child.label, update);
-                }
-                return;
-            }
+            return;
         }
         match event {
-            AgentEvent::ChildUserMessage { id, text } if route.tier == ChildTier::Sessions => {
+            AgentEvent::ChildUserMessage { id, text } => {
                 route.child_update(ctx, info, translate::user_text(&text, &id.to_string()));
             }
             AgentEvent::SubagentProgress { progress } => {
@@ -706,121 +707,114 @@ impl ChildWork {
                 id,
                 model,
                 thinking,
-            } if standard => {
-                if route.tier == ChildTier::Sessions {
-                    ctx.outbound.sessions_message_started(&info.task_id);
-                }
+            } => {
+                ctx.outbound.sessions_message_started(&info.task_id);
                 child.reply = Some(MessageCursor::stamped(
                     id.to_string(),
                     &model,
                     thinking.as_deref(),
                 ));
             }
-            AgentEvent::TextDelta { text } if standard => {
+            AgentEvent::TextDelta { text } => {
                 route.child_update(ctx, info, child.streamed().text(&text));
             }
-            AgentEvent::ThinkingDelta { text } if standard => {
+            AgentEvent::ThinkingDelta { text } => {
                 route.child_update(ctx, info, child.streamed().thought(&text));
             }
-            AgentEvent::ThinkingBoundary if standard => interrupt_reply(&mut child.reply),
-            AgentEvent::ToolInputDelta {
-                id,
-                name,
-                preview: Some(preview),
-                ..
-            } => {
-                let first = child.open_call(&id, &name);
-                let update = translate::tool_preview(ctx.registry, &id, &name, preview, first);
-                route.send_call(ctx, info, &child.label, update);
-            }
-            AgentEvent::ToolStart(start) => {
-                let first = child.open_call(&start.id, &start.tool);
-                let update = translate::tool_start(ctx.registry, &start, ctx.cwd, ctx.home, first);
-                route.send_call(ctx, info, &child.label, update);
-            }
-            AgentEvent::ToolOutput { id, content } => {
-                if let Some(name) = child.open.get(&id) {
-                    let update = translate::tool_output(&id, Some(name), &content);
-                    route.send_call(ctx, info, &child.label, update);
-                }
-            }
-            AgentEvent::ToolDone(done) => {
-                if child.open.remove(&done.id).is_some() {
-                    let update = translate::tool_done(&done, ctx.cwd, ctx.home);
-                    route.send_call(ctx, info, &child.label, update);
-                }
-            }
+            AgentEvent::ThinkingBoundary => interrupt_reply(&mut child.reply),
             AgentEvent::PermissionRequest(request) => {
-                let (sid, call) = route.ask_target(ctx, info, child, &request.id);
-                let card = child.session.as_mut().map(|session| {
-                    let card = SessionCalls::ask_card(
-                        ctx,
-                        info,
-                        &call,
-                        &request.tool.to_string(),
-                        &request.presentation.action,
-                    );
-                    session
-                        .permissions
-                        .insert(request.id.clone(), (sid.clone(), card.clone()));
-                    card
-                });
-                let asker = Some(info.task_id.as_str());
+                let target = route.ask_target(ctx, info, child, &request.id);
+                let card = SessionCalls::ask_card(
+                    ctx,
+                    info,
+                    &target.call,
+                    &request.tool.to_string(),
+                    &request.presentation.action,
+                );
+                child.session.permissions.insert(
+                    request.id.clone(),
+                    AskedPermission {
+                        sid: target.sid.clone(),
+                        card: card.clone(),
+                        projected: target.projected.clone(),
+                    },
+                );
                 let by = PermissionAsker {
                     outbound: ctx.outbound,
                     pending: ctx.pending,
                     permissions: ctx.permissions,
                 };
-                ask_permission_with_card(&by, &sid, call, *request, asker, card.as_ref());
+                ask_permission_with_card(
+                    &by,
+                    &target.sid,
+                    target.call,
+                    *request,
+                    Some(&info.task_id),
+                    Some(&card),
+                    Some(&target.projected),
+                );
             }
             AgentEvent::PermissionRequestUpdated(request) => {
-                let remembered = child
-                    .session
-                    .as_ref()
-                    .and_then(|session| session.permissions.get(&request.id));
-                let sid = remembered
-                    .map(|(sid, _)| sid.clone())
-                    .unwrap_or_else(|| route.ask_target(ctx, info, child, &request.id).0);
-                let asker = Some(info.task_id.as_str());
+                let (sid, card, projected) = match child.session.permissions.get(&request.id) {
+                    Some(asked) => (
+                        asked.sid.clone(),
+                        Some(asked.card.clone()),
+                        asked.projected.clone(),
+                    ),
+                    None => {
+                        let target = route.ask_target(ctx, info, child, &request.id);
+                        (target.sid, None, target.projected)
+                    }
+                };
                 present_permission_update_with_card(
                     ctx.outbound,
                     ctx.pending,
                     &sid,
                     &request,
-                    asker,
-                    remembered.map(|(_, card)| card),
+                    Some(&info.task_id),
+                    card.as_ref(),
+                    Some(&projected),
                 );
             }
             AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
                 resolve_presented_permission(ctx.outbound, ctx.pending, &request_id);
-                if route.tier == ChildTier::Sessions {
-                    let sid = child
-                        .session
-                        .as_mut()
-                        .and_then(|session| session.permissions.remove(&request_id))
-                        .map(|(sid, _)| sid)
-                        .unwrap_or_else(|| route.child(info));
-                    ctx.outbound.notify_ext(
+                let sid = child
+                    .session
+                    .permissions
+                    .remove(&request_id)
+                    .map_or_else(|| route.child(info), |asked| asked.sid);
+                let resolved = |sid: &SessionId| json!({ "sessionId": sid, "requestId": request_id, "by": by });
+                ctx.outbound.notify_views(
+                    NATIVE_PERMISSION_RESOLVED,
+                    resolved(&sid),
+                    &[ChildView::Sessions],
+                );
+                if ctx.tab {
+                    ctx.outbound.notify_views(
                         NATIVE_PERMISSION_RESOLVED,
-                        json!({ "sessionId": sid, "requestId": request_id, "by": by }),
+                        resolved(&route.parent),
+                        &[ChildView::Projected],
                     );
                 }
             }
-            AgentEvent::Question(question) if route.tier == ChildTier::Sessions => {
-                let (sid, call) = route.ask_target(
+            AgentEvent::Question(question) => {
+                let target = route.ask_target(
                     ctx,
                     info,
                     child,
                     question.call_id.as_deref().unwrap_or(&question.request_id),
                 );
-                if let Some(session) = &mut child.session {
-                    session
-                        .questions
-                        .insert(question.request_id.clone(), sid.clone());
-                }
+                let projected = ctx.asks_natively(&question);
+                child.session.questions.insert(
+                    question.request_id.clone(),
+                    PresentedQuestion {
+                        sid: target.sid.clone(),
+                        projected,
+                    },
+                );
                 let name = child
                     .open
-                    .get(&call)
+                    .get(&target.call)
                     .map_or(QUESTION_TOOL_NAME, |name| &**name);
                 let title = question
                     .questions
@@ -834,44 +828,38 @@ impl ChildWork {
                     })
                     .filter(|title| !title.is_empty())
                     .unwrap_or(name);
-                let card = SessionCalls::ask_card(ctx, info, &call, name, &capped(title));
+                let card = SessionCalls::ask_card(ctx, info, &target.call, name, &capped(title));
                 present_native_question_with_card(
                     ctx.outbound,
                     ctx.pending,
-                    &sid,
+                    &target.sid,
                     &question,
                     Some(&info.task_id),
                     Some(&card),
+                    Some(projected.then_some(&route.parent)),
                 );
             }
-            AgentEvent::QuestionResolved { request_id, by }
-                if route.tier == ChildTier::Sessions =>
-            {
-                resolve_presented_question(ctx.outbound, ctx.pending, &request_id);
-                let sid = child
-                    .session
-                    .as_mut()
-                    .and_then(|session| session.questions.remove(&request_id))
-                    .unwrap_or_else(|| route.child(info));
-                ctx.outbound.notify_ext(NATIVE_QUESTION_RESOLVED, json!({ "sessionId": sid, "requestId": request_id, "status": QUESTION_ANSWERED, "by": by }));
+            AgentEvent::QuestionResolved { request_id, by } => {
+                route.question_settled(ctx, info, child, &request_id, QUESTION_ANSWERED, json!(by));
             }
-            AgentEvent::QuestionClosed { request_id } if route.tier == ChildTier::Sessions => {
-                resolve_presented_question(ctx.outbound, ctx.pending, &request_id);
-                let sid = child
-                    .session
-                    .as_mut()
-                    .and_then(|session| session.questions.remove(&request_id))
-                    .unwrap_or_else(|| route.child(info));
-                ctx.outbound.notify_ext(NATIVE_QUESTION_RESOLVED, json!({ "sessionId": sid, "requestId": request_id, "status": QUESTION_CLOSED, "by": null }));
+            AgentEvent::QuestionClosed { request_id } => {
+                route.question_settled(ctx, info, child, &request_id, QUESTION_CLOSED, Value::Null);
             }
             _ => {}
         }
     }
 }
 
-/// Where a session's child work goes, which only its tier decides.
+/// Where a child asks something: the session and call each view shows it
+/// on.
+struct AskTarget {
+    sid: SessionId,
+    call: String,
+    projected: ProjectedTarget,
+}
+
+/// Where a session's child work goes.
 struct Route {
-    tier: ChildTier,
     parent: SessionId,
 }
 
@@ -889,56 +877,53 @@ impl Route {
         )
     }
 
-    /// `started_at` is when a Sessions-tier child started, which no other tier states.
+    /// Announces `info`, which started at `started_at`, as each view reads
+    /// it: `_caudra/subagent/spawned` and an ACP running subagent update.
     fn announce(
         &self,
         ctx: &ChildContext,
         info: &SubagentInfo,
         delegator: Option<&str>,
-        started_at: Option<u64>,
+        started_at: u64,
     ) {
-        match self.tier {
-            ChildTier::Standard => {
-                let mut update = SubagentUpdate::new(self.child(info))
-                    .title(capped(&info.name))
-                    .capabilities(
-                        SubagentSessionCapabilities::new().cancel(SessionCancelCapabilities::new()),
-                    )
-                    .state(StateUpdate::Running(RunningStateUpdate::new()));
-                if let Some(prompt) = &info.prompt {
-                    update = update.description(capped(prompt));
-                }
-                ctx.show_child(&self.parent, info, ChildFrame::Announced, update);
-            }
-            ChildTier::Vendor | ChildTier::Sessions => {
-                let parent_prompt = locked(ctx.pending).turns.prompt_id();
-                let mut params = json!({
-                    "sessionId": self.parent,
-                    "subagentId": info.task_id,
-                    "parentPromptId": parent_prompt,
-                    "description": capped(&info.name),
-                    "model": info.model.as_deref().map(capped),
-                });
-                if self.tier == ChildTier::Sessions {
-                    params["childSessionId"] = json!(self.child(info));
-                    params["parentToolCallId"] = json!(info.parent_tool_use_id);
-                    params["parentSessionId"] = json!(self.delegated_on(delegator));
-                    params["startedAt"] = json!(started_at);
-                    params["prompt"] = json!(info.prompt.as_deref().map(capped));
-                    params["thinking"] = json!(info.thinking.as_deref().map(capped));
-                }
-                ctx.notice(info, ChildFrame::Announced, SUBAGENT_SPAWNED, params);
-            }
-            ChildTier::Projected => {}
+        let parent_prompt = locked(ctx.pending).turns.prompt_id();
+        let params = json!({
+            "sessionId": self.parent,
+            "subagentId": info.task_id,
+            "parentPromptId": parent_prompt,
+            "description": capped(&info.name),
+            "model": info.model.as_deref().map(capped),
+            "childSessionId": self.child(info),
+            "parentToolCallId": info.parent_tool_use_id,
+            "parentSessionId": self.delegated_on(delegator),
+            "startedAt": started_at,
+            "prompt": info.prompt.as_deref().map(capped),
+            "thinking": info.thinking.as_deref().map(capped),
+        });
+        let mut running = SubagentUpdate::new(self.child(info))
+            .title(capped(&info.name))
+            .capabilities(
+                SubagentSessionCapabilities::new().cancel(SessionCancelCapabilities::new()),
+            )
+            .state(StateUpdate::Running(RunningStateUpdate::new()));
+        if let Some(prompt) = &info.prompt {
+            running = running.description(capped(prompt));
         }
+        ctx.outbound.show_subagent(
+            &info.task_id,
+            ChildFrame::Announced,
+            Some((SUBAGENT_SPAWNED, fit_frame(SUBAGENT_SPAWNED, params))),
+            Some((
+                &self.parent,
+                SessionUpdate::SubagentUpdate(running),
+                ctx.meta(),
+            )),
+        );
     }
 
     /// Sent only when something besides the clock moved, and no sooner than
     /// [`PROGRESS_INTERVAL`] after the last one, both read off `now`.
     fn progress(&self, ctx: &ChildContext, info: &SubagentInfo, child: &mut Tracked, now: Instant) {
-        if !self.tier.vendor() {
-            return;
-        }
         let digest = json!({
             "turnCount": child.turns,
             "toolCallCount": child.tool_calls,
@@ -960,11 +945,11 @@ impl Route {
             params.extend(fields.clone());
         }
         child.last_progress = Some((now, digest));
-        ctx.notice(
-            info,
+        ctx.outbound.child_notice(
+            &info.task_id,
             ChildFrame::Progressed,
             SUBAGENT_PROGRESS,
-            Value::Object(params),
+            fit_frame(SUBAGENT_PROGRESS, Value::Object(params)),
         );
     }
 
@@ -977,57 +962,50 @@ impl Route {
         now: Instant,
         ends: Option<&TaskEnds>,
     ) {
+        let drafts = &child.session.calls.drafts;
         for mut update in translate::cancel_open_calls(&mut child.open) {
-            if self.tier == ChildTier::Sessions {
-                update = unstaged(update);
-            }
+            let draft = matches!(&update, SessionUpdate::ToolCallUpdate(call) if drafts.contains_key(&*call.tool_call_id.0));
+            update = if draft {
+                unstaged(update)
+            } else {
+                structured::extend(&mut update, structured::stage(None));
+                update
+            };
             self.send_call(ctx, info, &child.label, update);
         }
-        match self.tier {
-            ChildTier::Standard => {
-                let stop = match end {
-                    SubagentEnd::Completed { .. } => IdleStopReason::EndTurn,
-                    SubagentEnd::Cancelled { .. } => IdleStopReason::Cancelled,
-                    SubagentEnd::Failed { error, .. } => {
-                        IdleStopReason::Error(ErrorStopReason::new().error(AcpError::new(
-                            ErrorCode::InternalError.into(),
-                            capped(error),
-                        )))
-                    }
-                };
-                let update = SubagentUpdate::new(self.child(info))
-                    .state(StateUpdate::Idle(IdleStateUpdate::new().stop_reason(stop)));
-                ctx.show_child(&self.parent, info, ChildFrame::Ended, update);
+        let (stop, error, output) = match end {
+            SubagentEnd::Completed { output } => (IdleStopReason::EndTurn, None, Some(output)),
+            SubagentEnd::Cancelled { partial } => {
+                (IdleStopReason::Cancelled, None, partial.as_ref())
             }
-            ChildTier::Vendor | ChildTier::Sessions => {
-                let (error, output) = match end {
-                    SubagentEnd::Completed { output } => (None, Some(output)),
-                    SubagentEnd::Failed { error, partial } => {
-                        (Some(capped(error)), partial.as_ref())
-                    }
-                    SubagentEnd::Cancelled { partial } => (None, partial.as_ref()),
-                };
-                let params = json!({
-                    "sessionId": self.parent,
-                    "subagentId": info.task_id,
-                    "status": end_status(end),
-                    "error": error,
-                    "durationMs": millis(now, child.started),
-                    "toolCalls": child.tool_calls,
-                    "turns": child.turns,
-                    "tokensUsed": child.tokens,
-                    OUTPUT_FIELD: output,
-                });
-                match ends {
-                    Some(ends) => ends.finish(
-                        ctx.outbound,
-                        &info.task_id,
-                        fit_frame(SUBAGENT_FINISHED, params),
-                    ),
-                    None => ctx.notice(info, ChildFrame::Ended, SUBAGENT_FINISHED, params),
-                }
-            }
-            ChildTier::Projected => {}
+            SubagentEnd::Failed { error, partial } => (
+                IdleStopReason::Error(ErrorStopReason::new().error(AcpError::new(
+                    ErrorCode::InternalError.into(),
+                    capped(error),
+                ))),
+                Some(capped(error)),
+                partial.as_ref(),
+            ),
+        };
+        let ended = SubagentEnded {
+            params: json!({
+                "sessionId": self.parent,
+                "subagentId": info.task_id,
+                "status": end_status(end),
+                "error": error,
+                "durationMs": millis(now, child.started),
+                "toolCalls": child.tool_calls,
+                "turns": child.turns,
+                "tokensUsed": child.tokens,
+                OUTPUT_FIELD: output,
+            }),
+            idle: SubagentUpdate::new(self.child(info))
+                .state(StateUpdate::Idle(IdleStateUpdate::new().stop_reason(stop))),
+            meta: ctx.meta(),
+        };
+        match ends {
+            Some(ends) => ends.finish(ctx.outbound, &info.task_id, ended),
+            None => send_ended(ctx.outbound, &self.parent, &info.task_id, ended),
         }
     }
 
@@ -1036,59 +1014,103 @@ impl Route {
             .subagent_update(&info.task_id, &self.child(info), update, None);
     }
 
-    /// Standard and Sessions clients read the call on the child's session;
-    /// other clients read it on the parent's, named for the subagent.
+    /// A child's call, on the child's session, which a connection that
+    /// reads child calls on the parent's transcript reads there, named for
+    /// the subagent.
     fn send_call(
         &self,
         ctx: &ChildContext,
         info: &SubagentInfo,
         label: &str,
-        update: SessionUpdate,
+        mut update: SessionUpdate,
     ) {
-        match self.tier {
-            ChildTier::Standard => self.child_update(ctx, info, update),
-            ChildTier::Sessions => {
-                let mut update = update;
-                structured::extend(&mut update, json!({ META_SUBAGENT_ID: info.task_id }));
-                self.child_update(ctx, info, update);
-            }
-            ChildTier::Vendor | ChildTier::Projected => {
-                ctx.parent_update(&self.parent, info, project(update, &info.task_id, label));
-            }
-        }
+        structured::extend(&mut update, json!({ META_SUBAGENT_ID: info.task_id }));
+        let projection = Projection {
+            parent: &self.parent,
+            label,
+            meta: ctx.meta(),
+        };
+        ctx.outbound
+            .subagent_update(&info.task_id, &self.child(info), update, Some(projection));
     }
 
     /// The session and card a child's question is asked on: its own call
-    /// when the client saw it, else the call that delegated it, on the session that shows that
+    /// when it was shown, else the call that delegated it, on the session that shows that
     /// call. A nested child whose delegator ended asks on the parent session, at the call it
-    /// descends from.
+    /// descends from. A connection that reads child calls on the parent's transcript is asked
+    /// on the parent, at the child's call as it was shown there, or else at the call that
+    /// delegated the child.
     fn ask_target(
         &self,
         ctx: &ChildContext,
         info: &SubagentInfo,
         child: &Tracked,
         request_id: &str,
-    ) -> (SessionId, String) {
-        let open = &child.open;
-        let call = shown_call(open, request_id);
-        match self.tier {
-            ChildTier::Standard => (self.child(info), call.to_owned()),
-            ChildTier::Sessions if open.contains_key(call) => (self.child(info), call.to_owned()),
-            ChildTier::Sessions if child.delegator.is_some() => (
-                self.delegated_on(child.delegator.as_deref()),
+    ) -> AskTarget {
+        let call = shown_call(&child.open, request_id);
+        let shown = child.open.contains_key(call);
+        let (sid, asked_on) = match &child.delegator {
+            _ if shown => (self.child(info), call.to_owned()),
+            Some(delegator) => (
+                self.delegated_on(Some(delegator)),
                 info.parent_tool_use_id.clone(),
             ),
-            ChildTier::Vendor | ChildTier::Projected if open.contains_key(call) => {
-                (self.parent.clone(), projected_id(&info.task_id, call))
-            }
-            ChildTier::Sessions => (
+            None => (
                 self.parent.clone(),
                 shown_call(ctx.announced, &child.root_call).to_owned(),
             ),
-            ChildTier::Vendor | ChildTier::Projected => (
-                self.parent.clone(),
-                shown_call(ctx.announced, &info.parent_tool_use_id).to_owned(),
-            ),
+        };
+        let calls = [
+            shown.then(|| projected_id(&info.task_id, call)),
+            child
+                .delegator
+                .as_ref()
+                .map(|delegator| projected_id(delegator, &info.parent_tool_use_id)),
+            Some(shown_call(ctx.announced, &child.root_call).to_owned()),
+        ];
+        AskTarget {
+            sid,
+            call: asked_on,
+            projected: ProjectedTarget {
+                sid: self.parent.clone(),
+                calls: calls.into_iter().flatten().collect(),
+            },
+        }
+    }
+
+    /// Takes back the child's question `request_id`, which ended as
+    /// `status`, from every connection asked it, and tells each where it
+    /// was asked.
+    fn question_settled(
+        &self,
+        ctx: &ChildContext,
+        info: &SubagentInfo,
+        child: &mut Tracked,
+        request_id: &str,
+        status: &str,
+        by: Value,
+    ) {
+        let asked = match child.session.questions.remove(request_id) {
+            Some(asked) => asked,
+            None if ctx.tab => PresentedQuestion {
+                sid: self.child(info),
+                projected: true,
+            },
+            None => return,
+        };
+        resolve_presented_question(ctx.outbound, ctx.pending, request_id);
+        let settled = |sid: &SessionId| json!({ "sessionId": sid, "requestId": request_id, "status": status, "by": by });
+        ctx.outbound.notify_views(
+            NATIVE_QUESTION_RESOLVED,
+            settled(&asked.sid),
+            &[ChildView::Sessions, ChildView::Standard],
+        );
+        if asked.projected {
+            ctx.outbound.notify_views(
+                NATIVE_QUESTION_RESOLVED,
+                settled(&self.parent),
+                &[ChildView::Projected],
+            );
         }
     }
 }
@@ -1100,7 +1122,7 @@ pub(crate) fn projected_id(subagent_id: &str, call_id: &str) -> String {
 
 /// A child's call as the parent shows it: under its own id space, titled
 /// with the subagent's label, and naming the subagent in `_meta`.
-fn project(update: SessionUpdate, subagent_id: &str, label: &str) -> SessionUpdate {
+pub(crate) fn project(update: SessionUpdate, subagent_id: &str, label: &str) -> SessionUpdate {
     let titled = |title: &str| format!("{label}{TITLE_SEPARATOR}{title}");
     match update {
         SessionUpdate::ToolCall(mut call) => {
@@ -1305,9 +1327,8 @@ fn active(card: &TaskCard) -> bool {
 }
 
 /// Reports what `background` does until the pump that spawned it drops it:
-/// each running task's transcript saves to every structured connection,
-/// and with `ends`, the shells and the held subagent ends to a client that
-/// reads `_caudra/*`.
+/// each running task's transcript saves, and with `ends`, the shells and the
+/// held subagent ends, to the connections that read child sessions.
 pub(crate) async fn watch_tasks(
     background: BackgroundTasks,
     outbound: Outbound,
@@ -1318,16 +1339,16 @@ pub(crate) async fn watch_tasks(
         || Arc::new(Mutex::new(TranscriptSaves::new(parent.clone()))),
         |ends| Arc::clone(&ends.saves),
     );
-    let mut vendor = ends.map(|ends| (TaskWatch::new(parent, &background.list()), ends));
+    let mut watched = ends.map(|ends| (TaskWatch::new(parent, &background.list()), ends));
     loop {
         let changed = background.listen();
-        if let Some((shells, ends)) = &mut vendor {
+        if let Some((shells, ends)) = &mut watched {
             let snapshot = background.snapshot();
             let settled = |card: &TaskCard| {
                 background.resident_invocation_status(&card.task_id, &card.invocation_id)
             };
             for (method, params) in shells.observe(snapshot.cards(), settled) {
-                outbound.notify_ext(method, params);
+                outbound.notify_views(method, params, &[ChildView::Sessions]);
             }
             ends.release(&outbound, &snapshot);
         }
@@ -1345,13 +1366,19 @@ pub(crate) async fn watch_tasks(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::slice;
+
+    use caudra_agent::BatchProgressEvent;
     use caudra_agent::CancelToken;
     use caudra_agent::StoredSession;
+    use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
     use caudra_agent::headless::SavedRun;
     use caudra_agent::tools::ToolEffect;
     use caudra_agent::types::{
-        AskedQuestion, QuestionEvent, ShellOutput, ToolStartEvent, TurnCompleteEvent,
+        AskedQuestion, QuestionEvent, ShellOutput, ToolAccounting, ToolDoneEvent, ToolStartEvent,
+        TurnCompleteEvent,
     };
+    use caudra_config::decisions::FeatureMode;
     use caudra_providers::{Billing, Message, TokenUsage};
     use caudra_storage::StateDir;
     use caudra_storage::background::{JobOwner, JobPayload, ShellJobMetadata, TaskRecord};
@@ -1364,7 +1391,10 @@ pub(crate) mod tests {
     use crate::asks::REQUEST_PERMISSION_METHOD;
     use crate::dispatch::SESSION_CANCEL;
     use crate::errors::unknown_session;
-    use crate::outbound::{AskKind, ConnectionId, Frame, KEPT_CHILDREN};
+    use crate::outbound::{
+        Answer, AskKind, CANCEL_REQUEST_METHOD, ConnectionId, Frame, Frames, KEPT_CHILDREN,
+        REQUEST_RESOLVED_METHOD,
+    };
     use crate::server::Server;
     use crate::test_support::{
         CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owe, permission_manager, permission_request,
@@ -1409,13 +1439,33 @@ pub(crate) mod tests {
     const PREFILL_TOTAL: u32 = 4_096;
     const QUESTION_TITLE: &str = "Which implementation should run?";
     const QUESTION_UNICODE: &str = "é";
-    const VENDOR_FAILURE_BEFORE_SESSIONS: &str = r#"[{"jsonrpc":"2.0","method":"_caudra/subagent/spawned","params":{"sessionId":"parent-session","subagentId":"tsk_explore-1","description":"Find the bug","model":"openai/gpt-5"}},{"jsonrpc":"2.0","method":"_caudra/subagent/finished","params":{"sessionId":"parent-session","subagentId":"tsk_explore-1","status":"failed","error":"provider refused","durationMs":0,"toolCalls":0,"turns":0,"tokensUsed":0}}]"#;
+    const SUBAGENT_METHODS: &str = "_caudra/subagent/";
+    const CAUDRA_METHODS: &str = "_caudra/";
+    const BATCH_PROGRESS: &str = "batch_progress";
+    const SHELL_OUTPUT: &str = "shellOutput";
+    const DECISION: &str = "decision";
+    const TEXT_CHUNK: &str = "agent_message_chunk";
+    const THOUGHT_CHUNK: &str = "agent_thought_chunk";
+    const TOOL_CALL: &str = "tool_call";
+    const TOOL_CALL_UPDATE: &str = "tool_call_update";
+    const SUBAGENT_UPDATE: &str = "subagent_update";
+    const ASKED_ONCE: &str = "the child's ask reaches every view once";
+    const ONE_REQUEST_ID: &str = "every form of an ask shares one request id";
+
+    /// The view of child work the connection that answers an ask reads.
+    #[derive(Debug, PartialEq)]
+    enum Answering {
+        Sessions,
+        Projected,
+        LateProjected,
+        Standard,
+    }
 
     #[test_case(true, false; "question_header")]
     #[test_case(false, false; "question_text")]
     #[test_case(true, true; "bounded_question_header")]
     fn sessions_question_cards_use_bounded_descriptive_titles(header: bool, long: bool) {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.outbound.structured(true);
         h.feed(read_start(), Duration::ZERO);
         let text = if long {
@@ -1446,27 +1496,11 @@ pub(crate) mod tests {
         assert!(asked["params"]["toolCall"]["_meta"][META_NAMESPACE]["card"].is_object());
     }
 
-    #[test_case(ChildTier::Vendor; "pre_sessions_vendor_failure_bytes")]
-    fn vendor_lifecycle_matches_the_pre_sessions_wire(tier: ChildTier) {
-        let mut h = Harness::new(tier);
-        h.feed(
-            finished(SubagentEnd::Failed {
-                error: FAILURE.into(),
-                partial: None,
-            }),
-            Duration::ZERO,
-        );
-        assert_eq!(
-            serde_json::to_vec(&h.sent()).unwrap(),
-            VENDOR_FAILURE_BEFORE_SESSIONS.as_bytes()
-        );
-    }
-
     #[test_case(false, false; "observation_is_live")]
     #[test_case(true, false; "guidance_is_not_duplicated")]
     #[test_case(true, true; "guidance_with_interleaved_tool_event")]
     fn sessions_keep_observations_without_repeating_guidance(guidance: bool, interleaved: bool) {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.outbound.structured(true);
         if guidance {
             h.feed(
@@ -1506,7 +1540,7 @@ pub(crate) mod tests {
     /// request of the parent's does on the parent's.
     #[test]
     fn sessions_tell_a_childs_request_usage_on_its_own_session() {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.outbound.structured(true);
 
         h.feed(turn(), Duration::ZERO);
@@ -1526,7 +1560,7 @@ pub(crate) mod tests {
 
     #[test_case(PROMPT; "reset_names_the_discarded_message")]
     fn sessions_reset_the_old_message_before_the_replacement(text: &str) {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.outbound.structured(true);
         let old = MessageId::generate();
         let new = MessageId::generate();
@@ -1574,7 +1608,7 @@ pub(crate) mod tests {
     #[test_case(false, &[0, 0] ; "one_part_stays_one_thought")]
     #[test_case(true, &[0, 1] ; "a_boundary_starts_the_next_thought")]
     fn a_childs_thinking_boundary_starts_the_next_thought(boundary: bool, runs: &[usize]) {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         let id = MessageId::generate();
         let thinking = || AgentEvent::ThinkingDelta {
             text: OUTPUT.into(),
@@ -1611,7 +1645,7 @@ pub(crate) mod tests {
     /// right after its last chunk, before the next thought begins.
     #[test]
     fn each_of_a_childs_thought_durations_follows_its_own_chunks() {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.outbound.structured(true);
         let id = MessageId::generate();
         let events = [
@@ -1643,12 +1677,11 @@ pub(crate) mod tests {
         );
     }
 
-    #[test_case(ChildTier::Sessions => 2 ; "sessions_show_it_on_the_child_session")]
-    #[test_case(ChildTier::Standard => 0 ; "standard")]
-    #[test_case(ChildTier::Vendor => 0 ; "vendor")]
-    #[test_case(ChildTier::Projected => 0 ; "projected")]
-    fn a_childs_prefill_progress_never_reaches_the_parent_session(tier: ChildTier) -> usize {
-        let mut h = Harness::new(tier);
+    #[test_case(ChildView::Sessions => 2 ; "sessions_show_it_on_the_child_session")]
+    #[test_case(ChildView::Standard => 0 ; "standard")]
+    #[test_case(ChildView::Projected => 0 ; "projected")]
+    fn a_childs_prefill_progress_never_reaches_the_parent_session(view: ChildView) -> usize {
+        let mut h = Harness::new(view);
         h.outbound.structured(true);
         for (processed, total) in [(PREFILL_DONE, PREFILL_TOTAL), (0, 0)] {
             h.feed(
@@ -1676,7 +1709,7 @@ pub(crate) mod tests {
     #[test_case(false; "child_card_stays_on_child_after_call_disappears")]
     #[test_case(true; "fallback_stays_on_parent_after_call_appears")]
     fn sessions_permissions_remember_their_target_and_replay_a_complete_card(fallback: bool) {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.outbound.structured(true);
         let mut request = permission_request();
         request.id = CALL.into();
@@ -1692,7 +1725,7 @@ pub(crate) mod tests {
         } else {
             child_sid()
         };
-        let (late, received) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        let (late, received) = viewer(ChildView::Sessions);
         late.structured(true);
         h.outbound.join(&late);
         let frames: Vec<_> = received
@@ -1735,7 +1768,7 @@ pub(crate) mod tests {
     #[test_case(DELEGATING_CALL; "direct_child")]
     #[test_case(CALL; "nested_child_links_to_its_own_delegating_call")]
     fn sessions_announce_bounded_prompts_in_the_root_session_namespace(parent_call: &str) {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         let mut child = info();
         child.parent_tool_use_id = parent_call.into();
         child.prompt = Some(PROMPT.repeat(MAX_TEXT_FIELD_BYTES));
@@ -1763,7 +1796,7 @@ pub(crate) mod tests {
         nested: bool,
         delegator_ended: bool,
     ) -> (String, String) {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.outbound.structured(true);
         h.feed(read_start(), Duration::ZERO);
         let mut child = info();
@@ -1847,7 +1880,7 @@ pub(crate) mod tests {
             spec: Value::Null,
             events: Vec::new(),
         });
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.work.replace_background(Some(background.clone()));
 
         h.feed(progress(0), Duration::ZERO);
@@ -1864,10 +1897,10 @@ pub(crate) mod tests {
     #[test_case(false; "late_attach")]
     #[test_case(true; "reload")]
     fn sessions_late_readers_start_at_a_message_boundary_without_orphan_updates(reload: bool) {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.outbound.structured(true);
         h.feed(read_start(), Duration::ZERO);
-        let (late, received) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        let (late, received) = viewer(ChildView::Sessions);
         late.structured(true);
         h.outbound.join(&late);
         if reload {
@@ -1934,21 +1967,21 @@ pub(crate) mod tests {
         );
     }
 
-    #[test_case(false, false, false, false, ChildTier::Projected; "no_capabilities")]
-    #[test_case(false, false, true, true, ChildTier::Projected; "sessions_without_child_work")]
-    #[test_case(false, true, false, true, ChildTier::Vendor; "plain_client_unchanged")]
-    #[test_case(false, true, true, false, ChildTier::Vendor; "vendor_unchanged")]
-    #[test_case(false, true, true, true, ChildTier::Sessions; "sessions")]
-    #[test_case(true, true, true, true, ChildTier::Standard; "standard_wins")]
+    #[test_case(false, false, false, false, ChildView::Projected; "no_capabilities")]
+    #[test_case(false, false, true, true, ChildView::Projected; "sessions_without_child_work")]
+    #[test_case(false, true, false, true, ChildView::Projected; "child_work_without_structured_output")]
+    #[test_case(false, true, true, false, ChildView::Projected; "child_work_without_child_sessions")]
+    #[test_case(false, true, true, true, ChildView::Sessions; "sessions")]
+    #[test_case(true, true, true, true, ChildView::Standard; "standard_wins")]
     fn child_sessions_need_all_capabilities(
         standard: bool,
-        vendor: bool,
+        child_work: bool,
         structured: bool,
         sessions: bool,
-        expected: ChildTier,
+        expected: ChildView,
     ) {
         let mut capabilities =
-            json!({ "_meta": { CLIENT_CHILD_WORK: vendor, CLIENT_CHILD_SESSIONS: sessions } });
+            json!({ "_meta": { CLIENT_CHILD_WORK: child_work, CLIENT_CHILD_SESSIONS: sessions } });
         if structured {
             capabilities["_meta"][crate::structured::CAPABILITY] = json!(STRUCTURED_REVISION);
         }
@@ -1956,13 +1989,13 @@ pub(crate) mod tests {
             capabilities["subagents"] = json!({});
         }
         let capabilities = serde_json::from_value(capabilities).unwrap();
-        assert_eq!(ChildTier::of(&capabilities), expected);
+        assert_eq!(ChildView::of(&capabilities), expected);
     }
 
     #[test_case(false; "start_and_cancel")]
     #[test_case(true; "draft_reset_and_same_id_restart")]
     fn sessions_calls_use_the_parent_structured_renderer(reset: bool) {
-        let mut h = Harness::new(ChildTier::Sessions);
+        let mut h = Harness::new(ChildView::Sessions);
         h.outbound.structured(true);
         h.feed(
             AgentEvent::ToolPending {
@@ -2054,10 +2087,11 @@ pub(crate) mod tests {
     }
 
     impl Harness {
-        fn new(tier: ChildTier) -> Self {
+        fn new(view: ChildView) -> Self {
             let (outbound, frames) = Outbound::channel();
+            outbound.child_view(view);
             Self {
-                work: ChildWork::new(tier, SessionId::from(PARENT), Children::default(), None),
+                work: ChildWork::new(SessionId::from(PARENT), Children::default(), None),
                 outbound,
                 frames,
                 pending: PendingState::default(),
@@ -2080,6 +2114,8 @@ pub(crate) mod tests {
                 cwd: Path::new(WORKDIR),
                 home: None,
                 announced: &OpenCalls::new(),
+                tab: false,
+                native_questions: true,
             };
             self.work.observe(&ctx, info, event, self.started + after);
         }
@@ -2163,6 +2199,32 @@ pub(crate) mod tests {
             .to_string()
     }
 
+    /// A connection whose client reads child work as `view` does.
+    fn viewer(view: ChildView) -> (Outbound, Frames) {
+        let (_, connection, frames) = identified_viewer(view);
+        (connection, frames)
+    }
+
+    /// [`viewer`], with the id its answers come from.
+    fn identified_viewer(view: ChildView) -> (ConnectionId, Outbound, Frames) {
+        let id = ConnectionId::next();
+        let (connection, frames) = Outbound::connection(id, usize::MAX, usize::MAX);
+        connection.child_view(view);
+        (id, connection, frames)
+    }
+
+    /// The `_caudra/subagent/*` frames among `frames`.
+    fn subagent_frames(frames: Vec<Value>) -> Vec<Value> {
+        frames
+            .into_iter()
+            .filter(|frame| {
+                frame["method"]
+                    .as_str()
+                    .is_some_and(|method| method.starts_with(SUBAGENT_METHODS))
+            })
+            .collect()
+    }
+
     fn methods(frames: &[Value]) -> Vec<&str> {
         frames
             .iter()
@@ -2170,19 +2232,19 @@ pub(crate) mod tests {
             .collect()
     }
 
-    #[test_case(json!({}) => ChildTier::Projected ; "nothing_advertised_projects")]
-    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}) => ChildTier::Vendor ; "vendor_meta_flag")]
-    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: false}}) => ChildTier::Projected ; "vendor_flag_off")]
-    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: "yes"}}) => ChildTier::Projected ; "vendor_flag_not_boolean")]
-    #[test_case(json!({"subagents": {}}) => ChildTier::Standard ; "subagents_capability")]
-    #[test_case(json!({"subagents": {}, "_meta": {CLIENT_CHILD_WORK: true}}) => ChildTier::Standard ; "standard_wins_over_vendor")]
-    fn the_tier_follows_the_client_capabilities(capabilities: Value) -> ChildTier {
-        ChildTier::of(&serde_json::from_value(capabilities).unwrap())
+    #[test_case(json!({}) => ChildView::Projected ; "nothing_advertised_projects")]
+    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}) => ChildView::Projected ; "child_work_alone_projects")]
+    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: false}}) => ChildView::Projected ; "child_work_flag_off")]
+    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: "yes"}}) => ChildView::Projected ; "child_work_flag_not_boolean")]
+    #[test_case(json!({"subagents": {}}) => ChildView::Standard ; "subagents_capability")]
+    #[test_case(json!({"subagents": {}, "_meta": {CLIENT_CHILD_WORK: true}}) => ChildView::Standard ; "standard_wins_over_child_work")]
+    fn the_view_follows_the_client_capabilities(capabilities: Value) -> ChildView {
+        ChildView::of(&serde_json::from_value(capabilities).unwrap())
     }
 
     #[test]
     fn standard_announces_the_child_before_its_traffic() {
-        let mut harness = Harness::new(ChildTier::Standard);
+        let mut harness = Harness::new(ChildView::Standard);
         harness.feed(read_start(), Duration::ZERO);
         let frames = harness.sent();
 
@@ -2212,7 +2274,7 @@ pub(crate) mod tests {
         ; "failed_carries_the_error"
     )]
     fn standard_reports_the_end_as_an_idle_state(end: SubagentEnd) -> Value {
-        let mut harness = Harness::new(ChildTier::Standard);
+        let mut harness = Harness::new(ChildView::Standard);
         harness.feed(read_start(), Duration::ZERO);
         harness.sent();
         harness.feed(finished(end), Duration::ZERO);
@@ -2228,7 +2290,7 @@ pub(crate) mod tests {
 
     #[test]
     fn standard_streams_the_child_reply_on_its_own_session_only() {
-        let mut harness = Harness::new(ChildTier::Standard);
+        let mut harness = Harness::new(ChildView::Standard);
         harness.feed(read_start(), Duration::ZERO);
         harness.feed(
             AgentEvent::TextDelta {
@@ -2248,14 +2310,13 @@ pub(crate) mod tests {
     }
 
     /// A subagent announced while the session keeps as many still working
-    /// as it can is shown to no connection attaching after, on each tier
+    /// as it can is shown to no connection attaching after, on each view
     /// that announces subagents.
-    #[test_case(ChildTier::Standard ; "standard")]
-    #[test_case(ChildTier::Vendor ; "vendor")]
-    fn a_subagent_past_what_a_session_keeps_reaches_no_connection_attaching_after(tier: ChildTier) {
-        let (mut harness, _) = past_what_a_session_keeps(tier);
-        let (late, late_frames) =
-            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+    #[test_case(ChildView::Standard ; "standard")]
+    #[test_case(ChildView::Sessions ; "sessions")]
+    fn a_subagent_past_what_a_session_keeps_reaches_no_connection_attaching_after(view: ChildView) {
+        let (mut harness, _) = past_what_a_session_keeps(view);
+        let (late, late_frames) = viewer(view);
         harness.outbound.join(&late);
 
         let output = AgentEvent::ToolOutput {
@@ -2286,8 +2347,8 @@ pub(crate) mod tests {
     /// A session that keeps as many subagents still working as it can, and
     /// the frame that announced [`SUBAGENT`] after them, which it does not
     /// keep.
-    fn past_what_a_session_keeps(tier: ChildTier) -> (Harness, Value) {
-        let mut harness = Harness::new(tier);
+    fn past_what_a_session_keeps(view: ChildView) -> (Harness, Value) {
+        let mut harness = Harness::new(view);
         harness.outbound = harness.outbound.session();
         harness.outbound.keep_runs(SavedRun::default());
         for filler in 0..KEPT_CHILDREN {
@@ -2336,19 +2397,18 @@ pub(crate) mod tests {
     /// keeps, is introduced to it by the frame that announced it to the
     /// rest before its question reaches it, asked before the connection
     /// attached or after.
-    #[test_case(ChildTier::Standard, true, true ; "standard_asked_before_a_load")]
-    #[test_case(ChildTier::Standard, true, false ; "standard_asked_before_a_resume")]
-    #[test_case(ChildTier::Standard, false, true ; "standard_asked_after_a_load")]
-    #[test_case(ChildTier::Vendor, true, true ; "vendor_asked_before_a_load")]
-    #[test_case(ChildTier::Vendor, false, false ; "vendor_asked_after_a_resume")]
+    #[test_case(ChildView::Standard, true, true ; "standard_asked_before_a_load")]
+    #[test_case(ChildView::Standard, true, false ; "standard_asked_before_a_resume")]
+    #[test_case(ChildView::Standard, false, true ; "standard_asked_after_a_load")]
+    #[test_case(ChildView::Sessions, true, true ; "sessions_asked_before_a_load")]
+    #[test_case(ChildView::Sessions, false, false ; "sessions_asked_after_a_resume")]
     fn a_hidden_subagent_is_introduced_ahead_of_its_question(
-        tier: ChildTier,
+        view: ChildView,
         asked_first: bool,
         load: bool,
     ) {
-        let (mut harness, announced) = past_what_a_session_keeps(tier);
-        let (late, late_frames) =
-            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        let (mut harness, announced) = past_what_a_session_keeps(view);
+        let (late, late_frames) = viewer(view);
 
         if asked_first {
             harness.feed(ask(), Duration::ZERO);
@@ -2365,12 +2425,11 @@ pub(crate) mod tests {
     /// A connection that loads again while a hidden subagent's question to
     /// it is open is introduced to that subagent again, so it is shown how
     /// the question changes.
-    #[test_case(ChildTier::Standard ; "standard")]
-    #[test_case(ChildTier::Vendor ; "vendor")]
-    fn a_connection_loading_again_is_introduced_again_to_a_subagent_asking_it(tier: ChildTier) {
-        let (mut harness, announced) = past_what_a_session_keeps(tier);
-        let (late, late_frames) =
-            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+    #[test_case(ChildView::Standard ; "standard")]
+    #[test_case(ChildView::Sessions ; "sessions")]
+    fn a_connection_loading_again_is_introduced_again_to_a_subagent_asking_it(view: ChildView) {
+        let (mut harness, announced) = past_what_a_session_keeps(view);
+        let (late, late_frames) = viewer(view);
         attach(&harness, &late, false);
         harness.feed(ask(), Duration::ZERO);
         late_frames.queue.drain();
@@ -2388,14 +2447,13 @@ pub(crate) mod tests {
     /// How a subagent's question changes is shown only to the connections
     /// introduced to that subagent, never to one the question did not
     /// reach.
-    #[test_case(ChildTier::Standard ; "standard")]
-    #[test_case(ChildTier::Vendor ; "vendor")]
+    #[test_case(ChildView::Standard ; "standard")]
+    #[test_case(ChildView::Sessions ; "sessions")]
     fn a_subagents_question_changing_reaches_only_connections_it_was_introduced_to(
-        tier: ChildTier,
+        view: ChildView,
     ) {
-        let (mut harness, _) = past_what_a_session_keeps(tier);
-        let (late, late_frames) =
-            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        let (mut harness, _) = past_what_a_session_keeps(view);
+        let (late, late_frames) = viewer(view);
         attach(&harness, &late, false);
         let unsent = AskKind::Permission {
             request_id: CAUDRA_REQUEST_ID.into(),
@@ -2410,10 +2468,9 @@ pub(crate) mod tests {
         assert_eq!(not_of_fillers(&late_frames.queue), Vec::<Value>::new());
     }
 
-    #[test_case(ChildTier::Projected ; "projected")]
-    #[test_case(ChildTier::Vendor ; "vendor")]
-    fn child_calls_are_projected_onto_the_parent_once(tier: ChildTier) {
-        let mut harness = Harness::new(tier);
+    #[test]
+    fn child_calls_are_projected_onto_the_parent_once() {
+        let mut harness = Harness::new(ChildView::Projected);
         harness.feed(read_start(), Duration::ZERO);
         harness.feed(
             AgentEvent::TextDelta {
@@ -2439,19 +2496,329 @@ pub(crate) mod tests {
             call["update"]["_meta"][META_NAMESPACE][META_SUBAGENT_ID],
             SUBAGENT
         );
-        let notified = frames.len() - calls.len();
-        assert_eq!(notified, usize::from(tier == ChildTier::Vendor));
+        assert_eq!(frames.len(), calls.len());
+    }
+
+    fn batch_done() -> AgentEvent {
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            id: CALL.into(),
+            tool: Arc::from(TOOL),
+            output: ToolOutput::Batch {
+                entries: Vec::new(),
+                text: OUTPUT.into(),
+            },
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            written_paths: Vec::new(),
+            remote_written_paths: false,
+            output_ref: None,
+            output_limits: None,
+            model_suffix: None,
+            model_output: None,
+            model_output_from_ref: false,
+            documents: Vec::new(),
+            accounting: ToolAccounting::default(),
+        }))
+    }
+
+    /// The events of one child's turn: a reply with a thought, a call that asks, streams
+    /// shell output, draws a decision and a batch step, then ends with a batch output.
+    fn a_childs_turn() -> Vec<AgentEvent> {
+        let mut asked = permission_request();
+        asked.id = CALL.into();
+        vec![
+            AgentEvent::MessageStarted {
+                id: MessageId::generate(),
+                model: MODEL.into(),
+                thinking: None,
+            },
+            AgentEvent::ThinkingDelta {
+                text: OUTPUT.into(),
+            },
+            AgentEvent::TextDelta {
+                text: OUTPUT.into(),
+            },
+            read_start(),
+            AgentEvent::PermissionRequest(Box::new(asked)),
+            AgentEvent::ToolOutput {
+                id: CALL.into(),
+                content: OUTPUT.into(),
+            },
+            AgentEvent::from(DecisionNote::new(
+                DecisionFeature::ShellEffect,
+                FeatureMode::Enforce,
+                NoteOutcome::Acted,
+                SUMMARY,
+                Vec::new(),
+                NoteAnchor::Tool(CALL.into()),
+            )),
+            AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
+                id: CALL.into(),
+                index: 0,
+                entry: serde_json::from_value(
+                    json!({"tool": TOOL, "summary": SUMMARY, "effect": "read_only", "status": "Running"}),
+                )
+                .unwrap(),
+            })),
+            batch_done(),
+        ]
+    }
+
+    fn drained(frames: &Frames) -> Vec<Value> {
+        frames.queue.drain().map(|frame| frame.message()).collect()
+    }
+
+    fn on_session<'a>(frames: &'a [Value], sid: &str, update: &str) -> Vec<&'a Value> {
+        frames
+            .iter()
+            .filter(|frame| {
+                frame["method"] == SESSION_UPDATE
+                    && frame["params"]["sessionId"] == sid
+                    && frame["params"]["update"]["sessionUpdate"] == update
+            })
+            .collect()
+    }
+
+    fn asked_on(frames: &[Value]) -> (Value, Value) {
+        let asked: Vec<&Value> = frames
+            .iter()
+            .filter(|frame| frame["method"] == REQUEST_PERMISSION_METHOD)
+            .collect();
+        let [asked] = asked.as_slice() else {
+            panic!("{ASKED_ONCE}: {asked:#?}");
+        };
+        (
+            asked["params"]["sessionId"].clone(),
+            asked["params"]["toolCall"]["toolCallId"].clone(),
+        )
+    }
+
+    /// Each update of a call among `frames`, as the session and call it is on.
+    fn updated_on(frames: &[Value]) -> Vec<(Value, Value)> {
+        frames
+            .iter()
+            .filter(|frame| {
+                frame["method"] == SESSION_UPDATE
+                    && frame["params"]["update"]["sessionUpdate"] == TOOL_CALL_UPDATE
+            })
+            .map(|frame| {
+                (
+                    frame["params"]["sessionId"].clone(),
+                    frame["params"]["update"]["toolCallId"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// A child's ask, changed while open, reaches each view under one id on a call that view
+    /// was shown, the change on that same call. The first answer from any view settles it:
+    /// every other copy is withdrawn, as resolved or, for ACP's subagent sessions, cancelled,
+    /// and no later answer counts.
+    #[test_case(Answering::Sessions ; "answered_on_the_child_session")]
+    #[test_case(Answering::Projected ; "answered_on_the_childs_call")]
+    #[test_case(Answering::LateProjected ; "answered_on_the_delegating_call")]
+    #[test_case(Answering::Standard ; "answered_on_the_standard_child_session")]
+    fn a_changed_child_ask_is_answered_once_from_any_view(answering: Answering) {
+        let mut harness = Harness::new(ChildView::Sessions);
+        let (early_id, early, early_frames) = identified_viewer(ChildView::Projected);
+        let (standard_id, standard, standard_frames) = identified_viewer(ChildView::Standard);
+        harness.outbound.join(&early);
+        harness.outbound.join(&standard);
+        harness.feed(read_start(), Duration::ZERO);
+        let (late_id, late, late_frames) = identified_viewer(ChildView::Projected);
+        harness.outbound.join(&late);
+        harness.sent();
+        early_frames.queue.drain().for_each(drop);
+        standard_frames.queue.drain().for_each(drop);
+
+        let mut asked = permission_request();
+        asked.id = CALL.into();
+        harness.feed(
+            AgentEvent::PermissionRequest(Box::new(asked.clone())),
+            Duration::ZERO,
+        );
+        harness.feed(
+            AgentEvent::PermissionRequestUpdated(Box::new(asked)),
+            Duration::ZERO,
+        );
+
+        let child = json!(child_sid());
+        let viewers = [
+            (
+                Answering::Sessions,
+                ConnectionId::TEST,
+                &harness.frames,
+                (child.clone(), json!(CALL)),
+            ),
+            (
+                Answering::Projected,
+                early_id,
+                &early_frames.queue,
+                (json!(PARENT), json!(projected_id(SUBAGENT, CALL))),
+            ),
+            (
+                Answering::Standard,
+                standard_id,
+                &standard_frames.queue,
+                (child, json!(CALL)),
+            ),
+            (
+                Answering::LateProjected,
+                late_id,
+                &late_frames.queue,
+                (json!(PARENT), json!(DELEGATING_CALL)),
+            ),
+        ];
+        let mut ids = HashSet::new();
+        for (_, _, received, shown) in &viewers {
+            let received: Vec<Value> = received.drain().map(|frame| frame.message()).collect();
+            assert_eq!(&asked_on(&received), shown, "{received:#?}");
+            assert_eq!(
+                updated_on(&received),
+                slice::from_ref(shown),
+                "{received:#?}"
+            );
+            ids.extend(
+                received
+                    .iter()
+                    .filter(|frame| frame["method"] == REQUEST_PERMISSION_METHOD)
+                    .map(|frame| frame["id"].clone()),
+            );
+        }
+        let [id] = ids.iter().collect::<Vec<_>>()[..] else {
+            panic!("{ONE_REQUEST_ID}: {ids:?}");
+        };
+        let id = id.as_i64().unwrap();
+        let (_, by, _, _) = viewers
+            .iter()
+            .find(|(view, ..)| *view == answering)
+            .unwrap();
+
+        assert!(matches!(
+            harness.outbound.answer(&harness.pending, id, *by),
+            Answer::First { .. }
+        ));
+        for (_, connection, _, _) in &viewers {
+            assert!(matches!(
+                harness.outbound.answer(&harness.pending, id, *connection),
+                Answer::Late
+            ));
+        }
+
+        for (view, _, received, _) in &viewers {
+            let dismissed: Vec<Value> = received
+                .drain()
+                .map(|frame| frame.message()["method"].clone())
+                .collect();
+            let expected: &[&str] = match view {
+                _ if *view == answering => &[],
+                Answering::Standard => &[CANCEL_REQUEST_METHOD],
+                _ => &[REQUEST_RESOLVED_METHOD],
+            };
+            assert_eq!(dismissed, expected, "{view:?}");
+        }
+    }
+
+    fn caudra_methods(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|frame| {
+                frame["method"]
+                    .as_str()
+                    .is_some_and(|method| method.starts_with(CAUDRA_METHODS))
+            })
+            .collect()
+    }
+
+    /// One session's child work reaches each connection attached to it in the view its own
+    /// `initialize` chose: child sessions with every structured detail, ACP's subagent
+    /// sessions without `_caudra/*`, or the child's calls on the parent.
+    #[test]
+    fn each_connection_reads_child_work_in_its_own_view() {
+        let mut harness = Harness::new(ChildView::Sessions);
+        harness.outbound.structured(true);
+        let (projected, projected_frames) = viewer(ChildView::Projected);
+        let (standard, standard_frames) = viewer(ChildView::Standard);
+        for member in [&projected, &standard] {
+            member.structured(true);
+            harness.outbound.join(member);
+        }
+        for event in a_childs_turn() {
+            harness.feed(event, Duration::ZERO);
+        }
+
+        let sessions = harness.sent();
+        let child = child_sid();
+        let events: HashSet<&str> = sessions
+            .iter()
+            .filter(|frame| {
+                frame["method"] == EVENT_METHOD && frame["params"]["sessionId"] == child.as_str()
+            })
+            .filter_map(|frame| frame["params"]["event"]["type"].as_str())
+            .collect();
+        assert!(
+            [BATCH_PROGRESS, SHELL_OUTPUT, DECISION]
+                .iter()
+                .all(|kind| events.contains(kind)),
+            "{events:?}"
+        );
+        assert!(!on_session(&sessions, &child, TEXT_CHUNK).is_empty());
+        assert!(!on_session(&sessions, &child, THOUGHT_CHUNK).is_empty());
+        assert!(
+            on_session(&sessions, &child, TOOL_CALL_UPDATE)
+                .iter()
+                .any(
+                    |frame| frame["params"]["update"]["_meta"][META_NAMESPACE][OUTPUT_FIELD]
+                        .is_object()
+                )
+        );
+        assert_eq!(asked_on(&sessions), (json!(child), json!(CALL)));
+
+        let projected = drained(&projected_frames);
+        let shown = json!(projected_id(SUBAGENT, CALL));
+        assert_eq!(caudra_methods(&projected), Vec::<&Value>::new());
+        let updates: Vec<_> = projected
+            .iter()
+            .filter(|frame| frame["method"] == SESSION_UPDATE)
+            .collect();
+        assert!(!updates.is_empty());
+        assert!(updates.iter().all(|frame| {
+            let update = &frame["params"]["update"];
+            frame["params"]["sessionId"] == PARENT
+                && update["toolCallId"] == shown
+                && update["_meta"][META_NAMESPACE][OUTPUT_FIELD].is_null()
+        }));
+        assert_eq!(asked_on(&projected), (json!(PARENT), shown));
+
+        let standard = drained(&standard_frames);
+        assert_eq!(caudra_methods(&standard), Vec::<&Value>::new());
+        let subagent = on_session(&standard, PARENT, SUBAGENT_UPDATE);
+        assert_eq!(
+            subagent
+                .iter()
+                .map(|frame| &frame["params"]["update"]["state"]["state"])
+                .collect::<Vec<_>>(),
+            [&json!(RUNNING)]
+        );
+        assert!(!on_session(&standard, &child, TEXT_CHUNK).is_empty());
+        assert!(!on_session(&standard, &child, TOOL_CALL).is_empty());
+        assert_eq!(asked_on(&standard), (json!(child), json!(CALL)));
     }
 
     #[test]
-    fn vendor_notifications_carry_the_documented_fields() {
-        let mut harness = Harness::new(ChildTier::Vendor);
+    fn sessions_notifications_carry_the_documented_fields() {
+        let mut harness = Harness::new(ChildView::Sessions);
         owe(&harness.pending, PROMPT_ID);
         let prompt_id = locked(&harness.pending).turns.prompt_id().unwrap();
         harness.feed(progress(1), Duration::ZERO);
         harness.feed(turn(), PROGRESS_INTERVAL);
         harness.feed(finished(completed()), PROGRESS_INTERVAL * 2);
-        let frames = harness.sent();
+        let mut frames = subagent_frames(harness.sent());
+        let started_at = frames[0]["params"]
+            .as_object_mut()
+            .and_then(|params| params.remove("startedAt"));
+        assert!(started_at.as_ref().is_some_and(Value::is_u64));
 
         assert_eq!(
             methods(&frames),
@@ -2474,6 +2841,10 @@ pub(crate) mod tests {
                 "parentPromptId": prompt_id,
                 "description": LABEL,
                 "model": MODEL,
+                "childSessionId": child_sid(),
+                "parentToolCallId": DELEGATING_CALL,
+                "parentSessionId": PARENT,
+                "prompt": PROMPT,
             })
         );
         assert_eq!(
@@ -2517,8 +2888,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn vendor_failure_reports_status_and_error() {
-        let mut harness = Harness::new(ChildTier::Vendor);
+    fn sessions_failure_reports_status_and_error() {
+        let mut harness = Harness::new(ChildView::Sessions);
         harness.feed(
             finished(SubagentEnd::Failed {
                 error: FAILURE.into(),
@@ -2536,7 +2907,7 @@ pub(crate) mod tests {
 
     #[test]
     fn progress_waits_out_the_interval_and_skips_what_did_not_change() {
-        let mut harness = Harness::new(ChildTier::Vendor);
+        let mut harness = Harness::new(ChildView::Sessions);
         let half = PROGRESS_INTERVAL / 2;
         for (tools, after) in [
             (1, Duration::ZERO),
@@ -2558,7 +2929,7 @@ pub(crate) mod tests {
 
     #[test]
     fn frames_and_text_fields_stay_within_their_caps() {
-        let mut harness = Harness::new(ChildTier::Vendor);
+        let mut harness = Harness::new(ChildView::Sessions);
         let huge = "é".repeat(MAX_FRAME_BYTES);
         let long_label = SubagentInfo {
             name: huge.clone(),

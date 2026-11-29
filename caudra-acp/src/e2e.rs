@@ -1427,7 +1427,8 @@ mod tests {
         DIFF, MAX_DIFF_BYTES, SESSION_CHANGES, SESSION_CHANGES_DIFF, TOO_LARGE, UNKNOWN_TURN,
     };
     use crate::child_work::{
-        CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
+        CLIENT_CHILD_SESSIONS, CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED,
+        SUBAGENT_SPAWNED,
     };
     use crate::claims::{IdleClose, SESSION_CLOSED_METHOD};
     use crate::dispatch::{SESSION_CANCEL_FENCED, SESSION_SET_MODE};
@@ -1453,6 +1454,7 @@ mod tests {
     use crate::task_queue::{
         CLIENT_TASK_QUEUE, TASK_QUEUE_CHANGED, TASK_QUEUE_FEATURE, TASK_QUEUE_LIST,
     };
+    use crate::tasks::SNAPSHOT_ID_FIELD;
     use crate::test_support::{
         CANCELLED, CountingGuard, FAST_SPEC, GUARD_PANICKED, GUARD_REFUSED, HeldStarts,
         OFFLINE_SPEC, PDF_DATA, PDF_NAME, PDF_QUESTION, PLAN_FILE, PanickingGuard, RefusingGuard,
@@ -3697,7 +3699,7 @@ mod tests {
                 delegating(params(SELECTED_SPEC, models))
             });
             let mut prompter =
-                host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true}}));
+                host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true}}));
             let (cwd, script) = prompter.project(PROJECT);
             let (sid, _) = prompter.open(&cwd);
             script.reply(Reply::BackgroundTask { id: TASK_CALL_ID });
@@ -3749,7 +3751,7 @@ mod tests {
     }
 
     fn keeping_task_queues(keeps: bool) -> Value {
-        json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_TASK_QUEUE: keeps}})
+        json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true, CLIENT_TASK_QUEUE: keeps}})
     }
 
     fn task_queue_changed(frame: &Value) -> bool {
@@ -3937,7 +3939,7 @@ mod tests {
             });
             let mut prompter = host.connect_as(&json!({"_meta": {
                 STRUCTURED_OUTPUT: 1,
-                CLIENT_CHILD_WORK: true,
+                CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true,
                 CLIENT_PLAN_CHOICE: true,
             }}));
             let (cwd, script) = prompter.project(PROJECT);
@@ -3992,7 +3994,7 @@ mod tests {
     /// returned sender lets the subagent finish.
     fn plan_pending_on_a_subagent(host: &Host) -> (Client, Script, Value, Sender<()>) {
         let mut prompter =
-            host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true}}));
+            host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true}}));
         let (cwd, script) = prompter.project(PROJECT);
         let (sid, _) = prompter.open(&cwd);
         let (release, held) = flume::bounded(0);
@@ -4261,7 +4263,7 @@ mod tests {
                 delegating(params(SELECTED_SPEC, models))
             });
             let mut prompter =
-                host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true}}));
+                host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true}}));
             let (cwd, script) = prompter.project(PROJECT);
             let (sid, _) = prompter.open(&cwd);
             script.reply(Reply::Task { id: TASK_CALL_ID });
@@ -4313,14 +4315,23 @@ mod tests {
 
     /// A structured client hears a running subagent's transcript saved, and
     /// reads what it saved back from its end, while the subagent waits on
-    /// the client's answer to its call.
-    #[test]
-    fn a_running_subagent_save_is_heard_and_read_back_from_its_end() {
+    /// the client's answer to its call. Only a client of child sessions is
+    /// told which snapshot the save is.
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1}}), false ; "projected_hears_the_plain_save")]
+    #[test_case(
+        json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true}}),
+        true
+        ; "sessions_hear_its_snapshot"
+    )]
+    fn a_running_subagent_save_is_heard_and_read_back_from_its_end(
+        capabilities: Value,
+        snapshot: bool,
+    ) {
         isolated(|| {
             let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
                 delegating(params(SELECTED_SPEC, models))
             });
-            let mut prompter = host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1}}));
+            let mut prompter = host.connect_as(&capabilities);
             let (cwd, script) = prompter.project(PROJECT);
             let (sid, _) = prompter.open(&cwd);
             script.reply(Reply::Task { id: TASK_CALL_ID });
@@ -4347,6 +4358,11 @@ mod tests {
                     .is_some_and(|updates| !updates.is_empty()),
                 "{page:#}"
             );
+            assert_eq!(
+                saved["event"].get(SNAPSHOT_ID_FIELD).is_some(),
+                snapshot,
+                "{saved:#}"
+            );
         });
     }
 
@@ -4360,7 +4376,7 @@ mod tests {
                 delegating(params(SELECTED_SPEC, models))
             });
             let mut prompter =
-                host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true}}));
+                host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true}}));
             let (cwd, script) = prompter.project(PROJECT);
             let (sid, _) = prompter.open(&cwd);
             script.reply(Reply::Task { id: TASK_CALL_ID });
@@ -4968,8 +4984,8 @@ mod tests {
     /// A connection that attaches while a subagent works is shown it
     /// working, then its end, as a connection attached all along was shown
     /// it, and that one is sent nothing twice.
-    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}), methods::SESSION_LOAD ; "vendor_load")]
-    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}), methods::SESSION_RESUME ; "vendor_resume")]
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true}}), methods::SESSION_LOAD ; "sessions_load")]
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true}}), methods::SESSION_RESUME ; "sessions_resume")]
     #[test_case(json!({"subagents": {}}), methods::SESSION_LOAD ; "standard_load")]
     #[test_case(json!({"subagents": {}}), methods::SESSION_RESUME ; "standard_resume")]
     fn a_connection_attaching_mid_subagent_is_shown_it_working_then_ended(
@@ -5010,7 +5026,7 @@ mod tests {
     }
 
     /// What every frame of a subagent's work carries to name it, in the
-    /// shape `announce` shows it in: the subagent id a vendor client reads
+    /// shape `announce` shows it in: the subagent id a child-sessions client reads
     /// it by, or the child session a standard one reads it on.
     fn subagent_marker(announce: &Value) -> String {
         let params = &announce["params"];
@@ -5024,8 +5040,8 @@ mod tests {
     /// A connection attaching after a subagent ran a call is introduced to
     /// the subagent before anything it did, in either shape a client reads
     /// subagents in.
-    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}), methods::SESSION_LOAD ; "vendor_load")]
-    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}), methods::SESSION_RESUME ; "vendor_resume")]
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true}}), methods::SESSION_LOAD ; "sessions_load")]
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_CHILD_SESSIONS: true}}), methods::SESSION_RESUME ; "sessions_resume")]
     #[test_case(json!({"subagents": {}}), methods::SESSION_LOAD ; "standard_load")]
     #[test_case(json!({"subagents": {}}), methods::SESSION_RESUME ; "standard_resume")]
     fn a_connection_attaching_mid_subagent_is_introduced_to_it_before_its_work(

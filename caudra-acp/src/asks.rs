@@ -31,10 +31,11 @@ use caudra_agent::tools::{
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::child_work::ChildTier;
+use crate::child_work::ChildView;
 use crate::elicitation::ReplyFormat;
 use crate::outbound::{
-    AskCaps, AskKind, Outbound, PendingState, Rendering, Undeliverable, next_request_id,
+    AskCaps, AskKind, Outbound, PendingState, ProjectedAmendment, Rendering, Undeliverable,
+    next_request_id,
 };
 use crate::session::SessionState;
 use crate::task_queue::CLIENT_TASK_QUEUE;
@@ -81,7 +82,7 @@ pub(crate) struct ClientProfile {
     /// ACP lets an agent offer only to a client that said so.
     pub(crate) boolean_options: bool,
     pub(crate) updates: ClientUpdates,
-    pub(crate) child_tier: ChildTier,
+    pub(crate) child_view: ChildView,
     /// Whether the client runs `type: "terminal"` auth methods.
     pub(crate) terminal_auth: bool,
     /// Whether the client makes the Plan choice the TUI asks a person, so a prompt that needs
@@ -148,7 +149,7 @@ impl ClientProfile {
             boolean_options: session
                 .and_then(|session| session.config_options.as_ref())
                 .is_some_and(|options| options.boolean.is_some()),
-            child_tier: ChildTier::of(capabilities),
+            child_view: ChildView::of(capabilities),
             terminal_auth: capabilities.auth.terminal,
             plan_choice: flag(CLIENT_PLAN_CHOICE),
             task_queue: structured && flag(CLIENT_TASK_QUEUE),
@@ -643,6 +644,16 @@ pub(crate) fn request_permission(
     ask_permission(asker, sid, tool_call_id, request, None);
 }
 
+/// Where a connection that reads a subagent's calls on the parent's
+/// transcript is asked what the subagent asks: the parent session, at the
+/// first of `calls` it was sent the start of, else at the last, which every
+/// such connection reads.
+#[derive(Clone)]
+pub(crate) struct ProjectedTarget {
+    pub(crate) sid: SessionId,
+    pub(crate) calls: Vec<String>,
+}
+
 /// Where a session's permission requests go: its client, and the broker
 /// that settles one no connection could be sent.
 pub(crate) struct PermissionAsker<'a> {
@@ -661,9 +672,11 @@ pub(crate) fn ask_permission(
     request: CaudraPermissionRequest,
     subagent: Option<&str>,
 ) {
-    ask_permission_with_card(asker, sid, tool_call_id, request, subagent, None);
+    ask_permission_with_card(asker, sid, tool_call_id, request, subagent, None, None);
 }
 
+/// [`ask_permission`] on `card`, asking a connection that reads the
+/// subagent's calls on the parent's transcript at `projected`.
 pub(crate) fn ask_permission_with_card(
     asker: &PermissionAsker<'_>,
     sid: &SessionId,
@@ -671,19 +684,31 @@ pub(crate) fn ask_permission_with_card(
     request: CaudraPermissionRequest,
     subagent: Option<&str>,
     card: Option<&ToolCallUpdate>,
+    projected: Option<&ProjectedTarget>,
 ) {
     let client_request = permission_request(sid, tool_call_id.clone(), &request, card);
+    let projected_request = projected.map(|projected| {
+        projected
+            .calls
+            .iter()
+            .map(|call| {
+                let asked = permission_request(&projected.sid, call.clone(), &request, None);
+                (call.clone(), asked)
+            })
+            .collect()
+    });
     let exact_project_deny = permissions::exact_project_deny_is_representable(&request);
     let kind = AskKind::Permission {
         request_id: request.id.clone(),
         exact_project_deny,
         tool_call_id,
     };
-    let asked = asker.outbound.ask(
+    let asked = asker.outbound.ask_viewed(
         asker.pending,
         kind,
         Rendering::Permission,
         client_request,
+        projected_request,
         subagent,
     );
     if asked == Err(Undeliverable) {
@@ -780,9 +805,11 @@ pub(crate) fn present_permission_update(
     request: &CaudraPermissionRequest,
     subagent: Option<&str>,
 ) {
-    present_permission_update_with_card(outbound, pending, sid, request, subagent, None);
+    present_permission_update_with_card(outbound, pending, sid, request, subagent, None, None);
 }
 
+/// [`present_permission_update`] on `card`, shown to a connection that
+/// reads the subagent's calls on the parent's transcript at `projected`.
 pub(crate) fn present_permission_update_with_card(
     outbound: &Outbound,
     pending: &PendingState,
@@ -790,6 +817,7 @@ pub(crate) fn present_permission_update_with_card(
     request: &CaudraPermissionRequest,
     subagent: Option<&str>,
     card: Option<&ToolCallUpdate>,
+    projected: Option<&ProjectedTarget>,
 ) {
     let mut by_card: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     for (&id, kind) in &locked(pending).asks {
@@ -803,13 +831,35 @@ pub(crate) fn present_permission_update_with_card(
             by_card.entry(tool_call_id.clone()).or_default().push(id);
         }
     }
+    let content_update = |call: String| {
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            ToolCallId::from(call),
+            ToolCallUpdateFields::new().content(permission_content(request)),
+        ))
+    };
+    let projected = projected.map(|projected| {
+        let forms: Vec<ProjectedAmendment> = projected
+            .calls
+            .iter()
+            .map(|call| ProjectedAmendment {
+                call: call.clone(),
+                update: content_update(call.clone()),
+                request: permission_request(&projected.sid, call.clone(), request, None),
+            })
+            .collect();
+        (&projected.sid, forms)
+    });
     for (tool_call_id, asks) in by_card {
         let amended = permission_request(sid, tool_call_id.clone(), request, card);
-        let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-            ToolCallId::from(tool_call_id),
-            ToolCallUpdateFields::new().content(permission_content(request)),
-        ));
-        outbound.amend_asks(&asks, sid, update, &amended, subagent);
+        let update = content_update(tool_call_id);
+        outbound.amend_asks(
+            &asks,
+            (sid, update, &amended),
+            projected
+                .as_ref()
+                .map(|(sid, forms)| (*sid, forms.as_slice())),
+            subagent,
+        );
     }
 }
 
@@ -869,9 +919,12 @@ pub(crate) fn present_native_question(
     question: &QuestionEvent,
     subagent: Option<&str>,
 ) {
-    present_native_question_with_card(outbound, pending, sid, question, subagent, None);
+    present_native_question_with_card(outbound, pending, sid, question, subagent, None, None);
 }
 
+/// [`present_native_question`] on `card`, asking a connection that reads
+/// the subagent's calls on the parent's transcript, where `projected` holds
+/// anything, on the session it holds with no card, or else nothing.
 pub(crate) fn present_native_question_with_card(
     outbound: &Outbound,
     pending: &PendingState,
@@ -879,17 +932,25 @@ pub(crate) fn present_native_question_with_card(
     question: &QuestionEvent,
     subagent: Option<&str>,
     card: Option<&ToolCallUpdate>,
+    projected: Option<Option<&SessionId>>,
 ) {
-    let mut payload = json!({"sessionId": sid, "question": question, "subagentId": subagent});
-    if let Some(card) = card {
-        payload[TOOL_CALL_FIELD] = json!(card);
-    }
-    let Ok(params) = serde_json::value::to_raw_value(&payload) else {
+    let request = |sid: &SessionId, card: Option<&ToolCallUpdate>| {
+        let mut payload = json!({"sessionId": sid, "question": question, "subagentId": subagent});
+        if let Some(card) = card {
+            payload[TOOL_CALL_FIELD] = json!(card);
+        }
+        serde_json::value::to_raw_value(&payload)
+            .ok()
+            .map(|params| {
+                AgentRequest::ExtMethodRequest(ExtRequest::new(NATIVE_QUESTION, params.into()))
+            })
+    };
+    let Some(asked) = request(sid, card) else {
         return;
     };
     let request_id = &question.request_id;
     if outbound
-        .ask(
+        .ask_viewed(
             pending,
             AskKind::Elicitation {
                 request_id: request_id.clone(),
@@ -898,7 +959,14 @@ pub(crate) fn present_native_question_with_card(
                 },
             },
             Rendering::NativeQuestion,
-            AgentRequest::ExtMethodRequest(ExtRequest::new(NATIVE_QUESTION, params.into())),
+            asked,
+            projected.map(|projected| {
+                projected
+                    .and_then(|projected| request(projected, None))
+                    .map(|asked| (question.request_id.clone(), asked))
+                    .into_iter()
+                    .collect()
+            }),
             subagent,
         )
         .is_err()

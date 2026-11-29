@@ -21,7 +21,7 @@ use caudra_storage::{StateDir, paths};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::child_work::{ChildTier, META_SUBAGENT_ID, unknown_task};
+use crate::child_work::{ChildView, META_SUBAGENT_ID, unknown_task};
 use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, invalid_target, params, parse_params};
 use crate::outbound::Caller;
@@ -49,7 +49,7 @@ const MAX_RECONCILE_ID_BYTES: usize = 256;
 const HAVE_FIELD: &str = "have";
 const EVENT_FIELD: &str = "event";
 const INVOCATION_ID_FIELD: &str = "invocationId";
-const SNAPSHOT_ID_FIELD: &str = "snapshotId";
+pub(crate) const SNAPSHOT_ID_FIELD: &str = "snapshotId";
 const REWRITTEN_FIELD: &str = "rewritten";
 
 #[derive(Deserialize, Serialize)]
@@ -244,7 +244,6 @@ struct TranscriptSaved<'a> {
 pub(crate) struct TranscriptSaves {
     parent: SessionId,
     told: HashMap<String, (Instant, u64)>,
-    sessions: bool,
     snapshots: HashMap<String, GenerationId>,
 }
 
@@ -253,24 +252,19 @@ impl TranscriptSaves {
         Self {
             parent,
             told: HashMap::new(),
-            sessions: false,
             snapshots: HashMap::new(),
         }
     }
 
-    pub(crate) fn child_sessions(&mut self) {
-        self.sessions = true;
-    }
-
+    /// [`Self::observe`], each notice naming the snapshot its invocation's
+    /// transcript is at and whether it was rewritten, as a client reading
+    /// child sessions pages it; [`plain_save`] takes both off for the rest.
     pub(crate) fn observe_snapshots(
         &mut self,
         saves: &HashMap<String, TranscriptSave>,
         snapshots: HashMap<String, GenerationId>,
         now: Instant,
     ) -> (Vec<Value>, Option<Instant>) {
-        if !self.sessions {
-            return self.observe(saves, now);
-        }
         let rewritten: HashSet<_> = self
             .snapshots
             .iter()
@@ -329,6 +323,17 @@ impl TranscriptSaves {
     }
 }
 
+/// A save notice of [`TranscriptSaves::observe_snapshots`] as a client that
+/// reads no child sessions pages the transcript, without its snapshot.
+pub(crate) fn plain_save(notice: &Value) -> Value {
+    let mut plain = notice.clone();
+    if let Some(event) = plain.get_mut(EVENT_FIELD).and_then(Value::as_object_mut) {
+        event.remove(SNAPSHOT_ID_FIELD);
+        event.remove(REWRITTEN_FIELD);
+    }
+    plain
+}
+
 impl Server {
     /// Answered once the task's queue holds the guidance. Every structured
     /// connection attached to the session hears it as `task_guidance_queued`,
@@ -384,7 +389,9 @@ impl Server {
         let cwd = state.cwd.clone();
         let storage = state.owner.storage().clone();
         let outbound = state.outbound.clone();
-        let sessions = state.child_tier == ChildTier::Sessions;
+        let sessions = self
+            .client(caller.connection)
+            .is_some_and(|client| client.child_view == ChildView::Sessions);
         let reconciliation = if sessions {
             match ReconcileRequest::parse(raw) {
                 Ok(options) => options,
@@ -711,6 +718,7 @@ mod tests {
     const INVALID_RECONCILE_IDS: &str =
         "have must contain at most 256 ids of at most 256 bytes each";
     const SUCCEEDED: &str = "succeeded";
+    const INITIALIZED_CLIENT: &str = "the test connection is initialized";
 
     #[test_case(false; "empty_transcript")]
     #[test_case(true; "dropped_final_transcript")]
@@ -719,7 +727,7 @@ mod tests {
         let sid = test.sid.clone();
         let temp = TempDir::new().unwrap();
         let background = running_tasks(&test, &sid, &temp);
-        test.session_mut().child_tier = ChildTier::Sessions;
+        sessions_client(&mut test);
         background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, dropped));
         test.server.handle_message(request(
             TASK_TRANSCRIPT,
@@ -743,7 +751,7 @@ mod tests {
         let sid = test.sid.clone();
         let temp = TempDir::new().unwrap();
         let background = running_tasks(&test, &sid, &temp);
-        test.session_mut().child_tier = ChildTier::Sessions;
+        sessions_client(&mut test);
         background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, true));
         background.insert_record_for_test(settled_run(
             &background,
@@ -825,6 +833,15 @@ mod tests {
         assert!(refused["error"].is_object(), "{refused}");
         assert!(refused.get("result").is_none(), "{refused}");
         smol::block_on(background.shutdown()).unwrap();
+    }
+
+    /// Has the test connection read child work as child sessions.
+    fn sessions_client(test: &mut TestServer) {
+        test.server
+            .client()
+            .as_mut()
+            .expect(INITIALIZED_CLIENT)
+            .child_view = ChildView::Sessions;
     }
 
     /// Gives session `sid` a task runtime, as a session that ran tasks has.
@@ -1141,7 +1158,6 @@ mod tests {
             },
         )]);
         let mut notices = TranscriptSaves::new(SessionId::from(FIXTURE_SESSION_ID));
-        notices.child_sessions();
         assert_eq!(
             notices
                 .observe_snapshots(&saves, HashMap::from([(INVOCATION.to_owned(), old)]), now)
@@ -1164,7 +1180,6 @@ mod tests {
     fn a_continuation_first_snapshot_is_not_a_rewrite(previous_messages: usize) {
         let now = Instant::now();
         let mut notices = TranscriptSaves::new(SessionId::from(FIXTURE_SESSION_ID));
-        notices.child_sessions();
         let mut saves = HashMap::from([(
             PARENT_INVOCATION.into(),
             TranscriptSave {

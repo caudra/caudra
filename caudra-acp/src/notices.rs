@@ -199,6 +199,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::child_work::ChildView;
     use crate::outbound::{ConnectionId, Frames, Outbound};
     use crate::structured::{EVENT_METHOD, Stream};
     use crate::test_support::history_items;
@@ -326,6 +327,7 @@ mod tests {
     #[test]
     fn a_child_draws_no_notice_and_keeps_its_raw_events() {
         let (opener, frames) = connection(true);
+        opener.child_view(ChildView::Sessions);
         let audience = opener.session();
         let mut stream = Stream::new(Path::new(CWD));
         for event in [deferred(), nudge(1), stall_prompt()] {
