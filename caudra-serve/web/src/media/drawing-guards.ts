@@ -1,4 +1,7 @@
+import { byteLength } from "@/composer/draft"
 import { IMAGE_TYPES } from "@/drawing/image-size"
+import { openDrawing, readOnlyReasons } from "@/drawing/scene"
+import { undecodedImages } from "./drawing-images"
 import { DROP_REFUSED, EMBED_REFUSED, IMAGE_REFUSED, SCENE_REFUSED, WEB_IMAGE_REFUSED } from "./drawing-words"
 
 /** The image types an editor takes: those a picture of the drawing draws. */
@@ -10,6 +13,16 @@ const WEB_IMAGE = "imageUrl"
 /** The keyword of the text chunk in which Excalidraw keeps a whole scene inside a PNG it exports. */
 const PNG_SCENE = new TextEncoder().encode("application/vnd.excalidraw+json")
 const PNG = "image/png"
+const IMAGE = "image"
+const NONE: ReadonlySet<string> = new Set()
+
+/** An element of an editor's scene, as far as the image check reads it. */
+export interface Placed {
+  id: string
+  type: string
+  isDeleted?: boolean
+  fileId?: string | null
+}
 
 /** What a paste hands the editor, as the pinned Excalidraw parses it. */
 export interface Pasted {
@@ -54,4 +67,42 @@ function holds(bytes: Uint8Array, part: Uint8Array): boolean {
     return true
   }
   return false
+}
+
+/** Keeps an editor's drawing one the viewer opens as a picture again, and so one it lets you edit:
+ * each image added to the scene, however it came, must leave the file within the gate the viewer
+ * opens drawings with. That is the bytes limit, the work the picture costs, and the pixels images
+ * decode to, with each added image decoding whole in this browser. */
+export class ImageGate {
+  #shown: ReadonlySet<string> | null = null
+
+  /** The image elements of `elements` shown since the last call that the drawing would not take,
+   * all of them when the file `text()` writes for the scene is past the gate, else none. The first
+   * call takes the images the drawing opened with. */
+  async refused(elements: readonly Placed[], files: Readonly<Record<string, unknown>>, text: () => string): Promise<ReadonlySet<string>> {
+    const shown = shownImages(elements, files)
+    const before = this.#shown ?? shown
+    this.#shown = shown
+    const added = new Set([...shown].filter((id) => !before.has(id)))
+    if (added.size === 0) return NONE
+    return (await opensWhole(text(), elements, added)) ? NONE : added
+  }
+}
+
+/** The ids of the image elements in `elements` that show an image `files` holds. */
+function shownImages(elements: readonly Placed[], files: Readonly<Record<string, unknown>>): Set<string> {
+  const shown = new Set<string>()
+  for (const { id, type, isDeleted, fileId } of elements) if (type === IMAGE && !isDeleted && fileId && Object.hasOwn(files, fileId)) shown.add(id)
+  return shown
+}
+
+/** Whether the drawing file `text` opens as a picture that shows every element, the images of the
+ * elements `added` decoding whole. */
+async function opensWhole(text: string, elements: readonly Placed[], added: ReadonlySet<string>): Promise<boolean> {
+  const opened = openDrawing(text, byteLength(text))
+  if ("refused" in opened || readOnlyReasons(opened).length > 0) return false
+  const files = new Set(elements.flatMap(({ id, fileId }) => (added.has(id) && fileId ? [fileId] : [])))
+  const { images } = opened.scene
+  const undecoded = await undecodedImages({ files: opened.scene.files, images: new Map([...images].filter(([id]) => files.has(id))) })
+  return undecoded.size === 0
 }

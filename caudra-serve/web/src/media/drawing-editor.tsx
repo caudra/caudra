@@ -1,13 +1,14 @@
 import "@excalidraw/excalidraw/index.css"
 import "./drawing-editor.css"
-import { Excalidraw, getNonDeletedElements, getSceneVersion, MainMenu, serializeAsJSON } from "@excalidraw/excalidraw"
+import { CaptureUpdateAction, Excalidraw, getNonDeletedElements, getSceneVersion, MainMenu, newElementWith, serializeAsJSON } from "@excalidraw/excalidraw"
 import type { OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types"
-import type { AppState, BinaryFiles, ExcalidrawInitialDataState, ExcalidrawProps } from "@excalidraw/excalidraw/types"
+import type { AppState, BinaryFiles, ExcalidrawImperativeAPI, ExcalidrawInitialDataState, ExcalidrawProps } from "@excalidraw/excalidraw/types"
 import { useEffect, useMemo, useRef } from "react"
 import { toast } from "sonner"
 
-import { dropRefusal, imageRefusal, pasteRefusal, sceneRefusal } from "./drawing-guards"
+import { dropRefusal, ImageGate, imageRefusal, pasteRefusal, sceneRefusal } from "./drawing-guards"
 import type { DrawingSaver } from "./drawing-saver"
+import { IMAGE_TOO_HEAVY } from "./drawing-words"
 
 declare global {
   interface Window {
@@ -45,7 +46,21 @@ const redropped = new WeakSet<Event>()
 export default function DrawingEditor({ text, title, theme, saver, openLink }: { text: string; title: string; theme: "light" | "dark"; saver: DrawingSaver; openLink: (href: string) => void }) {
   const scene = useRef<Scene | null>(null)
   const root = useRef<HTMLDivElement>(null)
+  const excalidraw = useRef<ExcalidrawImperativeAPI | null>(null)
+  const images = useMemo(() => new ImageGate(), [])
   const initialData = useMemo(() => openedScene(text), [text])
+
+  /** Takes the image elements `ids` back out of the scene, past undo, and says why. */
+  const leaveOut = (ids: ReadonlySet<string>) => {
+    const api = excalidraw.current
+    if (api === null || ids.size === 0) return
+    api.updateScene({
+      elements: api.getSceneElementsIncludingDeleted().map((element) => (ids.has(element.id) ? newElementWith(element, { isDeleted: true }) : element)),
+      appState: { selectedElementIds: {} },
+      captureUpdate: CaptureUpdateAction.NEVER,
+    })
+    toast.error(IMAGE_TOO_HEAVY)
+  }
 
   useEffect(() => saver.attach(() => (scene.current ? fileText(scene.current) : saver.saved.text)), [saver])
 
@@ -91,9 +106,12 @@ export default function DrawingEditor({ text, title, theme, saver, openLink }: {
           event.preventDefault()
           if (element.link) openLink(element.link)
         }}
+        onExcalidrawAPI={(api) => (excalidraw.current = api)}
         onChange={(elements, appState, files) => {
-          scene.current = { elements, appState, files }
+          const shown = { elements, appState, files }
+          scene.current = shown
           saver.change(signature(elements, appState))
+          void images.refused(elements, files, () => fileText(shown)).then(leaveOut)
         }}
       >
         <MainMenu>

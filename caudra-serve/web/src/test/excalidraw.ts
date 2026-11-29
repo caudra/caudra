@@ -146,7 +146,8 @@ const FILED_STATE = ["viewBackgroundColor", "gridSize", "gridStep", "gridModeEna
  * its lines at its font size and line height; it must have loaded its fonts first, which load at once, unless it is in the local Helvetica; and a picture loads its images,
  * is recorded, and starts with the same bytes. The editor records the props it draws with, which
  * `shownDrawings.editor` holds, and draws its children; a scene's version is the sum of its
- * elements'; and a file is the elements and the filed state as JSON. */
+ * elements'; an element made anew is one version on; and a file is the elements and the filed state
+ * as JSON. */
 void mock.module("@excalidraw/excalidraw", () => ({
   Fonts: {
     registered: shownDrawings.fonts,
@@ -179,6 +180,8 @@ void mock.module("@excalidraw/excalidraw", () => ({
     ),
   }),
   getNonDeletedElements: (elements: readonly Element[]) => elements.filter(({ isDeleted }) => !isDeleted),
+  newElementWith: (element: Element & { version?: number }, updates: Partial<Element>) => ({ ...element, ...updates, version: (element.version ?? 0) + 1 }),
+  CaptureUpdateAction: { IMMEDIATELY: "IMMEDIATELY", NEVER: "NEVER", EVENTUALLY: "EVENTUALLY" },
   getSceneVersion: (elements: readonly (Element & { version?: number })[]) => elements.reduce((total, { version = 0 }) => total + version, 0),
   serializeAsJSON: (elements: readonly Element[], appState: Record<string, unknown>, files: Record<string, unknown>, type: string) =>
     JSON.stringify({ type: "excalidraw", version: 2, source: window.EXCALIDRAW_EXPORT_SOURCE, saved: type, elements, appState: Object.fromEntries(FILED_STATE.map((field) => [field, appState[field]])), files }),

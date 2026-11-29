@@ -1,13 +1,13 @@
 import { expect, test, type BrowserContext, type Locator, type Page, type TestInfo } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
 import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } from "../client/src/drawing/scene"
 import type { WorkPart } from "../client/src/drawing/work"
-import { DONE, DROP_REFUSED, EDIT, readOnlyText, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
+import { DONE, DROP_REFUSED, EDIT, IMAGE_TOO_HEAVY, readOnlyText, shownAsText, STORED_VERSION } from "../src/media/drawing-words"
 import { startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
 import { DRAWING_FILE, DRAWING_PHOTO_FILE, DRAWING_PHOTO_PROMPT, DRAWING_PHOTO_REPLY, DRAWING_PROMPT, DRAWING_REPLY } from "./model"
@@ -109,6 +109,13 @@ const EDITED_FILE = "edited.excalidraw"
 const SCREENSHOT = { width: 2400, height: 1200 }
 const KEPT_SIDE = 1440
 const DROPPED_LINK = "https://example.com/page"
+const HEAVY_FILE = "photos.excalidraw"
+/** A photo at the side the editor keeps, so it goes in as it is. */
+const PHOTO_SIZE = { width: 1440, height: 960 }
+/** More photos than a drawing that still shows takes. */
+const MOST_PHOTOS = 40
+/** The most bytes a file other than a drawing may hold. */
+const FILE_BYTES = 8 * 1024 * 1024
 
 type Size = { width: number; height: number }
 type Mismatch = { x: number; y: number; photo: number[]; picture: number[] }
@@ -496,6 +503,20 @@ test("a picture names the images the package fails to load, though this browser'
   expect(external).toEqual([])
 })
 
+/** A JPEG of `size` in noise from `seed`, which compresses as a photo does, each seed's its own. */
+function jpegUrl({ width, height, seed }: Size & { seed: number }): string {
+  const canvas = Object.assign(document.createElement("canvas"), { width, height })
+  const context = canvas.getContext("2d")!
+  const pixels = context.createImageData(width, height)
+  let state = seed + 1
+  for (let at = 0; at < pixels.data.length; at++) {
+    state = (state * 1_103_515_245 + 12_345) >>> 0
+    pixels.data[at] = at % 4 === 3 ? 255 : state >>> 24
+  }
+  context.putImageData(pixels, 0, 0)
+  return canvas.toDataURL("image/jpeg", 0.85)
+}
+
 /** A PNG of `size` shading across, which compresses as a diagram's screenshot does. */
 function shadedUrl({ width, height }: Size): string {
   const canvas = Object.assign(document.createElement("canvas"), { width, height })
@@ -508,13 +529,14 @@ function shadedUrl({ width, height }: Size): string {
   return canvas.toDataURL("image/png")
 }
 
-/** Drops on the middle of `target` what a person drops: the PNG `url` as a file, or else the link
- * `link`. */
+/** Drops on the middle of `target` what a person drops: the image the data URL `url` holds as a
+ * file, or else the link `link`. */
 async function drop(target: Locator, { url, link }: { url?: string; link?: string }) {
   await target.evaluate(
     (element, { url, link }) => {
       const transfer = new DataTransfer()
-      if (url) transfer.items.add(new File([Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (char) => char.charCodeAt(0))], "screenshot.png", { type: "image/png" }))
+      const type = url?.slice("data:".length, url.indexOf(";"))
+      if (url) transfer.items.add(new File([Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (char) => char.charCodeAt(0))], "dropped", { type }))
       if (link) transfer.setData("text/uri-list", link)
       const { x, y, width, height } = element.getBoundingClientRect()
       element.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: x + width / 2, clientY: y + height / 2, dataTransfer: transfer }))
@@ -523,10 +545,16 @@ async function drop(target: Locator, { url, link }: { url?: string; link?: strin
   )
 }
 
-type Filed = { elements: { type: string; fileId?: string }[]; files: Record<string, { mimeType: string; dataURL: string }> }
+type Filed = { elements: { type: string; fileId?: string; isDeleted?: boolean }[]; files: Record<string, { mimeType: string; dataURL: string }> }
 
-async function filed(root: string): Promise<Filed> {
-  return JSON.parse(await readFile(join(root, EDITED_FILE), "utf8"))
+async function filed(root: string, name = EDITED_FILE): Promise<Filed> {
+  return JSON.parse(await readFile(join(root, name), "utf8"))
+}
+
+/** How many images the file `name` shows. */
+async function shownImages(root: string, name: string): Promise<number> {
+  const { elements, files } = await filed(root, name)
+  return elements.filter(({ type, fileId, isDeleted }) => type === "image" && !isDeleted && fileId !== undefined && files[fileId] !== undefined).length
 }
 
 test("a drawing in a Files tab opens in the editor, which saves a shape and a dropped screenshot into the file, and the file opens as a picture again", async ({ page, context }, info) => {
@@ -579,6 +607,39 @@ test("a drawing in a Files tab opens in the editor, which saves a shape and a dr
   await expectDrawn(viewer.getByRole("img"))
   await expect(viewer.getByRole("status")).toHaveText("")
   await shoot(page, info, SHOTS, "edited")
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("the editor takes dropped photos into a drawing past 8 MiB until one would keep it from showing, which it leaves out, and the drawing stays editable", async ({ page, context }, info) => {
+  test.slow()
+  const { root, errors, external } = await drawFlow(page, context, info, "drawing-heavy")
+  await writeFile(join(root, HEAVY_FILE), drawingFile([BOX]))
+  const viewer = await openInFiles(page, HEAVY_FILE)
+  await expectDrawn(viewer.getByRole("img"))
+  const edit = viewer.getByRole("button", { name: EDIT, exact: true })
+  if (info.project.name !== "desktop") return
+
+  await edit.click()
+  const canvas = viewer.locator("canvas.interactive")
+  await expect(canvas).toBeVisible()
+  await canvas.click({ position: { x: 10, y: 10 } })
+  const refused = page.locator("[data-sonner-toast]").filter({ hasText: IMAGE_TOO_HEAVY })
+  let taken = 0
+  while (taken < MOST_PHOTOS && !(await refused.isVisible())) {
+    await drop(canvas, { url: await page.evaluate(jpegUrl, { ...PHOTO_SIZE, seed: taken }) })
+    await expect.poll(async () => (await refused.isVisible()) || (await shownImages(root, HEAVY_FILE)) === taken + 1, "each photo is saved or refused").toBe(true)
+    if (!(await refused.isVisible())) taken++
+  }
+  await expect(refused, "a photo too many is refused").toBeVisible()
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  expect(await shownImages(root, HEAVY_FILE), "the file keeps the photos taken and leaves out the refused one").toBe(taken)
+  expect((await stat(join(root, HEAVY_FILE))).size, "the drawing holds more than any other file may").toBeGreaterThan(FILE_BYTES)
+
+  await openInFiles(page, HEAVY_FILE)
+  await expectDrawn(viewer.getByRole("img"))
+  await expect(viewer.getByRole("status"), "the drawing draws whole").toHaveText("")
+  await expect(edit, "and stays editable").toBeVisible()
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })

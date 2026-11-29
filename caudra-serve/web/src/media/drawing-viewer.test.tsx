@@ -22,6 +22,7 @@ import {
   EMBED_REFUSED,
   EMPTY_DRAWING,
   IMAGE_REFUSED,
+  IMAGE_TOO_HEAVY,
   LOADING_DRAWING,
   NO_EXPORT,
   PAINT_FAILED,
@@ -481,6 +482,24 @@ test.each([
 
   if (taken) expect(named()).toBe("")
   else expect(named).toThrow(IMAGE_REFUSED)
+})
+
+test.each<[string, string, boolean]>([
+  ["one the drawing takes", PNG_URL, false],
+  ["one that would keep the drawing from showing whole", BROKEN_PNG_URL, true],
+])("an image added in the editor stays when it is %s, else goes again with a notice", async (_, dataURL, refused) => {
+  await editing()
+  const shown = toastsFromNow()
+  const photo = { ...BOX, id: "photo", type: "image", fileId: "photo" }
+  const updates: object[] = []
+  const api = { getSceneElementsIncludingDeleted: () => [BOX, photo], updateScene: (update: object) => updates.push(update) }
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)(api))
+  changeTo([BOX])
+  act(() => editor().onChange([BOX, photo] as EditorProps["initialData"]["elements"], {}, { photo: { id: "photo", mimeType: "image/png", dataURL } }))
+  await settle()
+
+  expect(updates).toEqual(refused ? [{ elements: [BOX, { ...photo, isDeleted: true, version: 1 }], appState: { selectedElementIds: {} }, captureUpdate: "NEVER" }] : [])
+  expect(shown()).toMatchObject(refused ? [{ type: "error", title: IMAGE_TOO_HEAVY }] : [])
 })
 
 test.each([
