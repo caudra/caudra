@@ -7969,6 +7969,7 @@ mod tests {
 
     const PUSH_PATTERN: &str = "git push *";
     const WHOAMI_PATTERN: &str = "whoami *";
+    const PWD_PATTERN: &str = "pwd *";
     const LONG_LINE_PACKAGES: usize = 300;
 
     /// How a prepared shell call settled before anyone answered.
@@ -8087,6 +8088,61 @@ mod tests {
     #[test_case("bash -s origin <<'SH'\ngit push \"$1\"\nSH\n"; "a_shell_reading_stdin_with_arguments")]
     #[test_case("bash < ship.sh"; "a_shell_reading_a_file")]
     #[test_case("sudo xargs git <<< push"; "xargs_behind_sudo")]
+    #[test_case("ssh host -o 'ProxyCommand=git push'"; "an_ssh_option_after_the_destination")]
+    #[test_case("ssh host -p 2222 'git push'"; "an_ssh_value_after_the_destination")]
+    #[test_case("ssh host -t 'git push'"; "an_ssh_switch_after_the_destination")]
+    #[test_case("eval -- 'git push'"; "eval_past_the_end_of_options")]
+    #[test_case("sg docker 'git push'"; "sg")]
+    #[test_case("sg docker -c 'git push'"; "sg_with_c")]
+    #[test_case("hyperfine 'git push'"; "hyperfine")]
+    #[test_case("hyperfine -p 'git push' true"; "hyperfine_prepare")]
+    #[test_case("hyperfine --prepare 'git push' true"; "hyperfine_long_prepare")]
+    #[test_case("hyperfine --conclude 'git push' true"; "hyperfine_conclude")]
+    #[test_case("hyperfine --cleanup 'git push' true"; "hyperfine_cleanup")]
+    #[test_case("hyperfine -s 'git push' true"; "hyperfine_setup")]
+    #[test_case("ls | entr -s 'git push'"; "entr_shell")]
+    #[test_case("su --session-command 'git push' root"; "su_session_command")]
+    #[test_case("echo 'git push' | at now"; "at_reading_a_pipe")]
+    #[test_case("at now <<< 'git push'"; "at_reading_a_here_string")]
+    #[test_case("trap 'git push --force' EXIT"; "trap")]
+    #[test_case("declare 'a[$(git push)]=1'"; "declare_of_a_subscript")]
+    #[test_case("unset 'a[$(git push)]'"; "unset_of_a_subscript")]
+    #[test_case("sudo bash <<< 'echo hi' < ship.sh"; "a_here_string_then_a_file")]
+    #[test_case("echo 'git push' | bash 3<<< 'echo hi'"; "a_pipe_beside_a_payload_on_another_descriptor")]
+    #[test_case("zsh -c 'git push'"; "zsh_code")]
+    #[test_case("echo 'git push' | sudo zsh"; "zsh_reading_a_pipe")]
+    #[test_case("env dash <<< 'git push'"; "dash_reading_a_here_string")]
+    #[test_case("fish -C 'git push'"; "fish_init_command")]
+    #[test_case("pwsh -Command 'git push'"; "pwsh_command")]
+    #[test_case("busybox ash -c 'git push'"; "busybox_ash")]
+    #[test_case("bash /dev/stdin <<< 'git push'"; "a_script_named_stdin")]
+    #[test_case("bash /proc/self/fd/0 <<< 'git push'"; "a_script_named_by_proc")]
+    #[test_case("bash /dev/fd/0 <<< 'git push'"; "a_script_named_by_its_descriptor")]
+    #[test_case("echo 'git push' | sh /dev/stdin"; "a_pipe_read_as_a_script")]
+    #[test_case("strace -o ssh ssh host 'git push --force'"; "ssh_after_a_file_named_ssh")]
+    #[test_case("flatpak-spawn --host git push"; "flatpak_spawn")]
+    #[test_case("toolbox run git push"; "toolbox")]
+    #[test_case("distrobox-enter box -- git push"; "distrobox_enter")]
+    #[test_case("parallel ::: 'git push'"; "parallel_arguments_as_commands")]
+    #[test_case("parallel 'git push' ::: a"; "a_parallel_command")]
+    #[test_case("parallel 'git {}' ::: push"; "a_parallel_replacement_string")]
+    #[test_case("parallel git ::: push"; "a_parallel_argument_appended")]
+    #[test_case("parallel --pipe 'git push' < x"; "a_parallel_pipe")]
+    #[test_case("echo 'git push' | parallel -j 4"; "parallel_reading_commands_from_a_pipe")]
+    #[test_case("systemd-run -p ExecStartPre='/usr/bin/git push' true"; "a_systemd_exec_property")]
+    #[test_case("sudo -s 'git push'"; "sudo_shell_command")]
+    #[test_case("sudo -u me -i 'git push'"; "sudo_login_shell_command")]
+    #[test_case("echo 'git push' | su root"; "su_reading_a_pipe")]
+    #[test_case("echo 'git push' | sudo -s"; "sudo_shell_reading_a_pipe")]
+    #[test_case("echo 'git push' | nsenter -t 1 -m"; "nsenter_reading_a_pipe")]
+    #[test_case("echo 'git push' | unshare -r"; "unshare_reading_a_pipe")]
+    #[test_case("echo 'git push' | chroot /"; "chroot_reading_a_pipe")]
+    #[test_case("echo 'git push' | sg docker"; "sg_reading_a_pipe")]
+    #[test_case("echo 'git push' | script -q /dev/null"; "script_reading_a_pipe")]
+    #[test_case("echo 'git push' | runuser -u me"; "runuser_reading_a_pipe")]
+    #[test_case("echo 'git push' | toolbox enter"; "toolbox_enter_reading_a_pipe")]
+    #[test_case("fakeroot <<< 'git push'"; "fakeroot_reading_a_here_string")]
+    #[test_case("echo 'git push' | sudo su"; "su_behind_sudo_reading_a_pipe")]
     fn yolo_still_obeys_a_deny_on_what_a_line_runs(command: &str) {
         assert_eq!(
             settle_shell(
@@ -8112,6 +8168,21 @@ mod tests {
     #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo apt-get install -y bash"; "a_shell_named_as_a_package")]
     #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo find . -name x"; "a_directory_named_dot")]
     #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "exec 3>&1"; "exec_without_a_command")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo cp -r source /opt/app"; "a_directory_named_source")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find . -name '*.py' -exec grep -l source {} +"; "a_search_for_source")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "git -c color.ui=never grep -n source"; "git_grep_for_source")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo apt-get install -y bash 2>&1 | tail -5"; "a_shell_package_piped_onward")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "find . -name '*.sh' -exec grep -l bash {} +"; "a_search_for_bash")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo apt-get install -y zsh fish 2>&1 | tail -5"; "other_shell_packages_piped_onward")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "zsh --version"; "another_shells_version")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "trap - INT"; "a_trap_reset")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "export PATH=\"$HOME/bin:$PATH\""; "an_export_built_at_run_time")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "cat list | parallel gzip"; "parallel_reading_arguments_from_a_pipe")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "parallel gzip {} ::: a b"; "parallel_filling_in_arguments")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "cat notes | sudo tee /etc/notes"; "sudo_running_a_command_that_reads_a_pipe")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "echo y | sudo -u me apt-get install foo"; "sudo_with_a_user_reading_a_pipe")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "sudo -s"; "a_root_shell_fed_nothing")]
+    #[test_case(vec![shell_rule(Some(PUSH_PATTERN), Effect::Deny)], "echo x | su -c 'cat' root"; "su_with_code_reading_a_pipe")]
     fn yolo_runs_what_no_deny_names(rules: Vec<PermissionRule>, command: &str) {
         assert_eq!(
             settle_shell(rules, PermissionMode::Yolo, command),
@@ -8133,6 +8204,22 @@ mod tests {
                 &format!("sudo apt-get install -y {}", packages.join(" "))
             ),
             Settled::Allowed
+        );
+    }
+
+    /// The input of a shell whose code Bash's parser cannot read faithfully
+    /// could run anything, so an ask on it keeps Auto from screening it.
+    #[test_case("env dash <<< 'pwd'"; "dash_behind_env")]
+    #[test_case("zsh <<< 'pwd'"; "zsh")]
+    #[test_case("echo pwd | fish"; "fish_reading_a_pipe")]
+    fn auto_does_not_screen_input_another_shell_reads(command: &str) {
+        assert_eq!(
+            settle_shell(
+                vec![shell_rule(Some(PWD_PATTERN), Effect::Ask)],
+                PermissionMode::Auto,
+                command
+            ),
+            Settled::Asked(Some(AutoNote::RuleAsks))
         );
     }
 

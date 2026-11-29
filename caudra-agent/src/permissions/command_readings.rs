@@ -18,8 +18,8 @@ use std::ops::Range;
 use super::command_pattern::{MAX_PATTERN_TOKENS, PatternParts, decoded_tokens};
 use super::executables::{
     HOST_PLATFORM, Inner, OPAQUE_RUNNERS, PRIVILEGED_EXECUTABLES, Platform, WRAPPERS, Words, XARGS,
-    XargsInput, command_flag, git_globals, holds_placeholder, looks_up_names, restrained_name,
-    runner, xargs_input,
+    XargsInput, command_flag, fills_placeholders, git_globals, holds_placeholder, looks_up_names,
+    restrained_name, runner, step, xargs_input,
 };
 use super::structured::{PermissionResource, PermissionResourceKind, PermissionResourceSelector};
 
@@ -28,9 +28,14 @@ pub const COMMAND_READINGS_ATTRIBUTE: &str = "command_readings";
 /// git's subcommand keeps no more words than the longest pattern can name,
 /// and one that does not decode in place of the rest.
 const MAX_SUBCOMMAND_WORDS: usize = MAX_PATTERN_TOKENS + 1;
+/// How many words after git its global options are read from.
+const MAX_GIT_GLOBAL_WORDS: usize = 64;
 /// How many replacement strings of `xargs` a line's words are searched for.
 /// Past it, every word of the next one's command may be anything.
 const MAX_REPLACEMENTS: usize = 8;
+/// How many `xargs` a command may hide are read for where they place their
+/// input. Past it, every later word may be anything.
+const MAX_HIDDEN_XARGS: usize = MAX_REPLACEMENTS;
 const GIT: &str = "git";
 const WORD_SEPARATOR: char = ' ';
 /// Ends each recorded word. Bash words never hold a NUL, so no text needs
@@ -169,23 +174,34 @@ impl CommandReadings {
 
     /// git's subcommand past its global options, and, when one of their
     /// values may become several words, a reading in which any word may be it.
+    ///
+    /// Global options are read only from the first `MAX_GIT_GLOBAL_WORDS`
+    /// words. When they may run on past those, any word may be the
+    /// subcommand.
     fn add_git_subcommand(&mut self, command: Words<'_, '_>, platform: Platform) {
-        let (_, consumed) = git_globals(&command[1..]);
+        let window = command.len().min(1 + MAX_GIT_GLOBAL_WORDS);
+        let (_, consumed) = git_globals(&command[1..window]);
         if consumed == 0 {
             return;
         }
-        let subcommand: Vec<_> = command[..1]
-            .iter()
-            .chain(&command[1 + consumed..])
-            .copied()
-            .collect();
-        self.insert_subcommand(&subcommand, platform);
-        if (1..=consumed).any(|index| command.spreads(index)) {
+        let cut_short = window < command.len() && consumed + 1 >= MAX_GIT_GLOBAL_WORDS;
+        let rest = || {
+            command[1 + consumed..]
+                .iter()
+                .copied()
+                .take(MAX_SUBCOMMAND_WORDS)
+                .inspect(|_| step())
+        };
+        if !cut_short {
+            let subcommand: Vec<_> = command[..1].iter().copied().chain(rest()).collect();
+            self.insert_subcommand(&subcommand, platform);
+        }
+        if cut_short || (1..=consumed).any(|index| command.spreads(index)) {
             let uncertain: Vec<_> = command[..1]
                 .iter()
                 .copied()
                 .chain([None])
-                .chain(command[1 + consumed..].iter().copied())
+                .chain(rest())
                 .collect();
             self.insert_subcommand(&uncertain, platform);
         }
@@ -223,7 +239,16 @@ pub struct CommandStarts<'a> {
     hidden: Range<usize>,
     texts: Vec<Option<&'a str>>,
     spreads: Vec<bool>,
-    filled: Vec<bool>,
+    filled: Vec<Option<Fill>>,
+}
+
+/// What fills in an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// A file a flag that runs a command for each finds.
+    Path,
+    /// What `xargs` reads, which may be any words.
+    Input,
 }
 
 impl<'a> CommandStarts<'a> {
@@ -236,7 +261,7 @@ impl<'a> CommandStarts<'a> {
             hidden: 0..0,
             texts: words.to_vec(),
             spreads: (0..words.len()).map(|index| words.spreads(index)).collect(),
-            filled: vec![false; words.len()],
+            filled: vec![None; words.len()],
         };
         let mut fills = Fills::default();
         let mut start = 0;
@@ -282,17 +307,28 @@ impl<'a> CommandStarts<'a> {
         };
         let end = starts.texts.len();
         starts.hidden = hidden.map_or(end, |hidden| hidden.min(end))..end;
+        let mut flagless = Vec::new();
+        let mut placements = 0;
         for index in starts.hidden.clone() {
             let Some(name) = starts.texts[index].map(|word| restrained_name(word, platform)) else {
                 continue;
             };
             if name == XARGS {
-                let (input, from) = xargs_placement(starts.words(), index);
+                placements += 1;
+                let (input, from) = if placements > MAX_HIDDEN_XARGS {
+                    (Some(XargsInput::Replaces(None)), index + 1)
+                } else {
+                    xargs_placement(starts.words(), index)
+                };
                 fills.xargs(&mut starts, input, from);
             } else if !fills.searched_placeholders
-                && let Some(position) = command_flag(&name, &starts.texts[index + 1..])
+                && fills_placeholders(&name)
+                && !flagless.contains(&name)
             {
-                fills.placeholders(&mut starts, index + position + 2);
+                match command_flag(&name, &starts.texts[index + 1..]) {
+                    Some(position) => fills.placeholders(&mut starts, index + position + 2),
+                    None => flagless.push(name),
+                }
             }
         }
         starts
@@ -302,8 +338,15 @@ impl<'a> CommandStarts<'a> {
         self.placed.iter().copied().chain(
             self.hidden
                 .clone()
-                .filter(|&index| index == self.hidden.start || !self.filled[index]),
+                .filter(|&index| index == self.hidden.start || self.filled[index].is_none()),
         )
+    }
+
+    /// Whether the word at `index` is filled in with a file that a flag
+    /// running a command for each file finds, so a shell it is handed to
+    /// runs a script.
+    pub fn fills_path(&self, index: usize) -> bool {
+        self.filled.get(index) == Some(&Some(Fill::Path))
     }
 
     /// The words at which a command its words do not place may start.
@@ -317,8 +360,10 @@ impl<'a> CommandStarts<'a> {
     }
 
     /// Makes each word from `from` on that `filled` holds one that does not
-    /// decode and may become any number of words.
-    fn fill(&mut self, from: usize, filled: impl Fn(&str) -> bool) {
+    /// decode and may become any number of words, which `fill` fills in. A
+    /// word that starts with a dash may read as an option, so it counts as
+    /// input whatever fills it.
+    fn fill(&mut self, from: usize, fill: Fill, filled: impl Fn(&str) -> bool) {
         for ((text, spreads), was_filled) in self
             .texts
             .iter_mut()
@@ -326,14 +371,18 @@ impl<'a> CommandStarts<'a> {
             .zip(&mut self.filled)
             .skip(from)
         {
-            if text.is_some_and(&filled) {
+            if let Some(word) = text.filter(|word| filled(word)) {
+                *was_filled = Some(if word.starts_with('-') {
+                    Fill::Input
+                } else {
+                    fill
+                });
                 *text = None;
                 *spreads = true;
-                *was_filled = true;
             }
         }
         if let Some(command) = self.filled.get_mut(from) {
-            *command = false;
+            *command = None;
         }
     }
 }
@@ -355,7 +404,7 @@ impl Fills {
     fn placeholders(&mut self, starts: &mut CommandStarts<'_>, from: usize) {
         if !self.searched_placeholders {
             self.searched_placeholders = true;
-            starts.fill(from, holds_placeholder);
+            starts.fill(from, Fill::Path, holds_placeholder);
         }
     }
 
@@ -373,16 +422,18 @@ impl Fills {
         match input {
             Some(XargsInput::Replaces(Some(replaced))) if self.replacements < MAX_REPLACEMENTS => {
                 self.replacements += 1;
-                starts.fill(from, |word| word.contains(replaced));
+                starts.fill(from, Fill::Input, |word| word.contains(replaced));
             }
             Some(XargsInput::Replaces(_)) => {
                 self.unknown_from = Some(from);
-                starts.fill(from, |_| true);
+                starts.fill(from, Fill::Input, |_| true);
             }
             Some(XargsInput::Appended) | None => {
                 if !self.appended {
                     self.appended = true;
-                    starts.filled.push(from < starts.texts.len());
+                    starts
+                        .filled
+                        .push((from < starts.texts.len()).then_some(Fill::Input));
                     starts.texts.push(None);
                     starts.spreads.push(true);
                 }
@@ -620,6 +671,8 @@ mod tests {
     const MANY_COMMANDS: usize = 300;
     const CHAIN: usize = 1000;
     const STEPS_PER_WORD: usize = 8;
+    /// Each word a command may hide reads a bounded number of words after it.
+    const HIDDEN_STEPS_PER_WORD: usize = 64;
 
     /// Stands for a word that does not decode and may become any number of words.
     const SPREAD: &str = "?";
@@ -883,6 +936,23 @@ mod tests {
             assert!(RecordedReadings(&recorded(&line)).certainly_match("git push *"));
         });
         assert!(steps <= STEPS_PER_WORD * CHAIN, "{steps} steps");
+    }
+
+    /// However many programs after `sudo` search the rest of the line for a
+    /// flag, or read options that may take later words, the line costs its
+    /// length.
+    #[test_case("sudo", " find"; "finds")]
+    #[test_case("sudo echo", " find"; "finds_after_another_command")]
+    #[test_case("sudo echo", " git -C ."; "git_directories")]
+    #[test_case("sudo echo", " git -C"; "git_directories_named_git")]
+    #[test_case("sudo", " xargs -a"; "xargs_files_named_xargs")]
+    fn a_line_of_hidden_scans_costs_its_length(prefix: &str, repeated: &str) {
+        let line = format!("{prefix}{} status", repeated.repeat(CHAIN));
+        let words = line.split(' ').count();
+        let steps = steps_of(|| {
+            recorded(&line);
+        });
+        assert!(steps <= HIDDEN_STEPS_PER_WORD * words, "{steps} steps");
     }
 
     #[test_case(PermissionResourceSelector::Exact { value: "git push".into() }, true; "an_exact_command")]

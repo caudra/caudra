@@ -662,19 +662,26 @@ No configured allow covers a protected command, whatever its pattern. If no deny
 
 Deny and ask rules also check each command a line may run. They see the command behind a [runner](#runners) or wrapper such as `timeout`, `flock`, `env`, `exec`, or `xargs`, and git's subcommand past global options such as `-C` and `-c`. They see the commands inside loops, functions, and substitutions, `[ … ]` tests included. They also read the shell code a program is handed:
 
-- code given to `bash -c`, `su -c`, `runuser -c`, `script -c`, or `flock -c`
-- a script a shell reads from a heredoc or a here-string, behind any wrapper, as in `sudo sh <<'SH'`
-- the string `watch` hands its shell, and the words `eval` joins
-- the remote command `ssh` sends, and the command an `ssh -o ProxyCommand=` option runs
-- a command line given to a flag such as `tar --to-command` or `rsync -e`
+- code given to `bash -c`, `su -c`, `su --session-command`, `runuser -c`, `script -c`, `flock -c`, `sudo -s`, or `sudo -i`
+- a script a shell reads from a heredoc or a here-string, behind any wrapper, as in `sudo sh <<'SH'`, also when it names `/dev/stdin`, `/dev/fd/0`, or `/proc/self/fd/0` as its script
+- the commands a shell reads from standard input when no word names a command for `su`, `runuser`, `sudo -s`, `chroot`, `nsenter`, `unshare`, `fakeroot`, `sg`, `script`, `systemd-run -S`, or `toolbox enter`, as in `echo 'git push' | su root`, and the job `at` or `batch` reads from it
+- the string `watch` or `sg` hands its shell, the first operand of `entr -s`, and the commands `hyperfine` times or runs with `--prepare`, `--setup`, `--conclude`, and `--cleanup`
+- the words `eval` joins, also after `--`, and the code `trap` sets
+- the command `parallel` builds, where each argument is a word built at run time, and each argument it runs as a command when it names none
+- the remote command `ssh` sends, and the command an `ssh -o ProxyCommand=` option runs, also when options follow the destination
+- a command line given to a flag such as `tar --to-command` or `rsync -e`, or set by an `Exec` property, as in `systemd-run -p ExecStartPre=…`
 
-After `sudo`, a wrapper whose options Caudra cannot read, or a flag that runs a command, any later word may start the command. A word that `find -exec` or `xargs -I` fills in for each file or line, such as `{}`, may be any words, and so may the input `xargs` appends to its command, so `printf push | xargs git` matches a `git push *` deny. These rules match the executable by its name, so `/bin/rm -rf build` cannot dodge a `rm *` deny, and a prefix rule for `/usr/bin/git push` names `git push` wherever it runs. On macOS and Windows they also ignore case, and on Windows they ignore a trailing `.exe` and the name may follow a `\`. Allows match the reviewed text, apart from the runners that only change how a command runs.
+Caudra parses the code of `bash` and `sh` only. Bash's parser cannot read other shells faithfully, such as `zsh`, `dash`, `ksh`, `fish`, `csh`, or `pwsh`, so any code handed to one or fed to its standard input counts as code Caudra cannot read. `zsh --version` and a shell named as a package, as in `apt-get install zsh`, run no code.
+
+After `sudo`, a wrapper whose options Caudra cannot read, or a flag that runs a command, any later word may start the command. Such a word never counts as `source`, `eval`, or `trap`, because only `command` and `builtin` run a builtin, and a shell there reads only what feeds the line. So a `git push *` deny still runs `sudo cp -r source /opt/app` and `sudo apt-get install bash 2>&1 | tail -5`. Caudra reads the code handed to the first 16 such words, and code handed to any later one counts as code it cannot read. A word that `find -exec` or `xargs -I` fills in for each file or line, such as `{}`, may be any words, and so may the input `xargs` appends to its command, so `printf push | xargs git` matches a `git push *` deny. These rules match the executable by its name, so `/bin/rm -rf build` cannot dodge a `rm *` deny, and a prefix rule for `/usr/bin/git push` names `git push` wherever it runs. On macOS and Windows they also ignore case, and on Windows they ignore a trailing `.exe` and the name may follow a `\`. Allows match the reviewed text, apart from the runners that only change how a command runs.
 
 A word built at run time may stand for any words, so a deny or ask rule you write matches it. `git "$SUBCOMMAND" origin`, `"$TOOL" push`, and `git -C "$dir" push` all match a `git push *` deny. Shell code that Caudra cannot read could run any command, so every deny and ask rule you write matches it. That covers these cases:
 
 - code built at run time, as in `bash -c "cd $d && git push"` or `eval "$cmd"`, and a heredoc script with expansions
 - a script that `source` or `.` runs, and a builtin that evaluates its words, such as `let` or `printf -v 'a[$(git push)]' x`
-- a shell that reads its script from a pipe or a redirected file, as in `curl -s x | bash` or `bash < ship.sh`
+- a name that is not plain given to `declare`, `typeset`, `local`, `export`, `readonly`, or `unset`, as in `unset 'a[$(git push)]'`, because Bash evaluates its subscript
+- a shell that reads its script from a pipe or a redirected file, as in `curl -s x | bash` or `bash < ship.sh`, also when the redirect follows a heredoc or here-string, as in `bash <<< 'echo hi' < ship.sh`
+- code handed to or fed to a shell other than `bash` and `sh`
 - code that does not parse, code nested more than two shells deep, and code past the first 64 pieces of shell code a line holds
 - a line that does not parse
 
@@ -794,7 +801,7 @@ Some lines cannot be checked command by command. Caudra then reviews the whole l
 | Privilege | `sudo`, `su`, `doas`, `runuser`, `pkexec`, `run0`, `sg`, `setpriv` | `Runs with elevated privileges` | Always asks |
 | Unreadable | Syntax errors, an executable that is not literal, a subscript or computed name in `unset` or a declaration such as `unset 'a[$i]'`, a builtin that evaluates its words such as `let`, `read`, `printf -v`, `test -v`, `wait -p`, `mapfile -C`, `compgen -C`, or `declare -i`, also when `command` or `builtin` runs it, a `printf` format built at run time, other unsupported syntax | `Caudra couldn't read this command line` | Always asks |
 
-The most severe cause names the line, so `eval` in a loop always asks. A redirect to `/dev/null` or between descriptors, such as `2>&1`, keeps a line checkable. Caudra looks inside loops, conditions, and substitutions for the commands they run, `[ … ]` tests included. It also parses literal shell code given to `bash -c` or fed to a shell on standard input, up to two shells deep. Code that is not literal, or nested deeper, is unreadable. [Auto mode](#auto-mode) describes screening.
+The most severe cause names the line, so `eval` in a loop always asks. A redirect to `/dev/null` or between descriptors, such as `2>&1`, keeps a line checkable. Caudra looks inside loops, conditions, and substitutions for the commands they run, `[ … ]` tests included. It also parses literal shell code given to `bash -c` or fed to `bash` or `sh` on standard input, up to two shells deep. Code that is not literal, or nested deeper, is unreadable. [Auto mode](#auto-mode) describes screening.
 
 A glob stays checkable when it starts with a letter, digit, `.`, `_`, `/`, `+`, `@`, `:`, `,`, or `=`, and holds nothing but those characters, `-`, the wildcards `*` and `?`, and bracket classes such as `[0-9]`. `ls src/*` then gets a row and a ladder like any other command, a rule for `ls *` covers it, and deny and ask rules see it too. Any other glob is built at run time. A leading wildcard could expand to a name that reads as a flag, so write `./*.rs` rather than `*.rs`.
 
@@ -825,7 +832,7 @@ A runner's operand built at run time keeps the line checkable when Caudra still 
 
 `setsid`, `flock`, and `exec` start the command they name, but in a new session, while holding a lock, or in place of the shell, so they count as wrappers. Deny and ask rules see the command behind them, and allows do not reach past them.
 
-These runners start their command somewhere the line does not show, such as another root, namespace, schedule, tracer, or benchmark, so they count as wrappers: `watch`, `strace`, `ltrace`, `valgrind`, `script`, `unshare`, `fakeroot`, `chroot`, `systemd-run`, `at`, `batch`, `nsenter`, `bwrap`, `firejail`, `entr`, `prlimit`, `numactl`, and `hyperfine`.
+These runners start their command somewhere the line does not show, such as another root, namespace, schedule, tracer, or benchmark, so they count as wrappers: `watch`, `strace`, `ltrace`, `valgrind`, `script`, `unshare`, `fakeroot`, `chroot`, `systemd-run`, `at`, `batch`, `nsenter`, `bwrap`, `firejail`, `entr`, `prlimit`, `numactl`, `hyperfine`, `flatpak-spawn`, `toolbox`, and `distrobox-enter`.
 
 These lists are not exhaustive. Caudra checks a program it does not list as a command of its own, so a deny rule does not see what that program runs.
 
