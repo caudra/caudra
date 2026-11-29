@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use caudra_browser::agent::{self, AgentRequest};
+use caudra_browser::agent::{self, AgentError, AgentRequest};
 use caudra_browser::codrive::Waiting;
 use caudra_browser::cookies::{self, CookieError, Cookies};
 use caudra_browser::devtools::Assets;
@@ -843,18 +843,17 @@ impl Browsers {
         project: &str,
         session: Option<&str>,
         request: AgentRequest,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, AgentError> {
         if agent::opens_without_a_tab(&request)
             && let Some(held) = self
                 .running_browsers()
                 .iter()
                 .find_map(|browser| browser.awaited_by(project, session))
         {
-            return Err(BrowserError::UserHolds(held).to_string());
+            return Err(BrowserError::UserHolds(held).into());
         }
         if let AgentRequest::Download { guid } = &request {
-            return agent::downloaded(self.download(project, guid), guid)
-                .map_err(|error| error.to_string());
+            return Ok(agent::downloaded(self.download(project, guid), guid)?);
         }
         let switch = self.switches.of(project);
         let _switching = match request {
@@ -876,10 +875,9 @@ impl Browsers {
                 if profile.name != profile::auto_name(project)
                     && !self.names().await?.contains(&profile.name)
                 {
-                    return Err(NO_SUCH_PROFILE.to_owned());
+                    return Err(NO_SUCH_PROFILE.to_owned().into());
                 }
-                self.serving(profile, Some(project))
-                    .map_err(|error| error.to_string())?
+                self.serving(profile, Some(project))?
             }
             AgentRequest::Status | AgentRequest::Render { .. } | AgentRequest::Prerender { .. } => {
                 self.supervisor(project).await.map_err(failed)?
@@ -893,9 +891,7 @@ impl Browsers {
             },
         };
         let listing = matches!(request, AgentRequest::Status);
-        let mut answer = agent::run(&supervisor, project, session, request)
-            .await
-            .map_err(|error| error.to_string())?;
+        let mut answer = agent::run(&supervisor, project, session, request).await?;
         if listing {
             let (running, tabs, active) = self.project_state(project, &supervisor.profile().name);
             answer[RUNNING_FIELD] = json!(running);

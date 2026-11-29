@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use caudra_browser::agent::{AgentCall, AgentReply};
+use caudra_browser::BrowserError;
+use caudra_browser::agent::{AgentCall, AgentError, AgentReply, Held};
 use caudra_browser::codrive::{RunControl, RunEvent, RunStep};
 use caudra_browser::marks::{Image, PNG};
 use caudra_browser::observe::{Challenge, Crop, Op};
@@ -80,6 +81,10 @@ struct Form {
     block: Option<Sender<()>>,
     /// The user took the tab over, so observations are refused.
     taken: bool,
+    /// The user took the tab over before the run started on it.
+    taken_before_start: bool,
+    /// Why observations are refused otherwise.
+    refusal: Option<String>,
     /// The tab and reason of each handoff the driver asked for.
     handoffs: Vec<(Option<String>, String)>,
     /// The session each call named.
@@ -106,7 +111,7 @@ impl Page {
         Arc::new(Self(Mutex::new(form)))
     }
 
-    fn reply(&self, call: AgentCall) -> Result<Value, String> {
+    fn reply(&self, call: AgentCall) -> Result<Value, AgentError> {
         let mut form = self.0.lock().unwrap();
         form.sessions.push(call.session);
         match call.request {
@@ -114,7 +119,12 @@ impl Page {
                 marks, crops, run, ..
             } => {
                 if form.taken {
-                    return Err(format!("the user took over tab {TAB}; {USER_HOLDS}"));
+                    return Err(AgentError::Held(Held {
+                        tab: TAB.to_owned(),
+                    }));
+                }
+                if let Some(refusal) = &form.refusal {
+                    return Err(refusal.clone().into());
                 }
                 let mut page = observation();
                 if form
@@ -166,15 +176,15 @@ impl Page {
             } => {
                 if form.stale > 0 {
                     form.stale -= 1;
-                    return Err(STALE_ELEMENT.to_owned());
+                    return Err(STALE_ELEMENT.into());
                 }
                 if form.hold > 0 {
                     form.hold -= 1;
-                    return Err(RUN_PAUSED.to_owned());
+                    return Err(RUN_PAUSED.into());
                 }
                 if form.paused > 0 {
                     if form.steps == 0 {
-                        return Err(RUN_PAUSED.to_owned());
+                        return Err(RUN_PAUSED.into());
                     }
                     form.steps -= 1;
                 }
@@ -187,6 +197,11 @@ impl Page {
                 Ok(json!({ "tab": TAB }))
             }
             AgentRequest::Drive { event, .. } => {
+                if form.taken_before_start && matches!(event, RunEvent::Start { .. }) {
+                    return Err(AgentError::Held(Held {
+                        tab: TAB.to_owned(),
+                    }));
+                }
                 form.events.push(event);
                 Ok(json!({ "tab": TAB }))
             }
@@ -194,7 +209,7 @@ impl Page {
                 form.handoffs.push((tab, reason));
                 Ok(json!({ "tab": TAB, "state": "waiting" }))
             }
-            other => Err(format!("unexpected {other:?}")),
+            other => Err(format!("unexpected {other:?}").into()),
         }
     }
 }
@@ -709,7 +724,7 @@ fn text_for_a_run_that_waits_for_none_is_refused() {
         false,
     ));
 
-    assert_eq!(refused, Err(NOT_WAITING_FOR_TEXT.to_owned()));
+    assert_eq!(refused, Err(AgentError::from(NOT_WAITING_FOR_TEXT)));
 }
 
 #[test]
@@ -725,7 +740,7 @@ fn a_finished_run_cannot_be_resumed() {
         false,
     ));
 
-    assert_eq!(refused, Err(UNKNOWN_RUN.to_owned()));
+    assert_eq!(refused, Err(AgentError::from(UNKNOWN_RUN)));
 }
 
 fn events(harness: &Harness) -> Vec<RunEvent> {
@@ -899,9 +914,9 @@ fn a_human_check_hands_the_tab_to_the_user() {
     assert_eq!(ended(&harness), Some(None));
 }
 
-#[test_case(BrowserDriver::Decisions, true ; "engine")]
-#[test_case(BrowserDriver::Agent, false ; "agent")]
-fn a_tab_the_user_took_over_waits_for_them(driver: BrowserDriver, handed: bool) {
+#[test_case(BrowserDriver::Decisions ; "engine")]
+#[test_case(BrowserDriver::Agent ; "agent")]
+fn a_tab_the_user_took_over_waits_for_them_without_a_new_handoff(driver: BrowserDriver) {
     let form = Form {
         taken: true,
         ..Form::default()
@@ -917,8 +932,46 @@ fn a_tab_the_user_took_over_waits_for_them(driver: BrowserDriver, handed: bool) 
     assert_eq!(result["status"], "waiting", "{result}");
     assert_eq!(result["needs"], "user");
     assert_eq!(result["reason"], TAKEN_OVER);
+    assert_eq!(result["tab"], TAB);
     assert!(harness.requests.lock().unwrap().is_empty());
-    assert_eq!(!handoffs(&harness).is_empty(), handed);
+    assert!(handoffs(&harness).is_empty());
+}
+
+#[test]
+fn a_run_that_starts_on_a_tab_the_user_took_over_waits_for_them() {
+    let form = Form {
+        taken_before_start: true,
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+
+    let result = run(&harness, spec(&[]), false);
+
+    assert_eq!(result["status"], "waiting", "{result}");
+    assert_eq!(result["reason"], TAKEN_OVER);
+    assert_eq!(result["tab"], TAB);
+    assert!(handoffs(&harness).is_empty());
+}
+
+#[test_case(BrowserDriver::Decisions ; "engine")]
+#[test_case(BrowserDriver::Agent ; "agent")]
+fn a_tab_the_user_holds_for_another_session_blocks_the_run(driver: BrowserDriver) {
+    let refusal = BrowserError::UserControls(TAB.to_owned()).to_string();
+    let form = Form {
+        refusal: Some(refusal.clone()),
+        ..Form::default()
+    };
+    let harness = harness(form, false, filling("i1", SURE), None);
+    let driven = RunSpec {
+        driver: Some(driver),
+        ..spec(&[])
+    };
+
+    let result = run(&harness, driven, false);
+
+    assert_eq!(result["status"], "blocked", "{result}");
+    assert_eq!(result["reason"], refusal);
+    assert!(handoffs(&harness).is_empty());
 }
 
 #[test]
@@ -1085,6 +1138,6 @@ fn a_run_with_too_many_inputs_is_refused() {
 
     let refused = smol::block_on(harness.driver.call(spec(&inputs), false));
 
-    assert_eq!(refused, Err(too_many_inputs()));
+    assert_eq!(refused, Err(AgentError::from(too_many_inputs())));
     assert!(harness.requests.lock().unwrap().is_empty());
 }

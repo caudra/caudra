@@ -4,11 +4,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use std::time::Duration;
 
-use caudra_browser::agent::AgentRequest;
+use caudra_browser::agent::{AgentError, AgentRequest};
 use caudra_browser::codrive::{Likely, MAX_LIKELY, RUN_PAUSED, RunEvent, RunStep, StepStatus};
 use caudra_browser::marks::{Image, JPEG};
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
-use caudra_browser::{USER_CONTROLS, USER_HOLDS};
 use caudra_decision::{
     DecisionError, DecisionImage, DecisionResponse, ImageDetail, ImageType, QuestionSet,
 };
@@ -306,7 +305,7 @@ impl<'a> Drive<'a> {
             crops,
             run: Some(self.id.to_string()),
         };
-        let observed = self.driver.ask(request).await.map_err(refusal)?;
+        let observed = self.driver.ask(request).await.map_err(Ending::refused)?;
         let mut observation: Observation =
             serde_json::from_value(observed).map_err(|error| Ending::blocked(error.to_string()))?;
         self.run.tab = Some(observation.tab.clone());
@@ -510,10 +509,14 @@ impl<'a> Drive<'a> {
                 }
                 (outcome(&reply), Took::Step)
             }
-            Err(message) if message.contains(STALE_ELEMENT) => return Ok(Took::Stale),
-            Err(message) if message.contains(RUN_PAUSED) => return Ok(Took::Held),
-            Err(message) if taken(&message) => return Err(Ending::handoff(TAKEN_OVER).into()),
-            Err(message) => (
+            Err(AgentError::Held(held)) => return Err(Ending::taken(held).into()),
+            Err(AgentError::Refused(message)) if message.contains(STALE_ELEMENT) => {
+                return Ok(Took::Stale);
+            }
+            Err(AgentError::Refused(message)) if message.contains(RUN_PAUSED) => {
+                return Ok(Took::Held);
+            }
+            Err(AgentError::Refused(message)) => (
                 format!("failed: {}", clip(&message, ERROR_CHARS)),
                 Took::Failed,
             ),
@@ -659,19 +662,6 @@ fn find<'a>(observation: &'a Observation, id: &str) -> Option<&'a Element> {
         .elements
         .iter()
         .find(|element| element.id == id)
-}
-
-/// How a refused observation ends the run: waiting for the user when they took the tab over.
-pub(super) fn refusal(message: String) -> Ending {
-    match taken(&message) {
-        true => Ending::handoff(TAKEN_OVER),
-        false => Ending::blocked(message),
-    }
-}
-
-/// Whether the browser refused a call because the user holds the tab.
-fn taken(message: &str) -> bool {
-    message.contains(USER_HOLDS) || message.contains(USER_CONTROLS)
 }
 
 /// The page handed to the calling agent without its images.

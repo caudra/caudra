@@ -2,6 +2,7 @@
 //! gets back. Anything the page wrote comes back marked `untrusted`.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or 
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 8;
+pub const AGENT_PROTOCOL_VERSION: u32 = 9;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -211,28 +212,94 @@ pub struct AgentCall {
     pub request: AgentRequest,
 }
 
+/// The tab the user took from the calling session, which waits for them to hand it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub tab: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentReply {
     Ok(Value),
     Error(String),
+    /// The calling session waits for the user to hand back the tab the call needs.
+    Held(Held),
+}
+
+/// Why an agent call got no answer: the user holds the tab for the calling session, or anything
+/// else in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentError {
+    Held(Held),
+    Refused(String),
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Held(held) => BrowserError::UserHolds(held.tab.clone()).fmt(formatter),
+            Self::Refused(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<BrowserError> for AgentError {
+    fn from(error: BrowserError) -> Self {
+        match error {
+            BrowserError::UserHolds(tab) => Self::Held(Held { tab }),
+            error => Self::Refused(error.to_string()),
+        }
+    }
+}
+
+impl From<String> for AgentError {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
+impl From<&str> for AgentError {
+    fn from(message: &str) -> Self {
+        Self::Refused(message.to_owned())
+    }
+}
+
+impl From<AgentError> for String {
+    fn from(error: AgentError) -> Self {
+        error.to_string()
+    }
+}
+
+impl From<Result<Value, AgentError>> for AgentReply {
+    fn from(answer: Result<Value, AgentError>) -> Self {
+        match answer {
+            Ok(value) => Self::Ok(value),
+            Err(AgentError::Held(held)) => Self::Held(held),
+            Err(AgentError::Refused(message)) => Self::Error(message),
+        }
+    }
 }
 
 impl From<Result<Value, String>> for AgentReply {
     fn from(answer: Result<Value, String>) -> Self {
-        match answer {
-            Ok(value) => Self::Ok(value),
-            Err(message) => Self::Error(message),
+        answer.map_err(AgentError::Refused).into()
+    }
+}
+
+impl From<AgentReply> for Result<Value, AgentError> {
+    fn from(reply: AgentReply) -> Self {
+        match reply {
+            AgentReply::Ok(value) => Ok(value),
+            AgentReply::Error(message) => Err(AgentError::Refused(message)),
+            AgentReply::Held(held) => Err(AgentError::Held(held)),
         }
     }
 }
 
 impl From<AgentReply> for Result<Value, String> {
     fn from(reply: AgentReply) -> Self {
-        match reply {
-            AgentReply::Ok(value) => Ok(value),
-            AgentReply::Error(message) => Err(message),
-        }
+        Result::<Value, AgentError>::from(reply).map_err(String::from)
     }
 }
 

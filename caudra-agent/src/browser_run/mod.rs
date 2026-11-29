@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentRequest};
+use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentRequest, Held};
 use caudra_browser::codrive::RunEvent;
 use caudra_browser::observe::Op;
 use caudra_config::browser::BrowserDriver;
@@ -254,6 +254,8 @@ pub(crate) struct Ending {
     pub observation: Option<Value>,
     /// The tab goes to the user, whose hand-back the session waits for.
     pub handoff: bool,
+    /// The user took the run's tab over, and the session waits for them to hand it back.
+    pub held: Option<Held>,
 }
 
 impl Ending {
@@ -265,6 +267,7 @@ impl Ending {
             field: None,
             observation: None,
             handoff: false,
+            held: None,
         }
     }
 
@@ -291,12 +294,29 @@ impl Ending {
         }
     }
 
-    /// Waits for the user, who holds the tab until they hand it back.
+    /// Hands the tab to the user and waits for them to hand it back.
     fn handoff(reason: &str) -> Self {
         Self {
             status: Status::Waiting,
             handoff: true,
             ..Self::needs(Need::User, reason)
+        }
+    }
+
+    /// Waits for the user, who took tab `held` over, to hand it back.
+    fn taken(held: Held) -> Self {
+        Self {
+            status: Status::Waiting,
+            held: Some(held),
+            ..Self::needs(Need::User, drive::TAKEN_OVER)
+        }
+    }
+
+    /// How a refused call ends the run: waiting for the user when they took the tab over.
+    fn refused(error: AgentError) -> Self {
+        match error {
+            AgentError::Held(held) => Self::taken(held),
+            AgentError::Refused(message) => Self::blocked(message),
         }
     }
 
@@ -334,7 +354,7 @@ fn resolve(
     }
 }
 
-struct Held {
+struct HeldRun {
     session: String,
     run: Run,
     /// When the run was last held, in holds of this process.
@@ -343,13 +363,13 @@ struct Held {
 
 #[derive(Default)]
 struct Holds {
-    runs: BTreeMap<BrowserRunId, Held>,
+    runs: BTreeMap<BrowserRunId, HeldRun>,
     holds: u64,
 }
 
 impl Holds {
     /// Drops the run used longest ago of those `of` picks.
-    fn evict(&mut self, of: impl Fn(&Held) -> bool) {
+    fn evict(&mut self, of: impl Fn(&HeldRun) -> bool) {
         let oldest = self
             .runs
             .iter()
@@ -379,7 +399,7 @@ fn hold(id: BrowserRunId, session: Option<String>, run: Run) {
     let used = holds.holds;
     holds.runs.insert(
         id,
-        Held {
+        HeldRun {
             session: session.clone(),
             run,
             used,
@@ -484,14 +504,14 @@ pub(crate) struct Driver {
 
 impl Driver {
     /// Runs or resumes a run, taking one action at most when `once`, and answers with its result.
-    pub(crate) async fn call(&self, spec: RunSpec, once: bool) -> Result<Value, String> {
+    pub(crate) async fn call(&self, spec: RunSpec, once: bool) -> Result<Value, AgentError> {
         let mode = resolve(spec.driver, self.configured, self.decisions.as_ref())?;
         let (id, mut run) = match spec.resume.clone() {
             Some(id) => {
                 let (id, mut run) = take(&id, self.session.as_deref())?;
                 if let Err(refusal) = run.resume(spec) {
                     hold(id, self.session.clone(), run);
-                    return Err(refusal);
+                    return Err(refusal.into());
                 }
                 (id, run)
             }
@@ -529,10 +549,13 @@ impl Driver {
                         self.end(&id, lease.run, &ending).await;
                         ending
                     }
-                    Err(error) => Ending::blocked(error),
+                    Err(error) => Ending::refused(error),
                 }
             }
         };
+        if let Some(held) = &ending.held {
+            lease.run.tab = Some(held.tab.clone());
+        }
         lease.release();
         let value = result(&id, &run, first, &ending);
         if ending.status != Status::Done {
@@ -541,7 +564,7 @@ impl Driver {
         Ok(value)
     }
 
-    async fn ask(&self, request: AgentRequest) -> Result<Value, String> {
+    async fn ask(&self, request: AgentRequest) -> Result<Value, AgentError> {
         self.reach.call(self.agent_call(request)).await.into()
     }
 
@@ -555,7 +578,7 @@ impl Driver {
     }
 
     /// Marks the run's tab driven by run `id`, which the agent controls from then on.
-    async fn start(&self, id: &BrowserRunId, run: &mut Run) -> Result<(), String> {
+    async fn start(&self, id: &BrowserRunId, run: &mut Run) -> Result<(), AgentError> {
         let started = self
             .ask(AgentRequest::Drive {
                 tab: run.tab.clone(),
@@ -588,10 +611,9 @@ impl Driver {
                 tracing::warn!(%error, run = %id, "a run's tab was not handed to the user");
             }
         }
-        let waiting = ending
-            .reason
-            .clone()
-            .filter(|_| ending.need == Some(Need::User) && !ending.handoff);
+        let waiting = ending.reason.clone().filter(|_| {
+            ending.need == Some(Need::User) && !ending.handoff && ending.held.is_none()
+        });
         let ended = self
             .ask(AgentRequest::Drive {
                 tab: run.tab.clone(),
@@ -608,7 +630,7 @@ impl Driver {
 
     /// Opens `url` in the run's tab when the call named one, else in a new tab, and answers with
     /// the tab.
-    async fn open(&self, url: String, spec: &RunSpec) -> Result<String, String> {
+    async fn open(&self, url: String, spec: &RunSpec) -> Result<String, AgentError> {
         let request = match &spec.tab {
             Some(tab) => AgentRequest::Navigate {
                 tab: Some(tab.clone()),
@@ -639,7 +661,7 @@ impl Driver {
                 }
                 Ending::agent(observation, reason)
             }
-            Err(error) => drive::refusal(error),
+            Err(error) => Ending::refused(error),
         }
     }
 }

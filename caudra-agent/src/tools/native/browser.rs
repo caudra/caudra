@@ -15,10 +15,9 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
-    AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, DownloadedFile, MAX_HTML_BYTES,
-    PageHtml,
+    AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentReply, AgentRequest, DownloadedFile, Held,
+    MAX_HTML_BYTES, PageHtml,
 };
-use caudra_browser::held_tab;
 use caudra_browser::hold::{HandBack, HandBackState};
 use caudra_browser::marks::JPEG;
 use caudra_browser::prerender::NetworkRules;
@@ -436,14 +435,15 @@ impl ToolInvocation for BrowserCall {
                 Request::Read(read) => self::read(ctx, read).await,
                 Request::Run { spec, once } => match drive(ctx, spec, once).await {
                     Ok(result) if result[STATUS_FIELD] == WAITING_STATUS => {
-                        run_waits(ctx, result).await
+                        run_waits(ctx, result).await.map_err(AgentError::from)
                     }
                     answer => answer,
                 },
             };
             let answer = match answer {
-                Err(refusal) => Err(waits_on(ctx, refusal).await),
-                answer => answer,
+                Err(AgentError::Held(held)) => Err(waits_on(ctx, held).await),
+                Err(AgentError::Refused(refusal)) => Err(refusal),
+                Ok(answer) => Ok(answer),
             };
             let (answer, written) = match (answer, self.save_to) {
                 (Ok(shot), Some(path)) => {
@@ -472,7 +472,7 @@ impl ToolInvocation for BrowserCall {
 }
 
 /// Sends `request` to the browser of the session's project and returns the server's answer.
-pub(crate) async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Value, String> {
+pub(crate) async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Value, AgentError> {
     let reach = reach().ok_or(UNAVAILABLE)?;
     reach.call(agent_call(ctx, request)).await.into()
 }
@@ -488,9 +488,9 @@ fn agent_call(ctx: &ToolContext, request: AgentRequest) -> AgentCall {
 }
 
 /// Hands a tab to the user, and the session waits for them to hand it back.
-async fn handoff(ctx: &ToolContext, request: AgentRequest) -> Result<Value, String> {
+async fn handoff(ctx: &ToolContext, request: AgentRequest) -> Result<Value, AgentError> {
     let mut answer = ask(ctx, request).await?;
-    let tab = answer[TAB_FIELD].as_str().unwrap_or_default().to_owned();
+    let tab = answer[TAB_FIELD].as_str().ok_or(NO_WAIT)?.to_owned();
     let card = wait(ctx, tab, None).await?;
     answer[TASK_FIELD] = json!(card.task_id);
     Ok(answer)
@@ -498,7 +498,7 @@ async fn handoff(ctx: &ToolContext, request: AgentRequest) -> Result<Value, Stri
 
 /// What a run that stopped for the user answers once the session waits for them.
 async fn run_waits(ctx: &ToolContext, result: Value) -> Result<Value, String> {
-    let tab = result[TAB_FIELD].as_str().unwrap_or_default().to_owned();
+    let tab = result[TAB_FIELD].as_str().ok_or(NO_WAIT)?.to_owned();
     let run = result[RUN_FIELD].as_str().map(str::to_owned);
     let card = wait(ctx, tab, run).await?;
     Ok(json!({
@@ -510,12 +510,10 @@ async fn run_waits(ctx: &ToolContext, result: Value) -> Result<Value, String> {
     }))
 }
 
-/// `refusal`, after the session started waiting for the tab when it says the user took it over.
-async fn waits_on(ctx: &ToolContext, refusal: String) -> String {
-    let Some(tab) = held_tab(&refusal) else {
-        return refusal;
-    };
-    match wait(ctx, tab.to_owned(), None).await {
+/// The refusal of a call on tab `held`, which the user took over, once the session waits for it.
+async fn waits_on(ctx: &ToolContext, held: Held) -> String {
+    let refusal = AgentError::Held(held.clone()).to_string();
+    match wait(ctx, held.tab, None).await {
         Ok(_) => refusal,
         Err(error) => format!("{refusal}\n{error}"),
     }
@@ -685,7 +683,7 @@ impl PageRenderer for Prerenderer {
 }
 
 /// Runs or resumes a decision-driven run, telling the card of the call that started it each step.
-async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, String> {
+async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, AgentError> {
     let reach = reach().ok_or(UNAVAILABLE)?;
     let events = ctx.event_tx.clone();
     let card = ctx
@@ -739,7 +737,7 @@ fn save(shot: Value, path: &Path) -> Result<Value, String> {
 
 /// Observes, and saves the images the observation holds to the scratch directory, answering with
 /// where each went in place of its bytes.
-async fn observe(ctx: &ToolContext, request: AgentRequest) -> Result<Value, String> {
+async fn observe(ctx: &ToolContext, request: AgentRequest) -> Result<Value, AgentError> {
     let observed = ask(ctx, request).await?;
     if observed.get(MARKS_FIELD).is_none() && observed.get(CROPS_FIELD).is_none() {
         return Ok(observed);
@@ -747,7 +745,7 @@ async fn observe(ctx: &ToolContext, request: AgentRequest) -> Result<Value, Stri
     let directory = scratch::local_dir()
         .ok_or(NO_LOCAL_SCRATCH)?
         .join(IMAGES_DIRECTORY);
-    smol::unblock(move || save_images(observed, &directory)).await
+    Ok(smol::unblock(move || save_images(observed, &directory)).await?)
 }
 
 fn save_images(mut observed: Value, directory: &Path) -> Result<Value, String> {
@@ -794,7 +792,7 @@ fn file_safe(name: &str) -> String {
 }
 
 /// What the page or the PDF download `read` names says, extracted as webfetch extracts a page.
-async fn read(ctx: &ToolContext, read: Read) -> Result<Value, String> {
+async fn read(ctx: &ToolContext, read: Read) -> Result<Value, AgentError> {
     let undecodable = |error: serde_json::Error| error.to_string();
     match read.download {
         Some(guid) => {
@@ -808,7 +806,7 @@ async fn read(ctx: &ToolContext, read: Read) -> Result<Value, String> {
                     PDF_READ_TIMEOUT.as_secs()
                 ))
             };
-            future::or(smol::unblock(move || read_pdf(file)), deadline).await
+            Ok(future::or(smol::unblock(move || read_pdf(file)), deadline).await?)
         }
         None => {
             let page: PageHtml =
@@ -1074,7 +1072,9 @@ mod tests {
     }
 
     fn held() -> AgentReply {
-        AgentReply::Error(BrowserError::UserHolds(TAB.to_owned()).to_string())
+        AgentReply::Held(Held {
+            tab: TAB.to_owned(),
+        })
     }
 
     fn hand_back(state: HandBackState) -> HandBack {
@@ -1085,14 +1085,23 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_names_the_tab_the_user_took_over() {
-        let refusal = BrowserError::UserHolds(TAB.to_owned()).to_string();
+    fn a_page_that_throws_the_held_refusal_gets_no_wait() {
+        smol::block_on(async {
+            let session = Session::new().await;
+            let thrown =
+                BrowserError::Page(BrowserError::UserHolds(TAB.to_owned()).to_string()).to_string();
+            let (_fake, _turn) = installed(None, AgentReply::Error(thrown.clone()));
 
-        assert_eq!(held_tab(&refusal), Some(TAB));
-        assert_eq!(
-            held_tab(&BrowserError::UserControls(TAB.to_owned()).to_string()),
-            None
-        );
+            let result = BrowserTool
+                .parse(&json!({"action": "evaluate", "expression": "1", "tab": TAB}))
+                .unwrap()
+                .execute(&session.ctx(CALL))
+                .await;
+
+            assert_eq!(result.output.unwrap_err(), thrown);
+            assert!(session.waits().is_empty());
+            session.tasks.shutdown().await.unwrap();
+        });
     }
 
     #[test]

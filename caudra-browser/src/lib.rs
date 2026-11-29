@@ -43,8 +43,6 @@ pub use tabs::Browser;
 pub const USER_CONTROLS: &str = "use another tab";
 /// The end of the refusal the session waiting for a tab the user holds gets.
 pub const USER_HOLDS: &str = "Caudra wakes you when they hand it back, so end your turn now";
-const HELD_LEAD: &str = "the user took over tab ";
-const HELD_TAB_END: &str = "; ";
 pub const NO_TAB_OPEN: &str = "no tab is open; open one with browser.open(url)";
 pub const NAVIGATED: &str = "the page navigated while it was being captured";
 
@@ -64,7 +62,7 @@ pub enum BrowserError {
     NoTabOpen,
     #[error("the user is using tab {0}; {USER_CONTROLS}")]
     UserControls(String),
-    #[error("{HELD_LEAD}{0}{HELD_TAB_END}{USER_HOLDS}")]
+    #[error("the user took over tab {0}; {USER_HOLDS}")]
     UserHolds(String),
     #[error("{NAVIGATED}")]
     Navigated,
@@ -77,11 +75,4 @@ pub enum BrowserError {
     /// An exception the page threw, in its own words: untrusted.
     #[error("the page threw: {0}")]
     Page(String),
-}
-
-/// The tab a [`BrowserError::UserHolds`] refusal names, read back from its message.
-pub fn held_tab(message: &str) -> Option<&str> {
-    let (_, rest) = message.split_once(HELD_LEAD)?;
-    let (tab, end) = rest.split_once(HELD_TAB_END)?;
-    end.starts_with(USER_HOLDS).then_some(tab)
 }

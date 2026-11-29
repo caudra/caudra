@@ -54,13 +54,13 @@ impl BrowserReach for Lab {
         let answering = self.runtime.spawn(async move {
             agent::run(&supervisor, PROJECT, call.session.as_deref(), call.request)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(AgentError::from)
         });
         Box::pin(async move {
             AgentReply::from(
                 answering
                     .await
-                    .unwrap_or_else(|error| Err(error.to_string())),
+                    .unwrap_or_else(|error| Err(error.to_string().into())),
             )
         })
     }
