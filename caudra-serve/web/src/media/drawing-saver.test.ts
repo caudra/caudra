@@ -298,6 +298,29 @@ test("the versions the editor's saves wrote are its own until the file shows a l
   expect([LOADED, FIRST_SAVE, SECOND_SAVE].map((hash) => saver.knows(hash))).toEqual([false, false, true])
 })
 
+test("a read that finds the file back at the version it showed before a save still on its way is news once a second read finds it too", async () => {
+  draw("one", "8")
+  void saver.save()
+  await settle()
+  calls[0].answer(FIRST_SAVE)
+  await saver.idle()
+
+  expect([saver.seen(LOADED), saver.knows(LOADED)]).toEqual([true, true])
+  expect([saver.seen(LOADED), saver.knows(LOADED)]).toEqual([false, false])
+  expect([saver.seen(FIRST_SAVE), saver.knows(FIRST_SAVE)]).toEqual([false, true])
+})
+
+test("a read that finds the file back at its earlier version, then one that finds the save, takes the save as the version the file shows", async () => {
+  draw("one", "8")
+  void saver.save()
+  await settle()
+  calls[0].answer(FIRST_SAVE)
+  await saver.idle()
+
+  expect(saver.seen(LOADED)).toBe(true)
+  expect([saver.seen(FIRST_SAVE), saver.knows(LOADED), saver.knows(FIRST_SAVE)]).toEqual([false, false, true])
+})
+
 test("a version the agent wrote, merged into an editor with edits, saves the merged scene over it a second later", async () => {
   draw("one", "8")
   scene = "merged"

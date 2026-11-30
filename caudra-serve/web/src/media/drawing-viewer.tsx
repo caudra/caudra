@@ -1,4 +1,4 @@
-import { lazy, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { lazy, Suspense, useContext, useEffect, useId, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react"
 import { AtSignIcon, TextQuoteIcon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -292,10 +292,17 @@ export default function DrawingViewer({
   const locked = agent !== null
   const changed = editing !== null && file !== null && !editing.saver.knows(file.hash)
   const changedHash = changed ? file.hash : null
-  const shownHash = file?.hash
+  const [, recheck] = useReducer((count: number) => count + 1, 0)
   useEffect(() => {
-    if (shownHash !== undefined) editing?.saver.seen(shownHash)
-  }, [editing, shownHash])
+    if (file === null || editing === null) return
+    const { saver } = editing
+    const known = saver.knows(file.hash)
+    if (saver.seen(file.hash)) {
+      if (snapshot && !reread) saver.seen(file.hash)
+      else void readAnew()
+    }
+    if (saver.knows(file.hash) !== known) recheck()
+  }, [editing, file])
   const fromAgent = useApp((state) => agentFile !== null && changedHash !== null && agentVersion(state.sessions, agentFile, changedHash))
   /** Whether a turn that may yet name the changed version as its own runs, so the change waits for it. */
   const awaited = useApp((state) => agentFile !== null && changedHash !== null && agentTurn(state.sessions, agentFile) !== null)

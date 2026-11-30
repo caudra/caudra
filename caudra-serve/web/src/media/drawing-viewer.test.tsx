@@ -966,10 +966,10 @@ function agent(...events: ChatEvent[]) {
 /** Shows the worktree drawing of `elements` as its Files tab does, under the path agents name it by,
  * in the editor, which reports the scene it opened, and answers how to show the tab's next read of
  * the file, and the scenes the editor is handed. */
-async function editingAt(elements: object[]) {
+async function editingAt(elements: object[], reread?: () => Promise<unknown>) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  const show = (file: TextSnapshot) => act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={file} filePath={FILE_PATH} />)))
+  const show = (file: TextSnapshot) => act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={file} reread={reread} filePath={FILE_PATH} />)))
   show(snapshot(drawing(elements)))
   await settled(() => editorRoot() !== null && shownDrawings.editor !== undefined)
   jest.useFakeTimers()
@@ -1116,6 +1116,38 @@ test("an agent call that puts the file back at the version the editor opened mer
   expect(scenes[1].elements).toMatchObject([{ id: BOX.id }, { id: ADDED.id, isDeleted: true }])
   await elapse(SAVE_DELAY_MS * 2)
   expect([disk.writes, status(), editorRoot() !== null]).toEqual([[], SAVED, true])
+})
+
+test("an agent call that puts the file back at the version the editor opened, after its save landed and before any read showed that save, merges in", async () => {
+  const disk = new Disk()
+  const { show, scenes, change } = await editingAt([BOX])
+  change([MOVED])
+  await elapse(SAVE_DELAY_MS)
+  await settled(() => disk.files.get(NAME) === SAVED_HASH && status() === SAVED)
+  agent(turnStarted, codeStarted, drawingUpdate(HASH), codeEnded)
+  disk.files.set(NAME, HASH)
+  show(snapshot(drawing([BOX])))
+  await settled(() => scenes.length === 1)
+
+  expect(scenes[0].elements).toMatchObject([{ id: BOX.id, x: BOX.x }])
+})
+
+test("a read that finds the file back at the version the editor opened after its save landed reads the file again, and merges the agent's version once that read finds it too", async () => {
+  const disk = new Disk()
+  let rereads = 0
+  const { show, scenes, change } = await editingAt([BOX], async () => rereads++)
+  change([MOVED])
+  await elapse(SAVE_DELAY_MS)
+  await settled(() => disk.files.get(NAME) === SAVED_HASH && status() === SAVED)
+  agent(turnStarted, codeStarted, drawingUpdate(HASH), codeEnded)
+  disk.files.set(NAME, HASH)
+  show(snapshot(drawing([BOX])))
+  await settle()
+  expect([rereads, scenes]).toEqual([1, []])
+
+  show(snapshot(drawing([BOX])))
+  await settled(() => scenes.length === 1)
+  expect([rereads, scenes[0].elements]).toMatchObject([1, [{ id: BOX.id, x: BOX.x }]])
 })
 
 test("the person's edits merge with the agent's version, its additions and its deletions, which the person's undo and redo then leave alone, and save over it", async () => {

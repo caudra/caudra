@@ -34,8 +34,11 @@ export class DrawingSaver {
   /** The versions of the file this editor's saves wrote, oldest first, that the editor has not yet
    * seen the file at, nor taken another writer's version over. */
   private echoes: string[] = []
-  /** The version the editor last saw the file at, of those it knew. */
-  private onDisk: string
+  /** The version the editor last saw the file at, of those it knew, or null once the file went back
+   * to it after the editor's saves. */
+  private onDisk: string | null
+  /** A version a read found the file back at, which the next read confirms or not. */
+  private doubted: string | null = null
   private scene: (() => Promise<string>) | null = null
   private pending: () => boolean = () => false
   private touched = false
@@ -82,12 +85,25 @@ export class DrawingSaver {
     return hash === this.base || hash === this.onDisk || this.echoes.includes(hash)
   }
 
-  /** Tells the saver that the file shows the version `hash`, so that, when it knows that version,
-   * the versions its saves wrote before it are no longer on their way. */
-  seen(hash: string) {
-    if (!this.knows(hash)) return
-    this.onDisk = hash
-    this.echoes = this.echoes.slice(this.echoes.indexOf(hash) + 1)
+  /** Tells the saver that a read of the file found the version `hash`, so that, when it knows that
+   * version, the versions its saves wrote before it are no longer on their way. A read that finds
+   * the file back at the version it showed before the saves still on their way may have started
+   * before they landed, or come after another writer put that version back: answers true when it
+   * takes another read to tell, and once a second read finds it again, the version is news. */
+  seen(hash: string): boolean {
+    if (hash === this.onDisk && hash !== this.base && this.echoes.length > 0) {
+      if (this.doubted !== hash) {
+        this.doubted = hash
+        return true
+      }
+      this.onDisk = null
+    }
+    this.doubted = null
+    if (this.knows(hash)) {
+      this.onDisk = hash
+      this.echoes = this.echoes.slice(this.echoes.indexOf(hash) + 1)
+    }
+    return false
   }
 
   /** Reads the editor's scene as the file's text whenever a save starts, once the editor has
