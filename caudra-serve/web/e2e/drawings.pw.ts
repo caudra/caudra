@@ -1208,6 +1208,24 @@ test("an agent's drawing between 8 and 16 MiB keeps a whole stored version, whic
 })
 
 /** Whether `canvas` holds any pixel that is not transparent. */
+/** Whether `image` shows anything but the background in `band`, the colour at `background`: both
+ * as shares of the image's sides, and a pixel counts as background within `slack` of it on each
+ * channel. */
+function drawnIn(image: HTMLImageElement, { band, background, slack }: { band: { left: number; top: number; width: number; height: number }; background: { left: number; top: number }; slack: number }): boolean {
+  const canvas = document.createElement("canvas")
+  canvas.width = image.naturalWidth
+  canvas.height = image.naturalHeight
+  const context = canvas.getContext("2d")!
+  context.drawImage(image, 0, 0)
+  const at = (share: number, side: number) => Math.floor(share * side)
+  const base = context.getImageData(at(background.left, canvas.width), at(background.top, canvas.height), 1, 1).data
+  const { data } = context.getImageData(at(band.left, canvas.width), at(band.top, canvas.height), at(band.width, canvas.width), at(band.height, canvas.height))
+  for (let pixel = 0; pixel < data.length; pixel += 4) {
+    for (let channel = 0; channel < 3; channel++) if (Math.abs(data[pixel + channel] - base[channel]) > slack) return true
+  }
+  return false
+}
+
 function painted(canvas: HTMLCanvasElement): boolean {
   const { data } = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height)
   for (let at = 3; at < data.length; at += 4) if (data[at] > 0) return true
@@ -1629,7 +1647,18 @@ const APPENDIX = { id: "appendix", type: "frame", x: 0, y: 400, width: SLIDE_SID
 const INTRO_BOX = { ...BOX, id: "intro-box", x: 420, y: 20, width: 100, height: 60, frameId: INTRO.id }
 /** An arrow from inside Intro to far past its right edge, which the slide clips at the frame. */
 const CROSSING_ARROW = { id: "crossing", type: "arrow", x: 450, y: 150, width: 600, height: 0, points: [[0, 0], [600, 0]], endArrowhead: "arrow", roughness: 0, frameId: INTRO.id }
-const DECK = [INTRO_BOX, CROSSING_ARROW, INTRO, GOALS, APPENDIX]
+/** A filled bar Goals holds that reaches past Goals' edge into Intro's area, which the editor and
+ * Intro's slide clip at Goals' edge, so it leaves Intro's slide empty there. */
+const GOALS_SPILL = { id: "spill", type: "rectangle", x: 150, y: 100, width: 430, height: 30, backgroundColor: "#e03131", fillStyle: "solid", roughness: 0, frameId: GOALS.id }
+const DECK = [INTRO_BOX, CROSSING_ARROW, INTRO, GOALS_SPILL, GOALS, APPENDIX]
+/** Parts of Intro's slide, as shares of its side: where `CROSSING_ARROW` runs, and where
+ * `GOALS_SPILL` would show if it were not clipped at Goals' edge. */
+const ARROW_BAND = { left: 0.3, top: 0.73, width: 0.4, height: 0.04 }
+const SPILL_BAND = { left: 0.65, top: 0.52, width: 0.2, height: 0.1 }
+/** Where Intro's slide shows only the background. */
+const EMPTY_CORNER = { left: 0.95, top: 0.02 }
+/** How far a channel may stray from the background and still count as background. */
+const BACKGROUND_SLACK = 24
 const DECK_CAPTIONS = ["1 / 3 1 Intro", "2 / 3 2. Goals", "3 / 3 Appendix"]
 const ADDED_SLIDE = "What does this slide say?"
 /** How long a held pointer stays down to point the laser, past the hold that starts it. */
@@ -1648,7 +1677,9 @@ test("Present shows a drawing's frames as slides in number order, moved by keys,
   await expect(caption).toHaveText(DECK_CAPTIONS[0])
   const picture = present.getByTestId("slide-picture")
   await expectDrawn(picture)
-  expect(aspect(await naturalSize(picture)), "the pinned package clips an arrow leaving the frame at its edge").toBeCloseTo(1, 1)
+  expect(aspect(await naturalSize(picture)), "the slide's picture is its frame's area").toBeCloseTo(1, 1)
+  expect(await picture.evaluate(drawnIn, { band: ARROW_BAND, background: EMPTY_CORNER, slack: BACKGROUND_SLACK }), "the slide draws the arrow inside it").toBe(true)
+  expect(await picture.evaluate(drawnIn, { band: SPILL_BAND, background: EMPTY_CORNER, slack: BACKGROUND_SLACK }), "the pinned package clips what another frame holds at that frame's edge").toBe(false)
 
   const { x, y, width, height } = (await stage.boundingBox())!
   if (info.project.name === "desktop") {
@@ -1686,7 +1717,7 @@ test("Present shows a drawing's frames as slides in number order, moved by keys,
     await page.keyboard.press("Escape")
     await expect(present).toHaveCount(0)
   }, ADDED_SLIDE)
-  expect(slide.texts).toEqual([selectionBlock(path, [INTRO_BOX, CROSSING_ARROW, INTRO])])
+  expect(slide.texts).toEqual([selectionBlock(path, [INTRO_BOX, CROSSING_ARROW, INTRO, GOALS_SPILL])])
   expect(aspect(slide.pictures[0]), "the slide's picture, clipped to its frame").toBeCloseTo(1, 1)
   expect(await readFile(path, "utf8")).toBe(text)
   expect(errors).toEqual([])
