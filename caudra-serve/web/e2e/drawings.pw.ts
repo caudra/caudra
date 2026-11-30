@@ -128,6 +128,10 @@ const HELD_PASTE = "held-paste.png"
 const HELD_PROMPT = "Read the drawing once it holds the image."
 /** The text a test's system clipboard hands Paste in the context menu. */
 const MENU_PASTED = "Pasted from the context menu"
+/** What the pinned Excalidraw says when Paste in its context menu cannot read the clipboard. */
+const CLIPBOARD_UNREAD = "Couldn't paste (couldn't read from system clipboard)."
+/** The keys that turn the editor's grid on or off. */
+const GRID_KEYS = "Control+Quote"
 const WRITE_ROUTE = "/write-bytes"
 /** The largest preview of a pasted spreadsheet, as the package sizes it. */
 const PREVIEW_HEIGHT = 144
@@ -1120,9 +1124,9 @@ test("a prompt sent while the editor reads what type a pasted image is waits unt
   expect(external).toEqual([])
 })
 
-/** Holds each read of the system clipboard, which hands the page `text`, until the page runs
- * `__releaseHeld`. */
-async function holdClipboard(page: Page, text: string) {
+/** Holds each read of the system clipboard, which hands the page `text`, or else fails as when the
+ * clipboard holds nothing the page may read, until the page runs `__releaseHeld`. */
+async function holdClipboard(page: Page, text?: string) {
   await page.addInitScript((text) => {
     let release = () => {}
     const held = new Promise<void>((resolve) => (release = resolve))
@@ -1131,8 +1135,10 @@ async function holdClipboard(page: Page, text: string) {
     navigator.clipboard.read = async () => {
       ;(window as unknown as typeof state).__heldReads++
       await held
+      if (text === undefined) throw new Error("The clipboard holds nothing to read")
       return [new ClipboardItem({ "text/plain": new Blob([text], { type: "text/plain" }) })]
     }
+    navigator.clipboard.readText = async () => ""
   }, text)
 }
 
@@ -1178,6 +1184,27 @@ test("a prompt sent while a paste the context menu chose reads the clipboard wai
   await expect.poll(() => heldPromptSent(prompts)).toBe(true)
   expect(sentBeforeWrite.at(0), "the file took the paste before the prompt went").toBe(false)
   expect(shownTypes(await filed(root)), "the file holds the text Paste read").toEqual(["rectangle", "text"])
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("an edit made while a paste the context menu chose reads the clipboard stays when the read fails", async ({ page, context }, info) => {
+  await holdClipboard(page)
+  const opened = await editing(page, context, info, "drawing-failed-menu-paste")
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+
+  await pasteFromMenu(page, viewer, canvas)
+  await page.keyboard.press(GRID_KEYS)
+  await releaseHeld(page)
+  const failure = page.getByText(CLIPBOARD_UNREAD, { exact: true })
+  await expect(failure, "the editor says the paste failed").toBeVisible()
+  await page.locator(".Modal__background").click({ position: { x: 1, y: 1 } })
+  await expect(failure).toHaveCount(0)
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expectDrawn(viewer.getByRole("img"))
+  const { appState } = JSON.parse(await readFile(join(root, EDITED_FILE), "utf8")) as { appState: { gridModeEnabled?: boolean } }
+  expect(appState.gridModeEnabled, "the file keeps the grid turned on during the read").toBe(true)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })

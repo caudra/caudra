@@ -131,9 +131,15 @@ const EDITS: readonly Edit[] = [
     ],
   },
   {
-    what: "marks the paste the context menu read from the clipboard as one it chose",
-    dev: ["app.clipboard.pasteFromClipboard(createPasteEvent({ types }));", `app.clipboard.pasteFromClipboard(${FROM_MENU}(createPasteEvent({ types })));`],
-    prod: ["o.clipboard.pasteFromClipboard(k0({types:r}))", `o.clipboard.pasteFromClipboard(${FROM_MENU}(k0({types:r})))`],
+    what: "hands on the paste the context menu read from the clipboard as one it chose, and reports one that failed over the editor's state as it is then, not as it was when chosen",
+    dev: [
+      "      console.error(`actionPaste ${error.name}: ${error.message}`);\n      if (isFirefox2) {\n        return {\n          captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n          appState: {\n            ...appState,\n            errorMessage: t(\"hints.firefox_clipboard_write\")\n          }\n        };\n      }\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ...appState,\n          errorMessage: t(\"errors.asyncPasteFailedOnRead\")\n        }\n      };\n    }\n    try {\n      app.clipboard.pasteFromClipboard(createPasteEvent({ types }));\n    } catch (error) {\n      console.error(error);\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ...appState,\n          errorMessage: t(\"errors.asyncPasteFailedOnParse\")",
+      `      console.error(\`actionPaste \${error.name}: \${error.message}\`);\n      if (isFirefox2) {\n        return {\n          captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n          appState: {\n            ...app.state,\n            errorMessage: t("hints.firefox_clipboard_write")\n          }\n        };\n      }\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ...app.state,\n          errorMessage: t("errors.asyncPasteFailedOnRead")\n        }\n      };\n    }\n    try {\n      app.clipboard.pasteFromClipboard(${FROM_MENU}(createPasteEvent({ types })));\n    } catch (error) {\n      console.error(error);\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ...app.state,\n          errorMessage: t("errors.asyncPasteFailedOnParse")`,
+    ],
+    prod: [
+      "console.error(`actionPaste ${i.name}: ${i.message}`),Iz?{captureUpdate:xn.EVENTUALLY,appState:{...e,errorMessage:h(\"hints.firefox_clipboard_write\")}}:{captureUpdate:xn.EVENTUALLY,appState:{...e,errorMessage:h(\"errors.asyncPasteFailedOnRead\")}})}try{o.clipboard.pasteFromClipboard(k0({types:r}))}catch(i){return console.error(i),{captureUpdate:xn.EVENTUALLY,appState:{...e,errorMessage:h(\"errors.asyncPasteFailedOnParse\")}",
+      `console.error(\`actionPaste \${i.name}: \${i.message}\`),Iz?{captureUpdate:xn.EVENTUALLY,appState:{...o.state,errorMessage:h("hints.firefox_clipboard_write")}}:{captureUpdate:xn.EVENTUALLY,appState:{...o.state,errorMessage:h("errors.asyncPasteFailedOnRead")}})}try{o.clipboard.pasteFromClipboard(${FROM_MENU}(k0({types:r})))}catch(i){return console.error(i),{captureUpdate:xn.EVENTUALLY,appState:{...o.state,errorMessage:h("errors.asyncPasteFailedOnParse")}`,
+    ],
   },
   {
     what: "puts a paste the context menu chose into the editor, though focus or the pointer left it while it read the clipboard",
