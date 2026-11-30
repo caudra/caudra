@@ -5,7 +5,8 @@ import { createRoot, type Root } from "react-dom/client"
 import type { Highlight } from "#web/binary/highlight"
 import type { BinarySideInfo, BinarySideName, BinarySource } from "#web/binary/source"
 import { pixelRefusal, tooManyPixels } from "#web/binary/highlight-run"
-import { ALIGNMENT_LABELS, highlightText, IMAGE_MODE_LABELS, imageKind, largestOutlined, NO_PIXELS_CHANGED, type ImageMode } from "./image"
+import { imageSize, MAX_IMAGE_PIXELS } from "#web/binary/image-size"
+import { ALIGNMENT_LABELS, highlightText, IMAGE_MODE_LABELS, imageKind, largestOutlined, NO_PIXELS_CHANGED, sizeUnread, tooLargeToDraw, type ImageMode } from "./image"
 import { DIFF_MODE_LABELS, setDiffMode, visualKindOf, type DiffMode } from "./kind"
 import { TextVisualDiff, VisualDiff } from "./visual-diff"
 
@@ -15,26 +16,32 @@ declare global {
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-const PNG: BinarySideInfo = { size: 16, kind: "image/png" }
 const SMALL = { width: 4, height: 4 }
 const LARGE = { width: 8, height: 4 }
 const TEXT = "the text diff"
 const HEX = "the hex view"
 const REFUSED = "This side is past what the viewer opens."
 const FOUND: Highlight = { regions: [{ x: 1, y: 1, width: 2, height: 2 }, { x: 0, y: 3, width: 4, height: 1 }], count: 2, changed: 2, total: 16 }
-const SVG_OLD = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>'
-const SVG_NEW = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="2"/></svg>'
+const SVG_OLD = '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>'
+const SVG_NEW = '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><circle r="2"/></svg>'
+/** A side just past the pixels Visual draws. */
+const HUGE = { width: MAX_IMAGE_PIXELS / 4096, height: 4097 }
 /** Sides each under the pixel cap whose frame, lined up by their top left corners, is past it. */
 const LONG = { width: 8192, height: 1 }
 const TALL = { width: 1, height: 8192 }
-const SIZED = /\/(\d+)x(\d+)$/
 const SETTLE_TIMEOUT_MS = 5000
 const mounted: Root[] = []
 const realImage = globalThis.Image
 const realBitmaps = { OffscreenCanvas: globalThis.OffscreenCanvas, createImageBitmap: globalThis.createImageBitmap }
 const realCompare = imageKind.compare
 
-/** An image that loads at the size its URL names. */
+/** The sizes of the images the decoder was handed, in order. */
+const decodedSizes: { width: number; height: number }[] = []
+/** The blobs behind the URLs the page made, which this DOM cannot fetch. */
+const blobs = new Map<string, Blob>()
+const realObjectUrl = URL.createObjectURL
+
+/** An image that loads at the size its PNG header declares, or its SVG at a small one. */
 class SizedImage {
   onload: (() => void) | null = null
   onerror: (() => void) | null = null
@@ -42,14 +49,33 @@ class SizedImage {
   naturalHeight = 0
   url = ""
   set src(url: string) {
-    const [, width, height] = SIZED.exec(url) ?? [, SMALL.width, SMALL.height]
-    Object.assign(this, { naturalWidth: Number(width), naturalHeight: Number(height) })
     this.url = url
-    queueMicrotask(() => this.onload?.())
+    const blob = blobs.get(url)
+    void (blob ? blob.arrayBuffer().then(bytes => imageSize(new Uint8Array(bytes))!) : Promise.resolve(SMALL)).then(size => {
+      decodedSizes.push(size)
+      Object.assign(this, { naturalWidth: size.width, naturalHeight: size.height })
+      this.onload?.()
+    })
   }
 }
 
+/** The bytes of a PNG as far as its header, declaring `size`. */
+function png({ width, height }: { width: number; height: number }): Uint8Array {
+  const bytes = new Uint8Array(33)
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52])
+  const view = new DataView(bytes.buffer)
+  view.setUint32(16, width)
+  view.setUint32(20, height)
+  return bytes
+}
+
 beforeEach(() => {
+  decodedSizes.length = 0
+  URL.createObjectURL = blob => {
+    const url = realObjectUrl(blob)
+    if (blob instanceof Blob) blobs.set(url, blob)
+    return url
+  }
   Object.assign(globalThis, { Image: SizedImage })
   localStorage.clear()
   for (const kind of ["image", "drawing"] as const) setDiffMode(kind, "visual")
@@ -59,17 +85,20 @@ afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
   Object.assign(globalThis, { Image: realImage, ...realBitmaps })
+  URL.createObjectURL = realObjectUrl
+  blobs.clear()
   imageKind.compare = realCompare
 })
 
-/** Images whose sides load at `sizes`, or fail with `failure`. */
-function images(sizes: Partial<Record<BinarySideName, { width: number; height: number }>>, failure?: Error): BinarySource {
+/** PNGs whose sides declare `sizes`, or whose reads fail with `failure`. */
+function images(sizes: Partial<Record<BinarySideName, { width: number; height: number }>>, failure?: Error, bytes = (side: BinarySideName) => png(sizes[side]!)): BinarySource {
   return {
     path: "picture.png",
-    side: side => sizes[side] ? PNG : null,
-    url: async side => {
+    side: (side): BinarySideInfo | null => sizes[side] ? { size: bytes(side).length, kind: "image/png" } : null,
+    url: async () => { throw new Error("read the sides through read") },
+    read: async (side, offset, length) => {
       if (failure) throw failure
-      return `https://example.test/${side}/${sizes[side]!.width}x${sizes[side]!.height}`
+      return bytes(side).slice(offset, offset + length)
     },
   }
 }
@@ -111,7 +140,7 @@ test("an image diff opens Visual on Highlight when its sides match in size, and 
   await render(<VisualDiff kind="image" source={images({ old: SMALL, new: SMALL })} hex={() => HEX} />)
   await settled(() => group("Image view"))
 
-  expect(options("Diff view")).toEqual(modeLabels(["visual", "hex"]))
+  expect(options("Diff view")).toEqual(modeLabels(["visual", "source", "hex"]))
   expect(checked("Diff view")).toBe(DIFF_MODE_LABELS.visual)
   expect(options("Image view")).toEqual(imageLabels(["highlight", "2-up", "swipe", "onion", "difference"]))
   expect(checked("Image view")).toBe(IMAGE_MODE_LABELS.highlight)
@@ -231,6 +260,29 @@ test("a side past the viewer's limits says why, and Source and Hex stay a click 
   expect(document.querySelector('[role="alert"]')!.textContent).toBe(REFUSED)
   await choose("Diff view", DIFF_MODE_LABELS.source)
   expect(document.body.textContent).toContain(TEXT)
+})
+
+test.each<[string, Partial<Record<BinarySideName, { width: number; height: number }>>, BinarySideName]>([
+  ["a modified image", { old: SMALL, new: HUGE }, "new"],
+  ["an added image", { new: HUGE }, "new"],
+  ["a deleted image", { old: HUGE }, "old"],
+])("%s whose header declares more pixels than Visual draws says so with its size before the decoder sees it, and Hex stays", async (_, sizes, side) => {
+  await render(<VisualDiff kind="image" source={images(sizes)} hex={() => HEX} />)
+  await settled(() => document.querySelector('[role="alert"]'))
+
+  expect([document.querySelector('[role="alert"]')!.textContent, decodedSizes.filter(size => size.height === HUGE.height), document.querySelectorAll("img").length]).toEqual([tooLargeToDraw(side, HUGE), [], 0])
+  await choose("Diff view", DIFF_MODE_LABELS.hex)
+  expect(document.body.textContent).toContain(HEX)
+})
+
+test.each<[string, BinarySource]>([
+  ["a raster image", images({ new: SMALL }, undefined, () => new TextEncoder().encode("not an image"))],
+  ["an SVG", { ...images({ new: SMALL }, undefined, () => new TextEncoder().encode('<svg width="100%"><rect/></svg>')), path: "logo.svg" }],
+])("%s whose size it cannot read is never decoded", async (_, source) => {
+  await render(<VisualDiff kind="image" source={source} hex={() => HEX} />)
+  await settled(() => document.querySelector('[role="alert"]'))
+
+  expect([document.querySelector('[role="alert"]')!.textContent, decodedSizes]).toEqual([sizeUnread("new"), []])
 })
 
 test("the mode last chosen is remembered for its kind alone", async () => {

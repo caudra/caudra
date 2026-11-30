@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 
 import { ABSENT, SIDE_LABELS } from "#web/binary/diff"
-import { alignedFrame, type Alignment, type Frame, type Highlight, type Rect } from "#web/binary/highlight"
+import { alignedFrame, type Alignment, type Frame, type Highlight, type Rect, type Size } from "#web/binary/highlight"
 import { highlightImages, highlightRefusal, pixelRefusal } from "#web/binary/highlight-run"
+import { imageSize, MAX_IMAGE_PIXELS, svgSize } from "#web/binary/image-size"
 import { sideBytes, SIDES, type BinarySideName, type BinarySource } from "#web/binary/source"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { formatBytes } from "#web/lib/bytes"
@@ -16,6 +17,9 @@ export const IMAGE_MODE_LABELS = { highlight: "Highlight", "2-up": "2-up", swipe
 export const ALIGNMENT_LABELS: Record<Alignment, string> = { "top-left": "Top left", scale: "Scale to fit" }
 export const NO_PIXELS_CHANGED = "No pixels changed"
 export const UNDRAWABLE = "The image could not be drawn."
+export const sizeUnread = (side: BinarySideName) => `${SIDE_LABELS[side]}: Visual draws an image only once it reads the size the image declares, and it could not read this one's.`
+export const tooLargeToDraw = (side: BinarySideName, { width, height }: Size) =>
+  `${SIDE_LABELS[side]}: ${width.toLocaleString("en-US")} × ${height.toLocaleString("en-US")} pixels, past the ${MAX_IMAGE_PIXELS.toLocaleString("en-US")} pixels Visual draws of a side.`
 export const largestOutlined = (shown: number) => `Outlining the ${shown} largest.`
 const PERCENT = 100
 const SMALLEST_PERCENT = 0.1
@@ -59,15 +63,20 @@ function decoded(url: string): Promise<HTMLImageElement> {
   })
 }
 
-/** An SVG side as a data URL, so `<img>` draws it whatever type its bytes were served as. */
-async function svgUrl(source: BinarySource, side: BinarySideName, signal: AbortSignal): Promise<string> {
-  return svgDataUrl(new Blob([await sideBytes(source, side, signal)]))
+/** Why the browser's decoder must not see a side whose bytes declare `size`: it is past what Visual
+ * draws, or null for a size they do not declare; null when it may draw them. */
+export function drawRefusal(side: BinarySideName, size: Size | null): string | null {
+  if (!size) return sizeUnread(side)
+  return size.width * size.height > MAX_IMAGE_PIXELS ? tooLargeToDraw(side, size) : null
 }
 
 export const imageKind: VisualKind<ImageSide, ImageChanges, Alignment> = {
   async load(source, side, signal) {
     const svg = [source.path, source.side(side)?.kind].some(name => name && (previewKind({ filename: name }) === "svg" || previewKind({ contentType: name }) === "svg"))
-    const url = svg ? await svgUrl(source, side, signal) : await source.url(side, signal)
+    const bytes = await sideBytes(source, side, signal)
+    const refused = drawRefusal(side, svg ? svgSize(new TextDecoder().decode(bytes)) : imageSize(bytes))
+    if (refused) throw new Error(refused)
+    const url = svg ? await svgDataUrl(new Blob([bytes])) : URL.createObjectURL(new Blob([bytes], { type: source.side(side)?.kind }))
     try {
       const image = await decoded(url)
       return { url, image, width: image.naturalWidth, height: image.naturalHeight }
