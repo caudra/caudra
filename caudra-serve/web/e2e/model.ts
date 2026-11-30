@@ -113,6 +113,32 @@ export const BATCH_CHILD_B_PROMPT = "Map the batched callees for the browser che
 export const BATCH_CHILD_B_LABEL = "Map the batched callees"
 export const BATCH_CHILD_B_DONE = "The second batched child is done."
 const batchedTask = ({ name, arguments: parameters }: ReturnType<typeof childTask>) => ({ tool: name, parameters })
+export const TUI_CHILD_PROMPT = "Start a child from the terminal for the joined page check."
+export const TUI_CHILD_LABEL = "Work beside the page"
+const TUI_CHILD_TASK = "Batch two searches, run a snippet and a command, then reply, while a page joins."
+export const TUI_CHILD_THOUGHT = "I will batch two searches before the command."
+const TUI_CHILD_BATCH = [
+  { tool: "file_glob", parameters: { pattern: "*.txt" } },
+  { tool: "file_grep", parameters: { pattern: "Hello", include: "*.txt" } },
+]
+export const TUI_CHILD_SEARCHES = TUI_CHILD_BATCH.length
+export const TUI_CHILD_RUNNING = "The child prints while the page watches."
+export const TUI_CHILD_OUTPUT = "tui-child-printed"
+export const TUI_CHILD_READY = "tui-child.ready"
+export const TUI_CHILD_LATER = [
+  { marker: "tui-child.joined", line: "tui-child-saw-the-join" },
+  { marker: "tui-child.reloaded", line: "tui-child-saw-the-reload" },
+]
+export const TUI_CHILD_RELEASE = "tui-child.release"
+const awaitFile = (file: string) => `until [ -e ${file} ]; do sleep 0.1; done`
+const TUI_CHILD_COMMAND = [
+  `echo ${TUI_CHILD_OUTPUT}`,
+  `touch ${TUI_CHILD_READY}`,
+  ...TUI_CHILD_LATER.flatMap(({ marker, line }) => [awaitFile(marker), `echo ${line}`]),
+  awaitFile(TUI_CHILD_RELEASE),
+].join("; ")
+export const TUI_CHILD_REPLY = "The terminal's child holds its reply open."
+export const TUI_PARENT_REPLY = "The terminal's child reported to its parent."
 export const SHELL_CHILD_PROMPT = "Start a child that runs a command, for the show in chat check."
 export const SHELL_CHILD_REPLY = "The command child reported back."
 export const SHELL_CHILD_LABEL = "Run the command"
@@ -462,6 +488,13 @@ export const SCENARIOS: Scenario[] = [{
       { tool: "shell", parameters: { command: "echo batched shell" } },
     ] } } },
     { text: BATCH_CHILDREN_REPLY },
+  ] },
+  { prompt: TUI_CHILD_PROMPT, turns: [{ tool: childTask(TUI_CHILD_LABEL, TUI_CHILD_TASK) }, { text: TUI_PARENT_REPLY }] },
+  { prompt: TUI_CHILD_TASK, turns: [
+    { thinking: TUI_CHILD_THOUGHT, tool: { name: "batch", arguments: { tool_calls: TUI_CHILD_BATCH } } },
+    { tool: { name: "code", arguments: { code: 'return "terminal child snippet"' } } },
+    { text: TUI_CHILD_RUNNING, tool: { name: "shell", arguments: { command: TUI_CHILD_COMMAND } } },
+    { text: TUI_CHILD_REPLY, hold: true },
   ] },
   { prompt: SHELL_CHILD_PROMPT, turns: [
     { tool: childTask(SHELL_CHILD_LABEL, SHELL_CHILD_TASK) },

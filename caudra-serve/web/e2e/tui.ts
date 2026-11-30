@@ -113,8 +113,9 @@ export interface Tui {
 }
 
 /** Starts the TUI in `root` with its own config beside the runtime's
- * providers, linked to the local serve, run with `args`. */
-export async function startTui(runtime: Runtime, root: string, config: string, args: string[]): Promise<Tui> {
+ * providers, linked to the local serve, run with `args`; `settings` ends
+ * that config, its leading keys in its `[ui]` table. */
+export async function startTui(runtime: Runtime, root: string, config: string, args: string[], settings = ""): Promise<Tui> {
   const namespace = runtime.env.CAUDRA_NAMESPACE
   await mkdir(root, { recursive: true, mode: 0o700 })
   await mkdir(join(config, namespace), { recursive: true, mode: 0o700 })
@@ -129,15 +130,15 @@ allowed_models = ["scripted/*"]
 refresh = false
 [telemetry]
 enabled = false
+[link]
+auto_local = true
+allow_new_sessions = false
 [ui]
 update_check = false
 changelog_on_update = false
 splash_animation = false
 theme = "caudra-dark"
-[link]
-auto_local = true
-allow_new_sessions = false
-`, { mode: 0o600 })
+${settings}`, { mode: 0o600 })
   const child = spawn("python3", ["-u", "-c", PTY, runtime.binary, ...args], {
     cwd: root, env: { ...runtime.env, XDG_CONFIG_HOME: config, TERM: "xterm-256color" }, stdio: "pipe",
   })

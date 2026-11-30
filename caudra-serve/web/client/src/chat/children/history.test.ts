@@ -6,11 +6,15 @@ import { PHASE_WORDS } from "@/chat/children/words"
 import { emptySession, reduce } from "@/chat/reducer"
 import { headerOf } from "@/chat/tools/model"
 import { toolEntry } from "@/chat/tools/registry"
+import type { Turn } from "@/chat/turns"
 import type { ChatEvent, ChatSession, ToolItem } from "@/chat/types"
 
 const CHILD = "child"
 const TITLE = "Tracing the callers"
 const READ_TOOL = "file_read"
+const LATER_TURN = "later"
+const LATER_USAGE = "usage:later"
+const LATER_PROMPT = "user:later"
 
 const update = (update: SessionUpdate): ChatEvent => ({ type: "update", update })
 const text = (sessionUpdate: "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk", messageId: string, value: string) => update({ sessionUpdate, messageId, content: { type: "text", text: value } } as SessionUpdate)
@@ -52,6 +56,21 @@ test.each<[string, ChatEvent[], [string, boolean][]]>([
   const shown = conversation([...prompted, ...events])
 
   expect(steps(shown).slice(2)).toEqual(latest)
+})
+
+test.each<[string, (turn: Turn) => Turn, boolean]>([
+  ["a later turn holding only a usage report leaves the open call the step the child is in", (turn) => ({ ...turn, prompt: null, items: [LATER_USAGE] }), true],
+  ["a later turn a prompt started takes the open call's place", (turn) => ({ ...turn, prompt: LATER_PROMPT, items: [] }), false],
+])("%s", (_, later, current) => {
+  const shown = conversation([...prompted, tool("next", "in_progress")])
+  const turn = later(shown.turns.byId[shown.turns.order[0]])
+  const joined: ChatSession = {
+    ...shown,
+    entities: { ...shown.entities, [LATER_USAGE]: { type: "usage", key: LATER_USAGE, event: { type: "turnUsage" } as never } },
+    turns: { ...shown.turns, order: [...shown.turns.order, LATER_TURN], byId: { ...shown.turns.byId, [LATER_TURN]: { ...turn, id: LATER_TURN } } },
+  }
+
+  expect(steps(joined).at(-1)).toEqual(["tool", current])
 })
 
 test("a child that ended is in no step, even where its last step never ended", () => {

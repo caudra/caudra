@@ -78,13 +78,20 @@ function stillOpen(item: ChatItem | undefined): boolean {
   return item?.type === "message" && item.durationMs === undefined
 }
 
+/** The turn running last: the latest with a prompt or a step. A turn holding
+ * neither, such as the usage report a page joining mid-message draws after
+ * the saved turns, runs nothing. */
+function runningTurn({ turns, entities }: Transcript): string | undefined {
+  return turns.order.findLast((id) => turns.byId[id].prompt !== null || turns.byId[id].items.some((key) => isStep(entities[key])))
+}
+
 /** The one step the child is in now: its latest, while it works, that step
  * is still under way, and it belongs to the turn running last. A child that
  * ended is in none, even where a step's end never came. */
 export function currentStep(transcript: Transcript | undefined, working: boolean): string | null {
   if (!working || transcript === undefined) return null
   const key = historyOf(transcript).keys.at(-1)
-  if (key === undefined || transcript.turns.owner[key] !== transcript.turns.order.at(-1)) return null
+  if (key === undefined || transcript.turns.owner[key] !== runningTurn(transcript)) return null
   return stillOpen(transcript.entities[key]) ? key : null
 }
 

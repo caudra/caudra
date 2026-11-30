@@ -1,6 +1,6 @@
 import { expect, test, type Locator } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { readFile, writeFile } from "node:fs/promises"
+import { readFile, rm, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
@@ -37,15 +37,19 @@ import {
   BACKGROUND_CHILD_WAIT,
   BACKGROUND_PROMPT,
   BACKGROUND_REPLY,
-  PLAN_WAIT_CHILD_DONE,
-  PLAN_WAIT_CHILD_LABEL,
-  PLAN_WAIT_CHILD_WAIT,
-  PLAN_WAIT_PROMPT,
-  PLAN_WAIT_STARTED,
-  SMOKE_PROMPT,
-  SMOKE_REPLY
+  TUI_CHILD_LABEL,
+  TUI_CHILD_LATER,
+  TUI_CHILD_OUTPUT,
+  TUI_CHILD_PROMPT,
+  TUI_CHILD_READY,
+  TUI_CHILD_RELEASE,
+  TUI_CHILD_REPLY,
+  TUI_CHILD_RUNNING,
+  TUI_CHILD_SEARCHES,
+  TUI_PARENT_REPLY,
 } from "./model"
-import { cardDetails, cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
+import { CALL_STEP, cardDetails, cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
+import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
 import {
   BACK_TO_MAIN,
   BACKGROUND_CHILD,
@@ -57,11 +61,27 @@ import {
   GUIDANCE_QUEUED,
   IN_BACKGROUND,
   OPEN_CONVERSATION,
+  PHASE_WORDS,
 } from "../client/src/chat/children/words"
 import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { SESSION_MENU } from "../src/lib/menu-labels"
 import { BACK_TO_TASKS, BACKGROUND, BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDE_FIELD, REPLACE, REPLACE_CURRENT } from "../client/src/orchestration/model"
 import { startSession } from "./actions"
+
+const TUI_TIMEOUT = 30_000
+const TUI_CHILD_TEST_TIMEOUT = 180_000
+const TUI_CHILD_SHOTS = "tui-child-shots"
+const DECISIONS_ENDPOINT = "fixture"
+const DECISIONS_OFF = "off"
+const DECISIONS_ACTIVE = "active"
+/** A TUI that opens in Build, so its child may run a command that waits, and screens a snippet's output and nothing else. */
+const TUI_SETTINGS = 'default_mode = "build"\n[decisions.features]\ncontent_screening = "shadow"\nskill_suggestions = "off"\ncode_suggestions = "off"\nquestion_tool_nudge = "off"\n'
+const SCREENED_CHIP = "1 decision: would flag"
+const RUNNING_SHELL = '[data-testid="tool-card"][data-tool="shell"][data-status="running"]'
+
+/** The endpoint `caudra decisions list` marks active, or off when none is. */
+const activeDecisions = (list: string) =>
+  list.split("\n").map((line) => line.trim().split(/\s+/)).find((cells) => cells.length > 1 && cells.at(-1) === DECISIONS_ACTIVE)?.[0] ?? DECISIONS_OFF
 
 test("guide, replace and cancel a real subagent through the Tasks panel", async ({
   page,
@@ -290,7 +310,9 @@ test("two children stream into their cards and conversations, take guidance and 
   await modelReached(CHILD_B_WAIT)
   for (const card of [first, second]) {
     await expect(card).toHaveAttribute("data-state", "working")
-    await expect((await cardDetails(card)).getByTestId("delegation-step")).toHaveCount(1)
+    const details = await cardDetails(card)
+    await expect(details.locator(CALL_STEP)).toHaveCount(1)
+    await expect(details.getByTestId("delegation-step").last()).toHaveAttribute("data-now", "true")
     await expect(card.getByTestId("clock")).toBeVisible()
     await expect(card).not.toHaveAttribute("data-nested")
     await expect(card).toHaveCSS("border-top-width", "1px")
@@ -376,7 +398,7 @@ test("two children stream into their cards and conversations, take guidance and 
   await ending.getByText(ENDINGS.result, { exact: true }).click()
   await expect(ending).toContainText(CHILD_GUIDED_REPLY)
   await shoot(page, info, CHILD_SHOTS, "16-card-result-open", first)
-  expect(await page.getByTestId("delegation-step").locator(".tool-target").allInnerTexts()).not.toContain("")
+  expect(await page.locator(CALL_STEP).locator(".tool-target").allInnerTexts()).not.toContain("")
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   expect(errors).toEqual([])
 })
@@ -472,139 +494,149 @@ test("a running child moves to the background from its card, and its card and th
   }
 })
 
-const ACP_SOCKET = /\/api\/acp\?/
-/** The capability that gives each child a session of its own. A client without it, as a terminal's session is to the pages
- * that attach to it, has each child's calls projected on the parent (`ChildTier::Vendor` in `caudra-acp/src/child_work.rs`). */
-const CHILD_SESSIONS = "caudra/childSessions"
-const VENDOR_SHOTS = "g1c-vendor-shots"
 const BATCH_SHOTS = "batch-children-shots"
 
-test("in a session whose children have no sessions of their own, each child's calls show under the call that started it and never as rows of a later turn", async ({ page, request }, info) => {
-  test.setTimeout(240_000)
+test("children a batch started show inside the batch after its prompt, and its shell leaves no row", async ({ page, request }, info) => {
+  test.setTimeout(180_000)
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
-  await page.routeWebSocket(ACP_SOCKET, (socket) => {
-    const server = socket.connectToServer()
-    socket.onMessage((message) => {
-      const frame = JSON.parse(String(message))
-      if (frame.method === "initialize") delete frame.params.clientCapabilities._meta[CHILD_SESSIONS]
-      server.send(JSON.stringify(frame))
-    })
-  })
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const modelLog = join(process.env.E2E_ARTIFACTS!, "model.jsonl")
   const modelStart = (await readFile(modelLog, "utf8").catch(() => "")).length
   const modelReached = (text: string) =>
     expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(text)), { timeout: 30_000 }).toBe(true)
-  const underCall = (label: string) => page.locator('[data-row-key^="tool:"]').getByTestId("subagent").filter({ hasText: label })
-  const ownRows = page.locator('[data-row-key^="subagent:"]')
-  /** Rows holding a call the child `card` made, whose ids the server prefixes with the child's. */
-  const callRows = async (card: Locator) => page.locator(`[data-row-key*="${await card.getAttribute("data-child")}:"]`)
+  const batch = page.locator('[data-testid="tool-card"][data-tool="batch"]')
+  const rowKeys = () => page.locator("[data-row-key]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-row-key")!))
+  const inBatch = async () => {
+    for (const label of [BATCH_CHILD_A_LABEL, BATCH_CHILD_B_LABEL]) await expect(batch.getByTestId("delegation-card").filter({ hasText: label })).toHaveCount(1)
+    await expect(page.locator('[data-row-key^="tool:"]')).toHaveCount(1)
+    await expect(page.locator('[data-row-key^="subagent:"]')).toHaveCount(0)
+    const keys = await rowKeys()
+    const prompt = keys.findIndex((key) => key.startsWith("user:") || key.startsWith("prompt:"))
+    expect(prompt).not.toBe(-1)
+    expect(prompt).toBeLessThan(keys.findIndex((key) => key.startsWith("tool:")))
+  }
   try {
     const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
     await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
     await startSession(page, runtime.project)
-    await page.getByTestId("prompt").fill(CHILDREN_PROMPT)
+    await page.getByTestId("prompt").fill(BATCH_CHILDREN_PROMPT)
     await page.getByTestId("send").click()
-    await modelReached(CHILD_A_WAIT)
-    await modelReached(CHILD_B_WAIT)
-    const first = underCall(CHILD_A_LABEL)
-    const second = underCall(CHILD_B_LABEL)
-    for (const card of [first, second]) {
-      await expect((await cardDetails(card)).getByTestId("delegation-step")).toHaveCount(1)
-      await expect(await callRows(card)).toHaveCount(0)
-    }
-    await expect(ownRows).toHaveCount(0)
-    await request.post(`${runtime.modelOrigin}/release`)
-    await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
-    for (const card of [first, second]) {
-      await expect((await cardDetails(card)).getByTestId("delegation-step")).toHaveCount(2)
-      await expect(card).toHaveAttribute("data-nested", "true")
-      await expect(card).toHaveCSS("border-top-width", "0px")
-      await expect(card.locator(":scope > .delegation-body")).toHaveCSS("border-left-width", "1px")
-    }
-    await shoot(page, info, VENDOR_SHOTS, "01-children-under-their-calls")
-
-    await page.getByTestId("prompt").fill(PLAN_WAIT_PROMPT)
-    await page.getByTestId("send").click()
-    await modelReached(PLAN_WAIT_CHILD_WAIT)
-    await expect(page.getByText(PLAN_WAIT_STARTED, { exact: true })).toBeVisible()
-    const background = underCall(PLAN_WAIT_CHILD_LABEL)
-    await expect(background).toBeVisible()
-    await page.getByTestId("prompt").fill(SMOKE_PROMPT)
-    await page.getByTestId("send").click()
-    await expect(page.getByText(SMOKE_REPLY, { exact: true }).first()).toBeVisible()
-    await request.post(`${runtime.modelOrigin}/release`)
-    await modelReached(PLAN_WAIT_CHILD_DONE)
-    await expect(background).toHaveAttribute("data-state", "completed")
-    await expect((await cardDetails(background)).getByTestId("delegation-step")).toHaveCount(1)
-    await expect(await callRows(background)).toHaveCount(0)
-    await expect(ownRows).toHaveCount(0)
-    await shoot(page, info, VENDOR_SHOTS, "02-background-child-under-its-call")
+    await modelReached(BATCH_CHILD_A_WAIT)
+    await modelReached(BATCH_CHILD_B_DONE)
+    await inBatch()
+    await shoot(page, info, BATCH_SHOTS, "01-running", batch)
 
     await page.reload()
-    await expect(page.getByText(SMOKE_REPLY, { exact: true }).first()).toBeVisible()
-    for (const card of [first, second]) await expect(card).toBeVisible()
-    await expect(ownRows).toHaveCount(0)
+    await inBatch()
+    await request.post(`${runtime.modelOrigin}/release`)
+    await expect(page.getByText(BATCH_CHILDREN_REPLY, { exact: true })).toBeVisible()
+    await inBatch()
+    await shoot(page, info, BATCH_SHOTS, "02-settled", batch)
     expect(errors).toEqual([])
   } finally {
     await request.post(`${runtime.modelOrigin}/release`)
   }
 })
 
-for (const sessions of [true, false]) {
-  const tier = sessions ? "with sessions of their own" : "without sessions of their own"
-  test(`children a batch started, ${tier}, show inside the batch after its prompt, and its shell leaves no row`, async ({ page, request }, info) => {
-    test.setTimeout(180_000)
-    const errors: string[] = []
-    page.on("pageerror", (error) => errors.push(error.message))
-    if (!sessions) {
-      await page.routeWebSocket(ACP_SOCKET, (socket) => {
-        const server = socket.connectToServer()
-        socket.onMessage((message) => {
-          const frame = JSON.parse(String(message))
-          if (frame.method === "initialize") delete frame.params.clientCapabilities._meta[CHILD_SESSIONS]
-          server.send(JSON.stringify(frame))
-        })
-      })
+test("a page joining a terminal's session sees its running child's batch, decision, command output, reply and phases, again after a reload", async ({ page, request }, info) => {
+  test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
+  test.setTimeout(TUI_CHILD_TEST_TIMEOUT)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const cli = (...args: string[]) => promisify(execFile)(runtime.binary, args, { cwd: runtime.project, env: runtime.env })
+  const providers = join(runtime.env.XDG_CONFIG_HOME, runtime.env.CAUDRA_NAMESPACE, "providers.toml")
+  const originalProviders = await readFile(providers)
+  const originalDecisions = activeDecisions((await cli("decisions", "list")).stdout)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await watchLinkStatuses(page)
+  const root = join(runtime.project, `child-tui-${info.project.name}`)
+  const markers = [TUI_CHILD_READY, ...TUI_CHILD_LATER.map(({ marker }) => marker), TUI_CHILD_RELEASE].map((file) => join(root, file))
+  const card = delegationCard(page, { label: TUI_CHILD_LABEL })
+  /** Asserts that the command's `printed` lines so far show in its live tail, then has it print the next and sees that arrive without a reload. */
+  const tailIsLive = async (view: Locator, printed: number) => {
+    const tail = view.locator(RUNNING_SHELL).getByTestId("tool-window")
+    for (const line of [TUI_CHILD_OUTPUT, ...TUI_CHILD_LATER.slice(0, printed).map(({ line }) => line)]) await expect(tail).toContainText(line)
+    const next = TUI_CHILD_LATER[printed]
+    await expect(tail).not.toContainText(next.line)
+    await writeFile(join(root, next.marker), "")
+    await expect(tail).toContainText(next.line)
+  }
+  /** What the card's Details and the child's conversation show while it runs, `shot` the name its picture is saved under. With `printed`, its command still runs and has printed that many lines after its first; without, it is replying. */
+  const seesRunningChild = async (shot: string, printed?: number) => {
+    const phase = printed === undefined ? "reply" : "command"
+    await expect(card).toHaveAttribute("data-state", "working")
+    await expect(page.getByTestId("subagent")).toHaveCount(0)
+    const steps = (await cardDetails(card)).locator(":scope .delegation-steps[data-depth='0'] > [data-testid='delegation-step']")
+    await expect(steps.and(page.locator("[data-phase='thought']"))).toContainText(PHASE_WORDS.thought.done)
+    await expect(steps.locator(":scope > ol[data-calls] > [data-testid='delegation-step']")).toHaveCount(TUI_CHILD_SEARCHES)
+    const replies = steps.and(page.locator("[data-phase='reply']"))
+    if (phase === "command") {
+      await expect(replies).toHaveText([PHASE_WORDS.reply.done])
+      await expect(steps.last()).toHaveAttribute("data-status", "running")
+      await expect(steps.last()).not.toHaveAttribute("data-displaced")
+    } else {
+      await expect(replies).toHaveText([PHASE_WORDS.reply.done, PHASE_WORDS.reply.now])
+      await expect(steps.last()).toHaveAttribute("data-now", "true")
     }
-    const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-    const modelLog = join(process.env.E2E_ARTIFACTS!, "model.jsonl")
-    const modelStart = (await readFile(modelLog, "utf8").catch(() => "")).length
-    const modelReached = (text: string) =>
-      expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(text)), { timeout: 30_000 }).toBe(true)
-    const batch = page.locator('[data-testid="tool-card"][data-tool="batch"]')
-    const cardOf = (label: string) => batch.getByTestId(sessions ? "delegation-card" : "subagent").filter({ hasText: label })
-    const rowKeys = () => page.locator("[data-row-key]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-row-key")!))
-    const inBatch = async () => {
-      for (const label of [BATCH_CHILD_A_LABEL, BATCH_CHILD_B_LABEL]) await expect(cardOf(label)).toHaveCount(1)
-      await expect(page.locator('[data-row-key^="tool:"]')).toHaveCount(1)
-      await expect(page.locator('[data-row-key^="subagent:"]')).toHaveCount(0)
-      const keys = await rowKeys()
-      const prompt = keys.findIndex((key) => key.startsWith("user:") || key.startsWith("prompt:"))
-      expect(prompt).not.toBe(-1)
-      expect(prompt).toBeLessThan(keys.findIndex((key) => key.startsWith("tool:")))
-    }
-    try {
-      const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
-      await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-      await startSession(page, runtime.project)
-      await page.getByTestId("prompt").fill(BATCH_CHILDREN_PROMPT)
-      await page.getByTestId("send").click()
-      await modelReached(BATCH_CHILD_A_WAIT)
-      await modelReached(BATCH_CHILD_B_DONE)
-      await inBatch()
-      await shoot(page, info, BATCH_SHOTS, `01-running-${sessions ? "sessions" : "vendor"}`, batch)
+    const view = await openConversation(card)
+    const batch = view.locator('[data-testid="tool-card"][data-tool="batch"]')
+    if ((await batch.getAttribute("data-open")) === "false") await batch.locator(".tool-toggle").first().click()
+    await expect(batch.getByTestId("nested-call")).toHaveCount(TUI_CHILD_SEARCHES)
+    await expect(view.locator('[data-testid="tool-card"][data-tool="code"] .tool-header').getByRole("button", { name: SCREENED_CHIP, exact: true })).toBeVisible()
+    await expect(view.getByText(TUI_CHILD_RUNNING, { exact: true })).toBeVisible()
+    if (printed === undefined) await expect(view.getByText(TUI_CHILD_REPLY, { exact: true })).toBeVisible()
+    else await tailIsLive(view, printed)
+    await shoot(page, info, TUI_CHILD_SHOTS, shot)
+    await closeConversation(view)
+  }
+  let tui: Tui | undefined
+  try {
+    await writeFile(providers, `${originalProviders}\n[decisions.${DECISIONS_ENDPOINT}]\nprotocol = "openai"\nbase_url = "${runtime.modelOrigin}/v1"\n`)
+    await cli("decisions", "use", DECISIONS_ENDPOINT)
+    const { stdout } = await cli("serve")
+    await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+    await expect(page.getByTestId("new-session-flow")).toBeVisible()
+    await Promise.all(markers.map((marker) => rm(marker, { force: true })))
+    tui = await startTui(runtime, root, join(process.env.E2E_ARTIFACTS!, `child-tui-config-${info.project.name}`), ["--yolo", "--prompt", TUI_CHILD_PROMPT], TUI_SETTINGS)
+    const started = tui
+    await expect.poll(started.stderr, { timeout: TUI_TIMEOUT }).toMatch(/PTY_PID=\d+/)
+    const pid = Number(started.stderr().match(/PTY_PID=(\d+)/)![1])
+    await expect.poll(() => heldBy(page, pid), { timeout: TUI_TIMEOUT }).toMatchObject({ holder: "terminal", held_by: { pid, kind: "tui" } })
+    await expect.poll(() => stat(join(root, TUI_CHILD_READY)).then(() => true, () => false), { timeout: TUI_TIMEOUT }).toBe(true)
+    await page.goto(`/sessions/${(await heldBy(page, pid))!.session}`)
 
-      await page.reload()
-      await inBatch()
+    await seesRunningChild("01-command", 0)
+    await page.reload()
+    await seesRunningChild("02-command-reloaded", 1)
+
+    await writeFile(join(root, TUI_CHILD_RELEASE), "")
+    await seesRunningChild("03-reply")
+    await page.reload()
+    await seesRunningChild("04-reply-reloaded")
+
+    await request.post(`${runtime.modelOrigin}/release`)
+    await expect(card).toHaveAttribute("data-state", "completed")
+    await expect(page.getByText(TUI_PARENT_REPLY, { exact: true })).toBeVisible()
+    expect(errors).toEqual([])
+  } finally {
+    try {
       await request.post(`${runtime.modelOrigin}/release`)
-      await expect(page.getByText(BATCH_CHILDREN_REPLY, { exact: true })).toBeVisible()
-      await inBatch()
-      await shoot(page, info, BATCH_SHOTS, `02-settled-${sessions ? "sessions" : "vendor"}`, batch)
-      expect(errors).toEqual([])
     } finally {
-      await request.post(`${runtime.modelOrigin}/release`)
+      try {
+        await Promise.all(markers.map((marker) => writeFile(marker, "").catch(() => undefined)))
+        await tui?.stop()
+      } finally {
+        try {
+          await writeFile(providers, originalProviders)
+        } finally {
+          try {
+            await cli("decisions", "use", originalDecisions)
+          } finally {
+            if (tui) await info.attach("child-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
+          }
+        }
+      }
     }
-  })
-}
+  }
+})

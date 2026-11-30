@@ -15,6 +15,9 @@ const DRAWING = "Drawing"
 /** The actions a child's or a background task's menu leads with, among the row's own. */
 const CARD_ACTIONS = '[data-testid="stop-child"], [data-testid="background-child"]'
 
+/** A call among the steps a child's Details lists, beside its thoughts and replies. */
+export const CALL_STEP = '[data-testid="delegation-step"]:not([data-phase])'
+
 /** The jump button, whatever count of new rows it adds. */
 export const jumpToLatest = new RegExp(`^${JUMP_TO_LATEST}`)
 
