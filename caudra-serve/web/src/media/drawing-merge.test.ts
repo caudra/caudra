@@ -2,7 +2,7 @@ import { reconcileElements } from "@excalidraw/excalidraw"
 import type { OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import { describe, expect, test } from "bun:test"
 
-import { agentChanges, mergeable, syncedAfter, versionsOf, type Versioned } from "./drawing-merge"
+import { agentChanges, changedIds, mergeable, syncedAfter, versionsOf, type Versioned } from "./drawing-merge"
 
 type Shape = Versioned & { x: number }
 
@@ -72,6 +72,10 @@ describe("a merge of the agent's version", () => {
 test("the agent's changes are the elements its file adds or holds at another version or nonce than the base, among the base's ids", () => {
   const changes = agentChanges(fileText([BOX, ARROW, { ...NOTE, isDeleted: true }]), [BOX, { ...ARROW, versionNonce: 21 }, NOTE])
   expect([[...changes.base], [...changes.changed]]).toEqual([[BOX.id, ARROW.id], [ARROW.id, NOTE.id]])
+})
+
+test("the elements a merge changed are those it added or holds at another version or nonce", () => {
+  expect([...changedIds([BOX, ARROW, NOTE], [BOX, { ...ARROW, versionNonce: 21 }, { ...NOTE, version: 2 }, MINE])]).toEqual([ARROW.id, NOTE.id, MINE.id])
 })
 
 test("once merged, the editor counts each element it took from the agent at the agent's version, though the merge restored it anew", () => {

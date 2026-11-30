@@ -978,7 +978,9 @@ async function editingAt(elements: object[]) {
   const files: Record<string, { id: string; dataURL: string }> = {}
   const offers: (Offer | null)[] = []
   const inserted: File[][] = []
+  const forgotten: string[][] = []
   const api = {
+    forgetHistoryOf: (ids: ReadonlySet<string>) => void forgotten.push([...ids].sort()),
     offerSelection: (offer: Offer | null) => void offers.push(offer),
     insertImages: async (images: File[]) => void inserted.push(images),
     getSceneElementsIncludingDeleted: () => shown,
@@ -1002,7 +1004,7 @@ async function editingAt(elements: object[]) {
   }
   /** Has the person select the elements `ids` name. */
   const select = (...ids: string[]) => act(() => editor().onChange(shown as EditorProps["initialData"]["elements"], { ...SHOWN_STATE, selectedElementIds: Object.fromEntries(ids.map((id) => [id, true])) }, NO_FILES))
-  return { show, scenes, change, select, offers, inserted, files }
+  return { show, scenes, change, select, offers, inserted, files, forgotten }
 }
 
 const agentVersion = (elements: object[]): TextSnapshot => ({ kind: "text", contents: drawing(elements), hash: AGENT_HASH })
@@ -1116,9 +1118,9 @@ test("an agent call that puts the file back at the version the editor opened mer
   expect([disk.writes, status(), editorRoot() !== null]).toEqual([[], SAVED, true])
 })
 
-test("the person's edits merge with the agent's version, its additions and its deletions, and save over it", async () => {
+test("the person's edits merge with the agent's version, its additions and its deletions, which the person's undo and redo then leave alone, and save over it", async () => {
   const disk = new Disk()
-  const { show, scenes, change } = await editingAt([BOX, NOTE])
+  const { show, scenes, change, forgotten } = await editingAt([BOX, NOTE])
   change([MOVED, NOTE])
   agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
   disk.files.set(NAME, AGENT_HASH)
@@ -1126,6 +1128,7 @@ test("the person's edits merge with the agent's version, its additions and its d
   await settled(() => scenes.length === 1)
   await elapse(SAVE_DELAY_MS)
 
+  expect(forgotten).toEqual([[ADDED.id, NOTE.id].sort()])
   expect(disk.writes.map(({ base }) => base)).toEqual([AGENT_HASH])
   expect(filedElements(disk.writes[0])).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: ADDED.id }])
 })

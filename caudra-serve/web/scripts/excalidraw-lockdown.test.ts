@@ -7,6 +7,8 @@ import {
   CAPTION,
   excalidrawBuild,
   excalidrawLockdown,
+  FORGET_HISTORY,
+  FORGOTTEN,
   INSERT_IMAGES,
   LINK_HREF,
   lockedDown,
@@ -175,6 +177,42 @@ test.each(BUILDS)("the %s build offers the selection first in the context menu o
   expect(offered.predicate([], selection)).toBe(true)
   expect(offered.perform([], selection), "the offer changes nothing in the editor").toBe(false)
   expect(taken).toEqual([["box", "note"]])
+})
+
+type Changes = Record<string, object>
+type Step = { elements: { added: Changes; removed: Changes; updated: Changes; isEmpty: () => boolean } }
+type History = { undoStack: Step[]; redoStack: Step[]; isUndoStackEmpty: boolean; isRedoStackEmpty: boolean; onHistoryChangedEmitter: { trigger: (event: object) => void } }
+
+/** An undo or redo step that adds the elements `added` and changes the elements `updated`. */
+function step(added: readonly string[], updated: readonly string[]): Step {
+  const changes = (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, {}]))
+  const elements = { added: changes(added), removed: {}, updated: changes(updated), isEmpty: () => [elements.added, elements.removed, elements.updated].every((found) => Object.keys(found).length === 0) }
+  return { elements }
+}
+
+const stepIds = ({ elements }: Step) => [...Object.keys(elements.added), ...Object.keys(elements.updated)]
+
+test.each(BUILDS)("the %s build takes elements out of each undo and redo step, and drops each step left changing no element", (build) => {
+  const locked = lockedDown(entry(build), build)
+  expect(locked).toContain(`${FORGET_HISTORY}:`)
+  const start = locked.indexOf(`const ${FORGOTTEN} = `) + `const ${FORGOTTEN} = `.length
+  const forget = new Function(`return ${locked.slice(start, locked.indexOf("\n};\n", start) + 2)}`)() as (history: History, ids: ReadonlySet<string>) => void
+  const told: object[] = []
+  const history: History = {
+    undoStack: [step([], []), step([], ["box"]), step(["mine"], ["box", "note"])],
+    redoStack: [step([], ["note"])],
+    get isUndoStackEmpty() {
+      return this.undoStack.length === 0
+    },
+    get isRedoStackEmpty() {
+      return this.redoStack.length === 0
+    },
+    onHistoryChangedEmitter: { trigger: (event) => void told.push(event) },
+  }
+
+  forget(history, new Set(["box", "note"]))
+  expect([history.undoStack.map(stepIds), history.redoStack]).toEqual([[[], ["mine"]], []])
+  expect(told).toEqual([{ isUndoStackEmpty: false, isRedoStackEmpty: true }])
 })
 
 test.each([

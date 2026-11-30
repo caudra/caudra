@@ -58,6 +58,17 @@ export function syncedAfter<E extends Versioned>(merged: readonly E[], theirs: r
   return next
 }
 
+/** The ids of the elements of `after` that are not in `before` at the same version and nonce. */
+export function changedIds(before: readonly Versioned[], after: readonly Versioned[]): Set<string> {
+  const earlier = new Map(before.map((element) => [element.id, element]))
+  const changed = new Set<string>()
+  for (const { id, version, versionNonce } of after) {
+    const was = earlier.get(id)
+    if (was?.version !== version || was.versionNonce !== versionNonce) changed.add(id)
+  }
+  return changed
+}
+
 function shownElements(text: string): Versioned[] {
   const elements: unknown = (JSON.parse(text) as { elements?: unknown }).elements
   return Array.isArray(elements) ? (elements as Versioned[]).filter((element) => typeof element?.id === "string" && !element.isDeleted) : []

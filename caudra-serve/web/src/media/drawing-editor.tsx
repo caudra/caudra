@@ -20,7 +20,7 @@ import { toast } from "sonner"
 import { linkable } from "@/chat/markdown-blocks"
 import type { DrawingScene } from "@/drawing/scene"
 import { Admission, dropRefusal, imageFileId, pasteRefusal, rekeyed, rekeyPaste, verifiedBytes, verifiedImage, type Placed } from "./drawing-guards"
-import { agentChanges, mergeable, syncedAfter, versionsOf, type Versioned } from "./drawing-merge"
+import { agentChanges, changedIds, mergeable, syncedAfter, versionsOf, type Versioned } from "./drawing-merge"
 import { editRefusal } from "./drawing-render"
 import { ADD_SELECTION, DROP_WHILE_AGENT_EDITS } from "./drawing-words"
 import type { DrawingSaver } from "./drawing-saver"
@@ -70,6 +70,7 @@ type LockedDownApi = ExcalidrawImperativeAPI & {
   insertImages?: (files: File[], sceneX: number, sceneY: number) => Promise<void>
   watchInserts?: (watch: (inserting: Promise<void>) => void) => void
   offerSelection?: (offer: { label: string; take: (ids: readonly string[]) => void } | null) => void
+  forgetHistoryOf?: (ids: ReadonlySet<string>) => void
 }
 
 window.EXCALIDRAW_EXPORT_SOURCE = FILE_SOURCE
@@ -83,7 +84,8 @@ const refuseEmbeds = () => false
  * While `locked`, as while an agent writes the drawing, the editor only shows it, once it saved the
  * edits it held. Each `incoming` version of the file the agent wrote merges into the editor's scene
  * without a step the person's undo would take back: the agent's changes, the elements it added, and
- * the deletion of those it left out, beside the person's own edits, which then save over it. When
+ * the deletion of those it left out, beside the person's own edits, which then save over it. The
+ * person's undo and redo then leave each element the merge changed as the agent left it. When
  * both together would make a drawing that no longer opens to edit, the scene stays as it is and
  * `unmerged` hears of it.
  *
@@ -231,8 +233,10 @@ export default function DrawingEditor({
       }
       if (checked.refused) return unmerging.current?.()
       const edited = !saver.clean()
+      const before = api.getSceneElementsIncludingDeleted()
       if (candidate.added.length > 0) api.addFiles(candidate.added)
       api.updateScene({ elements: candidate.elements, captureUpdate: CaptureUpdateAction.NEVER })
+      api.forgetHistoryOf?.(changedIds(before, candidate.elements))
       synced.current = syncedAfter(candidate.elements, candidate.theirs, synced.current)
       const elements = api.getSceneElementsIncludingDeleted()
       const appState = api.getAppState()

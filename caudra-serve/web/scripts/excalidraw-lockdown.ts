@@ -15,6 +15,11 @@ export const WATCH_INSERTS = "watchInserts"
 /** The method the lockdown adds to the editor's API that offers what is selected through the context
  * menu, as `{ label, take }`, or offers nothing again with null. */
 export const OFFER_SELECTION = "offerSelection"
+/** The method the lockdown adds to the editor's API that takes the elements whose ids it is handed
+ * out of every undo and redo step, and drops each step that then changes no element. */
+export const FORGET_HISTORY = "forgetHistoryOf"
+/** What the prelude names the function behind `FORGET_HISTORY`, which takes the editor's history. */
+export const FORGOTTEN = "__caudraForget"
 /** The name of the context menu's item that hands the selection's ids to the offer's `take`. */
 export const OFFERED_ITEM = "offeredSelection"
 /** The field of a context menu item that holds its label as shown, which no translation names. */
@@ -77,6 +82,17 @@ const ${WITH_OFFER} = (app, type, items) => {
   };
   return [offered, "separator", ...items];
 };
+const ${FORGOTTEN} = (history, ids) => {
+  for (const stack of [history.undoStack, history.redoStack]) {
+    const kept = stack.filter(({ elements }) => {
+      if (elements.isEmpty()) return true;
+      for (const changes of [elements.added, elements.removed, elements.updated]) for (const id of ids) delete changes[id];
+      return !elements.isEmpty();
+    });
+    stack.splice(0, stack.length, ...kept);
+  }
+  history.onHistoryChangedEmitter.trigger({ isUndoStackEmpty: history.isUndoStackEmpty, isRedoStackEmpty: history.isRedoStackEmpty });
+};
 `
 
 /** The modes of the editor `app` as it holds them now, which it turns off when a state an action
@@ -136,12 +152,12 @@ const EDITS: readonly Edit[] = [
     prod: ['ss("a",{href:xb(t.link||""),', `ss("a",{href:window.${LINK_HREF}?.(t.link||""),`],
   },
   {
-    what: "lets the editor insert image files as images, hear of each paste and insert, and offer what is selected through the context menu",
+    what: "lets the editor insert image files as images, hear of each paste and insert, offer what is selected through the context menu, and take elements out of its undo and redo",
     dev: [
       "addFiles: this.addFiles,",
-      `addFiles: this.addFiles,\n      ${INSERT_IMAGES}: this.insertImages,\n      ${WATCH_INSERTS}: (watch) => {\n        this.${INSERT_WATCHER} = watch;\n      },\n      ${OFFER_SELECTION}: (offer) => {\n        this.${SELECTION_OFFER} = offer;\n      },`,
+      `addFiles: this.addFiles,\n      ${INSERT_IMAGES}: this.insertImages,\n      ${WATCH_INSERTS}: (watch) => {\n        this.${INSERT_WATCHER} = watch;\n      },\n      ${OFFER_SELECTION}: (offer) => {\n        this.${SELECTION_OFFER} = offer;\n      },\n      ${FORGET_HISTORY}: (ids) => ${FORGOTTEN}(this.history, ids),`,
     ],
-    prod: ["addFiles:this.addFiles,", `addFiles:this.addFiles,${INSERT_IMAGES}:this.insertImages,${WATCH_INSERTS}:t=>{this.${INSERT_WATCHER}=t},${OFFER_SELECTION}:t=>{this.${SELECTION_OFFER}=t},`],
+    prod: ["addFiles:this.addFiles,", `addFiles:this.addFiles,${INSERT_IMAGES}:this.insertImages,${WATCH_INSERTS}:t=>{this.${INSERT_WATCHER}=t},${OFFER_SELECTION}:t=>{this.${SELECTION_OFFER}=t},${FORGET_HISTORY}:t=>${FORGOTTEN}(this.history,t),`],
   },
   {
     what: "puts the editor's offer first in the context menu of selected elements",

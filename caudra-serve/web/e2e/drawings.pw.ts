@@ -55,6 +55,11 @@ const FILL_PATTERNS: WorkPart = "fill patterns"
 const BOX = { id: DRAWING_SHARED_BOX, type: "rectangle", x: 0, y: 0, width: 200, height: 100 }
 /** The element the agent removes from the drawing a person edits. */
 const NOTE = { ...BOX, id: DRAWING_SHARED_GONE, type: "ellipse", x: 0, y: 160 }
+/** The fill a person gives the elements before the agent fills `BOX` with its own. */
+const PERSON_FILL = "#a5d8ff"
+/** More undo or redo steps than the person took in the editor before. A click on Undo or Redo with
+ * no step left does nothing. */
+const HISTORY_STEPS = 6
 /** An arrow bound to `BOX` with the binding fields Excalidraw 0.18.1 writes. */
 const OLDER_ARROW = { id: "link", type: "arrow", x: 200, y: 50, width: 120, height: 0, points: [[0, 0], [120, 0]], startBinding: { elementId: BOX.id, focus: 0, gap: 4 }, endBinding: null }
 /** A filled square hatched with lines too thin and close together to draw in time. */
@@ -1065,7 +1070,7 @@ function editorSaveAsked(page: Page): Promise<void> {
   return new Promise((resolve) => page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => String(payload).includes(EDITOR_SAVE) && resolve())))
 }
 
-test("an agent's call that writes the drawing open in the editor holds it view-only, waits for the person's last shape to save, and its version merges in, which the person's undo and save keep", async ({ page, context }, info) => {
+test("an agent's call that writes the drawing open in the editor holds it view-only, waits for the person's last shape to save, and its version merges in, which the person's undo, redo and save keep", async ({ page, context }, info) => {
   const asked = editorSaveAsked(page)
   const opened = await editing(page, context, info, "drawing-turns", [BOX, NOTE])
   if (!opened) return
@@ -1073,6 +1078,12 @@ test("an agent's call that writes the drawing open in the editor holds it view-o
   const status = viewer.getByRole("status")
   const tools = viewer.getByTestId("toolbar-rectangle")
   const shapes = async () => (await liveElements(root)).map(({ id, type, backgroundColor }) => (id === BOX.id ? `${type} ${backgroundColor}` : type)).sort()
+  await canvas.click({ position: { x: 10, y: 10 } })
+  await page.keyboard.press("Control+a")
+  await viewer.locator('[data-openpopup="elementBackground"]').click()
+  await viewer.locator(`button[title*="${PERSON_FILL}"]`).first().click()
+  await page.keyboard.press("Escape")
+  await expect.poll(shapes, "the person's fill saves").toEqual(["ellipse", `rectangle ${PERSON_FILL}`])
   await besideChat(page, canvas)
 
   try {
@@ -1101,6 +1112,11 @@ test("an agent's call that writes the drawing open in the editor holds it view-o
 
     await viewer.getByTestId("button-undo").click()
     await expect.poll(shapes, "undo takes back the person's shape alone, and the save keeps the deleted note deleted").toEqual([`rectangle ${DRAWING_AGENT_FILL}`])
+    for (let step = 0; step < HISTORY_STEPS; step++) await viewer.getByTestId("button-undo").click({ force: true })
+    await expect(status).toHaveText(SAVED)
+    expect(await shapes(), "undo skips the person's fill, which the agent's changed since").toEqual([`rectangle ${DRAWING_AGENT_FILL}`])
+    for (let step = 0; step <= HISTORY_STEPS; step++) await viewer.getByTestId("button-redo").click({ force: true })
+    await expect.poll(shapes, "redo brings the person's shape back beside the agent's fill").toEqual(["rectangle", `rectangle ${DRAWING_AGENT_FILL}`])
     await expect(status).toHaveText(SAVED)
   } finally {
     await releaseModel(page)
