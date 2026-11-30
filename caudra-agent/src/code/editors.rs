@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_storage::id::SessionRef;
 use caudra_storage::paths::normalize_path;
@@ -72,9 +72,10 @@ pub async fn saved_before(ctx: &ToolContext, raw: &str, file: PathBuf, written: 
 }
 
 /// Has every editor that shows one of the paths `request` names save its edits, whichever session
-/// its front end follows, and waits until each did, or for [`EDITOR_SAVE_WAIT`] at most. Returns at
-/// once where no front end hosts editors.
+/// its front end follows, and waits until each did, for [`EDITOR_SAVE_WAIT`] at most from the call,
+/// asking included. Returns at once where no front end hosts editors.
 pub async fn saved(request: SaveRequest) {
+    let deadline = Instant::now() + EDITOR_SAVE_WAIT;
     let savers: Vec<Arc<Saver>> = HOSTS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -92,7 +93,7 @@ pub async fn saved(request: SaveRequest) {
             }
         },
         async {
-            Timer::after(EDITOR_SAVE_WAIT).await;
+            Timer::at(deadline).await;
         },
     )
     .await;
@@ -100,12 +101,15 @@ pub async fn saved(request: SaveRequest) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::thread;
+
+    use test_case::test_case;
 
     use super::*;
 
     const ASKED: &str = "the host is asked for the paths the call names";
     const BOUNDED: &str = "an editor that never answers holds the call for the bound only";
+    const SLACK: Duration = Duration::from_millis(500);
 
     fn request(session: SessionRef) -> SaveRequest {
         let file = PathBuf::from("/project/plan.excalidraw");
@@ -142,14 +146,18 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), vec![calling], "{ASKED}");
     }
 
-    #[test]
-    fn an_editor_that_never_answers_holds_the_call_for_the_bound() {
-        let _host = EditorHost::new(|_| Box::pin(future::pending()));
+    #[test_case(Duration::ZERO ; "asked_at_once")]
+    #[test_case(Duration::from_secs(1) ; "asked_slowly")]
+    fn an_editor_that_never_answers_holds_the_call_for_the_bound_from_the_call(asking: Duration) {
+        let _host = EditorHost::new(move |_| {
+            thread::sleep(asking);
+            Box::pin(future::pending())
+        });
         let started = Instant::now();
         smol::block_on(saved(request(SessionRef::generate())));
         let waited = started.elapsed();
         assert!(waited >= EDITOR_SAVE_WAIT, "{BOUNDED}: {waited:?}");
-        assert!(waited < EDITOR_SAVE_WAIT * 2, "{BOUNDED}: {waited:?}");
+        assert!(waited < EDITOR_SAVE_WAIT + SLACK, "{BOUNDED}: {waited:?}");
     }
 
     #[test]
