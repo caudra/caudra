@@ -8,7 +8,7 @@ import type { BinarySource } from "#web/binary/source"
 import { SHOWN_WITHOUT } from "#web/media/sheet-words"
 import { compareBooks, MAX_ALIGNED_CELLS, type BookSheet, type CompareMode } from "@/sheet/compare"
 import { DIFF_MODE_LABELS, setDiffMode } from "./kind"
-import { answered, BY_ADDRESS, CHANGE_LABELS, COMPARE_DEADLINE_MS, COMPARE_LABELS, COMPARED_TOO_LONG, LATER_COLUMNS, LATER_ROWS, LAYOUT_LABELS, renamedFrom, SHEET_ADDED, SHEET_REMOVED, SheetDiffView, sheetKind, type SheetSide } from "./sheet"
+import { answered, BY_ADDRESS, linesChanged, CHANGE_LABELS, COMPARE_DEADLINE_MS, COMPARE_LABELS, COMPARED_TOO_LONG, LATER_COLUMNS, LATER_ROWS, LAYOUT_LABELS, renamedFrom, SHEET_ADDED, SHEET_REMOVED, SheetDiffView, sheetKind, type SheetSide } from "./sheet"
 import { VisualDiff } from "./visual-diff"
 
 declare global {
@@ -82,6 +82,13 @@ test("the grid marks an inserted row as a band and each changed cell by how it c
   expect(inserted?.closest("tr")?.className).toContain("bg-emerald-500/10")
   expect([cell("A2")?.getAttribute("aria-label"), cell("B4")?.getAttribute("aria-label")]).toEqual([`A2 ${CHANGE_LABELS.added}: 9`, `B4 ${CHANGE_LABELS.changed}: hopper`])
   expect(cell("A3")).toBeNull()
+})
+
+test("the only value moved down a row counts the empty row inserted above it and shows where the value went", async () => {
+  const moved = { old: book([{ name: "Q1", rows: new Map([[1, sheet("Q1", [["v"]]).rows.get(1)!]]) }]), new: book([{ name: "Q1", rows: new Map([[2, sheet("Q1", [["v"]]).rows.get(1)!]]) }]) }
+  await render(view("both", [], moved))
+  const headings = [...document.querySelectorAll("tbody th")].map(heading => heading.textContent)
+  expect([tabs(), headings, document.body.textContent?.includes(linesChanged("row", { inserted: 1, deleted: 0 })!)]).toEqual([["Q1 1"], ["+1", "1→2"], true])
 })
 
 test("a changed cell in focus shows what it held before and after", async () => {

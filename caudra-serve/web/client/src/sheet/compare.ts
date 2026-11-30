@@ -14,6 +14,8 @@ const MOSTLY = 0.5
 const MAX_SAMPLED = 1_000
 const FORMULA = "="
 const FIELD = "\u0000"
+/** What a run of empty lines aligns as, before how many there are. */
+const GAP = "\u0001"
 const NO_CELLS: ReadonlyMap<number, BookCell> = new Map()
 
 /** The type of what a cell holds. */
@@ -36,8 +38,11 @@ export interface BookSheet {
   rows: ReadonlyMap<number, ReadonlyMap<number, BookCell>>
 }
 
-/** A row or column of the aligned grid, by its number on each side, null on the side that lacks it. */
-export type Line = { old: number | null; new: number | null }
+/** A row or column of the aligned grid, by its number on each side, null on the side that lacks
+ * it; or, with `count`, a run of that many empty ones from those numbers on. */
+export type Line = { old: number | null; new: number | null; count?: number }
+/** A line a sheet fills, or, with a `gap`, the run of that many empty lines from `number` on. */
+type Run = { number: number; gap: number }
 export type CellChange = "added" | "removed" | "changed"
 
 /** A cell that changed, where it sits in the aligned grid, how, and whether its value changed. */
@@ -55,6 +60,16 @@ export interface SheetDiff {
   columns: Line[]
   cells: DiffCell[]
   formats: FormatChange | null
+}
+
+/** How many of `lines` a sheet in both workbooks gained and lost, every empty one in a run counted. */
+export function insertedAndDeleted(lines: readonly Line[]): { inserted: number; deleted: number } {
+  let [inserted, deleted] = [0, 0]
+  for (const line of lines) {
+    if (line.old === null) inserted += line.count ?? 1
+    else if (line.new === null) deleted += line.count ?? 1
+  }
+  return { inserted, deleted }
 }
 
 /** The sheet's name in the new workbook, or in the old one for a removed sheet. */
@@ -119,12 +134,16 @@ export function compareSheets(old: BookSheet | null, next: BookSheet | null, mod
   let rows: Line[]
   let columns: Line[]
   if (aligned) {
-    const [oldValues, newValues] = [columnValues(old, oldColumns), columnValues(next, newColumns)]
+    const [oldColumnRuns, newColumnRuns] = [runs(oldColumns), runs(newColumns)]
+    const [oldValues, newValues] = [columnValues(old, oldColumnRuns), columnValues(next, newColumnRuns)]
     const [oldSets, newSets] = [oldValues.map(sampled), newValues.map(sampled)]
-    columns = lines(alignLines(oldValues.map(signature), newValues.map(signature), (oldIndex, newIndex) => mostlyShared(oldSets[oldIndex], newSets[newIndex])), oldColumns, newColumns)
-    const shared = columns.filter(line => line.old !== null && line.new !== null)
-    const [oldCells, newCells] = [rowCells(old, oldRows, shared.map(line => line.old!)), rowCells(next, newRows, shared.map(line => line.new!))]
-    rows = lines(alignLines(oldCells.map(cells => cells.join(FIELD)), newCells.map(cells => cells.join(FIELD)), (oldIndex, newIndex) => mostlyMatch(oldCells[oldIndex], newCells[newIndex])), oldRows, newRows)
+    columns = lines(alignLines(texts(oldColumnRuns, oldValues.map(signature)), texts(newColumnRuns, newValues.map(signature)),
+      alike(oldColumnRuns, newColumnRuns, (oldIndex, newIndex) => mostlyShared(oldSets[oldIndex], newSets[newIndex]))), oldColumnRuns, newColumnRuns)
+    const shared = columns.filter(line => line.old !== null && line.new !== null && line.count === undefined)
+    const [oldRowRuns, newRowRuns] = [runs(oldRows), runs(newRows)]
+    const [oldCells, newCells] = [rowCells(old, oldRowRuns, shared.map(line => line.old!)), rowCells(next, newRowRuns, shared.map(line => line.new!))]
+    rows = lines(alignLines(texts(oldRowRuns, oldCells.map(cells => cells.join(FIELD))), texts(newRowRuns, newCells.map(cells => cells.join(FIELD))),
+      alike(oldRowRuns, newRowRuns, (oldIndex, newIndex) => mostlyMatch(oldCells[oldIndex], newCells[newIndex]))), oldRowRuns, newRowRuns)
   } else {
     rows = byAddress([...oldRows, ...newRows], old !== null, next !== null)
     columns = byAddress([...oldColumns, ...newColumns], old !== null, next !== null)
@@ -185,10 +204,31 @@ function cellChange(before: BookCell | undefined, after: BookCell | undefined, m
 /** `value` with the type it holds, for one that reads as a value of another type. */
 const typed = (value: string, type: ValueType | undefined) => type ? `${value} (${type})` : value
 
-/** What each of `numbers`, the columns `sheet` fills, types, top to bottom, by row. */
-function columnValues(sheet: BookSheet | null, numbers: readonly number[]): [number, string][][] {
-  const at = new Map(numbers.map((column, index) => [column, index]))
-  const columns = numbers.map((): [number, string][] => [])
+/** `numbers`, the lines a sheet fills in order, each after the run of empty lines before it. */
+function runs(numbers: readonly number[]): Run[] {
+  const found: Run[] = []
+  let next = 1
+  for (const number of numbers) {
+    if (number > next) found.push({ number: next, gap: number - next })
+    found.push({ number, gap: 0 })
+    next = number + 1
+  }
+  return found
+}
+
+/** What each of `runs` aligns by: a gap by how many empty lines it holds, a filled line by `filled`. */
+const texts = (runs: readonly Run[], filled: readonly string[]) => runs.map((run, index) => run.gap ? `${GAP}${run.gap}` : filled[index])
+
+/** Whether the runs at two indexes pair as one changed: two gaps always, a gap and a filled line
+ * never, and two filled lines when `filled` says so. */
+const alike = (old: readonly Run[], next: readonly Run[], filled: (oldIndex: number, newIndex: number) => boolean) => (oldIndex: number, newIndex: number) =>
+  old[oldIndex].gap || next[newIndex].gap ? !!old[oldIndex].gap && !!next[newIndex].gap : filled(oldIndex, newIndex)
+
+/** What each of `runs`, the columns `sheet` fills and the gaps between them, types, top to bottom,
+ * by row: nothing for a gap. */
+function columnValues(sheet: BookSheet | null, runs: readonly Run[]): [number, string][][] {
+  const at = new Map(runs.flatMap((run, index) => run.gap ? [] : [[run.number, index] as const]))
+  const columns = runs.map((): [number, string][] => [])
   for (const [row, cells] of [...sheet?.rows ?? []].sort(([a], [b]) => a - b))
     for (const [column, cell] of cells) columns[at.get(column)!].push([row, cell.input])
   return columns
@@ -204,11 +244,12 @@ function mostlyShared(old: ReadonlySet<string>, next: ReadonlySet<string>): bool
   return both / Math.max(old.size + next.size - both, 1) >= MOSTLY
 }
 
-/** What each of `numbers`, the rows `sheet` fills, types in `columns`, in order. */
-function rowCells(sheet: BookSheet | null, numbers: readonly number[], columns: readonly number[]): string[][] {
-  return numbers.map(row => {
-    const cells = sheet?.rows.get(row)
-    return columns.map(column => cells?.get(column)?.input ?? "")
+/** What each of `runs`, the rows `sheet` fills and the gaps between them, types in `columns`, in
+ * order: nothing for a gap. */
+function rowCells(sheet: BookSheet | null, runs: readonly Run[], columns: readonly number[]): string[][] {
+  return runs.map(({ number, gap }) => {
+    const cells = gap ? undefined : sheet?.rows.get(number)
+    return cells ? columns.map(column => cells.get(column)?.input ?? "") : []
   })
 }
 
@@ -223,9 +264,23 @@ function mostlyMatch(old: readonly string[], next: readonly string[]): boolean {
   return filled > 0 && same / filled >= MOSTLY
 }
 
-/** Aligned indexes into `oldNumbers` and `newNumbers` as the lines they stand for. */
-function lines(pairs: Pair[], oldNumbers: readonly number[], newNumbers: readonly number[]): Line[] {
-  return pairs.map(pair => ({ old: pair.old === null ? null : oldNumbers[pair.old], new: pair.new === null ? null : newNumbers[pair.new] }))
+/** Aligned indexes into `oldRuns` and `newRuns` as the lines they stand for. Two gaps paired share
+ * as many empty lines as both hold, and the rest of the longer one stands deleted or inserted. */
+function lines(pairs: Pair[], oldRuns: readonly Run[], newRuns: readonly Run[]): Line[] {
+  return pairs.flatMap(pair => {
+    const [before, after] = [pair.old === null ? null : oldRuns[pair.old], pair.new === null ? null : newRuns[pair.new]]
+    const alone = (run: Run, side: "old" | "new"): Line => ({ old: side === "old" ? run.number : null, new: side === "new" ? run.number : null, ...run.gap ? { count: run.gap } : {} })
+    if (!before) return [alone(after!, "new")]
+    if (!after) return [alone(before, "old")]
+    if (!before.gap && !after.gap) return [{ old: before.number, new: after.number }]
+    if (!before.gap || !after.gap) return [alone(before, "old"), alone(after, "new")]
+    const both = Math.min(before.gap, after.gap)
+    return [
+      { old: before.number, new: after.number, count: both },
+      ...before.gap > both ? [{ old: before.number + both, new: null, count: before.gap - both }] : [],
+      ...after.gap > both ? [{ old: null, new: after.number + both, count: after.gap - both }] : [],
+    ]
+  })
 }
 
 /** Each line any side holds, once, in order, the same number on every side the sheet is on. */

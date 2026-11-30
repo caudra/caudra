@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { alignLines } from "./align"
-import { COMPARE_MODES, compareBooks, compareSheets, MAX_ALIGNED_CELLS, narrowed, sheetName, type BookCell, type BookSheet, type CompareMode, type ValueType } from "./compare"
+import { COMPARE_MODES, compareBooks, compareSheets, insertedAndDeleted, MAX_ALIGNED_CELLS, narrowed, sheetName, type BookCell, type BookSheet, type CompareMode, type ValueType } from "./compare"
 
 const BOLD = "bold"
 const PLAIN = ""
@@ -127,7 +127,27 @@ test("a sheet past the aligned limit compares cells by address and says so", () 
 test("a sheet aligns by the rows and columns it fills, however far apart they are", () => {
   const far = (cells: readonly string[]) => ({ name: "Q1", rows: new Map(cells.map((input, index) => [(index + 1) * MAX_ALIGNED_CELLS, new Map([[1, { input, shown: input, type: TEXT, value: input, style: PLAIN }]])] as const)) })
   const diff = compareSheets(far(["a", "b", "c"]), far(["a", "x", "b", "c"]), "both")
-  expect([diff.aligned, diff.rows.length, diff.cells.map(({ cell, change }) => `${cell} ${change}`)]).toEqual([true, 4, [`A${2 * MAX_ALIGNED_CELLS} added`]])
+  expect([diff.aligned, diff.rows.length, insertedAndDeleted(diff.rows), diff.cells.map(({ cell, change }) => `${cell} ${change}`)])
+    .toEqual([true, 8, { inserted: MAX_ALIGNED_CELLS, deleted: 0 }, [`A${2 * MAX_ALIGNED_CELLS} added`]])
+})
+
+test("the only value moved down a row shows the empty row inserted above it and where it went", () => {
+  const diff = compareSheets(sheet("Q1", [["v"]]), sheet("Q1", [[null], ["v"]]), "both")
+  expect(diff.rows).toEqual([{ old: null, new: 1, count: 1 }, { old: 1, new: 2 }])
+})
+
+test("empty rows and columns inserted between filled ones show as inserted, as runs", () => {
+  const diff = compareSheets(sheet("Q1", [["a", "b"], ["c", "d"]]), sheet("Q1", [["a", null, null, "b"], [null], [null], ["c", null, null, "d"]]), "both")
+  expect([diff.rows, diff.columns, diff.cells]).toEqual([
+    [{ old: 1, new: 1 }, { old: null, new: 2, count: 2 }, { old: 2, new: 4 }],
+    [{ old: 1, new: 1 }, { old: null, new: 2, count: 2 }, { old: 2, new: 4 }],
+    [],
+  ])
+})
+
+test("a run of empty rows that grew keeps the rows both had and inserts the rest, past filled rows that changed", () => {
+  const diff = compareSheets(sheet("Q1", [["a"], [null], ["p"], ["b"]]), sheet("Q1", [["a"], ["q"], [null], [null], [null], ["b"]]), "both")
+  expect(diff.rows).toEqual([{ old: 1, new: 1 }, { old: null, new: 2 }, { old: 2, new: 3, count: 1 }, { old: null, new: 4, count: 2 }, { old: 3, new: null }, { old: 4, new: 6 }])
 })
 
 test("a long run of the same lines after a change aligns without spreading it into one call", () => {

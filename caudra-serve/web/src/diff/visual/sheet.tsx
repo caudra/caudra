@@ -8,7 +8,7 @@ import { compiledEngine } from "#web/media/sheet-instance"
 import { EMPTY_CELL, formatLine, moreCells, SHOWN_WITHOUT, VALUE } from "#web/media/sheet-words"
 import { columnName, convertWorkbook, sheetAddress } from "@/media/sheet"
 import { MAX_CHANGE_ROWS } from "@/sheet/changes"
-import { COMPARE_MODES, narrowed, sheetName, type BookCell, type CellChange, type CompareMode, type DiffCell, type Line, type SheetDiff } from "@/sheet/compare"
+import { COMPARE_MODES, insertedAndDeleted, narrowed, sheetName, type BookCell, type CellChange, type CompareMode, type DiffCell, type Line, type SheetDiff } from "@/sheet/compare"
 import type { Sides, VisualKind, VisualProps } from "./kind"
 import { visualPane } from "./pane"
 import type { SheetCompareRequest } from "./sheet.worker"
@@ -29,6 +29,11 @@ export const BEFORE = "Before"
 export const AFTER = "After"
 export const shownRows = (first: number, last: number, total: number) => `Rows ${first}–${last} of ${total}`
 export const shownColumns = (first: number, last: number, total: number) => `Columns ${first}–${last} of ${total}`
+/** What a sheet in both workbooks gained and lost of `noun`s, or nothing when it kept them all. */
+export function linesChanged(noun: string, { inserted, deleted }: { inserted: number; deleted: number }): string | null {
+  const said = [[inserted, "inserted"], [deleted, "deleted"]].flatMap(([count, how]) => count ? [`${count.toLocaleString("en-US")} ${noun}${count === 1 ? "" : "s"} ${how}`] : [])
+  return said.length ? said.join(", ") : null
+}
 export const NOT_COMPARED = "The workbooks could not be compared."
 /** How long a comparison runs before its worker is ended. */
 export const COMPARE_DEADLINE_MS = 60_000
@@ -112,7 +117,15 @@ export const sheetKind: VisualKind<SheetSide, SheetDiff[], CompareMode> = {
 
 export const WorkbookDiff = visualPane(sheetKind)
 
-const changeCount = (diff: SheetDiff) => diff.cells.length + (diff.formats?.count ?? 0)
+/** The rows and columns a sheet in both workbooks gained and lost. */
+function lineChanges(diff: SheetDiff): string[] {
+  if (!diff.old || !diff.new) return []
+  return [linesChanged("row", insertedAndDeleted(diff.rows)), linesChanged("column", insertedAndDeleted(diff.columns))].filter(said => said !== null)
+}
+/** How many empty lines a sheet in both workbooks gained or lost, which no changed cell counts. */
+const emptyLines = (diff: SheetDiff) => !diff.old || !diff.new ? 0
+  : [...diff.rows, ...diff.columns].reduce((sum, line) => sum + (line.count !== undefined && (line.old === null || line.new === null) ? line.count : 0), 0)
+const changeCount = (diff: SheetDiff) => diff.cells.length + (diff.formats?.count ?? 0) + emptyLines(diff)
 /** Where a changed cell sits in the aligned grid: unlike its address, which an old and a new cell
  * may share, no two changes share it. */
 const place = (row: number, column: number) => `${row}:${column}`
@@ -176,6 +189,7 @@ export function SheetDiffView({ sides, changes, options: mode, setOptions }: Vis
       })}
     </div>
     {!diff.aligned && <p className={NOTE}>{BY_ADDRESS}</p>}
+    {lineChanges(diff).map(said => <p key={said} className={NOTE}>{said}</p>)}
     {diff.formats && <p className={NOTE}>{formatLine(diff.formats.count, sheetAddress(diff.formats.sheet, diff.formats.range))}</p>}
     {layout === "list" ? <ChangeList diff={diff} pick={pick} /> : <div className="flex min-h-0 flex-1 flex-col gap-2 md:flex-row">
       <Grid diff={diff} start={start} setStart={setStart} focus={cell => setFocused(placeOf(cell))} />
@@ -193,7 +207,13 @@ function ChangeList({ diff, pick }: { diff: SheetDiff; pick: (cell: DiffCell) =>
   </ol>
 }
 
-const lineName = (line: Line, name: (number: number) => string) => line.new !== null ? name(line.new) : name(line.old!)
+/** A line's number, or the first and last of a run of empty ones, on the new side, else the old
+ * one, after its old number when it moved. */
+function lineName(line: Line, name: (number: number) => string): string {
+  const named = (first: number) => line.count && line.count > 1 ? `${name(first)}–${name(first + line.count - 1)}` : name(first)
+  if (line.new === null) return named(line.old!)
+  return line.old === null || line.old === line.new ? named(line.new) : `${named(line.old)}→${named(line.new)}`
+}
 const lineStyle = (line: Line) => line.old === null ? INSERTED : line.new === null ? DELETED : ""
 const lineMark = (line: Line) => line.old === null ? MARKS.added : line.new === null ? MARKS.removed : ""
 
