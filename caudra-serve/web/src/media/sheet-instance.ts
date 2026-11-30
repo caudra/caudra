@@ -17,7 +17,7 @@ type Forgettable = Model & Record<typeof FORGET, () => number>
 let compiled: Promise<WebAssembly.Module> | null = null
 
 /** Compiles the engine once per page. A compile that failed is tried again by the next view. */
-function compile(): Promise<WebAssembly.Module> {
+export function compiledEngine(): Promise<WebAssembly.Module> {
   compiled ??= compileEngine().catch((error: unknown) => {
     compiled = null
     throw error
@@ -40,7 +40,7 @@ export class ViewEngine {
   }
 
   static async start(onStop: () => void): Promise<ViewEngine> {
-    const module = await compile()
+    const module = await compiledEngine()
     const glue = engine()
     await glue.default({ module_or_path: module })
     return new ViewEngine(glue, onStop)
@@ -90,7 +90,7 @@ export class ViewEngine {
 
 /** A workbook named `name` with one empty sheet, in the engine's encoding, in the browser's time zone. */
 export async function blankWorkbook(name: string): Promise<Uint8Array<ArrayBuffer>> {
-  const module = await compile()
+  const module = await compiledEngine()
   const glue = engine()
   await glue.default({ module_or_path: module })
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || BLANK_ZONE

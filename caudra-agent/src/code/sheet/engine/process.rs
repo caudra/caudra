@@ -585,7 +585,14 @@ mod tests {
         let endless = endless(&created());
         let started = Instant::now();
         assert_eq!(
-            placed(&slots, entry_command(), Job::Open, &[&endless], &|| true).err(),
+            placed(
+                &slots,
+                entry_command(),
+                Job::Open { numbers: false },
+                &[&endless],
+                &|| true
+            )
+            .err(),
             Some(SheetError::Cancelled)
         );
         assert!(started.elapsed() < PROMPTLY, "{:?}", started.elapsed());
@@ -600,7 +607,7 @@ mod tests {
             .map(|_| SLOTS.take(Duration::ZERO).unwrap())
             .collect();
         assert_eq!(
-            Engine::Entry(SHORT).open(&slow(&created())).err(),
+            Engine::Entry(SHORT).open(&slow(&created()), false).err(),
             Some(SheetError::TimeLimit(SHORT.time.as_secs()))
         );
     }
