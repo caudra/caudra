@@ -59,13 +59,13 @@ export type ProviderAccounts = z.infer<typeof providerSchema>
 export type Accounts = z.infer<typeof accountsSchema>
 
 /** `node`'s provider accounts, as `/accounts` in the TUI lists them there, and where each one's quota stands. */
-export async function fetchAccounts(fetch: Fetch, storage: TokenStorage, node: NodeId): Promise<Accounts> {
-  const response = await signedIn(fetch, storage)(accountsPath(node))
+export async function fetchAccounts(fetch: Fetch, storage: TokenStorage, node: NodeId, signal?: AbortSignal): Promise<Accounts> {
+  const response = await signedIn(fetch, storage)(accountsPath(node), { signal })
   return accountsSchema.parse(await response.json())
 }
 
 /** Asks every subscription on `node` for a new reading. The node answers before they do,
  * and the list shows the readings once they arrive. */
-export async function refreshAccounts(fetch: Fetch, storage: TokenStorage, node: NodeId): Promise<void> {
-  await signedIn(fetch, storage)(accountsRefreshPath(node), { method: "POST" })
+export async function refreshAccounts(fetch: Fetch, storage: TokenStorage, node: NodeId, signal?: AbortSignal): Promise<void> {
+  await signedIn(fetch, storage)(accountsRefreshPath(node), { method: "POST", signal })
 }

@@ -132,8 +132,8 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
   const deps = { ...storeDeps, page, notify, server: page }
   const store = createStore<AppState>()(devtools((...slice) => ({
     accountsClient: {
-      list: (node) => fetchAccounts(deps.fetch, deps.storage, node),
-      refresh: (node) => refreshAccounts(deps.fetch, deps.storage, node),
+      list: (node, signal) => fetchAccounts(deps.fetch, deps.storage, node, signal),
+      refresh: (node, signal) => refreshAccounts(deps.fetch, deps.storage, node, signal),
     },
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),

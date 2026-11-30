@@ -12,6 +12,7 @@ import {
   NODES_AT_ONCE,
   NOT_MANAGED,
   readAccounts,
+  settledRow,
   UNREADABLE,
   type AccountsClient,
   type AccountsSource,
@@ -84,7 +85,7 @@ test("each machine answers on its own: one that fails or is too old leaves the o
     [OLD]: async () => { throw new Refused("Not found", NOT_FOUND) },
   })
 
-  const read = await readAccounts(accounts, [source(SELF_NODE, HUB), source(GPU, "gpu"), source(OLD, "old")], [], false, () => NOW)
+  const read = await readAccounts(accounts, [source(SELF_NODE, HUB), source(GPU, "gpu"), source(OLD, "old")], [], false, { now: () => NOW })
 
   expect(read).toEqual([
     { node: SELF_NODE, label: HUB, accounts: LISTED, readAt: NOW, problem: null },
@@ -109,7 +110,7 @@ test.each([
   const { accounts } = client({ [GPU]: async () => { throw cause } })
   const before = [{ node: GPU, label: "gpu", accounts: LISTED, readAt: NOW, problem: null }]
 
-  const [row] = await readAccounts(accounts, [source(GPU, "gpu")], before, false, () => LATER)
+  const [row] = await readAccounts(accounts, [source(GPU, "gpu")], before, false, { now: () => LATER })
 
   expect(row).toEqual({ node: GPU, label: "gpu", accounts: LISTED, readAt: NOW, problem })
 })
@@ -138,4 +139,61 @@ test("no more than a few machines are asked at once, and answers keep the machin
 
   expect(most).toBe(NODES_AT_ONCE)
   expect(answered).toEqual(items.map((item) => item * 2))
+})
+
+test("each machine's row is heard as soon as it answers, before a slower machine does", async () => {
+  let answerSlow = () => {}
+  const slow = new Promise<Accounts>((resolve) => { answerSlow = () => resolve(LISTED) })
+  const { accounts } = client({ [SELF_NODE]: () => slow, [GPU]: async () => LISTED })
+  const heard: NodeId[] = []
+  const { promise: first, resolve: firstHeard } = Promise.withResolvers<void>()
+
+  const reading = readAccounts(accounts, [source(SELF_NODE, HUB), source(GPU, "gpu")], [], false, {
+    onRow: (row) => {
+      heard.push(row.node)
+      firstHeard()
+    },
+  })
+  await first
+  const before = [...heard]
+  answerSlow()
+  await reading
+
+  expect(before).toEqual([GPU])
+  expect(heard).toEqual([GPU, SELF_NODE])
+})
+
+test("cancelling a read stops the machines still waiting their turn, sends them nothing, and tells no row", async () => {
+  const cancel = new AbortController()
+  const sources = Array.from({ length: MACHINES }, (_, index) => source(id(String.fromCharCode(97 + index)), `m${index}`))
+  const asked: string[] = []
+  const heard: NodeId[] = []
+  const accounts: AccountsClient = {
+    refresh: async (node, signal) => {
+      asked.push(`POST ${node}`)
+      cancel.abort()
+      signal?.throwIfAborted()
+    },
+    list: async (node) => {
+      asked.push(`GET ${node}`)
+      return LISTED
+    },
+  }
+
+  const reading = readAccounts(accounts, sources, [], true, { signal: cancel.signal, onRow: (row) => heard.push(row.node) })
+
+  await expect(reading).rejects.toThrow()
+  expect(asked).toEqual([`POST ${sources[0]!.node}`])
+  expect(heard).toEqual([])
+})
+
+test("a settled row takes its machine's place in the sources' order, and machines yet to answer stay out", () => {
+  const sources = [source(SELF_NODE, HUB), source(GPU, "gpu"), source(OLD, "old")]
+  const own = { node: SELF_NODE, label: HUB, accounts: LISTED, readAt: NOW, problem: null }
+  const gpu = { ...own, node: GPU, label: "gpu" }
+  const stale = { ...gpu, readAt: null, accounts: null }
+
+  expect(settledRow([], gpu, sources)).toEqual([gpu])
+  expect(settledRow([stale], own, sources)).toEqual([own, stale])
+  expect(settledRow([own, stale], gpu, sources)).toEqual([own, gpu])
 })

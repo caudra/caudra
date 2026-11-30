@@ -1,16 +1,24 @@
-import { useEffect, useRef, useState } from "react"
+import { useContext, useEffect, useRef, useState } from "react"
 
-import { accountsSources, readAccounts, type AccountsSource, type NodeAccounts } from "@/accounts/fleet"
-import { SELF_NODE } from "@/lib/node"
+import { accountsSources, readAccounts, settledRow, type AccountsSource, type NodeAccounts } from "@/accounts/fleet"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
-import { hubName, useApp } from "@/store"
+import { hubName, listedNodes, StoreContext, useApp } from "@/store"
 
 const POLL_MS = 60_000
-const NO_NODES: LinkedNode[] = []
-const OWN_SOURCES: AccountsSource[] = [{ node: SELF_NODE, label: "", skipped: null }]
+const OWN_LISTING: Listing = { sources: [{ node: SELF_NODE, label: "", skipped: null }], key: "" }
+
+/** The machines a load reads, and what about them makes a change of the live list read again. */
+interface Listing {
+  sources: AccountsSource[]
+  key: string
+}
+
+/** What to read: `fresh` asks the server for its node list first, as a poll or a refresh does. */
+type ListSources = (fresh: boolean) => Promise<Listing>
 
 interface Loader {
-  load: (requestReading: boolean) => Promise<void>
+  load: (requestReading: boolean, fresh: boolean) => Promise<void>
   /** When the last load started, null before the first. */
   startedAt: () => number | null
 }
@@ -18,23 +26,25 @@ interface Loader {
 const IDLE: Loader = { load: async () => {}, startedAt: () => null }
 
 /**
- * The accounts of each machine `sources` names, polled while `active`. A caller that pauses, as a screen out of focus
- * or an app in the background does, polls again when it resumes, at once if the last load is a poll interval old.
- * A change of `changed` lists again at once.
+ * The accounts of each machine `list` names, polled while `active`, each machine shown as soon as it answers. A caller
+ * that pauses, as a screen out of focus or an app in the background does, polls again when it resumes, at once if the
+ * last load is a poll interval old. A change of `changed` reads again at once. Unmounting cancels every request in
+ * flight and every one still waiting its turn.
  */
-function usePolledAccounts(active: boolean, sources: () => AccountsSource[], changed: string) {
+function usePolledAccounts(active: boolean, list: ListSources, changed: string) {
   const client = useApp(state => state.accountsClient)
   const [result, setResult] = useState({ nodes: null as NodeAccounts[] | null, busy: true })
   const loader = useRef(IDLE)
-  const sourcesNow = useRef(sources)
-  sourcesNow.current = sources
+  const listNow = useRef(list)
+  listNow.current = list
+  const seen = useRef(changed)
   useEffect(() => {
-    let mounted = true
+    const cancel = new AbortController()
     let pending = false
     let startedAt: number | null = null
     let again = false
     let read: NodeAccounts[] = []
-    async function load(requestReading: boolean) {
+    async function load(requestReading: boolean, fresh: boolean) {
       if (pending) {
         again = true
         return
@@ -43,62 +53,75 @@ function usePolledAccounts(active: boolean, sources: () => AccountsSource[], cha
       startedAt = Date.now()
       setResult(previous => ({ ...previous, busy: true }))
       try {
-        read = await readAccounts(client, sourcesNow.current(), read, requestReading)
-        if (mounted) setResult({ nodes: read, busy: false })
+        const { sources, key } = await listNow.current(fresh)
+        seen.current = key
+        let shown = read
+        const onRow = (row: NodeAccounts) => {
+          shown = settledRow(shown, row, sources)
+          setResult({ nodes: shown, busy: true })
+        }
+        read = await readAccounts(client, sources, read, requestReading, { signal: cancel.signal, onRow })
+        if (!cancel.signal.aborted) setResult({ nodes: read, busy: false })
+      } catch (cause) {
+        if (!cancel.signal.aborted) throw cause
       } finally {
         pending = false
       }
-      if (again && mounted) {
+      if (again && !cancel.signal.aborted) {
         again = false
-        await load(false)
+        await load(false, false)
       }
     }
     setResult({ nodes: null, busy: true })
     loader.current = { load, startedAt: () => startedAt }
-    return () => { mounted = false; loader.current = IDLE }
+    return () => {
+      cancel.abort()
+      loader.current = IDLE
+    }
   }, [client])
   useEffect(() => {
     if (!active) return
     const { load, startedAt } = loader.current
     const last = startedAt()
     const wait = last === null ? 0 : Math.max(0, last + POLL_MS - Date.now())
-    if (wait === 0) void load(false)
+    if (wait === 0) void load(false, last !== null)
     let timer = setTimeout(function poll() {
-      void load(false)
+      void load(false, true)
       timer = setTimeout(poll, POLL_MS)
     }, wait === 0 ? POLL_MS : wait)
     return () => clearTimeout(timer)
   }, [client, active])
-  const seen = useRef(changed)
   useEffect(() => {
     if (seen.current === changed) return
     seen.current = changed
-    if (active) void loader.current.load(false)
+    if (active) void loader.current.load(false, false)
   }, [changed, active])
-  return { ...result, refresh: () => void loader.current.load(true) }
+  return { ...result, refresh: () => void loader.current.load(true, true) }
 }
 
 /** The accounts of the server's own machine, as `/accounts` in its TUI lists them. */
 export function useAccounts(active = true) {
-  const { nodes, busy, refresh } = usePolledAccounts(active, () => OWN_SOURCES, "")
+  const { nodes, busy, refresh } = usePolledAccounts(active, async () => OWN_LISTING, "")
   const own = nodes?.[0]
   return { data: own?.accounts ?? null, error: own?.problem?.text ?? null, busy, refresh }
 }
 
-/** What links each paired node, and whether it lets this server manage it: a change lists again. */
+/** What links each paired node, and whether it lets this server manage it: a change reads again. */
 function managementKey(nodes: readonly LinkedNode[]): string {
   return nodes.map(node => `${node.id}:${node.online}:${node.managed}:${node.revoked_at}`).join(",")
 }
 
-/** The accounts of the server's own machine and of each paired node, read from every node that lets this server
- * manage it. A node that does not, or is offline or too old, lists why. */
-export function useFleetAccounts(active = true) {
-  const hub = useApp(hubName)
-  const listing = useApp(state => state.nodeListing)
-  const refreshNodes = useApp(state => state.refreshNodes)
-  const nodes = listing?.kind === "listed" ? listing.nodes : NO_NODES
-  useEffect(() => {
-    if (listing === null) void refreshNodes()
-  }, [listing, refreshNodes])
-  return usePolledAccounts(active, () => accountsSources(hub, nodes), managementKey(nodes))
+/** The accounts of the server's own machine and of each paired node, or of `only` that machine, read from every
+ * node that lets this server manage it. A node that does not, or is offline or too old, lists why. Each poll and
+ * refresh lists the nodes again first, so a node handed to this server since is read too. */
+export function useFleetAccounts(active = true, only?: NodeId) {
+  const store = useContext(StoreContext)!
+  const changed = useApp(state => managementKey(listedNodes(state)))
+  return usePolledAccounts(active, async (fresh) => {
+    if (fresh || store.getState().nodeListing === null) await store.getState().refreshNodes()
+    const state = store.getState()
+    const nodes = listedNodes(state)
+    const sources = accountsSources(hubName(state), nodes)
+    return { sources: only === undefined ? sources : sources.filter(source => source.node === only), key: managementKey(nodes) }
+  }, changed)
 }

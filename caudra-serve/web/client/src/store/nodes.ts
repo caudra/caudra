@@ -36,7 +36,7 @@ export const NO_NEW_SESSIONS = "Allows no new sessions"
 /** The hub's name while the server has not said one. */
 export const THIS_SERVER = "This server"
 
-function listedNodes(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
+export function listedNodes(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
   return state.nodeListing?.kind === "listed" ? state.nodeListing.nodes : NO_NODES
 }
 

@@ -74,3 +74,37 @@ test("Accounts lists each machine on its own, and says why a node shows none", a
   expect(work).toContain(NOT_MANAGED)
   expect([...new Set(asked)].toSorted()).toEqual([`GET ${accountsPath(GPU)}`, `GET ${accountsPath(OLD)}`, `GET ${accountsPath(SELF_NODE)}`])
 })
+
+test("a refresh lists the nodes again first, so a node handed to this server since is read", async () => {
+  let managed = false
+  const asked: string[] = []
+  await mount(<AccountsPanel close={() => {}} onCloseAutoFocus={() => {}} />, async (path, init) => {
+    if (path === NODES_PATH) return Response.json([linked(WORK, "work", true, managed)])
+    asked.push(`${init?.method ?? "GET"} ${path}`)
+    return init?.method === "POST" ? new Response(null, { status: ACCEPTED }) : Response.json({ providers: [PROVIDER] })
+  })
+  await settled()
+  expect(document.querySelectorAll('[data-testid="machine-accounts"]')[1]?.textContent).toContain(NOT_MANAGED)
+
+  managed = true
+  await click(document.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!)
+  await settled()
+
+  expect(asked).toContain(`GET ${accountsPath(WORK)}`)
+  expect(document.querySelectorAll('[data-testid="machine-accounts"]')[1]?.textContent).not.toContain(NOT_MANAGED)
+})
+
+test("closing Accounts cancels the reads in flight", async () => {
+  const signals: AbortSignal[] = []
+  await mount(<AccountsPanel close={() => {}} onCloseAutoFocus={() => {}} />, async (path, init) => {
+    if (path === NODES_PATH) return Response.json([])
+    signals.push(init!.signal!)
+    return new Promise<Response>(() => undefined)
+  })
+  await settled()
+  expect(signals.map((signal) => signal.aborted)).toEqual([false])
+
+  cleanup()
+
+  expect(signals.map((signal) => signal.aborted)).toEqual([true])
+})

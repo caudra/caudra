@@ -55,3 +55,17 @@ test("a signed-out device hears it is signed out", async () => {
 
   await expect(fetchAccounts(fetch, STORAGE, SELF_NODE)).rejects.toBeInstanceOf(SignedOut)
 })
+
+test("a read and a reading request carry the caller's signal, so leaving cancels them", async () => {
+  const signals: (AbortSignal | null | undefined)[] = []
+  const fetch = async (_path: string, init: RequestInit = {}) => {
+    signals.push(init.signal)
+    return init.method === "POST" ? new Response(null, { status: ACCEPTED }) : Response.json(LISTED)
+  }
+  const signal = new AbortController().signal
+
+  await refreshAccounts(fetch, STORAGE, LINKED, signal)
+  await fetchAccounts(fetch, STORAGE, LINKED, signal)
+
+  expect(signals).toEqual([signal, signal])
+})

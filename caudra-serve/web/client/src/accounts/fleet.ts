@@ -20,9 +20,9 @@ export const MANAGEMENT_OFF = "This node does not let a server manage it. Run ca
 export const UNREADABLE = "The server returned unreadable account data."
 
 export interface AccountsClient {
-  list: (node: NodeId) => Promise<Accounts>
+  list: (node: NodeId, signal?: AbortSignal) => Promise<Accounts>
   /** Asks the node's subscriptions for new readings. */
-  refresh: (node: NodeId) => Promise<void>
+  refresh: (node: NodeId, signal?: AbortSignal) => Promise<void>
 }
 
 /** A machine the page lists accounts for: the server's own, or a paired node. */
@@ -80,18 +80,28 @@ function refusedKind(details: unknown): unknown {
   return typeof details === "object" && details !== null && "kind" in details ? details.kind : undefined
 }
 
-/** Runs `work` on every item, at most `limit` at a time, answering in the items' order. */
-export async function eachAtMost<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+/** Runs `work` on every item, at most `limit` at a time, answering in the items' order. Once `signal`
+ * aborts, no item starts and the run rejects with its reason. */
+export async function eachAtMost<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>, signal?: AbortSignal): Promise<R[]> {
   const results: R[] = new Array(items.length)
   let next = 0
   async function worker() {
-    while (next < items.length) {
+    while (next < items.length && !signal?.aborted) {
       const index = next++
       results[index] = await work(items[index]!)
     }
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  signal?.throwIfAborted()
   return results
+}
+
+export interface ReadOptions {
+  /** Stops every read and reading request not yet sent, and rejects the whole read. */
+  signal?: AbortSignal
+  /** Hears each machine's row as soon as it settles, before the rest. */
+  onRow?: (row: NodeAccounts) => void
+  now?: () => number
 }
 
 /** Reads the accounts of every source not skipped, [`NODES_AT_ONCE`] at a time, first asking
@@ -101,18 +111,31 @@ export function readAccounts(
   sources: readonly AccountsSource[],
   previous: readonly NodeAccounts[],
   requestReading: boolean,
-  now: () => number = Date.now,
+  { signal, onRow, now = Date.now }: ReadOptions = {},
 ): Promise<NodeAccounts[]> {
-  return eachAtMost(sources, NODES_AT_ONCE, async ({ node, label, skipped }) => {
+  async function read({ node, label, skipped }: AccountsSource): Promise<NodeAccounts> {
     const before = previous.find((row) => row.node === node)
     const kept = { node, label, accounts: before?.accounts ?? null, readAt: before?.readAt ?? null }
     if (skipped !== null) return { ...kept, problem: { text: skipped, failed: false } }
     try {
-      if (requestReading) await client.refresh(node)
-      const accounts = await client.list(node)
+      if (requestReading) await client.refresh(node, signal)
+      const accounts = await client.list(node, signal)
       return { node, label, accounts, readAt: now(), problem: null }
     } catch (cause) {
       return { ...kept, problem: accountsProblem(cause, node) }
     }
+  }
+  return eachAtMost(sources, NODES_AT_ONCE, async (source) => {
+    const row = await read(source)
+    if (!signal?.aborted) onRow?.(row)
+    return row
+  }, signal)
+}
+
+/** `rows` with `row` settled in it, in the order of `sources`. A source with no row yet stays out. */
+export function settledRow(rows: readonly NodeAccounts[], row: NodeAccounts, sources: readonly AccountsSource[]): NodeAccounts[] {
+  return sources.flatMap(({ node }) => {
+    const shown = node === row.node ? row : rows.find((held) => held.node === node)
+    return shown ? [shown] : []
   })
 }
