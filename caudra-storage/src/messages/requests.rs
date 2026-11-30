@@ -17,11 +17,12 @@ use super::{MessageLog, row_u64};
 use crate::columns::{UnknownVariant, text_enum};
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
 
-/// Schema 64: one row per retry key, unsettled while `owner` runs it.
+/// Schema 64: one row per retry key, unsettled while `owner` runs it. A
+/// settled row `owner` holds is being sent again.
 pub(crate) const TABLE: &str = "
 CREATE TABLE mail_requests (
     principal     TEXT NOT NULL,
-    namespace     TEXT NOT NULL CHECK (namespace IN ('caller', 'automatic')),
+    namespace     TEXT NOT NULL CHECK (namespace IN ('caller', 'automatic', 'ingress')),
     key           TEXT NOT NULL,
     digest        BLOB NOT NULL,
     created_ms    INTEGER NOT NULL,
@@ -34,7 +35,7 @@ CREATE TABLE mail_requests (
     envelope      TEXT,
     result        TEXT,
     PRIMARY KEY (principal, namespace, key),
-    CHECK ((owner IS NULL) = (result IS NOT NULL)),
+    CHECK (owner IS NOT NULL OR result IS NOT NULL),
     CHECK ((envelope IS NULL) = (sender_route IS NULL)),
     CHECK ((envelope IS NULL) = (message_id IS NULL))
 ) STRICT, WITHOUT ROWID;
@@ -44,9 +45,15 @@ CREATE INDEX mail_requests_expiry ON mail_requests(expires_ms);
 
 /// How long a key answers a repeat, from its first admission.
 pub const REQUEST_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long an attempt may hold a key unsettled, or send a settled one
+/// again, before a repeat takes it over: twice the hub's forward timeout.
+pub const STALE_ATTEMPT_MS: u64 = 20 * 1000;
 /// Unexpired keys held at most. Past it a new key is refused; no unexpired
 /// key is ever evicted to make room.
 pub const MAX_MAIL_REQUESTS: u64 = 100_000;
+/// Unexpired keys one principal holds at most, so no one sender fills the
+/// table for every other.
+pub const MAX_PRINCIPAL_REQUESTS: u64 = 10_000;
 pub const MAX_REQUEST_KEY_BYTES: usize = 128;
 pub const INVALID_REQUEST_KEY: &str =
     "A retry key is 1 to 128 bytes of text, not only whitespace, with no control characters";
@@ -59,6 +66,7 @@ text_enum! {
     RequestNamespace as "mail request namespace" {
         Caller = "caller",
         Automatic = "automatic",
+        Ingress = "ingress",
     }
 }
 
@@ -83,13 +91,10 @@ pub fn check_request_key(key: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The attempt asking for a key: which hub run makes it, and how long an
-/// unsettled attempt of that same run may stay silent before it counts as
-/// abandoned.
+/// The attempt asking for a key, and which hub run makes it.
 #[derive(Debug, Clone, Copy)]
 pub struct Attempt<'a> {
     pub run: &'a str,
-    pub stale_after_ms: u64,
     pub now_ms: u64,
 }
 
@@ -100,6 +105,15 @@ pub struct RequestEnvelope {
     pub sender_route: String,
     pub message_id: String,
     pub body: String,
+}
+
+/// What the first attempt of a keyed request freezes as it records the
+/// message, before it dispatches.
+#[derive(Debug, Clone, Copy)]
+pub struct Freeze<'a> {
+    pub key: &'a RequestKey,
+    pub run: &'a str,
+    pub envelope: &'a RequestEnvelope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +140,10 @@ pub enum RequestError {
     Session(#[from] SessionError),
     #[error("{MAX_MAIL_REQUESTS} retry keys are held already")]
     Full,
+    #[error("{MAX_PRINCIPAL_REQUESTS} retry keys of this sender are held already")]
+    SenderFull,
+    #[error("another attempt took this retry key over")]
+    Taken,
 }
 
 impl From<rusqlite::Error> for RequestError {
@@ -183,47 +201,48 @@ impl MailRequests<'_> {
         Ok(reserved)
     }
 
-    /// Freezes what `run`'s attempt resolved, before it dispatches. The
-    /// first envelope stays; answers whether this one was recorded.
-    pub fn record_envelope(
+    /// Lets `attempt` send a settled request again, unless another attempt
+    /// of its run does so already; answers whether it may.
+    pub fn claim_resend(
         &self,
         key: &RequestKey,
-        run: &str,
-        envelope: &RequestEnvelope,
+        attempt: &Attempt<'_>,
     ) -> Result<bool, RequestError> {
         Ok(self.database.connection().execute(
             &format!(
-                "UPDATE mail_requests SET sender_route = ?5, message_id = ?6, envelope = ?7
-                 WHERE {KEY_FILTER} AND owner = ?4 AND envelope IS NULL"
+                "UPDATE mail_requests SET owner = ?4, claimed_ms = ?5
+                 WHERE {KEY_FILTER} AND result IS NOT NULL
+                     AND (owner IS NULL OR owner != ?4 OR claimed_ms <= ?6)"
             ),
             params![
                 key.principal,
                 key.namespace.as_str(),
                 key.key,
-                run,
-                envelope.sender_route,
-                envelope.message_id,
-                envelope.body
+                attempt.run,
+                to_i64(attempt.now_ms, TIME_FIELD)?,
+                to_i64(attempt.now_ms.saturating_sub(STALE_ATTEMPT_MS), TIME_FIELD)?
             ],
         )? > 0)
     }
 
-    /// Stores the receipt a repeat answers with. The first settlement stays;
-    /// answers whether this one was stored.
-    pub fn settle(&self, key: &RequestKey, result: &str) -> Result<bool, RequestError> {
-        Ok(settle(self.database.connection(), key, result)?)
+    /// What the request settled with so far, if anything.
+    pub fn result(&self, key: &RequestKey) -> Result<Option<String>, RequestError> {
+        Ok(self
+            .database
+            .connection()
+            .query_row(
+                &format!("SELECT result FROM mail_requests WHERE {KEY_FILTER}"),
+                params![key.principal, key.namespace.as_str(), key.key],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
-    /// Replaces a settled receipt once a repeat learned more of what became
-    /// of the request; answers whether one was replaced.
-    pub fn resettle(&self, key: &RequestKey, result: &str) -> Result<bool, RequestError> {
-        Ok(self.database.connection().execute(
-            &format!(
-                "UPDATE mail_requests SET result = ?4
-                 WHERE {KEY_FILTER} AND result IS NOT NULL"
-            ),
-            params![key.principal, key.namespace.as_str(), key.key, result],
-        )? > 0)
+    /// Stores the receipt a repeat answers with, ending whatever attempt
+    /// held the key; answers whether the key is still held.
+    pub fn settle(&self, key: &RequestKey, result: &str) -> Result<bool, RequestError> {
+        Ok(settle(self.database.connection(), key, result)?)
     }
 
     /// Frees an unsettled key whose attempt sent nothing, so a repeat runs
@@ -234,6 +253,24 @@ impl MailRequests<'_> {
 
     pub fn prune(&self, now_ms: u64) -> Result<usize, RequestError> {
         Ok(prune(self.database.connection(), now_ms)?)
+    }
+
+    /// Holds `count` settled caller keys of `principal`, created at `now_ms`.
+    #[cfg(debug_assertions)]
+    pub fn seed(&self, principal: &str, count: u64, now_ms: u64) -> Result<(), RequestError> {
+        self.database.connection().execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+             INSERT INTO mail_requests (principal, namespace, key, digest, created_ms,
+                 expires_ms, owner, claimed_ms, result)
+             SELECT ?2, 'caller', 'seeded-' || i, x'00', ?3, ?4, NULL, ?3, '{}' FROM n",
+            params![
+                to_i64(count, COUNT_FIELD)?,
+                principal,
+                to_i64(now_ms, TIME_FIELD)?,
+                to_i64(now_ms.saturating_add(REQUEST_RETENTION_MS), TIME_FIELD)?
+            ],
+        )?;
+        Ok(())
     }
 }
 
@@ -264,19 +301,6 @@ pub(crate) fn existing(
     Ok(Some(reserved))
 }
 
-/// [`existing`] without taking anything over: an abandoned key answers
-/// `None`, as a free one does.
-pub(crate) fn peek(
-    connection: &Connection,
-    key: &RequestKey,
-    digest: &[u8],
-    attempt: &Attempt<'_>,
-) -> Result<Option<Reserved>, SessionError> {
-    Ok(lookup(connection, key, attempt.now_ms)?
-        .map(|stored| stored.judge(digest, attempt))
-        .filter(|reserved| !matches!(reserved, Reserved::Abandoned { .. })))
-}
-
 /// Reserves a key no unexpired reservation holds, replacing an expired one.
 pub(crate) fn insert(
     connection: &Connection,
@@ -286,6 +310,10 @@ pub(crate) fn insert(
     charged_bytes: u64,
 ) -> Result<(), RequestError> {
     let now = to_i64(attempt.now_ms, TIME_FIELD)?;
+    let unexpired = attempt.now_ms.saturating_sub(REQUEST_RETENTION_MS);
+    if count_since(connection, &key.principal, None, unexpired)? >= MAX_PRINCIPAL_REQUESTS {
+        return Err(RequestError::SenderFull);
+    }
     let held: i64 = connection.query_row(
         "SELECT COUNT(*) FROM mail_requests WHERE expires_ms > ?1",
         [now],
@@ -315,16 +343,38 @@ pub(crate) fn insert(
     Ok(())
 }
 
+/// Freezes what `run`'s attempt resolved, before it dispatches. The first
+/// envelope stays; answers whether this one was recorded.
+pub(crate) fn freeze(
+    connection: &Connection,
+    key: &RequestKey,
+    run: &str,
+    envelope: &RequestEnvelope,
+) -> Result<bool, SessionError> {
+    Ok(connection.execute(
+        &format!(
+            "UPDATE mail_requests SET sender_route = ?5, message_id = ?6, envelope = ?7
+             WHERE {KEY_FILTER} AND owner = ?4 AND result IS NULL AND envelope IS NULL"
+        ),
+        params![
+            key.principal,
+            key.namespace.as_str(),
+            key.key,
+            run,
+            envelope.sender_route,
+            envelope.message_id,
+            envelope.body
+        ],
+    )? > 0)
+}
+
 pub(crate) fn settle(
     connection: &Connection,
     key: &RequestKey,
     result: &str,
 ) -> Result<bool, SessionError> {
     Ok(connection.execute(
-        &format!(
-            "UPDATE mail_requests SET result = ?4, owner = NULL
-             WHERE {KEY_FILTER} AND result IS NULL"
-        ),
+        &format!("UPDATE mail_requests SET result = ?4, owner = NULL WHERE {KEY_FILTER}"),
         params![key.principal, key.namespace.as_str(), key.key, result],
     )? > 0)
 }
@@ -355,15 +405,22 @@ pub(crate) fn abandon(
         .transpose()
 }
 
-/// How many requests `principal` made since `since_ms`, replays excluded.
+/// How many keys `principal` reserved since `since_ms`, in `namespace`
+/// or in any, replays excluded.
 pub(crate) fn count_since(
     connection: &Connection,
     principal: &str,
+    namespace: Option<RequestNamespace>,
     since_ms: u64,
 ) -> Result<u64, SessionError> {
     let count: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM mail_requests WHERE principal = ?1 AND created_ms > ?2",
-        params![principal, to_i64(since_ms, TIME_FIELD)?],
+        "SELECT COUNT(*) FROM mail_requests
+         WHERE principal = ?1 AND created_ms > ?2 AND (?3 IS NULL OR namespace = ?3)",
+        params![
+            principal,
+            to_i64(since_ms, TIME_FIELD)?,
+            namespace.map(RequestNamespace::as_str)
+        ],
         |row| row.get(0),
     )?;
     from_i64(count, COUNT_FIELD)
@@ -393,7 +450,7 @@ impl StoredRequest {
         match self.result {
             Some(result) => Reserved::Replay { result, envelope },
             None if self.owner.as_deref() == Some(attempt.run)
-                && attempt.now_ms.saturating_sub(self.claimed_ms) < attempt.stale_after_ms =>
+                && attempt.now_ms.saturating_sub(self.claimed_ms) < STALE_ATTEMPT_MS =>
             {
                 Reserved::InFlight
             }
@@ -450,17 +507,19 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Attempt, INVALID_REQUEST_KEY, MAX_MAIL_REQUESTS, MAX_REQUEST_KEY_BYTES,
-        REQUEST_RETENTION_MS, RequestEnvelope, RequestError, RequestKey, RequestNamespace,
-        Reserved, check_request_key,
+        Attempt, Freeze, INVALID_REQUEST_KEY, MAX_MAIL_REQUESTS, MAX_PRINCIPAL_REQUESTS,
+        MAX_REQUEST_KEY_BYTES, REQUEST_RETENTION_MS, RequestEnvelope, RequestError, RequestKey,
+        RequestNamespace, Reserved, STALE_ATTEMPT_MS, check_request_key, freeze,
     };
     use crate::StateDir;
-    use crate::messages::{MessageLog, Retention};
+    use crate::messages::{
+        MessageAudience, MessageLog, MessageLogError, MessageRef, MessageSender, MessageThread,
+        NewMessage, Retention,
+    };
 
     const NOW_MS: u64 = 10_000_000_000;
     const RUN: &str = "run-current";
     const EARLIER_RUN: &str = "run-earlier";
-    const STALE_AFTER_MS: u64 = 20_000;
     const PRINCIPAL: &str = "session:ses_brisk-calm-otter";
     const OTHER_PRINCIPAL: &str = "token:mtk_quiet-amber-heron";
     const KEY: &str = "deploy-42";
@@ -473,6 +532,8 @@ mod tests {
     const RESERVERS: usize = 8;
     const FULL_MESSAGE: &str = "a full table refuses a new key";
     const KEPT_MESSAGE: &str = "a full table keeps every unexpired key";
+    const TEXT: &str = "deploy finished";
+    const UNRECORDED: &str = "a record that fails must leave no envelope behind";
 
     fn fixture() -> (TempDir, StateDir, MessageLog) {
         let root = tempdir().unwrap();
@@ -517,10 +578,36 @@ mod tests {
     }
 
     fn attempt(run: &str, now_ms: u64) -> Attempt<'_> {
-        Attempt {
-            run,
-            stale_after_ms: STALE_AFTER_MS,
-            now_ms,
+        Attempt { run, now_ms }
+    }
+
+    fn record_envelope(log: &MessageLog, run: &str) -> bool {
+        freeze(log.database.connection(), &caller_key(), run, &envelope()).unwrap()
+    }
+
+    fn message() -> NewMessage {
+        NewMessage {
+            message_id: MESSAGE_ID.into(),
+            audience: MessageAudience::Direct,
+            sender: MessageSender {
+                route: SENDER_ROUTE.into(),
+                session: PRINCIPAL.into(),
+                name: PRINCIPAL.into(),
+                handle: None,
+                cwd: None,
+                mode: String::new(),
+                permission: String::new(),
+                external: false,
+                automation: None,
+                node: None,
+                token: None,
+                node_label: None,
+                hold: false,
+            },
+            text: TEXT.into(),
+            reply_to: None,
+            created_ms: NOW_MS,
+            thread: None,
         }
     }
 
@@ -543,13 +630,9 @@ mod tests {
         let (_root, _state, mut log) = fixture();
         let first = attempt(RUN, NOW_MS);
         assert_eq!(reserve(&mut log, DIGEST, &first), Reserved::Fresh);
-        assert!(
-            log.requests()
-                .record_envelope(&caller_key(), RUN, &envelope())
-                .unwrap()
-        );
+        assert!(record_envelope(&log, RUN));
         assert!(log.requests().settle(&caller_key(), RESULT).unwrap());
-        assert!(!log.requests().settle(&caller_key(), ENVELOPE).unwrap());
+        assert!(!record_envelope(&log, RUN));
         assert_eq!(
             reserve(&mut log, DIGEST, &attempt(EARLIER_RUN, NOW_MS + 1)),
             Reserved::Replay {
@@ -577,22 +660,24 @@ mod tests {
             Reserved::Fresh
         );
         assert_eq!(
-            reserve(&mut log, DIGEST, &attempt(RUN, NOW_MS + STALE_AFTER_MS - 1)),
+            reserve(
+                &mut log,
+                DIGEST,
+                &attempt(RUN, NOW_MS + STALE_ATTEMPT_MS - 1)
+            ),
             Reserved::InFlight
         );
     }
 
     #[test_case(EARLIER_RUN, 0; "another_run")]
-    #[test_case(RUN, STALE_AFTER_MS; "a_silent_attempt_of_this_run")]
+    #[test_case(RUN, STALE_ATTEMPT_MS; "a_silent_attempt_of_this_run")]
     fn a_reservation_left_by_an_earlier_hub_run_is_abandoned(left_by: &str, later_ms: u64) {
         let (_root, _state, mut log) = fixture();
         assert_eq!(
             reserve(&mut log, DIGEST, &attempt(left_by, NOW_MS)),
             Reserved::Fresh
         );
-        log.requests()
-            .record_envelope(&caller_key(), left_by, &envelope())
-            .unwrap();
+        record_envelope(&log, left_by);
         let retry = attempt(RUN, NOW_MS + later_ms);
         assert_eq!(
             reserve(&mut log, DIGEST, &retry),
@@ -620,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_reservations_charge_once() {
+    fn concurrent_reservations_leave_one_fresh() {
         let (_root, state, _log) = fixture();
         let fresh = thread::scope(|scope| {
             let reservers: Vec<_> = (0..RESERVERS)
@@ -669,24 +754,19 @@ mod tests {
         );
     }
 
+    fn seed(log: &mut MessageLog, principal: &str) {
+        log.requests()
+            .seed(principal, MAX_PRINCIPAL_REQUESTS, NOW_MS)
+            .unwrap();
+    }
+
     #[test]
     fn a_full_table_refuses_new_keys_and_evicts_none() {
         let (_root, _state, mut log) = fixture();
-        log.database
-            .connection()
-            .execute(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-                 INSERT INTO mail_requests (principal, namespace, key, digest, created_ms,
-                     expires_ms, owner, claimed_ms, result)
-                 SELECT ?2, 'caller', 'seeded-' || i, x'00', ?3, ?4, NULL, ?3, '{}' FROM n",
-                rusqlite::params![
-                    i64::try_from(MAX_MAIL_REQUESTS).unwrap(),
-                    OTHER_PRINCIPAL,
-                    i64::try_from(NOW_MS).unwrap(),
-                    i64::try_from(NOW_MS + REQUEST_RETENTION_MS).unwrap()
-                ],
-            )
-            .unwrap();
+        let principals = MAX_MAIL_REQUESTS / MAX_PRINCIPAL_REQUESTS;
+        for index in 0..principals {
+            seed(&mut log, &format!("{OTHER_PRINCIPAL}-{index}"));
+        }
         assert!(
             matches!(
                 log.requests()
@@ -696,5 +776,96 @@ mod tests {
             "{FULL_MESSAGE}"
         );
         assert_eq!(log.requests().prune(NOW_MS).unwrap(), 0, "{KEPT_MESSAGE}");
+    }
+
+    #[test]
+    fn a_sender_at_its_share_is_refused_while_others_reserve() {
+        let (_root, _state, mut log) = fixture();
+        seed(&mut log, PRINCIPAL);
+        let now = attempt(RUN, NOW_MS);
+        assert!(matches!(
+            log.requests().reserve(&caller_key(), DIGEST, &now),
+            Err(RequestError::SenderFull)
+        ));
+        assert_eq!(
+            log.requests()
+                .reserve(
+                    &key(OTHER_PRINCIPAL, RequestNamespace::Caller),
+                    DIGEST,
+                    &now
+                )
+                .unwrap(),
+            Reserved::Fresh
+        );
+        let expired = attempt(RUN, NOW_MS + REQUEST_RETENTION_MS);
+        assert_eq!(reserve(&mut log, DIGEST, &expired), Reserved::Fresh);
+    }
+
+    #[test]
+    fn one_attempt_at_a_time_sends_a_settled_request_again() {
+        let (_root, _state, mut log) = fixture();
+        let first = attempt(RUN, NOW_MS);
+        reserve(&mut log, DIGEST, &first);
+        log.requests().settle(&caller_key(), RESULT).unwrap();
+        let claim = |log: &mut MessageLog, attempt: &Attempt<'_>| {
+            log.requests().claim_resend(&caller_key(), attempt).unwrap()
+        };
+        assert!(claim(&mut log, &first));
+        assert!(!claim(&mut log, &first));
+        assert!(claim(&mut log, &attempt(EARLIER_RUN, NOW_MS)));
+        assert!(claim(
+            &mut log,
+            &attempt(EARLIER_RUN, NOW_MS + STALE_ATTEMPT_MS)
+        ));
+        log.requests().settle(&caller_key(), RESULT).unwrap();
+        assert!(claim(&mut log, &first));
+        assert_eq!(
+            log.requests().result(&caller_key()).unwrap().as_deref(),
+            Some(RESULT)
+        );
+    }
+
+    #[test]
+    fn a_failed_record_freezes_nothing() {
+        let (_root, _state, mut log) = fixture();
+        reserve(&mut log, DIGEST, &attempt(RUN, NOW_MS));
+        let freeze = Freeze {
+            key: &caller_key(),
+            run: RUN,
+            envelope: &envelope(),
+        };
+        let unknown_root = MessageRef {
+            seq: i64::MAX,
+            sender_route: SENDER_ROUTE.into(),
+            message_id: MESSAGE_ID.into(),
+        };
+        let thread_reply = NewMessage {
+            audience: MessageAudience::Topic(TEXT.into()),
+            thread: Some(MessageThread {
+                root: unknown_root.clone(),
+                parent: unknown_root,
+            }),
+            ..message()
+        };
+        assert!(matches!(
+            log.record_fan_out(&thread_reply, &[], usize::MAX, 0, Some(freeze)),
+            Err(MessageLogError::UnknownThread)
+        ));
+        assert_eq!(
+            reserve(&mut log, DIGEST, &attempt(EARLIER_RUN, NOW_MS)),
+            Reserved::Abandoned { envelope: None },
+            "{UNRECORDED}"
+        );
+        assert!(matches!(
+            log.record_fan_out(&message(), &[], usize::MAX, 0, Some(freeze)),
+            Err(MessageLogError::Request(RequestError::Taken))
+        ));
+        let taken_over = Freeze {
+            run: EARLIER_RUN,
+            ..freeze
+        };
+        log.record_fan_out(&message(), &[], usize::MAX, 0, Some(taken_over))
+            .unwrap();
+        assert!(log.recorded(SENDER_ROUTE, MESSAGE_ID).unwrap().is_some());
     }
 }

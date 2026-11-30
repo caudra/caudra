@@ -385,11 +385,13 @@ pub struct QueuedWork {
     pub work: String,
 }
 
-/// A recorded message and the work it queued.
+/// A recorded message, the work it queued, and how many matching
+/// recipients its fan-out left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recorded {
     pub seq: i64,
     pub work: Vec<QueuedWork>,
+    pub skipped: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

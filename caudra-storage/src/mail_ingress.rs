@@ -1,20 +1,20 @@
 //! Hub ingress tokens: who may post mail from outside every session, what
 //! they may reach, and how much they may send. Only the SHA-256 of a token's
 //! secret is stored. Each request is charged once, inside one immediate
-//! transaction, and its request id, a retry key of the token's, answers a
-//! replay with the result the first attempt stored.
+//! transaction, under its request id. The hub keeps that id as a retry key
+//! of the token's and answers a repeat; a repeat charges nothing.
 
 use std::fmt;
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::MailTokenId;
 use crate::messages::requests::{self, Attempt, RequestError, RequestKey, RequestNamespace};
-use crate::messages::{REQUEST_RETENTION_MS, Reserved, process_run};
+use crate::messages::{Reserved, process_run};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, to_i64};
 use crate::{StateDir, StorageError};
 
@@ -67,12 +67,7 @@ pub(crate) use idempotency_table_v58;
 
 pub(crate) const IDEMPOTENCY_TABLE_V58: &str = idempotency_table_v58!();
 pub const SECRET_HASH_BYTES: usize = 32;
-/// How long a request id answers a replay with its first result.
-pub const IDEMPOTENCY_RETENTION_MS: u64 = REQUEST_RETENTION_MS;
 pub const TIMESTAMP_WINDOW_MS: u64 = 5 * 60 * 1000;
-/// How long a request of this process may run unsettled before a retry
-/// takes it over.
-const ATTEMPT_STALE_MS: u64 = 2 * 60 * 1000;
 const TOKEN_PRINCIPAL: &str = "token:";
 const MINUTE_MS: u64 = 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -185,11 +180,11 @@ pub struct IngressRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reservation {
     Stale,
-    /// Charged to the token, or taken over from a run that died before it
-    /// settled; settle it with the result, or release it.
+    /// Charged to the token; settle it once the hub answers, or release it.
     Charged,
-    /// An earlier attempt settled with this result; nothing was charged.
-    Replay(String),
+    /// An earlier attempt was charged already, and this one took its
+    /// reservation over; settle it once the hub answers.
+    Earlier,
     /// An earlier attempt is still running.
     InFlight,
     /// The request id was used for another body.
@@ -201,7 +196,7 @@ pub enum Reservation {
     RateLimited,
     DailyMessages,
     DailyBytes,
-    /// The hub holds as many request ids as it may.
+    /// The hub holds as many request ids as it may, of this token's or in all.
     Full,
 }
 
@@ -341,37 +336,9 @@ impl IngressTokens {
         )? > 0)
     }
 
-    /// Charges `request` to its token unless a limit refuses it or an
-    /// earlier attempt of it answers instead.
+    /// Charges `request`, posted at `timestamp_ms`, to its token unless a
+    /// limit refuses it or an earlier attempt of it was charged already.
     pub fn reserve(
-        &mut self,
-        request: &IngressRequest,
-        now_ms: u64,
-    ) -> Result<Reservation, SessionError> {
-        self.reserve_fresh(request, now_ms, now_ms)
-    }
-
-    /// What an earlier attempt of `request` answers, if one still does.
-    pub fn replay(
-        &self,
-        request: &IngressRequest,
-        now_ms: u64,
-    ) -> Result<Option<Reservation>, SessionError> {
-        let connection = self.database.connection();
-        if !live(connection, &request.token)? {
-            return Ok(None);
-        }
-        Ok(requests::peek(
-            connection,
-            &request.key(),
-            &request.digest,
-            &attempt(now_ms),
-        )?
-        .map(earlier))
-    }
-
-    /// Replays precede freshness checks, inside the same budget transaction.
-    pub fn reserve_fresh(
         &mut self,
         request: &IngressRequest,
         now_ms: u64,
@@ -403,22 +370,24 @@ impl IngressTokens {
         if deserialize_json::<TokenScopes>(&scopes, SCOPES_FIELD)?.kind == ScopeKind::Subscribe {
             return Ok(Reservation::SubscribeOnly);
         }
-        let now = to_i64(now_ms, TIME_FIELD)?;
-        let key = request.key();
-        let attempt = attempt(now_ms);
-        if let Some(reserved) = requests::existing(&transaction, &key, &request.digest, &attempt)? {
-            let reservation = earlier(reserved);
-            if reservation == Reservation::Charged {
-                transaction.commit()?;
-            }
-            return Ok(reservation);
-        }
         if now_ms.abs_diff(timestamp_ms) > TIMESTAMP_WINDOW_MS {
             return Ok(Reservation::Stale);
+        }
+        let now = to_i64(now_ms, TIME_FIELD)?;
+        let key = request.key();
+        let attempt = Attempt {
+            run: process_run(),
+            now_ms,
+        };
+        if let Some(reserved) = requests::existing(&transaction, &key, &request.digest, &attempt)? {
+            let reservation = earlier(reserved);
+            transaction.commit()?;
+            return Ok(reservation);
         }
         let last_minute = requests::count_since(
             &transaction,
             &key.principal,
+            Some(RequestNamespace::Ingress),
             now_ms.saturating_sub(MINUTE_MS),
         )?;
         if to_i64(last_minute, LIMIT_FIELD)? >= rate_per_minute {
@@ -442,7 +411,9 @@ impl IngressTokens {
         }
         match requests::insert(&transaction, &key, &request.digest, &attempt, request.bytes) {
             Ok(()) => {}
-            Err(RequestError::Full) => return Ok(Reservation::Full),
+            Err(RequestError::Full | RequestError::SenderFull | RequestError::Taken) => {
+                return Ok(Reservation::Full);
+            }
             Err(RequestError::Session(error)) => return Err(error),
         }
         transaction.execute(
@@ -463,7 +434,7 @@ impl IngressTokens {
         Ok(Reservation::Charged)
     }
 
-    /// Stores what a charged request came to, which a replay answers with.
+    /// Stores what the hub answered a request, whose charge stands.
     pub fn settle(
         &self,
         token: &MailTokenId,
@@ -478,7 +449,8 @@ impl IngressTokens {
         Ok(())
     }
 
-    /// Refunds a charged request that never settled, so it may be retried.
+    /// Refunds an unsettled request the hub sent nothing for, so it may be
+    /// retried.
     pub fn release(&mut self, token: &MailTokenId, request_id: &str) -> Result<(), SessionError> {
         let transaction = self
             .database
@@ -501,6 +473,21 @@ impl IngressTokens {
         Ok(())
     }
 
+    /// Leaves `request_id`'s charge and hub key unsettled under the dead
+    /// run `run`, as a crash between sending and answering does.
+    #[cfg(debug_assertions)]
+    pub fn crash_before_settling(
+        &self,
+        token: &MailTokenId,
+        request_id: &str,
+        run: &str,
+    ) -> Result<usize, SessionError> {
+        Ok(self.database.connection().execute(
+            "UPDATE mail_requests SET result = NULL, owner = ?3 WHERE principal = ?1 AND key = ?2",
+            params![token_principal(token), request_id, run],
+        )?)
+    }
+
     /// Drops every expired request id and the usage of days before today,
     /// which a charge does only for its own token.
     pub fn prune(&self, now_ms: u64) -> Result<usize, SessionError> {
@@ -514,40 +501,30 @@ impl IngressTokens {
     }
 }
 
-/// The retry key a token's request id is.
-pub fn token_key(token: &MailTokenId, request_id: &str) -> RequestKey {
+/// Whom the hub keeps the retry keys of a token's requests for.
+pub fn token_principal(token: &MailTokenId) -> String {
+    format!("{TOKEN_PRINCIPAL}{token}")
+}
+
+/// What charged a token's request, apart from the retry key the hub keeps.
+fn token_key(token: &MailTokenId, request_id: &str) -> RequestKey {
     RequestKey {
-        principal: format!("{TOKEN_PRINCIPAL}{token}"),
-        namespace: RequestNamespace::Caller,
+        principal: token_principal(token),
+        namespace: RequestNamespace::Ingress,
         key: request_id.to_owned(),
     }
 }
 
-fn attempt(now_ms: u64) -> Attempt<'static> {
-    Attempt {
-        run: process_run(),
-        stale_after_ms: ATTEMPT_STALE_MS,
-        now_ms,
-    }
-}
-
-/// What an earlier attempt's reservation answers. One a dead run abandoned
-/// is this attempt's now, and its charge stands.
+/// What an earlier attempt's reservation answers. A settled one, or one a
+/// dead run abandoned, was charged already, and the hub answers this one.
 fn earlier(reserved: Reserved) -> Reservation {
     match reserved {
-        Reserved::Replay { result, .. } => Reservation::Replay(result),
         Reserved::Conflict => Reservation::Mismatch,
         Reserved::InFlight => Reservation::InFlight,
-        Reserved::Fresh | Reserved::Abandoned { .. } => Reservation::Charged,
+        Reserved::Fresh | Reserved::Replay { .. } | Reserved::Abandoned { .. } => {
+            Reservation::Earlier
+        }
     }
-}
-
-fn live(connection: &Connection, token: &MailTokenId) -> Result<bool, SessionError> {
-    Ok(connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM mail_tokens WHERE token_id = ?1 AND revoked_ms IS NULL)",
-        [token.to_string()],
-        |row| row.get(0),
-    )?)
 }
 
 fn token(row: &Row<'_>) -> Result<IngressToken, SessionError> {
@@ -589,11 +566,12 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        IDEMPOTENCY_RETENTION_MS, IngressRequest, IngressTokens, NewIngressToken, Reservation,
-        ScopeKind, SecretHash, TIMESTAMP_WINDOW_MS, TokenLimits, TokenPolicy, TokenScopes,
+        IngressRequest, IngressTokens, NewIngressToken, Reservation, ScopeKind, SecretHash,
+        TIMESTAMP_WINDOW_MS, TokenLimits, TokenPolicy, TokenScopes,
     };
     use crate::StateDir;
     use crate::id::MailTokenId;
+    use crate::messages::REQUEST_RETENTION_MS;
 
     const SECRET: &str = "mtk-secret-for-tests";
     const OTHER_SECRET: &str = "another-secret";
@@ -640,6 +618,11 @@ mod tests {
             )
             .unwrap();
         (temp, state, tokens, token.id)
+    }
+
+    /// Reserves `request`, posted just now.
+    fn reserve(tokens: &mut IngressTokens, request: &IngressRequest, now: u64) -> Reservation {
+        tokens.reserve(request, now, now).unwrap()
     }
 
     fn request(token: MailTokenId, request_id: &str, body: u8) -> IngressRequest {
@@ -699,14 +682,14 @@ mod tests {
             scopes
         );
         assert_eq!(
-            tokens.reserve(&request(id, REQUEST, 1), NOW).unwrap(),
+            reserve(&mut tokens, &request(id, REQUEST, 1), NOW),
             expected
         );
     }
 
     #[test_case(false; "past")]
     #[test_case(true; "future")]
-    fn freshness_does_not_reject_a_settled_replay(future: bool) {
+    fn a_stale_timestamp_is_refused_on_every_path(future: bool) {
         let (_temp, _state, mut tokens, id) = fixture(limits());
         let first = request(id, REQUEST, 1);
         let stale = if future {
@@ -715,28 +698,17 @@ mod tests {
             NOW - TIMESTAMP_WINDOW_MS * 2
         };
         assert_eq!(
-            tokens.reserve_fresh(&first, NOW, stale).unwrap(),
+            tokens.reserve(&first, NOW, stale).unwrap(),
             Reservation::Stale
         );
-        assert_eq!(
-            tokens.reserve_fresh(&first, NOW, NOW).unwrap(),
-            Reservation::Charged
-        );
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::Charged);
         tokens.settle(&id, REQUEST, RESULT).unwrap();
-        assert_eq!(
-            tokens.replay(&first, NOW).unwrap(),
-            Some(Reservation::Replay(RESULT.into()))
-        );
-        assert_eq!(
-            tokens.reserve_fresh(&first, NOW, stale).unwrap(),
-            Reservation::Replay(RESULT.into())
-        );
-        assert_eq!(
-            tokens
-                .reserve_fresh(&request(id, REQUEST, 2), NOW, stale)
-                .unwrap(),
-            Reservation::Mismatch
-        );
+        for repeat in [first, request(id, REQUEST, 2)] {
+            assert_eq!(
+                tokens.reserve(&repeat, NOW, stale).unwrap(),
+                Reservation::Stale
+            );
+        }
     }
 
     #[test]
@@ -758,35 +730,32 @@ mod tests {
         let (_temp, _state, mut tokens, id) = fixture(limits());
         tokens.revoke(&id, NOW).unwrap();
         assert_eq!(
-            tokens.reserve(&request(id, REQUEST, 1), NOW).unwrap(),
+            reserve(&mut tokens, &request(id, REQUEST, 1), NOW),
             Reservation::Revoked
         );
     }
 
     #[test]
-    fn a_replay_answers_the_stored_result_without_charging_again() {
+    fn a_repeat_is_never_charged_again() {
         let (_temp, _state, mut tokens, id) = fixture(limits());
         let first = request(id, REQUEST, 1);
-        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::Charged);
-        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::InFlight);
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::Charged);
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::InFlight);
         tokens.settle(&id, REQUEST, RESULT).unwrap();
         for _ in 0..ROUNDS {
-            assert_eq!(
-                tokens.reserve(&first, NOW).unwrap(),
-                Reservation::Replay(RESULT.into())
-            );
+            assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::Earlier);
         }
         assert_eq!(
-            tokens.reserve(&request(id, REQUEST, 2), NOW).unwrap(),
+            reserve(&mut tokens, &request(id, REQUEST, 2), NOW),
             Reservation::Mismatch
         );
         let charged = (1..DAILY_MESSAGES)
-            .map(|index| tokens.reserve(&request(id, &index.to_string(), 1), NOW))
-            .filter(|reserved| *reserved.as_ref().unwrap() == Reservation::Charged)
+            .map(|index| reserve(&mut tokens, &request(id, &index.to_string(), 1), NOW))
+            .filter(|reserved| *reserved == Reservation::Charged)
             .count();
         assert_eq!(charged, DAILY_MESSAGES as usize - 1);
         assert_eq!(
-            tokens.reserve(&request(id, "over", 1), NOW).unwrap(),
+            reserve(&mut tokens, &request(id, "over", 1), NOW),
             Reservation::DailyMessages
         );
     }
@@ -798,27 +767,30 @@ mod tests {
             ..limits()
         });
         let first = request(id, REQUEST, 1);
-        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::Charged);
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::Charged);
         tokens.release(&id, REQUEST).unwrap();
-        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::Charged);
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::Charged);
     }
 
     #[test]
-    fn a_request_an_earlier_run_left_unsettled_is_taken_over_without_charging_again() {
+    fn a_request_an_earlier_run_left_unsettled_is_taken_over_uncharged() {
         let (_temp, _state, mut tokens, id) = fixture(TokenLimits {
-            daily_messages: 1,
+            daily_messages: 2,
             ..limits()
         });
         let first = request(id, REQUEST, 1);
-        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::Charged);
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::Charged);
         tokens
             .database
             .connection()
             .execute("UPDATE mail_requests SET owner = ?1", [EARLIER_RUN])
             .unwrap();
-        assert_eq!(tokens.replay(&first, NOW).unwrap(), None);
-        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::Charged);
-        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::InFlight);
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::Earlier);
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::InFlight);
+        assert_eq!(
+            reserve(&mut tokens, &request(id, "second", 1), NOW),
+            Reservation::Charged
+        );
     }
 
     #[test_case(TokenLimits { rate_per_minute: 1, ..limits() }, Reservation::RateLimited; "rate")]
@@ -827,11 +799,11 @@ mod tests {
     fn a_second_request_past_a_limit_is_refused(limits: TokenLimits, refusal: Reservation) {
         let (_temp, _state, mut tokens, id) = fixture(limits);
         assert_eq!(
-            tokens.reserve(&request(id, REQUEST, 1), NOW).unwrap(),
+            reserve(&mut tokens, &request(id, REQUEST, 1), NOW),
             Reservation::Charged
         );
         assert_eq!(
-            tokens.reserve(&request(id, "second", 1), NOW).unwrap(),
+            reserve(&mut tokens, &request(id, "second", 1), NOW),
             refusal
         );
     }
@@ -843,21 +815,21 @@ mod tests {
             ..limits()
         });
         let first = request(id, REQUEST, 1);
-        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::Charged);
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::Charged);
         tokens.settle(&id, REQUEST, RESULT).unwrap();
-        let later = NOW + IDEMPOTENCY_RETENTION_MS;
-        assert_eq!(tokens.reserve(&first, later).unwrap(), Reservation::Charged);
+        let later = NOW + REQUEST_RETENTION_MS;
+        assert_eq!(reserve(&mut tokens, &first, later), Reservation::Charged);
     }
 
     #[test_case(0, 0; "fresh_records_stay")]
-    #[test_case(IDEMPOTENCY_RETENTION_MS, 2; "a_day_later_the_record_and_its_usage_go")]
+    #[test_case(REQUEST_RETENTION_MS, 2; "a_day_later_the_record_and_its_usage_go")]
     fn pruning_drops_idempotency_and_usage_of_tokens_that_stopped_sending(
         age_ms: u64,
         removed: usize,
     ) {
         let (_temp, _state, mut tokens, id) = fixture(limits());
         let first = request(id, REQUEST, 1);
-        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::Charged);
+        assert_eq!(reserve(&mut tokens, &first, NOW), Reservation::Charged);
         tokens.settle(&id, REQUEST, RESULT).unwrap();
 
         assert_eq!(tokens.prune(NOW + age_ms).unwrap(), removed);
@@ -875,7 +847,7 @@ mod tests {
                         (0..ROUNDS)
                             .filter(|round| {
                                 let request_id = format!("{reserver}-{round}");
-                                tokens.reserve(&request(id, &request_id, 1), NOW).unwrap()
+                                reserve(&mut tokens, &request(id, &request_id, 1), NOW)
                                     == Reservation::Charged
                             })
                             .count()

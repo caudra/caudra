@@ -111,13 +111,13 @@ pub enum MailFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
-    /// `replay` when the receipt is the one an earlier send under the same
-    /// retry key got.
+    /// `replay` names the route an earlier send under the same retry key
+    /// went out from, when the receipt is the one it got.
     Sent {
         id: u64,
         receipt: SendReceipt,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        replay: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<String>,
     },
     /// `queued_until_ms` is when the hub's queue drops this mail, set only
     /// for mail it held for an `@alias`. The node takes such mail until then
@@ -236,11 +236,13 @@ pub enum MailFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
+    /// `replay` names the route an earlier publication under the same
+    /// retry key went out from, when the result is the one it got.
     Published {
         id: u64,
         result: Publication,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        replay: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<String>,
     },
     /// Runs `op` on the hub's commissions for the agent of the session
     /// `route` names, after every frame the node sent before it.
@@ -520,19 +522,20 @@ pub enum MailError {
     Protocol(&'static str),
 }
 
-/// The hub's answer to a send or publication: `replay` when it is the one
-/// an earlier request under the same retry key got.
+/// The hub's answer to a send or publication. `replay` names the route the
+/// first request under the same retry key went out from, when the answer
+/// is the one it got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answered<T> {
     pub answer: T,
-    pub replay: bool,
+    pub replay: Option<String>,
 }
 
 impl<T> Answered<T> {
     pub fn fresh(answer: T) -> Self {
         Self {
             answer,
-            replay: false,
+            replay: None,
         }
     }
 }
@@ -1426,15 +1429,15 @@ mod tests {
         }
     }
 
-    fn sent(replay: bool) -> MailFrame {
+    fn sent(replay: Option<&str>) -> MailFrame {
         MailFrame::Sent {
             id: 7,
             receipt: SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None),
-            replay,
+            replay: replay.map(str::to_owned),
         }
     }
 
-    fn published(replay: bool) -> MailFrame {
+    fn published(replay: Option<&str>) -> MailFrame {
         MailFrame::Published {
             id: 11,
             result: Ok(Box::new(PublishReceipt {
@@ -1444,7 +1447,7 @@ mod tests {
                 skipped: 0,
                 queued: Vec::new(),
             })),
-            replay,
+            replay: replay.map(str::to_owned),
         }
     }
 
@@ -1575,12 +1578,12 @@ mod tests {
     #[test_case(MailFrame::Revoke { route: HOST.into(), commission: CommissionId::generate(), reason: TEXT.into() }; "revoke")]
     #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
     #[test_case(MailFrame::List { id: 3 }; "list")]
-    #[test_case(sent(false); "sent")]
-    #[test_case(sent(true); "sent_replay")]
+    #[test_case(sent(None); "sent")]
+    #[test_case(sent(Some(HOST)); "sent_replay")]
     #[test_case(MailFrame::Send { id: 8, target: HOST.into(), delivery: Box::new(chained()), key: Some(REQUEST_KEY.into()) }; "send_keyed")]
     #[test_case(MailFrame::Publish { id: 11, delivery: Box::new(chained()), key: Some(REQUEST_KEY.into()) }; "publish_keyed")]
-    #[test_case(published(false); "published")]
-    #[test_case(published(true); "published_replay")]
+    #[test_case(published(None); "published")]
+    #[test_case(published(Some(HOST)); "published_replay")]
     #[test_case(command(MailCommand::Send { from: SENDER_NAME.into(), to: format!("@{SENDER_NAME}"), text: TEXT.into(), key: Some(REQUEST_KEY.into()) }); "command_send_keyed")]
     #[test_case(command(MailCommand::Publish { from: SENDER_NAME.into(), topic: GROUP.into(), text: TEXT.into(), key: Some(REQUEST_KEY.into()) }); "command_publish_keyed")]
     #[test_case(command(MailCommand::Broadcast { from: SENDER_NAME.into(), text: TEXT.into(), key: None }); "command_broadcast")]
@@ -1608,7 +1611,7 @@ mod tests {
     #[test_case(MailFrame::Note { route: HOST.into(), note: Box::new(HistoryNote::Seen { sender_route: HOST.into(), message_id: MESSAGE_ID.into() }) }; "note")]
     #[test_case(MailFrame::Admitted { token: SettlementToken { row: 4, agent: AgentId::generate(), nonce: SETTLEMENT_NONCE.into() }, status: STATUS_HELD.into(), reason: Some(TEXT.into()) }; "admitted")]
     #[test_case(MailFrame::Publish { id: 11, delivery: Box::new(chained()), key: None }; "publish")]
-    #[test_case(MailFrame::Published { id: 11, result: Err(PublishRefusal::new(PublishRefusalKind::GroupFull, STALE_REVIEW)), replay: false }; "published_refused")]
+    #[test_case(MailFrame::Published { id: 11, result: Err(PublishRefusal::new(PublishRefusalKind::GroupFull, STALE_REVIEW)), replay: None }; "published_refused")]
     fn frames_round_trip_through_the_stream(frame: MailFrame) {
         let bytes = encode(&frame).unwrap();
         let read = smol::block_on(read_frame(&mut Cursor::new(bytes))).unwrap();

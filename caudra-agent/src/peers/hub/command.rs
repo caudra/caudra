@@ -112,7 +112,8 @@ impl<S: MailStore> MailRouter<S> {
                 let principal = sender.key_principal(&delivery.sender.name);
                 KeyedRequest::new(principal, key, &target, &delivery)
             })
-            .transpose()?;
+            .transpose()
+            .map_err(|refusal| refusal.reason().to_owned())?;
         if let Some(request) = &request {
             let admitted = history
                 .history
@@ -124,15 +125,18 @@ impl<S: MailStore> MailRouter<S> {
                 .map_err(|error| format!("{NOT_RECORDED}: {error}"))?
                 .map_err(|refusal| refusal.reason().to_owned())?;
             if let Admitted::Earlier(earlier) = admitted {
-                let earlier = self.resend(delivery, request, *earlier).await;
+                let earlier = self.resend(request, *earlier).await;
                 return Ok(Answered {
-                    answer: untargeted(earlier.publish_receipt(PeerAudience::Direct)),
-                    replay: true,
+                    answer: untargeted(earlier.publish_receipt()),
+                    replay: Some(earlier.sender_route()),
                 });
             }
         }
         self.refresh_detached();
-        let holder = lock(&router.state).alias_holder(&handle);
+        let (holder, frozen) = {
+            let mut state = lock(&router.state);
+            (state.alias_holder(&handle), state.qualified(&target))
+        };
         let destination = Destination {
             target: target.clone(),
             session: holder.as_ref().map_or_else(
@@ -156,17 +160,35 @@ impl<S: MailStore> MailRouter<S> {
                 let plan = Plan {
                     issued_ms: now,
                     stamp: stamp.clone(),
-                    destinations: vec![destination.clone()],
+                    delivery: delivery.clone(),
+                    destinations: vec![Destination {
+                        target: frozen,
+                        ..destination.clone()
+                    }],
                     skipped: 0,
-                    thread: None,
+                    author: None,
                 };
                 let (request, run) = (request.clone(), Arc::clone(&router.options.run));
                 history
                     .history
                     .query(move |log| {
-                        requests::record_frozen(log, &request, &run, &entry, &plan, |log| {
-                            log.record(&entry, &[recipient])
-                        })
+                        requests::record_frozen(
+                            log,
+                            &request,
+                            &run,
+                            &entry,
+                            &plan,
+                            |log, freeze| {
+                                log.record_fan_out(
+                                    &entry,
+                                    &[recipient],
+                                    usize::MAX,
+                                    0,
+                                    Some(freeze),
+                                )
+                                .map(|recorded| recorded.seq)
+                            },
+                        )
                     })
                     .await
             }
@@ -194,7 +216,7 @@ impl<S: MailStore> MailRouter<S> {
             };
             history
                 .history
-                .report(move |log| requests::settle(log, &request, &settled));
+                .report(move |log| requests::settle(log, &request, settled));
         }
         Ok(Answered::fresh(untargeted(PublishReceipt {
             message_id,
@@ -433,7 +455,7 @@ fn read_log(
 fn receipt(answered: Answered<PublishReceipt>) -> CommandAnswer {
     CommandAnswer::Receipt {
         receipt: answered.answer,
-        replay: answered.replay,
+        replay: answered.replay.is_some(),
     }
 }
 

@@ -6,7 +6,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
-use caudra_agent::peers::hub::{ExternalSender, MailRouter, SqliteMailStore};
+use caudra_agent::peers::hub::{
+    ExternalSender, MailRouter, REQUEST_CONFLICT, REQUEST_IN_FLIGHT, SqliteMailStore,
+};
 use caudra_agent::peers::mail::SenderNode;
 use caudra_agent::peers::parse_handle_address;
 use caudra_agent::peers::script::parse_label;
@@ -156,21 +158,6 @@ impl MailIngress {
         }
         let request: MailRequest =
             serde_json::from_slice(&body).map_err(|_| MailError::bad(INVALID_REQUEST))?;
-        let reservation = IngressRequest {
-            token: token.id,
-            request_id: request.request_id.clone(),
-            digest: request.digest(publish),
-            bytes: request.text.len() as u64,
-        };
-        let now = now_ms();
-        let replay = reservation.clone();
-        if let Some(earlier) = self
-            .database(move |tokens| tokens.replay(&replay, now))
-            .await?
-            && let Some(response) = reservation_response(earlier, now)?
-        {
-            return Ok(response);
-        }
         let destination = request.destination(publish)?;
         if !allowed(&token, destination, publish) {
             return Err(MailError::new(StatusCode::FORBIDDEN, OUT_OF_SCOPE));
@@ -183,38 +170,58 @@ impl MailIngress {
             node: self.node.clone(),
             hold: token.policy != TokenPolicy::Accept,
         };
-        let timestamp = request.timestamp_ms;
-        let reserved = self
-            .database(move |tokens| tokens.reserve_fresh(&reservation, now, timestamp))
-            .await?;
-        if let Some(response) = reservation_response(reserved, now)? {
-            return Ok(response);
-        }
+        let reservation = IngressRequest {
+            token: token.id,
+            request_id: request.request_id.clone(),
+            digest: request.digest(publish),
+            bytes: request.text.len() as u64,
+        };
+        let (now, timestamp) = (now_ms(), request.timestamp_ms);
+        let charged = match self
+            .database(move |tokens| tokens.reserve(&reservation, now, timestamp))
+            .await?
+        {
+            Reservation::Charged => true,
+            Reservation::Earlier => false,
+            refused => return Err(reservation_refusal(refused, now)),
+        };
+        let key = Some(request.request_id.clone());
         let admitted = if publish {
             self.router
-                .publish_external(&sender, destination, &request.text, None)
+                .publish_external(&sender, destination, &request.text, key)
                 .await
         } else {
             self.router
-                .admit_external(&sender, destination, &request.text, None)
+                .admit_external(&sender, destination, &request.text, key)
                 .await
         };
-        let id = token.id;
-        let request_id = request.request_id;
-        match admitted {
+        let (id, request_id) = (token.id, request.request_id);
+        let (outcome, stored) = match admitted {
             Ok(receipt) => {
                 let result = serde_json::to_string(&receipt.answer).map_err(MailError::internal)?;
-                let stored = result.clone();
-                self.database(move |tokens| tokens.settle(&id, &request_id, &stored))
-                    .await?;
-                Ok(json_response(result))
+                (Ok(json_response(result.clone())), result)
             }
-            Err(_) => {
-                self.database(move |tokens| tokens.release(&id, &request_id))
-                    .await?;
-                Err(MailError::unavailable())
-            }
+            Err(reason) => (Err(hub_refusal(&reason)), reason),
+        };
+        // A charge stands once anything may have gone out: always for an
+        // earlier attempt's, and for this one's once the hub answered.
+        if charged && outcome.is_err() {
+            self.database(move |tokens| tokens.release(&id, &request_id))
+                .await?;
+        } else {
+            self.database(move |tokens| tokens.settle(&id, &request_id, &stored))
+                .await?;
         }
+        outcome
+    }
+}
+
+/// The refusal the hub answered a request with, by its reason.
+fn hub_refusal(reason: &str) -> MailError {
+    match reason {
+        REQUEST_CONFLICT => MailError::new(StatusCode::CONFLICT, MISMATCH),
+        REQUEST_IN_FLIGHT => MailError::new(StatusCode::CONFLICT, IN_FLIGHT),
+        _ => MailError::unavailable(),
     }
 }
 
@@ -308,24 +315,21 @@ fn verify_signature(key: &[u8], body: &[u8], signature: &str) -> Result<(), Mail
         .map_err(|_| MailError::unauthorized())
 }
 
-fn reservation_response(reserved: Reservation, now: u64) -> Result<Option<Response>, MailError> {
-    match reserved {
-        Reservation::Replay(result) => Ok(Some(json_response(result))),
-        Reservation::Charged => Ok(None),
-        Reservation::Revoked | Reservation::SubscribeOnly => Err(MailError::unauthorized()),
-        Reservation::Stale => Err(MailError::bad(STALE)),
-        Reservation::Mismatch => Err(MailError::new(StatusCode::CONFLICT, MISMATCH)),
-        Reservation::InFlight => Err(MailError::new(StatusCode::CONFLICT, IN_FLIGHT)),
-        Reservation::RateLimited => Err(MailError::limited(RATE_LIMITED, MINUTE_SECONDS)),
-        Reservation::Full => Err(MailError::unavailable()),
-        Reservation::DailyMessages => Err(MailError::limited(
-            DAILY_MESSAGES,
-            DAY_SECONDS - now / 1000 % DAY_SECONDS,
-        )),
-        Reservation::DailyBytes => Err(MailError::limited(
-            DAILY_BYTES,
-            DAY_SECONDS - now / 1000 % DAY_SECONDS,
-        )),
+/// Why a request was refused before the hub saw it.
+fn reservation_refusal(refused: Reservation, now: u64) -> MailError {
+    match refused {
+        Reservation::Revoked | Reservation::SubscribeOnly => MailError::unauthorized(),
+        Reservation::Stale => MailError::bad(STALE),
+        Reservation::Mismatch => MailError::new(StatusCode::CONFLICT, MISMATCH),
+        Reservation::InFlight => MailError::new(StatusCode::CONFLICT, IN_FLIGHT),
+        Reservation::RateLimited => MailError::limited(RATE_LIMITED, MINUTE_SECONDS),
+        Reservation::Charged | Reservation::Earlier | Reservation::Full => MailError::unavailable(),
+        Reservation::DailyMessages => {
+            MailError::limited(DAILY_MESSAGES, DAY_SECONDS - now / 1000 % DAY_SECONDS)
+        }
+        Reservation::DailyBytes => {
+            MailError::limited(DAILY_BYTES, DAY_SECONDS - now / 1000 % DAY_SECONDS)
+        }
     }
 }
 
@@ -474,7 +478,8 @@ mod tests {
     use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
     use caudra_config::InboundPolicy;
     use caudra_storage::id::SessionId;
-    use caudra_storage::mail_ingress::TIMESTAMP_WINDOW_MS;
+    use caudra_storage::mail_ingress::{IngressTokens, TIMESTAMP_WINDOW_MS};
+    use caudra_storage::messages::{GroupPolicy, WorkFilter};
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
     #[cfg(unix)]
     use hmac::{Hmac, KeyInit, Mac};
@@ -525,6 +530,10 @@ mod tests {
     const MODE_MASK: u32 = 0o777;
     #[cfg(unix)]
     const MOVED_KEY: &str = "moved-key";
+    const GROUP: &str = "ci-triage";
+    const DEAD_RUN: &str = "a-run-that-died";
+    const ROWS: u32 = 10;
+    const BOTH_KEYS: &str = "the charge and the hub's key both stay unsettled";
 
     fn access(host: Option<PeerHost>) -> Access {
         Access {
@@ -824,7 +833,6 @@ mod tests {
         assert_eq!(first.status, StatusCode::OK);
         if changed {
             body["text"] = SECOND.into();
-            body["topic"] = SECOND.into();
         }
         let replay = send(&server, &token, &body, true);
         if changed {
@@ -833,7 +841,6 @@ mod tests {
             assert_eq!(replay.body, first.body);
         }
         body["request_id"] = SECOND.into();
-        body["topic"] = TOPIC.into();
         assert_eq!(send(&server, &token, &body, true).status, StatusCode::OK);
     }
 
@@ -902,6 +909,53 @@ mod tests {
 
         assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
         assert_eq!(replay.body, first.body);
+    }
+
+    /// The hub sent a request and recorded it, then its run died before
+    /// either key settled. A retry takes both over, charges nothing, and
+    /// sends nothing again: one message in the history and one work item.
+    #[test]
+    fn a_request_a_crash_left_unsettled_is_taken_over_once() {
+        let server = TestServer::start_claimed_with_access(access(None));
+        let record = read_record(&record_path(&server.state_dir))
+            .unwrap()
+            .unwrap();
+        let client = ServeClient::new().unwrap();
+        let command =
+            |command: MailCommand| client.mail_command(&record, &command, TIMEOUT).unwrap();
+        command(MailCommand::CreateGroup {
+            name: GROUP.into(),
+            patterns: vec![PATTERN.into()],
+            policy: GroupPolicy::default(),
+        });
+        let token = create(&server, |spec| spec["daily_messages"] = 1.into());
+        let body = payload(true, TOPIC);
+        let first = send(&server, &token, &body, true);
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let unsettled = IngressTokens::open(&server.state_dir)
+            .unwrap()
+            .crash_before_settling(&token.token.id, REQUEST, DEAD_RUN)
+            .unwrap();
+        assert_eq!(unsettled, 2, "{BOTH_KEYS}");
+
+        let retry = send(&server, &token, &body, true);
+
+        assert_eq!(retry.status, StatusCode::OK, "{}", retry.body);
+        assert_eq!(retry.body, first.body);
+        let CommandAnswer::Log { entries } = command(MailCommand::Log {
+            channel: LogChannel::All,
+            limit: ROWS,
+        }) else {
+            panic!("expected the log");
+        };
+        let CommandAnswer::Work { items } = command(MailCommand::Work {
+            filter: WorkFilter::default(),
+            before: None,
+            limit: ROWS,
+        }) else {
+            panic!("expected the work");
+        };
+        assert_eq!((entries.len(), items.len()), (1, 1));
     }
 
     #[test_case("rate_per_minute", RATE_LIMITED; "rate")]

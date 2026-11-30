@@ -1474,7 +1474,7 @@ impl<S: MailStore> Router<S> {
                 .send_async(MailFrame::Sent {
                     id,
                     receipt,
-                    replay: false,
+                    replay: None,
                 })
                 .await;
         })
@@ -2755,8 +2755,8 @@ mod tests {
         Settlement,
     };
     use caudra_storage::messages::{
-        GroupPolicy, HistoryChannel, MAX_THREAD_REPLIES, MessageLog, MessageRef, MessageThread,
-        Retention, WorkFilter,
+        GroupPolicy, HistoryChannel, MAX_PRINCIPAL_REQUESTS, MAX_THREAD_REPLIES, MessageLog,
+        MessageRef, MessageThread, Retention, STALE_ATTEMPT_MS, WorkFilter,
     };
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::future;
@@ -2772,6 +2772,7 @@ mod tests {
     };
     use super::command::NO_HUB_HISTORY;
     use super::directory::directory_frame;
+    use super::requests::{SENDER_REQUESTS_FULL, SESSION_PRINCIPAL, Settled};
     use super::{
         ALIAS_HELD, AgentPin, CHAIN_STOPPED, ExternalSender, HELLO_FIRST, HOP_LIMIT, HUB_FRAME,
         HUB_FULL, HUB_RATE_LIMITED, HUB_STORE, HubHistory, INVALID_CAUSE, MAIL_RETENTION,
@@ -5515,8 +5516,9 @@ mod tests {
     }
 
     impl<S: MailStore> Node<S> {
-        /// The answer to the next send, and whether the hub replayed it.
-        fn answered(&self) -> (SendReceipt, bool) {
+        /// The answer to the next send, and the route the first attempt
+        /// sent from when the hub replayed it.
+        fn answered(&self) -> (SendReceipt, Option<String>) {
             match self.next() {
                 MailFrame::Sent {
                     receipt, replay, ..
@@ -5538,9 +5540,9 @@ mod tests {
             });
         }
 
-        /// The answer to the next publication, and whether the hub
-        /// replayed it.
-        fn published(&self) -> (Publication, bool) {
+        /// The answer to the next publication, and the route the first
+        /// attempt sent from when the hub replayed it.
+        fn published(&self) -> (Publication, Option<String>) {
             match self.next() {
                 MailFrame::Published { result, replay, .. } => (result, replay),
                 frame => panic!("expected a publication answer, got {frame:?}"),
@@ -5575,7 +5577,11 @@ mod tests {
     /// What the hub answered `request` of `text` under `RETRY_KEY` from
     /// `node`: the message id it names, else why it refused, and whether it
     /// replayed an earlier answer. Nobody takes the request live.
-    fn keyed(node: &mut Node, request: Request, text: &str) -> (Result<String, String>, bool) {
+    fn keyed(
+        node: &mut Node,
+        request: Request,
+        text: &str,
+    ) -> (Result<String, String>, Option<String>) {
         let sent = Delivery {
             text: text.into(),
             ..delivery(&node.route)
@@ -5615,7 +5621,7 @@ mod tests {
                     Some(RETRY_KEY),
                 );
                 let (receipt, replay) = sender.answered();
-                (receipt.message_id, replay)
+                (receipt.message_id, replay.is_some())
             }
             Origin::Script(label) => match sender.command(MailCommand::Send {
                 from: label.into(),
@@ -5638,7 +5644,7 @@ mod tests {
         let first = delivery(&sender.route);
         sender.send_keyed(&handle_address(ALIAS), first.clone(), Some(RETRY_KEY));
         let (receipt, replay) = sender.answered();
-        assert!(!replay);
+        assert_eq!(replay, None);
         let route = restarted(&sender.route);
         drop(sender);
         let mut sender = Node::link_as(&hub, OTHER_NODE, route, None);
@@ -5650,7 +5656,7 @@ mod tests {
         );
 
         let (replayed, replay) = sender.answered();
-        assert!(replay);
+        assert_eq!(replay, Some(first.sender.route.target()));
         assert_eq!(replayed, receipt);
         assert_eq!(replayed.message_id, first.message_id);
         assert_eq!(hub.queued(), 1, "{ONE_RECORD}");
@@ -5668,12 +5674,12 @@ mod tests {
         subscriber.answer(id, &received);
         let (first, replay) = publisher.published();
         let first = first.unwrap();
-        assert!(!replay);
+        assert_eq!(replay, None);
 
         publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
 
         let (again, replay) = publisher.published();
-        assert!(replay);
+        assert_eq!(replay, Some(publisher.route.target()));
         assert_eq!(again.unwrap(), first);
         assert!(subscriber.frames.is_empty());
     }
@@ -5691,7 +5697,7 @@ mod tests {
 
         let again = keyed(&mut sender, request, OTHER_TEXT);
 
-        assert_eq!(again, (Err(REQUEST_CONFLICT.into()), false));
+        assert_eq!(again, (Err(REQUEST_CONFLICT.into()), None));
     }
 
     #[test]
@@ -5723,7 +5729,7 @@ mod tests {
         };
         assert_eq!(
             (id, reason(&receipt), replay),
-            (second, (STATUS_UNAVAILABLE, Some(REQUEST_IN_FLIGHT)), false)
+            (second, (STATUS_UNAVAILABLE, Some(REQUEST_IN_FLIGHT)), None)
         );
         assert!(holder.frames.is_empty());
     }
@@ -5769,7 +5775,7 @@ mod tests {
             sender = Node::link_as(&restarted, OTHER_NODE, route, None);
             (Some((hub, holder)), restarted, holder_again)
         } else {
-            hub.advance(super::requests::STALE_ATTEMPT_MS + 1);
+            hub.advance(STALE_ATTEMPT_MS + 1);
             (None, hub, holder)
         };
 
@@ -5780,7 +5786,7 @@ mod tests {
         );
 
         let (receipt, replay) = sender.answered();
-        assert!(replay);
+        assert_eq!(replay, Some(first.sender.route.target()));
         assert_eq!(
             (reason(&receipt), receipt.message_id.as_str()),
             ((STATUS_QUEUED, Some(SCREENING)), first.message_id.as_str())
@@ -5848,11 +5854,146 @@ mod tests {
             .iter()
             .find(|recipient| recipient.target == unknown_target)
             .map(|recipient| recipient.status.as_str());
-        assert!(replay);
+        assert_eq!(replay, Some(first.sender.route.target()));
         assert_eq!(receipt.message_id, first.message_id);
         assert_eq!(outcome, Some(expected));
         assert!(taken.frames.is_empty());
         assert!(unknown.frames.is_empty());
+    }
+
+    /// The receiving host took the mail, but its answer never reached the
+    /// hub. A repeat sends the delivery the hub froze, which the host knows
+    /// for the one it took, rather than one rebuilt from the repeat.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_answer_is_sent_again_as_the_delivery_the_receiver_took() {
+        let receiving = directory();
+        let host = PeerHost::unlinked_in(receiving.path().to_owned(), Arc::default()).unwrap();
+        let session = host
+            .register(descriptor(receiving.path(), InboundPolicy::Accept))
+            .unwrap();
+        session
+            .set_subscriptions(vec![TOPIC.into()], false)
+            .unwrap();
+        let history = tempdir().unwrap();
+        let hub = Hub::recorded(history.path());
+        let subscriber = Node::link_as(&hub, NODE, session.0.route.clone(), None);
+        subscriber.subscribe();
+        let publisher = Node::link(&hub, OTHER_NODE, None);
+        publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
+        let (id, received, queued_until_ms) = subscriber.delivered_until();
+        let taken = host.receive_mail(received.clone(), queued_until_ms, None);
+        subscriber.answer_with(id, &received, STATUS_UNKNOWN, None);
+        assert_eq!(first_status(publisher.published().0), STATUS_UNKNOWN);
+
+        publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
+
+        let (id, resent, queued_until_ms) = subscriber.delivered_until();
+        let again = host.receive_mail(resent.clone(), queued_until_ms, None);
+        subscriber.receive(MailFrame::Receipt {
+            id,
+            receipt: again.clone(),
+        });
+        let (publication, replay) = publisher.published();
+        assert_eq!(
+            serde_json::to_value(&resent).unwrap(),
+            serde_json::to_value(&received).unwrap()
+        );
+        assert_eq!(taken.status, STATUS_QUEUED);
+        assert_eq!(again, taken);
+        assert_eq!(first_status(publication), STATUS_QUEUED);
+        assert_eq!(replay, Some(publisher.route.target()));
+        assert_eq!(session.claim().unwrap().messages().len(), 1);
+    }
+
+    fn first_status(publication: Publication) -> String {
+        publication.unwrap().recipients[0].status.clone()
+    }
+
+    /// Two repeats overlap while the first answer is unknown: only one sends
+    /// again, the other answers what is known so far, and the outcome the
+    /// resend learns is what every later repeat answers.
+    #[test]
+    fn overlapping_repeats_send_a_lost_answer_again_once() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let subscriber = Node::link(&hub, NODE, None);
+        subscriber.subscribe();
+        let publisher = Node::link(&hub, OTHER_NODE, None);
+        let repeat = || publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
+        repeat();
+        let (id, received) = subscriber.delivered();
+        subscriber.answer_with(id, &received, STATUS_UNKNOWN, None);
+        assert_eq!(first_status(publisher.published().0), STATUS_UNKNOWN);
+
+        repeat();
+        let (id, resent) = subscriber.delivered();
+        repeat();
+        let (overlapped, overlapped_replay) = publisher.published();
+        subscriber.answer(id, &resent);
+        let resent_answer = first_status(publisher.published().0);
+        repeat();
+        let later = first_status(publisher.published().0);
+
+        assert!(overlapped_replay.is_some());
+        assert_eq!(first_status(overlapped), STATUS_UNKNOWN);
+        assert_eq!(resent_answer, STATUS_QUEUED);
+        assert_eq!(later, STATUS_QUEUED);
+        assert!(subscriber.frames.is_empty());
+    }
+
+    #[test]
+    fn a_resend_learns_only_the_outcomes_still_unknown() {
+        let settled = |statuses: [&str; 3]| Settled {
+            run: None,
+            outcomes: statuses.map(|status| (status.to_owned(), None)).to_vec(),
+            queued: Vec::new(),
+        };
+
+        let merged = settled([STATUS_QUEUED, STATUS_UNKNOWN, STATUS_UNKNOWN]).merged(settled([
+            STATUS_UNKNOWN,
+            STATUS_REFUSED,
+            STATUS_UNKNOWN,
+        ]));
+
+        assert_eq!(
+            merged.outcomes,
+            settled([STATUS_QUEUED, STATUS_REFUSED, STATUS_UNKNOWN]).outcomes
+        );
+    }
+
+    /// A sender holding its share of retry keys is refused a new one while
+    /// every key it holds stays, and another sender still sends.
+    #[test]
+    fn a_sender_at_its_share_of_retry_keys_is_refused_a_new_one() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let principal = format!("{SESSION_PRINCIPAL}{OTHER_NODE}:{}", sender.route.session);
+        let now_ms = hub.clock.load(Ordering::Relaxed);
+        smol::block_on(
+            hub.router
+                .0
+                .history
+                .as_ref()
+                .unwrap()
+                .history
+                .query(move |log| {
+                    Ok(log
+                        .requests()
+                        .seed(&principal, MAX_PRINCIPAL_REQUESTS, now_ms)?)
+                }),
+        )
+        .unwrap();
+
+        let refused = keyed(&mut sender, Request::Send, TEXT);
+
+        let mut other = Node::link(&hub, THIRD_NODE, None);
+        let (sent, _) = keyed(&mut other, Request::Send, TEXT);
+        assert_eq!(refused, (Err(SENDER_REQUESTS_FULL.into()), None));
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(hub.queued(), 1);
     }
 
     /// Sending a recorded publication again answers the work it first
@@ -6188,7 +6329,7 @@ mod tests {
             .publish_keyed(topic(), reply(&thread.replier, &thread.root), RETRY_KEY);
 
         let (again, replay) = thread.replier.published();
-        assert!(replay);
+        assert_eq!(replay, Some(thread.replier.route.target()));
         assert_eq!(again.unwrap(), first.unwrap());
         assert!(thread.watcher.frames.is_empty() && thread.author.frames.is_empty());
     }

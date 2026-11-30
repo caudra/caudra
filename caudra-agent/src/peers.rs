@@ -35,8 +35,8 @@ pub use caudra_storage::messages::{
     WorkState,
 };
 use caudra_storage::messages::{
-    MessageAudience, MessageRef, MessageSender, MessageThread, NewMessage, StoredMessage,
-    check_request_key,
+    MessageAudience, MessageRef, MessageSender, MessageThread, NewMessage, REQUEST_RETENTION_MS,
+    StoredMessage, check_request_key,
 };
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
 use caudra_storage::{derived_phrase, random_task_id};
@@ -58,8 +58,8 @@ use hub::REQUEST_CONFLICT;
 use ledger::{ChannelRead, HistoryAnswer, HistoryNote, HistoryRead, Ledger, picked};
 pub use mail::SenderNode;
 use mail::{
-    CommandAnswer, Directory, MailCommand, MailFrame, MailLink, MailSettlement, RegisteredAgent,
-    SettlementOutcome, TurnSpend,
+    Answered, CommandAnswer, Directory, MailCommand, MailFrame, MailLink, MailSettlement,
+    RegisteredAgent, SettlementOutcome, TurnSpend,
 };
 pub use observe::{
     FinishedCommission, MessageKey, MessageObserver, ObservedMessage, ObservedSender,
@@ -139,8 +139,11 @@ const MAX_CORRELATION_BYTES: usize = 256;
 const MAX_TARGET_BYTES: usize = 128;
 const MAX_HANDLE_BYTES: usize = 32;
 const HANDLE_PREFIX: char = '@';
+const ROUTE_SCHEME: &str = "p1";
 /// Sets a retry key's entry in the retry tables apart from a call's.
 const KEY_ENTRY_PREFIX: &str = "key:";
+/// Sets an automation's retry keys apart from its session's.
+const AUTOMATION_ENTRY_PREFIX: &str = "automation:";
 /// Separates a messaging name from the agent a reclaimed name needs named.
 const AGENT_SEPARATOR: char = '#';
 const HANDLE_DOMAIN: &str = "caudra.messaging-name.v1";
@@ -1172,6 +1175,11 @@ impl Issued {
     ) -> Result<bool, SendFailure> {
         match request {
             RequestIdentity::Call(_) => self.check_retry(fingerprint, epoch).map(|()| true),
+            RequestIdentity::Key(_)
+                if wall_ms() > self.issued_ms.saturating_add(REQUEST_RETENTION_MS) =>
+            {
+                Ok(false)
+            }
             RequestIdentity::Key(_) if &self.fingerprint != fingerprint => {
                 Err(SendFailure::new(SendFailureKind::Refused, REQUEST_CONFLICT))
             }
@@ -1208,8 +1216,9 @@ pub enum RequestIdentity {
 }
 
 impl RequestIdentity {
-    /// The request's entry in the session's retry tables.
-    fn entry(&self) -> Result<String, SendFailure> {
+    /// The request's entry in the session's retry tables, a retry key's
+    /// apart for each automation, as the hub keeps it.
+    fn entry(&self, origin: &SendOrigin) -> Result<String, SendFailure> {
         match self {
             Self::Call(id) if id.is_empty() || id.len() > MAX_CORRELATION_BYTES => {
                 Err(SendFailure::invalid(INVALID_CORRELATION))
@@ -1217,7 +1226,12 @@ impl RequestIdentity {
             Self::Call(id) => Ok(id.clone()),
             Self::Key(key) => {
                 check_request_key(key).map_err(SendFailure::invalid)?;
-                Ok(format!("{KEY_ENTRY_PREFIX}{key}"))
+                Ok(match origin.automation() {
+                    Some(name) => {
+                        format!("{AUTOMATION_ENTRY_PREFIX}{name}:{KEY_ENTRY_PREFIX}{key}")
+                    }
+                    None => format!("{KEY_ENTRY_PREFIX}{key}"),
+                })
             }
         }
     }
@@ -1238,6 +1252,14 @@ impl RequestIdentity {
 struct Outgoing {
     issued: Issued,
     receipt: Option<SendReceipt>,
+}
+
+/// A publication ready to go to the hub, issued at `epoch`, and when it
+/// counted against the publish rate, if this attempt issued it.
+struct Prepared {
+    delivery: Delivery,
+    epoch: u64,
+    charged: Option<Instant>,
 }
 
 /// A publication this session issued. The hub keeps its audience, so a
@@ -1299,7 +1321,10 @@ struct Route {
 
 impl Route {
     fn target(&self) -> String {
-        format!("p1:{}:{}:{}", self.host, self.session, self.generation)
+        format!(
+            "{ROUTE_SCHEME}:{}:{}:{}",
+            self.host, self.session, self.generation
+        )
     }
 
     fn parse(target: &str) -> Result<Self, String> {
@@ -1307,7 +1332,10 @@ impl Route {
             return Err(INVALID_TARGET.into());
         }
         let parts: Vec<_> = target.split(':').collect();
-        if parts.len() != 4 || parts[0] != "p1" || !valid_token(parts[1]) || !valid_token(parts[3])
+        if parts.len() != 4
+            || parts[0] != ROUTE_SCHEME
+            || !valid_token(parts[1])
+            || !valid_token(parts[3])
         {
             return Err(INVALID_TARGET.into());
         }
@@ -1317,6 +1345,16 @@ impl Route {
             generation: parts[3].to_owned(),
         })
     }
+}
+
+/// What a retry compares of `target`: a route without its generation, so a
+/// retry after the recipient restarted is the same request, else `target`
+/// as written.
+fn retry_destination(target: &str) -> String {
+    Route::parse(target).map_or_else(
+        |_| target.to_owned(),
+        |route| format!("{ROUTE_SCHEME}:{}:{}", route.host, route.session),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1885,6 +1923,7 @@ impl<T> NameTable<T> {
     /// there to evict.
     fn bind(&mut self, name: String, value: T, pinned: impl Fn(&str, &T) -> bool) {
         if self.live.len() >= self.capacity
+            && !self.live.contains_key(&name)
             && let Some(evicted) = self
                 .live
                 .iter()
@@ -1914,6 +1953,13 @@ fn retired_key(name: &str) -> u64 {
 
 fn retry_expiry(issued_ms: u64) -> u64 {
     issued_ms.saturating_add(RETRY_WINDOW.as_millis() as u64)
+}
+
+/// Whether a retry may answer with a receipt of `status` instead of sending
+/// again: not while the outcome is unknown, nor after a refusal a retry may
+/// outlast, such as a first attempt still in flight.
+fn settles(status: &str) -> bool {
+    ![STATUS_UNKNOWN, STATUS_UNAVAILABLE, STATUS_RATE_LIMITED].contains(&status)
 }
 
 fn retry_expired(issued_ms: u64, now_ms: u64) -> bool {
@@ -3108,12 +3154,18 @@ impl PeerSession {
             Route::parse(route).map_err(SendFailure::invalid)?;
         }
         check_text(text).map_err(SendFailure::invalid)?;
-        let entry = request.entry()?;
+        let entry = request.entry(origin)?;
         if reply_to.is_some_and(|value| value.len() > MAX_CORRELATION_BYTES) {
             return Err(SendFailure::invalid(INVALID_CORRELATION));
         }
-        let fingerprint = digest(&(target, text, reply_to, reply_sender, origin.automation()))
-            .map_err(SendFailure::invalid)?;
+        let fingerprint = digest(&(
+            retry_destination(target),
+            text,
+            reply_to,
+            reply_sender,
+            origin.automation(),
+        ))
+        .map_err(SendFailure::invalid)?;
         let (delivery, epoch) = {
             let mut state = lock(&self.0.state);
             state.ensure_can_send(origin)?;
@@ -3129,7 +3181,7 @@ impl PeerSession {
             };
             let issued = if let Some(previous) = previous {
                 if let Some(receipt) = &previous.receipt
-                    && receipt.status != STATUS_UNKNOWN
+                    && settles(&receipt.status)
                 {
                     return Ok(receipt.clone());
                 }
@@ -3187,22 +3239,20 @@ impl PeerSession {
             };
             (delivery, issued.epoch)
         };
-        let issued_id = delivery.message_id.clone();
-        let receipt = self.deliver(delivery, epoch, request.key()).await;
+        let answered = self.deliver(delivery, epoch, request.key()).await;
+        let mut receipt = answered.answer;
+        let message_id = receipt.message_id.clone();
         let mut state = lock(&self.0.state);
-        if receipt.message_id != issued_id {
-            state.bind_message(
-                receipt.message_id.clone(),
-                MessageIdentity {
-                    sender: self.0.route.target(),
-                    message_id: receipt.message_id.clone(),
-                    recipients: destination.recipients(),
-                    audience: PeerAudience::Direct,
-                },
-            );
-        }
+        receipt.message_id = state
+            .sent_name(MessageIdentity {
+                sender: answered.replay.unwrap_or_else(|| self.0.route.target()),
+                message_id: message_id.clone(),
+                recipients: destination.recipients(),
+                audience: PeerAudience::Direct,
+            })
+            .map_err(SendFailure::unavailable)?;
         if let Some(outgoing) = state.outgoing.get_mut(&entry) {
-            outgoing.issued.message_id.clone_from(&receipt.message_id);
+            outgoing.issued.message_id = message_id;
             outgoing.receipt = Some(receipt.clone());
         }
         Ok(receipt)
@@ -3261,7 +3311,7 @@ impl PeerSession {
     ) -> Result<PublishReceipt, SendFailure> {
         origin.check()?;
         check_publication(&audience, text).map_err(SendFailure::invalid)?;
-        let entry = request.entry()?;
+        let entry = request.entry(origin)?;
         let parent = reply_to.cloned();
         if let Some(parent) = &parent {
             Route::parse(&parent.sender_route).map_err(SendFailure::invalid)?;
@@ -3276,7 +3326,11 @@ impl PeerSession {
             &entry,
             fingerprint,
         )?;
-        let (delivery, epoch) = match prepared {
+        let Prepared {
+            delivery,
+            epoch,
+            charged,
+        } = match prepared {
             Ok(prepared) => prepared,
             Err(settled) => return Ok(settled),
         };
@@ -3293,10 +3347,15 @@ impl PeerSession {
         let keyed = key.is_some();
         let answered = link.publish(delivery, key).await;
         let mut receipt = *answered.answer.map_err(SendFailure::from)?;
-        if receipt.message_id != message_id && !(keyed && answered.replay) {
+        if receipt.message_id != message_id && !(keyed && answered.replay.is_some()) {
             return Err(SendFailure::unavailable(FOREIGN_RECEIPT));
         }
         let mut state = lock(&self.0.state);
+        if answered.replay.is_some()
+            && let Some(charged) = charged
+        {
+            state.refund_publish(charged);
+        }
         let routes = receipt
             .recipients
             .iter()
@@ -3305,13 +3364,7 @@ impl PeerSession {
         let earlier = state
             .publications
             .get(&entry)
-            .and_then(|publication| publication.receipt.as_ref());
-        // The hub records no skipped count for a publication without a
-        // retry key, so a retry keeps the one its first answer gave.
-        if let Some(earlier) = earlier {
-            receipt.skipped = earlier.skipped;
-        }
-        let earlier = earlier
+            .and_then(|publication| publication.receipt.as_ref())
             .filter(|earlier| earlier.recipients.len() == receipt.recipients.len())
             .map(|earlier| earlier.recipients.clone());
         for (index, recipient) in receipt.recipients.iter_mut().enumerate() {
@@ -3328,20 +3381,17 @@ impl PeerSession {
                     .map_err(SendFailure::unavailable)?,
             };
         }
-        state.bind_message(
-            receipt.message_id.clone(),
-            MessageIdentity {
-                sender: self.0.route.target(),
-                message_id: receipt.message_id.clone(),
+        let message_id = receipt.message_id.clone();
+        receipt.message_id = state
+            .sent_name(MessageIdentity {
+                sender: answered.replay.unwrap_or_else(|| self.0.route.target()),
+                message_id: message_id.clone(),
                 recipients: routes,
                 audience: receipt.audience.clone(),
-            },
-        );
+            })
+            .map_err(SendFailure::unavailable)?;
         if let Some(publication) = state.publications.get_mut(&entry) {
-            publication
-                .issued
-                .message_id
-                .clone_from(&receipt.message_id);
+            publication.issued.message_id = message_id;
             publication.receipt = Some(receipt.clone());
         }
         Ok(receipt)
@@ -3358,7 +3408,7 @@ impl PeerSession {
         request: &RequestIdentity,
         entry: &str,
         fingerprint: [u8; 32],
-    ) -> Result<Result<(Delivery, u64), PublishReceipt>, SendFailure> {
+    ) -> Result<Result<Prepared, PublishReceipt>, SendFailure> {
         let mut state = lock(&self.0.state);
         state.ensure_can_send(origin)?;
         let epoch = state.epoch;
@@ -3367,7 +3417,11 @@ impl PeerSession {
         {
             return Ok(match previous.settled() {
                 Some(settled) => Err(settled.clone()),
-                None => Ok((previous.delivery(text), epoch)),
+                None => Ok(Prepared {
+                    delivery: previous.delivery(text),
+                    epoch,
+                    charged: None,
+                }),
             });
         }
         let now = Instant::now();
@@ -3412,7 +3466,11 @@ impl PeerSession {
         let delivery = publication.delivery(text);
         state.published.push_back(now);
         state.publications.insert(entry.to_owned(), publication);
-        Ok(Ok((delivery, epoch)))
+        Ok(Ok(Prepared {
+            delivery,
+            epoch,
+            charged: Some(now),
+        }))
     }
 
     /// Offers the newest unseen message on each subscribed topic. A
@@ -3661,23 +3719,31 @@ impl PeerSession {
 
     /// Sends `delivery` through the hub, telling it this host's roster
     /// first, since it attests the sender by it.
-    async fn deliver(&self, delivery: Delivery, epoch: u64, key: Option<String>) -> SendReceipt {
+    async fn deliver(
+        &self,
+        delivery: Delivery,
+        epoch: u64,
+        key: Option<String>,
+    ) -> Answered<SendReceipt> {
         let message_id = delivery.message_id.clone();
+        let refused = |status: &str, reason: &str| {
+            Answered::fresh(SendReceipt::new(status, &message_id, Some(reason)))
+        };
         let Some((link, pushed)) = self.0.host.mail() else {
-            return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(NO_HUB));
+            return refused(STATUS_UNAVAILABLE, NO_HUB);
         };
         if let Some(pushed) = pushed {
             push_roster(&Arc::downgrade(&self.0.host), link.as_ref(), &pushed).await;
         }
         if let Err(reason) = self.still_sendable(epoch, delivery.sender.automation.is_some()) {
-            return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(&reason));
+            return refused(STATUS_UNAVAILABLE, &reason);
         }
         let keyed = key.is_some();
         let answered = link.send(delivery.target.clone(), delivery, key).await;
-        if answered.answer.message_id != message_id && !(keyed && answered.replay) {
-            return SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(FOREIGN_RECEIPT));
+        if answered.answer.message_id != message_id && !(keyed && answered.replay.is_some()) {
+            return refused(STATUS_UNKNOWN, FOREIGN_RECEIPT);
         }
-        answered.answer
+        answered
     }
 
     /// Whether a send issued at `epoch` may still go: the last moment a
@@ -4465,6 +4531,29 @@ impl SessionState {
             self.published.pop_front();
         }
         self.published.len() < self.publish_rate
+    }
+
+    /// Takes back the publication counted at `charged`, which the hub
+    /// answered from an earlier attempt without sending anything new.
+    fn refund_publish(&mut self, charged: Instant) {
+        if let Some(index) = self.published.iter().position(|at| *at == charged) {
+            self.published.remove(index);
+        }
+    }
+
+    /// The name this session gives a message it sent, bound to `identity`:
+    /// the one it already goes by, else a fresh one no other message holds,
+    /// so a message an earlier attempt sent never takes another's name.
+    fn sent_name(&mut self, identity: MessageIdentity) -> Result<String, String> {
+        let (name, _) = self.message_naming(
+            &identity.sender,
+            &identity.message_id,
+            &identity.audience,
+            &[],
+        )?;
+        let name = name.as_str().to_owned();
+        self.bind_message(name.clone(), identity);
+        Ok(name)
     }
 
     /// An automation sends while its session is blocked or its wakes are
@@ -7301,7 +7390,7 @@ mod tests {
                 .unwrap();
             receiver.claim().unwrap().commit();
             let delivery = record_outgoing(&sender, &receiver.0.route.target(), MESSAGE_NAME);
-            let receipt = sender.deliver(delivery, 0, None).await;
+            let receipt = sender.deliver(delivery, 0, None).await.answer;
             assert_eq!(receipt.status, QUEUED);
             let claim = receiver.claim().unwrap();
             let origin = claim.messages()[0].peer_event.clone().unwrap();
@@ -7431,8 +7520,11 @@ mod tests {
                 .unwrap();
             let forward = record_outgoing(&first, &second.0.route.target(), MESSAGE_NAME);
             let backward = record_outgoing(&second, &first.0.route.target(), MESSAGE_NAME);
-            assert_eq!(first.deliver(forward, 0, None).await.status, QUEUED);
-            assert_eq!(second.deliver(backward, 0, None).await.status, QUEUED);
+            assert_eq!(first.deliver(forward, 0, None).await.answer.status, QUEUED);
+            assert_eq!(
+                second.deliver(backward, 0, None).await.answer.status,
+                QUEUED
+            );
             let claim = first.claim().unwrap();
             let incoming_first = claim.messages()[0].peer_event.clone().unwrap();
             claim.commit();
@@ -10288,6 +10380,109 @@ mod tests {
             assert_eq!(replayed.message_id, first.message_id);
             assert_eq!(replayed.recipients.len(), first.recipients.len());
             assert_eq!(receiver.claim().unwrap().messages().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_keyed_publication_whose_answer_was_lost_replays_what_its_fanout_skipped() {
+        smol::block_on(async {
+            let directory = directory();
+            let messaging = MessagingConfig {
+                max_fanout: LOW_FANOUT,
+                ..MessagingConfig::default()
+            };
+            let (_hub, host) = configured_host(directory.path(), &messaging);
+            let publisher = host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let receivers: Vec<_> = (0..=LOW_FANOUT)
+                .map(|_| subscriber(&host, directory.path(), &[TOPIC_PATTERN], false))
+                .collect();
+            let first = publisher
+                .publish(topic_audience(), TEXT, keyed())
+                .await
+                .unwrap();
+            let descriptor = publisher.descriptor();
+            publisher.close();
+            let restarted = host.register(descriptor).unwrap();
+
+            let replayed = restarted
+                .publish(topic_audience(), TEXT, keyed())
+                .await
+                .unwrap();
+
+            let statuses = |receipt: &PublishReceipt| {
+                receipt
+                    .recipients
+                    .iter()
+                    .map(|recipient| recipient.status.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(first.skipped, receivers.len() - LOW_FANOUT);
+            assert_eq!(
+                (&replayed.message_id, replayed.skipped, statuses(&replayed)),
+                (&first.message_id, first.skipped, statuses(&first))
+            );
+        });
+    }
+
+    #[test]
+    fn a_keyed_publication_the_hub_replays_spends_no_publish_rate() {
+        smol::block_on(async {
+            let messaging = MessagingConfig {
+                publish_per_minute: SINGLE_RATE,
+                ..MessagingConfig::default()
+            };
+            let (directory, host, publisher) = publisher_fixture(messaging.clone());
+            let _receiver = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
+            publisher
+                .publish(topic_audience(), TEXT, keyed())
+                .await
+                .unwrap();
+            let descriptor = publisher.descriptor();
+            publisher.close();
+            let restarted = host
+                .register_with_controls(descriptor, &messaging, None)
+                .unwrap();
+            restarted
+                .publish(topic_audience(), TEXT, keyed())
+                .await
+                .unwrap();
+
+            let fresh = restarted
+                .publish(
+                    topic_audience(),
+                    OTHER_TEXT,
+                    RequestIdentity::call(REQUEST_ID),
+                )
+                .await;
+
+            assert!(fresh.is_ok(), "{fresh:?}");
+        });
+    }
+
+    #[test]
+    fn one_key_from_two_automations_of_a_session_sends_twice() {
+        smol::block_on(async {
+            let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
+            let target = word_target(&sender, &receiver.0.route);
+            let mut message_ids = Vec::new();
+            for automation in [AUTOMATION, OTHER_AUTOMATION] {
+                let receipt = sender
+                    .send_from(
+                        &SendOrigin::Automation(automation.into()),
+                        &target,
+                        &format!("{TEXT} {automation}"),
+                        None,
+                        keyed(),
+                    )
+                    .await
+                    .unwrap();
+                message_ids.push(receipt.message_id);
+            }
+
+            assert_ne!(message_ids[0], message_ids[1]);
+            assert_eq!(receiver.claim().unwrap().messages().len(), 2);
         });
     }
 

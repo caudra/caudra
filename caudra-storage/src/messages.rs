@@ -26,14 +26,14 @@ pub use groups::{
 };
 pub(crate) use groups::{COMMISSION_GROUP_SCHEMA, SCHEMA as GROUP_SCHEMA};
 pub use requests::{
-    Attempt, INVALID_REQUEST_KEY, MAX_MAIL_REQUESTS, MAX_REQUEST_KEY_BYTES, MailRequests,
-    REQUEST_RETENTION_MS, RequestEnvelope, RequestError, RequestKey, RequestNamespace, Reserved,
-    check_request_key, process_run,
+    Attempt, Freeze, INVALID_REQUEST_KEY, MAX_MAIL_REQUESTS, MAX_PRINCIPAL_REQUESTS,
+    MAX_REQUEST_KEY_BYTES, MailRequests, REQUEST_RETENTION_MS, RequestEnvelope, RequestError,
+    RequestKey, RequestNamespace, Reserved, STALE_ATTEMPT_MS, check_request_key, process_run,
 };
 
 use crate::StateDir;
 use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
-use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError};
+use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError, to_i64};
 use rusqlite::types::{ToSql, Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,7 @@ const MS_PER_DAY: u64 = 86_400_000;
 const DIRECT: &str = "direct";
 const TOPIC: &str = "topic";
 const BROADCAST: &str = "broadcast";
+const SKIPPED_FIELD: &str = "messages.skipped";
 /// The status of a recipient nothing reported on yet.
 pub const PENDING: &str = "pending";
 /// Replies one thread holds at most, besides its root.
@@ -86,10 +87,12 @@ ALTER TABLE messages ADD COLUMN sender_node_label TEXT;
 ALTER TABLE messages ADD COLUMN sender_hold INTEGER NOT NULL DEFAULT 0;
 ";
 /// Schema 64: a thread reply names its root and immediate parent by sequence
-/// number. Retention prunes a thread whole, so neither cascades.
+/// number. Retention prunes a thread whole, so neither cascades. A
+/// publication keeps how many matching recipients its fan-out left out.
 pub(crate) const THREAD_COLUMNS: &str = "
 ALTER TABLE messages ADD COLUMN root_seq INTEGER;
 ALTER TABLE messages ADD COLUMN parent_seq INTEGER;
+ALTER TABLE messages ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX messages_thread ON messages(root_seq, seq) WHERE root_seq IS NOT NULL;
 ";
 pub(crate) const SCHEMA: &str = "
@@ -417,12 +420,32 @@ impl MessageLog {
         recipients: &[MessageRecipient],
         max_work: usize,
     ) -> Result<Recorded, MessageLogError> {
+        self.record_fan_out(message, recipients, max_work, 0, None)
+    }
+
+    /// [`Self::record_publication`] of a fan-out that left `skipped`
+    /// matching recipients out, freezing what the first attempt of a keyed
+    /// request resolved in the same transaction, so a key never holds an
+    /// envelope its history lacks.
+    pub fn record_fan_out(
+        &mut self,
+        message: &NewMessage,
+        recipients: &[MessageRecipient],
+        max_work: usize,
+        skipped: usize,
+        freeze: Option<Freeze<'_>>,
+    ) -> Result<Recorded, MessageLogError> {
         let created = sql_ms(message.created_ms)?;
         let transaction = self
             .database
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (seq, inserted) = insert_message(&transaction, message)?;
+        if let Some(freeze) = freeze
+            && !requests::freeze(&transaction, freeze.key, freeze.run, freeze.envelope)?
+        {
+            return Err(RequestError::Taken.into());
+        }
+        let (seq, inserted, skipped) = insert_message(&transaction, message, skipped)?;
         if inserted && let Some(thread) = &message.thread {
             check_thread(&transaction, thread, message.audience.topic())?;
         }
@@ -455,7 +478,7 @@ impl MessageLog {
             None => Vec::new(),
         };
         transaction.commit()?;
-        Ok(Recorded { seq, work })
+        Ok(Recorded { seq, work, skipped })
     }
 
     /// Where the message `sender_route` sent as `message_id` sits: its own
@@ -515,6 +538,17 @@ impl MessageLog {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// How many matching recipients the fan-out of the message at `seq`
+    /// left out.
+    pub fn skipped(&self, seq: i64) -> Result<usize, MessageLogError> {
+        let skipped: i64 = self.database.connection().query_row(
+            "SELECT skipped FROM messages WHERE seq = ?1",
+            [seq],
+            |row| row.get(0),
+        )?;
+        usize::try_from(skipped).map_err(|_| MessageLogError::Invalid(SKIPPED_FIELD))
     }
 
     /// The work recording the message at `seq` queued for consumer groups.
@@ -839,19 +873,21 @@ impl MessageLog {
 }
 
 /// Records `message` unless its sender recorded it before, answering its
-/// sequence number and whether this call inserted it.
+/// sequence number, whether this call inserted it, and the skipped count
+/// its first recording kept.
 fn insert_message(
     connection: &Connection,
     message: &NewMessage,
-) -> Result<(i64, bool), MessageLogError> {
+    skipped: usize,
+) -> Result<(i64, bool, usize), MessageLogError> {
     let sender = &message.sender;
     let inserted = connection.execute(
         "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
             sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
             text, reply_to, created_ms, sender_automation, sender_node, sender_token,
-            sender_node_label, sender_hold, root_seq, parent_seq)
+            sender_node_label, sender_hold, root_seq, parent_seq, skipped)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21)
+            ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT (sender_route, message_id) DO NOTHING",
         params![
             sender.route,
@@ -875,14 +911,16 @@ fn insert_message(
             sender.hold,
             message.thread.as_ref().map(|thread| thread.root.seq),
             message.thread.as_ref().map(|thread| thread.parent.seq),
+            to_i64(skipped, SKIPPED_FIELD)?,
         ],
     )?;
-    let seq = connection.query_row(
-        "SELECT seq FROM messages WHERE sender_route = ?1 AND message_id = ?2",
+    let (seq, skipped): (i64, i64) = connection.query_row(
+        "SELECT seq, skipped FROM messages WHERE sender_route = ?1 AND message_id = ?2",
         params![sender.route, message.message_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok((seq, inserted > 0))
+    let skipped = usize::try_from(skipped).map_err(|_| MessageLogError::Invalid(SKIPPED_FIELD))?;
+    Ok((seq, inserted > 0, skipped))
 }
 
 /// Refuses a reply unless its root is a thread root on its own topic and its

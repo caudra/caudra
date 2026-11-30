@@ -6,11 +6,12 @@
 use std::sync::Arc;
 
 use caudra_providers::PeerAudience;
+use caudra_storage::agents::Resolution;
 use caudra_storage::chains::ChainStamp;
 use caudra_storage::id::AgentId;
 use caudra_storage::messages::{
-    DeliveryRecord, HistoryChannel, MessageLog, MessageLogError, MessageRecipient, MessageRef,
-    MessageSender, MessageThread, PENDING, WorkFence, WorkFilter, WorkRefusal, Worker,
+    DeliveryRecord, Freeze, HistoryChannel, MessageLog, MessageLogError, MessageRecipient,
+    MessageRef, MessageSender, MessageThread, PENDING, WorkFence, WorkFilter, WorkRefusal, Worker,
 };
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
@@ -23,12 +24,12 @@ use super::super::mail::{Answered, MailError, MailFrame};
 use super::super::topics::pattern_matches;
 use super::super::work::{parked_by_screening, tally};
 use super::super::{
-    Delivery, HANDLE_PREFIX, INVALID_TARGET, NO_THREAD, NOT_RECORDED, PeerInfo, PublishReceipt,
-    RecipientReceipt, Route, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED,
-    STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_REJECTED,
-    STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, THREAD_FULL, THREAD_TOPIC_MISMATCH,
-    ThreadStamp, UNKNOWN_THREAD, WorkAction, audience_members, check_publication,
-    forget_shared_handles, handle_address, lock, recipient_room, subscribed,
+    AGENT_SEPARATOR, Delivery, HANDLE_PREFIX, INVALID_TARGET, NO_THREAD, NOT_RECORDED, PeerInfo,
+    PublishReceipt, RecipientReceipt, Route, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED,
+    STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
+    STATUS_REJECTED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, THREAD_FULL,
+    THREAD_TOPIC_MISMATCH, ThreadStamp, UNKNOWN_THREAD, WorkAction, audience_members,
+    check_publication, forget_shared_handles, handle_address, lock, recipient_room, subscribed,
 };
 use super::command::{HubHistory, NO_HUB_HISTORY, rows};
 use super::requests::{
@@ -609,7 +610,7 @@ impl<S: MailStore> MailConnection<S> {
                 .await
             {
                 Ok(answered) => (Ok(Box::new(answered.answer)), answered.replay),
-                Err(refusal) => (Err(refusal), false),
+                Err(refusal) => (Err(refusal), None),
             };
             let _ = outbound
                 .send_async(MailFrame::Published { id, result, replay })
@@ -683,7 +684,7 @@ impl<S: MailStore> MailConnection<S> {
                 .send_async(MailFrame::Sent {
                     id,
                     receipt,
-                    replay: false,
+                    replay: None,
                 })
                 .await;
         }))
@@ -714,7 +715,6 @@ impl<S: MailStore> MailConnection<S> {
                 outbound.clone(),
                 id,
                 SendReceipt::new(status, &message_id, Some(reason)),
-                false,
             ))
         };
         let request = match request {
@@ -739,20 +739,24 @@ impl<S: MailStore> MailConnection<S> {
         if let Some(earlier) = earlier {
             let router = self.router.clone();
             return Ok(Box::pin(async move {
-                let earlier = router.resend(delivery, &request, *earlier).await;
+                let earlier = router.resend(&request, *earlier).await;
                 let _ = outbound
                     .send_async(MailFrame::Sent {
                         id,
                         receipt: earlier.send_receipt(),
-                        replay: true,
+                        replay: Some(earlier.sender_route()),
                     })
                     .await;
             }));
         }
-        let placed =
-            lock(&router.state).placed(self.endpoint, &target, &mut delivery, now, &router.options);
-        let stamp = match placed {
-            Ok(stamp) => stamp,
+        let placed = {
+            let mut state = lock(&router.state);
+            state
+                .placed(self.endpoint, &target, &mut delivery, now, &router.options)
+                .map(|stamp| (stamp, state.qualified(&target)))
+        };
+        let (stamp, frozen) = match placed {
+            Ok(placed) => placed,
             Err(answer) => {
                 ledger
                     .history
@@ -764,14 +768,15 @@ impl<S: MailStore> MailConnection<S> {
         let plan = Plan {
             issued_ms: now,
             stamp: stamp.clone(),
+            delivery: delivery.clone(),
             destinations: vec![Destination {
-                target: target.clone(),
+                target: frozen,
                 session: session.clone(),
                 title: String::new(),
                 handle: None,
             }],
             skipped: 0,
-            thread: None,
+            author: None,
         };
         let sender_route = delivery.sender.route.target();
         let recipient = MessageRecipient {
@@ -783,8 +788,8 @@ impl<S: MailStore> MailConnection<S> {
             let (request, run) = (request.clone(), Arc::clone(&run));
             let entry = delivery.history_entry(now);
             move |log| {
-                requests::record_frozen(log, &request, &run, &entry, &plan, |log| {
-                    log.record(&entry, &[recipient])
+                requests::record_frozen(log, &request, &run, &entry, &plan, |log, freeze| {
+                    log.record_fan_out(&entry, &[recipient], usize::MAX, 0, Some(freeze))
                 })
             }
         }));
@@ -817,13 +822,13 @@ impl<S: MailStore> MailConnection<S> {
                 };
                 ledger
                     .history
-                    .report(move |log| requests::settle(log, &request, &settled));
+                    .report(move |log| requests::settle(log, &request, settled));
             }
             let _ = outbound
                 .send_async(MailFrame::Sent {
                     id,
                     receipt,
-                    replay: false,
+                    replay: None,
                 })
                 .await;
         }))
@@ -831,18 +836,13 @@ impl<S: MailStore> MailConnection<S> {
 }
 
 /// Answers the send `id` with `receipt`.
-fn sent(
-    outbound: flume::Sender<MailFrame>,
-    id: u64,
-    receipt: SendReceipt,
-    replay: bool,
-) -> MailTask {
+fn sent(outbound: flume::Sender<MailFrame>, id: u64, receipt: SendReceipt) -> MailTask {
     Box::pin(async move {
         let _ = outbound
             .send_async(MailFrame::Sent {
                 id,
                 receipt,
-                replay,
+                replay: None,
             })
             .await;
     })
@@ -943,7 +943,22 @@ impl<S: MailStore> RouterState<S> {
                 (STATUS_UNAVAILABLE, HUB_STORE)
             })?;
         KeyedRequest::new(principal, key, destination, delivery)
-            .map_err(|reason| (STATUS_REFUSED, reason))
+            .map_err(|refusal| (refusal.status(), refusal.reason()))
+    }
+
+    /// `target` naming the persistent agent an `@alias` resolves to now, so
+    /// a resend reaches that agent even once the alias changes hands.
+    pub(super) fn qualified(&mut self, target: &str) -> String {
+        let Some(alias) = target.strip_prefix(HANDLE_PREFIX) else {
+            return target.to_owned();
+        };
+        if alias.contains(AGENT_SEPARATOR) {
+            return target.to_owned();
+        }
+        match self.store.resolve(alias, None) {
+            Ok(Resolution::Agent { agent, .. }) => Destination::durable_target(alias, agent.id),
+            _ => target.to_owned(),
+        }
     }
 }
 
@@ -997,7 +1012,7 @@ impl<S: MailStore> MailRouter<S> {
             }
             Publisher::External { principal } => {
                 KeyedRequest::new(principal.clone(), key, &destination, &delivery)
-                    .map_err(|reason| (STATUS_REFUSED, reason))
+                    .map_err(|refusal| (refusal.status(), refusal.reason()))
             }
         }
         .map_err(|(status, reason)| PublishRefusal::new(refusal_kind(status), reason))?;
@@ -1027,11 +1042,10 @@ impl<S: MailStore> MailRouter<S> {
                 published.map(Answered::fresh)
             }
             Admitted::Earlier(earlier) => {
-                let audience = delivery.audience.clone();
-                let earlier = self.resend(delivery, &request, *earlier).await;
+                let earlier = self.resend(&request, *earlier).await;
                 Ok(Answered {
-                    answer: earlier.publish_receipt(audience),
-                    replay: true,
+                    answer: earlier.publish_receipt(),
+                    replay: Some(earlier.sender_route()),
                 })
             }
         }
@@ -1098,39 +1112,52 @@ impl<S: MailStore> MailRouter<S> {
         let entry = delivery.history_entry((router.options.clock)());
         let recipients: Vec<MessageRecipient> = chosen.iter().map(Destination::recipient).collect();
         let max_work = ledger.max_fanout.saturating_sub(chosen.len());
+        let author = place.as_ref().and_then(|place| place.author.clone());
         let plan = Plan {
             issued_ms: now,
             stamp: stamp.clone(),
+            delivery: delivery.clone(),
             destinations: chosen.clone(),
             skipped,
-            thread: place.clone(),
+            author: author.clone(),
         };
-        let (queued, earlier) = ledger
+        let (queued, skipped, earlier) = ledger
             .history
             .decide({
                 let (request, run) = (request.clone(), Arc::clone(&router.options.run));
                 move |log| {
-                    let record = |log: &mut MessageLog| {
+                    let record = |log: &mut MessageLog, freeze: Option<Freeze<'_>>| {
                         let earlier = log.recorded(&entry.sender.route, &entry.message_id)?;
                         let recipients = if earlier.is_some() {
                             Vec::new()
                         } else {
                             recipients
                         };
-                        let recorded = match log.record_publication(&entry, &recipients, max_work) {
+                        let recorded = match log.record_fan_out(
+                            &entry,
+                            &recipients,
+                            max_work,
+                            skipped,
+                            freeze,
+                        ) {
                             Ok(recorded) => recorded,
                             Err(MessageLogError::ThreadFull) => return Ok(Err(THREAD_FULL)),
                             Err(MessageLogError::UnknownThread) => return Ok(Err(UNKNOWN_THREAD)),
                             Err(error) => return Err(error),
                         };
                         let earlier = earlier.map(|seq| log.deliveries(&[seq])).transpose()?;
-                        Ok(Ok((recorded.work, earlier)))
+                        Ok(Ok((recorded.work, recorded.skipped, earlier)))
                     };
                     match &request {
-                        Some(request) => {
-                            requests::record_frozen(log, request, &run, &entry, &plan, record)
-                        }
-                        None => record(log).map(Ok),
+                        Some(request) => requests::record_frozen(
+                            log,
+                            request,
+                            &run,
+                            &entry,
+                            &plan,
+                            |log, freeze| record(log, Some(freeze)),
+                        ),
+                        None => record(log, None).map(Ok),
                     }
                 }
             })
@@ -1158,7 +1185,7 @@ impl<S: MailStore> MailRouter<S> {
             .send_publication(
                 &delivery,
                 stamp,
-                place.and_then(|place| place.author).as_deref(),
+                author.as_deref(),
                 &destinations,
                 settled,
                 (router.options.clock)(),
@@ -1172,7 +1199,7 @@ impl<S: MailStore> MailRouter<S> {
             };
             ledger
                 .history
-                .report(move |log| requests::settle(log, &request, &settled));
+                .report(move |log| requests::settle(log, &request, settled));
         }
         Ok(PublishReceipt {
             message_id: delivery.message_id,
@@ -1249,11 +1276,15 @@ impl<S: MailStore> MailRouter<S> {
                 let Some(seq) = log.recorded(&sender_route, &message_id)? else {
                     return Ok(None);
                 };
-                Ok(Some((log.deliveries(&[seq])?, log.queued_work(seq)?)))
+                Ok(Some((
+                    log.deliveries(&[seq])?,
+                    log.queued_work(seq)?,
+                    log.skipped(seq)?,
+                )))
             })
             .await
             .map_err(|error| unrecorded(&error))?;
-        let Some((deliveries, queued)) = recorded else {
+        let Some((deliveries, queued, skipped)) = recorded else {
             return Ok(None);
         };
         let now = (router.options.clock)();
@@ -1285,49 +1316,41 @@ impl<S: MailStore> MailRouter<S> {
             message_id: delivery.message_id.clone(),
             audience: delivery.audience.clone(),
             recipients,
-            skipped: 0,
+            skipped,
             queued,
         }))
     }
 
-    /// `earlier`, having sent `delivery` again, under the identity its
-    /// first attempt froze, to each recipient whose outcome its run does
-    /// not know yet within the delivery window. Nothing else goes out.
-    pub(super) async fn resend(
-        &self,
-        mut delivery: Delivery,
-        request: &KeyedRequest,
-        mut earlier: Earlier,
-    ) -> Earlier {
-        let router = &self.0;
-        let Ok(sender_route) = Route::parse(&earlier.sender_route) else {
-            return earlier;
-        };
+    /// `earlier`, having sent the delivery its first attempt froze again,
+    /// exactly, to each recipient whose outcome its run does not know yet
+    /// within the delivery window. Nothing else goes out.
+    pub(super) async fn resend(&self, request: &KeyedRequest, mut earlier: Earlier) -> Earlier {
         if !earlier.resend {
             return earlier;
         }
-        delivery.sender.route = sender_route;
-        delivery.message_id.clone_from(&earlier.message_id);
-        delivery.reply_to = None;
-        delivery.reply_sender = None;
-        let place = earlier.plan.thread.as_ref();
-        delivery.thread = place.map(|place| ThreadStamp::new(&place.thread));
+        let router = &self.0;
+        let plan = &earlier.plan;
         let receipts = self
             .send_publication(
-                &delivery,
-                earlier.plan.stamp.clone(),
-                place.and_then(|place| place.author.as_deref()),
-                &earlier.plan.destinations,
+                &plan.delivery,
+                plan.stamp.clone(),
+                plan.author.as_deref(),
+                &plan.destinations,
                 earlier.standing(),
                 (router.options.clock)(),
             )
             .await;
-        earlier.settled.outcomes = outcomes(&receipts);
+        let learned = Settled {
+            run: Some(router.options.run.to_string()),
+            outcomes: outcomes(&receipts),
+            queued: earlier.settled.queued.clone(),
+        };
+        earlier.settled = earlier.settled.merged(learned.clone());
         if let Ok(ledger) = router.ledger() {
-            let (request, settled) = (request.clone(), earlier.settled.clone());
+            let request = request.clone();
             ledger
                 .history
-                .report(move |log| requests::settle(log, &request, &settled));
+                .report(move |log| requests::settle(log, &request, learned));
         }
         earlier
     }
