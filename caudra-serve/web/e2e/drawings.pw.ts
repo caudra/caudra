@@ -1209,6 +1209,22 @@ test("an edit made while a paste the context menu chose reads the clipboard stay
   expect(external).toEqual([])
 })
 
+test("a paste the context menu chose that reads the clipboard until the drawing's tab is closed leaves the file as it was", async ({ page, context }, info) => {
+  await holdClipboard(page, MENU_PASTED)
+  const opened = await editing(page, context, info, "drawing-closed-menu-paste")
+  if (!opened) return
+  const { root, original, viewer, canvas, errors, external } = opened
+
+  await pasteFromMenu(page, viewer, canvas)
+  await page.getByRole("button", { name: `Close ${EDITED_FILE}`, exact: true }).click()
+  await expect(viewer).toHaveCount(0)
+  await releaseHeld(page)
+  await expectDrawn((await openInFiles(page, EDITED_FILE)).getByRole("img"))
+  expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
 /** The point in the scene at the middle of the image the drawing `name` in `root` shows. */
 async function imageCentre(root: string, name = EDITED_FILE): Promise<{ x: number; y: number }> {
   const image = (await filed(root, name)).elements.find(({ type, isDeleted }) => type === "image" && !isDeleted) as unknown as { x: number; y: number; width: number; height: number }

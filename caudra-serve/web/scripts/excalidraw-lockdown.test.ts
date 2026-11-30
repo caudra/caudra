@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 
@@ -76,6 +76,53 @@ test.each<[string, number, number | undefined, number]>([
 test.each(BUILDS)("the %s build keeps the height the editor last showed at", (build) => {
   const locked = lockedDown(entry(build), build)
   expect(locked.match(new RegExp(`this\\.${SHOWN_HEIGHT} ?= ?\\w+[;)]`, "g"))).toHaveLength(1)
+})
+
+/** Where each build's locked-down Paste action of the context menu runs, and what its code names. */
+const MENU_PASTE: Record<Build, { body: readonly [string, string]; params: string; names: readonly string[] }> = {
+  dev: {
+    body: ["pasteUnwatched: async (elements, appState, data, app) => {", "\n  },\n  // don't supply a shortcut"],
+    params: "elements, appState, data, app",
+    names: ["readSystemClipboard", "createPasteEvent", "isFirefox2", "CaptureUpdateAction18", "t"],
+  },
+  prod: { body: ["pasteUnwatched:async(t,e,n,o)=>{", "},keyTest:void 0}),pc=G("], params: "t, e, n, o", names: ["P0", "k0", "Iz", "xn", "h"] },
+}
+const FROM_MENU = "__caudraFromMenu"
+const READ_FAILED = "errors.asyncPasteFailedOnRead"
+const CLIPBOARD = { "text/plain": "pasted" }
+
+type MenuPasteApp = { unmounted: boolean; state: Record<string, unknown>; clipboard: { pasteFromClipboard: (event: unknown) => void } }
+type MenuPasteResult = { appState?: Record<string, unknown> }
+
+/** The locked-down `build`'s Paste action of the context menu, reading the clipboard with `read`. */
+function menuPaste(build: Build, read: () => Promise<unknown>): (elements: unknown[], appState: unknown, data: null, app: MenuPasteApp) => Promise<MenuPasteResult> {
+  const locked = lockedDown(entry(build), build)
+  const { body: [before, after], params, names } = MENU_PASTE[build]
+  const start = locked.indexOf(before) + before.length
+  const code = locked.slice(start, locked.indexOf(after, start))
+  return new Function(...names, FROM_MENU, `return async (${params}) => {${code}}`)(read, (event: unknown) => event, false, { EVENTUALLY: "eventually" }, (key: string) => key, (event: unknown) => event)
+}
+
+/** An editor, gone or not, whose state is `state`, and the pastes its clipboard took. */
+function pasteTarget(unmounted: boolean, state: Record<string, unknown> = {}): { app: MenuPasteApp; pasted: unknown[] } {
+  const pasted: unknown[] = []
+  return { app: { unmounted, state, clipboard: { pasteFromClipboard: (event) => void pasted.push(event) } }, pasted }
+}
+
+test.each(BUILDS)("the %s build's Paste from the context menu hands the clipboard to an editor that stays, and to none that went", async (build) => {
+  for (const unmounted of [false, true]) {
+    const { app, pasted } = pasteTarget(unmounted)
+    await menuPaste(build, async () => CLIPBOARD)([], {}, null, app)
+    expect(pasted, `unmounted: ${unmounted}`).toEqual(unmounted ? [] : [{ types: CLIPBOARD }])
+  }
+})
+
+test.each(BUILDS)("the %s build's Paste from the context menu reports a failed read over the editor's state as it is then", async (build) => {
+  const { app } = pasteTarget(false, { gridModeEnabled: true })
+  const logged = spyOn(console, "error").mockImplementation(() => {})
+  const result = await menuPaste(build, async () => Promise.reject(new Error(READ_FAILED)))([], { gridModeEnabled: false }, null, app)
+  logged.mockRestore()
+  expect(result.appState).toEqual({ gridModeEnabled: true, errorMessage: READ_FAILED })
 })
 
 test.each([
