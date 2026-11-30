@@ -214,6 +214,30 @@ const DRAWING_MARK = [
 export const DRAWING_PHOTO_PROMPT = "Read the drawing with the photo."
 export const DRAWING_PHOTO_REPLY = "The drawing holds one photo."
 export const DRAWING_PHOTO_FILE = "photo.excalidraw"
+/** The drawing a person edits while the agent writes it, the shape it holds that the agent colours,
+ * and the one it removes. */
+export const DRAWING_SHARED_FILE = "edited.excalidraw"
+export const DRAWING_SHARED_BOX = "box"
+export const DRAWING_SHARED_GONE = "note"
+export const DRAWING_AGENT_FILL = "#ffc9c9"
+export const DRAWING_TURNS_PROMPT = "Colour the box I drew beside, and remove the note."
+export const DRAWING_TURNS_WAIT = "The drawing waits for your shape."
+export const DRAWING_TURNS_REPLY = "The box is coloured and the note is gone."
+/** What the call answers before the number of elements it read. */
+export const DRAWING_SEEN = "Elements read: "
+export const DRAWING_STOP_PROMPT = "Colour the box in the open drawing, until stopped."
+const DRAWING_STOP_REPLY = "The box is coloured without a stop."
+const SHARED = JSON.stringify(DRAWING_SHARED_FILE)
+const NAMED_BOX = `drawing.update(${SHARED}, ${JSON.stringify(DRAWING_SHARED_BOX)}`
+const COLOUR_BOX = `await ${NAMED_BOX}, { backgroundColor: ${JSON.stringify(DRAWING_AGENT_FILL)} })`
+/** A `code` call running `code`, its arguments sent in two parts with a pause once the `update`
+ * call names its drawing and element, so the snippet drafts the write while the model holds it. */
+function draftedDrawingCall(code: string): ScriptedCall {
+  const args = JSON.stringify({ code })
+  const named = JSON.stringify(NAMED_BOX).slice(1, -1)
+  const cut = args.indexOf(named) + named.length
+  return { name: "code", parts: [args.slice(0, cut), args.slice(cut)] }
+}
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
 export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
 <style>.exported-bar{fill:#a5bcdf}</style>
@@ -557,6 +581,16 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: DRAWING_PHOTO_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: `return await drawing.read(${JSON.stringify(DRAWING_PHOTO_FILE)})` } } },
     { text: DRAWING_PHOTO_REPLY },
+  ] },
+  { prompt: DRAWING_TURNS_PROMPT, turns: [
+    { text: DRAWING_TURNS_WAIT, hold: true, tool: draftedDrawingCall(
+      `const { count } = await drawing.read(${SHARED})\n${COLOUR_BOX}\nawait drawing.delete(${SHARED}, [${JSON.stringify(DRAWING_SHARED_GONE)}])\nreturn ${JSON.stringify(DRAWING_SEEN)} + count`
+    ) },
+    { text: DRAWING_TURNS_REPLY },
+  ] },
+  { prompt: DRAWING_STOP_PROMPT, turns: [
+    { tool: draftedDrawingCall(`return ${COLOUR_BOX}`) },
+    { text: DRAWING_STOP_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,

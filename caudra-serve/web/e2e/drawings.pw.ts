@@ -10,10 +10,26 @@ import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
 import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } from "../client/src/drawing/scene"
 import type { WorkPart } from "../client/src/drawing/work"
 import { DONE, DROP_REFUSED, EDIT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
-import { RELOAD, SAVED, UNSAVED } from "../src/media/sheet-words"
+import { AGENT_EDITING, RELOAD, SAVED, STOP, UNSAVED } from "../src/media/sheet-words"
 import { startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
-import { DRAWING_FILE, DRAWING_PHOTO_FILE, DRAWING_PHOTO_PROMPT, DRAWING_PHOTO_REPLY, DRAWING_PROMPT, DRAWING_REPLY } from "./model"
+import {
+  DRAWING_AGENT_FILL,
+  DRAWING_FILE,
+  DRAWING_PHOTO_FILE,
+  DRAWING_PHOTO_PROMPT,
+  DRAWING_PHOTO_REPLY,
+  DRAWING_PROMPT,
+  DRAWING_REPLY,
+  DRAWING_SEEN,
+  DRAWING_SHARED_BOX,
+  DRAWING_SHARED_FILE,
+  DRAWING_SHARED_GONE,
+  DRAWING_STOP_PROMPT,
+  DRAWING_TURNS_PROMPT,
+  DRAWING_TURNS_REPLY,
+  DRAWING_TURNS_WAIT,
+} from "./model"
 import { latestDrawing, shoot } from "./timeline"
 
 const exec = promisify(execFile)
@@ -33,7 +49,9 @@ const ARROW_FILE = "leaving.excalidraw"
 const TEXT_FILE = "cramped.excalidraw"
 const UNKNOWN_TYPE = "hexagon"
 const FILL_PATTERNS: WorkPart = "fill patterns"
-const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 200, height: 100 }
+const BOX = { id: DRAWING_SHARED_BOX, type: "rectangle", x: 0, y: 0, width: 200, height: 100 }
+/** The element the agent removes from the drawing a person edits. */
+const NOTE = { ...BOX, id: DRAWING_SHARED_GONE, type: "ellipse", x: 0, y: 160 }
 /** An arrow bound to `BOX` with the binding fields Excalidraw 0.18.1 writes. */
 const OLDER_ARROW = { id: "link", type: "arrow", x: 200, y: 50, width: 120, height: 0, points: [[0, 0], [120, 0]], startBinding: { elementId: BOX.id, focus: 0, gap: 4 }, endBinding: null }
 /** A filled square hatched with lines too thin and close together to draw in time. */
@@ -106,7 +124,7 @@ const PHOTO_SAMPLES = { across: 8, down: 6 }
 /** How far a channel of a sampled colour may stray from the photo's. Neighbouring pixels of the
  * photo differ by up to 32 in noise, so a picture shifted by a pixel strays further at most points. */
 const COLOUR_TOLERANCE = 2
-const EDITED_FILE = "edited.excalidraw"
+const EDITED_FILE = DRAWING_SHARED_FILE
 /** A screenshot wider than the editor keeps an image it takes in: the pinned Excalidraw's 1,440 on
  * the longest side. */
 const SCREENSHOT = { width: 2400, height: 1200 }
@@ -603,7 +621,23 @@ function clipboard(elements: unknown[], files: Record<string, unknown> = {}): st
   return JSON.stringify({ type: "excalidraw/clipboard", elements, files })
 }
 
-type Filed = { elements: { id: string; type: string; fileId?: string; isDeleted?: boolean; status?: string }[]; files: Record<string, { mimeType: string; dataURL: string }> }
+type Filed = { elements: { id: string; type: string; fileId?: string; isDeleted?: boolean; status?: string; backgroundColor?: string }[]; files: Record<string, { mimeType: string; dataURL: string }> }
+
+/** The elements of the file `name` that are not deleted. */
+async function liveElements(root: string, name = EDITED_FILE): Promise<Filed["elements"]> {
+  return (await filed(root, name)).elements.filter(({ isDeleted }) => !isDeleted)
+}
+
+/** Draws a rectangle from the middle of the editor's `canvas` with the rectangle tool. */
+async function drawRectangle(viewer: Locator, canvas: Locator) {
+  const page = viewer.page()
+  await viewer.getByTestId("toolbar-rectangle").click()
+  const { x, y, width, height } = (await canvas.boundingBox())!
+  await page.mouse.move(x + width / 2, y + height / 2)
+  await page.mouse.down()
+  await page.mouse.move(x + width / 2 + 120, y + height / 2 + 80, { steps: 4 })
+  await page.mouse.up()
+}
 
 async function filed(root: string, name = EDITED_FILE): Promise<Filed> {
   return JSON.parse(await readFile(join(root, name), "utf8"))
@@ -896,17 +930,9 @@ test("Reload after a conflict shows the file as another program wrote it, and th
   if (!opened) return
   const { root, original, viewer, canvas, errors, external } = opened
   const picture = viewer.getByRole("img")
-  const rectangle = async () => {
-    await viewer.getByTestId("toolbar-rectangle").click()
-    const { x, y } = (await canvas.boundingBox())!
-    await page.mouse.move(x + 300, y + 300)
-    await page.mouse.down()
-    await page.mouse.move(x + 420, y + 380, { steps: 4 })
-    await page.mouse.up()
-  }
 
   await writeFile(join(root, EDITED_FILE), drawingFile([BOX, EMBED]))
-  await rectangle()
+  await drawRectangle(viewer, canvas)
   const conflict = viewer.getByTestId("drawing-conflict")
   await conflict.getByRole("button", { name: RELOAD, exact: true }).click()
   await page.getByRole("dialog").getByRole("button", { name: RELOAD, exact: true }).click()
@@ -918,13 +944,96 @@ test("Reload after a conflict shows the file as another program wrote it, and th
   const opening = await naturalSize(picture)
   await viewer.getByRole("button", { name: EDIT, exact: true }).click()
   await canvas.click({ position: { x: 10, y: 10 } })
-  await rectangle()
+  await drawRectangle(viewer, canvas)
   await expect.poll(async () => (await filed(root)).elements.length).toBe(2)
   await viewer.getByRole("button", { name: DONE, exact: true }).click()
   await expectDrawn(picture)
   await expect.poll(async () => aspect(await naturalSize(picture)), "the viewer shows the saved drawing").not.toBeCloseTo(aspect(opening), 1)
   await writeFile(join(root, EDITED_FILE), original)
   await expect.poll(async () => aspect(await naturalSize(picture)), "and the file another program put back").toBeCloseTo(aspect(opening), 1)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+/** Lets every turn the scripted model holds go on. */
+async function releaseModel(page: Page) {
+  const { modelOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await page.request.post(`${modelOrigin}/release`)
+}
+
+/** The results of the tool calls the scripted model has been sent. */
+async function toolResults(): Promise<string[]> {
+  const log = await readFile(join(process.env.E2E_ARTIFACTS!, "model.jsonl"), "utf8").catch(() => "")
+  return log.split("\n").filter(Boolean).flatMap((line) => (JSON.parse(line) as { toolResults: string[] }).toolResults)
+}
+
+/** Sends `prompt` from the chat beside the editor. */
+async function sendBeside(page: Page, prompt: string) {
+  await page.getByTestId("prompt").fill(prompt)
+  await page.getByTestId("send").click()
+}
+
+test("an agent's call that writes the drawing open in the editor holds it view-only once the person's last shape is saved, and its version merges in, which the person's undo and save keep", async ({ page, context }, info) => {
+  const opened = await editing(page, context, info, "drawing-turns", [BOX, NOTE])
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+  const status = viewer.getByRole("status")
+  const tools = viewer.getByTestId("toolbar-rectangle")
+  const shapes = async () => (await liveElements(root)).map(({ id, type, backgroundColor }) => (id === BOX.id ? `${type} ${backgroundColor}` : type)).sort()
+  await besideChat(page, canvas)
+
+  try {
+    await sendBeside(page, DRAWING_TURNS_PROMPT)
+    await expect(page.getByText(DRAWING_TURNS_WAIT, { exact: true })).toBeVisible()
+    await canvas.click({ position: { x: 10, y: 10 } })
+    await drawRectangle(viewer, canvas)
+    await releaseModel(page)
+    await expect(status, "the snippet the model writes holds the editor").toHaveText(AGENT_EDITING)
+    await expect(tools, "view-only").toBeHidden()
+    await expect(viewer.getByRole("button", { name: STOP, exact: true })).toBeVisible()
+    await expect.poll(async () => (await liveElements(root)).length, "the editor saves the person's shape before the call runs").toBe(3)
+    await shoot(page, info, SHOTS, "agent-editing")
+
+    await releaseModel(page)
+    await expect(page.getByText(DRAWING_TURNS_REPLY, { exact: true })).toBeVisible()
+    await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+    expect(await toolResults(), "the call read the person's shape").toContainEqual(expect.stringContaining(`${DRAWING_SEEN}3`))
+    await expect(status, "the editor takes edits once the call ends").toHaveText(SAVED)
+    await expect(tools).toBeVisible()
+    expect(await shapes(), "the agent's version, with the person's shape").toEqual(["rectangle", `rectangle ${DRAWING_AGENT_FILL}`])
+
+    await viewer.getByTestId("button-undo").click()
+    await expect.poll(shapes, "undo takes back the person's shape alone, and the save keeps the deleted note deleted").toEqual([`rectangle ${DRAWING_AGENT_FILL}`])
+    await expect(status).toHaveText(SAVED)
+  } finally {
+    await releaseModel(page)
+  }
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("Stop on an editor an agent's call holds view-only stops the turn, and the editor takes edits again", async ({ page, context }, info) => {
+  const opened = await editing(page, context, info, "drawing-stop")
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+  const status = viewer.getByRole("status")
+  await besideChat(page, canvas)
+
+  try {
+    await sendBeside(page, DRAWING_STOP_PROMPT)
+    await expect(status).toHaveText(AGENT_EDITING)
+    await expect(viewer.getByTestId("toolbar-rectangle"), "view-only").toBeHidden()
+    await viewer.getByRole("button", { name: STOP, exact: true }).click()
+    await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+    await expect(status, "the editor takes edits once the turn stops").toHaveText(SAVED)
+    await canvas.click({ position: { x: 10, y: 10 } })
+    await drawRectangle(viewer, canvas)
+    await expect.poll(async () => (await liveElements(root)).length, "the editor saves the shape").toBe(2)
+    const box = (await liveElements(root)).find(({ id }) => id === BOX.id)
+    expect(box?.backgroundColor, "the stopped call wrote nothing").not.toBe(DRAWING_AGENT_FILL)
+  } finally {
+    await releaseModel(page)
+  }
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
