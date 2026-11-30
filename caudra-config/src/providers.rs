@@ -891,6 +891,7 @@ impl ProviderDef {
             env: Some("<SLUG>_BASE_URL"),
             choices: &[],
             description: "The API origin. Caudra appends the protocol paths",
+            secret: true,
             ..ConfigField::GLOBAL
         },
         ConfigField {

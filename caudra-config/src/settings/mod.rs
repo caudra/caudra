@@ -477,10 +477,67 @@ mod tests {
     const USER_AGENT: &str = "web.user_agent";
     const HEADER_BREAKING_AGENT: &str = "agent\r\nX-Injected: 1";
     const NOT_A_SETTING: &str = "ui.no_such_key";
-    const SECRET_WORDS: [&str; 4] = ["api_key", "token", "secret", "password"];
-    const SECRET_SUFFIX: &str = "key";
-    /// Names that look like a credential but hold none: the variable that holds one, or a count.
-    const NOT_SECRETS: [&str; 2] = ["api_key_env", "max_output_tokens"];
+    /// Every key that can hold a credential, by its path in the reference examples: a key,
+    /// token or password, a URL that can carry one in its user information or query, headers,
+    /// a command's arguments and environment, and a table that holds any of these.
+    const CREDENTIAL_KEYS: [&str; 27] = [
+        "agent.shell_env.set",
+        "telemetry.endpoint",
+        "telemetry.headers",
+        "telemetry.metrics_endpoint",
+        "telemetry.metrics_headers",
+        "telemetry.logs_endpoint",
+        "telemetry.logs_headers",
+        "connect.relay",
+        "browser.filter_lists",
+        "websearch.searxng.api_key",
+        "websearch.searxng.bearer_token",
+        "websearch.searxng.user",
+        "websearch.searxng.password",
+        "websearch.exa.api_key",
+        "websearch.brave.api_key",
+        "websearch.kagi.api_key",
+        "websearch.serpapi.api_key",
+        "mcp.filesystem.command",
+        "mcp.filesystem.environment",
+        "mcp.analytics.url",
+        "mcp.analytics.headers",
+        "mcp.analytics.oauth",
+        "mcp.analytics.oauth.client_secret",
+        "my-provider.base_url",
+        "my-provider.api_key",
+        "decisions.my-endpoint.base_url",
+        "images.my-images.base_url",
+    ];
+    const CANARY: &str = "sk-canary-6f1d";
+    /// A global `caudra.toml` with [`CANARY`] in every credential key it can hold.
+    fn canary_config() -> String {
+        format!(
+            r#"
+[agent.shell_env]
+set = {{ TOKEN = "{CANARY}" }}
+
+[telemetry]
+endpoint = "https://collector.example/?key={CANARY}"
+headers = {{ Authorization = "Bearer {CANARY}" }}
+metrics_headers = {{ Authorization = "Bearer {CANARY}" }}
+logs_headers = {{ Authorization = "Bearer {CANARY}" }}
+
+[connect]
+relay = "https://relay.example/?token={CANARY}"
+
+[browser]
+filter_lists = ["https://lists.example/{CANARY}.txt"]
+
+[websearch.searxng]
+url = "https://search.example"
+api_key = "{CANARY}"
+
+[websearch.exa]
+api_key = "{CANARY}"
+"#
+        )
+    }
 
     fn written(contents: &str) -> (TempDir, PathBuf) {
         let directory = TempDir::new().unwrap();
@@ -511,17 +568,62 @@ mod tests {
     }
 
     #[test]
-    fn every_key_that_looks_like_a_credential_is_secret() {
-        let unmarked: Vec<String> = entries()
+    fn every_key_that_can_hold_a_credential_is_secret() {
+        let entries = entries();
+        let unmarked: Vec<&str> = CREDENTIAL_KEYS
             .into_iter()
-            .filter(|(_, entry)| !entry.secret && !NOT_SECRETS.contains(&entry.name))
-            .filter(|(_, entry)| {
-                entry.name.ends_with(SECRET_SUFFIX)
-                    || SECRET_WORDS.iter().any(|word| entry.name.contains(word))
+            .filter(|key| {
+                !entries
+                    .iter()
+                    .any(|(path, entry)| path == key && entry.secret)
             })
-            .map(|(path, _)| path)
             .collect();
-        assert!(unmarked.is_empty(), "unmarked secrets: {unmarked:?}");
+        assert!(unmarked.is_empty(), "unmarked or missing: {unmarked:?}");
+    }
+
+    #[test]
+    fn no_section_or_schema_shows_a_credential() {
+        let (_directory, path) = written(&canary_config());
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        let stored: Vec<Stored> = tables()
+            .flat_map(|table| {
+                table.fields.iter().filter_map(|field| {
+                    file.get(table.path, field.name)
+                        .map(|item| Stored::of(field, item))
+                })
+            })
+            .collect();
+        let shown = [
+            serde_json::to_string(&stored).unwrap(),
+            format!("{stored:?}"),
+            serde_json::to_string(&schema()).unwrap(),
+        ];
+        for text in shown {
+            assert!(!text.contains(CANARY), "{text}");
+        }
+    }
+
+    #[test_case(Value::from(CANARY); "a_literal")]
+    #[test_case(Value::from(format!("Bearer {CANARY}")); "a_literal_with_a_prefix")]
+    #[test_case(Value::from_iter([("Authorization", CANARY)]); "an_inline_table")]
+    #[test_case(Value::from_iter(["--token", CANARY]); "a_list")]
+    #[test_case(Value::from(format!("{{env:{CANARY}")); "an_unclosed_reference")]
+    #[test_case(Value::from(format!("{{env:A}}{CANARY}")); "a_reference_and_a_literal")]
+    fn a_secret_in_any_shape_never_shows(value: Value) {
+        let field = ConfigField {
+            name: "headers",
+            ty: "table",
+            secret: true,
+            ..ConfigField::GLOBAL
+        };
+        let stored = Stored::of(&field, &Item::Value(value));
+        let shown = [
+            serde_json::to_string(&stored).unwrap(),
+            format!("{stored:?}"),
+        ];
+        for text in shown {
+            assert!(!text.contains(CANARY), "{text}");
+        }
     }
 
     #[test_case(INBOUND, "inbound"; "a_nested_table")]

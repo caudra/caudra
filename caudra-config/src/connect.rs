@@ -186,6 +186,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "A self-hosted relay URL. Leave unset to use the hosted locations. When set, location must be auto or unset. The relay sees host names, addresses, timing, and volume, never content",
+            secret: true,
             ..ConfigField::GLOBAL
         },
     ];

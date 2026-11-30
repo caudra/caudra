@@ -318,6 +318,7 @@ impl ImageEndpoint {
             env: None,
             choices: &[],
             description: "API base URL, such as `https://api.together.xyz/v1`. HTTPS is required, except for numeric loopback HTTP or with `allow_http`.",
+            secret: true,
             ..ConfigField::GLOBAL
         },
         ConfigField {

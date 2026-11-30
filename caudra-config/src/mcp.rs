@@ -63,6 +63,7 @@ pub const STDIO_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Stdio servers: the program and its arguments. It must not be empty. When `url` is also set, `command` wins",
+        secret: true,
         ..ConfigField::SHARED
     },
     ConfigField {
@@ -89,6 +90,7 @@ pub const HTTP_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "HTTP servers: the server URL. It must start with `http://` or `https://`",
+        secret: true,
         ..ConfigField::SHARED
     },
     ConfigField {
@@ -112,6 +114,7 @@ pub const HTTP_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "HTTP servers: a static OAuth client, for a server Caudra cannot get a client from on its own",
+        secret: true,
         ..ConfigField::SHARED
     },
 ];

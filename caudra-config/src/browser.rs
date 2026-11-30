@@ -133,6 +133,7 @@ pub struct BrowserConfig {
         default = Vec::new(),
         ty = "string[]",
         default_doc = "[]",
+        secret,
         desc = "Filter lists that block ads and trackers in each project's own browser profile and in each new named profile. Each entry is `easylist`, `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the absolute path of one on this machine. Downloaded lists refresh every 24 hours. Filters never block the page a tab navigates to, only what the page loads. A named profile keeps the lists it was made with until `caudra browser profile filters` changes them"
     )]
     pub filter_lists: Vec<FilterList>,

@@ -3997,12 +3997,12 @@ pub struct TelemetryConfig {
     pub protocol: Option<String>,
 
     #[config(default = None, ty = "string",
-             env = "OTEL_EXPORTER_OTLP_ENDPOINT",
+             env = "OTEL_EXPORTER_OTLP_ENDPOINT", secret,
              desc = "Collector endpoint. HTTP appends `/v1/metrics` and `/v1/logs`")]
     pub endpoint: Option<String>,
 
     #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_EXPORTER_OTLP_HEADERS",
+             env = "OTEL_EXPORTER_OTLP_HEADERS", secret,
              desc = "Extra headers sent with every export")]
     pub headers: Option<BTreeMap<String, String>>,
 
@@ -4022,12 +4022,12 @@ pub struct TelemetryConfig {
     pub metrics_protocol: Option<String>,
 
     #[config(default = None, ty = "string",
-             env = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+             env = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", secret,
              desc = "Metrics-only endpoint, used verbatim with no path appended")]
     pub metrics_endpoint: Option<String>,
 
     #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+             env = "OTEL_EXPORTER_OTLP_METRICS_HEADERS", secret,
              desc = "Metrics-only headers, merged over `headers`")]
     pub metrics_headers: Option<BTreeMap<String, String>>,
 
@@ -4042,12 +4042,12 @@ pub struct TelemetryConfig {
     pub logs_protocol: Option<String>,
 
     #[config(default = None, ty = "string",
-             env = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+             env = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", secret,
              desc = "Logs-only endpoint, used verbatim with no path appended")]
     pub logs_endpoint: Option<String>,
 
     #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+             env = "OTEL_EXPORTER_OTLP_LOGS_HEADERS", secret,
              desc = "Logs-only headers, merged over `headers`")]
     pub logs_headers: Option<BTreeMap<String, String>>,
 
