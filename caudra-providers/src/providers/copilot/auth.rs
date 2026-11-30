@@ -3,8 +3,7 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use caudra_config::client::{HttpClient, Response};
@@ -24,6 +23,9 @@ use super::{
     PUBLIC_SLUG, PUBLIC_TOKEN_ENV,
 };
 use crate::AgentError;
+use crate::accounts::login_flow::{
+    Challenge, DevicePolling, LoginCancel, LoginClock, Poll, SystemClock, poll_device,
+};
 use crate::accounts::{AccountCredential, CredentialSource, LoginCredential};
 
 const PUBLIC_TOKEN_ENV_VARS: &[&str] = &[PUBLIC_TOKEN_ENV, "COPILOT_GITHUB_TOKEN"];
@@ -346,25 +348,57 @@ fn not_authenticated(identity: CopilotIdentity) -> String {
     }
 }
 
-pub fn login(account: &CopilotAccount) -> Result<LoginCredential, AgentError> {
-    let token = login_with(&NetworkIo::new()?, account, present_challenge)?;
-    Ok(signed_in(account, token))
+/// A device login waiting for approval. Its challenge holds the device code.
+pub(crate) struct PendingDevice {
+    account: CopilotAccount,
+    challenge: DeviceChallenge,
+    deadline: Instant,
 }
 
-fn login_with(
+pub(crate) fn begin(account: CopilotAccount) -> Result<(Challenge, PendingDevice), AgentError> {
+    begin_with(&NetworkIo::new()?, account)
+}
+
+fn begin_with(
     io: &impl DeviceFlowIo,
-    account: &CopilotAccount,
-    present: impl FnOnce(&DeviceChallenge),
+    account: CopilotAccount,
+) -> Result<(Challenge, PendingDevice), AgentError> {
+    let challenge = request_challenge(io, account.host())?;
+    let lifetime = challenge.expires_in.min(MAX_LOGIN_DURATION);
+    let shown = Challenge::DeviceCode {
+        verification_uri: challenge.verification_uri.clone(),
+        user_code: challenge.user_code.clone(),
+        expires_at: SystemTime::now() + lifetime,
+        interval: challenge.interval,
+    };
+    let deadline = io.now() + lifetime;
+    Ok((
+        shown,
+        PendingDevice {
+            account,
+            challenge,
+            deadline,
+        },
+    ))
+}
+
+pub(crate) fn finish(
+    pending: &PendingDevice,
+    cancel: &LoginCancel,
+) -> Result<LoginCredential, AgentError> {
+    let token = device_token(&NetworkIo::new()?, pending, cancel)?;
+    Ok(signed_in(&pending.account, token))
+}
+
+fn device_token(
+    io: &impl DeviceFlowIo,
+    pending: &PendingDevice,
+    cancel: &LoginCancel,
 ) -> Result<String, AgentError> {
-    let host = account.host();
-    let token = device_login(io, host, present).inspect_err(|error| {
+    let host = pending.account.host();
+    poll_for_token(io, host, &pending.challenge, pending.deadline, cancel).inspect_err(|error| {
         warn!(%error, host, "Copilot device authorization failed");
-    })?;
-    println!(
-        "Authenticated with {} ({host}).",
-        account.identity().display_name()
-    );
-    Ok(token)
+    })
 }
 
 pub fn import(account: &CopilotAccount) -> Result<LoginCredential, AgentError> {
@@ -449,10 +483,8 @@ struct HttpReply {
 }
 
 /// The network and the clock of a device login, apart so tests can drive both.
-trait DeviceFlowIo {
+trait DeviceFlowIo: LoginClock {
     fn post_json(&self, url: &str, body: &JsonValue) -> Result<HttpReply, AgentError>;
-    fn now(&self) -> Instant;
-    fn sleep(&self, duration: Duration);
 }
 
 struct NetworkIo {
@@ -478,13 +510,15 @@ impl DeviceFlowIo for NetworkIo {
             body: read_bounded(&mut response)?,
         })
     }
+}
 
+impl LoginClock for NetworkIo {
     fn now(&self) -> Instant {
-        Instant::now()
+        SystemClock.now()
     }
 
-    fn sleep(&self, duration: Duration) {
-        thread::sleep(duration);
+    fn wait(&self, duration: Duration, cancel: &LoginCancel) {
+        SystemClock.wait(duration, cancel);
     }
 }
 
@@ -529,29 +563,6 @@ enum PollOutcome {
     Token(String),
     Pending,
     SlowDown(Option<u64>),
-}
-
-fn present_challenge(challenge: &DeviceChallenge) {
-    println!(
-        "Open this URL in your browser:\n\n  {}\n",
-        challenge.verification_uri
-    );
-    println!("Enter code: {}\n", challenge.user_code);
-    if let Err(error) = open::that(&challenge.verification_uri) {
-        warn!(%error, "failed to open browser");
-    }
-    println!("Waiting for authorization...");
-}
-
-fn device_login(
-    io: &impl DeviceFlowIo,
-    host: &str,
-    present: impl FnOnce(&DeviceChallenge),
-) -> Result<String, AgentError> {
-    let challenge = request_challenge(io, host)?;
-    let started = io.now();
-    present(&challenge);
-    poll_for_token(io, host, &challenge, started)
 }
 
 fn request_challenge(io: &impl DeviceFlowIo, host: &str) -> Result<DeviceChallenge, AgentError> {
@@ -627,31 +638,29 @@ fn poll_for_token(
     io: &impl DeviceFlowIo,
     host: &str,
     challenge: &DeviceChallenge,
-    started: Instant,
+    deadline: Instant,
+    cancel: &LoginCancel,
 ) -> Result<String, AgentError> {
-    let deadline = started + challenge.expires_in.min(MAX_LOGIN_DURATION);
     let url = oauth_url(host, ACCESS_TOKEN_PATH);
     let body = json!({
         "client_id": CLIENT_ID,
         "device_code": challenge.device_code,
         "grant_type": DEVICE_GRANT,
     });
-    let mut interval = challenge.interval;
-    loop {
-        let remaining = deadline.saturating_duration_since(io.now());
-        if remaining.is_zero() {
-            return Err(config_error(DEVICE_EXPIRED));
-        }
-        io.sleep((interval + POLL_MARGIN).min(remaining));
-        if io.now() >= deadline {
-            return Err(config_error(DEVICE_EXPIRED));
-        }
-        match poll_outcome(&io.post_json(&url, &body)?)? {
-            PollOutcome::Token(token) => return Ok(token),
-            PollOutcome::Pending => {}
-            PollOutcome::SlowDown(server_secs) => interval = next_interval(interval, server_secs),
-        }
-    }
+    let polling = DevicePolling {
+        deadline,
+        interval: challenge.interval,
+        margin: POLL_MARGIN,
+    };
+    poll_device(io, cancel, polling, DEVICE_EXPIRED, |interval| {
+        Ok(match poll_outcome(&io.post_json(&url, &body)?)? {
+            PollOutcome::Token(token) => Poll::Ready(token),
+            PollOutcome::Pending => Poll::Pending,
+            PollOutcome::SlowDown(server_secs) => {
+                Poll::SlowDown(next_interval(interval, server_secs))
+            }
+        })
+    })
 }
 
 fn poll_outcome(reply: &HttpReply) -> Result<PollOutcome, AgentError> {
@@ -1182,12 +1191,14 @@ mod tests {
                 .pop_front()
                 .expect("unexpected request"))
         }
+    }
 
+    impl LoginClock for FakeIo {
         fn now(&self) -> Instant {
             self.start + self.elapsed.get()
         }
 
-        fn sleep(&self, duration: Duration) {
+        fn wait(&self, duration: Duration, _cancel: &LoginCancel) {
             self.sleeps.borrow_mut().push(duration);
             self.elapsed.set(self.elapsed.get() + duration);
         }
@@ -1214,8 +1225,17 @@ mod tests {
         )
     }
 
+    fn account_on(host: &str) -> CopilotAccount {
+        if host == PUBLIC_HOST {
+            CopilotAccount::Public
+        } else {
+            CopilotAccount::Enterprise(EnterpriseHost::parse(host).unwrap())
+        }
+    }
+
     fn run(io: &FakeIo, host: &str) -> Result<String, AgentError> {
-        device_login(io, host, |_| {})
+        let (_, pending) = begin_with(io, account_on(host))?;
+        device_token(io, &pending, &LoginCancel::default())
     }
 
     #[test]
@@ -1316,6 +1336,8 @@ mod tests {
     #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!("https://evil.example/login/device") ; "other_origin")]
     #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!("http://myco.ghe.com/login/device") ; "insecure_uri")]
     #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!(format!("https://myco.ghe.com/login/device?code={DEVICE_CODE}")) ; "uri_leaks_device_code")]
+    #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!(format!("https://myco.ghe.com/{}", "a".repeat(MAX_VERIFICATION_URI_LEN))) ; "oversized_uri")]
+    #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!("https://myco.ghe.com@evil.example/login/device") ; "forged_authority")]
     #[test_case(|c: &mut JsonValue| c["expires_in"] = json!(0) ; "zero_expiry")]
     #[test_case(|c: &mut JsonValue| c["device_code"] = json!("x".repeat(MAX_DEVICE_CODE_LEN + 1)) ; "oversized_device_code")]
     fn malformed_challenges_are_rejected(edit: fn(&mut JsonValue)) {
@@ -1326,6 +1348,32 @@ mod tests {
         let error = message(run(&io, HOST).err().unwrap());
 
         assert_eq!(error, DEVICE_MALFORMED);
+        assert_eq!(io.requests.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_shown_challenge_never_carries_the_device_code() {
+        let io = FakeIo::new(vec![(HTTP_OK, challenge(HOST))]);
+
+        let (shown, _) = begin_with(&io, account_on(HOST)).unwrap();
+
+        assert!(!format!("{shown:?}").contains(DEVICE_CODE));
+        assert!(matches!(
+            shown,
+            Challenge::DeviceCode { user_code, .. } if user_code == USER_CODE
+        ));
+    }
+
+    #[test]
+    fn cancelling_stops_polling_before_the_next_request() {
+        let io = FakeIo::new(vec![(HTTP_OK, challenge(HOST))]);
+        let (_, pending) = begin_with(&io, account_on(HOST)).unwrap();
+        let cancel = LoginCancel::default();
+        cancel.cancel();
+
+        let error = device_token(&io, &pending, &cancel).unwrap_err();
+
+        assert!(matches!(error, AgentError::Cancelled));
         assert_eq!(io.requests.borrow().len(), 1);
     }
 
@@ -1361,7 +1409,8 @@ mod tests {
     ) {
         let io = FakeIo::new(vec![(HTTP_OK, challenge(host)), granted()]);
 
-        let token = login_with(&io, &account, |_| {}).unwrap();
+        let (_, pending) = begin_with(&io, account.clone()).unwrap();
+        let token = device_token(&io, &pending, &LoginCancel::default()).unwrap();
         let login = login_credential(&account, token, AccountIdentity::default());
 
         assert_eq!(

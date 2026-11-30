@@ -1,6 +1,5 @@
 use std::io;
-use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_config::client::HttpClient;
 use caudra_storage::accounts::{AccountIdentity, StoredSecret};
@@ -11,6 +10,9 @@ use serde_json::Value;
 use tracing::{debug, error};
 
 use crate::AgentError;
+use crate::accounts::login_flow::{
+    Challenge, DevicePolling, LoginCancel, Poll, SystemClock, expiry, poll_device,
+};
 use crate::accounts::{AccountSecret, LoginCredential};
 use crate::providers::oauth::{AccountStore, RefreshReason, jwt_claims};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
@@ -26,6 +28,9 @@ const REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
 const POLL_SAFETY_MARGIN: Duration = Duration::from_secs(3);
 const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_INTERVAL_SECS: u64 = 5;
+const MIN_INTERVAL_SECS: u64 = 1;
+const DEVICE_TIMED_OUT: &str = "device authorization timed out";
 const PROFILE_EMAIL_CLAIM: &str = "/https:~1~1api.openai.com~1profile/email";
 const EMAIL_CLAIM: &str = "/email";
 const PLAN_CLAIM: &str = "/https:~1~1api.openai.com~1auth/chatgpt_plan_type";
@@ -144,27 +149,22 @@ fn request_device_code() -> Result<DeviceCodeResponse, AgentError> {
     serde_json::from_str(&body_text).map_err(Into::into)
 }
 
-fn poll_device_token(device: &DeviceCodeResponse) -> Result<DeviceTokenResponse, AgentError> {
+fn poll_device_token(
+    pending: &PendingDevice,
+    cancel: &LoginCancel,
+) -> Result<DeviceTokenResponse, AgentError> {
     let client = http_client(POLL_TIMEOUT)?;
-    let interval_secs = device.interval.parse::<u64>().unwrap_or(5).max(1);
-    let poll_interval = Duration::from_secs(interval_secs) + POLL_SAFETY_MARGIN;
-    let deadline = std::time::Instant::now() + POLL_TIMEOUT;
-
     let body = serde_json::json!({
-        "device_auth_id": device.device_auth_id,
-        "user_code": device.user_code,
+        "device_auth_id": pending.device.device_auth_id,
+        "user_code": pending.device.user_code,
     });
     let json_body = serde_json::to_vec(&body)?;
-
-    loop {
-        if std::time::Instant::now() > deadline {
-            return Err(AgentError::Config {
-                message: "device authorization timed out".into(),
-            });
-        }
-
-        thread::sleep(poll_interval);
-
+    let polling = DevicePolling {
+        deadline: pending.deadline,
+        interval: pending.interval,
+        margin: POLL_SAFETY_MARGIN,
+    };
+    poll_device(&SystemClock, cancel, polling, DEVICE_TIMED_OUT, |_| {
         let request = Request::builder()
             .method("POST")
             .uri(DEVICE_TOKEN_URL)
@@ -177,20 +177,20 @@ fn poll_device_token(device: &DeviceCodeResponse) -> Result<DeviceTokenResponse,
                 message: format!("device token poll: {e}"),
             })?;
 
-        if resp.status().as_u16() == 200 {
-            let body_text = io::read_to_string(resp.body_mut())?;
-            return serde_json::from_str(&body_text).map_err(Into::into);
-        }
-
         let status = resp.status().as_u16();
-        if status != 403 && status != 404 {
-            let body_text =
-                io::read_to_string(resp.body_mut()).unwrap_or_else(|_| "unknown error".into());
-            return Err(AgentError::Config {
-                message: format!("device token poll failed ({status}): {body_text}"),
-            });
+        if status == 200 {
+            let body_text = io::read_to_string(resp.body_mut())?;
+            return Ok(Poll::Ready(serde_json::from_str(&body_text)?));
         }
-    }
+        if status == 403 || status == 404 {
+            return Ok(Poll::Pending);
+        }
+        let body_text =
+            io::read_to_string(resp.body_mut()).unwrap_or_else(|_| "unknown error".into());
+        Err(AgentError::Config {
+            message: format!("device token poll failed ({status}): {body_text}"),
+        })
+    })
 }
 
 fn exchange_device_token(device_token: &DeviceTokenResponse) -> Result<TokenResponse, AgentError> {
@@ -359,26 +359,51 @@ pub(crate) fn account_auth(
     }
 }
 
-pub fn login() -> Result<LoginCredential, AgentError> {
+/// A device login waiting for approval. `device_auth_id` is the secret half
+/// of the code.
+pub(crate) struct PendingDevice {
+    device: DeviceCodeResponse,
+    deadline: Instant,
+    interval: Duration,
+}
+
+pub(crate) fn begin() -> Result<(Challenge, PendingDevice), AgentError> {
     let device = request_device_code()?;
+    let interval = Duration::from_secs(
+        device
+            .interval
+            .parse::<u64>()
+            .unwrap_or(DEFAULT_INTERVAL_SECS)
+            .max(MIN_INTERVAL_SECS),
+    );
+    let (deadline, expires_at) = expiry(POLL_TIMEOUT);
+    Ok((
+        Challenge::DeviceCode {
+            verification_uri: DEVICE_AUTH_URL.into(),
+            user_code: device.user_code.clone(),
+            expires_at,
+            interval,
+        },
+        PendingDevice {
+            device,
+            deadline,
+            interval,
+        },
+    ))
+}
 
-    println!("Open this URL in your browser:\n\n  {DEVICE_AUTH_URL}\n");
-    println!("Enter code: {}\n", device.user_code);
-    println!("Waiting for authorization...");
-
-    let device_token = poll_device_token(&device).map_err(|e| {
+pub(crate) fn finish(
+    pending: &PendingDevice,
+    cancel: &LoginCancel,
+) -> Result<LoginCredential, AgentError> {
+    let device_token = poll_device_token(pending, cancel).inspect_err(|e| {
         error!(error = %e, "OpenAI device authorization failed");
-        e
     })?;
-
-    let token_resp = exchange_device_token(&device_token).map_err(|e| {
+    let token_resp = exchange_device_token(&device_token).inspect_err(|e| {
         error!(error = %e, "OpenAI token exchange failed");
-        e
     })?;
-
     let identity = login_identity(&token_resp);
     let tokens = into_oauth_tokens(token_resp, None)?;
-    println!("Authenticated successfully.");
     Ok(LoginCredential {
         secret: StoredSecret::OAuth(tokens),
         identity,

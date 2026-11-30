@@ -1,7 +1,5 @@
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
-use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -17,6 +15,10 @@ use tracing::{debug, warn};
 
 use crate::AgentError;
 use crate::accounts::LoginCredential;
+use crate::accounts::login_flow::{
+    Challenge, LOGIN_EXPIRED, LoginCancel, NO_CALLBACK_LISTENER, PastedLines, Redirect,
+    config_error, expiry,
+};
 use crate::providers::oauth::{AccountStore, RefreshReason};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
@@ -228,27 +230,79 @@ pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentE
     into_oauth_tokens(response, Some(tokens.refresh.clone()))
 }
 
-pub fn login() -> Result<LoginCredential, AgentError> {
-    login_inner(true)
+/// A browser login waiting for its redirect. It holds the PKCE verifier and
+/// the exact redirect URI the code is exchanged with.
+pub(crate) struct PendingOAuth {
+    pub(crate) verifier: String,
+    state: String,
+    redirect_uri: String,
+    listener: Option<TcpListener>,
+    deadline: Instant,
 }
 
-pub fn login_browser_callback() -> Result<LoginCredential, AgentError> {
-    login_inner(false)
-}
-
-fn login_inner(allow_paste: bool) -> Result<LoginCredential, AgentError> {
-    println!(
-        "Anthropic subscription OAuth uses Claude Code's public client registration.\nThis may conflict with Anthropic's terms for Claude subscriptions."
+pub(crate) fn begin(loopback: bool) -> Result<(Challenge, PendingOAuth), AgentError> {
+    let (verifier, challenge) = pkce_pair()?;
+    let state = random_token()?;
+    let listener = bind_callback()?;
+    let redirect_uri = format!(
+        "http://{REDIRECT_URI_HOST}:{}{REDIRECT_PATH}",
+        listener.local_addr()?.port()
     );
-    if !confirm("Continue? [y/N] ")? {
-        return Err(AgentError::Cancelled);
+    let authorize_url = build_authorize_url(&redirect_uri, &challenge, &state);
+    let (deadline, expires_at) = expiry(CALLBACK_TIMEOUT);
+    Ok((
+        Challenge::Paste {
+            authorize_url,
+            redirect_uri: redirect_uri.clone(),
+            expires_at,
+        },
+        PendingOAuth {
+            verifier,
+            state,
+            redirect_uri,
+            listener: loopback.then_some(listener),
+            deadline,
+        },
+    ))
+}
+
+pub(crate) fn finish(
+    pending: &PendingOAuth,
+    redirect: Redirect,
+    cancel: &LoginCancel,
+) -> Result<LoginCredential, AgentError> {
+    let callback = match redirect {
+        Redirect::Pasted(_) if Instant::now() >= pending.deadline => {
+            return Err(config_error(LOGIN_EXPIRED));
+        }
+        Redirect::Pasted(pasted) => parse_callback_input(&pasted, &pending.state)?,
+        Redirect::Callback if pending.listener.is_none() => {
+            return Err(config_error(NO_CALLBACK_LISTENER));
+        }
+        Redirect::Callback => wait_for_callback(pending, None, cancel)?,
+        Redirect::Lines(lines) => wait_for_callback(pending, Some(lines), cancel)?,
+    };
+    if let Some(error) = callback.error {
+        return Err(AgentError::Config {
+            message: format!("Anthropic authorization failed: {error}"),
+        });
     }
-    let tokens = browser_login(allow_paste)?;
+    let code = callback.code.ok_or_else(|| AgentError::Config {
+        message: "Anthropic authorization returned no code".into(),
+    })?;
+    let response = post_token(&ExchangeRequest {
+        grant_type: "authorization_code",
+        code: &code,
+        redirect_uri: &pending.redirect_uri,
+        client_id: CLIENT_ID,
+        code_verifier: &pending.verifier,
+        state: &pending.state,
+    })?;
+    let tokens = into_oauth_tokens(response, None)?;
     let identity = fetch_identity(&tokens).unwrap_or_else(|error| {
         warn!(%error, "could not read the Anthropic account profile");
         AccountIdentity::default()
     });
-    println!("Authenticated with Anthropic successfully.");
     Ok(LoginCredential {
         secret: StoredSecret::OAuth(tokens),
         identity,
@@ -281,64 +335,6 @@ fn fetch_identity(tokens: &OAuthTokens) -> Result<AccountIdentity, AgentError> {
     Ok(super::profile_identity(&profile))
 }
 
-fn confirm(message: &str) -> Result<bool, AgentError> {
-    print!("{message}");
-    io::stdout().flush().map_err(|error| AgentError::Config {
-        message: format!("prompt: {error}"),
-    })?;
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|error| AgentError::Config {
-            message: format!("prompt: {error}"),
-        })?;
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
-}
-
-fn browser_login(allow_paste: bool) -> Result<OAuthTokens, AgentError> {
-    let (verifier, challenge) = pkce_pair()?;
-    let state = random_token()?;
-    let listener = bind_callback()?;
-    let redirect_uri = format!(
-        "http://{REDIRECT_URI_HOST}:{}{REDIRECT_PATH}",
-        listener.local_addr()?.port()
-    );
-    let authorize_url = build_authorize_url(&redirect_uri, &challenge, &state);
-
-    println!("Open this URL in your browser:\n\n  {authorize_url}\n");
-    if let Err(error) = open::that(&authorize_url) {
-        warn!(%error, "failed to open browser");
-    }
-    println!("Waiting for Anthropic OAuth callback on {redirect_uri}...");
-    if allow_paste {
-        println!(
-            "If the redirect cannot reach this process, paste the redirect URL or CODE#STATE."
-        );
-    }
-
-    let callback = wait_for_callback(listener, &state, allow_paste)?;
-    if let Some(error) = callback.error {
-        return Err(AgentError::Config {
-            message: format!("Anthropic authorization failed: {error}"),
-        });
-    }
-    let code = callback.code.ok_or_else(|| AgentError::Config {
-        message: "Anthropic authorization returned no code".into(),
-    })?;
-    let response = post_token(&ExchangeRequest {
-        grant_type: "authorization_code",
-        code: &code,
-        redirect_uri: &redirect_uri,
-        client_id: CLIENT_ID,
-        code_verifier: &verifier,
-        state: &state,
-    })?;
-    into_oauth_tokens(response, None)
-}
-
 fn build_authorize_url(redirect_uri: &str, challenge: &str, state: &str) -> String {
     format!(
         "{AUTHORIZE_URL}?code=true&client_id={}&response_type=code&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state={}",
@@ -363,84 +359,75 @@ fn bind_callback() -> Result<TcpListener, AgentError> {
 }
 
 fn wait_for_callback(
-    listener: TcpListener,
-    expected_state: &str,
-    allow_paste: bool,
+    pending: &PendingOAuth,
+    mut lines: Option<PastedLines>,
+    cancel: &LoginCancel,
 ) -> Result<CallbackResult, AgentError> {
-    let deadline = Instant::now() + CALLBACK_TIMEOUT;
-    let paste_rx = allow_paste.then(spawn_paste_reader);
     loop {
-        if Instant::now() >= deadline {
-            return Err(AgentError::Config {
-                message: CALLBACK_TIMEOUT_MESSAGE.into(),
-            });
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
         }
-        if let Some(paste_rx) = &paste_rx
-            && let Ok(pasted) = paste_rx.try_recv()
+        if Instant::now() >= pending.deadline {
+            return Err(config_error(CALLBACK_TIMEOUT_MESSAGE));
+        }
+        if let Some(lines) = &mut lines
+            && let Some(pasted) = lines.next()
         {
-            match parse_callback_input(&pasted, expected_state) {
+            match parse_callback_input(&pasted, &pending.state) {
                 Ok(result) => return Ok(result),
-                Err(error) => eprintln!("Ignored OAuth callback: {error}"),
+                Err(error) => lines.reject(&error),
             }
         }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let mut buffer = [0u8; 4096];
-                stream.set_nonblocking(false).ok();
-                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                let read = stream.read(&mut buffer).unwrap_or_default();
-                let request = String::from_utf8_lossy(&buffer[..read]);
-                let Some(target) = request.split_whitespace().nth(1) else {
-                    continue;
-                };
-                if target.split('?').next() != Some(REDIRECT_PATH) {
-                    let _ = write_http(&mut stream, 404, "Not found");
-                    continue;
-                }
-                match parse_callback_target(target, expected_state) {
-                    Ok(result) => {
-                        let _ = write_http(
-                            &mut stream,
-                            200,
-                            "Anthropic authorization received. You can close this tab.",
-                        );
-                        return Ok(result);
-                    }
-                    Err(_) => {
-                        let _ =
-                            write_http(&mut stream, 400, "Anthropic authorization state mismatch.");
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL);
-            }
-            Err(error) => {
-                return Err(AgentError::Config {
-                    message: format!("Anthropic OAuth callback: {error}"),
-                });
-            }
+        if let Some(listener) = &pending.listener
+            && let Some(result) = accept_callback(listener, &pending.state)?
+        {
+            return Ok(result);
         }
+        cancel.wait(ACCEPT_POLL);
     }
 }
 
-fn spawn_paste_reader() -> mpsc::Receiver<String> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        loop {
-            let mut line = String::new();
-            match io::stdin().read_line(&mut line) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {
-                    let pasted = line.trim().to_string();
-                    if !pasted.is_empty() && sender.send(pasted).is_err() {
-                        return;
-                    }
-                }
-            }
+/// The callback a browser sent, when one arrived and carried this login's
+/// state.
+fn accept_callback(
+    listener: &TcpListener,
+    expected_state: &str,
+) -> Result<Option<CallbackResult>, AgentError> {
+    let mut stream = match listener.accept() {
+        Ok((stream, _)) => stream,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => {
+            return Err(AgentError::Config {
+                message: format!("Anthropic OAuth callback: {error}"),
+            });
         }
-    });
-    receiver
+    };
+    let mut buffer = [0u8; 4096];
+    stream.set_nonblocking(false).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    let read = stream.read(&mut buffer).unwrap_or_default();
+    let request = String::from_utf8_lossy(&buffer[..read]);
+    let Some(target) = request.split_whitespace().nth(1) else {
+        return Ok(None);
+    };
+    if target.split('?').next() != Some(REDIRECT_PATH) {
+        let _ = write_http(&mut stream, 404, "Not found");
+        return Ok(None);
+    }
+    match parse_callback_target(target, expected_state) {
+        Ok(result) => {
+            let _ = write_http(
+                &mut stream,
+                200,
+                "Anthropic authorization received. You can close this tab.",
+            );
+            Ok(Some(result))
+        }
+        Err(_) => {
+            let _ = write_http(&mut stream, 400, "Anthropic authorization state mismatch.");
+            Ok(None)
+        }
+    }
 }
 
 fn write_http(stream: &mut impl Write, status: u16, message: &str) -> io::Result<()> {
@@ -550,19 +537,44 @@ fn random_token() -> Result<String, AgentError> {
     Ok(URL_SAFE_NO_PAD.encode(buffer))
 }
 
-fn config_error(message: &str) -> AgentError {
-    AgentError::Config {
-        message: message.into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::net::TcpStream;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+
     use super::*;
     use test_case::test_case;
 
     const AUTH_CODE: &str = "auth-code";
     const EXPECTED_STATE: &str = "expected";
+    const VERIFIER: &str = "verifier";
+    const REDIRECT_URI: &str = "http://localhost:1234/callback";
+    const DENIED_REDIRECT: &str =
+        "http://localhost:1234/callback?error=access_denied&state=expected";
+    const DENIED: &str = "Anthropic authorization failed: access_denied";
+    const LIFETIME: Duration = Duration::from_secs(60);
+
+    fn pending(listener: Option<TcpListener>, deadline: Instant) -> PendingOAuth {
+        PendingOAuth {
+            verifier: VERIFIER.into(),
+            state: EXPECTED_STATE.into(),
+            redirect_uri: REDIRECT_URI.into(),
+            listener,
+            deadline,
+        }
+    }
+
+    fn live(listener: Option<TcpListener>) -> PendingOAuth {
+        pending(listener, Instant::now() + LIFETIME)
+    }
+
+    fn message(error: AgentError) -> String {
+        match error {
+            AgentError::Config { message } => message,
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
 
     #[test]
     fn authorization_url_contains_required_fields() {
@@ -608,6 +620,92 @@ mod tests {
     fn callback_input_requires_matching_state(input: &str) {
         let error = parse_callback_input(input, EXPECTED_STATE).unwrap_err();
         assert!(matches!(error, AgentError::Config { message } if message == STATE_MISMATCH));
+    }
+
+    #[test_case("http://localhost:1234/callback?code=auth-code&state=wrong"; "redirect_url")]
+    #[test_case("auth-code#wrong"; "code_and_state")]
+    fn a_pasted_answer_for_another_login_is_refused_and_the_login_stays(input: &str) {
+        let login = live(None);
+        let cancel = LoginCancel::default();
+
+        let error = finish(&login, Redirect::Pasted(input.into()), &cancel).unwrap_err();
+        assert_eq!(message(error), STATE_MISMATCH);
+
+        let error = finish(&login, Redirect::Pasted(DENIED_REDIRECT.into()), &cancel).unwrap_err();
+        assert_eq!(message(error), DENIED);
+    }
+
+    #[test]
+    fn a_paste_after_expiry_is_refused() {
+        let error = finish(
+            &pending(None, Instant::now()),
+            Redirect::Pasted(DENIED_REDIRECT.into()),
+            &LoginCancel::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(message(error), LOGIN_EXPIRED);
+    }
+
+    #[test]
+    fn waiting_needs_a_listener() {
+        let error = finish(&live(None), Redirect::Callback, &LoginCancel::default()).unwrap_err();
+
+        assert_eq!(message(error), NO_CALLBACK_LISTENER);
+    }
+
+    #[test]
+    fn cancelling_stops_the_callback_wait() {
+        let cancel = LoginCancel::default();
+        cancel.cancel();
+
+        let error = finish(
+            &live(Some(bind_callback().unwrap())),
+            Redirect::Callback,
+            &cancel,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, AgentError::Cancelled));
+    }
+
+    #[test]
+    fn pasted_lines_that_fail_are_reported_and_the_next_one_counts() {
+        let (sender, lines) = mpsc::channel();
+        let rejected = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&rejected);
+        sender.send("auth-code#wrong".to_owned()).unwrap();
+        sender.send(DENIED_REDIRECT.to_owned()).unwrap();
+        let lines = PastedLines::new(lines, move |error| {
+            seen.lock().unwrap().push(error.to_string());
+        });
+
+        let error =
+            finish(&live(None), Redirect::Lines(lines), &LoginCancel::default()).unwrap_err();
+
+        assert_eq!(message(error), DENIED);
+        assert_eq!(*rejected.lock().unwrap(), [STATE_MISMATCH]);
+    }
+
+    #[test]
+    fn a_browser_callback_completes_the_wait() {
+        let listener = bind_callback().unwrap();
+        let address = listener.local_addr().unwrap();
+        let login = live(Some(listener));
+        let browser = thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            write!(
+                stream,
+                "GET /callback?error=access_denied&state={EXPECTED_STATE} HTTP/1.1\r\n\r\n"
+            )
+            .unwrap();
+            io::read_to_string(stream).unwrap()
+        });
+
+        let error = finish(&login, Redirect::Callback, &LoginCancel::default()).unwrap_err();
+
+        assert_eq!(message(error), DENIED);
+        assert!(browser.join().unwrap().starts_with("HTTP/1.1 200 OK"));
     }
 
     #[test]

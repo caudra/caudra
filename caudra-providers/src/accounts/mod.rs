@@ -7,6 +7,7 @@ pub mod credential;
 mod health;
 mod keepalive;
 pub mod login;
+pub mod login_flow;
 pub mod manage;
 pub mod policy;
 pub mod quota;

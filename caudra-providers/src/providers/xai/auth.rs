@@ -2,9 +2,9 @@ use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::str;
-use std::sync::{LazyLock, mpsc};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-use std::{env, fs, thread};
+use std::{env, fs};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -17,6 +17,11 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, error, warn};
 
 use crate::AgentError;
+use crate::accounts::login_flow::{
+    CatalogRefresh, Challenge, DevicePolling, FinishedLogin, LOGIN_EXPIRED, LoginCancel,
+    NO_CALLBACK_LISTENER, PastedLines, Poll, Redirect, SystemClock, config_error, expiry,
+    poll_device,
+};
 use crate::accounts::{AccountSecret, LoginCredential};
 use crate::providers::oauth::{AccountStore, RefreshReason, jwt_claims};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
@@ -280,63 +285,37 @@ fn login_identity(tokens: &OAuthTokens) -> AccountIdentity {
     }
 }
 
-pub fn login() -> Result<LoginCredential, AgentError> {
-    if let Some(existing) = grok_cli_credentials() {
-        println!("Found official Grok CLI credentials in ~/.grok/auth.json.");
-        let answer = prompt("Use them instead of a new xAI OAuth login? [Y/n] ")?;
-        if answer.is_empty() || answer.to_ascii_lowercase().starts_with('y') {
-            match ensure_fresh(existing) {
-                Ok(tokens) => return Ok(finish_login(tokens)),
-                Err(e) => {
-                    warn!(error = %e, "existing Grok CLI credentials could not be refreshed");
-                    println!(
-                        "Existing credentials could not be refreshed. Starting a new login..."
-                    );
-                }
-            }
-        }
-    }
-
-    let method = select_login_method()?;
-    let tokens = match method {
-        LoginMethod::Device => device_login()?,
-        LoginMethod::Browser => browser_login()?,
+/// Signs in with tokens found elsewhere, refreshing them first when they
+/// have expired.
+pub(crate) fn adopt(tokens: OAuthTokens) -> Result<FinishedLogin, AgentError> {
+    let tokens = if tokens.is_expired() {
+        refresh_tokens(&tokens)?
+    } else {
+        tokens
     };
-    Ok(finish_login(tokens))
+    Ok(signed_in(tokens))
 }
 
-fn finish_login(tokens: OAuthTokens) -> LoginCredential {
-    println!("Authenticated successfully.");
-    match catalog::refresh(&tokens.access) {
-        Ok(models) => {
-            println!("Loaded {} models from your xAI catalog.", models.len());
-        }
+fn signed_in(tokens: OAuthTokens) -> FinishedLogin {
+    let catalog = match catalog::refresh(&tokens.access) {
+        Ok(models) => CatalogRefresh::Loaded(models.len()),
         Err(e) => {
             warn!(error = %e, "xAI catalog refresh failed after login");
-            println!(
-                "Login succeeded, but the model catalog could not be refreshed; using the curated fallback."
-            );
+            CatalogRefresh::Fallback
         }
-    }
-    LoginCredential {
-        identity: login_identity(&tokens),
-        secret: StoredSecret::OAuth(tokens),
+    };
+    FinishedLogin {
+        credential: LoginCredential {
+            identity: login_identity(&tokens),
+            secret: StoredSecret::OAuth(tokens),
+        },
+        catalog: Some(catalog),
     }
 }
 
-fn ensure_fresh(tokens: OAuthTokens) -> Result<OAuthTokens, AgentError> {
-    if !tokens.is_expired() {
-        return Ok(tokens);
-    }
-    refresh_tokens(&tokens)
-}
-
-enum LoginMethod {
-    Browser,
-    Device,
-}
-
-fn prefer_device() -> bool {
+/// Whether this session is better served by a device code than by a
+/// browser on this machine.
+pub(crate) fn prefer_device() -> bool {
     env::var_os("SSH_CONNECTION").is_some()
         || env::var_os("SSH_CLIENT").is_some()
         || env::var_os("SSH_TTY").is_some()
@@ -350,53 +329,50 @@ fn prefer_device() -> bool {
         || !io::IsTerminal::is_terminal(&io::stdin())
 }
 
-fn select_login_method() -> Result<LoginMethod, AgentError> {
-    let default_device = prefer_device();
-    println!("xAI login method:");
-    if default_device {
-        println!("  1. Browser login");
-        println!("  2. Device code login (recommended for this session)");
-    } else {
-        println!("  1. Browser login (default)");
-        println!("  2. Device code login (remote/headless)");
-    }
-    let answer = prompt("Select [1-2]: ")?;
-    match answer.as_str() {
-        "" if default_device => Ok(LoginMethod::Device),
-        "" | "1" | "browser" => Ok(LoginMethod::Browser),
-        "2" | "device" => Ok(LoginMethod::Device),
-        _ => Err(AgentError::Config {
-            message: "invalid xAI login method".into(),
-        }),
-    }
+/// A device login waiting for approval. `device_code` is its secret.
+pub(crate) struct PendingDevice {
+    device: DeviceCodeResponse,
+    deadline: Instant,
 }
 
-fn prompt(message: &str) -> Result<String, AgentError> {
-    print!("{message}");
-    io::stdout().flush().map_err(|e| AgentError::Config {
-        message: format!("prompt: {e}"),
-    })?;
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| AgentError::Config {
-            message: format!("prompt: {e}"),
-        })?;
-    Ok(line.trim().to_string())
-}
-
-fn device_login() -> Result<OAuthTokens, AgentError> {
+pub(crate) fn begin_device() -> Result<(Challenge, PendingDevice), AgentError> {
     let device = request_device_code()?;
-    println!(
-        "Open this URL in your browser:\n\n  {}\n",
-        device.verification_uri
+    let lifetime = Duration::from_secs(
+        device
+            .expires_in
+            .unwrap_or(POLL_TIMEOUT.as_secs())
+            .min(MAX_DEVICE_EXPIRY_SECS)
+            .min(POLL_TIMEOUT.as_secs()),
     );
-    println!("Enter code: {}\n", device.user_code);
-    println!("Waiting for authorization...");
-    poll_device_token(&device).map_err(|e| {
+    let (deadline, expires_at) = expiry(lifetime);
+    Ok((
+        Challenge::DeviceCode {
+            verification_uri: device.verification_uri.clone(),
+            user_code: device.user_code.clone(),
+            expires_at,
+            interval: device_interval(&device),
+        },
+        PendingDevice { device, deadline },
+    ))
+}
+
+pub(crate) fn finish_device(
+    pending: &PendingDevice,
+    cancel: &LoginCancel,
+) -> Result<FinishedLogin, AgentError> {
+    let tokens = poll_device_token(pending, cancel).inspect_err(|e| {
         error!(error = %e, "xAI device authorization failed");
-        e
-    })
+    })?;
+    Ok(signed_in(tokens))
+}
+
+fn device_interval(device: &DeviceCodeResponse) -> Duration {
+    Duration::from_secs(
+        device
+            .interval
+            .unwrap_or(DEVICE_DEFAULT_INTERVAL_SECS)
+            .max(DEVICE_MIN_INTERVAL_SECS),
+    )
 }
 
 fn request_device_code() -> Result<DeviceCodeResponse, AgentError> {
@@ -469,40 +445,26 @@ fn url_origin(uri: &str) -> Result<String, ()> {
     Ok(format!("https://{host}"))
 }
 
-fn poll_device_token(device: &DeviceCodeResponse) -> Result<OAuthTokens, AgentError> {
-    let mut interval = Duration::from_secs(
-        device
-            .interval
-            .unwrap_or(DEVICE_DEFAULT_INTERVAL_SECS)
-            .max(DEVICE_MIN_INTERVAL_SECS),
-    );
-    let timeout = Duration::from_secs(
-        device
-            .expires_in
-            .unwrap_or(POLL_TIMEOUT.as_secs())
-            .min(MAX_DEVICE_EXPIRY_SECS)
-            .min(POLL_TIMEOUT.as_secs()),
-    );
-    let deadline = Instant::now() + timeout;
+fn poll_device_token(
+    pending: &PendingDevice,
+    cancel: &LoginCancel,
+) -> Result<OAuthTokens, AgentError> {
     let form_body = format!(
         "grant_type={}&device_code={}&client_id={}",
         urlenc(DEVICE_GRANT),
-        urlenc(&device.device_code),
+        urlenc(&pending.device.device_code),
         urlenc(CLIENT_ID),
     );
-
-    loop {
-        if Instant::now() >= deadline {
-            return Err(AgentError::Config {
-                message: DEVICE_EXPIRED.into(),
-            });
-        }
-        thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
-
+    let polling = DevicePolling {
+        deadline: pending.deadline,
+        interval: device_interval(&pending.device),
+        margin: Duration::ZERO,
+    };
+    poll_device(&SystemClock, cancel, polling, DEVICE_EXPIRED, |interval| {
         let (status, body_text) = post_form(TOKEN_URL, &form_body, TOKEN_EXCHANGE_TIMEOUT)?;
         if status == 200 {
             let token_resp: TokenResponse = serde_json::from_str(&body_text)?;
-            return into_oauth_tokens(token_resp, None);
+            return into_oauth_tokens(token_resp, None).map(Poll::Ready);
         }
 
         let parsed: DeviceTokenError =
@@ -511,41 +473,41 @@ fn poll_device_token(device: &DeviceCodeResponse) -> Result<OAuthTokens, AgentEr
                 interval: None,
             });
         match parsed.error.as_deref() {
-            Some("authorization_pending") => {}
+            Some("authorization_pending") => Ok(Poll::Pending),
             Some("slow_down") => {
-                interval = Duration::from_secs(
-                    parsed
-                        .interval
-                        .unwrap_or(interval.as_secs() + DEVICE_SLOW_DOWN_SECS)
-                        .max(interval.as_secs() + DEVICE_SLOW_DOWN_SECS),
-                );
+                let stepped = interval.as_secs() + DEVICE_SLOW_DOWN_SECS;
+                Ok(Poll::SlowDown(Duration::from_secs(
+                    parsed.interval.unwrap_or(stepped).max(stepped),
+                )))
             }
-            Some("access_denied" | "authorization_denied") => {
-                return Err(AgentError::Config {
-                    message: DEVICE_DENIED.into(),
-                });
-            }
-            Some("expired_token") => {
-                return Err(AgentError::Config {
-                    message: DEVICE_EXPIRED.into(),
-                });
-            }
-            Some(_) if status == 400 || status == 401 || status == 403 => {
-                return Err(AgentError::Config {
-                    message: format!("xAI device authorization failed ({status}): {body_text}"),
-                });
-            }
-            _ if status == 408 || status == 429 || status >= 500 => {}
-            _ => {
-                return Err(AgentError::Config {
-                    message: DEVICE_TIMEOUT.into(),
-                });
-            }
+            Some("access_denied" | "authorization_denied") => Err(AgentError::Config {
+                message: DEVICE_DENIED.into(),
+            }),
+            Some("expired_token") => Err(AgentError::Config {
+                message: DEVICE_EXPIRED.into(),
+            }),
+            Some(_) if status == 400 || status == 401 || status == 403 => Err(AgentError::Config {
+                message: format!("xAI device authorization failed ({status}): {body_text}"),
+            }),
+            _ if status == 408 || status == 429 || status >= 500 => Ok(Poll::Pending),
+            _ => Err(AgentError::Config {
+                message: DEVICE_TIMEOUT.into(),
+            }),
         }
-    }
+    })
 }
 
-fn browser_login() -> Result<OAuthTokens, AgentError> {
+/// A browser login waiting for its redirect. It holds the PKCE verifier and
+/// the exact redirect URI the code is exchanged with.
+pub(crate) struct PendingBrowser {
+    verifier: String,
+    state: String,
+    redirect_uri: String,
+    listener: Option<TcpListener>,
+    deadline: Instant,
+}
+
+pub(crate) fn begin_browser(loopback: bool) -> Result<(Challenge, PendingBrowser), AgentError> {
     let (verifier, challenge) = pkce_pair()?;
     let state = random_token()?;
     let nonce = random_token()?;
@@ -562,15 +524,39 @@ fn browser_login() -> Result<OAuthTokens, AgentError> {
         urlenc(&state),
         urlenc(&nonce),
     );
+    let (deadline, expires_at) = expiry(CALLBACK_TIMEOUT);
+    Ok((
+        Challenge::Paste {
+            authorize_url,
+            redirect_uri: redirect_uri.clone(),
+            expires_at,
+        },
+        PendingBrowser {
+            verifier,
+            state,
+            redirect_uri,
+            listener: loopback.then_some(listener),
+            deadline,
+        },
+    ))
+}
 
-    println!("Open this URL in your browser:\n\n  {authorize_url}\n");
-    if let Err(e) = open::that(&authorize_url) {
-        warn!(error = %e, "failed to open browser");
-    }
-    println!("Waiting for xAI OAuth callback on {redirect_uri}...");
-    println!("If the redirect cannot reach this process, paste the complete redirect URL below.");
-
-    let callback = wait_for_callback(listener, &state)?;
+pub(crate) fn finish_browser(
+    pending: &PendingBrowser,
+    redirect: Redirect,
+    cancel: &LoginCancel,
+) -> Result<FinishedLogin, AgentError> {
+    let callback = match redirect {
+        Redirect::Pasted(_) if Instant::now() >= pending.deadline => {
+            return Err(config_error(LOGIN_EXPIRED));
+        }
+        Redirect::Pasted(pasted) => parse_callback_input(&pasted, &pending.state)?,
+        Redirect::Callback if pending.listener.is_none() => {
+            return Err(config_error(NO_CALLBACK_LISTENER));
+        }
+        Redirect::Callback => wait_for_callback(pending, None, cancel)?,
+        Redirect::Lines(lines) => wait_for_callback(pending, Some(lines), cancel)?,
+    };
     if let Some(error) = callback.error {
         return Err(AgentError::Config {
             message: format!("xAI authorization failed: {error}"),
@@ -583,9 +569,9 @@ fn browser_login() -> Result<OAuthTokens, AgentError> {
     let form_body = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
         urlenc(&code),
-        urlenc(&redirect_uri),
+        urlenc(&pending.redirect_uri),
         urlenc(CLIENT_ID),
-        urlenc(&verifier),
+        urlenc(&pending.verifier),
     );
     let (status, body_text) = post_form(TOKEN_URL, &form_body, TOKEN_EXCHANGE_TIMEOUT)?;
     if status != 200 {
@@ -594,7 +580,7 @@ fn browser_login() -> Result<OAuthTokens, AgentError> {
         });
     }
     let token_resp: TokenResponse = serde_json::from_str(&body_text)?;
-    into_oauth_tokens(token_resp, None)
+    Ok(signed_in(into_oauth_tokens(token_resp, None)?))
 }
 
 #[derive(Debug)]
@@ -615,85 +601,81 @@ fn bind_callback() -> Result<TcpListener, AgentError> {
         })
 }
 
+/// Waits for the browser's callback, or for the first pasted line, which
+/// ends the wait whether it parses or not.
 fn wait_for_callback(
-    listener: TcpListener,
-    expected_state: &str,
+    pending: &PendingBrowser,
+    lines: Option<PastedLines>,
+    cancel: &LoginCancel,
 ) -> Result<CallbackResult, AgentError> {
-    let deadline = Instant::now() + CALLBACK_TIMEOUT;
-    let paste_rx = spawn_paste_reader();
     loop {
-        if Instant::now() >= deadline {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        if Instant::now() >= pending.deadline {
             return Err(AgentError::Config {
                 message: CALLBACK_TIMEOUT_MSG.into(),
             });
         }
-        if let Ok(pasted) = paste_rx.try_recv() {
-            return parse_callback_input(&pasted, expected_state);
+        if let Some(pasted) = lines.as_ref().and_then(PastedLines::next) {
+            return parse_callback_input(&pasted, &pending.state);
         }
-
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let mut buf = [0u8; 4096];
-                stream.set_nonblocking(false).ok();
-                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]);
-                let Some(target) = request.split_whitespace().nth(1) else {
-                    continue;
-                };
-                if !target.starts_with(REDIRECT_PATH) {
-                    let _ = write_http(&mut stream, 404, "text/plain; charset=utf-8", "Not found");
-                    continue;
-                }
-                match parse_callback_target(target, expected_state) {
-                    Ok(result) => {
-                        let html = if result.error.is_some() {
-                            "<html><body><h1>xAI authorization failed.</h1>You can close this tab.</body></html>"
-                        } else {
-                            "<html><body><h1>xAI authorization received.</h1>You can close this tab.</body></html>"
-                        };
-                        let _ = write_http(&mut stream, 200, "text/html; charset=utf-8", html);
-                        return Ok(result);
-                    }
-                    Err(_) => {
-                        let _ = write_http(
-                            &mut stream,
-                            400,
-                            "text/html; charset=utf-8",
-                            "<html><body><h1>xAI authorization state mismatch.</h1>Please return to caudra and try again.</body></html>",
-                        );
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL);
-            }
-            Err(e) => {
-                return Err(AgentError::Config {
-                    message: format!("xAI OAuth callback: {e}"),
-                });
-            }
+        if let Some(listener) = &pending.listener
+            && let Some(result) = accept_callback(listener, &pending.state)?
+        {
+            return Ok(result);
         }
+        cancel.wait(ACCEPT_POLL);
     }
 }
 
-fn spawn_paste_reader() -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        loop {
-            let mut line = String::new();
-            match io::stdin().read_line(&mut line) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {
-                    let pasted = line.trim().to_string();
-                    if !pasted.is_empty() && tx.send(pasted).is_err() {
-                        return;
-                    }
-                }
-            }
+/// The callback a browser sent, when one arrived and carried this login's
+/// state.
+fn accept_callback(
+    listener: &TcpListener,
+    expected_state: &str,
+) -> Result<Option<CallbackResult>, AgentError> {
+    let mut stream = match listener.accept() {
+        Ok((stream, _)) => stream,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(e) => {
+            return Err(AgentError::Config {
+                message: format!("xAI OAuth callback: {e}"),
+            });
         }
-    });
-    rx
+    };
+    let mut buf = [0u8; 4096];
+    stream.set_nonblocking(false).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+    let request = String::from_utf8_lossy(&buf[..n]);
+    let Some(target) = request.split_whitespace().nth(1) else {
+        return Ok(None);
+    };
+    if !target.starts_with(REDIRECT_PATH) {
+        let _ = write_http(&mut stream, 404, "text/plain; charset=utf-8", "Not found");
+        return Ok(None);
+    }
+    match parse_callback_target(target, expected_state) {
+        Ok(result) => {
+            let html = if result.error.is_some() {
+                "<html><body><h1>xAI authorization failed.</h1>You can close this tab.</body></html>"
+            } else {
+                "<html><body><h1>xAI authorization received.</h1>You can close this tab.</body></html>"
+            };
+            let _ = write_http(&mut stream, 200, "text/html; charset=utf-8", html);
+            Ok(Some(result))
+        }
+        Err(_) => {
+            let _ = write_http(
+                &mut stream,
+                400,
+                "text/html; charset=utf-8",
+                "<html><body><h1>xAI authorization state mismatch.</h1>Please return to caudra and try again.</body></html>",
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn write_http(
@@ -912,6 +894,10 @@ mod tests {
     const SUBJECT: &str = "user-42";
     const EMAIL: &str = "jane@example.com";
     const OPAQUE_ACCESS: &str = "opaque-access-token";
+    const VERIFIER: &str = "verifier";
+    const STATE: &str = "state";
+    const REDIRECT_URI: &str = "http://127.0.0.1:56121/callback";
+    const LIFETIME: Duration = Duration::from_secs(60);
 
     #[test]
     fn parse_grok_oidc_scope() {
@@ -956,6 +942,8 @@ mod tests {
     #[test_case("http://auth.x.ai/device", "secret-code", false)]
     #[test_case("https://evil.example/device", "secret-code", false)]
     #[test_case("https://auth.x.ai/device?code=secret-code", "secret-code", false)]
+    #[test_case("https://auth.x.ai@evil.example/device", "secret-code", false ; "credentials_in_authority")]
+    #[test_case(&format!("https://auth.x.ai/{}", "a".repeat(MAX_VERIFICATION_URI_LEN)), "secret-code", false ; "oversized")]
     fn verification_uri_validation(uri: &str, secret: &str, expected: bool) {
         assert_eq!(valid_verification_uri(uri, secret), expected);
     }
@@ -979,6 +967,28 @@ mod tests {
     #[test_case("a+b", "a b" ; "decodes_plus_as_space")]
     fn percent_decode_handles_edge_cases(input: &str, expected: &str) {
         assert_eq!(percent_decode(input), expected);
+    }
+
+    #[test_case("Abcdefghijklmnopqrstuvwxyz0123", RAW_CODE_MSG ; "raw_code")]
+    #[test_case("http://127.0.0.1:56121/callback?code=abc&state=other", STATE_MISMATCH ; "other_state")]
+    fn a_pasted_redirect_is_checked_before_any_exchange(pasted: &str, expected: &str) {
+        let pending = PendingBrowser {
+            verifier: VERIFIER.into(),
+            state: STATE.into(),
+            redirect_uri: REDIRECT_URI.into(),
+            listener: None,
+            deadline: Instant::now() + LIFETIME,
+        };
+
+        let error = finish_browser(
+            &pending,
+            Redirect::Pasted(pasted.into()),
+            &LoginCancel::default(),
+        )
+        .err()
+        .unwrap();
+
+        assert_eq!(error.to_string(), expected);
     }
 
     #[test]
