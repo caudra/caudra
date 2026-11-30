@@ -793,6 +793,27 @@ test("edits a going editor's file refuses wait for the drawing's next view, whic
   expect(disk.writes.at(-1)).toEqual({ path: COPY_NAME, base: null, text: savedText([MOVED]) })
 })
 
+test("an editor that goes while a save retries an edit the file refused waits for that save, and keeps nothing once the file takes it", async () => {
+  const disk = new Disk()
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
+  await conflicted(disk)
+  disk.files.set(NAME, HASH)
+  const answer = disk.holdWrites()
+  const shown = toastsFromNow()
+  await act(async () => button(DONE).click())
+  await settle()
+
+  act(() => mounted.pop()!.unmount())
+  let passed = false
+  void gate.pass(SESSION).then(() => (passed = true))
+  await settle()
+  expect([disk.writes.length, passed, keptDrawings.all()]).toEqual([2, false, []])
+  answer()
+  await settle()
+  expect([passed, gate.holds(SESSION), keptDrawings.all(), shown()]).toEqual([true, false, [], []])
+})
+
 /** Has the person drop `files` on the editor, whose package puts each into the scene as `PHOTO`
  * once the editor hands them on, and holds the reading of each file until the function this
  * answers runs. */

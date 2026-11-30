@@ -139,15 +139,16 @@ export class DrawingSaver {
     this.publish()
   }
 
-  /** Lets go of the editor, which is going: saves what it holds, unless the file refused it for
-   * what it holds now. Answers null when it leaves nothing to save, or else a promise of the edits
-   * the file did not take, or of null once it holds them all. */
+  /** Lets go of the editor, which is going: once the save on its way ends, saves what it holds,
+   * unless the file refused it for what it holds now. Answers null when it leaves nothing to save,
+   * or else a promise of the edits the file did not take, or of null once it holds them all. */
   release(): Promise<Unsaved | null> | null {
     clearTimeout(this.delay)
     this.released = true
     if (this.clean()) return null
     const text = this.current()
-    const saved = saveConflict(this.failure) ? Promise.reject(this.failure) : this.save()
+    const ended = this.queued?.catch(() => {}) ?? this.settled()
+    const saved = ended.then(() => (saveConflict(this.failure) ? Promise.reject(this.failure) : this.save()))
     return saved.then(
       () => null,
       async (error: unknown) => ({ text: await text, error })
