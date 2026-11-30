@@ -1,5 +1,6 @@
 import { lazy, Suspense, useMemo, type ComponentType, type ReactNode } from "react"
 
+import { readableAsText } from "#web/binary/encoding"
 import type { BinarySource } from "#web/binary/source"
 import { BinarySummary } from "#web/binary/summary"
 import { textSource } from "#web/binary/text-source"
@@ -11,6 +12,8 @@ import { LOADING_SIDES } from "./pane"
 const OPTION = "h-7 px-2.5 text-xs pointer-coarse:min-h-11 pointer-coarse:px-3"
 const NOTE = "px-3 py-6 text-center text-xs text-muted-foreground"
 
+const BinaryText = lazy(async () => ({ default: (await import("#web/binary/text")).BinaryText }))
+
 const PANES: Record<VisualKindName, ComponentType<{ source: BinarySource }> | null> = {
   image: lazy(async () => ({ default: (await import("./image")).ImageDiff })),
   sheet: lazy(async () => ({ default: (await import("./sheet")).WorkbookDiff })),
@@ -20,7 +23,7 @@ const PANES: Record<VisualKindName, ComponentType<{ source: BinarySource }> | nu
 type VisualDiffProps = {
   kind: VisualKindName
   source: BinarySource
-  /** The file's text diff, offered as Source. */
+  /** The file's text diff, offered as Source. Without it, sides read whole are offered decoded. */
   text?: ReactNode
   /** A hex view of the sides, offered as Hex. */
   hex?: (source: BinarySource) => ReactNode
@@ -29,11 +32,12 @@ type VisualDiffProps = {
 }
 
 /** A file's change as its kind draws it, its text, or its bytes: Visual first, Source and Hex
- * where given, and the last one chosen for the kind remembered. */
+ * where there are, and the last one chosen for the kind remembered. */
 export function VisualDiff({ kind, source, text, hex, summary }: VisualDiffProps) {
   const [remembered, remember] = useDiffMode(kind)
   const Pane = PANES[kind]
-  const modes: DiffMode[] = [...Pane ? ["visual"] as const : [], ...text ? ["source"] as const : [], ...hex ? ["hex"] as const : []]
+  const sourceView = text ?? (readableAsText(source) ? <Suspense fallback={<p role="status" className={NOTE}>{LOADING_SIDES}</p>}><BinaryText source={source} /></Suspense> : undefined)
+  const modes: DiffMode[] = [...Pane ? ["visual"] as const : [], ...sourceView ? ["source"] as const : [], ...hex ? ["hex"] as const : []]
   const mode = modes.includes(remembered) ? remembered : modes[0]
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto" data-testid="visual-diff">
     <div className={`flex flex-wrap items-center gap-2 border-b pr-2 ${summary ? "" : "py-1 pl-3"}`}>
@@ -44,7 +48,7 @@ export function VisualDiff({ kind, source, text, hex, summary }: VisualDiffProps
       </ToggleGroup>}
     </div>
     {mode === "visual" && Pane ? <Suspense fallback={<p role="status" className={NOTE}>{LOADING_SIDES}</p>}><Pane source={source} /></Suspense>
-      : mode === "source" ? text
+      : mode === "source" ? sourceView
       : mode === "hex" ? hex?.(source)
       : null}
   </div>

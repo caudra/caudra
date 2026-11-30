@@ -155,6 +155,23 @@ test("an SVG's text diff draws its sides from their text, with the text diff as 
   expect(document.body.textContent).toContain(TEXT)
 })
 
+test("a binary file's diff whose sides read whole offers them decoded as Source", async () => {
+  imageKind.compare = async () => ({ refused: null })
+  const bytes = { old: new TextEncoder().encode(SVG_OLD), new: new TextEncoder().encode(SVG_NEW) }
+  const source: BinarySource = {
+    ...images({ old: SMALL, new: SMALL }),
+    path: "logo.svg",
+    side: side => ({ size: bytes[side].length, kind: "image/svg+xml" }),
+    read: async (side, offset, length) => bytes[side].slice(offset, offset + length),
+  }
+  await render(<VisualDiff kind="image" source={source} hex={() => HEX} summary />)
+  expect(options("Diff view")).toEqual(modeLabels(["visual", "source", "hex"]))
+
+  await choose("Diff view", DIFF_MODE_LABELS.source)
+  await settled(() => document.querySelector('[aria-label="Diff for logo.svg"]'))
+  expect(document.body.textContent).toContain("circle")
+})
+
 test("an added image shows its one side", async () => {
   await render(<VisualDiff kind="image" source={images({ new: SMALL })} />)
   await settled(() => document.querySelector("img"))
