@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, expect, jest, spyOn, test } from "bun:test"
-import { act } from "react"
+import { act, StrictMode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { setTheme } from "#web/components/theme"
@@ -109,16 +109,17 @@ function serve(...replies: Response[]) {
   return { fetch, release }
 }
 
-function mount(item: DrawingMedia, file?: TextSnapshot, editable?: boolean, reread?: () => Promise<unknown>) {
+/** Shows `item` as a tab does, under React's StrictMode when `strict`, which sets each component up,
+ * cleans it up, and sets it up again as it mounts. */
+function mount(item: DrawingMedia, file?: TextSnapshot, editable?: boolean, reread?: () => Promise<unknown>, strict = false) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  act(() =>
-    root.render(
-      <StoreContext.Provider value={store}>
-        <DrawingViewer item={item} snapshot={file} reread={reread} editable={editable} />
-      </StoreContext.Provider>
-    )
+  const viewer = (
+    <StoreContext.Provider value={store}>
+      <DrawingViewer item={item} snapshot={file} reread={reread} editable={editable} />
+    </StoreContext.Provider>
   )
+  act(() => root.render(strict ? <StrictMode>{viewer}</StrictMode> : viewer))
   return root
 }
 
@@ -400,10 +401,10 @@ async function elapse(ms: number) {
   await settle()
 }
 
-/** Shows the worktree drawing of `BOX` as its Files tab does, which reads the file anew through
- * `reread`, and opens it in the editor. */
-async function editing(reread?: () => Promise<unknown>) {
-  mount(FILE_ITEM, snapshot(drawing([BOX])), undefined, reread)
+/** Shows the worktree drawing of `elements` as its Files tab does, which reads the file anew through
+ * `reread`, and opens it in the editor, under StrictMode when `strict`. */
+async function editing(reread?: () => Promise<unknown>, { elements = [BOX], strict = false }: { elements?: object[]; strict?: boolean } = {}) {
+  mount(FILE_ITEM, snapshot(drawing(elements)), undefined, reread, strict)
   await settled(() => pictures().length === 1)
   jest.useFakeTimers()
   await act(async () => button(EDIT).click())
@@ -611,6 +612,16 @@ test("an edit is saved over the version the editor opened a second after the las
   expect(disk.writes).toHaveLength(1)
   expect(reread).toHaveBeenCalledTimes(1)
   expect(shownDrawings.pictures.at(-1)!.data.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }])
+})
+
+test("an edit in an editor that React set up, cleaned up, and set up again, as StrictMode does, is saved", async () => {
+  const disk = new Disk()
+  await editing(undefined, { strict: true })
+  await edited()
+  await act(async () => button(DONE).click())
+  await settled(() => pictures().length === 1)
+
+  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
 })
 
 test("once the tab has read the file anew after Done, the viewer holds the file as it is, though another program put back the version the editor opened", async () => {

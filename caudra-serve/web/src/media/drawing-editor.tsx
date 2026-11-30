@@ -86,6 +86,7 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
   )
 
   useEffect(() => {
+    admission.resume()
     saver.attach(
       async () => (await admission.settled()) ?? saver.saved.text,
       () => admission.pending()

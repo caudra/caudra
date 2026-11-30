@@ -210,7 +210,7 @@ export class Admission<S extends Shown, T> {
   #waiters: (() => void)[] = []
   #gone = false
   #leave: () => void = () => {}
-  readonly #left = new Promise<void>((leave) => (this.#leave = leave))
+  #left = new Promise<void>((leave) => (this.#leave = leave))
 
   constructor(snapshot: (scene: S) => T, check: (snapshot: T) => Promise<string | null>, refuse: (ids: ReadonlySet<string>, reason: string) => void) {
     this.#snapshot = snapshot
@@ -254,6 +254,14 @@ export class Admission<S extends Shown, T> {
     this.#gone = true
     this.#leave()
     for (const wake of this.#waiters.splice(0)) wake()
+  }
+
+  /** Takes the editor back after `release`, as React does when it runs an effect's setup again
+   * after its cleanup. */
+  resume() {
+    if (!this.#gone) return
+    this.#gone = false
+    this.#left = new Promise<void>((leave) => (this.#leave = leave))
   }
 
   /** The snapshot of the latest scene, without the images refused or still without their file, once
