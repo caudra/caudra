@@ -3,6 +3,7 @@ import { useContext, useMemo } from "react"
 import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { jsonTree, printedPieces } from "@/chat/json-tree"
 import { CodeBlock } from "#web/chat/code-block"
+import { DrawingDrafts } from "#web/chat/tools/bodies/drawing-drafts"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import { Caption, Entries, Text, Unstarted, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { NestedCalls } from "#web/chat/tools/bodies/nested"
@@ -15,7 +16,7 @@ function Returned({ text }: { text: string }) {
   return value === null ? <Text text={text} /> : <JsonTree value={value} source={text} />
 }
 
-/** A snippet: its source, the sheet writes it drafts until it starts, the host
+/** A snippet: its source, the sheet writes and drawing elements it drafts until it starts, the host
  * calls it made as rows of their own, what it printed, what it returned, and
  * how it ended where it did not end well. */
 export function CodeBody({ value, depth, scope, runner, input }: BodyProps<OutputOf<"Code">>) {
@@ -29,6 +30,7 @@ export function CodeBody({ value, depth, scope, runner, input }: BodyProps<Outpu
     <>
       {source && <CodeBlock text={source} language={SNIPPET_LANGUAGE} />}
       {source && unstarted && <SheetDrafts source={source} />}
+      {source && unstarted && <DrawingDrafts source={source} />}
       {calls.length > 0 && <NestedCalls calls={calls} depth={depth} scope={scope} />}
       {value.stdout && (
         <>

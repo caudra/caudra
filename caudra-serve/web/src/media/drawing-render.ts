@@ -6,8 +6,9 @@ import { readDrawing, type DrawingTarget } from "@/drawing/file"
 import { DRAWING_LIMITS } from "@/drawing/limits"
 import { kindOf, textOf, type Fields } from "@/drawing/restore"
 import { byteLength } from "@/composer/draft"
-import { capped, omissions, openDrawing, overBudget, readOnlyReasons, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
+import { capped, drawingFileOf, omissions, openDrawing, overBudget, readOnlyReasons, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
 import { pictureScale } from "@/drawing/work"
+import type { Skeleton } from "@/sheet/draft"
 import { turns } from "#web/lib/turns"
 import type { DrawingMedia } from "@/media/model"
 import type { DrawingCamera } from "@/media/schema"
@@ -283,6 +284,20 @@ export async function fittedPicture(hash: string, drawing: DrawableDrawing, byte
     const blob = await drawingPicture(hash, drawing, { theme: "light", pixels: side * side, side, enlarge: 1 })
     if (blob.size <= bytes || side <= MIN_ATTACHED_SIDE) return { blob, omitted: omissions(pictureLeftOut(blob)) }
   }
+}
+
+/** A PNG of the elements `skeletons` describe, alone, as `drawingPicture` draws a drawing, kept under
+ * `hash`: what a call the model is still writing would add. The package makes the elements, and the
+ * drawing they make passes the gate a drawing file does. Throws `NotDrawn` when they do not draw. */
+export async function draftPicture(hash: string, skeletons: readonly Skeleton[], options: PictureOptions, signal?: AbortSignal): Promise<Blob> {
+  const { convertToExcalidrawElements } = await loadExcalidraw()
+  const elements = await inPackage(() => convertToExcalidrawElements(skeletons as never, { regenerateIds: false }))
+  const text = drawingFileOf(elements)
+  const drawing = openDrawing(text, byteLength(text))
+  if ("refused" in drawing) throw new NotDrawn(drawing.refused)
+  const reason = readOnlyReasons(drawing)[0] ?? overBudget(drawing.scene, options.pixels)
+  if (reason) throw new NotDrawn(reason)
+  return drawingPicture(hash, drawing, options, signal)
 }
 
 /** The object URL of the picture `key` names once the page holds it, kept while shown. */

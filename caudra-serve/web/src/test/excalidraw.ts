@@ -25,9 +25,15 @@ const UNLOADED_FONTS = "The text was measured before its fonts loaded."
 const loadedTexts = new Set<unknown>()
 /** The fields the pinned restore gives an element that sets none of them. */
 const DEFAULT_FIELDS = { x: 0, y: 0, angle: 0, strokeWidth: 2, roughness: 1, backgroundColor: "transparent", fillStyle: "solid" }
+const TEXT = "text"
+/** The side of a shape a skeleton makes without a size, as the pinned version makes it. */
+const SHAPE_SIDE = 100
+/** The start of the id the stand-in gives an element whose skeleton names none. */
+const MADE_ID = "made-"
 
 type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number; fileId?: string; version?: number; versionNonce?: number }
-type Text = { text: string; fontFamily: number; fontSize: number; lineHeight?: number }
+type Text = { type?: string; text: string; fontFamily: number; fontSize: number; lineHeight?: number }
+type Skeleton = Record<string, unknown> & { type?: string; id?: string }
 type Picture = {
   type: string
   data: { elements: readonly Element[]; files: Record<string, { id: string; mimeType: string; dataURL: string }> }
@@ -149,7 +155,8 @@ const FILED_STATE = ["viewBackgroundColor", "gridSize", "gridStep", "gridModeEna
 
 /** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring gives an element
  * the pinned defaults of the fields it lacks, placing it at the origin, unturned, and deletes what it
- * cannot see when asked; a text measures `GLYPH_WIDTH` for each character of its longest line, and
+ * cannot see when asked; a skeleton of a shape makes the shape, `SHAPE_SIDE` square unless it sets a
+ * size; a text measures `GLYPH_WIDTH` for each character of its longest line, and
  * its lines at its font size and line height; it must have loaded its fonts first, which load at once, unless it is in the local Helvetica; and a picture loads its images,
  * is recorded, and starts with the same bytes. The editor records the props it draws with, which
  * `shownDrawings.editor` holds, and draws its children; an element made anew is one version on;
@@ -165,8 +172,10 @@ void mock.module("@excalidraw/excalidraw", () => ({
   },
   FONT_FAMILY: { Helvetica: HELVETICA },
   getCommonBounds: commonBounds,
-  convertToExcalidrawElements: (texts: readonly Text[]) =>
-    texts.map((text) => {
+  convertToExcalidrawElements: (skeletons: readonly (Text | Skeleton)[]) =>
+    skeletons.map((skeleton, index) => {
+      if (skeleton.type !== TEXT) return { ...DEFAULT_FIELDS, width: SHAPE_SIDE, height: SHAPE_SIDE, version: 1, versionNonce: index, isDeleted: false, ...skeleton, id: (skeleton as Skeleton).id ?? `${MADE_ID}${index}` }
+      const text = skeleton as Text
       if (text.fontFamily !== HELVETICA && !loadedTexts.has(text.text)) throw new Error(UNLOADED_FONTS)
       const lines = text.text.split("\n")
       return { ...text, width: Math.max(...lines.map((line) => line.length)) * GLYPH_WIDTH, height: lines.length * text.fontSize * (text.lineHeight ?? LINE_HEIGHT) }
