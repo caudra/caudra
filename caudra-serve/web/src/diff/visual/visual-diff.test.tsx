@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import type { Highlight } from "#web/binary/highlight"
 import type { BinarySideInfo, BinarySideName, BinarySource } from "#web/binary/source"
 import { ALIGNMENT_LABELS, highlightText, IMAGE_MODE_LABELS, imageKind, NO_PIXELS_CHANGED, type ImageMode } from "./image"
-import { DIFF_MODE_LABELS, PastLimits, setDiffMode, visualKindOf, type DiffMode } from "./kind"
+import { DIFF_MODE_LABELS, setDiffMode, visualKindOf, type DiffMode } from "./kind"
 import { TextVisualDiff, VisualDiff } from "./visual-diff"
 
 declare global {
@@ -95,7 +95,7 @@ test.each([
   ["logo.svg", [], "image"],
   ["blob", ["image/png"], "image"],
   ["notes.txt", [], null],
-  ["budget.xlsx", [], null],
+  ["budget.xlsx", [], "sheet"],
   ["scene.excalidraw", [], null],
 ] as const)("%s draws as %p", (path, types, kind) => {
   expect(visualKindOf(path, types)).toBe(kind)
@@ -164,7 +164,7 @@ test("an added image shows its one side", async () => {
 })
 
 test("a side past the viewer's limits says why, and Source and Hex stay a click away", async () => {
-  await render(<VisualDiff kind="image" source={images({ old: SMALL, new: SMALL }, new PastLimits(REFUSED))} text={TEXT} hex={() => HEX} />)
+  await render(<VisualDiff kind="image" source={images({ old: SMALL, new: SMALL }, new Error(REFUSED))} text={TEXT} hex={() => HEX} />)
   await settled(() => document.querySelector('[role="alert"]'))
 
   expect(document.querySelector('[role="alert"]')!.textContent).toBe(REFUSED)

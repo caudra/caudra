@@ -5,6 +5,8 @@ import { Refused, type Send } from "@/lib/api"
 import type { FileSource, MediaSource, SheetMedia } from "./model"
 import {
   columnName,
+  CONVERT_ROUTE,
+  convertWorkbook,
   copyPath,
   EXPECTED_HASH_FIELD,
   fileSheet,
@@ -85,6 +87,17 @@ describe("sheetUrl", () => {
 
   test("a workbook in a revision has no converted form", () => {
     expect(() => sheetUrl({ type: "revision", path: "budget.xlsx", worktreeId: TREE.id, target: "working", side: "new" }, TARGET)).toThrow()
+  })
+})
+
+describe("convertWorkbook", () => {
+  test("bytes the page holds post to the page's node and load as a workbook it serves", async () => {
+    const { send, paths, sent } = server(new Response(new Uint8Array(BYTES), { headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_READ_ONLY_HEADER]: READ_ONLY_FORM } }))
+    const xlsx = new Uint8Array([9, 8, 7])
+    const converted = await convertWorkbook(xlsx, send, new AbortController().signal)
+
+    expect([paths, sent[0]?.method, sent[0]?.body]).toEqual([[`/api/n/self${CONVERT_ROUTE}`], "POST", xlsx])
+    expect([[...converted.bytes], converted.hash, converted.readOnly]).toEqual([BYTES, HASH, READ_ONLY])
   })
 })
 

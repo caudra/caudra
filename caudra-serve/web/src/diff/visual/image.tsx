@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { ABSENT, SIDE_LABELS } from "#web/binary/diff"
 import { alignedFrame, type Alignment, type Frame, type Highlight, type Rect } from "#web/binary/highlight"
 import { highlightImages, highlightRefusal } from "#web/binary/highlight-run"
-import { SIDES, type BinarySideName, type BinarySource } from "#web/binary/source"
+import { sideBytes, SIDES, type BinarySideName, type BinarySource } from "#web/binary/source"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { formatBytes } from "#web/lib/bytes"
 import { svgDataUrl } from "#web/media/client"
@@ -59,14 +59,7 @@ function decoded(url: string): Promise<HTMLImageElement> {
 
 /** An SVG side as a data URL, so `<img>` draws it whatever type its bytes were served as. */
 async function svgUrl(source: BinarySource, side: BinarySideName, signal: AbortSignal): Promise<string> {
-  const size = source.side(side)?.size
-  if (source.read && size != null) return svgDataUrl(new Blob([new Uint8Array(await source.read(side, 0, size, signal))]))
-  const url = await source.url(side, signal)
-  try {
-    return svgDataUrl(await (await fetch(url, { signal })).blob())
-  } finally {
-    if (url.startsWith("blob:")) URL.revokeObjectURL(url)
-  }
+  return svgDataUrl(new Blob([await sideBytes(source, side, signal)]))
 }
 
 export const imageKind: VisualKind<ImageSide, ImageChanges, Alignment> = {

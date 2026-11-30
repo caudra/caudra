@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 import { Refused, type Send } from "@/lib/api"
-import type { NodeId } from "@/lib/node"
+import { nodePrefix, type NodeId } from "@/lib/node"
 import { resolvePath, within } from "@/lib/paths"
 import { treeSchema } from "@/workbench/schema"
 import type { FileSource, MediaSource, SheetMedia } from "./model"
@@ -25,11 +25,14 @@ export const SAVE_CONFLICTS: ReadonlySet<number> = new Set([412, 409])
 const PATH_FIELD = "path"
 /** The last part of the paths that read and save a workbook. */
 export const SHEET_ROUTE = "/sheet"
+/** Where a node converts `.xlsx` bytes the page holds, under its prefix. */
+export const CONVERT_ROUTE = "/sheet/convert"
 const TREE_ROUTE = "/tree"
 const WRITE_ROUTE = "/write-bytes"
 const READ_ROUTE = /\/read$/
 const ENGINE_TYPE = "application/octet-stream"
 const PUT = "PUT"
+const POST = "POST"
 const COPY = "copy"
 const FOLDER_SEPARATOR = "/"
 const EXTENSION_SEPARATOR = "."
@@ -172,6 +175,12 @@ async function fileVersion({ source, path }: SheetMedia, target: SheetTarget, se
   if (response.headers.get(SHEET_HASH_HEADER) === source.sha256) return workbookOf(response)
   await response.body?.cancel()
   return null
+}
+
+/** `xlsx`, workbook bytes the page holds, such as a side of a diff, as this page's node converts
+ * them for the web engine. */
+export async function convertWorkbook(xlsx: Uint8Array<ArrayBuffer>, send: Send, signal: AbortSignal): Promise<Workbook> {
+  return workbookOf(await send(`${nodePrefix()}${CONVERT_ROUTE}`, { method: POST, headers: { "Content-Type": ENGINE_TYPE }, body: xlsx, signal }))
 }
 
 async function workbookOf(response: Response): Promise<Workbook> {

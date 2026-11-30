@@ -11,10 +11,7 @@ export type DiffMode = (typeof DIFF_MODES)[number]
 export const DIFF_MODE_LABELS: Record<DiffMode, string> = { visual: "Visual", source: "Source", hex: "Hex" }
 const MODE_KEY = "caudra-diff-view-"
 /** The preview kinds that draw as each visual kind. Drawings join once their diff draws them. */
-const VISUAL_KINDS: Partial<Record<PreviewKind, VisualKindName>> = { image: "image", svg: "image" }
-
-/** Why the viewer of a kind will not take a side, as past the limits it opens files under. */
-export class PastLimits extends Error {}
+const VISUAL_KINDS: Partial<Record<PreviewKind, VisualKindName>> = { image: "image", svg: "image", sheet: "sheet" }
 
 /** Both sides of a diff, null where the file is absent. */
 export type Sides<Side> = Record<BinarySideName, Side | null>
@@ -27,8 +24,9 @@ export type VisualProps<Side, Changes, Options> = {
   setOptions: (options: Options) => void
 }
 
-/** What a file kind brings to its Visual diff: a side read into what it compares, or `PastLimits`
- * saying why not; what changed between the sides under the view's `options`; and the view. */
+/** What a file kind brings to its Visual diff: a side read into what it compares, or an error
+ * saying why not, as past the limits its viewer opens files under; what changed between the sides
+ * under the view's `options`; and the view. */
 export interface VisualKind<Side, Changes, Options = undefined> {
   load(source: BinarySource, side: BinarySideName, signal: AbortSignal): Promise<Side>
   release?(side: Side): void

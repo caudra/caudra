@@ -1,0 +1,130 @@
+import "#web/test/ironcalc"
+
+import { afterEach, beforeEach, expect, test } from "bun:test"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import type { BinarySource } from "#web/binary/source"
+import { SHOWN_WITHOUT } from "#web/media/sheet-words"
+import { compareBooks, MAX_ALIGNED_CELLS, type BookSheet, type CompareMode } from "@/sheet/compare"
+import { DIFF_MODE_LABELS, setDiffMode } from "./kind"
+import { BY_ADDRESS, CHANGE_LABELS, COMPARE_LABELS, LAYOUT_LABELS, renamedFrom, SHEET_ADDED, SHEET_REMOVED, SheetDiffView, sheetKind, type SheetSide } from "./sheet"
+import { VisualDiff } from "./visual-diff"
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const READ_ONLY = "A1 nests too deep, so the copy holds its value."
+const DROPPED = "charts"
+const SETTLE_TIMEOUT_MS = 5000
+const mounted: Root[] = []
+const realLoad = sheetKind.load
+
+/** A sheet whose rows hold `rows` from A1 on, each cell showing what was typed. */
+function sheet(name: string, rows: readonly (readonly string[])[]): BookSheet {
+  return {
+    name,
+    rows: new Map(rows.map((cells, row) => [row + 1, new Map(cells.map((input, column) => [column + 1, { input, shown: input, style: "" }]))])),
+  }
+}
+
+const OLD: SheetSide = { sheets: [sheet("Q1", [["id", "name"], ["1", "ada"], ["2", "grace"]]), sheet("Draft", [["a"], ["b"]]), sheet("Gone", [["x"]])], readOnly: "", dropped: "" }
+const NEW: SheetSide = { sheets: [sheet("Q1", [["id", "name"], ["9", "new"], ["1", "ada"], ["2", "hopper"]]), sheet("Final", [["a"], ["b"], ["c"]])], readOnly: READ_ONLY, dropped: DROPPED }
+const SOURCE: BinarySource = { path: "budget.xlsx", side: () => ({ size: 1, kind: "application/zip" }), url: async () => "" }
+
+beforeEach(() => {
+  localStorage.clear()
+  setDiffMode("sheet", "visual")
+})
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+  sheetKind.load = realLoad
+})
+
+async function render(node: React.ReactNode) {
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(node))
+}
+
+function view(mode: CompareMode = "both", chosen: CompareMode[] = [], sides = { old: OLD, new: NEW }) {
+  return <SheetDiffView source={SOURCE} sides={sides} changes={compareBooks(sides.old.sheets, sides.new.sheets, mode)} options={mode} setOptions={option => chosen.push(option)} />
+}
+
+const tabs = () => [...document.querySelectorAll('[role="tab"]')].map(tab => tab.textContent)
+const cell = (label: string) => document.querySelector<HTMLElement>(`td[aria-label^="${label}"]`)
+const click = (element: HTMLElement) => act(async () => element.click())
+const radio = (group: string, label: string) => [...document.querySelectorAll<HTMLElement>(`[role="radiogroup"][aria-label="${group}"] [role="radio"]`)].find(option => option.textContent === label)!
+
+test("each sheet's tab counts its changes and says what became of the sheet", async () => {
+  await render(view())
+  expect(tabs()).toEqual(["Q1 3", `Final (${renamedFrom("Draft")}) 1`, `Gone (${SHEET_REMOVED}) 1`])
+})
+
+test("the grid marks an inserted row as a band and each changed cell by how it changed", async () => {
+  await render(view())
+  const inserted = [...document.querySelectorAll("tbody th")].find(heading => heading.textContent === "+2")
+  expect(inserted?.closest("tr")?.className).toContain("bg-emerald-500/10")
+  expect([cell("A2")?.getAttribute("aria-label"), cell("B4")?.getAttribute("aria-label")]).toEqual([`A2 ${CHANGE_LABELS.added}: 9`, `B4 ${CHANGE_LABELS.changed}: hopper`])
+  expect(cell("A3")).toBeNull()
+})
+
+test("a changed cell in focus shows what it held before and after", async () => {
+  await render(view())
+  await act(async () => cell("B4")!.focus())
+  const panel = document.querySelector('aside[aria-label="B4"]')
+  expect(panel?.textContent).toContain("grace")
+  expect(panel?.textContent).toContain("hopper")
+})
+
+test("Changes only lists the cells, and picking one shows it in the grid", async () => {
+  await render(view())
+  await click(radio("Sheet layout", LAYOUT_LABELS.list))
+  const rows = [...document.querySelectorAll(`ol[aria-label="${LAYOUT_LABELS.list}"] button`)]
+  expect(rows.map(row => row.textContent?.split(" ")[0])).toEqual(["Q1!A2", "Q1!B2", "Q1!B4"])
+
+  await click(rows[2] as HTMLElement)
+  expect(document.querySelector('aside[aria-label="B4"]')).not.toBeNull()
+})
+
+test("the toggle narrows the changes to formulas or values", async () => {
+  const chosen: CompareMode[] = []
+  await render(view("both", chosen))
+  await click(radio("Cell changes", COMPARE_LABELS.formulas))
+  expect(chosen).toEqual(["formulas"])
+})
+
+test("a removed sheet shows its old cells", async () => {
+  await render(view())
+  await click([...document.querySelectorAll<HTMLElement>('[role="tab"]')][2])
+  expect(cell("A1")?.getAttribute("aria-label")).toBe(`A1 ${CHANGE_LABELS.removed}: x`)
+})
+
+test("an added sheet says so", async () => {
+  await render(view("both", [], { old: { ...OLD, sheets: [] }, new: NEW }))
+  expect(tabs()[0]).toBe(`Q1 (${SHEET_ADDED}) 8`)
+})
+
+test("a sheet compared by address says so, and the sides' notices show once", async () => {
+  const far = { name: "Q1", rows: new Map([[MAX_ALIGNED_CELLS, new Map([[2, { input: "end", shown: "end", style: "" }]])]]) }
+  await render(view("both", [], { old: { ...OLD, sheets: [far] }, new: { ...NEW, sheets: [far] } }))
+  expect(document.body.textContent).toContain(BY_ADDRESS)
+  expect(document.body.textContent).toContain(READ_ONLY)
+  expect(document.body.textContent).toContain(`${SHOWN_WITHOUT} ${DROPPED}`)
+})
+
+test("a workbook's diff opens Visual first, with Source and Hex beside it", async () => {
+  sheetKind.load = async (_source, side) => side === "old" ? OLD : NEW
+  await render(<VisualDiff kind="sheet" source={SOURCE} text="the text" hex={() => "the hex"} />)
+  const deadline = Date.now() + SETTLE_TIMEOUT_MS
+  while (!document.querySelector('[data-testid="sheet-diff"]')) {
+    if (Date.now() > deadline) throw new Error("timed out")
+    await act(async () => { await Bun.sleep(1) })
+  }
+  expect([...document.querySelectorAll('[aria-label="Diff view"] [role="radio"]')].map(option => option.textContent)).toEqual([DIFF_MODE_LABELS.visual, DIFF_MODE_LABELS.source, DIFF_MODE_LABELS.hex])
+})

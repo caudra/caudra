@@ -13,7 +13,7 @@ const NOTE = "px-3 py-6 text-center text-xs text-muted-foreground"
 
 const PANES: Record<VisualKindName, ComponentType<{ source: BinarySource }> | null> = {
   image: lazy(async () => ({ default: (await import("./image")).ImageDiff })),
-  sheet: null,
+  sheet: lazy(async () => ({ default: (await import("./sheet")).WorkbookDiff })),
   drawing: null,
 }
 

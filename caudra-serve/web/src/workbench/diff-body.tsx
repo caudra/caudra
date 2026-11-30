@@ -68,13 +68,13 @@ export function DiffBody({ path, diff, origin, split = false, fit = false, reser
   return kind ? <Suspense fallback={<DiffPending reserve={reserve} />}><TextVisualDiff kind={kind} path={path} old={value.old} next={edit?.next ?? value.new} text={text} hex={hexView} /></Suspense> : text
 }
 
-
 function WorkbenchBinaryDiff({ origin: { client, query }, sides }: { origin: DiffOrigin; sides: BinarySides }) {
   const key = JSON.stringify(query)
   const source = useMemo(() => workbenchBinarySource(client, JSON.parse(key) as DiffQuery, sides), [client, key, sides])
   const kind = visualKindOf(query.path, [sides.old?.kind, sides.new?.kind])
-  return <Suspense fallback={<DiffPending />}>{kind ? <VisualDiff kind={kind} source={source} hex={hexView} summary />
-    : <BinaryDiff source={source} hex={source.read ? hexView : undefined} />}</Suspense>
+  const hex = source.read ? hexView : undefined
+  return <Suspense fallback={<DiffPending />}>{kind ? <VisualDiff kind={kind} source={source} hex={hex} summary />
+    : <BinaryDiff source={source} hex={hex} />}</Suspense>
 }
 
 function hexView(source: BinarySource) {

@@ -87,7 +87,7 @@ export function SheetChanges({
 
 /** One changed cell: its address, what was typed into it before and after, and, where a formula
  * shows another value, the values before and after. */
-function CellRow({ cell, select }: { cell: ChangedCell; select: (sheet: string, rect: CellRect) => void }) {
+export function CellRow({ cell, select }: { cell: ChangedCell; select: (sheet: string, rect: CellRect) => void }) {
   const at = cellAt(cell.cell)
   const { before, after, values } = cell
   return (

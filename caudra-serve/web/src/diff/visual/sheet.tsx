@@ -1,0 +1,219 @@
+import { useMemo, useState } from "react"
+
+import { sideBytes, SIDES } from "#web/binary/source"
+import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
+import { mediaRequest } from "#web/media/client"
+import { CellRow } from "#web/media/sheet-changes"
+import { ViewEngine } from "#web/media/sheet-instance"
+import { EMPTY_CELL, formatLine, moreCells, SHOWN_WITHOUT, VALUE } from "#web/media/sheet-words"
+import { columnName, convertWorkbook, sheetAddress } from "@/media/sheet"
+import { MAX_CHANGE_ROWS } from "@/sheet/changes"
+import { COMPARE_MODES, compareBooks, sheetName, type BookCell, type BookSheet, type CellChange, type CompareMode, type DiffCell, type Line, type SheetDiff } from "@/sheet/compare"
+import type { VisualKind, VisualProps } from "./kind"
+import { visualPane } from "./pane"
+import { bookSheets } from "./sheet-read"
+
+export const COMPARE_LABELS: Record<CompareMode, string> = { both: "Both", formulas: "Formulas", values: "Values" }
+export const LAYOUT_LABELS = { grid: "Grid", list: "Changes only" }
+export const CHANGE_LABELS: Record<CellChange, string> = { added: "Added", removed: "Removed", changed: "Changed" }
+export const BY_ADDRESS = "This sheet is too large to line up moved rows and columns, so its cells compare by address."
+export const NO_CELL_CHANGES = "No cells changed."
+export const SHEET_ADDED = "added"
+export const SHEET_REMOVED = "removed"
+export const renamedFrom = (name: string) => `renamed from ${name}`
+export const EARLIER_ROWS = "Earlier rows"
+export const LATER_ROWS = "Later rows"
+export const BEFORE = "Before"
+export const AFTER = "After"
+export const shownRows = (first: number, last: number, total: number) => `Rows ${first}–${last} of ${total}`
+/** The rows and columns of the aligned grid drawn at once. */
+const WINDOW_ROWS = 200
+const WINDOW_COLUMNS = 50
+/** The rows above a cell picked from the list that the grid keeps in view. */
+const ROWS_ABOVE = 5
+const COLUMNS_BEFORE = 2
+const LANGUAGE = "en"
+const MARKS: Record<CellChange, string> = { added: "+", removed: "−", changed: "~" }
+const CHANGE_STYLES: Record<CellChange, string> = {
+  added: "bg-emerald-500/15",
+  removed: "bg-red-500/15 line-through",
+  changed: "bg-amber-500/20",
+}
+const INSERTED = "bg-emerald-500/10"
+const DELETED = "bg-red-500/10 text-muted-foreground line-through"
+/** Toolbar-sized options whose hit area still reaches 44px on a coarse pointer. */
+const OPTION = "h-7 px-2.5 text-xs pointer-coarse:min-h-11 pointer-coarse:px-3"
+const HEADING = "sticky bg-muted px-2 py-0.5 text-center font-normal text-muted-foreground"
+const CELL = "max-w-48 truncate border px-1.5 py-0.5 text-left font-normal whitespace-pre focus-visible:outline-2 focus-visible:outline-ring"
+const NOTE = "px-3 py-1 text-xs text-muted-foreground"
+
+type Layout = keyof typeof LAYOUT_LABELS
+/** A workbook side as the server converted it and the browser's engine read it: its sheets, and why
+ * the engine reads a copy, or what it leaves out, each empty when it does not apply. */
+export type SheetSide = { sheets: BookSheet[]; readOnly: string; dropped: string }
+
+/** The workbook `bytes`, in the engine's encoding, read on an engine that runs for this alone. */
+async function readSheets(bytes: Uint8Array): Promise<BookSheet[]> {
+  const model = (await ViewEngine.start(() => {})).open(bytes, LANGUAGE)
+  try {
+    return bookSheets(model)
+  } finally {
+    model.free()
+  }
+}
+
+export const sheetKind: VisualKind<SheetSide, SheetDiff[], CompareMode> = {
+  async load(source, side, signal) {
+    const { bytes, readOnly, dropped } = await convertWorkbook(await sideBytes(source, side, signal), mediaRequest, signal)
+    return { sheets: await readSheets(bytes), readOnly, dropped }
+  },
+  options: "both",
+  async compare({ old, new: next }, mode) {
+    return compareBooks(old?.sheets ?? [], next?.sheets ?? [], mode)
+  },
+  View: SheetDiffView,
+}
+
+export const WorkbookDiff = visualPane(sheetKind)
+
+const changeCount = (diff: SheetDiff) => diff.cells.length + (diff.formats?.count ?? 0)
+
+/** What became of a sheet as a whole, or nothing for one in both workbooks under one name. */
+function sheetChange(diff: SheetDiff): string | null {
+  if (!diff.old) return SHEET_ADDED
+  if (!diff.new) return SHEET_REMOVED
+  return diff.old.name === diff.new.name ? null : renamedFrom(diff.old.name)
+}
+
+/** The sheets compared, one at a time: the new sheet's grid, or the old one's for a removed sheet,
+ * with added, removed and changed cells marked, inserted and deleted rows and columns as bands, and
+ * the cell in focus before and after; or its changes alone, as a list. */
+export function SheetDiffView({ sides, changes, options: mode, setOptions }: VisualProps<SheetSide, SheetDiff[], CompareMode>) {
+  const [tab, setTab] = useState(0)
+  const [layout, setLayout] = useState<Layout>("grid")
+  const [focused, setFocused] = useState<string | null>(null)
+  const [start, setStart] = useState({ row: 0, column: 0 })
+  const index = Math.min(tab, changes.length - 1)
+  const diff = changes[index]
+  const notices = [...new Set(SIDES.flatMap(side => {
+    const read = sides[side]
+    return read ? [read.readOnly, read.dropped && `${SHOWN_WITHOUT} ${read.dropped}`] : []
+  }).filter(notice => !!notice))]
+  const byAddress = useMemo(() => new Map(diff?.cells.map(cell => [cell.cell, cell]) ?? []), [diff])
+  if (!diff) return <p role="status" className={NOTE}>{NO_CELL_CHANGES}</p>
+  const shown = focused === null ? null : byAddress.get(focused) ?? null
+
+  const pick = (sheet: string, address: string) => {
+    const cell = byAddress.get(address)
+    if (!cell || sheet !== cell.sheet) return
+    setStart({ row: Math.max(0, cell.row - ROWS_ABOVE), column: Math.max(0, cell.column - COLUMNS_BEFORE) })
+    setFocused(cell.cell)
+    setLayout("grid")
+  }
+  const open = (next: number) => {
+    setTab(next)
+    setFocused(null)
+    setStart({ row: 0, column: 0 })
+  }
+
+  return <div className="flex min-h-0 flex-1 flex-col" data-testid="sheet-diff">
+    <div className="flex flex-wrap items-center gap-2 border-b px-3 py-1">
+      <ToggleGroup type="single" role="radiogroup" aria-label="Cell changes" variant="outline" size="sm" spacing={0} value={mode}
+        onValueChange={value => { if (value) setOptions(value as CompareMode) }}>
+        {COMPARE_MODES.map(option => <ToggleGroupItem key={option} value={option} className={OPTION}>{COMPARE_LABELS[option]}</ToggleGroupItem>)}
+      </ToggleGroup>
+      <ToggleGroup type="single" role="radiogroup" aria-label="Sheet layout" variant="outline" size="sm" spacing={0} value={layout}
+        onValueChange={value => { if (value) setLayout(value as Layout) }}>
+        {(Object.keys(LAYOUT_LABELS) as Layout[]).map(option => <ToggleGroupItem key={option} value={option} className={OPTION}>{LAYOUT_LABELS[option]}</ToggleGroupItem>)}
+      </ToggleGroup>
+    </div>
+    {notices.map(notice => <p key={notice} className={NOTE}>{notice}</p>)}
+    <div role="tablist" aria-label="Sheets" className="flex flex-wrap gap-1 border-b px-2 py-1">
+      {changes.map((sheet, at) => {
+        const change = sheetChange(sheet)
+        return <button key={`${sheet.old?.name}\n${sheet.new?.name}`} type="button" role="tab" aria-selected={at === index} onClick={() => open(at)}
+          className={`media-action ${at === index ? "bg-accent" : ""} ${!sheet.new ? "line-through" : ""}`}>
+          {sheetName(sheet)}{change && <span className="text-muted-foreground"> ({change})</span>} <span className="tabular-nums text-muted-foreground">{changeCount(sheet)}</span>
+        </button>
+      })}
+    </div>
+    {!diff.aligned && <p className={NOTE}>{BY_ADDRESS}</p>}
+    {diff.formats && <p className={NOTE}>{formatLine(diff.formats.count, sheetAddress(diff.formats.sheet, diff.formats.range))}</p>}
+    {layout === "list" ? <ChangeList diff={diff} pick={pick} /> : <div className="flex min-h-0 flex-1 flex-col gap-2 md:flex-row">
+      <Grid diff={diff} start={start} setStart={setStart} focus={cell => setFocused(cell.cell)} />
+      <CellPanel cell={shown} />
+    </div>}
+  </div>
+}
+
+function ChangeList({ diff, pick }: { diff: SheetDiff; pick: (sheet: string, address: string) => void }) {
+  const listed = diff.cells.slice(0, MAX_CHANGE_ROWS)
+  return <ol aria-label={LAYOUT_LABELS.list} className="flex flex-col overflow-auto p-1 text-xs">
+    {listed.map(cell => <CellRow key={cell.cell} cell={cell} select={(sheet, rect) => pick(sheet, `${columnName(rect.left)}${rect.top}`)} />)}
+    {diff.cells.length > listed.length && <li className="px-2 py-1 text-muted-foreground">{moreCells(diff.cells.length - listed.length)}</li>}
+    {diff.cells.length === 0 && <li className="px-2 py-1 text-muted-foreground">{NO_CELL_CHANGES}</li>}
+  </ol>
+}
+
+const lineName = (line: Line, name: (number: number) => string) => line.new !== null ? name(line.new) : name(line.old!)
+const lineStyle = (line: Line) => line.old === null ? INSERTED : line.new === null ? DELETED : ""
+const lineMark = (line: Line) => line.old === null ? MARKS.added : line.new === null ? MARKS.removed : ""
+
+/** A window of the aligned grid, `start` at its top left. */
+function Grid({ diff, start, setStart, focus }: { diff: SheetDiff; start: { row: number; column: number }; setStart: (start: { row: number; column: number }) => void; focus: (cell: DiffCell) => void }) {
+  const changed = useMemo(() => new Map(diff.cells.map(cell => [`${cell.row}:${cell.column}`, cell])), [diff])
+  const rows = diff.rows.slice(start.row, start.row + WINDOW_ROWS)
+  const columns = diff.columns.slice(start.column, start.column + WINDOW_COLUMNS)
+  const shownCell = (row: Line, column: Line): BookCell | undefined =>
+    row.new !== null && column.new !== null ? diff.new?.rows.get(row.new)?.get(column.new) : row.old !== null && column.old !== null ? diff.old?.rows.get(row.old)?.get(column.old) : undefined
+  return <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div className="min-h-0 flex-1 overflow-auto">
+      <table className="border-collapse text-xs" aria-label={sheetName(diff)}>
+        <thead><tr>
+          <th className={`${HEADING} top-0 left-0 z-20`} />
+          {columns.map((column, offset) => <th key={offset} scope="col" className={`${HEADING} top-0 z-10 ${lineStyle(column)}`}>{lineMark(column)}{lineName(column, columnName)}</th>)}
+        </tr></thead>
+        <tbody>
+          {rows.map((row, rowOffset) => <tr key={rowOffset} className={lineStyle(row)}>
+            <th scope="row" className={`${HEADING} left-0 z-10 tabular-nums ${lineStyle(row)}`}>{lineMark(row)}{lineName(row, String)}</th>
+            {columns.map((column, columnOffset) => {
+              const cell = changed.get(`${start.row + rowOffset}:${start.column + columnOffset}`)
+              const text = cell ? (cell.change === "removed" ? cell.before.shown : String(cell.after.value)) : shownCell(row, column)?.shown ?? ""
+              return <td key={columnOffset} tabIndex={cell ? 0 : undefined} onFocus={() => cell && focus(cell)} onMouseEnter={() => cell && focus(cell)}
+                aria-label={cell ? `${cell.cell} ${CHANGE_LABELS[cell.change]}: ${text}` : undefined}
+                className={`${CELL} ${cell ? CHANGE_STYLES[cell.change] : lineStyle(column)}`}>
+                {cell && <span aria-hidden className="mr-0.5 font-mono text-muted-foreground">{MARKS[cell.change]}</span>}{text}
+              </td>
+            })}
+          </tr>)}
+        </tbody>
+      </table>
+    </div>
+    {diff.rows.length > WINDOW_ROWS && <div className="flex items-center gap-2 border-t px-2 py-1 text-xs">
+      <button type="button" className="media-action" disabled={start.row === 0} onClick={() => setStart({ ...start, row: Math.max(0, start.row - WINDOW_ROWS) })}>{EARLIER_ROWS}</button>
+      <span className="text-muted-foreground">{shownRows(start.row + 1, start.row + rows.length, diff.rows.length)}</span>
+      <button type="button" className="media-action" disabled={start.row + WINDOW_ROWS >= diff.rows.length} onClick={() => setStart({ ...start, row: start.row + WINDOW_ROWS })}>{LATER_ROWS}</button>
+    </div>}
+  </div>
+}
+
+/** The cell in focus as it was and as it is: what was typed in it, and what it showed. */
+function CellPanel({ cell }: { cell: DiffCell | null }) {
+  if (!cell) return null
+  return <aside aria-label={cell.cell} className="flex shrink-0 flex-col gap-1 border-t p-2 text-xs md:w-64 md:border-t-0 md:border-l">
+    <p className="font-mono">{sheetAddress(cell.sheet, cell.cell)} <span className="text-muted-foreground">{CHANGE_LABELS[cell.change]}</span></p>
+    <CellSide label={BEFORE} input={cell.before.input} shown={cell.before.shown} />
+    <CellSide label={AFTER} input={cell.after.input} shown={String(cell.after.value)} />
+  </aside>
+}
+
+function CellSide({ label, input, shown }: { label: string; input: string; shown: string }) {
+  return <dl className="grid grid-cols-[auto_1fr] gap-x-2">
+    <dt className="text-muted-foreground">{label}</dt>
+    <dd className="font-mono break-words">{input || <em className="text-muted-foreground">{EMPTY_CELL}</em>}</dd>
+    {input !== shown && <>
+      <dt className="text-muted-foreground">{VALUE}</dt>
+      <dd className="break-words">{shown || <em className="text-muted-foreground">{EMPTY_CELL}</em>}</dd>
+    </>}
+  </dl>
+}
