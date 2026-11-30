@@ -183,7 +183,12 @@ type Bundle = Record<string, { type: "chunk"; moduleIds: readonly string[] } | {
 /** The plugin that locks the pinned Excalidraw down as `lockedDown` says. A `required` one fails the
  * build whose bundle took no entry it locked down, or took a module of the package holding code an
  * edit changes that it did not lock, as when the package's entry moved where `excalidrawBuild` does
- * not look, so the build never ships the package unlocked. */
+ * not look, so the build never ships the package unlocked.
+ *
+ * It flags only a module under an `@excalidraw/` path that holds, word for word, code one of `EDITS`
+ * changes. A module that does what an edit locks with code spelled otherwise, or from a path outside
+ * `@excalidraw/`, passes unflagged while the entry still holds every edit's code. Changing the pin
+ * means checking that no other module the bundle takes does what an edit locks. */
 export function excalidrawLockdown({ required = false } = {}) {
   const locked = new Set<string>()
   const unlocked = new Set<string>()
