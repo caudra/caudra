@@ -4,14 +4,14 @@ import { sideBytes, SIDES } from "#web/binary/source"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { mediaRequest } from "#web/media/client"
 import { CellRow } from "#web/media/sheet-changes"
-import { ViewEngine } from "#web/media/sheet-instance"
+import { compiledEngine } from "#web/media/sheet-instance"
 import { EMPTY_CELL, formatLine, moreCells, SHOWN_WITHOUT, VALUE } from "#web/media/sheet-words"
 import { columnName, convertWorkbook, sheetAddress } from "@/media/sheet"
 import { MAX_CHANGE_ROWS } from "@/sheet/changes"
-import { COMPARE_MODES, compareBooks, sheetName, type BookCell, type BookSheet, type CellChange, type CompareMode, type DiffCell, type Line, type SheetDiff } from "@/sheet/compare"
-import type { VisualKind, VisualProps } from "./kind"
+import { COMPARE_MODES, narrowed, sheetName, type BookCell, type CellChange, type CompareMode, type DiffCell, type Line, type SheetDiff } from "@/sheet/compare"
+import type { Sides, VisualKind, VisualProps } from "./kind"
 import { visualPane } from "./pane"
-import { bookSheets } from "./sheet-read"
+import type { SheetCompareRequest } from "./sheet.worker"
 
 export const COMPARE_LABELS: Record<CompareMode, string> = { both: "Both", formulas: "Formulas", values: "Values" }
 export const LAYOUT_LABELS = { grid: "Grid", list: "Changes only" }
@@ -26,6 +26,7 @@ export const LATER_ROWS = "Later rows"
 export const BEFORE = "Before"
 export const AFTER = "After"
 export const shownRows = (first: number, last: number, total: number) => `Rows ${first}–${last} of ${total}`
+export const NOT_COMPARED = "The workbooks could not be compared."
 /** The rows and columns of the aligned grid drawn at once. */
 const WINDOW_ROWS = 200
 const WINDOW_COLUMNS = 50
@@ -48,28 +49,49 @@ const CELL = "max-w-48 truncate border px-1.5 py-0.5 text-left font-normal white
 const NOTE = "px-3 py-1 text-xs text-muted-foreground"
 
 type Layout = keyof typeof LAYOUT_LABELS
-/** A workbook side as the server converted it and the browser's engine read it: its sheets, and why
- * the engine reads a copy, or what it leaves out, each empty when it does not apply. */
-export type SheetSide = { sheets: BookSheet[]; readOnly: string; dropped: string }
+/** A workbook side as the server converted it: the engine's encoding of it, and why the engine
+ * reads a copy, or what it leaves out, each empty when it does not apply. */
+export type SheetSide = { bytes: Uint8Array; readOnly: string; dropped: string }
 
-/** The workbook `bytes`, in the engine's encoding, read on an engine that runs for this alone. */
-async function readSheets(bytes: Uint8Array): Promise<BookSheet[]> {
-  const model = (await ViewEngine.start(() => {})).open(bytes, LANGUAGE)
-  try {
-    return bookSheets(model)
-  } finally {
-    model.free()
+const compared = new WeakMap<Sides<SheetSide>, Promise<SheetDiff[]>>()
+
+/** Every change between `sides`, read and compared in a worker of its own so the page never waits
+ * on the engine, once for each pair of sides. `signal` ends the worker while it runs. */
+function comparedSides(sides: Sides<SheetSide>, signal: AbortSignal): Promise<SheetDiff[]> {
+  const known = compared.get(sides)
+  if (known) return known
+  const running = (async () => {
+    const module = await compiledEngine()
+    signal.throwIfAborted()
+    const worker = new Worker(new URL("./sheet.worker.ts", import.meta.url), { type: "module" })
+    try {
+      return await new Promise<SheetDiff[]>((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+        worker.onmessage = ({ data }: MessageEvent<{ diffs: SheetDiff[] } | { error: string }>) => "diffs" in data ? resolve(data.diffs) : reject(new Error(data.error))
+        worker.onerror = event => reject(new Error(event.message || NOT_COMPARED))
+        const request: SheetCompareRequest = { module, old: sides.old?.bytes ?? null, next: sides.new?.bytes ?? null, language: LANGUAGE }
+        worker.postMessage(request)
+      })
+    } finally {
+      worker.terminate()
+    }
+  })()
+  const forget = () => {
+    if (compared.get(sides) === running) compared.delete(sides)
   }
+  compared.set(sides, running)
+  signal.addEventListener("abort", forget, { once: true })
+  running.then(() => signal.removeEventListener("abort", forget), forget)
+  return running
 }
 
 export const sheetKind: VisualKind<SheetSide, SheetDiff[], CompareMode> = {
   async load(source, side, signal) {
-    const { bytes, readOnly, dropped } = await convertWorkbook(await sideBytes(source, side, signal), mediaRequest, signal)
-    return { sheets: await readSheets(bytes), readOnly, dropped }
+    return convertWorkbook(await sideBytes(source, side, signal), mediaRequest, signal)
   },
   options: "both",
-  async compare({ old, new: next }, mode) {
-    return compareBooks(old?.sheets ?? [], next?.sheets ?? [], mode)
+  async compare(sides, mode, signal) {
+    return narrowed(await comparedSides(sides, signal), mode)
   },
   View: SheetDiffView,
 }

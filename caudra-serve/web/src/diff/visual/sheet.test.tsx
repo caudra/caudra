@@ -21,7 +21,7 @@ const READ_ONLY = "A1 nests too deep, so the copy holds its value."
 const DROPPED = "charts"
 const SETTLE_TIMEOUT_MS = 5000
 const mounted: Root[] = []
-const realLoad = sheetKind.load
+const real = { ...sheetKind }
 
 /** A sheet whose rows hold `rows` from A1 on, each cell showing what was typed. */
 function sheet(name: string, rows: readonly (readonly string[])[]): BookSheet {
@@ -31,8 +31,17 @@ function sheet(name: string, rows: readonly (readonly string[])[]): BookSheet {
   }
 }
 
-const OLD: SheetSide = { sheets: [sheet("Q1", [["id", "name"], ["1", "ada"], ["2", "grace"]]), sheet("Draft", [["a"], ["b"]]), sheet("Gone", [["x"]])], readOnly: "", dropped: "" }
-const NEW: SheetSide = { sheets: [sheet("Q1", [["id", "name"], ["9", "new"], ["1", "ada"], ["2", "hopper"]]), sheet("Final", [["a"], ["b"], ["c"]])], readOnly: READ_ONLY, dropped: DROPPED }
+/** A workbook side holding `sheets`, which the views here are handed already compared. */
+type Book = { sheets: BookSheet[]; side: SheetSide }
+const book = (sheets: BookSheet[], readOnly = "", dropped = ""): Book => ({ sheets, side: { bytes: new Uint8Array(), readOnly, dropped } })
+
+/** A sheet that fills one cell in each of its first `size` rows and columns, along the diagonal. */
+function diagonal(size: number): BookSheet {
+  return { name: "Q1", rows: new Map(Array.from({ length: size }, (_, index) => [index + 1, new Map([[index + 1, { input: "x", shown: "x", value: "x", style: "" }]])])) }
+}
+
+const OLD = book([sheet("Q1", [["id", "name"], ["1", "ada"], ["2", "grace"]]), sheet("Draft", [["a"], ["b"]]), sheet("Gone", [["x"]])])
+const NEW = book([sheet("Q1", [["id", "name"], ["9", "new"], ["1", "ada"], ["2", "hopper"]]), sheet("Final", [["a"], ["b"], ["c"]])], READ_ONLY, DROPPED)
 const SOURCE: BinarySource = { path: "budget.xlsx", side: () => ({ size: 1, kind: "application/zip" }), url: async () => "" }
 
 beforeEach(() => {
@@ -43,7 +52,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
-  sheetKind.load = realLoad
+  Object.assign(sheetKind, real)
 })
 
 async function render(node: React.ReactNode) {
@@ -52,8 +61,8 @@ async function render(node: React.ReactNode) {
   await act(async () => root.render(node))
 }
 
-function view(mode: CompareMode = "both", chosen: CompareMode[] = [], sides = { old: OLD, new: NEW }) {
-  return <SheetDiffView source={SOURCE} sides={sides} changes={compareBooks(sides.old.sheets, sides.new.sheets, mode)} options={mode} setOptions={option => chosen.push(option)} />
+function view(mode: CompareMode = "both", chosen: CompareMode[] = [], books = { old: OLD, new: NEW }) {
+  return <SheetDiffView source={SOURCE} sides={{ old: books.old.side, new: books.new.side }} changes={compareBooks(books.old.sheets, books.new.sheets, mode)} options={mode} setOptions={option => chosen.push(option)} />
 }
 
 const tabs = () => [...document.querySelectorAll('[role="tab"]')].map(tab => tab.textContent)
@@ -93,8 +102,8 @@ test("Changes only lists the cells, and picking one shows it in the grid", async
 })
 
 test("a removed cell and the changed cell that moved up to its address each open as themselves", async () => {
-  const old: SheetSide = { sheets: [sheet("Q1", [["id", "name"], ["1", "ada"], ["2", "grace"], ["3", "alan"]])], readOnly: "", dropped: "" }
-  const next: SheetSide = { sheets: [sheet("Q1", [["id", "name"], ["2", "grace hopper"], ["3", "alan"]])], readOnly: "", dropped: "" }
+  const old = book([sheet("Q1", [["id", "name"], ["1", "ada"], ["2", "grace"], ["3", "alan"]])])
+  const next = book([sheet("Q1", [["id", "name"], ["2", "grace hopper"], ["3", "alan"]])])
   await render(view("both", [], { old, new: next }))
   await click(radio("Sheet layout", LAYOUT_LABELS.list))
   const rows = () => [...document.querySelectorAll<HTMLElement>(`ol[aria-label="${LAYOUT_LABELS.list}"] button`)]
@@ -124,20 +133,21 @@ test("a removed sheet shows its old cells", async () => {
 })
 
 test("an added sheet says so", async () => {
-  await render(view("both", [], { old: { ...OLD, sheets: [] }, new: NEW }))
+  await render(view("both", [], { old: book([]), new: NEW }))
   expect(tabs()[0]).toBe(`Q1 (${SHEET_ADDED}) 8`)
 })
 
 test("a sheet compared by address says so, and the sides' notices show once", async () => {
-  const far = { name: "Q1", rows: new Map([[MAX_ALIGNED_CELLS, new Map([[2, { input: "end", shown: "end", value: "end", style: "" }]])]]) }
-  await render(view("both", [], { old: { ...OLD, sheets: [far] }, new: { ...NEW, sheets: [far] } }))
+  const far = diagonal(Math.sqrt(MAX_ALIGNED_CELLS) + 1)
+  await render(view("both", [], { old: book([far]), new: book([far], READ_ONLY, DROPPED) }))
   expect(document.body.textContent).toContain(BY_ADDRESS)
   expect(document.body.textContent).toContain(READ_ONLY)
   expect(document.body.textContent).toContain(`${SHOWN_WITHOUT} ${DROPPED}`)
 })
 
 test("a workbook's diff opens Visual first, with Source and Hex beside it", async () => {
-  sheetKind.load = async (_source, side) => side === "old" ? OLD : NEW
+  sheetKind.load = async (_source, side) => side === "old" ? OLD.side : NEW.side
+  sheetKind.compare = async () => compareBooks(OLD.sheets, NEW.sheets, "both")
   await render(<VisualDiff kind="sheet" source={SOURCE} text="the text" hex={() => "the hex"} />)
   const deadline = Date.now() + SETTLE_TIMEOUT_MS
   while (!document.querySelector('[data-testid="sheet-diff"]')) {

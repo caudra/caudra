@@ -1,7 +1,7 @@
 import type { Model } from "@ironcalc/wasm"
 
 import { filledCells } from "#web/media/sheet-gate"
-import type { BookCell, BookSheet } from "@/sheet/compare"
+import { compareBooks, type BookCell, type BookSheet, type SheetDiff } from "@/sheet/compare"
 
 /** What IronCalc's `getCellType` answers for a number, a date among them. */
 const NUMBER_TYPE = 1
@@ -30,4 +30,19 @@ export function bookSheets(model: Model): BookSheet[] {
       if (model.getCellType(index, row, column) === NUMBER_TYPE) rows.get(row)!.get(column)!.value = model.getFormattedCellValue(index, row, column)
     return { name, rows }
   })
+}
+
+/** The workbooks `old` and `next`, in the engine's encoding, each opened by `open`, read, freed,
+ * and compared with every change counted; null stands for a side without the file. */
+export function compareWorkbooks(open: (bytes: Uint8Array) => Model, old: Uint8Array | null, next: Uint8Array | null): SheetDiff[] {
+  const read = (bytes: Uint8Array | null) => {
+    if (!bytes) return []
+    const model = open(bytes)
+    try {
+      return bookSheets(model)
+    } finally {
+      model.free()
+    }
+  }
+  return compareBooks(read(old), read(next), "both")
 }

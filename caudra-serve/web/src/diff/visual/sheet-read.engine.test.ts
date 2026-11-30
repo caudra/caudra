@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { initSync, Model } from "@ironcalc/wasm"
 
 import { compareBooks } from "@/sheet/compare"
-import { bookSheets } from "./sheet-read"
+import { bookSheets, compareWorkbooks } from "./sheet-read"
 
 const WASM = "@ironcalc/wasm/wasm_bg.wasm"
 const BOOK = "Book"
@@ -72,4 +72,22 @@ test("a result the engine moves past the digits shown changes its value", () => 
   expect(diff.cells.map(({ cell, before, after }) => [cell, before.shown, after.value])).toEqual([["A1", exact(1 / 3), exact(1.002 / 3)]])
   old.free()
   next.free()
+})
+
+test("a workbook only one side holds compares as added, and every workbook opened is freed", () => {
+  const model = budget("10")
+  const bytes = model.toBytes()
+  model.free()
+  const opened: Model[] = []
+  const open = (encoded: Uint8Array) => {
+    const read = Model.fromBytes(encoded, LANGUAGE)
+    opened.push(read)
+    return read
+  }
+
+  const [diff] = compareWorkbooks(open, null, bytes)
+
+  expect([diff.old, diff.cells.map(({ cell, change }) => `${cell} ${change}`)]).toEqual([null, ["A1 added", "B1 added", "C1 added", "D1 added"]])
+  expect(opened).toHaveLength(1)
+  for (const read of opened) expect(() => read.toBytes()).toThrow()
 })

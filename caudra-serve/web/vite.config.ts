@@ -187,6 +187,7 @@ export default defineConfig({
   // No .env file feeds the bundle; build.rs also clears VITE_* variables.
   envDir: false,
   resolve: { alias },
+  worker: { format: "es", plugins: () => [ironcalcEngines()] },
   build: {
     manifest: true,
     rolldownOptions: {

@@ -5,8 +5,8 @@ import type { ChangedCell, FormatChange } from "./changes"
 /** Which changes of a cell count: what was typed in it or what it computes, or either. */
 export type CompareMode = "both" | "formulas" | "values"
 export const COMPARE_MODES: readonly CompareMode[] = ["both", "formulas", "values"]
-/** The most cells, rows times columns, a sheet aligns by content. A larger sheet compares cell by
- * address. */
+/** The most cells a sheet aligns by content, as the rows that hold anything times the columns that
+ * do. A larger sheet compares cell by address. */
 export const MAX_ALIGNED_CELLS = 1_000_000
 /** How much of what two sheets, columns or rows hold they share at least to count as one changed. */
 const MOSTLY = 0.5
@@ -35,11 +35,12 @@ export interface BookSheet {
 export type Line = { old: number | null; new: number | null }
 export type CellChange = "added" | "removed" | "changed"
 
-/** A cell that changed, where it sits in the aligned grid, and how. */
-export type DiffCell = ChangedCell & { row: number; column: number; change: CellChange }
+/** A cell that changed, where it sits in the aligned grid, how, and whether its value changed. */
+export type DiffCell = ChangedCell & { row: number; column: number; change: CellChange; recomputed: boolean }
 
 /** One sheet compared: its name on each side, null where the sheet is missing; the aligned rows
- * and columns, by content, or by address when the sheet is past the aligned limits; the cells
+ * and columns that hold anything, by content, or by address when the sheet is past the aligned
+ * limits; the cells
  * whose content or value changed in grid order; and how many cells changed only their formatting. */
 export interface SheetDiff {
   old: BookSheet | null
@@ -86,14 +87,20 @@ function rowTexts({ rows }: BookSheet): string[] {
   return [...rows.values()].map(cells => [...cells.values()].map(cell => cell.input).join(FIELD))
 }
 
-/** The last row and the last column `sheet` fills. */
-function extent(sheet: BookSheet | null): { rows: number; columns: number } {
-  let [rows, columns] = [0, 0]
-  for (const [row, cells] of sheet?.rows ?? []) {
-    rows = Math.max(rows, row)
-    for (const column of cells.keys()) columns = Math.max(columns, column)
-  }
-  return { rows, columns }
+/** The rows `sheet` fills, in order. */
+const filledRows = (sheet: BookSheet | null) => [...sheet?.rows.keys() ?? []].sort((a, b) => a - b)
+
+/** The columns `sheet` fills, in order. */
+function filledColumns(sheet: BookSheet | null): number[] {
+  const columns = new Set<number>()
+  for (const cells of sheet?.rows.values() ?? []) for (const column of cells.keys()) columns.add(column)
+  return [...columns].sort((a, b) => a - b)
+}
+
+/** `diffs` with only the cells `mode` counts: what was typed in them, what they hold, or either. */
+export function narrowed(diffs: readonly SheetDiff[], mode: CompareMode): SheetDiff[] {
+  if (mode === "both") return [...diffs]
+  return diffs.map(diff => ({ ...diff, cells: diff.cells.filter(cell => mode === "formulas" ? cell.kind === "content" : cell.recomputed) }))
 }
 
 /** `old` and `next` compared: columns aligned by what they hold, then rows by what they hold in the
@@ -101,21 +108,21 @@ function extent(sheet: BookSheet | null): { rows: number; columns: number } {
  * after it changed. Columns that differ pair when they hold mostly the same values, rows when most
  * of their cells match. */
 export function compareSheets(old: BookSheet | null, next: BookSheet | null, mode: CompareMode): SheetDiff {
-  const { rows: oldRows, columns: oldColumns } = extent(old)
-  const { rows: newRows, columns: newColumns } = extent(next)
-  const aligned = Math.max(oldRows, newRows) * Math.max(oldColumns, newColumns) <= MAX_ALIGNED_CELLS
+  const [oldRows, newRows] = [filledRows(old), filledRows(next)]
+  const [oldColumns, newColumns] = [filledColumns(old), filledColumns(next)]
+  const aligned = Math.max(oldRows.length, newRows.length) * Math.max(oldColumns.length, newColumns.length) <= MAX_ALIGNED_CELLS
   let rows: Line[]
   let columns: Line[]
   if (aligned) {
     const [oldValues, newValues] = [columnValues(old, oldColumns), columnValues(next, newColumns)]
     const [oldSets, newSets] = [oldValues.map(sampled), newValues.map(sampled)]
-    columns = lines(alignLines(oldValues.map(signature), newValues.map(signature), (oldIndex, newIndex) => mostlyShared(oldSets[oldIndex], newSets[newIndex])))
+    columns = lines(alignLines(oldValues.map(signature), newValues.map(signature), (oldIndex, newIndex) => mostlyShared(oldSets[oldIndex], newSets[newIndex])), oldColumns, newColumns)
     const shared = columns.filter(line => line.old !== null && line.new !== null)
     const [oldCells, newCells] = [rowCells(old, oldRows, shared.map(line => line.old!)), rowCells(next, newRows, shared.map(line => line.new!))]
-    rows = lines(alignLines(oldCells.map(cells => cells.join(FIELD)), newCells.map(cells => cells.join(FIELD)), (oldIndex, newIndex) => mostlyMatch(oldCells[oldIndex], newCells[newIndex])))
+    rows = lines(alignLines(oldCells.map(cells => cells.join(FIELD)), newCells.map(cells => cells.join(FIELD)), (oldIndex, newIndex) => mostlyMatch(oldCells[oldIndex], newCells[newIndex])), oldRows, newRows)
   } else {
-    rows = byAddress([...old?.rows.keys() ?? [], ...next?.rows.keys() ?? []], old !== null, next !== null)
-    columns = byAddress([old, next].flatMap(sheet => [...sheet?.rows.values() ?? []].flatMap(cells => [...cells.keys()])), old !== null, next !== null)
+    rows = byAddress([...oldRows, ...newRows], old !== null, next !== null)
+    columns = byAddress([...oldColumns, ...newColumns], old !== null, next !== null)
   }
   const sheet = (next ?? old)!.name
   const cells: DiffCell[] = []
@@ -156,6 +163,7 @@ function cellChange(before: BookCell | undefined, after: BookCell | undefined, m
   const [shownBefore, shownAfter] = recomputed && was.shown === is.shown ? [plain(was.value), plain(is.value)] : [was.shown, is.shown]
   return {
     kind: retyped ? "content" : "value",
+    recomputed,
     change: !was.input && !was.value ? "added" : !is.input && !is.value ? "removed" : "changed",
     before: { input: was.input, shown: shownBefore },
     after: { input: is.input, value: shownAfter },
@@ -169,11 +177,12 @@ function plain(value: string): string {
   return Number.isNaN(number) ? value : String(number)
 }
 
-/** What each of the first `count` columns of `sheet` types, top to bottom, by row. */
-function columnValues(sheet: BookSheet | null, count: number): [number, string][][] {
-  const columns = Array.from({ length: count }, (): [number, string][] => [])
+/** What each of `numbers`, the columns `sheet` fills, types, top to bottom, by row. */
+function columnValues(sheet: BookSheet | null, numbers: readonly number[]): [number, string][][] {
+  const at = new Map(numbers.map((column, index) => [column, index]))
+  const columns = numbers.map((): [number, string][] => [])
   for (const [row, cells] of [...sheet?.rows ?? []].sort(([a], [b]) => a - b))
-    for (const [column, cell] of cells) columns[column - 1].push([row, cell.input])
+    for (const [column, cell] of cells) columns[at.get(column)!].push([row, cell.input])
   return columns
 }
 
@@ -187,10 +196,10 @@ function mostlyShared(old: ReadonlySet<string>, next: ReadonlySet<string>): bool
   return both / Math.max(old.size + next.size - both, 1) >= MOSTLY
 }
 
-/** What each of the first `count` rows of `sheet` types in `columns`, in order. */
-function rowCells(sheet: BookSheet | null, count: number, columns: readonly number[]): string[][] {
-  return Array.from({ length: count }, (_, index) => {
-    const cells = sheet?.rows.get(index + 1)
+/** What each of `numbers`, the rows `sheet` fills, types in `columns`, in order. */
+function rowCells(sheet: BookSheet | null, numbers: readonly number[], columns: readonly number[]): string[][] {
+  return numbers.map(row => {
+    const cells = sheet?.rows.get(row)
     return columns.map(column => cells?.get(column)?.input ?? "")
   })
 }
@@ -206,9 +215,9 @@ function mostlyMatch(old: readonly string[], next: readonly string[]): boolean {
   return filled > 0 && same / filled >= MOSTLY
 }
 
-/** Aligned indexes as the 1-based lines they stand for. */
-function lines(pairs: Pair[]): Line[] {
-  return pairs.map(pair => ({ old: pair.old === null ? null : pair.old + 1, new: pair.new === null ? null : pair.new + 1 }))
+/** Aligned indexes into `oldNumbers` and `newNumbers` as the lines they stand for. */
+function lines(pairs: Pair[], oldNumbers: readonly number[], newNumbers: readonly number[]): Line[] {
+  return pairs.map(pair => ({ old: pair.old === null ? null : oldNumbers[pair.old], new: pair.new === null ? null : newNumbers[pair.new] }))
 }
 
 /** Each line any side holds, once, in order, the same number on every side the sheet is on. */

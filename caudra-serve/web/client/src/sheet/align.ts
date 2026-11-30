@@ -41,7 +41,7 @@ export function alignLines(old: readonly string[], next: readonly string[], simi
       walk({ oldStart, oldEnd, newStart, newEnd })
     } else if (fits(stretch)) common(exact, stretch, unmatched, pairs)
     else unmatched(stretch)
-    pairs.push(...tail.reverse())
+    for (let index = tail.length - 1; index >= 0; index--) pairs.push(tail[index])
   }
   walk({ oldStart: 0, oldEnd: old.length, newStart: 0, newEnd: next.length })
   return pairs

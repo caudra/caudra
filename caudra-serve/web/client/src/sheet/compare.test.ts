@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test"
 
 import { alignLines } from "./align"
-import { compareBooks, compareSheets, MAX_ALIGNED_CELLS, sheetName, type BookCell, type BookSheet, type CompareMode } from "./compare"
+import { COMPARE_MODES, compareBooks, compareSheets, MAX_ALIGNED_CELLS, narrowed, sheetName, type BookCell, type BookSheet, type CompareMode } from "./compare"
 
 const BOLD = "bold"
 const PLAIN = ""
+/** More lines than one call takes as arguments. */
+const LONG_RUN = 1_000_000
 
 type Typed = string | Partial<BookCell> & { input: string }
 
@@ -94,11 +96,33 @@ test("a row inserted beside an edited one leaves the edited one paired with its 
   expect(changed(old, sheet("Q1", [ROWS[0], ["9", "new"], ["1", "ADA"], ["3", "alan"]]))).toEqual(["A2 content added", "B2 content added", "B3 content changed"])
 })
 
+/** `rows` from A1 on, then one cell in each of as many rows and columns past them as the aligned
+ * limit allows, along a diagonal that stays put whatever `rows` holds. */
+function past(rows: readonly (readonly string[])[]): BookSheet {
+  const size = Math.sqrt(MAX_ALIGNED_CELLS) + 1
+  const diagonal = Array.from({ length: size }, (_, index) => [size + index, new Map([[ROWS[0].length + index + 1, { input: "x", shown: "x", value: "x", style: PLAIN }]])] as const)
+  return { name: "Q1", rows: new Map([...sheet("Q1", rows).rows, ...diagonal]) }
+}
+
 test("a sheet past the aligned limit compares cells by address and says so", () => {
-  const far = (rows: readonly (readonly string[])[]) => ({ name: "Q1", rows: new Map([...sheet("Q1", rows).rows, [MAX_ALIGNED_CELLS, new Map([[2, { input: "end", shown: "end", value: "end", style: PLAIN }]])]]) })
-  const diff = compareSheets(far(ROWS), far([ROWS[0], ["9", "new"], ...ROWS.slice(1)]), "both")
+  const diff = compareSheets(past(ROWS), past([ROWS[0], ["9", "new"], ...ROWS.slice(1)]), "both")
   expect(diff.aligned).toBe(false)
   expect(diff.cells.length).toBe(8)
+})
+
+test("a sheet aligns by the rows and columns it fills, however far apart they are", () => {
+  const far = (cells: readonly string[]) => ({ name: "Q1", rows: new Map(cells.map((input, index) => [(index + 1) * MAX_ALIGNED_CELLS, new Map([[1, { input, shown: input, value: input, style: PLAIN }]])] as const)) })
+  const diff = compareSheets(far(["a", "b", "c"]), far(["a", "x", "b", "c"]), "both")
+  expect([diff.aligned, diff.rows.length, diff.cells.map(({ cell, change }) => `${cell} ${change}`)]).toEqual([true, 4, [`A${2 * MAX_ALIGNED_CELLS} added`]])
+})
+
+test("a long run of the same lines after a change aligns without spreading it into one call", () => {
+  const same = Array.from({ length: LONG_RUN }, (_, index) => String(index))
+  expect(alignLines(["x", ...same], ["y", ...same]).length).toBe(LONG_RUN + 1)
+})
+
+test("narrowing every change to a mode keeps what comparing under it keeps", () => {
+  for (const mode of COMPARE_MODES) expect(narrowed([compareSheets(BEFORE, AFTER, "both")], mode)[0].cells).toEqual(compareSheets(BEFORE, AFTER, mode).cells)
 })
 
 test("sheets pair by name, a renamed one by its rows, and the rest stand added or removed", () => {
