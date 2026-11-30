@@ -46,8 +46,10 @@ use crate::script_journal::{ScriptJournalError, StoredJournal};
 const PRELUDE: &str = include_str!("prelude.js");
 /// Host calls in flight at once; later ones wait their turn.
 const MAX_CONCURRENT_CALLS: usize = 8;
-/// Host calls one run may make. One past it rejects where it was made; `help()` is free. The runtime's own, larger cap ends a run that keeps calling anyway.
-const MAX_HOST_CALLS: usize = 100;
+/// Host calls one run may make, its resumes included: the journal records the budget and which
+/// calls count. One past it rejects where it was made; `help()` is free. The runtime's own,
+/// larger cap ends a run that keeps calling anyway.
+const MAX_HOST_CALLS: u32 = 100;
 /// QuickJS interrupt polls one run may spend, about 10^9 bytecode operations.
 const POLL_BUDGET: u64 = 100_000;
 const BYTES_PER_MIB: usize = 1024 * 1024;
@@ -60,7 +62,7 @@ const MICROS_PER_MILLI: u64 = 1_000;
 const RUNNING: &str = "running";
 const TYPE_ERROR: &str = "TypeError";
 const ERROR: &str = "Error";
-const CALL_CAP_MESSAGE: &str = "this run reached its limit of host calls; continue in another run, keeping what you need with store()";
+const CALL_LIMIT: &str = "this run reached its limit of host calls; continue in another run, keeping what you need with store()";
 const NEVER_SETTLES: &str =
     "the snippet awaits a promise nothing will settle, so it can never finish";
 const INTERRUPTED: &str =
@@ -231,7 +233,7 @@ impl JsRunner {
             fingerprint: image.fingerprint().digest(),
             source: source_digest(&javascript),
             store: Some(start_json),
-            call_budget: None,
+            call_budget: Some(MAX_HOST_CALLS),
         };
         let (journal_sink, journal) = match record {
             Some(record) => match begin(record, start_record).await {
@@ -418,7 +420,6 @@ struct Calls {
     host: Arc<dyn ScriptHost>,
     queued: VecDeque<(CallId, ScriptCall)>,
     running: HashMap<CallId, Task<()>>,
-    made: usize,
     unsettled: usize,
     replies: flume::Sender<(CallId, Result<String, String>)>,
     arrived: flume::Receiver<(CallId, Result<String, String>)>,
@@ -431,7 +432,6 @@ impl Calls {
             host,
             queued: VecDeque::new(),
             running: HashMap::new(),
-            made: 0,
             unsettled: 0,
             replies,
             arrived,
@@ -441,16 +441,8 @@ impl Calls {
     fn dispatch(&mut self, calls: Vec<HostCall>) {
         for call in calls {
             self.unsettled += 1;
-            if !is_help(&call) {
-                self.made += 1;
-            }
             match script_call(&*self.host, &call) {
                 Err(error) => self.reply(call.id, Err(error)),
-                Ok(_) if self.made > MAX_HOST_CALLS && !is_help(&call) => self.reply(
-                    call.id,
-                    Err(ScriptError::new(ScriptErrorKind::Runtime, CALL_CAP_MESSAGE)
-                        .with_code(ErrorCode::CallLimit)),
-                ),
                 Ok(script) => self.queued.push_back((call.id, script)),
             }
         }
@@ -492,14 +484,15 @@ impl Calls {
     }
 }
 
-/// Which calls a resume may make again, as the host's modules say, and how a call cut off by a
-/// crash rejects.
+/// Which calls a resume may make again, as the host's modules say, which count against the
+/// run's budget (all but `help()`), and how a call the run refuses rejects.
 struct Policy(Arc<dyn ScriptHost>);
 
 impl CallPolicy for Policy {
     fn classify(&self, call: &HostCall) -> CallClass {
         CallClass {
             replay_safe: script_call(&*self.0, call).is_ok_and(|call| self.0.replay_safe(&call)),
+            charged: !is_help(call),
             ..CallClass::default()
         }
     }
@@ -511,7 +504,7 @@ impl CallPolicy for Policy {
                     .with_code(ErrorCode::Interrupted),
             ),
             Refusal::OverBudget { .. } => rejection(
-                &ScriptError::new(ScriptErrorKind::Runtime, CALL_CAP_MESSAGE)
+                &ScriptError::new(ScriptErrorKind::Runtime, CALL_LIMIT)
                     .with_code(ErrorCode::CallLimit),
             ),
         }

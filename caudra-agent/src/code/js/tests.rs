@@ -591,7 +591,25 @@ fn a_call_past_the_cap_rejects_where_it_was_made() {
     let code = format!(
         "let made = 0;\nawait help();\nfor (let i = 0; i <= {MAX_HOST_CALLS}; i++) {{\n  try {{ await stub.echo(i); made++; }} catch (error) {{ return [made, (error as Error).message]; }}\n}}\nreturn made;"
     );
-    assert_eq!(completed(&code), json!([MAX_HOST_CALLS, CALL_CAP_MESSAGE]));
+    assert_eq!(completed(&code), json!([MAX_HOST_CALLS, CALL_LIMIT]));
+}
+
+/// The budget is the journal's, so a resume does not start a fresh one. `help()` never counts.
+#[test]
+fn a_resumed_run_keeps_the_budget_it_spent_before_the_crash() {
+    let code = format!(
+        "await help();\nfor (let i = 1; i < {MAX_HOST_CALLS}; i++) await stub.echo(i);\nawait help();\nconst last = await stub.read();\ntry {{ return await stub.echo(0); }} catch (error) {{ return [last, (error as HostError).code, (error as HostError).message]; }}"
+    );
+    let expected = completed(&code);
+    let stored = Stored::new();
+    let run_id = crash(&code, &stored, READ);
+    let (output, dispatched) = resume(&code, &stored, run_id);
+    assert_eq!(output.result, expected);
+    assert_eq!(
+        (&output.result[1], &output.result[2]),
+        (&json!(ErrorCode::CallLimit.as_str()), &json!(CALL_LIMIT))
+    );
+    assert_eq!(dispatched, [format!("{NAMESPACE}.{READ}")]);
 }
 
 #[test]
