@@ -9570,6 +9570,7 @@ mod tests {
                 name: Self::ACTION.to_owned(),
                 args: Vec::new(),
                 kwargs: Map::new(),
+                timeout: None,
             });
             match call {
                 ScriptInvocation::Ready(reply) => reply,
@@ -9679,6 +9680,7 @@ mod tests {
                         name,
                         args: Vec::new(),
                         kwargs,
+                        timeout: None,
                     });
                     let reply = match call {
                         ScriptInvocation::Ready(reply) => reply,

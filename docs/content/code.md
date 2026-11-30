@@ -63,7 +63,7 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 
 A call takes its required arguments in order, then one object of options, as in `history.search("flaky test", { scope: "all" })`.
 
-`help` is available alongside `store`, `load`, and `console`. The `code` description has one line per module, and `help` returns the rest as text when the model needs it:
+`help` is available alongside [`withTimeout`](#run-time), `store`, `load`, and `console`. The `code` description has one line per module, and `help` returns the rest as text when the model needs it:
 
 - `await help()` lists every module, and whether this session can reach it now.
 - `await help("history")` returns a module's page with every call's signature.
@@ -79,6 +79,19 @@ Some calls require the model to read their reference first, including `history.s
 ## Run time
 
 A run stops after `timeoutSec` seconds, 120 by default and at most 3600, counted on the wall clock across computation and calls. The model raises it for long-running calls, such as a `pstack.watch_pr` call that polls a pull request. A run that times out keeps the rows of the calls it made but loses its printed output. The [store](#variables-between-runs) keeps the values from before the run, and the model reads that it ran past `timeoutSec`.
+
+`withTimeout(seconds, start)` gives single calls a shorter limit. It calls `start` at once and returns what `start` returns. A call that `start` makes before its first `await` is cancelled when it runs longer than `seconds`, and it throws an `Error` with the code `timeout`. Calls outside `start` keep running, and so does the run:
+
+```ts
+const found = await withTimeout(10, () => github.search_issues({ q: "flaky retry test" })).catch(
+  (error: HostError) => {
+    if (error.code !== "timeout") throw error;
+    return null;
+  },
+);
+```
+
+`seconds` can be a fraction such as `0.5`, and it must be greater than 0. A `withTimeout` inside another gives its calls the smaller limit, and no limit goes past the run's `timeoutSec`. The time starts when Caudra lets the call through, so a permission prompt does not use it up. A call that `start` makes after an `await` has no limit, so a `start` that makes no call before its first `await` throws a `TypeError`. A [resumed run](#runs-that-caudra-stopped) gets the recorded `timeout` error and does not make the call again.
 
 Inside the runtime, a run may compute for about a billion operations and use 256 MiB of memory. Waiting for a call uses neither. The arguments of calls that have not returned yet may take 64 MiB in all. A run that reaches a limit, or recurses too deeply, stops with a message that names the limit, so a runaway loop ends without waiting for `timeoutSec`. `Esc` stops a run at once, even one that computes before its first call.
 

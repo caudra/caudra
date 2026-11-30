@@ -5,6 +5,8 @@
 //! and drops `undefined` members, and the prelude refuses a `BigInt` or a cycle with a
 //! `TypeError`. Replies follow [`safe_integers`].
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workcell_js_runtime::{HostCall, Stop, safe_integers};
@@ -65,10 +67,12 @@ pub(super) fn sync_host(
     }
 }
 
-/// What the prelude sends for one host call.
+/// What the prelude sends for one host call: its arguments, and the smallest `withTimeout()`
+/// around it.
 #[derive(Deserialize)]
 struct Request {
     args: Vec<Value>,
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -86,14 +90,17 @@ pub(super) fn script_call(
     host: &dyn ScriptHost,
     call: &HostCall,
 ) -> Result<ScriptCall, ScriptError> {
-    let Request { args } = serde_json::from_str(&call.args).map_err(|_| {
+    let Request { args, timeout_ms } = serde_json::from_str(&call.args).map_err(|_| {
         ScriptError::new(ScriptErrorKind::Type, NOT_JSON).with_code(ErrorCode::InvalidInput)
     })?;
     let (namespace, name) = match call.name.split_once(MEMBER_SEPARATOR) {
         Some((namespace, member)) => (Some(namespace), member),
         None => (None, call.name.as_str()),
     };
-    Ok(host.javascript_call(namespace, name, args))
+    Ok(ScriptCall {
+        timeout: timeout_ms.map(Duration::from_millis),
+        ..host.javascript_call(namespace, name, args)
+    })
 }
 
 /// Why a call on `namespace`, which the run started with and the host no longer defines, was not

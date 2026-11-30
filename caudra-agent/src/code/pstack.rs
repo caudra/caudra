@@ -511,6 +511,7 @@ mod tests {
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), value.clone()))
                 .collect(),
+            timeout: None,
         }
     }
 

@@ -573,6 +573,7 @@ mod tests {
                         name: method.to_owned(),
                         args: Vec::new(),
                         kwargs: Map::new(),
+                        timeout: None,
                     });
                     reply = match invocation {
                         ScriptInvocation::Ready(reply) => reply,

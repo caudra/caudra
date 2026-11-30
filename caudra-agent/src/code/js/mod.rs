@@ -372,6 +372,7 @@ impl Prepared {
         };
         let sync = sync_host(namespaces, shared.clone());
         let policy = Policy(host.clone());
+        let deadline_unix_ms = journal.start().deadline_unix_ms;
         let created =
             smol::unblock(move || DurableRun::new(image, journal, sync, sink, policy)).await;
         let durable = match created {
@@ -387,7 +388,7 @@ impl Prepared {
             Ok(step) => step,
             Err(error) => return Some(failed(&error, &shared, started)),
         };
-        let mut calls = Calls::new(host, gone);
+        let mut calls = Calls::new(host, gone, deadline_unix_ms);
         let mut unhandled = None;
         let state = loop {
             unhandled = unhandled.or(step.unhandled.take());
@@ -441,10 +442,11 @@ impl Prepared {
 
 /// The host calls a run has made and not yet settled: at most [`MAX_CONCURRENT_CALLS`] running,
 /// the rest queued, and their replies in the order they arrive. A call on a namespace in `gone`
-/// is refused without reaching the host.
+/// is refused without reaching the host, and a call's timeout ends by the run's deadline.
 struct Calls {
     host: Arc<dyn ScriptHost>,
     gone: Vec<String>,
+    deadline_unix_ms: Option<u64>,
     queued: VecDeque<(CallId, ScriptCall)>,
     running: HashMap<CallId, Task<()>>,
     unsettled: usize,
@@ -453,11 +455,12 @@ struct Calls {
 }
 
 impl Calls {
-    fn new(host: Arc<dyn ScriptHost>, gone: Vec<String>) -> Self {
+    fn new(host: Arc<dyn ScriptHost>, gone: Vec<String>, deadline_unix_ms: Option<u64>) -> Self {
         let (replies, arrived) = flume::unbounded();
         Self {
             host,
             gone,
+            deadline_unix_ms,
             queued: VecDeque::new(),
             running: HashMap::new(),
             unsettled: 0,
@@ -487,7 +490,8 @@ impl Calls {
         while self.running.len() < MAX_CONCURRENT_CALLS
             && let Some((id, call)) = self.queued.pop_front()
         {
-            match self.host.call(call) {
+            let timeout = call.timeout.map(|timeout| self.until_deadline(timeout));
+            match self.host.call(ScriptCall { timeout, ..call }) {
                 ScriptInvocation::Ready(reply) => self.reply(id, reply),
                 ScriptInvocation::Deferred(reply) => {
                     let replies = self.replies.clone();
@@ -502,6 +506,15 @@ impl Calls {
 
     fn reply(&self, id: CallId, reply: ScriptReply) {
         let _ = self.replies.send((id, settlement(reply)));
+    }
+
+    /// `timeout`, cut to the time left before the run's deadline.
+    fn until_deadline(&self, timeout: Duration) -> Duration {
+        let Some(deadline) = self.deadline_unix_ms else {
+            return timeout;
+        };
+        let left = deadline.saturating_sub(now_unix_micros() / MICROS_PER_MILLI);
+        timeout.min(Duration::from_millis(left))
     }
 
     fn waiting(&self) -> usize {

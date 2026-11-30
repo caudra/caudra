@@ -33,11 +33,16 @@
       throw error;
     });
 
+  // The milliseconds of each `withTimeout()` running now, the innermost last and never above the
+  // ones around it, and how many host calls the snippet started.
+  const timeouts = [];
+  let started = 0;
   const host = (name, args) => {
+    started += 1;
     let json;
     try {
       const argument = (holder, key) => (holder === args ? `argument ${Number(key) + 1}` : `argument \`${key}\``);
-      json = encode({ args }, (holder, key) => `${argument(holder, key)} of ${name}()`, true);
+      json = encode({ args, timeout_ms: timeouts.at(-1) }, (holder, key) => `${argument(holder, key)} of ${name}()`, true);
     } catch (error) {
       return Promise.reject(refusals.has(error) ? error : new TypeError(`the arguments of ${name}() are not JSON: ${error.message}`));
     }
@@ -101,7 +106,7 @@
         return Reflect.get(target, name, receiver);
       }
       throw new ReferenceError(
-        `${name} is not defined; the host namespaces are ${[...names].join(", ")}, beside help, store, load and console`,
+        `${name} is not defined; the host namespaces are ${[...names].join(", ")}, beside help, withTimeout, store, load and console`,
       );
     },
   }));
@@ -128,6 +133,26 @@
     error: print("error"),
   }));
   define("help", (...args) => host("help", args));
+  define("withTimeout", (seconds, start) => {
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      throw new TypeError("withTimeout() takes a number of seconds greater than 0");
+    }
+    const milliseconds = Math.min(Math.ceil(seconds * 1000), timeouts.at(-1) ?? Number.MAX_SAFE_INTEGER);
+    const before = started;
+    timeouts.push(milliseconds);
+    let result;
+    try {
+      result = start();
+    } finally {
+      timeouts.pop();
+    }
+    if (started === before) {
+      throw new TypeError(
+        "withTimeout() times only the calls its function starts before its first await, and this one started none",
+      );
+    }
+    return result;
+  });
   define("store", (key, value) => {
     if (typeof key !== "string") throw new TypeError("store() takes a string key");
     let json;

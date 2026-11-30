@@ -93,14 +93,16 @@ impl CancelToken {
     }
 
     /// The child observes the parent's cancellation the moment it happens; the
-    /// forwarder exists to wake waiters already parked on the child's event.
+    /// forwarder exists to wake waiters already parked on the child's event,
+    /// and ends once either is cancelled, so a short-lived child's trigger
+    /// retires it.
     pub fn child(&self) -> (CancelTrigger, Self) {
         let (child_trigger, child_token) = Self::rooted(Some(Arc::clone(&self.0)));
         let parent = self.clone();
-        let child_shared = Arc::clone(&child_token.0);
+        let child = child_token.clone();
         smol::spawn(async move {
-            parent.cancelled().await;
-            child_shared.fire();
+            futures_lite::future::or(parent.cancelled(), child.cancelled()).await;
+            child.0.fire();
         })
         .detach();
         (child_trigger, child_token)

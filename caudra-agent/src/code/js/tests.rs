@@ -73,9 +73,15 @@ const UNAWAITED_ARGUMENT: &str =
     "argument `scope` of stub.echo() is a Promise; did you forget await?";
 const UNAWAITED_RESULT: &str = "`p` in the result is a Promise; did you forget await?";
 const STORED_FUNCTION: &str = "the value of store(\"k\") is a function, which cannot cross as JSON";
+const TIMED_OUT: &str = "the call ran past its timeout";
+const SECONDS_REFUSED: &str = "withTimeout() takes a number of seconds greater than 0";
+const NONE_TIMED: &str = "withTimeout() times only the calls its function starts before its first await, and this one started none";
+const OUTER_TIMEOUT: Duration = Duration::from_secs(2);
+const INNER_TIMEOUT: Duration = Duration::from_millis(500);
 const DECLARATIONS: &str = r#"declare function help(topic?: string | null): Promise<string>;
 declare function store(key: string, value: unknown): void;
 declare function load<T = any>(key: string): T | undefined;
+declare function withTimeout<T>(seconds: number, start: () => Promise<T>): Promise<T>;
 declare const console: { log(...values: unknown[]): void; warn(...values: unknown[]): void };
 interface HostError extends Error { code?: string; suggestions?: readonly string[] }
 declare const stub: {
@@ -91,11 +97,12 @@ declare const stub: {
 "#;
 
 /// Answers `stub` calls: `read` and `write` never settle when `hanging`, and only `read` is safe to
-/// make again.
+/// make again. A call with a timeout rejects with code `timeout` once it passes.
 struct FakeHost {
     hanging: bool,
     namespaces: Vec<String>,
     dispatched: Mutex<Vec<String>>,
+    timeouts: Mutex<Vec<Option<Duration>>>,
     statuses: Mutex<Vec<String>>,
     status: flume::Sender<String>,
     started: flume::Sender<String>,
@@ -130,6 +137,7 @@ impl FakeHost {
                 .map(|&namespace| namespace.to_owned())
                 .collect(),
             dispatched: Mutex::default(),
+            timeouts: Mutex::default(),
             statuses: Mutex::default(),
             status,
             started,
@@ -153,6 +161,14 @@ impl FakeHost {
             .clone()
     }
 
+    /// The timeout each call that reached the host carried, in the order they did.
+    fn timeouts(&self) -> Vec<Option<Duration>> {
+        self.timeouts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn statuses(&self) -> Vec<String> {
         std::mem::take(&mut *self.statuses.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -168,9 +184,14 @@ impl ScriptHost for FakeHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(qualified);
+        self.timeouts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call.timeout);
         if call.namespace.is_none() && call.name == HELP {
             return ScriptInvocation::Ready(Ok(json!(HELP_TEXT)));
         }
+        let timeout = call.timeout;
         let name = call.name;
         let argument = call.args.into_iter().next().unwrap_or(Value::Null);
         let hanging = self.hanging;
@@ -179,7 +200,7 @@ impl ScriptHost for FakeHost {
         let (handoff_tx, handoff_rx) = self.handoff.clone();
         let in_flight = self.in_flight.clone();
         let most = self.most.clone();
-        ScriptInvocation::Deferred(Box::pin(async move {
+        let answer = async move {
             if name == GATE {
                 let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 most.fetch_max(now, Ordering::SeqCst);
@@ -212,6 +233,17 @@ impl ScriptHost for FakeHost {
                 .with_code(ErrorCode::NotFound)
                 .with_suggestions([ECHO])),
             }
+        };
+        ScriptInvocation::Deferred(Box::pin(async move {
+            let Some(timeout) = timeout else {
+                return answer.await;
+            };
+            future::or(answer, async move {
+                Timer::after(timeout).await;
+                Err(ScriptError::new(ScriptErrorKind::Runtime, TIMED_OUT)
+                    .with_code(ErrorCode::Timeout))
+            })
+            .await
         }))
     }
 
@@ -532,7 +564,7 @@ fn the_model_reads_an_unawaited_rejection_with_its_code() {
 }
 
 #[test_case("return [(stub as any).nope === undefined, await (stub as any).nope().catch((error: Error) => error.message)];", json!([false, "stub has no member nope"]) ; "an_unknown_member_rejects_with_the_hosts_reason")]
-#[test_case("try { return (globalThis as any).nothere; } catch (error) { return [(error as Error).name, (error as Error).message]; }", json!(["ReferenceError", "nothere is not defined; the host namespaces are stub, beside help, store, load and console"]) ; "an_unknown_global_names_the_namespaces")]
+#[test_case("try { return (globalThis as any).nothere; } catch (error) { return [(error as Error).name, (error as Error).message]; }", json!(["ReferenceError", "nothere is not defined; the host namespaces are stub, beside help, withTimeout, store, load and console"]) ; "an_unknown_global_names_the_namespaces")]
 #[test_case("return await help();", json!(HELP_TEXT) ; "help_is_an_async_call")]
 fn names_resolve_to_what_the_host_offers(code: &str, expected: Value) {
     assert_eq!(completed(code), expected);
@@ -1167,4 +1199,76 @@ fn the_gateway_turns_options_into_keywords() {
             json!({"limit": 5}).as_object().unwrap().clone()
         )
     );
+}
+
+/// A call carries the smallest `withTimeout()` around it, and only when the scope's function
+/// starts it before its first `await`: calls beside the scope and after that `await` carry none.
+#[test]
+fn a_timeout_reaches_only_the_calls_its_function_starts() {
+    let (outer, inner) = (OUTER_TIMEOUT.as_secs_f64(), INNER_TIMEOUT.as_secs_f64());
+    let code = format!(
+        "const outside = stub.echo(0);\nawait withTimeout({outer}, async () => {{\n  await Promise.all([stub.echo(1), withTimeout({inner}, () => Promise.all([stub.echo(2), withTimeout({outer}, () => stub.echo(3))]))]);\n  await stub.echo(4);\n}});\nawait outside;\nreturn await stub.echo(5);"
+    );
+    let (host, _controls) = FakeHost::new(false);
+    let output = run_with(&code, &host, Options::default()).unwrap();
+    assert_eq!(output.status, ScriptStatus::Completed, "{output:?}");
+    let (outer, inner) = (Some(OUTER_TIMEOUT), Some(INNER_TIMEOUT));
+    assert_eq!(host.timeouts(), [None, outer, inner, inner, None, None]);
+}
+
+#[test]
+fn a_calls_timeout_ends_by_the_runs_deadline() {
+    let (host, _controls) = FakeHost::new(false);
+    let options = Options {
+        timeout: Some(DEADLINE),
+        ..Options::default()
+    };
+    let code = format!(
+        "return await withTimeout({}, () => stub.echo(1));",
+        DEADLINE.as_secs() * 2
+    );
+    run_with(&code, &host, options).unwrap();
+    let [Some(timeout)] = host.timeouts()[..] else {
+        panic!("{:?}", host.timeouts());
+    };
+    assert!(timeout <= DEADLINE, "{timeout:?}");
+}
+
+#[test_case("0" ; "zero")]
+#[test_case("-1" ; "negative")]
+#[test_case("NaN" ; "not_a_number")]
+#[test_case("Infinity" ; "infinite")]
+#[test_case("\"1\" as any" ; "a_string")]
+fn a_timeout_takes_a_positive_number_of_seconds(seconds: &str) {
+    let code = format!(
+        "try {{ await withTimeout({seconds}, () => stub.echo(1)); return null; }} catch (error) {{ return [(error as Error).name, (error as Error).message]; }}"
+    );
+    let (host, _controls) = FakeHost::new(false);
+    let output = run_with(&code, &host, Options::default()).unwrap();
+    assert_eq!(output.result, json!([TYPE_ERROR, SECONDS_REFUSED]));
+    assert!(host.dispatched().is_empty());
+}
+
+#[test_case("async () => { await null; return stub.echo(1); }" ; "a_call_after_an_await")]
+#[test_case("() => Promise.resolve(1)" ; "no_call")]
+fn a_timeout_whose_function_starts_no_call_throws(start: &str) {
+    let code = format!(
+        "try {{ await withTimeout(1, {start}); return null; }} catch (error) {{ return [(error as Error).name, (error as Error).message]; }}"
+    );
+    assert_eq!(completed(&code), json!([TYPE_ERROR, NONE_TIMED]));
+}
+
+/// A call that timed out is settled in the journal, so a resume feeds its rejection back rather
+/// than make it again.
+#[test]
+fn a_timed_out_call_is_not_made_again_on_resume() {
+    let code = format!(
+        "const timed = await withTimeout({}, () => stub.write()).catch((error: HostError) => error.code);\nconst read = await stub.read();\nreturn [timed, read];",
+        INNER_TIMEOUT.as_secs_f64()
+    );
+    let stored = Stored::new();
+    let run_id = crash(&code, &stored, READ);
+    let (output, dispatched) = resume(&code, &stored, run_id);
+    assert_eq!(output.result, json!([ErrorCode::Timeout.as_str(), READ]));
+    assert_eq!(dispatched, [format!("{NAMESPACE}.{READ}")]);
 }

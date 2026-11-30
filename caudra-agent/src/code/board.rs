@@ -757,6 +757,7 @@ mod tests {
             name: method.to_owned(),
             args,
             kwargs: Map::new(),
+            timeout: None,
         }
     }
 

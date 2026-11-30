@@ -105,6 +105,7 @@ mod peer_tests {
                 name: self.member.to_owned(),
                 args: self.args.clone(),
                 kwargs: Default::default(),
+                timeout: None,
             };
             Box::pin(async move {
                 let reply = match run.host.call(call) {

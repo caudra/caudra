@@ -694,6 +694,7 @@ mod tests {
             name: member.to_owned(),
             args: positional,
             kwargs: options.as_object().cloned().unwrap_or_default(),
+            timeout: None,
         };
         let module = MessagingModule {
             unavailable: None,

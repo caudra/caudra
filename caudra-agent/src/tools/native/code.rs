@@ -24,15 +24,14 @@ const SNIPPETS: &str = "Run JavaScript or TypeScript in an isolated runtime: com
 - A snippet is the body of an async function: `return` gives the result, `console.log` prints, and `await` works anywhere. Filter and summarise in the snippet, and return only what you need.
 - Values cross as JSON. Integers above 2^53 - 1 arrive as decimal strings.
 - Variables last for one run. `store(key, value)` keeps a JSON value for later runs and `load(key)` reads it back. `reset: true` clears them.";
-const MODULES: &str =
-    "- Modules are namespaces of async calls that reach beyond the runtime. `await` each call:";
-const CALLS: &str = "- A call takes its positional arguments, then one options object: `const page = await history.search(\"flaky test\", { scope: \"all\" })`. A call starts when it is made, so `await Promise.all([a(), b()])` runs calls together.";
-const HELP: &str = "- `await help()` lists the modules and what this session can reach now. `help(\"history\")` shows a module's calls, `help(\"history.search\")` one call's full reference, `help(\"github\")` an MCP server's tools. A call a module line says to read `help(...)` for first throws its reference until this agent has read it, then runs.";
+const MODULES: &str = "- Modules are namespaces of async calls that reach beyond the runtime:";
+const CALLS: &str = "- A call takes its positional arguments, then one options object: `history.search(\"flaky test\", { scope: \"all\" })`. A call starts when it is made, so `await Promise.all([a(), b()])` runs calls together.";
+const HELP: &str = "- `await help()` lists the modules and what this session can reach now. `help(\"history\")` shows a module's calls, `help(\"history.search\")` one call's full reference, `help(\"github\")` an MCP server's tools. A call marked to read `help(...)` first throws its reference until this agent reads it.";
 const READ_FIRST_LEAD: &str = " Before the first ";
 const READ_FIRST_JOIN: &str = " or ";
 const READ_FIRST_HELP: &str = ", read ";
-const FAILURES: &str = "- A failed call throws an `Error` and a refused one a `PermissionError`, with a `code` such as `\"timeout\"`. Calls that ran before a failure keep their effects.";
-const SANDBOX: &str = "- The runtime has the ES2022 built-ins and nothing from Node or the browser: no filesystem, network, timers or sleep. The snippet is type-checked first, and one that fails the check never runs.";
+const FAILURES: &str = "- A failed call throws an `Error` and a refused one a `PermissionError`, each with a `code`. `withTimeout(seconds, () => call)` cancels, after `seconds`, the calls its function starts before its first `await`, with code `\"timeout\"`. Calls that ran before a failure keep their effects.";
+const SANDBOX: &str = "- The runtime has the ES2022 built-ins and no Node or browser API: no filesystem, network, timers or sleep. A snippet that fails its type check never runs.";
 /// The description in reading order: each module's one-line summary, then how to load the rest.
 /// Nothing here depends on what the session connects, so the tool array stays cache-stable.
 pub static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {

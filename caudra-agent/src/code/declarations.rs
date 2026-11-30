@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::gateway::HELP_DOC;
 use super::module::{Declaration, HostModule};
-use super::names::{CONSOLE, HELP, LOAD, STORE};
+use super::names::{CONSOLE, HELP, LOAD, STORE, WITH_TIMEOUT};
 use super::runner::ErrorCode;
 use super::types::TS_INDENT;
 
@@ -14,6 +14,9 @@ const CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug"];
 const VALUES_NOTE: &str =
     "// Values cross as JSON. Integers above 2^53 - 1 arrive as decimal strings.\n";
 const HOST_ERROR_NOTE: &str = "// A failed host call rejects with a HostError.\n";
+const WITH_TIMEOUT_NOTE: &str = "/** Cancels each host call `start` makes before its first `await` once it has run for\n \
+     * `seconds`, and the call rejects with code \"timeout\". Throws a TypeError when `start` makes no\n \
+     * call before its first `await`. */\n";
 
 /// One `.d.ts` text for `modules`, the modules one run reaches.
 pub fn declarations(modules: &[Arc<dyn HostModule>]) -> String {
@@ -40,6 +43,8 @@ fn globals() -> String {
          declare function {HELP}{};\n\
          declare function {STORE}(key: string, value: unknown): void;\n\
          declare function {LOAD}<T = any>(key: string): T | undefined;\n\
+         {WITH_TIMEOUT_NOTE}\
+         declare function {WITH_TIMEOUT}<T>(seconds: number, start: () => Promise<T>): Promise<T>;\n\
          declare const {CONSOLE}: {{\n{console}}};\n\
          {HOST_ERROR_NOTE}\
          type HostErrorCode = {codes};\n\

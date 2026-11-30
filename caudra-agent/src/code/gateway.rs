@@ -7,6 +7,7 @@
 //! `PermissionError` where the call was made; only the user cancelling stops the run.
 
 use std::mem;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -77,6 +78,8 @@ const HELP_PARAMS: &[&str] = &[HELP_TOPIC];
 const HELP_TOPIC: &str = "topic";
 const HELP_INDEX: &str = "Modules (`help(\"<module>\")` for one, `help(\"<module>.<name>\")` for a call, `help(\"<server>\")` for an MCP server):";
 const AVAILABLE: &str = "available";
+/// How long a call past its `withTimeout()` has to stop once cancelled, before it settles anyway.
+const TIMEOUT_GRACE: Duration = Duration::from_secs(1);
 const NO_RUNNER: &str =
     "The `code` tool is unavailable: no code runner is installed in this process";
 const GONE_NOTE: &str = "The values earlier `code` runs in this conversation kept with `store()` are gone (Caudra restarted, or the conversation was resumed, rewound or forked). This run started empty. Fetch what you need again.";
@@ -724,8 +727,13 @@ impl Gateway {
     }
 
     /// Shows a call `module` planned as a row, holds it to the session's mode, the plugins' tool
-    /// guards and permissions, and runs it once it is let through.
-    async fn execute(self, module: &str, plan: HostCallPlan) -> ScriptReply {
+    /// guards and permissions, and runs it once it is let through, for at most `timeout`.
+    async fn execute(
+        self,
+        module: &str,
+        plan: HostCallPlan,
+        timeout: Option<Duration>,
+    ) -> ScriptReply {
         let HostCallPlan {
             row,
             permission,
@@ -737,7 +745,7 @@ impl Gateway {
         let guarded = guard_name(module, &row);
         let input = row.input.clone();
         let index = self.begin(row);
-        let child = self.child(index);
+        let mut child = self.child(index);
         let started = Instant::now();
         let authorized = authorize(&child, &name, guarded, &input, permission, read_only).await;
         if let Err(error) = authorized {
@@ -751,16 +759,19 @@ impl Gateway {
                 CallFailure::new(ToolFailure::Other, message),
             );
         }
-        match run(child).await {
-            Ok((output, value)) => self.succeeded(index, started, output, value),
-            Err(failure) => self.failed(index, started, failure),
+        let timeout = CallTimeout::arm(timeout, &mut child);
+        match within(timeout, future::ready(()), run(child)).await {
+            Ok(Ok((output, value))) => self.succeeded(index, started, output, value),
+            Ok(Err(failure)) => self.failed(index, started, failure),
+            Err(after) => self.expired(index, started, after, None),
         }
     }
 
     /// Runs a registered tool for a module call through tool dispatch, which holds it to the
     /// session's mode, asks under the tool's own rules and records what it changes, as it would a
     /// call the model made. The row keeps the tool's own result for its card and the ledger.
-    async fn run_tool(self, plan: ToolCallPlan) -> ScriptReply {
+    /// `timeout` counts from the tool's start, which follows its permission prompt.
+    async fn run_tool(self, plan: ToolCallPlan, timeout: Option<Duration>) -> ScriptReply {
         let ToolCallPlan {
             mut row,
             tool,
@@ -791,20 +802,41 @@ impl Gateway {
         let mut child = self.child(index);
         child.live_sink = None;
         child.hosted = Some(hosted.clone());
+        let timeout = CallTimeout::arm(timeout, &mut child);
         let started = Instant::now();
         let id = child.tool_use_id.clone().unwrap_or_default();
         let gateway = self.clone();
-        let mut on_start = move |start: &ToolStartEvent| gateway.started(index, start);
-        let (done, screened) = tool_dispatch::run_screened(
-            &child.registry,
-            child.mcp.as_ref(),
-            id,
-            tool,
-            &input,
-            &child,
-            Emit::Capture(&mut on_start),
+        let (begin_timer, timer_begun) = flume::bounded(1);
+        let mut on_start = move |start: &ToolStartEvent| {
+            let _ = begin_timer.try_send(());
+            gateway.started(index, start);
+        };
+        let begun = async {
+            if timer_begun.recv_async().await.is_err() {
+                future::pending::<()>().await;
+            }
+        };
+        let dispatched = within(
+            timeout,
+            begun,
+            tool_dispatch::run_screened(
+                &child.registry,
+                child.mcp.as_ref(),
+                id,
+                tool,
+                &input,
+                &child,
+                Emit::Capture(&mut on_start),
+            ),
         )
         .await;
+        let (done, screened) = match dispatched {
+            Ok(dispatched) => dispatched,
+            Err(after) => {
+                let card = Box::new(self.hosted_card(index, tool));
+                return self.expired(index, started, after, Some(card));
+            }
+        };
         let failure = match (done.is_error, done.accounting.outcome) {
             (false, _) => None,
             (true, outcome) => Some(outcome.map_or(ToolFailure::Other, failure_of)),
@@ -1030,6 +1062,94 @@ impl Gateway {
         );
         Err(error.with_code(failure))
     }
+
+    /// The call at `index` ran past its `withTimeout()`, which allowed it `after`. A hosted call
+    /// keeps its tool's `card`.
+    fn expired(
+        &self,
+        index: usize,
+        started: Instant,
+        after: Duration,
+        card: Option<Box<HostedResult>>,
+    ) -> ScriptReply {
+        let name = self
+            .calls()
+            .get(index)
+            .map(|call| call.called_as.clone())
+            .unwrap_or_default();
+        let error = ScriptError::new(ScriptErrorKind::Runtime, timed_out(&name, after))
+            .with_code(ErrorCode::Timeout);
+        self.settle(
+            index,
+            started,
+            Ending {
+                status: CodeCallStatus::Error,
+                failure: Some(ToolFailure::Timeout),
+                error: Some(error.message.clone()),
+                hosted: card,
+                ..Ending::default()
+            },
+        );
+        Err(error)
+    }
+}
+
+/// A timed call's limit, and the trigger of the token it runs on, which fires when dropped and so
+/// lives as long as the call.
+struct CallTimeout {
+    after: Duration,
+    trigger: CancelTrigger,
+}
+
+impl CallTimeout {
+    /// Gives a timed call's `child` a token of its own, so its timeout stops it and nothing else.
+    fn arm(after: Option<Duration>, child: &mut ToolContext) -> Option<Self> {
+        let after = after?;
+        let (trigger, cancel) = child.cancel.child();
+        child.cancel = cancel;
+        Some(Self { after, trigger })
+    }
+}
+
+/// What `work` answers, or its limit once that has passed since `begun`. A call past its limit is
+/// cancelled and gets [`TIMEOUT_GRACE`] to stop; what it answers then is dropped, so the timeout
+/// settles it once.
+async fn within<T>(
+    timeout: Option<CallTimeout>,
+    begun: impl Future<Output = ()>,
+    work: impl Future<Output = T>,
+) -> Result<T, Duration> {
+    let Some(CallTimeout { after, trigger }) = timeout else {
+        return Ok(work.await);
+    };
+    let mut work = pin!(work);
+    let answered = future::or(async { Some(work.as_mut().await) }, async {
+        begun.await;
+        Timer::after(after).await;
+        None
+    })
+    .await;
+    if let Some(answer) = answered {
+        return Ok(answer);
+    }
+    trigger.cancel();
+    future::or(
+        async {
+            work.await;
+        },
+        async {
+            Timer::after(TIMEOUT_GRACE).await;
+        },
+    )
+    .await;
+    Err(after)
+}
+
+fn timed_out(name: &str, after: Duration) -> String {
+    format!(
+        "`{name}` ran past its {} ms timeout and was cancelled",
+        after.as_millis()
+    )
 }
 
 /// How a call ended, as its row keeps it.
@@ -1103,23 +1223,26 @@ impl ScriptHost for Gateway {
             return ScriptInvocation::Ready(Err(refusal));
         }
         let namespace = module.doc().namespace;
+        let timeout = call.timeout;
         match module.prepare(&self.0.ctx, call) {
             Prepared::Answer(invocation) => invocation,
             Prepared::Plan(plan) => {
                 let gateway = self.clone();
                 ScriptInvocation::Deferred(Box::pin(async move {
-                    gateway.execute(namespace, *plan?).await
+                    gateway.execute(namespace, *plan?, timeout).await
                 }))
             }
             Prepared::Later(plan) => {
                 let gateway = self.clone();
                 ScriptInvocation::Deferred(Box::pin(async move {
-                    gateway.execute(namespace, *plan.await?).await
+                    gateway.execute(namespace, *plan.await?, timeout).await
                 }))
             }
             Prepared::Tool(plan) => {
                 let gateway = self.clone();
-                ScriptInvocation::Deferred(Box::pin(async move { gateway.run_tool(*plan).await }))
+                ScriptInvocation::Deferred(Box::pin(async move {
+                    gateway.run_tool(*plan, timeout).await
+                }))
             }
         }
     }
@@ -1177,6 +1300,7 @@ impl ScriptHost for Gateway {
             name: name.to_owned(),
             args,
             kwargs,
+            timeout: None,
         }
     }
 
@@ -1425,6 +1549,7 @@ mod tests {
     const RUN_ID: &str = "run";
     const DEADLINE: Duration = Duration::from_secs(120);
     const SHORT_DEADLINE: Duration = Duration::from_secs(1);
+    const CALL_TIMEOUT: Duration = Duration::from_millis(50);
 
     /// Any other snippet completes at once and returns the size of the variables an earlier run
     /// kept.
@@ -1439,6 +1564,7 @@ mod tests {
                         name: LOOKUP.to_owned(),
                         args: Vec::new(),
                         kwargs: Map::new(),
+                        timeout: None,
                     })
                 {
                     call.await.expect("the lookup runs");
@@ -1506,6 +1632,7 @@ mod tests {
                 name: method.to_owned(),
                 args: Vec::new(),
                 kwargs,
+                timeout: None,
             },
         )
         .await
@@ -2038,6 +2165,7 @@ mod tests {
             name: name.to_owned(),
             args: Vec::new(),
             kwargs,
+            timeout: None,
         };
         invoke(gateway, call).await
     }
@@ -2202,6 +2330,7 @@ mod tests {
                 name: name.to_owned(),
                 args: Vec::new(),
                 kwargs: Map::new(),
+                timeout: None,
             },
         ))
         .unwrap_err();
@@ -2231,6 +2360,7 @@ mod tests {
                 name: HELP.to_owned(),
                 args: topic.map(Value::from).into_iter().collect(),
                 kwargs: Map::new(),
+                timeout: None,
             },
         ))
     }
@@ -2309,8 +2439,18 @@ mod tests {
     #[derive(Default)]
     struct FakeModule {
         runs: Arc<AtomicUsize>,
-        /// Whether a call answers only once its context is cancelled.
-        awaits_cancel: bool,
+        answers: Answers,
+    }
+
+    /// When a [`FakeModule`] call answers.
+    #[derive(Clone, Copy, Debug, Default)]
+    enum Answers {
+        #[default]
+        AtOnce,
+        /// Once its context is cancelled.
+        OnCancel,
+        /// Never, even cancelled.
+        Never,
     }
 
     static FAKE_DOC: ModuleDoc = ModuleDoc {
@@ -2345,11 +2485,13 @@ mod tests {
 
         fn prepare(&self, _ctx: &ToolContext, call: ScriptCall) -> Prepared {
             let runs = Arc::clone(&self.runs);
-            let awaits_cancel = self.awaits_cancel;
+            let answers = self.answers;
             let run: CallRun = Box::new(move |ctx: ToolContext| {
                 Box::pin(async move {
-                    if awaits_cancel {
-                        ctx.cancel.cancelled().await;
+                    match answers {
+                        Answers::AtOnce => {}
+                        Answers::OnCancel => ctx.cancel.cancelled().await,
+                        Answers::Never => future::pending().await,
                     }
                     runs.fetch_add(1, Ordering::SeqCst);
                     Ok((McpOutput::default(), json!(LOOKUP_RESULT)))
@@ -2410,6 +2552,7 @@ mod tests {
             name: FAKE_METHOD.to_owned(),
             args: Vec::new(),
             kwargs: Map::new(),
+            timeout: None,
         };
         let reply = smol::block_on(invoke(&gateway, call));
         assert_eq!(verdict(&reply), expected, "{reply:?}");
@@ -2425,7 +2568,7 @@ mod tests {
     #[test]
     fn a_call_awaiting_cancellation_ends_at_the_run_deadline() {
         let module = FakeModule {
-            awaits_cancel: true,
+            answers: Answers::OnCancel,
             ..FakeModule::default()
         };
         let runs = Arc::clone(&module.runs);
@@ -2439,6 +2582,7 @@ mod tests {
             name: FAKE_METHOD.to_owned(),
             args: Vec::new(),
             kwargs: Map::new(),
+            timeout: None,
         };
         let (reply, ()) = smol::block_on(future::zip(invoke(&gateway, call), async {
             gateway.expire();
@@ -2447,6 +2591,47 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert!(gateway.cancel().is_cancelled());
         assert!(!gateway.0.ctx.cancel.is_cancelled());
+    }
+
+    /// A call past its `withTimeout()` is cancelled and settles once as timed out, its row and its
+    /// rejection alike, whether its work stops when cancelled or never does. The run goes on.
+    #[test_case(Answers::OnCancel ; "work_that_stops")]
+    #[test_case(Answers::Never ; "work_that_ignores_the_cancel")]
+    fn a_call_past_its_timeout_settles_once_as_timed_out(answers: Answers) {
+        let module = FakeModule {
+            answers,
+            ..FakeModule::default()
+        };
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
+        let (tx, events) = flume::unbounded();
+        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
+        ctx.event_tx = EventSender::new(tx, 0);
+        ctx.tool_use_id = Some(RUN_ID.to_owned());
+        let gateway = Gateway::new(ctx, vec![Arc::new(module)]);
+        let call = ScriptCall {
+            namespace: Some(FAKE_MODULE.to_owned()),
+            name: FAKE_METHOD.to_owned(),
+            args: Vec::new(),
+            kwargs: Map::new(),
+            timeout: Some(CALL_TIMEOUT),
+        };
+        let error = smol::block_on(invoke(&gateway, call)).unwrap_err();
+        let settled: Vec<CodeCall> = events
+            .try_iter()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::CodeProgress(progress) => Some(progress.call),
+                _ => None,
+            })
+            .filter(|call| call.status.is_terminal())
+            .collect();
+        let [row] = settled.as_slice() else {
+            panic!("{settled:?}");
+        };
+        assert_eq!(error.code, Some(ErrorCode::Timeout));
+        assert_eq!(row.status, CodeCallStatus::Error);
+        assert_eq!(row.failure, Some(ToolFailure::Timeout));
+        assert_eq!(row.error.as_deref(), Some(error.message.as_str()));
+        assert!(!gateway.cancel().is_cancelled());
     }
 
     fn read_first_gateway() -> (tempfile::TempDir, Gateway, Arc<AtomicUsize>) {
@@ -2468,6 +2653,7 @@ mod tests {
                 name: method.to_owned(),
                 args: Vec::new(),
                 kwargs: Map::new(),
+                timeout: None,
             },
         ))
     }
@@ -2571,7 +2757,11 @@ mod tests {
     const DELETE: &str = "delete";
 
     /// Stands in for the Workcell tool `host.environment()` runs.
-    struct FakeEnvironment;
+    #[derive(Default)]
+    struct FakeEnvironment {
+        /// Whether it answers only once its context is cancelled.
+        awaits_cancel: bool,
+    }
 
     impl Tool for FakeEnvironment {
         fn name(&self) -> &str {
@@ -2587,19 +2777,26 @@ mod tests {
         }
 
         fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            Ok(Box::new(FakeEnvironmentCall))
+            Ok(Box::new(FakeEnvironmentCall {
+                awaits_cancel: self.awaits_cancel,
+            }))
         }
     }
 
-    struct FakeEnvironmentCall;
+    struct FakeEnvironmentCall {
+        awaits_cancel: bool,
+    }
 
     impl ToolInvocation for FakeEnvironmentCall {
         fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(HOSTED_HEADER.to_owned()))
         }
 
-        fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
-            Box::pin(async {
+        fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+            Box::pin(async move {
+                if self.awaits_cancel {
+                    ctx.cancel.cancelled().await;
+                }
                 ToolExecResult::from(Ok(ToolOutput::Environment {
                     headline: HOSTED_HEADLINE.to_owned(),
                     summary: String::new(),
@@ -2611,18 +2808,19 @@ mod tests {
     }
 
     fn hosted_ctx(mode: &AgentMode, effect: ToolEffect) -> ToolContext {
-        hosted_ctx_with(mode, effect, None)
+        hosted_ctx_with(mode, effect, None, FakeEnvironment::default())
     }
 
     fn hosted_ctx_with(
         mode: &AgentMode,
         effect: ToolEffect,
         events: Option<&EventSender>,
+        tool: FakeEnvironment,
     ) -> ToolContext {
         let registry = Arc::new(ToolRegistry::new());
         registry
             .register_audited(
-                Arc::new(FakeEnvironment),
+                Arc::new(tool),
                 ToolSource::Native {
                     owner: HOSTED_OWNER.into(),
                     contract: HOSTED_TOOL.into(),
@@ -2637,15 +2835,45 @@ mod tests {
     }
 
     fn call_environment(ctx: &ToolContext) -> (ScriptReply, Vec<CodeCall>) {
+        call_environment_within(ctx, None)
+    }
+
+    fn call_environment_within(
+        ctx: &ToolContext,
+        timeout: Option<Duration>,
+    ) -> (ScriptReply, Vec<CodeCall>) {
         let gateway = Gateway::new(ctx.clone(), vec![Arc::new(ToolModule::host(ctx))]);
         let call = ScriptCall {
             namespace: Some(HOST_MODULE.to_owned()),
             name: ENVIRONMENT_METHOD.to_owned(),
             args: Vec::new(),
             kwargs: Map::new(),
+            timeout,
         };
         let reply = smol::block_on(invoke(&gateway, call));
         (reply, gateway.finish())
+    }
+
+    /// A hosted tool past its `withTimeout()` rejects as timed out, and its row keeps the card the
+    /// tool started.
+    #[test]
+    fn a_hosted_call_past_its_timeout_keeps_its_card() {
+        let tool = FakeEnvironment {
+            awaits_cancel: true,
+        };
+        let ctx = hosted_ctx_with(&AgentMode::Build, ToolEffect::ReadOnly, None, tool);
+        let (reply, calls) = call_environment_within(&ctx, Some(CALL_TIMEOUT));
+        let error = reply.unwrap_err();
+        let [row] = calls.as_slice() else {
+            panic!("{calls:?}");
+        };
+        assert_eq!(error.code, Some(ErrorCode::Timeout));
+        assert_eq!(row.failure, Some(ToolFailure::Timeout));
+        assert_eq!(row.error.as_deref(), Some(error.message.as_str()));
+        assert_eq!(
+            row.hosted.as_ref().map(|card| card.tool.as_str()),
+            Some(HOSTED_TOOL)
+        );
     }
 
     /// A module call runs its tool through dispatch: the snippet reads the card's fields, and
@@ -2790,6 +3018,7 @@ mod tests {
                         name: "arm".into(),
                         args: vec![json!(AUTOMATION_NAME)],
                         kwargs: Map::new(),
+                        timeout: None,
                     },
                 )
                 .await
@@ -2896,6 +3125,7 @@ mod tests {
             &AgentMode::Build,
             ToolEffect::ReadOnly,
             Some(&EventSender::new(tx, 0)),
+            FakeEnvironment::default(),
         );
         call_environment(&ctx).0.expect("the tool answers");
         let running: Vec<CodeCall> = events
@@ -3021,6 +3251,7 @@ mod tests {
                     name: method.to_owned(),
                     args: argument.into_iter().map(Value::from).collect(),
                     kwargs: Map::new(),
+                    timeout: None,
                 },
             )
             .await;

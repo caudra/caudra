@@ -49,6 +49,8 @@ pub struct ScriptCall {
     pub name: String,
     pub args: Vec<Value>,
     pub kwargs: Map<String, Value>,
+    /// How long the call may run once it is let through, never past the run's deadline.
+    pub timeout: Option<Duration>,
 }
 
 pub enum ScriptInvocation {
@@ -194,6 +196,7 @@ pub trait ScriptHost: Send + Sync {
             name: name.to_owned(),
             args,
             kwargs: Map::new(),
+            timeout: None,
         }
     }
     /// Whether `call`, still in flight when its run stopped, may be made again when it resumes.
