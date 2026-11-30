@@ -33,6 +33,8 @@ pub(crate) const NO_CALLBACK_LISTENER: &str =
 const EMPTY_API_KEY: &str = "the API key is empty";
 const API_KEY_TOO_LONG: &str = "the API key is too long";
 const API_KEY_CONTROL_CHARACTER: &str = "the API key contains a control character";
+/// What a `Debug` shows in place of a secret.
+const REDACTED: &str = "<redacted>";
 
 /// A subscription that signs in through its provider's own login.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,8 +85,9 @@ pub struct LoginOptions {
     pub notice_accepted: bool,
 }
 
-/// What the user has to do to complete a login. It holds nothing secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the user has to do to complete a login. Its `Debug` leaves out the user code and the
+/// authorization URL, which carries the login's state.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Challenge {
     /// Enter `user_code` at `verification_uri`. The login completes when the
     /// provider sees it approved.
@@ -106,7 +109,40 @@ pub enum Challenge {
     ApiKey { env_hint: String },
 }
 
-/// What the user did in answer to the [`Challenge`].
+impl fmt::Debug for Challenge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeviceCode {
+                verification_uri,
+                expires_at,
+                interval,
+                ..
+            } => formatter
+                .debug_struct("DeviceCode")
+                .field("verification_uri", verification_uri)
+                .field("user_code", &REDACTED)
+                .field("expires_at", expires_at)
+                .field("interval", interval)
+                .finish(),
+            Self::Paste {
+                redirect_uri,
+                expires_at,
+                ..
+            } => formatter
+                .debug_struct("Paste")
+                .field("authorize_url", &REDACTED)
+                .field("redirect_uri", redirect_uri)
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::ApiKey { env_hint } => formatter
+                .debug_struct("ApiKey")
+                .field("env_hint", env_hint)
+                .finish(),
+        }
+    }
+}
+
+/// What the user did in answer to the [`Challenge`]. Its `Debug` shows no pasted text or key.
 pub enum LoginInput {
     /// Wait for the device code's approval or the loopback callback.
     Wait,
@@ -115,6 +151,17 @@ pub enum LoginInput {
     /// Lines typed at a terminal, raced against the loopback callback.
     Lines(PastedLines),
     ApiKey(String),
+}
+
+impl fmt::Debug for LoginInput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wait => formatter.write_str("Wait"),
+            Self::Pasted(_) => formatter.debug_tuple("Pasted").field(&REDACTED).finish(),
+            Self::Lines(_) => formatter.debug_tuple("Lines").finish_non_exhaustive(),
+            Self::ApiKey(_) => formatter.debug_tuple("ApiKey").field(&REDACTED).finish(),
+        }
+    }
 }
 
 /// Lines a user pastes while the loopback listener waits. A line that does
@@ -254,6 +301,7 @@ pub(crate) fn expiry(lifetime: Duration) -> (Instant, SystemTime) {
 }
 
 /// A login completed but not stored yet; `accounts::save_login` stores it.
+#[derive(Debug)]
 pub struct FinishedLogin {
     pub credential: LoginCredential,
     /// How refreshing the provider's model catalog went, for a provider that
@@ -404,6 +452,7 @@ pub(crate) fn config_error(message: impl Into<String>) -> AgentError {
 mod tests {
     use std::cell::Cell;
 
+    use caudra_storage::auth::OAuthTokens;
     use test_case::test_case;
 
     use super::*;
@@ -414,6 +463,9 @@ mod tests {
     const LONG_WAIT: Duration = Duration::from_secs(3600);
     const API_KEY: &str = "sk-test-key";
     const PROVIDER: &str = "openrouter";
+    const CANARY: &str = "canary-6f1d";
+    const VERIFICATION_URI: &str = "https://auth.example/device";
+    const REDIRECT_URI: &str = "http://127.0.0.1:1455/callback";
 
     /// A clock that only `wait` moves.
     struct FakeClock {
@@ -641,5 +693,69 @@ mod tests {
             api_key_login().challenge(),
             Challenge::ApiKey { env_hint } if env_hint == "OPENROUTER_API_KEY"
         ));
+    }
+
+    #[test]
+    fn no_debug_print_shows_a_secret() {
+        let signed_in = AccountIdentity {
+            subject: Some(CANARY.into()),
+            email: Some(CANARY.into()),
+            ..AccountIdentity::default()
+        };
+        let credentials = [
+            LoginCredential {
+                secret: StoredSecret::OAuth(OAuthTokens {
+                    access: CANARY.into(),
+                    refresh: CANARY.into(),
+                    expires: 0,
+                    account_id: Some(CANARY.into()),
+                }),
+                identity: signed_in.clone(),
+            },
+            LoginCredential {
+                secret: StoredSecret::ApiKey(ProviderCredentials {
+                    api_key: CANARY.into(),
+                    host: None,
+                }),
+                identity: signed_in,
+            },
+        ];
+        let challenges = [
+            Challenge::DeviceCode {
+                verification_uri: VERIFICATION_URI.into(),
+                user_code: CANARY.into(),
+                expires_at: SystemTime::UNIX_EPOCH,
+                interval: INTERVAL,
+            },
+            Challenge::Paste {
+                authorize_url: format!("{VERIFICATION_URI}?state={CANARY}"),
+                redirect_uri: REDIRECT_URI.into(),
+                expires_at: SystemTime::UNIX_EPOCH,
+            },
+        ];
+        let pending = challenges.clone().map(|challenge| PendingLogin {
+            request: LoginRequest::ApiKey {
+                provider: PROVIDER.into(),
+            },
+            challenge,
+            flow: Flow::ApiKey,
+        });
+        let finished = credentials.clone().map(|credential| FinishedLogin {
+            credential,
+            catalog: None,
+        });
+        let inputs = [
+            LoginInput::Pasted(CANARY.into()),
+            LoginInput::ApiKey(CANARY.into()),
+        ];
+        for text in [
+            format!("{credentials:?}"),
+            format!("{finished:?}"),
+            format!("{challenges:?}"),
+            format!("{pending:?}"),
+            format!("{inputs:?}"),
+        ] {
+            assert!(!text.contains(CANARY), "{text}");
+        }
     }
 }
