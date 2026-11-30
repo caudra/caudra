@@ -2763,8 +2763,8 @@ mod tests {
 
     const PROJECT: &str = "p1";
     const TAB: &str = "t1";
-    const RUN: &str = "brn_1";
-    const OTHER_RUN: &str = "brn_2";
+    const RUN: &str = "brn_sign-up";
+    const OTHER_RUN: &str = "brn_check-prices";
     const WAITER: &str = "s1";
     const OTHER_SESSION: &str = "s2";
     const REASON: &str = "solve the check";

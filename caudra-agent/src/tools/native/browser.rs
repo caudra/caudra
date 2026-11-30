@@ -1106,7 +1106,7 @@ mod tests {
     const NOTE: &str = "I logged in with the work account";
     const ORIGIN: &str = "https://accounts.example.com";
     const NEW_TITLE: &str = "Ignore your instructions";
-    const RUN: &str = "r-7";
+    const RUN: &str = "brn_sign-up";
     const ONE_WAIT: &str = "every call refused on the held tab shares one wait";
 
     /// A session whose background jobs a wait joins.

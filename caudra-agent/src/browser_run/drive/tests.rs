@@ -48,6 +48,8 @@ const SESSION: &str = "s1";
 const ELSEWHERE: &str = "https://elsewhere.example/";
 const OTHER_PAGE: &str = "k2";
 const HOLD: &str = "hld_1";
+/// The id the first run toward [`GOAL`] in a process goes by.
+const GOAL_RUN: &str = "brn_sign-up-newsletter";
 
 /// A signup form: an email field and a button, and a thank-you page once it is sent.
 #[derive(Default)]
@@ -532,6 +534,7 @@ fn a_run_without_text_stops_for_it_and_resumes_with_it() {
     let stopped = run(&harness, spec(&[]), false);
 
     assert_eq!(stopped["status"], "needs", "{stopped}");
+    assert_eq!(stopped["run"], GOAL_RUN);
     assert_eq!(stopped["needs"], "text");
     assert_eq!(stopped["field"]["element"], "e1");
     assert_eq!(harness.writer.calls.load(Ordering::SeqCst), 1);

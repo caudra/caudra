@@ -237,7 +237,7 @@ mod tests {
         Hold::new(
             HOLD.to_owned(),
             WAITER.to_owned(),
-            Some("brn_1".to_owned()),
+            Some("brn_sign-up".to_owned()),
             None,
             PageMark::of(LOGIN, "Sign in"),
         )
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(answer.note.as_deref(), Some(NOTE));
         assert_eq!(answer.origin.as_deref(), Some("https://shop.example"));
         assert_eq!(answer.title.as_deref(), Some(title));
-        assert_eq!(answer.run.as_deref(), Some("brn_1"));
+        assert_eq!(answer.run.as_deref(), Some("brn_sign-up"));
     }
 
     #[test]

@@ -1343,7 +1343,7 @@ mod tests {
     fn run_step(tab: &str) -> ServerMessage {
         ServerMessage::RunStep {
             tab: tab.to_owned(),
-            run: "brn_1".to_owned(),
+            run: "brn_sign-up".to_owned(),
             op: None,
             target: None,
             top: Vec::new(),

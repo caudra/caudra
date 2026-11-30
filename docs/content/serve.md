@@ -978,7 +978,7 @@ A result has a `status`:
 | `limit` | The call used its steps or decisions. |
 | `agent` | No engine drives the run, and `observation` holds the page for the agent to drive with `observe` and `perform`. |
 
-A run that did not finish waits for `browser.run({ resume: run, text, guidance, inputs })`. Only the session that started it can resume it. The process that ran it keeps up to 32 waiting runs in memory, 8 per session, and drops the one used longest ago first. A restart forgets them, and a run started outside a session is never kept. A cancelled call ends the run's drive of its tab and keeps the run for resuming. `steps` lists the call's actions with the engine's confidence and where typed text came from, never the text itself.
+A run's id comes from its goal: a run toward "Sign in to staging" is `brn_sign-in-staging`, and another run toward the same goal gets `-2`. No two runs share an id until the process that ran them restarts. A run that did not finish waits for `browser.run({ resume: run, text, guidance, inputs })`. Only the session that started it can resume it. The process that ran it keeps up to 32 waiting runs in memory, 8 per session, and drops the one used longest ago first. A restart forgets them, and a run started outside a session is never kept. A cancelled call ends the run's drive of its tab and keeps the run for resuming. `steps` lists the call's actions with the engine's confidence and where typed text came from, never the text itself.
 
 `[browser] driver` in the global `caudra.toml` picks who drives a run that names no `driver`:
 

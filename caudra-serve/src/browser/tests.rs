@@ -2410,7 +2410,7 @@ fn driven_tab_summary() -> TabSummary {
         dialog: None,
         file_chooser: None,
         driving: Some(Driving {
-            run: "brn_1".to_owned(),
+            run: "brn_sign-up".to_owned(),
             goal: "Sign up for the newsletter".to_owned(),
             paused: true,
             waiting: Some("the page shows a human check".to_owned()),
@@ -2488,7 +2488,7 @@ fn server_messages() -> Vec<ServerMessage> {
         },
         ServerMessage::RunStep {
             tab: tab(),
-            run: "brn_1".to_owned(),
+            run: "brn_sign-up".to_owned(),
             op: Some("click".to_owned()),
             target: Some([12.0, 40.0, 96.0, 32.0]),
             top: vec![
@@ -2505,7 +2505,7 @@ fn server_messages() -> Vec<ServerMessage> {
         },
         ServerMessage::RunStep {
             tab: tab(),
-            run: "brn_1".to_owned(),
+            run: "brn_sign-up".to_owned(),
             op: None,
             target: None,
             top: Vec::new(),

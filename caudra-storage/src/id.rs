@@ -131,8 +131,6 @@ id_kinds! {
     Commission / CommissionId => "com",
     /// A durable cursor an ingress token reads the hub's mail events through.
     Subscription / SubscriptionId => "sub",
-    /// A goal the browser driver pursues over several steps, which a later call resumes.
-    BrowserRun / BrowserRunId => "brn",
 }
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,
@@ -300,13 +298,15 @@ pub fn canonical(prefix: &'static str, s: &str) -> Result<String, IdParseError> 
 /// What a kind of readable id is about, and the bodies its ids may have.
 pub trait SlugKind: 'static {
     const PREFIX: &'static str;
-    /// Whether parsing takes a body without the prefix, as ids that were once bare do.
+    /// Whether ids of this kind were once bare, so parsing takes a body without the prefix and
+    /// the legacy id such ids once were.
     const BARE: bool = true;
 
     /// The canonical spelling of `body`, when an id of this kind may have
     /// it: a slug, or kept verbatim the bare legacy id such ids once were.
     fn canonical_body(body: &str) -> Option<String> {
-        (is_slug(body) || parse_bytes(Self::PREFIX, body).is_ok()).then(|| body.to_owned())
+        (is_slug(body) || (Self::BARE && parse_bytes(Self::PREFIX, body).is_ok()))
+            .then(|| body.to_owned())
     }
 }
 
@@ -331,6 +331,9 @@ slug_kinds! {
     PeerMessage / PeerMessageId,
     /// A tab of the built-in browser: `tab_github-pulls`.
     BrowserTab / BrowserTabId,
+    /// A goal the browser driver pursues over several steps, which a later call resumes:
+    /// `brn_sign-in-staging`.
+    BrowserRun / BrowserRunId,
 }
 
 impl SlugKind for Task {
@@ -340,10 +343,11 @@ impl SlugKind for Task {
 impl SlugKind for BrowserTab {
     const PREFIX: &'static str = "tab";
     const BARE: bool = false;
+}
 
-    fn canonical_body(body: &str) -> Option<String> {
-        is_slug(body).then(|| body.to_owned())
-    }
+impl SlugKind for BrowserRun {
+    const PREFIX: &'static str = "brn";
+    const BARE: bool = false;
 }
 
 impl SlugKind for PeerMessage {
@@ -800,6 +804,16 @@ mod tests {
     fn a_tab_id_needs_its_prefix(raw: &str, body: Result<&str, IdParseError>) {
         assert_eq!(
             raw.parse::<BrowserTabId>().map(|id| id.body().to_owned()),
+            body.map(str::to_owned)
+        );
+    }
+
+    #[test_case("brn_sign-in-staging", Ok("sign-in-staging") ; "prefixed")]
+    #[test_case("sign-in-staging", Err(IdParseError::WrongKind { expected: "brn", found: "sign-in-staging".to_owned() }) ; "bare")]
+    #[test_case("tab_sign-in-staging", Err(IdParseError::WrongKind { expected: "brn", found: "tab_sign-in-staging".to_owned() }) ; "foreign_prefix")]
+    fn a_run_id_needs_its_prefix(raw: &str, body: Result<&str, IdParseError>) {
+        assert_eq!(
+            raw.parse::<BrowserRunId>().map(|id| id.body().to_owned()),
             body.map(str::to_owned)
         );
     }

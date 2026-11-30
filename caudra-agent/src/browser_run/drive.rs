@@ -97,7 +97,7 @@ enum Took {
 pub(super) struct Drive<'a> {
     driver: &'a Driver,
     decisions: &'a Decisions,
-    id: BrowserRunId,
+    id: &'a BrowserRunId,
     run: &'a mut Run,
     once: bool,
     /// Steps this call took.
@@ -115,7 +115,7 @@ impl<'a> Drive<'a> {
     pub(super) fn new(
         driver: &'a Driver,
         decisions: &'a Decisions,
-        id: BrowserRunId,
+        id: &'a BrowserRunId,
         run: &'a mut Run,
         once: bool,
     ) -> Self {
