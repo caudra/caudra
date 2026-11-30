@@ -1246,12 +1246,56 @@ test("an image dropped into a drawing whose tab is hidden before the editor veri
   expect(external).toEqual([])
 })
 
-test("an editor closed while an image it took from the image tool waits for its file holds no prompt afterwards", async ({ page, context }, info) => {
-  await holdFiles(page)
+/** Makes the file picker hand the page the image `TINY_PNG` holds, named `name`, or else, without
+ * `name`, end as when the person cancels it. */
+async function pickerChooses(page: Page, name?: string) {
   await page.addInitScript(({ name, url }) => {
     const bytes = Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (char) => char.charCodeAt(0))
-    Object.assign(window, { showOpenFilePicker: async () => [{ kind: "file", name, getFile: async () => new File([bytes], name, { type: "image/png" }) }] })
-  }, { name: HELD, url: TINY_PNG })
+    Object.assign(window, {
+      showOpenFilePicker: async () => {
+        if (name === undefined) throw new DOMException("The user aborted a request.", "AbortError")
+        return [{ kind: "file", name, getFile: async () => new File([bytes], name, { type: "image/png" }) }]
+      },
+    })
+  }, { name, url: TINY_PNG })
+}
+
+test("Done on a drawing with no edit yet waits for an image picked from the image tool while the editor reads what type it is, and saves it", async ({ page, context }, info) => {
+  await holdFiles(page)
+  await pickerChooses(page, HELD_PASTE)
+  const opened = await editing(page, context, info, "drawing-done-picked")
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+
+  await page.keyboard.press(IMAGE_TOOL_KEY)
+  await expect.poll(() => heldReads(page), "the editor reads the picked image's type").toBe(1)
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expect(canvas, "the editor stays while it reads the image").toBeVisible()
+  await releaseHeld(page)
+  await expectDrawn(viewer.getByRole("img"))
+  expect(await shownImages(root, EDITED_FILE)).toBe(1)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("Done right after the image tool's file picker is cancelled closes the editor at once", async ({ page, context }, info) => {
+  await pickerChooses(page)
+  const opened = await editing(page, context, info, "drawing-done-unpicked")
+  if (!opened) return
+  const { root, original, viewer, canvas, errors, external } = opened
+
+  await page.keyboard.press(IMAGE_TOOL_KEY)
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expect(canvas).toHaveCount(0)
+  await expectDrawn(viewer.getByRole("img"))
+  expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("an editor closed while an image it took from the image tool waits for its file holds no prompt afterwards", async ({ page, context }, info) => {
+  await holdFiles(page)
+  await pickerChooses(page, HELD)
   const opened = await editing(page, context, info, "drawing-closed-held")
   if (!opened) return
   const { root, viewer, prompts, errors, external } = opened

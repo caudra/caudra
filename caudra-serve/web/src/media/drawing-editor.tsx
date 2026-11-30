@@ -48,7 +48,8 @@ const TOUCHES = ["pointerdown", "keydown", "paste"] as const
 
 type Scene = { elements: readonly OrderedExcalidrawElement[]; appState: AppState; files: BinaryFiles }
 /** The package's API with what the lockdown adds: putting image files into the drawing as images,
- * and hearing of each paste and each such insert, from any tool, as it starts. */
+ * and hearing of each paste, each pick from the image tool, and each such insert, from any tool, as
+ * it starts. */
 type LockedDownApi = ExcalidrawImperativeAPI & {
   insertImages?: (files: File[], sceneX: number, sceneY: number) => Promise<void>
   watchInserts?: (watch: (inserting: Promise<void>) => void) => void

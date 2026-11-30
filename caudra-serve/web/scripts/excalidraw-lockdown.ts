@@ -8,8 +8,9 @@ export const LINK_HREF = "EXCALIDRAW_LINK_HREF"
 /** What the drawing editor calls on the package's API to put image files into the drawing as images,
  * and only as images. */
 export const INSERT_IMAGES = "insertImages"
-/** What the drawing editor calls on the package's API to hear of each paste and each insert of image
- * files, from any tool or drop, as it starts: the promise of the paste or the insert. */
+/** What the drawing editor calls on the package's API to hear of each paste, each pick from the image
+ * tool, and each insert of image files, from any tool or drop, as it starts: the promise of the
+ * paste, the pick, or the insert. */
 export const WATCH_INSERTS = "watchInserts"
 const UNWATCHED_INSERT = "insertImagesUnwatched"
 const INSERT_WATCHER = "insertWatcher"
@@ -109,6 +110,14 @@ const EDITS: readonly Edit[] = [
     what: "reports each paste as it starts, before it reads the clipboard",
     dev: ['__publicField(this, "pasteFromClipboard", withBatchedUpdates(\n', `__publicField(this, "pasteFromClipboard", ${WATCHED_PASTE}(this, withBatchedUpdates,\n`],
     prod: ['y(this,"pasteFromClipboard",Ge(', `y(this,"pasteFromClipboard",${WATCHED_PASTE}(this,Ge,`],
+  },
+  {
+    what: "reports each pick of image files from the image tool as it starts, through the files it inserts",
+    dev: [
+      '__publicField(this, "onImageToolbarButtonClick", async () => {',
+      `__publicField(this, "onImageToolbarButtonClick", () => ${WATCHED}(this, this.${UNWATCHED_PICK}()));\n    __publicField(this, "${UNWATCHED_PICK}", async () => {`,
+    ],
+    prod: ['y(this,"onImageToolbarButtonClick",async()=>{', `y(this,"onImageToolbarButtonClick",()=>${WATCHED}(this,this.${UNWATCHED_PICK}()));y(this,"${UNWATCHED_PICK}",async()=>{`],
   },
   {
     what: "reports each paste the context menu starts as it starts, before it reads the clipboard",
