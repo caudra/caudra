@@ -1019,6 +1019,37 @@ test("a version an agent's drawing call left merges into the open editor without
   expect([disk.writes, status(), editorRoot() !== null]).toEqual([[], SAVED, true])
 })
 
+test("an element the person deleted and saved comes back when the agent adds one under its id", async () => {
+  const disk = new Disk()
+  const { show, scenes, change } = await editingAt([BOX])
+  change([{ ...BOX, version: 2, isDeleted: true }])
+  await elapse(SAVE_DELAY_MS)
+  expect(disk.writes).toHaveLength(1)
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  touch()
+  show(agentVersion([{ ...BOX, x: MOVED.x, version: 1 }]))
+  await settled(() => scenes.length === 1)
+
+  expect(scenes[0].elements).toMatchObject([{ id: BOX.id, x: MOVED.x, version: 1 }])
+  await elapse(SAVE_DELAY_MS * 2)
+  expect(disk.writes).toHaveLength(1)
+})
+
+test("an element the person deleted without a save yet stays deleted beside what the agent added", async () => {
+  const disk = new Disk()
+  const { show, scenes, change } = await editingAt([BOX])
+  change([{ ...BOX, version: 2, isDeleted: true }])
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([BOX, ADDED]))
+  await settled(() => scenes.length === 1)
+
+  expect(scenes[0].elements).toMatchObject([{ id: BOX.id, isDeleted: true }, { id: ADDED.id }])
+  await elapse(SAVE_DELAY_MS)
+  expect(filedElements(disk.writes.at(-1)!)).toMatchObject([{ id: ADDED.id }])
+})
+
 test("an agent's version the page sees after the next turn started still merges in", async () => {
   const disk = new Disk()
   const { show, scenes } = await editingAt([BOX])

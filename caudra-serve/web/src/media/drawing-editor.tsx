@@ -111,8 +111,9 @@ export default function DrawingEditor({
   const root = useRef<HTMLDivElement>(null)
   const excalidraw = useRef<LockedDownApi | null>(null)
   const [api, setApi] = useState<LockedDownApi | null>(null)
-  /** The version each element had while the editor held what the file it opened, or the agent's
-   * version it merged last, holds. A save writes each element at the version the editor gave it. */
+  /** The version each element had while the editor held what the file holds: the version it opened,
+   * the agent's version it merged last, or its own last save, a deletion it saved among them. A save
+   * writes each element at the version the editor gave it. */
   const synced = useRef(new Map<string, number>())
   const touched = useRef(false)
   const shownTheme = useRef(theme)
@@ -157,6 +158,15 @@ export default function DrawingEditor({
   useEffect(() => {
     if (locked) void saver.drain().catch(() => {})
   }, [locked, saver])
+
+  useEffect(
+    () =>
+      saver.subscribe(() => {
+        const api = excalidraw.current
+        if (api !== null && saver.clean()) synced.current = versionsOf(api.getSceneElementsIncludingDeleted())
+      }),
+    [saver]
+  )
 
   useEffect(() => {
     api?.offerSelection?.(offering ? { label: ADD_SELECTION, take: (ids) => adding.current?.(ids) } : null)
