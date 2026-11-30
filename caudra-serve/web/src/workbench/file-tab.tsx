@@ -126,7 +126,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
       {comparison !== null ? <>
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
-      </> : media && (!sourceOpen || !textPreview) ? media.kind === "drawing" ? <DrawingViewer key={path} item={media} snapshot={document.snapshot} reread={() => workbench.read(path, true)} editable={!dirty(document)} filePath={resolvePath(path, worktree.root) ?? undefined} />
+      </> : media && (!sourceOpen || !textPreview) ? media.kind === "drawing" ? <DrawingViewer key={path} item={media} snapshot={document.snapshot} reread={() => workbench.read(path, true)} editable={!dirty(document)} filePath={resolvePath(path, worktree.root) ?? undefined} tab={id} />
         : shown && (takesNotes(media, "pdf")
         ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
         : <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />)

@@ -42,6 +42,7 @@ import {
   type TabId,
 } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
+import { tabAttacher } from "@/media/editors"
 import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
@@ -368,6 +369,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
   const changes = tab.kind === "file" ? changeTarget(status, tab.path) : null
   const conflicted = tab.kind !== "merge" && (status?.conflicts.some((entry) => entry.path === tab.path) ?? false)
   const mention = cwd && hosted ? worktreeFileMention(cwd, hosted.worktree.root, tab.path) : null
+  const attachDrawing = tabAttacher(tabId(tab))
   return (
     <>
       <Item
@@ -384,7 +386,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
       {conflicted && <Item onSelect={() => open.merge(tab, tab.path)}><GitMergeIcon />{OPEN_IN_MERGE_EDITOR}</Item>}
       {tab.kind !== "file" && <Item onSelect={() => open.file(tab, tab.path)}><FileIcon />Open file</Item>}
       {sessionId !== null && (
-        <Item disabled={mention === null} onSelect={() => mention && addToChat(mention)}>
+        <Item disabled={!attachDrawing && mention === null} onSelect={() => (attachDrawing ? attachDrawing() : mention && addToChat(mention))}>
           <AtSignIcon />
           Add to chat
         </Item>

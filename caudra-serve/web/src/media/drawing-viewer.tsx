@@ -15,7 +15,7 @@ import { byteLength } from "@/composer/draft"
 import { readDrawing, type DrawingFile, type DrawingTarget } from "@/drawing/file"
 import { openDrawing, readOnlyReasons, type DrawingScene } from "@/drawing/scene"
 import { nodeOf } from "@/lib/node"
-import { knownLinks, openEditor, subscribeLinks } from "@/media/editors"
+import { knownLinks, offerAttach, openEditor, subscribeLinks } from "@/media/editors"
 import { mediaKey, type DrawingMedia, type FileSource } from "@/media/model"
 import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
 import { agentDrawing, agentTurn, agentVersion } from "@/sheet/editing"
@@ -84,19 +84,23 @@ let holds = 0
  * With `filePath`, the absolute path agents name the file by, the editor turns view-only with Stop
  * while an agent's `drawing` call writes the file, and merges each version such a call leaves into
  * the person's edits rather than stopping. A version that no longer opens as a picture to edit closes
- * the editor, which keeps the edits the file did not take, as when it closes over a changed file. */
+ * the editor, which keeps the edits the file did not take, as when it closes over a changed file.
+ * With `tab`, the id of the tab that shows it, that tab's menu adds the drawing to the chat as
+ * Add to chat does. */
 export default function DrawingViewer({
   item,
   snapshot,
   reread,
   editable = true,
   filePath,
+  tab,
 }: {
   item: DrawingMedia
   snapshot?: TextSnapshot
   reread?: () => Promise<unknown>
   editable?: boolean
   filePath?: string
+  tab?: string
 }) {
   const worktree = useMediaWorktree()
   const { node, instance } = useMediaTarget()
@@ -346,6 +350,9 @@ export default function DrawingViewer({
   }
   const attachable = filePath !== undefined && (editing !== null || url !== undefined)
   const addTitle = sessionId ? undefined : NO_SESSION
+  const attachWhole = useRef<(() => void) | null>(null)
+  attachWhole.current = adding ? null : () => attach(null)
+  useEffect(() => (tab === undefined || !attachable ? undefined : offerAttach(tab, () => attachWhole.current?.())), [tab, attachable])
 
   const conflict = editing !== null && save.status === "conflict" && !locked && !fromAgent && !awaited ? { saver: editing.saver, error: save.error } : null
   return (

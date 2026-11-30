@@ -15,7 +15,7 @@ import { Refused } from "@/lib/api"
 import { SELF_NODE } from "@/lib/node"
 import { drawingBlock, selectionBlock } from "@/drawing/selection"
 import { leftOutText, OTHER_BINDINGS, OTHER_FILL } from "@/drawing/scene"
-import { saveEditors } from "@/media/editors"
+import { saveEditors, tabAttacher } from "@/media/editors"
 import type { DrawingMedia } from "@/media/model"
 import { EXPECTED_HASH_FIELD } from "@/media/sheet"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -945,6 +945,7 @@ const LINKED_NAME = "links/flow.excalidraw"
 const AGENT_HASH = "d".repeat(64)
 const CODE_CALL = "code"
 const NOTE = { ...BOX, id: "note", x: 200 }
+const TAB = "drawing-tab"
 const ADDED = { ...BOX, id: "added", x: 400, version: 1 }
 const turnStarted: ChatEvent = { type: "turn-started", promptId: "p" }
 const codeStarted: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: CODE_CALL, title: "", status: "in_progress", _meta: { caudra: { toolName: "code" } } } }
@@ -969,7 +970,7 @@ function agent(...events: ChatEvent[]) {
 async function editingAt(elements: object[], reread?: () => Promise<unknown>) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  const show = (file: TextSnapshot) => act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={file} reread={reread} filePath={FILE_PATH} />)))
+  const show = (file: TextSnapshot) => act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={file} reread={reread} filePath={FILE_PATH} tab={TAB} />)))
   show(snapshot(drawing(elements)))
   await settled(() => editorRoot() !== null && shownDrawings.editor !== undefined)
   jest.useFakeTimers()
@@ -1321,6 +1322,18 @@ test("Add to chat saves the editor's edits, then adds a picture of the drawing a
     { kind: "image", name: `${NAME}.png`, mimeType: "image/png" },
     { kind: "text", name: NAME, text: drawingBlock(FILE_PATH) },
   ])
+  expect(shownDrawings.pictures.at(-1)!.data.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: NOTE.id }])
+})
+
+test("Add to chat in the menu of the drawing's tab saves the editor's edits, then adds the picture and block the toolbar's does", async () => {
+  const disk = new Disk()
+  const { change } = await editingAt([BOX, NOTE])
+  change([MOVED, NOTE])
+  await act(async () => tabAttacher(TAB)!())
+  await settled(() => attached().length === 2)
+
+  expect(disk.writes.map(({ base }) => base)).toEqual([HASH])
+  expect(attached()).toMatchObject([{ kind: "image", name: `${NAME}.png` }, { kind: "text", name: NAME, text: drawingBlock(FILE_PATH) }])
   expect(shownDrawings.pictures.at(-1)!.data.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: NOTE.id }])
 })
 

@@ -192,6 +192,7 @@ const ADDED_TWO = "Added 2 files to the chat"
 const ADDED_DRAWING = "What does the attached drawing show?"
 const ADDED_BOX = "What does the selected box show?"
 const ADDED_NOTE = "What does the selected note show?"
+const ADDED_EDITED = "What does the drawing show now?"
 const TINY_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGMwTpv5H4QBESsEY8JFerUAAAAASUVORK5CYII="
 
 type Size = { width: number; height: number }
@@ -906,6 +907,32 @@ test("Add to chat in a drawing's tab adds a picture of the drawing and a block t
   await page.keyboard.press("Escape")
   await closeTab(page)
   expect(await readFile(path, "utf8"), "adding to the chat writes nothing").toBe(original)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("Add to chat in a drawing tab's menu adds the picture of the drawing and the block the toolbar's does, with the shape just drawn", async ({ page, context }, info) => {
+  const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-tab-add-to-chat")
+  const path = join(root, EDITED_FILE)
+  await writeFile(path, drawingFile([FILLED_BOX, FILLED_NOTE]))
+  const viewer = await openInFiles(page, EDITED_FILE)
+  if (info.project.name !== "desktop") return
+  const canvas = viewer.locator(EDITOR_CANVAS)
+  await expect(canvas).toBeVisible()
+  await expect(page.getByTestId("chat"), "the drawing's turn ended, so the prompts below go at once").toHaveAttribute("data-busy", "false")
+  const tab = page.locator(`[data-testid="file-tab"][data-path="${EDITED_FILE}"]`)
+  const fromToolbar = await addAndSend(page, prompts, () => viewer.getByRole("button", { name: ADD_TO_CHAT, exact: true }).click(), ADDED_DRAWING)
+  await tab.click()
+  await expect(canvas).toBeVisible()
+  await drawRectangle(viewer, canvas)
+  const fromMenu = await addAndSend(page, prompts, async () => {
+    await tab.click({ button: "right" })
+    await page.getByRole("menuitem", { name: ADD_TO_CHAT, exact: true }).click()
+  }, ADDED_EDITED)
+
+  expect(fromMenu.texts).toEqual(fromToolbar.texts)
+  expect(fromMenu.pictures[0], "the picture holds the shape drawn just before").not.toEqual(fromToolbar.pictures[0])
+  expect((await liveElements(root)).filter(({ type }) => type === "rectangle")).toHaveLength(2)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })

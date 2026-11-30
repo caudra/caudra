@@ -15,6 +15,8 @@ const open = new Map<Save, EditedFile>()
 const links = new Map<string, string>()
 const linkListeners = new Set<() => void>()
 let linkRevision = 0
+/** What adds the drawing each tab's editor shows to the chat, by the tab's id. */
+const attachers = new Map<string, () => void>()
 
 /** Has the editor of `file` save through `save` whenever an agent call is about to read or write the
  * file, until the answer is called. */
@@ -23,6 +25,20 @@ export function openEditor(file: EditedFile, save: Save): () => void {
   return () => {
     open.delete(save)
   }
+}
+
+/** Has the menu of the tab `tab` add the drawing it shows to the chat through `attach`, as the
+ * drawing's toolbar does, until the answer is called. */
+export function offerAttach(tab: string, attach: () => void): () => void {
+  attachers.set(tab, attach)
+  return () => {
+    if (attachers.get(tab) === attach) attachers.delete(tab)
+  }
+}
+
+/** What adds the drawing the tab `tab` shows to the chat, when it shows one. */
+export function tabAttacher(tab: string): (() => void) | undefined {
+  return attachers.get(tab)
 }
 
 /** Saves what each editor of one of the files `paths` names on `node` holds, settling once each save
