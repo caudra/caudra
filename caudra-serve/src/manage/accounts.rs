@@ -1,8 +1,9 @@
-//! `GET /api/accounts`: every provider account `/accounts` in the TUI lists,
-//! with where its quota stands, and `POST /api/accounts/refresh`, which asks
-//! every subscription for a new reading, as `Ctrl+R` there does, and answers
-//! before they do. The list never carries a credential, a masked key, an
-//! environment variable, or an account's email or id at its provider.
+//! `GET manage/accounts`: every provider account `/accounts` in the node's
+//! TUI lists, with where its quota stands, and `POST
+//! manage/accounts/refresh`, which asks every subscription for a new
+//! reading, as `Ctrl+R` there does, and answers before they do. The list
+//! never carries a credential, a masked key, an environment variable, or an
+//! account's email or id at its provider.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,10 +26,13 @@ use serde::Serialize;
 use tokio::task;
 
 use crate::Access;
-use crate::routes::AppState;
+use crate::node::NodeState;
 
-pub(crate) const ACCOUNTS_PATH: &str = "/api/accounts";
-pub(crate) const ACCOUNTS_REFRESH_PATH: &str = "/api/accounts/refresh";
+pub(crate) const ACCOUNTS_PATH: &str = "/manage/accounts";
+pub(crate) const ACCOUNTS_REFRESH_PATH: &str = "/manage/accounts/refresh";
+/// The operations [`super::Capabilities`] lists for these routes.
+pub(super) const READ_OPERATION: &str = "accounts.read";
+pub(super) const REFRESH_OPERATION: &str = "accounts.refresh";
 const FULL_PERCENT: f32 = 100.0;
 const MILLIS_PER_SECOND: u64 = 1_000;
 
@@ -75,14 +79,16 @@ impl AccountSource for Registry {
 
 #[cfg(test)]
 pub(crate) fn source(access: &Access) -> Arc<dyn AccountSource> {
-    access
-        .accounts
-        .clone()
-        .unwrap_or_else(|| Arc::new(Registry))
+    access.accounts.clone().unwrap_or_else(registry)
 }
 
 #[cfg(not(test))]
 pub(crate) fn source(_: &Access) -> Arc<dyn AccountSource> {
+    registry()
+}
+
+/// The accounts of this machine's providers' registry.
+pub(crate) fn registry() -> Arc<dyn AccountSource> {
     Arc::new(Registry)
 }
 
@@ -197,13 +203,13 @@ pub(crate) struct Window {
     pub resets_at: Option<Timestamp>,
 }
 
-pub(crate) fn routes() -> Router<Arc<AppState>> {
+pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(ACCOUNTS_PATH, get(list))
         .route(ACCOUNTS_REFRESH_PATH, post(refresh))
 }
 
-async fn list(State(state): State<Arc<AppState>>) -> Result<Json<AccountsList>, StatusCode> {
+async fn list(State(state): State<Arc<NodeState>>) -> Result<Json<AccountsList>, StatusCode> {
     let accounts = Arc::clone(&state.accounts);
     task::spawn_blocking(move || listing(accounts.source.pools(), now_millis()))
         .await
@@ -214,7 +220,7 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<AccountsList>, 
         })
 }
 
-async fn refresh(State(state): State<Arc<AppState>>) -> StatusCode {
+async fn refresh(State(state): State<Arc<NodeState>>) -> StatusCode {
     Arc::clone(&state.accounts).refresh();
     StatusCode::ACCEPTED
 }
@@ -323,7 +329,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::test_server::TestServer;
+    use crate::test_server::{TestServer, self_path};
 
     const PROVIDER: &str = "anthropic";
     const DISPLAY: &str = "Anthropic";
@@ -478,7 +484,7 @@ mod tests {
     fn accounts_need_a_sign_in(method: Method, path: &str) {
         let (server, _) = serving(both_kinds());
 
-        let refused = server.send(method, path, |request| request);
+        let refused = server.send(method, &self_path(path), |request| request);
 
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
     }
@@ -488,7 +494,7 @@ mod tests {
         let (server, _) = serving(both_kinds());
         let token = server.device_token();
 
-        let reply = server.send(Method::GET, ACCOUNTS_PATH, |request| {
+        let reply = server.send(Method::GET, &self_path(ACCOUNTS_PATH), |request| {
             request.bearer_auth(&token)
         });
 
@@ -516,7 +522,7 @@ mod tests {
         let (server, was_asked) = serving(both_kinds());
         let token = server.device_token();
 
-        let reply = server.send(Method::POST, ACCOUNTS_REFRESH_PATH, |request| {
+        let reply = server.send(Method::POST, &self_path(ACCOUNTS_REFRESH_PATH), |request| {
             request.bearer_auth(&token)
         });
 

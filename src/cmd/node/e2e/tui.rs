@@ -589,6 +589,7 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
         &store,
         invitation["urls"][0].as_str().unwrap(),
         Some(super::HUB_LABEL),
+        true,
     )
     .unwrap();
     let node = hub.json(Method::GET, super::NODES_PATH, None)[0]["id"]
@@ -1221,6 +1222,7 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
         &remote_store,
         invitation["urls"][0].as_str().unwrap(),
         Some(super::HUB_LABEL),
+        true,
     )
     .unwrap();
     let pins = hub_lines(&remote_store).unwrap();

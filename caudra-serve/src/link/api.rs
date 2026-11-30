@@ -87,6 +87,13 @@ pub(crate) struct NodeView {
     pub created_at: Option<u64>,
     pub last_seen: Option<u64>,
     pub revoked_at: Option<u64>,
+    /// The node lets this hub manage it, which a process of this machine
+    /// always does.
+    #[serde(default)]
+    pub managed: bool,
+    /// The node paired with `--no-manage` or ran `caudra link manage --none`.
+    #[serde(default)]
+    pub no_manage: bool,
 }
 
 /// One process of a node with a link open.

@@ -59,7 +59,7 @@ use url::{Url, form_urlencoded};
 
 use super::api::{INVITATIONS_PATH, NODES_PATH};
 use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
-use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+use super::dial::{self, Dialer, Hub, HubEnd, LinkStore, manages};
 use super::headless::NodePolicy;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::lists::Watched;
@@ -84,6 +84,7 @@ use crate::events::{
 };
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
+use crate::manage::accounts::{self, Accounts};
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
 };
@@ -435,6 +436,7 @@ impl TestNode {
     fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>) -> Self {
         Self::new(identity, |state_dir, prefix| {
             let feed = no_status();
+            let pins = state_dir.persistent_path().to_path_buf();
             let projects = Arc::new(projects_of(state_dir));
             let auth = Devices::load(
                 &state_dir.persistent_path().join(SERVE_DIRECTORY),
@@ -456,6 +458,10 @@ impl TestNode {
                 policy: None,
                 diffs: Arc::default(),
                 merges: Arc::default(),
+                accounts: Arc::new(Accounts::new(accounts::registry())),
+                managers: Some(Arc::new(move |hub| {
+                    manages(HubTrust::open(&pins).and_then(|trust| trust.list()), hub)
+                })),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
@@ -559,9 +565,17 @@ impl TestNode {
     /// Serves the hub at the other end of `session` until the link ends.
     fn serve(&self, session: Session) -> Result<OpenLink, LinkError> {
         let hub = session.peer_identity().clone();
+        let management = self
+            .trust
+            .list()?
+            .into_iter()
+            .find(|pin| pin.identity == hub)
+            .map(|pin| pin.management)
+            .unwrap_or_default();
         let options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
+                management,
                 policy: Policy {
                     revision: Counter(INITIAL_REVISION),
                     allow_new_sessions: true,
@@ -2300,6 +2314,7 @@ mod headless;
 mod mail;
 #[cfg(unix)]
 mod mail_link;
+mod manage;
 #[cfg(unix)]
 mod memory;
 #[cfg(unix)]

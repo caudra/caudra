@@ -39,6 +39,8 @@ use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
     LinkHub, LinkingUnavailable, LiveNodePolicy, PAUSED, PolicyAdmission, RoutingRefusal, Selection,
 };
+use crate::manage::accounts::Accounts;
+use crate::manage::{self, Managers};
 use crate::projects::{
     self, PROJECT_PATH, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH,
 };
@@ -176,7 +178,7 @@ impl Nodes {
             if selection.instance.is_some() {
                 return NodeLookup::Refused(RoutingRefusal::UnknownInstance);
             }
-            return NodeLookup::Found(Arc::clone(&self.own), Scope::all());
+            return NodeLookup::Found(Arc::clone(&self.own), Scope::held(Scope::all(), true));
         }
         match &self.links {
             Ok(links) => links.lookup(id, selection).await,
@@ -403,6 +405,9 @@ pub(crate) struct NodeState {
     pub policy: Option<LiveNodePolicy>,
     pub diffs: Arc<Diffs>,
     pub merges: Arc<Merges>,
+    pub accounts: Arc<Accounts>,
+    /// Which hub manages the node, `None` for the hub's own node.
+    pub managers: Option<Managers>,
 }
 
 impl NodeState {
@@ -527,6 +532,10 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(serving(LinkService::Browser, browser::frame_routes()))
         .merge(serving(LinkService::Workbench, workbench::frame_routes()))
         .merge(media::frame_routes());
+    let management = manage::routes(state.managers.clone())
+        .route_layer(middleware::from_fn(require_principal))
+        .route_layer(middleware::from_fn(require_admitted_origin))
+        .route_layer(middleware::from_fn(audit));
     let policy = state.policy.clone();
     Router::new()
         .merge(media::routes())
@@ -562,6 +571,7 @@ fn services(state: Arc<NodeState>) -> Router {
                 admitted.scope(next.run(request)).await
             }
         }))
+        .merge(management)
         .with_state(state)
 }
 

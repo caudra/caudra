@@ -737,6 +737,10 @@ pub enum Command {
         /// What caudra link list calls the hub, its address by default
         #[arg(long, requires = "url")]
         label: Option<String>,
+        /// Keep this hub from managing this machine. Without it, the hub
+        /// manages this machine unless another hub already does
+        #[arg(long, requires = "url")]
+        no_manage: bool,
     },
     /// Reach this machine's Caudra server from anywhere through a relay, or
     /// show, turn off, or forget that
@@ -1685,6 +1689,17 @@ pub enum LinkAction {
     Remove {
         /// The hub's id or label, as caudra link list prints it
         hub: String,
+    },
+    /// Hand management of this machine to a paired hub, or stop every hub
+    /// managing it. The managing hub reads this machine's accounts. The
+    /// others still reach its sessions, files, and terminals
+    Manage {
+        /// The hub's id or label, as caudra link list prints it
+        #[arg(required_unless_present = "none")]
+        hub: Option<String>,
+        /// Stop the hub that manages this machine from managing it
+        #[arg(long, conflicts_with = "hub")]
+        none: bool,
     },
 }
 

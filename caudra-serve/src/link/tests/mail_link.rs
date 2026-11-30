@@ -137,7 +137,7 @@ fn a_process_messages_through_its_paired_hub_without_showing_as_a_node() {
     let in_tui = machine.register(None);
     let state = private_dir();
     let store = LinkStore::open(state.path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let workspace = private_dir();
     let process = Messenger::new(workspace.path());
     let _link = process.link(&state_dir(&state), &paired_only());

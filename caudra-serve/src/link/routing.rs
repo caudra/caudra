@@ -28,6 +28,7 @@ const SESSIONS_SEGMENT: &str = "sessions";
 const PROJECTS_SEGMENT: &str = "projects";
 const FOLDERS_SEGMENT: &str = "folders";
 const MEDIA_SEGMENT: &str = "media";
+const MANAGE_SEGMENT: &str = "manage";
 
 #[derive(Default, Deserialize)]
 pub(crate) struct Selection {
@@ -39,6 +40,10 @@ pub(crate) struct Selection {
     pub new_session: bool,
     #[serde(skip)]
     pub service: Option<LinkService>,
+    /// It manages the node: reaches its settings or accounts, which one
+    /// process of the node serves for the whole machine.
+    #[serde(skip)]
+    pub manage: bool,
     #[serde(skip)]
     http: bool,
     #[serde(skip)]
@@ -125,8 +130,8 @@ impl IntoResponse for RoutingRefusal {
 impl Selection {
     /// The selection for an HTTP request for `path`, relative to a node's
     /// prefix, with the service it reaches, `None` for its sessions and
-    /// projects. A path whose first segment no node route starts with
-    /// reaches nothing, so no scope covers it.
+    /// projects and for its management. A path whose first segment no node
+    /// route starts with reaches nothing, so no scope covers it.
     pub(crate) fn for_http(mut self, path: &str, mutation: bool) -> Option<Self> {
         self.http = true;
         self.mutation = mutation;
@@ -145,6 +150,10 @@ impl Selection {
                 None
             }
             WORKTREES_SEGMENT | PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT => None,
+            MANAGE_SEGMENT => {
+                self.manage = true;
+                None
+            }
             _ => return None,
         };
         Some(self)
@@ -205,6 +214,12 @@ impl Linked {
     }
 
     pub(super) fn select(&self, selection: &Selection) -> Result<&Attached, RoutingRefusal> {
+        if selection.manage {
+            return match &selection.instance {
+                Some(instance) => self.serving_instance(instance),
+                None => self.manager(),
+            };
+        }
         let owner = selection.session.as_ref().and_then(|session| {
             session
                 .parse::<SessionRef>()
@@ -212,12 +227,7 @@ impl Linked {
                 .and_then(|session| self.sessions.get(&session.id()))
         });
         if let Some(instance) = &selection.instance {
-            let instance = Locator::parse(instance).map_err(|_| RoutingRefusal::UnknownInstance)?;
-            let attached = self
-                .serving()
-                .find(|attached| attached.instance == instance)
-                .ok_or(RoutingRefusal::UnknownInstance)?;
-            return Ok(attached);
+            return self.serving_instance(instance);
         }
         if let Some(owner) = owner {
             let attached = self
@@ -233,6 +243,30 @@ impl Linked {
             };
         }
         self.admitted(selection, selection.session.is_some())
+    }
+
+    fn serving_instance(&self, instance: &str) -> Result<&Attached, RoutingRefusal> {
+        let instance = Locator::parse(instance).map_err(|_| RoutingRefusal::UnknownInstance)?;
+        self.serving()
+            .find(|attached| attached.instance == instance)
+            .ok_or(RoutingRefusal::UnknownInstance)
+    }
+
+    /// The process that serves management of the whole machine, whether
+    /// paused or not: its headless node, else the one linked longest. Two
+    /// headless nodes leave the choice to the request.
+    pub(super) fn manager(&self) -> Result<&Attached, RoutingRefusal> {
+        let mut headless = self
+            .serving()
+            .filter(|attached| attached.process_kind == ProcessKind::Headless);
+        match (headless.next(), headless.next()) {
+            (Some(only), None) => Ok(only),
+            (Some(_), Some(_)) => Err(RoutingRefusal::AmbiguousInstance),
+            (None, _) => self
+                .serving()
+                .min_by_key(|attached| attached.linked_at)
+                .ok_or(RoutingRefusal::OfflineInstance),
+        }
     }
 
     /// The process that opens a persistent agent's conversation in `cwd`,
@@ -385,6 +419,7 @@ mod tests {
     #[test_case("/projects", Some(None); "projects")]
     #[test_case("/worktrees/tree/sessions", Some(None); "worktree_sessions")]
     #[test_case("/media/hash/frame-ticket", Some(None); "media")]
+    #[test_case("/manage/accounts", Some(None); "manage")]
     #[test_case("/terminals/1", Some(Some(LinkService::Terminal)); "terminal")]
     #[test_case("/browser/project/status", Some(Some(LinkService::Browser)); "browser")]
     #[test_case("/f/media/hash/frame", None; "frame_segment")]
@@ -400,6 +435,14 @@ mod tests {
                 .map(|selection| selection.service),
             expected
         );
+    }
+
+    #[test_case("/manage/accounts/refresh", true; "management")]
+    #[test_case("/projects/manage", false; "projects")]
+    fn only_management_routes_manage(path: &str, manage: bool) {
+        let selection = Selection::default().for_http(path, false).unwrap();
+
+        assert_eq!(selection.manage, manage);
     }
 
     #[test_case(false; "one_candidate")]

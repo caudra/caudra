@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use caudra_link::{CloseCode, LinkError, PublicIdentity, PublicKey};
+use caudra_link::{CloseCode, LinkError, Management, PublicIdentity, PublicKey};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError, PrivateFileSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,6 +54,9 @@ pub(crate) struct NodeRecord {
     pub expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<u64>,
+    /// Whether the node let this hub manage it, as it last told.
+    #[serde(default, skip_serializing_if = "Management::is_operational")]
+    pub management: Management,
 }
 
 impl NodeRecord {
@@ -135,6 +138,7 @@ impl NodeRegistry {
                 last_seen: now_ms,
                 expires_at: None,
                 revoked_at: None,
+                management: Management::Operational,
             };
             nodes.push(record.clone());
             Ok(record)
@@ -192,13 +196,22 @@ impl NodeRegistry {
         })
     }
 
-    /// Names node `id` `label` unless it has a name already, so the name a
-    /// node gives itself sticks from its first link, and a rename here
+    /// Notes what node `id` told of itself: whether it lets this hub manage
+    /// it, and `label`, its name, unless it has a name already, so the name
+    /// a node gives itself sticks from its first link, and a rename here
     /// wins over it.
-    pub(crate) fn name(&self, id: &str, label: &str) -> Result<(), LinkError> {
+    pub(crate) fn told(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        management: Management,
+    ) -> Result<(), LinkError> {
         self.update(|nodes| {
             if let Some(node) = nodes.iter_mut().find(|node| node.id == id) {
-                node.label.get_or_insert_with(|| label.to_owned());
+                if let Some(label) = label {
+                    node.label.get_or_insert_with(|| label.to_owned());
+                }
+                node.management = management;
             }
             Ok(())
         })
@@ -468,7 +481,9 @@ mod tests {
         let record = registry.trust(&node, PAIRED_AT).unwrap();
 
         for name in names {
-            registry.name(&record.id, name).unwrap();
+            registry
+                .told(&record.id, Some(name), Management::Operational)
+                .unwrap();
         }
 
         assert_eq!(registry.authorize(&node, LATER).unwrap().label(), expected);
@@ -480,9 +495,13 @@ mod tests {
         let node = identity();
         let record = registry.trust(&node, PAIRED_AT).unwrap();
 
-        registry.name(&record.id, SELF_NAMED).unwrap();
+        registry
+            .told(&record.id, Some(SELF_NAMED), Management::Operational)
+            .unwrap();
         registry.change(&record.id, Some(LABEL), None).unwrap();
-        registry.name(&record.id, OTHER_NAME).unwrap();
+        registry
+            .told(&record.id, Some(OTHER_NAME), Management::Operational)
+            .unwrap();
 
         assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
     }
@@ -539,6 +558,32 @@ mod tests {
         assert_eq!(changed.scopes, granted);
         assert_eq!(changed.label, None);
         assert_eq!(reopened.authorize(&node, LATER).unwrap().scopes, granted);
+    }
+
+    #[test_case(Management::Managing ; "managing")]
+    #[test_case(Management::OptedOut ; "opted_out")]
+    fn a_node_keeps_the_management_it_last_told(management: Management) {
+        let (directory, registry) = registry();
+        let node = identity();
+        let record = registry.trust(&node, PAIRED_AT).unwrap();
+
+        registry
+            .told(&record.id, None, Management::Managing)
+            .unwrap();
+        registry.told(&record.id, None, management).unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+
+        assert_eq!(
+            reopened.authorize(&node, LATER).unwrap().management,
+            management
+        );
+    }
+
+    #[test]
+    fn manage_is_never_a_stored_grant() {
+        let stored = serde_json::to_value(Scope::Manage.name()).unwrap();
+
+        assert!(serde_json::from_value::<Scope>(stored).is_err());
     }
 
     #[test]

@@ -11,6 +11,7 @@ use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
+use caudra_link::Acting;
 use http::header::InvalidHeaderValue;
 use http::header::{
     ACCEPT_RANGES, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION,
@@ -27,7 +28,6 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{Action, Requester, Resource, Target, authorize};
-use crate::accounts::{self, Accounts};
 use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH, TicketReply, offered_ticket};
 use crate::addresses;
 use crate::agents;
@@ -35,7 +35,7 @@ use crate::agents;
 use crate::assets::pages;
 use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, NO_CREDENTIAL_REFUSED, PairingId,
-    SocketScope, request_host, require_cli, require_credential, require_known_host,
+    Principal, SocketScope, request_host, require_cli, require_credential, require_known_host,
     require_same_origin,
 };
 use crate::browser::{CROSS_ORIGIN_RESOURCE_POLICY, VIEWER_TICKET_PATH};
@@ -160,6 +160,9 @@ const INVALID_NODE_PATH: &str = "The path within the node is not a valid URI\n";
 const NO_NODE_ROUTE: &str = "No route of a node starts with this path\n";
 const ROUTING_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const INVALID_DIRECTORY_REQUEST: &str = "Send a JSON object naming the directory\n";
+/// What a node's management routes start with, relative to its prefix.
+const MANAGE_PREFIX: &str = "manage/";
+const MANAGED_A_NODE: &str = "a request managed a node";
 
 #[derive(Clone, Serialize)]
 #[cfg_attr(test, derive(Default))]
@@ -242,7 +245,6 @@ pub(crate) struct AppState {
     pub connect: Arc<Connect>,
     pub push: Result<Arc<WebPush>, PushOff>,
     pub live: Arc<Live>,
-    pub accounts: Arc<Accounts>,
     /// What proves this server to a paired phone, or why it has no key.
     pub pairing: Result<PairingKey, PairingUnavailable>,
     pub device_sessions: Arc<DeviceSessions>,
@@ -283,7 +285,6 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(notification_policy::routes())
         .merge(addresses::routes())
         .merge(hub_name::routes())
-        .merge(accounts::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -473,11 +474,52 @@ fn noted_caller(state: &AppState, request: &Request) -> Caller {
 }
 
 /// What the node `request` addresses answers, [`NodeClass::confined`], or
-/// why the hub refused it.
+/// why the hub refused it. Each request that manages a node is audited.
 async fn delivered(nodes: &Nodes, class: NodeClass, caller: Caller, request: Request) -> Response {
-    match addressed(nodes, class, caller, request).await {
+    let audit = ManageAudit::of(class, &caller, &request);
+    let response = match addressed(nodes, class, caller, request).await {
         Ok((node, request)) => class.confined(node.http(request).await),
         Err(refusal) => *refusal,
+    };
+    if let Some(audit) = audit {
+        audit.log(response.status());
+    }
+    response
+}
+
+/// A request that manages a node, as the hub's audit log names it: who
+/// asked, of which node, and what, never with a value it carries.
+struct ManageAudit {
+    acting: Option<Acting>,
+    node: String,
+    method: Method,
+    operation: String,
+}
+
+impl ManageAudit {
+    fn of(class: NodeClass, caller: &Caller, request: &Request) -> Option<Self> {
+        let (node, path) = request
+            .uri()
+            .path()
+            .strip_prefix(class.prefix())?
+            .split_once('/')?;
+        path.starts_with(MANAGE_PREFIX).then(|| Self {
+            acting: caller.principal.as_ref().and_then(Principal::acting),
+            node: node.to_owned(),
+            method: request.method().clone(),
+            operation: path.to_owned(),
+        })
+    }
+
+    fn log(self, status: StatusCode) {
+        tracing::info!(
+            acting = ?self.acting,
+            node = self.node,
+            method = %self.method,
+            operation = self.operation,
+            status = status.as_u16(),
+            "{MANAGED_A_NODE}"
+        );
     }
 }
 
@@ -538,7 +580,11 @@ async fn addressed(
     } else {
         Action::Read
     };
-    let resource = Resource::Routes(selection.service);
+    let resource = if selection.manage {
+        Resource::Manage
+    } else {
+        Resource::Routes(selection.service)
+    };
     let node = reach(nodes, &id, &selection, requester, resource, action).await?;
     let routed = class.routed(&path);
     let relative = match request.uri().query() {
@@ -807,7 +853,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use crate::acp_socket::BEARER_SCHEME;
-    use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED, Principal};
+    use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED};
     use crate::media::PREFIX;
     use crate::node::{AcpClient, SELF_FRAME_PREFIX, SELF_PREFIX};
     #[cfg(not(feature = "web-ui"))]

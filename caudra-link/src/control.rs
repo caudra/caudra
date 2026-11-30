@@ -25,7 +25,7 @@ use std::{
 use thiserror::Error;
 
 use crate::{
-    CloseCode, HubAddress, LinkError, PublicIdentity, PublicKey, Result, WIRE_VERSION,
+    CloseCode, HubAddress, LinkError, Management, PublicIdentity, PublicKey, Result, WIRE_VERSION,
     identity::{Locator, random_id},
     todos::TodoSummary,
 };
@@ -152,6 +152,9 @@ pub struct Hello {
     pub policy: Policy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<NodeLabel>,
+    /// Whether the node lets the hub it links to manage it, as its pin of
+    /// that hub says. Nothing reads it in a hub's own hello.
+    pub management: Management,
 }
 
 /// The initial policy travels in Hello, before a process becomes routable.
@@ -560,6 +563,11 @@ pub enum Message {
     /// for it.
     SignedIn {
         devices: Vec<String>,
+    },
+    /// Whether the node lets the hub manage it now, told by the node each
+    /// time its pin of the hub changes that after the hello.
+    Management {
+        management: Management,
     },
 }
 
@@ -973,7 +981,9 @@ mod tests {
         LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE, Message, MoveOutcome, MoveRefusal, MoveWhen,
         PUNCH_FEATURE, PUNCH_KEY_BYTES, Policy, ProcessKind, PunchKey,
     };
-    use crate::{CloseCode, LinkError, NodeIdentity, WIRE_VERSION, identity::random_id};
+    use crate::{
+        CloseCode, LinkError, Management, NodeIdentity, WIRE_VERSION, identity::random_id,
+    };
 
     const SESSION: &str = "session";
     const DEADLINE_MS: Counter = Counter(1_800_000_000_000);
@@ -1001,6 +1011,7 @@ mod tests {
     const PUNCH_IN_MS: Counter = Counter(50);
     const PUNCH_OFFER_TYPE: &str = "punch_offer";
     const KEY_FIELD: &str = "key";
+    const MANAGEMENT_TYPE: &str = "management";
 
     fn move_request(when: MoveWhen) -> Message {
         Message::Move {
@@ -1029,6 +1040,7 @@ mod tests {
             required_features: BTreeSet::new(),
             policy: Policy::default(),
             label: None,
+            management: Default::default(),
         }
     }
 
@@ -1149,6 +1161,7 @@ mod tests {
     #[test_case(Message::DirectCandidates { server_name: SERVER_NAME.into(), candidates: Vec::new() }; "direct_candidates")]
     #[test_case(Message::PunchRequest { round: ROUND, local: Vec::new() }; "punch_request")]
     #[test_case(Message::SignedIn { devices: Vec::new() }; "signed_in")]
+    #[test_case(Message::Management { management: Management::Managing }; "management")]
     #[test_case(Message::Unlink { op_id: random_id().unwrap(), reason: UNKNOWN_OUTCOME.into() }; "unlink")]
     #[test_case(Message::OperationStatus { op_id: random_id().unwrap() }; "operation_status")]
     #[test_case(Message::Result { op_id: random_id().unwrap(), state: UNKNOWN_OUTCOME.into(), value: None, code: None }; "unrelated_result")]
@@ -1200,6 +1213,21 @@ mod tests {
                     { "address": LAN_CANDIDATE, "via": "lan" },
                 ],
             })
+        );
+    }
+
+    #[test_case(Management::Managing, "managing"; "managing")]
+    #[test_case(Management::Operational, "operational"; "operational")]
+    #[test_case(Management::OptedOut, "opted_out"; "opted_out")]
+    fn management_travels_by_its_name(management: Management, name: &str) {
+        let message = Message::Management { management };
+
+        let encoded = message.encode().unwrap();
+
+        assert_eq!(Message::decode(&encoded).unwrap(), message);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encoded).unwrap(),
+            json!({ "v": WIRE_VERSION, "type": MANAGEMENT_TYPE, "management": name })
         );
     }
 

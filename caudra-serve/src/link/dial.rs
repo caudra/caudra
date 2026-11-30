@@ -31,7 +31,7 @@ use caudra_link::identity::random_id;
 use caudra_link::transport::Frames;
 use caudra_link::{
     AddressKind, CloseCode, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust, Invitation,
-    Link, LinkError, LinkOptions, NodeIdentity, PublicIdentity, Session,
+    Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
 };
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
@@ -52,6 +52,7 @@ use super::policy::LiveNodePolicy;
 use super::probe::{self, DirectOffers, FIRST_PROBE, ProbeSchedule, Probing, Target};
 use super::quic::{self, Cycle, Dialed, LinkEndpoint, LinkTransport, QuicHandshake, Raced, Races};
 use super::{blocking, now_ms};
+use crate::manage::Managers;
 use crate::print_line;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -225,6 +226,23 @@ impl LinkStore {
         when_unlocked(|| self.pins.trust()?.remove(id))
     }
 
+    /// Sets whether hub `id` manages this node, taking management from any
+    /// other hub when it does. False when no hub has that id.
+    pub(crate) fn set_management(
+        &self,
+        id: &str,
+        management: Management,
+    ) -> Result<bool, LinkError> {
+        when_unlocked(|| self.pins.trust()?.set_management(id, management))
+    }
+
+    /// Whether a hub manages this node, by its key's fingerprint, as its pin
+    /// says when asked.
+    pub(crate) fn managers(&self) -> Managers {
+        let pins = Arc::clone(&self.pins);
+        Arc::new(move |hub| manages(pins.list(), hub))
+    }
+
     /// Notes hub `id` as revoked, so the node never dials it again.
     fn revoke(&self, id: &str) -> Result<(), LinkError> {
         let Some(pin) = self.pin(id)? else {
@@ -314,6 +332,22 @@ pub(crate) enum HubEnd {
     Removed,
 }
 
+/// Whether `pins`, as read, name the hub whose key has the fingerprint
+/// `hub` this node's managing hub. Pins that cannot be read name none.
+pub(crate) fn manages(pins: Result<Vec<HubPin>, LinkError>, hub: &str) -> bool {
+    match pins {
+        Ok(pins) => pins.iter().any(|pin| {
+            pin.management == Management::Managing
+                && pin.revoked_at.is_none()
+                && pin.identity.fingerprint().to_string() == hub
+        }),
+        Err(error) => {
+            tracing::debug!(%error, hub, "could not read whether a hub manages this node");
+            false
+        }
+    }
+}
+
 /// Pairs with the hub `invitation` names over its WebSocket, and answers
 /// the pin saved, labelled `label`. A connect address that no HTTP proxy
 /// carries gets the tries [`in_turn`] makes, one after another, so a node
@@ -396,6 +430,8 @@ struct Live {
     ip: Option<IpAddr>,
     /// Notes it as the link open to its hub, once a move made it so.
     opened: Option<Opened>,
+    /// Whether its hello let the hub manage the node.
+    management: Management,
 }
 
 /// How serving a link ended.
@@ -451,7 +487,8 @@ impl Dialer {
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
-                    let mut live = self.start(&hub, *linked, epoch);
+                    let management = self.management(&hub).await;
+                    let mut live = self.start(&hub, *linked, epoch, management);
                     let mut end = None;
                     while let Some(serving) = live.take() {
                         match self.serve(&hub, serving, &mut epoch, admitted).await? {
@@ -500,9 +537,24 @@ impl Dialer {
         }
     }
 
-    /// Starts link `epoch` to `hub` over the session of `linked`. `None`
-    /// when it did not start.
-    fn start(&self, hub: &Hub, linked: Linked, epoch: u64) -> Option<Live> {
+    /// Whether this node lets `hub` manage it, as its pin says now. A hub of
+    /// the node's own state has no pin, and the hub never asks it.
+    async fn management(&self, hub: &Hub) -> Management {
+        let Hub::Paired { id, .. } = hub else {
+            return Management::Operational;
+        };
+        match self.store.load_pin(id).await {
+            Ok(pin) => pin.map(|pin| pin.management).unwrap_or_default(),
+            Err(error) => {
+                tracing::debug!(%hub, %error, "could not read whether a hub manages this node");
+                Management::Operational
+            }
+        }
+    }
+
+    /// Starts link `epoch` to `hub` over the session of `linked`, its hello
+    /// saying `management`. `None` when it did not start.
+    fn start(&self, hub: &Hub, linked: Linked, epoch: u64, management: Management) -> Option<Live> {
         let Linked {
             session,
             path,
@@ -515,6 +567,7 @@ impl Dialer {
             addresses: Vec::new(),
             hello: Hello {
                 policy: self.policy.snapshot().wire(),
+                management,
                 ..self.hello.clone()
             },
             link_epoch: Counter(epoch),
@@ -530,6 +583,7 @@ impl Dialer {
                 endpoint,
                 ip,
                 opened: None,
+                management,
             }),
             Err(error) => {
                 tracing::warn!(%hub, %error, "a link to a hub did not start");
@@ -559,6 +613,7 @@ impl Dialer {
             endpoint,
             ip,
             opened,
+            management,
         } = live;
         let _opened = opened.unwrap_or_else(|| self.activity.linked(hub, link.clone()));
         let mailing = self
@@ -625,7 +680,7 @@ impl Dialer {
                     _ => Ok(Serving::Ended(None)),
                 },
                 () = self.stop.cancelled() => break Ok(Serving::Ended(Some(HubEnd::Stopped))),
-                removed = self.removed(hub) => break removed.map(|end| Serving::Ended(Some(end))),
+                removed = self.removed(hub, &link, management) => break removed.map(|end| Serving::Ended(Some(end))),
                 served = &mut serving => {
                     if matches!(served, Ok(CloseCode::LinkDisabled)) {
                         link.control().send(Message::Unlink {
@@ -718,7 +773,8 @@ impl Dialer {
         epoch: u64,
         old: &mut JoinHandle<Result<(), LinkError>>,
     ) -> Option<Live> {
-        let mut live = self.start(hub, proven, epoch)?;
+        let management = self.management(hub).await;
+        let mut live = self.start(hub, proven, epoch, management)?;
         let ready = tokio::select! {
             ready = time::timeout(HANDSHAKE_DEADLINE, live.link.ready()) => {
                 ready.unwrap_or(Err(LinkError::Timeout)).map(drop)
@@ -755,10 +811,16 @@ impl Dialer {
         Some(live)
     }
 
-    /// Resolves once `hub`'s pin went or no longer allows a link. A hub of
-    /// the node's own state has no pin, so it never resolves. Fails only
-    /// when the node's link storage refuses.
-    async fn removed(&self, hub: &Hub) -> Result<HubEnd, LinkError> {
+    /// Resolves once `hub`'s pin went or no longer allows a link, telling
+    /// the hub over `link` each time the pin changes whether it manages
+    /// this node from `told`. A hub of the node's own state has no pin, so
+    /// it never resolves. Fails only when the node's link storage refuses.
+    async fn removed(
+        &self,
+        hub: &Hub,
+        link: &Link,
+        mut told: Management,
+    ) -> Result<HubEnd, LinkError> {
         let Hub::Paired { id, .. } = hub else {
             return std::future::pending().await;
         };
@@ -766,7 +828,18 @@ impl Dialer {
         loop {
             reads.tick().await;
             match self.store.load_pin(id).await {
-                Ok(Some(pin)) if pin.authorize(now_ms()).is_ok() => {}
+                Ok(Some(pin)) if pin.authorize(now_ms()).is_ok() => {
+                    if pin.management == told {
+                        continue;
+                    }
+                    let management = pin.management;
+                    match link.control().send(Message::Management { management }) {
+                        Ok(()) => told = management,
+                        Err(error) => {
+                            tracing::debug!(%hub, %error, "could not tell a hub whether it manages this node");
+                        }
+                    }
+                }
                 Ok(Some(_)) => return Ok(HubEnd::Revoked),
                 Ok(None) => return Ok(HubEnd::Removed),
                 Err(error) if error.is_storage_refusal() => return Err(error),
@@ -1533,6 +1606,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: None,
+            management: Default::default(),
         };
         let ordered = dial_order(&pin);
         if old && last_good == CONNECT {

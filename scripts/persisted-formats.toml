@@ -44,7 +44,17 @@ const = "WIRE_VERSION"
 # v6 adds fenced take-over requests, restricted local control links, and the
 # hub's `agent` channel for opening persistent agents. v7 names whom the hub
 # opens each channel for (`on_behalf_of`), which a node that predates it
-# refuses as an unknown field, and the hub's `signed_in` list of devices.
+# refuses as an unknown field, and the hub's `signed_in` list of devices. v8
+# adds the hello's `management` and the `management` message, by which a node
+# tells each hub whether it manages the node.
+kind = "protocol"
+
+[[tracked]]
+name = "serve-manage-capabilities"
+path = "caudra-serve/src/manage/mod.rs"
+const = "CAPABILITIES_VERSION"
+# v1 lists the management operations a node answers under `manage/`:
+# `accounts.read` and `accounts.refresh`.
 kind = "protocol"
 
 [[tracked]]

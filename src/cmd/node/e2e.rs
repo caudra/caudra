@@ -726,6 +726,7 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
             &store,
             invitation["urls"][0].as_str().unwrap(),
             Some(HUB_LABEL),
+            true,
         )
         .unwrap();
         let cli = Cli::try_parse_from(["caudra", "node"]).unwrap();

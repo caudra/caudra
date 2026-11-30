@@ -255,7 +255,7 @@ impl AgentMachine {
     fn paired(rig: &Rig) -> Self {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
-        pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+        pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
         let peers_dir = private_dir();
         let peers = PeerHost::unlinked_in(peers_dir.path().canonicalize().unwrap(), Arc::default())
             .unwrap();

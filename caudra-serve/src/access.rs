@@ -1,8 +1,12 @@
 //! Whether the hub lets a request reach a node: who asks, the node and the
-//! scopes the hub granted it, what on the node the request reaches, and
-//! whether it changes anything. Every way into a node asks [`authorize`],
-//! and the node then checks again under its own `[link]` policy, which
-//! stays the upper bound of what any grant here opens.
+//! scopes it holds here, what on the node the request reaches, and whether
+//! it changes anything. Every way into a node asks [`authorize`], and the
+//! node then checks again. Its own `[link]` policy stays the upper bound of
+//! the workloads any grant here opens: sessions, files, terminals, the
+//! browser, mail and memory. Management is no workload and no `[link]`
+//! service: a node is managed only by the one hub it names its managing
+//! hub, which [`Scope::Manage`] stands for here, and the node checks that
+//! again for every management request.
 
 use std::collections::BTreeSet;
 
@@ -37,9 +41,14 @@ pub(crate) enum Scope {
     /// Global memory collections the hub shares with the node.
     #[serde(rename = "memory")]
     Memory,
+    /// Its settings and accounts. No owner grants it: a node holds it while
+    /// it names this hub its managing hub, and the hub's own node always.
+    #[serde(rename = "manage", skip_deserializing)]
+    Manage,
 }
 
 impl Scope {
+    /// Every scope the hub's owner grants.
     pub(crate) const ALL: [Self; 7] = [
         Self::Sessions,
         Self::Workbench,
@@ -56,6 +65,15 @@ impl Scope {
         Self::ALL.into()
     }
 
+    /// `granted`, with [`Scope::Manage`] when the node lets this hub manage
+    /// it.
+    pub(crate) fn held(mut granted: BTreeSet<Self>, managed: bool) -> BTreeSet<Self> {
+        if managed {
+            granted.insert(Self::Manage);
+        }
+        granted
+    }
+
     pub(crate) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|scope| scope.name() == name)
     }
@@ -69,6 +87,7 @@ impl Scope {
             Self::Mail => "mail",
             Self::MailWake => "mail:wake",
             Self::Memory => "memory",
+            Self::Manage => "manage",
         }
     }
 }
@@ -134,6 +153,8 @@ pub(crate) enum Resource {
     Wake,
     /// The node's memory channel to the hub.
     Memory,
+    /// Its management routes: its settings and accounts.
+    Manage,
 }
 
 impl Resource {
@@ -146,6 +167,7 @@ impl Resource {
             Self::Routes(Some(LinkService::Mail)) | Self::Mail => Scope::Mail,
             Self::Routes(Some(LinkService::Memory)) | Self::Memory => Scope::Memory,
             Self::Wake => Scope::MailWake,
+            Self::Manage => Scope::Manage,
         }
     }
 
@@ -157,6 +179,7 @@ impl Resource {
             Self::Mail => "the node's mail channel",
             Self::Wake => "the node's agents to wake them",
             Self::Memory => "the node's memory channel",
+            Self::Manage => "the node's settings and accounts",
         }
     }
 }
@@ -176,9 +199,17 @@ pub(crate) struct Target<'a> {
 
 #[derive(Debug, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the names are the refusal kinds clients read"
+)]
 pub(crate) enum Refusal {
     #[error("This hub does not grant the node the {} scope", .scope.name())]
     NotGranted { scope: Scope },
+    #[error(
+        "This hub does not manage the node. On the node, caudra link manage hands it management"
+    )]
+    NotManaging,
     #[error("This hub does not let {} reach {}", .requester, .resource)]
     NotPermitted {
         requester: &'static str,
@@ -215,7 +246,10 @@ pub(crate) fn authorize(
     action: Action,
 ) -> Result<(), Refusal> {
     let permitted = match (requester, resource) {
-        (Requester::Cli | Requester::Device, Resource::Routes(_) | Resource::Acp) => true,
+        (
+            Requester::Cli | Requester::Device,
+            Resource::Routes(_) | Resource::Acp | Resource::Manage,
+        ) => true,
         (Requester::Local, Resource::Native | Resource::Mail) => true,
         (Requester::Node(id), Resource::Mail | Resource::Memory) => id == node.id,
         (Requester::Hub, Resource::Routes(_)) => action == Action::Read,
@@ -230,7 +264,11 @@ pub(crate) fn authorize(
             resource: resource.kind(),
         }
     } else if !node.scopes.contains(&scope) {
-        Refusal::NotGranted { scope }
+        if scope == Scope::Manage {
+            Refusal::NotManaging
+        } else {
+            Refusal::NotGranted { scope }
+        }
     } else {
         return Ok(());
     };
@@ -251,12 +289,14 @@ mod tests {
     const NO_TERMINAL: &[Scope] = &[Scope::Sessions, Scope::Workbench, Scope::Browser];
     const NO_MAIL: &[Scope] = &[Scope::Sessions, Scope::MailWake];
     const NO_WAKE: &[Scope] = &[Scope::Sessions, Scope::Mail];
+    const MANAGED: &[Scope] = &[Scope::Sessions, Scope::Manage];
 
     #[derive(Debug, PartialEq, Eq)]
     enum Decision {
         Admitted,
         NotPermitted,
         NotGranted(Scope),
+        NotManaging,
     }
 
     fn decide(
@@ -274,6 +314,7 @@ mod tests {
             Ok(()) => Decision::Admitted,
             Err(Refusal::NotPermitted { .. }) => Decision::NotPermitted,
             Err(Refusal::NotGranted { scope }) => Decision::NotGranted(scope),
+            Err(Refusal::NotManaging) => Decision::NotManaging,
         }
     }
 
@@ -301,6 +342,14 @@ mod tests {
     #[test_case(Requester::Capability, NO_TERMINAL, Resource::Routes(Some(LinkService::Browser)), Action::Read, Decision::Admitted ; "frame_loads_a_granted_service")]
     #[test_case(Requester::Capability, &[Scope::Sessions], Resource::Routes(Some(LinkService::Browser)), Action::Read, Decision::NotGranted(Scope::Browser) ; "frame_without_the_scope")]
     #[test_case(Requester::Capability, ALL, Resource::Acp, Action::Change, Decision::NotPermitted ; "frame_opens_acp")]
+    #[test_case(Requester::Device, MANAGED, Resource::Manage, Action::Change, Decision::Admitted ; "device_manages_a_managed_node")]
+    #[test_case(Requester::Cli, MANAGED, Resource::Manage, Action::Read, Decision::Admitted ; "command_line_reads_a_managed_node")]
+    #[test_case(Requester::Device, ALL, Resource::Manage, Action::Read, Decision::NotManaging ; "device_reads_a_node_this_hub_does_not_manage")]
+    #[test_case(Requester::Capability, MANAGED, Resource::Manage, Action::Read, Decision::NotPermitted ; "frame_reads_management")]
+    #[test_case(Requester::Hub, MANAGED, Resource::Manage, Action::Read, Decision::NotPermitted ; "hub_reads_management_for_no_one")]
+    #[test_case(Requester::Local, MANAGED, Resource::Manage, Action::Read, Decision::NotPermitted ; "local_process_reads_management")]
+    #[test_case(Requester::Node(NODE), MANAGED, Resource::Manage, Action::Change, Decision::NotPermitted ; "node_manages_itself")]
+    #[test_case(Requester::Node(OTHER_NODE), MANAGED, Resource::Manage, Action::Change, Decision::NotPermitted ; "sibling_node_manages")]
     fn the_hub_decides_who_reaches_what_of_a_node(
         requester: Requester,
         scopes: &[Scope],
@@ -320,5 +369,11 @@ mod tests {
     fn a_scope_keeps_its_name_on_the_wire_and_the_command_line(scope: Scope, name: &str) {
         assert_eq!(serde_json::to_value(scope).unwrap(), name);
         assert_eq!(Scope::named(name), Some(scope));
+    }
+
+    #[test]
+    fn no_owner_grants_manage() {
+        assert_eq!(Scope::named(Scope::Manage.name()), None);
+        assert!(!Scope::all().contains(&Scope::Manage));
     }
 }

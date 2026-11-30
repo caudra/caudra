@@ -684,6 +684,7 @@ fn pair(hub: &Hub, machine: &Machine) {
         &LinkStore::open(&state).unwrap(),
         invitation["urls"][0].as_str().unwrap(),
         Some(HUB_LABEL),
+        true,
     )
     .unwrap();
 }

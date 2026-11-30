@@ -15,8 +15,8 @@ use std::{
 };
 
 use crate::{
-    CloseCode, HubAddress, HubPin, HubPins, Invitation, LinkError, MAX_HANDSHAKE, NodeIdentity,
-    PublicIdentity, PublicKey, Result, TrustState, WIRE_VERSION,
+    CloseCode, HubAddress, HubPin, HubPins, Invitation, LinkError, MAX_HANDSHAKE, Management,
+    NodeIdentity, PublicIdentity, PublicKey, Result, TrustState, WIRE_VERSION,
     identity::{Encoded, Locator, PAIR_PATTERN},
     secure::SecureRecords,
     transport::{Frames, VerifiedLocalFrames},
@@ -181,6 +181,7 @@ impl Session {
                 created_at: now_ms,
                 expires_at: None,
                 revoked_at: None,
+                management: Management::Operational,
             };
             trust.save_pin(&pin).await?;
             send_handshake(&mut frames, &mut noise, &identity.public().payload()).await?;

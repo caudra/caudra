@@ -78,6 +78,8 @@ const PRE_CHANGED_WIRE_VERSION: u16 = 3;
 const NORMAL_GO_AWAY: &[u8] = &[0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const PRE_MAIL_WIRE_VERSION: u16 = 4;
 const PRE_LOCAL_CONTROL_WIRE_VERSION: u16 = 5;
+const PRE_MANAGEMENT_WIRE_VERSION: u16 = 7;
+const MANAGEMENT_FIELD: &str = "management";
 const UNKNOWN_CHANNEL_KIND: &str = "unknown-kind";
 const REFUSED_RESPONSE: &str = "refused";
 const PROTOCOL_ERROR: &str = "protocol_error";
@@ -324,6 +326,7 @@ fn hello(identity: &PublicIdentity) -> Hello {
         required_features: BTreeSet::new(),
         policy: Policy::default(),
         label: None,
+        management: Default::default(),
     }
 }
 
@@ -880,6 +883,8 @@ fn framing_rejects_before_allocating(length: usize) {
 #[test_case(PRE_CHANGED_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v3_hello")]
 #[test_case(PRE_MAIL_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v4_hello")]
 #[test_case(PRE_LOCAL_CONTROL_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v5_hello")]
+#[test_case(PRE_MANAGEMENT_WIRE_VERSION, MANAGEMENT_FIELD, CloseCode::VersionMismatch; "v7_hello_without_management")]
+#[test_case(WIRE_VERSION, MANAGEMENT_FIELD, CloseCode::ProtocolError; "current_requires_management")]
 fn hello_version_is_checked_before_its_fields(version: u16, missing: &str, expected: CloseCode) {
     let identity = NodeIdentity::generate().unwrap();
     let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
@@ -1330,6 +1335,7 @@ fn hub_pin(id: &str) -> HubPin {
         created_at: NOW_MS,
         expires_at: None,
         revoked_at: None,
+        management: Default::default(),
     }
 }
 
@@ -1553,6 +1559,7 @@ fn persisted_identity_and_hubs_are_private_and_versioned() {
         created_at: NOW_MS,
         expires_at: None,
         revoked_at: None,
+        management: Default::default(),
     };
     trust.save(&pin).unwrap();
     assert_eq!(trust.list().unwrap(), vec![pin.clone()]);
@@ -1712,7 +1719,7 @@ async fn heartbeat_closes_the_real_driver_without_sleeping(transport: TransportC
 #[tokio::test]
 async fn mismatched_hello_never_admits_data(transport: TransportCase) {
     timeout(DEADLINE, async {
-        let mismatches: [fn(&mut Hello); 5] = [
+        let mismatches: [fn(&mut Hello); 6] = [
             |hello| {
                 hello.required_features.insert(MISSING_FEATURE.into());
             },
@@ -1720,6 +1727,7 @@ async fn mismatched_hello_never_admits_data(transport: TransportCase) {
             |hello| hello.link_versions = BTreeSet::from([PRE_CHANGED_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_MAIL_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_LOCAL_CONTROL_WIRE_VERSION]),
+            |hello| hello.link_versions = BTreeSet::from([PRE_MANAGEMENT_WIRE_VERSION]),
         ];
         for mismatch in mismatches {
             let fixture = Fixture::new();

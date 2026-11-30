@@ -15,7 +15,7 @@ use caudra_agent::session::persist::SessionWriter;
 use caudra_config::LinkService;
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
-use caudra_link::{HubPin, Invitation, LinkError, TrustState};
+use caudra_link::{HubPin, Invitation, LinkError, Management, TrustState};
 use caudra_storage::StateDir;
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
@@ -42,6 +42,7 @@ use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
+use crate::manage::accounts::{self, Accounts};
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::projects::Changing;
 use crate::roots::Roots;
@@ -67,6 +68,15 @@ const PAIRED: &str = "paired";
 const PENDING: &str = "pending";
 const REVOKED: &str = "revoked";
 const EXPIRED: &str = "expired";
+const MANAGING: &str = "manages this machine";
+const OPERATIONAL: &str = "does not manage this machine";
+const NO_MANAGE: &str = "may not manage this machine (--no-manage)";
+const MANAGES_LINE: &str =
+    "It manages this machine: its owner may change this machine's settings and accounts.";
+const ANOTHER_MANAGES_LINE: &str =
+    "Another hub manages this machine. Hand management over with caudra link manage.";
+const NO_MANAGE_LINE: &str = "It may not manage this machine.";
+const NO_MANAGING_HUB_LINE: &str = "No hub manages this machine.";
 #[cfg(not(unix))]
 const HOST_NAME_VAR: &str = "COMPUTERNAME";
 
@@ -114,10 +124,22 @@ impl NodeError {
 
 /// Pairs this machine with the hub the invitation `url` names, labelled
 /// `label` or else by its address, and answers what `caudra link` prints.
-pub fn pair_hub(store: &LinkStore, url: &str, label: Option<&str>) -> Result<String, NodeError> {
-    let pin = pair_pin(store, url, label)?;
+/// With `manage`, the hub manages this machine unless another hub already
+/// does; without it, the hub may not manage it.
+pub fn pair_hub(
+    store: &LinkStore,
+    url: &str,
+    label: Option<&str>,
+    manage: bool,
+) -> Result<String, NodeError> {
+    let pin = pair_pin(store, url, label, manage)?;
+    let management = match pin.management {
+        Management::Managing => MANAGES_LINE,
+        Management::Operational => ANOTHER_MANAGES_LINE,
+        Management::OptedOut => NO_MANAGE_LINE,
+    };
     Ok(format!(
-        "Paired with hub {} ({}). Run caudra node to serve it.",
+        "Paired with hub {} ({}). {management} Run caudra node to serve it.",
         pin.label, pin.id
     ))
 }
@@ -126,6 +148,7 @@ pub(super) fn pair_pin(
     store: &LinkStore,
     url: &str,
     label: Option<&str>,
+    manage: bool,
 ) -> Result<HubPin, NodeError> {
     let invitation = Invitation::parse(url)?;
     if let Some(pin) = store.pin(&invitation.hub.to_string())?
@@ -134,18 +157,77 @@ pub(super) fn pair_pin(
         return Err(NodeError::RevokedHub(pin.label));
     }
     let label = label.map_or_else(|| address(invitation.dial_address()), str::to_owned);
-    Ok(Builder::new_current_thread()
+    let mut pin = Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(dial::pair(store, &invitation, &label))?)
+        .block_on(dial::pair(store, &invitation, &label))?;
+    let managed_elsewhere = store
+        .pins()?
+        .iter()
+        .any(|other| other.id != pin.id && other.management == Management::Managing);
+    let management = match (manage, pin.management) {
+        (false, _) => Management::OptedOut,
+        (true, Management::Managing) => Management::Managing,
+        (true, _) if !managed_elsewhere => Management::Managing,
+        (true, kept) => kept,
+    };
+    if management != pin.management {
+        store.set_management(&pin.id, management)?;
+        pin.management = management;
+    }
+    Ok(pin)
+}
+
+/// Hands management of this machine to hub `name`, or with `None` stops
+/// every hub managing it, and answers what `caudra link manage` prints.
+pub fn manage_hub(store: &LinkStore, name: Option<&str>) -> Result<String, NodeError> {
+    let pins = store.pins()?;
+    let Some(name) = name else {
+        let Some(managing) = pins
+            .iter()
+            .find(|pin| pin.management == Management::Managing)
+        else {
+            return Ok(NO_MANAGING_HUB_LINE.to_owned());
+        };
+        store.set_management(&managing.id, Management::OptedOut)?;
+        return Ok(format!(
+            "Hub {} ({}) no longer manages this machine. No hub does.",
+            managing.label, managing.id
+        ));
+    };
+    let pin = named(&pins, name)?;
+    if pin.authorize(now_ms()).is_err() {
+        return Err(NodeError::RevokedHub(pin.label.clone()));
+    }
+    if !store.set_management(&pin.id, Management::Managing)? {
+        return Err(NodeError::NoSuchHub(name.to_owned()));
+    }
+    Ok(format!(
+        "Hub {} ({}) manages this machine now. Other hubs keep reaching its sessions, files, and terminals.",
+        pin.label, pin.id
+    ))
 }
 
 /// What `caudra link list` prints: the id, label, and address of each hub
-/// this machine paired with.
+/// this machine paired with, and whether it manages this machine.
 pub fn hub_lines(store: &LinkStore) -> Result<String, NodeError> {
     lines(store.pins()?, |pin| {
-        format!("{}  {}  {}", pin.id, pin.label, pin.url)
+        format!(
+            "{}  {}  {}  {}",
+            pin.id,
+            pin.label,
+            pin.url,
+            management_name(pin.management)
+        )
     })
+}
+
+fn management_name(management: Management) -> &'static str {
+    match management {
+        Management::Managing => MANAGING,
+        Management::Operational => OPERATIONAL,
+        Management::OptedOut => NO_MANAGE,
+    }
 }
 
 /// What `caudra link status` prints for hub `name`, or for every hub: its
@@ -158,7 +240,12 @@ pub fn hub_status(store: &LinkStore, name: Option<&str>) -> Result<String, NodeE
     };
     let now = now_ms();
     lines(pins, |pin| {
-        format!("{}  {}", pin.label, trust_state(pin, now))
+        format!(
+            "{}  {}, {}",
+            pin.label,
+            trust_state(pin, now),
+            management_name(pin.management)
+        )
     })
 }
 
@@ -341,6 +428,8 @@ impl LinkedProcess {
             policy: Some(policy.clone()),
             diffs: Arc::default(),
             merges: Arc::default(),
+            accounts: Arc::new(Accounts::new(accounts::registry())),
+            managers: Some(store.managers()),
         }));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),
@@ -648,6 +737,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: (label == REVOKED_HUB).then_some(0),
+            management: Default::default(),
         }
     }
 

@@ -54,7 +54,8 @@ use caudra_link::todos::TodoSummary;
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
     Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator,
-    Invitation, Link, LinkError, LinkOptions, NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
+    Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
+    WIRE_VERSION,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -102,7 +103,7 @@ use directory::announced_name;
 pub(crate) use headless::machine_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
-    NodePolicy, hub_lines, hub_status, pair_hub, remove_hub,
+    NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub,
 };
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
@@ -208,15 +209,22 @@ struct Pairing {
 
 impl Pairing {
     /// The scopes node `id` holds while it may link, saving the name `label`
-    /// gives it when it has none yet; `None` once it may not.
-    fn admit(&self, id: &str, label: Option<&NodeLabel>) -> Option<BTreeSet<Scope>> {
+    /// gives it when it has none yet, and whether it lets this hub manage
+    /// it; `None` once it may not.
+    fn admit(
+        &self,
+        id: &str,
+        label: Option<&NodeLabel>,
+        management: Management,
+    ) -> Option<BTreeSet<Scope>> {
         if self.registry.revoked(id) {
             return None;
         }
-        if let Some(label) = label
-            && let Err(error) = self.registry.name(id, label.as_str())
+        if let Err(error) = self
+            .registry
+            .told(id, label.map(NodeLabel::as_str), management)
         {
-            tracing::warn!(node = %id, %error, "could not save the name a node gave itself");
+            tracing::warn!(node = %id, %error, "could not save what a node told of itself");
         }
         self.registry
             .list()
@@ -304,6 +312,8 @@ struct Attached {
     carries: Carries,
     /// What the process last said of how often the node's lists changed.
     heard: Option<Heard>,
+    /// Whether the process lets this hub manage the node, as it last told.
+    management: Management,
 }
 
 /// What a process's link carries besides its control channel. Only a link
@@ -843,7 +853,9 @@ impl LinkHub {
                 attached.link.clone(),
                 Arc::clone(&self.auth),
             ));
-            return NodeLookup::Found(node, linked.scopes.clone());
+            let managed =
+                linked.kind == NodeKind::Local || attached.management == Management::Managing;
+            return NodeLookup::Found(node, Scope::held(linked.scopes.clone(), managed));
         }
         let pairing = Arc::clone(&self.pairing);
         match blocking(move || pairing.registry.list()).await {
@@ -1088,7 +1100,7 @@ impl LinkHub {
             let grants = self.grants.load(Ordering::Relaxed);
             let admitted = match kind {
                 NodeKind::Local => Some(Scope::all()),
-                NodeKind::Remote => self.admit(id, hello.label.clone()).await,
+                NodeKind::Remote => self.admit(id, hello.label.clone(), hello.management).await,
             };
             let linked = self.linked();
             if self.grants.load(Ordering::Relaxed) == grants {
@@ -1129,6 +1141,7 @@ impl LinkHub {
             policy: hello.policy.clone().into(),
             carries,
             heard: None,
+            management: hello.management,
         });
         self.note_presence(id, Some(node), false);
         drop(linked);
@@ -1143,9 +1156,14 @@ impl LinkHub {
     }
 
     /// [`Pairing::admit`], off the runtime's workers.
-    async fn admit(&self, id: &str, label: Option<NodeLabel>) -> Option<BTreeSet<Scope>> {
+    async fn admit(
+        &self,
+        id: &str,
+        label: Option<NodeLabel>,
+        management: Management,
+    ) -> Option<BTreeSet<Scope>> {
         let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
-        blocking(move || pairing.admit(&id, label.as_ref()))
+        blocking(move || pairing.admit(&id, label.as_ref(), management))
             .await
             .ok()
             .flatten()
@@ -1260,6 +1278,10 @@ impl LinkHub {
                 Ok(Message::Unlink { .. }) => {
                     link.close(CloseCode::LinkDisabled);
                     return;
+                }
+                Ok(Message::Management { management }) => {
+                    self.note_management(id, instance, management).await;
+                    Ok(())
                 }
                 Ok(Message::PunchRequest { round, local }) => match seen {
                     Some(seen) => self.punch_toward(id, link, seen, round, local, &mut punching),
@@ -1399,6 +1421,39 @@ impl LinkHub {
             .is_some_and(|presence| presence.revoked)
     }
 
+    /// Notes that `instance` of node `id` lets this hub manage the node, or
+    /// no longer does. It saves that for when the node is offline before the
+    /// node's listing shows it, so the listing never changes back.
+    async fn note_management(&self, id: &str, instance: &Locator, management: Management) {
+        let remote = self
+            .linked()
+            .get(id)
+            .is_some_and(|node| node.kind == NodeKind::Remote);
+        if remote {
+            let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
+            match blocking(move || pairing.registry.told(&id, None, management)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not save whether a node lets this hub manage it");
+                }
+                Err(error) => tracing::warn!(%error, "saving a node's management did not finish"),
+            }
+        }
+        {
+            let mut linked = self.linked();
+            let Some(attached) = linked.get_mut(id).and_then(|node| {
+                node.instances
+                    .iter_mut()
+                    .find(|attached| attached.instance == *instance)
+            }) else {
+                return;
+            };
+            attached.management = management;
+        }
+        tracing::info!(node = %id, ?management, "a node changed whether this hub manages it");
+        self.changed.notify_one();
+    }
+
     fn note_policy(&self, id: &str, instance: &Locator, policy: PolicyView) {
         let mut linked = self.linked();
         let Some(node) = linked.get_mut(id) else {
@@ -1473,7 +1528,13 @@ fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
         last_seen: Some(record.last_seen),
         revoked_at: record.revoked_at,
         scopes: record.scopes,
-        ..linked_view(record.id, label, NodeKind::Remote, linked)
+        ..linked_view(
+            record.id,
+            label,
+            NodeKind::Remote,
+            linked,
+            record.management,
+        )
     }
 }
 
@@ -1481,12 +1542,30 @@ fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
 fn local_view(id: String, linked: &Linked) -> NodeView {
     NodeView {
         scopes: Scope::all(),
-        ..linked_view(id, LOCAL_LABEL.to_owned(), NodeKind::Local, Some(linked))
+        ..linked_view(
+            id,
+            LOCAL_LABEL.to_owned(),
+            NodeKind::Local,
+            Some(linked),
+            Management::Managing,
+        )
     }
 }
 
-fn linked_view(id: String, label: String, kind: NodeKind, linked: Option<&Linked>) -> NodeView {
+/// A node as listed, linked now when `linked` holds it, and the management
+/// it told last, which a process linked now tells better.
+fn linked_view(
+    id: String,
+    label: String,
+    kind: NodeKind,
+    linked: Option<&Linked>,
+    told: Management,
+) -> NodeView {
     let instances = instance_views(linked);
+    let management = match linked.and_then(|node| node.manager().ok()) {
+        Some(attached) if kind == NodeKind::Remote => attached.management,
+        _ => told,
+    };
     let sessions = linked.map_or_else(SessionCounts::default, |node| SessionCounts {
         total: node.sessions.len(),
         offline: node
@@ -1506,6 +1585,8 @@ fn linked_view(id: String, label: String, kind: NodeKind, linked: Option<&Linked
         created_at: None,
         last_seen: None,
         revoked_at: None,
+        managed: management == Management::Managing,
+        no_manage: management == Management::OptedOut,
     }
 }
 
@@ -1545,6 +1626,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         required_features: BTreeSet::new(),
         policy: Policy::default(),
         label: None,
+        management: Management::Operational,
     }
 }
 

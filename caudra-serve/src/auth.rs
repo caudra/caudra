@@ -1183,7 +1183,6 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::Access;
-    use crate::accounts::{ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH};
     use crate::acp_socket::TICKET_PATH;
     use crate::addresses::ADDRESSES_PATH;
     use crate::browser::STATUS_PATH as BROWSER_STATUS_PATH;
@@ -1209,6 +1208,8 @@ pub(crate) mod tests {
         REVIEWS_PATH, STATE_PATH, THREADS_PATH, UPDATE_BRANCH_PATH, VIEWED_PATH,
     };
     use crate::interfaces::pair_interfaces;
+    use crate::manage::CAPABILITIES_PATH;
+    use crate::manage::accounts::{ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH};
     use crate::notification_policy::{NOTIFICATIONS_PATH, SESSION_NOTIFICATIONS_PATH};
     use crate::pairing::{DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
     use crate::projects::{
@@ -1266,9 +1267,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 83] = [
-        (Method::GET, ACCOUNTS_PATH),
-        (Method::POST, ACCOUNTS_REFRESH_PATH),
+    const HUB_ROUTES: [(Method, &str); 81] = [
         (Method::GET, ADDRESSES_PATH),
         (Method::POST, DIRECT_PUNCH_PATH),
         (Method::POST, DIRECT_GATHER_PATH),
@@ -1352,7 +1351,10 @@ pub(crate) mod tests {
         (Method::GET, PAIRING_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
-    const NODE_ROUTES: [(Method, &str); 25] = [
+    const NODE_ROUTES: [(Method, &str); 28] = [
+        (Method::GET, CAPABILITIES_PATH),
+        (Method::GET, ACCOUNTS_PATH),
+        (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, SEARCH_PATH),
         (Method::GET, HELD_PATH),
         (Method::GET, PROJECTS_PATH),

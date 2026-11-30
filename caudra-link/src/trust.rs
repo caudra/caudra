@@ -54,6 +54,26 @@ pub enum TrustState {
     Active,
 }
 
+/// Whether a paired hub manages this node: changes its settings and
+/// accounts for it. At most one hub manages a node; the others only reach
+/// its workloads.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Management {
+    Managing,
+    #[default]
+    Operational,
+    /// Paired with `--no-manage`, or management was stopped here: the hub
+    /// manages it only once the node's owner hands it management.
+    OptedOut,
+}
+
+impl Management {
+    pub fn is_operational(&self) -> bool {
+        *self == Self::Operational
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubPin {
     pub id: String,
@@ -71,6 +91,8 @@ pub struct HubPin {
     pub expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Management::is_operational")]
+    pub management: Management,
 }
 
 impl HubPin {
@@ -166,11 +188,39 @@ impl HubTrust {
                 if old.revoked_at.is_some() && pin.revoked_at.is_none() {
                     return Err(LinkError::Closed(crate::CloseCode::Revoked));
                 }
-                *old = pin.clone();
+                *old = HubPin {
+                    management: old.management,
+                    ..pin.clone()
+                };
             } else {
-                hubs.push(pin.clone());
+                hubs.push(HubPin {
+                    management: Management::Operational,
+                    ..pin.clone()
+                });
             }
             Ok(())
+        })
+    }
+
+    /// Sets whether hub `id` manages this node, the only way a pin's
+    /// [`Management`] changes. A hub made [`Management::Managing`] takes
+    /// management from any other, which becomes operational. False when no
+    /// hub has that id.
+    pub fn set_management(&self, id: &str, management: Management) -> Result<bool> {
+        self.update(|hubs| {
+            if !hubs.iter().any(|pin| pin.id == id) {
+                return Ok(false);
+            }
+            for pin in hubs.iter_mut() {
+                if pin.id == id {
+                    pin.management = management;
+                } else if management == Management::Managing
+                    && pin.management == Management::Managing
+                {
+                    pin.management = Management::Operational;
+                }
+            }
+            Ok(true)
         })
     }
 
@@ -212,5 +262,95 @@ impl HubTrust {
             self.save(&pin)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::{Builder, TempDir};
+    use test_case::test_case;
+
+    use super::{AddressKind, HubPin, HubTrust, Management, TrustState};
+    use crate::NodeIdentity;
+
+    const FIRST: &str = "first";
+    const SECOND: &str = "second";
+    const UNKNOWN: &str = "unknown";
+    const ADDRESS: &str = "https://localhost/link";
+    const DIRECTORY_MODE: u32 = 0o700;
+
+    fn trusting(ids: &[&str]) -> (TempDir, HubTrust) {
+        let mut builder = Builder::new();
+        #[cfg(unix)]
+        builder.permissions(Permissions::from_mode(DIRECTORY_MODE));
+        let directory = builder.tempdir().unwrap();
+        let trust = HubTrust::open(directory.path()).unwrap();
+        for id in ids {
+            trust
+                .save(&HubPin {
+                    id: (*id).to_owned(),
+                    url: ADDRESS.to_owned(),
+                    url_kind: AddressKind::Direct,
+                    addresses: Vec::new(),
+                    label: (*id).to_owned(),
+                    identity: NodeIdentity::generate().unwrap().public().clone(),
+                    state: TrustState::Active,
+                    created_at: 0,
+                    expires_at: None,
+                    revoked_at: None,
+                    management: Management::Managing,
+                })
+                .unwrap();
+        }
+        (directory, trust)
+    }
+
+    fn managements(trust: &HubTrust) -> Vec<Management> {
+        trust
+            .list()
+            .unwrap()
+            .iter()
+            .map(|pin| pin.management)
+            .collect()
+    }
+
+    #[test]
+    fn a_saved_pin_never_sets_its_own_management() {
+        let (_directory, trust) = trusting(&[FIRST]);
+        trust.set_management(FIRST, Management::OptedOut).unwrap();
+        let pin = trust.list().unwrap().remove(0);
+
+        trust
+            .save(&HubPin {
+                management: Management::Managing,
+                ..pin
+            })
+            .unwrap();
+
+        assert_eq!(managements(&trust), [Management::OptedOut]);
+    }
+
+    #[test_case(SECOND, Management::Managing, &[Management::Operational, Management::Managing] ; "managing_takes_it_from_the_other")]
+    #[test_case(FIRST, Management::OptedOut, &[Management::OptedOut, Management::Operational] ; "opting_out_leaves_the_others")]
+    fn at_most_one_hub_manages(id: &str, management: Management, expected: &[Management]) {
+        let (_directory, trust) = trusting(&[FIRST, SECOND]);
+        trust.set_management(FIRST, Management::Managing).unwrap();
+
+        assert!(trust.set_management(id, management).unwrap());
+
+        assert_eq!(managements(&trust), expected);
+    }
+
+    #[test]
+    fn an_unknown_hub_changes_nothing() {
+        let (_directory, trust) = trusting(&[FIRST]);
+
+        assert!(!trust.set_management(UNKNOWN, Management::Managing).unwrap());
+        assert_eq!(managements(&trust), [Management::Operational]);
     }
 }

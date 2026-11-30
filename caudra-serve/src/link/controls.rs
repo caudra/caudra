@@ -407,7 +407,7 @@ impl LinkedControl {
 
     /// Pairs and starts any newly selected hub. Blocks; run off the UI executor.
     pub fn pair(&self, invitation: &str) -> Result<String, NodeError> {
-        let pin = pair_pin(&self.dialer.store, invitation, None)?;
+        let pin = pair_pin(&self.dialer.store, invitation, None, true)?;
         let hubs = chosen(
             &self.dialer.store,
             &self.selected,

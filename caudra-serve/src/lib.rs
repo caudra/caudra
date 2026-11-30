@@ -2,7 +2,6 @@
 //! own beside the smol agent side.
 
 mod access;
-mod accounts;
 mod acp_socket;
 mod addresses;
 pub mod agents;
@@ -35,6 +34,7 @@ mod link;
 mod mail_ingress;
 pub mod mail_stream;
 pub mod mail_tokens;
+mod manage;
 mod media;
 mod node;
 mod notification_policy;
@@ -119,9 +119,6 @@ use url::{Host, Url};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
-#[cfg(test)]
-use accounts::AccountSource;
-use accounts::Accounts;
 use acp_socket::{SocketLimits, Sockets};
 #[cfg(feature = "web-ui")]
 use assets::web_ui_build;
@@ -138,6 +135,9 @@ use instance::{SERVE_DIRECTORY, ServerUrl};
 use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
 use link::{HostedSessions, LinkHub};
+#[cfg(test)]
+use manage::accounts::AccountSource;
+use manage::accounts::{self, Accounts};
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
 use placeholder::web_ui_build;
@@ -177,8 +177,8 @@ pub use link::{
     NodeLabel, NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE,
     accept_collection, change_mail_token, collection_lines, create_mail_subscription,
     create_mail_token, grant_node, hub_lines, hub_reach, hub_status, invite_node, leave_collection,
-    mail_command, mail_subscriptions, mail_tokens, node_lines, pair_hub, pause_mail, remove_hub,
-    remove_mail_subscription, revoke_mail_token, revoke_node, share_collection,
+    mail_command, mail_subscriptions, mail_tokens, manage_hub, node_lines, pair_hub, pause_mail,
+    remove_hub, remove_mail_subscription, revoke_mail_token, revoke_node, share_collection,
 };
 pub use pairing::settled_pairing;
 pub use projects::Projects;
@@ -804,6 +804,8 @@ impl Server {
             policy: None,
             diffs: Arc::default(),
             merges: Arc::default(),
+            accounts,
+            managers: None,
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());
@@ -841,7 +843,6 @@ impl Server {
             connect: Arc::clone(&connect),
             push,
             live,
-            accounts,
             pairing,
             device_sessions,
         });
