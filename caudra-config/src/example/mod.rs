@@ -62,6 +62,7 @@ pub struct Entry {
     pub max: Option<u64>,
     pub env: Option<&'static str>,
     pub description: String,
+    pub secret: bool,
 }
 
 /// Which lines of a reference are live TOML.
@@ -189,6 +190,7 @@ impl Entry {
             max: None,
             env: None,
             description,
+            secret: false,
         }
     }
 
@@ -211,6 +213,7 @@ impl From<&ConfigField> for Entry {
             min: field.min,
             max: field.max,
             env: field.env,
+            secret: field.secret,
             ..Self::new(
                 field.name,
                 field.ty,

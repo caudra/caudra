@@ -8,14 +8,15 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 
 use caudra_providers::Timeouts;
+use caudra_providers::accounts::login_flow::{LoginInput, LoginOptions, LoginRequest, begin};
 use caudra_providers::accounts::{
     AccountKind, AccountStatus, AccountTier, LoginCredential, LoginTarget, PoolStatus, SavedLogin,
     fetch_account_usage, login_target, pool_status, rename_account, save_login, select_account,
     sign_out,
 };
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{AccountIdentity, AccountName, AccountSelection, StoredSecret};
-use caudra_storage::auth::{ProviderCredentials, now_millis};
+use caudra_storage::accounts::{AccountIdentity, AccountName, AccountSelection};
+use caudra_storage::auth::now_millis;
 
 use super::subcmd::PROVIDER_SLUG_WIDTH;
 
@@ -290,14 +291,11 @@ pub(super) fn save_key(
     api_key: String,
     name: Option<AccountName>,
 ) -> Result<SavedLogin> {
-    let login = LoginCredential {
-        secret: StoredSecret::ApiKey(ProviderCredentials {
-            api_key,
-            host: None,
-        }),
-        identity: AccountIdentity::default(),
+    let request = LoginRequest::ApiKey {
+        provider: slug.to_owned(),
     };
-    save(storage, slug, login, name)
+    let finished = begin(request, &LoginOptions::default())?.finish(LoginInput::ApiKey(api_key))?;
+    save(storage, slug, finished.credential, name)
 }
 
 /// Stores `login` under `name`, or where [`login_name`] puts it, and says

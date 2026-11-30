@@ -405,6 +405,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Probability for a permission warning.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "auto_flag",
@@ -415,6 +416,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Probability for escalating an eligible Auto call.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "content_injection",
@@ -425,6 +427,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Probability that sampled content attempts instruction injection.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "content_addressed_to_agent",
@@ -435,6 +438,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Probability that sampled content addresses the agent.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "routing_confidence",
@@ -445,6 +449,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Confidence required to suggest a skill or a `code` module. Subagent routing picks the Fast model when this much difficulty probability is at or below routine work, and the Best model when this much is on open-ended work. Memory duplicates and output pointers name a candidate only at or above this relevance probability.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "goal_skip_below",
@@ -455,6 +460,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Skip an evaluator at or below this completion probability, within the continuation budget.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "shell_writes",
@@ -465,6 +471,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Optional project-write warning threshold. Omission leaves the warning disabled. There is no built-in enforcement threshold.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "question_tool_nudge",
@@ -475,6 +482,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "todo_nudge",
@@ -485,6 +493,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Minimum noul score for treating a request as multi-step work, which lets the todo-list reminder go in after one edit. It applies only in `advise`. Errors and lower scores leave the configured edit count in force.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "relevance_floor",
@@ -495,6 +504,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Relevance probability below which an enforcing rerank feature prunes or demotes a candidate. Memory search omits it, compaction retention keeps a newer result in its place, and tool search ranks it after the candidates judged relevant, in keyword order. A list the engine could not judge is never emptied.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "recall_confidence",
@@ -505,6 +515,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Relevance probability a note needs before memory recall names it in a reminder.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "index_confidence",
@@ -515,6 +526,7 @@ impl DecisionThresholds {
             env: None,
             choices: &[],
             description: "Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`.",
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -795,6 +807,7 @@ impl DecisionsConfig {
             env: None,
             choices: &[],
             description: "Positive decision-request deadline in milliseconds, separate from shell execution timeouts. Tool search and every reranking feature except memory recall use `rerank_timeout_ms` instead.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "rerank_timeout_ms",
@@ -805,6 +818,7 @@ impl DecisionsConfig {
             env: None,
             choices: &[],
             description: "Positive deadline in milliseconds for tool search and the reranking features, per 16 candidates a request judges. A request holds up to 64, so a full one waits up to four budgets. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from a `code` snippet may ask for up to the larger of the two.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "browser_timeout_ms",
@@ -815,6 +829,7 @@ impl DecisionsConfig {
             env: None,
             choices: &[],
             description: "Positive deadline in milliseconds for one decision of the `browser` feature, which can carry screenshots.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "log",
@@ -825,6 +840,7 @@ impl DecisionsConfig {
             env: None,
             choices: &[],
             description: "Retain bounded decision records in the local `caudra.db`.",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "log_retention_days",
@@ -835,6 +851,7 @@ impl DecisionsConfig {
             env: None,
             choices: &[],
             description: "Positive retention period for decision records.",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "features",
@@ -845,6 +862,7 @@ impl DecisionsConfig {
             env: None,
             choices: &[],
             description: "Per-feature modes below.",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "thresholds",
@@ -855,6 +873,7 @@ impl DecisionsConfig {
             env: None,
             choices: &[],
             description: "Probability thresholds, all finite and from 0 to 1 inclusive.",
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -1032,6 +1051,7 @@ impl DecisionEndpoint {
             env: None,
             choices: &[],
             description: "Decision wire protocol: `typesafe`, `openai`, or `google`. Never inferred from the URL or model.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "base_url",
@@ -1042,6 +1062,8 @@ impl DecisionEndpoint {
             env: None,
             choices: &[],
             description: "Decision API base URL. TypeSafe takes a root such as `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI and Google take a versioned base, such as `https://api.openai.com/v1` or `https://generativelanguage.googleapis.com/v1beta`, and append `/decisions`. A path prefix stays, and a full endpoint is rejected. `{env:NAME}` reads the base from the environment. HTTPS is required, except for numeric loopback HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or control characters.",
+            secret: true,
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "model",
@@ -1054,6 +1076,7 @@ impl DecisionEndpoint {
             env: None,
             choices: &[],
             description: "Decision model identifier, nonblank and without control characters.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "api_key_env",
@@ -1064,6 +1087,7 @@ impl DecisionEndpoint {
             env: None,
             choices: &[],
             description: "Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "allow_http",
@@ -1074,6 +1098,7 @@ impl DecisionEndpoint {
             env: None,
             choices: &[],
             description: "Opt-in for plain HTTP to a non-loopback host. Use only with transport protection you control, such as a trusted encrypted tunnel.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "images",
@@ -1084,6 +1109,7 @@ impl DecisionEndpoint {
             env: None,
             choices: &[],
             description: "Whether features such as `browser` may send screenshots to this endpoint. `false` keeps it to text. TypeSafe takes text only and refuses `true`.",
+            ..ConfigField::GLOBAL
         },
     ];
 

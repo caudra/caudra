@@ -11,7 +11,7 @@ use caudra_config_macro::ConfigSection;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{ConfigError, ConfigField, ConfigValue};
+use crate::{ConfigError, ConfigField, ConfigValue, FieldScope};
 
 pub const BROWSER_TABLE: &str = "browser";
 pub const EASYLIST: &str = "easylist";
@@ -110,7 +110,7 @@ pub enum BrowserDriver {
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, ConfigSection)]
 #[serde(default, deny_unknown_fields)]
-#[config(section = "browser")]
+#[config(section = "browser", scope = "global")]
 pub struct BrowserConfig {
     #[config(default = None, ty = "string", default_varies = "the first Chrome, Chromium, Edge or Brave found on this machine, then Chrome for Testing in Caudra's cache, then Playwright's",
              desc = "Chrome or Chromium executable the built-in browser of `caudra serve` runs. A full build includes DevTools, and `chrome-headless-shell` does not")]
@@ -133,6 +133,7 @@ pub struct BrowserConfig {
         default = Vec::new(),
         ty = "string[]",
         default_doc = "[]",
+        secret,
         desc = "Filter lists that block ads and trackers in each project's own browser profile and in each new named profile. Each entry is `easylist`, `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the absolute path of one on this machine. Downloaded lists refresh every 24 hours. Filters never block the page a tab navigates to, only what the page loads. A named profile keeps the lists it was made with until `caudra browser profile filters` changes them"
     )]
     pub filter_lists: Vec<FilterList>,
