@@ -1,16 +1,21 @@
+use std::convert::Infallible;
 use std::fs;
+use std::future::ready;
 use std::io::{Cursor, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 
+use axum::body::Bytes;
 use caudra_agent::code::sheet::book::{Book, CellInput};
 use caudra_agent::code::sheet::engine::testing::{
     PAST_THE_VIEWER, holding, past_the_viewer, summed_in_groups,
 };
 use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
 use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, MAX_FILE_BYTES, SheetError};
-use http::header::CACHE_CONTROL;
+use futures_util::{StreamExt, stream};
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH};
 use http::{Method, StatusCode};
+use reqwest::Body;
 use serde_json::{Value, json};
 use test_case::test_case;
 use url::form_urlencoded;
@@ -24,8 +29,8 @@ use crate::routes::NO_STORE;
 use crate::test_server::{RawReply, Reply, self_path};
 use crate::workbench::SHEET_CONVERT_PATH;
 use crate::workbench::sheets::{
-    LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER,
-    SHEET_SAVE_REFUSED_HEADER, TAKEN,
+    CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, LOSSY, MAX_CONVERSIONS, SHEET_DROPPED_HEADER,
+    SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER, TAKEN,
 };
 
 const BOOK: &str = "budget.xlsx";
@@ -584,8 +589,6 @@ fn workbook_bytes_past_the_viewers_engine_convert_read_only() {
 }
 
 #[test_case(b"not a workbook".to_vec(), StatusCode::UNPROCESSABLE_ENTITY ; "bytes_that_are_no_workbook")]
-#[test_case(vec![0; MAX_FILE_BYTES as usize + 1], StatusCode::PAYLOAD_TOO_LARGE ; "past_the_workbook_bound")]
-#[test_case(vec![0; MAX_ENGINE_BYTES as usize + 1], StatusCode::PAYLOAD_TOO_LARGE ; "past_the_body_limit")]
 #[test_case(too_deep().save().unwrap(), StatusCode::PAYLOAD_TOO_LARGE ; "formulas_past_the_limits")]
 fn workbook_bytes_the_engine_cannot_load_are_refused(body: Vec<u8>, status: StatusCode) {
     let fixture = Fixture::new();
@@ -596,6 +599,66 @@ fn workbook_bytes_the_engine_cannot_load_are_refused(body: Vec<u8>, status: Stat
         "{}",
         String::from_utf8_lossy(&reply.body)
     );
+}
+
+/// Sends `sent` and then waits forever, declaring `declared` as the body's length, so only a reply
+/// that reads no further comes back.
+fn convert_unfinished(fixture: &Fixture, sent: Vec<u8>, declared: Option<u64>) -> RawReply {
+    let endless =
+        stream::once(ready(Ok::<_, Infallible>(Bytes::from(sent)))).chain(stream::pending());
+    fixture.server.send_raw(
+        Some(fixture.server.origin()),
+        Method::POST,
+        &self_path(SHEET_CONVERT_PATH),
+        |request| {
+            let request = request
+                .bearer_auth(&fixture.token)
+                .timeout(CONVERSION_WAIT * 4)
+                .body(Body::wrap_stream(endless));
+            match declared {
+                Some(size) => request.header(CONTENT_LENGTH, size),
+                None => request,
+            }
+        },
+    )
+}
+
+fn convert_unread(fixture: &Fixture, declared: u64) -> RawReply {
+    convert_unfinished(fixture, b"PK".to_vec(), Some(declared))
+}
+
+#[test]
+fn bytes_declared_past_the_workbook_bound_are_refused_unread() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        convert_unread(&fixture, MAX_FILE_BYTES + 1).status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[test]
+fn undeclared_bytes_past_the_workbook_bound_are_refused_once_read_that_far() {
+    let fixture = Fixture::new();
+    let past = vec![0; MAX_FILE_BYTES as usize + 1];
+    assert_eq!(
+        convert_unfinished(&fixture, past, None).status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[test]
+fn bytes_past_the_conversions_at_once_wait_unread_and_are_refused() {
+    let fixture = Fixture::new();
+    let _held = fixture
+        .server
+        .block_on(CONVERSIONS.acquire_many(MAX_CONVERSIONS as u32))
+        .unwrap();
+
+    let reply = convert_unread(&fixture, MAX_FILE_BYTES);
+
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["error"], CONVERSIONS_BUSY);
 }
 
 #[test]

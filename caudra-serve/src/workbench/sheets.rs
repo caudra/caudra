@@ -5,17 +5,21 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use caudra_agent::code::sheet::engine::Engine;
-use caudra_agent::code::sheet::{SheetError, require_xlsx};
+use caudra_agent::code::sheet::{SheetError, require_xlsx, within_bound};
 use caudra_files::fs::confined::{self, Root};
-use http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderName, StatusCode};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use url::form_urlencoded;
 
 use super::files::{EMPTY_PATH, FileQuery, HashReply, STALE, hash, require_file};
@@ -43,6 +47,13 @@ const DROPPED_SEPARATOR: &str = ", ";
 pub(super) const LOSSY: &str =
     "The save would drop features the viewer cannot keep, so it wrote nothing:";
 pub(super) const TAKEN: &str = "A file is already at this path, so the save wrote nothing";
+/// The conversions of bytes a viewer sends that hold their body at once: both sides of two diffs.
+pub(super) const MAX_CONVERSIONS: usize = 4;
+pub(super) const CONVERSION_WAIT: Duration = Duration::from_secs(5);
+pub(super) const CONVERSIONS_BUSY: &str =
+    "Too many workbooks are converting. Try again in a moment";
+
+pub(super) static CONVERSIONS: Semaphore = Semaphore::const_new(MAX_CONVERSIONS);
 
 /// A workbook in the engine's encoding. Never cached: a file changes in place, and the encoding
 /// of a stored version changes with the engine.
@@ -145,6 +156,25 @@ pub(super) async fn sheet(
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
         .map_err(refused)
+}
+
+/// Lets a conversion's body in only while one of [`CONVERSIONS`] is free, waiting no longer than
+/// [`CONVERSION_WAIT`] for one, so a burst of uploads never holds more than that many bodies or
+/// queues more blocking work. A body declared past the workbook bound is refused unread.
+pub(super) async fn conversion_permit(request: Request, next: Next) -> Result<Response, ApiError> {
+    let declared = request
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    if let Some(size) = declared {
+        within_bound(size).map_err(refused)?;
+    }
+    let _permit = timeout(CONVERSION_WAIT, CONVERSIONS.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, CONVERSIONS_BUSY))?;
+    Ok(next.run(request).await)
 }
 
 /// The `.xlsx` bytes a viewer already holds, such as a side of a diff, in the engine's encoding,

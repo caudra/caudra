@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
+use axum::middleware::from_fn;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -409,7 +410,9 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         )
         .route(
             SHEET_CONVERT_PATH,
-            post(sheets::convert_bytes).layer(DefaultBodyLimit::max(MAX_ENGINE_BYTES as usize)),
+            post(sheets::convert_bytes)
+                .layer(DefaultBodyLimit::max(MAX_FILE_BYTES as usize))
+                .layer(from_fn(sheets::conversion_permit)),
         )
         .route(
             "/worktrees/{id}/write",
