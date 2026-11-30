@@ -6,7 +6,7 @@ import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { saveEditors } from "@/media/editors"
-import { agentDrawing, agentEditing, agentVersion, type SheetFile } from "./editing"
+import { agentDrawing, agentEditing, agentWrites, type SheetFile } from "./editing"
 
 const parser = javascript.configure({ dialect: "ts" })
 const SESSION = "s"
@@ -157,18 +157,18 @@ describe("agentDrawing", () => {
   })
 })
 
-describe("agentVersion", () => {
+describe("agentWrites", () => {
   const write = progress({ type: "code_progress", id: CALL, index: 0, call: drawingCall("update", "success", HASH) })
+  const versions = (shown: ChatSession, file: SheetFile) => [...agentWrites({ [SESSION]: shown }, file).values()]
 
   test("a version a drawing call of the latest turn left is the agent's, after the turn too", () => {
-    expect(agentVersion({ [SESSION]: session(started, code(), write, finished, ended) }, DRAWING_FILE, HASH)).toBe(true)
+    expect(versions(session(started, code(), write, finished, ended), DRAWING_FILE)).toEqual([HASH])
   })
 
-  test.each<[string, ChatSession, SheetFile, string]>([
-    ["another version", session(started, code(), write), DRAWING_FILE, OTHER_HASH],
-    ["another file", session(started, code(), write), { path: `${CWD}/other.excalidraw` }, HASH],
-    ["a session on another machine", { ...session(started, code(), write), node: OTHER_NODE }, DRAWING_FILE, HASH],
-  ])("%s is no version of the agent's", (_name, shown, file, hash) => {
-    expect(agentVersion({ [SESSION]: shown }, file, hash)).toBe(false)
+  test.each<[string, ChatSession, SheetFile]>([
+    ["another file", session(started, code(), write), { path: `${CWD}/other.excalidraw` }],
+    ["a session on another machine", { ...session(started, code(), write), node: OTHER_NODE }, DRAWING_FILE],
+  ])("%s holds no version of the agent's", (_name, shown, file) => {
+    expect(versions(shown, file)).toEqual([])
   })
 })

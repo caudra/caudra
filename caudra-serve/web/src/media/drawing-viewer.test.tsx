@@ -23,7 +23,7 @@ import { createSendGate } from "@/store/send-gate"
 import type { TextSnapshot } from "@/workbench/model"
 import { VIEW_PIXELS } from "./drawing-render"
 import { keptDrawings, SAVE_DELAY_MS } from "./drawing-saver"
-import DrawingViewer from "./drawing-viewer"
+import DrawingViewer, { AGENT_ANSWER_WAIT_MS } from "./drawing-viewer"
 import {
   ADD_SELECTION,
   ADD_TO_CHAT,
@@ -950,6 +950,7 @@ const ADDED = { ...BOX, id: "added", x: 400, version: 1 }
 const turnStarted: ChatEvent = { type: "turn-started", promptId: "p" }
 const codeStarted: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: CODE_CALL, title: "", status: "in_progress", _meta: { caudra: { toolName: "code" } } } }
 const codeEnded: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: CODE_CALL, status: "completed" } }
+const turnEnded: ChatEvent = { type: "turn-ended", promptId: "p", stopReason: "end_turn", error: null }
 
 /** A `drawing.update` of the drawing in a `code` call, under way, or done once it left the version `hash`. */
 function drawingUpdate(hash?: string, named = NAME): ChatEvent {
@@ -1099,6 +1100,51 @@ test("an agent's version the page sees before the call's answer waits for it, th
   agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
   await settled(() => scenes.length === 1)
   expect([editor().initialData === opened, scenes[0].elements]).toMatchObject([true, [{ id: BOX.id, x: MOVED.x }]])
+})
+
+test("a file back at a version the agent left, which the editor merged in and saved over, is another writer's, so the edits made since wait for the person's choice", async () => {
+  const disk = new Disk()
+  const { show, scenes, change } = await editingAt([BOX])
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded, turnEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([MOVED]))
+  await settled(() => scenes.length === 1)
+  change([{ ...MOVED, version: 3 }])
+  await elapse(SAVE_DELAY_MS)
+  await settled(() => disk.files.get(NAME) === SAVED_HASH && status() === SAVED)
+  show({ kind: "text", contents: drawing([{ ...MOVED, version: 3 }]), hash: SAVED_HASH })
+  await settle()
+
+  change([{ ...MOVED, version: 4 }])
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([MOVED]))
+  await elapse(SAVE_DELAY_MS)
+  await settled(() => conflict() !== null)
+  expect([scenes.length, disk.files.get(NAME)]).toEqual([1, AGENT_HASH])
+})
+
+test("a version an agent's call left before the editor opened is another writer's when the file goes back to it", async () => {
+  new Disk()
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded, turnEnded)
+  const { show, scenes } = await editingAt([BOX])
+  const opened = editor().initialData
+  show(agentVersion([MOVED]))
+  await settled(() => editorRoot() !== null && editor().initialData !== opened)
+  expect([editor().initialData.elements[0]?.x, scenes]).toEqual([MOVED.x, []])
+})
+
+test("another program's change while a turn that writes no drawing runs waits for the turn no longer than a bound, then opens the editor again", async () => {
+  new Disk()
+  const { show, scenes } = await editingAt([BOX])
+  const opened = editor().initialData
+  agent(turnStarted)
+  show({ kind: "text", contents: drawing([MOVED]), hash: OUTSIDE_HASH })
+  await elapse(AGENT_ANSWER_WAIT_MS - 1)
+  expect(editor().initialData).toBe(opened)
+
+  await elapse(1)
+  await settled(() => editorRoot() !== null && editor().initialData !== opened)
+  expect([editor().initialData.elements[0]?.x, scenes]).toEqual([MOVED.x, []])
 })
 
 test("an agent call that puts the file back at the version the editor opened merges in too", async () => {

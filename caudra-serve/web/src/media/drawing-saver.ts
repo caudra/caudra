@@ -39,6 +39,9 @@ export class DrawingSaver {
   private onDisk: string | null
   /** A version a read found the file back at, which the next read confirms or not. */
   private doubted: string | null = null
+  /** The agent's writes of the file, by key, that the editor merged in or opened after, so a file
+   * back at one of their versions is no longer the agent's. */
+  private readonly taken = new Set<string>()
   private scene: (() => Promise<string>) | null = null
   private pending: () => boolean = () => false
   private touched = false
@@ -104,6 +107,16 @@ export class DrawingSaver {
       this.echoes = this.echoes.slice(this.echoes.indexOf(hash) + 1)
     }
     return false
+  }
+
+  /** Tells the saver that the editor merged in, or opened after, the agent's writes `keys`. */
+  take(keys: Iterable<string>) {
+    for (const key of keys) this.taken.add(key)
+  }
+
+  /** Whether the editor merged in, or opened after, the agent's write `key`. */
+  took(key: string): boolean {
+    return this.taken.has(key)
   }
 
   /** Reads the editor's scene as the file's text whenever a save starts, once the editor has

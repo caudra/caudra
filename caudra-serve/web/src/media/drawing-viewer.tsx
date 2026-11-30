@@ -1,6 +1,7 @@
 import { lazy, Suspense, useContext, useEffect, useId, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react"
 import { AtSignIcon, TextQuoteIcon } from "lucide-react"
 import { toast } from "sonner"
+import { useShallow } from "zustand/react/shallow"
 
 import { useResolvedTheme } from "#web/components/theme"
 import { DocsLinks, docsLinkPlace } from "#web/docs/links"
@@ -18,8 +19,8 @@ import { nodeOf } from "@/lib/node"
 import { knownLinks, offerAttach, openEditor, subscribeLinks } from "@/media/editors"
 import { mediaKey, type DrawingMedia, type FileSource } from "@/media/model"
 import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
-import { agentDrawing, agentTurn, agentVersion } from "@/sheet/editing"
-import { useApp } from "@/store"
+import { agentDrawing, agentTurn, agentWrites } from "@/sheet/editing"
+import { StoreContext, useApp } from "@/store"
 import { EVERY_SESSION } from "@/store/send-gate"
 import type { TextSnapshot } from "@/workbench/model"
 import { mediaError, mediaRequest } from "./client"
@@ -60,6 +61,9 @@ const NOT_EDITING: SaveState = { status: "saved" }
 const NO_UNSUBSCRIBE = () => {}
 const notEditing = () => NOT_EDITING
 const subscribeNone = () => NO_UNSUBSCRIBE
+const NO_WRITES: readonly string[] = []
+/** How long a change of the file waits for a turn that runs to answer with it as the agent's. */
+export const AGENT_ANSWER_WAIT_MS = 5000
 
 type Failure = { key: string; error: string }
 /** The editor the viewer shows: the hash of the file it opened, the drawing the viewer admitted
@@ -111,6 +115,7 @@ export default function DrawingViewer({
   const openFile = useApp((state) => state.openFile)
   const flushBeforeSend = useApp((state) => state.flushBeforeSend)
   const stop = useApp((state) => state.stop)
+  const store = useContext(StoreContext)!
   const parser = useSnippetParser()
   const [read, setRead] = useState<{ key: string; file: DrawingFile } | Failure | null>(null)
   const [failed, setFailed] = useState<{ key: string; error: unknown } | null>(null)
@@ -127,6 +132,7 @@ export default function DrawingViewer({
   const save = useSyncExternalStore(editing?.saver.subscribe ?? subscribeNone, editing?.saver.state ?? notEditing)
   const source = item.source.type === "file" ? item.source : null
   const fileKey = source && keyOf(source)
+  const shownFile = source !== null && filePath !== undefined ? { path: filePath, node: source.node } : null
   const kept = useSyncExternalStore(keptDrawings.subscribe, keptDrawings.all).find((entry) => entry.file === fileKey)
   const key = mediaKey(item)
   const shown = useRef(item)
@@ -200,7 +206,9 @@ export default function DrawingViewer({
     if (editing !== null || !canEdit || rereading) return
     const where = target()
     const write = async (text: string, base: string) => (await writeFileBytes(source, where, encoded(text), base, mediaRequest)).hash
-    setEditing({ hash: file.hash, drawing: drawing.scene, saver: new DrawingSaver(file.hash, file.text, write) })
+    const saver = new DrawingSaver(file.hash, file.text, write)
+    if (shownFile) saver.take(agentWrites(store.getState().sessions, shownFile).keys())
+    setEditing({ hash: file.hash, drawing: drawing.scene, saver })
   }, [editing, canEdit, rereading, file])
 
   const openLink = (href: string) => {
@@ -283,7 +291,7 @@ export default function DrawingViewer({
     }
   }, [editing])
 
-  const agentFile = editing !== null && source !== null && filePath !== undefined ? { path: filePath, node: source.node } : null
+  const agentFile = editing !== null ? shownFile : null
   useSyncExternalStore(subscribeLinks, knownLinks)
   const agent = useApp((state) => (agentFile ? agentDrawing(state.sessions, agentFile, parser) : null))
   const agentPath = agentFile?.path
@@ -307,12 +315,28 @@ export default function DrawingViewer({
     }
     if (saver.knows(file.hash) !== known) recheck()
   }, [editing, file])
-  const fromAgent = useApp((state) => agentFile !== null && changedHash !== null && agentVersion(state.sessions, agentFile, changedHash))
-  /** Whether a turn that may yet name the changed version as its own runs, so the change waits for it. */
-  const awaited = useApp((state) => agentFile !== null && changedHash !== null && agentTurn(state.sessions, agentFile) !== null)
+  /** The agent's writes that left the changed version, which the editor has not merged in or opened after. */
+  const fresh = useApp(
+    useShallow((state) =>
+      agentFile === null || changedHash === null || editing === null
+        ? NO_WRITES
+        : [...agentWrites(state.sessions, agentFile)].flatMap(([key, version]) => (version === changedHash && !editing.saver.took(key) ? [key] : []))
+    )
+  )
+  const fromAgent = fresh.length > 0
+  const turnRuns = useApp((state) => agentFile !== null && changedHash !== null && agentTurn(state.sessions, agentFile) !== null)
+  const [waitedFor, setWaitedFor] = useState<string | null>(null)
+  useEffect(() => {
+    if (!turnRuns || changedHash === null) return
+    const timer = setTimeout(() => setWaitedFor(changedHash), AGENT_ANSWER_WAIT_MS)
+    return () => clearTimeout(timer)
+  }, [turnRuns, changedHash])
+  /** Whether a turn that may yet name the changed version as its own runs, so the change waits for it,
+   * though no longer than `AGENT_ANSWER_WAIT_MS`. */
+  const awaited = turnRuns && waitedFor !== changedHash
   const incoming = useMemo<Incoming | null>(
-    () => (fromAgent && file && drawing && !unopened && pictured ? { hash: file.hash, text: file.text, drawing: drawing.scene } : null),
-    [fromAgent, file, drawing, unopened, pictured]
+    () => (fromAgent && file && drawing && !unopened && pictured ? { hash: file.hash, text: file.text, drawing: drawing.scene, writes: fresh } : null),
+    [fromAgent, fresh, file, drawing, unopened, pictured]
   )
   useEffect(() => {
     if (changed && (fromAgent ? unopened : !locked && !awaited && editing?.saver.clean())) leave()

@@ -59,16 +59,22 @@ export function agentDrawing(sessions: Readonly<Record<string, ChatSession>>, fi
   return runningOn(sessions, file, (session) => writes(session, DRAWING_MODULE, file.path) || (parser !== undefined && drawingDrafts(session, file.path, parser)))
 }
 
-/** Whether a `drawing` call of any turn the page holds of a session on the node that holds `file` left
- * the version `hash` of the drawing, so a file the page sees at that version late, after the next turn
- * started, still counts as the agent's. */
-export function agentVersion(sessions: Readonly<Record<string, ChatSession>>, file: SheetFile, hash: string): boolean {
+/** The versions of the drawing `file` that `drawing` calls of any turn the page holds of a session on
+ * the node that holds the file left, so a file the page sees at such a version late, after the next
+ * turn started, still counts as the agent's: each by a key that names the session, the call, the
+ * write, and the version. */
+export function agentWrites(sessions: Readonly<Record<string, ChatSession>>, file: SheetFile): Map<string, string> {
   const node = nodeOf(file)
-  return Object.values(sessions).some(
-    (session) =>
-      session.node === node &&
-      session.turns.order.some((id) => toolItems(session, session.turns.byId[id].items).some((item) => writtenBy(item, session.cwd).some((write) => write.module === DRAWING_MODULE && write.version === hash && sameFile(node, write.path, file.path))))
-  )
+  const versions = new Map<string, string>()
+  for (const session of Object.values(sessions)) {
+    if (session.node !== node) continue
+    for (const id of session.turns.order)
+      for (const item of toolItems(session, session.turns.byId[id].items))
+        writtenBy(item, session.cwd).forEach((write, index) => {
+          if (write.module === DRAWING_MODULE && write.version !== null && sameFile(node, write.path, file.path)) versions.set(JSON.stringify([session.id, item.id, index, write.version]), write.version)
+        })
+  }
+  return versions
 }
 
 /** The session that runs a turn on the node that holds `file`, which may yet answer with a version of

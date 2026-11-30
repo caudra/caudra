@@ -60,9 +60,9 @@ const FNV_PRIME = 0x01000193
 const TOUCHES = ["pointerdown", "keydown", "paste"] as const
 
 type Scene = { elements: readonly OrderedExcalidrawElement[]; appState: AppState; files: BinaryFiles }
-/** A version of the drawing the agent wrote, by its hash, its text, and the drawing the viewer
- * admitted from it. */
-export type Incoming = { hash: string; text: string; drawing: DrawingScene }
+/** A version of the drawing the agent wrote, by its hash, its text, the drawing the viewer admitted
+ * from it, and the keys of the agent's writes that left it. */
+export type Incoming = { hash: string; text: string; drawing: DrawingScene; writes: readonly string[] }
 /** The package's API with what the lockdown adds: putting image files into the drawing as images,
  * and hearing of each paste and each such insert, from any tool, as it starts, and of each pick from
  * the image tool once the person picked files. */
@@ -221,7 +221,7 @@ export default function DrawingEditor({
    * build on, while `current`, once no save runs and the merged drawing would open to edit as a
    * save would write it. A scene or base that changed while the check ran is merged and checked
    * anew. A merged drawing that would not open goes to `unmerged` instead, and the scene stays. */
-  const merge = async (api: LockedDownApi, { hash, text, drawing }: Incoming, current: () => boolean) => {
+  const merge = async (api: LockedDownApi, { hash, text, drawing, writes }: Incoming, current: () => boolean) => {
     let checked: { key: string; refused: boolean } | null = null
     for (;;) {
       await saver.idle()
@@ -242,6 +242,7 @@ export default function DrawingEditor({
       const elements = api.getSceneElementsIncludingDeleted()
       const appState = api.getAppState()
       saver.rebase(hash, text, signatureOf(elements, appState), edited)
+      saver.take(writes)
       return report(elements, appState, api.getFiles())
     }
   }
