@@ -17,7 +17,7 @@ export async function drawingAttachments(path: string, title: string, file: { te
   const text = selection?.text ?? file.text
   const drawing = openDrawing(text, byteLength(text))
   if ("refused" in drawing) throw new NotDrawn(drawing.refused)
-  const { blob, omitted } = await fittedPicture(ids ? `${file.hash}:${ids.join(",")}` : file.hash, drawing, MAX_IMAGE_BYTES)
+  const { blob, omitted } = await fittedPicture(ids ? `${file.hash}:${JSON.stringify([...ids].sort())}` : file.hash, drawing, MAX_IMAGE_BYTES)
   const refusal = imageRefusal(blob)
   if (refusal) throw new Error(refusal)
   const name = ids ? selectionName(title) : title

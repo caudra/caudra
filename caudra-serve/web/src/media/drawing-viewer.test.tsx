@@ -1351,6 +1351,18 @@ test("the context menu of selected elements offers to add them to the chat", asy
   expect(drawnIds()).toEqual([BOX.id])
 })
 
+test("a selection whose one id holds a comma draws apart from the selection of the ids it joins", async () => {
+  new Disk()
+  const [first, second, joined] = [{ ...BOX, id: "a" }, { ...NOTE, id: "b" }, { ...ADDED, id: "a,b" }]
+  const { offers } = await editingAt([first, second, joined])
+  await act(async () => offers.at(-1)!.take([joined.id]))
+  await settled(() => attached().length === 2)
+  await act(async () => offers.at(-1)!.take([first.id, second.id]))
+  await settled(() => attached().length === 4)
+
+  expect(drawnIds()).toEqual([first.id, second.id])
+})
+
 test("without a session, Add to chat says to open one, and the context menu offers nothing", async () => {
   router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
