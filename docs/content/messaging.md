@@ -215,7 +215,7 @@ The recipient sees the audience in the message provenance. It answers in one of 
 
 Every topic message can start a thread. A session replies in it with `messaging.publish`, giving the topic and the name of the message it answers as `reply_to`. The topic must be the one the answered message went to, so the permission prompt shows the audience before you approve. A reply to a reply joins the same thread. A broadcast or a direct message has no thread, and the hub refuses a published reply to one.
 
-A thread reply goes to every live session that subscribes to the topic when the reply is sent, and to the session that started the thread even when it no longer subscribes. The session that wrote the reply never receives it. The recipient sees a `thread` line in the message provenance that names the message that started the thread. A thread holds at most 100 replies. The hub refuses a reply past that, and the agent publishes a new message on the topic instead.
+A thread reply goes to every live session and persistent agent that subscribes to the topic when the reply is sent. It also goes to the author of the thread's first message, even one that no longer subscribes. A persistent agent gets it in its queue, and any other session gets it while that session is live. The session that wrote the reply never receives it. The recipient sees a `thread` line in the message provenance that names the message that started the thread. A thread holds at most 100 replies. The hub refuses a reply past that, and the agent publishes a new message on the topic instead.
 
 A thread reply reaches the sessions on the topic but queues no work in the topic's [consumer groups](#consumer-groups). It is one hop further along its [chain](#chains-and-budgets), like any other message an agent sends. Sessions and their [automations](/docs/automations/#messaging) reply in threads. Scripts and webhooks cannot, but [`caudra message log --json`](/docs/cli/#caudra-message) and the [event stream](#stream-events-to-a-program) show the thread of every reply.
 
@@ -251,7 +251,7 @@ The Messages view of the peer manager lists every stored topic, the broadcasts, 
 
 Enter reads the selected channel, with the newest message at the bottom. Each message shows its sender, time, and audience, with every recipient's outcome below it. A script sender is marked as a script, and a recipient shows the messaging name it held. While the reader shows the newest message, it follows new ones as they arrive. `o` loads older messages above the ones on screen. `Ctrl+R` reloads the list and the open channel.
 
-A topic reader shows only the messages that start threads, each with its count of replies. `t` marks the newest message that has replies, and each further press marks the next older one. Enter opens the marked thread: the message that started it and every reply, newest at the bottom. The thread page follows new replies as they arrive, and `o` loads older ones. Esc returns to the topic with the same message marked.
+A topic reader shows only the messages that start threads, each with its count of replies. `t` marks the lowest message on screen that has replies, and each further press marks the next older one. `T` goes the other way, from the highest on screen. Enter opens the marked thread: the message that started it and every reply, newest at the bottom. The thread page follows new replies as they arrive, and `o` loads older ones. Esc returns to the topic as you left it, with the older messages you loaded and the same message marked.
 
 `s` subscribes this session to the selected topic or unsubscribes it, and on Broadcast it switches broadcasts on or off. A topic that this session receives only through a wildcard pattern needs the [This session](#find-peers-and-review-messages) panel to change that pattern.
 
@@ -467,7 +467,7 @@ curl http://localhost:22837/mail/send \
 
 The hub refuses any other field, and a body over 40 KiB. It answers an admitted request with the receipt as JSON: `message_id`, and `recipients` with each one's [delivery status](#delivery-receipts-and-lifetime). A send to a name whose session is not linked waits at the hub, as any other send does. A publication reaches the live sessions subscribed to the topic and queues work for its [consumer groups](#consumer-groups).
 
-A retry with the same `request_id` and the same `alias` or `topic`, `text`, and `label` within 24 hours gets the first receipt and sends nothing again, even after the hub restarts. A retry may carry a new `timestamp_ms` and signature. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits, and `--daily-usd` caps what the agent turns the token's messages start may spend in a UTC day.
+A retry with the same `request_id` and the same `alias` or `topic`, `text`, and `label` within 24 hours gets the first receipt, even after the hub restarts, and sends again only as [Retry keys](#retry-keys) describes. The next retry recovers a request that a crash left unfinished and never sends it twice. A retry may carry a new `timestamp_ms` and signature. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits, and `--daily-usd` caps what the agent turns the token's messages start may spend in a UTC day.
 
 Recipients see the message as coming from `<label> (webhook)`, with no reply target. A token made with `--policy hold`, the default, has every message held for review. With `--policy accept`, the recipient's [inbound policy](#inbound-policy-and-screening) decides, and `auto` delivers it only once [content screening](/docs/permissions/#screening-received-messages) finds it clean, as it does a script's message. With `--signed`, each request also needs an `X-Caudra-Signature: sha256=<hex>` header, the HMAC-SHA256 of the raw body under the token's signing key. Signed tokens need a hub on Linux or macOS. The hub refuses a request whose `Origin` header names a site it does not admit, so a web page elsewhere cannot post.
 
@@ -483,7 +483,7 @@ A refusal is JSON such as `{"reason": "out_of_scope"}`:
 | `409` | `request_in_flight` | The first request with this `request_id` has not finished |
 | `413` | `invalid_request` | The body is over 40 KiB |
 | `429` | `rate_limited`, `daily_messages`, `daily_bytes` | A limit is spent. `Retry-After` gives the seconds to wait, and the daily limits reset at midnight UTC |
-| `503` | `mail_unavailable` | Messaging is off on the hub, or the hub could not store or route the message |
+| `503` | `mail_unavailable` | Messaging is off on the hub, the hub could not store or route the message, or it holds too many [retry keys](#retry-keys) |
 
 From another machine, post to an address the server answers, as [Ports and addresses](/docs/serve/#ports-and-addresses) describes. With [`caudra connect`](/docs/connect/), a service on the internet can post to the connect address. Each network such a service posts from counts toward the relay's [client network limit](/docs/connect/#abuse-and-limits).
 
@@ -574,6 +574,12 @@ A retry key makes a send or a publication safe to repeat. Give the same key and 
 | A webhook | `request_id` |
 
 A key is 1 to 128 bytes of text with no control characters, and not only whitespace. The hub keeps each sender's keys for 24 hours, across restarts. It refuses a key used again for different text, recipient, or topic, and sends nothing. Use a new key for each new message, such as the build number or the event ID the script acts on.
+
+A retry sends nothing again, with one exception. Within 5 minutes of the first attempt, while the same hub runs, a retry sends again to each recipient whose status is still `unknown`. After that, or once the hub restarts, it returns the stored receipt as it is.
+
+While the first attempt still runs, a retry gets `unavailable` with a reason that says so, and a webhook gets `request_in_flight`. Try again shortly. When a crash interrupts the first attempt, the next retry returns a receipt rebuilt from what the hub recorded, with `unknown` for each recipient it never heard from. When nothing went out, the retry sends the message. Either way the message goes out once.
+
+The hub holds at most 10,000 unexpired keys for one sender and 100,000 in total. Past either limit it refuses a new key with `unavailable` and sends nothing. It never drops a key before its 24 hours end.
 
 ### Rate limits and cost
 
