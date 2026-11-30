@@ -5,9 +5,10 @@ use test_case::test_case;
 
 use super::{Recorder, SEED, START_UNIX_MS, fulfilled, image};
 use crate::{
-    CallId, CallState, DurableError, DurableRun, Ending, Entry, HostCall, INTERRUPTED, Image,
-    Journal, JournalDivergence, JournalError, JournalSink, Limits, MAX_JOURNAL_BYTES, Settlement,
-    StartRecord, State, Step, Stop, Surface, SyncHost, Termination, source_digest,
+    CallClass, CallId, CallPolicy, CallState, DurableError, DurableRun, Ending, Entry, HostCall,
+    Image, Journal, JournalDivergence, JournalError, JournalSink, Limits, MAX_JOURNAL_BYTES,
+    Refusal, Settlement, StartRecord, State, Step, Stop, Surface, SyncHost, Termination,
+    source_digest,
 };
 
 const MICROS_PER_MILLI: u64 = 1_000;
@@ -45,6 +46,26 @@ const SECOND_REPLY: &str = "two";
 const OTHER_SOURCE: &str = "return 2;";
 const DEADLINE_SECONDS: u64 = 1;
 const LATE_SECONDS: u64 = 2;
+const INTERRUPTED: &str = "interrupted";
+
+/// Declares every call replay-safe or none, and rejects an interrupted one with [`INTERRUPTED`].
+struct Policy {
+    replay_safe: bool,
+}
+
+impl CallPolicy for Policy {
+    fn classify(&self, _call: &HostCall) -> CallClass {
+        CallClass {
+            replay_safe: self.replay_safe,
+        }
+    }
+
+    fn refusal(&self, refusal: Refusal) -> String {
+        match refusal {
+            Refusal::Interrupted => INTERRUPTED.to_owned(),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Recorded {
@@ -153,7 +174,7 @@ fn open(
         journal,
         sync,
         sink.clone(),
-        move |_: &HostCall| replay_safe,
+        Policy { replay_safe },
         at(RESUMED_AT_SECONDS),
     )?;
     Ok((durable, step, sink))
@@ -359,7 +380,7 @@ fn a_divergence_is_recorded_as_the_run_ending() {
         sink.journal(),
         replying(SECOND_REPLY),
         resumed_sink.clone(),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
         at(RESUMED_AT_SECONDS),
     )
     .err()
@@ -425,7 +446,7 @@ fn a_settlement_past_the_deadline_ends_the_run() {
         Journal::new(start.clone()),
         Recorder::default().host(),
         sink.clone(),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
         at(0),
     )
     .expect("open");
@@ -445,7 +466,7 @@ fn a_settlement_past_the_deadline_ends_the_run() {
         sink.journal(),
         Recorder::default().host(),
         Memory::new(&sink.journal()),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
         at(LATE_SECONDS),
     );
     assert!(matches!(resumed, Err(DurableError::DeadlineExpired { .. })));
@@ -462,7 +483,7 @@ fn a_call_whose_issue_record_fails_is_never_dispatched() {
         journal,
         Recorder::default().host(),
         sink.clone(),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
         at(0),
     );
     assert!(matches!(opened, Err(DurableError::Sink(_))));
@@ -529,7 +550,7 @@ fn a_draining_run_records_the_scripts_ending_after_its_calls(settle_unawaited: b
         journal,
         Recorder::default().host(),
         sink.clone(),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
     )
     .expect("new")
     .draining();

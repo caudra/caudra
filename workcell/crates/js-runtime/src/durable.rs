@@ -17,11 +17,31 @@ use crate::journal::{
 };
 use crate::{CallId, Error, HostCall, Image, Run, State, StopHandle, SyncHost, Termination};
 
-/// The rejection a call in flight at a crash gets when it is not replay-safe: it may have done
-/// part of its work, so dispatching it again could repeat that.
-pub const INTERRUPTED: &str = "interrupted before it finished and may have partially run";
-
 const MICROS_PER_MILLI: u64 = 1_000;
+
+/// What the embedder decides about the calls of a durable run.
+pub trait CallPolicy: Send {
+    /// How a new call is journaled.
+    fn classify(&self, call: &HostCall) -> CallClass;
+
+    /// The rejection payload the guest's decoder receives for a call the run refuses itself.
+    fn refusal(&self, refusal: Refusal) -> String;
+}
+
+/// How a call is journaled when it is made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallClass {
+    /// Whether a resume may dispatch the call again when it was in flight at a crash.
+    pub replay_safe: bool,
+}
+
+/// Why a run rejects a call without dispatching it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The call was in flight at a crash and is not replay-safe: it may have done part of its
+    /// work, so dispatching it again could repeat that.
+    Interrupted,
+}
 
 /// Where a durable run persists its journal. Each method must be durable when it returns: the
 /// driver dispatches an issued call, or applies a settlement, only afterwards.
@@ -96,8 +116,6 @@ struct Admitted {
     in_flight: Vec<HostCall>,
 }
 
-type ReplaySafety = Box<dyn Fn(&HostCall) -> bool + Send>;
-
 /// One script run backed by a [`Journal`]. Drop it to abandon the run; [`DurableRun::open`] on
 /// the persisted journal resumes it.
 pub struct DurableRun<S: JournalSink> {
@@ -105,7 +123,7 @@ pub struct DurableRun<S: JournalSink> {
     image_fingerprint: String,
     journal: Journal,
     sink: S,
-    replay_safe: ReplaySafety,
+    policy: Box<dyn CallPolicy>,
     drain: bool,
     /// The script's own ending, held back while calls it made are still unsettled.
     held: Option<Ending>,
@@ -121,23 +139,23 @@ impl<S: JournalSink> DurableRun<S> {
         journal: Journal,
         sync: impl SyncHost + 'static,
         sink: S,
-        replay_safe: impl Fn(&HostCall) -> bool + Send + 'static,
+        policy: impl CallPolicy + 'static,
         now_unix_micros: u64,
     ) -> Result<(Self, Step), DurableError> {
-        let mut durable = Self::new(image, journal, sync, sink, replay_safe)?;
+        let mut durable = Self::new(image, journal, sync, sink, policy)?;
         let step = durable.start(source, now_unix_micros)?;
         Ok((durable, step))
     }
 
     /// A run of `journal` on a fresh instance of `image`, not yet started, so its
-    /// [`DurableRun::stop_handle`] can stop the start. `replay_safe` declares for every new call
-    /// whether a resume may dispatch it again.
+    /// [`DurableRun::stop_handle`] can stop the start. `policy` classifies every new call and
+    /// words the rejections the run makes itself.
     pub fn new(
         image: &Image,
         journal: Journal,
         sync: impl SyncHost + 'static,
         sink: S,
-        replay_safe: impl Fn(&HostCall) -> bool + Send + 'static,
+        policy: impl CallPolicy + 'static,
     ) -> Result<Self, DurableError> {
         let run = match image.instantiate(journal.start().options(), sync) {
             Ok(run) => run,
@@ -148,7 +166,7 @@ impl<S: JournalSink> DurableRun<S> {
             image_fingerprint: image.fingerprint().digest(),
             journal,
             sink,
-            replay_safe: Box::new(replay_safe),
+            policy: Box::new(policy),
             drain: false,
             held: None,
             finished: false,
@@ -166,8 +184,8 @@ impl<S: JournalSink> DurableRun<S> {
 
     /// Starts `source`, or resumes it when the journal already holds calls. A resume re-executes
     /// the script and checks each call against the journal. A call journaled without a result is
-    /// dispatched again when it was declared replay-safe, and otherwise rejected with
-    /// [`INTERRUPTED`].
+    /// dispatched again when it was declared replay-safe, and otherwise rejected with the
+    /// policy's [`Refusal::Interrupted`].
     pub fn start(&mut self, source: &str, now_unix_micros: u64) -> Result<Step, DurableError> {
         let step = match refusal(
             &self.image_fingerprint,
@@ -305,7 +323,8 @@ impl<S: JournalSink> DurableRun<S> {
             {
                 dispatch.push(call);
             } else if !matches!(state, State::Terminated(_)) {
-                let step = self.settle_live(call.id, Err(INTERRUPTED), now_unix_micros)?;
+                let interrupted = self.policy.refusal(Refusal::Interrupted);
+                let step = self.settle_live(call.id, Err(&interrupted), now_unix_micros)?;
                 dispatch.extend(step.dispatch);
                 state = step.state;
             }
@@ -386,8 +405,8 @@ impl<S: JournalSink> DurableRun<S> {
                     .into());
                 }
                 None => {
-                    let entry =
-                        Entry::issued(call.name.clone(), request, (self.replay_safe)(&call));
+                    let class = self.policy.classify(&call);
+                    let entry = Entry::issued(call.name.clone(), request, class.replay_safe);
                     self.journal.issue(call.id, entry.clone())?;
                     issued.push((call.id, entry));
                     admitted.new.push(call);

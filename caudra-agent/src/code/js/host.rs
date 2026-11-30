@@ -7,12 +7,15 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workcell_js_runtime::{HostCall, Stop, safe_integers};
 
 use super::store::{SharedState, lock};
 use crate::code::names::HELP;
-use crate::code::runner::{ScriptCall, ScriptError, ScriptErrorKind, ScriptHost, ScriptReply};
+use crate::code::runner::{
+    ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptHost, ScriptReply,
+};
 
 const NAMESPACES: &str = "namespaces";
 const PRINT: &str = "print";
@@ -20,7 +23,7 @@ const STORE: &str = "store";
 const LOAD: &str = "load";
 const STDERR_STREAMS: &[&str] = &["warn", "error"];
 const MEMBER_SEPARATOR: char = '.';
-const NOT_JSON: &str = "the arguments did not arrive as a JSON list";
+const NOT_JSON: &str = "the call did not arrive as its JSON request";
 
 /// The synchronous calls the prelude makes, answered `{"ok": …}` or `{"err": "…"}`.
 pub(super) fn sync_host(
@@ -61,13 +64,30 @@ pub(super) fn sync_host(
     }
 }
 
+/// What the prelude sends for one host call.
+#[derive(Deserialize)]
+struct Request {
+    args: Vec<Value>,
+}
+
+#[derive(Serialize)]
+struct Rejection<'a> {
+    name: &'static str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    suggestions: &'a [String],
+}
+
 /// The gateway call a guest host call stands for: `help`, or `namespace.member`.
 pub(super) fn script_call(
     host: &dyn ScriptHost,
     call: &HostCall,
 ) -> Result<ScriptCall, ScriptError> {
-    let args: Vec<Value> = serde_json::from_str(&call.args)
-        .map_err(|_| ScriptError::new(ScriptErrorKind::Type, NOT_JSON))?;
+    let Request { args } = serde_json::from_str(&call.args).map_err(|_| {
+        ScriptError::new(ScriptErrorKind::Type, NOT_JSON).with_code(ErrorCode::InvalidInput)
+    })?;
     let (namespace, name) = match call.name.split_once(MEMBER_SEPARATOR) {
         Some((namespace, member)) => (Some(namespace), member),
         None => (None, call.name.as_str()),
@@ -79,13 +99,23 @@ pub(super) fn is_help(call: &HostCall) -> bool {
     call.name == HELP
 }
 
-/// How a reply settles the guest's promise: the JSON of a value, or the message of an error led by
-/// the name the prelude gives it.
+/// How a reply settles the guest's promise: the JSON of a value, or the [`rejection`] of an error.
 pub(super) fn settlement(reply: ScriptReply) -> Result<String, String> {
     match reply {
         Ok(value) => Ok(safe_integers(value).to_string()),
-        Err(error) => Err(format!("{}: {}", error_name(error.kind), error.message)),
+        Err(error) => Err(rejection(&error)),
     }
+}
+
+/// The JSON the prelude's `reject` hook builds an error from.
+pub(super) fn rejection(error: &ScriptError) -> String {
+    let rejection = Rejection {
+        name: error_name(error.kind),
+        message: &error.message,
+        code: error.code.map(ErrorCode::as_str),
+        suggestions: &error.suggestions,
+    };
+    serde_json::to_string(&rejection).unwrap_or_else(|_| unreachable!("strings serialize"))
 }
 
 fn error_name(kind: ScriptErrorKind) -> &'static str {

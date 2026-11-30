@@ -7,11 +7,13 @@ use std::sync::Arc;
 use super::gateway::HELP_DOC;
 use super::module::{Declaration, HostModule};
 use super::names::{CONSOLE, HELP, LOAD, STORE};
+use super::runner::ErrorCode;
 use super::types::TS_INDENT;
 
 const CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug"];
 const VALUES_NOTE: &str =
     "// Values cross as JSON. Integers above 2^53 - 1 arrive as decimal strings.\n";
+const HOST_ERROR_NOTE: &str = "// A failed host call rejects with a HostError.\n";
 
 /// One `.d.ts` text for `modules`, the modules one run reaches.
 pub fn declarations(modules: &[Arc<dyn HostModule>]) -> String {
@@ -30,12 +32,21 @@ fn globals() -> String {
         .iter()
         .map(|method| format!("{TS_INDENT}{method}(...values: unknown[]): void;\n"))
         .collect();
+    let codes = ErrorCode::ALL
+        .map(|code| format!("\"{}\"", code.as_str()))
+        .join(" | ");
     format!(
         "{VALUES_NOTE}\
          declare function {HELP}{};\n\
          declare function {STORE}(key: string, value: unknown): void;\n\
          declare function {LOAD}<T = any>(key: string): T | undefined;\n\
-         declare const {CONSOLE}: {{\n{console}}};\n",
+         declare const {CONSOLE}: {{\n{console}}};\n\
+         {HOST_ERROR_NOTE}\
+         type HostErrorCode = {codes};\n\
+         interface HostError extends Error {{\n\
+         {TS_INDENT}code?: HostErrorCode;\n\
+         {TS_INDENT}suggestions?: readonly string[];\n\
+         }}\n",
         HELP_DOC.typescript()
     )
 }

@@ -24,17 +24,19 @@ use async_lock::OnceCell;
 use caudra_storage::id::ScriptRunId;
 use caudra_storage::script_runs::ScriptSurface;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use serde::Deserialize;
 use serde_json::Value;
 use smol::Task;
 use workcell_js_runtime::{
-    CallId, Category, Checker, Diagnostic, DurableError, DurableRun, HostCall, Image, Journal,
-    Limits, Phase, PhaseSink, Runtime, StartRecord, State, Surface, Termination, source_digest,
+    CallClass, CallId, CallPolicy, Category, Checker, Diagnostic, DurableError, DurableRun,
+    HostCall, Image, Journal, Limits, Phase, PhaseSink, Refusal, Runtime, StartRecord, State,
+    Surface, Termination, source_digest,
 };
 
-use self::host::{is_help, script_call, settlement, sync_host};
+use self::host::{is_help, rejection, script_call, settlement, sync_host};
 use self::store::{CodeSink, Shared, SharedState, Store, lock};
 use super::runner::{
-    ReplNote, ReplState, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
+    ErrorCode, ReplNote, ReplState, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
     ScriptException, ScriptHost, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptReply,
     ScriptResume, ScriptRun, ScriptRunner, ScriptStatus,
 };
@@ -61,6 +63,8 @@ const ERROR: &str = "Error";
 const CALL_CAP_MESSAGE: &str = "this run reached its limit of host calls; continue in another run, keeping what you need with store()";
 const NEVER_SETTLES: &str =
     "the snippet awaits a promise nothing will settle, so it can never finish";
+const INTERRUPTED: &str =
+    "Caudra stopped while this call ran. Its effects are unknown, so it was not made again";
 const STORE_UNREADABLE: &str = "the stored values are not valid JSON";
 
 static IMAGE: OnceCell<Image> = OnceCell::new();
@@ -341,12 +345,9 @@ impl Prepared {
             status: status.clone(),
         };
         let sync = sync_host(host.clone(), shared.clone());
-        let safety = host.clone();
-        let replay_safe = move |call: &HostCall| {
-            script_call(&*safety, call).is_ok_and(|call| safety.replay_safe(&call))
-        };
+        let policy = Policy(host.clone());
         let created =
-            smol::unblock(move || DurableRun::new(image, journal, sync, sink, replay_safe)).await;
+            smol::unblock(move || DurableRun::new(image, journal, sync, sink, policy)).await;
         let durable = match created {
             Ok(durable) => durable.draining(),
             Err(error) => return Some(failed(&error, &shared, started)),
@@ -446,7 +447,8 @@ impl Calls {
                 Err(error) => self.reply(call.id, Err(error)),
                 Ok(_) if self.made > MAX_HOST_CALLS && !is_help(&call) => self.reply(
                     call.id,
-                    Err(ScriptError::new(ScriptErrorKind::Runtime, CALL_CAP_MESSAGE)),
+                    Err(ScriptError::new(ScriptErrorKind::Runtime, CALL_CAP_MESSAGE)
+                        .with_code(ErrorCode::CallLimit)),
                 ),
                 Ok(script) => self.queued.push_back((call.id, script)),
             }
@@ -486,6 +488,27 @@ impl Calls {
         self.running.remove(&id);
         self.start_queued();
         (id, reply)
+    }
+}
+
+/// Which calls a resume may make again, as the host's modules say, and how a call cut off by a
+/// crash rejects.
+struct Policy(Arc<dyn ScriptHost>);
+
+impl CallPolicy for Policy {
+    fn classify(&self, call: &HostCall) -> CallClass {
+        CallClass {
+            replay_safe: script_call(&*self.0, call).is_ok_and(|call| self.0.replay_safe(&call)),
+        }
+    }
+
+    fn refusal(&self, refusal: Refusal) -> String {
+        match refusal {
+            Refusal::Interrupted => rejection(
+                &ScriptError::new(ScriptErrorKind::Runtime, INTERRUPTED)
+                    .with_code(ErrorCode::Interrupted),
+            ),
+        }
     }
 }
 
@@ -576,6 +599,7 @@ fn javascript(
             exception: Some(ScriptException {
                 kind: TYPE_ERROR.to_owned(),
                 message: errors.join("\n"),
+                ..ScriptException::default()
             }),
             diagnostic: None,
             ..ScriptOutput::refused(ScriptStatus::Rejected, String::new())
@@ -602,7 +626,11 @@ fn rendered(state: State, shared: &SharedState, started: Instant) -> Option<Scri
         }
         State::Pending => {
             output.status = ScriptStatus::Exception;
-            output.exception = Some(exception(NEVER_SETTLES));
+            output.exception = Some(ScriptException {
+                kind: ERROR.to_owned(),
+                message: NEVER_SETTLES.to_owned(),
+                ..ScriptException::default()
+            });
         }
     }
     Some(output)
@@ -641,15 +669,44 @@ fn streams(status: ScriptStatus, shared: &SharedState, started: Instant) -> Scri
     }
 }
 
-/// `Name: message` as the guest describes what a snippet threw, its stack after it.
+/// What the prelude's `describe` hook says a snippet threw.
+#[derive(Deserialize)]
+struct Thrown {
+    name: String,
+    message: String,
+    #[serde(default)]
+    stack: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    suggestions: Vec<String>,
+}
+
+/// What the snippet threw, its stack after the message. Text that is not the prelude's
+/// description, such as the guest's own when the hook failed, is the message of an `Error`.
 fn exception(thrown: &str) -> ScriptException {
-    let named = thrown.split_once(": ").filter(|(name, _)| {
-        !name.is_empty() && name.chars().all(|char| char.is_ascii_alphanumeric())
-    });
-    let (kind, message) = named.unwrap_or((ERROR, thrown));
+    let Ok(Thrown {
+        name,
+        message,
+        stack,
+        code,
+        suggestions,
+    }) = serde_json::from_str(thrown)
+    else {
+        return ScriptException {
+            kind: ERROR.to_owned(),
+            message: thrown.to_owned(),
+            ..ScriptException::default()
+        };
+    };
     ScriptException {
-        kind: kind.to_owned(),
-        message: message.to_owned(),
+        kind: name,
+        message: match stack {
+            Some(stack) => format!("{message}\n{stack}"),
+            None => message,
+        },
+        code,
+        suggestions,
     }
 }
 

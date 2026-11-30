@@ -12,7 +12,8 @@ use rquickjs::context::intrinsic::{
 };
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    Context, Ctx, Error, Exception, Function, Module, Object, Persistent, Promise, Runtime, Value,
+    Context, Ctx, Error, Exception, Function, Module, Object, Persistent, Promise, Runtime,
+    String as JsString, Value,
 };
 
 const STATUS_OK: i32 = 0;
@@ -32,6 +33,11 @@ const NOT_UTF8: &str = "host input is not UTF-8";
 const RUNTIME_FAILED: &str = "QuickJS could not create its runtime";
 const CONTEXT_FAILED: &str = "QuickJS could not create its context";
 const PRELUDE_NOT_FUNCTION: &str = "the prelude must evaluate to a result decoder function";
+const HOOK_NOT_FUNCTION: &str = "a decoder hook must be a function";
+const RESULT_NOT_TEXT: &str = "the result hook must return a string or undefined";
+const REJECT_HOOK: &str = "reject";
+const RESULT_HOOK: &str = "result";
+const DESCRIBE_HOOK: &str = "describe";
 const RANDOM: &str = "random";
 const FREEZE_RANDOM: &str =
     r#"Object.defineProperty(Math, "random", { writable: false, configurable: false });"#;
@@ -55,11 +61,24 @@ type Intrinsics = (
 );
 
 type Resolvers = (Persistent<Function<'static>>, Persistent<Function<'static>>);
+type Hook = Option<Persistent<Function<'static>>>;
+
+/// The prelude's decoder and the optional hooks it carries as properties. A missing hook keeps the
+/// guest's own behaviour.
+struct Bridge {
+    decode: Persistent<Function<'static>>,
+    /// Turns a rejection payload into the reason a host call rejects with.
+    reject: Hook,
+    /// Encodes the script's result as JSON text, or `undefined` for none.
+    result: Hook,
+    /// Describes what a rejected script threw.
+    describe: Hook,
+}
 
 struct Guest {
     runtime: Runtime,
     context: Context,
-    decode: Persistent<Function<'static>>,
+    bridge: Bridge,
     main: Option<Persistent<Promise<'static>>>,
 }
 
@@ -131,7 +150,18 @@ fn sync_bridge(ctx: Ctx<'_>, name: String, args: String) -> rquickjs::Result<Str
     String::from_utf8(reply).map_err(|_| Exception::throw_type(&ctx, NOT_UTF8))
 }
 
-fn install(ctx: &Ctx<'_>, prelude: &str) -> rquickjs::Result<Persistent<Function<'static>>> {
+fn hook<'js>(ctx: &Ctx<'js>, decode: &Function<'js>, name: &str) -> rquickjs::Result<Hook> {
+    let value: Value = decode.get(name)?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    match value.into_function() {
+        Some(hook) => Ok(Some(Persistent::save(ctx, hook))),
+        None => Err(Exception::throw_type(ctx, HOOK_NOT_FUNCTION)),
+    }
+}
+
+fn install(ctx: &Ctx<'_>, prelude: &str) -> rquickjs::Result<Bridge> {
     let globals = ctx.globals();
     let math: Object = globals.get("Math")?;
     math.set(RANDOM, Function::new(ctx.clone(), random_f64)?)?;
@@ -144,7 +174,28 @@ fn install(ctx: &Ctx<'_>, prelude: &str) -> rquickjs::Result<Persistent<Function
     let Some(decode) = decode.into_function() else {
         return Err(Exception::throw_type(ctx, PRELUDE_NOT_FUNCTION));
     };
-    Ok(Persistent::save(ctx, decode))
+    Ok(Bridge {
+        reject: hook(ctx, &decode, REJECT_HOOK)?,
+        result: hook(ctx, &decode, RESULT_HOOK)?,
+        describe: hook(ctx, &decode, DESCRIBE_HOOK)?,
+        decode: Persistent::save(ctx, decode),
+    })
+}
+
+/// What `value` threw, through the prelude's `describe` hook when it has one and it answers with
+/// text.
+fn described<'js>(ctx: &Ctx<'js>, hook: &Hook, value: Value<'js>) -> String {
+    let Some(hook) = hook.clone().and_then(|hook| hook.restore(ctx).ok()) else {
+        return describe(ctx, value);
+    };
+    let text = match hook.call::<_, Value>((value.clone(),)) {
+        Ok(text) => text.into_string().and_then(|text| text.to_string().ok()),
+        Err(_) => {
+            ctx.catch();
+            None
+        }
+    };
+    text.unwrap_or_else(|| describe(ctx, value))
 }
 
 fn describe<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
@@ -195,16 +246,16 @@ fn init(prelude: Option<&str>, stack_limit: usize) -> i32 {
     let Ok(context) = Context::custom::<Intrinsics>(&runtime) else {
         return fail(CONTEXT_FAILED);
     };
-    let decode =
+    let bridge =
         context.with(|ctx| install(&ctx, prelude).map_err(|_| describe(&ctx, ctx.catch())));
-    match decode {
-        Ok(decode) => {
+    match bridge {
+        Ok(bridge) => {
             runtime.run_gc();
             GUEST.with(|guest| {
                 *guest.borrow_mut() = Some(Guest {
                     runtime,
                     context,
-                    decode,
+                    bridge,
                     main: None,
                 });
             });
@@ -320,7 +371,10 @@ fn drain() -> i32 {
                 Ok(true) => {}
                 Ok(false) => return STATUS_OK,
                 Err(_) if terminated() => return STATUS_TERMINATED,
-                Err(job) => return fail(&job.0.with(|ctx| describe(&ctx, ctx.catch()))),
+                Err(job) => {
+                    let hook = &guest.bridge.describe;
+                    return fail(&job.0.with(|ctx| described(&ctx, hook, ctx.catch())));
+                }
             }
         }
     })
@@ -338,12 +392,17 @@ fn settle(call_id: u32, ok: bool, payload: Option<&str>) -> i32 {
         let settled = guest.context.with(|ctx| -> rquickjs::Result<()> {
             let resolve = resolve.restore(&ctx)?;
             let reject = reject.restore(&ctx)?;
-            if !ok {
-                return reject.call((Exception::from_message(ctx.clone(), payload)?,));
-            }
-            let decode = guest.decode.clone().restore(&ctx)?;
-            match decode.call::<_, Value>((payload,)) {
-                Ok(value) => resolve.call((value,)),
+            let bridge = &guest.bridge;
+            let decoder = match (ok, &bridge.reject) {
+                (true, _) => bridge.decode.clone(),
+                (false, Some(hook)) => hook.clone(),
+                (false, None) => {
+                    return reject.call((Exception::from_message(ctx.clone(), payload)?,));
+                }
+            };
+            let settle_with = if ok { resolve } else { reject.clone() };
+            match decoder.restore(&ctx)?.call::<_, Value>((payload,)) {
+                Ok(value) => settle_with.call((value,)),
                 Err(_) => reject.call((ctx.catch(),)),
             }
         });
@@ -359,18 +418,31 @@ fn pending_calls() -> usize {
     PENDING.with(|pending| pending.borrow().len())
 }
 
-fn fulfilled<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> i32 {
-    match ctx.json_stringify(value) {
-        Ok(text) => {
-            set_output(
-                &text
-                    .and_then(|text| text.to_string().ok())
-                    .unwrap_or_default(),
-            );
+fn fulfilled<'js>(ctx: &Ctx<'js>, bridge: &Bridge, value: Value<'js>) -> i32 {
+    let encoded = match bridge.result.clone() {
+        Some(hook) => hook
+            .restore(ctx)
+            .and_then(|hook| hook.call::<_, Value>((value,)))
+            .map(|text| (!text.is_undefined()).then_some(text)),
+        None => ctx
+            .json_stringify(value)
+            .map(|text| text.map(JsString::into_value)),
+    };
+    match encoded {
+        Ok(None) => {
+            set_output("");
             STATUS_FULFILLED
         }
+        Ok(Some(text)) => match text.into_string().and_then(|text| text.to_string().ok()) {
+            Some(text) => {
+                set_output(&text);
+                STATUS_FULFILLED
+            }
+            None => fail(RESULT_NOT_TEXT),
+        },
+        Err(_) if terminated() => STATUS_TERMINATED,
         Err(_) => {
-            set_output(&describe(ctx, ctx.catch()));
+            set_output(&described(ctx, &bridge.describe, ctx.catch()));
             STATUS_REJECTED
         }
     }
@@ -392,13 +464,14 @@ fn state() -> i32 {
             match promise.state() {
                 PromiseState::Pending => STATUS_PENDING,
                 PromiseState::Resolved => match promise.result::<Value>() {
-                    Some(Ok(value)) => fulfilled(&ctx, value),
+                    Some(Ok(value)) => fulfilled(&ctx, &guest.bridge, value),
                     _ => fail(&describe(&ctx, ctx.catch())),
                 },
                 PromiseState::Rejected => {
+                    let hook = &guest.bridge.describe;
                     let error = match promise.result::<Value>() {
-                        Some(Err(_)) => describe(&ctx, ctx.catch()),
-                        Some(Ok(value)) => describe(&ctx, value),
+                        Some(Err(_)) => described(&ctx, hook, ctx.catch()),
+                        Some(Ok(value)) => described(&ctx, hook, value),
                         None => String::new(),
                     };
                     set_output(&error);

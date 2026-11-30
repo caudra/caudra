@@ -31,6 +31,7 @@ const CALL_NOUN: &str = "call";
 const PRINTED_LABEL: &str = "Printed:";
 const RESULT_LABEL: &str = "Result:";
 const NOTE_LABEL: &str = "Note:";
+pub(crate) const SUGGESTIONS_LABEL: &str = "Did you mean:";
 const NOTHING: &str = "The snippet returned nothing and printed nothing.";
 pub(crate) const CANCELLED: &str = "The user cancelled the run.";
 const CALLS_LABEL: &str =
@@ -126,6 +127,11 @@ pub enum CodeOutcome {
     Raised {
         kind: String,
         message: String,
+        /// The `code` the error carried, such as a failed call's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        suggestions: Vec<String>,
     },
     /// The snippet never ran: it did not parse or type-check.
     Rejected {
@@ -299,7 +305,22 @@ impl CodeOutcome {
     pub fn describe(&self) -> Option<String> {
         match self {
             Self::Running | Self::Completed => None,
-            Self::Raised { kind, message } => Some(format!("The snippet threw {kind}: {message}")),
+            Self::Raised {
+                kind,
+                message,
+                code,
+                suggestions,
+            } => {
+                let code = code
+                    .as_ref()
+                    .map(|code| format!(" ({code})"))
+                    .unwrap_or_default();
+                let mut text = format!("The snippet threw {kind}{code}: {message}");
+                if !suggestions.is_empty() {
+                    text.push_str(&format!("\n{SUGGESTIONS_LABEL} {}", suggestions.join(", ")));
+                }
+                Some(text)
+            }
             Self::Rejected { message } => Some(format!("The snippet did not run: {message}")),
             Self::Limited { message } => Some(format!("The snippet was stopped: {message}")),
             Self::Unavailable { message } => Some(message.clone()),

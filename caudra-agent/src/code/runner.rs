@@ -19,6 +19,7 @@ use caudra_storage::id::SessionId;
 use serde_json::{Map, Value};
 
 use crate::cancel::CancelToken;
+use crate::tools::ToolFailure;
 
 const NO_RESUME: &str = "this code runner keeps no journal to resume a run from";
 
@@ -70,10 +71,76 @@ pub enum ScriptErrorKind {
     Name,
 }
 
+/// Why a call failed, for a snippet to branch on as `err.code`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorCode {
+    Denied,
+    Cancelled,
+    Timeout,
+    NotFound,
+    InvalidInput,
+    /// In flight when Caudra stopped, and not safe to make again.
+    Interrupted,
+    CallLimit,
+    TooLarge,
+    Unavailable,
+    /// The call's reference must be read first; the error holds it, and a retry runs.
+    ReadFirst,
+    Other,
+}
+
+impl ErrorCode {
+    pub const ALL: [Self; 11] = [
+        Self::Denied,
+        Self::Cancelled,
+        Self::Timeout,
+        Self::NotFound,
+        Self::InvalidInput,
+        Self::Interrupted,
+        Self::CallLimit,
+        Self::TooLarge,
+        Self::Unavailable,
+        Self::ReadFirst,
+        Self::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::NotFound => "not_found",
+            Self::InvalidInput => "invalid_input",
+            Self::Interrupted => "interrupted",
+            Self::CallLimit => "call_limit",
+            Self::TooLarge => "too_large",
+            Self::Unavailable => "unavailable",
+            Self::ReadFirst => "read_first",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl From<ToolFailure> for ErrorCode {
+    fn from(failure: ToolFailure) -> Self {
+        match failure {
+            ToolFailure::Cancelled => Self::Cancelled,
+            ToolFailure::Timeout => Self::Timeout,
+            ToolFailure::Denied => Self::Denied,
+            ToolFailure::NotFound => Self::NotFound,
+            ToolFailure::InvalidInput => Self::InvalidInput,
+            ToolFailure::Other => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScriptError {
     pub kind: ScriptErrorKind,
     pub message: String,
+    pub code: Option<ErrorCode>,
+    /// Names the snippet may have meant.
+    pub suggestions: Vec<String>,
 }
 
 impl ScriptError {
@@ -81,6 +148,27 @@ impl ScriptError {
         Self {
             kind,
             message: message.into(),
+            code: None,
+            suggestions: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_code(self, code: impl Into<ErrorCode>) -> Self {
+        Self {
+            code: Some(code.into()),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub fn with_suggestions(
+        self,
+        suggestions: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            suggestions: suggestions.into_iter().map(Into::into).collect(),
+            ..self
         }
     }
 }
@@ -224,10 +312,13 @@ pub enum ScriptStatus {
     Unavailable,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScriptException {
     pub kind: String,
     pub message: String,
+    /// The `code` the thrown error carried, such as a failed call's.
+    pub code: Option<String>,
+    pub suggestions: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -38,7 +38,7 @@ use super::output::{
 use super::pstack::PstackModule;
 use super::repeats::{Answer, printed_repeats, result_repeats};
 use super::runner::{
-    ReplLease, ReplNote, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
+    ErrorCode, ReplLease, ReplNote, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
     ScriptHost, ScriptInvocation, ScriptName, ScriptOutcome, ScriptOutput, ScriptReply,
     ScriptResume, ScriptRun, ScriptStatus, installed,
 };
@@ -48,6 +48,7 @@ use crate::agent::change_recording::{self, Recording};
 use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened, error_type};
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::mcp::code::module::{DOC as MCP_DOC, McpModule};
+use crate::mcp::code::naming::closest;
 use crate::mcp::output::{McpBlock, McpInteraction, McpOutput};
 use crate::permissions::{
     PermissionExecutorKind, PermissionManager, PermissionSubject, guard_tool_call,
@@ -336,12 +337,12 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
     let outcome = match status {
         ScriptStatus::Completed => CodeOutcome::Completed,
         ScriptStatus::Exception => {
-            let (kind, message) = exception
-                .map(|exception| (exception.kind, exception.message))
-                .unwrap_or_default();
+            let exception = exception.unwrap_or_default();
             CodeOutcome::Raised {
-                kind,
-                message: with_diagnostic(message),
+                kind: exception.kind,
+                message: with_diagnostic(exception.message),
+                code: exception.code,
+                suggestions: exception.suggestions,
             }
         }
         ScriptStatus::Rejected => CodeOutcome::Rejected {
@@ -714,7 +715,8 @@ impl Gateway {
     /// A host call counts as one of `code`'s, never as a read tool's.
     fn within_allowance(&self) -> Result<(), ScriptError> {
         match self.0.ctx.call_allowance.refusal(CODE_TOOL_NAME) {
-            Some(refusal) => Err(ScriptError::new(ScriptErrorKind::Permission, refusal)),
+            Some(refusal) => Err(ScriptError::new(ScriptErrorKind::Permission, refusal)
+                .with_code(ErrorCode::CallLimit)),
             None => Ok(()),
         }
     }
@@ -842,16 +844,17 @@ impl Gateway {
                 }
                 (
                     CodeCallStatus::Error,
-                    ScriptError::new(ScriptErrorKind::Runtime, too_large(&name, size)),
+                    ScriptError::new(ScriptErrorKind::Runtime, too_large(&name, size))
+                        .with_code(ErrorCode::TooLarge),
                 )
             }
             Some(ToolFailure::Denied) => (
                 CodeCallStatus::Refused,
-                ScriptError::new(ScriptErrorKind::Permission, text),
+                ScriptError::new(ScriptErrorKind::Permission, text).with_code(ErrorCode::Denied),
             ),
-            Some(_) => (
+            Some(failure) => (
                 CodeCallStatus::Error,
-                ScriptError::new(ScriptErrorKind::Runtime, text),
+                ScriptError::new(ScriptErrorKind::Runtime, text).with_code(failure),
             ),
         };
         self.settle(
@@ -897,6 +900,8 @@ impl Gateway {
                 Some(member) => {
                     let member = doc.member(member).ok_or_else(|| {
                         ScriptError::new(ScriptErrorKind::Value, doc.no_member(member))
+                            .with_code(ErrorCode::NotFound)
+                            .with_suggestions(closest(member, doc.member_names()))
                     })?;
                     self.0
                         .ctx
@@ -916,10 +921,13 @@ impl Gateway {
             .find_map(|module| module.dynamic_help(&topic))
             .map(Value::String)
             .ok_or_else(|| {
+                let namespaces = self.0.modules.iter().map(|module| module.doc().namespace);
                 ScriptError::new(
                     ScriptErrorKind::Value,
                     format!("help() knows no topic `{topic}`; call help() for the modules"),
                 )
+                .with_code(ErrorCode::NotFound)
+                .with_suggestions(closest(namespace, namespaces))
             })
     }
 
@@ -937,10 +945,10 @@ impl Gateway {
             return None;
         }
         code.mark_read([qualified]);
-        Some(ScriptError::new(
-            ScriptErrorKind::Runtime,
-            doc.unread(member),
-        ))
+        Some(
+            ScriptError::new(ScriptErrorKind::Runtime, doc.unread(member))
+                .with_code(ErrorCode::ReadFirst),
+        )
     }
 
     fn help_index(&self) -> String {
@@ -976,11 +984,13 @@ impl Gateway {
                 .map(|call| call.called_as.clone())
                 .unwrap_or_default();
             let message = too_large(&name, size);
-            return self.failed(
-                index,
-                started,
-                CallFailure::new(ToolFailure::Other, message).with_output(output),
-            );
+            return self
+                .failed(
+                    index,
+                    started,
+                    CallFailure::new(ToolFailure::Other, message).with_output(output),
+                )
+                .map_err(|error| error.with_code(ErrorCode::TooLarge));
         }
         self.settle(
             index,
@@ -995,9 +1005,10 @@ impl Gateway {
     }
 
     fn failed(&self, index: usize, started: Instant, failure: CallFailure) -> ScriptReply {
-        let message = failure.error.clone();
+        let error = ScriptError::new(ScriptErrorKind::Runtime, failure.error.clone())
+            .with_code(failure.failure);
         self.settle(index, started, Ending::from(failure));
-        Err(ScriptError::new(ScriptErrorKind::Runtime, message))
+        Err(error)
     }
 
     fn refused(&self, index: usize, started: Instant, error: ScriptError) -> ScriptReply {
@@ -1015,7 +1026,7 @@ impl Gateway {
                 ..Ending::default()
             },
         );
-        Err(error)
+        Err(error.with_code(failure))
     }
 }
 
@@ -1073,7 +1084,9 @@ impl ScriptHost for Gateway {
         let Some(module) = owner else {
             let name = call.namespace.as_deref().unwrap_or(&call.name);
             let message = renamed(name).unwrap_or_else(|| format!("`{name}` is not defined"));
-            return ScriptInvocation::Ready(Err(ScriptError::new(ScriptErrorKind::Name, message)));
+            return ScriptInvocation::Ready(Err(
+                ScriptError::new(ScriptErrorKind::Name, message).with_code(ErrorCode::NotFound)
+            ));
         };
         if call.namespace.as_deref() == Some(module.doc().namespace)
             && let Some(reason) = module.unavailable()
@@ -1081,7 +1094,8 @@ impl ScriptHost for Gateway {
             return ScriptInvocation::Ready(Err(ScriptError::new(
                 ScriptErrorKind::Runtime,
                 reason,
-            )));
+            )
+            .with_code(ErrorCode::Unavailable)));
         }
         if let Some(refusal) = self.unread(module.doc(), &call) {
             return ScriptInvocation::Ready(Err(refusal));
@@ -1849,6 +1863,7 @@ mod tests {
             exception: Some(ScriptException {
                 kind: TYPE_ERROR.to_owned(),
                 message: errors.to_owned(),
+                ..ScriptException::default()
             }),
             diagnostic: None,
             ..ScriptOutput::refused(ScriptStatus::Rejected, String::new())
@@ -1880,6 +1895,8 @@ mod tests {
             outcome: CodeOutcome::Raised {
                 kind: RAISED.to_owned(),
                 message: error.message,
+                code: None,
+                suggestions: Vec::new(),
             },
             ..CodeOutput::default()
         }

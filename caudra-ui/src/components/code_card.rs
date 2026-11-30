@@ -349,7 +349,9 @@ fn hold(body: &mut Vec<Block>, budget: usize) -> usize {
 fn failure(outcome: &CodeOutcome) -> Option<String> {
     match outcome {
         CodeOutcome::Running | CodeOutcome::Completed => None,
-        CodeOutcome::Raised { kind, message } => Some(format!("{kind}{KIND_SEPARATOR}{message}")),
+        CodeOutcome::Raised { kind, message, .. } => {
+            Some(format!("{kind}{KIND_SEPARATOR}{message}"))
+        }
         CodeOutcome::Rejected { message } => Some(format!("{DID_NOT_RUN}{message}")),
         CodeOutcome::Limited { message } => Some(format!("{STOPPED}{message}")),
         CodeOutcome::Unavailable { message } => Some(message.clone()),
@@ -564,6 +566,8 @@ pub(crate) mod tests {
             outcome: CodeOutcome::Raised {
                 kind: "RuntimeError".to_owned(),
                 message: "boom".to_owned(),
+                code: None,
+                suggestions: Vec::new(),
             },
             ..CodeOutput::default()
         };

@@ -182,7 +182,8 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use workcell_js_runtime::{
-        DurableRun, HostCall, Image, Limits, Runtime, State, Stop, source_digest,
+        CallClass, CallPolicy, DurableRun, HostCall, Image, Limits, Refusal, Runtime, State, Stop,
+        source_digest,
     };
 
     use super::*;
@@ -198,6 +199,7 @@ mod tests {
     const MICROS_PER_SECOND: u64 = 1_000_000;
     const RESUMED_AT_SECONDS: u64 = 100;
     const NO_SYNC_CALLS: &str = "the test prelude makes no synchronous calls";
+    const INTERRUPTED: &str = "interrupted";
     const PRELUDE: &str = r#""use strict";
 (() => {
   const call = globalThis.__call;
@@ -216,6 +218,21 @@ return { a, b, now: Date.now() };
         let runtime = smol::block_on(Runtime::shared()).expect("compile the JavaScript guest");
         Image::prepare(&runtime, PRELUDE, Limits::default()).expect("prepare the prelude")
     });
+
+    /// Every call may be made again on a resume.
+    struct ReplayAll;
+
+    impl CallPolicy for ReplayAll {
+        fn classify(&self, _call: &HostCall) -> CallClass {
+            CallClass { replay_safe: true }
+        }
+
+        fn refusal(&self, refusal: Refusal) -> String {
+            match refusal {
+                Refusal::Interrupted => INTERRUPTED.to_owned(),
+            }
+        }
+    }
 
     fn at(seconds: u64) -> u64 {
         START_UNIX_MS * MICROS_PER_MILLI + seconds * MICROS_PER_SECOND
@@ -254,7 +271,7 @@ return { a, b, now: Date.now() };
             journal,
             refuse_sync,
             sink,
-            |_: &HostCall| true,
+            ReplayAll,
             at(RESUMED_AT_SECONDS),
         )
         .expect("open");

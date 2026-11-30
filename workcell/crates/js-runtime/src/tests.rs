@@ -205,6 +205,38 @@ fn promise_all_settles_in_reverse_order() {
     assert_eq!(state, State::Fulfilled(Some(PROMISES_RESULT.to_owned())));
 }
 
+/// A prelude whose decoder carries every hook, each marking what passed through it.
+const HOOKED_PRELUDE: &str = r#""use strict";
+(() => {
+  const call = globalThis.__call;
+  Object.defineProperty(globalThis, "host", { value: (name) => call(name, "[]") });
+  const decode = (json) => JSON.parse(json);
+  decode.reject = (payload) => ({ rejected: payload });
+  decode.result = (value) => JSON.stringify({ result: value });
+  decode.describe = (thrown) => `described ${JSON.stringify(thrown)}`;
+  return decode;
+})()"#;
+const CAUGHT: &str = r#"try { await host("a"); } catch (e) { return e instanceof Error ? ["error", e.message] : e; }"#;
+const THROWN: &str = "throw { x: 1 };";
+const REASON: &str = "boom";
+
+#[test_case(PRELUDE, json!(["error", REASON]) ; "native_rejection")]
+#[test_case(HOOKED_PRELUDE, json!({ "result": { "rejected": REASON } }) ; "hooked_rejection")]
+fn a_rejection_and_the_result_go_through_the_decoders_hooks(prelude: &str, expected: Value) {
+    let image = Image::prepare(&RUNTIME, prelude, Limits::default()).expect("prepare");
+    let (mut run, _) = start(&image, SEED, CAUGHT, Recorder::default().host());
+    let progress = run.settle(CallId(0), Err(REASON)).expect("settle");
+    assert_eq!(fulfilled(&progress.state), expected);
+}
+
+#[test_case(PRELUDE, r#"{"x":1}"# ; "native_description")]
+#[test_case(HOOKED_PRELUDE, r#"described {"x":1}"# ; "hooked_description")]
+fn a_thrown_value_is_described_by_the_decoders_hook(prelude: &str, expected: &str) {
+    let image = Image::prepare(&RUNTIME, prelude, Limits::default()).expect("prepare");
+    let (_run, progress) = start(&image, SEED, THROWN, Recorder::default().host());
+    assert_eq!(progress.state, State::Rejected(expected.to_owned()));
+}
+
 const TAINT: &str = r#"
 const page = await host("fetch", "https://example.test");
 const x = page.body;

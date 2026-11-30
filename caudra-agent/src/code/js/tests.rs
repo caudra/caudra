@@ -15,13 +15,13 @@ use futures_lite::future;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
-use workcell_js_runtime::{Checker, INTERRUPTED, MAX_SAFE_INTEGER, StartRecord};
+use workcell_js_runtime::{Checker, MAX_SAFE_INTEGER, StartRecord};
 
 use super::capture::STREAM_CAPTURE_BYTES;
 use super::*;
 use crate::code::gateway;
 use crate::code::names::HELP;
-use crate::code::output::CodeOutcome;
+use crate::code::output::{CodeOutcome, SUGGESTIONS_LABEL};
 use crate::code::resume::{self, interrupted_runs, owed_reports, plan};
 use crate::code::runner::{ReplLease, ReplSlot, SharedRepl, install};
 use crate::mcp::stub_session_replying;
@@ -53,7 +53,7 @@ const STRIPPING_TYPES: &str = "stripping types";
 const INITIALIZING_RUNTIME: &str = "initializing runtime";
 const DEADLINE: Duration = Duration::from_secs(120);
 const CRASHED_CALL: &str = "crashed";
-const WRITE_IN_FLIGHT: &str = "const a = await stub.echo(1);\ntry { return [a, await stub.write()]; } catch (error) { return [a, (error as Error).message]; }";
+const WRITE_IN_FLIGHT: &str = "const a = await stub.echo(1);\ntry { return [a, await stub.write()]; } catch (error) { return [a, (error as HostError).code, (error as HostError).message]; }";
 const OTHER_SNIPPET: &str = "return 2;";
 const SOURCE_CHANGED: &str = "the script changed since this run started";
 const UNAWAITED_CALL: &str = "unawaited";
@@ -67,6 +67,7 @@ const DECLARATIONS: &str = r#"declare function help(topic?: string | null): Prom
 declare function store(key: string, value: unknown): void;
 declare function load<T = any>(key: string): T | undefined;
 declare const console: { log(...values: unknown[]): void; warn(...values: unknown[]): void };
+interface HostError extends Error { code?: string; suggestions?: readonly string[] }
 declare const stub: {
   echo<T>(value: T): Promise<T>;
   refuse(): Promise<void>;
@@ -186,7 +187,9 @@ impl ScriptHost for FakeHost {
                 _ => Err(ScriptError::new(
                     ScriptErrorKind::Attribute,
                     format!("{NAMESPACE} has no member {name}"),
-                )),
+                )
+                .with_code(ErrorCode::NotFound)
+                .with_suggestions([ECHO])),
             }
         }))
     }
@@ -410,6 +413,47 @@ fn a_refused_call_rejects_where_it_was_awaited_and_can_be_caught() {
             "try { await stub.refuse(); return null; } catch (error) { return [(error as Error).name, (error as Error).message]; }"
         ),
         json!(["PermissionError", REFUSED])
+    );
+}
+
+#[test]
+fn a_failed_call_throws_its_code_and_suggestions() {
+    assert_eq!(
+        completed(
+            "try { await (stub as any).ecko(1); return null; } catch (error) { const e = error as HostError; return [e.name, e.code, e.suggestions, Object.isFrozen(e.suggestions)]; }"
+        ),
+        json!(["TypeError", ErrorCode::NotFound.as_str(), [ECHO], true])
+    );
+}
+
+/// Uncaught, the error's code and suggestions reach the run's outcome and what the model reads.
+#[test]
+fn an_uncaught_host_error_reports_its_code_and_suggestions() {
+    const MISSPELT: &str = "ecko";
+    let ctx = gateway_ctx();
+    let code = format!("return await (stub as any).{MISSPELT}({{}});");
+    let output = smol::block_on(gateway::run(&ctx, code, false, DEADLINE));
+    let CodeOutcome::Raised {
+        code, suggestions, ..
+    } = &output.outcome
+    else {
+        panic!("{output:?}");
+    };
+    assert_eq!(
+        (code.as_deref(), suggestions.as_slice()),
+        (
+            Some(ErrorCode::NotFound.as_str()),
+            [ECHO.to_owned()].as_slice()
+        )
+    );
+    let text = output.model_text();
+    assert!(
+        text.contains(&format!("({})", ErrorCode::NotFound.as_str())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{SUGGESTIONS_LABEL} {ECHO}")),
+        "{text}"
     );
 }
 
@@ -737,7 +781,10 @@ fn an_unsafe_call_in_flight_at_the_crash_rejects_as_interrupted() {
     let stored = Stored::new();
     let run_id = crash(WRITE_IN_FLIGHT, &stored, WRITE);
     let (output, dispatched) = resume(WRITE_IN_FLIGHT, &stored, run_id);
-    assert_eq!(output.result, json!([1, INTERRUPTED]));
+    assert_eq!(
+        output.result,
+        json!([1, ErrorCode::Interrupted.as_str(), INTERRUPTED])
+    );
     assert!(dispatched.is_empty(), "{dispatched:?}");
 }
 

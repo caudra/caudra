@@ -166,7 +166,10 @@ fn unique(base: String, taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// The nearest candidate, first in order on a tie, when it is close enough to be a typo.
-fn closest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub(crate) fn closest<'a>(
+    name: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
     let limit = (name.chars().count() / SUGGESTION_LENGTH_DIVISOR).max(MIN_SUGGESTION_DISTANCE);
     candidates
         .map(|candidate| (edit_distance(name, candidate), candidate))

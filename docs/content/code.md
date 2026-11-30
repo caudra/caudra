@@ -18,6 +18,19 @@ A snippet is the body of an async function. `return` gives the result, and the m
 
 A snippet that calls nothing outside the runtime runs without a permission prompt. Each call it makes to a module is [reviewed on its own](#permissions). A failed call throws an `Error` and a refused one a `PermissionError`. The snippet can catch either and continue. Calls that ran before a failure keep their effects.
 
+The error's `code` says why the call failed: `denied`, `cancelled`, `timeout`, `not_found`, `invalid_input`, `interrupted`, `call_limit`, `too_large`, `unavailable`, `read_first`, or `other`. When the snippet names a tool, server, or `help` topic that does not exist, `suggestions` lists the names it may have meant. The `HostError` type declares both:
+
+```ts
+try {
+  return await github.search_issues({ q: "flaky retry test" });
+} catch (error) {
+  if ((error as HostError).code !== "timeout") throw error;
+  return "GitHub timed out";
+}
+```
+
+A snippet that does not catch the error ends with it, and the model reads its name, code, and suggestions.
+
 A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
 
 ```ts
@@ -61,7 +74,7 @@ The snippet returns or prints the page to read it, as in `return await help("his
 
 A module the session cannot reach still exists, so snippets use the same names in every session. Its calls throw an `Error` with the fix, such as signing in or enabling a tool group, and `help()` lists the same reason.
 
-Some calls require the model to read their reference first, including `history.search`, `history.read`, and `image.generate`. The `code` description marks them. Without that reference, the first such call in a conversation does not run. It throws an `Error` carrying the full reference, with no transcript row, prompt, or spend. Repeating the call then runs it. Reading `help` for the call or its module first lets the first call run at once. After a compaction, or in a resumed or forked session, the next call asks again because the reference is no longer in the context. A subagent keeps its own record. Calls without this mark run without a reference check.
+Some calls require the model to read their reference first, including `history.search`, `history.read`, and `image.generate`. The `code` description marks them. Without that reference, the first such call in a conversation does not run. It throws an `Error` with the code `read_first` carrying the full reference, with no transcript row, prompt, or spend. Repeating the call then runs it. Reading `help` for the call or its module first lets the first call run at once. After a compaction, or in a resumed or forked session, the next call asks again because the reference is no longer in the context. A subagent keeps its own record. Calls without this mark run without a reference check.
 
 ## Run time
 
@@ -98,7 +111,7 @@ Caudra writes each call a snippet makes to the session database before it makes 
 
 1. The snippet runs again from the start, with the same random seed and the same clock.
 2. Each call that had finished gets its recorded answer and is not made again.
-3. A call that was still running is made again only when it is safe to repeat: a read such as `history.search`, `help`, `mcp.search`, `host.environment`, or an MCP tool its server marks read-only. Any other call throws an `Error` saying it was interrupted, where the snippet awaits it.
+3. A call that was still running is made again only when it is safe to repeat: a read such as `history.search`, `help`, `mcp.search`, `host.environment`, or an MCP tool its server marks read-only. Any other call throws an `Error` with the code `interrupted`, where the snippet awaits it.
 4. After the last recorded answer, the run continues as a normal run.
 
 The card of the original call shows it as interrupted, and the resumed run's result reaches the model as a report in the conversation. If Caudra stops again before the report arrives, the next load of the session delivers it. While recorded answers are fed back, the card notes `replaying 3 of 7`.

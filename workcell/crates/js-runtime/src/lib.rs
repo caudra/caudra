@@ -27,7 +27,9 @@ use std::time::Duration;
 pub use checker::{Category, Checked, Checker, Diagnostic, Location, SourceMap};
 pub use delivery::{Delivery, Divergence};
 pub use digest::{HEX_DIGEST_LEN, canonical_json, sha256_hex};
-pub use durable::{DurableError, DurableRun, Ending, INTERRUPTED, JournalSink, Step};
+pub use durable::{
+    CallClass, CallPolicy, DurableError, DurableRun, Ending, JournalSink, Refusal, Step,
+};
 pub use engine::{Runtime, warm};
 pub use fingerprint::Fingerprint;
 pub use header::{Header, HeaderError, ScalarKind, parse_header};

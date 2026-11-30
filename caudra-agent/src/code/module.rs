@@ -8,7 +8,9 @@ use serde_json::Value;
 
 use super::gateway::Permission;
 use super::output::CodeCall;
-use super::runner::{ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName};
+use super::runner::{
+    ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName,
+};
 use super::types::{Param, Side, TS_INDENT, TS_MEMBER_INDENT, Type, doc_comment};
 use crate::mcp::output::{McpInteraction, McpOutput};
 use crate::tools::registry::BoxFuture;
@@ -303,7 +305,8 @@ impl HostModule for AbsentModule {
         Prepared::Plan(Err(ScriptError::new(
             ScriptErrorKind::Runtime,
             self.reason.to_owned(),
-        )))
+        )
+        .with_code(ErrorCode::Unavailable)))
     }
 }
 

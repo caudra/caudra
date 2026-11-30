@@ -18,23 +18,38 @@
     return reply.ok;
   };
 
-  const named = (error) => {
-    const match = /^((?:[A-Z][A-Za-z]*)?Error): /.exec(error.message);
-    if (match) {
-      error.name = match[1];
-      error.message = error.message.slice(match[0].length);
-    }
-    throw error;
-  };
-
   const host = (name, args) => {
     let json;
     try {
-      json = stringify(args);
+      json = stringify({ args });
     } catch (error) {
       return Promise.reject(new TypeError(`the arguments of ${name}() are not JSON: ${error.message}`));
     }
-    return call(name, json).then(undefined, named);
+    return call(name, json);
+  };
+
+  const constructors = new Map([Error, TypeError, RangeError, ReferenceError].map((kind) => [kind.name, kind]));
+  const attach = (error, name, value) =>
+    Object.defineProperty(error, name, { value, enumerable: true, writable: false, configurable: false });
+  const reject = (json) => {
+    const { name, message, code, suggestions } = parse(json);
+    const error = new (constructors.get(name) ?? Error)(message);
+    if (!constructors.has(name)) error.name = name;
+    if (code !== undefined) attach(error, "code", code);
+    if (suggestions !== undefined) attach(error, "suggestions", freeze(suggestions));
+    return error;
+  };
+
+  const describe = (thrown) => {
+    if (!(thrown instanceof Error)) return stringify({ name: "Error", message: text(thrown) });
+    const { name, message, stack, code, suggestions } = thrown;
+    return stringify({
+      name: String(name),
+      message: String(message),
+      stack: typeof stack === "string" && stack !== "" ? stack : undefined,
+      code: typeof code === "string" ? code : undefined,
+      suggestions: Array.isArray(suggestions) && suggestions.every((item) => typeof item === "string") ? suggestions : undefined,
+    });
   };
 
   const define = (name, value) =>
@@ -77,7 +92,10 @@
 
   const text = (value) => {
     if (typeof value === "string") return value;
-    if (value instanceof Error) return value.stack ? `${value.name}: ${value.message}\n${value.stack}` : `${value.name}: ${value.message}`;
+    if (value instanceof Error) {
+      const head = typeof value.code === "string" ? `${value.name} (${value.code}): ${value.message}` : `${value.name}: ${value.message}`;
+      return value.stack ? `${head}\n${value.stack}` : head;
+    }
     try {
       const json = stringify(value);
       return json === undefined ? String(value) : json;
@@ -110,5 +128,8 @@
     return json === null ? undefined : parse(json);
   });
 
-  return (json) => parse(json);
+  const decode = (json) => parse(json);
+  decode.reject = reject;
+  decode.describe = describe;
+  return decode;
 })()

@@ -100,7 +100,7 @@ const codeOutput = z.strictObject({
   outcome: z.discriminatedUnion("status", [
     z.strictObject({ status: z.literal("running") }), z.strictObject({ status: z.literal("completed") }),
     z.strictObject({ status: z.literal("cancelled") }),
-    z.strictObject({ status: z.literal("raised"), kind: z.string(), message: z.string() }),
+    z.strictObject({ status: z.literal("raised"), kind: z.string(), message: z.string(), code: z.string().optional(), suggestions: z.array(z.string()).optional() }),
     z.strictObject({ status: z.literal("rejected"), message: z.string() }),
     z.strictObject({ status: z.literal("limited"), message: z.string() }),
     z.strictObject({ status: z.literal("unavailable"), message: z.string() }),
