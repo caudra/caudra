@@ -1019,6 +1019,24 @@ test("a version an agent's drawing call left merges into the open editor without
   expect([disk.writes, status(), editorRoot() !== null]).toEqual([[], SAVED, true])
 })
 
+test("an agent call that puts the file back at the version the editor opened merges in too", async () => {
+  const disk = new Disk()
+  const { show, scenes } = await editingAt([BOX])
+  touch()
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([BOX, ADDED]))
+  await settled(() => scenes.length === 1)
+
+  agent(turnStarted, codeStarted, drawingUpdate(HASH), codeEnded)
+  disk.files.set(NAME, HASH)
+  show(snapshot(drawing([BOX])))
+  await settled(() => scenes.length === 2)
+  expect(scenes[1].elements).toMatchObject([{ id: BOX.id }, { id: ADDED.id, isDeleted: true }])
+  await elapse(SAVE_DELAY_MS * 2)
+  expect([disk.writes, status(), editorRoot() !== null]).toEqual([[], SAVED, true])
+})
+
 test("the person's edits merge with the agent's version, its additions and its deletions, and save over it", async () => {
   const disk = new Disk()
   const { show, scenes, change } = await editingAt([BOX, NOTE])
@@ -1116,6 +1134,21 @@ test("an editor holding nothing unsaved opens again on the version another progr
   await settled(() => editor().initialData.elements[0]?.x === MOVED.x)
 
   expect([editorRoot() !== null, status()]).toEqual([true, SAVED])
+})
+
+test("an editor whose save the file showed opens again when another program puts back the version it opened", async () => {
+  const disk = new Disk()
+  const { show, change } = await editingAt([BOX])
+  change([MOVED])
+  await elapse(SAVE_DELAY_MS)
+  expect(disk.writes).toHaveLength(1)
+  show({ kind: "text", contents: drawing([MOVED]), hash: SAVED_HASH })
+  await settle()
+  const opened = editor().initialData
+
+  show(snapshot(drawing([BOX])))
+  await settled(() => editorRoot() !== null && editor().initialData !== opened)
+  expect([editor().initialData.elements[0]?.x, status()]).toEqual([BOX.x, SAVED])
 })
 
 const attached = () => store.getState().drafts[SESSION]?.attachments ?? []

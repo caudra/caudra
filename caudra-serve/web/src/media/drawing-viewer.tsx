@@ -291,6 +291,10 @@ export default function DrawingViewer({
   const locked = agent !== null
   const changed = editing !== null && file !== null && !editing.saver.knows(file.hash)
   const changedHash = changed ? file.hash : null
+  const shownHash = file?.hash
+  useEffect(() => {
+    if (shownHash !== undefined) editing?.saver.seen(shownHash)
+  }, [editing, shownHash])
   const fromAgent = useApp((state) => agentFile !== null && changedHash !== null && agentVersion(state.sessions, agentFile, changedHash))
   const incoming = useMemo<Incoming | null>(
     () => (fromAgent && file && drawing && !unopened && pictured ? { hash: file.hash, text: file.text, drawing: drawing.scene } : null),

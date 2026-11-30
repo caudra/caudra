@@ -276,6 +276,28 @@ test("a version the agent wrote, merged into an editor without edits, is the fil
   expect([saver.clean(), saver.knows(AGENT_VERSION), saver.saved]).toEqual([true, true, { text: AGENT_TEXT, hash: AGENT_VERSION }])
 })
 
+test("the file back at a version the editor left for the agent's is news, though the editor opened it", () => {
+  saver.rebase(AGENT_VERSION, AGENT_TEXT, "2", false)
+
+  expect([saver.knows(AGENT_VERSION), saver.knows(LOADED)]).toEqual([true, false])
+})
+
+test("the versions the editor's saves wrote are its own until the file shows a later one", async () => {
+  for (const [text, signature, hash] of [["one", "8", FIRST_SAVE], ["two", "9", SECOND_SAVE]]) {
+    draw(text, signature)
+    void saver.save()
+    await settle()
+    calls.at(-1)!.answer(hash)
+    await saver.idle()
+  }
+  expect([LOADED, FIRST_SAVE, SECOND_SAVE].map((hash) => saver.knows(hash))).toEqual([true, true, true])
+
+  saver.seen(FIRST_SAVE)
+  expect([LOADED, FIRST_SAVE, SECOND_SAVE].map((hash) => saver.knows(hash))).toEqual([false, true, true])
+  saver.seen(SECOND_SAVE)
+  expect([LOADED, FIRST_SAVE, SECOND_SAVE].map((hash) => saver.knows(hash))).toEqual([false, false, true])
+})
+
 test("a version the agent wrote, merged into an editor with edits, saves the merged scene over it a second later", async () => {
   draw("one", "8")
   scene = "merged"

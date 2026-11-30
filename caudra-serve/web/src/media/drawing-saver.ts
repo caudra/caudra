@@ -31,8 +31,11 @@ const SAVING: SaveState = { status: "saving" }
 export class DrawingSaver {
   private base: string
   private text: string
-  /** The versions of the file this editor opened or wrote. */
-  private readonly versions: Set<string>
+  /** The versions of the file this editor's saves wrote, oldest first, that the editor has not yet
+   * seen the file at, nor taken another writer's version over. */
+  private echoes: string[] = []
+  /** The version the editor last saw the file at, of those it knew. */
+  private onDisk: string
   private scene: (() => Promise<string>) | null = null
   private pending: () => boolean = () => false
   private touched = false
@@ -53,8 +56,8 @@ export class DrawingSaver {
   /** A saver of the file version `base`, which holds `text`, that saves through `write`. */
   constructor(base: string, text: string, write: WriteDrawing) {
     this.base = base
+    this.onDisk = base
     this.text = text
-    this.versions = new Set([base])
     this.write = write
   }
 
@@ -72,9 +75,19 @@ export class DrawingSaver {
     return { text: this.text, hash: this.base }
   }
 
-  /** Whether the file version `hash` is one this editor opened or wrote. */
+  /** Whether the file version `hash` is the one the editor's edits build on, the one it last saw the
+   * file at, or one its saves wrote that the file may still show on its way to the latest. A file
+   * back at an earlier version is news. */
   knows(hash: string): boolean {
-    return this.versions.has(hash)
+    return hash === this.base || hash === this.onDisk || this.echoes.includes(hash)
+  }
+
+  /** Tells the saver that the file shows the version `hash`, so that, when it knows that version,
+   * the versions its saves wrote before it are no longer on their way. */
+  seen(hash: string) {
+    if (!this.knows(hash)) return
+    this.onDisk = hash
+    this.echoes = this.echoes.slice(this.echoes.indexOf(hash) + 1)
   }
 
   /** Reads the editor's scene as the file's text whenever a save starts, once the editor has
@@ -105,8 +118,9 @@ export class DrawingSaver {
    * `signature`. Unless the editor held `edited` work the file lacked, that scene is the file's and
    * nothing saves; else it saves a second later. */
   rebase(hash: string, text: string, signature: string, edited: boolean) {
-    this.versions.add(hash)
+    this.echoes = []
     this.base = hash
+    this.onDisk = hash
     this.text = text
     this.failure = null
     this.latest = signature
@@ -206,7 +220,7 @@ export class DrawingSaver {
       const text = await scene()
       if (text !== this.text) {
         const hash = await this.write(text, base)
-        this.versions.add(hash)
+        this.echoes.push(hash)
         this.base = hash
         this.text = text
       }
