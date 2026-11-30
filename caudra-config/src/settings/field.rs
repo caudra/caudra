@@ -1,6 +1,8 @@
 //! What a settings key holds and how a new value for it is checked: its kind, the value that
 //! text or a typed value spells, and what the key holds while it is unset.
 
+use std::fmt::{self, Debug, Formatter};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use toml_edit::{Array, DocumentMut, Item, Value};
@@ -16,6 +18,8 @@ const LIST_TYPES: [&str; 1] = ["string[]"];
 const DEFAULT_LIST_KEY: &str = "default";
 pub const LIST_ITEM_SEPARATOR: &str = ", ";
 pub const TABLE_SEPARATOR: &str = ".";
+/// What a debug print shows in place of text that may be a credential.
+pub(crate) const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,8 +53,9 @@ pub enum ValueError {
     DuplicateItem,
 }
 
-/// A value as a client sends it and as [`super::Stored`] shows it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A value as a client sends it and as [`super::Stored`] shows it. A debug print shows no text,
+/// which may be a credential.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SettingValue {
     Bool(bool),
@@ -135,9 +140,28 @@ impl FieldKind {
     }
 }
 
+impl Debug for SettingValue {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bool(value) => formatter.debug_tuple("Bool").field(value).finish(),
+            Self::Integer(value) => formatter.debug_tuple("Integer").field(value).finish(),
+            Self::Float(value) => formatter.debug_tuple("Float").field(value).finish(),
+            Self::Text(_) => formatter
+                .debug_tuple("Text")
+                .field(&format_args!("{REDACTED}"))
+                .finish(),
+            Self::List(items) => formatter
+                .debug_tuple("List")
+                .field(&format_args!("{} {REDACTED}", items.len()))
+                .finish(),
+        }
+    }
+}
+
 impl SettingValue {
-    /// A written value, `None` when no kind holds its shape, such as an inline table.
-    pub fn of(item: &Item) -> Option<Self> {
+    /// A written value, `None` when no kind holds its shape, such as an inline table. Only
+    /// [`super::Stored::of`] may show one, since it knows whether the key is secret.
+    pub(crate) fn of(item: &Item) -> Option<Self> {
         match item.as_value()? {
             Value::Boolean(value) => Some(Self::Bool(*value.value())),
             Value::Integer(value) => Some(Self::Integer(*value.value())),

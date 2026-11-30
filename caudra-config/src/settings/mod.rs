@@ -11,13 +11,14 @@ use thiserror::Error;
 use toml_edit::Item;
 
 use crate::global_file::GlobalFileError;
-use crate::interpolation::{ENV_OPEN, FILE_OPEN, REFERENCE_CLOSE};
+use crate::interpolation::is_whole_reference;
 use crate::settings_file::{GlobalSettingsFile, KeyChange};
 use crate::{
     AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, FieldScope, MessagingConfig,
     ProviderConfig, RetentionConfig, SKILL_OPTIONS, SnapshotsConfig, StorageConfig,
     TOP_LEVEL_FIELDS, UiConfig, WebConfig, WorktreesConfig,
 };
+pub(crate) use field::REDACTED;
 pub use field::{
     FieldKind, LIST_ITEM_SEPARATOR, SettingValue, TABLE_SEPARATOR, ValueError, checked_list,
     current_bool, current_choice, current_list, editable_fields, key_path, list_value, next_choice,
@@ -268,7 +269,7 @@ pub enum Stored {
 impl Stored {
     pub fn of(field: &ConfigField, item: &Item) -> Self {
         match (field.secret, item.as_str()) {
-            (true, Some(text)) if is_reference(text) => Self::Reference {
+            (true, Some(text)) if is_whole_reference(text) => Self::Reference {
                 reference: text.to_owned(),
             },
             (true, _) => Self::Hidden,
@@ -280,14 +281,6 @@ impl Stored {
             },
         }
     }
-}
-
-/// Whether `text` is one reference and nothing else, so it shows no part of a credential.
-fn is_reference(text: &str) -> bool {
-    [ENV_OPEN, FILE_OPEN]
-        .into_iter()
-        .filter_map(|open| text.strip_prefix(open))
-        .any(|rest| rest.find(REFERENCE_CLOSE) == Some(rest.len() - 1))
 }
 
 /// A change to one key, as a client sends it.
@@ -393,9 +386,11 @@ pub struct FieldSchema {
     pub key: String,
     pub name: &'static str,
     pub kind: FieldKind,
-    /// The default as a value, `None` when only `default_text` can state it.
+    /// The default as a value, `None` when only `default_text` can state it or the key is
+    /// secret.
     pub default: Option<SettingValue>,
-    pub default_text: String,
+    /// `None` for a secret key.
+    pub default_text: Option<String>,
     pub min: Option<u64>,
     pub max: Option<u64>,
     pub choices: &'static [&'static str],
@@ -432,8 +427,8 @@ fn table_schema(table: &'static SettingsTable) -> TableSchema {
                 key: key.path(),
                 name: field.name,
                 kind: key.kind()?,
-                default: SettingValue::default_of(field),
-                default_text: field.default.format_default(),
+                default: SettingValue::default_of(field).filter(|_| !field.secret),
+                default_text: (!field.secret).then(|| field.default.format_default()),
                 min: field.min,
                 max: field.max,
                 choices: field.choices,
@@ -463,10 +458,12 @@ mod tests {
     use toml_edit::Value;
 
     use super::*;
+    use crate::ConfigValue;
     use crate::atomic_file::AtomicFileError;
     use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use crate::example::Entry;
     use crate::files::examples;
+    use crate::global_file::Position;
 
     const THEME: &str = "ui.theme";
     const UPDATE_CHECK: &str = "ui.update_check";
@@ -510,6 +507,26 @@ mod tests {
         "images.my-images.base_url",
     ];
     const CANARY: &str = "sk-canary-6f1d";
+    /// The line of a two-line table that [`written`] puts below its `version`.
+    const CANARY_LINE: usize = 3;
+    const SECTION_ID: &str = "id";
+    const TABLES: &str = "tables";
+    const TABLE_PATH: &str = "path";
+    const FIELDS: &str = "fields";
+    const FIELD_KEY: &str = "key";
+    const MESSAGING_TABLE: &[&str] = &["agent", "messaging"];
+    const HISTORY_DAYS: &str = "agent.messaging.history_days";
+    static SECRET_TABLE: SettingsTable = SettingsTable {
+        path: &["test"],
+        fields: &[ConfigField {
+            name: "token",
+            ty: "string",
+            default: ConfigValue::Str(CANARY),
+            secret: true,
+            ..ConfigField::GLOBAL
+        }],
+        docs: "",
+    };
     /// A global `caudra.toml` with [`CANARY`] in every credential key it can hold.
     fn canary_config() -> String {
         format!(
@@ -626,6 +643,51 @@ api_key = "{CANARY}"
         }
     }
 
+    #[test]
+    fn no_debug_print_shows_a_value() {
+        let (_directory, path) = written(&canary_config());
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        let edits = [
+            set(USER_AGENT, SettingValue::Text(CANARY.into())),
+            set(USER_AGENT, SettingValue::List(vec![CANARY.into()])),
+        ];
+        let change = KeyChange {
+            table: &[],
+            key: USER_AGENT,
+            value: Some(Value::from(CANARY)),
+        };
+        for text in [
+            format!("{file:?}"),
+            format!("{edits:?}"),
+            format!("{change:?}"),
+        ] {
+            assert!(!text.contains(CANARY), "{text}");
+        }
+    }
+
+    #[test_case(format!("[ui]\nscrollbar = \"{CANARY}\"\n"); "a_value_of_the_wrong_type")]
+    #[test_case(format!("[ui]\ntheme = \"{CANARY}\n"); "an_unclosed_string")]
+    #[test_case(format!("[ui]\ntheme = \"{{env:{CANARY}\"\n"); "a_malformed_reference")]
+    fn a_file_that_does_not_load_is_placed_but_never_quoted(contents: String) {
+        let (_directory, path) = written(&contents);
+        let error = GlobalSettingsFile::load(&path).unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains(CANARY), "{message}");
+        assert!(
+            matches!(
+                error,
+                GlobalFileError::Unparseable {
+                    at: Some(Position {
+                        line: CANARY_LINE,
+                        ..
+                    }),
+                    ..
+                }
+            ),
+            "{message}"
+        );
+    }
+
     #[test_case(INBOUND, "inbound"; "a_nested_table")]
     #[test_case(PSTACK, "pstack"; "a_plugin_option")]
     #[test_case("always_fast", "always_fast"; "a_top_level_key")]
@@ -643,26 +705,49 @@ api_key = "{CANARY}"
     #[test]
     fn the_schema_serves_each_key_with_its_metadata() {
         let schema = serde_json::to_value(schema()).unwrap();
-        let agent = &schema[3];
-        assert_eq!(agent["id"], json!("agent"));
-        let messaging = &agent["tables"][1];
-        assert_eq!(messaging["path"], json!(["agent", "messaging"]));
-        let history = messaging["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|field| field["name"] == json!("history_days"))
-            .unwrap();
-        assert_eq!(history["scope"], json!("global"));
-        assert_eq!(history["applies"], json!("next_turn"));
-        assert_eq!(history["kind"], json!("integer"));
-        assert_eq!(history["secret"], json!(false));
+        let find = |list: &serde_json::Value, key: &str, value: serde_json::Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item[key] == value)
+                .cloned()
+                .unwrap()
+        };
+        let agent = find(&schema, SECTION_ID, json!(SectionId::Agent));
+        let messaging = find(&agent[TABLES], TABLE_PATH, json!(MESSAGING_TABLE));
+        let history = find(&messaging[FIELDS], FIELD_KEY, json!(HISTORY_DAYS));
+        assert_eq!(
+            (
+                &history["scope"],
+                &history["applies"],
+                &history["kind"],
+                &history["secret"]
+            ),
+            (
+                &json!(FieldScope::Global),
+                &json!(ApplyTiming::NextTurn),
+                &json!(FieldKind::Integer),
+                &json!(false)
+            )
+        );
+    }
+
+    #[test]
+    fn the_schema_states_no_default_of_a_secret_key() {
+        let schema = serde_json::to_string(&table_schema(&SECRET_TABLE)).unwrap();
+        assert!(!schema.contains(CANARY), "{schema}");
     }
 
     #[test_case(Value::from("{env:EXA_API_KEY}"), Stored::Reference { reference: "{env:EXA_API_KEY}".into() }; "a_reference")]
     #[test_case(Value::from("{file:~/key}"), Stored::Reference { reference: "{file:~/key}".into() }; "a_file_reference")]
+    #[test_case(Value::from("{file:~/{env:PROFILE}/key}"), Stored::Reference { reference: "{file:~/{env:PROFILE}/key}".into() }; "a_file_reference_that_names_a_variable")]
     #[test_case(Value::from("sk-{env:SUFFIX}"), Stored::Hidden; "a_literal_with_a_reference")]
     #[test_case(Value::from("{env:A}{env:B}"), Stored::Hidden; "two_references")]
+    #[test_case(Value::from("{file:a}{env:B}"), Stored::Hidden; "a_file_and_an_env_reference")]
+    #[test_case(Value::from("{env:"), Stored::Hidden; "a_bare_opener")]
+    #[test_case(Value::from("{env:}"), Stored::Hidden; "an_empty_name")]
+    #[test_case(Value::from("{env:A B}"), Stored::Hidden; "a_name_with_a_space")]
+    #[test_case(Value::from("{file: key}"), Stored::Hidden; "a_path_that_starts_with_a_space")]
     #[test_case(Value::from("sk-123"), Stored::Hidden; "a_literal")]
     fn a_secret_shows_only_its_reference(value: Value, expected: Stored) {
         let field = ConfigField {

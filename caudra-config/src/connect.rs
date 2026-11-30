@@ -8,8 +8,6 @@ use thiserror::Error;
 use toml_edit::{Item, Table, Value};
 use url::Url;
 
-use crate::config_file::CONFIG_VERSION;
-use crate::config_version::CONFIG_VERSION_KEY;
 use crate::global_file::{GlobalDocument, GlobalFileError};
 use crate::toml_document::set_value;
 use crate::{ConfigField, ConfigValue};
@@ -256,12 +254,6 @@ pub fn set_connect_location(path: &Path, choice: LocationChoice) -> Result<(), C
 fn set_connect_value(path: &Path, field: &str, value: Value) -> Result<(), ConnectWriteError> {
     let file = GlobalDocument::load(path)?;
     let mut document = file.document.clone();
-    if document.as_table().is_empty() {
-        document.insert(
-            CONFIG_VERSION_KEY,
-            Item::Value(Value::from(i64::from(CONFIG_VERSION))),
-        );
-    }
     let Some(connect) = document
         .entry(CONNECT_TABLE)
         .or_insert(Item::Table(Table::new()))

@@ -10,6 +10,7 @@ use toml::de::{DeTable, Deserializer as TomlDeserializer, Error as TomlError};
 
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
 use crate::experimental::{Feature, FeatureFlags};
+use crate::global_file::{Position, Problem};
 use crate::interpolation::{self, ConfigTextError, InterpolationError, Lookup};
 use crate::migration::{self, ArrayRename, ConfigFormat, MigrationError, ReadError, Step, Upgrade};
 use crate::{CODE_TOOL_NAME, PROJECT_DIR, RawConfig};
@@ -163,12 +164,28 @@ pub fn load_global_config(path: &Path) -> Result<GlobalConfigFile, ConfigFileErr
 /// Whether `text`, the global `caudra.toml` at `path` in the latest format,
 /// loads into a valid config.
 pub fn validate_global(path: &Path, text: &str) -> Result<(), String> {
+    check_global(path, text).map_err(|problem| problem.message)
+}
+
+/// [`validate_global`], with where in `text` the problem is when it has a place.
+pub(crate) fn check_global(path: &Path, text: &str) -> Result<(), Problem> {
     GlobalConfigFile::parse(text, Lookup::Global(path))
-        .map_err(|error| error.to_string())?
+        .map_err(|error| Problem {
+            at: match &error {
+                ConfigTextError::Toml(source) => {
+                    source.span().map(|span| Position::of(text, span.start))
+                }
+                ConfigTextError::Reference(source) => Some(Position::line(source.line())),
+            },
+            message: error.to_string(),
+        })?
         .settings
         .into_config(false)
         .map(drop)
-        .map_err(|error| error.to_string())
+        .map_err(|error| Problem {
+            message: error.to_string(),
+            at: None,
+        })
 }
 
 /// A repository must never opt its users into an experiment or read their

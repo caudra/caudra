@@ -19,7 +19,7 @@ use crate::{ENV_FILE, collect_env_vars, env_file_var_is_allowed, inherited_env_v
 pub const ENV_OPEN: &str = "{env:";
 pub const FILE_OPEN: &str = "{file:";
 const REFERENCE_START: char = '{';
-pub(crate) const REFERENCE_CLOSE: char = '}';
+const REFERENCE_CLOSE: char = '}';
 /// `${env:NAME}` is PowerShell's syntax, so a reference after `$` stays as
 /// written.
 const LITERAL_MARKER: char = '$';
@@ -57,6 +57,21 @@ pub enum InterpolationError {
         path: PathBuf,
         problem: FileProblem,
     },
+}
+
+impl InterpolationError {
+    /// The line of the file the reference is on.
+    pub const fn line(&self) -> usize {
+        match self {
+            Self::Unset { line, .. }
+            | Self::NotUnicode { line, .. }
+            | Self::MalformedEnv { line }
+            | Self::MalformedFile { line }
+            | Self::Refused { line, .. }
+            | Self::NoHome { line }
+            | Self::File { line, .. } => *line,
+        }
+    }
 }
 
 /// Why the file a `{file:PATH}` reference names gave no value.
@@ -123,6 +138,19 @@ type ResolveEnv<'r> = dyn FnMut(&str) -> Result<String, Fault> + 'r;
 /// Whether `value` holds a reference, and so names where its value comes from.
 pub fn holds_reference(value: &str) -> bool {
     Kind::ALL.iter().any(|kind| value.contains(kind.open()))
+}
+
+/// Whether `value` is one well-formed reference and nothing else, so showing it shows where a
+/// value comes from and no part of the value.
+pub fn is_whole_reference(value: &str) -> bool {
+    Kind::ALL.iter().any(|kind| {
+        value
+            .strip_prefix(kind.open())
+            .and_then(|body| kind.inner_len(body))
+            .is_some_and(|inner| {
+                kind.open().len() + inner + REFERENCE_CLOSE.len_utf8() == value.len()
+            })
+    })
 }
 
 /// Parses `text`, expands its references, then deserializes, so a value that
