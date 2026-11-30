@@ -4,7 +4,8 @@ import { createRoot, type Root } from "react-dom/client"
 
 import type { Highlight } from "#web/binary/highlight"
 import type { BinarySideInfo, BinarySideName, BinarySource } from "#web/binary/source"
-import { ALIGNMENT_LABELS, highlightText, IMAGE_MODE_LABELS, imageKind, NO_PIXELS_CHANGED, type ImageMode } from "./image"
+import { pixelRefusal, tooManyPixels } from "#web/binary/highlight-run"
+import { ALIGNMENT_LABELS, highlightText, IMAGE_MODE_LABELS, imageKind, largestOutlined, NO_PIXELS_CHANGED, type ImageMode } from "./image"
 import { DIFF_MODE_LABELS, setDiffMode, visualKindOf, type DiffMode } from "./kind"
 import { TextVisualDiff, VisualDiff } from "./visual-diff"
 
@@ -20,9 +21,12 @@ const LARGE = { width: 8, height: 4 }
 const TEXT = "the text diff"
 const HEX = "the hex view"
 const REFUSED = "This side is past what the viewer opens."
-const FOUND: Highlight = { regions: [{ x: 1, y: 1, width: 2, height: 2 }, { x: 0, y: 3, width: 4, height: 1 }], changed: 2, total: 16 }
+const FOUND: Highlight = { regions: [{ x: 1, y: 1, width: 2, height: 2 }, { x: 0, y: 3, width: 4, height: 1 }], count: 2, changed: 2, total: 16 }
 const SVG_OLD = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>'
 const SVG_NEW = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="2"/></svg>'
+/** Sides each under the pixel cap whose frame, lined up by their top left corners, is past it. */
+const LONG = { width: 8192, height: 1 }
+const TALL = { width: 1, height: 8192 }
 const SIZED = /\/(\d+)x(\d+)$/
 const SETTLE_TIMEOUT_MS = 5000
 const mounted: Root[] = []
@@ -144,6 +148,24 @@ test("Highlight refused says why and leaves the other image views", async () => 
   expect(document.body.textContent).toContain(REFUSED)
 })
 
+test("Difference is offered only while it draws the sides as aligned within the pixel cap", async () => {
+  imageKind.compare = async ({ old, new: next }, alignment) => ({ refused: pixelRefusal(old!, next!, alignment) ?? REFUSED })
+  await render(<VisualDiff kind="image" source={images({ old: LONG, new: TALL })} />)
+  await settled(() => group("Image view"))
+  expect(options("Image view")).toEqual(imageLabels(["2-up", "swipe", "onion"]))
+  expect(document.body.textContent).toContain(tooManyPixels(LONG.width * TALL.height))
+
+  await choose("Alignment", ALIGNMENT_LABELS.scale)
+  await settled(() => options("Image view").includes(IMAGE_MODE_LABELS.difference))
+})
+
+test("past the outline budget, Highlight says it outlines the largest regions", async () => {
+  imageKind.compare = async () => ({ highlight: { ...FOUND, count: 600 } })
+  await render(<VisualDiff kind="image" source={images({ old: SMALL, new: SMALL })} />)
+  await settled(() => document.querySelector("[data-region]"))
+  expect(document.body.textContent).toContain(largestOutlined(FOUND.regions.length))
+})
+
 test("an SVG's text diff draws its sides from their text, with the text diff as Source", async () => {
   imageKind.compare = async () => ({ refused: null })
   await render(<TextVisualDiff kind="image" path="logo.svg" old={SVG_OLD} next={SVG_NEW} text={TEXT} hex={() => HEX} />)
@@ -204,10 +226,11 @@ test("the mode last chosen is remembered for its kind alone", async () => {
 })
 
 test.each<[string, Highlight, string]>([
-  ["no change", { regions: [], changed: 0, total: 16 }, NO_PIXELS_CHANGED],
-  ["one region", { regions: [{ x: 0, y: 0, width: 1, height: 1 }], changed: 1, total: 4 }, "1 region, 25% of pixels changed"],
+  ["no change", { regions: [], count: 0, changed: 0, total: 16 }, NO_PIXELS_CHANGED],
+  ["one region", { regions: [{ x: 0, y: 0, width: 1, height: 1 }], count: 1, changed: 1, total: 4 }, "1 region, 25% of pixels changed"],
   ["two regions", FOUND, "2 regions, 12.5% of pixels changed"],
-  ["a speck", { regions: [{ x: 0, y: 0, width: 1, height: 1 }], changed: 1, total: 10_000 }, "1 region, <0.1% of pixels changed"],
+  ["a speck", { regions: [{ x: 0, y: 0, width: 1, height: 1 }], count: 1, changed: 1, total: 10_000 }, "1 region, <0.1% of pixels changed"],
+  ["more regions than it outlines", { ...FOUND, count: 1200 }, "1,200 regions, 12.5% of pixels changed"],
 ])("Highlight sums up %s", (_, found, text) => {
   expect(highlightText(found)).toBe(text)
 })

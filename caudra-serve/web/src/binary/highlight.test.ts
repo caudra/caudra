@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
-import { alignedFrame, DILATION, highlight, MAX_HIGHLIGHT_PIXELS, type Pixels } from "./highlight"
-import { highlightRefusal, tooManyPixels } from "./highlight-run"
+import { alignedFrame, DILATION, highlight, MAX_HIGHLIGHT_PIXELS, MAX_REGIONS, type Pixels } from "./highlight"
+import { highlightRefusal, pixelRefusal, tooManyPixels } from "./highlight-run"
 
 type Color = readonly [number, number, number, number]
 
@@ -16,18 +16,20 @@ const SIZE = 40
 const EDGE = 20
 const SPOT = 10
 const FAR = 30
+/** Pixels between changed spots far enough apart to stay regions of their own. */
+const GAP = 8
 
-function image(paint: (x: number, y: number) => Color = () => WHITE): Pixels {
-  const data = new Uint8ClampedArray(SIZE * SIZE * 4)
-  for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) data.set(paint(x, y), (y * SIZE + x) * 4)
-  return { width: SIZE, height: SIZE, data }
+function image(paint: (x: number, y: number) => Color = () => WHITE, size = SIZE): Pixels {
+  const data = new Uint8ClampedArray(size * size * 4)
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) data.set(paint(x, y), (y * size + x) * 4)
+  return { width: size, height: size, data }
 }
 
 const spots = (places: [number, number][], color: Color, base = WHITE) => (x: number, y: number) => places.some(([px, py]) => px === x && py === y) ? color : base
 const edge = (at: number, blend?: Color) => (x: number) => x < at ? BLACK : x === at && blend ? blend : WHITE
 
 test("identical images have no regions", () => {
-  expect(highlight(image(), image())).toEqual({ regions: [], changed: 0, total: SIZE * SIZE })
+  expect(highlight(image(), image())).toEqual({ regions: [], count: 0, changed: 0, total: SIZE * SIZE })
 })
 
 test("a change within the tolerance is no change", () => {
@@ -45,6 +47,18 @@ test("changes close together make one region, changes apart make two", () => {
   const apart = highlight(image(), image(spots([[SPOT, SPOT], [FAR, FAR]], RED)))
   expect(apart.regions).toHaveLength(2)
   expect(apart.changed).toBe(2)
+})
+
+test("past the outline budget, the largest regions are outlined in order and all are counted", () => {
+  const across = Math.ceil(Math.sqrt(MAX_REGIONS + 1))
+  const wide = { x: GAP / 2 + 1, y: GAP / 2 }
+  const spot = (x: number, y: number) => (x % GAP === GAP / 2 && y % GAP === GAP / 2) || (x === wide.x && y === wide.y)
+
+  const found = highlight(image(() => WHITE, across * GAP), image((x, y) => spot(x, y) ? RED : WHITE, across * GAP))
+
+  expect([found.count, found.regions.length]).toEqual([across * across, MAX_REGIONS])
+  expect(found.regions[0]).toEqual({ x: GAP / 2 - DILATION, y: GAP / 2 - DILATION, width: 2 * DILATION + 2, height: 2 * DILATION + 1 })
+  expect(found.regions.every((region, index) => index === 0 || region.y >= found.regions[index - 1].y)).toBe(true)
 })
 
 test("a pixel that turns transparent changes, and one transparent in both does not", () => {
@@ -77,6 +91,11 @@ test("scaling fits the old side inside the new one, keeping its shape", () => {
 test("images past the pixel cap as aligned are refused with their size", () => {
   const side = Math.sqrt(MAX_HIGHLIGHT_PIXELS)
   expect(highlightRefusal({ width: side + 1, height: 1 }, { width: 1, height: side }, "top-left")).toBe(tooManyPixels((side + 1) * side))
+})
+
+test("a side past the pixel cap is refused even where scaling fits it in a small frame", () => {
+  const side = Math.sqrt(MAX_HIGHLIGHT_PIXELS)
+  expect(pixelRefusal({ width: side + 1, height: side }, { width: 1, height: 1 }, "scale")).toBe(tooManyPixels((side + 1) * side))
 })
 
 /** A size behind getters, as an `ImageBitmap` keeps one. */

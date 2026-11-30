@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties } from "react"
 
 import { ABSENT, SIDE_LABELS } from "#web/binary/diff"
 import { alignedFrame, type Alignment, type Frame, type Highlight, type Rect } from "#web/binary/highlight"
-import { highlightImages, highlightRefusal } from "#web/binary/highlight-run"
+import { highlightImages, highlightRefusal, pixelRefusal } from "#web/binary/highlight-run"
 import { sideBytes, SIDES, type BinarySideName, type BinarySource } from "#web/binary/source"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { formatBytes } from "#web/lib/bytes"
@@ -15,6 +15,7 @@ export const IMAGE_MODE_LABELS = { highlight: "Highlight", "2-up": "2-up", swipe
 export const ALIGNMENT_LABELS: Record<Alignment, string> = { "top-left": "Top left", scale: "Scale to fit" }
 export const NO_PIXELS_CHANGED = "No pixels changed"
 export const UNDRAWABLE = "The image could not be drawn."
+export const largestOutlined = (shown: number) => `Outlining the ${shown} largest.`
 const PERCENT = 100
 const SMALLEST_PERCENT = 0.1
 const FULL = 100
@@ -32,20 +33,20 @@ export type ImageSide = { url: string; image: HTMLImageElement; width: number; h
 export type ImageChanges = { highlight: Highlight } | { refused: string | null }
 
 /** The modes a diff of images offers: Highlight first while both sides are there and comparable,
- * then each side alone or both laid over each other. */
-export function imageModes({ old, new: next }: Sides<ImageSide>, changes: ImageChanges): ImageMode[] {
+ * then each side alone or both laid over each other, and Difference while it draws them aligned so. */
+export function imageModes({ old, new: next }: Sides<ImageSide>, changes: ImageChanges, alignment: Alignment): ImageMode[] {
   if (!old || !next) return ["2-up"]
-  return [...("highlight" in changes ? ["highlight"] as const : []), "2-up", "swipe", "onion", "difference"]
+  return [...("highlight" in changes ? ["highlight"] as const : []), "2-up", "swipe", "onion", ...pixelRefusal(old, next, alignment) === null ? ["difference"] as const : []]
 }
 
 const sameSize = ({ old, new: next }: Sides<ImageSide>) => !!old && !!next && old.width === next.width && old.height === next.height
 
 /** "3 regions, 2.5% of pixels changed", or that none did. */
-export function highlightText({ regions, changed, total }: Highlight): string {
+export function highlightText({ count, changed, total }: Highlight): string {
   if (changed === 0) return NO_PIXELS_CHANGED
   const share = (changed / total) * PERCENT
   const percent = share < SMALLEST_PERCENT ? `<${SMALLEST_PERCENT}%` : `${share.toLocaleString("en-US", { maximumFractionDigits: 1 })}%`
-  return `${regions.length} ${regions.length === 1 ? "region" : "regions"}, ${percent} of pixels changed`
+  return `${count.toLocaleString("en-US")} ${count === 1 ? "region" : "regions"}, ${percent} of pixels changed`
 }
 
 function decoded(url: string): Promise<HTMLImageElement> {
@@ -90,11 +91,12 @@ export const imageKind: VisualKind<ImageSide, ImageChanges, Alignment> = {
 export const ImageDiff = visualPane(imageKind)
 
 function ImageView({ source, sides, changes, options: alignment, setOptions }: VisualProps<ImageSide, ImageChanges, Alignment>) {
-  const modes = imageModes(sides, changes)
+  const modes = imageModes(sides, changes, alignment)
   const [chosen, setChosen] = useState<ImageMode | null>(null)
   const fallback = sameSize(sides) && modes.includes("highlight") ? "highlight" : "2-up"
   const mode = chosen && modes.includes(chosen) ? chosen : fallback
-  const aligned = (mode === "highlight" || mode === "difference") && !!sides.old && !!sides.new && !sameSize(sides)
+  const refused = "refused" in changes ? changes.refused : null
+  const aligned = (mode === "highlight" || mode === "difference" || refused !== null) && !!sides.old && !!sides.new && !sameSize(sides)
   return <div className="flex min-w-0 flex-col">
     {(modes.length > 1 || aligned) && <div className="flex flex-wrap items-center gap-2 px-3 pt-2">
       {modes.length > 1 && <ToggleGroup type="single" role="radiogroup" aria-label="Image view" variant="outline" size="sm" spacing={0} value={mode}
@@ -105,7 +107,7 @@ function ImageView({ source, sides, changes, options: alignment, setOptions }: V
         onValueChange={value => { if (value) setOptions(value as Alignment) }}>
         {(Object.keys(ALIGNMENT_LABELS) as Alignment[]).map(option => <ToggleGroupItem key={option} value={option} className={OPTION}>{ALIGNMENT_LABELS[option]}</ToggleGroupItem>)}
       </ToggleGroup>}
-      {"refused" in changes && changes.refused && <p role="status" className="text-xs text-muted-foreground">{changes.refused}</p>}
+      {refused && <p role="status" className="text-xs text-muted-foreground">{refused}</p>}
     </div>}
     {mode === "highlight" && "highlight" in changes && sides.old && sides.new ? <HighlightView next={sides.new} frame={alignedFrame(sides.old, sides.new, alignment)} highlight={changes.highlight} />
       : mode === "swipe" || mode === "onion" ? <Overlay mode={mode} sides={sides} />
@@ -123,7 +125,7 @@ function placed(rect: Rect, frame: Frame): CSSProperties {
 function HighlightView({ next, frame, highlight }: { next: ImageSide; frame: Frame; highlight: Highlight }) {
   const summary = highlightText(highlight)
   return <figure className="flex flex-col items-center gap-2 p-3" aria-label="Highlight">
-    <figcaption role="status" className="text-xs font-medium">{summary}</figcaption>
+    <figcaption role="status" className="text-xs font-medium">{summary}{highlight.count > highlight.regions.length && ` ${largestOutlined(highlight.regions.length)}`}</figcaption>
     <div className={`relative max-w-full rounded-md border ${CHECKERBOARD}`} style={{ width: frame.width, aspectRatio: `${frame.width} / ${frame.height}` }}>
       <img src={next.url} alt={`${SIDE_LABELS.new}, ${summary}`} draggable={false} className="absolute max-w-none" style={placed(frame.new, frame)} />
       {highlight.regions.map((region, index) => <span key={index} data-region="" aria-hidden

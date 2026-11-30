@@ -3,14 +3,18 @@ import type { HighlightRequest } from "./highlight.worker"
 
 export const NO_PIXEL_COMPARE = "This browser can't compare the pixels of images."
 export const tooManyPixels = (pixels: number) =>
-  `Highlight compares at most ${MAX_HIGHLIGHT_PIXELS.toLocaleString("en-US")} pixels, and these images span ${pixels.toLocaleString("en-US")}.`
+  `Highlight and Difference draw at most ${MAX_HIGHLIGHT_PIXELS.toLocaleString("en-US")} pixels, and these images take ${pixels.toLocaleString("en-US")}.`
+
+/** Why drawing `old` and `next`, aligned so, takes more pixels than Highlight and Difference draw,
+ * in either side or the frame they share, or null when it does not. */
+export function pixelRefusal(old: Size, next: Size, alignment: Alignment): string | null {
+  const pixels = Math.max(...[alignedFrame(old, next, alignment), old, next].map(({ width, height }) => width * height))
+  return pixels > MAX_HIGHLIGHT_PIXELS ? tooManyPixels(pixels) : null
+}
 
 /** Why `old` and `next`, aligned so, are past what Highlight compares, or null when they are not. */
 export function highlightRefusal(old: Size, next: Size, alignment: Alignment): string | null {
-  const frame = alignedFrame(old, next, alignment)
-  const pixels = frame.width * frame.height
-  if (pixels > MAX_HIGHLIGHT_PIXELS) return tooManyPixels(pixels)
-  return typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined" || typeof createImageBitmap === "undefined" ? NO_PIXEL_COMPARE : null
+  return pixelRefusal(old, next, alignment) ?? (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined" || typeof createImageBitmap === "undefined" ? NO_PIXEL_COMPARE : null)
 }
 
 /** The regions where the drawn images `old` and `next` differ, compared off the page's thread. */

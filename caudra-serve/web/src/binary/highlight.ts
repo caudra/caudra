@@ -3,8 +3,11 @@ export const COLOR_TOLERANCE = 0.1
 /** How far a changed pixel reaches toward its neighbours before grouping, so specks of one change
  * make one region. */
 export const DILATION = 2
-/** The most pixels Highlight compares: two RGBA frames of this many take 128 MiB. */
+/** The most pixels Highlight compares and Difference draws, in either side or the frame they share:
+ * two RGBA frames of this many take 128 MiB. */
 export const MAX_HIGHLIGHT_PIXELS = 4096 * 4096
+/** The most regions Highlight outlines: the largest, when more changed. */
+export const MAX_REGIONS = 500
 /** A pixel with more identical neighbours than this sits in a flat area, never on an edge blend. */
 const FLAT_NEIGHBOURS = 2
 const CHANNELS = 4
@@ -21,8 +24,9 @@ export type Pixels = Size & { data: Uint8ClampedArray }
 export type Alignment = "top-left" | "scale"
 /** The frame both sides are drawn in, and where each lands in it. */
 export type Frame = Size & { old: Rect; new: Rect }
-/** The regions of changed pixels, and how many of the frame's pixels changed. */
-export type Highlight = { regions: Rect[]; changed: number; total: number }
+/** The regions of changed pixels, at most `MAX_REGIONS` of the largest, top to bottom; how many
+ * there are; and how many of the frame's pixels changed. */
+export type Highlight = { regions: Rect[]; count: number; changed: number; total: number }
 
 /** The frame two sides are compared in: the old size for equal sizes; else, aligned top left, one
  * that holds both, or the new side's, with the old scaled to fit inside it. */
@@ -50,7 +54,15 @@ export function highlight(old: Pixels, next: Pixels): Highlight {
       mask[at] = 1
       changed++
     }
-  return { regions: changed ? regions(dilate(mask, width, height), width, height) : [], changed, total }
+  const found = changed ? regions(dilate(mask, width, height), width, height) : []
+  return { regions: largest(found), count: found.length, changed, total }
+}
+
+/** The `MAX_REGIONS` largest of `found`, in the order found. */
+function largest(found: Rect[]): Rect[] {
+  if (found.length <= MAX_REGIONS) return found
+  const kept = new Set([...found].sort((a, b) => b.width * b.height - a.width * a.height).slice(0, MAX_REGIONS))
+  return found.filter(region => kept.has(region))
 }
 
 /** The largest change of a premultiplied channel or alpha between two pixels, as a share of its range. */
