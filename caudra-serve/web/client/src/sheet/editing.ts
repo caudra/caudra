@@ -55,13 +55,22 @@ export function agentDrawing(sessions: Readonly<Record<string, ChatSession>>, fi
   return runningOn(sessions, file, (session) => wrote(session, DRAWING_MODULE, file.path, true) || (parser !== undefined && drawingDrafts(session, file.path, parser)))
 }
 
-/** Whether a `drawing` call of the latest turn of a session on the node that holds `file` left the
- * version `hash` of the drawing. */
+/** Whether a `drawing` call of any turn the page holds of a session on the node that holds `file` left
+ * the version `hash` of the drawing, so a file the page sees at that version late, after the next turn
+ * started, still counts as the agent's. */
 export function agentVersion(sessions: Readonly<Record<string, ChatSession>>, file: SheetFile, hash: string): boolean {
   const node = nodeOf(file)
   return Object.values(sessions).some(
-    (session) => session.node === node && turnItems(session).some((item) => writtenBy(item, session.cwd).some((write) => write.module === DRAWING_MODULE && write.path === file.path && write.version === hash))
+    (session) =>
+      session.node === node &&
+      session.turns.order.some((id) => toolItems(session, session.turns.byId[id].items).some((item) => writtenBy(item, session.cwd).some((write) => write.module === DRAWING_MODULE && write.path === file.path && write.version === hash)))
   )
+}
+
+/** The session that runs a turn on the node that holds `file`, which may yet answer with a version of
+ * the file the page sees first. Null while none does. */
+export function agentTurn(sessions: Readonly<Record<string, ChatSession>>, file: SheetFile): string | null {
+  return runningOn(sessions, file, () => true)
 }
 
 function runningOn(sessions: Readonly<Record<string, ChatSession>>, file: SheetFile, writes: (session: ChatSession) => boolean): string | null {
@@ -73,8 +82,12 @@ function runningOn(sessions: Readonly<Record<string, ChatSession>>, file: SheetF
 }
 
 /** The tool calls of `session`'s latest turn. */
-function turnItems({ entities, turns }: ChatSession): ToolItem[] {
-  return (lastTurn(turns)?.items ?? []).flatMap((key) => {
+function turnItems(session: ChatSession): ToolItem[] {
+  return toolItems(session, lastTurn(session.turns)?.items ?? [])
+}
+
+function toolItems({ entities }: ChatSession, keys: readonly string[]): ToolItem[] {
+  return keys.flatMap((key) => {
     const item = entities[key]
     return item?.type === "tool" ? [item] : []
   })

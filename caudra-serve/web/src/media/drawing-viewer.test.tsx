@@ -1019,6 +1019,33 @@ test("a version an agent's drawing call left merges into the open editor without
   expect([disk.writes, status(), editorRoot() !== null]).toEqual([[], SAVED, true])
 })
 
+test("an agent's version the page sees after the next turn started still merges in", async () => {
+  const disk = new Disk()
+  const { show, scenes } = await editingAt([BOX])
+  const ended: ChatEvent = { type: "turn-ended", promptId: "p", stopReason: "end_turn", error: null }
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded, ended, { type: "turn-started", promptId: "next" })
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([MOVED]))
+  await settled(() => scenes.length === 1)
+
+  expect(scenes[0].elements).toMatchObject([{ id: BOX.id, x: MOVED.x }])
+})
+
+test("an agent's version the page sees before the call's answer waits for it, then merges in", async () => {
+  const disk = new Disk()
+  const { show, scenes } = await editingAt([BOX])
+  const opened = editor().initialData
+  agent(turnStarted)
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([MOVED]))
+  await settle()
+  expect([editor().initialData === opened, scenes]).toEqual([true, []])
+
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  await settled(() => scenes.length === 1)
+  expect([editor().initialData === opened, scenes[0].elements]).toMatchObject([true, [{ id: BOX.id, x: MOVED.x }]])
+})
+
 test("an agent call that puts the file back at the version the editor opened merges in too", async () => {
   const disk = new Disk()
   const { show, scenes } = await editingAt([BOX])

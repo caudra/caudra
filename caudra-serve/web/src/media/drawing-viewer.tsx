@@ -18,7 +18,7 @@ import { nodeOf } from "@/lib/node"
 import { openEditor } from "@/media/editors"
 import { mediaKey, type DrawingMedia, type FileSource } from "@/media/model"
 import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
-import { agentDrawing, agentVersion } from "@/sheet/editing"
+import { agentDrawing, agentTurn, agentVersion } from "@/sheet/editing"
 import { useApp } from "@/store"
 import { EVERY_SESSION } from "@/store/send-gate"
 import type { TextSnapshot } from "@/workbench/model"
@@ -296,13 +296,15 @@ export default function DrawingViewer({
     if (shownHash !== undefined) editing?.saver.seen(shownHash)
   }, [editing, shownHash])
   const fromAgent = useApp((state) => agentFile !== null && changedHash !== null && agentVersion(state.sessions, agentFile, changedHash))
+  /** Whether a turn that may yet name the changed version as its own runs, so the change waits for it. */
+  const awaited = useApp((state) => agentFile !== null && changedHash !== null && agentTurn(state.sessions, agentFile) !== null)
   const incoming = useMemo<Incoming | null>(
     () => (fromAgent && file && drawing && !unopened && pictured ? { hash: file.hash, text: file.text, drawing: drawing.scene } : null),
     [fromAgent, file, drawing, unopened, pictured]
   )
   useEffect(() => {
-    if (changed && (fromAgent ? unopened : !locked && editing?.saver.clean())) leave()
-  }, [changed, fromAgent, unopened, locked, save])
+    if (changed && (fromAgent ? unopened : !locked && !awaited && editing?.saver.clean())) leave()
+  }, [changed, fromAgent, unopened, locked, awaited, save])
 
   /** Adds a picture of the drawing, or of the elements `ids` name, to the chat, with what the model
    * reads beside it, from the file once it holds every edit the editor made. */
@@ -324,7 +326,7 @@ export default function DrawingViewer({
   const attachable = filePath !== undefined && (editing !== null || url !== undefined)
   const addTitle = sessionId ? undefined : NO_SESSION
 
-  const conflict = editing !== null && save.status === "conflict" && !locked && !fromAgent ? { saver: editing.saver, error: save.error } : null
+  const conflict = editing !== null && save.status === "conflict" && !locked && !fromAgent && !awaited ? { saver: editing.saver, error: save.error } : null
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="drawing-viewer">
       <div className="media-toolbar">
