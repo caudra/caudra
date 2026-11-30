@@ -145,7 +145,7 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
       const api = excalidraw.current
       if (api === null) return
       touch(event)
-      admission.arriving(insertImages(api, event, files))
+      admission.arriving(insertImages(api, viewportCoordsToSceneCoords(event, api.getAppState()), files))
     }
     for (const kind of TOUCHES) element.addEventListener(kind, touch, true)
     element.addEventListener("drop", drop, true)
@@ -232,16 +232,14 @@ function sceneToken(elements: readonly OrderedExcalidrawElement[]): string {
   return `${elements.length}:${versions >>> 0}:${nonces >>> 0}`
 }
 
-/** Puts the image files `files` into the drawing as images where `at` dropped them, once each is
- * verified, and none when one is not. */
-async function insertImages(api: LockedDownApi, at: { clientX: number; clientY: number }, files: readonly File[]) {
+/** Puts the image files `files` into the drawing as images at the point of the scene where they were
+ * dropped, once each is verified, and none when one is not. */
+async function insertImages(api: LockedDownApi, { x, y }: { x: number; y: number }, files: readonly File[]) {
   const verified: File[] = []
   for (const file of files) {
     const image = await verifiedImage(file)
     if (typeof image === "string") return void toast.error(image)
     verified.push(image)
   }
-  if (!api.insertImages) return
-  const { x, y } = viewportCoordsToSceneCoords(at, api.getAppState())
-  await api.insertImages(verified, x, y)
+  await api.insertImages?.(verified, x, y)
 }

@@ -132,6 +132,8 @@ const PREVIEW_HEIGHT = 144
 /** A spreadsheet whose charts are far wider, and whose Plain text far taller and wider, than a
  * preview shows. */
 const LARGE_SHEET = Array.from({ length: 60 }, (_, row) => `${row === 0 ? "a long label ".repeat(30) : `row ${row}`}\t${row}`).join("\n")
+/** How far, in the scene, an image the editor put in may sit from where it was dropped. */
+const DROP_SLACK = 5
 const SHARED_ID = "shared"
 /** The key that picks the image tool, which opens the file picker at once. */
 const IMAGE_TOOL_KEY = "9"
@@ -1116,6 +1118,40 @@ test("a prompt sent while the editor reads what type a pasted image is waits unt
   expect(external).toEqual([])
 })
 
+/** The point in the scene at the middle of the image the drawing `name` in `root` shows. */
+async function imageCentre(root: string, name = EDITED_FILE): Promise<{ x: number; y: number }> {
+  const image = (await filed(root, name)).elements.find(({ type, isDeleted }) => type === "image" && !isDeleted) as unknown as { x: number; y: number; width: number; height: number }
+  return { x: image.x + image.width / 2, y: image.y + image.height / 2 }
+}
+
+/** Expects `centre` where a drop on the middle of the editor that opened `BOX` lands: the middle of
+ * `BOX`, which the editor framed there. */
+function expectDroppedOnBox(centre: { x: number; y: number }) {
+  expect(Math.abs(centre.x - (BOX.x + BOX.width / 2)), "the image sits where it was dropped").toBeLessThanOrEqual(DROP_SLACK)
+  expect(Math.abs(centre.y - (BOX.y + BOX.height / 2)), "the image sits where it was dropped").toBeLessThanOrEqual(DROP_SLACK)
+}
+
+test("an image dropped before the person pans and zooms, while the editor verifies it, goes in where it was dropped", async ({ page, context }, info) => {
+  await holdFiles(page)
+  const opened = await editing(page, context, info, "drawing-panned-held")
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+
+  await drop(canvas, { url: await page.evaluate(shadedUrl, { width: 40, height: 20 }), name: HELD })
+  await expect.poll(() => heldReads(page), "the editor verifies the dropped image").toBe(1)
+  await page.mouse.wheel(300, 200)
+  await page.keyboard.down("Control")
+  await page.mouse.wheel(0, -300)
+  await page.keyboard.up("Control")
+  await releaseHeld(page)
+  await expect.poll(() => shownImages(root, EDITED_FILE)).toBe(1)
+  expectDroppedOnBox(await imageCentre(root))
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expectDrawn(viewer.getByRole("img"))
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
 test("an image dropped into a drawing whose tab is hidden before the editor verifies it goes in at a size it shows at, before a prompt sent meanwhile", async ({ page, context }, info) => {
   await holdFiles(page)
   const opened = await editing(page, context, info, "drawing-hidden-held")
@@ -1135,6 +1171,7 @@ test("an image dropped into a drawing whose tab is hidden before the editor veri
   const image = (await filed(root)).elements.find(({ type, isDeleted }) => type === "image" && !isDeleted) as { width: number; height: number } | undefined
   expect(image, "the file holds the image").toBeDefined()
   expect(Math.min(image!.width, image!.height), "at a size it shows at").toBeGreaterThan(0)
+  expectDroppedOnBox(await imageCentre(root))
 
   await page.locator(`[data-testid="file-tab"][data-path="${EDITED_FILE}"]`).click()
   await expect(canvas).toBeVisible()
