@@ -19,7 +19,7 @@ import { nodeOf } from "@/lib/node"
 import { knownLinks, offerAttach, openEditor, subscribeLinks } from "@/media/editors"
 import { mediaKey, type DrawingMedia, type FileSource } from "@/media/model"
 import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
-import { agentDrawing, agentTurn, agentWrites } from "@/sheet/editing"
+import { agentDrawing, agentTurn, agentWrites, takenWith } from "@/sheet/editing"
 import { StoreContext, useApp } from "@/store"
 import { EVERY_SESSION } from "@/store/send-gate"
 import type { TextSnapshot } from "@/workbench/model"
@@ -335,8 +335,11 @@ export default function DrawingViewer({
    * though no longer than `AGENT_ANSWER_WAIT_MS`. */
   const awaited = turnRuns && waitedFor !== changedHash
   const incoming = useMemo<Incoming | null>(
-    () => (fromAgent && file && drawing && !unopened && pictured ? { hash: file.hash, text: file.text, drawing: drawing.scene, writes: fresh } : null),
-    [fromAgent, fresh, file, drawing, unopened, pictured]
+    () =>
+      fromAgent && agentPath !== undefined && file && drawing && !unopened && pictured
+        ? { hash: file.hash, text: file.text, drawing: drawing.scene, writes: takenWith(agentWrites(store.getState().sessions, { path: agentPath, node: agentNode }), fresh) }
+        : null,
+    [fromAgent, agentPath, agentNode, fresh, file, drawing, unopened, pictured]
   )
   useEffect(() => {
     if (changed && (fromAgent ? unopened : !locked && !awaited && editing?.saver.clean())) leave()

@@ -7,6 +7,7 @@ import type { ChatSession, ToolItem } from "@/chat/types"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { resolvePath } from "@/lib/paths"
 import { linkedFile } from "@/media/editors"
+import type { DrawingOutput } from "@/media/schema"
 import { sessionDrafts, sessionDrawingDrafts } from "./draft"
 
 /** The modules whose calls a `code` snippet makes to work on workbooks and drawings, and the members
@@ -24,6 +25,7 @@ const PATH_FIELD = "path"
 const BOOK_FIELD = "book"
 const MAX_DEPTH = 8
 const NO_WRITES: readonly Written[] = []
+const CREATE: DrawingOutput["action"] = "create"
 
 /** A file a call of `module` wrote or writes: its absolute path, the stored version it left, once it
  * answered, and whether the call runs now. */
@@ -75,6 +77,17 @@ export function agentWrites(sessions: Readonly<Record<string, ChatSession>>, fil
         })
   }
   return versions
+}
+
+/** The writes of `writes`, as `agentWrites` lists them, that an editor takes along with `keys`: each of
+ * those, and each write its session made of the file before it, a version the file has since left
+ * behind, so a file back at that version later is another writer's. */
+export function takenWith(writes: ReadonlyMap<string, string>, keys: readonly string[]): string[] {
+  const sessionOf = (key: string) => (JSON.parse(key) as [string])[0]
+  const order = [...writes.keys()]
+  const last = new Map<string, number>()
+  for (const key of keys) last.set(sessionOf(key), Math.max(last.get(sessionOf(key)) ?? -1, order.indexOf(key)))
+  return order.filter((key, index) => index <= (last.get(sessionOf(key)) ?? -1))
 }
 
 /** The session that runs a turn on the node that holds `file`, which may yet answer with a version of
@@ -147,11 +160,20 @@ function writtenIn(output: ToolOutput, cwd: string | null, depth: number): Writt
 function moduleWrite(call: CodeCall, cwd: string | null): Written[] {
   if (!WRITES[call.server].has(call.tool) || !ACCEPTED.has(call.status)) return []
   const answered = toolOutputSchema.safeParse(call.hosted?.output)
-  const output = !answered.success ? null : "Sheet" in answered.data ? answered.data.Sheet : "Drawing" in answered.data ? answered.data.Drawing : null
+  const sheet = answered.success && "Sheet" in answered.data ? answered.data.Sheet : null
+  const drawing = answered.success && "Drawing" in answered.data ? answered.data.Drawing : null
+  if (drawing !== null && leftUnchanged(drawing)) return []
+  const output = sheet ?? drawing
   if (output !== null) return [{ module: call.server, path: output.path, version: output.media.sha256, running: false }]
   const named = inputPath(call.input)
   const path = named === null ? null : resolvePath(named, cwd)
   return path === null ? [] : [{ module: call.server, path, version: null, running: call.status === RUNNING }]
+}
+
+/** Whether a `drawing` call that answered `output` found the drawing as it leaves it, as an edit that
+ * changes no element does, which writes nothing and so leaves no version of its own. */
+function leftUnchanged({ action, added, updated, removed, more }: DrawingOutput): boolean {
+  return action !== CREATE && !added?.length && !updated?.length && !removed?.length && !more
 }
 
 /** The path a `sheet` or `drawing` call's input names: `path`, or `book` as a path or as the handle `create`

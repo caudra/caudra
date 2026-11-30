@@ -943,6 +943,7 @@ const PROJECT = "/project"
 const FILE_PATH = `${PROJECT}/${NAME}`
 const LINKED_NAME = "links/flow.excalidraw"
 const AGENT_HASH = "d".repeat(64)
+const LATER_HASH = "e".repeat(64)
 const CODE_CALL = "code"
 const NOTE = { ...BOX, id: "note", x: 200 }
 const TAB = "drawing-tab"
@@ -952,11 +953,12 @@ const codeStarted: ChatEvent = { type: "update", update: { sessionUpdate: "tool_
 const codeEnded: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: CODE_CALL, status: "completed" } }
 const turnEnded: ChatEvent = { type: "turn-ended", promptId: "p", stopReason: "end_turn", error: null }
 
-/** A `drawing.update` of the drawing in a `code` call, under way, or done once it left the version `hash`. */
-function drawingUpdate(hash?: string, named = NAME): ChatEvent {
-  const output = hash === undefined ? {} : { output: { Drawing: { action: "update", path: FILE_PATH, media: { sha256: hash, bytes: 1 }, text: "" } } }
+/** The `index`th call of a `code` call: a `drawing.update` of the drawing, under way, or done once it
+ * left the version `hash`, having updated the elements `updated`. */
+function drawingUpdate(hash?: string, named = NAME, { updated = [BOX.id], index = 0 }: { updated?: string[]; index?: number } = {}): ChatEvent {
+  const output = hash === undefined ? {} : { output: { Drawing: { action: "update", path: FILE_PATH, media: { sha256: hash, bytes: 1 }, ...(updated.length > 0 ? { updated } : {}), text: "" } } }
   const call = { server: "drawing", tool: "update", called_as: "drawing.update", input: { path: named }, status: hash === undefined ? "running" : "success", hosted: { tool: "drawing", effect: "mutating", ...output } }
-  return { type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "code_progress", id: CODE_CALL, index: 0, call } as never } }
+  return { type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "code_progress", id: CODE_CALL, index, call } as never } }
 }
 
 /** Has the page hold the session working in the project after `events`. */
@@ -1118,6 +1120,35 @@ test("a file back at a version the agent left, which the editor merged in and sa
   change([{ ...MOVED, version: 4 }])
   disk.files.set(NAME, AGENT_HASH)
   show(agentVersion([MOVED]))
+  await elapse(SAVE_DELAY_MS)
+  await settled(() => conflict() !== null)
+  expect([scenes.length, disk.files.get(NAME)]).toEqual([1, AGENT_HASH])
+})
+
+test("another program's change an agent's edit that changed nothing then names as its version waits for the person's choice, and the edits never save over it", async () => {
+  const disk = new Disk()
+  const { show, scenes, change } = await editingAt([BOX])
+  change([MOVED])
+  disk.files.set(NAME, OUTSIDE_HASH)
+  show({ kind: "text", contents: drawing([ADDED]), hash: OUTSIDE_HASH })
+  agent(turnStarted, codeStarted, drawingUpdate(OUTSIDE_HASH, NAME, { updated: [] }), codeEnded, turnEnded)
+  await elapse(SAVE_DELAY_MS)
+  await settled(() => conflict() !== null)
+
+  expect([scenes.length, disk.files.get(NAME)]).toEqual([0, OUTSIDE_HASH])
+})
+
+test("a version an agent's call left before the one the editor merged in is another writer's when the file goes back to it", async () => {
+  const disk = new Disk()
+  const { show, scenes, change } = await editingAt([BOX])
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), drawingUpdate(LATER_HASH, NAME, { index: 1 }), codeEnded, turnEnded)
+  disk.files.set(NAME, LATER_HASH)
+  show({ kind: "text", contents: drawing([MOVED]), hash: LATER_HASH })
+  await settled(() => scenes.length === 1)
+
+  change([{ ...MOVED, version: 3 }])
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([BOX, ADDED]))
   await elapse(SAVE_DELAY_MS)
   await settled(() => conflict() !== null)
   expect([scenes.length, disk.files.get(NAME)]).toEqual([1, AGENT_HASH])

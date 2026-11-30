@@ -6,7 +6,7 @@ import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { saveEditors } from "@/media/editors"
-import { agentDrawing, agentEditing, agentWrites, type SheetFile } from "./editing"
+import { agentDrawing, agentEditing, agentWrites, takenWith, type SheetFile } from "./editing"
 
 const parser = javascript.configure({ dialect: "ts" })
 const SESSION = "s"
@@ -25,6 +25,8 @@ const DRAWING = "docs/flow.excalidraw"
 const DRAWING_FILE: SheetFile = { path: `${CWD}/${DRAWING}` }
 const OTHER_HASH = "b".repeat(64)
 const LINK = "links/flow.excalidraw"
+const ELEMENT = "box"
+const LATER_HASH = "c".repeat(64)
 
 const started: ChatEvent = { type: "turn-started", promptId: PROMPT }
 const ended: ChatEvent = { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }
@@ -42,8 +44,8 @@ function sheetCall(tool: string, input: object, status: CodeCall["status"] = "ru
   return { server: "sheet", tool, called_as: `sheet.${tool}`, input, status, hosted: { tool: "sheet", effect: "mutating", ...(output ? { output } : {}) } }
 }
 
-function drawingCall(tool: string, status: CodeCall["status"] = "running", hash?: string): object {
-  const output = hash === undefined ? undefined : { Drawing: { action: tool, path: DRAWING_FILE.path, media: { sha256: hash, bytes: 1 }, text: "" } }
+function drawingCall(tool: string, status: CodeCall["status"] = "running", hash?: string, updated = [ELEMENT]): object {
+  const output = hash === undefined ? undefined : { Drawing: { action: tool, path: DRAWING_FILE.path, media: { sha256: hash, bytes: 1 }, ...(updated.length > 0 ? { updated } : {}), text: "" } }
   return { ...drawingCallAt(DRAWING, status), tool, called_as: `drawing.${tool}`, hosted: { tool: "drawing", effect: "mutating", ...(output ? { output } : {}) } }
 }
 
@@ -170,5 +172,28 @@ describe("agentWrites", () => {
     ["a session on another machine", { ...session(started, code(), write), node: OTHER_NODE }, DRAWING_FILE],
   ])("%s holds no version of the agent's", (_name, shown, file) => {
     expect(versions(shown, file)).toEqual([])
+  })
+
+  test.each<[string, object, string[]]>([
+    ["an edit that changed no element leaves no version", drawingCall("update", "success", HASH, []), []],
+    ["a drawing it created is its version, though it holds no element", drawingCall("create", "success", HASH, []), [HASH]],
+  ])("%s", (_name, call, expected) => {
+    expect(versions(session(started, code(), progress({ type: "code_progress", id: CALL, index: 0, call })), DRAWING_FILE)).toEqual(expected)
+  })
+})
+
+describe("takenWith", () => {
+  const calls = (sessionId: string, ...hashes: string[]): ChatSession => ({
+    ...session(started, code(), ...hashes.map((hash, index) => progress({ type: "code_progress", id: CALL, index, call: drawingCall("update", "success", hash) }))),
+    id: sessionId,
+  })
+
+  test("a write the editor takes takes its session's earlier writes of the file along, and another session's never", () => {
+    const writes = agentWrites({ [SESSION]: calls(SESSION, HASH, LATER_HASH), [OTHER_SESSION]: calls(OTHER_SESSION, HASH) }, DRAWING_FILE)
+    const [earlier, later, other] = [...writes.keys()]
+
+    expect(takenWith(writes, [later])).toEqual([earlier, later])
+    expect(takenWith(writes, [earlier])).toEqual([earlier])
+    expect(takenWith(writes, [other])).toEqual([other])
   })
 })
