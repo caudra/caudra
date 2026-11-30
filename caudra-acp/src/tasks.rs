@@ -584,16 +584,19 @@ fn child_transcript_page(
         .filter(|id| terminal_calls.contains(*id))
         .cloned()
         .collect();
+    let archived = (!messages
+        .iter()
+        .any(|message| message.caudra_compaction_summary))
+    .then_some(0);
     messages.truncate(span.end);
     let history = transcript::history(messages);
-    let mut updates = translate::replay_history_indexed(
+    let (mut updates, ends) = translate::replay_history_indexed(
         registry,
         &history,
         cwd,
         paths::home().as_deref(),
         Some(&MediaStore::new(storage)),
         span.start,
-        true,
     );
     let ids: HashSet<_> = updates
         .iter()
@@ -612,8 +615,21 @@ fn child_transcript_page(
             _ => None,
         })
         .collect();
-    if !ids.is_empty() || !prompts.is_empty() {
+    if !updates.is_empty() {
         let db = SessionDatabase::open_read_only(storage).map_err(|error| internal(&error))?;
+        let decisions = restore::agent_decisions(
+            db.load_engine_decisions(session),
+            session,
+            Some(&request.task_id),
+        );
+        restore::carry_decisions(
+            &mut updates,
+            &ends,
+            &history,
+            &decisions,
+            archived,
+            span.start,
+        );
         if !ids.is_empty() {
             let mut outputs = HashMap::new();
             let mut records = HashMap::new();
@@ -672,9 +688,14 @@ mod tests {
 
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::background::BackgroundTasks;
+    use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
     use caudra_agent::session::SessionReadResources;
     use caudra_agent::session::control::{ContinuationOutcome, TaskGuideReceipt};
-    use caudra_agent::{StoredSession, ToolOutput};
+    use caudra_agent::tools::ToolEffect;
+    use caudra_agent::{
+        BatchToolEntry, BatchToolStatus, StoredSession, ToolAccounting, ToolOutput,
+    };
+    use caudra_config::decisions::FeatureMode;
     use caudra_providers::{ContentBlock, Role};
     use caudra_storage::background::{JobKind, JobOwner, JobPayload, TaskRecord};
     use caudra_storage::tool_calls::Provenance;
@@ -719,6 +740,20 @@ mod tests {
         "have must contain at most 256 ids of at most 256 bytes each";
     const SUCCEEDED: &str = "succeeded";
     const INITIALIZED_CLIENT: &str = "the test connection is initialized";
+    const BATCH_CHILD: &str = "call-7:0";
+    const TOOL_CALL: &str = "tool_call";
+    const TOOL_CALL_UPDATE: &str = "tool_call_update";
+    const DECISIONS: &str = "decisions";
+    const SUMMARY: &str = "summary";
+    const ON_THE_BATCH: &str = "Ran the batch read-only";
+    const ON_A_BATCH_CHILD: &str = "Ran the batch's read read-only";
+    const ON_THE_TURN: &str = "Recalled a memory for the turn";
+    const NOT_OURS: &str = "Decided for another agent";
+    const BEFORE_THE_COMPACTION: &str = "Recalled a memory before the compaction";
+    const COMPACTION_SUMMARY: &str = "The child read src and found the panic";
+    const DECIDED_AT_MS: u64 = 1_700_000_000_000;
+    /// The message index of the child's reply, which starts the page after the turn's decision.
+    const REPLY_AT: usize = 3;
 
     #[test_case(false; "empty_transcript")]
     #[test_case(true; "dropped_final_transcript")]
@@ -1025,6 +1060,171 @@ mod tests {
             vec![STORED_TURN_DURATION]
         };
         assert_eq!(durations, kept);
+    }
+
+    fn decided(summary: &str, anchor: NoteAnchor) -> DecisionNote {
+        DecisionNote::new(
+            DecisionFeature::ShellEffect,
+            FeatureMode::Enforce,
+            NoteOutcome::Acted,
+            summary,
+            Vec::new(),
+            anchor,
+        )
+    }
+
+    /// A child's page carries the decisions made for that child on the
+    /// updates that host them: a call's and its batch children's on the
+    /// call's start, beside the batch's stored output, and a turn's on the
+    /// last update before the item it was made at. Neither the main agent's
+    /// nor another child's show, and a turn's made by the end of the
+    /// messages before a page shows on the page before. Once a compaction
+    /// archived what the transcript no longer holds, no turn's decision
+    /// shows, made before the compaction or after, for where it was made is
+    /// unknown.
+    #[test_case(None, false, &[(TOOL_CALL, ON_THE_BATCH), (TOOL_CALL, ON_A_BATCH_CHILD), (TOOL_CALL_UPDATE, ON_THE_TURN)] ; "the_page_with_the_turn")]
+    #[test_case(Some(REPLY_AT), false, &[] ; "the_page_after_it")]
+    #[test_case(None, true, &[(TOOL_CALL, ON_THE_BATCH), (TOOL_CALL, ON_A_BATCH_CHILD)] ; "a_compacted_transcript")]
+    fn child_pages_carry_the_childs_decisions_on_their_hosts(
+        cursor: Option<usize>,
+        compacted: bool,
+        shown: &[(&str, &str)],
+    ) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().into());
+        let mut stored = StoredSession::new(STORED_MODEL, STORED_CWD);
+        let entry = BatchToolEntry {
+            tool: STORED_TOOL.into(),
+            effect: ToolEffect::default(),
+            summary: REPLY.into(),
+            status: BatchToolStatus::Success,
+            input: None,
+            raw_input: None,
+            output: None,
+            annotation: None,
+            model_suffix: None,
+            refused: false,
+            accounting: ToolAccounting::default(),
+            provenance: None,
+            revised: false,
+        };
+        stored.insert_tool_output(
+            CALL.into(),
+            ToolOutput::Batch {
+                entries: vec![entry],
+                text: REPLY.into(),
+            },
+        );
+        stored.save(&storage).unwrap();
+        let mut history = History::default();
+        if compacted {
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: COMPACTION_SUMMARY.into(),
+                }],
+                is_compaction_summary: true,
+                ..Message::default()
+            });
+        }
+        let compaction_ended = history.active_items().len();
+        history.push(Message::user(GUIDANCE.into()));
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: CALL.into(),
+                name: STORED_TOOL.into(),
+                input: json!({}),
+                thought_signature: None,
+            }],
+            ..Message::default()
+        });
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL.into(),
+                content: REPLY.into(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Message::default()
+        });
+        let before_reply = history.active_items().len();
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: REPORT.into(),
+            }],
+            ..Message::default()
+        });
+        let made_for = |agent: Option<&str>, summary, anchor| {
+            decided(summary, anchor).stored(DECIDED_AT_MS, agent.map(str::to_owned))
+        };
+        let mut rows = vec![
+            made_for(Some(TASK), ON_THE_BATCH, NoteAnchor::Tool(CALL.into())),
+            made_for(
+                Some(TASK),
+                ON_A_BATCH_CHILD,
+                NoteAnchor::Tool(BATCH_CHILD.into()),
+            ),
+            made_for(Some(TASK), ON_THE_TURN, NoteAnchor::History(before_reply)),
+            made_for(None, NOT_OURS, NoteAnchor::Tool(CALL.into())),
+            made_for(Some(OTHER_TASK), NOT_OURS, NoteAnchor::Tool(CALL.into())),
+        ];
+        if compacted {
+            rows.push(made_for(
+                Some(TASK),
+                BEFORE_THE_COMPACTION,
+                NoteAnchor::History(compaction_ended),
+            ));
+        }
+        SessionDatabase::open(&storage)
+            .unwrap()
+            .insert_engine_decisions(stored.id, &rows)
+            .unwrap();
+        let request = TranscriptRequest {
+            session_id: SessionId::from(stored.id.to_string()),
+            task_id: TASK.into(),
+            invocation_id: None,
+            cursor,
+            from: None,
+        };
+        let options = ReconcileRequest {
+            snapshot_id: None,
+            have: Vec::new(),
+        };
+
+        let page = child_transcript_page(
+            &ToolRegistry::default(),
+            transcript::encode(history.active_items()).unwrap(),
+            &request,
+            &options,
+            Path::new(STORED_CWD),
+            &storage,
+            stored.id,
+        )
+        .unwrap();
+
+        let updates = serde_json::to_value(page.updates).unwrap();
+        let carried: Vec<(&str, &str)> = updates
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|update| {
+                let kind = update["sessionUpdate"].as_str().unwrap();
+                update["_meta"][translate::META_NAMESPACE][DECISIONS]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |decision| (kind, decision[SUMMARY].as_str().unwrap()))
+            })
+            .collect();
+        assert_eq!(carried, shown);
+        let batch_output = updates.as_array().unwrap().iter().any(|update| {
+            update["sessionUpdate"] == TOOL_CALL_UPDATE
+                && update["_meta"][translate::META_NAMESPACE]["output"].is_object()
+        });
+        assert_eq!(batch_output, cursor.is_none());
     }
 
     #[test_case(false; "read_from_end_matches_ids_outside_page")]

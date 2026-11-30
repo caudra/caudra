@@ -202,7 +202,10 @@ fn two_children_guide_stop_and_reload() {
         );
         let mut observer = host.connect_as(&capabilities);
         let mut reload = observer.load(&sid, &cwd);
-        assert!(child_texts(&reload, &child_sid).is_empty());
+        assert_eq!(
+            child_texts(&reload, &child_sid),
+            child_texts(&frames, &child_sid)
+        );
         let mut first_page = page(&mut observer, &sid, &guided_task, &mut reload);
         if first_page["total"].as_u64() == Some(0) {
             reload.extend(observer.until(|frame| {
@@ -279,12 +282,7 @@ fn two_children_guide_stop_and_reload() {
                     && frame["params"]["update"]["toolCallId"] == CHILD_TOOL_CALL
                     && frame["params"]["update"]["_meta"]["caudra"]["output"].is_object())
         );
-        assert_eq!(
-            late.iter()
-                .map(|(_, text)| text.as_str())
-                .collect::<Vec<_>>(),
-            [GUIDED]
-        );
+        assert_eq!(late, live);
         let saved_ids: HashSet<_> = final_page["updates"]
             .as_array()
             .unwrap()

@@ -179,11 +179,11 @@ pub(crate) fn stored_logs(
 ) -> (Vec<StoredEngineDecision>, NoticeLogs) {
     match SessionDatabase::open_read_only(storage) {
         Ok(database) => (
-            main_decisions(database.load_engine_decisions(session_id), session_id),
+            agent_decisions(database.load_engine_decisions(session_id), session_id, None),
             NoticeLogs::read(&database, session_id),
         ),
         Err(error) => (
-            main_decisions(Err(error), session_id),
+            agent_decisions(Err(error), session_id, None),
             NoticeLogs::default(),
         ),
     }
@@ -222,7 +222,7 @@ pub(crate) fn read_history_from(
         })?;
     restored(
         &session,
-        main_decisions(decisions, session_id),
+        agent_decisions(decisions, session_id, None),
         notices,
         readable_spans(spans, session_id),
     )
@@ -248,13 +248,22 @@ fn read_stored(
 type StoredDecisions = Result<Vec<StoredEngineDecision>, SessionError>;
 type StoredSpans = Result<Vec<CommissionSpan>, SessionError>;
 
-/// The main agent's decisions, or none when they cannot be read: they are for
+/// The decisions made for `agent`, the subagent of that task id or `None`
+/// for the main agent, or none when they cannot be read: they are for
 /// display alone, so a restore goes on without them.
-fn main_decisions(stored: StoredDecisions, session_id: SessionId) -> Vec<StoredEngineDecision> {
+pub(crate) fn agent_decisions(
+    stored: StoredDecisions,
+    session_id: SessionId,
+    agent: Option<&str>,
+) -> Vec<StoredEngineDecision> {
     stored
-        .map(|rows| rows.into_iter().filter(|row| row.agent.is_none()).collect())
+        .map(|rows| {
+            rows.into_iter()
+                .filter(|row| row.agent.as_deref() == agent)
+                .collect()
+        })
         .unwrap_or_else(|error| {
-            warn!(%error, %session_id, "decision rows unreadable; restoring without them");
+            warn!(%error, %session_id, agent, "decision rows unreadable; restoring without them");
             Vec::new()
         })
 }
@@ -347,7 +356,14 @@ pub(crate) fn replay(
         paths::home().as_deref(),
         Some(&MediaStore::new(storage)),
     );
-    carry_decisions(&mut updates, &ends, history, kept);
+    carry_decisions(
+        &mut updates,
+        &ends,
+        history,
+        kept.decisions,
+        Some(kept.archived),
+        0,
+    );
     carry_notices(&mut updates, &ends, history, kept);
     carry_commissions(&mut updates, &ends, history, kept.spans);
     structured::replay(
@@ -367,14 +383,21 @@ pub(crate) fn replay(
 /// on the last update shown of the messages before the transcript item it
 /// was made at, or on the first update when none is. One whose call or turn
 /// the replay does not show, or whose feature this build cannot name, is left
-/// out. `ends` counts the updates shown once each message is.
-fn carry_decisions(
+/// out. `ends` counts the updates shown once each message is, from message
+/// `from` on, and `archived` the transcript items `history` no longer holds.
+/// Where that is unknown, as once a compaction archived what a subagent's
+/// transcript no longer holds, no turn's decision can be placed, so none is.
+/// A turn's decision made by the end of the messages before `from` is shown
+/// with them, not here.
+pub(crate) fn carry_decisions(
     updates: &mut [SessionUpdate],
     ends: &[usize],
     history: &History,
-    kept: &Kept<'_>,
+    decisions: &[StoredEngineDecision],
+    archived: Option<usize>,
+    from: usize,
 ) {
-    if kept.decisions.is_empty() {
+    if decisions.is_empty() {
         return;
     }
     let mut calls = HashMap::new();
@@ -384,7 +407,7 @@ fn carry_decisions(
         }
     }
     let item_ends = item_ends(history);
-    for row in kept.decisions {
+    for row in decisions {
         let Some(event) = structured::stored_decision(row) else {
             continue;
         };
@@ -392,8 +415,14 @@ fn carry_decisions(
             StoredDecisionAnchor::Tool(id) => call_update(&calls, id).map(|at| at + 1),
             StoredDecisionAnchor::History(len) => item_ends
                 .as_ref()
-                .zip(len.checked_sub(kept.archived))
-                .filter(|(item_ends, items)| item_ends.last().is_some_and(|all| items <= all))
+                .zip(archived.and_then(|archived| len.checked_sub(archived)))
+                .filter(|(item_ends, items)| {
+                    item_ends.last().is_some_and(|all| items <= all)
+                        && from
+                            .checked_sub(1)
+                            .and_then(|last| item_ends.get(last))
+                            .is_none_or(|before| items > before)
+                })
                 .map(|(item_ends, items)| shown_after(item_ends, ends, items)),
         };
         let Some(shown) = shown else {
@@ -591,7 +620,7 @@ pub(crate) fn replay_stored(
             let (stored, decisions, notices, spans) = stored.map_err(|error| internal(&error))?;
             restored(
                 &stored,
-                main_decisions(decisions, session),
+                agent_decisions(decisions, session, None),
                 notices,
                 readable_spans(spans, session),
             )?

@@ -4370,6 +4370,7 @@ fn close_checkpoint_calls(
                 caudra_reasoning_source: None,
                 caudra_documents: Vec::new(),
                 caudra_tool_documents: BTreeMap::new(),
+                caudra_compaction_summary: false,
             });
         }
         let text = serde_json::to_string(&saved).map_err(|error| error.to_string())?;

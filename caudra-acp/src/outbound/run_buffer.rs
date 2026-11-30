@@ -5,6 +5,7 @@ use caudra_agent::headless::SavedRun;
 
 use super::Line;
 use super::child_states::{ChildFrame, ChildLines, ChildStates};
+use super::live_child::LiveChildren;
 use crate::child_work::ChildView;
 
 /// What a session keeps of the runs its storage does not hold yet.
@@ -20,8 +21,8 @@ pub(super) struct Buffered {
 /// names, and the buffer every later one. A run that outgrows the buffer is
 /// kept no more, so a connection attaching before storage holds it gets
 /// storage plus the runs after it, and sees that run on its next load. It
-/// also holds the session's subagents as they stand, which storage never
-/// holds.
+/// also holds the session's subagents as they stand, and what each one
+/// running sent since its latest message started, which storage never holds.
 pub(super) struct RunBuffer {
     pub(super) saved: SavedRun,
     pub(super) readers: usize,
@@ -32,6 +33,7 @@ pub(super) struct RunBuffer {
     /// updates and earlier ones are kept no more.
     stored: Option<u64>,
     pub(super) children: ChildStates,
+    pub(super) live: LiveChildren,
 }
 
 impl RunBuffer {
@@ -44,6 +46,7 @@ impl RunBuffer {
             overflowed: None,
             stored: None,
             children: ChildStates::default(),
+            live: LiveChildren::default(),
         }
     }
 

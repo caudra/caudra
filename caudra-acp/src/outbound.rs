@@ -1,4 +1,5 @@
 mod child_states;
+mod live_child;
 mod queue;
 mod run_buffer;
 pub(crate) mod shape;
@@ -36,6 +37,9 @@ pub(crate) use self::child_states::ChildFrame;
 #[cfg(test)]
 pub(crate) use self::child_states::KEPT_CHILDREN;
 use self::child_states::{ChildLines, ChildStates};
+#[cfg(test)]
+pub(crate) use self::live_child::LIVE_CHILD_BYTES;
+use self::live_child::{LiveChildren, LiveFrame, Superseded, known_call};
 pub(crate) use self::queue::{Frame, Frames, Written};
 use self::queue::{Pushed, Queue, Reserved, Shaped, ShapedReplay};
 use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
@@ -415,9 +419,31 @@ impl Observer {
     }
 }
 
+/// What else holds a line sent while a connection's replay is read, which
+/// the connection is sent in its place once the replay succeeded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retained {
+    Nowhere,
+    /// The run buffer or the subagents' states, which the replay ends with.
+    Replayed,
+    /// What its subagent streamed since its latest message started, which a
+    /// connection reading child sessions is sent as it meets the subagent.
+    Live,
+}
+
+impl Retained {
+    fn replayed_if(replayed: bool) -> Self {
+        if replayed {
+            Self::Replayed
+        } else {
+            Self::Nowhere
+        }
+    }
+}
+
 struct ReplayLine {
     line: Line,
-    replayed: bool,
+    retained: Retained,
     subagent: Option<String>,
 }
 
@@ -430,7 +456,7 @@ struct DuringReplay {
 }
 
 impl DuringReplay {
-    fn keep(&mut self, line: &Line, replayed: bool, subagent: Option<&str>) -> bool {
+    fn keep(&mut self, line: &Line, retained: Retained, subagent: Option<&str>) -> bool {
         if self.overflowed || self.bytes.saturating_add(line.len()) > RUN_BUFFER_BYTES {
             self.overflowed = true;
             return false;
@@ -438,7 +464,7 @@ impl DuringReplay {
         self.bytes += line.len();
         self.lines.push(ReplayLine {
             line: Arc::clone(line),
-            replayed,
+            retained,
             subagent: subagent.map(str::to_owned),
         });
         true
@@ -489,20 +515,27 @@ impl Member {
         self.loaded_through.is_none_or(|through| run > through)
     }
 
+    /// Sends what was held back while the replay was read. Once it
+    /// succeeded, nothing the replay ends with, nothing of a subagent the
+    /// connection waits for, and nothing of what a subagent streamed that
+    /// the connection was just sent from its latest message start.
     fn finish_replay(&mut self, succeeded: bool) {
         if let Some(held) = self.during_replay.take() {
-            let lines =
-                held.lines
-                    .into_iter()
-                    .filter_map(|entry| {
-                        let keep = !succeeded
-                            || (!entry.replayed
-                                && entry.subagent.as_deref().is_none_or(|child| {
-                                    self.knows(child) && !self.waits_for(child)
-                                }));
-                        keep.then_some(entry.line)
-                    })
-                    .collect::<Vec<_>>();
+            let lines = held
+                .lines
+                .into_iter()
+                .filter_map(|entry| {
+                    let keep = !succeeded
+                        || (entry.retained != Retained::Replayed
+                            && entry.subagent.as_deref().is_none_or(|child| {
+                                self.knows(child)
+                                    && !self.waits_for(child)
+                                    && (entry.retained == Retained::Nowhere
+                                        || !self.child_calls.contains_key(child))
+                            }));
+                    keep.then_some(entry.line)
+                })
+                .collect::<Vec<_>>();
             self.queue.replay_lines(&lines);
         }
     }
@@ -514,19 +547,41 @@ impl Member {
     /// Shows this connection, attaching or loading again, the subagents
     /// running as its view of child work reads them: past those `unkept`
     /// names it is introduced only by a question, where its view announces
-    /// subagents, and a child session mid-message, `running`, waits for its
-    /// next message.
-    fn meet_children(&mut self, unkept: HashSet<String>, running: &HashSet<String>) {
+    /// subagents. A connection reading child sessions is sent what each one
+    /// `running` streamed since its latest message started, as `live` keeps
+    /// it, and is shown the calls that started there from then on. One it
+    /// does not know, or that `live` keeps nothing of, waits for its next
+    /// message.
+    fn meet_children(
+        &mut self,
+        unkept: HashSet<String>,
+        running: &HashSet<String>,
+        live: Option<&LiveChildren>,
+    ) {
         self.strangers = match self.child_view {
             ChildView::Sessions | ChildView::Standard => unkept,
             ChildView::Projected => HashSet::new(),
         };
-        self.waiting_children = match self.child_view {
-            ChildView::Sessions => running.clone(),
-            ChildView::Standard | ChildView::Projected => HashSet::new(),
-        };
+        self.waiting_children.clear();
         self.child_calls.clear();
         self.projected_calls.clear();
+        if self.child_view != ChildView::Sessions {
+            return;
+        }
+        for child in running {
+            let shown = live
+                .filter(|_| self.knows(child) && self.sees(None))
+                .and_then(|live| live.shown(child));
+            match shown {
+                Some((lines, calls)) => {
+                    self.queue.replay_lines(&lines);
+                    self.child_calls.insert(child.clone(), calls);
+                }
+                None => {
+                    self.waiting_children.insert(child.clone());
+                }
+            }
+        }
     }
 
     /// Whether this connection was sent the start of `call`, as the
@@ -545,14 +600,15 @@ impl Member {
     }
 
     /// Whether this connection is shown `call` of `subagent`: one reading
-    /// child sessions only once the call started since it joined.
+    /// child sessions only once the call, or the one it is nested in,
+    /// started since the message it joined in.
     fn shows_call(&self, subagent: &str, call: Option<&String>) -> bool {
         self.knows(subagent)
             && !self.waits_for(subagent)
             && call.is_none_or(|call| {
                 self.child_calls
                     .get(subagent)
-                    .is_none_or(|calls| calls.contains(call))
+                    .is_none_or(|calls| known_call(calls, call))
             })
     }
 
@@ -690,10 +746,54 @@ impl Audience {
 
     fn clear_session_children(&mut self) {
         self.session_children.clear();
+        if let Some(buffer) = self.buffer.as_mut() {
+            buffer.live.clear();
+        }
         for member in self.members.values_mut() {
             member.waiting_children.clear();
             member.child_calls.clear();
             member.projected_calls.clear();
+        }
+    }
+
+    /// How a line of `subagent` sent now is retained: with what it streamed
+    /// since its latest message started, wherever that passes through what
+    /// the session keeps for joiners, kept there or not.
+    fn live_retained(&self, subagent: &str) -> Retained {
+        if self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.live.tracks(subagent))
+        {
+            Retained::Live
+        } else {
+            Retained::Nowhere
+        }
+    }
+
+    fn keeps_live(&self, subagent: &str) -> bool {
+        self.buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.live.keeps(subagent))
+    }
+
+    /// Keeps `line` of `subagent`, which `frame` describes, for connections
+    /// that join later.
+    fn keep_live(&mut self, subagent: &str, line: &Line, frame: LiveFrame<'_>) {
+        if let Some(buffer) = self.buffer.as_mut() {
+            buffer.live.keep(subagent, line, frame);
+        }
+    }
+
+    /// Starts keeping what `subagent` streams afresh, for connections that
+    /// join later, unless the session keeps nothing of the subagent.
+    fn restart_live_child(&mut self, subagent: &str) {
+        if let Some(buffer) = self.buffer.as_mut() {
+            if buffer.children.unkept.contains_key(subagent) {
+                buffer.live.remove(subagent);
+            } else {
+                buffer.live.restart(subagent);
+            }
         }
     }
 
@@ -818,11 +918,12 @@ impl Audience {
     fn reload(&mut self, id: ConnectionId, loaded_through: Option<u64>) {
         let unkept = self.unkept_children();
         let children = self.buffer.as_ref().map(|buffer| &buffer.children);
+        let live = self.buffer.as_ref().map(|buffer| &buffer.live);
         let Some(member) = self.members.get_mut(&id) else {
             return;
         };
         member.loaded_through = loaded_through;
-        member.meet_children(unkept, &self.session_children);
+        member.meet_children(unkept, &self.session_children, live);
         for ask in self.asks.values() {
             if let Ask::Open {
                 sent_to, subagent, ..
@@ -886,7 +987,7 @@ impl Audience {
     fn deliver_transcript(
         &mut self,
         line: &Line,
-        replayed: bool,
+        retained: Retained,
         subagent: Option<&str>,
         tag: Option<&str>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
@@ -910,7 +1011,7 @@ impl Audience {
                     return None;
                 }
                 let delivered = match member.during_replay.as_mut() {
-                    Some(held) => held.keep(line, replayed, subagent),
+                    Some(held) => held.keep(line, retained, subagent),
                     None => member.queue.push(&shaped, false) != Pushed::Undeliverable,
                 };
                 (!delivered).then_some(id)
@@ -924,7 +1025,7 @@ impl Audience {
     fn deliver_child(
         &mut self,
         lines: &ChildLines,
-        replayed: bool,
+        retained: Retained,
         subagent: &str,
         wanted: impl Fn(&Member) -> bool,
     ) -> Vec<(ConnectionId, ChildView)> {
@@ -932,7 +1033,7 @@ impl Audience {
         for view in ChildView::ALL {
             if let Some(line) = lines.of(view) {
                 let missed =
-                    self.deliver_transcript(line, replayed, Some(subagent), None, |_, member| {
+                    self.deliver_transcript(line, retained, Some(subagent), None, |_, member| {
                         member.child_view == view && wanted(member)
                     });
                 unshown.extend(missed.into_iter().map(|id| (id, view)));
@@ -1731,12 +1832,14 @@ impl Outbound {
             member.loaded_through = loaded_through;
             member.observer.clone_from(&observer);
             if attached {
-                audience.reload(id, loaded_through);
                 if let Some(existing) = audience.members.get_mut(&id) {
                     existing.observer.clone_from(&observer);
                     if observer.is_some() {
                         existing.presence = None;
                     }
+                }
+                audience.reload(id, loaded_through);
+                if let Some(existing) = audience.members.get_mut(&id) {
                     existing.finish_replay(true);
                 }
             } else {
@@ -1989,8 +2092,8 @@ impl Outbound {
         if let Some(run) = run {
             audience.keep(run, line);
         }
-        let replayed = run.is_some() && audience.buffer.is_some();
-        let unshown = audience.deliver_transcript(line, replayed, subagent, tag, wanted);
+        let retained = Retained::replayed_if(run.is_some() && audience.buffer.is_some());
+        let unshown = audience.deliver_transcript(line, retained, subagent, tag, wanted);
         audience.tell_unshown(sid, &unshown);
     }
 
@@ -2265,8 +2368,8 @@ impl Outbound {
     fn show_child(&self, subagent: &str, frame: ChildFrame, lines: &ChildLines) {
         let mut audience = locked(&self.0);
         let announced = matches!(frame, ChildFrame::Announced);
-        let replayed = audience.buffer.is_some();
-        audience.deliver_child(lines, replayed, subagent, |member| {
+        let retained = Retained::replayed_if(audience.buffer.is_some());
+        audience.deliver_child(lines, retained, subagent, |member| {
             announced || member.knows(subagent)
         });
         if !matches!(frame, ChildFrame::Progressed) {
@@ -2277,6 +2380,9 @@ impl Outbound {
         let run = audience.run;
         if let Some(buffer) = audience.buffer.as_mut() {
             buffer.keep_child(subagent, frame, run, lines);
+            if buffer.children.unkept.contains_key(subagent) {
+                buffer.live.remove(subagent);
+            }
         }
     }
 
@@ -2315,16 +2421,19 @@ impl Outbound {
                 })
                 .clone()
         };
-        let reads = |audience: &Audience| ChildView::ALL.map(|view| audience.reads(view));
-        let [sessions, standard, projects] = reads(&locked(&self.0));
-        if sessions || standard {
+        let reads = |audience: &Audience| {
+            let [sessions, standard, projects] = ChildView::ALL.map(|view| audience.reads(view));
+            (sessions, standard, projects, audience.keeps_live(subagent))
+        };
+        let (sessions, standard, projects, keeps) = reads(&locked(&self.0));
+        if sessions || standard || keeps {
             child();
         }
         if projects {
             projected();
         }
         let mut audience = locked(&self.0);
-        let [sessions, standard, projects] = reads(&audience);
+        let (sessions, standard, projects, keeps) = reads(&audience);
         let lines = ChildLines {
             sessions: sessions.then(child).flatten(),
             standard: standard.then(child).flatten(),
@@ -2334,23 +2443,31 @@ impl Outbound {
             SessionUpdate::ToolCall(call) => Some(call.tool_call_id.to_string()),
             _ => None,
         };
-        if let Some(started) = &started
-            && !plain_only(&update)
-        {
+        let shown_start = started.as_deref().filter(|_| !plain_only(&update));
+        let call = match &update {
+            SessionUpdate::ToolCallUpdate(call) => Some(call.tool_call_id.to_string()),
+            _ => None,
+        };
+        let retained = audience.live_retained(subagent);
+        if keeps && let Some(line) = child() {
+            let frame = LiveFrame {
+                starts: shown_start,
+                about: call.as_deref(),
+                superseded: Superseded::content(&update),
+            };
+            audience.keep_live(subagent, &line, frame);
+        }
+        if let Some(started) = shown_start {
             for member in audience.members.values_mut() {
                 if member.knows(subagent)
                     && !member.waits_for(subagent)
                     && let Some(calls) = member.child_calls.get_mut(subagent)
                 {
-                    calls.insert(started.clone());
+                    calls.insert(started.to_owned());
                 }
             }
         }
-        let call = match &update {
-            SessionUpdate::ToolCallUpdate(call) => Some(call.tool_call_id.to_string()),
-            _ => None,
-        };
-        let unshown = audience.deliver_child(&lines, false, subagent, |member| {
+        let unshown = audience.deliver_child(&lines, retained, subagent, |member| {
             member.shows_call(subagent, call.as_ref())
         });
         if let Some(started) = started.filter(|_| lines.projected.is_some()) {
@@ -2385,14 +2502,20 @@ impl Outbound {
     }
 
     pub(crate) fn sessions_child_started(&self, subagent: &str) {
-        locked(&self.0).session_children.insert(subagent.to_owned());
+        let mut audience = locked(&self.0);
+        audience.session_children.insert(subagent.to_owned());
+        audience.restart_live_child(subagent);
     }
 
     /// Sends the extension notification `method` about what `subagent`
-    /// does to the connections that read child sessions and know it.
+    /// does to the connections that read child sessions and know it, and
+    /// keeps it for those that join while the subagent runs.
     pub(crate) fn subagent_notice(&self, subagent: &str, method: &str, params: Value) {
-        if !locked(&self.0).reads(ChildView::Sessions) {
-            return;
+        {
+            let audience = locked(&self.0);
+            if !audience.reads(ChildView::Sessions) && !audience.keeps_live(subagent) {
+                return;
+            }
         }
         let call = params
             .get("event")
@@ -2400,17 +2523,26 @@ impl Outbound {
             .and_then(|event| event.get("toolCallId").or_else(|| event.get("id")))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let superseded = Superseded::of(&params);
         let Some(line) = frame(Notification {
             method: Arc::from(method),
             params: Some(params),
         }) else {
             return;
         };
+        let mut audience = locked(&self.0);
+        let retained = audience.live_retained(subagent);
+        let frame = LiveFrame {
+            about: call.as_deref(),
+            superseded,
+            ..LiveFrame::default()
+        };
+        audience.keep_live(subagent, &line, frame);
         let lines = ChildLines {
             sessions: Some(line),
             ..ChildLines::default()
         };
-        locked(&self.0).deliver_child(&lines, false, subagent, |member| {
+        audience.deliver_child(&lines, retained, subagent, |member| {
             member.shows_call(subagent, call.as_ref())
         });
     }
@@ -2427,8 +2559,14 @@ impl Outbound {
         locked(&self.0).deliver(&line, false, |_, member| views.contains(&member.child_view));
     }
 
+    /// `subagent` started a message: those waiting for one are shown it,
+    /// and what it streams is kept afresh for those joining later.
     pub(crate) fn sessions_message_started(&self, subagent: &str) {
-        for member in locked(&self.0).members.values_mut() {
+        let mut audience = locked(&self.0);
+        if audience.session_children.contains(subagent) {
+            audience.restart_live_child(subagent);
+        }
+        for member in audience.members.values_mut() {
             if member.waiting_children.remove(subagent) {
                 member
                     .child_calls
@@ -2440,6 +2578,9 @@ impl Outbound {
     pub(crate) fn sessions_child_ended(&self, subagent: &str) {
         let mut audience = locked(&self.0);
         audience.session_children.remove(subagent);
+        if let Some(buffer) = audience.buffer.as_mut() {
+            buffer.live.remove(subagent);
+        }
         for member in audience.members.values_mut() {
             member.waiting_children.remove(subagent);
             member.child_calls.remove(subagent);
@@ -2470,6 +2611,7 @@ impl Outbound {
         projected: Option<(&SessionId, &[ProjectedAmendment])>,
         subagent: Option<&str>,
     ) {
+        let replaces = Superseded::content(&update);
         let Some(line) = frame(session_notification(sid, update, None)) else {
             return;
         };
@@ -2510,24 +2652,37 @@ impl Outbound {
                 frame(session_notification(parent, form.update.clone(), None))
             }),
         };
-        self.amend(&shown, sid, &reframed, subagent);
+        self.amend(&shown, sid, &reframed, subagent, replaces);
     }
 
     /// Sends `shown` as [`Self::amend_asks`] does, each connection the form
     /// of it for the call it was asked on, and asks each of `asks` as its
     /// line from then on, or only as a stand-in where it has none. One whose
     /// line is the request as it is asked already is left as it is, and
-    /// nobody is asked it again.
+    /// nobody is asked it again. What `subagent` streamed since its latest
+    /// message started takes the change in place of what it `replaces`, so
+    /// a connection joining is shown the card as it stands.
     fn amend(
         &self,
         shown: &AskLines,
         sid: &SessionId,
         asks: &[(i64, Option<AskLines>)],
         subagent: Option<&str>,
+        replaces: Option<Superseded>,
     ) {
         let mut audience = locked(&self.0);
         if audience.closed {
             return;
+        }
+        let retained = subagent.map_or(Retained::Nowhere, |subagent| {
+            audience.live_retained(subagent)
+        });
+        if let Some(subagent) = subagent {
+            let frame = LiveFrame {
+                superseded: replaces,
+                ..LiveFrame::default()
+            };
+            audience.keep_live(subagent, &shown.line, frame);
         }
         let tag = subagent
             .is_none()
@@ -2554,7 +2709,7 @@ impl Outbound {
         for line in shown.lines() {
             unshown.extend(audience.deliver_transcript(
                 line,
-                false,
+                retained,
                 subagent,
                 tag.as_deref(),
                 |id, _| reading.get(&id).is_some_and(|read| Arc::ptr_eq(read, line)),
@@ -2924,7 +3079,11 @@ impl Outbound {
 /// renders it and still reads could be, which nobody can answer.
 fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i64> {
     member.attend(audience.task_guidance.as_ref());
-    member.meet_children(audience.unkept_children(), &audience.session_children);
+    member.meet_children(
+        audience.unkept_children(),
+        &audience.session_children,
+        audience.buffer.as_ref().map(|buffer| &buffer.live),
+    );
     audience.joined = true;
     let Audience {
         members,
@@ -5773,7 +5932,7 @@ mod tests {
             projected: None,
         };
 
-        session.amend(&change, &sid(), &[(id, None)], None);
+        session.amend(&change, &sid(), &[(id, None)], None, None);
 
         let (late_id, late, late_frames) = connection(&AskCaps::default());
         session.join(&late);

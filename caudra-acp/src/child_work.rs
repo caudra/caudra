@@ -1371,6 +1371,7 @@ pub(crate) mod tests {
     use caudra_agent::BatchProgressEvent;
     use caudra_agent::CancelToken;
     use caudra_agent::StoredSession;
+    use caudra_agent::code::output::CodeProgressEvent;
     use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
     use caudra_agent::headless::SavedRun;
     use caudra_agent::tools::ToolEffect;
@@ -1388,14 +1389,15 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::asks::REQUEST_PERMISSION_METHOD;
+    use crate::asks::{REQUEST_PERMISSION_METHOD, permission_scope_summary};
     use crate::dispatch::SESSION_CANCEL;
     use crate::errors::unknown_session;
     use crate::outbound::{
         Answer, AskKind, CANCEL_REQUEST_METHOD, ConnectionId, Frame, Frames, KEPT_CHILDREN,
-        REQUEST_RESOLVED_METHOD,
+        LIVE_CHILD_BYTES, REQUEST_RESOLVED_METHOD,
     };
     use crate::server::Server;
+    use crate::structured::PAGE_BYTES;
     use crate::test_support::{
         CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owe, permission_manager, permission_request,
         thought_timeline,
@@ -1449,6 +1451,21 @@ pub(crate) mod tests {
     const TOOL_CALL: &str = "tool_call";
     const TOOL_CALL_UPDATE: &str = "tool_call_update";
     const SUBAGENT_UPDATE: &str = "subagent_update";
+    const EARLY_TAIL: &str = "Compiling caudra";
+    const LATER_TAIL: &str = "Compiling caudra\nRunning tests";
+    const LATEST_TAIL: &str = "Compiling caudra\nRunning tests\ntest result: ok";
+    const FIRST_CHILD: usize = 0;
+    const SECOND_CHILD: usize = 1;
+    const BATCH_RUNNING: &str = "Running";
+    const BATCH_SUCCEEDED: &str = "Success";
+    const CODE_PROGRESS: &str = "code_progress";
+    const CODE_RUNNING: &str = "running";
+    const CODE_SUCCEEDED: &str = "success";
+    const CONTENT: &str = "content";
+    const FENCE: &str = "```";
+    const CHATTY_TAILS: usize = LIVE_CHILD_BYTES / PAGE_BYTES + 1;
+    const PARENT_RUN: u64 = 1;
+    const NEXT_RUN: u64 = PARENT_RUN + 1;
     const ASKED_ONCE: &str = "the child's ask reaches every view once";
     const ONE_REQUEST_ID: &str = "every form of an ask shares one request id";
 
@@ -1894,77 +1911,335 @@ pub(crate) mod tests {
         smol::block_on(background.shutdown()).unwrap();
     }
 
-    #[test_case(false; "late_attach")]
-    #[test_case(true; "reload")]
-    fn sessions_late_readers_start_at_a_message_boundary_without_orphan_updates(reload: bool) {
-        let mut h = Harness::new(ChildView::Sessions);
-        h.outbound.structured(true);
-        h.feed(read_start(), Duration::ZERO);
+    /// Where a child is when a connection reading child sessions joins.
+    #[derive(Clone, Copy, Debug)]
+    enum Midway {
+        Text,
+        Shell,
+        Batch,
+        /// A call of the message before prints after the joiner joins.
+        OrphanBeforeItsOutput,
+        /// A call of the message before printed before the joiner joins.
+        OrphanAfterItsOutput,
+        /// A shell's tails add up past what a child keeps.
+        ChattyShell,
+        /// A batch's snippet settles a call it makes, which then reads as
+        /// running again.
+        NestedCode,
+        /// The child's question changes.
+        Amended,
+        /// The next message starts.
+        Rollover,
+        PastTheCap,
+    }
+
+    /// How a connection reading child sessions comes to be shown a child
+    /// mid-message.
+    #[derive(Clone, Copy, Debug)]
+    enum Joining {
+        Join,
+        /// It was attached all along and loads the session again.
+        Load,
+        /// It loads again while the child streams on, which its replay
+        /// read holds back.
+        LoadWhileStreaming,
+        /// It joins once storage holds the parent's run, whose end leaves
+        /// the child running.
+        JoinAfterTheParentRun,
+    }
+
+    fn message_started() -> AgentEvent {
+        AgentEvent::MessageStarted {
+            id: MessageId::generate(),
+            model: MODEL.into(),
+            thinking: None,
+        }
+    }
+
+    fn text(text: &str) -> AgentEvent {
+        AgentEvent::TextDelta { text: text.into() }
+    }
+
+    fn tail(call: &str, content: &str) -> AgentEvent {
+        AgentEvent::ToolOutput {
+            id: call.into(),
+            content: content.into(),
+        }
+    }
+
+    fn batch_step(index: usize, status: &str) -> AgentEvent {
+        AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
+            id: CALL.into(),
+            index,
+            entry: serde_json::from_value(
+                json!({"tool": TOOL, "summary": SUMMARY, "effect": "read_only", "status": status}),
+            )
+            .unwrap(),
+        }))
+    }
+
+    fn code_step(index: usize, status: &str) -> AgentEvent {
+        AgentEvent::CodeProgress(Box::new(CodeProgressEvent {
+            id: nested(FIRST_CHILD),
+            index,
+            call: serde_json::from_value(
+                json!({"server": TOOL, "tool": TOOL, "title": COMMAND, "input": {}, "status": status}),
+            )
+            .unwrap(),
+        }))
+    }
+
+    fn nested(index: usize) -> String {
+        format!("{CALL}:{index}")
+    }
+
+    /// The `n`th of [`CHATTY_TAILS`] tails, each about as long as a shell
+    /// output frame holds.
+    fn chatty(n: usize) -> String {
+        format!("{n}{}", FILLER.repeat(PAGE_BYTES / FILLER.len() - 1))
+    }
+
+    /// What the child does before a connection joins, after, and what the
+    /// connection is shown of the child's session from joining on.
+    fn midway(at: Midway) -> (Vec<AgentEvent>, Vec<AgentEvent>, Vec<String>) {
+        let chunk = |text: &str| format!("{TEXT_CHUNK} {text}");
+        let called = format!("{TOOL_CALL} {CALL}");
+        let tailed = |call: &str, tail: &str| format!("{SHELL_OUTPUT} {call} {tail}");
+        let updated =
+            |call: &str, tail: &str| format!("{TOOL_CALL_UPDATE} {call} {FENCE}\n{tail}\n{FENCE}");
+        let stepped = |index: usize, status: &str| format!("{BATCH_PROGRESS} {index} {status}");
+        let ran = |index: usize, status: &str| format!("{CODE_PROGRESS} {index} {status}");
+        let orphaned = |printed_first: bool| {
+            let mut before = vec![message_started(), read_start(), message_started()];
+            let mut after = vec![text(SECOND_PART)];
+            let printed = tail(CALL, LATEST_TAIL);
+            if printed_first {
+                before.push(printed);
+            } else {
+                after.insert(0, printed);
+            }
+            before.push(text(FIRST_PART));
+            (before, after, vec![chunk(FIRST_PART), chunk(SECOND_PART)])
+        };
+        match at {
+            Midway::Text => (
+                vec![message_started(), text(FIRST_PART)],
+                vec![text(SECOND_PART)],
+                vec![chunk(FIRST_PART), chunk(SECOND_PART)],
+            ),
+            Midway::Shell => (
+                vec![
+                    message_started(),
+                    text(FIRST_PART),
+                    read_start(),
+                    tail(CALL, EARLY_TAIL),
+                    tail(CALL, LATER_TAIL),
+                ],
+                vec![tail(CALL, LATEST_TAIL)],
+                vec![
+                    chunk(FIRST_PART),
+                    called,
+                    tailed(CALL, LATER_TAIL),
+                    updated(CALL, LATER_TAIL),
+                    tailed(CALL, LATEST_TAIL),
+                    updated(CALL, LATEST_TAIL),
+                ],
+            ),
+            Midway::Batch => (
+                vec![
+                    message_started(),
+                    read_start(),
+                    batch_step(FIRST_CHILD, BATCH_RUNNING),
+                    batch_step(SECOND_CHILD, BATCH_RUNNING),
+                    batch_step(FIRST_CHILD, BATCH_SUCCEEDED),
+                ],
+                vec![tail(&nested(SECOND_CHILD), LATEST_TAIL)],
+                vec![
+                    called,
+                    stepped(SECOND_CHILD, BATCH_RUNNING),
+                    stepped(FIRST_CHILD, BATCH_SUCCEEDED),
+                    tailed(&nested(SECOND_CHILD), LATEST_TAIL),
+                ],
+            ),
+            Midway::OrphanBeforeItsOutput => orphaned(false),
+            Midway::OrphanAfterItsOutput => orphaned(true),
+            Midway::ChattyShell => {
+                let latest = chatty(CHATTY_TAILS - 1);
+                let mut before = vec![message_started(), read_start()];
+                before.extend((0..CHATTY_TAILS).map(|n| tail(CALL, &chatty(n))));
+                (
+                    before,
+                    vec![text(SECOND_PART)],
+                    vec![
+                        called,
+                        tailed(CALL, &latest),
+                        updated(CALL, &latest),
+                        chunk(SECOND_PART),
+                    ],
+                )
+            }
+            Midway::NestedCode => (
+                vec![
+                    message_started(),
+                    read_start(),
+                    batch_step(FIRST_CHILD, BATCH_RUNNING),
+                    code_step(FIRST_CHILD, CODE_SUCCEEDED),
+                    code_step(FIRST_CHILD, CODE_RUNNING),
+                ],
+                vec![text(SECOND_PART)],
+                vec![
+                    called,
+                    stepped(FIRST_CHILD, BATCH_RUNNING),
+                    ran(FIRST_CHILD, CODE_SUCCEEDED),
+                    chunk(SECOND_PART),
+                ],
+            ),
+            Midway::Amended => (
+                vec![message_started(), read_start(), ask(), ask_changed()],
+                vec![text(SECOND_PART)],
+                vec![
+                    called,
+                    format!(
+                        "{TOOL_CALL_UPDATE} {DELEGATING_CALL} {}",
+                        permission_scope_summary(&permission_request().scopes)
+                    ),
+                    chunk(SECOND_PART),
+                ],
+            ),
+            Midway::Rollover => (
+                vec![
+                    message_started(),
+                    text(FIRST_PART),
+                    message_started(),
+                    text(SECOND_PART),
+                ],
+                vec![text(FIRST_PART)],
+                vec![chunk(SECOND_PART), chunk(FIRST_PART)],
+            ),
+            Midway::PastTheCap => (
+                vec![
+                    message_started(),
+                    text(&FIRST_PART.repeat(LIVE_CHILD_BYTES.div_ceil(FIRST_PART.len()))),
+                ],
+                vec![text(SECOND_PART), message_started(), text(FIRST_PART)],
+                vec![chunk(FIRST_PART)],
+            ),
+        }
+    }
+
+    /// What `frames` show of the child's own session and of the call that
+    /// delegated to it, one line each.
+    fn child_story(frames: &[Value]) -> Vec<String> {
+        let child = child_sid();
+        frames
+            .iter()
+            .filter(|frame| {
+                frame["params"]["sessionId"] == child.as_str()
+                    || frame["params"]["update"]["toolCallId"] == DELEGATING_CALL
+            })
+            .filter_map(|frame| {
+                let update = &frame["params"]["update"];
+                let event = &frame["params"]["event"];
+                match (update["sessionUpdate"].as_str(), event["type"].as_str()) {
+                    (Some(TEXT_CHUNK), _) => Some(format!(
+                        "{TEXT_CHUNK} {}",
+                        update["content"]["text"].as_str()?
+                    )),
+                    (Some(TOOL_CALL), _) => {
+                        Some(format!("{TOOL_CALL} {}", update["toolCallId"].as_str()?))
+                    }
+                    (Some(TOOL_CALL_UPDATE), _) => Some(format!(
+                        "{TOOL_CALL_UPDATE} {} {}",
+                        update["toolCallId"].as_str()?,
+                        update[CONTENT][0][CONTENT]["text"]
+                            .as_str()
+                            .unwrap_or(&update.to_string())
+                    )),
+                    (_, Some(CODE_PROGRESS)) => Some(format!(
+                        "{CODE_PROGRESS} {} {}",
+                        event["index"],
+                        event["call"]["status"].as_str()?
+                    )),
+                    (_, Some(SHELL_OUTPUT)) => Some(format!(
+                        "{SHELL_OUTPUT} {} {}",
+                        event["toolCallId"].as_str()?,
+                        event["tail"].as_str()?
+                    )),
+                    (_, Some(BATCH_PROGRESS)) => Some(format!(
+                        "{BATCH_PROGRESS} {} {}",
+                        event["index"],
+                        event["entry"]["status"].as_str()?
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// A connection joining a child mid-message is sent the message from
+    /// its start, the latest shell tail and batch step of each call, and
+    /// then the rest live, each frame once. Past what a child keeps, it
+    /// waits for the next message.
+    #[test_case(Midway::Text, Joining::Join ; "join_mid_text")]
+    #[test_case(Midway::Text, Joining::Load ; "load_mid_text")]
+    #[test_case(Midway::Text, Joining::LoadWhileStreaming ; "load_while_text_streams")]
+    #[test_case(Midway::Shell, Joining::Join ; "join_mid_shell")]
+    #[test_case(Midway::Shell, Joining::LoadWhileStreaming ; "load_while_shell_streams")]
+    #[test_case(Midway::Batch, Joining::Join ; "join_mid_batch")]
+    #[test_case(Midway::OrphanBeforeItsOutput, Joining::Join ; "join_before_an_orphan_prints")]
+    #[test_case(Midway::OrphanAfterItsOutput, Joining::Join ; "join_after_an_orphan_printed")]
+    #[test_case(Midway::OrphanAfterItsOutput, Joining::LoadWhileStreaming ; "load_while_an_orphan_prints")]
+    #[test_case(Midway::ChattyShell, Joining::Join ; "join_after_tails_past_the_cap")]
+    #[test_case(Midway::NestedCode, Joining::Join ; "join_after_a_nested_call_settled")]
+    #[test_case(Midway::NestedCode, Joining::LoadWhileStreaming ; "load_while_a_nested_call_settles")]
+    #[test_case(Midway::Amended, Joining::Join ; "join_after_the_question_changed")]
+    #[test_case(Midway::Amended, Joining::LoadWhileStreaming ; "load_while_the_question_changes")]
+    #[test_case(Midway::Rollover, Joining::Join ; "join_after_the_next_message")]
+    #[test_case(Midway::Rollover, Joining::LoadWhileStreaming ; "load_while_the_next_message_starts")]
+    #[test_case(Midway::Text, Joining::JoinAfterTheParentRun ; "join_after_the_parent_run")]
+    #[test_case(Midway::PastTheCap, Joining::Join ; "join_past_the_cap")]
+    #[test_case(Midway::PastTheCap, Joining::Load ; "load_past_the_cap")]
+    fn sessions_joiners_see_the_childs_message_from_its_start(at: Midway, joining: Joining) {
+        let mut harness = Harness::new(ChildView::Sessions);
+        harness.outbound.structured(true);
+        harness.outbound = harness.outbound.session();
+        let saved = SavedRun::default();
+        harness.outbound.keep_runs(saved.clone());
+        harness.outbound.run_started(PARENT_RUN);
         let (late, received) = viewer(ChildView::Sessions);
         late.structured(true);
-        h.outbound.join(&late);
-        if reload {
-            attach(&h, &late, true);
+        if matches!(joining, Joining::Load | Joining::LoadWhileStreaming) {
+            harness.outbound.join(&late);
         }
-        received.queue.drain();
-        h.feed(
-            AgentEvent::TextDelta {
-                text: PROMPT.into(),
-            },
-            Duration::ZERO,
-        );
-        assert!(received.queue.is_empty());
-        h.feed(
-            AgentEvent::MessageStarted {
-                id: MessageId::generate(),
-                model: MODEL.into(),
-                thinking: None,
-            },
-            Duration::ZERO,
-        );
-        h.feed(
-            AgentEvent::ToolOutput {
-                id: CALL.into(),
-                content: OUTPUT.into(),
-            },
-            Duration::ZERO,
-        );
-        h.feed(
-            AgentEvent::TextDelta {
-                text: OUTPUT.into(),
-            },
-            Duration::ZERO,
-        );
-        h.feed(
-            AgentEvent::ToolPending {
-                id: NEXT_CALL.into(),
-                name: TOOL.into(),
-            },
-            Duration::ZERO,
-        );
-        let frames: Vec<_> = received
-            .queue
-            .drain()
-            .map(|frame| frame.message())
-            .collect();
-        assert!(
-            frames
-                .iter()
-                .any(|frame| frame["params"]["update"]["content"]["text"] == OUTPUT)
-        );
-        assert!(
-            frames
-                .iter()
-                .any(|frame| frame["params"]["update"]["toolCallId"] == NEXT_CALL)
-        );
-        assert!(frames.iter().any(|frame| frame["params"]["event"]["type"]
-            == structured::TOOL_PENDING
-            && frame["params"]["event"]["id"] == NEXT_CALL));
-        assert!(
-            !frames
-                .iter()
-                .any(|frame| frame["params"]["update"]["toolCallId"] == CALL)
-        );
+        let (before, after, shown) = midway(at);
+        let reading = matches!(joining, Joining::LoadWhileStreaming).then(|| {
+            let mut read = harness.outbound.begin_replay();
+            read.pause(&late, 0);
+            read
+        });
+        for event in before {
+            harness.feed(event, Duration::ZERO);
+        }
+        if matches!(joining, Joining::JoinAfterTheParentRun) {
+            saved.begin().stored(PARENT_RUN);
+            harness.outbound.runs_ended_before(NEXT_RUN);
+        }
+        match reading {
+            Some(read) => {
+                received.queue.drain().for_each(drop);
+                read.attach(&late, &SessionId::from(PARENT), Vec::new(), None)
+                    .unwrap();
+            }
+            None => {
+                received.queue.drain().for_each(drop);
+                attach(&harness, &late, matches!(joining, Joining::Load));
+            }
+        }
+        for event in after {
+            harness.feed(event, Duration::ZERO);
+        }
+
+        assert_eq!(child_story(&drained(&received)), shown, "{at:?}");
     }
 
     #[test_case(false, false, false, false, ChildView::Projected; "no_capabilities")]

@@ -47,6 +47,9 @@ const BATCH_OUTPUT = { Batch: { entries: [{ tool: "shell", effect: "mutating", s
 const LIVE_OUTPUT = { Plain: { text: "live" } }
 const SAVED_OUTPUT = { Plain: { text: "saved" } }
 const CHECKED = { type: "decision", feature: "shell_effect", anchor: { tool: CALL_ID }, mode: "enforce", outcome: "acted", summary: "Read only", details: [] } as const satisfies StructuredEvent
+const RECALLED = { type: "decision", feature: "memory_recall", anchor: { history: 2 }, mode: "enforce", outcome: "acted", summary: "Recalled a memory", details: [] } as const satisfies StructuredEvent
+const ADVISED = { ...CHECKED, feature: "permission_advisory", summary: "Looks safe to run" } as const satisfies StructuredEvent
+const NOTED = { ...CHECKED, feature: "tool_screening", summary: "Screened the command" } as const satisfies StructuredEvent
 
 type Part = { kind: "user" | "agent" | "thought"; id: string; chunks: string[] } | { kind: "call"; id: string; owner: string } | { kind: "result"; id: string }
 
@@ -97,6 +100,12 @@ function structured(event: StructuredEvent, eventId?: string): ChatEvent {
 
 function update(value: SessionUpdate): ChatEvent {
   return { type: "update", update: value }
+}
+
+/** `value` hosting `decisions`, as a saved page puts them on it. */
+function hostingDecisions(value: SessionUpdate, ...decisions: StructuredEvent[]): SessionUpdate {
+  const meta = (value._meta ?? {}) as { caudra?: object }
+  return { ...value, _meta: { ...meta, caudra: { ...meta.caudra, decisions } } } as SessionUpdate
 }
 
 /** `value` carrying the totals of the turn it ends, as a saved page puts them on it. */
@@ -429,6 +438,22 @@ describe("a child's conversation from live frames and saved pages", () => {
     expect(shown.decisions?.map(({ state }) => state)).toEqual(["settled"])
   })
 
+  test.each([
+    ["a saved end", [PROMPT, FIRST, CALL, RESULT], [CALL_ID]],
+    ["a live end its page has yet to save", [PROMPT, FIRST, CALL], []],
+  ] as const)("after %s, a call shows each verdict its saved and live copies hold once, and none still pending", (_, history, settled) => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const pending = structured({ type: "decision_pending", feature: RECALLED.feature, anchor: { tool: CALL_ID } })
+    for (const frame of [update(call(CALL_ID, "asking")), structured(ADVISED), structured(NOTED), pending, update(result(CALL_ID))]) conversation = applyLive(conversation, frame, null)
+    const read = nextRead(conversation)!
+    const page = answer(history, history.length, false, read)
+    const updates = page.updates.map((value) => (value.sessionUpdate === "tool_call" ? hostingDecisions(value as SessionUpdate, CHECKED, ADVISED) : value))
+    conversation = applyPage(startRead(conversation, read), read, { ...page, updates, settled: [...settled] })
+
+    const shown = conversation.shown.entities[`tool:${CALL_ID}`]
+    expect(shown?.decisions?.map((decision) => decision.state === "settled" && decision.summary)).toEqual([CHECKED.summary, ADVISED.summary, NOTED.summary])
+  })
+
   test("a finished saved call that holds its own output keeps it over its live copy's", () => {
     let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
     for (const frame of [call(CALL_ID, "asking"), withOutput(result(CALL_ID), LIVE_OUTPUT)]) conversation = applyLive(conversation, update(frame), null)
@@ -646,6 +671,22 @@ describe("a child's conversation from live frames and saved pages", () => {
     conversation = applyPage(startRead(conversation, read), read, { ...page, updates })
     expect(turnFacts(conversation.shown, "user:prompt")).toMatchObject({ running: false, durationMs: SAVED_TURN_MS })
     expect(turnFacts(conversation.shown, "user:guidance")?.durationMs).toBeUndefined()
+  })
+
+  test("a reload shows each decision a saved page carries on the item it hosts", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const read = nextRead(conversation)!
+    const page = answer(HISTORY, HISTORY.length, true, read)
+    const updates = (page.updates as SessionUpdate[]).map((value) => {
+      if (value.sessionUpdate === "tool_call") return hostingDecisions(value, CHECKED)
+      if (value.sessionUpdate === "agent_message_chunk" && value.messageId === FIRST.part.id) return hostingDecisions(value, RECALLED)
+      return value
+    })
+    conversation = applyPage(startRead(conversation, read), read, { ...page, updates })
+    const summaries = (key: string) => conversation.shown.entities[key]?.decisions?.map((decision) => decision.state === "settled" && decision.summary)
+    expect(summaries(`tool:${CALL_ID}`)).toEqual([CHECKED.summary])
+    expect(summaries(`agent:${FIRST.part.id}`)).toEqual([RECALLED.summary])
+    expect(summaries(`agent:${LAST.part.id}`)).toBeUndefined()
   })
 
   test("have holds at most the ids a request takes, each within its byte bound", () => {
