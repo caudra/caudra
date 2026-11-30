@@ -5,8 +5,6 @@
 //! and drops `undefined` members, and the prelude refuses a `BigInt` or a cycle with a
 //! `TypeError`. Replies follow [`safe_integers`].
 
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workcell_js_runtime::{HostCall, Stop, safe_integers};
@@ -24,10 +22,13 @@ const LOAD: &str = "load";
 const STDERR_STREAMS: &[&str] = &["warn", "error"];
 const MEMBER_SEPARATOR: char = '.';
 const NOT_JSON: &str = "the call did not arrive as its JSON request";
+pub(super) const GONE: &str =
+    "existed when this run started and is gone now, so the call was not made";
 
-/// The synchronous calls the prelude makes, answered `{"ok": …}` or `{"err": "…"}`.
+/// The synchronous calls the prelude makes, answered `{"ok": …}` or `{"err": "…"}`. `namespaces`
+/// are the ones the run started with, so a resume sees the globals the run first saw.
 pub(super) fn sync_host(
-    host: Arc<dyn ScriptHost>,
+    namespaces: Vec<String>,
     shared: SharedState,
 ) -> impl FnMut(&str, &str) -> Result<String, Stop> + Send + 'static {
     move |name: &str, args: &str| {
@@ -36,7 +37,7 @@ pub(super) fn sync_host(
         })?;
         let text = |index: usize| args.get(index).and_then(Value::as_str);
         let reply = match (name, text(0)) {
-            (NAMESPACES, _) => Ok(json!(host.namespaces())),
+            (NAMESPACES, _) => Ok(json!(namespaces)),
             (PRINT, Some(stream)) => {
                 let mut shared = lock(&shared);
                 let capture = match STDERR_STREAMS.contains(&stream) {
@@ -93,6 +94,13 @@ pub(super) fn script_call(
         None => (None, call.name.as_str()),
     };
     Ok(host.javascript_call(namespace, name, args))
+}
+
+/// Why a call on `namespace`, which the run started with and the host no longer defines, was not
+/// made.
+pub(super) fn gone(namespace: &str) -> ScriptError {
+    ScriptError::new(ScriptErrorKind::Runtime, format!("`{namespace}` {GONE}"))
+        .with_code(ErrorCode::Unavailable)
 }
 
 pub(super) fn is_help(call: &HostCall) -> bool {

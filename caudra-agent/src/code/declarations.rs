@@ -63,10 +63,12 @@ mod tests {
     use crate::AgentMode;
     use crate::code::board::BoardModule;
     use crate::code::decide::DecisionsModule;
+    use crate::code::gateway::Gateway;
     use crate::code::history::HistoryModule;
     use crate::code::messaging::MessagingModule;
     use crate::code::module::HostModule;
     use crate::code::pstack::PstackModule;
+    use crate::code::runner::ScriptHost;
     use crate::code::tool_module::ToolModule;
     use crate::mcp::code::module::McpModule;
     use crate::mcp::code::view::{ServerState, ServerView, ToolView};
@@ -74,6 +76,7 @@ mod tests {
     use crate::tools::test_support::stub_ctx;
 
     const GITHUB: &str = "github";
+    const LINEAR: &str = "linear";
     const LIST_ISSUES: &str = "list_issues";
     const ASSIGNABILITY: u32 = 2322;
     const ARGUMENT: u32 = 2345;
@@ -221,7 +224,7 @@ return issues.total_count;
                 ServerState::Connected,
                 vec![tool("list", json!({}))],
             ),
-            server("linear", ServerState::NeedsLogin, Vec::new()),
+            server(LINEAR, ServerState::NeedsLogin, Vec::new()),
         ]
     }
 
@@ -282,6 +285,21 @@ return issues.total_count;
         let mut reversed = modules();
         reversed.reverse();
         assert_eq!(declarations(&modules()), declarations(&reversed));
+    }
+
+    /// A run records the namespaces the checker was given, a server not connected among them.
+    #[test]
+    fn the_gateway_lists_the_namespaces_its_declarations_declare() {
+        let mut declared: Vec<String> = modules()
+            .iter()
+            .flat_map(|module| module.declarations())
+            .map(|declaration| declaration.namespace)
+            .collect();
+        declared.sort();
+        declared.dedup();
+        assert!(declared.iter().any(|namespace| namespace == LINEAR));
+        let gateway = Gateway::new(stub_ctx(&AgentMode::Build), modules());
+        assert_eq!(gateway.namespaces(), declared);
     }
 
     #[test_case(GITHUB, LIST_ISSUES, true ; "a_tool_its_server_marks_read_only")]

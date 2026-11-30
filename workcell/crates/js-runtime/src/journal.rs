@@ -49,8 +49,9 @@ pub struct StartRecord {
     pub fingerprint: String,
     /// [`source_digest`] of the script.
     pub source: String,
-    /// What the surface restores before the script runs, such as code mode's stored values.
-    pub store: Option<String>,
+    /// What the surface gives the run before it starts, such as code mode's stored values and
+    /// namespaces. A resume gets it unchanged.
+    pub inputs: Option<String>,
     /// Charged calls the run may make; one past it is refused without being dispatched.
     pub call_budget: Option<u32>,
 }
@@ -400,7 +401,7 @@ mod tests {
             deadline_unix_ms: None,
             fingerprint: FINGERPRINT.to_owned(),
             source: source_digest(SOURCE),
-            store: None,
+            inputs: None,
             call_budget: None,
         }
     }
@@ -432,11 +433,11 @@ mod tests {
     #[test]
     fn the_start_digest_changes_with_every_field() {
         let base = start();
-        let mut store = base.clone();
-        store.store = Some("{}".to_owned());
+        let mut inputs = base.clone();
+        inputs.inputs = Some("{}".to_owned());
         let mut surface = base.clone();
         surface.surface = Surface::Automation;
-        assert_ne!(base.digest(), store.digest());
+        assert_ne!(base.digest(), inputs.digest());
         assert_ne!(base.digest(), surface.digest());
         assert_eq!(base.digest(), start().digest());
     }

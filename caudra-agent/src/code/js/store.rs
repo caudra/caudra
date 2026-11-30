@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::sessions::SessionError;
+use serde::{Deserialize, Serialize};
 use workcell_js_runtime::{CallId, Ending, Entry, JournalSink, Settlement};
 
 use super::Status;
@@ -22,7 +23,8 @@ pub(super) const MAX_STORE_BYTES: usize = 1024 * 1024;
 
 /// Keys and the JSON text of their values. The text is kept as written, so nothing is lost or
 /// reordered between runs.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub(super) struct Store(BTreeMap<String, String>);
 
 impl Store {
@@ -39,6 +41,24 @@ impl Store {
             .iter()
             .map(|(key, value)| key.len() + value.len())
             .sum()
+    }
+}
+
+/// What a run starts from, kept in its start record so a resume starts from the same: the store,
+/// and the sorted namespaces the snippet could name.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Inputs {
+    pub(super) store: Store,
+    pub(super) namespaces: Vec<String>,
+}
+
+impl Inputs {
+    pub(super) fn parse(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    pub(super) fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
     }
 }
 

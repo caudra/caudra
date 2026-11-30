@@ -270,7 +270,7 @@ return { a, b, now: Date.now() };
             deadline_unix_ms: None,
             fingerprint: IMAGE.fingerprint().digest(),
             source: source_digest(SOURCE),
-            store: None,
+            inputs: None,
             call_budget: None,
         }
     }

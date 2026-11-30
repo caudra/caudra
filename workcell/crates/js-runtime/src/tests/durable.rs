@@ -176,7 +176,7 @@ fn start_record(image: &Image, source: &str) -> StartRecord {
         deadline_unix_ms: None,
         fingerprint: image.fingerprint().digest(),
         source: source_digest(source),
-        store: None,
+        inputs: None,
         call_budget: None,
     }
 }

@@ -1133,8 +1133,7 @@ impl ScriptHost for Gateway {
             .0
             .modules
             .iter()
-            .flat_map(|module| module.declarations())
-            .map(|declaration| declaration.namespace)
+            .flat_map(|module| module.namespaces())
             .collect();
         namespaces.sort();
         namespaces.dedup();

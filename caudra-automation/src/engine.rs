@@ -639,7 +639,7 @@ impl Program {
             deadline_unix_ms: None,
             fingerprint: self.image.fingerprint().digest(),
             source: source_digest(&self.javascript),
-            store: None,
+            inputs: None,
             call_budget: None,
         }
     }

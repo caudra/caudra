@@ -33,8 +33,8 @@ use workcell_js_runtime::{
     Surface, Termination, Unhandled, source_digest,
 };
 
-use self::host::{is_help, rejection, script_call, settlement, sync_host};
-use self::store::{CodeSink, Shared, SharedState, Store, lock};
+use self::host::{gone, is_help, rejection, script_call, settlement, sync_host};
+use self::store::{CodeSink, Inputs, Shared, SharedState, Store, lock};
 use super::output::{Unobserved, UnobservedRejection};
 use super::runner::{
     ErrorCode, ReplNote, ReplState, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
@@ -68,7 +68,8 @@ const NEVER_SETTLES: &str =
     "the snippet awaits a promise nothing will settle, so it can never finish";
 const INTERRUPTED: &str =
     "Caudra stopped while this call ran. Its effects are unknown, so it was not made again";
-const STORE_UNREADABLE: &str = "the stored values are not valid JSON";
+const INPUTS_UNREADABLE: &str =
+    "the values and namespaces this run started with are not valid JSON";
 
 static IMAGE: OnceCell<Image> = OnceCell::new();
 
@@ -122,22 +123,30 @@ impl JsRunner {
             Ok(resumed) => resumed,
             Err(error) => return unavailable(error.to_string()),
         };
-        let start = journal
+        let inputs = journal
             .start()
-            .store
+            .inputs
             .as_deref()
-            .map(Store::parse)
+            .map(Inputs::parse)
             .transpose();
-        let Ok(start) = start else {
-            return unavailable(STORE_UNREADABLE.to_owned());
+        let Ok(inputs) = inputs else {
+            return unavailable(INPUTS_UNREADABLE.to_owned());
         };
-        let shared = Shared::new(start.unwrap_or_default());
+        let Inputs { store, namespaces } = inputs.unwrap_or_default();
+        let defined = host.namespaces();
+        let gone = namespaces
+            .iter()
+            .filter(|namespace| !defined.contains(namespace))
+            .cloned()
+            .collect();
         let run = Prepared {
             image,
             javascript,
             journal,
             journal_sink: Some(journal_sink),
-            shared,
+            shared: Shared::new(store),
+            namespaces,
+            gone,
             host,
             status,
             cancel,
@@ -214,7 +223,7 @@ impl JsRunner {
             },
         };
         let start_json = start.to_json();
-        state.keep(Some(ReplState::new(start_json.len(), start_json.clone())));
+        state.keep(Some(ReplState::new(start_json.len(), start_json)));
         let image = match image(&*status).await {
             Ok(image) => image,
             Err(message) => return unavailable(message),
@@ -222,6 +231,10 @@ impl JsRunner {
         let javascript = match self.check(code, &status).await {
             Ok(javascript) => javascript,
             Err(output) => return outcome(Some(*output)),
+        };
+        let inputs = Inputs {
+            store: start,
+            namespaces: host.namespaces(),
         };
         let now_ms = now_unix_micros() / MICROS_PER_MILLI;
         let start_record = StartRecord {
@@ -233,7 +246,7 @@ impl JsRunner {
             }),
             fingerprint: image.fingerprint().digest(),
             source: source_digest(&javascript),
-            store: Some(start_json),
+            inputs: Some(inputs.to_json()),
             call_budget: Some(MAX_HOST_CALLS),
         };
         let (journal_sink, journal) = match record {
@@ -243,13 +256,16 @@ impl JsRunner {
             },
             None => (None, Journal::new(start_record)),
         };
-        let shared = Shared::new(start);
+        let Inputs { store, namespaces } = inputs;
+        let shared = Shared::new(store);
         let run = Prepared {
             image,
             javascript,
             journal,
             journal_sink,
             shared: shared.clone(),
+            namespaces,
+            gone: Vec::new(),
             host,
             status,
             cancel,
@@ -320,6 +336,10 @@ struct Prepared {
     journal: Journal,
     journal_sink: Option<StoredJournal>,
     shared: SharedState,
+    /// The namespaces the run started with, which its globals resolve to on every attempt.
+    namespaces: Vec<String>,
+    /// Those of `namespaces` the host no longer defines, which a resumed run's calls find gone.
+    gone: Vec<String>,
     host: Arc<dyn ScriptHost>,
     status: Arc<Status>,
     cancel: CancelToken,
@@ -337,6 +357,8 @@ impl Prepared {
             journal,
             journal_sink,
             shared,
+            namespaces,
+            gone,
             host,
             status,
             cancel,
@@ -348,7 +370,7 @@ impl Prepared {
             shared: shared.clone(),
             status: status.clone(),
         };
-        let sync = sync_host(host.clone(), shared.clone());
+        let sync = sync_host(namespaces, shared.clone());
         let policy = Policy(host.clone());
         let created =
             smol::unblock(move || DurableRun::new(image, journal, sync, sink, policy)).await;
@@ -365,7 +387,7 @@ impl Prepared {
             Ok(step) => step,
             Err(error) => return Some(failed(&error, &shared, started)),
         };
-        let mut calls = Calls::new(host);
+        let mut calls = Calls::new(host, gone);
         let mut unhandled = None;
         let state = loop {
             unhandled = unhandled.or(step.unhandled.take());
@@ -418,9 +440,11 @@ impl Prepared {
 }
 
 /// The host calls a run has made and not yet settled: at most [`MAX_CONCURRENT_CALLS`] running,
-/// the rest queued, and their replies in the order they arrive.
+/// the rest queued, and their replies in the order they arrive. A call on a namespace in `gone`
+/// is refused without reaching the host.
 struct Calls {
     host: Arc<dyn ScriptHost>,
+    gone: Vec<String>,
     queued: VecDeque<(CallId, ScriptCall)>,
     running: HashMap<CallId, Task<()>>,
     unsettled: usize,
@@ -429,10 +453,11 @@ struct Calls {
 }
 
 impl Calls {
-    fn new(host: Arc<dyn ScriptHost>) -> Self {
+    fn new(host: Arc<dyn ScriptHost>, gone: Vec<String>) -> Self {
         let (replies, arrived) = flume::unbounded();
         Self {
             host,
+            gone,
             queued: VecDeque::new(),
             running: HashMap::new(),
             unsettled: 0,
@@ -446,6 +471,12 @@ impl Calls {
             self.unsettled += 1;
             match script_call(&*self.host, &call) {
                 Err(error) => self.reply(call.id, Err(error)),
+                Ok(ScriptCall {
+                    namespace: Some(namespace),
+                    ..
+                }) if self.gone.contains(&namespace) => {
+                    self.reply(call.id, Err(gone(&namespace)));
+                }
                 Ok(script) => self.queued.push_back((call.id, script)),
             }
         }
@@ -544,6 +575,13 @@ fn limits() -> Limits {
         memory_bytes: MEMORY_BYTES,
         ..Limits::default()
     }
+}
+
+/// The store a code run that `start` began started from, as JSON; `None` when its inputs cannot
+/// be read.
+pub fn started_store(start: &StartRecord) -> Option<String> {
+    let inputs = Inputs::parse(start.inputs.as_deref()?).ok()?;
+    Some(inputs.store.to_json())
 }
 
 /// The store the newest finished run of `record`'s conversation ended on.

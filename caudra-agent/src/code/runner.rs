@@ -181,7 +181,8 @@ pub trait ScriptHost: Send + Sync {
     fn declarations(&self) -> String {
         String::new()
     }
-    /// The global names that are namespaces, sorted.
+    /// The namespaces [`declarations`](Self::declarations) declares, sorted. A run records them
+    /// when it starts, and its resumes resolve the same globals.
     fn namespaces(&self) -> Vec<String> {
         Vec::new()
     }

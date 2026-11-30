@@ -18,6 +18,7 @@ use test_case::test_case;
 use workcell_js_runtime::{Checker, MAX_SAFE_INTEGER, StartRecord};
 
 use super::capture::STREAM_CAPTURE_BYTES;
+use super::host::GONE;
 use super::*;
 use crate::code::gateway;
 use crate::code::names::HELP;
@@ -45,6 +46,8 @@ const READ: &str = "read";
 const WRITE: &str = "write";
 const REFUSED: &str = "the user said no";
 const PERMISSION_ERROR: &str = "PermissionError";
+const REFERENCE_ERROR: &str = "ReferenceError";
+const EXTRA: &str = "extra";
 const HELP_TEXT: &str = "stub: echo, refuse, big, gate, first, second, read, write";
 const BIG_INTEGER: u64 = 1 << 60;
 const GATED_CALLS: usize = 20;
@@ -91,6 +94,7 @@ declare const stub: {
 /// make again.
 struct FakeHost {
     hanging: bool,
+    namespaces: Vec<String>,
     dispatched: Mutex<Vec<String>>,
     statuses: Mutex<Vec<String>>,
     status: flume::Sender<String>,
@@ -111,11 +115,20 @@ struct Controls {
 
 impl FakeHost {
     fn new(hanging: bool) -> (Arc<Self>, Controls) {
+        Self::serving(hanging, &[NAMESPACE])
+    }
+
+    /// A host whose `namespaces` all answer as `stub` does.
+    fn serving(hanging: bool, namespaces: &[&str]) -> (Arc<Self>, Controls) {
         let (status, status_rx) = flume::unbounded();
         let (started, started_rx) = flume::unbounded();
         let (gate_tx, gate) = flume::unbounded();
         let host = Arc::new(Self {
             hanging,
+            namespaces: namespaces
+                .iter()
+                .map(|&namespace| namespace.to_owned())
+                .collect(),
             dispatched: Mutex::default(),
             statuses: Mutex::default(),
             status,
@@ -207,7 +220,7 @@ impl ScriptHost for FakeHost {
     }
 
     fn namespaces(&self) -> Vec<String> {
-        vec![NAMESPACE.to_owned()]
+        self.namespaces.clone()
     }
 
     fn replay_safe(&self, call: &ScriptCall) -> bool {
@@ -328,7 +341,17 @@ fn crash(code: &str, stored: &Stored, hang: &str) -> String {
 }
 
 fn crash_with(code: &str, stored: &Stored, hang: &str, options: Options) -> String {
-    let (host, controls) = FakeHost::new(true);
+    crash_serving(code, stored, hang, options, &[NAMESPACE])
+}
+
+fn crash_serving(
+    code: &str,
+    stored: &Stored,
+    hang: &str,
+    options: Options,
+    namespaces: &[&str],
+) -> String {
+    let (host, controls) = FakeHost::serving(true, namespaces);
     let slot = ReplSlot::shared(false);
     let runner = JsRunner::default();
     let crashed = smol::block_on(future::or(
@@ -343,7 +366,16 @@ fn crash_with(code: &str, stored: &Stored, hang: &str, options: Options) -> Stri
 }
 
 fn resume(code: &str, stored: &Stored, run_id: String) -> (ScriptOutput, Vec<String>) {
-    let (host, _controls) = FakeHost::new(false);
+    resume_serving(code, stored, run_id, &[NAMESPACE])
+}
+
+fn resume_serving(
+    code: &str,
+    stored: &Stored,
+    run_id: String,
+    namespaces: &[&str],
+) -> (ScriptOutput, Vec<String>) {
+    let (host, _controls) = FakeHost::serving(false, namespaces);
     let outcome = smol::block_on(JsRunner::default().resume(ScriptResume {
         state_dir: stored.state_dir.clone(),
         run_id,
@@ -871,6 +903,47 @@ fn an_unsafe_call_in_flight_at_the_crash_rejects_as_interrupted() {
         json!([1, ErrorCode::Interrupted.as_str(), INTERRUPTED])
     );
     assert!(dispatched.is_empty(), "{dispatched:?}");
+}
+
+fn crash_then_resume(code: &str, started: &[&str], resumed: &[&str]) -> (Value, Vec<String>) {
+    let stored = Stored::new();
+    let options = Options {
+        record: Some(stored.record(CRASHED_CALL, &[CRASHED_CALL])),
+        ..Options::default()
+    };
+    let run_id = crash_serving(code, &stored, READ, options, started);
+    let (output, dispatched) = resume_serving(code, &stored, run_id, resumed);
+    (output.result, dispatched)
+}
+
+/// The run still names the namespace it started with, but a call on it is never made.
+#[test]
+fn a_namespace_gone_since_the_start_resolves_but_its_calls_are_unavailable() {
+    let code = format!(
+        "const extra = (globalThis as any).{EXTRA};\nconst read = await stub.read();\ntry {{ return [read, await extra.echo(1)]; }} catch (error) {{ return [read, (error as HostError).code, (error as HostError).message]; }}"
+    );
+    let (result, dispatched) = crash_then_resume(&code, &[NAMESPACE, EXTRA], &[NAMESPACE]);
+    assert_eq!(
+        result,
+        json!([
+            READ,
+            ErrorCode::Unavailable.as_str(),
+            format!("`{EXTRA}` {GONE}")
+        ])
+    );
+    assert_eq!(dispatched, [format!("{NAMESPACE}.{READ}")]);
+}
+
+#[test]
+fn a_namespace_added_since_the_start_stays_undefined() {
+    let code = format!(
+        "await stub.read();\ntry {{ return (globalThis as any).{EXTRA} === undefined; }} catch (error) {{ return (error as Error).name; }}"
+    );
+    let (result, _) = crash_then_resume(&code, &[NAMESPACE], &[NAMESPACE, EXTRA]);
+    assert_eq!(result, json!(REFERENCE_ERROR));
+    let (host, _controls) = FakeHost::serving(false, &[NAMESPACE, EXTRA]);
+    let fresh = run_with(&code, &host, Options::default()).unwrap();
+    assert_eq!(fresh.result, json!(false), "a fresh run sees the namespace");
 }
 
 /// A context whose gateway runs snippets on the installed runtime, with `stub` an MCP server.
