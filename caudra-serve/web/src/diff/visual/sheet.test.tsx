@@ -27,7 +27,7 @@ const realLoad = sheetKind.load
 function sheet(name: string, rows: readonly (readonly string[])[]): BookSheet {
   return {
     name,
-    rows: new Map(rows.map((cells, row) => [row + 1, new Map(cells.map((input, column) => [column + 1, { input, shown: input, style: "" }]))])),
+    rows: new Map(rows.map((cells, row) => [row + 1, new Map(cells.map((input, column) => [column + 1, { input, shown: input, value: input, style: "" }]))])),
   }
 }
 
@@ -111,7 +111,7 @@ test("an added sheet says so", async () => {
 })
 
 test("a sheet compared by address says so, and the sides' notices show once", async () => {
-  const far = { name: "Q1", rows: new Map([[MAX_ALIGNED_CELLS, new Map([[2, { input: "end", shown: "end", style: "" }]])]]) }
+  const far = { name: "Q1", rows: new Map([[MAX_ALIGNED_CELLS, new Map([[2, { input: "end", shown: "end", value: "end", style: "" }]])]]) }
   await render(view("both", [], { old: { ...OLD, sheets: [far] }, new: { ...NEW, sheets: [far] } }))
   expect(document.body.textContent).toContain(BY_ADDRESS)
   expect(document.body.textContent).toContain(READ_ONLY)

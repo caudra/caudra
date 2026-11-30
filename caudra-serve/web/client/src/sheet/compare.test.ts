@@ -8,12 +8,13 @@ const PLAIN = ""
 
 type Typed = string | Partial<BookCell> & { input: string }
 
-/** A sheet whose rows hold `rows` from A1 on, each cell showing what was typed unless it says. */
+/** A sheet whose rows hold `rows` from A1 on, each cell showing and holding what was typed unless
+ * it says. */
 function sheet(name: string, rows: readonly (readonly (Typed | null)[])[]): BookSheet {
   return {
     name,
     rows: new Map(rows.flatMap((cells, row) => {
-      const filled = cells.flatMap((cell, column) => cell === null ? [] : [[column + 1, typeof cell === "string" ? { input: cell, shown: cell, style: PLAIN } : { shown: cell.input, style: PLAIN, ...cell }] as const])
+      const filled = cells.flatMap((cell, column) => cell === null ? [] : [[column + 1, typeof cell === "string" ? { input: cell, shown: cell, value: cell, style: PLAIN } : { shown: cell.input, value: cell.shown ?? cell.input, style: PLAIN, ...cell }] as const])
       return filled.length ? [[row + 1, new Map(filled)] as const] : []
     })),
   }
@@ -43,6 +44,19 @@ test("a cell whose formatting alone changed is counted, not listed", () => {
 
 test("a cell retyped to show the same value is no change of values", () => {
   expect(changed(sheet("Q1", [[{ input: "=1+1", shown: "2" }]]), sheet("Q1", [[{ input: "=2", shown: "2" }]]), "values")).toEqual([])
+})
+
+test("a number shown in a new format is a formatting change, not a value change", () => {
+  const old = sheet("Q1", [[{ input: "1.2", shown: "1.2", value: "1.2" }]])
+  const next = sheet("Q1", [[{ input: "1.2", shown: "1.20", value: "1.2", style: BOLD }]])
+  const diff = compareSheets(old, next, "both")
+  expect([diff.cells, diff.formats]).toEqual([[], { sheet: "Q1", count: 1, range: "A1" }])
+})
+
+test("a result that moved past the digits shown is a value change, shown with its digits", () => {
+  const old = sheet("Q1", [[{ input: "=A2/3", shown: "0.33", value: "3.31000000000000E-01" }]])
+  const next = sheet("Q1", [[{ input: "=A2/3", shown: "0.33", value: "3.32000000000000E-01" }]])
+  expect(compareSheets(old, next, "values").cells.map(({ kind, before, after }) => [kind, before.shown, after.value])).toEqual([["value", "0.331", "0.332"]])
 })
 
 const ROWS = [["id", "name"], ["1", "ada"], ["2", "grace"], ["3", "alan"]]
@@ -81,7 +95,7 @@ test("a row inserted beside an edited one leaves the edited one paired with its 
 })
 
 test("a sheet past the aligned limit compares cells by address and says so", () => {
-  const far = (rows: readonly (readonly string[])[]) => ({ name: "Q1", rows: new Map([...sheet("Q1", rows).rows, [MAX_ALIGNED_CELLS, new Map([[2, { input: "end", shown: "end", style: PLAIN }]])]]) })
+  const far = (rows: readonly (readonly string[])[]) => ({ name: "Q1", rows: new Map([...sheet("Q1", rows).rows, [MAX_ALIGNED_CELLS, new Map([[2, { input: "end", shown: "end", value: "end", style: PLAIN }]])]]) })
   const diff = compareSheets(far(ROWS), far([ROWS[0], ["9", "new"], ...ROWS.slice(1)]), "both")
   expect(diff.aligned).toBe(false)
   expect(diff.cells.length).toBe(8)

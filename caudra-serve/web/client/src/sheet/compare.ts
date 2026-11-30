@@ -16,10 +16,12 @@ const FORMULA = "="
 const FIELD = "\u0000"
 const NO_CELLS: ReadonlyMap<number, BookCell> = new Map()
 
-/** A cell as a workbook holds it: what was typed, what it shows, and its formatting as text. */
+/** A cell as a workbook holds it: what was typed, what it shows, what it holds apart from its
+ * format, which for a number keeps every digit the format leaves out, and its formatting as text. */
 export interface BookCell {
   input: string
   shown: string
+  value: string
   style: string
 }
 
@@ -132,7 +134,7 @@ export function compareSheets(old: BookSheet | null, next: BookSheet | null, mod
       const at = row.new !== null && column.new !== null ? { row: row.new, column: column.new } : { row: row.old!, column: column.old! }
       const changed = cellChange(before, after, mode)
       if (changed) cells.push({ ...changed, sheet, cell: `${columnName(at.column)}${at.row}`, row: rowIndex, column: columnIndex })
-      else if (before?.style !== after?.style && (before?.input ?? "") === (after?.input ?? "") && (before?.shown ?? "") === (after?.shown ?? "")) {
+      else if (before?.style !== after?.style && (before?.input ?? "") === (after?.input ?? "") && (before?.value ?? "") === (after?.value ?? "")) {
         formatted++
         rect = rect ? { top: Math.min(rect.top, at.row), left: Math.min(rect.left, at.column), bottom: Math.max(rect.bottom, at.row), right: Math.max(rect.right, at.column) } : { top: at.row, left: at.column, bottom: at.row, right: at.column }
       }
@@ -141,21 +143,30 @@ export function compareSheets(old: BookSheet | null, next: BookSheet | null, mod
   return { old, new: next, aligned, rows, columns, cells, formats: rect ? { sheet, count: formatted, range: rectAddress(rect) } : null }
 }
 
-/** How `before` became `after` under `mode`, or null when it did not change. */
+/** How `before` became `after` under `mode`, or null when it did not change. A value counts as
+ * changed by what the cell holds, not by what its format shows, so a new format changes no value
+ * and a result that moved past the digits shown does. */
 function cellChange(before: BookCell | undefined, after: BookCell | undefined, mode: CompareMode): Omit<DiffCell, "sheet" | "cell" | "row" | "column"> | null {
-  const was = { input: before?.input ?? "", shown: before?.shown ?? "" }
-  const is = { input: after?.input ?? "", shown: after?.shown ?? "" }
+  const was = { input: before?.input ?? "", shown: before?.shown ?? "", value: before?.value ?? "" }
+  const is = { input: after?.input ?? "", shown: after?.shown ?? "", value: after?.value ?? "" }
   const retyped = was.input !== is.input
-  const recomputed = was.shown !== is.shown
+  const recomputed = was.value !== is.value
   if (mode === "formulas" ? !retyped : mode === "values" ? !recomputed : !retyped && !recomputed) return null
   const formula = was.input.startsWith(FORMULA) || is.input.startsWith(FORMULA)
+  const [shownBefore, shownAfter] = recomputed && was.shown === is.shown ? [plain(was.value), plain(is.value)] : [was.shown, is.shown]
   return {
     kind: retyped ? "content" : "value",
-    change: !was.input && !was.shown ? "added" : !is.input && !is.shown ? "removed" : "changed",
-    before: was,
-    after: { input: is.input, value: is.shown },
-    values: formula && recomputed ? { before: was.shown, after: is.shown } : null,
+    change: !was.input && !was.value ? "added" : !is.input && !is.value ? "removed" : "changed",
+    before: { input: was.input, shown: shownBefore },
+    after: { input: is.input, value: shownAfter },
+    values: formula && recomputed ? { before: shownBefore, after: shownAfter } : null,
   }
+}
+
+/** A number's value as JavaScript writes it, for one whose format shows it as it showed another. */
+function plain(value: string): string {
+  const number = Number(value)
+  return Number.isNaN(number) ? value : String(number)
 }
 
 /** What each of the first `count` columns of `sheet` types, top to bottom, by row. */
