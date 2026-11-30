@@ -8,7 +8,7 @@ import type { BinarySource } from "#web/binary/source"
 import { SHOWN_WITHOUT } from "#web/media/sheet-words"
 import { compareBooks, MAX_ALIGNED_CELLS, type BookSheet, type CompareMode } from "@/sheet/compare"
 import { DIFF_MODE_LABELS, setDiffMode } from "./kind"
-import { answered, BY_ADDRESS, linesChanged, CHANGE_LABELS, COMPARE_DEADLINE_MS, COMPARE_LABELS, COMPARED_TOO_LONG, LATER_COLUMNS, LATER_ROWS, LAYOUT_LABELS, renamedFrom, SHEET_ADDED, SHEET_REMOVED, SheetDiffView, sheetKind, type SheetSide } from "./sheet"
+import { answered, BY_ADDRESS, CHANGE_LABELS, COMPARE_DEADLINE_MS, COMPARE_LABELS, COMPARED_TOO_LONG, LATER_COLUMNS, LATER_ROWS, LAYOUT_LABELS, linesChanged, renamedFrom, SHEET_ADDED, SHEET_REMOVED, SheetDiffView, sheetKind, type SheetSide } from "./sheet"
 import { VisualDiff } from "./visual-diff"
 
 declare global {
@@ -33,7 +33,7 @@ function sheet(name: string, rows: readonly (readonly string[])[]): BookSheet {
 
 /** A workbook side holding `sheets`, which the views here are handed already compared. */
 type Book = { sheets: BookSheet[]; side: SheetSide }
-const book = (sheets: BookSheet[], readOnly = "", dropped = ""): Book => ({ sheets, side: { bytes: new Uint8Array(), readOnly, dropped } })
+const book = (sheets: BookSheet[], readOnly = "", dropped = ""): Book => ({ sheets, side: { bytes: new Uint8Array(), numbers: new Uint8Array(), readOnly, dropped } })
 
 /** A sheet that fills one cell in each of its first `size` rows and columns, along the diagonal. */
 function diagonal(size: number): BookSheet {

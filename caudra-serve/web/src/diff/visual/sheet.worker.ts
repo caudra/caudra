@@ -2,13 +2,13 @@
 import { engine } from "@ironcalc/wasm/wasm.js?engine"
 
 import { errorMessage } from "@/lib/error-message"
-import { compareWorkbooks } from "./sheet-read"
+import { compareWorkbooks, type ConvertedBook } from "./sheet-read"
 
 declare const self: DedicatedWorkerGlobalScope
 
-/** Both sides of a workbook's diff in the engine's encoding, null for a side without the file, and
- * the engine compiled once by the page. */
-export type SheetCompareRequest = { module: WebAssembly.Module; old: Uint8Array | null; next: Uint8Array | null; language: string }
+/** Both sides of a workbook's diff as the server converted them, null for a side without the file,
+ * and the engine compiled once by the page. */
+export type SheetCompareRequest = { module: WebAssembly.Module; old: ConvertedBook | null; next: ConvertedBook | null; language: string }
 
 self.onmessage = async ({ data: { module, old, next, language } }: MessageEvent<SheetCompareRequest>) => {
   try {

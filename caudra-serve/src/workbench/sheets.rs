@@ -12,6 +12,7 @@ use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
 use axum::response::{IntoResponse, Response};
+use caudra_agent::code::sheet::book::CellNumber;
 use caudra_agent::code::sheet::engine::Engine;
 use caudra_agent::code::sheet::{SheetError, require_xlsx, within_bound};
 use caudra_files::fs::confined::{self, Root};
@@ -44,6 +45,10 @@ pub(crate) const SHEET_SAVE_REFUSED_HEADER: HeaderName =
 /// as values in place of formulas past what the viewer's engine takes.
 pub(crate) const SHEET_READ_ONLY_HEADER: HeaderName =
     HeaderName::from_static("x-caudra-sheet-read-only");
+/// How many cells' exact numbers follow the encoding in the reply's body, each as its sheet's
+/// index, row, and column as little-endian 32-bit integers, then the number's 64 bits.
+pub(crate) const SHEET_NUMBERS_HEADER: HeaderName =
+    HeaderName::from_static("x-caudra-sheet-numbers");
 const ENGINE_TYPE: &str = "application/octet-stream";
 const DROPPED_SEPARATOR: &str = ", ";
 pub(super) const LOSSY: &str =
@@ -74,10 +79,18 @@ pub(crate) struct Converted {
     dropped: String,
     save_refused: String,
     read_only: String,
+    numbers: Vec<CellNumber>,
 }
 
 impl IntoResponse for Converted {
     fn into_response(self) -> Response {
+        let mut body = self.bytes;
+        for number in &self.numbers {
+            body.extend_from_slice(&number.sheet.to_le_bytes());
+            body.extend_from_slice(&number.row.to_le_bytes());
+            body.extend_from_slice(&number.column.to_le_bytes());
+            body.extend_from_slice(&number.value.to_le_bytes());
+        }
         (
             [
                 (CONTENT_TYPE, ENGINE_TYPE.to_owned()),
@@ -86,8 +99,9 @@ impl IntoResponse for Converted {
                 (SHEET_DROPPED_HEADER, self.dropped),
                 (SHEET_SAVE_REFUSED_HEADER, self.save_refused),
                 (SHEET_READ_ONLY_HEADER, self.read_only),
+                (SHEET_NUMBERS_HEADER, self.numbers.len().to_string()),
             ],
-            self.bytes,
+            body,
         )
             .into_response()
     }
@@ -101,9 +115,18 @@ pub(super) struct SaveQuery {
     expected_hash: Option<String>,
 }
 
-/// `xlsx` in the engine's encoding, once it passed the bounds. Blocks.
-pub(crate) fn convert(xlsx: &[u8]) -> Result<Converted, SheetError> {
-    let opened = Engine::current().open(xlsx)?;
+/// What a viewer asks of a conversion: the exact number of each cell that holds one, as a diff
+/// compares them.
+#[derive(Deserialize)]
+pub(super) struct ConvertQuery {
+    #[serde(default)]
+    numbers: bool,
+}
+
+/// `xlsx` in the engine's encoding, once it passed the bounds, with the exact number of each cell
+/// that holds one when `numbers` asks. Blocks.
+pub(crate) fn convert(xlsx: &[u8], numbers: bool) -> Result<Converted, SheetError> {
+    let opened = Engine::current().open(xlsx, numbers)?;
     Ok(Converted {
         bytes: opened.encoded,
         hash: hash(xlsx),
@@ -117,6 +140,7 @@ pub(crate) fn convert(xlsx: &[u8]) -> Result<Converted, SheetError> {
             .as_deref()
             .map(form_encoded)
             .unwrap_or_default(),
+        numbers: opened.numbers,
     })
 }
 
@@ -187,7 +211,7 @@ pub(super) async fn sheet(
         Ok(root.read(&query.path)?)
     })
     .await?;
-    spawn_blocking(move || convert(&bytes))
+    spawn_blocking(move || convert(&bytes, false))
         .await
         .map_err(failed)?
         .map_err(refused)
@@ -199,7 +223,10 @@ pub(super) async fn sheet(
 /// [`CONVERSION_WAIT`] for one of [`CONVERSIONS`], so a burst of uploads never holds more than that
 /// many bodies or queues more blocking work, and must arrive within [`BODY_DEADLINE`]. The
 /// conversion keeps its slot until the engine is done with the body, even when the page is gone.
-pub(super) async fn convert_bytes(request: Request) -> Result<Converted, ApiError> {
+pub(super) async fn convert_bytes(
+    Query(query): Query<ConvertQuery>,
+    request: Request,
+) -> Result<Converted, ApiError> {
     let declared = request
         .headers()
         .get(CONTENT_LENGTH)
@@ -215,7 +242,7 @@ pub(super) async fn convert_bytes(request: Request) -> Result<Converted, ApiErro
     let body = timeout(BODY_DEADLINE, bounded_body(request.into_body()))
         .await
         .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, BODY_TOO_SLOW))??;
-    blocking_with(permit, move || convert(&body))
+    blocking_with(permit, move || convert(&body, query.numbers))
         .await
         .map_err(failed)?
         .map_err(refused)

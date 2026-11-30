@@ -446,7 +446,7 @@ pub(crate) async fn sheet(
         within_bound(size)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        sheets::convert(&bytes)
+        sheets::convert(&bytes, false)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

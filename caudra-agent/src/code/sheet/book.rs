@@ -67,6 +67,15 @@ const LOCALE_NOTICE: &str = "This workbook uses the locale";
 const LOCALE_READ_ONLY: &str = "The browser checks typed formulas only under a locale with a decimal point, so this copy is read-only.";
 const DISK_UNCHANGED: &str = "The file on disk is unchanged.";
 
+/// A cell that holds a number, and the number exactly as the engine computed it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CellNumber {
+    pub sheet: u32,
+    pub row: i32,
+    pub column: i32,
+    pub value: f64,
+}
+
 /// What a call writes into one cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CellInput {
@@ -823,6 +832,29 @@ impl Book {
         }
         Ok(Snapshot { sheets })
     }
+
+    /// Every cell that holds a number, typed or computed, with every bit of it, which the cell's
+    /// shown text and IronCalc's typed content round to 15 digits.
+    pub fn numbers(&self) -> Vec<CellNumber> {
+        self.model
+            .get_all_cells()
+            .into_iter()
+            .filter_map(|cell| {
+                match self
+                    .model
+                    .get_cell_value_by_index(cell.index, cell.row, cell.column)
+                {
+                    Ok(CellValue::Number(value)) => Some(CellNumber {
+                        sheet: cell.index,
+                        row: cell.row,
+                        column: cell.column,
+                        value,
+                    }),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
 }
 
 /// A key that tells `style` apart from other styles in a few bytes, however long its number
@@ -1113,6 +1145,36 @@ pub(super) mod tests {
     fn typed_input_computes_like_a_spreadsheet(input: &str, value: Computed) {
         let book = book(&[(1, 1, input)]);
         assert_eq!(book.state(0, 1, 1).unwrap().value, value);
+    }
+
+    #[test]
+    fn numbers_hold_every_bit_of_each_number_and_nothing_else() {
+        let book = book(&[
+            (1, 1, "=0.1+0.2"),
+            (1, 2, "0.3"),
+            (2, 1, "TRUE"),
+            (2, 2, "0.3 apples"),
+        ]);
+        let mut numbers = book.numbers();
+        numbers.sort_by_key(|number| (number.row, number.column));
+        assert_eq!(
+            numbers,
+            [
+                CellNumber {
+                    sheet: 0,
+                    row: 1,
+                    column: 1,
+                    value: 0.1 + 0.2
+                },
+                CellNumber {
+                    sheet: 0,
+                    row: 1,
+                    column: 2,
+                    value: 0.3
+                },
+            ]
+        );
+        assert_ne!(numbers[0].value, numbers[1].value);
     }
 
     #[test]

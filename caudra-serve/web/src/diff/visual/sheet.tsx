@@ -12,6 +12,7 @@ import { MAX_CHANGE_ROWS } from "@/sheet/changes"
 import { COMPARE_MODES, insertedAndDeleted, narrowed, sheetName, type BookCell, type CellChange, type CompareMode, type DiffCell, type Line, type SheetDiff } from "@/sheet/compare"
 import type { Sides, VisualKind, VisualProps } from "./kind"
 import { visualPane } from "./pane"
+import type { ConvertedBook } from "./sheet-read"
 import type { SheetCompareRequest } from "./sheet.worker"
 
 export const COMPARE_LABELS: Record<CompareMode, string> = { both: "Both", formulas: "Formulas", values: "Values" }
@@ -61,9 +62,10 @@ const CELL = "max-w-48 truncate border px-1.5 py-0.5 text-left font-normal white
 const NOTE = "px-3 py-1 text-xs text-muted-foreground"
 
 type Layout = keyof typeof LAYOUT_LABELS
-/** A workbook side as the server converted it: the engine's encoding of it, and why the engine
- * reads a copy, or what it leaves out, each empty when it does not apply. */
-export type SheetSide = { bytes: Uint8Array; readOnly: string; dropped: string }
+/** A workbook side as the server converted it: the engine's encoding of it with the exact number
+ * of each cell, and why the engine reads a copy, or what it leaves out, each empty when it does not
+ * apply. */
+export type SheetSide = ConvertedBook & { readOnly: string; dropped: string }
 
 const compared = new WeakMap<Sides<SheetSide>, Promise<SheetDiff[]>>()
 
@@ -75,7 +77,7 @@ function comparedSides(sides: Sides<SheetSide>, signal: AbortSignal): Promise<Sh
   const running = (async () => {
     const module = await compiledEngine()
     signal.throwIfAborted()
-    const request: SheetCompareRequest = { module, old: sides.old?.bytes ?? null, next: sides.new?.bytes ?? null, language: LANGUAGE }
+    const request: SheetCompareRequest = { module, old: sides.old, next: sides.new, language: LANGUAGE }
     return answered(new Worker(new URL("./sheet.worker.ts", import.meta.url), { type: "module" }), request, signal)
   })()
   const forget = () => {
@@ -95,7 +97,7 @@ export async function answered(worker: Worker, request: SheetCompareRequest, sig
 
 export const sheetKind: VisualKind<SheetSide, SheetDiff[], CompareMode> = {
   async load(source, side, signal) {
-    return convertWorkbook(await sideBytes(source, side, signal), mediaRequest, signal)
+    return convertWorkbook(await sideBytes(source, side, signal), mediaRequest, signal, true)
   },
   options: "both",
   async compare(sides, mode, signal) {

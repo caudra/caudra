@@ -17,6 +17,12 @@ export const SHEET_SAVE_REFUSED_HEADER = "x-caudra-sheet-save-refused"
 /** Why the workbook is a read-only copy, form-encoded, empty when it is not: what the copy holds as
  * values in place of formulas past what the browser's engine takes. */
 export const SHEET_READ_ONLY_HEADER = "x-caudra-sheet-read-only"
+/** How many cells' exact numbers follow the encoding in a converted workbook's body, each a record
+ * of `NUMBER_RECORD_BYTES`: its sheet's index, row and column as little-endian 32-bit integers,
+ * then the number's 64 bits. */
+export const SHEET_NUMBERS_HEADER = "x-caudra-sheet-numbers"
+export const NUMBER_RECORD_BYTES = 20
+const NUMBERS_QUERY = "?numbers=true"
 /** The query field naming the version a save replaces. Without it, a save makes a new file. */
 export const EXPECTED_HASH_FIELD = "expected_hash"
 /** A save refused because the file is no longer the version it replaces, or because the file holds
@@ -59,14 +65,16 @@ export interface SheetTarget {
 }
 
 /** A workbook in the web engine's encoding, the hash of the `.xlsx` file it converted, the features
- * the engine left out of it, why a save of it would be refused, and why it is a read-only copy, each
- * empty when it does not apply. */
+ * the engine left out of it, why a save of it would be refused, why it is a read-only copy, and the
+ * records of the exact number each cell holds that a conversion asked for, each empty when it does
+ * not apply. */
 export interface Workbook {
   bytes: Uint8Array
   hash: string
   dropped: string
   saveRefused: string
   readOnly: string
+  numbers: Uint8Array
 }
 
 /** A workbook file a view shows as it is on disk, which the view may save over. */
@@ -179,19 +187,34 @@ async function fileVersion({ source, path }: SheetMedia, target: SheetTarget, se
 
 /** `xlsx`, workbook bytes the page holds, such as a side of a diff, as this page's node converts
  * them for the web engine. */
-export async function convertWorkbook(xlsx: Uint8Array<ArrayBuffer>, send: Send, signal: AbortSignal): Promise<Workbook> {
-  return workbookOf(await send(`${nodePrefix()}${CONVERT_ROUTE}`, { method: POST, headers: { "Content-Type": ENGINE_TYPE }, body: xlsx, signal }))
+export async function convertWorkbook(xlsx: Uint8Array<ArrayBuffer>, send: Send, signal: AbortSignal, numbers = false): Promise<Workbook> {
+  return workbookOf(await send(`${nodePrefix()}${CONVERT_ROUTE}${numbers ? NUMBERS_QUERY : ""}`, { method: POST, headers: { "Content-Type": ENGINE_TYPE }, body: xlsx, signal }))
 }
 
 async function workbookOf(response: Response): Promise<Workbook> {
   const { headers } = response
+  const body = new Uint8Array(await response.arrayBuffer())
+  const encoded = body.length - Number(headers.get(SHEET_NUMBERS_HEADER) ?? 0) * NUMBER_RECORD_BYTES
   return {
-    bytes: new Uint8Array(await response.arrayBuffer()),
+    bytes: body.subarray(0, encoded),
+    numbers: body.subarray(encoded),
     hash: headers.get(SHEET_HASH_HEADER) ?? "",
     dropped: headers.get(SHEET_DROPPED_HEADER) ?? "",
     saveRefused: formDecoded(headers.get(SHEET_SAVE_REFUSED_HEADER)),
     readOnly: formDecoded(headers.get(SHEET_READ_ONLY_HEADER)),
   }
+}
+
+/** Where `cellNumbers` keeps the number of the cell at `row`, `column` of the sheet at `sheet`. */
+export const cellKey = (sheet: number, row: number, column: number) => `${sheet}:${row}:${column}`
+
+/** The numbers `records` hold, by `cellKey`. */
+export function cellNumbers(records: Uint8Array): ReadonlyMap<string, number> {
+  const view = new DataView(records.buffer, records.byteOffset, records.byteLength)
+  const numbers = new Map<string, number>()
+  for (let at = 0; at + NUMBER_RECORD_BYTES <= records.length; at += NUMBER_RECORD_BYTES)
+    numbers.set(cellKey(view.getUint32(at, true), view.getInt32(at + 4, true), view.getInt32(at + 8, true)), view.getFloat64(at + 12, true))
+  return numbers
 }
 
 function formDecoded(value: string | null): string {

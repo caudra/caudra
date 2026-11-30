@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs"
 import { Refused, type Send } from "@/lib/api"
 import type { FileSource, MediaSource, SheetMedia } from "./model"
 import {
+  cellKey,
+  cellNumbers,
   columnName,
   CONVERT_ROUTE,
   convertWorkbook,
@@ -22,6 +24,7 @@ import {
   saveWorkbook,
   SHEET_DROPPED_HEADER,
   SHEET_HASH_HEADER,
+  SHEET_NUMBERS_HEADER,
   SHEET_READ_ONLY_HEADER,
   SHEET_SAVE_REFUSED_HEADER,
   sheetUrl,
@@ -98,6 +101,19 @@ describe("convertWorkbook", () => {
 
     expect([paths, sent[0]?.method, sent[0]?.body]).toEqual([[`/api/n/self${CONVERT_ROUTE}`], "POST", xlsx])
     expect([[...converted.bytes], converted.hash, converted.readOnly]).toEqual([BYTES, HASH, READ_ONLY])
+  })
+
+  test("a conversion that asks for numbers splits every bit of each one from the encoding", async () => {
+    const exact = 0.1 + 0.2
+    const record = new DataView(new ArrayBuffer(20))
+    record.setUint32(0, 1, true)
+    record.setInt32(4, 2, true)
+    record.setInt32(8, 3, true)
+    record.setFloat64(12, exact, true)
+    const { send, paths } = server(new Response(new Uint8Array([...BYTES, ...new Uint8Array(record.buffer)]), { headers: { [SHEET_HASH_HEADER]: HASH, [SHEET_NUMBERS_HEADER]: "1" } }))
+    const converted = await convertWorkbook(new Uint8Array([9]), send, new AbortController().signal, true)
+
+    expect([paths, [...converted.bytes], [...cellNumbers(converted.numbers)]]).toEqual([[`/api/n/self${CONVERT_ROUTE}?numbers=true`], BYTES, [[cellKey(1, 2, 3), exact]]])
   })
 })
 

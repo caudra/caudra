@@ -32,8 +32,8 @@ use crate::test_server::{RawReply, Reply, self_path};
 use crate::workbench::SHEET_CONVERT_PATH;
 use crate::workbench::sheets::{
     BODY_TOO_SLOW, CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, LOSSY, MAX_CONVERSIONS,
-    SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER,
-    TAKEN, WORKBOOK_FAILED, blocking_with, refusal,
+    SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_NUMBERS_HEADER, SHEET_READ_ONLY_HEADER,
+    SHEET_SAVE_REFUSED_HEADER, TAKEN, WORKBOOK_FAILED, blocking_with, refusal,
 };
 
 const BOOK: &str = "budget.xlsx";
@@ -55,6 +55,9 @@ const STALE_HASH: &str = "stale";
 const TICKET_FIELD: &str = "&ticket=";
 const CHART_PART: &str = "xl/charts/chart1.xml";
 const CHARTS: &str = "charts";
+const NUMBERS_QUERY: &str = "?numbers=true";
+/// A cell's sheet, row and column as 32-bit integers, then its number's 64 bits.
+const NUMBER_RECORD_BYTES: usize = 20;
 const CELLS: [(i32, i32, &str); 4] = [
     (1, 1, "Item"),
     (1, 2, "Cost"),
@@ -545,10 +548,14 @@ fn a_save_without_access_to_change_the_worktree_is_refused(
 }
 
 fn convert(fixture: &Fixture, body: Vec<u8>, signed_in: bool) -> RawReply {
+    convert_at(fixture, &self_path(SHEET_CONVERT_PATH), body, signed_in)
+}
+
+fn convert_at(fixture: &Fixture, path: &str, body: Vec<u8>, signed_in: bool) -> RawReply {
     fixture.server.send_raw(
         Some(fixture.server.origin()),
         Method::POST,
-        &self_path(SHEET_CONVERT_PATH),
+        path,
         |request| {
             let request = request.body(body);
             match signed_in {
@@ -572,8 +579,33 @@ fn workbook_bytes_convert_without_a_file() {
     assert_eq!(reply.headers[SHEET_HASH_HEADER], hash(&xlsx).as_str());
     assert_eq!(reply.headers[SHEET_READ_ONLY_HEADER], "");
     assert_eq!(reply.headers[CACHE_CONTROL], NO_STORE);
+    assert_eq!(reply.headers[SHEET_NUMBERS_HEADER], "0");
     let book = Book::from_bytes(&reply.body).unwrap();
     assert_eq!(book.shown(0, 3, 2), "2400");
+}
+
+/// A diff asks for every bit of each number, which follows the encoding in the body.
+#[test]
+fn a_conversion_that_asks_follows_the_encoding_with_every_bit_of_each_number() {
+    let fixture = Fixture::new();
+    let path = format!("{}{NUMBERS_QUERY}", self_path(SHEET_CONVERT_PATH));
+
+    let reply = convert_at(&fixture, &path, holding("=0.1+0.2"), true);
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers[SHEET_NUMBERS_HEADER], "1");
+    let (encoded, numbers) = reply.body.split_at(reply.body.len() - NUMBER_RECORD_BYTES);
+    assert_eq!(Book::from_bytes(encoded).unwrap().shown(0, 1, 1), "0.3");
+    let expected: Vec<u8> = [
+        0_u32.to_le_bytes(),
+        1_i32.to_le_bytes(),
+        1_i32.to_le_bytes(),
+    ]
+    .concat()
+    .into_iter()
+    .chain((0.1_f64 + 0.2).to_le_bytes())
+    .collect();
+    assert_eq!(numbers, expected);
 }
 
 /// Formulas past what the viewer's engine takes come back as a read-only copy that names them,
