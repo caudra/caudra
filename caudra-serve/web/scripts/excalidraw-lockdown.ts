@@ -14,6 +14,11 @@ export const WATCH_INSERTS = "watchInserts"
 const UNWATCHED_INSERT = "insertImagesUnwatched"
 const INSERT_WATCHER = "insertWatcher"
 const WATCHED_PASTE = "__caudraWatchedPaste"
+const WATCHED = "__caudraWatched"
+const UNWATCHED_MENU_PASTE = "pasteUnwatched"
+const UNWATCHED_PICK = "pickImagesUnwatched"
+const MENU_PASTES = "__caudraMenuPastes"
+const FROM_MENU = "__caudraFromMenu"
 /** The most CSS pixels the previews of a pasted spreadsheet show tall, as the package's styles size
  * them, which `drawing-editor.css` holds to on the canvases the lockdown draws them on. */
 export const PREVIEW_PIXELS = 144
@@ -34,6 +39,9 @@ const PRELUDE = `const ${LOCK} = (action) => {
 const ${WATCHED_PASTE} = (clipboard, batched, paste) => batched((event) => {
   clipboard.app.${INSERT_WATCHER}?.(paste(event));
 });
+const ${WATCHED} = (app, started) => (app.${INSERT_WATCHER}?.(started), started);
+const ${MENU_PASTES} = new WeakSet();
+const ${FROM_MENU} = (event) => (${MENU_PASTES}.add(event), event);
 const ${PREVIEW_SCALE} = (node) => (width, height) => Math.min(
   1,
   (${PREVIEW_PIXELS} * window.devicePixelRatio) / height,
@@ -101,6 +109,33 @@ const EDITS: readonly Edit[] = [
     what: "reports each paste as it starts, before it reads the clipboard",
     dev: ['__publicField(this, "pasteFromClipboard", withBatchedUpdates(\n', `__publicField(this, "pasteFromClipboard", ${WATCHED_PASTE}(this, withBatchedUpdates,\n`],
     prod: ['y(this,"pasteFromClipboard",Ge(', `y(this,"pasteFromClipboard",${WATCHED_PASTE}(this,Ge,`],
+  },
+  {
+    what: "reports each paste the context menu starts as it starts, before it reads the clipboard",
+    dev: [
+      'var actionPaste = register({\n  name: "paste",\n  label: "labels.paste",\n  trackEvent: { category: "element" },\n  perform: async (elements, appState, data, app) => {',
+      `var actionPaste = register({\n  name: "paste",\n  label: "labels.paste",\n  trackEvent: { category: "element" },\n  perform: (elements, appState, data, app) => ${WATCHED}(app, actionPaste.${UNWATCHED_MENU_PASTE}(elements, appState, data, app)),\n  ${UNWATCHED_MENU_PASTE}: async (elements, appState, data, app) => {`,
+    ],
+    prod: [
+      'rb=G({name:"paste",label:"labels.paste",trackEvent:{category:"element"},perform:async(t,e,n,o)=>{',
+      `rb=G({name:"paste",label:"labels.paste",trackEvent:{category:"element"},perform:(t,e,n,o)=>${WATCHED}(o,rb.${UNWATCHED_MENU_PASTE}(t,e,n,o)),${UNWATCHED_MENU_PASTE}:async(t,e,n,o)=>{`,
+    ],
+  },
+  {
+    what: "marks the paste the context menu read from the clipboard as one it chose",
+    dev: ["app.clipboard.pasteFromClipboard(createPasteEvent({ types }));", `app.clipboard.pasteFromClipboard(${FROM_MENU}(createPasteEvent({ types })));`],
+    prod: ["o.clipboard.pasteFromClipboard(k0({types:r}))", `o.clipboard.pasteFromClipboard(${FROM_MENU}(k0({types:r})))`],
+  },
+  {
+    what: "puts a paste the context menu chose into the editor, though focus or the pointer left it while it read the clipboard",
+    dev: [
+      "if (event && !isExcalidrawActive) {\n          return;\n        }\n        const elementUnderCursor = this.app.ownerDocument.elementFromPoint(\n          this.app.viewport.lastPosition.x,\n          this.app.viewport.lastPosition.y\n        );\n        if (event && (!(",
+      `if (event && !${MENU_PASTES}.has(event) && !isExcalidrawActive) {\n          return;\n        }\n        const elementUnderCursor = this.app.ownerDocument.elementFromPoint(\n          this.app.viewport.lastPosition.x,\n          this.app.viewport.lastPosition.y\n        );\n        if (event && !${MENU_PASTES}.has(event) && (!(`,
+    ],
+    prod: [
+      "if(e&&!r)return;let i=this.app.ownerDocument.elementFromPoint(this.app.viewport.lastPosition.x,this.app.viewport.lastPosition.y);if(e&&(!(",
+      `if(e&&!${MENU_PASTES}.has(e)&&!r)return;let i=this.app.ownerDocument.elementFromPoint(this.app.viewport.lastPosition.x,this.app.viewport.lastPosition.y);if(e&&!${MENU_PASTES}.has(e)&&(!(`,
+    ],
   },
   {
     what: "inserts image files through one method that reports each insert",

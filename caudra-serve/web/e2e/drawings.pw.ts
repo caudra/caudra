@@ -126,6 +126,8 @@ const HELD = "held.png"
  * image's type, a test holds from being read. */
 const HELD_PASTE = "held-paste.png"
 const HELD_PROMPT = "Read the drawing once it holds the image."
+/** The text a test's system clipboard hands Paste in the context menu. */
+const MENU_PASTED = "Pasted from the context menu"
 const WRITE_ROUTE = "/write-bytes"
 /** The largest preview of a pasted spreadsheet, as the package sizes it. */
 const PREVIEW_HEIGHT = 144
@@ -1114,6 +1116,68 @@ test("a prompt sent while the editor reads what type a pasted image is waits unt
   await expect.poll(() => heldPromptSent(prompts)).toBe(true)
   expect(await shownImages(root, EDITED_FILE)).toBe(1)
   expect(sentBeforeWrite.at(0), "the file took the image before the prompt went").toBe(false)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+/** Holds each read of the system clipboard, which hands the page `text`, until the page runs
+ * `__releaseHeld`. */
+async function holdClipboard(page: Page, text: string) {
+  await page.addInitScript((text) => {
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const state = { __releaseHeld: () => release(), __heldReads: 0 }
+    Object.assign(window, state)
+    navigator.clipboard.read = async () => {
+      ;(window as unknown as typeof state).__heldReads++
+      await held
+      return [new ClipboardItem({ "text/plain": new Blob([text], { type: "text/plain" }) })]
+    }
+  }, text)
+}
+
+/** Chooses Paste in the context menu of `canvas`, whose editor `viewer` shows, and waits until it
+ * reads the clipboard. */
+async function pasteFromMenu(page: Page, viewer: Locator, canvas: Locator) {
+  const { width, height } = (await canvas.boundingBox())!
+  await canvas.click({ button: "right", position: { x: width / 2 - 150, y: height / 2 } })
+  await viewer.locator('.context-menu [data-testid="paste"]').click()
+  await expect.poll(() => heldReads(page), "Paste reads the clipboard").toBe(1)
+}
+
+const shownTypes = ({ elements }: Filed) => elements.filter(({ isDeleted }) => !isDeleted).map(({ type }) => type)
+
+test("Done on a drawing with no edit yet waits for a paste the context menu chose while it reads the clipboard, and saves it", async ({ page, context }, info) => {
+  await holdClipboard(page, MENU_PASTED)
+  const opened = await editing(page, context, info, "drawing-done-menu-paste")
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+
+  await pasteFromMenu(page, viewer, canvas)
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expect(canvas, "the editor stays while Paste reads the clipboard").toBeVisible()
+  await releaseHeld(page)
+  await expectDrawn(viewer.getByRole("img"))
+  expect(shownTypes(await filed(root)), "the file holds the text Paste read").toEqual(["rectangle", "text"])
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a prompt sent while a paste the context menu chose reads the clipboard waits until the file holds it", async ({ page, context }, info) => {
+  await holdClipboard(page, MENU_PASTED)
+  const opened = await editing(page, context, info, "drawing-send-menu-paste")
+  if (!opened) return
+  const { root, viewer, canvas, prompts, errors, external } = opened
+  const sentBeforeWrite = writes(page, prompts)
+  await besideChat(page, canvas)
+
+  await pasteFromMenu(page, viewer, canvas)
+  await page.getByTestId("prompt").fill(HELD_PROMPT)
+  await page.getByTestId("prompt").press("Enter")
+  await releaseHeld(page)
+  await expect.poll(() => heldPromptSent(prompts)).toBe(true)
+  expect(sentBeforeWrite.at(0), "the file took the paste before the prompt went").toBe(false)
+  expect(shownTypes(await filed(root)), "the file holds the text Paste read").toEqual(["rectangle", "text"])
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
