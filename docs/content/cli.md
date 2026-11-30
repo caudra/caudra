@@ -724,14 +724,16 @@ In a terminal of the [web UI](/docs/serve/#terminals), opens each file as a tab 
 ### `caudra link`
 
 ```bash
-caudra link '<url>' --label box
+caudra link '<url>' --label box [--no-manage]
 caudra link
 caudra link list
 caudra link status [<hub>]
+caudra link manage <hub>
+caudra link manage --none
 caudra link remove <hub>
 ```
 
-Pair this machine with a hub using the invitation `<url>` that `caudra serve pair --node` prints on that hub. `--label` names the hub. Otherwise, its name is its host and port. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, and URL. `caudra link status` prints each hub's label and whether it is `paired`, `pending`, `expired`, or `revoked`, with the time. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and stops reconnecting to it. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+Pair this machine with a hub using the invitation `<url>` that `caudra serve pair --node` prints on that hub. `--label` names the hub. Otherwise, its name is its host and port. The hub [manages](/docs/serve/#manage-a-node) this machine when no other hub does, unless you add `--no-manage`. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, URL, and whether it manages this machine. `caudra link status` prints each hub's label, whether it is `paired`, `pending`, `expired`, or `revoked`, with the time, and whether it manages this machine. `caudra link manage <hub>` hands management to the hub named by id or label, and `caudra link manage --none` stops every hub from managing this machine. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and stops reconnecting to it. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
 
 ### `caudra node`
 
