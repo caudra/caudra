@@ -36,7 +36,7 @@ use workcell_js_runtime::{
 
 pub(crate) use self::capture::STREAM_CAPTURE_BYTES;
 use self::host::{gone, is_help, rejection, script_call, settlement, sync_host};
-use self::store::{CodeSink, Inputs, Shared, SharedState, Store, lock};
+use self::store::{CodeSink, Inputs, RunJournal, Shared, SharedState, Store, lock};
 use super::output::{Unobserved, UnobservedRejection};
 use super::runner::{
     ErrorCode, ReplNote, ReplState, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
@@ -150,7 +150,7 @@ impl JsRunner {
             javascript,
             run_id,
             journal,
-            journal_sink: Some(journal_sink),
+            journal_sink: Some(Box::new(journal_sink)),
             shared: Shared::new(store),
             namespaces,
             gone,
@@ -259,7 +259,7 @@ impl JsRunner {
         let run_id = ScriptRunId::generate().to_string();
         let (journal_sink, journal) = match record {
             Some(record) => match begin(record, run_id.clone(), start_record).await {
-                Ok((sink, journal)) => (Some(sink), journal),
+                Ok((sink, journal)) => (Some(Box::new(sink) as Box<dyn RunJournal>), journal),
                 Err(error) => return unavailable(error.to_string()),
             },
             None => (None, Journal::new(start_record)),
@@ -345,7 +345,7 @@ struct Prepared {
     /// Names the run in its calls' keys: its journal's id, or one of its own when it keeps none.
     run_id: String,
     journal: Journal,
-    journal_sink: Option<StoredJournal>,
+    journal_sink: Option<Box<dyn RunJournal>>,
     shared: SharedState,
     /// The namespaces the run started with, which its globals resolve to on every attempt.
     namespaces: Vec<String>,

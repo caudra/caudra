@@ -1,5 +1,7 @@
 //! Runs snippets on the real guest and type checker, against a fake host or the real gateway.
 
+mod crash_points;
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};

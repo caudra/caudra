@@ -123,9 +123,21 @@ pub(super) fn lock(shared: &SharedState) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Journals a run in caudra.db when it has a record, keeping the store it ends on beside it.
+/// Where a run's journal is kept: caudra.db for a run with a record, memory in tests.
+pub(super) trait RunJournal: JournalSink<Error = SessionError> + Send {
+    /// How the run ended, with the store it ended on, which the next run starts from.
+    fn end(&mut self, ending: &Ending, store: &str) -> Result<(), SessionError>;
+}
+
+impl RunJournal for StoredJournal {
+    fn end(&mut self, ending: &Ending, store: &str) -> Result<(), SessionError> {
+        self.finish_with_store(ending, Some(store))
+    }
+}
+
+/// Journals a run when it keeps a journal, keeping the store it ends on beside it.
 pub(super) struct CodeSink {
-    pub(super) journal: Option<StoredJournal>,
+    pub(super) journal: Option<Box<dyn RunJournal>>,
     pub(super) shared: SharedState,
     pub(super) status: Arc<Status>,
 }
@@ -158,7 +170,7 @@ impl JournalSink for CodeSink {
         let end = lock(&self.shared)
             .end(matches!(ending, Ending::Fulfilled(_)))
             .to_json();
-        journal.finish_with_store(ending, Some(&end))
+        journal.end(ending, &end)
     }
 
     fn replaying(&mut self, delivered: usize, total: usize) {
