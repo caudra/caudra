@@ -21,7 +21,9 @@ use super::capture::STREAM_CAPTURE_BYTES;
 use super::*;
 use crate::code::gateway;
 use crate::code::names::HELP;
-use crate::code::output::{CodeOutcome, SUGGESTIONS_LABEL};
+use crate::code::output::{
+    CodeOutcome, SUGGESTIONS_LABEL, UNOBSERVED_LABEL, Unobserved, UnobservedRejection,
+};
 use crate::code::resume::{self, interrupted_runs, owed_reports, plan};
 use crate::code::runner::{ReplLease, ReplSlot, SharedRepl, install};
 use crate::mcp::stub_session_replying;
@@ -42,6 +44,7 @@ const SECOND: &str = "second";
 const READ: &str = "read";
 const WRITE: &str = "write";
 const REFUSED: &str = "the user said no";
+const PERMISSION_ERROR: &str = "PermissionError";
 const HELP_TEXT: &str = "stub: echo, refuse, big, gate, first, second, read, write";
 const BIG_INTEGER: u64 = 1 << 60;
 const GATED_CALLS: usize = 20;
@@ -171,7 +174,8 @@ impl ScriptHost for FakeHost {
             let _ = started.send(name.clone());
             match name.as_str() {
                 ECHO => Ok(argument),
-                REFUSE => Err(ScriptError::new(ScriptErrorKind::Permission, REFUSED)),
+                REFUSE => Err(ScriptError::new(ScriptErrorKind::Permission, REFUSED)
+                    .with_code(ErrorCode::Denied)),
                 BIG => Ok(json!(BIG_INTEGER)),
                 GATE => {
                     let _ = gate.recv_async().await;
@@ -459,6 +463,40 @@ fn an_uncaught_host_error_reports_its_code_and_suggestions() {
         text.contains(&format!("{SUGGESTIONS_LABEL} {ECHO}")),
         "{text}"
     );
+}
+
+/// A call the snippet never awaited still settles before the run ends, and its rejection reaches
+/// the output beside the result.
+#[test]
+fn an_unawaited_rejection_is_reported_beside_the_result() {
+    let output = run("stub.refuse(); return 1;");
+    assert_eq!(output.result, json!(1));
+    assert_eq!(
+        output.unobserved,
+        Unobserved {
+            rejections: vec![UnobservedRejection {
+                name: PERMISSION_ERROR.to_owned(),
+                message: REFUSED.to_owned(),
+                code: Some(ErrorCode::Denied.as_str().to_owned()),
+            }],
+            more: 0,
+        }
+    );
+}
+
+/// Through the real gateway, the model reads the rejection nothing awaited after the result.
+#[test]
+fn the_model_reads_an_unawaited_rejection_with_its_code() {
+    let ctx = gateway_ctx();
+    let code = "(stub as any).ecko(1); return 1;".to_owned();
+    let output = smol::block_on(gateway::run(&ctx, code, false, DEADLINE));
+    assert_eq!(output.outcome, CodeOutcome::Completed);
+    let text = output.model_text();
+    let listed = format!(
+        "{UNOBSERVED_LABEL}\n- TypeError ({}):",
+        ErrorCode::NotFound.as_str()
+    );
+    assert!(text.contains(&listed), "{text}");
 }
 
 #[test_case("return [(stub as any).nope === undefined, await (stub as any).nope().catch((error: Error) => error.message)];", json!([false, "stub has no member nope"]) ; "an_unknown_member_rejects_with_the_hosts_reason")]

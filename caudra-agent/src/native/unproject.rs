@@ -98,7 +98,7 @@ mod tests {
         AsideChange, AsideDelta, AsideStepKind, ConversationMark, SuggestedAnswer, Suggestion,
     };
     use crate::autopilot::AutopilotCaveat;
-    use crate::code::output::CodeOutcome;
+    use crate::code::output::{CodeOutcome, Unobserved, UnobservedRejection};
     use crate::decisions::NoteAnchor;
     use crate::learning::LearnerStep;
     use crate::mcp::output::{DecisionHelper, McpHelper, McpOutput};
@@ -160,6 +160,14 @@ mod tests {
                 printed_repeats: vec![SMALL],
                 result_repeats: Some(SMALL),
                 duration_ms: Some(MILLIS),
+                unobserved: Unobserved {
+                    rejections: vec![UnobservedRejection {
+                        name: TEXT.to_owned(),
+                        message: TEXT.to_owned(),
+                        code: Some(TEXT.to_owned()),
+                    }],
+                    more: SMALL,
+                },
             })),
         ]);
     }

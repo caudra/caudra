@@ -40,6 +40,7 @@ const SUCCEEDED: &str = "succeeded";
 const FAILED: &str = "failed";
 const REFUSED: &str = "refused";
 const RUNNING: &str = "did not finish";
+pub(crate) const UNOBSERVED_LABEL: &str = "These promises rejected and nothing awaited them:";
 const COMMENT: &str = "//";
 const FENCE: &str = "```";
 const ELLIPSIS: char = '…';
@@ -115,6 +116,29 @@ pub struct CodeOutput {
     /// saved before runs were timed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Unobserved::is_empty")]
+    pub unobserved: Unobserved,
+}
+
+/// Promises that rejected while nothing awaited or caught them, the snippet's own excepted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unobserved {
+    /// The first of them, in the order they rejected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejections: Vec<UnobservedRejection>,
+    /// How many more rejected.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub more: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnobservedRejection {
+    /// The error's name, such as `TypeError`.
+    pub name: String,
+    pub message: String,
+    /// The `code` the error carried, such as a failed call's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +269,44 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_zero_count(count: &usize) -> bool {
+    *count == 0
+}
+
+impl Unobserved {
+    pub fn is_empty(&self) -> bool {
+        self.rejections.is_empty() && self.more == 0
+    }
+
+    /// How many rejected in all.
+    pub fn count(&self) -> usize {
+        self.rejections.len() + self.more
+    }
+
+    fn model_text(&self) -> String {
+        let mut lines = vec![UNOBSERVED_LABEL.to_owned()];
+        lines.extend(
+            self.rejections
+                .iter()
+                .map(|rejection| format!("- {}", rejection.line())),
+        );
+        if self.more > 0 {
+            lines.push(format!("- and {} more", self.more));
+        }
+        lines.join("\n")
+    }
+}
+
+impl UnobservedRejection {
+    /// `TypeError (denied): message`.
+    pub fn line(&self) -> String {
+        match &self.code {
+            Some(code) => format!("{} ({code}): {}", self.name, self.message),
+            None => format!("{}: {}", self.name, self.message),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeCallStatus {
@@ -354,6 +416,9 @@ impl CodeOutput {
             if !self.calls.is_empty() {
                 parts.push(self.calls_made());
             }
+        }
+        if !self.unobserved.is_empty() {
+            parts.push(self.unobserved.model_text());
         }
         if let Some(note) = &self.state_note {
             parts.push(format!("{NOTE_LABEL} {note}"));
@@ -558,6 +623,33 @@ mod tests {
         };
 
         assert_eq!(run.told(), None);
+    }
+
+    const REJECTION_NAME: &str = "TypeError";
+    const REJECTION_MESSAGE: &str = "no such issue";
+    const REJECTION_CODE: &str = "not_found";
+    const MORE_REJECTIONS: usize = 3;
+
+    /// Rejections nothing awaited are listed however the run ended, after why it failed.
+    #[test_case(CodeOutcome::Completed ; "completed")]
+    #[test_case(CodeOutcome::Cancelled ; "cancelled")]
+    fn unobserved_rejections_are_listed_however_the_run_ended(outcome: CodeOutcome) {
+        let run = CodeOutput {
+            outcome,
+            unobserved: Unobserved {
+                rejections: vec![UnobservedRejection {
+                    name: REJECTION_NAME.to_owned(),
+                    message: REJECTION_MESSAGE.to_owned(),
+                    code: Some(REJECTION_CODE.to_owned()),
+                }],
+                more: MORE_REJECTIONS,
+            },
+            ..CodeOutput::default()
+        };
+        let listed = format!(
+            "{UNOBSERVED_LABEL}\n- {REJECTION_NAME} ({REJECTION_CODE}): {REJECTION_MESSAGE}\n- and {MORE_REJECTIONS} more"
+        );
+        assert!(run.model_text().ends_with(&listed), "{}", run.model_text());
     }
 
     /// Outputs saved while snippets ran as Python carried repair fields, and still load.

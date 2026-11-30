@@ -5,11 +5,11 @@
 use std::ops::Range;
 
 use caudra_agent::code::MODULE_DOCS;
-use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutcome, CodeOutput};
+use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, Unobserved};
 use caudra_agent::tools::ToolEffect;
 use caudra_agent::{
     BatchToolEntry, BatchToolStatus, DecisionHelper, MCP_SUMMARY_PREFIX, McpBlock, McpHelper,
-    McpOutput, ToolOutput, pretty_json,
+    McpOutput, ToolOutput, counted, pretty_json,
 };
 use caudra_providers::TokenScale;
 use ratatui::style::Style;
@@ -30,6 +30,7 @@ const STOPPED: &str = "Stopped: ";
 const CANCELLED: &str = "Cancelled";
 const TIMED_OUT: &str = "Timed out after ";
 const KIND_SEPARATOR: &str = ": ";
+const UNOBSERVED_NOUN: &str = "unawaited rejection";
 const LINE_BREAK: char = '\n';
 
 /// A run of the card's lines, the text a selection over them copies (`None` is chrome), and for
@@ -281,6 +282,9 @@ pub(crate) fn tail(
     if let Some(failure) = failure(&output.outcome) {
         blocks.push(Block::chrome(label_line(&failure, theme.tool_error)));
     }
+    if let Some(unobserved) = unobserved(&output.unobserved) {
+        blocks.push(Block::chrome(label_line(&unobserved, theme.tool_warning)));
+    }
     if let Some(note) = &output.state_note {
         blocks.push(Block::chrome(label_line(note, theme.tool_dim)));
     }
@@ -360,12 +364,23 @@ fn failure(outcome: &CodeOutcome) -> Option<String> {
     }
 }
 
+/// How many promises rejected with nothing awaiting them, and the first.
+fn unobserved(unobserved: &Unobserved) -> Option<String> {
+    let first = unobserved.rejections.first()?;
+    Some(format!(
+        "{}{KIND_SEPARATOR}{}",
+        counted(unobserved.count(), UNOBSERVED_NOUN),
+        first.line()
+    ))
+}
+
 fn label_line(text: &str, style: Style) -> Line<'static> {
     Line::from(Span::styled(super::mcp_card::one_line(text), style))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use caudra_agent::code::output::UnobservedRejection;
     use caudra_agent::types::Answerer;
     use caudra_agent::{ElicitAction, HistoryHelper, McpInteraction};
     use serde_json::json;
@@ -579,6 +594,35 @@ pub(crate) mod tests {
         assert!(!texts.iter().any(|text| text == "last"), "{texts:?}");
         assert!(texts.iter().any(|text| text == RESULT_LABEL), "{texts:?}");
         assert_eq!(texts.last().map(String::as_str), Some("RuntimeError: boom"));
+    }
+
+    const REJECTION_NAME: &str = "TypeError";
+    const REJECTION_MESSAGE: &str = "no such issue";
+    const REJECTION_CODE: &str = "not_found";
+    const MORE_REJECTIONS: usize = 2;
+
+    #[test]
+    fn the_tail_marks_rejections_nothing_awaited_in_one_line() {
+        let rejection = UnobservedRejection {
+            name: REJECTION_NAME.to_owned(),
+            message: REJECTION_MESSAGE.to_owned(),
+            code: Some(REJECTION_CODE.to_owned()),
+        };
+        let output = CodeOutput {
+            outcome: CodeOutcome::Completed,
+            unobserved: Unobserved {
+                rejections: vec![rejection.clone()],
+                more: MORE_REJECTIONS,
+            },
+            ..CodeOutput::default()
+        };
+        let (blocks, _) = tail(Tail::new(&output), 2, WIDTH, &TreeFolds::default());
+        let marker = format!(
+            "{}{KIND_SEPARATOR}{}",
+            counted(MORE_REJECTIONS + 1, UNOBSERVED_NOUN),
+            rejection.line()
+        );
+        assert_eq!(texts(&blocks), [marker]);
     }
 
     pub(crate) const DUMP: &str = r#"{"title": "t"}"#;

@@ -321,6 +321,7 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
         stderr,
         exception,
         diagnostic,
+        unobserved,
         ..
     } = output;
     if !stderr.is_empty() {
@@ -361,6 +362,7 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
         stdout,
         result: rendered(&result),
         outcome,
+        unobserved,
         ..CodeOutput::default()
     }
 }

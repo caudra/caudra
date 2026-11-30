@@ -5,7 +5,7 @@ import { toolKey } from "@/chat/draft"
 import { ABANDONED_FINISHED, PROVENANCE_LABELS, STATE_LABELS } from "@/chat/tools/model"
 import type { Decision, Execution } from "@/chat/types"
 
-import { batchCalls, rowRunner, nestedHeader, nestedOpened, parsedOutput, snippetCalls, snippetEnding, snippetSource } from "./nested"
+import { batchCalls, rowRunner, nestedHeader, nestedOpened, parsedOutput, snippetCalls, snippetEnding, snippetSource, snippetUnobserved } from "./nested"
 
 const BATCH = "batch-1"
 const SNIPPET = "code-1"
@@ -95,6 +95,15 @@ test.each<[Parameters<typeof snippetEnding>[0], string | null]>([
   [{ status: "timed_out", after_secs: 30 }, "Timed out after 30s"],
 ])("a snippet that ended %p says %p", (outcome, said) => {
   expect(snippetEnding(outcome)).toBe(said)
+})
+
+const NOT_FOUND = { name: "TypeError", message: "no such issue", code: "not_found" }
+test.each<[Parameters<typeof snippetUnobserved>[0], string | null]>([
+  [undefined, null],
+  [{ rejections: [NOT_FOUND] }, "1 unawaited rejection: TypeError (not_found): no such issue"],
+  [{ rejections: [{ name: "Error", message: "late" }], more: 2 }, "3 unawaited rejections: Error: late"],
+])("a snippet that let %p reject unawaited says %p", (unobserved, said) => {
+  expect(snippetUnobserved(unobserved)).toBe(said)
 })
 
 test.each([

@@ -18,6 +18,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use serde_json::{Map, Value};
 
+use super::output::Unobserved;
 use crate::cancel::CancelToken;
 use crate::tools::ToolFailure;
 
@@ -334,6 +335,7 @@ pub struct ScriptOutput {
     pub diagnostic: Option<String>,
     pub duration_ms: u64,
     pub timed_out: bool,
+    pub unobserved: Unobserved,
 }
 
 #[derive(Debug, Default)]
@@ -400,6 +402,7 @@ impl ScriptOutput {
             diagnostic: Some(diagnostic.into()),
             duration_ms: 0,
             timed_out: false,
+            unobserved: Unobserved::default(),
         }
     }
 }

@@ -30,11 +30,12 @@ use smol::Task;
 use workcell_js_runtime::{
     CallClass, CallId, CallPolicy, Category, Checker, Diagnostic, DurableError, DurableRun,
     HostCall, Image, Journal, Limits, Phase, PhaseSink, Refusal, Runtime, StartRecord, State,
-    Surface, Termination, source_digest,
+    Surface, Termination, Unhandled, source_digest,
 };
 
 use self::host::{is_help, rejection, script_call, settlement, sync_host};
 use self::store::{CodeSink, Shared, SharedState, Store, lock};
+use super::output::{Unobserved, UnobservedRejection};
 use super::runner::{
     ErrorCode, ReplNote, ReplState, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
     ScriptException, ScriptHost, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptReply,
@@ -365,7 +366,9 @@ impl Prepared {
             Err(error) => return Some(failed(&error, &shared, started)),
         };
         let mut calls = Calls::new(host);
+        let mut unhandled = None;
         let state = loop {
+            unhandled = unhandled.or(step.unhandled.take());
             calls.dispatch(step.dispatch);
             let waiting = calls.waiting();
             if matches!(step.state, State::Terminated(_))
@@ -410,7 +413,7 @@ impl Prepared {
             }
         }
         status.set("");
-        rendered(state, &shared, started)
+        rendered(state, unhandled, &shared, started)
     }
 }
 
@@ -606,8 +609,19 @@ fn javascript(
     }
 }
 
-fn rendered(state: State, shared: &SharedState, started: Instant) -> Option<ScriptOutput> {
+fn rendered(
+    state: State,
+    unhandled: Option<Unhandled>,
+    shared: &SharedState,
+    started: Instant,
+) -> Option<ScriptOutput> {
     let mut output = streams(ScriptStatus::Completed, shared, started);
+    if let Some(Unhandled { reasons, more }) = unhandled {
+        output.unobserved = Unobserved {
+            rejections: reasons.iter().map(|reason| unobserved(reason)).collect(),
+            more,
+        };
+    }
     match state {
         State::Fulfilled(json) => {
             output.result = json
@@ -665,6 +679,7 @@ fn streams(status: ScriptStatus, shared: &SharedState, started: Instant) -> Scri
         diagnostic: None,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         timed_out: false,
+        unobserved: Unobserved::default(),
     }
 }
 
@@ -706,6 +721,28 @@ fn exception(thrown: &str) -> ScriptException {
         },
         code,
         suggestions,
+    }
+}
+
+/// What a promise nothing awaited rejected with, read as [`exception`] reads what the snippet
+/// threw.
+fn unobserved(reason: &str) -> UnobservedRejection {
+    match serde_json::from_str(reason) {
+        Ok(Thrown {
+            name,
+            message,
+            code,
+            ..
+        }) => UnobservedRejection {
+            name,
+            message,
+            code,
+        },
+        Err(_) => UnobservedRejection {
+            name: ERROR.to_owned(),
+            message: reason.to_owned(),
+            code: None,
+        },
     }
 }
 

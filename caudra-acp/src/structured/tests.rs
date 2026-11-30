@@ -185,7 +185,8 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
             "state_note": "Kept book for the next run.",
             "printed_repeats": [1],
             "result_repeats": 0,
-            "duration_ms": 1377
+            "duration_ms": 1377,
+            "unobserved": {"rejections": [{"name": "PermissionError", "message": "The user declined this call.", "code": "denied"}], "more": 2}
         }}),
     ];
     let mut outputs: Vec<ToolOutput> = samples

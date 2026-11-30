@@ -31,7 +31,7 @@ try {
 
 A snippet that does not catch the error ends with it, and the model reads its name, code, and suggestions.
 
-A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
+A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. A call that fails with nothing awaiting it, like any other promise that rejects unhandled, is listed after the result with its error's name, code, and message. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
 
 ```ts
 const [here, everywhere] = await Promise.all([
