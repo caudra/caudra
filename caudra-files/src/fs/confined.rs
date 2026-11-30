@@ -578,20 +578,28 @@ impl Root {
     }
 
     /// Renames `from` to `to`, never over an entry already there, nor to a name that holds a file
-    /// the workbench reads whole now to a bound it is past. A link whose relative target leads
-    /// elsewhere from its new folder no longer holds the file, so its bound never refuses the move.
+    /// the workbench reads whole now to a bound it is past. The file `to` holds is the one it
+    /// leads to from its new folder: a link's relative target may lead to another file there, which
+    /// the workbench reads whole now under its own name.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
         let source = self.entry_path(from)?;
         let destination = self.entry_path(to)?;
         if source == self.path || destination == self.path {
             return Err(Error::Path);
         }
-        if let Ok(target) = self.canonical(&source)
-            && self.moved(&source, &destination).as_ref() == Some(&target)
-            && let Ok(metadata) = fs::metadata(&target)
+        if let Some(landing) = self.moved(&source, &destination)
+            && let Ok(metadata) = fs::metadata(&landing)
             && metadata.is_file()
         {
-            let (now, then) = (Bound::of(from, &target), Bound::of(to, &target));
+            let now = if self
+                .canonical(&source)
+                .is_ok_and(|target| target == landing)
+            {
+                Bound::of(from, &landing)
+            } else {
+                Bound::named(&landing)
+            };
+            let then = Bound::of(to, &landing);
             if metadata.len() <= now.bytes() && metadata.len() > then.bytes() {
                 return Err(then.exceeded());
             }
@@ -1059,6 +1067,18 @@ mod tests {
     const NESTED_LINKED_DRAWING: &str = "folder/linked.excalidraw";
     #[cfg(unix)]
     const UP_TO_DRAWING: &str = "../flow.excalidraw";
+    #[cfg(unix)]
+    const LINK_FOLDER: &str = "a";
+    #[cfg(unix)]
+    const LANDING_FOLDER: &str = "b";
+    #[cfg(unix)]
+    const PHOTO_DRAWING: &str = "photo.excalidraw";
+    #[cfg(unix)]
+    const PHOTO_LINK: &str = "a/link.excalidraw";
+    #[cfg(unix)]
+    const MOVED_PHOTO_LINK: &str = "b/link.txt";
+    #[cfg(unix)]
+    const NINE_MIB: u64 = 9 * 1024 * 1024;
     const PICTURE: &[u8] = b"\x89PNG\0\xff";
     const EARLIER: &[u8] = b"what the file held earlier";
     const NESTED: &str = "a/b/new.txt";
@@ -1489,6 +1509,58 @@ mod tests {
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(target, &link).unwrap();
         let result = root.rename(from, FILE);
+        assert_eq!(
+            fs::symlink_metadata(&link).is_ok(),
+            result.is_err(),
+            "a refused rename leaves the link"
+        );
+        result
+    }
+
+    /// What a link's target names in the folder it moves to.
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum Landing {
+        File(u64),
+        Nothing,
+        Itself,
+    }
+
+    #[cfg(unix)]
+    #[test_case(false, Landing::File(NINE_MIB) => matches Err(Error::TooLarge); "relative_to_another_drawing_past_the_bound_of_its_new_name")]
+    #[test_case(false, Landing::File(MAX_FILE_BYTES) => matches Ok(()); "relative_to_another_drawing_within_the_bound_of_its_new_name")]
+    #[test_case(false, Landing::File(MAX_DRAWING_BYTES + 1) => matches Ok(()); "relative_to_another_drawing_past_every_bound")]
+    #[test_case(false, Landing::Nothing => matches Ok(()); "relative_and_dangling_from_its_new_folder")]
+    #[test_case(false, Landing::Itself => matches Ok(()); "relative_into_a_loop_from_its_new_folder")]
+    #[test_case(true, Landing::File(NINE_MIB) => matches Err(Error::TooLarge); "absolute_to_the_drawing_it_leads_to_from_anywhere")]
+    fn rename_prices_the_file_a_moved_link_lands_on(
+        absolute: bool,
+        landing: Landing,
+    ) -> Result<(), Error> {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        for folder in [LINK_FOLDER, LANDING_FOLDER] {
+            fs::create_dir(directory.path().join(folder)).unwrap();
+        }
+        fs::write(
+            directory.path().join(LINK_FOLDER).join(PHOTO_DRAWING),
+            ORIGINAL,
+        )
+        .unwrap();
+        let landed = directory.path().join(LANDING_FOLDER).join(PHOTO_DRAWING);
+        match landing {
+            Landing::File(size) => File::create(&landed).unwrap().set_len(size).unwrap(),
+            Landing::Nothing => {}
+            Landing::Itself => symlink(PHOTO_DRAWING, &landed).unwrap(),
+        }
+        let link = directory.path().join(PHOTO_LINK);
+        let target = if absolute {
+            landed.as_path()
+        } else {
+            Path::new(PHOTO_DRAWING)
+        };
+        symlink(target, &link).unwrap();
+        let result = root.rename(PHOTO_LINK, MOVED_PHOTO_LINK);
         assert_eq!(
             fs::symlink_metadata(&link).is_ok(),
             result.is_err(),
