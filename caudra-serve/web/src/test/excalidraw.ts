@@ -1,4 +1,5 @@
 import { mock } from "bun:test"
+import { createElement, type ReactNode } from "react"
 
 import { imageSize } from "@/drawing/image-size"
 
@@ -39,6 +40,12 @@ type Picture = {
 }
 type Family = { metadata: { local?: boolean }; fontFaces: { urls: (URL | string)[] }[] }
 type Restore = { ids: string[]; options: unknown }
+/** The props the editor draws Excalidraw with, which a test drives the stand-in editor through. */
+export type EditorProps = Record<string, unknown> & {
+  initialData: { elements: readonly Element[]; appState: Record<string, unknown>; files: Record<string, unknown>; scrollToContent?: boolean }
+  onChange: (elements: readonly Element[], appState: Record<string, unknown>, files: Record<string, unknown>) => void
+  children?: ReactNode
+}
 
 const served = (folder: string) => new URL(`${DRAWING_ASSETS}fonts/${folder}/${folder}-Regular.woff2`, location.origin)
 
@@ -64,6 +71,7 @@ export const shownDrawings: {
   area?: { width: number; height: number }
   paintErrors?: number
   unloadable?: string
+  editor?: EditorProps
 } = {
   pictures: [],
   restores: [],
@@ -79,7 +87,7 @@ export const shownDrawings: {
 export function resetShownDrawings(): void {
   shownDrawings.pictures.length = 0
   shownDrawings.restores.length = 0
-  for (const setting of ["exportError", "unreadable", "deletes", "pixelBytes", "area", "paintErrors", "unloadable"] as const) delete shownDrawings[setting]
+  for (const setting of ["exportError", "unreadable", "deletes", "pixelBytes", "area", "paintErrors", "unloadable", "editor"] as const) delete shownDrawings[setting]
 }
 
 Object.assign(globalThis, {
@@ -124,11 +132,21 @@ function loadImages({ data, config }: Picture): void {
   }
 }
 
+/** A main menu entry the stand-in draws by its name. */
+function menuItem(name: string) {
+  return () => createElement("span", { "data-menu-item": name })
+}
+
+/** The fields of an editor's state the stand-in writes to a file, as the pinned version does. */
+const FILED_STATE = ["viewBackgroundColor", "gridSize", "gridStep", "gridModeEnabled", "lockedMultiSelections"]
+
 /** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring gives an element
  * the pinned defaults of the fields it lacks, placing it at the origin, unturned, and deletes what it
  * cannot see when asked; a text measures `GLYPH_WIDTH` for each character of its longest line, and
  * its lines at its font size and line height; it must have loaded its fonts first, which load at once, unless it is in the local Helvetica; and a picture loads its images,
- * is recorded, and starts with the same bytes. */
+ * is recorded, and starts with the same bytes. The editor records the props it draws with, which
+ * `shownDrawings.editor` holds, and draws its children; an element made anew is one version on; and
+ * a file is the elements and the filed state as JSON. */
 void mock.module("@excalidraw/excalidraw", () => ({
   Fonts: {
     registered: shownDrawings.fonts,
@@ -151,6 +169,21 @@ void mock.module("@excalidraw/excalidraw", () => ({
       .filter(({ id }) => id !== shownDrawings.unreadable)
       .map((element) => ({ ...DEFAULT_FIELDS, ...element, ...(options?.deleteInvisibleElements && (invisible(element) || element.id === shownDrawings.deletes) ? { isDeleted: true } : {}) }))
   },
+  Excalidraw: (props: EditorProps) => {
+    shownDrawings.editor = props
+    return createElement("div", { "data-testid": "excalidraw" }, props.children)
+  },
+  MainMenu: Object.assign(({ children }: { children?: ReactNode }) => createElement("nav", { "data-testid": "main-menu" }, children), {
+    DefaultItems: Object.fromEntries(
+      ["LoadScene", "SaveToActiveFile", "SaveAsImage", "Export", "CommandPalette", "SearchMenu", "Help", "ClearCanvas", "ToggleTheme", "ChangeCanvasBackground", "Socials", "LiveCollaborationTrigger", "Preferences"].map((name) => [name, menuItem(name)])
+    ),
+  }),
+  viewportCoordsToSceneCoords: ({ clientX, clientY }: { clientX: number; clientY: number }) => ({ x: clientX, y: clientY }),
+  getNonDeletedElements: (elements: readonly Element[]) => elements.filter(({ isDeleted }) => !isDeleted),
+  newElementWith: (element: Element & { version?: number }, updates: Partial<Element>) => ({ ...element, ...updates, version: (element.version ?? 0) + 1 }),
+  CaptureUpdateAction: { IMMEDIATELY: "IMMEDIATELY", NEVER: "NEVER", EVENTUALLY: "EVENTUALLY" },
+  serializeAsJSON: (elements: readonly Element[], appState: Record<string, unknown>, files: Record<string, unknown>, type: string) =>
+    JSON.stringify({ type: "excalidraw", version: 2, source: window.EXCALIDRAW_EXPORT_SOURCE, saved: type, elements, appState: Object.fromEntries(FILED_STATE.map((field) => [field, appState[field]])), files }),
   exportScene: async (picture: Picture) => {
     if (shownDrawings.exportError) throw new Error(shownDrawings.exportError)
     const pixels = canvasPixels(picture)
@@ -160,3 +193,6 @@ void mock.module("@excalidraw/excalidraw", () => ({
     return new Blob([STAND_IN_PNG, ...(shownDrawings.pixelBytes === undefined ? [] : [new Uint8Array(pixels * shownDrawings.pixelBytes)])], { type: "image/png" })
   },
 }))
+
+/** The package's styles, which it exports only under the conditions a bundler sets. */
+void mock.module("@excalidraw/excalidraw/index.css", () => ({}))

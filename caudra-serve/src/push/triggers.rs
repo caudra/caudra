@@ -1920,11 +1920,11 @@ mod tests {
         let session = SessionId::generate();
         let mut told = HashSet::new();
 
-        let first = newly_waiting(&mut told, vec![waiting("brn_1", Some(session))]);
-        let again = newly_waiting(&mut told, vec![waiting("brn_1", Some(session))]);
+        let first = newly_waiting(&mut told, vec![waiting("brn_sign-up", Some(session))]);
+        let again = newly_waiting(&mut told, vec![waiting("brn_sign-up", Some(session))]);
         let resumed = newly_waiting(&mut told, Vec::new());
-        let waits_again = newly_waiting(&mut told, vec![waiting("brn_1", Some(session))]);
-        let sessionless = newly_waiting(&mut told, vec![waiting("brn_2", None)]);
+        let waits_again = newly_waiting(&mut told, vec![waiting("brn_sign-up", Some(session))]);
+        let sessionless = newly_waiting(&mut told, vec![waiting("brn_check-prices", None)]);
 
         assert_eq!(first, [session]);
         assert!(again.is_empty());

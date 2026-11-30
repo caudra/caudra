@@ -8,7 +8,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use caudra_files::fs::confined::{self, EntryKind, MAX_FILE_BYTES, Root};
+use caudra_files::fs::confined::{self, EntryKind, Root};
 use caudra_files::quick_open::{self, MAX_MATCHES, PathMatcher};
 use http::header::{
     ACCEPT_RANGES, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
@@ -209,7 +209,7 @@ pub(super) async fn read(
 ) -> Result<Response, ApiError> {
     run(state, id, Access::Read, move |root, _| {
         require_file(root, &query.path)?;
-        let bytes = root.read(&query.path)?;
+        let bytes = root.read_whole(&query.path)?;
         let digest = hash(&bytes);
         let binary = binary(&bytes);
         let content_type = content_type(&bytes);
@@ -463,10 +463,10 @@ pub(super) async fn write(
 ) -> Result<Json<HashReply>, ApiError> {
     run(state, id, Access::Write, move |root, _| {
         require_file(root, &request.path)?;
-        if request.contents.len() as u64 > MAX_FILE_BYTES {
-            return Err(caudra_files::fs::confined::Error::TooLarge.into());
+        if request.contents.len() as u64 > confined::file_limit(&request.path) {
+            return Err(confined::too_large(&request.path).into());
         }
-        let original = root.read(&request.path)?;
+        let original = root.read_whole(&request.path)?;
         if hash(&original) != request.expected_hash {
             return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
         }
@@ -494,8 +494,8 @@ pub(super) async fn write_bytes(
     Query(query): Query<BytesQuery>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<HashReply>), ApiError> {
-    if body.len() as u64 > MAX_FILE_BYTES {
-        return Err(confined::Error::TooLarge.into());
+    if body.len() as u64 > confined::file_limit(&query.path) {
+        return Err(confined::too_large(&query.path).into());
     }
     run(state, id, Access::Write, move |root, _| {
         if query.path.is_empty() {
@@ -504,7 +504,7 @@ pub(super) async fn write_bytes(
         let status = match &query.expected_hash {
             Some(expected) => {
                 require_file(root, &query.path)?;
-                let original = root.read(&query.path)?;
+                let original = root.read_whole(&query.path)?;
                 if hash(&original) != *expected {
                     return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
                 }

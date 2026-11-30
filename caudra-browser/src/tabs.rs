@@ -28,6 +28,7 @@ use crate::hold::{
     USED_MEANWHILE,
 };
 use crate::launch::Launched;
+use crate::names::{self, TabNames};
 use crate::origin::sources::{RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
@@ -120,6 +121,8 @@ static HOLDS: AtomicU64 = AtomicU64::new(0);
 struct Claim {
     project: String,
     owner: Owner,
+    /// The name `open` reserved for it, `None` for a popup, which gets three random words.
+    name: Option<String>,
 }
 
 /// A download, and the tab's project and context it started in.
@@ -131,15 +134,29 @@ struct Started {
     agents: bool,
 }
 
+/// What a tab [`Browser::open`] creates is called.
+pub enum Naming<'a> {
+    /// Three random words, as the user's tabs get.
+    Words,
+    /// The agent's name for it, else what its page is called.
+    Agent(Option<&'a str>),
+    /// The name it had before the browser started again, which stays reserved.
+    Kept(String),
+}
+
 /// A tab to open again after a restart.
 pub(crate) struct Reopen {
     pub url: String,
     pub owner: Owner,
     pub project: String,
+    pub name: String,
 }
 
 pub(crate) struct Tab {
+    /// The name every surface knows the tab by, such as `tab_github-pulls`.
     pub id: String,
+    /// Chromium's id of the page, which its main frame shares. Only CDP calls name it.
+    pub target: String,
     /// The registry's own session, which keeps the tab's state.
     pub session: String,
     /// The project whose viewers and agent see the tab; empty until [`Browser::open`] names it.
@@ -201,7 +218,8 @@ pub(crate) struct Loaded {
 
 impl Tab {
     fn new(
-        id: &str,
+        id: String,
+        target: &str,
         session: String,
         project: String,
         context: TabContext,
@@ -209,7 +227,8 @@ impl Tab {
         info: &Value,
     ) -> Self {
         Self {
-            id: id.to_owned(),
+            id,
+            target: target.to_owned(),
             session,
             project,
             context,
@@ -238,6 +257,11 @@ impl Tab {
             takeovers: 0,
             fence: Arc::default(),
         }
+    }
+
+    /// Whether `key` names the tab: its name, or inside this crate its target.
+    fn is(&self, key: &str) -> bool {
+        self.id == key || self.target == key
     }
 
     /// The user's hold of the tab while its waiter still waits.
@@ -377,7 +401,7 @@ struct Registry {
     contexts: HashMap<String, ContextUse>,
     /// The incognito context of each page in one, from its creation on.
     members: HashMap<String, String>,
-    /// Viewers of every kind per tab: a window renders while any of its tabs has one.
+    /// Viewers of every kind per tab's target: a window renders while any of its tabs has one.
     watchers: HashMap<String, usize>,
     downloads: HashMap<String, Started>,
     /// Pages [`Browser::open`] created that the registry has not adopted yet.
@@ -389,12 +413,12 @@ struct Registry {
 }
 
 impl Registry {
-    fn tab(&self, id: &str) -> Option<&Tab> {
-        self.tabs.iter().find(|tab| tab.id == id)
+    fn tab(&self, key: &str) -> Option<&Tab> {
+        self.tabs.iter().find(|tab| tab.is(key))
     }
 
-    fn tab_mut(&mut self, id: &str) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|tab| tab.id == id)
+    fn tab_mut(&mut self, key: &str) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|tab| tab.is(key))
     }
 
     /// The context a page of `info` is a tab in, `None` when it is no tab: hidden, or in a context
@@ -467,20 +491,22 @@ impl Registry {
             .is_none_or(|(before, _)| before != id)
     }
 
-    /// Gives tab `id`, which `open` created, to `project` and `owner`, now when the registry holds
-    /// it, else once it adopts it.
-    fn claim(&mut self, id: &str, project: &str, owner: Owner) {
-        match self.tab_mut(id) {
+    /// Gives page `target`, which `open` created, to `project` and `owner` under `name`, now
+    /// when the registry holds it, else once it adopts it.
+    fn claim(&mut self, target: &str, project: &str, owner: Owner, name: String) {
+        match self.tab_mut(target) {
             Some(tab) => {
                 tab.project = project.to_owned();
                 tab.owner = owner;
+                tab.id = name;
             }
             None => {
                 self.claims.insert(
-                    id.to_owned(),
+                    target.to_owned(),
                     Claim {
                         project: project.to_owned(),
                         owner,
+                        name: Some(name),
                     },
                 );
             }
@@ -495,11 +521,12 @@ impl Registry {
             .map(|opener| Claim {
                 project: opener.project.clone(),
                 owner: opener.owner,
+                name: None,
             })
     }
 
-    /// The tabs no project holds, to close, once no `open` is under way: none of them is a page
-    /// `open` created, nor a popup of a project's tab.
+    /// The targets of the tabs no project holds, to close, once no `open` is under way: none of
+    /// them is a page `open` created, nor a popup of a project's tab.
     fn settle_orphans(&self) -> Vec<String> {
         if self.creating > 0 {
             return Vec::new();
@@ -507,7 +534,7 @@ impl Registry {
         self.tabs
             .iter()
             .filter(|tab| tab.project.is_empty())
-            .map(|tab| tab.id.clone())
+            .map(|tab| tab.target.clone())
             .collect()
     }
 
@@ -521,6 +548,7 @@ impl Registry {
                 url: tab.url.clone(),
                 owner: tab.owner,
                 project: tab.project.clone(),
+                name: tab.id.clone(),
             })
             .collect()
     }
@@ -529,13 +557,13 @@ impl Registry {
         self.tabs.iter().filter(move |tab| tab.project == project)
     }
 
-    /// Removes tab `id`, and its project's active tab becomes its last one left, as recent as
+    /// Removes tab `key`, and its project's active tab becomes its last one left, as recent as
     /// the one that went.
-    fn remove(&mut self, id: &str) -> Option<Tab> {
-        let index = self.tabs.iter().position(|tab| tab.id == id)?;
+    fn remove(&mut self, key: &str) -> Option<Tab> {
+        let index = self.tabs.iter().position(|tab| tab.is(key))?;
         let tab = self.tabs.remove(index);
         if let Some((active, activation)) = self.active.get(&tab.project)
-            && active == id
+            && *active == tab.id
         {
             let activation = *activation;
             match self
@@ -582,6 +610,7 @@ pub struct Browser {
     blocked_due: AtomicBool,
     /// Bumped whenever a hold ends or a tab goes, which wakes the sessions awaiting a hand-back.
     holds: watch::Sender<u64>,
+    names: TabNames,
 }
 
 fn refused(refusal: &'static str) -> BrowserError {
@@ -602,6 +631,7 @@ impl Browser {
         files: Files,
         flavor: Flavor,
         filters: watch::Receiver<Option<Arc<FilterEngine>>>,
+        names: TabNames,
     ) -> Result<Arc<Self>, BrowserError> {
         let Launched { child, cdp } = launched;
         let browser = Arc::new(Self {
@@ -615,6 +645,7 @@ impl Browser {
             filters,
             blocked_due: AtomicBool::new(false),
             holds: watch::Sender::new(0),
+            names,
         });
         if let Err(error) = browser.prepare().await {
             browser.reap().await;
@@ -1226,7 +1257,7 @@ impl Browser {
                     let (project, context, agents) = registry
                         .tabs
                         .iter()
-                        .find(|tab| tab.id == frame || tab.frames.contains(frame))
+                        .find(|tab| tab.target == frame || tab.frames.contains(frame))
                         .map(|tab| {
                             let agents = tab.owner != Owner::User;
                             (tab.project.clone(), tab.context.clone(), agents)
@@ -1510,14 +1541,21 @@ impl Browser {
             let known = context.is_some();
             match context.filter(|_| !unowned) {
                 Some(context) => {
-                    let Claim { project, owner } = claim.unwrap_or(Claim {
+                    let Claim {
+                        project,
+                        owner,
+                        name,
+                    } = claim.unwrap_or(Claim {
                         project: String::new(),
                         owner: Owner::Unclaimed,
+                        name: None,
                     });
+                    let name = name.unwrap_or_else(|| self.names.reserve([]));
                     if !project.is_empty() && !registry.active.contains_key(&project) {
-                        registry.activate(&project, &id);
+                        registry.activate(&project, &name);
                     }
                     registry.tabs.push(Tab::new(
+                        name,
                         &id,
                         session.clone(),
                         project,
@@ -1770,7 +1808,7 @@ impl Browser {
                         .as_str()
                         .and_then(|payload| serde_json::from_str::<Picker>(payload).ok())
                         .map(|picker| ServerMessage::Picker {
-                            tab: id.to_owned(),
+                            tab: tab.id.clone(),
                             picker,
                         });
                 }
@@ -1790,7 +1828,7 @@ impl Browser {
                 }
                 "Runtime.bindingCalled" if params["name"] == SELECTION_BINDING => {
                     message = Some(ServerMessage::Selection {
-                        tab: id.to_owned(),
+                        tab: tab.id.clone(),
                         text: params["payload"].as_str().unwrap_or_default().to_owned(),
                     });
                 }
@@ -2041,19 +2079,29 @@ impl Browser {
     }
 
     /// Opens `url` in a new window of its own, owned by `owner`, as project `project`'s active
-    /// tab. An `incognito` tab gets a context of its own, which goes when its last tab closes.
+    /// tab named as `naming` says, and answers with its name. An `incognito` tab gets a context
+    /// of its own, which goes when its last tab closes.
     pub async fn open(
         self: &Arc<Self>,
         url: &str,
         owner: Owner,
         project: &str,
         incognito: bool,
+        naming: Naming<'_>,
     ) -> Result<String, BrowserError> {
+        let name = match naming {
+            Naming::Words => self.names.reserve([]),
+            Naming::Agent(name) => {
+                let page = names::label_of(&normalize_url(url));
+                self.names.reserve(name.into_iter().chain(page.as_deref()))
+            }
+            Naming::Kept(name) => name,
+        };
         let context = match incognito {
             true => Some(self.incognito_context().await?),
             false => None,
         };
-        let opened = self.new_tab(context.as_deref(), project, owner).await;
+        let opened = self.new_tab(context.as_deref(), project, owner, name).await;
         if let (Err(_), Some(context)) = (&opened, &context) {
             self.dispose_context(context);
         }
@@ -2067,33 +2115,43 @@ impl Browser {
         Ok(id)
     }
 
-    /// A blank tab of project `project` owned by `owner` in a new window, in browser context
-    /// `context` or the profile's own, once the registry holds it.
+    /// A blank tab `name` of project `project` owned by `owner` in a new window, in browser
+    /// context `context` or the profile's own, once the registry holds it: its name.
     async fn new_tab(
         &self,
         context: Option<&str>,
         project: &str,
         owner: Owner,
+        name: String,
     ) -> Result<String, BrowserError> {
         let mut adopted = self.adopted.subscribe();
         let mut params = json!({ "url": BLANK, "newWindow": true });
         if let Some(context) = context {
             params["browserContextId"] = json!(context);
         }
-        let id = self
-            .create_page(params, |registry, id| registry.claim(id, project, owner))
+        let never_ready = format!("tab {name} never became ready");
+        let target = self
+            .create_page(params, |registry, target| {
+                registry.claim(target, project, owner, name);
+            })
             .await?;
         let ready = async {
-            while !self.with_tab(&id, |tab| tab.ready).unwrap_or(false) {
+            loop {
+                if let Some((true, name)) =
+                    self.with_tab(&target, |tab| (tab.ready, tab.id.clone()))
+                {
+                    return Some(name);
+                }
                 if adopted.changed().await.is_err() {
-                    break;
+                    return self.with_tab(&target, |tab| tab.id.clone());
                 }
             }
         };
         time::timeout(READY_WAIT, ready)
             .await
-            .map_err(|_| BrowserError::Launch(format!("tab {id} never became ready")))?;
-        Ok(id)
+            .ok()
+            .flatten()
+            .ok_or(BrowserError::Launch(never_ready))
     }
 
     /// A page in a background window of the profile's own context that is never a tab, such as
@@ -2184,10 +2242,17 @@ impl Browser {
     }
 
     pub async fn close_tab(&self, id: &str) -> Result<(), BrowserError> {
+        let target = self.target_of(id)?;
         self.cdp
-            .call("Target.closeTarget", json!({ "targetId": id }), None)
+            .call("Target.closeTarget", json!({ "targetId": target }), None)
             .await?;
         Ok(())
+    }
+
+    /// Chromium's id of tab `id`'s page.
+    pub(crate) fn target_of(&self, id: &str) -> Result<String, BrowserError> {
+        self.with_tab(id, |tab| tab.target.clone())
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))
     }
 
     /// Closes every tab of project `project`, and waits up to [`CLOSE_WAIT`] for Chromium to
@@ -2223,10 +2288,10 @@ impl Browser {
             let mut registry = locked(&self.registry);
             match registry
                 .tab(id)
-                .map(|tab| tab.project.clone())
-                .filter(|project| !project.is_empty())
+                .filter(|tab| !tab.project.is_empty())
+                .map(|tab| (tab.project.clone(), tab.id.clone()))
             {
-                Some(project) => registry.activate(&project, id),
+                Some((project, name)) => registry.activate(&project, &name),
                 None => false,
             }
         };
@@ -2416,14 +2481,14 @@ impl Browser {
     /// A viewer's own session on tab `id`: the window renders while it lasts, and the tab comes to
     /// the front of its window.
     pub async fn attach(self: &Arc<Self>, id: &str) -> Result<ViewerSession, BrowserError> {
-        if !self.has_tab(id) {
-            return Err(BrowserError::NoTab(id.to_owned()));
-        }
+        let (tab, target) = self
+            .with_tab(id, |tab| (tab.id.clone(), tab.target.clone()))
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
         let attached = self
             .cdp
             .call(
                 "Target.attachToTarget",
-                json!({ "targetId": id, "flatten": true }),
+                json!({ "targetId": target, "flatten": true }),
                 None,
             )
             .await?;
@@ -2431,38 +2496,46 @@ impl Browser {
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        *locked(&self.registry)
+            .watchers
+            .entry(target.clone())
+            .or_default() += 1;
         let viewer = ViewerSession {
             events: self.cdp.subscribe(&session),
             browser: Arc::clone(self),
-            tab: id.to_owned(),
+            tab,
+            target,
             session,
         };
-        *locked(&self.registry)
-            .watchers
-            .entry(id.to_owned())
-            .or_default() += 1;
-        self.sync_window(id).await;
+        self.sync_window(&viewer.target).await;
         viewer.call("Page.bringToFront", json!({})).await?;
-        self.set_active(id);
+        self.set_active(&viewer.tab);
         Ok(viewer)
     }
 
     /// Every tab has a window of its own, `normal` while a viewer of any kind watches one of its
     /// tabs and `minimized` otherwise: a visible headless window renders at full rate whether
     /// anyone looks or not, and a minimized one sends no screencast frames. Popups share their
-    /// opener's window.
-    pub(crate) async fn sync_window(&self, id: &str) {
-        let watched: Vec<String> = locked(&self.registry)
-            .watchers
-            .iter()
-            .filter(|(_, count)| **count > 0)
-            .map(|(tab, _)| tab.clone())
-            .collect();
-        let Some(window) = self.window_of(id).await else {
+    /// opener's window. `page` is a tab or a page that is none, such as the DevTools reader.
+    pub(crate) async fn sync_window(&self, page: &str) {
+        let (target, watched) = {
+            let registry = locked(&self.registry);
+            let target = registry
+                .tab(page)
+                .map_or_else(|| page.to_owned(), |tab| tab.target.clone());
+            let watched: Vec<String> = registry
+                .watchers
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(target, _)| target.clone())
+                .collect();
+            (target, watched)
+        };
+        let Some(window) = self.window_of(&target).await else {
             return;
         };
-        let mut visible = watched.iter().any(|tab| tab == id);
-        for other in watched.iter().filter(|tab| *tab != id) {
+        let mut visible = watched.contains(&target);
+        for other in watched.iter().filter(|other| **other != target) {
             if visible {
                 break;
             }
@@ -2482,11 +2555,11 @@ impl Browser {
             .await;
     }
 
-    async fn window_of(&self, id: &str) -> Option<i64> {
+    async fn window_of(&self, target: &str) -> Option<i64> {
         self.cdp
             .call(
                 "Browser.getWindowForTarget",
-                json!({ "targetId": id }),
+                json!({ "targetId": target }),
                 None,
             )
             .await
@@ -2505,6 +2578,7 @@ pub(crate) enum Settled<T> {
 pub struct ViewerSession {
     browser: Arc<Browser>,
     tab: String,
+    target: String,
     session: String,
     /// Every event Chromium sends on this session.
     pub events: mpsc::UnboundedReceiver<Event>,
@@ -2517,6 +2591,11 @@ impl ViewerSession {
 
     pub fn browser(&self) -> &Arc<Browser> {
         &self.browser
+    }
+
+    /// Chromium's id of the tab's page, which its main frame shares.
+    pub(crate) fn target(&self) -> &str {
+        &self.target
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, CdpError> {
@@ -2556,7 +2635,7 @@ impl ViewerSession {
 impl Drop for ViewerSession {
     fn drop(&mut self) {
         let browser = &self.browser;
-        if let Some(count) = locked(&browser.registry).watchers.get_mut(&self.tab) {
+        if let Some(count) = locked(&browser.registry).watchers.get_mut(&self.target) {
             *count = count.saturating_sub(1);
         }
         browser.cdp.unsubscribe(&self.session);
@@ -2567,8 +2646,8 @@ impl Drop for ViewerSession {
         );
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let browser = Arc::clone(browser);
-            let tab = self.tab.clone();
-            runtime.spawn(async move { browser.sync_window(&tab).await });
+            let target = self.target.clone();
+            runtime.spawn(async move { browser.sync_window(&target).await });
         }
     }
 }
@@ -2684,8 +2763,8 @@ mod tests {
 
     const PROJECT: &str = "p1";
     const TAB: &str = "t1";
-    const RUN: &str = "brn_1";
-    const OTHER_RUN: &str = "brn_2";
+    const RUN: &str = "brn_sign-up";
+    const OTHER_RUN: &str = "brn_check-prices";
     const WAITER: &str = "s1";
     const OTHER_SESSION: &str = "s2";
     const REASON: &str = "solve the check";
@@ -2694,9 +2773,15 @@ mod tests {
     const DEFAULT_CONTEXT: &str = "c0";
     const OTHER_CONTEXT: &str = "c2";
 
+    /// The target of the tab named `id`.
+    fn target(id: &str) -> String {
+        format!("TARGET-{id}")
+    }
+
     fn tab(id: &str, project: &str, context: TabContext) -> Tab {
         Tab::new(
-            id,
+            id.to_owned(),
+            &target(id),
             String::new(),
             project.to_owned(),
             context,
@@ -2720,7 +2805,7 @@ mod tests {
             ..Registry::default()
         };
 
-        let reopened: Vec<(String, String, Owner)> = registry
+        let reopened: Vec<(String, String, Owner, String)> = registry
             .reopen_list()
             .into_iter()
             .map(
@@ -2728,13 +2813,19 @@ mod tests {
                      url,
                      owner,
                      project,
-                 }| (project, url, owner),
+                     name,
+                 }| (project, url, owner, name),
             )
             .collect();
 
         assert_eq!(
             reopened,
-            [(PROJECT.to_owned(), PAGE.to_owned(), Owner::Agent)]
+            [(
+                PROJECT.to_owned(),
+                PAGE.to_owned(),
+                Owner::Agent,
+                "kept".to_owned()
+            )]
         );
     }
 
@@ -2788,12 +2879,32 @@ mod tests {
         };
 
         let while_opening = registry.settle_orphans();
-        registry.claim("created", PROJECT, Owner::Agent);
+        registry.claim(&target("created"), PROJECT, Owner::Agent, TAB.to_owned());
         registry.creating -= 1;
         let settled = registry.settle_orphans();
 
         assert!(while_opening.is_empty(), "{while_opening:?}");
-        assert_eq!(settled, ["unowned"]);
+        assert_eq!(settled, [target("unowned")]);
+        assert_eq!(
+            registry.tab(&target("created")).map(|tab| tab.id.as_str()),
+            Some(TAB)
+        );
+    }
+
+    #[test]
+    fn a_tab_answers_to_its_name_and_its_target_and_goes_with_either() {
+        let mut registry = Registry {
+            tabs: vec![tab(TAB, PROJECT, TabContext::Default)],
+            ..Registry::default()
+        };
+        registry.activate(PROJECT, TAB);
+
+        let by_target = registry.tab(&target(TAB)).map(|tab| tab.id.clone());
+        let removed = registry.remove(&target(TAB));
+
+        assert_eq!(by_target.as_deref(), Some(TAB));
+        assert!(removed.is_some());
+        assert!(registry.active.is_empty());
     }
 
     #[test_case(Some("opener"), Some(PROJECT) ; "a_projects_tab")]

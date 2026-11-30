@@ -1,27 +1,44 @@
-import { afterEach, expect, spyOn, test } from "bun:test"
-import { act } from "react"
+import { afterEach, beforeAll, beforeEach, expect, jest, spyOn, test } from "bun:test"
+import { act, StrictMode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { setTheme } from "#web/components/theme"
-import { BROKEN_PNG_URL, DRAWING_ASSETS, GLYPH_WIDTH, PNG_URL, resetShownDrawings, shownDrawings, TALL_PNG_URL } from "#web/test/excalidraw"
+import { maxWidthQuery, PHONE_LAYOUT_PX } from "#web/lib/breakpoints"
+import { BROKEN_PNG_URL, DRAWING_ASSETS, GLYPH_WIDTH, PNG_URL, resetShownDrawings, shownDrawings, TALL_PNG_URL, type EditorProps } from "#web/test/excalidraw"
+import { toastsFromNow } from "#web/test/toasts"
+import { DRAWING_LIMITS } from "@/drawing/limits"
 import { leftOutText, OTHER_BINDINGS, OTHER_FILL } from "@/drawing/scene"
 import type { DrawingMedia } from "@/media/model"
+import { EXPECTED_HASH_FIELD } from "@/media/sheet"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { createSendGate } from "@/store/send-gate"
 import type { TextSnapshot } from "@/workbench/model"
 import { VIEW_PIXELS } from "./drawing-render"
+import { keptDrawings, SAVE_DELAY_MS } from "./drawing-saver"
 import DrawingViewer from "./drawing-viewer"
 import {
+  DONE,
+  DROP_REFUSED,
+  EDIT,
+  EMBED_REFUSED,
   EMPTY_DRAWING,
+  IMAGE_REFUSED,
+  IMAGE_TOO_HEAVY,
+  IMAGE_UNREADABLE,
   LOADING_DRAWING,
   NO_EXPORT,
+  PASTE_REFUSED,
   PAINT_FAILED,
   readOnlyText,
   RESTORE_CUTS,
   RETRY,
   shownAsText,
   STORED_VERSION,
-  UNPRICED_SCALE
+  UNPRICED_SCALE,
+  WEB_IMAGE_REFUSED,
 } from "./drawing-words"
 import { images } from "./image-store"
+import { CHANGED_ON_DISK, editsKept, KEPT_CHANGED, NOT_SAVED, RELOAD, SAVE_AS_COPY, SAVE_COPY, SAVED, SAVING, UNSAVED } from "./sheet-words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const HASH = "a".repeat(64)
@@ -42,8 +59,26 @@ const FILE_ITEM: DrawingMedia = { kind: "drawing", title: NAME, source: { type: 
 const STORED_ITEM: DrawingMedia = { kind: "drawing", title: NAME, source: { type: "media", sha256: HASH, bytes: 1 }, path: `/project/${NAME}` }
 const mounted: Root[] = []
 const spies: { mockRestore: () => void }[] = []
+let store: AppStore
+
+/** Loads the editor before any test opens it, so its first opening waits on no compile. */
+beforeAll(() => import("./drawing-editor"))
+
+beforeEach(() => {
+  store = createAppStore({
+    fetch: () => new Promise(() => undefined),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  for (const entry of keptDrawings.all()) keptDrawings.drop(entry)
+})
 
 afterEach(async () => {
+  jest.useRealTimers()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   await new Promise((resolve) => setImmediate(resolve))
   for (const spy of spies.splice(0)) spy.mockRestore()
@@ -74,10 +109,18 @@ function serve(...replies: Response[]) {
   return { fetch, release }
 }
 
-function mount(item: DrawingMedia, file?: TextSnapshot) {
+/** Shows `item` as a tab does, under React's StrictMode when `strict`, which sets each component up,
+ * cleans it up, and sets it up again as it mounts. */
+function mount(item: DrawingMedia, file?: TextSnapshot, editable?: boolean, reread?: () => Promise<unknown>, strict = false) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  act(() => root.render(<DrawingViewer item={item} snapshot={file} />))
+  const viewer = (
+    <StoreContext.Provider value={store}>
+      <DrawingViewer item={item} snapshot={file} reread={reread} editable={editable} />
+    </StoreContext.Provider>
+  )
+  act(() => root.render(strict ? <StrictMode>{viewer}</StrictMode> : viewer))
+  return root
 }
 
 const status = () => document.querySelector('[data-testid="drawing-viewer"] [role="status"]')?.textContent
@@ -277,4 +320,625 @@ test.each([
   await settled(() => placeholder() === EMPTY_DRAWING)
 
   expect(shownDrawings.pictures).toEqual([])
+})
+
+const SAVED_HASH = "b".repeat(64)
+const OUTSIDE_HASH = "c".repeat(64)
+const WRITE_ROUTE = "/write-bytes"
+const STALE = "The file changed since it was read; reload it before saving"
+const EXISTS = "A file is already there."
+const SESSION = "s"
+const COPY_NAME = "flow (copy).excalidraw"
+const LINK = "https://example.com/spec"
+const MOVED = { ...BOX, x: 40, version: 2 }
+
+type Written = { path: string; base: string | null; text: string }
+
+/** The worktree's files as the write route serves them: a write over a version the file no longer
+ * holds is refused, and one without a version makes a new file. */
+class Disk {
+  readonly files = new Map<string, string>([[NAME, HASH]])
+  readonly writes: Written[] = []
+  private held: Promise<void> | null = null
+
+  constructor() {
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(((input: string, init?: RequestInit) => this.serve(input, init)) as unknown as typeof globalThis.fetch)
+    spies.push(fetch)
+  }
+
+  /** Holds each write from here on until the function this answers runs. */
+  holdWrites(): () => void {
+    let answer = () => {}
+    this.held = new Promise((resolve) => (answer = resolve))
+    return answer
+  }
+
+  private async serve(input: string, init: RequestInit = {}): Promise<Response> {
+    const url = new URL(input, location.origin)
+    const path = url.searchParams.get("path") ?? ""
+    if (url.pathname.endsWith("/tree")) return Response.json({ entries: [...this.files.keys()].map((name) => ({ path: name, kind: "file", symlink: false, bytes: 1, ignored: false })), truncated: false })
+    if (!url.pathname.endsWith(WRITE_ROUTE)) return new Promise(() => undefined)
+    const base = url.searchParams.get(EXPECTED_HASH_FIELD)
+    this.writes.push({ path, base, text: await new Response(init.body).text() })
+    if (this.held) await this.held
+    if (base === null) {
+      if (this.files.has(path)) return new Response(EXISTS, { status: 409 })
+      this.files.set(path, SAVED_HASH)
+      return Response.json({ hash: SAVED_HASH })
+    }
+    if (this.files.get(path) !== base) return new Response(STALE, { status: 412 })
+    this.files.set(path, SAVED_HASH)
+    return Response.json({ hash: SAVED_HASH })
+  }
+}
+
+const editor = () => shownDrawings.editor!
+const editorRoot = () => document.querySelector<HTMLElement>('[data-testid="drawing-editor"]')
+const conflict = () => document.querySelector('[data-testid="drawing-conflict"]')
+const kept = () => document.querySelector('[data-testid="drawing-kept"]')
+const dialog = () => document.querySelector('[role="dialog"]')
+const buttons = () => [...document.querySelectorAll("button")].map((found) => found.textContent)
+
+function within(text: string, scope: Element): HTMLButtonElement {
+  const found = [...scope.querySelectorAll("button")].find((candidate) => candidate.textContent === text)
+  if (!found) throw new Error(`no ${text} button`)
+  return found
+}
+
+function leave(): boolean {
+  const event = new Event("beforeunload", { cancelable: true })
+  window.dispatchEvent(event)
+  return event.defaultPrevented
+}
+
+async function settle() {
+  let rounds = 0
+  await settled(() => rounds++ === SETTLE_ROUNDS / 2)
+}
+
+async function elapse(ms: number) {
+  await act(async () => jest.advanceTimersByTime(ms))
+  await settle()
+}
+
+/** Shows the worktree drawing of `elements` as its Files tab does, which reads the file anew through
+ * `reread`, and opens it in the editor, under StrictMode when `strict`. */
+async function editing(reread?: () => Promise<unknown>, { elements = [BOX], strict = false }: { elements?: object[]; strict?: boolean } = {}) {
+  mount(FILE_ITEM, snapshot(drawing(elements)), undefined, reread, strict)
+  await settled(() => pictures().length === 1)
+  jest.useFakeTimers()
+  await act(async () => button(EDIT).click())
+  await settled(() => editorRoot() !== null && shownDrawings.editor !== undefined)
+}
+
+/** The image files of a scene that shows none, the same object each time, as the package hands it on. */
+const NO_FILES = {}
+
+/** Has the editor report its scene as `elements`, as it does once it opens and after each edit. */
+function changeTo(elements: object[]) {
+  act(() => editor().onChange(elements as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, NO_FILES))
+}
+
+/** Has the person point in the editor, which a script cannot fake in a browser. */
+function touch() {
+  const event = new Event("pointerdown", { bubbles: true })
+  Object.defineProperty(event, "isTrusted", { value: true })
+  editorRoot()!.dispatchEvent(event)
+}
+
+async function edited() {
+  changeTo([BOX])
+  touch()
+  changeTo([MOVED])
+}
+
+const savedText = (elements: object[]) => JSON.stringify({ type: "excalidraw", version: 2, source: "https://caudra.ai", saved: "local", elements, appState: { viewBackgroundColor: "#ffffff" }, files: {} })
+
+test.each<[string, () => void, DrawingMedia, boolean | undefined]>([
+  ["a stored version", () => {}, STORED_ITEM, undefined],
+  ["a tab whose text holds edits", () => {}, FILE_ITEM, false],
+  ["a page laid out for a phone", () => {
+    const phone = maxWidthQuery(PHONE_LAYOUT_PX)
+    spies.push(spyOn(window, "matchMedia").mockImplementation((query) => ({ matches: query === phone, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList))
+  }, FILE_ITEM, undefined],
+])("%s shows its drawing with no Edit", async (_, setUp, item, editable) => {
+  setUp()
+  if (item.source.type === "media") serve(new Response(drawing([BOX]))).release()
+  mount(item, item.source.type === "file" ? snapshot(drawing([BOX])) : undefined, editable)
+  await settled(() => pictures().length === 1)
+
+  expect(buttons()).not.toContain(EDIT)
+})
+
+test("a drawing that keeps an image it does not show has no Edit", async () => {
+  mount(FILE_ITEM, snapshot(drawing([BOX, { ...BOX, id: "photo", type: "image", fileId: "missing" }])))
+  await settled(() => pictures().length === 1)
+
+  expect(buttons()).not.toContain(EDIT)
+})
+
+test("an empty worktree drawing opens in the editor", async () => {
+  mount(FILE_ITEM, snapshot(drawing([])))
+  await settled(() => placeholder() === EMPTY_DRAWING)
+  await act(async () => button(EDIT).click())
+  await settled(() => editorRoot() !== null)
+
+  expect(editor().initialData.elements).toEqual([])
+})
+
+test("the editor opens the file's scene with no way to open, export, share, embed the web, or reach a library, and the image tool kept", async () => {
+  await editing()
+  const props = editor()
+
+  expect(props.initialData).toEqual({ elements: [BOX], appState: { viewBackgroundColor: "#ffffff" }, files: {}, scrollToContent: true })
+  expect(props.UIOptions).toEqual({
+    canvasActions: { changeViewBackgroundColor: true, clearCanvas: false, export: false, loadScene: false, saveAsImage: false, saveToActiveFile: false, toggleTheme: false },
+    tools: { image: true },
+  })
+  expect(props).toMatchObject({ aiEnabled: false, imageOptions: { maxWidthOrHeight: 1440, maxFileSizeBytes: 4 * 1024 * 1024 } })
+  expect((props.validateEmbeddable as () => boolean)()).toBe(false)
+  expect([...document.querySelectorAll("[data-menu-item]")].map((item) => item.getAttribute("data-menu-item"))).toEqual(["SearchMenu", "Help", "Preferences", "ChangeCanvasBackground"])
+})
+
+test("the editor opens the elements, images, and settings the viewer admitted, and none of the other state the file holds", async () => {
+  const photo = { ...BOX, id: "photo", type: "image", fileId: "photo-file" }
+  const appState = { viewBackgroundColor: "#fafafa", gridSize: 40, gridModeEnabled: "yes", openSidebar: { name: "default", tab: "library" }, openDialog: { name: "help" } }
+  const files = { "photo-file": { id: "inner", mimeType: "image/jpeg", dataURL: PNG_URL, created: 1 } }
+  mount(FILE_ITEM, snapshot(drawing([BOX, photo], { appState, files })))
+  await settled(() => pictures().length === 1)
+  await act(async () => button(EDIT).click())
+  await settled(() => shownDrawings.editor !== undefined)
+  const { initialData } = editor()
+
+  expect(initialData.appState).toEqual({ viewBackgroundColor: "#fafafa", gridSize: 40 })
+  expect(initialData.files).toEqual({ "photo-file": { id: "photo-file", mimeType: "image/png", dataURL: PNG_URL, created: expect.any(Number) } })
+})
+
+const PNG_BYTES = Uint8Array.from(atob(PNG_URL.slice(PNG_URL.indexOf(",") + 1)), (char) => char.charCodeAt(0))
+/** The SHA-1 digest the pinned Excalidraw names `PNG_BYTES` by. */
+const PNG_ID = new Bun.CryptoHasher("sha1").update(PNG_BYTES).digest("hex")
+
+test.each<[string, File, string | null]>([
+  ["a PNG", new File([PNG_BYTES], "image.png", { type: "image/png" }), PNG_ID],
+  ["a PNG named as a drawing", new File([PNG_BYTES], "scene.excalidraw", { type: "image/png" }), PNG_ID],
+  ["a PNG that claims to be a WebP", new File([PNG_BYTES], "image.webp", { type: "image/webp" }), null],
+  ["an SVG", new File(["<svg/>"], "image.svg", { type: "image/svg+xml" }), null],
+  ["a PDF", new File(["%PDF-1.7"], "image.pdf", { type: "application/pdf" }), null],
+])("the editor names an image it inserts from %s by its bytes, once they are an image of the type it claims", async (_, file, id) => {
+  await editing()
+  const named = (editor().generateIdForFile as (file: File) => Promise<string>)(file)
+
+  if (id !== null) expect(await named).toBe(id)
+  else expect(named).rejects.toThrow(IMAGE_REFUSED)
+})
+
+test.each<[string, string, string | null, string | undefined]>([
+  ["one the drawing takes", PNG_URL, null, undefined],
+  ["one this browser does not decode whole", BROKEN_PNG_URL, IMAGE_UNREADABLE, undefined],
+  ["one the package fails to load, though this browser decodes it", PNG_URL, IMAGE_UNREADABLE, "photo"],
+])("an image added in the editor stays when it is %s, else goes again with why", async (_, dataURL, refusal, unloadable) => {
+  await editing()
+  shownDrawings.unloadable = unloadable
+  const shown = toastsFromNow()
+  const photo = { ...BOX, id: "photo", type: "image", fileId: "photo" }
+  const updates: object[] = []
+  const api = { getSceneElementsIncludingDeleted: () => [BOX, photo], updateScene: (update: object) => updates.push(update) }
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)(api))
+  changeTo([BOX])
+  act(() => editor().onChange([BOX, photo] as EditorProps["initialData"]["elements"], {}, { photo: { id: "photo", mimeType: "image/png", dataURL } }))
+  await settle()
+
+  expect(updates).toEqual(refusal ? [{ elements: [BOX, { ...photo, isDeleted: true, version: 1 }], appState: { selectedElementIds: {} }, captureUpdate: "NEVER" }] : [])
+  expect(shown()).toMatchObject(refusal ? [{ type: "error", title: refusal }] : [])
+})
+
+test("an image added past the bytes a drawing may hold goes again, and the notice says the drawing would be too heavy", async () => {
+  await editing()
+  const shown = toastsFromNow()
+  const photo = { ...BOX, id: "photo", type: "image", fileId: "photo", padding: " ".repeat(DRAWING_LIMITS.bytes) }
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getSceneElementsIncludingDeleted: () => [BOX, photo], updateScene: () => {} }))
+  changeTo([BOX])
+  act(() => editor().onChange([BOX, photo] as EditorProps["initialData"]["elements"], {}, { photo: { id: "photo", mimeType: "image/png", dataURL: PNG_URL } }))
+  await settle()
+
+  expect(shown()).toMatchObject([{ type: "error", title: IMAGE_TOO_HEAVY }])
+})
+
+test.each([
+  ["web embeds", { elements: [{ type: "embeddable" }] }, EMBED_REFUSED],
+  ["images from the web", { mixedContent: [{ type: "imageUrl" }] }, WEB_IMAGE_REFUSED],
+  ["an image file at a URL", { elements: [{ id: "photo", type: "image", fileId: "photo" }], files: { photo: { id: "photo", mimeType: "image/png", dataURL: "https://example.com/photo.png" } } }, IMAGE_REFUSED],
+  ["what it cannot read", { elements: "rectangle" }, PASTE_REFUSED],
+  ["the editor's own elements", { elements: [{ type: "rectangle" }, { id: "photo", type: "image", fileId: "photo" }], files: { photo: { id: "photo", mimeType: "image/png", dataURL: PNG_URL } } }, null],
+  ["plain text", { text: "a note" }, null],
+])("a paste of %s goes in only when the editor takes it", async (_, pasted, refusal) => {
+  await editing()
+  const shown = toastsFromNow()
+
+  expect((editor().onPaste as (data: object) => boolean)(pasted)).toBe(refusal === null)
+  expect(shown()).toMatchObject(refusal === null ? [] : [{ type: "error", title: refusal }])
+})
+
+test("a drop of anything but image files is refused before the editor sees it", async () => {
+  await editing()
+  const shown = toastsFromNow()
+  const drop = new Event("drop", { bubbles: true, cancelable: true })
+  Object.defineProperty(drop, "dataTransfer", { value: { types: ["text/uri-list"], files: [] } })
+  const seen = spyOn(drop, "stopPropagation")
+
+  editorRoot()!.querySelector('[data-testid="excalidraw"]')!.dispatchEvent(drop)
+  expect([drop.defaultPrevented, seen.mock.calls.length]).toEqual([true, 1])
+  expect(shown()).toMatchObject([{ type: "error", title: DROP_REFUSED }])
+})
+
+test("a link in the drawing opens in a new tab with no way back to this page, and one no link may hold opens nothing", async () => {
+  await editing()
+  const opened = spyOn(window, "open").mockImplementation(() => null)
+  spies.push(opened)
+  const follow = (link: string) => {
+    const event = new CustomEvent("link", { cancelable: true })
+    ;(editor().onLinkOpen as (element: object, event: Event) => void)({ link }, event)
+    return event.defaultPrevented
+  }
+
+  expect([follow(LINK), follow("javascript:alert(1)")]).toEqual([true, true])
+  expect(opened.mock.calls).toEqual([[LINK, "_blank", "noopener,noreferrer"]])
+})
+
+test("opening and closing the editor writes nothing, though it settles the scene it opened", async () => {
+  const disk = new Disk()
+  await editing()
+  changeTo([BOX])
+  changeTo([{ ...BOX, version: 3 }])
+  await elapse(SAVE_DELAY_MS)
+  await act(async () => button(DONE).click())
+  await settled(() => pictures().length === 1)
+
+  expect(disk.writes).toEqual([])
+})
+
+test("an edit is saved over the version the editor opened a second after the last, and Done shows the saved drawing while the tab reads the file anew", async () => {
+  const disk = new Disk()
+  const reread = jest.fn(() => new Promise(() => undefined))
+  await editing(reread)
+  await edited()
+  expect(status()).toBe(UNSAVED)
+
+  await elapse(SAVE_DELAY_MS - 1)
+  expect(disk.writes).toEqual([])
+  await elapse(1)
+  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
+  expect(status()).toBe(SAVED)
+
+  await act(async () => button(DONE).click())
+  await settled(() => pictures().length === 1)
+  expect(disk.writes).toHaveLength(1)
+  expect(reread).toHaveBeenCalledTimes(1)
+  expect(shownDrawings.pictures.at(-1)!.data.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }])
+})
+
+test("an edit in an editor that React set up, cleaned up, and set up again, as StrictMode does, is saved", async () => {
+  const disk = new Disk()
+  await editing(undefined, { strict: true })
+  await edited()
+  await act(async () => button(DONE).click())
+  await settled(() => pictures().length === 1)
+
+  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
+})
+
+test("a shape moved beside an element at the highest version a number holds exactly is saved, and opens moved", async () => {
+  const disk = new Disk()
+  const worn = { ...BOX, id: "worn", x: 200, version: Number.MAX_SAFE_INTEGER }
+  const shape = { ...BOX, version: 1 }
+  await editing(undefined, { elements: [shape, worn] })
+  changeTo([shape, worn])
+  touch()
+  changeTo([MOVED, worn])
+  await act(async () => button(DONE).click())
+  await settled(() => pictures().length === 1)
+  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED, worn]) }])
+
+  act(() => mounted.pop()!.unmount())
+  mount(FILE_ITEM, { kind: "text", contents: disk.writes[0].text, hash: SAVED_HASH })
+  await settled(() => pictures().length === 1)
+  await act(async () => button(EDIT).click())
+  await settled(() => editorRoot() !== null)
+  expect(editor().initialData.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: worn.id, x: worn.x }])
+})
+
+test("an element moved again past the highest version a number holds exactly, which its version no longer counts, is saved as it was moved last", async () => {
+  const disk = new Disk()
+  const worn = { ...BOX, id: "worn", x: 200, version: Number.MAX_SAFE_INTEGER, versionNonce: 1 }
+  await editing(undefined, { elements: [worn] })
+  changeTo([worn])
+  touch()
+  changeTo([{ ...worn, x: 250, version: worn.version + 1, versionNonce: 2 }])
+  const last = { ...worn, x: 300, version: worn.version + 2, versionNonce: 3 }
+  changeTo([last])
+  await act(async () => button(DONE).click())
+  await settled(() => pictures().length === 1)
+
+  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([last]) }])
+})
+
+test("once the tab has read the file anew after Done, the viewer holds the file as it is, though another program put back the version the editor opened", async () => {
+  new Disk()
+  let read = () => {}
+  await editing(() => new Promise<void>((resolve) => (read = resolve)))
+  await edited()
+  await act(async () => button(DONE).click())
+  await settled(() => editorRoot() === null && pictures().length === 1)
+  read()
+  await settle()
+  await act(async () => button(EDIT).click())
+  await settled(() => editorRoot() !== null)
+
+  expect(editor().initialData.elements).toEqual([BOX])
+})
+
+test("Done saves the edits at once, then shows the saved drawing", async () => {
+  const disk = new Disk()
+  await editing()
+  await edited()
+  const answer = disk.holdWrites()
+
+  await act(async () => button(DONE).click())
+  await settle()
+  expect([status(), editorRoot() !== null]).toEqual([SAVING, true])
+  answer()
+  await settled(() => pictures().length === 1)
+  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
+})
+
+/** Edits the drawing after another program changed its file, and lets the save find out. */
+async function conflicted(disk: Disk, reread?: () => Promise<unknown>) {
+  await editing(reread)
+  disk.files.set(NAME, OUTSIDE_HASH)
+  await edited()
+  await elapse(SAVE_DELAY_MS)
+}
+
+test("an edit the file refuses for changing since stays in the editor, which saves no more until asked", async () => {
+  const disk = new Disk()
+  await conflicted(disk)
+
+  expect([status(), conflict()?.querySelector("p")?.textContent]).toEqual([NOT_SAVED, CHANGED_ON_DISK])
+  changeTo([{ ...MOVED, version: 3 }])
+  await elapse(SAVE_DELAY_MS)
+  expect(disk.writes).toHaveLength(1)
+})
+
+test("Save as copy writes the edits to a new file beside the drawing, and Reload shows the file as it is", async () => {
+  const disk = new Disk()
+  await conflicted(disk)
+
+  await act(async () => within(SAVE_AS_COPY, conflict()!).click())
+  await settled(() => dialog()?.querySelector("input") != null)
+  expect(dialog()!.querySelector("input")!.value).toBe(COPY_NAME)
+  await act(async () => within(SAVE_COPY, dialog()!).click())
+  await settled(() => editorRoot() === null)
+
+  expect(disk.writes.at(-1)).toEqual({ path: COPY_NAME, base: null, text: savedText([MOVED]) })
+})
+
+test("Reload drops the edits and has the tab read the file from disk again", async () => {
+  const disk = new Disk()
+  const reread = jest.fn(async () => {})
+  await conflicted(disk, reread)
+
+  await act(async () => within(RELOAD, conflict()!).click())
+  await act(async () => within(RELOAD, dialog()!).click())
+  await settled(() => editorRoot() === null)
+
+  expect([disk.writes.length, reread.mock.calls.length]).toEqual([1, 1])
+})
+
+test("an editor that goes saves its edits, and until the file has them a prompt waits and leaving the page asks first", async () => {
+  const disk = new Disk()
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
+  await editing()
+  await edited()
+  const answer = disk.holdWrites()
+
+  act(() => mounted.pop()!.unmount())
+  let passed = false
+  void gate.pass(SESSION).then(() => (passed = true))
+  await settle()
+  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
+  expect([passed, leave()]).toEqual([false, true])
+
+  answer()
+  await settle()
+  expect([passed, gate.holds(SESSION), leave()]).toEqual([true, false, false])
+})
+
+/** Holds every image decode from here on until the function this answers runs. */
+function holdDecodes(): () => void {
+  const decode = globalThis.createImageBitmap
+  let release = () => {}
+  const held = new Promise<void>((resolve) => (release = resolve))
+  spies.push(spyOn(globalThis, "createImageBitmap").mockImplementation((async (image: Blob) => (await held, decode(image))) as typeof createImageBitmap))
+  return release
+}
+
+const PHOTO = { ...BOX, id: "photo", type: "image", fileId: "photo", version: 1 }
+const PHOTO_FILES = { photo: { id: "photo", mimeType: "image/png", dataURL: PNG_URL } }
+const writtenIds = (disk: Disk) => disk.writes.map(({ text }) => (JSON.parse(text) as { elements: { id: string }[] }).elements.map(({ id }) => id))
+
+test.each<[string, (gate: ReturnType<typeof createSendGate>) => void, boolean]>([
+  ["Done", () => button(DONE).click(), false],
+  ["a prompt", (gate) => void gate.pass(SESSION), false],
+  ["the editor going", () => mounted.pop()!.unmount(), false],
+  ["Done after undo", () => button(DONE).click(), true],
+])("%s waits for the check of an image added while it runs, and saves only what the check admits", async (_, leave, undone) => {
+  const disk = new Disk()
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
+  await editing()
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getSceneElementsIncludingDeleted: () => [], updateScene: () => {} }))
+  changeTo([BOX])
+  touch()
+  const release = holdDecodes()
+  act(() => editor().onChange([BOX, PHOTO] as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, PHOTO_FILES))
+  if (undone) changeTo([MOVED])
+  act(() => leave(gate))
+  await settle()
+  expect(disk.writes).toEqual([])
+
+  release()
+  await settle()
+  expect(writtenIds(disk)).toEqual([undone ? [BOX.id] : [BOX.id, PHOTO.id]])
+})
+
+test("a prompt waits for every edit, those made while its save runs among them", async () => {
+  const disk = new Disk()
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
+  await editing()
+  await edited()
+  const answer = disk.holdWrites()
+  let passed = false
+  void gate.pass(SESSION).then(() => (passed = true))
+  await settle()
+  changeTo([{ ...MOVED, x: 80, version: 3 }])
+  answer()
+  await settle()
+
+  expect([passed, disk.writes.map(({ text }) => (JSON.parse(text) as { elements: { x: number }[] }).elements[0].x)]).toEqual([true, [MOVED.x, 80]])
+})
+
+test("edits a going editor's file refuses wait for the drawing's next view, which saves them as a copy", async () => {
+  const disk = new Disk()
+  await conflicted(disk)
+  const shown = toastsFromNow()
+
+  act(() => mounted.pop()!.unmount())
+  await settle()
+  expect(shown()).toMatchObject([{ type: "error", title: editsKept(NAME) }])
+  expect(keptDrawings.all()).toMatchObject([{ text: savedText([MOVED]) }])
+
+  jest.useRealTimers()
+  mount(FILE_ITEM, snapshot(drawing([BOX])))
+  await settled(() => kept() !== null)
+  expect(kept()!.querySelector("p")?.textContent).toBe(KEPT_CHANGED)
+  await act(async () => within(SAVE_AS_COPY, kept()!).click())
+  await settled(() => dialog()?.querySelector("input") != null)
+  await act(async () => within(SAVE_COPY, dialog()!).click())
+  await settled(() => kept() === null)
+
+  expect(disk.writes.at(-1)).toEqual({ path: COPY_NAME, base: null, text: savedText([MOVED]) })
+})
+
+test("an editor that goes while a save retries an edit the file refused waits for that save, and keeps nothing once the file takes it", async () => {
+  const disk = new Disk()
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
+  await conflicted(disk)
+  disk.files.set(NAME, HASH)
+  const answer = disk.holdWrites()
+  const shown = toastsFromNow()
+  await act(async () => button(DONE).click())
+  await settle()
+
+  act(() => mounted.pop()!.unmount())
+  let passed = false
+  void gate.pass(SESSION).then(() => (passed = true))
+  await settle()
+  expect([disk.writes.length, passed, keptDrawings.all()]).toEqual([2, false, []])
+  answer()
+  await settle()
+  expect([passed, gate.holds(SESSION), keptDrawings.all(), shown()]).toEqual([true, false, [], []])
+})
+
+/** Has the person drop `files` on the editor, whose package puts each into the scene as `PHOTO`
+ * once the editor hands them on, and holds the reading of each file until the function this
+ * answers runs. */
+function dropHeld(): () => void {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => (release = resolve))
+  class HeldFile extends File {
+    override async arrayBuffer() {
+      await held
+      return super.arrayBuffer()
+    }
+  }
+  const insertImages = async () => editor().onChange([BOX, PHOTO] as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, PHOTO_FILES)
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getSceneElementsIncludingDeleted: () => [BOX, PHOTO], updateScene: () => {}, getAppState: () => ({}), insertImages }))
+  const drop = new Event("drop", { bubbles: true, cancelable: true })
+  Object.defineProperty(drop, "dataTransfer", { value: { files: [new HeldFile([PNG_BYTES], "photo.png", { type: "image/png" })] } })
+  editorRoot()!.dispatchEvent(drop)
+  return release
+}
+
+test.each<[string, (gate: ReturnType<typeof createSendGate>) => Promise<unknown>]>([
+  ["Done", async () => button(DONE).click()],
+  ["a prompt", (gate) => gate.pass(SESSION)],
+])("%s on an editor that shows no edit waits for an image it is still verifying, and saves it", async (_, leave) => {
+  const disk = new Disk()
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
+  await editing()
+  changeTo([BOX])
+  const release = dropHeld()
+  let left = false
+  act(() => void leave(gate).then(() => (left = true)))
+  await settle()
+  expect([disk.writes, editorRoot() !== null]).toEqual([[], true])
+
+  release()
+  await settle()
+  expect(writtenIds(disk)).toEqual([[BOX.id, PHOTO.id]])
+  await settled(() => left || editorRoot() === null)
+})
+
+test("an editor that goes while an image waits for its file holds no prompt afterwards", async () => {
+  new Disk()
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
+  await editing()
+  changeTo([BOX])
+  touch()
+  act(() => editor().onChange([BOX, { ...PHOTO, fileId: null }] as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, {}))
+
+  act(() => mounted.pop()!.unmount())
+  let passed = false
+  void gate.pass(SESSION).then(() => (passed = true))
+  await settle()
+  expect([passed, gate.holds(SESSION)]).toEqual([true, false])
+})
+
+test("an image goes in under a fresh id when the drawing holds another file under its digest, and under its digest again once the editor named that from its bytes", async () => {
+  await editing()
+  const files: Record<string, object> = { [PNG_ID]: { id: PNG_ID, mimeType: "image/png", dataURL: TALL_PNG_URL } }
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getFiles: () => files }))
+  const name = () => (editor().generateIdForFile as (file: File) => Promise<string>)(new File([PNG_BYTES], "image.png", { type: "image/png" }))
+  const foreign = await name()
+  delete files[PNG_ID]
+  const own = await name()
+  files[PNG_ID] = { id: PNG_ID, mimeType: "image/png", dataURL: PNG_URL }
+
+  expect([foreign === PNG_ID, own, await name()]).toEqual([false, PNG_ID, PNG_ID])
+})
+
+test("pasted elements whose image file id the drawing holds other bytes under show their own image", async () => {
+  await editing()
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getFiles: () => ({ shared: { id: "shared", mimeType: "image/png", dataURL: TALL_PNG_URL } }) }))
+  const pasted: { elements: { fileId: string }[]; files: Record<string, object> } = { elements: [{ ...PHOTO, fileId: "shared" }], files: { shared: { id: "shared", mimeType: "image/png", dataURL: PNG_URL } } }
+
+  expect((editor().onPaste as (data: object) => boolean)(pasted)).toBe(true)
+  const [{ fileId }] = pasted.elements
+  expect([fileId === "shared", pasted.files]).toEqual([false, { [fileId]: { id: fileId, mimeType: "image/png", dataURL: PNG_URL } }])
+})
+
+test("an image whose file id a plain object holds as its own field opens in the editor under a fresh id", async () => {
+  mount(FILE_ITEM, snapshot(drawing([BOX, { ...PHOTO, fileId: "constructor" }], { files: { constructor: { id: "constructor", mimeType: "image/png", dataURL: PNG_URL } } })))
+  await settled(() => pictures().length === 1)
+  await act(async () => button(EDIT).click())
+  await settled(() => shownDrawings.editor !== undefined)
+  const { elements, files } = editor().initialData as unknown as { elements: { fileId?: string }[]; files: Record<string, { id: string; dataURL: string }> }
+  const fileId = elements[1].fileId!
+
+  expect([fileId === "constructor", Object.keys(files), files[fileId]?.dataURL]).toEqual([false, [fileId], PNG_URL])
 })

@@ -17,9 +17,10 @@ use crate::dom::Capabilities;
 use crate::extensions;
 use crate::filters::FilterEngine;
 use crate::launch::launch;
+use crate::names::TabNames;
 use crate::profile::Profile;
 use crate::sandbox::Sandbox;
-use crate::tabs::{Browser, Files, Reopen};
+use crate::tabs::{Browser, Files, Naming, Reopen};
 use crate::wire::ServerMessage;
 
 /// Messages a slow viewer may fall behind by before it rereads the tab list.
@@ -50,6 +51,8 @@ pub struct Launch {
     /// Where Chromium's stderr goes.
     pub log: PathBuf,
     pub sandbox: Sandbox,
+    /// The tab names every browser of the server draws from.
+    pub names: TabNames,
 }
 
 pub struct Supervisor {
@@ -292,6 +295,7 @@ impl Supervisor {
             setup.files.clone(),
             setup.executable.flavor,
             self.filters.subscribe(),
+            setup.names.clone(),
         )
         .await?;
         #[cfg(unix)]
@@ -371,15 +375,19 @@ impl Supervisor {
     }
 }
 
-/// Opens `tabs` again, each in its project.
+/// Opens `tabs` again, each in its project under the name it had.
 async fn restore(browser: &Arc<Browser>, tabs: Vec<Reopen>) {
     for Reopen {
         url,
         owner,
         project,
+        name,
     } in tabs
     {
-        if let Err(error) = browser.open(&url, owner, &project, false).await {
+        if let Err(error) = browser
+            .open(&url, owner, &project, false, Naming::Kept(name))
+            .await
+        {
             tracing::warn!(%error, %url, project, "could not reopen a tab");
         }
     }
@@ -391,7 +399,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Launch, Supervisor};
+    use super::{Launch, Supervisor, TabNames};
     use crate::BrowserError;
     use crate::discover::{Flavor, Found, Source};
     use crate::profile::Profile;
@@ -423,6 +431,7 @@ mod tests {
             },
             log: state.path().join("chrome.log"),
             sandbox: Sandbox::of_this_machine(true),
+            names: TabNames::default(),
         });
 
         let started = supervisor.browser().await.map(drop);

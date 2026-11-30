@@ -11,13 +11,14 @@ import { emptySession } from "@/chat/reducer"
 import { NO_USAGE } from "@/chat/turns"
 import type { ChatItem } from "@/chat/types"
 import { MAX_IMAGE_BYTES } from "@/composer/draft"
+import { DRAWING_LIMITS } from "@/drawing/limits"
 import { leftOutText, OTHER_FILL } from "@/drawing/scene"
 import { previewText } from "@/media/sheet"
 import type { SheetMedia } from "@/media/model"
 import { SESSION_FIELD } from "@/media/source"
 import type { Project } from "@/projects/api"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import ArtifactsPanel, { ARTIFACTS, ATTACH_TO_CHAT, SAVE_TO_PROJECT, SHOW_LATEST } from "./artifacts-panel"
+import ArtifactsPanel, { ARTIFACTS, ATTACH_TO_CHAT, SAVE_TO_PROJECT, SHOW_LATEST, tooLargeToSave } from "./artifacts-panel"
 import { ATTACHED_SIDE } from "./drawing-render"
 import { notDrawn, pictureNote } from "./drawing-words"
 import { images } from "./image-store"
@@ -41,6 +42,9 @@ const FILE_ROUTE = `/api/n/self/worktrees/${WORKTREE}/sheet?path=budget.xlsx`
 const DRAWING = "flow.excalidraw"
 /** The bytes a PNG of a photo holds for each pixel, which does not compress. */
 const PHOTO_PIXEL_BYTES = 4
+/** The most a project copy of anything but a drawing holds. */
+const FILE_BYTES = 8 * 1024 * 1024
+const SAVE_DIALOG = "Pick where a copy"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -187,6 +191,22 @@ test("a workbook attaches the cells its call left, as text", async () => {
   await click(ATTACH_TO_CHAT)
 
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: BOOK.title, text: previewText(BOOK) }])
+})
+
+const drawingCall = () => tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })
+
+test.each<[string, () => ChatItem, number, string | null]>([
+  ["a drawing over the bound of other files", drawingCall, FILE_BYTES + 1, null],
+  ["a drawing over its own bound", drawingCall, DRAWING_LIMITS.bytes + 1, tooLargeToSave("drawing")],
+  ["a page over the bound of other files", () => ITEMS[0], FILE_BYTES + 1, tooLargeToSave("html")]
+])("Save to project on %s", async (_name, item, bytes, refusal) => {
+  const shown = toastsFromNow()
+  await mount("", [item()])
+  globalThis.fetch = (async () => new Response(new Uint8Array(bytes))) as unknown as typeof fetch
+  await click(SAVE_TO_PROJECT)
+  await settled(() => shown().length > 0 || document.body.textContent!.includes(SAVE_DIALOG))
+
+  expect(shown()).toMatchObject(refusal === null ? [] : [{ type: "error", title: refusal }])
 })
 
 /** Attaches the drawing whose file holds `elements` and `files` from a page in the dark theme, and

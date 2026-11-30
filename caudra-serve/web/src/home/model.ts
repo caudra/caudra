@@ -1,9 +1,11 @@
+import type { WorktreeRef } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { groupHolds, groupProject, PLACE_SEPARATOR, placeLabel, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { worktreeForest, type WorktreeNode } from "@/projects/forest"
 import type { ListedSession } from "@/sessions/api"
 import { byWorkingOrder, needsUser, ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
-import { projectsOf, remoteMachines, type AppState } from "@/store"
+import { projectsOf, remoteMachines, type AppState, type RecentFile } from "@/store"
+import { browsable } from "@/workbench/model"
 
 /** What Home reads of the store. */
 export type HomeState = Pick<
@@ -157,6 +159,33 @@ export function homePlaces(state: HomeState): HomePlace[] {
   const places = flatten(trees, 0)
   const picked = group === null ? undefined : places.find((place) => place.worktree !== null && place.group.sessions === group.sessions)
   return picked === undefined ? places : [{ ...picked, depth: 0 }]
+}
+
+/** The one git checkout `places` hold, when they hold one and nothing else. */
+export function soleCheckout(places: HomePlace[]): { place: HomePlace; worktree: Worktree; ref: WorktreeRef } | null {
+  const [place, ...rest] = places
+  if (place === undefined || rest.length > 0 || place.worktree === null) return null
+  const { instance } = place.group
+  return { place, worktree: place.worktree, ref: { node: nodeOf(place.group), ...(instance === undefined ? {} : { instance }), worktree: place.worktree.id } }
+}
+
+/** A recent file in the picked row's scope, and the place that holds it. */
+export interface HomeFile {
+  file: RecentFile
+  place: string
+}
+
+/** The files this browser opened last in the picked row's scope, newest first, at most `limit`. */
+export function homeFiles(state: HomeState, files: RecentFile[], limit: number): HomeFile[] {
+  const found: HomeFile[] = []
+  for (const file of files) {
+    if (found.length === limit) break
+    const project = projectsOf(state, file.node)?.find((listed) => listed.instance === file.instance && browsable(listed).some((tree) => tree.id === file.worktree))
+    const tree = project && browsable(project).find((listed) => listed.id === file.worktree)
+    if (project === undefined || tree === undefined || !inScope(state, { node: file.node, cwd: tree.root })) continue
+    found.push({ file, place: project.worktrees === null ? project.name : `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}` })
+  }
+  return found
 }
 
 /** What Home calls the picked row, or null while none is picked. */

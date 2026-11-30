@@ -7,6 +7,17 @@ export const RESTORE_CUTS = "this Excalidraw version would leave out"
 export const NO_EXPORT = "this Excalidraw version could not draw it"
 export const PAINT_FAILED = "this Excalidraw version failed to draw some of its elements"
 export const UNPRICED_SCALE = "this Excalidraw version would draw it larger than this build estimated"
+export const EDIT = "Edit"
+export const DONE = "Done"
+export const LOADING_EDITOR = "Loading editor…"
+export const IMAGE_REFUSED = "Only PNG, JPEG, GIF, and WebP images go into a drawing."
+export const DROP_REFUSED = "You can drop only image files into a drawing."
+export const EMBED_REFUSED = "You cannot paste web embeds or AI frames into a drawing."
+export const WEB_IMAGE_REFUSED = "The pasted content has images that would load from the web. Copy the image itself instead."
+export const PASTE_REFUSED = "The editor could not read what you pasted, so it left it out."
+export const UNFILED_IMAGE = "The pasted images came without their image files."
+export const IMAGE_TOO_HEAVY = "The editor left out this image. With it, the drawing would be too heavy to show, and you could no longer edit it here."
+export const IMAGE_UNREADABLE = "The editor left out this image. This browser or Excalidraw could not read it, so the drawing would no longer show whole, and you could no longer edit it here."
 
 /** Why the editor must not write a drawing back, from the reasons `openDrawing` gives. */
 export function readOnlyText(reasons: readonly string[]): string {
@@ -26,4 +37,14 @@ export function notDrawn(reason: string): string {
 /** What an attached picture of a drawing tells the model and the user it shows as empty boxes. */
 export function pictureNote(omitted: readonly string[]): string {
   return `In this picture of the drawing, ${omitted.join("; ")}.`
+}
+
+/** Why the editor refuses a pasted image over `bytes`. */
+export function imageTooLarge(bytes: number): string {
+  return `Pasted images over ${bytes / 1024 / 1024} MiB do not go into a drawing.`
+}
+
+/** Why the editor refuses a paste whose images hold over `bytes` together. */
+export function pasteTooLarge(bytes: number): string {
+  return `Pasted images over ${bytes / 1024 / 1024} MiB together do not go into a drawing.`
 }

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { imageSize, pngStreams, type ImageSize } from "./image-size"
+import { base64Length, imageSize, pngStreams, type ImageSize } from "./image-size"
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 const GIF_TRAILER = 0x3b
@@ -156,4 +156,15 @@ test("an APNG frame's stream holds its frame data chunks alone, past their seque
 
 test("a PNG of a colour type it does not define has no rows to inflate", () => {
   expect(pngStreams(new Uint8Array([...pngHeader(3, 2, 5), ...pngChunk("IDAT", [1]), ...pngChunk("IEND", [])]))).toBeNull()
+})
+
+test.each<[string, string, number | null]>([
+  ["no characters", "", 0],
+  ["four characters", "AAAA", 3],
+  ["one =", "AAA=", 2],
+  ["two =", "AA==", 1],
+  ["more than two =", "AAAA====", 4],
+  ["characters that do not come in fours", "AAAAA", null],
+])("decoding base64 of %s allocates the bytes it counts", (_, text, length) => {
+  expect(base64Length(text, 0)).toBe(length)
 })

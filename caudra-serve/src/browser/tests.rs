@@ -443,6 +443,7 @@ fn open(url: String) -> AgentRequest {
         url,
         profile: None,
         incognito: false,
+        name: None,
     }
 }
 
@@ -1279,6 +1280,7 @@ fn only_a_profile_that_exists_is_given_or_opened_in() {
         url: PAGE.to_owned(),
         profile: Some(WORK_PROFILE.to_owned()),
         incognito: false,
+        name: None,
     }));
 
     assert_eq!(
@@ -1406,6 +1408,7 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_f
         url: PAGE.to_owned(),
         profile: Some(WORK_PROFILE.to_owned()),
         incognito: false,
+        name: None,
     })) else {
         panic!("the agent could not open a page in a named profile");
     };
@@ -1851,6 +1854,7 @@ fn a_viewer_lists_a_tab_its_project_opens_in_another_profile_as_it_opens() {
         url: PAGE.to_owned(),
         profile: Some(WORK_PROFILE.to_owned()),
         incognito: false,
+        name: None,
     })) else {
         panic!("the agent could not open a page in a named profile");
     };
@@ -2355,7 +2359,7 @@ fn golden_extension() -> Extension {
 
 fn tab_summary() -> TabSummary {
     TabSummary {
-        id: "8A1F".to_owned(),
+        id: "tab_github-pulls".to_owned(),
         url: "http://localhost:5173/".to_owned(),
         title: "Dev server".to_owned(),
         loading: false,
@@ -2406,7 +2410,7 @@ fn driven_tab_summary() -> TabSummary {
         dialog: None,
         file_chooser: None,
         driving: Some(Driving {
-            run: "brn_1".to_owned(),
+            run: "brn_sign-up".to_owned(),
             goal: "Sign up for the newsletter".to_owned(),
             paused: true,
             waiting: Some("the page shows a human check".to_owned()),
@@ -2416,7 +2420,7 @@ fn driven_tab_summary() -> TabSummary {
 }
 
 fn server_messages() -> Vec<ServerMessage> {
-    let tab = || "8A1F".to_owned();
+    let tab = || "tab_github-pulls".to_owned();
     vec![
         ServerMessage::Hello {
             protocol: STREAM_PROTOCOL_VERSION,
@@ -2484,7 +2488,7 @@ fn server_messages() -> Vec<ServerMessage> {
         },
         ServerMessage::RunStep {
             tab: tab(),
-            run: "brn_1".to_owned(),
+            run: "brn_sign-up".to_owned(),
             op: Some("click".to_owned()),
             target: Some([12.0, 40.0, 96.0, 32.0]),
             top: vec![
@@ -2501,7 +2505,7 @@ fn server_messages() -> Vec<ServerMessage> {
         },
         ServerMessage::RunStep {
             tab: tab(),
-            run: "brn_1".to_owned(),
+            run: "brn_sign-up".to_owned(),
             op: None,
             target: None,
             top: Vec::new(),
@@ -2555,7 +2559,7 @@ fn server_messages() -> Vec<ServerMessage> {
         },
         ServerMessage::Pong { t: 12.5 },
         ServerMessage::Error {
-            message: "no tab 8A1F".to_owned(),
+            message: "no tab tab_github-pulls".to_owned(),
         },
         ServerMessage::Hello {
             protocol: STREAM_PROTOCOL_VERSION,
@@ -2670,7 +2674,7 @@ fn key_input() -> KeyInput {
 }
 
 fn client_messages() -> Vec<ClientMessage> {
-    let tab = || "8A1F".to_owned();
+    let tab = || "tab_github-pulls".to_owned();
     vec![
         ClientMessage::Ack { seq: 42 },
         ClientMessage::Attach { id: Some(tab()) },
@@ -2855,10 +2859,10 @@ fn golden_wire_fixtures_match() {
         "domFrameTicketReply": DomFrameTicketReply {
             url: format!("{SELF_FRAME_PREFIX}/browser/p1/dom/frame/{CAPABILITY}?ticket=t1"),
         },
-        "devtoolsTicketRequest": DevtoolsTicketRequest { tab: "8A1F".to_owned() },
+        "devtoolsTicketRequest": DevtoolsTicketRequest { tab: "tab_github-pulls".to_owned() },
         "devtoolsTicketReply": DevtoolsTicketReply {
             frontend: format!("{SELF_FRAME_PREFIX}/browser/p1/devtools-ui/devtools_app.html"),
-            socket: format!("{SELF_FRAME_PREFIX}/browser/p1/devtools/8A1F/t1"),
+            socket: format!("{SELF_FRAME_PREFIX}/browser/p1/devtools/tab_github-pulls/t1"),
         },
         "status": BrowserStatus {
             executable: Some(found),

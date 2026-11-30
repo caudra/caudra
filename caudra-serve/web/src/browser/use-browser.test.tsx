@@ -125,7 +125,7 @@ test("console messages, the agent's cursor and the page's selection reach their 
 })
 
 const NAVIGATE: ClientMessage = { type: "navigate", url: "https://example.org/" }
-const DRIVING = { run: "brn_1", goal: "Sign up", paused: false, waiting: null }
+const DRIVING = { run: "brn_sign-up", goal: "Sign up", paused: false, waiting: null }
 
 test.each([
   ["sends input to an agent tab a run drives", DRIVING],
@@ -147,7 +147,7 @@ test("a run's steps and the page size reach the feed without drawing the page", 
   const page = await mountPage()
   for (let told = 0; told < SETTLING_TELLS; told++) await tellTabs()
   const before = page.renders
-  const step: ServerMessage = { type: "runStep", tab: TAB.id, run: "brn_1", op: "click", target: [1, 2, 3, 4], top: [], status: "acting" }
+  const step: ServerMessage = { type: "runStep", tab: TAB.id, run: "brn_sign-up", op: "click", target: [1, 2, 3, 4], top: [], status: "acting" }
 
   await act(async () => {
     tell(step)

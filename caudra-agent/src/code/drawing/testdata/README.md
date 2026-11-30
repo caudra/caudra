@@ -38,7 +38,7 @@ Without `text`, the file is `{"type":"excalidraw","version":2,"source":"test","e
 
 A file with several problems gets the first refusal below. Keys named like a field of `DRAWING_LIMITS` refuse past that bound. "Over" means strictly greater, so a value at a bound passes.
 
-1. `bytes`: the file is over 8 MiB.
+1. `bytes`: the file is over 16 MiB.
 2. `byteOrderMark`: its bytes start with EF BB BF.
 3. What `serde_json` refuses or reads another way, anywhere in the file, in the order the text holds it:
    - `depth`: lists and objects nest over 127 levels deep, counting the file's own object.

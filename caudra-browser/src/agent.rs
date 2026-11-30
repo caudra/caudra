@@ -13,12 +13,13 @@ use url::Url;
 
 use crate::codrive::{CoDrive, RunEvent};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
+use crate::names;
 use crate::observe::{self, Op};
 use crate::perform::{self, Action};
 use crate::prerender::{self, NetworkRules};
 use crate::render::{self, Frame};
 use crate::supervisor::Supervisor;
-use crate::tabs::{Browser, CAPTURE_DEADLINE, Settled, normalize_url};
+use crate::tabs::{Browser, CAPTURE_DEADLINE, Naming, Settled, normalize_url};
 use crate::wire::{Download, Owner, TabSummary};
 use crate::{BrowserError, CdpError, Flavor};
 
@@ -29,7 +30,7 @@ pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or 
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 9;
+pub const AGENT_PROTOCOL_VERSION: u32 = 10;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -82,6 +83,9 @@ pub enum AgentRequest {
         /// Opens the tab in a throwaway context of its own, which shares no cookies or storage.
         #[serde(default)]
         incognito: bool,
+        /// What the tab's id spells after `tab_`, else what its page is called.
+        #[serde(default)]
+        name: Option<String>,
     },
     Navigate {
         #[serde(default)]
@@ -356,6 +360,9 @@ pub async fn run(
     session: Option<&str>,
     request: AgentRequest,
 ) -> Result<Value, BrowserError> {
+    if let Some(tab) = request.tab() {
+        names::parse(tab)?;
+    }
     match &request {
         AgentRequest::Status => return Ok(status(supervisor, project)),
         AgentRequest::AwaitHandBack { tab, .. }
@@ -390,9 +397,15 @@ pub async fn run(
                 .await_hand_back(&tab, &hold, session, AWAIT_SLICE)
                 .await?
         )),
-        AgentRequest::Open { url, incognito, .. } => {
+        AgentRequest::Open {
+            url,
+            incognito,
+            name,
+            ..
+        } => {
+            let naming = Naming::Agent(name.as_deref());
             let tab = browser
-                .open(&reachable(&url)?, Owner::Agent, project, incognito)
+                .open(&reachable(&url)?, Owner::Agent, project, incognito, naming)
                 .await?;
             let takeovers = browser.claim_for_agent(&tab, session)?;
             Admitted {
@@ -633,14 +646,11 @@ impl Admitted<'_> {
     /// [`DEFAULT_WAIT`].
     async fn loaded(&self) -> Result<Value, BrowserError> {
         let complete = self.wait_until(LOADED, DEFAULT_WAIT).await.is_ok();
+        let target = self.browser.target_of(&self.tab)?;
         let info = self
             .browser
             .cdp
-            .call(
-                "Target.getTargetInfo",
-                json!({ "targetId": self.tab }),
-                None,
-            )
+            .call("Target.getTargetInfo", json!({ "targetId": target }), None)
             .await;
         let info = &self.kept(info.map_err(BrowserError::from))?["targetInfo"];
         Ok(
@@ -830,11 +840,12 @@ mod tests {
     #[test_case(json!({"action": "status"}), AgentRequest::Status ; "status")]
     #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()) } ; "perform")]
     #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None } ; "perform_on_the_page")]
-    #[test_case(json!({"action": "drive", "tab": "T", "event": {"kind": "end", "run": "brn_1", "waiting": "solve the check"}}), AgentRequest::Drive { tab: Some("T".to_owned()), event: RunEvent::End { run: "brn_1".to_owned(), waiting: Some("solve the check".to_owned()) } } ; "drive_ends_waiting")]
+    #[test_case(json!({"action": "drive", "tab": "T", "event": {"kind": "end", "run": "brn_sign-up", "waiting": "solve the check"}}), AgentRequest::Drive { tab: Some("T".to_owned()), event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: Some("solve the check".to_owned()) } } ; "drive_ends_waiting")]
     #[test_case(json!({"action": "observe", "marks": true, "crops": ["e1"]}), AgentRequest::Observe { tab: None, marks: true, crops: vec!["e1".to_owned()], run: None } ; "observe")]
     #[test_case(json!({"action": "wait_for", "text": "Done"}), AgentRequest::WaitFor { tab: None, text: Some("Done".to_owned()), selector: None, url: None, timeout_ms: None } ; "wait_for")]
-    #[test_case(json!({"action": "open", "url": "a"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false } ; "open_in_the_projects_profile")]
-    #[test_case(json!({"action": "open", "url": "a", "profile": "work", "incognito": true}), AgentRequest::Open { url: "a".to_owned(), profile: Some("work".to_owned()), incognito: true } ; "open_incognito_in_a_named_profile")]
+    #[test_case(json!({"action": "open", "url": "a"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: None } ; "open_in_the_projects_profile")]
+    #[test_case(json!({"action": "open", "url": "a", "profile": "work", "incognito": true}), AgentRequest::Open { url: "a".to_owned(), profile: Some("work".to_owned()), incognito: true, name: None } ; "open_incognito_in_a_named_profile")]
+    #[test_case(json!({"action": "open", "url": "a", "name": "docs login"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: Some("docs login".to_owned()) } ; "open_named")]
     fn requests_parse_as_the_module_sends_them(value: Value, expected: AgentRequest) {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
@@ -847,8 +858,8 @@ mod tests {
     #[test_case(AgentRequest::Html { tab: None }, true ; "html_reads")]
     #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None }, false ; "perform_changes")]
     #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, false ; "evaluate_changes")]
-    #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { run: "brn_1".to_owned(), waiting: None } }, false ; "drive_changes")]
-    #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true }, false ; "open_changes")]
+    #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: None } }, false ; "drive_changes")]
+    #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true, name: None }, false ; "open_changes")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);
     }

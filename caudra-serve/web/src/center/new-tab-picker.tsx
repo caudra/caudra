@@ -10,7 +10,7 @@ export const NEW_PICKER_TITLE = "New"
 /** The `+` menu's items in a dialog the keyboard opens, for pane `group`.
  * An item with places to choose from lists them next. */
 export function NewTabPicker({ group, close }: { group: GroupId; close: () => void }) {
-  const items = useNewTabItems(group, close)
+  const items = useNewTabItems(group, close).flatMap((section) => section.items)
   const [choosing, setChoosing] = useState<NewTabItem["id"] | null>(null)
   const chosen = items.find((item) => item.id === choosing)
   if (chosen?.places) return <PlacePicker key={chosen.id} item={chosen} close={close} back={() => setChoosing(null)} />
