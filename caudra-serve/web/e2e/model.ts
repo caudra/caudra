@@ -147,6 +147,21 @@ export const SHELL_CHILD_OUTPUT = "show-in-chat-output"
 /** Enough steps after the command that the child's conversation opens with its row out of view. */
 const SHELL_CHILD_STEPS = 16
 export const SHELL_CHILD_DONE = "The command child is done."
+export const BOX_PROMPT = "Run the command that prints forty lines, for the output box check."
+export const BOX_REPLY = "The forty-line command ended."
+export const BOX_BACKGROUND_PROMPT = "Start the forty-line command in the background, for the output box check."
+export const BOX_BACKGROUND_REPLY = "The forty-line command runs in the background."
+export const BOX_CHILD_PROMPT = "Start a child that runs the forty-line command, for the output box check."
+export const BOX_CHILD_LABEL = "Print forty lines"
+const BOX_CHILD_TASK = "Run the forty-line command, for the output box child check."
+export const BOX_CHILD_REPLY = "The forty-line child reported back."
+const BOX_CHILD_DONE = "The forty-line child is done."
+/** What the forty-line command prints before each line's number, and once released. */
+export const BOX_LINE = "box-line-"
+export const BOX_PRINTED = 40
+export const BOX_DONE = "box-done"
+export const BOX_RELEASE = "output-box.release"
+const BOX_COMMAND = `for i in $(seq 1 ${BOX_PRINTED}); do echo ${BOX_LINE}$i; sleep 0.05; done; until [ -e ${BOX_RELEASE} ]; do sleep 0.1; done; echo ${BOX_DONE}`
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$, and \\(a^2+b^2=c^2\\).\n\n\\[\n\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n\\]\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n  classDef done fill:#2e7d32\n  class Verify done\n```"
 export const MOBILE_PROMPT = "Exercise the phone layout fixtures."
 export const MOBILE_REPLY_START = "The phone layout fixtures are ready."
@@ -496,6 +511,10 @@ export const SCENARIOS: Scenario[] = [{
     { text: TUI_CHILD_RUNNING, tool: { name: "shell", arguments: { command: TUI_CHILD_COMMAND } } },
     { text: TUI_CHILD_REPLY, hold: true },
   ] },
+  { prompt: BOX_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: BOX_COMMAND } } }, { text: BOX_REPLY }] },
+  { prompt: BOX_BACKGROUND_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: BOX_COMMAND, background: true } } }, { text: BOX_BACKGROUND_REPLY }] },
+  { prompt: BOX_CHILD_PROMPT, turns: [{ tool: childTask(BOX_CHILD_LABEL, BOX_CHILD_TASK) }, { text: BOX_CHILD_REPLY }] },
+  { prompt: BOX_CHILD_TASK, turns: [{ tool: { name: "shell", arguments: { command: BOX_COMMAND } } }, { text: BOX_CHILD_DONE }] },
   { prompt: SHELL_CHILD_PROMPT, turns: [
     { tool: childTask(SHELL_CHILD_LABEL, SHELL_CHILD_TASK) },
     { text: SHELL_CHILD_REPLY },

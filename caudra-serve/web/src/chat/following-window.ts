@@ -82,13 +82,19 @@ export function useFollowingWindow<T>(content: T, live: boolean, owned = false):
   const shown = paused ? held.value : content
   /** What `follow` reads: the node it keeps at its end, null while it does not follow. */
   const following = useRef<{ node: HTMLElement | null; followTimeline: () => void }>({ node: null, followTimeline })
+  /** The window's height when the timeline last heard of it, which needs to hear only when that changes. */
+  const told = useRef<{ element: HTMLElement | null; height: number | null }>({ element: null, height: null })
   const follow = useCallback(() => {
     const latest = following.current
     if (latest.node) latest.node.scrollTop = latest.node.scrollHeight
+    const height = told.current.element?.getBoundingClientRect().height ?? null
+    if (height !== null && height === told.current.height) return
+    told.current.height = height
     latest.followTimeline()
   }, [])
   useLayoutEffect(() => {
     following.current = { node: live && !paused ? element : null, followTimeline }
+    told.current.element = element
     follow()
   })
   const capturing = live && (owned || captured)

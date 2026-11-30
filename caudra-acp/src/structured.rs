@@ -26,6 +26,7 @@ use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::warn;
+use workcell_output_filter::{incomplete_escape_start, strip_escape_sequences};
 
 use crate::errors::{internal, invalid_params};
 use crate::notices::{LiveNotices, ReplayedNotice};
@@ -44,6 +45,10 @@ pub(crate) const STREAM_RESET: &str = "stream_reset";
 pub(crate) const THINKING_DURATION: &str = "thinkingDuration";
 pub(crate) const INLINE_BYTES: usize = 256 * 1024;
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
+/// The most lines a running shell's `tail` holds.
+pub(crate) const TAIL_LINES: usize = 300;
+/// What of a shell's output a tail is cut from, before its escape sequences go.
+const TAIL_WINDOW_BYTES: usize = 2 * PAGE_BYTES;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
 const STRUCTURED_FIELDS: [&str; 12] = [
@@ -107,6 +112,10 @@ pub(crate) const STRUCTURED_ONLY: &str = "structuredOnly";
 /// Marks an update in `_meta.caudra` that no structured client is sent: the
 /// creation of a call a structured client was already told is being written.
 pub(crate) const PLAIN_ONLY: &str = "plainOnly";
+/// Marks, beside [`PLAIN_ONLY`], what a running call printed so far, which a
+/// structured client reads as a `shellOutput` tail instead, except where it
+/// reads the call on a standard ACP child session.
+pub(crate) const RUNNING_OUTPUT: &str = "runningOutput";
 const UPDATE_POINTER: &str = "/params/update";
 const UPDATE_META: &str = "_meta";
 const NAMESPACE_POINTER: &str = "/params/update/_meta/caudra";
@@ -313,6 +322,37 @@ pub(crate) fn only_structured(mut update: SessionUpdate) -> SessionUpdate {
 pub(crate) fn only_plain(mut update: SessionUpdate) -> SessionUpdate {
     extend(&mut update, json!({ PLAIN_ONLY: true }));
     update
+}
+
+/// What a running call printed so far, `update`, sent only to plain clients.
+pub(crate) fn running_output(mut update: SessionUpdate) -> SessionUpdate {
+    extend(
+        &mut update,
+        json!({ PLAIN_ONLY: true, RUNNING_OUTPUT: true }),
+    );
+    update
+}
+
+/// `update` for every client, if it is a running call's output as
+/// [`running_output`] marked it.
+pub(crate) fn for_every_client(update: &SessionUpdate) -> Option<SessionUpdate> {
+    let SessionUpdate::ToolCallUpdate(call) = update else {
+        return None;
+    };
+    call.meta
+        .as_ref()?
+        .get(META_NAMESPACE)?
+        .get(RUNNING_OUTPUT)?;
+    let mut call = call.clone();
+    if let Some(Value::Object(fields)) = call
+        .meta
+        .as_mut()
+        .and_then(|meta| meta.get_mut(META_NAMESPACE))
+    {
+        fields.shift_remove(RUNNING_OUTPUT);
+        fields.shift_remove(PLAIN_ONLY);
+    }
+    Some(SessionUpdate::ToolCallUpdate(call))
 }
 
 pub(crate) fn extend(update: &mut SessionUpdate, fields: Value) {
@@ -630,14 +670,55 @@ pub(crate) fn preview(event: &AgentEvent) -> Option<Value> {
     )
 }
 
+/// The end of what a shell printed, as an output box shows it: without
+/// escape sequences, at most [`TAIL_LINES`] lines and [`PAGE_BYTES`], from
+/// the start of a line wherever one starts within them.
+pub(crate) fn shell_tail(text: &str) -> String {
+    let (mut tail, _) = strip_escape_sequences(&text[bytes_start(text, TAIL_WINDOW_BYTES)..]);
+    if let Some(cut_short) = incomplete_escape_start(&tail) {
+        tail.truncate(cut_short);
+    }
+    let lines = lines_start(&tail, TAIL_LINES);
+    let start = lines + bytes_start(&tail[lines..], PAGE_BYTES);
+    tail.drain(..start);
+    tail
+}
+
+/// How many lines `text`, all a shell printed that its tail is cut from,
+/// holds, which tells a reader how many lines its tail leaves out.
+pub(crate) fn shell_lines(text: &str) -> usize {
+    text.lines().count()
+}
+
+/// Where the last `lines` lines of `text` start.
+fn lines_start(text: &str, lines: usize) -> usize {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    body.rmatch_indices('\n')
+        .nth(lines.saturating_sub(1))
+        .map_or(0, |(at, _)| at + 1)
+}
+
+/// Where the last `bytes` of `text` start: at the first line that starts
+/// within them, else at a character boundary.
+fn bytes_start(text: &str, bytes: usize) -> usize {
+    let Some(cut) = text.len().checked_sub(bytes).filter(|&cut| cut > 0) else {
+        return 0;
+    };
+    let cut = text.ceil_char_boundary(cut);
+    if text[..cut].ends_with('\n') {
+        return cut;
+    }
+    match text[cut..].find('\n') {
+        Some(at) if cut + at + 1 < text.len() => cut + at + 1,
+        _ => cut,
+    }
+}
+
 pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
     match event {
-        AgentEvent::ToolOutput { id, content } => {
-            let start = content.ceil_char_boundary(content.len().saturating_sub(PAGE_BYTES));
-            Some(
-                json!({ "type": "shellOutput", "toolCallId": id, "tail": &content[start..], "bytes": content.len() }),
-            )
-        }
+        AgentEvent::ToolOutput { id, content } => Some(
+            json!({ "type": "shellOutput", "toolCallId": id, "tail": shell_tail(content), "bytes": content.len(), "lines": shell_lines(content) }),
+        ),
         AgentEvent::TurnComplete(turn) => Some(
             json!({ "type": TURN_USAGE, "usage": turn.usage, "costUsd": turn.cost, "model": turn.model, "provider": turn.provider }),
         ),
@@ -885,7 +966,12 @@ impl Stream {
             );
         }
         if let Some(params) = self.event_notice(event, outbound, session, run) {
-            send(params, run_scoped(event));
+            match (event, subagent, run) {
+                (AgentEvent::ToolOutput { id, .. }, None, Some(run)) => {
+                    outbound.call_tail(id, run, params);
+                }
+                _ => send(params, run_scoped(event)),
+            }
         }
         if subagent.is_none()
             && let Some(notice) = self.notices.observe(event)
@@ -1090,6 +1176,7 @@ pub(crate) fn legacy(line: &str) -> Legacy {
         return Legacy::Dropped;
     }
     let mut changed = fields.shift_remove(PLAIN_ONLY).is_some();
+    changed |= fields.shift_remove(RUNNING_OUTPUT).is_some();
     for field in STRUCTURED_FIELDS {
         changed |= fields.shift_remove(field).is_some();
     }

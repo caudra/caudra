@@ -43,6 +43,7 @@ const CALL_ID = "call-read"
 const NESTED_ID = `${CALL_ID}:0`
 const BATCH_TOOL = "batch"
 const PRINTED = "compiling caudra\n"
+const PRINTED_LINES = 40
 const BATCH_OUTPUT = { Batch: { entries: [{ tool: "shell", effect: "mutating", summary: "cargo build", status: "Success" }], text: "" } }
 const LIVE_OUTPUT = { Plain: { text: "live" } }
 const SAVED_OUTPUT = { Plain: { text: "saved" } }
@@ -437,6 +438,21 @@ describe("a child's conversation from live frames and saved pages", () => {
 
     expect(shown.call.execution).toBe("succeeded")
     expect([shown.call.structured?.output, shown.call.tail, shown.call.childTails]).toEqual([undefined, undefined, undefined])
+  })
+
+  test("a running saved call keeps what its live copy printed and how many lines that was", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const counted = (toolCallId: string) => structured({ type: "shellOutput", toolCallId, tail: PRINTED, bytes: PRINTED.length, lines: PRINTED_LINES })
+    for (const frame of [update({ ...call(CALL_ID, "asking"), _meta: { caudra: { toolName: BATCH_TOOL, messageId: "asking" } } }), counted(CALL_ID), counted(NESTED_ID)]) {
+      conversation = applyLive(conversation, frame, null)
+    }
+    const read = nextRead(conversation)!
+    conversation = applyPage(startRead(conversation, read), read, answer([PROMPT, FIRST, CALL], 3, false, read))
+    const shown = conversation.shown.entities[`tool:${CALL_ID}`]
+    if (shown?.type !== "tool") throw new Error(`no row for ${CALL_ID}`)
+
+    expect([shown.call.tail, shown.call.printedLines]).toEqual([PRINTED, PRINTED_LINES])
+    expect([shown.call.childTails?.[NESTED_ID], shown.call.childLines?.[NESTED_ID]]).toEqual([PRINTED, PRINTED_LINES])
   })
 
   test("a finished saved call settles the decisions its live copy still waited on", () => {

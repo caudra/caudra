@@ -28,21 +28,21 @@ export interface ClockEnv {
 }
 
 export interface Clock {
-  /** Keeps `element` showing how long it is since `since`, until the stop it returns runs. */
-  watch: (element: { textContent: string | null }, since: number) => () => void
+  /** Keeps `element` showing how long it is since `since`, as `format` says it, until the stop it returns runs. */
+  watch: (element: { textContent: string | null }, since: number, format?: (ms: number) => string) => () => void
 }
 
 /** One timer for every running clock on the page. It writes each element's
  * text itself, so a tick commits nothing in React, and it stops while the
  * page is hidden or nothing is watched. */
 export function createClock(env: ClockEnv): Clock {
-  const watched = new Map<{ textContent: string | null }, { since: number; shown: string }>()
+  const watched = new Map<{ textContent: string | null }, { since: number; format: (ms: number) => string; shown: string }>()
   let stop: (() => void) | null = null
 
   function tick() {
     const now = env.now()
     for (const [element, entry] of watched) {
-      const text = formatElapsed(now - entry.since)
+      const text = entry.format(now - entry.since)
       if (text === entry.shown) continue
       element.textContent = text
       entry.shown = text
@@ -62,10 +62,10 @@ export function createClock(env: ClockEnv): Clock {
 
   env.onVisibility(sync)
   return {
-    watch(element, since) {
-      const shown = formatElapsed(env.now() - since)
+    watch(element, since, format = formatElapsed) {
+      const shown = format(env.now() - since)
       element.textContent = shown
-      watched.set(element, { since, shown })
+      watched.set(element, { since, format, shown })
       sync()
       return () => {
         watched.delete(element)

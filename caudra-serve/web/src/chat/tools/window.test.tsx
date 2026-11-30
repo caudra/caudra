@@ -261,7 +261,7 @@ describe("a running call's row", () => {
 })
 
 describe("a running call's header", () => {
-  test("is not drawn again for what the call prints", () => {
+  test("is not drawn again for what the call prints", async () => {
     let session: ChatSession = reduce(emptySession("s", null), [prompted, windowed])
     const transcript = liveTranscript(session)
     const publish = (event: ChatEvent) => act(() => transcript.set((session = reduce(session, [event]))))
@@ -273,6 +273,7 @@ describe("a running call's header", () => {
     const headers = spyOn(model, "headerOf")
     try {
       for (let line = 1; line <= TAIL_BURST; line++) publish(printed(`line ${line}\n`))
+      await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
 
       expect(container.textContent).toContain(`line ${TAIL_BURST}`)
       expect(headers).toHaveBeenCalledTimes(0)

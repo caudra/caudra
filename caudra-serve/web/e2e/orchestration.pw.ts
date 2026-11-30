@@ -78,6 +78,7 @@ const DECISIONS_ACTIVE = "active"
 const TUI_SETTINGS = 'default_mode = "build"\n[decisions.features]\ncontent_screening = "shadow"\nskill_suggestions = "off"\ncode_suggestions = "off"\nquestion_tool_nudge = "off"\n'
 const SCREENED_CHIP = "1 decision: would flag"
 const RUNNING_SHELL = '[data-testid="tool-card"][data-tool="shell"][data-status="running"]'
+const OUTPUT_BOX = "output-box"
 
 /** The endpoint `caudra decisions list` marks active, or off when none is. */
 const activeDecisions = (list: string) =>
@@ -555,7 +556,7 @@ test("a page joining a terminal's session sees its running child's batch, decisi
   const card = delegationCard(page, { label: TUI_CHILD_LABEL })
   /** Asserts that the command's `printed` lines so far show in its live tail, then has it print the next and sees that arrive without a reload. */
   const tailIsLive = async (view: Locator, printed: number) => {
-    const tail = view.locator(RUNNING_SHELL).getByTestId("tool-window")
+    const tail = view.locator(RUNNING_SHELL).getByTestId(OUTPUT_BOX)
     for (const line of [TUI_CHILD_OUTPUT, ...TUI_CHILD_LATER.slice(0, printed).map(({ line }) => line)]) await expect(tail).toContainText(line)
     const next = TUI_CHILD_LATER[printed]
     await expect(tail).not.toContainText(next.line)

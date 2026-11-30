@@ -23,6 +23,7 @@ import { closeShellView, shoot } from "./timeline"
 
 const SHOTS = "shell-view"
 const NARROW = { width: 820, height: 900 }
+const OUTPUT_BOX = "output-box"
 
 interface Runtime {
   binary: string
@@ -60,8 +61,8 @@ test("a background command's view shows what it prints while it runs, then how i
     await card.getByTestId("open-shell").click()
 
     await expect(view).toHaveAttribute("data-running", "true")
-    await expect(view.getByTestId("tool-window")).toContainText(SHELL_VIEW_FIRST)
-    await expect(view.getByTestId("tool-window")).toContainText(SHELL_VIEW_SECOND)
+    await expect(view.getByTestId(OUTPUT_BOX)).toContainText(SHELL_VIEW_FIRST)
+    await expect(view.getByTestId(OUTPUT_BOX)).toContainText(SHELL_VIEW_SECOND)
     await expect(view.locator('[data-mode="background"]')).toHaveCount(1)
     await shoot(page, info, SHOTS, "01-background-running")
     if (info.project.name === "desktop") {
@@ -72,7 +73,7 @@ test("a background command's view shows what it prints while it runs, then how i
 
     await writeFile(release, "")
     await expect(view).toHaveAttribute("data-running", "false")
-    await expect(view.getByTestId("tool-window")).toContainText(SHELL_VIEW_SECOND)
+    await expect(view.getByTestId(OUTPUT_BOX)).toContainText(SHELL_VIEW_SECOND)
     await shoot(page, info, SHOTS, "03-background-settled")
     await closeShellView(view)
   } finally {
@@ -90,7 +91,7 @@ test("a command in the turn moves to the background from its view, which follows
     const call = page.locator('[data-testid="tool-card"][data-tool="shell"][data-status="running"]')
     await call.getByTestId("open-shell").click()
     await expect(view).toHaveAttribute("data-task", "")
-    await expect(view.getByTestId("tool-window")).toContainText(SHELL_MOVE_STARTED)
+    await expect(view.getByTestId(OUTPUT_BOX)).toContainText(SHELL_MOVE_STARTED)
     await expect(view.locator('[data-mode="foreground"]')).toHaveCount(1)
     await shoot(page, info, SHOTS, "04-foreground-running")
 
@@ -100,10 +101,10 @@ test("a command in the turn moves to the background from its view, which follows
     await expect(page.getByText(SHELL_MOVE_REPLY, { exact: true })).toBeVisible()
     await expect(view).toHaveAttribute("data-running", "true")
     await expect(view.locator('[data-mode="background"]')).toHaveCount(1)
-    await expect(view.getByTestId("tool-window")).toContainText(SHELL_MOVE_STARTED)
+    await expect(view.getByTestId(OUTPUT_BOX)).toContainText(SHELL_MOVE_STARTED)
     await writeFile(release, "")
     await expect(view).toHaveAttribute("data-running", "false")
-    await expect(view.getByTestId("tool-window")).toContainText(SHELL_MOVE_DONE)
+    await expect(view.getByTestId(OUTPUT_BOX)).toContainText(SHELL_MOVE_DONE)
     await closeShellView(view)
   } finally {
     await writeFile(release, "")
@@ -117,7 +118,7 @@ test("a command in the turn stops from its view once confirmed, and the turn goe
   await send(page, SHELL_STOP_PROMPT)
   const call = page.locator('[data-testid="tool-card"][data-tool="shell"][data-status="running"]')
   await call.getByTestId("open-shell").click()
-  await expect(view.getByTestId("tool-window")).toContainText(SHELL_MOVE_STARTED)
+  await expect(view.getByTestId(OUTPUT_BOX)).toContainText(SHELL_MOVE_STARTED)
 
   await choose(view, "stop-shell")
   await page.getByTestId("confirm-stop-shell").click()

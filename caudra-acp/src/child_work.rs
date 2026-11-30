@@ -1463,7 +1463,6 @@ pub(crate) mod tests {
     const CODE_RUNNING: &str = "running";
     const CODE_SUCCEEDED: &str = "success";
     const CONTENT: &str = "content";
-    const FENCE: &str = "```";
     const CHATTY_TAILS: usize = LIVE_CHILD_BYTES / PAGE_BYTES + 1;
     const PARENT_RUN: u64 = 1;
     const NEXT_RUN: u64 = PARENT_RUN + 1;
@@ -2071,8 +2070,6 @@ pub(crate) mod tests {
         let chunk = |text: &str| format!("{TEXT_CHUNK} {text}");
         let called = format!("{TOOL_CALL} {CALL}");
         let tailed = |call: &str, tail: &str| format!("{SHELL_OUTPUT} {call} {tail}");
-        let updated =
-            |call: &str, tail: &str| format!("{TOOL_CALL_UPDATE} {call} {FENCE}\n{tail}\n{FENCE}");
         let stepped = |index: usize, status: &str| format!("{BATCH_PROGRESS} {index} {status}");
         let ran = |index: usize, status: &str| format!("{CODE_PROGRESS} {index} {status}");
         let orphaned = |printed_first: bool| {
@@ -2106,9 +2103,7 @@ pub(crate) mod tests {
                     chunk(FIRST_PART),
                     called,
                     tailed(CALL, LATER_TAIL),
-                    updated(CALL, LATER_TAIL),
                     tailed(CALL, LATEST_TAIL),
-                    updated(CALL, LATEST_TAIL),
                 ],
             ),
             Midway::Batch => (
@@ -2136,12 +2131,7 @@ pub(crate) mod tests {
                 (
                     before,
                     vec![text(SECOND_PART)],
-                    vec![
-                        called,
-                        tailed(CALL, &latest),
-                        updated(CALL, &latest),
-                        chunk(SECOND_PART),
-                    ],
+                    vec![called, tailed(CALL, &latest), chunk(SECOND_PART)],
                 )
             }
             Midway::NestedCode => (
@@ -3070,6 +3060,36 @@ pub(crate) mod tests {
                     .is_some_and(|method| method.starts_with(CAUDRA_METHODS))
             })
             .collect()
+    }
+
+    /// What a child's call prints so far reaches a connection reading child sessions as its
+    /// tail alone, and every other view as the call's content, whatever the client reads.
+    #[test_case(ChildView::Sessions, true => false ; "sessions")]
+    #[test_case(ChildView::Standard, true => true ; "standard_structured")]
+    #[test_case(ChildView::Standard, false => true ; "standard_plain")]
+    #[test_case(ChildView::Projected, true => true ; "projected_structured")]
+    #[test_case(ChildView::Projected, false => true ; "projected_plain")]
+    fn a_childs_running_output_is_content_only_outside_child_sessions(
+        view: ChildView,
+        structured: bool,
+    ) -> bool {
+        let mut harness = Harness::new(view);
+        harness.outbound.structured(structured);
+        harness.feed(read_start(), Duration::ZERO);
+        harness.feed(
+            AgentEvent::ToolOutput {
+                id: CALL.into(),
+                content: OUTPUT.into(),
+            },
+            Duration::ZERO,
+        );
+
+        harness.sent().iter().any(|frame| {
+            frame["method"] == SESSION_UPDATE
+                && frame["params"]["update"]["content"]
+                    .to_string()
+                    .contains(OUTPUT)
+        })
     }
 
     /// One session's child work reaches each connection attached to it in the view its own

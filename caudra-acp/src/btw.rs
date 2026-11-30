@@ -390,7 +390,7 @@ impl AsideStream {
     }
 
     /// The params of each update `step` makes of its run. Its events never reach the session's
-    /// chat as notices.
+    /// chat as notices, and what a running call printed reaches it only as its tail.
     fn updates(&mut self, projection: &AsideProjection, step: AsideStep) -> Vec<Value> {
         let AsideStep {
             aside_id,
@@ -423,7 +423,10 @@ impl AsideStream {
             }
             _ => None,
         };
-        let updates = run.updates(projection, &event);
+        let updates = match (&*event, &notification) {
+            (AgentEvent::ToolOutput { .. }, Some(_)) => Vec::new(),
+            _ => run.updates(projection, &event),
+        };
         let origin = Origin {
             run_id: aside_id,
             thread_id,
@@ -1020,6 +1023,8 @@ mod tests {
         ]
     }
 
+    /// An aside's call event reaches its readers as the main session's notice does, and
+    /// nothing else: what a running call printed comes as its tail alone, never its content.
     #[test_case(AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
         id: TOOL_CALL_ID.into(), index: 0, entry: serde_json::from_value(json!({
             "tool": TOOL, "summary": SUMMARY, "effect": "read_only", "status": "Running"
@@ -1055,7 +1060,6 @@ mod tests {
         );
         let main = frames.try_recv().unwrap().message();
         assert_eq!(main["method"], structured::EVENT_METHOD);
-        let has_session_update = matches!(event, AgentEvent::ToolOutput { .. });
         AsideStream::default().observe(&projection, aside_step(event));
         let side = frames.try_recv().unwrap().message();
         assert_eq!(side["method"], BTW_UPDATE);
@@ -1067,11 +1071,6 @@ mod tests {
         assert_eq!(notice["sessionId"], SID);
         assert_eq!(notice["runId"], RUN_ID);
         assert_eq!(notice["event"], main["params"]["event"]);
-        if has_session_update {
-            let update = frames.try_recv().unwrap().message();
-            assert_eq!(update["method"], BTW_UPDATE);
-            assert_eq!(update["params"]["type"], SESSION_STEP);
-        }
         assert!(frames.is_empty());
     }
 
@@ -1148,13 +1147,7 @@ mod tests {
                     .collect();
                 assert_eq!(
                     kinds,
-                    [
-                        THOUGHT_CHUNK,
-                        TOOL_CALL,
-                        TOOL_CALL_UPDATE,
-                        TOOL_CALL_UPDATE,
-                        MESSAGE_CHUNK
-                    ]
+                    [THOUGHT_CHUNK, TOOL_CALL, TOOL_CALL_UPDATE, MESSAGE_CHUNK]
                 );
                 for step in &steps {
                     assert_eq!(step["runId"], RUN_ID);
@@ -1162,8 +1155,8 @@ mod tests {
                     assert_eq!(step["threadId"], THREAD_ID);
                     assert_eq!(step["controller"]["label"], ASKER);
                 }
-                let [thought, call, _, done, reply] = steps[..] else {
-                    unreachable!("five steps were sent")
+                let [thought, call, done, reply] = steps[..] else {
+                    unreachable!("four steps were sent")
                 };
                 assert!(
                     thought["update"]["messageId"]

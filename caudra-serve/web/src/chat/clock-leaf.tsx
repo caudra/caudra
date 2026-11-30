@@ -18,9 +18,9 @@ function pageClock(): ClockApi {
   return shared
 }
 
-/** How long it is since `since`, kept current by the page's clock without rendering again. */
-export function Clock({ since, className }: { since: number; className?: string }) {
+/** How long it is since `since`, as `format` says it, kept current by the page's clock without rendering again. */
+export function Clock({ since, format, className }: { since: number; format?: (ms: number) => string; className?: string }) {
   const element = useRef<HTMLTimeElement>(null)
-  useLayoutEffect(() => pageClock().watch(element.current!, since), [since])
+  useLayoutEffect(() => pageClock().watch(element.current!, since, format), [since, format])
   return <time ref={element} className={className} data-testid="clock" />
 }

@@ -654,9 +654,19 @@ function withLiveDetail(saved: ToolItem, live: ToolItem): ToolItem {
   const decisions = mergedDecisions(saved.decisions, live.decisions, ended)
   const tail = call.tail ?? (ended ? undefined : live.call.tail)
   const childTails = call.childTails ?? (ended ? undefined : live.call.childTails)
-  const carried = output !== call.structured?.output || decisions !== saved.decisions || tail !== call.tail || childTails !== call.childTails
+  const printedLines = call.printedLines ?? (ended ? undefined : live.call.printedLines)
+  const childLines = call.childLines ?? (ended ? undefined : live.call.childLines)
+  const carried =
+    output !== call.structured?.output ||
+    decisions !== saved.decisions ||
+    tail !== call.tail ||
+    childTails !== call.childTails ||
+    printedLines !== call.printedLines ||
+    childLines !== call.childLines
   const structured = output === undefined ? undefined : { ...call.structured, output }
-  const shown = carried ? { ...saved, ...defined({ decisions }), call: { ...call, ...defined({ structured, tail, childTails }) } } : saved
+  const shown = carried
+    ? { ...saved, ...defined({ decisions }), call: { ...call, ...defined({ structured, tail, childTails, printedLines, childLines }) } }
+    : saved
   detailed.set(saved, { live, shown })
   return shown
 }
