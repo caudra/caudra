@@ -122,7 +122,7 @@ test.each(BUILDS)("the %s build's Paste from the context menu reports a failed r
   const logged = spyOn(console, "error").mockImplementation(() => {})
   const result = await menuPaste(build, async () => Promise.reject(new Error(READ_FAILED)))([], { ...returned, zenModeEnabled: false }, null, app)
   logged.mockRestore()
-  const landed = { ...returned, gridModeEnabled: true }
+  const landed: Record<string, unknown> = { ...returned, gridModeEnabled: true }
   expect({ ...landed, ...result.appState }, "the editor puts a reported state over its own").toEqual({ ...landed, errorMessage: READ_FAILED })
 })
 
