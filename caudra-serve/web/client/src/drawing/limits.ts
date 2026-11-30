@@ -6,8 +6,9 @@ import type { ImageType } from "./image-size"
  * slowest the gate admits took 1.44 s to open and draw at `pixels` in headless Chromium, and 1.31 s
  * in headless Firefox, as the median of three runs. */
 export const DRAWING_LIMITS = {
-  /** The largest file, the bound the `drawing` module and the workbench read files within. */
-  bytes: 8 * 1024 * 1024,
+  /** The largest file, the bound the `drawing` module and the workbench read and write drawings
+   * within: twice what other files may hold, as a drawing keeps its images inside the file. */
+  bytes: 16 * 1024 * 1024,
   /** The most levels lists and objects nest, the file's own object included: the `drawing`
    * module's JSON parser reads no deeper. */
   depth: 127,

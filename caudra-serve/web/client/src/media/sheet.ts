@@ -123,10 +123,10 @@ export async function saveWorkbook(file: FileSource, target: SheetTarget, bytes:
   return savedSchema.parse(await response.json()).hash
 }
 
-/** Writes `bytes` as they are over `file` while it holds the version whose hash is `expected`.
- * Answers the hash of the file it wrote. */
-export async function writeFileBytes(file: FileSource, target: SheetTarget, bytes: Uint8Array<ArrayBuffer>, expected: string, send: Send): Promise<{ hash: string }> {
-  const response = await send(fileRoute(file, target, WRITE_ROUTE, { [EXPECTED_HASH_FIELD]: expected }), { method: PUT, body: bytes })
+/** Writes `bytes` as they are over `file` while it holds the version whose hash is `expected`, or,
+ * with null, as a new file, never replacing one. Answers the hash of the file it wrote. */
+export async function writeFileBytes(file: FileSource, target: SheetTarget, bytes: Uint8Array<ArrayBuffer>, expected: string | null, send: Send): Promise<{ hash: string }> {
+  const response = await send(fileRoute(file, target, WRITE_ROUTE, expected === null ? {} : { [EXPECTED_HASH_FIELD]: expected }), { method: PUT, body: bytes })
   return savedSchema.parse(await response.json())
 }
 

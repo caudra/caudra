@@ -27,13 +27,17 @@ export function takeSearchRequest(): boolean {
 }
 
 /** Follows a plain click on a link to the docs in the Docs panel. A click
- * with a modifier, or with another button, opens the site as a link does.
- * A bare word is a relative link, never a docs page. */
+ * with a modifier, or with another button, opens the site as a link does. */
 export function followDocsLink(event: MouseEvent, href: string, open: ((place: DocsPlace) => void) | null) {
   if (open === null || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-  if (!DOCS_LINK.test(href.trim())) return
-  const place = docsAddress(href)
+  const place = docsLinkPlace(href)
   if (place === null) return
   event.preventDefault()
   open(place)
+}
+
+/** The docs page `href` links to, or null for a link elsewhere. A bare word is a relative link,
+ * never a docs page. */
+export function docsLinkPlace(href: string): DocsPlace | null {
+  return DOCS_LINK.test(href.trim()) ? docsAddress(href) : null
 }

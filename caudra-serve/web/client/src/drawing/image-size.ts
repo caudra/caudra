@@ -4,6 +4,9 @@ const BASE64_MARK = ";base64,"
 const MAX_HEADER_CHARS = 256
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 const PADDING = "=".charCodeAt(0)
+const MAX_PADDING = 2
+const BASE64_QUANTUM = 4
+const BYTES_PER_QUANTUM = 3
 const NOT_BASE64 = -1
 const SEXTETS = (() => {
   const values = new Int8Array(128).fill(NOT_BASE64)
@@ -87,7 +90,8 @@ const WEBP_RECORDS: ReadonlyMap<string, number> = new Map([
 const JPEG_FRAME_HEAD = 8
 
 /** The image types a picture draws. */
-export type ImageType = "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const
+export type ImageType = (typeof IMAGE_TYPES)[number]
 
 /** An image's type, as the bytes it starts with tell it, the most pixels across and down it
  * decodes to: its canvas, or more where one of its frames reaches past it, and what else its
@@ -136,7 +140,11 @@ export function dataBytes(url: string): Uint8Array<ArrayBuffer> | null {
  * grows with its bytes. SVG counts as unreadable, as its size needs the whole document. */
 export function imageSize(url: string): ImageSize | null {
   const bytes = dataBytes(url)
-  if (bytes === null) return null
+  return bytes && fileSize(bytes)
+}
+
+/** The size of the image file `bytes`, as `imageSize` reads it. */
+export function fileSize(bytes: Uint8Array<ArrayBuffer>): ImageSize | null {
   const size = structureSize(bytes)
   return size && size.width > 0 && size.height > 0 ? { ...size, bytes: bytes.length } : null
 }
@@ -375,12 +383,23 @@ function scanEnd(bytes: Uint8Array, offset: number): number {
   return bytes.length
 }
 
+/** How many bytes decoding the base64 text of `text` from `start` allocates before it checks a
+ * character: three for each four, less one for each of the last two that is `=`; or null when the
+ * characters do not come in fours, which it refuses before it allocates. */
+export function base64Length(text: string, start: number): number | null {
+  const characters = text.length - start
+  if (characters < 0 || characters % BASE64_QUANTUM !== 0) return null
+  let padding = 0
+  while (padding < MAX_PADDING && padding < characters && text.charCodeAt(text.length - 1 - padding) === PADDING) padding++
+  return (characters / BASE64_QUANTUM) * BYTES_PER_QUANTUM - padding
+}
+
 /** The bytes the base64 text of `text` from `start` holds, or null unless it is whole base64. */
 function base64Bytes(text: string, start: number): Uint8Array<ArrayBuffer> | null {
-  const characters = text.length - start
-  if (characters % 4 !== 0) return null
-  const padding = characters === 0 ? 0 : text.charCodeAt(text.length - 1) === PADDING ? (text.charCodeAt(text.length - 2) === PADDING ? 2 : 1) : 0
-  const bytes = new Uint8Array((characters / 4) * 3 - padding)
+  const length = base64Length(text, start)
+  if (length === null) return null
+  const padding = ((text.length - start) / BASE64_QUANTUM) * BYTES_PER_QUANTUM - length
+  const bytes = new Uint8Array(length)
   let written = 0
   for (let index = start; index < text.length; index += 4) {
     let group = 0

@@ -27,7 +27,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use caudra_agent::code::sheet::MAX_ENGINE_BYTES;
 use caudra_config::LinkService;
-use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
+use caudra_files::fs::confined::{self, MAX_DRAWING_BYTES, MAX_FILE_BYTES, Root};
 use caudra_files::fs::read::SaveError;
 use caudra_files::fs::watch::Reach;
 use caudra_files::scm::ops::{OpsError, Refusal};
@@ -70,7 +70,17 @@ const PATH_FIELD: &str = "path";
 const BUSY: &str = "This worktree is busy or being removed; retry after the operation finishes";
 const STOPPING: &str = "The server is stopping";
 const NOT_FOUND: &str = "No file or folder is at this path";
+/// Room for a whole file's text written as a JSON string, whose escapes may double it.
 const BODY_LIMIT: usize = MAX_FILE_BYTES as usize * 2;
+/// The most bytes JSON escapes one byte of text to, as `\u0001` does.
+const ESCAPED_BYTE: usize = 6;
+/// Room beside a file's text for the other fields of a request that writes it.
+const WRITE_FIELDS: usize = 64 * 1024;
+/// Room for any text a drawing may hold written as a JSON string, however much of it escapes.
+const TEXT_BODY_LIMIT: usize = MAX_DRAWING_BYTES as usize * ESCAPED_BYTE + WRITE_FIELDS;
+/// One byte past the largest file a bytes write takes, so the route refuses a larger body itself,
+/// with its reason.
+const BYTES_BODY_LIMIT: usize = MAX_DRAWING_BYTES as usize + 1;
 /// The reason a merge refused with 409 gives when it stopped on conflicts.
 const MERGE_CONFLICTS_REASON: &str = "conflicts";
 
@@ -122,9 +132,9 @@ impl From<confined::Error> for ApiError {
         let status = match &error {
             confined::Error::Path | confined::Error::Escape => StatusCode::FORBIDDEN,
             confined::Error::Dangling => StatusCode::NOT_FOUND,
-            confined::Error::TooLarge | confined::Error::UploadTooLarge => {
-                StatusCode::PAYLOAD_TOO_LARGE
-            }
+            confined::Error::TooLarge
+            | confined::Error::DrawingTooLarge
+            | confined::Error::UploadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             confined::Error::Binary => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             confined::Error::Save(SaveError::Stale(_)) => StatusCode::PRECONDITION_FAILED,
             #[cfg(unix)]
@@ -395,9 +405,18 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
             get(sheets::sheet)
                 .merge(put(sheets::save).layer(DefaultBodyLimit::max(MAX_ENGINE_BYTES as usize))),
         )
-        .route("/worktrees/{id}/write", post(files::write))
-        .route("/worktrees/{id}/write-bytes", put(files::write_bytes))
-        .route("/worktrees/{id}/create", post(files::create))
+        .route(
+            "/worktrees/{id}/write",
+            post(files::write).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
+        )
+        .route(
+            "/worktrees/{id}/write-bytes",
+            put(files::write_bytes).layer(DefaultBodyLimit::max(BYTES_BODY_LIMIT)),
+        )
+        .route(
+            "/worktrees/{id}/create",
+            post(files::create).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
+        )
         .route("/worktrees/{id}/rename", post(files::rename))
         .route("/worktrees/{id}/delete", post(files::delete))
         .route("/worktrees/{id}/upload", put(upload::upload))

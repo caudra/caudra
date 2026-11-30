@@ -1,0 +1,14 @@
+/* What the pinned Excalidraw shows without a prop to turn it off: the button of the default sidebar,
+   whose Library tab the lockdown takes out, and the more-tools entries for web embeds and Mermaid
+   (which share one test id). */
+.drawing-editor .default-sidebar-trigger,
+.drawing-editor .dropdown-menu-item[data-testid="toolbar-embeddable"] {
+  display: none;
+}
+
+/* The pasted spreadsheet's previews, which the lockdown draws on canvases, sized as the package sizes
+   the SVGs it would draw instead. */
+.excalidraw .PasteChartDialog .ChartPreview canvas {
+  max-height: 144px;
+  max-width: 100%;
+}

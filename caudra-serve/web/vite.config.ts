@@ -7,6 +7,7 @@ import react, { reactCompilerPreset } from "@vitejs/plugin-react"
 import { build, defineConfig, type Plugin } from "vite"
 
 import { DRAWING_FONT_FOLDERS, LIBERATION_FOLDER } from "./src/media/drawing-fonts.ts"
+import { excalidrawLockdown } from "./scripts/excalidraw-lockdown.ts"
 import { ENGINE_QUERY, engineFactory, engineId, sharedModule } from "./scripts/ironcalc-engine.ts"
 
 const DEBUG_SERVER = "http://127.0.0.1:22838"
@@ -23,7 +24,12 @@ const XTERM_STYLE_PROPERTY = "style.cssText+=`${e};`"
 /** The workspace manifest, whose `[workspace.package]` version every crate
  * and this bundle carry. */
 const WORKSPACE_MANIFEST = resolve(import.meta.dirname, "../../Cargo.toml")
-const alias = { "@": resolve(import.meta.dirname, "client/src"), "#web": resolve(import.meta.dirname, "src") }
+const alias = {
+  "@": resolve(import.meta.dirname, "client/src"),
+  "#web": resolve(import.meta.dirname, "src"),
+  // The drawing editor turns no Mermaid code into shapes.
+  "@excalidraw/mermaid-to-excalidraw": resolve(import.meta.dirname, "src/media/no-mermaid.ts"),
+}
 const WORKSPACE_VERSION = /^\[workspace\.package\][^[]*?^version\s*=\s*"([^"]+)"/m
 /** The image addon's tile columns in `draw` and `extractTile`, counted on the
  * picture rescaled to the current cell size, and the same counted on the
@@ -163,7 +169,7 @@ function workspaceVersion(): string {
 
 export default defineConfig({
   define: { __CAUDRA_VERSION__: JSON.stringify(workspaceVersion()) },
-  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), drawingFonts(), ironcalcEngines(),
+  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), { ...excalidrawLockdown({ required: true }), enforce: "pre" }, drawingFonts(), ironcalcEngines(),
     standalone("CaudraDomFrame", "src/browser/dom-frame/replayer.ts", "dom-frame/replayer.js"),
     standalone("CaudraNotifications", "src/push/sw.ts", "sw.js"), {
     name: "root-service-worker",
@@ -174,7 +180,10 @@ export default defineConfig({
       })
     },
   }],
-  optimizeDeps: { exclude: ["sonner", "@xterm/xterm", "@xterm/addon-image", "@ironcalc/wasm"] },
+  optimizeDeps: {
+    exclude: ["sonner", "@xterm/xterm", "@xterm/addon-image", "@ironcalc/wasm"],
+    rolldownOptions: { plugins: [excalidrawLockdown()] },
+  },
   // No .env file feeds the bundle; build.rs also clears VITE_* variables.
   envDir: false,
   resolve: { alias },

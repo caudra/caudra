@@ -6,6 +6,7 @@ import { isSignedIn } from "#web/lib/server-status"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
+import { DRAWING_LIMITS } from "@/drawing/limits"
 import { MAX_IMAGE_BYTES, MAX_TEXT_BYTES, imageRefusal, textAttachment, type Attachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { randomId } from "@/lib/random-id"
@@ -32,8 +33,9 @@ export const SAVE_TO_PROJECT = "Save to project"
 export const ATTACH_TO_CHAT = "Attach to chat"
 export const SHOW_LATEST = "Show latest"
 export const NO_ARTIFACTS = "Pages, images, and files from this conversation show here."
+/** The most a project copy holds, as the workbench writes files; a drawing may hold more. */
 const SAVE_BYTES = 8 * 1024 * 1024
-const TOO_LARGE_TO_SAVE = "This file is over the 8 MiB a project copy can hold."
+const MIB = 1024 * 1024
 const TOO_LARGE_TO_ATTACH = "This file is too large to attach. Download it instead."
 const NO_TRANSCRIPTS: never[] = []
 const PICTURE_EXTENSION = ".png"
@@ -189,7 +191,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
         <button
           className="media-action"
           disabled={busy}
-          onClick={run(async () => setSaving({ item, blob: await read(SAVE_BYTES + 1, TOO_LARGE_TO_SAVE) }))}
+          onClick={run(async () => setSaving({ item, blob: await read(saveBytes(item.kind), tooLargeToSave(item.kind)) }))}
         >
           <FolderInputIcon className="size-4" />
           {SAVE_TO_PROJECT}
@@ -241,4 +243,14 @@ function useStrayMedia(hash: string | undefined, node: MediaSource["node"], inst
     return () => controller.abort()
   }, [hash, online, node, instance])
   return resolved !== null && resolved.hash === hash ? resolved : {}
+}
+
+/** The most a project copy of media of `kind` may hold, as the workbench writes it. */
+function saveBytes(kind: MediaItem["kind"]): number {
+  return kind === "drawing" ? DRAWING_LIMITS.bytes : SAVE_BYTES
+}
+
+/** Why media of `kind` has no project copy once it is over `saveBytes`. */
+export function tooLargeToSave(kind: MediaItem["kind"]): string {
+  return `This file is over the ${saveBytes(kind) / MIB} MiB a project copy can hold.`
 }

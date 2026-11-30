@@ -26,6 +26,8 @@ import { drawingWork, type FileBytes, type Frame } from "./work"
 const FORMAT_VERSION = 2
 const FILE_TYPE = "excalidraw"
 const DEFAULT_BACKGROUND = "#ffffff"
+/** The largest grid size and step the pinned editor's settings offer. */
+const MAX_GRID = 100
 /** The element types the pinned version restores. It drops any other type on open. */
 const KNOWN_TYPES: ReadonlySet<string> = new Set([
   "rectangle", "diamond", "ellipse", "text", "arrow", "line", "draw", "freedraw", "image", "frame", "magicframe",
@@ -236,6 +238,15 @@ export interface DrawnImage {
   elements: number
 }
 
+/** The editor settings a drawing file keeps, besides its canvas colour, each of the type the pinned
+ * editor reads. */
+export interface DrawingSettings {
+  gridSize?: number
+  gridStep?: number
+  gridModeEnabled?: boolean
+  lockedMultiSelections?: Readonly<Record<string, true>>
+}
+
 /** A drawing's scene as the package's own restore takes it: the elements a picture may draw, with
  * embeds stripped of the data an editor would render, the canvas colour, the images that draw, the
  * area of the scene the estimate priced its picture for, and the bytes of the file it priced parsing. */
@@ -243,6 +254,7 @@ export interface DrawingScene {
   elements: readonly Fields[]
   /** The canvas colour the file sets. */
   background: string
+  settings: DrawingSettings
   /** The images a picture draws, by id, in a dictionary without a prototype. */
   files: Readonly<Record<string, ImageFile>>
   images: ReadonlyMap<string, DrawnImage>
@@ -335,6 +347,7 @@ function opened(text: string, size: number): OpenedDrawing {
   const scene = {
     elements: shown.map((element) => (PAGES.has(kindOf(element)) || kindOf(element) === AI_FRAME ? withoutCustomData(element) : element)),
     background: isFields(appState) && typeof appState.viewBackgroundColor === "string" ? appState.viewBackgroundColor : DEFAULT_BACKGROUND,
+    settings: isFields(appState) ? settingsOf(appState) : {},
     files: images.files,
     images: images.images,
     area: work.area,
@@ -347,6 +360,18 @@ function opened(text: string, size: number): OpenedDrawing {
   if (aiFrames > 0) leftOut.set("aiFrames", aiFrames)
   for (const [gap, count] of images.gaps) leftOut.set(gap, count)
   return { scene, readOnly: readOnly(document.version, elements), leftOut }
+}
+
+/** The settings `appState` keeps that the pinned editor reads back, without any other state, such as
+ * an open sidebar or dialog, and without a setting of another type. */
+function settingsOf({ gridSize, gridStep, gridModeEnabled, lockedMultiSelections }: Fields): DrawingSettings {
+  const settings: DrawingSettings = {}
+  if (Number.isInteger(gridSize) && inRange(gridSize, 1, MAX_GRID)) settings.gridSize = gridSize as number
+  if (Number.isInteger(gridStep) && inRange(gridStep, 1, MAX_GRID)) settings.gridStep = gridStep as number
+  if (typeof gridModeEnabled === "boolean") settings.gridModeEnabled = gridModeEnabled
+  if (isFields(lockedMultiSelections) && Object.values(lockedMultiSelections).every((locked) => locked === true))
+    settings.lockedMultiSelections = lockedMultiSelections as Record<string, true>
+  return settings
 }
 
 /** Why a picture of `scene` in at most `pixels`, framed on `frame` or else whole, would take too long

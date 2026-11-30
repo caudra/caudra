@@ -14,7 +14,12 @@ const WRITE_BYTES: &str = "write-bytes";
 const OUTSIDE: &str = "../outside.bin";
 const STALE_HASH: &str = "stale";
 
-fn write_bytes(fixture: &Fixture, path: &str, expected_hash: Option<&str>, body: Vec<u8>) -> Reply {
+pub(super) fn write_bytes(
+    fixture: &Fixture,
+    path: &str,
+    expected_hash: Option<&str>,
+    body: Vec<u8>,
+) -> Reply {
     let mut query = form_urlencoded::Serializer::new(String::new());
     query.append_pair("path", path);
     if let Some(expected) = expected_hash {
