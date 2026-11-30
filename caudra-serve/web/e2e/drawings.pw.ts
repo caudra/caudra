@@ -11,7 +11,7 @@ import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } f
 import type { WorkPart } from "../client/src/drawing/work"
 import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
-import { ADD_SELECTION, ADD_TO_CHAT, DROP_REFUSED, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
 import { startSession } from "./actions"
@@ -1617,6 +1617,78 @@ test("an image filed under an id a plain object holds as its own field keeps sho
 
   await openInFiles(page, EDITED_FILE)
   await expect(canvas, "and the drawing draws whole, so it opens in the editor again").toBeVisible()
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+const DECK_FILE = "deck.excalidraw"
+const SLIDE_SIDE = 200
+const INTRO = { id: "intro", type: "frame", x: 400, y: 0, width: SLIDE_SIDE, height: SLIDE_SIDE, name: "1 Intro" }
+const GOALS = { id: "goals", type: "frame", x: 0, y: 0, width: SLIDE_SIDE, height: SLIDE_SIDE, name: "2. Goals" }
+const APPENDIX = { id: "appendix", type: "frame", x: 0, y: 400, width: SLIDE_SIDE, height: SLIDE_SIDE, name: "Appendix" }
+const INTRO_BOX = { ...BOX, id: "intro-box", x: 420, y: 20, width: 100, height: 60, frameId: INTRO.id }
+/** An arrow from inside Intro to far past its right edge, which the slide clips at the frame. */
+const CROSSING_ARROW = { id: "crossing", type: "arrow", x: 450, y: 150, width: 600, height: 0, points: [[0, 0], [600, 0]], endArrowhead: "arrow", roughness: 0, frameId: INTRO.id }
+const DECK = [INTRO_BOX, CROSSING_ARROW, INTRO, GOALS, APPENDIX]
+const DECK_CAPTIONS = ["1 / 3 1 Intro", "2 / 3 2. Goals", "3 / 3 Appendix"]
+const ADDED_SLIDE = "What does this slide say?"
+/** How long a held pointer stays down to point the laser, past the hold that starts it. */
+const LASER_HELD_MS = 400
+
+test("Present shows a drawing's frames as slides in number order, moved by keys, taps and swipes, with a laser that leaves the file alone, and Add slide to chat adds the slide", async ({ page, context }, info) => {
+  const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-present")
+  const path = join(root, DECK_FILE)
+  const text = drawingFile(DECK)
+  await writeFile(path, text)
+  const viewer = await openInFiles(page, DECK_FILE)
+  const present = page.getByTestId("drawing-present")
+  const caption = present.getByTestId("slide-caption")
+  const stage = present.getByTestId("slide-stage")
+  await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
+  await expect(caption).toHaveText(DECK_CAPTIONS[0])
+  const picture = present.getByTestId("slide-picture")
+  await expectDrawn(picture)
+  expect(aspect(await naturalSize(picture)), "the pinned package clips an arrow leaving the frame at its edge").toBeCloseTo(1, 1)
+
+  const { x, y, width, height } = (await stage.boundingBox())!
+  if (info.project.name === "desktop") {
+    for (const [key, shown] of [["ArrowRight", 1], ["End", 2], ["PageUp", 1], ["Home", 0], [" ", 1], ["ArrowUp", 0], ["PageDown", 1], ["ArrowDown", 2], ["ArrowLeft", 1]] as const) {
+      await page.keyboard.press(key)
+      await expect(caption).toHaveText(DECK_CAPTIONS[shown])
+    }
+  } else {
+    await page.touchscreen.tap(x + width - 10, y + height / 2)
+    await expect(caption).toHaveText(DECK_CAPTIONS[1])
+    await page.touchscreen.tap(x + 10, y + height / 2)
+    await expect(caption).toHaveText(DECK_CAPTIONS[0])
+    await page.mouse.move(x + width * 0.8, y + height / 2)
+    await page.mouse.down()
+    await page.mouse.move(x + width * 0.2, y + height / 2, { steps: 4 })
+    await page.mouse.up()
+    await expect(caption).toHaveText(DECK_CAPTIONS[1])
+  }
+  const shownBefore = await caption.textContent()
+
+  await page.mouse.move(x + width / 2, y + height / 2)
+  await page.mouse.down()
+  await page.waitForTimeout(LASER_HELD_MS)
+  await page.mouse.move(x + width / 2 + 40, y + height / 2 + 20, { steps: 5 })
+  await expect.poll(() => present.getByTestId("laser").evaluate(painted), "the laser draws its trail").toBe(true)
+  await page.mouse.up()
+  await expect(caption, "pointing the laser moves no slide").toHaveText(shownBefore!)
+  await expect.poll(() => present.getByTestId("laser").evaluate(painted), "the trail fades").toBe(false)
+  expect(await readFile(path, "utf8"), "presenting writes nothing").toBe(text)
+
+  await page.keyboard.press("Home")
+  await expect(caption).toHaveText(DECK_CAPTIONS[0])
+  const slide = await addAndSend(page, prompts, async () => {
+    await present.getByRole("button", { name: ADD_SLIDE, exact: true }).click()
+    await page.keyboard.press("Escape")
+    await expect(present).toHaveCount(0)
+  }, ADDED_SLIDE)
+  expect(slide.texts).toEqual([selectionBlock(path, [INTRO_BOX, CROSSING_ARROW, INTRO])])
+  expect(aspect(slide.pictures[0]), "the slide's picture, clipped to its frame").toBeCloseTo(1, 1)
+  expect(await readFile(path, "utf8")).toBe(text)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
