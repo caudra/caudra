@@ -18,6 +18,8 @@ const PHOTO_FILE = { id: "photo-file", mimeType: PNG, dataURL: PNG_URL }
 const PASTED_PHOTO = { id: "photo", type: "image", fileId: PHOTO_FILE.id }
 
 const file = (type: string) => ({ type })
+/** How many characters the base64 of `bytes` bytes takes, padding and all. */
+const base64Length = (bytes: number) => Math.ceil(bytes / 3) * 4
 
 test.each<[string, { type: string }[], string | null]>([
   ["image files", [file(PNG), file(JPEG), file("image/gif"), file("image/webp")], null],
@@ -330,7 +332,9 @@ test("an image the drawing holds no other file for goes in under the digest of i
 
 test.each<[string, Record<string, unknown>, string]>([
   ["one image file past the bytes, before it is decoded", { [PHOTO_FILE.id]: { ...PHOTO_FILE, dataURL: `data:${PNG};base64,${"A".repeat(4 * 1024)}` } }, imageTooLarge(MAX_IMAGE_BYTES)],
+  ["one image file a byte past the bytes, before it is decoded", { [PHOTO_FILE.id]: { ...PHOTO_FILE, dataURL: `data:${PNG};base64,${"A".repeat(base64Length(MAX_IMAGE_BYTES + 1) - 1)}=` } }, imageTooLarge(MAX_IMAGE_BYTES)],
   ["image files past a drawing's bytes together", Object.fromEntries(Array.from({ length: 6 }, (_, at) => [`f${at}`, { id: `f${at}`, mimeType: PNG, dataURL: `data:${PNG};base64,${"A".repeat(4 * 1024 * 1024)}` }])), pasteTooLarge(DRAWING_LIMITS.bytes)],
+  ["two image files two bytes past a drawing's bytes together", Object.fromEntries(["f0", "f1"].map((id) => [id, { id, mimeType: PNG, dataURL: `data:${PNG};base64,${"A".repeat(base64Length(DRAWING_LIMITS.bytes / 2 + 1))}` }])), pasteTooLarge(DRAWING_LIMITS.bytes)],
 ])("a paste of %s is refused", (_, files, refusal) => {
   expect(pasteRefusal({ files }, MAX_IMAGE_BYTES)).toBe(refusal)
 })

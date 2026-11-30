@@ -16,7 +16,7 @@ const FILE_ID_DIGEST = "SHA-1"
 const FILE_ID_BYTES = 20
 const BASE64_QUANTUM = 4
 const BYTES_PER_QUANTUM = 3
-const MAX_PADDING = 2
+const PADDING = "="
 /** The files `verifiedImage` made, whose bytes need no second check. */
 const verifiedFiles = new WeakSet<Blob>()
 
@@ -67,7 +67,7 @@ function refusalOf(pasted: unknown, maxImageBytes: number): string | null {
   for (const { type, isDeleted, fileId } of elements)
     if (type === IMAGE && isDeleted !== true && (typeof fileId !== "string" || !Object.hasOwn(files, fileId))) return UNFILED_IMAGE
   const records = Object.entries(files)
-  const bytes = records.reduce((total, [, file]) => total + (isRecord(file) && typeof file.dataURL === "string" ? leastBytes(file.dataURL.length - file.dataURL.indexOf(",") - 1) : 0), 0)
+  const bytes = records.reduce((total, [, file]) => total + (isRecord(file) && typeof file.dataURL === "string" ? base64Bytes(file.dataURL, file.dataURL.indexOf(",") + 1) : 0), 0)
   if (bytes > DRAWING_LIMITS.bytes) return pasteTooLarge(DRAWING_LIMITS.bytes)
   for (const [id, file] of records) {
     const refusal = pastedFileRefusal(id, file, maxImageBytes)
@@ -80,15 +80,18 @@ function pastedFileRefusal(id: string, file: unknown, maxImageBytes: number): st
   if (!isRecord(file) || file.id !== id || typeof file.mimeType !== "string" || typeof file.dataURL !== "string") return PASTE_REFUSED
   const prefix = `data:${file.mimeType};base64,`
   if (!TAKEN_IMAGES.has(file.mimeType) || !file.dataURL.startsWith(prefix)) return IMAGE_REFUSED
-  if (leastBytes(file.dataURL.length - prefix.length) > maxImageBytes) return imageTooLarge(maxImageBytes)
+  if (base64Bytes(file.dataURL, prefix.length) > maxImageBytes) return imageTooLarge(maxImageBytes)
   const size = imageSize(file.dataURL)
   if (size?.type !== file.mimeType) return IMAGE_REFUSED
   return size.bytes > maxImageBytes ? imageTooLarge(maxImageBytes) : null
 }
 
-/** The fewest bytes `chars` characters of base64 decode to, padding and all. */
-function leastBytes(chars: number): number {
-  return Math.floor(chars / BASE64_QUANTUM) * BYTES_PER_QUANTUM - MAX_PADDING
+/** How many bytes the base64 that `text` holds from `start` decodes to: three for each four of its
+ * characters before the padding. */
+function base64Bytes(text: string, start: number): number {
+  let end = text.length
+  while (end > start && text[end - 1] === PADDING) end--
+  return Math.floor(((end - start) * BYTES_PER_QUANTUM) / BASE64_QUANTUM)
 }
 
 /** Gives each image file of the paste `pasted`, which `pasteRefusal` took, whose id `taken` says
