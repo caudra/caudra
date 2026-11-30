@@ -1,10 +1,10 @@
-import { CircleCheckIcon, CircleGaugeIcon, CircleOffIcon, CircleSlashIcon, KeyRoundIcon, MonitorIcon, PinIcon, RefreshCwIcon, ServerIcon, type LucideIcon } from "lucide-react"
+import { CircleCheckIcon, CircleGaugeIcon, CircleOffIcon, CircleSlashIcon, KeyRoundIcon, MonitorIcon, NetworkIcon, PinIcon, RefreshCwIcon, ServerIcon, type LucideIcon } from "lucide-react"
 import { cn } from "cn"
 
 import type { Account, ProviderAccounts } from "@/accounts/api"
 import type { NodeAccounts } from "@/accounts/fleet"
 import { accountStates, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage } from "@/accounts/usage"
-import { SELF_NODE } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
@@ -17,6 +17,7 @@ import { useApp } from "@/store"
 
 export const ACCOUNTS_DETAIL = "Provider quotas on this server and on each node it manages, machine by machine."
 export const UNPRICED_TURNS = "Some turns have no reported price."
+export const OPEN_NODES = "Open Nodes"
 const STATE_PILLS: Record<Account["state"], { tone: PillTone; icon: LucideIcon }> = {
   healthy: { tone: "ok", icon: CircleCheckIcon },
   low: { tone: "warn", icon: CircleGaugeIcon },
@@ -67,8 +68,8 @@ function ProvidersList({ providers }: { providers: ProviderAccounts[] }) {
   ))
 }
 
-/** One machine's accounts, under its name once the server lists more than its own. */
-function MachineAccounts({ row, named }: { row: NodeAccounts; named: boolean }) {
+/** One machine's accounts, under its name once the server lists more than its own. `onOpen` shows the machine's own page. */
+export function MachineAccounts({ row, named, onOpen }: { row: NodeAccounts; named: boolean; onOpen?: (node: NodeId) => void }) {
   const { accounts, problem, readAt } = row
   const own = row.node === SELF_NODE
   const content = (
@@ -85,14 +86,17 @@ function MachineAccounts({ row, named }: { row: NodeAccounts; named: boolean }) 
     <section aria-label={row.label} data-testid="machine-accounts" className="flex flex-col gap-3">
       <h3 className="flex items-center gap-2 text-sm font-semibold">
         <Icon aria-hidden className="size-4 text-muted-foreground" />
-        {row.label}
+        {onOpen ? (
+          <button type="button" className="min-w-0 text-left break-words underline-offset-2 hover:underline pointer-coarse:min-h-11" onClick={() => onOpen(row.node)} data-testid="open-machine-accounts">{row.label}</button>
+        ) : row.label}
       </h3>
       {content}
     </section>
   )
 }
 
-export default function AccountsPanel({ close, onCloseAutoFocus }: { close: () => void; onCloseAutoFocus: (event: Event) => void }) {
+/** A quick look at every machine's quotas. `openNode` shows one machine's accounts page, and `openNodes` the Nodes page. */
+export default function AccountsPanel({ close, onCloseAutoFocus, openNode, openNodes }: { close: () => void; onCloseAutoFocus: (event: Event) => void; openNode?: (node: NodeId) => void; openNodes?: () => void }) {
   const { nodes, busy, refresh } = useFleetAccounts()
   const totals = useApp((state) => (state.activeSessionId ? state.sessions[state.activeSessionId]?.totals : undefined))
   const facts = sessionUsage(totals)
@@ -105,12 +109,17 @@ export default function AccountsPanel({ close, onCloseAutoFocus }: { close: () =
             <Button size="icon-sm" variant="ghost" className="ml-auto pointer-coarse:size-11" disabled={busy} aria-label="Refresh" title="Refresh" onClick={refresh}>
               <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
             </Button>
+            {openNodes && (
+              <Button size="icon-sm" variant="ghost" className="pointer-coarse:size-11" aria-label={OPEN_NODES} title={OPEN_NODES} onClick={openNodes} data-testid="accounts-open-nodes">
+                <NetworkIcon />
+              </Button>
+            )}
           </div>
           <DialogDescription>{ACCOUNTS_DETAIL}</DialogDescription>
         </DialogHeader>
         <DialogBody className="flex flex-col gap-5">
           {!nodes && <p role="status" className="text-muted-foreground">Loading accounts…</p>}
-          {nodes?.map((row) => <MachineAccounts key={row.node} row={row} named={nodes.length > 1} />)}
+          {nodes?.map((row) => <MachineAccounts key={row.node} row={row} named={nodes.length > 1} onOpen={openNode} />)}
           {facts.length > 0 && (
             <DetailSection title="Session usage">
               <DetailList>

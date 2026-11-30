@@ -101,21 +101,18 @@ test("the session controls keep their title and close button on screen while the
   ])
 })
 
-test("the devices sheet keeps its title, close button and actions on screen while its list scrolls", async ({ page }, info) => {
+test("the devices page keeps its way back and the server pages' navigation on screen while its list scrolls", async ({ page }, info) => {
   const { runtime, root } = await fixture(`sticky-devices-${info.project.name}`)
   await signIn(page, runtime, root)
   await openSettings(page)
   await page.getByRole("menuitem", { name: /^Devices/ }).click()
-  const sheet = page.getByRole("dialog", { name: "Devices", exact: true })
-  await expect(sheet.getByTestId("pair-device")).toBeVisible()
+  const body = page.getByRole("main")
+  await expect(body.getByTestId("pair-device")).toBeVisible()
   await shorten(page)
-  const body = sheet.locator(BODY)
   await pad(body)
   await expectPinned(body, [
-    sheet.getByRole("heading", { name: "Devices", exact: true }),
-    sheet.getByRole("button", { name: "Close", exact: true }),
-    sheet.getByTestId("manage-devices"),
-    sheet.getByTestId("pair-device"),
+    page.getByRole("button", { name: "Workspace", exact: true }),
+    page.getByRole("navigation", { name: "Server", exact: true }),
   ])
 })
 

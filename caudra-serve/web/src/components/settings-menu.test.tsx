@@ -190,12 +190,26 @@ test("picking effects saves them, and Full keeps blurs and animations on a brows
   expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(false)
 })
 
-test.each([DEVICES, NODES, INTEGRATIONS, ACCOUNTS, INBOX, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
+test.each([
+  [DEVICES, "/hub/devices"],
+  [NODES, "/nodes"],
+  [INTEGRATIONS, "/hub/integrations"],
+])("%s opens its page at %s", async (title, path) => {
+  const router = await mount("online", null, NO_TOKENS)
+  await openMenu()
+
+  await select(menuItem(title))
+  await settle()
+
+  expect(router.latestLocation.pathname).toBe(path)
+  expect(document.querySelector('[role="menu"]')).toBeNull()
+})
+
+test.each([ACCOUNTS, INBOX, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
   await mount("online", null, NO_TOKENS)
   await openMenu()
 
   await select(menuItem(title))
-  if (title === INTEGRATIONS) await act(async () => { await import("#web/integrations/settings-dialog") })
   if (title === ACCOUNTS) await act(async () => { await import("#web/accounts/panel") })
   await settle()
 
@@ -224,7 +238,7 @@ test("the menu leads with where to go, then Appearance, which names the current 
   await openMenu()
 
   const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] > [role="menuitem"]')].map((item) => item.textContent)
-  expect(items.slice(0, 7)).toEqual([`${DEVICES}…`, `${INBOX}…`, `${NODES}…`, `${INTEGRATIONS}…`, `${ACCOUNTS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
+  expect(items.slice(0, 7)).toEqual([DEVICES, `${INBOX}…`, NODES, INTEGRATIONS, `${ACCOUNTS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
   expect(document.querySelector('[role="menuitemradio"]')).toBeNull()
 })
 

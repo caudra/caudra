@@ -120,7 +120,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     await expect(page.getByTestId("scope-projects")).not.toBeVisible()
     await hideSidebar()
   }
-  const sheet = page.getByRole("dialog", { name: "Nodes", exact: true })
+  const sheet = page.getByTestId("fleet")
   const panels = page.getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
   const showPanel = async (name: string) => {
     if (!phone && !await panels.isVisible()) await page.getByRole("button", { name: "Open right panel", exact: true }).click()
@@ -160,11 +160,9 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(hub.getByTestId("hub-label")).toHaveText(hubName)
 
       await ours.getByTestId("node-label").click()
-      const details = page.getByTestId("node-details")
-      await expect(details.getByTestId("node-policy")).toBeVisible()
-      await page.keyboard.press("Escape")
-      await expect(details).not.toBeVisible()
-      await page.keyboard.press("Escape")
+      await expect(page).toHaveURL(new RegExp(`/nodes/${id}/overview$`))
+      await expect(page.getByTestId("node-details").getByTestId("node-policy")).toBeVisible()
+      await page.getByTestId("leave-fleet").click()
       await expect(sheet).not.toBeVisible()
       await showProjects()
       await expect(page.locator(`[data-testid="machine-projects"][data-node="${id}"]`).filter({ visible: true })).toContainText(label)
@@ -271,7 +269,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(page.getByTestId("revoke-node")).toHaveCount(0)
       await page.keyboard.press("Escape")
       await expect(page.getByRole("menu")).toHaveCount(0)
-      await page.keyboard.press("Escape")
+      await page.getByTestId("leave-fleet").click()
       await expect(sheet).not.toBeVisible()
       await showProjects()
       await expect(page.locator(`[data-testid="machine-projects"][data-node="${id}"]`)).toHaveCount(0)

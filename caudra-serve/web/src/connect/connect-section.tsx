@@ -89,7 +89,7 @@ export function ConnectSection() {
       <div className="flex flex-col gap-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <RadioTowerIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-          <h3 className="flex-1 text-sm font-medium whitespace-nowrap">{CONNECT_INTERFACE}</h3>
+          <h2 className="flex-1 text-sm font-medium whitespace-nowrap">{CONNECT_INTERFACE}</h2>
           <PhaseBadge phase={phase} label={label} role="status" data-testid="connect-status" />
         </div>
         <p className="text-xs text-muted-foreground">{CONNECT_SUMMARY}</p>

@@ -2,7 +2,7 @@ import { afterEach, expect, jest, test } from "bun:test"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { nodeIdSchema } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import {
   HUB_PATH,
   INVITATIONS_PATH,
@@ -15,12 +15,15 @@ import {
   type LinkedNode,
   type NodePolicy,
 } from "@/nodes/api"
-import { connectionText, HUB, LOCAL_PROCESSES_DETAIL, NodeList, NO_NODES, PAUSED, REVOKED, versionSkew } from "#web/nodes/nodes-panel"
+import { connectionText, HUB, HubOverview, LOCAL_PROCESSES_DETAIL, NodeList, NodeOverview, NO_NODES, PAUSED, REVOKED, versionSkew } from "#web/nodes/nodes-panel"
+import type { NodeAccounts } from "@/accounts/fleet"
+import { PROVIDER } from "@/accounts/fixture"
+import { ACCOUNT_LOW, MANAGEMENT_TEXT, NEEDS_ATTENTION } from "@/nodes/fleet"
 import { ROUTE_PATHS, type Route } from "@/lib/route"
 import { countdown } from "#web/lib/countdown"
 import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
 import { EXPIRED, PairDialog, SHELL_HISTORY } from "#web/nodes/pair-dialog"
-import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
+import { createAppStore, DEVICE_TOKEN, listedNodes, StoreContext, useApp, type AppStore } from "@/store"
 
 const HUB_VERSION = "0.2.0"
 const OLDER_VERSION = "0.1.9"
@@ -185,21 +188,25 @@ async function menuOf(card: HTMLElement): Promise<(string | undefined)[]> {
   return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((item) => item.dataset.testid)
 }
 
-/** Opens the node's details from its card's title. */
-async function openDetails(card: HTMLElement): Promise<HTMLElement> {
-  await click(card.querySelector('[data-testid="node-label"]')!.closest("button"))
-  return document.querySelector<HTMLElement>('[data-testid="node-details"]')!
+/** The node list, telling `opened` which machine each card opened. */
+function mountList(store: AppStore, accounts: NodeAccounts[] | null = null, opened: NodeId[] = []): HTMLElement {
+  return mount(store, <NodeList accounts={accounts} onOpen={(node) => opened.push(node)} />)
 }
 
-/** Opens the hub's details from its card's title. */
-async function openHubDetails(container: HTMLElement): Promise<HTMLElement> {
-  await click(container.querySelector(`${HUB_CARD} [data-testid="hub-label"]`)!.closest("button"))
-  return document.querySelector<HTMLElement>('[data-testid="hub-details"]')!
+/** `id`'s overview as the store lists it now, as its page shows it. */
+function LiveOverview({ id }: { id: NodeId }) {
+  const node = useApp((state) => listedNodes(state).find((held) => held.id === id))
+  return node ? <NodeOverview node={node} /> : null
+}
+
+function overviewOf(store: AppStore, node: LinkedNode): HTMLElement {
+  mount(store, <LiveOverview id={node.id} />)
+  return document.querySelector<HTMLElement>('[data-testid="node-details"]')!
 }
 
 test("each node's card sums it up, and its details show its processes and policies", async () => {
   const store = hubStore(fakeHub([REMOTE, LOCAL]).fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
 
   await act(() => store.getState().refreshNodes())
 
@@ -212,7 +219,7 @@ test("each node's card sums it up, and its details show its processes and polici
   expect(remote.textContent).toContain(PAUSED)
   expect(remote.querySelector('[data-testid="node-instance"]')).toBeNull()
 
-  const details = await openDetails(remote)
+  const details = overviewOf(store, REMOTE)
   expect(details.querySelectorAll('[data-testid="node-instance"]')).toHaveLength(2)
   expect(details.querySelector('[data-testid="node-policy"]')?.textContent).toBe(
     "RootsNoneNew sessionsNot allowedPermission capaskServicesbrowser, workbench"
@@ -223,12 +230,12 @@ test("a linked node's card shows each way its processes link, and each process i
   const [tui, headless] = REMOTE.instances
   const node = { ...REMOTE, instances: [{ ...tui!, route: RELAY_QUIC }, { ...headless!, route: LAN_TCP }, { ...headless!, instance: "i-other", route: LAN_TCP }] }
   const store = hubStore(fakeHub([node]).fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
   await act(() => store.getState().refreshNodes())
 
   const card = cardOf(container, node)
   expect([...card.querySelectorAll('[data-testid="node-route"]')].map((pill) => pill.textContent)).toEqual(["Relay · QUIC", "LAN · TCP"])
-  const details = await openDetails(card)
+  const details = overviewOf(store, node)
   expect([...details.querySelectorAll('[data-testid="instance-route"]')].map((pill) => pill.textContent)).toEqual(["Relay · QUIC", "LAN · TCP", "LAN · TCP"])
   expect(details.querySelector('[data-testid="node-connection"]')?.textContent).toBe(connectionText(RELAY_QUIC))
   expect(connectionText(RELAY_QUIC)).toStartWith("Relay · QUIC · HTTP/3, since ")
@@ -237,7 +244,7 @@ test("a linked node's card shows each way its processes link, and each process i
 test("a route the page does not know leaves its node listed without one", async () => {
   const node = { ...REMOTE, instances: [{ ...REMOTE.instances[0]!, route: { ...RELAY_QUIC, path: "carrier pigeon" } as unknown as Route }] }
   const store = hubStore(fakeHub([node]).fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
   await act(() => store.getState().refreshNodes())
 
   expect(cardOf(container, node).querySelector('[data-testid="node-route"]')).toBeNull()
@@ -245,7 +252,7 @@ test("a route the page does not know leaves its node listed without one", async 
 
 test("a paired node's menu offers its actions", async () => {
   const store = hubStore(fakeHub([REMOTE, LOCAL]).fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
   await act(() => store.getState().refreshNodes())
 
   expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "rename-node", "revoke-node"])
@@ -254,7 +261,7 @@ test("a paired node's menu offers its actions", async () => {
 test("the processes of the hub's own machine fold into the hub's card, whose details list them", async () => {
   const local = { ...LOCAL, instances: [{ ...LOCAL.instances[0]!, route: LOCAL_UNIX }, { ...LOCAL.instances[0]!, instance: "i-second", pid: 4, route: LOCAL_UNIX }], sessions: { total: 3, offline: 1 } }
   const store = hubStore(fakeHub([local]).fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
   await act(() => store.getState().refreshNodes())
 
   const card = container.querySelector<HTMLElement>(HUB_CARD)!
@@ -266,7 +273,8 @@ test("the processes of the hub's own machine fold into the hub's card, whose det
   expect(await menuOf(card)).toEqual([undefined, "rename-hub"])
   await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
 
-  const details = await openHubDetails(container)
+  mount(store, <HubOverview />)
+  const details = document.querySelector<HTMLElement>('[data-testid="hub-details"]')!
   expect(details.textContent).toContain(LOCAL_PROCESSES_DETAIL)
   expect(details.querySelectorAll('[data-testid="node-instance"]')).toHaveLength(2)
   expect(details.querySelector('[data-testid="node-grants"]')).toBeNull()
@@ -277,7 +285,7 @@ test.each([
   ["while it links nothing", fakeHub([REMOTE], REASON)],
 ])("the hub's own card comes first, named and marked as the hub, %s", async (_, hub) => {
   const store = hubStore(hub.fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
 
   await act(() => store.getState().refreshNodes())
 
@@ -291,11 +299,11 @@ test.each([
 test("renaming the hub saves the trimmed name, and its host name comes back on reset", async () => {
   const hub = fakeHub([])
   const store = hubStore(hub.fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
   const card = () => container.querySelector<HTMLElement>(HUB_CARD)!
   const label = () => card().querySelector('[data-testid="hub-label"]')?.textContent
 
-  expect(await menuOf(card())).toEqual(["rename-hub"])
+  expect(await menuOf(card())).toEqual([undefined, "rename-hub"])
   await click(document.querySelector('[data-testid="rename-hub"]'))
   const input = card().querySelector("input")!
   await act(async () => {
@@ -310,7 +318,7 @@ test("renaming the hub saves the trimmed name, and its host name comes back on r
   expect(card().textContent).toContain(HUB_HOST)
   expect(card().querySelector("form")).toBeNull()
 
-  expect(await menuOf(card())).toEqual(["rename-hub", "reset-hub-name"])
+  expect(await menuOf(card())).toEqual([undefined, "rename-hub", "reset-hub-name"])
   await click(document.querySelector('[data-testid="reset-hub-name"]'))
   await act(async () => undefined)
 
@@ -320,7 +328,7 @@ test("renaming the hub saves the trimmed name, and its host name comes back on r
 
 test("a hub with no nodes says how to pair one", async () => {
   const store = hubStore(fakeHub([]).fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
 
   await act(() => store.getState().refreshNodes())
 
@@ -336,10 +344,10 @@ test("two TUIs share one machine card but keep their own policies and tab counts
     session: instance.instance, node: node.id, state: "idle", subagents: [], more: 0, holder: "terminal",
     held_by: { node: node.id, instance: instance.instance, kind: "tui", pid: instance.pid },
   }])) })
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
   await act(() => store.getState().refreshNodes())
   expect(container.querySelectorAll(NODE_CARD)).toHaveLength(1)
-  const rows = [...(await openDetails(cardOf(container, node))).querySelectorAll('[data-testid="node-instance"]')]
+  const rows = [...overviewOf(store, node).querySelectorAll('[data-testid="node-instance"]')]
   expect(rows).toHaveLength(2)
   expect(rows[0]!.textContent).toContain("PID 1")
   expect(rows[0]!.textContent).toContain("1 session")
@@ -353,7 +361,7 @@ test("two TUIs share one machine card but keep their own policies and tab counts
 test("renaming a node saves the trimmed label and lists it", async () => {
   const hub = fakeHub([REMOTE])
   const store = hubStore(hub.fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
   await act(() => store.getState().refreshNodes())
 
   await menuOf(cardOf(container, REMOTE))
@@ -376,11 +384,10 @@ test("renaming a node saves the trimmed label and lists it", async () => {
 test("a paired node's details grant a scope as the whole set, in the hub's order", async () => {
   const hub = fakeHub([REMOTE, LOCAL])
   const store = hubStore(hub.fetch)
-  const container = mount(store, <NodeList />)
   await act(() => store.getState().refreshNodes())
   const checked = () => [...document.querySelectorAll<HTMLInputElement>('[data-testid="node-grants"] input:checked')].map((input) => input.dataset.scope)
 
-  const details = await openDetails(cardOf(container, REMOTE))
+  const details = overviewOf(store, REMOTE)
   const before = checked()
   await click(details.querySelector('input[data-scope="mail"]'))
   await act(async () => undefined)
@@ -393,7 +400,7 @@ test("a paired node's details grant a scope as the whole set, in the hub's order
 test("revoking a node asks first, then lists it revoked without actions", async () => {
   const hub = fakeHub([REMOTE])
   const store = hubStore(hub.fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
   await act(() => store.getState().refreshNodes())
 
   await menuOf(cardOf(container, REMOTE))
@@ -409,13 +416,73 @@ test("revoking a node asks first, then lists it revoked without actions", async 
 
 test("a hub that links nothing shows its reason, which names the fix", async () => {
   const store = hubStore(fakeHub([REMOTE], REASON).fetch)
-  const container = mount(store, <NodeList />)
+  const container = mountList(store)
 
   await act(() => store.getState().refreshNodes())
 
   const shown = container.querySelector('[data-testid="nodes-unavailable"]')
   expect(shown?.textContent).toBe(`${NO_LINKING}${REASON}`)
   expect(container.querySelector(NODE_CARD)).toBeNull()
+})
+
+test("a card opens its machine's pages, the hub's as self", async () => {
+  const store = hubStore(fakeHub([REMOTE]).fetch)
+  const opened: NodeId[] = []
+  const container = mountList(store, null, opened)
+  await act(() => store.getState().refreshNodes())
+
+  await click(cardOf(container, REMOTE).querySelector('[data-testid="node-label"]')!.closest("button"))
+  await click(container.querySelector(`${HUB_CARD} [data-testid="hub-label"]`)!.closest("button"))
+
+  expect(opened).toEqual([REMOTE.id, SELF_NODE])
+})
+
+test.each([
+  ["managed", { managed: true, no_manage: false }],
+  ["operational", { managed: false, no_manage: false }],
+  ["opted_out", { managed: false, no_manage: true }],
+] as const)("a paired node's card says it is %s", async (state, flags) => {
+  const node = { ...REMOTE, ...flags }
+  const store = hubStore(fakeHub([node]).fetch)
+  const container = mountList(store)
+  await act(() => store.getState().refreshNodes())
+
+  expect(cardOf(container, node).querySelector('[data-testid="node-management"]')?.textContent).toBe(MANAGEMENT_TEXT[state].label)
+})
+
+test("each machine's card sums up its own quotas, and one running low needs attention", async () => {
+  const node = { ...REMOTE, instances: [{ ...REMOTE.instances[1]! }] }
+  const store = hubStore(fakeHub([node]).fetch)
+  const low: NodeAccounts = { node: node.id, label: node.label, accounts: { providers: [PROVIDER] }, readAt: SEEN, problem: null }
+  const own: NodeAccounts = { node: SELF_NODE, label: HUB_HOST, accounts: { providers: [] }, readAt: SEEN, problem: null }
+  const container = mountList(store, [own, low])
+  await act(() => store.getState().refreshNodes())
+
+  const card = cardOf(container, node)
+  expect(card.querySelector('[data-testid="node-quota"]')?.textContent).toBe("1 account · lowest 12% left")
+  expect(card.querySelector('[data-testid="node-attention"]')?.textContent).toBe(NEEDS_ATTENTION)
+  expect(card.querySelector('[data-testid="node-attention"]')?.getAttribute("title")).toBe(ACCOUNT_LOW)
+  const hub = container.querySelector(HUB_CARD)!
+  expect(hub.querySelector('[data-testid="node-quota"]')?.textContent).toBe("No provider accounts")
+  expect(hub.querySelector('[data-testid="node-attention"]')).toBeNull()
+})
+
+test("renaming a node from its overview saves the trimmed label", async () => {
+  const hub = fakeHub([REMOTE])
+  const store = hubStore(hub.fetch)
+  await act(() => store.getState().refreshNodes())
+  const details = overviewOf(store, REMOTE)
+
+  await click(details.querySelector('[data-testid="rename-node"]'))
+  const input = details.querySelector("input")!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, ` ${RENAMED} `)
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await act(async () => details.querySelector<HTMLFormElement>('[data-testid="rename-node-form"]')!.requestSubmit())
+  await act(async () => undefined)
+
+  expect(hub.asked).toContainEqual({ method: "PATCH", path: nodePath(REMOTE.id), body: { label: RENAMED } })
 })
 
 test.each([

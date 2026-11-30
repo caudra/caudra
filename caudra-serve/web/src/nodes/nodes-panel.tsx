@@ -1,26 +1,23 @@
-import { useEffect, useState, type FormEvent } from "react"
+import { useState, type FormEvent } from "react"
 import { CircleAlertIcon, CloudOffIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, UnlinkIcon } from "lucide-react"
 
-import { ConfirmAction, DangerZone, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
+import type { NodeAccounts } from "@/accounts/fleet"
+import { ConfirmAction, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
-import { PanelHeader } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
-import { Sheet, SheetBody, SheetContent, SheetFooter } from "#web/components/ui/sheet"
-import type { PanelSheet } from "#web/devices/devices-panel"
-import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { formatTime } from "@/devices/text"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
+import { attention, management, MANAGEMENT_TEXT, NEEDS_ATTENTION, quotaSummary } from "@/nodes/fleet"
 import { routeDetail, routeLabel, TRANSPORTS, type Route } from "@/lib/route"
-import { PairDialog } from "#web/nodes/pair-dialog"
-import { hubName, localProcesses, OFFLINE, ONLINE, PAUSED, sessionCount, useApp } from "@/store"
+import { hubName, listedNodes, localProcesses, OFFLINE, ONLINE, PAUSED, sessionCount, useApp } from "@/store"
 
-export const NODES_DETAIL = "This server and the Caudra processes linked to it. Their sessions show here."
+export const NODES_DETAIL = "This server and the Caudra processes linked to it, with each machine's quotas."
 export const NO_NODES = "No other machine is paired. Pair one to work with its sessions here."
 export const HUB = "Hub"
 export const HUB_DETAIL = "The server this page talks to"
@@ -202,20 +199,39 @@ function RevokeNode({ node, ...props }: { node: LinkedNode } & Pick<ConfirmActio
   return <ConfirmAction title={`Revoke ${node.label}?`} detail={REVOKE_DETAIL} confirm="Revoke" onConfirm={() => void revoke(node.id)} testId="confirm-revoke-node" {...props} />
 }
 
+/** How far the hub manages a paired node, with what that means on hover. */
+function ManagementPill({ node }: { node: LinkedNode }) {
+  const managed = management(node)
+  if (managed === null) return null
+  const { label, detail } = MANAGEMENT_TEXT[managed]
+  return <StatusPill size="sm" tone={managed === "managed" ? "ok" : "muted"} label={label} title={detail} data-testid="node-management" />
+}
+
+/** A machine's quotas in one line, and why it needs its owner, when the hub read its accounts. */
+function quotaOf(row: NodeAccounts | undefined, skew: string | null) {
+  return { summary: quotaSummary(row), reasons: attention(skew, row) }
+}
+
+function AttentionPill({ reasons }: { reasons: string[] }) {
+  if (reasons.length === 0) return null
+  return <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={NEEDS_ATTENTION} title={reasons.join(". ")} data-testid="node-attention" />
+}
+
 /** The server itself, by the name every device shows for it, with the
  * processes of its machine that link to it. */
-function HubCard({ locals, onDetails }: { locals: LinkedNode[]; onDetails: () => void }) {
+function HubCard({ locals, accounts, onOpen }: { locals: LinkedNode[]; accounts: NodeAccounts | undefined; onOpen: () => void }) {
   const name = useApp(hubName)
   const host = useApp((state) => state.info?.host ?? null)
   const renameHub = useApp((state) => state.renameHub)
   const skew = useSkew(locals)
+  const { summary, reasons } = quotaOf(accounts, skew)
   const [renaming, setRenaming] = useState(false)
   const chosen = host !== null && host !== name
   const processes = localProcesses(locals)
   const instances = locals.flatMap((node) => node.instances)
   const transports = [...new Set(instances.flatMap(({ route }) => (route ? [TRANSPORTS[route.transport]] : [])))]
   const actions: RowAction[] = [
-    ...(processes ? [{ label: "Details…", icon: InfoIcon, onSelect: onDetails, movesFocus: true }] : []),
+    { label: "Details…", icon: InfoIcon, onSelect: onOpen, movesFocus: true },
     { label: "Rename", icon: PencilIcon, onSelect: () => setRenaming(true), movesFocus: true, testId: "rename-hub" },
     ...(chosen ? [{ label: USE_HOST_NAME, icon: RotateCcwIcon, onSelect: () => void renameHub(null), testId: "reset-hub-name" }] : []),
   ]
@@ -223,20 +239,23 @@ function HubCard({ locals, onDetails }: { locals: LinkedNode[]; onDetails: () =>
     <ListCard
       icon={ServerIcon}
       title={<span data-testid="hub-label">{name}</span>}
-      onOpen={processes ? onDetails : undefined}
+      onOpen={onOpen}
       data-testid="hub-card"
+      data-node-id={SELF_NODE}
       pills={
         <>
           <StatusPill size="sm" label={HUB} data-testid="hub-chip" />
           {transports.map((label) => <StatusPill key={label} size="sm" label={label} data-testid="hub-route" />)}
           {instances.some((instance) => instance.policy.paused) && <StatusPill size="sm" tone="warn" icon={PauseIcon} label={PAUSED} />}
           {skew && <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={skew} data-testid="version-skew" />}
+          <AttentionPill reasons={reasons} />
         </>
       }
       meta={
         <>
           {chosen ? `${HUB_DETAIL} · Host ${host}` : HUB_DETAIL}
           {processes && <span data-testid="hub-processes">{` · ${processes}`}</span>}
+          {summary && <span className="basis-full" data-testid="node-quota">{summary}</span>}
         </>
       }
       menu={<RowMenu label={nodeActions(name)} actions={actions} />}
@@ -246,13 +265,14 @@ function HubCard({ locals, onDetails }: { locals: LinkedNode[]; onDetails: () =>
   )
 }
 
-function NodeCard({ node, onDetails }: { node: LinkedNode; onDetails: () => void }) {
+function NodeCard({ node, accounts, onOpen }: { node: LinkedNode; accounts: NodeAccounts | undefined; onOpen: () => void }) {
   const renameNode = useApp((state) => state.renameNode)
   const skew = useSkew([node])
+  const { summary, reasons } = quotaOf(accounts, skew)
   const [renaming, setRenaming] = useState(false)
   const [revoking, setRevoking] = useState(false)
   const actions: RowAction[] = [
-    { label: "Details…", icon: InfoIcon, onSelect: onDetails, movesFocus: true },
+    { label: "Details…", icon: InfoIcon, onSelect: onOpen, movesFocus: true },
     ...(paired(node)
       ? [
           { label: "Rename", icon: PencilIcon, onSelect: () => setRenaming(true), movesFocus: true, testId: "rename-node" },
@@ -264,22 +284,27 @@ function NodeCard({ node, onDetails }: { node: LinkedNode; onDetails: () => void
     <ListCard
       icon={NetworkIcon}
       title={<span data-testid="node-label">{node.label}</span>}
-      onOpen={onDetails}
+      onOpen={onOpen}
       data-testid="node-card"
       data-node-id={node.id}
       pills={
         <>
           <Reach node={node} />
+          {paired(node) && <ManagementPill node={node} />}
           {node.online && nodeRouteLabels(node).map((label) => <StatusPill key={label} size="sm" label={label} data-testid="node-route" />)}
           {node.instances.some((instance) => instance.policy.paused) && <StatusPill size="sm" tone="warn" icon={PauseIcon} label={PAUSED} />}
           {skew && <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={skew} data-testid="version-skew" />}
+          <AttentionPill reasons={reasons} />
         </>
       }
       meta={
-        <span data-testid="node-sessions">
-          {sessionCount(node)}
-          {node.instances.length > 0 && ` · ${count(node.instances.length, "process", "processes")}`}
-        </span>
+        <>
+          <span data-testid="node-sessions">
+            {sessionCount(node)}
+            {node.instances.length > 0 && ` · ${count(node.instances.length, "process", "processes")}`}
+          </span>
+          {summary && <span className="basis-full" data-testid="node-quota">{summary}</span>}
+        </>
       }
       menu={<RowMenu label={nodeActions(node.label)} actions={actions} />}
     >
@@ -289,78 +314,20 @@ function NodeCard({ node, onDetails }: { node: LinkedNode; onDetails: () => void
   )
 }
 
-/** A node's processes with their policies, what the hub grants it, and its revocation. */
-function NodeDetails({ node, onOpenChange }: { node: LinkedNode | undefined; onOpenChange: (open: boolean) => void }) {
-  const returnFocus = useFocusReturn(node !== undefined)
-  return (
-    <Dialog open={node !== undefined} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md" onCloseAutoFocus={returnFocus} data-testid="node-details">
-        {node && (
-          <>
-            <DialogHeader>
-              <div className="flex flex-wrap items-center gap-2">
-                <DialogTitle>{node.label}</DialogTitle>
-                <Reach node={node} />
-              </div>
-              <DialogDescription>{history(node)}</DialogDescription>
-            </DialogHeader>
-            <DialogBody className="flex flex-col gap-5">
-              {paired(node) && <Grants node={node} />}
-              <Processes nodes={[node]} />
-            </DialogBody>
-            <DangerZone>
-              {paired(node) && (
-                <RevokeNode node={node}>
-                  <Button size="sm" variant="outline" className="text-destructive hover:text-destructive" data-testid="node-details-revoke">
-                    <UnlinkIcon />
-                    Revoke
-                  </Button>
-                </RevokeNode>
-              )}
-            </DangerZone>
-          </>
-        )}
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-/** The processes of the server's own machine that link to it. */
-function HubDetails({ locals, open, onOpenChange }: { locals: LinkedNode[]; open: boolean; onOpenChange: (open: boolean) => void }) {
-  const name = useApp(hubName)
-  const returnFocus = useFocusReturn(open)
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md" onCloseAutoFocus={returnFocus} data-testid="hub-details">
-        <DialogHeader>
-          <div className="flex flex-wrap items-center gap-2">
-            <DialogTitle>{name}</DialogTitle>
-            <StatusPill size="sm" label={HUB} />
-          </div>
-          <DialogDescription>{LOCAL_PROCESSES_DETAIL}</DialogDescription>
-        </DialogHeader>
-        <DialogBody className="flex flex-col gap-5">
-          <Processes nodes={locals} />
-        </DialogBody>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-export function NodeList() {
+/** The server's own card, then each paired node's, with its quotas from `accounts`. `onOpen` shows a machine's pages. */
+export function NodeList({ accounts, onOpen }: { accounts?: NodeAccounts[] | null; onOpen: (node: NodeId) => void }) {
   const listing = useApp((state) => state.nodeListing)
   const error = useApp((state) => state.nodesError)
-  const [shown, setShown] = useState<string | null>(null)
-  const [hubShown, setHubShown] = useState(false)
   const listed = listing?.kind === "listed" ? listing.nodes : []
   const locals = listed.filter((node) => node.kind === "local")
   const nodes = listed.filter((node) => node.kind !== "local")
+  const accountsOf = (node: NodeId) => accounts?.find((row) => row.node === node)
   return (
-    <SheetBody className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3">
       <ul className="flex flex-col gap-2">
-        <HubCard locals={locals} onDetails={() => setHubShown(true)} />
+        <HubCard locals={locals} accounts={accountsOf(SELF_NODE)} onOpen={() => onOpen(SELF_NODE)} />
         {nodes.map((node) => (
-          <NodeCard key={node.id} node={node} onDetails={() => setShown(node.id)} />
+          <NodeCard key={node.id} node={node} accounts={accountsOf(node.id)} onOpen={() => onOpen(node.id)} />
         ))}
       </ul>
       {listing?.kind === "unavailable" && (
@@ -371,27 +338,82 @@ export function NodeList() {
       )}
       {error && <Notice tone="danger" role="alert" data-testid="nodes-error">{error}</Notice>}
       {listing?.kind === "listed" && nodes.length === 0 && <EmptyState icon={NetworkIcon}>{NO_NODES}</EmptyState>}
-      <NodeDetails node={nodes.find((node) => node.id === shown)} onOpenChange={(open) => { if (!open) setShown(null) }} />
-      <HubDetails locals={locals} open={hubShown && localProcesses(locals) !== null} onOpenChange={setHubShown} />
-    </SheetBody>
+    </div>
   )
 }
 
-/** The nodes linked to the server, read fresh each time it opens. */
-export function NodesPanel({ open, onOpenChange, onCloseAutoFocus }: PanelSheet) {
-  const refresh = useApp((state) => state.refreshNodes)
-  useEffect(() => {
-    if (open) void refresh()
-  }, [open, refresh])
+/** A paired node's processes with their policies, what the hub grants it, its name, and its revocation. */
+export function NodeOverview({ node }: { node: LinkedNode }) {
+  const renameNode = useApp((state) => state.renameNode)
+  const [renaming, setRenaming] = useState(false)
+  const managed = management(node)
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
-        <PanelHeader title="Nodes" topic="nodes" description={NODES_DETAIL} />
-        <NodeList />
-        <SheetFooter>
-          <PairDialog />
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+    <div className="flex flex-col gap-5" data-testid="node-details">
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Reach node={node} />
+          {paired(node) && <ManagementPill node={node} />}
+        </div>
+        <p className="text-sm text-muted-foreground">{history(node)}</p>
+        {paired(node) && managed !== null && <p className="text-sm text-muted-foreground">{MANAGEMENT_TEXT[managed].detail}</p>}
+        {paired(node) && !renaming && (
+          <Button size="sm" variant="outline" className="self-start" onClick={() => setRenaming(true)} data-testid="rename-node">
+            <PencilIcon />
+            Rename
+          </Button>
+        )}
+        {renaming && <Rename initial={node.label} field="Node name" testId="rename-node-form" save={(label) => renameNode(node.id, label)} done={() => setRenaming(false)} />}
+      </div>
+      {paired(node) && <Grants node={node} />}
+      <Processes nodes={[node]} />
+      {paired(node) && (
+        <section aria-label="Revoke" className="flex flex-col items-start gap-2 border-t pt-4">
+          <p className="text-sm text-muted-foreground">{REVOKE_DETAIL}</p>
+          <RevokeNode node={node}>
+            <Button size="sm" variant="outline" className="text-destructive hover:text-destructive" data-testid="node-details-revoke">
+              <UnlinkIcon />
+              Revoke
+            </Button>
+          </RevokeNode>
+        </section>
+      )}
+    </div>
+  )
+}
+
+/** The server itself: its name, and the processes of its machine that link to it. */
+export function HubOverview() {
+  const name = useApp(hubName)
+  const host = useApp((state) => state.info?.host ?? null)
+  const renameHub = useApp((state) => state.renameHub)
+  const locals = useApp(listedNodes).filter((node) => node.kind === "local")
+  const [renaming, setRenaming] = useState(false)
+  const chosen = host !== null && host !== name
+  return (
+    <div className="flex flex-col gap-5" data-testid="hub-details">
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusPill size="sm" label={HUB} />
+        </div>
+        <p className="text-sm text-muted-foreground">{chosen ? `${HUB_DETAIL} · Host ${host}` : HUB_DETAIL}</p>
+        {!renaming && (
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" onClick={() => setRenaming(true)} data-testid="rename-hub">
+              <PencilIcon />
+              Rename
+            </Button>
+            {chosen && (
+              <Button size="sm" variant="ghost" onClick={() => void renameHub(null)} data-testid="reset-hub-name">
+                <RotateCcwIcon />
+                {USE_HOST_NAME}
+              </Button>
+            )}
+          </div>
+        )}
+        {renaming && <Rename initial={name} field="Server name" testId="rename-hub-form" save={renameHub} done={() => setRenaming(false)} />}
+      </div>
+      {localProcesses(locals) !== null && <p className="text-sm text-muted-foreground">{LOCAL_PROCESSES_DETAIL}</p>}
+      <Processes nodes={locals} />
+    </div>
   )
 }

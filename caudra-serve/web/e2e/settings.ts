@@ -14,6 +14,15 @@ export async function openSettings(page: Page) {
   await expect(page.getByRole("menu", { name: SETTINGS, exact: true })).toBeVisible()
 }
 
+/** Opens Devices, Nodes or Integrations from the settings menu, then `next` from the server pages' navigation, and
+ * answers the page's main landmark. */
+export async function openServerPage(page: Page, item: "devices" | "nodes" | "integrations", next?: "connect" | "devices") {
+  await openSettings(page)
+  await page.getByTestId(`open-${item}`).click()
+  if (next) await page.getByTestId(`fleet-page-${next}`).click()
+  return page.getByRole("main")
+}
+
 /** Closes the sidebar a phone opened to reach the settings. */
 export async function hideSidebarSheet(page: Page) {
   if (await sidebarSheet(page).isVisible()) await page.keyboard.press("Escape")

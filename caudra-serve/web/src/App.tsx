@@ -1,16 +1,37 @@
+import { useEffect } from "react"
+import { Outlet } from "@tanstack/react-router"
+
 import { ConnectionBanner } from "#web/components/connection-banner"
 import { useAppliedEffects } from "#web/components/effects"
 import { Shortcuts } from "#web/components/shortcuts"
 import { useAppliedTheme } from "#web/components/theme"
 import { Workspace } from "#web/components/workspace"
-import { SidebarProvider } from "#web/components/ui/sidebar"
+import { SidebarProvider, useSidebar } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { Toaster } from "#web/components/ui/sonner"
 import { useKeyboardDismissal } from "#web/hooks/use-keyboard-dismissal"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useVisualViewport } from "#web/hooks/use-visual-viewport"
+import { useOnFleetPage } from "#web/router"
 
 const PHONE_TOAST_OFFSET = { bottom: "calc(4.5rem + env(safe-area-inset-bottom))" }
+
+/** The workspace, which stays mounted behind a fleet page so its tabs, editors and terminals come back as they were. */
+function Pages() {
+  const fleet = useOnFleetPage()
+  const { setOpenMobile } = useSidebar()
+  useEffect(() => {
+    if (fleet) setOpenMobile(false)
+  }, [fleet, setOpenMobile])
+  return (
+    <>
+      <div className={fleet ? "hidden" : "contents"} data-testid="workspace">
+        <Workspace />
+      </div>
+      <Outlet />
+    </>
+  )
+}
 
 export function App() {
   useVisualViewport()
@@ -23,7 +44,7 @@ export function App() {
       <SidebarProvider className="app-shell min-h-0 flex-col">
         <Shortcuts>
           <ConnectionBanner />
-          <Workspace />
+          <Pages />
         </Shortcuts>
       </SidebarProvider>
       <Toaster

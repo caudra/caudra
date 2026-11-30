@@ -163,7 +163,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           <>
             <DropdownMenuItem disabled={!online} onSelect={opens(openDevices)} data-testid="open-devices">
               <MonitorSmartphoneIcon />
-              Devices…
+              Devices
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
               <InboxIcon />
@@ -171,11 +171,11 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
               <NetworkIcon />
-              Nodes…
+              Nodes
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!online} onSelect={opens(openIntegrations)} data-testid="open-integrations">
               <PlugIcon />
-              Integrations…
+              Integrations
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!online} onSelect={opens(openAccounts)} data-testid="open-accounts">
               <GaugeIcon />
