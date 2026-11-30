@@ -2,6 +2,7 @@
 //! version a `sheet` call stored, converted to and from IronCalc's own encoding off the async
 //! runtime by the `sheet` module's engine, under its bounds and limits.
 
+use std::fmt::Display;
 use std::fs;
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderName, StatusCode};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
+use tokio::task::JoinError;
 use tokio::time::timeout;
 use url::form_urlencoded;
 
@@ -52,6 +54,7 @@ pub(super) const MAX_CONVERSIONS: usize = 4;
 pub(super) const CONVERSION_WAIT: Duration = Duration::from_secs(5);
 pub(super) const CONVERSIONS_BUSY: &str =
     "Too many workbooks are converting. Try again in a moment";
+pub(crate) const WORKBOOK_FAILED: &str = "The workbook could not be converted or saved. Try again, and see the server log if it keeps failing";
 
 pub(super) static CONVERSIONS: Semaphore = Semaphore::const_new(MAX_CONVERSIONS);
 
@@ -117,7 +120,7 @@ fn form_encoded(text: &str) -> String {
 /// How a workbook the engine refused answers: past a bound or a limit, not a workbook it reads,
 /// an engine that failed, or engines a later try may find: free ones, or ones of this build
 /// after a restart.
-pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
+fn refusal_status(error: &SheetError) -> StatusCode {
     match error {
         SheetError::TooLarge { .. }
         | SheetError::Unpacked
@@ -136,8 +139,32 @@ pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
     }
 }
 
+/// How a workbook the engine refused answers, and why: past a bound or a limit, or not a workbook
+/// it reads, in the engine's words, but for a read, a write or an engine that failed only that it
+/// failed, with the cause in the log.
+pub(crate) fn refusal(error: &SheetError) -> (StatusCode, String) {
+    match refusal_status(error) {
+        StatusCode::INTERNAL_SERVER_ERROR => failure(error),
+        status => (status, error.to_string()),
+    }
+}
+
+fn failure(error: &dyn Display) -> (StatusCode, String) {
+    tracing::error!(%error, "a workbook could not be converted or saved");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        WORKBOOK_FAILED.to_owned(),
+    )
+}
+
 fn refused(error: SheetError) -> ApiError {
-    ApiError::new(refusal_status(&error), error)
+    let (status, message) = refusal(&error);
+    ApiError::new(status, message)
+}
+
+fn failed(error: JoinError) -> ApiError {
+    let (status, message) = failure(&error);
+    ApiError::new(status, message)
 }
 
 /// The workbook at `path` in the engine's encoding, converted once the read let go of the
@@ -154,7 +181,7 @@ pub(super) async fn sheet(
     .await?;
     spawn_blocking(move || convert(&bytes))
         .await
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map_err(failed)?
         .map_err(refused)
 }
 
@@ -182,7 +209,7 @@ pub(super) async fn conversion_permit(request: Request, next: Next) -> Result<Re
 pub(super) async fn convert_bytes(body: Bytes) -> Result<Converted, ApiError> {
     spawn_blocking(move || convert(&body))
         .await
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map_err(failed)?
         .map_err(refused)
 }
 
@@ -228,7 +255,7 @@ pub(super) async fn save(
         Ok((xlsx, original))
     })
     .await
-    .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))??;
+    .map_err(failed)??;
     run_busy_as(
         state,
         id,

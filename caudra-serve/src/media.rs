@@ -152,9 +152,7 @@ impl IntoResponse for Refusal {
             Self::Status(status) => status.into_response(),
             Self::NotPlayable => (StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_PLAYABLE).into_response(),
             Self::NotSvg => (StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_SVG).into_response(),
-            Self::Workbook(error) => {
-                (sheets::refusal_status(&error), error.to_string()).into_response()
-            }
+            Self::Workbook(error) => sheets::refusal(&error).into_response(),
         }
     }
 }

@@ -11,7 +11,7 @@ use caudra_agent::code::sheet::engine::testing::{
     PAST_THE_VIEWER, holding, past_the_viewer, summed_in_groups,
 };
 use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
-use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, MAX_FILE_BYTES, SheetError};
+use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, MAX_FILE_BYTES, SheetError, within_bound};
 use futures_util::{StreamExt, stream};
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH};
 use http::{Method, StatusCode};
@@ -30,7 +30,8 @@ use crate::test_server::{RawReply, Reply, self_path};
 use crate::workbench::SHEET_CONVERT_PATH;
 use crate::workbench::sheets::{
     CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, LOSSY, MAX_CONVERSIONS, SHEET_DROPPED_HEADER,
-    SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER, TAKEN,
+    SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER, TAKEN, WORKBOOK_FAILED,
+    refusal,
 };
 
 const BOOK: &str = "budget.xlsx";
@@ -598,6 +599,24 @@ fn workbook_bytes_the_engine_cannot_load_are_refused(body: Vec<u8>, status: Stat
         status,
         "{}",
         String::from_utf8_lossy(&reply.body)
+    );
+}
+
+const ENGINE_INTERNALS: &str = "child exited with signal 9 in /tmp/caudra-engine-7";
+
+#[test]
+fn an_engine_that_failed_answers_without_its_internals() {
+    let (status, message) = refusal(&SheetError::EngineFailed(ENGINE_INTERNALS.into()));
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(message, WORKBOOK_FAILED);
+}
+
+#[test]
+fn a_workbook_past_a_bound_answers_why() {
+    let error = within_bound(MAX_FILE_BYTES + 1).unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        (StatusCode::PAYLOAD_TOO_LARGE, error.to_string())
     );
 }
 
