@@ -848,7 +848,7 @@ mod tests {
             ..message()
         };
         assert!(matches!(
-            log.record_fan_out(&thread_reply, &[], usize::MAX, 0, Some(freeze)),
+            log.record_fan_out(&thread_reply, None, &[], usize::MAX, 0, Some(freeze)),
             Err(MessageLogError::UnknownThread)
         ));
         assert_eq!(
@@ -857,14 +857,14 @@ mod tests {
             "{UNRECORDED}"
         );
         assert!(matches!(
-            log.record_fan_out(&message(), &[], usize::MAX, 0, Some(freeze)),
+            log.record_fan_out(&message(), None, &[], usize::MAX, 0, Some(freeze)),
             Err(MessageLogError::Request(RequestError::Taken))
         ));
         let taken_over = Freeze {
             run: EARLIER_RUN,
             ..freeze
         };
-        log.record_fan_out(&message(), &[], usize::MAX, 0, Some(taken_over))
+        log.record_fan_out(&message(), None, &[], usize::MAX, 0, Some(taken_over))
             .unwrap();
         assert!(log.recorded(SENDER_ROUTE, MESSAGE_ID).unwrap().is_some());
     }

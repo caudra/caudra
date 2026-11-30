@@ -8,8 +8,8 @@
 //! lease lapsed can no longer change an item that has moved on without it.
 
 use super::{
-    MESSAGE_COLUMN_COUNT, MESSAGE_COLUMNS, MessageLog, MessageLogError, StoredMessage, commissions,
-    json_list, row_u64, sql_ms, stored_message,
+    MESSAGE_COLUMN_COUNT, MESSAGE_COLUMNS, MessageLog, MessageLogError, StoredMessage,
+    THREAD_JOINS, commissions, json_list, row_u64, sql_ms, stored_message,
 };
 use crate::topics::{MAX_PATTERNS, parse_pattern, pattern_matches};
 use crate::words::derived_phrase;
@@ -662,7 +662,7 @@ impl MessageLog {
             ""
         };
         let mut statement = self.database.connection().prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM}
+            "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM} {THREAD_JOINS}
              WHERE {cursor} AND {WORK_FILTER} {publisher}
              ORDER BY {order} LIMIT ?6"
         ))?;
@@ -709,7 +709,10 @@ impl MessageLog {
         self.database
             .connection()
             .query_row(
-                &format!("SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM} WHERE w.name = ?1"),
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM} {THREAD_JOINS}
+                     WHERE w.name = ?1"
+                ),
                 [name],
                 work_row,
             )
@@ -726,7 +729,7 @@ impl MessageLog {
         mut visit: impl FnMut(WorkItem),
     ) -> Result<(), MessageLogError> {
         let mut statement = self.database.connection().prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM}
+            "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM} {THREAD_JOINS}
              WHERE w.state = 'pending' AND g.internal = 0
                AND g.name IN (SELECT value FROM json_each(?1)) AND m.sender_session != ?2"
         ))?;
@@ -764,7 +767,7 @@ impl MessageLog {
             None
         } else {
             let mut statement = transaction.prepare(&format!(
-                "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM}
+                "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM} {THREAD_JOINS}
                  WHERE w.state = 'pending' AND w.available_ms <= ?1 AND g.paused = 0
                    AND g.internal = 0 AND g.name IN (SELECT value FROM json_each(?2))
                    AND m.sender_session != ?3

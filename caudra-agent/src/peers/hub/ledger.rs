@@ -11,7 +11,7 @@ use caudra_storage::chains::ChainStamp;
 use caudra_storage::id::AgentId;
 use caudra_storage::messages::{
     DeliveryRecord, Freeze, HistoryChannel, MessageLog, MessageLogError, MessageRecipient,
-    MessageRef, MessageSender, MessageThread, PENDING, WorkFence, WorkFilter, WorkRefusal, Worker,
+    MessageRef, MessageThread, PENDING, WorkFence, WorkFilter, WorkRefusal, Worker,
 };
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,8 @@ use super::super::{
 };
 use super::command::{HubHistory, NO_HUB_HISTORY, rows};
 use super::requests::{
-    self, Admitted, Earlier, KeyRefusal, KeyedRequest, Plan, REQUEST_IN_FLIGHT, Settled,
+    self, AGENT_PRINCIPAL, Admitted, Earlier, KeyRefusal, KeyedRequest, Plan, REQUEST_IN_FLIGHT,
+    SESSION_PRINCIPAL, Settled,
 };
 use super::{
     Admission, HUB_FULL, HUB_STORE, MailConnection, MailRouter, MailStore, MailTask, NOT_ATTESTED,
@@ -789,7 +790,7 @@ impl<S: MailStore> MailConnection<S> {
             let entry = delivery.history_entry(now);
             move |log| {
                 requests::record_frozen(log, &request, &run, &entry, &plan, |log, freeze| {
-                    log.record_fan_out(&entry, &[recipient], usize::MAX, 0, Some(freeze))
+                    log.record_fan_out(&entry, None, &[recipient], usize::MAX, 0, Some(freeze))
                 })
             }
         }));
@@ -914,16 +915,78 @@ impl<S: MailStore> RouterState<S> {
         &mut self,
         sender: Option<&PeerInfo>,
     ) -> Result<(Vec<PeerInfo>, Vec<Subscriber>), PublishRefusal> {
-        let subscribers = self.store.subscribers().map_err(|error| {
-            tracing::warn!(%error, "subscribed agents not read");
-            PublishRefusal::new(PublishRefusalKind::Unavailable, HUB_STORE)
-        })?;
+        let subscribers = self.durable_subscribers()?;
         let peers = self
             .listed()
             .into_iter()
             .filter(|peer| sender.is_none_or(|sender| peer.target != sender.target))
             .collect();
         Ok((peers, subscribers))
+    }
+
+    fn durable_subscribers(&mut self) -> Result<Vec<Subscriber>, PublishRefusal> {
+        self.store.subscribers().map_err(|error| {
+            tracing::warn!(%error, "subscribed agents not read");
+            PublishRefusal::new(PublishRefusalKind::Unavailable, HUB_STORE)
+        })
+    }
+
+    /// Whom the hub attests `sender`, the session a `publisher` sends from,
+    /// is: the persistent agent it runs as, else the session on its machine.
+    fn principal(
+        &mut self,
+        publisher: &Publisher,
+        sender: Option<&PeerInfo>,
+    ) -> Result<Option<String>, PublishRefusal> {
+        let (Publisher::Session(endpoint), Some(sender)) = (publisher, sender) else {
+            return Ok(None);
+        };
+        self.key_principal(*endpoint, sender, None)
+            .map(Some)
+            .map_err(|error| {
+                tracing::warn!(%error, "publisher not attested");
+                PublishRefusal::new(PublishRefusalKind::Unavailable, HUB_STORE)
+            })
+    }
+
+    /// Where the author of a thread's root, whom the hub attested as `root`,
+    /// takes a reply in it: its persistent agent's queue, else its live
+    /// session on the machine it sent from. Never the reply's own
+    /// `publisher`.
+    fn root_author(
+        &self,
+        root: Option<&str>,
+        publisher: Option<&str>,
+        subscribers: &[Subscriber],
+    ) -> Option<RootAuthor> {
+        let root = root.filter(|root| publisher != Some(*root))?;
+        if let Some(agent) = root.strip_prefix(AGENT_PRINCIPAL) {
+            let subscriber = subscribers
+                .iter()
+                .find(|subscriber| subscriber.agent.to_string() == agent)?;
+            return Some(RootAuthor {
+                agent: Some(subscriber.agent),
+                destination: Destination::durable(subscriber.clone()),
+            });
+        }
+        let (node, session) = root.strip_prefix(SESSION_PRINCIPAL)?.rsplit_once(':')?;
+        self.endpoints
+            .iter()
+            .filter(|(_, endpoint)| endpoint.node.id == node)
+            .find_map(|(&id, endpoint)| {
+                let mut peer = endpoint
+                    .roster
+                    .iter()
+                    .find(|peer| peer.session_id.to_string() == session)?
+                    .clone();
+                if !self.owns(id, &peer) {
+                    peer.handle = None;
+                }
+                Some(RootAuthor {
+                    agent: peer.agent,
+                    destination: Destination::live(peer),
+                })
+            })
     }
 
     /// The keyed request a session of `endpoint` makes to `destination`,
@@ -1083,14 +1146,15 @@ impl<S: MailStore> MailRouter<S> {
             .map_err(|reason| PublishRefusal::new(PublishRefusalKind::GroupFull, reason))?;
         self.refresh_detached();
         let now = (router.options.clock)();
-        let (stamp, chosen, skipped, place) = {
+        let (stamp, chosen, skipped, place, principal) = {
             let mut state = lock(&router.state);
             let (stamp, sender) =
                 state.published(publisher, &mut delivery, now, &router.options)?;
+            let principal = state.principal(publisher, sender.as_ref())?;
             let (peers, subscribers) = state.reachable(sender.as_ref())?;
-            let author = thread
-                .as_ref()
-                .and_then(|(_, root)| root_author(&peers, &subscribers, root, sender.as_ref()));
+            let author = thread.as_ref().and_then(|(_, root)| {
+                state.root_author(root.as_deref(), principal.as_deref(), &subscribers)
+            });
             let place = thread.map(|(thread, _)| ThreadPlace {
                 thread,
                 author: author
@@ -1106,7 +1170,7 @@ impl<S: MailStore> MailRouter<S> {
                 publisher,
                 author,
             );
-            (stamp, chosen, skipped, place)
+            (stamp, chosen, skipped, place, principal)
         };
         delivery.thread = place.as_ref().map(|place| ThreadStamp::new(&place.thread));
         let entry = delivery.history_entry((router.options.clock)());
@@ -1135,6 +1199,7 @@ impl<S: MailStore> MailRouter<S> {
                         };
                         let recorded = match log.record_fan_out(
                             &entry,
+                            principal.as_deref(),
                             &recipients,
                             max_work,
                             skipped,
@@ -1210,15 +1275,15 @@ impl<S: MailStore> MailRouter<S> {
         })
     }
 
-    /// The thread `delivery` replies in, and the sender of its root, once
-    /// the hub checked it may: the parent is the message the sender named,
-    /// the root that message's root. Clears what the sender named and set,
-    /// since only the hub stamps a thread.
+    /// The thread `delivery` replies in, and whom the hub attested sent its
+    /// root, once the hub checked it may: the parent is the message the
+    /// sender named, the root that message's root. Clears what the sender
+    /// named and set, since only the hub stamps a thread.
     async fn thread_reply(
         &self,
         delivery: &mut Delivery,
         ledger: &HubHistory,
-    ) -> Result<Option<(MessageThread, MessageSender)>, PublishRefusal> {
+    ) -> Result<Option<(MessageThread, Option<String>)>, PublishRefusal> {
         delivery.thread = None;
         let sender_route = delivery.reply_sender.take();
         let Some(message_id) = delivery.reply_to.take() else {
@@ -1254,7 +1319,7 @@ impl<S: MailStore> MailRouter<S> {
                 message_id,
             },
         };
-        Ok(Some((thread, root.message.sender)))
+        Ok(Some((thread, position.root_principal)))
     }
 
     /// Sends a publication the history recorded already to the audience it
@@ -1265,7 +1330,7 @@ impl<S: MailStore> MailRouter<S> {
         delivery: &mut Delivery,
         publisher: &Publisher,
         ledger: &HubHistory,
-        thread: Option<&(MessageThread, MessageSender)>,
+        thread: Option<&(MessageThread, Option<String>)>,
     ) -> Result<Option<PublishReceipt>, PublishRefusal> {
         let router = &self.0;
         let (sender_route, message_id) =
@@ -1293,8 +1358,9 @@ impl<S: MailStore> MailRouter<S> {
             let (stamp, sender) = state.published(publisher, delivery, now, &router.options)?;
             let author = match thread {
                 Some((_, root)) => {
-                    let (peers, subscribers) = state.reachable(sender.as_ref())?;
-                    root_author(&peers, &subscribers, root, sender.as_ref())
+                    let principal = state.principal(publisher, sender.as_ref())?;
+                    let subscribers = state.durable_subscribers()?;
+                    state.root_author(root.as_deref(), principal.as_deref(), &subscribers)
                 }
                 None => None,
             };
@@ -1486,9 +1552,10 @@ impl<S: MailStore> MailRouter<S> {
 /// The live sessions `audience` reaches, then the persistent agents whose
 /// definitions subscribe to it and that no live session already speaks
 /// for, up to `room` together with a thread root's `author`, and how many
-/// more matched. The publisher's own agent is never one of them. They come
-/// in the order the history lists a message's deliveries, so a retry
-/// answers in the same order.
+/// more matched. The publisher's own agent is never one of them, and an
+/// author's agent takes the reply in its queue only. They come in the order
+/// the history lists a message's deliveries, so a retry answers in the
+/// same order.
 fn audience(
     mut peers: Vec<PeerInfo>,
     subscribers: Vec<Subscriber>,
@@ -1498,7 +1565,10 @@ fn audience(
     author: Option<RootAuthor>,
 ) -> (Vec<Destination>, usize) {
     if let Some(author) = &author {
-        peers.retain(|peer| peer.target != author.destination.target);
+        let queued = author.destination.target.starts_with(HANDLE_PREFIX);
+        peers.retain(|peer| {
+            peer.target != author.destination.target && !(queued && peer.agent == author.agent)
+        });
     }
     let room = room.saturating_sub(usize::from(author.is_some()));
     let (mut live, skipped) = audience_members(peers, audience, room);
@@ -1527,36 +1597,4 @@ fn audience(
     chosen.extend(author.map(|author| author.destination));
     chosen.sort_by(|left, right| (&left.title, &left.session).cmp(&(&right.title, &right.session)));
     (chosen, skipped + durable.count())
-}
-
-/// Where the author of a thread's `root` takes a reply in it: its live
-/// session, else the live session or queue of the persistent agent its
-/// messaging name belongs to. Never the reply's own `publisher`.
-fn root_author(
-    peers: &[PeerInfo],
-    subscribers: &[Subscriber],
-    root: &MessageSender,
-    publisher: Option<&PeerInfo>,
-) -> Option<RootAuthor> {
-    let agent = root
-        .handle
-        .as_deref()
-        .and_then(|alias| subscribers.iter().find(|agent| agent.alias == alias));
-    let authored = |peer: &PeerInfo| {
-        peer.session_id.to_string() == root.session
-            || agent.is_some_and(|agent| peer.agent == Some(agent.agent))
-    };
-    if publisher.is_some_and(authored) {
-        return None;
-    }
-    match peers.iter().find(|peer| authored(peer)) {
-        Some(peer) => Some(RootAuthor {
-            agent: peer.agent,
-            destination: Destination::live(peer.clone()),
-        }),
-        None => agent.map(|agent| RootAuthor {
-            agent: Some(agent.agent),
-            destination: Destination::durable(agent.clone()),
-        }),
-    }
 }

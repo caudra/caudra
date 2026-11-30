@@ -30,7 +30,7 @@ pub const SENDER_REQUESTS_FULL: &str =
 pub const REQUEST_UNREADABLE: &str =
     "The messaging hub could not read what the first request under this retry key recorded";
 const REQUEST_UNDIGESTED: &str = "The messaging hub could not digest this request";
-const AGENT_PRINCIPAL: &str = "agent:";
+pub(super) const AGENT_PRINCIPAL: &str = "agent:";
 pub(super) const SESSION_PRINCIPAL: &str = "session:";
 const AUTOMATION_PRINCIPAL: &str = "/automation:";
 const SCRIPT_PRINCIPAL: &str = "script:";

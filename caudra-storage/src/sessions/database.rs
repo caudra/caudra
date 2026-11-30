@@ -167,7 +167,8 @@ CREATE TABLE workflow_run_events (
 macro_rules! mail_requests_downgrade {
     () => {
         concat!(
-            "DROP INDEX messages_thread; ALTER TABLE messages DROP COLUMN skipped; \
+            "DROP INDEX messages_thread; ALTER TABLE messages DROP COLUMN sender_principal; \
+             ALTER TABLE messages DROP COLUMN skipped; \
              ALTER TABLE messages DROP COLUMN parent_seq; \
              ALTER TABLE messages DROP COLUMN root_seq; DROP TABLE mail_requests;",
             crate::mail_ingress::idempotency_table_v58!()

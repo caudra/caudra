@@ -6034,17 +6034,25 @@ mod tests {
 
     impl Thread {
         fn new() -> Self {
+            Self::authored(None, |_, _| {})
+        }
+
+        /// A thread whose author answers to `handle` and was `prepared`
+        /// before it published the root.
+        fn authored(handle: Option<&str>, prepare: fn(&Hub, &Node)) -> Self {
             let directory = tempdir().unwrap();
             let hub = Hub::recorded(directory.path());
-            let author = Node::link(&hub, NODE, None);
+            let author = Node::link(&hub, NODE, handle);
+            prepare(&hub, &author);
             let replier = Node::link(&hub, OTHER_NODE, None);
             let watcher = Node::link(&hub, THIRD_NODE, None);
             replier.subscribe();
             watcher.subscribe();
-            let root = Delivery {
+            let mut root = Delivery {
                 audience: topic(),
                 ..delivery(&author.route)
             };
+            root.sender.handle = handle.map(str::to_owned);
             publish(&author, root.clone());
             for node in [&replier, &watcher] {
                 let (id, received) = node.delivered();
@@ -6146,6 +6154,69 @@ mod tests {
             .map(|recipient| recipient.status);
         assert_eq!(author.as_deref(), Some(STATUS_QUEUED));
         assert!(received[1].thread.as_ref().unwrap().root_author);
+    }
+
+    #[test]
+    fn a_thread_reply_reaches_the_queue_of_a_persistent_root_author() {
+        let Thread {
+            _directory,
+            hub,
+            author,
+            replier,
+            watcher,
+            root,
+        } = Thread::authored(Some(ALIAS), |hub, author| {
+            persistent(hub, author.route.session);
+        });
+        let agent = pin(&hub).agent;
+        drop(author);
+
+        publish(&replier, reply(&replier, &root));
+
+        let (id, received) = watcher.delivered();
+        watcher.answer(id, &received);
+        let queue = format!("{}#{agent}", handle_address(ALIAS));
+        let author = replier
+            .published()
+            .0
+            .unwrap()
+            .recipients
+            .into_iter()
+            .find(|recipient| recipient.target == queue)
+            .map(|recipient| recipient.status);
+        assert_eq!(author.as_deref(), Some(STATUS_QUEUED));
+        let state = lock(&hub.router.0.state);
+        let queued: Vec<Delivery> = state
+            .store
+            .queue
+            .values()
+            .map(|queued| serde_json::from_str(&queued.mail.delivery).unwrap())
+            .collect();
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].thread.as_ref().unwrap().root_author);
+    }
+
+    #[test]
+    fn a_root_author_name_passed_to_another_agent_gets_no_thread_copy() {
+        let Thread {
+            _directory,
+            hub,
+            author,
+            replier,
+            watcher,
+            root,
+        } = Thread::authored(Some(ALIAS), |_, _| {});
+        drop(author);
+        lock(&hub.router.0.state).store.aliases.remove(ALIAS);
+        asleep(&hub, ALIAS, NODE);
+
+        publish(&replier, reply(&replier, &root));
+
+        let (id, received) = watcher.delivered();
+        watcher.answer(id, &received);
+        let receipt = replier.published().0.unwrap();
+        assert_eq!(receipt.recipients.len(), 1);
+        assert_eq!(hub.queued(), 0);
     }
 
     #[test]

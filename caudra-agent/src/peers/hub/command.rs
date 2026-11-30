@@ -181,6 +181,7 @@ impl<S: MailStore> MailRouter<S> {
                             |log, freeze| {
                                 log.record_fan_out(
                                     &entry,
+                                    None,
                                     &[recipient],
                                     usize::MAX,
                                     0,

@@ -50,16 +50,21 @@ const SKIPPED_FIELD: &str = "messages.skipped";
 pub const PENDING: &str = "pending";
 /// Replies one thread holds at most, besides its root.
 pub const MAX_THREAD_REPLIES: u64 = 100;
-/// Every message column of `messages m`, in the order [`stored_message`] reads them.
+/// Every message column of `messages m` joined with [`THREAD_JOINS`], in the
+/// order [`stored_message`] reads them. Only a topic thread root counts its
+/// replies.
 const MESSAGE_COLUMNS: &str = "m.seq, m.sender_route, m.message_id, m.kind, m.topic, \
     m.sender_session, m.sender_name, m.sender_handle, m.sender_cwd, m.sender_mode, \
     m.sender_permission, m.external, m.text, m.reply_to, m.created_ms, m.sender_automation, \
     m.sender_node, m.sender_token, m.sender_node_label, m.sender_hold, m.root_seq, \
-    (SELECT t.sender_route FROM messages t WHERE t.seq = m.root_seq), \
-    (SELECT t.message_id FROM messages t WHERE t.seq = m.root_seq), m.parent_seq, \
-    (SELECT t.sender_route FROM messages t WHERE t.seq = m.parent_seq), \
-    (SELECT t.message_id FROM messages t WHERE t.seq = m.parent_seq), \
-    (SELECT COUNT(*) FROM messages t WHERE t.root_seq = m.seq)";
+    thread_root.sender_route, thread_root.message_id, m.parent_seq, \
+    thread_parent.sender_route, thread_parent.message_id, \
+    CASE WHEN m.kind = 'topic' AND m.root_seq IS NULL \
+        THEN (SELECT COUNT(*) FROM messages t WHERE t.root_seq = m.seq) ELSE 0 END";
+/// The root and parent of a reply that [`MESSAGE_COLUMNS`] name.
+const THREAD_JOINS: &str = "LEFT JOIN messages thread_root \
+    ON thread_root.seq = m.root_seq \
+    LEFT JOIN messages thread_parent ON thread_parent.seq = m.parent_seq";
 /// How many columns [`MESSAGE_COLUMNS`] names.
 const MESSAGE_COLUMN_COUNT: usize = 27;
 /// Topics arrive as one JSON array rather than a parameter each, so a pattern
@@ -88,11 +93,13 @@ ALTER TABLE messages ADD COLUMN sender_hold INTEGER NOT NULL DEFAULT 0;
 ";
 /// Schema 64: a thread reply names its root and immediate parent by sequence
 /// number. Retention prunes a thread whole, so neither cascades. A
-/// publication keeps how many matching recipients its fan-out left out.
+/// publication keeps how many matching recipients its fan-out left out, and
+/// who the hub attested sent it.
 pub(crate) const THREAD_COLUMNS: &str = "
 ALTER TABLE messages ADD COLUMN root_seq INTEGER;
 ALTER TABLE messages ADD COLUMN parent_seq INTEGER;
 ALTER TABLE messages ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN sender_principal TEXT;
 CREATE INDEX messages_thread ON messages(root_seq, seq) WHERE root_seq IS NOT NULL;
 ";
 pub(crate) const SCHEMA: &str = "
@@ -290,6 +297,8 @@ pub struct ThreadPosition {
     pub audience: MessageAudience,
     /// The message itself when it is no reply.
     pub root: StoredMessage,
+    /// Whom the hub attested sent the root, when a session sent it.
+    pub root_principal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,16 +429,18 @@ impl MessageLog {
         recipients: &[MessageRecipient],
         max_work: usize,
     ) -> Result<Recorded, MessageLogError> {
-        self.record_fan_out(message, recipients, max_work, 0, None)
+        self.record_fan_out(message, None, recipients, max_work, 0, None)
     }
 
     /// [`Self::record_publication`] of a fan-out that left `skipped`
-    /// matching recipients out, freezing what the first attempt of a keyed
-    /// request resolved in the same transaction, so a key never holds an
-    /// envelope its history lacks.
+    /// matching recipients out, from the sender the hub attested as
+    /// `principal`, freezing what the first attempt of a keyed request
+    /// resolved in the same transaction, so a key never holds an envelope
+    /// its history lacks.
     pub fn record_fan_out(
         &mut self,
         message: &NewMessage,
+        principal: Option<&str>,
         recipients: &[MessageRecipient],
         max_work: usize,
         skipped: usize,
@@ -445,7 +456,7 @@ impl MessageLog {
         {
             return Err(RequestError::Taken.into());
         }
-        let (seq, inserted, skipped) = insert_message(&transaction, message, skipped)?;
+        let (seq, inserted, skipped) = insert_message(&transaction, message, principal, skipped)?;
         if inserted && let Some(thread) = &message.thread {
             check_thread(&transaction, thread, message.audience.topic())?;
         }
@@ -510,15 +521,19 @@ impl MessageLog {
             return Ok(None);
         };
         let audience = audience(kind, topic, 1)?;
-        let root = connection.query_row(
-            &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.seq = ?1"),
+        let (root, root_principal) = connection.query_row(
+            &format!(
+                "SELECT {MESSAGE_COLUMNS}, m.sender_principal
+                 FROM messages m {THREAD_JOINS} WHERE m.seq = ?1"
+            ),
             [root_seq],
-            stored_message,
+            |row| Ok((stored_message(row)?, row.get(MESSAGE_COLUMN_COUNT)?)),
         )?;
         Ok(Some(ThreadPosition {
             seq,
             audience,
             root,
+            root_principal,
         }))
     }
 
@@ -652,7 +667,7 @@ impl MessageLog {
                  WHERE kind = 'topic' AND root_seq IS NULL AND sender_session != ?1
                  GROUP BY topic
              ) AS newest
-             JOIN messages m ON m.seq = newest.seq
+             JOIN messages m ON m.seq = newest.seq {THREAD_JOINS}
              LEFT JOIN cursors c ON c.session = ?1 AND c.topic = newest.topic
              WHERE newest.seq > COALESCE(c.seq, 0)
              ORDER BY newest.seq DESC"
@@ -712,7 +727,7 @@ impl MessageLog {
             HistoryChannel::All => (ALL_FILTER, Vec::new()),
         };
         let mut statement = self.database.connection().prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages m
+            "SELECT {MESSAGE_COLUMNS} FROM messages m {THREAD_JOINS}
              WHERE m.seq < ?1 AND {filter} ORDER BY m.seq DESC LIMIT ?2"
         ))?;
         let mut bound: Vec<&dyn ToSql> = vec![&before, &limit];
@@ -872,12 +887,13 @@ impl MessageLog {
     }
 }
 
-/// Records `message` unless its sender recorded it before, answering its
-/// sequence number, whether this call inserted it, and the skipped count
-/// its first recording kept.
+/// Records `message` from `principal` unless its sender recorded it before,
+/// answering its sequence number, whether this call inserted it, and the
+/// skipped count its first recording kept.
 fn insert_message(
     connection: &Connection,
     message: &NewMessage,
+    principal: Option<&str>,
     skipped: usize,
 ) -> Result<(i64, bool, usize), MessageLogError> {
     let sender = &message.sender;
@@ -885,9 +901,9 @@ fn insert_message(
         "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
             sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
             text, reply_to, created_ms, sender_automation, sender_node, sender_token,
-            sender_node_label, sender_hold, root_seq, parent_seq, skipped)
+            sender_node_label, sender_hold, root_seq, parent_seq, skipped, sender_principal)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22)
+            ?18, ?19, ?20, ?21, ?22, ?23)
          ON CONFLICT (sender_route, message_id) DO NOTHING",
         params![
             sender.route,
@@ -912,6 +928,7 @@ fn insert_message(
             message.thread.as_ref().map(|thread| thread.root.seq),
             message.thread.as_ref().map(|thread| thread.parent.seq),
             to_i64(skipped, SKIPPED_FIELD)?,
+            principal,
         ],
     )?;
     let (seq, skipped): (i64, i64) = connection.query_row(
