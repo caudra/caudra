@@ -15,6 +15,7 @@ use caudra_storage::mail::{InboxEntry, InboxKind, InboxQuery, MailQueue};
 use caudra_storage::messages::{ListedCommission, WorkItem};
 use tokio::task;
 
+use super::ledger::Stamp;
 use super::triggers::{Alert, Payload};
 use crate::link::LinkHub;
 
@@ -146,6 +147,13 @@ impl Reviews {
         self.due = None;
     }
 
+    /// Whether the last read found nothing waiting at all.
+    pub(super) fn nothing_waits(&self) -> bool {
+        self.seen
+            .as_ref()
+            .is_some_and(|seen| seen.values().all(|seen| seen.total == 0))
+    }
+
     /// What waits now: a push's title when anything began to wait since the
     /// last read. Whatever the owner handled before this read never shows.
     pub(super) fn read(&mut self, waits: Vec<Waits>) -> Option<String> {
@@ -181,8 +189,8 @@ impl Reviews {
     }
 }
 
-/// The push for the inbox titled `title`.
-pub(super) fn payload(title: &str) -> Result<Vec<u8>, serde_json::Error> {
+/// The push for the inbox titled `title`, stamped `stamp`.
+pub(super) fn payload(title: &str, stamp: &Stamp) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&Payload {
         id: REVIEW_ID.to_owned(),
         detail: None,
@@ -191,6 +199,9 @@ pub(super) fn payload(title: &str) -> Result<Vec<u8>, serde_json::Error> {
         body: Alert::Review.body(),
         url: INBOX_URL.to_owned(),
         quiet: false,
+        seq: stamp.seq,
+        at: stamp.at,
+        alert: Alert::Review,
     })
 }
 
@@ -299,6 +310,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{INBOX_URL, REVIEW_ID, Reviews, SETTLE, Waits, payload, reviews};
+    use crate::push::ledger::Stamp;
     use crate::push::triggers::REVIEW_BODY;
 
     const ALIAS: &str = "deployer";
@@ -316,6 +328,12 @@ mod tests {
     const TITLE_FIELD: &str = "title";
     const BODY_FIELD: &str = "body";
     const URL_FIELD: &str = "url";
+    const SEQ_FIELD: &str = "seq";
+    const AT_FIELD: &str = "at";
+    const ALERT_FIELD: &str = "alert";
+    const REVIEW_ALERT: &str = "review";
+    const SEQ: u64 = 1_795_000_000_000_000;
+    const AT: i64 = 1_795_000_000;
 
     #[derive(Clone, Copy, Debug)]
     enum Case {
@@ -400,17 +418,23 @@ mod tests {
 
         let told = reviews.read(waits.clone()).unwrap();
 
-        let sent = payload(&told).unwrap();
+        let sent = payload(&told, &Stamp { seq: SEQ, at: AT }).unwrap();
         let read: Value = serde_json::from_slice(&sent).unwrap();
         let shown = String::from_utf8(sent).unwrap();
         assert_eq!(read[TITLE_FIELD], title);
         assert_eq!(read[BODY_FIELD], REVIEW_BODY);
         assert_eq!(read[ID_FIELD], REVIEW_ID);
         assert_eq!(read[URL_FIELD], INBOX_URL);
+        assert_eq!(read[SEQ_FIELD], SEQ);
+        assert_eq!(read[AT_FIELD], AT);
+        assert_eq!(read[ALERT_FIELD], REVIEW_ALERT);
+        assert!(!reviews.nothing_waits());
         for withheld in [SECRET, HELD_SCREENED, POLICY_HOLD, HELD_SCREENED_WORK] {
             assert!(!shown.contains(withheld), "{shown}");
         }
         assert_eq!(reviews.read(waits), None);
+        assert_eq!(reviews.read(Vec::new()), None);
+        assert!(reviews.nothing_waits());
     }
 
     #[test]

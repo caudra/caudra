@@ -5,6 +5,7 @@
 //! inbox lists, and pushes to subscribed browsers and apps without an open
 //! ACP socket.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future;
 use std::ops::Not;
@@ -23,6 +24,7 @@ use tokio::task;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
+use super::ledger::{About, Raised, Stamp, Wait};
 use super::live::{LIVE_BUDGET_BYTES, wake_at};
 use super::quiet::{Collected, Digests, Verdict, verdict};
 use super::reviews::{self, REVIEW_ID, Reviews};
@@ -75,12 +77,15 @@ pub(super) const BROWSER_BODY: &str = "Waits for you in the browser";
 /// One per device, so a newer digest replaces the one in the shade.
 pub(super) const DIGEST_ID: &str = "digest";
 pub(super) const DIGEST_URL: &str = "/";
+/// What a digest's `alert` field names it.
+pub(super) const DIGEST_ALERT: &str = "digest";
 /// How many session titles a digest names before it counts the rest.
 const DIGEST_TITLES: usize = 3;
 const TITLE_SEPARATOR: &str = ", ";
 
-/// What a push tells of a session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a push tells of a session, named in its `alert` field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Alert {
     Permission,
     /// A question or a form.
@@ -150,6 +155,12 @@ pub(super) struct Payload {
     /// Shown without sound or a heads-up banner.
     #[serde(skip_serializing_if = "Not::not")]
     pub(super) quiet: bool,
+    /// Orders the alert among those of the server, which the app fetches
+    /// after the last it saw when it missed some.
+    pub(super) seq: u64,
+    /// When the alert was raised, in Unix seconds.
+    pub(super) at: i64,
+    pub(super) alert: Alert,
 }
 
 /// One alert that sums up the turns a device's digest collected, opening
@@ -164,6 +175,9 @@ struct DigestPayload {
     url: &'static str,
     #[serde(skip_serializing_if = "Not::not")]
     quiet: bool,
+    seq: u64,
+    at: i64,
+    alert: &'static str,
 }
 
 #[derive(Clone)]
@@ -273,19 +287,45 @@ fn backoff(attempt: u32) -> Duration {
     FIRST_BACKOFF * 2u32.pow(attempt)
 }
 
-/// The sessions whose runs left a browser tab waiting since `told` was last updated, each once
-/// until the tab stops waiting. `told` keeps the waits seen, by run and tab.
-fn newly_waiting(told: &mut HashSet<(String, String)>, waiting: Vec<Waiting>) -> Vec<SessionId> {
+/// The browser tabs runs left waiting for the user, by run and tab, with
+/// the session of each run.
+type Told = HashMap<(String, String), Option<SessionId>>;
+
+/// What changed of the browser tabs that wait since `told` was last updated.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BrowserWaits {
+    /// The sessions whose runs left a tab waiting, each once until the tab
+    /// stops waiting.
+    began: Vec<SessionId>,
+    /// The sessions none of whose tabs waits any longer.
+    ended: Vec<SessionId>,
+}
+
+fn browser_waits(told: &mut Told, waiting: Vec<Waiting>) -> BrowserWaits {
     let keys: HashSet<(String, String)> = waiting
         .iter()
         .map(|wait| (wait.run.clone(), wait.tab.clone()))
         .collect();
-    told.retain(|key| keys.contains(key));
-    waiting
+    let mut ended = Vec::new();
+    told.retain(|key, session| {
+        let kept = keys.contains(key);
+        if !kept {
+            ended.extend(*session);
+        }
+        kept
+    });
+    let began = waiting
         .into_iter()
-        .filter(|wait| told.insert((wait.run.clone(), wait.tab.clone())))
-        .filter_map(|wait| wait.session?.parse().ok())
-        .collect()
+        .filter_map(|wait| {
+            let session = wait.session.and_then(|session| session.parse().ok());
+            match told.entry((wait.run, wait.tab)) {
+                Entry::Occupied(_) => None,
+                Entry::Vacant(vacant) => *vacant.insert(session),
+            }
+        })
+        .collect();
+    ended.retain(|session| !told.values().any(|told| *told == Some(*session)));
+    BrowserWaits { began, ended }
 }
 
 /// Pushes to the apps as sessions change, until the server stops.
@@ -437,6 +477,13 @@ pub(super) enum Subject {
 }
 
 impl Subject {
+    fn session(node: &str, session: SessionId) -> Self {
+        Self::Session {
+            node: node.to_owned(),
+            session,
+        }
+    }
+
     fn verdict(
         &self,
         settings: &DeviceSessions,
@@ -519,7 +566,7 @@ impl Notifier {
         let mut inbox = self.links.as_deref().map(LinkHub::inbox_changes);
         let mut outbox = Outbox::default();
         let mut tabs = self.browsers.tabs_changes();
-        let mut told = HashSet::new();
+        let mut told = Told::new();
         loop {
             let wake = [
                 deferred.wakes(),
@@ -537,9 +584,14 @@ impl Notifier {
                 () = self.device_sessions.notifications_changed() => {}
                 () = tabs_changed(&mut tabs) => {
                     let hosts = self.linked();
-                    for session in newly_waiting(&mut told, self.browsers.waiting()) {
-                        let node = hosts.get(&session).map_or(SELF_NODE, |seen| seen.node.as_str());
-                        self.alert(session, node, Alert::Browser, &mut outbox, &stop);
+                    let node = |session: &SessionId| hosts.get(session).map_or(SELF_NODE, |seen| seen.node.as_str());
+                    let waits = browser_waits(&mut told, self.browsers.waiting());
+                    for session in waits.ended {
+                        self.settle(&Subject::session(node(&session), session), Wait::Browser);
+                    }
+                    for session in waits.began {
+                        let raised = self.raise(session, node(&session), Alert::Browser);
+                        self.alert(session, node(&session), Alert::Browser, raised, &mut outbox, &stop);
                     }
                 }
                 () = stop.cancelled() => break,
@@ -554,6 +606,12 @@ impl Notifier {
                 if now.contains_key(&transition.session) {
                     continue;
                 }
+                self.left(
+                    transition.session,
+                    SELF_NODE,
+                    Some(transition.before),
+                    transition.now,
+                );
                 let alert = deferred.moved(
                     transition.session,
                     SELF_NODE,
@@ -562,10 +620,14 @@ impl Notifier {
                     transition.background,
                     woke,
                 );
-                alerts.extend(alert.map(|alert| (transition.session, SELF_NODE.to_owned(), alert)));
+                alerts.extend(alert.map(|alert| {
+                    let raised = self.raise(transition.session, SELF_NODE, alert);
+                    (transition.session, SELF_NODE.to_owned(), alert, raised)
+                }));
             }
             for (session, seen) in &now {
                 let before = linked.get(session).map(|linked| linked.state);
+                self.left(*session, &seen.node, before, seen.state);
                 let alert = deferred.moved(
                     *session,
                     &seen.node,
@@ -574,7 +636,10 @@ impl Notifier {
                     seen.background,
                     woke,
                 );
-                alerts.extend(alert.map(|alert| (*session, seen.node.clone(), alert)));
+                alerts.extend(alert.map(|alert| {
+                    let raised = self.raise(*session, &seen.node, alert);
+                    (*session, seen.node.clone(), alert, raised)
+                }));
             }
             let finished = deferred.due(woke, |node, session| {
                 if let Some(seen) = now.get(&session).filter(|seen| seen.node == node) {
@@ -595,13 +660,12 @@ impl Notifier {
                     Progress::Unknown
                 }
             });
-            alerts.extend(
-                finished
-                    .into_iter()
-                    .map(|(session, node)| (session, node, Alert::Finished)),
-            );
-            for (session, node, alert) in alerts {
-                self.alert(session, &node, alert, &mut outbox, &stop);
+            alerts.extend(finished.into_iter().map(|(session, node)| {
+                let raised = self.raise(session, &node, Alert::Finished);
+                (session, node, Alert::Finished, raised)
+            }));
+            for (session, node, alert, raised) in alerts {
+                self.alert(session, &node, alert, raised, &mut outbox, &stop);
             }
             self.send_digests(&mut outbox, &stop);
             linked = now;
@@ -635,6 +699,31 @@ impl Notifier {
             .collect()
     }
 
+    /// Notes `alert` of `session` on `node` raised now, in order with the
+    /// waits that end.
+    fn raise(&self, session: SessionId, node: &str, alert: Alert) -> Raised {
+        self.push
+            .ledger
+            .book()
+            .raise(&Subject::session(node, session), alert, Timestamp::now())
+    }
+
+    /// Resolves the asks of `subject` about `wait`, which ended.
+    fn settle(&self, subject: &Subject, wait: Wait) {
+        self.push
+            .ledger
+            .book()
+            .settle(subject, wait, Timestamp::now());
+    }
+
+    /// Resolves the asks of `session` on `node` as it leaves the wait it
+    /// was in, moving from `before` to `state`.
+    fn left(&self, session: SessionId, node: &str, before: Option<PaneState>, state: PaneState) {
+        if before.is_some_and(|before| matches!(before, PaneState::Blocked(_)) && before != state) {
+            self.settle(&Subject::session(node, session), Wait::Answer);
+        }
+    }
+
     /// Pushes what waits in the inbox now, when anything new does.
     async fn read_inbox(
         self: &Arc<Self>,
@@ -651,19 +740,25 @@ impl Notifier {
             return;
         };
         let Some(title) = reviews.read(waiting) else {
+            if reviews.nothing_waits() {
+                self.settle(&Subject::Review, Wait::Answer);
+            }
             return;
         };
+        let raised =
+            self.push
+                .ledger
+                .book()
+                .raise(&Subject::Review, Alert::Review, Timestamp::now());
         let recipients = self.recipients(&Subject::Review, Alert::Review, outbox, stop);
-        match reviews::payload(&title) {
-            Ok(payload) => self.deliver_all(
-                recipients,
-                Alert::Review,
-                &payload,
-                &payload,
-                Topic::of(REVIEW_ID),
-            ),
-            Err(error) => tracing::error!(%error, "could not encode a review push"),
-        }
+        self.deliver_all(
+            recipients,
+            Subject::Review,
+            Alert::Review,
+            &raised,
+            |stamp, _| reviews::payload(&title, stamp),
+            Topic::of(REVIEW_ID),
+        );
     }
 
     /// Browsers check for a focused tab when they receive the alert.
@@ -672,13 +767,11 @@ impl Notifier {
         session: SessionId,
         node: &str,
         alert: Alert,
+        raised: Raised,
         outbox: &mut Outbox,
         stop: &CancellationToken,
     ) {
-        let subject = Subject::Session {
-            node: node.to_owned(),
-            session,
-        };
+        let subject = Subject::session(node, session);
         let recipients = self.recipients(&subject, alert, outbox, stop);
         if recipients.is_empty() {
             return;
@@ -703,19 +796,14 @@ impl Notifier {
             } else {
                 None
             };
-            let encode = |quiet| payload(session, &node, &title, alert, detail.as_ref(), quiet);
-            let (loud, quiet) = match (encode(false), encode(true)) {
-                (Ok(loud), Ok(quiet)) => (loud, quiet),
-                (Err(error), _) | (_, Err(error)) => {
-                    tracing::error!(%error, %session, "could not encode a push");
-                    return;
-                }
-            };
             notifier.deliver_all(
                 recipients,
+                subject,
                 alert,
-                &loud,
-                &quiet,
+                &raised,
+                |stamp, quiet| {
+                    payload(session, &node, &title, alert, detail.as_ref(), stamp, quiet)
+                },
                 Topic::of(&session.to_string()),
             );
         });
@@ -742,6 +830,7 @@ impl Notifier {
                 .map(|(device, _)| device.clone())
                 .collect::<Vec<_>>(),
         );
+        self.push.ledger.book().keep(&subscribed);
         let now = Instant::now();
         let Outbox {
             limit,
@@ -792,21 +881,56 @@ impl Notifier {
             .collect()
     }
 
-    /// Sends `loud` under `topic` to each of `recipients`, or `quiet` at
-    /// normal urgency to one its policy sends without sound.
+    /// Stamps `alert` of `subject`, raised as `raised`, and sends what
+    /// `encode` makes of the stamp under `topic` to each of `recipients`:
+    /// loud, or quiet at normal urgency to one its policy sends without
+    /// sound. Each push is logged for its device, so the app can fetch it
+    /// when it missed it.
     fn deliver_all(
         self: &Arc<Self>,
         recipients: Vec<(Registration, PendingDelivery)>,
+        subject: Subject,
         alert: Alert,
-        loud: &[u8],
-        quiet: &[u8],
+        raised: &Raised,
+        encode: impl Fn(&Stamp, bool) -> Result<Vec<u8>, serde_json::Error>,
         topic: Topic,
     ) {
-        let payloads = AlertPayloads {
-            topic,
-            loud: loud.into(),
-            quiet: quiet.into(),
-        };
+        if recipients.is_empty() {
+            return;
+        }
+        let wall = Timestamp::now();
+        let verdicts: Vec<Verdict> = recipients
+            .iter()
+            .map(|(_, delivery)| {
+                subject.verdict(&self.device_sessions, &delivery.key.device, alert, wall)
+            })
+            .collect();
+        let mut book = self.push.ledger.book();
+        let stamp = book.stamp(raised.at, wall);
+        let (loud, quiet): (Arc<[u8]>, Arc<[u8]>) =
+            match (encode(&stamp, false), encode(&stamp, true)) {
+                (Ok(loud), Ok(quiet)) => (loud.into(), quiet.into()),
+                (Err(error), _) | (_, Err(error)) => {
+                    tracing::error!(%error, ?subject, ?alert, "could not encode a push");
+                    return;
+                }
+            };
+        for ((registration, delivery), verdict) in recipients.iter().zip(verdicts) {
+            if let Verdict::Send { quiet: hushed } = verdict {
+                let payload = if hushed { &quiet } else { &loud };
+                let about = About::alert(subject.clone(), alert, raised);
+                book.record(
+                    &delivery.key.device,
+                    &registration.endpoint,
+                    &stamp,
+                    about,
+                    Arc::clone(payload),
+                    wall,
+                );
+            }
+        }
+        drop(book);
+        let payloads = AlertPayloads { topic, loud, quiet };
         for (registration, delivery) in recipients {
             let notifier = Arc::clone(self);
             let payloads = payloads.clone();
@@ -891,12 +1015,26 @@ impl Notifier {
                             .await,
                     );
                 }
-                let payload = match digest_payload(&collected, &titles, quiet) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        tracing::error!(%error, %device, "could not encode a digest");
-                        return;
-                    }
+                let payload: Arc<[u8]> = {
+                    let wall = Timestamp::now();
+                    let mut book = notifier.push.ledger.book();
+                    let stamp = book.stamp(wall, wall);
+                    let payload = match digest_payload(&collected, &titles, quiet, &stamp) {
+                        Ok(payload) => Arc::from(payload),
+                        Err(error) => {
+                            tracing::error!(%error, %device, "could not encode a digest");
+                            return;
+                        }
+                    };
+                    book.record(
+                        &device,
+                        &registration.endpoint,
+                        &stamp,
+                        About::Digest,
+                        Arc::clone(&payload),
+                        wall,
+                    );
+                    payload
                 };
                 let message = |now| {
                     let policy = notifier.device_sessions.device_policy(&device);
@@ -952,6 +1090,7 @@ fn digest_payload(
     collected: &[Collected],
     titles: &[SessionName],
     quiet: bool,
+    stamp: &Stamp,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let failed = collected
         .iter()
@@ -999,6 +1138,9 @@ fn digest_payload(
         body,
         url: DIGEST_URL,
         quiet,
+        seq: stamp.seq,
+        at: stamp.at,
+        alert: DIGEST_ALERT,
     })
 }
 
@@ -1135,6 +1277,7 @@ pub(super) fn payload(
     title: &SessionName,
     alert: Alert,
     detail: Option<&Value>,
+    stamp: &Stamp,
     quiet: bool,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let (title, name) = push_names(title);
@@ -1146,6 +1289,9 @@ pub(super) fn payload(
         body: alert.body(),
         url: format!("{APP_URL_PREFIX}{node}{SESSION_SEGMENT}{session}"),
         quiet,
+        seq: stamp.seq,
+        at: stamp.at,
+        alert,
     };
     for step in [
         Shrink::Descriptions,
@@ -1213,8 +1359,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use std::collections::HashSet;
-
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use caudra_browser::codrive::Waiting;
@@ -1230,17 +1374,18 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        APP_URL_PREFIX, ASK_BURST, Alert, AlertPayloads, Budget, Channel, Collected, DIGEST_ID,
-        DIGEST_URL, Deferred, FAILED_BODY, FINISH_GRACE, FINISHED_BODY, FIRST_BACKOFF,
-        MAX_ATTEMPTS, MAX_TITLE_CHARS, PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery,
-        PendingKey, Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SECRET_BODY, SESSION_SEGMENT,
-        Subject, TITLE_SEPARATOR, Timing, UNTITLED, backoff, deliver, digest_payload,
-        newly_waiting, payload,
+        APP_URL_PREFIX, ASK_BURST, Alert, AlertPayloads, BROWSER_BODY, BrowserWaits, Budget,
+        Channel, Collected, DIGEST_ALERT, DIGEST_ID, DIGEST_URL, Deferred, FAILED_BODY,
+        FINISH_GRACE, FINISHED_BODY, FIRST_BACKOFF, MAX_ATTEMPTS, MAX_TITLE_CHARS, PERMISSION_BODY,
+        PLAN_BODY, Pending, PendingDelivery, PendingKey, Progress, RATE_WINDOW, ROUTINE_BURST,
+        RateLimit, SECRET_BODY, SESSION_SEGMENT, Subject, TITLE_SEPARATOR, Timing, Told, UNTITLED,
+        backoff, browser_waits, deliver, digest_payload, payload,
     };
     use crate::device_sessions::DeviceSessions;
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
     use crate::node::SELF_NODE;
     use crate::notification_policy::SessionPolicy;
+    use crate::push::ledger::Stamp;
     use crate::push::quiet::Verdict;
     use crate::push::service_tests::{PushService, Subscriber, WAIT};
     use crate::push::{Registration, Topic, WebPush};
@@ -1271,6 +1416,15 @@ mod tests {
     const OTHER_TITLE: &str = "Ship the retry fix";
     const REPLACEMENT_ENDPOINT: &str = "https://push.example.test/replaced";
     const NO_ATTEMPT: &str = "the first push attempt never arrived";
+    const SEQ_FIELD: &str = "seq";
+    const AT_FIELD: &str = "at";
+    const ALERT_FIELD: &str = "alert";
+    const SEQ: u64 = 1_795_000_000_000_000;
+    const AT: i64 = 1_795_000_000;
+
+    fn stamp() -> Stamp {
+        Stamp { seq: SEQ, at: AT }
+    }
 
     #[derive(Clone, Copy)]
     enum DuringAttempt {
@@ -1772,6 +1926,7 @@ mod tests {
             &SessionName::Prompt(text),
             Alert::Question,
             Some(&detail),
+            &stamp(),
             false,
         )
         .unwrap();
@@ -1795,12 +1950,13 @@ mod tests {
         assert_eq!(backoff(attempt), expected);
     }
 
-    #[test_case(Alert::Permission, PERMISSION_BODY, false ; "permission")]
-    #[test_case(Alert::Plan, PLAN_BODY, false ; "plan")]
-    #[test_case(Alert::Secret, SECRET_BODY, false ; "secret")]
-    #[test_case(Alert::Failed, FAILED_BODY, false ; "failure")]
-    #[test_case(Alert::Finished, FINISHED_BODY, true ; "quiet_finish")]
-    fn payload_names_the_session(alert: Alert, body: &str, quiet: bool) {
+    #[test_case(Alert::Permission, PERMISSION_BODY, false, "permission" ; "permission")]
+    #[test_case(Alert::Plan, PLAN_BODY, false, "plan" ; "plan")]
+    #[test_case(Alert::Secret, SECRET_BODY, false, "secret" ; "secret")]
+    #[test_case(Alert::Failed, FAILED_BODY, false, "failed" ; "failure")]
+    #[test_case(Alert::Finished, FINISHED_BODY, true, "finished" ; "quiet_finish")]
+    #[test_case(Alert::Browser, BROWSER_BODY, false, "browser" ; "browser")]
+    fn payload_names_the_session(alert: Alert, body: &str, quiet: bool, named: &str) {
         let session = SessionId::generate();
 
         let sent: Value = serde_json::from_slice(
@@ -1810,6 +1966,7 @@ mod tests {
                 &SessionName::Title(TITLE.into()),
                 alert,
                 None,
+                &stamp(),
                 quiet,
             )
             .unwrap(),
@@ -1824,6 +1981,9 @@ mod tests {
             format!("{APP_URL_PREFIX}{NODE}{SESSION_SEGMENT}{session}")
         );
         assert_eq!(sent.get(QUIET_FIELD).is_some(), quiet);
+        assert_eq!(sent[SEQ_FIELD], SEQ);
+        assert_eq!(sent[AT_FIELD], AT);
+        assert_eq!(sent[ALERT_FIELD], named);
     }
 
     #[test_case(&[Alert::Finished], 1, "1 session finished", "t0" ; "one_finished")]
@@ -1843,9 +2003,13 @@ mod tests {
             .collect();
 
         let sent: Value =
-            serde_json::from_slice(&digest_payload(&collected, &titles, true).unwrap()).unwrap();
+            serde_json::from_slice(&digest_payload(&collected, &titles, true, &stamp()).unwrap())
+                .unwrap();
 
         assert_eq!(sent[ID_FIELD], DIGEST_ID);
+        assert_eq!(sent[SEQ_FIELD], SEQ);
+        assert_eq!(sent[AT_FIELD], AT);
+        assert_eq!(sent[ALERT_FIELD], DIGEST_ALERT);
         assert_eq!(sent[TITLE_FIELD], title);
         assert_eq!(sent[BODY_FIELD], body);
         assert_eq!(sent[URL_FIELD], DIGEST_URL);
@@ -1876,7 +2040,8 @@ mod tests {
             .collect();
 
         let sent: Value =
-            serde_json::from_slice(&digest_payload(&collected, &named, false).unwrap()).unwrap();
+            serde_json::from_slice(&digest_payload(&collected, &named, false, &stamp()).unwrap())
+                .unwrap();
 
         assert_eq!(sent[BODY_FIELD], body.join(TITLE_SEPARATOR));
         assert_eq!(sent[NAMES_FIELD], names.join(TITLE_SEPARATOR));
@@ -1893,6 +2058,7 @@ mod tests {
             &SessionName::Title(title),
             Alert::Finished,
             None,
+            &stamp(),
             false,
         )
         .unwrap();
@@ -1918,18 +2084,53 @@ mod tests {
     #[test]
     fn a_waiting_browser_tab_alerts_its_session_once_per_wait() {
         let session = SessionId::generate();
-        let mut told = HashSet::new();
+        let mut told = Told::new();
+        let began = |sessions: &[SessionId]| BrowserWaits {
+            began: sessions.to_vec(),
+            ended: Vec::new(),
+        };
 
-        let first = newly_waiting(&mut told, vec![waiting("brn_sign-up", Some(session))]);
-        let again = newly_waiting(&mut told, vec![waiting("brn_sign-up", Some(session))]);
-        let resumed = newly_waiting(&mut told, Vec::new());
-        let waits_again = newly_waiting(&mut told, vec![waiting("brn_sign-up", Some(session))]);
-        let sessionless = newly_waiting(&mut told, vec![waiting("brn_check-prices", None)]);
+        let first = browser_waits(&mut told, vec![waiting("brn_sign-up", Some(session))]);
+        let again = browser_waits(&mut told, vec![waiting("brn_sign-up", Some(session))]);
+        let resumed = browser_waits(&mut told, Vec::new());
+        let waits_again = browser_waits(&mut told, vec![waiting("brn_sign-up", Some(session))]);
+        let sessionless = browser_waits(&mut told, vec![waiting("brn_check-prices", None)]);
 
-        assert_eq!(first, [session]);
-        assert!(again.is_empty());
-        assert!(resumed.is_empty());
-        assert_eq!(waits_again, [session]);
-        assert!(sessionless.is_empty());
+        assert_eq!(first, began(&[session]));
+        assert_eq!(again, BrowserWaits::default());
+        assert_eq!(
+            resumed,
+            BrowserWaits {
+                began: Vec::new(),
+                ended: vec![session],
+            }
+        );
+        assert_eq!(waits_again, began(&[session]));
+        assert_eq!(
+            sessionless,
+            BrowserWaits {
+                began: Vec::new(),
+                ended: vec![session],
+            }
+        );
+    }
+
+    #[test]
+    fn a_session_waits_in_the_browser_while_any_of_its_runs_does() {
+        let session = SessionId::generate();
+        let mut told = Told::new();
+        browser_waits(
+            &mut told,
+            vec![
+                waiting("brn_sign-up", Some(session)),
+                waiting("brn_check-prices", Some(session)),
+            ],
+        );
+
+        let one_left = browser_waits(&mut told, vec![waiting("brn_check-prices", Some(session))]);
+        let none_left = browser_waits(&mut told, Vec::new());
+
+        assert_eq!(one_left, BrowserWaits::default());
+        assert_eq!(none_left.ended, [session]);
     }
 }

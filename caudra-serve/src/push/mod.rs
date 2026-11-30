@@ -8,6 +8,7 @@ mod api;
 mod encryption;
 mod endpoint;
 mod follows;
+mod ledger;
 mod live;
 mod quiet;
 mod reviews;
@@ -45,6 +46,7 @@ use crate::{Access, WARNING, print_warning};
 use api::TestDeliveries;
 use encryption::{AUTH_BYTES, MAX_PAYLOAD_BYTES, PUBLIC_KEY_BYTES, check_public_key, encrypt};
 use endpoint::Endpoint;
+use ledger::Ledger;
 use vapid::Vapid;
 
 #[cfg(test)]
@@ -283,6 +285,7 @@ pub(crate) enum Delivery {
 /// Sends Web Push messages as this server.
 pub(crate) struct WebPush {
     tests: TestDeliveries,
+    ledger: Ledger,
     vapid: Vapid,
     tls: ClientConfig,
     allow_private: bool,
@@ -301,6 +304,7 @@ impl WebPush {
         Ok(Self {
             vapid: Vapid::open(state_dir)?,
             tests: TestDeliveries::default(),
+            ledger: Ledger::default(),
             tls: Arc::unwrap_or_clone(client_tls(&RelayNetwork::default())?),
             allow_private,
             #[cfg(test)]
@@ -320,6 +324,7 @@ impl WebPush {
             vapid: Vapid::open(state_dir)?,
             tls: Arc::unwrap_or_clone(client_tls(&network)?),
             tests: TestDeliveries::default(),
+            ledger: Ledger::default(),
             allow_private: false,
             local: true,
         })
