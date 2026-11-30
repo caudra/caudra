@@ -5,6 +5,9 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{DeriveInput, Expr, Fields, Ident, LitStr, Token, Type, parse_macro_input, parse_str};
 
+const SCOPE_VALUES: &str = "scope takes \"global\", \"project\" or \"both\"";
+const DEFAULT_SCOPE: &str = "Both";
+
 struct ConfigAttr {
     key: Ident,
     value: ConfigAttrValue,
@@ -45,6 +48,7 @@ impl Parse for ConfigAttr {
 struct StructAttrs {
     section: String,
     fields_only: bool,
+    scope: Option<Ident>,
 }
 
 struct FieldAttrs {
@@ -59,11 +63,14 @@ struct FieldAttrs {
     ty_override: Option<String>,
     val: Option<String>,
     choices: Option<Expr>,
+    secret: bool,
+    scope: Option<Ident>,
 }
 
 fn parse_struct_attrs(input: &DeriveInput) -> syn::Result<StructAttrs> {
     let mut section = None;
     let mut fields_only = false;
+    let mut scope = None;
 
     for attr in &input.attrs {
         if !attr.path().is_ident("config") {
@@ -78,6 +85,7 @@ fn parse_struct_attrs(input: &DeriveInput) -> syn::Result<StructAttrs> {
                     }
                 }
                 "fields_only" => fields_only = true,
+                "scope" => scope = Some(scope_variant(&item)?),
                 other => {
                     return Err(syn::Error::new(
                         item.key.span(),
@@ -95,6 +103,7 @@ fn parse_struct_attrs(input: &DeriveInput) -> syn::Result<StructAttrs> {
     Ok(StructAttrs {
         section,
         fields_only,
+        scope,
     })
 }
 
@@ -111,6 +120,8 @@ fn parse_field_attrs(field: &syn::Field) -> syn::Result<FieldAttrs> {
         ty_override: None,
         val: None,
         choices: None,
+        secret: false,
+        scope: None,
     };
 
     for attr in &field.attrs {
@@ -170,6 +181,8 @@ fn parse_field_attrs(field: &syn::Field) -> syn::Result<FieldAttrs> {
                         attrs.val = Some(lit.value());
                     }
                 }
+                "secret" => attrs.secret = true,
+                "scope" => attrs.scope = Some(scope_variant(&item)?),
                 "choices" => match item.value {
                     ConfigAttrValue::Expr(expr) if matches!(*expr, Expr::Array(_)) => {
                         attrs.choices = Some(*expr);
@@ -192,6 +205,20 @@ fn parse_field_attrs(field: &syn::Field) -> syn::Result<FieldAttrs> {
     }
 
     Ok(attrs)
+}
+
+/// `scope = "global"` as the `FieldScope` variant it names.
+fn scope_variant(item: &ConfigAttr) -> syn::Result<Ident> {
+    let ConfigAttrValue::Str(lit) = &item.value else {
+        return Err(syn::Error::new(item.key.span(), SCOPE_VALUES));
+    };
+    let variant = match lit.value().as_str() {
+        "global" => "Global",
+        "project" => "Project",
+        "both" => "Both",
+        _ => return Err(syn::Error::new(lit.span(), SCOPE_VALUES)),
+    };
+    Ok(Ident::new(variant, lit.span()))
 }
 
 fn is_none(expr: &Expr) -> bool {
@@ -312,6 +339,12 @@ fn derive_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
             Some(choices) => quote! { &#choices },
             None => quote! { &[] },
         };
+        let secret = attrs.secret;
+        let scope = attrs
+            .scope
+            .clone()
+            .or_else(|| struct_attrs.scope.clone())
+            .unwrap_or_else(|| Ident::new(DEFAULT_SCOPE, ident.span()));
 
         fields_entries.push(quote! {
             ConfigField {
@@ -323,6 +356,8 @@ fn derive_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 env: #env_expr,
                 choices: #choices_expr,
                 description: #desc,
+                secret: #secret,
+                scope: FieldScope::#scope,
             }
         });
 

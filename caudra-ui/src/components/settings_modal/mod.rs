@@ -14,15 +14,14 @@ use std::mem;
 use std::ops::Range;
 
 use caudra_config::interpolation::holds_reference;
+use caudra_config::settings::{
+    ApplyTiming, FieldKind, SectionId, SettingKey, SettingsTable, current_bool, current_choice,
+    current_list, key_path, list_value, next_choice, timing_of, written_text,
+};
 use caudra_config::settings_file::{GlobalSettingsFile, ProjectSettings};
 use caudra_config::websearch::{
     GlobalWebsearchFile, WebsearchBackendName, WebsearchConfig, WebsearchEdit, WebsearchMode,
     is_secret_key,
-};
-use caudra_config::{
-    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, MessagingConfig, ProviderConfig,
-    RetentionConfig, SKILL_OPTIONS, SnapshotsConfig, StorageConfig, TOP_LEVEL_FIELDS, UiConfig,
-    WebConfig, WorktreesConfig,
 };
 use caudra_grab::grab_scope;
 use caudra_workbench::PointerShape;
@@ -42,22 +41,17 @@ use crate::components::keybindings::key;
 use crate::components::modal::{ESC_LABEL, FooterHits, FooterLine, Modal, SEPARATOR};
 use crate::components::section_tabs::{SectionTab, digit_index, step_in, tab_strip_of};
 use crate::components::{Overlay, ascii_key, plain_char, selectable_row};
-use crate::event_loop::config_reload::ApplyTiming;
 use crate::pointer;
 use crate::theme::{self, Theme};
-use fields::{
-    DOCS_BADGE, DOCS_BADGE_GAP, FieldKind, FieldRow, FieldState, current_bool, current_choice,
-    current_list, field_info, field_row, key_path, list_value, name_cols, next_choice,
-};
+use fields::{DOCS_BADGE, DOCS_BADGE_GAP, FieldRow, FieldState, field_info, field_row, name_cols};
 use form::{FormField, FormKey, SettingsForm};
 use list_form::{ListForm, ListKey};
-use plain::{Group, PlainRow, filtered_rows, heading, tab_rows, timing_of};
+use plain::{PlainRow, filtered_rows, heading, tab_rows};
 pub(crate) use pstack::{PstackAction, PstackRoles, RoleEdit, apply as apply_role_edit};
 use pstack::{PstackRow, next_effort, next_thinking, row_info, row_lines};
 use websearch::{
     BackendRow, RowColumns, backend_info, backend_line, backend_rows, literal_warning, mode_line,
 };
-pub(crate) use websearch::{environment_backends, environment_mode};
 
 pub(crate) const MOVE_UP_LABEL: &str = "[";
 pub(crate) const MOVE_DOWN_LABEL: &str = "]";
@@ -85,18 +79,6 @@ const MORE_ABOVE: &str = "▴";
 const MORE_BELOW: &str = "▾";
 const CURSOR_MARK: &str = "\u{203a} ";
 const NO_MARK: &str = "  ";
-const UI_TABLE: &[&str] = &["ui"];
-const AGENT_TABLE: &[&str] = &["agent"];
-const MESSAGING_TABLE: &[&str] = &["agent", "messaging"];
-const SKILL_TABLE: &[&str] = &["plugins", "skill"];
-const PROVIDER_TABLE: &[&str] = &["provider"];
-const STORAGE_TABLE: &[&str] = &["storage"];
-const SNAPSHOTS_TABLE: &[&str] = &["storage", "snapshots"];
-const RETENTION_TABLE: &[&str] = &["storage", "retention"];
-const WORKTREES_TABLE: &[&str] = &["worktrees"];
-const AUTOPILOT_TABLE: &[&str] = &["autopilot"];
-const AUTOMATIONS_TABLE: &[&str] = &["automations"];
-const WEB_TABLE: &[&str] = &["web"];
 const ROOT_LEAD: &str = "Top-level keys of the global caudra.toml";
 const TABLE_LEAD_SUFFIX: &str = " of the global caudra.toml";
 const LEAD_SEPARATOR: &str = ", ";
@@ -131,137 +113,38 @@ const NO_LEVELS: &str = "This model takes no thinking level.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
-    Web,
-    General,
-    Ui,
-    Agent,
-    Skills,
-    Provider,
-    Storage,
-    Worktrees,
-    Autopilot,
-    Automations,
+    Section(SectionId),
     /// Listed only while pstack is on, last so it moves no other tab's digit.
     Pstack,
 }
 
+const TABS: [SettingsTab; SectionId::ALL.len() + 1] = {
+    let mut tabs = [SettingsTab::Pstack; SectionId::ALL.len() + 1];
+    let mut index = 0;
+    while index < SectionId::ALL.len() {
+        tabs[index] = SettingsTab::Section(SectionId::ALL[index]);
+        index += 1;
+    }
+    tabs
+};
+
 impl SectionTab for SettingsTab {
-    const ALL: &'static [Self] = &[
-        Self::Web,
-        Self::General,
-        Self::Ui,
-        Self::Agent,
-        Self::Skills,
-        Self::Provider,
-        Self::Storage,
-        Self::Worktrees,
-        Self::Autopilot,
-        Self::Automations,
-        Self::Pstack,
-    ];
+    const ALL: &'static [Self] = &TABS;
 
     fn label(self) -> &'static str {
         match self {
-            Self::Web => "Web",
-            Self::General => "General",
-            Self::Ui => "UI",
-            Self::Agent => "Agent",
-            Self::Skills => "Skills",
-            Self::Provider => "Provider",
-            Self::Storage => "Storage",
-            Self::Worktrees => "Worktrees",
-            Self::Autopilot => "Autopilot",
-            Self::Automations => "Automations",
+            Self::Section(id) => id.section().title,
             Self::Pstack => "pstack",
         }
     }
 }
 
-const WEB_GROUPS: &[Group] = &[Group {
-    table: WEB_TABLE,
-    fields: WebConfig::FIELDS,
-    docs: DocsTopic::ConfigWeb,
-}];
-const GENERAL_GROUPS: &[Group] = &[Group {
-    table: &[],
-    fields: TOP_LEVEL_FIELDS,
-    docs: DocsTopic::ConfigTopLevel,
-}];
-const UI_GROUPS: &[Group] = &[Group {
-    table: UI_TABLE,
-    fields: UiConfig::FIELDS,
-    docs: DocsTopic::ConfigUi,
-}];
-const AGENT_GROUPS: &[Group] = &[
-    Group {
-        table: AGENT_TABLE,
-        fields: AgentConfig::FIELDS,
-        docs: DocsTopic::ConfigAgent,
-    },
-    Group {
-        table: MESSAGING_TABLE,
-        fields: MessagingConfig::FIELDS,
-        docs: DocsTopic::ConfigMessaging,
-    },
-];
-const SKILL_GROUPS: &[Group] = &[Group {
-    table: SKILL_TABLE,
-    fields: SKILL_OPTIONS,
-    docs: DocsTopic::ConfigSkills,
-}];
-const PROVIDER_GROUPS: &[Group] = &[Group {
-    table: PROVIDER_TABLE,
-    fields: ProviderConfig::FIELDS,
-    docs: DocsTopic::ConfigProvider,
-}];
-const STORAGE_GROUPS: &[Group] = &[
-    Group {
-        table: STORAGE_TABLE,
-        fields: StorageConfig::FIELDS,
-        docs: DocsTopic::ConfigStorage,
-    },
-    Group {
-        table: SNAPSHOTS_TABLE,
-        fields: SnapshotsConfig::FIELDS,
-        docs: DocsTopic::ConfigSnapshots,
-    },
-    Group {
-        table: RETENTION_TABLE,
-        fields: RetentionConfig::FIELDS,
-        docs: DocsTopic::ConfigRetention,
-    },
-];
-const WORKTREES_GROUPS: &[Group] = &[Group {
-    table: WORKTREES_TABLE,
-    fields: WorktreesConfig::FIELDS,
-    docs: DocsTopic::ConfigWorktrees,
-}];
-const AUTOPILOT_GROUPS: &[Group] = &[Group {
-    table: AUTOPILOT_TABLE,
-    fields: AutopilotConfig::FIELDS,
-    docs: DocsTopic::ConfigAutopilot,
-}];
-const AUTOMATIONS_GROUPS: &[Group] = &[Group {
-    table: AUTOMATIONS_TABLE,
-    fields: AutomationsConfig::FIELDS,
-    docs: DocsTopic::ConfigAutomations,
-}];
-
 impl SettingsTab {
     /// The tables a tab edits key by key: none for pstack, and `[web]` under Web's backends.
-    fn groups(self) -> &'static [Group] {
+    fn tables(self) -> &'static [SettingsTable] {
         match self {
+            Self::Section(id) => id.section().tables,
             Self::Pstack => &[],
-            Self::Web => WEB_GROUPS,
-            Self::General => GENERAL_GROUPS,
-            Self::Ui => UI_GROUPS,
-            Self::Agent => AGENT_GROUPS,
-            Self::Skills => SKILL_GROUPS,
-            Self::Provider => PROVIDER_GROUPS,
-            Self::Storage => STORAGE_GROUPS,
-            Self::Worktrees => WORKTREES_GROUPS,
-            Self::Autopilot => AUTOPILOT_GROUPS,
-            Self::Automations => AUTOMATIONS_GROUPS,
         }
     }
 }
@@ -362,17 +245,10 @@ impl FooterCommand {
     }
 }
 
-/// A plain key a form saves to.
-#[derive(Clone, Copy)]
-struct KeyTarget {
-    table: &'static [&'static str],
-    field: &'static ConfigField,
-}
-
 /// What an open form saves to.
 enum FormTarget {
     Backend(WebsearchBackendName),
-    Key(KeyTarget),
+    Key(SettingKey),
 }
 
 /// Text that narrows the plain keys of every tab, typed while `focused`.
@@ -400,7 +276,7 @@ pub(crate) struct SettingsModal {
     pstack_row: usize,
     filter: Option<Filter>,
     form: Option<(SettingsForm, FormTarget)>,
-    list_form: Option<(ListForm, KeyTarget)>,
+    list_form: Option<(ListForm, SettingKey)>,
     work: Option<Work>,
     /// When the key being written applies, for the message once it is saved.
     saving: Option<ApplyTiming>,
@@ -428,7 +304,7 @@ impl SettingsModal {
     pub(crate) fn new() -> Self {
         Self {
             open: false,
-            tab: SettingsTab::Web,
+            tab: SettingsTab::Section(SectionId::Web),
             local: false,
             data: None,
             backend: WebsearchBackendName::ALL[0],
@@ -760,7 +636,7 @@ impl SettingsModal {
 
     /// Whether the Web tab shows, which a filter hides.
     fn web_shown(&self) -> bool {
-        self.tab == SettingsTab::Web && self.filter.is_none()
+        self.tab == SettingsTab::Section(SectionId::Web) && self.filter.is_none()
     }
 
     /// Whether the Web tab shows with a backend selected rather than a `[web]` key.
@@ -784,7 +660,7 @@ impl SettingsModal {
     /// pstack's roles as the app read them, `None` while pstack is off, which hides its tab.
     pub(crate) fn set_pstack(&mut self, roles: Option<PstackRoles>) {
         if roles.is_none() && self.tab == SettingsTab::Pstack {
-            self.set_tab(SettingsTab::Web);
+            self.set_tab(SettingsTab::Section(SectionId::Web));
         }
         self.pstack = roles;
         self.pstack_row = self
@@ -864,14 +740,15 @@ impl SettingsModal {
     fn plain_rows(&self) -> Vec<PlainRow> {
         match &self.filter {
             Some(filter) => filtered_rows(
-                SettingsTab::ALL.iter().flat_map(|tab| tab.groups()),
+                SettingsTab::ALL.iter().flat_map(|tab| tab.tables()),
                 &filter.query,
             ),
-            None if self.tab == SettingsTab::Web => [PlainRow::Heading(WEB_TABLE)]
-                .into_iter()
-                .chain(tab_rows(WEB_GROUPS))
-                .collect(),
-            None => tab_rows(self.tab.groups()),
+            None if self.tab == SettingsTab::Section(SectionId::Web) => {
+                let tables = self.tab.tables();
+                let heading = tables.first().map(|table| PlainRow::Heading(table.path));
+                heading.into_iter().chain(tab_rows(tables)).collect()
+            }
+            None => tab_rows(self.tab.tables()),
         }
     }
 
@@ -1276,12 +1153,12 @@ impl SettingsModal {
     }
 
     /// The selected plain key and the section of the reference that documents it.
-    fn selected_key(&self) -> Option<(KeyTarget, DocsTopic)> {
+    fn selected_key(&self) -> Option<(SettingKey, DocsTopic)> {
         if self.backend_selected() || self.pstack_shown() {
             return None;
         }
         match self.plain_rows().get(self.field)? {
-            &PlainRow::Key { table, field, docs } => Some((KeyTarget { table, field }, docs)),
+            &PlainRow::Key { table, field, docs } => Some((SettingKey { table, field }, docs)),
             PlainRow::Heading(_) => None,
         }
     }
@@ -1293,7 +1170,7 @@ impl SettingsModal {
         let Some(data) = &self.data else {
             return SettingsAction::Consumed;
         };
-        let KeyTarget { table, field } = target;
+        let SettingKey { table, field } = target;
         let written = data.files.settings.get(table, field.name);
         let title = format!("{FORM_TITLE_PREFIX}{}{FORM_TITLE_SUFFIX}", field.name);
         let value = match FieldKind::of(field) {
@@ -1306,7 +1183,7 @@ impl SettingsModal {
                 return SettingsAction::Consumed;
             }
             _ => {
-                let initial = written.map(fields::written_text).unwrap_or_default();
+                let initial = written.map(written_text).unwrap_or_default();
                 let input =
                     FormField::new(field.name, field.env, field.description, false, &initial);
                 self.form = Some((
@@ -1324,7 +1201,7 @@ impl SettingsModal {
     }
 
     fn pick_choice(&mut self, choice: &'static str) -> SettingsAction {
-        let Some((KeyTarget { table, field }, _)) = self.selected_key() else {
+        let Some((SettingKey { table, field }, _)) = self.selected_key() else {
             return SettingsAction::Consumed;
         };
         let unchanged = current_choice(
@@ -1344,7 +1221,7 @@ impl SettingsModal {
     }
 
     fn reset_field(&mut self) -> SettingsAction {
-        let Some((KeyTarget { table, field }, _)) = self.selected_key() else {
+        let Some((SettingKey { table, field }, _)) = self.selected_key() else {
             return SettingsAction::Consumed;
         };
         self.commit(SettingsEdit::Key {
@@ -1355,7 +1232,7 @@ impl SettingsModal {
     }
 
     fn submit_list(&mut self, items: Vec<String>) -> SettingsAction {
-        let Some((_, KeyTarget { table, field })) = self.list_form.take() else {
+        let Some((_, SettingKey { table, field })) = self.list_form.take() else {
             return SettingsAction::Consumed;
         };
         let written = self
@@ -1404,7 +1281,7 @@ impl SettingsModal {
                     false => Ok(SettingsEdit::Websearch(edits)),
                 }
             }
-            &FormTarget::Key(KeyTarget { table, field }) => {
+            &FormTarget::Key(SettingKey { table, field }) => {
                 let text = changes[0].1.clone().unwrap_or_default();
                 match FieldKind::of(field).map(|kind| kind.parse(field, &text)) {
                     Some(Ok(value)) => Ok(SettingsEdit::Key {
@@ -1413,7 +1290,7 @@ impl SettingsModal {
                         value,
                     }),
                     Some(Err(error)) => {
-                        form.fail(error);
+                        form.fail(error.to_string());
                         Err(())
                     }
                     None => Err(()),
@@ -1449,7 +1326,7 @@ impl SettingsModal {
                 }
             }
             Line::from(spans)
-        } else if self.tab == SettingsTab::Web {
+        } else if self.tab == SettingsTab::Section(SectionId::Web) {
             let (line, chips) = mode_line(self.effective_mode(), hovered, theme);
             if line.width() <= usize::from(area.width) {
                 self.mode_hits = chips
@@ -1479,9 +1356,9 @@ impl SettingsModal {
         } else {
             let tables: Vec<String> = self
                 .tab
-                .groups()
+                .tables()
                 .iter()
-                .map(|group| heading(group.table))
+                .map(|table| heading(table.path))
                 .collect();
             match tables.iter().all(String::is_empty) {
                 true => Line::styled(ROOT_LEAD, theme.tool_dim),
@@ -1630,7 +1507,7 @@ impl SettingsModal {
         self.docs_hit = self
             .selected_key()
             .filter(|_| self.info_scroll == 0 && area.height > 0)
-            .and_then(|(KeyTarget { table, field }, _)| {
+            .and_then(|(SettingKey { table, field }, _)| {
                 let start = key_path(table, field).width() + DOCS_BADGE_GAP.width();
                 let end = start + DOCS_BADGE.width();
                 (end <= usize::from(area.width)).then(|| {
@@ -1665,7 +1542,7 @@ impl SettingsModal {
                 .unwrap_or_default();
         }
         self.selected_key()
-            .map(|(KeyTarget { table, field }, _)| {
+            .map(|(SettingKey { table, field }, _)| {
                 let state = FieldState {
                     written: data.files.settings.get(table, field.name),
                     overridden: data.project.sets(table, field.name),
@@ -1755,11 +1632,18 @@ impl Overlay for SettingsModal {
             return Some(DocsTopic::WebSearch);
         }
         if self.pstack_shown() {
-            return Some(DocsTopic::ConfigSkills);
+            return SectionId::Skills
+                .section()
+                .tables
+                .first()
+                .map(|table| DocsTopic::Config(table.docs));
         }
-        self.selected_key()
-            .map(|(_, docs)| docs)
-            .or_else(|| self.tab.groups().first().map(|group| group.docs))
+        self.selected_key().map(|(_, docs)| docs).or_else(|| {
+            self.tab
+                .tables()
+                .first()
+                .map(|table| DocsTopic::Config(table.docs))
+        })
     }
 
     fn is_open(&self) -> bool {
@@ -1817,10 +1701,20 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use caudra_config::settings::editable_fields;
+    use caudra_config::{AgentConfig, ConfigField, SnapshotsConfig, TOP_LEVEL_FIELDS, WebConfig};
+
     use super::*;
-    use fields::editable_fields;
 
     const CONFIG_NAME: &str = "caudra.toml";
+    const UI_TABLE: &[&str] = &["ui"];
+    const AGENT_TABLE: &[&str] = &["agent"];
+    const SKILL_TABLE: &[&str] = &["plugins", "skill"];
+    const SNAPSHOTS_TABLE: &[&str] = &["storage", "snapshots"];
+    const WEB_TABLE: &[&str] = &["web"];
+    const TOP_LEVEL_DOCS: DocsTopic = DocsTopic::Config("configuration#top-level");
+    const WEB_DOCS: DocsTopic = DocsTopic::Config("configuration#web");
+    const SNAPSHOTS_DOCS: DocsTopic = DocsTopic::Config("configuration#storage-snapshots");
     const PROJECT_CONFIG_NAME: &str = "project.toml";
     const SCREEN_WIDTH: u16 = 120;
     const SCREEN_HEIGHT: u16 = 40;
@@ -2136,7 +2030,10 @@ mod tests {
     fn space_flips_a_bool_key_from_its_default() {
         let mut fixture = opened("", true);
         press(&mut fixture.modal, KeyCode::Tab);
-        assert_eq!(fixture.modal.tab(), SettingsTab::General);
+        assert_eq!(
+            fixture.modal.tab(),
+            SettingsTab::Section(SectionId::General)
+        );
         let index = bool_field_index();
         for _ in 0..index {
             press(&mut fixture.modal, KeyCode::Down);
@@ -2231,10 +2128,13 @@ mod tests {
             .tab_hits
             .iter()
             .copied()
-            .find(|(_, tab)| *tab == SettingsTab::Storage)
+            .find(|(_, tab)| *tab == SettingsTab::Section(SectionId::Storage))
             .expect("storage tab");
         click(&mut fixture.modal, hit.as_position());
-        assert_eq!(fixture.modal.tab(), SettingsTab::Storage);
+        assert_eq!(
+            fixture.modal.tab(),
+            SettingsTab::Section(SectionId::Storage)
+        );
     }
 
     #[test]
@@ -2302,7 +2202,7 @@ mod tests {
         let mut fixture = opened("", true);
         assert_eq!(fixture.modal.docs_topic(), Some(DocsTopic::WebSearch));
         press(&mut fixture.modal, KeyCode::Tab);
-        assert_eq!(fixture.modal.docs_topic(), Some(DocsTopic::ConfigTopLevel));
+        assert_eq!(fixture.modal.docs_topic(), Some(TOP_LEVEL_DOCS));
     }
 
     #[test]
@@ -2310,7 +2210,7 @@ mod tests {
         let mut fixture = opened("", true);
         select_key(
             &mut fixture.modal,
-            SettingsTab::Agent,
+            SettingsTab::Section(SectionId::Agent),
             AGENT_TABLE,
             CACHE_WARMING,
         );
@@ -2327,7 +2227,7 @@ mod tests {
         let mut fixture = opened("", true);
         let index = select_key(
             &mut fixture.modal,
-            SettingsTab::Agent,
+            SettingsTab::Section(SectionId::Agent),
             AGENT_TABLE,
             RESUME_INTERRUPTED,
         );
@@ -2347,7 +2247,7 @@ mod tests {
         let mut fixture = opened("", true);
         let index = select_key(
             &mut fixture.modal,
-            SettingsTab::Agent,
+            SettingsTab::Section(SectionId::Agent),
             AGENT_TABLE,
             CACHE_WARMING,
         );
@@ -2372,7 +2272,7 @@ mod tests {
         let mut fixture = opened("", true);
         select_key(
             &mut fixture.modal,
-            SettingsTab::Agent,
+            SettingsTab::Section(SectionId::Agent),
             AGENT_TABLE,
             DISABLED_TOOLS,
         );
@@ -2417,7 +2317,7 @@ mod tests {
     fn selected_key_name(modal: &SettingsModal) -> Option<(&'static [&'static str], &str)> {
         modal
             .selected_key()
-            .map(|(KeyTarget { table, field }, _)| (table, field.name))
+            .map(|(SettingKey { table, field }, _)| (table, field.name))
     }
 
     #[test]
@@ -2433,7 +2333,7 @@ mod tests {
             selected_key_name(&fixture.modal),
             Some((WEB_TABLE, first.name))
         );
-        assert_eq!(fixture.modal.docs_topic(), Some(DocsTopic::ConfigWeb));
+        assert_eq!(fixture.modal.docs_topic(), Some(WEB_DOCS));
         assert!(screen(&mut fixture.modal).contains(&heading(WEB_TABLE)));
         press(&mut fixture.modal, KeyCode::Up);
         assert!(fixture.modal.backend_selected());
@@ -2443,7 +2343,12 @@ mod tests {
     #[test]
     fn the_user_agent_is_typed_into_a_form() {
         let mut fixture = opened("", true);
-        select_key(&mut fixture.modal, SettingsTab::Web, WEB_TABLE, USER_AGENT);
+        select_key(
+            &mut fixture.modal,
+            SettingsTab::Section(SectionId::Web),
+            WEB_TABLE,
+            USER_AGENT,
+        );
         press(&mut fixture.modal, KeyCode::Enter);
         assert!(fixture.modal.text_input_active());
         type_text(&mut fixture.modal, CUSTOM_AGENT);
@@ -2466,7 +2371,12 @@ mod tests {
     #[test]
     fn a_remote_workcell_still_edits_the_web_keys() {
         let mut fixture = opened("", false);
-        select_key(&mut fixture.modal, SettingsTab::Web, WEB_TABLE, USER_AGENT);
+        select_key(
+            &mut fixture.modal,
+            SettingsTab::Section(SectionId::Web),
+            WEB_TABLE,
+            USER_AGENT,
+        );
         let (table, key, value) = key_edit(press(&mut fixture.modal, KeyCode::Char(RESET_KEY)));
         assert_eq!((table, key), (WEB_TABLE, USER_AGENT));
         assert!(value.is_none());
@@ -2495,7 +2405,12 @@ mod tests {
     #[test]
     fn space_turns_on_a_builtin_skill() {
         let mut fixture = opened("", true);
-        select_key(&mut fixture.modal, SettingsTab::Skills, SKILL_TABLE, PSTACK);
+        select_key(
+            &mut fixture.modal,
+            SettingsTab::Section(SectionId::Skills),
+            SKILL_TABLE,
+            PSTACK,
+        );
         let (table, key, value) = key_edit(press(&mut fixture.modal, KeyCode::Char(TOGGLE_KEY)));
         assert_eq!((table, key), (SKILL_TABLE, PSTACK));
         assert_eq!(
@@ -2532,7 +2447,7 @@ mod tests {
             SettingsAction::Consumed
         ));
         assert!(fixture.modal.filter.is_none());
-        assert_eq!(fixture.modal.tab(), SettingsTab::Web);
+        assert_eq!(fixture.modal.tab(), SettingsTab::Section(SectionId::Web));
         assert!(matches!(
             press(&mut fixture.modal, KeyCode::Esc),
             SettingsAction::Close
@@ -2548,13 +2463,13 @@ mod tests {
             .name;
         select_key(
             &mut fixture.modal,
-            SettingsTab::Storage,
+            SettingsTab::Section(SectionId::Storage),
             SNAPSHOTS_TABLE,
             name,
         );
         assert!(matches!(
             press(&mut fixture.modal, KeyCode::Char(DOCS_KEY)),
-            SettingsAction::OpenDocs(DocsTopic::ConfigSnapshots)
+            SettingsAction::OpenDocs(SNAPSHOTS_DOCS)
         ));
     }
 
@@ -2566,14 +2481,14 @@ mod tests {
         let hit = fixture.modal.docs_hit.expect("a docs badge");
         assert!(matches!(
             click(&mut fixture.modal, hit.as_position()),
-            SettingsAction::OpenDocs(DocsTopic::ConfigTopLevel)
+            SettingsAction::OpenDocs(TOP_LEVEL_DOCS)
         ));
     }
 
-    #[test_case(SettingsTab::Ui, UI_TABLE, SHOW_DECISIONS, ApplyTiming::Now; "a_key_read_at_once")]
-    #[test_case(SettingsTab::Skills, SKILL_TABLE, PSTACK, ApplyTiming::Now; "a_skill_switch")]
-    #[test_case(SettingsTab::Agent, AGENT_TABLE, CACHE_WARMING, ApplyTiming::NextTurn; "an_agent_key")]
-    #[test_case(SettingsTab::Ui, UI_TABLE, UPDATE_CHECK, ApplyTiming::Reload; "a_key_read_on_reload")]
+    #[test_case(SettingsTab::Section(SectionId::Ui), UI_TABLE, SHOW_DECISIONS, ApplyTiming::Now; "a_key_read_at_once")]
+    #[test_case(SettingsTab::Section(SectionId::Skills), SKILL_TABLE, PSTACK, ApplyTiming::Now; "a_skill_switch")]
+    #[test_case(SettingsTab::Section(SectionId::Agent), AGENT_TABLE, CACHE_WARMING, ApplyTiming::NextTurn; "an_agent_key")]
+    #[test_case(SettingsTab::Section(SectionId::Ui), UI_TABLE, UPDATE_CHECK, ApplyTiming::Reload; "a_key_read_on_reload")]
     fn a_saved_key_says_when_it_applies(
         tab: SettingsTab,
         table: &[&str],
@@ -2595,7 +2510,7 @@ mod tests {
         let mut fixture = opened("", true);
         select_key(
             &mut fixture.modal,
-            SettingsTab::Ui,
+            SettingsTab::Section(SectionId::Ui),
             UI_TABLE,
             SHOW_DECISIONS,
         );
@@ -2671,7 +2586,7 @@ mod tests {
     }
 
     #[test_case(true, SettingsTab::Pstack ; "listed_last_while_pstack_is_on")]
-    #[test_case(false, SettingsTab::Automations ; "hidden_while_pstack_is_off")]
+    #[test_case(false, SettingsTab::Section(SectionId::Automations) ; "hidden_while_pstack_is_off")]
     fn the_pstack_tab_follows_the_switch(on: bool, last: SettingsTab) {
         let mut fixture = opened("", true);
         fixture
@@ -2689,7 +2604,7 @@ mod tests {
     fn turning_pstack_off_leaves_its_tab() {
         let mut fixture = on_pstack(StoredRoles::default(), EFFORT_ROW);
         fixture.modal.set_pstack(None);
-        assert_eq!(fixture.modal.tab(), SettingsTab::Web);
+        assert_eq!(fixture.modal.tab(), SettingsTab::Section(SectionId::Web));
     }
 
     #[test_case(HARDEST_ROW, Kind::Hardest, Some(0), Some(OPUS_SPEC) ; "a_kind_row_picks_its_seat")]

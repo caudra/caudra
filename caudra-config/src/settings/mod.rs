@@ -1,0 +1,648 @@
+//! The settings of the global `caudra.toml` that Caudra changes key by key, apart from any UI:
+//! the sections a settings page shows and the tables each one edits, what every key takes and
+//! when a change applies, the stored value of a key, and a typed edit checked before it is
+//! written. `/settings` renders it in the terminal, and a node serves it as JSON.
+
+mod field;
+mod timing;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use toml_edit::Item;
+
+use crate::global_file::GlobalFileError;
+use crate::interpolation::{ENV_OPEN, FILE_OPEN, REFERENCE_CLOSE};
+use crate::settings_file::{GlobalSettingsFile, KeyChange};
+use crate::{
+    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, FieldScope, MessagingConfig,
+    ProviderConfig, RetentionConfig, SKILL_OPTIONS, SnapshotsConfig, StorageConfig,
+    TOP_LEVEL_FIELDS, UiConfig, WebConfig, WorktreesConfig,
+};
+pub use field::{
+    FieldKind, LIST_ITEM_SEPARATOR, SettingValue, TABLE_SEPARATOR, ValueError, checked_list,
+    current_bool, current_choice, current_list, editable_fields, key_path, list_value, next_choice,
+    written_text,
+};
+pub use timing::{ApplyTiming, NOW_KEYS, apply_timing, timing_of};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionId {
+    Web,
+    General,
+    Ui,
+    Agent,
+    Skills,
+    Provider,
+    Storage,
+    Worktrees,
+    Autopilot,
+    Automations,
+}
+
+/// One page of settings and the tables it edits. The first table is the page's own; a later
+/// one goes under a heading.
+#[derive(Debug)]
+pub struct Section {
+    pub id: SectionId,
+    pub title: &'static str,
+    pub tables: &'static [SettingsTable],
+}
+
+/// One table of `caudra.toml`, empty for the top level, and the section of the configuration
+/// reference that documents it, as `/docs` takes it.
+#[derive(Debug)]
+pub struct SettingsTable {
+    pub path: &'static [&'static str],
+    pub fields: &'static [ConfigField],
+    pub docs: &'static str,
+}
+
+const WEB: Section = Section {
+    id: SectionId::Web,
+    title: "Web",
+    tables: &[SettingsTable {
+        path: &["web"],
+        fields: WebConfig::FIELDS,
+        docs: "configuration#web",
+    }],
+};
+const GENERAL: Section = Section {
+    id: SectionId::General,
+    title: "General",
+    tables: &[SettingsTable {
+        path: &[],
+        fields: TOP_LEVEL_FIELDS,
+        docs: "configuration#top-level",
+    }],
+};
+const UI: Section = Section {
+    id: SectionId::Ui,
+    title: "UI",
+    tables: &[SettingsTable {
+        path: &["ui"],
+        fields: UiConfig::FIELDS,
+        docs: "configuration#ui",
+    }],
+};
+const AGENT: Section = Section {
+    id: SectionId::Agent,
+    title: "Agent",
+    tables: &[
+        SettingsTable {
+            path: &["agent"],
+            fields: AgentConfig::FIELDS,
+            docs: "configuration#agent",
+        },
+        SettingsTable {
+            path: &["agent", "messaging"],
+            fields: MessagingConfig::FIELDS,
+            docs: "configuration#agent-messaging",
+        },
+    ],
+};
+const SKILLS: Section = Section {
+    id: SectionId::Skills,
+    title: "Skills",
+    tables: &[SettingsTable {
+        path: &["plugins", "skill"],
+        fields: SKILL_OPTIONS,
+        docs: "configuration#plugins-skill",
+    }],
+};
+const PROVIDER: Section = Section {
+    id: SectionId::Provider,
+    title: "Provider",
+    tables: &[SettingsTable {
+        path: &["provider"],
+        fields: ProviderConfig::FIELDS,
+        docs: "configuration#provider",
+    }],
+};
+const STORAGE: Section = Section {
+    id: SectionId::Storage,
+    title: "Storage",
+    tables: &[
+        SettingsTable {
+            path: &["storage"],
+            fields: StorageConfig::FIELDS,
+            docs: "configuration#storage",
+        },
+        SettingsTable {
+            path: &["storage", "snapshots"],
+            fields: SnapshotsConfig::FIELDS,
+            docs: "configuration#storage-snapshots",
+        },
+        SettingsTable {
+            path: &["storage", "retention"],
+            fields: RetentionConfig::FIELDS,
+            docs: "configuration#storage-retention",
+        },
+    ],
+};
+const WORKTREES: Section = Section {
+    id: SectionId::Worktrees,
+    title: "Worktrees",
+    tables: &[SettingsTable {
+        path: &["worktrees"],
+        fields: WorktreesConfig::FIELDS,
+        docs: "configuration#worktrees",
+    }],
+};
+const AUTOPILOT: Section = Section {
+    id: SectionId::Autopilot,
+    title: "Autopilot",
+    tables: &[SettingsTable {
+        path: &["autopilot"],
+        fields: AutopilotConfig::FIELDS,
+        docs: "configuration#autopilot",
+    }],
+};
+const AUTOMATIONS: Section = Section {
+    id: SectionId::Automations,
+    title: "Automations",
+    tables: &[SettingsTable {
+        path: &["automations"],
+        fields: AutomationsConfig::FIELDS,
+        docs: "configuration#automations",
+    }],
+};
+
+impl SectionId {
+    /// In the order a settings page lists them.
+    pub const ALL: [Self; 10] = [
+        Self::Web,
+        Self::General,
+        Self::Ui,
+        Self::Agent,
+        Self::Skills,
+        Self::Provider,
+        Self::Storage,
+        Self::Worktrees,
+        Self::Autopilot,
+        Self::Automations,
+    ];
+
+    pub const fn section(self) -> &'static Section {
+        match self {
+            Self::Web => &WEB,
+            Self::General => &GENERAL,
+            Self::Ui => &UI,
+            Self::Agent => &AGENT,
+            Self::Skills => &SKILLS,
+            Self::Provider => &PROVIDER,
+            Self::Storage => &STORAGE,
+            Self::Worktrees => &WORKTREES,
+            Self::Autopilot => &AUTOPILOT,
+            Self::Automations => &AUTOMATIONS,
+        }
+    }
+}
+
+/// Every table a section edits, in section order.
+pub fn tables() -> impl Iterator<Item = &'static SettingsTable> {
+    SectionId::ALL
+        .into_iter()
+        .flat_map(|id| id.section().tables)
+}
+
+/// One key a settings page can change: its table and its metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingKey {
+    pub table: &'static [&'static str],
+    pub field: &'static ConfigField,
+}
+
+impl SettingKey {
+    /// The key a dotted path such as `agent.messaging.inbound` names, among the keys a page
+    /// can change.
+    pub fn find(path: &str) -> Option<Self> {
+        tables()
+            .flat_map(|table| {
+                editable_fields(table.fields).map(|field| Self {
+                    table: table.path,
+                    field,
+                })
+            })
+            .find(|key| key.path() == path)
+    }
+
+    pub fn path(self) -> String {
+        key_path(self.table, self.field)
+    }
+
+    pub fn kind(self) -> Option<FieldKind> {
+        FieldKind::of(self.field)
+    }
+
+    pub fn timing(self) -> ApplyTiming {
+        timing_of(self.table, self.field.name)
+    }
+
+    /// What the global file holds for the key, `None` while it is unset.
+    pub fn stored(self, file: &GlobalSettingsFile) -> Option<Stored> {
+        file.get(self.table, self.field.name)
+            .map(|item| Stored::of(self.field, item))
+    }
+}
+
+/// A written value as it may leave the file: a credential only as the reference that reads it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Stored {
+    Value {
+        value: SettingValue,
+    },
+    /// A secret key's `{env:NAME}` or `{file:PATH}` reference, as written.
+    Reference {
+        reference: String,
+    },
+    /// A secret key's literal value, which is never shown.
+    Hidden,
+    /// A value of a shape the key's kind cannot hold, as TOML.
+    Raw {
+        toml: String,
+    },
+}
+
+impl Stored {
+    pub fn of(field: &ConfigField, item: &Item) -> Self {
+        match (field.secret, item.as_str()) {
+            (true, Some(text)) if is_reference(text) => Self::Reference {
+                reference: text.to_owned(),
+            },
+            (true, _) => Self::Hidden,
+            (false, _) => match SettingValue::of(item) {
+                Some(value) => Self::Value { value },
+                None => Self::Raw {
+                    toml: item.to_string().trim().to_owned(),
+                },
+            },
+        }
+    }
+}
+
+/// Whether `text` is one reference and nothing else, so it shows no part of a credential.
+fn is_reference(text: &str) -> bool {
+    [ENV_OPEN, FILE_OPEN]
+        .into_iter()
+        .filter_map(|open| text.strip_prefix(open))
+        .any(|rest| rest.find(REFERENCE_CLOSE) == Some(rest.len() - 1))
+}
+
+/// A change to one key, as a client sends it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SettingEdit {
+    Set {
+        key: String,
+        value: SettingValue,
+    },
+    /// Removes the key, so the default applies.
+    Unset {
+        key: String,
+    },
+}
+
+impl SettingEdit {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Set { key, .. } | Self::Unset { key } => key,
+        }
+    }
+}
+
+/// Why an edit was not written. No message repeats a submitted value.
+#[derive(Debug, Error)]
+pub enum SettingsError {
+    #[error("{key} is not a setting that can be changed here")]
+    UnknownKey { key: String },
+    #[error("{key}: {source}")]
+    Invalid {
+        key: String,
+        #[source]
+        source: ValueError,
+    },
+    #[error("the global caudra.toml would not load with this change")]
+    Refused,
+    #[error(transparent)]
+    File(GlobalFileError),
+}
+
+impl From<GlobalFileError> for SettingsError {
+    /// A refusal's message can quote the value, so it is dropped.
+    fn from(error: GlobalFileError) -> Self {
+        match error {
+            GlobalFileError::Invalid { .. } | GlobalFileError::Unparseable { .. } => Self::Refused,
+            error => Self::File(error),
+        }
+    }
+}
+
+/// Writes every edit to the global file at once, each checked against its key first, or none.
+pub fn apply(
+    file: &GlobalSettingsFile,
+    edits: Vec<SettingEdit>,
+) -> Result<GlobalSettingsFile, SettingsError> {
+    let changes = edits
+        .into_iter()
+        .map(|edit| {
+            let key = SettingKey::find(edit.key()).ok_or_else(|| SettingsError::UnknownKey {
+                key: edit.key().to_owned(),
+            })?;
+            let value = match edit {
+                SettingEdit::Set { key: path, value } => {
+                    let kind = key
+                        .kind()
+                        .ok_or(SettingsError::UnknownKey { key: path.clone() })?;
+                    Some(
+                        kind.check(key.field, value)
+                            .map_err(|source| SettingsError::Invalid { key: path, source })?,
+                    )
+                }
+                SettingEdit::Unset { .. } => None,
+            };
+            Ok(KeyChange {
+                table: key.table,
+                key: key.field.name,
+                value,
+            })
+        })
+        .collect::<Result<Vec<_>, SettingsError>>()?;
+    Ok(file.edit_all(changes)?)
+}
+
+/// A section as a client renders it.
+#[derive(Debug, Serialize)]
+pub struct SectionSchema {
+    pub id: SectionId,
+    pub title: &'static str,
+    pub tables: Vec<TableSchema>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TableSchema {
+    pub path: &'static [&'static str],
+    pub docs: &'static str,
+    pub fields: Vec<FieldSchema>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FieldSchema {
+    /// The dotted path an edit names the key by.
+    pub key: String,
+    pub name: &'static str,
+    pub kind: FieldKind,
+    /// The default as a value, `None` when only `default_text` can state it.
+    pub default: Option<SettingValue>,
+    pub default_text: String,
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+    pub choices: &'static [&'static str],
+    pub env: Option<&'static str>,
+    pub description: &'static str,
+    pub secret: bool,
+    pub scope: FieldScope,
+    pub applies: ApplyTiming,
+}
+
+/// Every section with the keys a settings page can change.
+pub fn schema() -> Vec<SectionSchema> {
+    SectionId::ALL
+        .into_iter()
+        .map(|id| {
+            let section = id.section();
+            SectionSchema {
+                id,
+                title: section.title,
+                tables: section.tables.iter().map(table_schema).collect(),
+            }
+        })
+        .collect()
+}
+
+fn table_schema(table: &'static SettingsTable) -> TableSchema {
+    let fields = editable_fields(table.fields)
+        .filter_map(|field| {
+            let key = SettingKey {
+                table: table.path,
+                field,
+            };
+            Some(FieldSchema {
+                key: key.path(),
+                name: field.name,
+                kind: key.kind()?,
+                default: SettingValue::default_of(field),
+                default_text: field.default.format_default(),
+                min: field.min,
+                max: field.max,
+                choices: field.choices,
+                env: field.env,
+                description: field.description,
+                secret: field.secret,
+                scope: field.scope,
+                applies: key.timing(),
+            })
+        })
+        .collect();
+    TableSchema {
+        path: table.path,
+        docs: table.docs,
+        fields,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use toml_edit::Value;
+
+    use super::*;
+    use crate::atomic_file::AtomicFileError;
+    use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
+    use crate::example::Entry;
+    use crate::files::examples;
+
+    const THEME: &str = "ui.theme";
+    const UPDATE_CHECK: &str = "ui.update_check";
+    const INBOUND: &str = "agent.messaging.inbound";
+    const REFUSE: &str = "refuse";
+    const PSTACK: &str = "plugins.skill.pstack";
+    const MAX_EAGER_LOAD: &str = "storage.max_eager_load_mb";
+    const USER_AGENT: &str = "web.user_agent";
+    const HEADER_BREAKING_AGENT: &str = "agent\r\nX-Injected: 1";
+    const NOT_A_SETTING: &str = "ui.no_such_key";
+    const SECRET_WORDS: [&str; 4] = ["api_key", "token", "secret", "password"];
+    const SECRET_SUFFIX: &str = "key";
+    /// Names that look like a credential but hold none: the variable that holds one, or a count.
+    const NOT_SECRETS: [&str; 2] = ["api_key_env", "max_output_tokens"];
+
+    fn written(contents: &str) -> (TempDir, PathBuf) {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(CONFIG_FILE);
+        fs::write(&path, format!("version = {CONFIG_VERSION}\n{contents}")).unwrap();
+        (directory, path)
+    }
+
+    fn set(key: &str, value: SettingValue) -> SettingEdit {
+        SettingEdit::Set {
+            key: key.to_owned(),
+            value,
+        }
+    }
+
+    fn entries() -> Vec<(String, Entry)> {
+        examples()
+            .filter_map(|file| file.example)
+            .flat_map(|document| document().tables)
+            .flat_map(|table| {
+                let path = table.header.path().to_owned();
+                table
+                    .entries
+                    .into_iter()
+                    .map(move |entry| (format!("{path}.{}", entry.name), entry))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_key_that_looks_like_a_credential_is_secret() {
+        let unmarked: Vec<String> = entries()
+            .into_iter()
+            .filter(|(_, entry)| !entry.secret && !NOT_SECRETS.contains(&entry.name))
+            .filter(|(_, entry)| {
+                entry.name.ends_with(SECRET_SUFFIX)
+                    || SECRET_WORDS.iter().any(|word| entry.name.contains(word))
+            })
+            .map(|(path, _)| path)
+            .collect();
+        assert!(unmarked.is_empty(), "unmarked secrets: {unmarked:?}");
+    }
+
+    #[test_case(INBOUND, "inbound"; "a_nested_table")]
+    #[test_case(PSTACK, "pstack"; "a_plugin_option")]
+    #[test_case("always_fast", "always_fast"; "a_top_level_key")]
+    fn a_path_finds_its_key(path: &str, name: &str) {
+        let key = SettingKey::find(path).unwrap();
+        assert_eq!((key.field.name, key.path()), (name, path.to_owned()));
+    }
+
+    #[test]
+    fn a_key_no_page_edits_is_not_found() {
+        assert!(SettingKey::find("always_thinking").is_none());
+        assert!(SettingKey::find(NOT_A_SETTING).is_none());
+    }
+
+    #[test]
+    fn the_schema_serves_each_key_with_its_metadata() {
+        let schema = serde_json::to_value(schema()).unwrap();
+        let agent = &schema[3];
+        assert_eq!(agent["id"], json!("agent"));
+        let messaging = &agent["tables"][1];
+        assert_eq!(messaging["path"], json!(["agent", "messaging"]));
+        let history = messaging["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["name"] == json!("history_days"))
+            .unwrap();
+        assert_eq!(history["scope"], json!("global"));
+        assert_eq!(history["applies"], json!("next_turn"));
+        assert_eq!(history["kind"], json!("integer"));
+        assert_eq!(history["secret"], json!(false));
+    }
+
+    #[test_case(Value::from("{env:EXA_API_KEY}"), Stored::Reference { reference: "{env:EXA_API_KEY}".into() }; "a_reference")]
+    #[test_case(Value::from("{file:~/key}"), Stored::Reference { reference: "{file:~/key}".into() }; "a_file_reference")]
+    #[test_case(Value::from("sk-{env:SUFFIX}"), Stored::Hidden; "a_literal_with_a_reference")]
+    #[test_case(Value::from("{env:A}{env:B}"), Stored::Hidden; "two_references")]
+    #[test_case(Value::from("sk-123"), Stored::Hidden; "a_literal")]
+    fn a_secret_shows_only_its_reference(value: Value, expected: Stored) {
+        let field = ConfigField {
+            name: "api_key",
+            ty: "string",
+            secret: true,
+            ..ConfigField::GLOBAL
+        };
+        assert_eq!(Stored::of(&field, &Item::Value(value)), expected);
+    }
+
+    #[test]
+    fn edits_are_written_together_and_read_back() {
+        let (_directory, path) = written("[ui]\ntheme = \"dark\"\n");
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        let edits: Vec<SettingEdit> = serde_json::from_value(json!([
+            { "op": "set", "key": UPDATE_CHECK, "value": false },
+            { "op": "set", "key": INBOUND, "value": REFUSE },
+            { "op": "unset", "key": THEME },
+        ]))
+        .unwrap();
+        let edited = apply(&file, edits).unwrap();
+        let read = |path: &str| SettingKey::find(path).unwrap().stored(&edited);
+        assert_eq!(
+            read(UPDATE_CHECK),
+            Some(Stored::Value {
+                value: SettingValue::Bool(false)
+            })
+        );
+        assert_eq!(
+            read(INBOUND),
+            Some(Stored::Value {
+                value: SettingValue::Text(REFUSE.into())
+            })
+        );
+        assert_eq!(read(THEME), None);
+        assert_ne!(edited.revision(), file.revision());
+    }
+
+    #[test]
+    fn one_bad_edit_writes_nothing() {
+        let (_directory, path) = written("");
+        let before = fs::read_to_string(&path).unwrap();
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        let error = apply(
+            &file,
+            vec![
+                set(UPDATE_CHECK, SettingValue::Bool(false)),
+                set(MAX_EAGER_LOAD, SettingValue::Text("large".into())),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            SettingsError::Invalid {
+                source: ValueError::WrongKind(FieldKind::Integer),
+                ..
+            }
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test_case(set(NOT_A_SETTING, SettingValue::Bool(true)); "an_unknown_key")]
+    #[test_case(set(USER_AGENT, SettingValue::Text(HEADER_BREAKING_AGENT.into())); "a_value_the_config_refuses")]
+    fn a_refusal_never_repeats_the_value(edit: SettingEdit) {
+        let (_directory, path) = written("");
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        let error = apply(&file, vec![edit]).unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains(HEADER_BREAKING_AGENT), "{message}");
+        assert!(!message.contains("X-Injected"), "{message}");
+    }
+
+    #[test]
+    fn an_edit_against_a_changed_file_is_a_conflict() {
+        let (_directory, path) = written("");
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        apply(&file, vec![set(UPDATE_CHECK, SettingValue::Bool(false))]).unwrap();
+        let error = apply(&file, vec![set(UPDATE_CHECK, SettingValue::Bool(true))]).unwrap_err();
+        assert!(matches!(
+            error,
+            SettingsError::File(GlobalFileError::File(AtomicFileError::Conflict { .. }))
+        ));
+    }
+}

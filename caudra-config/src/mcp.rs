@@ -36,6 +36,7 @@ pub const SERVER_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Start the server. `/mcp` sets this key when it turns a server on or off",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: "timeout",
@@ -46,6 +47,7 @@ pub const SERVER_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Milliseconds to wait for each response from the server",
+        ..ConfigField::SHARED
     },
 ];
 
@@ -61,6 +63,7 @@ pub const STDIO_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Stdio servers: the program and its arguments. It must not be empty. When `url` is also set, `command` wins",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: "environment",
@@ -71,6 +74,8 @@ pub const STDIO_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Stdio servers: environment variables for the server process, such as `{ GITHUB_TOKEN = \"{env:GITHUB_TOKEN}\" }`. In the global file, `{env:NAME}` reads a value from your environment and `{file:PATH}` reads a file. Other values are stored as plain text",
+        secret: true,
+        ..ConfigField::SHARED
     },
 ];
 
@@ -84,6 +89,7 @@ pub const HTTP_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "HTTP servers: the server URL. It must start with `http://` or `https://`",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: "headers",
@@ -94,6 +100,8 @@ pub const HTTP_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "HTTP servers: headers sent with every request, such as `{ Authorization = \"Bearer {env:GITHUB_TOKEN}\" }`. In the global file, `{env:NAME}` reads a value from your environment and `{file:PATH}` reads a file. Other values are stored as plain text",
+        secret: true,
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: "oauth",
@@ -104,6 +112,7 @@ pub const HTTP_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "HTTP servers: a static OAuth client, for a server Caudra cannot get a client from on its own",
+        ..ConfigField::SHARED
     },
 ];
 
@@ -117,6 +126,7 @@ pub const OAUTH_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "The client ID of the app you registered with the server",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: "client_secret",
@@ -127,6 +137,8 @@ pub const OAUTH_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "The client secret, for a confidential client. It is stored as plain text unless the global file reads it with `{env:NAME}` from your environment or with `{file:PATH}` from a file",
+        secret: true,
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: "callback_port",
@@ -137,6 +149,7 @@ pub const OAUTH_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Pin the loopback port of the redirect URI, so you can register the URI in advance. Unset tries the default port, then any free port, so the URI can change between runs",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: "callback_path",
@@ -147,6 +160,7 @@ pub const OAUTH_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "The path of the redirect URI. It must start with `/`",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: "callback_hostname",
@@ -157,6 +171,7 @@ pub const OAUTH_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "The host name of the redirect URI, such as `localhost` when the server registered that form. The listener still binds to 127.0.0.1",
+        ..ConfigField::SHARED
     },
 ];
 

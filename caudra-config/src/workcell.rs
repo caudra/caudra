@@ -406,6 +406,7 @@ pub(crate) const PROFILE_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "The Workcell endpoint: HTTPS with any host, or HTTP on a numeric loopback address such as `127.0.0.1`. Caudra refuses `localhost`, user information, a query, and a fragment",
+        ..ConfigField::GLOBAL
     },
     ConfigField {
         name: "cwd",
@@ -416,6 +417,7 @@ pub(crate) const PROFILE_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "The working directory, relative to the Workcell root, where `.` is the root itself. It cannot start with `/` or hold `..`",
+        ..ConfigField::GLOBAL
     },
     ConfigField {
         name: "credential_ref",
@@ -426,6 +428,7 @@ pub(crate) const PROFILE_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "The saved bearer credential, as `credential:NAME`, which `caudra auth workcell set NAME` creates. A loopback profile needs one too",
+        ..ConfigField::GLOBAL
     },
     ConfigField {
         name: "expected_server_id",
@@ -436,6 +439,7 @@ pub(crate) const PROFILE_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "An identity check: the connection fails unless the server reports this ID",
+        ..ConfigField::GLOBAL
     },
     ConfigField {
         name: "expected_workspace_id",
@@ -446,6 +450,7 @@ pub(crate) const PROFILE_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "An identity check: the connection fails unless the workspace reports this ID",
+        ..ConfigField::GLOBAL
     },
 ];
 

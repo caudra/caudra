@@ -11,7 +11,7 @@ use caudra_config_macro::ConfigSection;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{ConfigError, ConfigField, ConfigValue};
+use crate::{ConfigError, ConfigField, ConfigValue, FieldScope};
 
 pub const BROWSER_TABLE: &str = "browser";
 pub const EASYLIST: &str = "easylist";
@@ -110,7 +110,7 @@ pub enum BrowserDriver {
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, ConfigSection)]
 #[serde(default, deny_unknown_fields)]
-#[config(section = "browser")]
+#[config(section = "browser", scope = "global")]
 pub struct BrowserConfig {
     #[config(default = None, ty = "string", default_varies = "the first Chrome, Chromium, Edge or Brave found on this machine, then Chrome for Testing in Caudra's cache, then Playwright's",
              desc = "Chrome or Chromium executable the built-in browser of `caudra serve` runs. A full build includes DevTools, and `chrome-headless-shell` does not")]

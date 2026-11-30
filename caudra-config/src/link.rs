@@ -124,6 +124,7 @@ impl LinkConfig {
             env: None,
             choices: &[],
             description: "The hubs paired with `caudra link` that this process links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "allow_new_sessions",
@@ -134,6 +135,7 @@ impl LinkConfig {
             env: None,
             choices: &[],
             description: "Lets a hub start sessions here, each in one of `roots`. When off, a hub reaches only the sessions this process already runs",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: ROOTS_FIELD,
@@ -144,6 +146,7 @@ impl LinkConfig {
             env: None,
             choices: &[],
             description: "Absolute paths of the directories a hub may start sessions in and reach files, searches, terminals, and browser file URLs under. A symlink that leads out of them is refused. `caudra node --root` replaces them",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "max_permission_mode",
@@ -154,6 +157,7 @@ impl LinkConfig {
             env: None,
             choices: PERMISSION_MODES,
             description: "The highest permission mode a session a hub starts or changes runs in. A hub asking for more is refused, and `caudra serve --yolo` or `--auto` never raises it",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "services",
@@ -164,6 +168,7 @@ impl LinkConfig {
             env: None,
             choices: SERVICES,
             description: "What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, `mail` for experimental agent messaging, and `memory` for experimental sync of the global memory collections this machine accepts from the hub. Services left out are refused",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "auto_local",
@@ -174,6 +179,7 @@ impl LinkConfig {
             env: None,
             choices: &[],
             description: "Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "mail_hub",
@@ -186,6 +192,7 @@ impl LinkConfig {
             env: None,
             choices: &[],
             description: "The paired hub that holds this machine's experimental agent messaging mail, by id or label. With `auto_local` off and several hubs selected, set this to choose one",
+            ..ConfigField::GLOBAL
         },
     ];
 

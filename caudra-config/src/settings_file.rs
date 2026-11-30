@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use caudra_storage::private_file::FileRevision;
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
 use crate::config_file::{CONFIG_FORMAT, ConfigFileError};
@@ -12,6 +13,14 @@ use crate::migration;
 use crate::toml_document::set_value;
 
 const UNEXPECTED_LAYOUT: &str = "a table on the way to the key is not a table";
+
+/// One key of the table at `table` set to `value`, or removed when `value` is `None`.
+#[derive(Debug, Clone)]
+pub struct KeyChange<'a> {
+    pub table: &'a [&'a str],
+    pub key: &'a str,
+    pub value: Option<Value>,
+}
 
 #[derive(Debug, Clone)]
 pub struct GlobalSettingsFile {
@@ -30,6 +39,11 @@ impl GlobalSettingsFile {
 
     pub fn document(&self) -> &DocumentMut {
         &self.file.document
+    }
+
+    /// What the file held when it was read, which every edit commits against.
+    pub fn revision(&self) -> &FileRevision {
+        &self.file.revision
     }
 
     /// `key` of the table at `table` as written, `None` while unset. An empty `table` is the root.
@@ -56,20 +70,30 @@ impl GlobalSettingsFile {
         key: &str,
         value: Option<Value>,
     ) -> Result<Self, GlobalFileError> {
+        self.edit_all([KeyChange { table, key, value }])
+    }
+
+    /// Every change in one write, or none of them when one is refused.
+    pub fn edit_all<'a>(
+        &self,
+        changes: impl IntoIterator<Item = KeyChange<'a>>,
+    ) -> Result<Self, GlobalFileError> {
         let mut document = self.file.document.clone();
-        let edited = match value {
-            Some(value) => created_table(&mut document, table).map(|parent| {
-                set_value(parent, key, value);
-            }),
-            None => {
-                removed(&mut document, table, key);
-                Ok(())
-            }
-        };
-        edited.map_err(|()| GlobalFileError::Invalid {
-            path: self.file.path.clone(),
-            message: UNEXPECTED_LAYOUT.into(),
-        })?;
+        for KeyChange { table, key, value } in changes {
+            let edited = match value {
+                Some(value) => created_table(&mut document, table).map(|parent| {
+                    set_value(parent, key, value);
+                }),
+                None => {
+                    removed(&mut document, table, key);
+                    Ok(())
+                }
+            };
+            edited.map_err(|()| GlobalFileError::Invalid {
+                path: self.file.path.clone(),
+                message: UNEXPECTED_LAYOUT.into(),
+            })?;
+        }
         self.file.commit(&document).map(|file| Self { file })
     }
 }

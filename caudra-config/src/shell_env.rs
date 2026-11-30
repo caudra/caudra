@@ -71,6 +71,7 @@ impl ShellEnvConfig {
             env: None,
             choices: &[],
             description: "Host variables forwarded to local shell commands: exact names or NAME_* prefixes, never a bare *. Values come from Caudra's environment and the global .env, never a project .env",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: SET_KEY,
@@ -81,6 +82,8 @@ impl ShellEnvConfig {
             env: None,
             choices: &[],
             description: "Values set for local shell commands. {env:NAME} reads Caudra's environment and {file:PATH} reads a file. A value here wins over pass",
+            secret: true,
+            ..ConfigField::GLOBAL
         },
     ];
 

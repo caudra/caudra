@@ -2,17 +2,9 @@
 //! order, with a heading before every table but a tab's first.
 
 use caudra_config::ConfigField;
+use caudra_config::settings::{SettingsTable, TABLE_SEPARATOR, editable_fields, key_path};
 
-use super::fields::{TABLE_SEPARATOR, editable_fields, key_path};
 use crate::components::docs_link::DocsTopic;
-use crate::event_loop::config_reload::{ApplyTiming, apply_timing};
-
-/// One `caudra.toml` table a tab edits, and the section of the reference that documents it.
-pub(super) struct Group {
-    pub(super) table: &'static [&'static str],
-    pub(super) fields: &'static [ConfigField],
-    pub(super) docs: DocsTopic,
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum PlainRow {
@@ -30,35 +22,35 @@ impl PlainRow {
     }
 }
 
-fn keys(group: &Group) -> impl Iterator<Item = PlainRow> {
-    editable_fields(group.fields).map(|field| PlainRow::Key {
-        table: group.table,
+fn keys(table: &'static SettingsTable) -> impl Iterator<Item = PlainRow> {
+    editable_fields(table.fields).map(|field| PlainRow::Key {
+        table: table.path,
         field,
-        docs: group.docs,
+        docs: DocsTopic::Config(table.docs),
     })
 }
 
 /// A tab's rows: its first table's keys, then each later table under its heading.
-pub(super) fn tab_rows(groups: &[Group]) -> Vec<PlainRow> {
-    groups
+pub(super) fn tab_rows(tables: &'static [SettingsTable]) -> Vec<PlainRow> {
+    tables
         .iter()
         .enumerate()
-        .flat_map(|(index, group)| {
-            let heading = (index > 0).then_some(PlainRow::Heading(group.table));
-            heading.into_iter().chain(keys(group))
+        .flat_map(|(index, table)| {
+            let heading = (index > 0).then_some(PlainRow::Heading(table.path));
+            heading.into_iter().chain(keys(table))
         })
         .collect()
 }
 
 /// The keys whose `table.key` path holds `query`, ignoring case, each table under its heading.
-pub(super) fn filtered_rows<'a>(
-    groups: impl IntoIterator<Item = &'a Group>,
+pub(super) fn filtered_rows(
+    tables: impl IntoIterator<Item = &'static SettingsTable>,
     query: &str,
 ) -> Vec<PlainRow> {
     let query = query.to_lowercase();
     let mut rows = Vec::new();
-    for group in groups {
-        let matched: Vec<PlainRow> = keys(group)
+    for table in tables {
+        let matched: Vec<PlainRow> = keys(table)
             .filter(|row| match row {
                 PlainRow::Key { table, field, .. } => {
                     key_path(table, field).to_lowercase().contains(&query)
@@ -67,7 +59,7 @@ pub(super) fn filtered_rows<'a>(
             })
             .collect();
         if !matched.is_empty() {
-            rows.push(PlainRow::Heading(group.table));
+            rows.push(PlainRow::Heading(table.path));
             rows.extend(matched);
         }
     }
@@ -82,48 +74,21 @@ pub(super) fn heading(table: &[&str]) -> String {
     }
 }
 
-/// When a change to `key` of the table at `table` applies.
-pub(super) fn timing_of(table: &[&str], key: &str) -> ApplyTiming {
-    match table.split_first() {
-        None => apply_timing(key, ""),
-        Some((top, rest)) => {
-            let path = rest
-                .iter()
-                .copied()
-                .chain([key])
-                .collect::<Vec<_>>()
-                .join(TABLE_SEPARATOR);
-            apply_timing(top, &path)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use caudra_config::{AgentConfig, MessagingConfig};
-    use test_case::test_case;
+    use caudra_config::settings::SectionId;
 
     use super::*;
 
-    const AGENT: &[&str] = &["agent"];
     const MESSAGING: &[&str] = &["agent", "messaging"];
-    const UI: &[&str] = &["ui"];
-    const GROUPS: [Group; 2] = [
-        Group {
-            table: AGENT,
-            fields: AgentConfig::FIELDS,
-            docs: DocsTopic::ConfigAgent,
-        },
-        Group {
-            table: MESSAGING,
-            fields: MessagingConfig::FIELDS,
-            docs: DocsTopic::ConfigMessaging,
-        },
-    ];
+
+    fn agent_tables() -> &'static [SettingsTable] {
+        SectionId::Agent.section().tables
+    }
 
     #[test]
     fn only_a_later_table_gets_a_heading() {
-        let rows = tab_rows(&GROUPS);
+        let rows = tab_rows(agent_tables());
         assert!(rows[0].is_key());
         let headings: Vec<_> = rows
             .iter()
@@ -137,20 +102,12 @@ mod tests {
 
     #[test]
     fn a_filter_matches_the_table_path_and_heads_each_table() {
-        let rows = filtered_rows(&GROUPS, "MESSAGING.IN");
+        let rows = filtered_rows(agent_tables(), "MESSAGING.IN");
         assert!(matches!(rows[0], PlainRow::Heading(MESSAGING)));
         assert!(rows.len() > 1);
         assert!(rows[1..].iter().all(|row| matches!(
             row,
             PlainRow::Key { table: MESSAGING, field, .. } if field.name.starts_with("in")
         )));
-    }
-
-    #[test_case(UI, "show_decisions", ApplyTiming::Now; "a_key_that_applies_at_once")]
-    #[test_case(UI, "theme", ApplyTiming::Reload; "a_ui_key")]
-    #[test_case(MESSAGING, "inbound", ApplyTiming::NextTurn; "a_nested_agent_table")]
-    #[test_case(&[], "always_yolo", ApplyTiming::Reload; "a_top_level_key")]
-    fn timing_follows_the_table(table: &[&str], key: &str, expected: ApplyTiming) {
-        assert_eq!(timing_of(table, key), expected);
     }
 }

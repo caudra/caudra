@@ -131,6 +131,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked nodes reach the server from anywhere. `caudra connect` turns it on and `caudra connect disable` off",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: DEVICE_ZONE_FIELD,
@@ -141,6 +142,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "The DNS zone for a self-hosted relay's device names. Ignored when relay is unset, since hosted locations always use d.caudra.net",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: DIRECT_FIELD,
@@ -151,6 +153,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "Lets clients reach the server directly over the UDP socket of its QUIC tunnel, skipping the relay when the network allows. The server then accepts QUIC on that socket and shows its addresses in `caudra connect status`. Has no effect when the tunnel runs over WebSocket or through a proxy",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: HTTP3_FIELD,
@@ -161,6 +164,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "Serves browsers over HTTP/3 when the relay accepts QUIC, and tells them so with an Alt-Svc header. Off keeps every browser on HTTP/2 and HTTP/1.1",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: LOCATION_FIELD,
@@ -171,6 +175,7 @@ impl ConnectConfig {
             env: None,
             choices: &LOCATION_CHOICES,
             description: "The hosted relay location. Auto measures latency from this server at registration and keeps the fastest location. Changing location gives the device a new address",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: RELAY_FIELD,
@@ -181,6 +186,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "A self-hosted relay URL. Leave unset to use the hosted locations. When set, location must be auto or unset. The relay sees host names, addresses, timing, and volume, never content",
+            ..ConfigField::GLOBAL
         },
     ];
 

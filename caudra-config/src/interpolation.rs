@@ -19,7 +19,7 @@ use crate::{ENV_FILE, collect_env_vars, env_file_var_is_allowed, inherited_env_v
 pub const ENV_OPEN: &str = "{env:";
 pub const FILE_OPEN: &str = "{file:";
 const REFERENCE_START: char = '{';
-const REFERENCE_CLOSE: char = '}';
+pub(crate) const REFERENCE_CLOSE: char = '}';
 /// `${env:NAME}` is PowerShell's syntax, so a reference after `$` stays as
 /// written.
 const LITERAL_MARKER: char = '$';

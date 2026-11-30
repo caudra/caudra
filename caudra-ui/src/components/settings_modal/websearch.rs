@@ -1,6 +1,5 @@
-//! The Web tab's backend rows: one row per backend, listed ones first in their order, and what the
-//! environment decides while `[websearch]` leaves `backends` or `mode` unset. Rows and the
-//! info pane name keys and variables, never a value.
+//! The Web tab's backend rows: one row per backend, listed ones first in their order. Rows and
+//! the info pane name keys and variables, never a value.
 
 use std::ops::Range;
 
@@ -13,8 +12,6 @@ use unicode_width::UnicodeWidthStr;
 use crate::components::hover_style;
 use crate::theme::Theme;
 
-const LIST_SEPARATOR: char = ',';
-const DISABLED: &str = "disabled";
 const CHECKED: &str = "[x]";
 const UNCHECKED: &str = "[ ]";
 const UP_ARROW: &str = "▲";
@@ -43,36 +40,6 @@ const READS_PREFIX: &str = "reads ";
 const NO_SETTINGS: &str = "Needs no settings.";
 const UNLISTED_NOTE: &str = "Not used. Space adds it to the end of the list.";
 const NO_STATUS: &str = "Its status shows for a local Workcell only.";
-
-/// Backends `WORKCELL_WEBSEARCH_BACKEND` lists, as Workcell reads it: `disabled` lists none, and
-/// with nothing set `exa-mcp` answers. A name Workcell does not know is left out.
-pub(crate) fn environment_backends(value: Option<&str>) -> Vec<WebsearchBackendName> {
-    match value.map(str::trim).filter(|value| !value.is_empty()) {
-        None => vec![WebsearchBackendName::ExaMcp],
-        Some(DISABLED) => Vec::new(),
-        Some(list) => list
-            .split(LIST_SEPARATOR)
-            .filter_map(|name| WebsearchBackendName::parse(name.trim()))
-            .fold(Vec::new(), |mut listed, backend| {
-                if !listed.contains(&backend) {
-                    listed.push(backend);
-                }
-                listed
-            }),
-    }
-}
-
-/// The mode `WORKCELL_WEBSEARCH_MODE` names, `fallback` when it names none.
-pub(crate) fn environment_mode(value: Option<&str>) -> WebsearchMode {
-    value
-        .map(str::trim)
-        .and_then(|value| {
-            WebsearchMode::ALL
-                .into_iter()
-                .find(|mode| mode.as_str() == value)
-        })
-        .unwrap_or_default()
-}
 
 /// One backend as its row shows it.
 pub(super) struct BackendRow<'a> {
@@ -281,27 +248,7 @@ fn width(spans: &[Span]) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use test_case::test_case;
-
     use super::*;
-
-    #[test_case(None, &[WebsearchBackendName::ExaMcp]; "unset")]
-    #[test_case(Some("  "), &[WebsearchBackendName::ExaMcp]; "blank")]
-    #[test_case(Some("disabled"), &[]; "disabled")]
-    #[test_case(Some("searxng, brave,altavista,brave"), &[WebsearchBackendName::Searxng, WebsearchBackendName::Brave]; "list")]
-    fn the_environment_list_reads_as_workcell_reads_it(
-        value: Option<&str>,
-        expected: &[WebsearchBackendName],
-    ) {
-        assert_eq!(environment_backends(value), expected);
-    }
-
-    #[test_case(None, WebsearchMode::Fallback; "unset")]
-    #[test_case(Some("all"), WebsearchMode::All; "all")]
-    #[test_case(Some("random"), WebsearchMode::Fallback; "unknown")]
-    fn the_environment_mode_defaults_to_fallback(value: Option<&str>, expected: WebsearchMode) {
-        assert_eq!(environment_mode(value), expected);
-    }
 
     #[test]
     fn listed_backends_come_first_in_their_order() {
