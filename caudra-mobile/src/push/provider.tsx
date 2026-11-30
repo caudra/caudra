@@ -67,12 +67,18 @@ function readDevice(): PushDevice {
 /** How server `id` asks this platform's push service for a subscription. */
 function platformDeps(id: string): Omit<RegistrationDeps, "storage" | "request"> {
   if (applePush) return apnsSubscriber(applePush, id, apnsEnvironment(Constants.expoConfig?.extra?.apnsEnvironment), fetch)
+  const native = push
   return {
     register: (key) => push?.registerInstance(key, id),
     unregister: () => push?.unregisterInstance(id),
     subscription: () => push?.subscriptionFor(id) ?? null,
     kind: () => subscriptionKind(readDevice().channel),
     live: LIVE_SCHEMA,
+    alerts: native ? {
+      read: () => native.alertLedger(id),
+      seed: (generation, cursor) => native.seedAlerts(id, generation, cursor),
+      seen: (generation, cursor) => native.seenAlerts(id, generation, cursor),
+    } : undefined,
   }
 }
 
@@ -211,6 +217,11 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
     syncLive(id: string) {
       if (sendsLive(id)) void live(id)?.reconcile().catch((error: unknown) => console.warn("Caudra could not check its live cards", error))
     },
+    /** Marks server `id`'s alerts as handled while the app shows that server, so a later catch-up posts none of them. */
+    caughtUp(id: string) {
+      const item = registration(id)
+      if (item.state.getState().status === "on") void item.acknowledge().catch((error: unknown) => console.warn("Caudra could not read the server's missed alerts", error))
+    },
     /** Whether server `id` sends push: it answers with its push key only then. */
     async sendsPush(id: string) {
       try {
@@ -299,7 +310,10 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
       const item = manager.registration(event.instance)
       if (event.type === "registered") void item.registered(event)
       else if (event.type === "unregistered") void item.unregistered()
-      else item.failed(event.reason)
+      else {
+        push?.takeFailure(event.instance)
+        item.failed(event.reason)
+      }
     })
     const waiting = notifications.takeOpenedNotification()
     if (waiting) setOpened(waiting)
@@ -313,10 +327,23 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
       if (pending) setOpened(pending)
       manager.readAgain()
       manager.flushUnfollows()
-      for (const { id } of registry.state.getState().servers) manager.syncLive(id)
+      for (const { id } of registry.state.getState().servers) {
+        manager.syncLive(id)
+        const failure = push?.takeFailure(id)
+        if (failure) manager.registration(id).failed(failure)
+      }
+      const shownId = registry.state.getState().activeId
+      if (shownId) manager.caughtUp(shownId)
     })
     return () => { subscription.remove(); lifecycle.remove() }
   }, [manager, registry])
+
+  useEffect(() => {
+    if (!activeId) return
+    push?.showServer(activeId)
+    manager.caughtUp(activeId)
+    return () => push?.showServer(null)
+  }, [manager, activeId])
 
   useEffect(() => shown?.subscribe((state, previous) => {
     if (state.connection === ONLINE && previous.connection !== ONLINE) manager.flushUnfollows()

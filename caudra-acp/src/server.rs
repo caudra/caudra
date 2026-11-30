@@ -53,6 +53,7 @@ use crate::claims::{
     Vacated, WorktreeClaim, asked_activity,
 };
 use crate::dispatch::{Replayed, Replaying, SettingsSelected, hand_over_in_force};
+use crate::editors::ConnectionEditors;
 use crate::errors::{
     LINE_TOO_LONG, SESSION_ENDED, SHUTTING_DOWN, internal, invalid_request, not_served,
     request_cancelled, source_settling, still_stopping,
@@ -332,6 +333,8 @@ pub(crate) struct Connection {
     /// The controller the hub's agent host named for this connection, which
     /// alone may open agents; `None` for every other connection.
     pub(crate) agent_host: Option<String>,
+    /// Reaches the client's editors once it said, on `initialize`, that they save when asked.
+    pub(crate) editors: Option<ConnectionEditors>,
 }
 
 impl Connection {
@@ -605,6 +608,7 @@ pub(crate) async fn serve_on(
             policy: None,
             policy_source: None,
             agent_host: None,
+            editors: None,
         },
     );
     drop(events);
@@ -1673,6 +1677,7 @@ impl Server {
                 policy: policy.as_ref().map(|source| Arc::new(source().connection)),
                 policy_source: policy,
                 agent_host,
+                editors: None,
             },
         );
     }

@@ -3902,7 +3902,7 @@ mod tests {
     use super::*;
     use crate::agent::subagent::BUILD_FROM_READ_ONLY;
     use crate::background::RestartSeen;
-    use crate::restart::{NOTHING_AWAITS_RESUME, ResumeOffer};
+    use crate::restart::{NOTHING_AWAITS_RESUME, ResumeOffer, StopCause, nudge};
     use crate::session::control::{PENDING_MESSAGE_ERR, QueueControl, STORED_MESSAGE_ERR};
 
     use std::collections::{HashMap, HashSet};
@@ -4099,6 +4099,8 @@ mod tests {
     };
 
     const BLANK_PROMPT: &str = "   ";
+
+    const REMINDER_AS_PROMPT: &str = "a restarted task's first request must hold its history, then its resume reminder as the one new observation, then the standing reminders; its chat must announce no prompt and tell the reminder once, as an injected message it names";
 
     const PROMPT_IMAGE: &str = "aGVsbG8=";
 
@@ -6688,9 +6690,15 @@ mod tests {
 
     /// A task of the main chat in `mode` a shutdown cut off while it ran, just now.
     fn cut_off_task_in(store: &mut SessionStore, mode: StoredMode) {
+        cut_off_task_holding(store, mode, &[Message::user(PROMPT.into())]);
+    }
+
+    /// A task of the main chat in `mode` a shutdown cut off while it ran, just now, with
+    /// `messages` saved.
+    fn cut_off_task_holding(store: &mut SessionStore, mode: StoredMode, messages: &[Message]) {
         let mode = serde_json::to_value(mode).unwrap();
         store.save().unwrap();
-        let transcript = serde_json::json!([Message::user(PROMPT.into())]).to_string();
+        let transcript = serde_json::json!(messages).to_string();
         SessionDatabase::open(&store.dir)
             .unwrap()
             .save_background_task_runtime(
@@ -7455,6 +7463,123 @@ mod tests {
                 (held, modes),
                 ((false, true), vec![AgentMode::Build]),
                 "{RESTART_UNHELD}"
+            );
+        });
+    }
+
+    /// A task cut off with nothing said yet.
+    fn cut_off_with_nothing_said(store: &mut SessionStore) {
+        cut_off_task_holding(store, StoredMode::Build, &[]);
+    }
+
+    /// A task cut off after an earlier restart, whose reminder its history keeps.
+    fn cut_off_after_a_restart(store: &mut SessionStore) {
+        cut_off_task_holding(store, StoredMode::Build, &restarted_before());
+    }
+
+    fn restarted_before() -> Vec<Message> {
+        vec![
+            Message::user(PROMPT.into()),
+            assistant(ANSWER),
+            Message::observation(task_reminder()),
+            assistant(ANSWER),
+        ]
+    }
+
+    /// The reminder a task cut off with nothing of its own left open restarts with, its stop
+    /// unannounced as a crash's is.
+    fn task_reminder() -> String {
+        nudge(StopCause::Crash, true, &[], None).unwrap()
+    }
+
+    /// What a request says of a message: whether it is the user's side, what it says, and
+    /// whether it is the harness's.
+    fn said(message: &Message) -> (bool, Option<&str>, bool) {
+        (
+            matches!(message.role, Role::User),
+            message.first_text_content(),
+            message.is_observation(),
+        )
+    }
+
+    /// A restarted task's first request is its history, then its reminder as the one new
+    /// observation, then the standing reminders. Its chat announces no prompt, and tells the
+    /// reminder once, as an injected message it names.
+    #[test_case(cut_off_with_nothing_said, Vec::new(); "with_nothing_said")]
+    #[test_case(cut_off_after_a_restart, restarted_before(); "after_an_earlier_restart")]
+    fn a_restarted_task_reads_its_reminder_as_an_observation(
+        seed: fn(&mut SessionStore),
+        kept: Vec<Message>,
+    ) {
+        smol::block_on(async {
+            let session = TestSession {
+                seed_store: Some(seed),
+                ..resumable_cut_off_task()
+            };
+            let handle = session.spawn_session(None, true).await;
+            let background = handle.background.clone().expect(REMINDER_AS_PROMPT);
+            handle.restored.resume().unwrap();
+            let restarts = within(REMINDER_AS_PROMPT, restarted(&background)).await;
+            within(REMINDER_AS_PROMPT, async {
+                while background.work().active {
+                    smol::future::yield_now().await;
+                }
+            })
+            .await;
+            let task_envelopes: Vec<_> = iter::from_fn(|| handle.event_rx.try_recv().ok())
+                .filter(|envelope| envelope.subagent.is_some())
+                .collect();
+            shutdown_interactive(handle).await;
+
+            let reminder = task_reminder();
+            let refusals: Vec<_> = restarts
+                .into_iter()
+                .map(|restart| restart.refusal)
+                .collect();
+            let announced: Vec<_> = task_envelopes
+                .iter()
+                .filter_map(|envelope| envelope.subagent.as_ref())
+                .map(|task| task.prompt.as_deref())
+                .collect();
+            let told: Vec<_> = task_envelopes
+                .iter()
+                .filter_map(|envelope| match &envelope.event {
+                    AgentEvent::Injected {
+                        text, message_id, ..
+                    } if *text == reminder => Some(message_id.is_some()),
+                    _ => None,
+                })
+                .collect();
+            let prompted = task_envelopes.iter().any(|envelope| {
+                matches!(&envelope.event, AgentEvent::ChildUserMessage { text, .. } if *text == reminder)
+            });
+            let requests = session.provider.requests.lock().unwrap();
+            let first = requests.first().expect(REMINDER_AS_PROMPT);
+            let (history, rest) = first.split_at(kept.len().min(first.len()));
+            let Some((read, standing)) = rest.split_first() else {
+                panic!("{REMINDER_AS_PROMPT}: {first:#?}");
+            };
+            assert_eq!(refusals, [None], "{REMINDER_AS_PROMPT}");
+            assert!(
+                announced.iter().all(Option::is_none),
+                "{REMINDER_AS_PROMPT}: {announced:?}"
+            );
+            assert_eq!(told, [true], "{REMINDER_AS_PROMPT}");
+            assert!(!prompted, "{REMINDER_AS_PROMPT}");
+            assert_eq!(
+                history.iter().map(said).collect::<Vec<_>>(),
+                kept.iter().map(said).collect::<Vec<_>>(),
+                "{REMINDER_AS_PROMPT}"
+            );
+            assert_eq!(
+                said(read),
+                (true, Some(reminder.as_str()), true),
+                "{REMINDER_AS_PROMPT}"
+            );
+            assert!(
+                standing.iter().all(|message| message.is_observation()
+                    && message.first_text_content() != Some(reminder.as_str())),
+                "{REMINDER_AS_PROMPT}: {standing:#?}"
             );
         });
     }

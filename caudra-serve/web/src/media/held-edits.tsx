@@ -2,7 +2,7 @@ import type { ActionDialog } from "#web/workbench/dialogs"
 import { Refused } from "@/lib/api"
 import { mediaError } from "./client"
 import type { SaveState } from "./sheet-saver"
-import { CHANGED_ON_DISK, KEPT_CHANGED, KEPT_NOT_SAVED, NOT_SAVED, SAVE_AS_COPY, SAVED, SAVING, STOPPED, UNSAVED } from "./sheet-words"
+import { AGENT_EDITING, CHANGED_ON_DISK, KEPT_CHANGED, KEPT_NOT_SAVED, NOT_SAVED, SAVE_AS_COPY, SAVED, SAVING, STOPPED, UNSAVED } from "./sheet-words"
 
 const PRECONDITION_FAILED = 412
 
@@ -40,6 +40,12 @@ export function savedText(save: SaveState): string {
     case "failed":
       return `${NOT_SAVED}: ${mediaError(save.error)}`
   }
+}
+
+/** What the toolbar says while an agent writes the file: that it does, and that the view's edits
+ * are not in the file when their save failed. */
+export function agentEditingText(save: SaveState): string {
+  return save.status === "conflict" || save.status === "failed" ? `${AGENT_EDITING}. ${savedText(save)}` : AGENT_EDITING
 }
 
 /** Whether a write failed because the file is no longer the version it replaces. */

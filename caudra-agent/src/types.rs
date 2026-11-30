@@ -3863,6 +3863,9 @@ pub enum AgentEvent {
     /// was. `@mention` file bodies are excluded; the user already sees the path.
     Injected {
         text: String,
+        /// The message in the conversation, which a saved transcript keeps it under.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
         #[serde(skip_serializing_if = "Option::is_none")]
         task_event: Option<TaskEventOrigin>,
         #[serde(skip_serializing_if = "Option::is_none")]

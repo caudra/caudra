@@ -1374,6 +1374,7 @@ pub(crate) mod tests {
     use caudra_agent::code::output::CodeProgressEvent;
     use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
     use caudra_agent::headless::SavedRun;
+    use caudra_agent::restart::{StopCause, nudge};
     use caudra_agent::tools::ToolEffect;
     use caudra_agent::types::{
         AskedQuestion, QuestionEvent, ShellOutput, ToolAccounting, ToolDoneEvent, ToolStartEvent,
@@ -1399,8 +1400,8 @@ pub(crate) mod tests {
     use crate::server::Server;
     use crate::structured::PAGE_BYTES;
     use crate::test_support::{
-        CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owe, permission_manager, permission_request,
-        thought_timeline,
+        CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, USER_MESSAGE_CHUNK, owe, permission_manager,
+        permission_request, thought_timeline,
     };
     use crate::translate::tests::{FIRST_PART, SECOND_PART};
 
@@ -1462,12 +1463,13 @@ pub(crate) mod tests {
     const CODE_RUNNING: &str = "running";
     const CODE_SUCCEEDED: &str = "success";
     const CONTENT: &str = "content";
-    const FENCE: &str = "```";
     const CHATTY_TAILS: usize = LIVE_CHILD_BYTES / PAGE_BYTES + 1;
     const PARENT_RUN: u64 = 1;
     const NEXT_RUN: u64 = PARENT_RUN + 1;
     const ASKED_ONCE: &str = "the child's ask reaches every view once";
     const ONE_REQUEST_ID: &str = "every form of an ask shares one request id";
+    const RESUME_AS_PROMPT: &str =
+        "a restarted task's resume reminder reaches its session as an observation, never a prompt";
 
     /// The view of child work the connection that answers an ask reads.
     #[derive(Debug, PartialEq)]
@@ -1534,6 +1536,7 @@ pub(crate) mod tests {
         h.feed(
             AgentEvent::Injected {
                 text: PROMPT.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: None,
@@ -1551,6 +1554,68 @@ pub(crate) mod tests {
             assert_eq!(notices[0]["params"]["sessionId"], child_sid());
             assert_eq!(notices[0]["params"]["event"]["text"], PROMPT);
         }
+    }
+
+    /// A restarted task opens with no prompt and reads its resume reminder as
+    /// an observation, the events `a_restarted_task_reads_its_reminder_as_an_observation`
+    /// in caudra-agent checks a restart tells: its session announces no prompt and
+    /// shows the reminder as an injected notice naming its message, never as a prompt.
+    #[test_case(StopCause::Crash, true ; "after_a_crash")]
+    #[test_case(StopCause::Shutdown, true ; "after_a_shutdown")]
+    #[test_case(StopCause::Crash, false ; "from_a_build_naming_no_message")]
+    fn sessions_show_a_restarted_tasks_reminder_as_an_observation(cause: StopCause, stamped: bool) {
+        let mut h = Harness::new(ChildView::Sessions);
+        h.outbound.structured(true);
+        let restarted = SubagentInfo {
+            prompt: None,
+            ..info()
+        };
+        let reminder = nudge(cause, true, &[], None).unwrap();
+        let message = stamped.then(MessageId::generate);
+        h.feed_as(
+            &restarted,
+            AgentEvent::Injected {
+                text: reminder.clone(),
+                message_id: message,
+                task_event: None,
+                peer_event: None,
+                automation_event: None,
+                autopilot_event: None,
+            },
+            Duration::ZERO,
+        );
+        let frames = h.sent();
+
+        let announced = frames
+            .iter()
+            .find(|frame| frame["method"] == SUBAGENT_SPAWNED)
+            .unwrap();
+        let prompts = frames
+            .iter()
+            .filter(|frame| frame["params"]["update"]["sessionUpdate"] == USER_MESSAGE_CHUNK)
+            .count();
+        let notices: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["params"]["event"]["type"] == INJECTED)
+            .map(|frame| {
+                (
+                    &frame["params"]["sessionId"],
+                    &frame["params"]["event"]["text"],
+                    &frame["params"]["event"]["message_id"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            announced["params"]["prompt"],
+            Value::Null,
+            "{RESUME_AS_PROMPT}"
+        );
+        assert_eq!(prompts, 0, "{RESUME_AS_PROMPT}");
+        assert_eq!(
+            notices,
+            [(&json!(child_sid()), &json!(reminder), &json!(message))],
+            "{RESUME_AS_PROMPT}"
+        );
     }
 
     /// A child's request adds to its turn on the child's own session, as a
@@ -2005,8 +2070,6 @@ pub(crate) mod tests {
         let chunk = |text: &str| format!("{TEXT_CHUNK} {text}");
         let called = format!("{TOOL_CALL} {CALL}");
         let tailed = |call: &str, tail: &str| format!("{SHELL_OUTPUT} {call} {tail}");
-        let updated =
-            |call: &str, tail: &str| format!("{TOOL_CALL_UPDATE} {call} {FENCE}\n{tail}\n{FENCE}");
         let stepped = |index: usize, status: &str| format!("{BATCH_PROGRESS} {index} {status}");
         let ran = |index: usize, status: &str| format!("{CODE_PROGRESS} {index} {status}");
         let orphaned = |printed_first: bool| {
@@ -2040,9 +2103,7 @@ pub(crate) mod tests {
                     chunk(FIRST_PART),
                     called,
                     tailed(CALL, LATER_TAIL),
-                    updated(CALL, LATER_TAIL),
                     tailed(CALL, LATEST_TAIL),
-                    updated(CALL, LATEST_TAIL),
                 ],
             ),
             Midway::Batch => (
@@ -2070,12 +2131,7 @@ pub(crate) mod tests {
                 (
                     before,
                     vec![text(SECOND_PART)],
-                    vec![
-                        called,
-                        tailed(CALL, &latest),
-                        updated(CALL, &latest),
-                        chunk(SECOND_PART),
-                    ],
+                    vec![called, tailed(CALL, &latest), chunk(SECOND_PART)],
                 )
             }
             Midway::NestedCode => (
@@ -3004,6 +3060,36 @@ pub(crate) mod tests {
                     .is_some_and(|method| method.starts_with(CAUDRA_METHODS))
             })
             .collect()
+    }
+
+    /// What a child's call prints so far reaches a connection reading child sessions as its
+    /// tail alone, and every other view as the call's content, whatever the client reads.
+    #[test_case(ChildView::Sessions, true => false ; "sessions")]
+    #[test_case(ChildView::Standard, true => true ; "standard_structured")]
+    #[test_case(ChildView::Standard, false => true ; "standard_plain")]
+    #[test_case(ChildView::Projected, true => true ; "projected_structured")]
+    #[test_case(ChildView::Projected, false => true ; "projected_plain")]
+    fn a_childs_running_output_is_content_only_outside_child_sessions(
+        view: ChildView,
+        structured: bool,
+    ) -> bool {
+        let mut harness = Harness::new(view);
+        harness.outbound.structured(structured);
+        harness.feed(read_start(), Duration::ZERO);
+        harness.feed(
+            AgentEvent::ToolOutput {
+                id: CALL.into(),
+                content: OUTPUT.into(),
+            },
+            Duration::ZERO,
+        );
+
+        harness.sent().iter().any(|frame| {
+            frame["method"] == SESSION_UPDATE
+                && frame["params"]["update"]["content"]
+                    .to_string()
+                    .contains(OUTPUT)
+        })
     }
 
     /// One session's child work reaches each connection attached to it in the view its own

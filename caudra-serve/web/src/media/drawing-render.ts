@@ -273,6 +273,12 @@ export async function itemPicture(item: DrawingMedia, target: DrawingTarget, opt
  * and drawn smaller while it holds over `bytes`. Throws `NotDrawn` for a drawing that does not draw. */
 export async function attachedPicture(item: DrawingMedia, target: DrawingTarget, bytes: number): Promise<{ blob: Blob; omitted: readonly string[] }> {
   const { hash, drawing } = await drawableItem(item, target)
+  return fittedPicture(hash, drawing, bytes)
+}
+
+/** A PNG of `drawing` to attach to a prompt, as `attachedPicture` draws one, and what it shows as
+ * empty boxes. `hash` names what the drawing holds, as the hash of its file does. */
+export async function fittedPicture(hash: string, drawing: DrawableDrawing, bytes: number): Promise<{ blob: Blob; omitted: readonly string[] }> {
   for (let side = ATTACHED_SIDE; ; side = Math.floor(side * ATTACHED_SHRINK)) {
     const blob = await drawingPicture(hash, drawing, { theme: "light", pixels: side * side, side, enlarge: 1 })
     if (blob.size <= bytes || side <= MIN_ATTACHED_SIDE) return { blob, omitted: omissions(pictureLeftOut(blob)) }

@@ -5,6 +5,7 @@ import type { OutputPage } from "@/acp/structured"
 import { EMPTY_THREAD, type BtwThread } from "@/btw/reducer"
 import { btwTranscript, type BtwTranscript } from "@/btw/transcript"
 import { isOpen } from "@/chat/calls"
+import { boxesOutput, printing } from "@/chat/output-box"
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import { rowDeriver, type TimelineRow } from "@/chat/timeline"
 import type { ChatItem, ToolCallState, ToolItem, Transcript } from "@/chat/types"
@@ -35,7 +36,9 @@ export interface ChatServices {
 }
 
 const NEVER_CHANGES = () => () => undefined
-const LIVE_FIELDS: ReadonlySet<keyof ToolCallState> = new Set(["tail", "childTails"])
+const LIVE_FIELDS: ReadonlySet<keyof ToolCallState> = new Set(["tail", "printedLines", "childTails", "childLines"])
+/** What a running command's updates carry, which its box leaves for its tail. */
+const BOXED_FIELD: keyof ToolCallState = "content"
 
 const NO_TRANSCRIPT: TranscriptSource = { subscribe: NEVER_CHANGES, get: () => EMPTY_TRANSCRIPT }
 export const TranscriptContext = createContext<TranscriptSource>(NO_TRANSCRIPT)
@@ -102,16 +105,22 @@ export function useItem(key: string): ChatItem | undefined {
   return useTranscript((transcript) => transcript.entities[key])
 }
 
+/** Whether a call's box draws its tail, so the text its updates carry while it runs shows nowhere else. */
+function boxesTail(call: ToolCallState): boolean {
+  return call.tail !== undefined && printing(call.execution) && boxesOutput(call)
+}
+
 /** Whether two states of a call differ in more than the tails it and its children print while they run. */
 function sameBesideTail(a: ChatItem | undefined, b: ChatItem | undefined): boolean {
   if (a === b) return true
   if (a?.type !== "tool" || b?.type !== "tool" || a.early !== b.early || a.decisions !== b.decisions) return false
   const fields = [...new Set([...Object.keys(a.call), ...Object.keys(b.call)])] as (keyof ToolCallState)[]
-  return fields.every((field) => LIVE_FIELDS.has(field) || a.call[field] === b.call[field])
+  const boxed = boxesTail(a.call) && boxesTail(b.call)
+  return fields.every((field) => LIVE_FIELDS.has(field) || (boxed && field === BOXED_FIELD) || a.call[field] === b.call[field])
 }
 
 /** The item `key` names, kept as it was while a call's live tail is all that
- * changed: the window that draws the tail reads it with `useLiveTail`. */
+ * changed: the window or box that draws the tail reads it itself. */
 export function useShownItem(key: string): ChatItem | undefined {
   return useTranscript((transcript) => transcript.entities[key], sameBesideTail)
 }
@@ -135,10 +144,10 @@ export function useMessageText(key: string): string {
 }
 
 function sameItems(a: readonly ChatItem[], b: readonly ChatItem[]): boolean {
-  return a.length === b.length && a.every((item, index) => item === b[index])
+  return a.length === b.length && a.every((item, index) => sameBesideTail(item, b[index]))
 }
 
-/** The calls `keys` name, the same array until one of them changes. */
+/** The calls `keys` name, the same array until one of them changes in more than what it prints. */
 export function useTools(keys: readonly string[]): readonly ToolItem[] {
   return useTranscript(
     (transcript) =>

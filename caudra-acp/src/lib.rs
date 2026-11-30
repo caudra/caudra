@@ -16,6 +16,7 @@ mod controls;
 mod dispatch;
 #[cfg(all(test, unix))]
 mod e2e;
+mod editors;
 pub mod elicitation;
 mod errors;
 mod estimate;

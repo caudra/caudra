@@ -26,7 +26,7 @@ const loadedTexts = new Set<unknown>()
 /** The fields the pinned restore gives an element that sets none of them. */
 const DEFAULT_FIELDS = { x: 0, y: 0, angle: 0, strokeWidth: 2, roughness: 1, backgroundColor: "transparent", fillStyle: "solid" }
 
-type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number; fileId?: string }
+type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number; fileId?: string; version?: number; versionNonce?: number }
 type Text = { text: string; fontFamily: number; fontSize: number; lineHeight?: number }
 type Picture = {
   type: string
@@ -132,6 +132,13 @@ function loadImages({ data, config }: Picture): void {
   }
 }
 
+/** Whether the pinned reconcile keeps `local` over `remote`: the newer version, and on a tie the
+ * lower nonce, or the local one with the same nonce. */
+function keepsLocal(local: Element, remote: Element): boolean {
+  const [mine, theirs] = [local.version ?? 0, remote.version ?? 0]
+  return mine > theirs || (mine === theirs && (local.versionNonce ?? 0) <= (remote.versionNonce ?? 0))
+}
+
 /** A main menu entry the stand-in draws by its name. */
 function menuItem(name: string) {
   return () => createElement("span", { "data-menu-item": name })
@@ -145,8 +152,9 @@ const FILED_STATE = ["viewBackgroundColor", "gridSize", "gridStep", "gridModeEna
  * cannot see when asked; a text measures `GLYPH_WIDTH` for each character of its longest line, and
  * its lines at its font size and line height; it must have loaded its fonts first, which load at once, unless it is in the local Helvetica; and a picture loads its images,
  * is recorded, and starts with the same bytes. The editor records the props it draws with, which
- * `shownDrawings.editor` holds, and draws its children; an element made anew is one version on; and
- * a file is the elements and the filed state as JSON. */
+ * `shownDrawings.editor` holds, and draws its children; an element made anew is one version on;
+ * reconcile keeps each remote element in its order, or the local one the pinned version rule keeps,
+ * then the local elements the remote lacks; and a file is the elements and the filed state as JSON. */
 void mock.module("@excalidraw/excalidraw", () => ({
   Fonts: {
     registered: shownDrawings.fonts,
@@ -180,6 +188,15 @@ void mock.module("@excalidraw/excalidraw", () => ({
   }),
   viewportCoordsToSceneCoords: ({ clientX, clientY }: { clientX: number; clientY: number }) => ({ x: clientX, y: clientY }),
   getNonDeletedElements: (elements: readonly Element[]) => elements.filter(({ isDeleted }) => !isDeleted),
+  reconcileElements: (local: readonly Element[], remote: readonly Element[]) => {
+    const mine = new Map(local.map((element) => [element.id, element]))
+    const merged = remote.map((element) => {
+      const kept = mine.get(element.id)
+      return kept && keepsLocal(kept, element) ? kept : element
+    })
+    const ids = new Set(merged.map(({ id }) => id))
+    return [...merged, ...local.filter(({ id }) => !ids.has(id))]
+  },
   newElementWith: (element: Element & { version?: number }, updates: Partial<Element>) => ({ ...element, ...updates, version: (element.version ?? 0) + 1 }),
   CaptureUpdateAction: { IMMEDIATELY: "IMMEDIATELY", NEVER: "NEVER", EVENTUALLY: "EVENTUALLY" },
   serializeAsJSON: (elements: readonly Element[], appState: Record<string, unknown>, files: Record<string, unknown>, type: string) =>

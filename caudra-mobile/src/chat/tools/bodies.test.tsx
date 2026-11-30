@@ -1,8 +1,8 @@
 import { beforeEach, expect, jest, test } from "@jest/globals"
-import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react-native"
 import { setStringAsync } from "expo-clipboard"
 import { router } from "expo-router"
-import { View } from "react-native"
+import { StyleSheet, View } from "react-native"
 
 import type { ChangeView } from "@/acp/changes"
 import type { ToolOutput } from "@/acp/structured"
@@ -17,6 +17,7 @@ import { emptySession, reduce } from "@/chat/reducer"
 import { TODO_STATUS_LABELS, TODO_TOOL } from "@/chat/todos/model"
 import { ARGUMENTS, commandLine, INDEX_TRUNCATED, memorySearch, NOT_PICKED, noteTitle, PARSE_ERROR, PICKED, rangeLine, taskIds } from "@/chat/tools/bodies"
 import { MAX_DIFF_CHARS, NOT_APPLIED, PROPOSED } from "@/chat/tools/edit"
+import { STATE_LABELS as CALL_STATES } from "@/chat/tools/model"
 import { moreEntries, PAGE_ENTRIES } from "@/chat/tools/output"
 import { graphRowDetail, GREP_LINES } from "@/chat/tools/search"
 import { SHOW_RAW, STDERR } from "@/chat/tools/shell"
@@ -72,6 +73,12 @@ const PRINTED = "Compiling caudra\n"
 const RAW_OUT = "test result: ok"
 const WARNING = "warning: unused import"
 const FILTERED = "1 passed"
+const UPDATE_TEXT = "the whole log so far"
+const BACKGROUND_TASK = "shell-7"
+const TASK_TAIL = "linking caudra"
+const TASK_REPORT = "Finished release build"
+const TASK_EXIT = "Exit 0"
+const MANY_PRINTED = 12
 const PAGED = "paged answer"
 const DEFERRED_PAGE = JSON.stringify({ Plain: { text: PAGED } })
 const CUT = 10
@@ -301,14 +308,56 @@ test("a finished shell is a line that opens to its command and what the model re
   expect(within(screen.getByLabelText(STDERR)).getByText(WARNING)).toBeOnTheScreen()
 })
 
-test("a running shell opens on its own to what it prints, and stays open once it ends", async () => {
-  const running = [started("shell", { ...CARD, window: true }, { rawInput: { command: "cargo build" } }), printed(PRINTED)]
+test("a running shell opens on its own to one box of what it prints, never the text its updates carry, and keeps that box once it ends", async () => {
+  const sent = { content: [{ type: "content", content: { type: "text", text: UPDATE_TEXT } }] }
+  const running = [started("shell", { ...CARD, window: true }, { rawInput: { command: "cargo build" }, ...sent }), printed(PRINTED)]
   const store = await renderAfter(running)
   expect(rowFold()).toBeExpanded()
-  expect(screen.getByText(PRINTED)).toBeOnTheScreen()
-  await advance(store, [...running, ended({ Shell: { ...SHELL, filter: null } })])
+  const box = screen.getByTestId("output-box")
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(PRINTED.trim())
+  expect(screen.queryByText(new RegExp(UPDATE_TEXT))).toBeNull()
+  await advance(store, [...running, ended({ Shell: SHELL })])
   expect(rowFold()).toBeExpanded()
-  expect(screen.getByText(RAW_OUT)).toBeOnTheScreen()
+  expect(screen.getByTestId("output-box")).toBe(box)
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(FILTERED)
+  await fireEvent.press(screen.getByTestId("output-box-raw"))
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(new RegExp(`^${RAW_OUT}\\s+${WARNING}$`))
+})
+
+test("a shell moved to the background keeps its box, showing what its task prints, then its report and how the task ended", async () => {
+  const running = [started("shell", { ...CARD, window: true }, { rawInput: { command: "cargo build" } }), printed(PRINTED)]
+  const moved = [...running, update("tool_call_update", { status: "completed" })]
+  const store = await renderAfter(running)
+  const box = screen.getByTestId("output-box")
+  const taskOutputs = { [BACKGROUND_TASK]: { invocationId: "inv", toolCallId: call, tail: TASK_TAIL, bytes: TASK_TAIL.length } }
+  await act(async () => store.setState({ sessions: { [SESSION]: { ...reduce(sessionWith(), moved), taskOutputs } } }))
+  await waitFor(() => expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(TASK_TAIL))
+  expect(screen.getByTestId("output-box")).toBe(box)
+  expect(screen.getByTestId("output-box-status")).toHaveTextContent(new RegExp(`^${CALL_STATES.running}`))
+  const report = { sessionId: SESSION, taskId: BACKGROUND_TASK, toolCallId: call, command: "cargo build", state: "completed", exitCode: 0, output: TASK_REPORT }
+  const reported = reduce(sessionWith(), moved)
+  const entities = { ...reported.entities, [`task:${BACKGROUND_TASK}`]: { type: "task" as const, key: `task:${BACKGROUND_TASK}`, task: report } }
+  await act(async () => store.setState({ sessions: { [SESSION]: { ...reported, entities } } }))
+  await waitFor(() => expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(TASK_REPORT))
+  expect(screen.getByTestId("output-box")).toBe(box)
+  expect(screen.getByTestId("output-box-status")).toHaveTextContent(new RegExp(`^${TASK_EXIT}`))
+})
+
+test("a shell that ended in view keeps its box, its height and its result when a read joins its group", async () => {
+  const many = Array.from({ length: MANY_PRINTED }, (_, index) => `step ${index}`).join("\n")
+  const running = [started("shell", { ...CARD, window: true }, { rawInput: { command: "cargo build" } }), printed(many)]
+  const settled = [...running, ended({ Shell: SHELL })]
+  const store = await renderAfter(running)
+  const box = screen.getByTestId("output-box")
+  const height = StyleSheet.flatten(screen.getByTestId("output-box-scroll").props.style).height
+  await advance(store, settled)
+  expect(screen.queryByTestId("work-group")).toBeNull()
+  const read = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: `${call}-read`, title: "file_read", status: "in_progress", _meta: { caudra: { toolName: "file_read", card: CARD } } } } as ChatEvent
+  await advance(store, [...settled, read])
+  expect(screen.getByTestId("work-group")).toBeOnTheScreen()
+  expect(screen.getByTestId("output-box")).toBe(box)
+  expect(screen.getByTestId("output-box-scroll")).toHaveStyle({ height })
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(FILTERED)
 })
 
 test("a markdown answer reads as markdown once opened", async () => {

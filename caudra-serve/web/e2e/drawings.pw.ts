@@ -9,11 +9,30 @@ import { crc32 } from "node:zlib"
 import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
 import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } from "../client/src/drawing/scene"
 import type { WorkPart } from "../client/src/drawing/work"
-import { DONE, DROP_REFUSED, EDIT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
-import { RELOAD, SAVED, UNSAVED } from "../src/media/sheet-words"
+import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
+import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
+import { ADD_SELECTION, ADD_TO_CHAT, DROP_REFUSED, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
+import { EDITOR_SAVE } from "../client/src/acp/wire"
 import { startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
-import { DRAWING_FILE, DRAWING_PHOTO_FILE, DRAWING_PHOTO_PROMPT, DRAWING_PHOTO_REPLY, DRAWING_PROMPT, DRAWING_REPLY } from "./model"
+import {
+  DRAWING_AGENT_FILL,
+  DRAWING_FILE,
+  DRAWING_PHOTO_FILE,
+  DRAWING_PHOTO_PROMPT,
+  DRAWING_PHOTO_REPLY,
+  DRAWING_PROMPT,
+  DRAWING_REPLY,
+  DRAWING_SEEN,
+  DRAWING_SHARED_BOX,
+  DRAWING_SHARED_FILE,
+  DRAWING_SHARED_GONE,
+  DRAWING_STOP_PROMPT,
+  DRAWING_TURNS_PROMPT,
+  DRAWING_TURNS_REPLY,
+  DRAWING_TURNS_WAIT,
+} from "./model"
 import { latestDrawing, shoot } from "./timeline"
 
 const exec = promisify(execFile)
@@ -33,7 +52,14 @@ const ARROW_FILE = "leaving.excalidraw"
 const TEXT_FILE = "cramped.excalidraw"
 const UNKNOWN_TYPE = "hexagon"
 const FILL_PATTERNS: WorkPart = "fill patterns"
-const BOX = { id: "box", type: "rectangle", x: 0, y: 0, width: 200, height: 100 }
+const BOX = { id: DRAWING_SHARED_BOX, type: "rectangle", x: 0, y: 0, width: 200, height: 100 }
+/** The element the agent removes from the drawing a person edits. */
+const NOTE = { ...BOX, id: DRAWING_SHARED_GONE, type: "ellipse", x: 0, y: 160 }
+/** The fill a person gives the elements before the agent fills `BOX` with its own. */
+const PERSON_FILL = "#a5d8ff"
+/** More undo or redo steps than the person took in the editor before. A click on Undo or Redo with
+ * no step left does nothing. */
+const HISTORY_STEPS = 6
 /** An arrow bound to `BOX` with the binding fields Excalidraw 0.18.1 writes. */
 const OLDER_ARROW = { id: "link", type: "arrow", x: 200, y: 50, width: 120, height: 0, points: [[0, 0], [120, 0]], startBinding: { elementId: BOX.id, focus: 0, gap: 4 }, endBinding: null }
 /** A filled square hatched with lines too thin and close together to draw in time. */
@@ -106,7 +132,7 @@ const PHOTO_SAMPLES = { across: 8, down: 6 }
 /** How far a channel of a sampled colour may stray from the photo's. Neighbouring pixels of the
  * photo differ by up to 32 in noise, so a picture shifted by a pixel strays further at most points. */
 const COLOUR_TOLERANCE = 2
-const EDITED_FILE = "edited.excalidraw"
+const EDITED_FILE = DRAWING_SHARED_FILE
 /** A screenshot wider than the editor keeps an image it takes in: the pinned Excalidraw's 1,440 on
  * the longest side. */
 const SCREENSHOT = { width: 2400, height: 1200 }
@@ -153,6 +179,20 @@ const PNG_TEXT_CHUNK = "tEXt"
 const SCENE_PNG_KEYWORD = "application/vnd.excalidraw+json"
 const PNG_END_BYTES = 12
 const INHERITED_ID = "constructor"
+/** Why a test of a picture of a drawing someone may edit runs only on a phone. */
+const EDITED_ON_DESKTOP = "a desktop opens a drawing someone may edit in the editor, so only a phone shows its picture"
+const EDITOR_CANVAS = "canvas.interactive"
+/** A box above a note, filled so a click inside either selects it, which the editor opens with the
+ * centre of the two at the centre of its canvas, each `SHAPE_OFFSET` from it. */
+const FILLED_BOX = { ...BOX, backgroundColor: "#a5d8ff", fillStyle: "solid" }
+const FILLED_NOTE = { ...NOTE, backgroundColor: "#ffc9c9", fillStyle: "solid" }
+const SHAPE_OFFSET = 80
+const CORNER = 10
+const ADDED_TWO = "Added 2 files to the chat"
+const ADDED_DRAWING = "What does the attached drawing show?"
+const ADDED_BOX = "What does the selected box show?"
+const ADDED_NOTE = "What does the selected note show?"
+const ADDED_EDITED = "What does the drawing show now?"
 const TINY_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGMwTpv5H4QBESsEY8JFerUAAAAASUVORK5CYII="
 
 type Size = { width: number; height: number }
@@ -424,13 +464,17 @@ test("a drawing in the project draws in a Files tab, read-only with why, and as 
   const pane = page.getByTestId("center-pane")
 
   const viewer = await openInFiles(page, DRAWING_FILE)
-  await expectDrawn(viewer.getByRole("img"))
-  await expect(viewer.getByRole("status"), "the file the agent wrote opens with nothing to say").toHaveText("")
+  const opened = async () => {
+    if (info.project.name === "desktop") await expect(viewer.locator(EDITOR_CANVAS), "the file the agent wrote opens in the editor").toBeVisible()
+    else await expectDrawn(viewer.getByRole("img"))
+    await expect(viewer.getByRole("status"), "with nothing to say").toHaveText(info.project.name === "desktop" ? SAVED : "")
+  }
+  await opened()
   await shoot(page, info, SHOTS, "files")
   await pane.getByRole("button", { name: "Source", exact: true }).click()
   await expect(viewer).toHaveCount(0)
   await pane.getByRole("button", { name: "Preview", exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
+  await opened()
 
   await openInFiles(page, BOUND_FILE)
   await expect(viewer.getByRole("status")).toHaveText(readOnlyText([OTHER_BINDINGS]))
@@ -461,6 +505,7 @@ test("a drawing in the project draws in a Files tab, read-only with why, and as 
 })
 
 test("a picture holds what the editor shows at the scene's edge: an arrow that leaves its frame, and a text past its box", async ({ page, context }, info) => {
+  test.skip(info.project.name === "desktop", EDITED_ON_DESKTOP)
   const { root, errors, external } = await drawFlow(page, context, info, "drawing-edges")
   await writeFile(join(root, ARROW_FILE), drawingFile([FRAME, LEAVING_ARROW]))
   await writeFile(join(root, TEXT_FILE), drawingFile([CRAMPED_TEXT]))
@@ -478,6 +523,7 @@ test("a picture holds what the editor shows at the scene's edge: an arrow that l
 })
 
 test("a picture holds what the editor shows below a device pixel ratio of 1, a stroke past the canvas's margin, and names a frame's name the export cuts", async ({ page, context }, info) => {
+  test.skip(info.project.name === "desktop", EDITED_ON_DESKTOP)
   const { root, errors, external } = await drawFlow(page, context, info, "drawing-scales")
   await writeFile(join(root, WIDE_FILE), drawingFile([WIDE_STROKE]))
   await writeFile(join(root, NAMES_FILE), drawingFile(NAMED_FRAMES))
@@ -506,6 +552,7 @@ test.describe("zoomed out", () => {
   test.use({ deviceScaleFactor: ZOOMED_OUT })
 
   test("a picture holds every glyph of a text whose lines pass its box, which the editor shows below a device pixel ratio of 1", async ({ page, context }, info) => {
+    test.skip(info.project.name === "desktop", EDITED_ON_DESKTOP)
     const { root, errors, external } = await drawFlow(page, context, info, "drawing-zoomed")
     await writeFile(join(root, TEXT_FILE), drawingFile([CRAMPED_TEXT]))
     await writeFile(join(root, NARROW_FILE), drawingFile([NARROW_TEXT]))
@@ -603,7 +650,23 @@ function clipboard(elements: unknown[], files: Record<string, unknown> = {}): st
   return JSON.stringify({ type: "excalidraw/clipboard", elements, files })
 }
 
-type Filed = { elements: { id: string; type: string; fileId?: string; isDeleted?: boolean; status?: string }[]; files: Record<string, { mimeType: string; dataURL: string }> }
+type Filed = { elements: { id: string; type: string; fileId?: string; isDeleted?: boolean; status?: string; backgroundColor?: string }[]; files: Record<string, { mimeType: string; dataURL: string }> }
+
+/** The elements of the file `name` that are not deleted. */
+async function liveElements(root: string, name = EDITED_FILE): Promise<Filed["elements"]> {
+  return (await filed(root, name)).elements.filter(({ isDeleted }) => !isDeleted)
+}
+
+/** Draws a rectangle from the middle of the editor's `canvas` with the rectangle tool. */
+async function drawRectangle(viewer: Locator, canvas: Locator) {
+  const page = viewer.page()
+  await viewer.getByTestId("toolbar-rectangle").click()
+  const { x, y, width, height } = (await canvas.boundingBox())!
+  await page.mouse.move(x + width / 2, y + height / 2)
+  await page.mouse.down()
+  await page.mouse.move(x + width / 2 + 120, y + height / 2 + 80, { steps: 4 })
+  await page.mouse.up()
+}
 
 async function filed(root: string, name = EDITED_FILE): Promise<Filed> {
   return JSON.parse(await readFile(join(root, name), "utf8"))
@@ -615,27 +678,31 @@ async function shownImages(root: string, name: string): Promise<number> {
   return elements.filter(({ type, fileId, isDeleted }) => type === "image" && !isDeleted && fileId !== undefined && files[fileId] !== undefined).length
 }
 
-test("a drawing in a Files tab opens in the editor, which saves a shape and a dropped screenshot into the file, and the file opens as a picture again", async ({ page, context }, info) => {
+/** Closes the tab of the drawing `name`. */
+async function closeTab(page: Page, name = EDITED_FILE) {
+  await page.getByRole("button", { name: `Close ${name}`, exact: true }).click()
+}
+
+test("a drawing in a Files tab opens straight in the editor, which saves a shape and a dropped screenshot into the file, and closing its tab writes nothing unless it holds an edit, which it saves at once", async ({ page, context }, info) => {
   const { root, errors, external } = await drawFlow(page, context, info, "drawing-edit")
   const original = drawingFile([BOX])
   await writeFile(join(root, EDITED_FILE), original)
   const viewer = await openInFiles(page, EDITED_FILE)
-  await expectDrawn(viewer.getByRole("img"))
-  const edit = viewer.getByRole("button", { name: EDIT, exact: true })
+  const canvas = viewer.locator(EDITOR_CANVAS)
   if (info.project.name !== "desktop") {
-    await expect(edit, "a phone gets no editor").toHaveCount(0)
+    await expectDrawn(viewer.getByRole("img"))
+    await expect(canvas, "a phone gets no editor").toHaveCount(0)
     return
   }
 
-  await edit.click()
-  const canvas = viewer.locator("canvas.interactive")
   await expect(canvas).toBeVisible()
+  await expect(viewer.locator(".media-toolbar button"), "nothing to press to start or end editing").toHaveText([ADD_TO_CHAT, ADD_SELECTION])
   await expect(page.locator(".default-sidebar-trigger"), "the Library stays out").toBeHidden()
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
+  await closeTab(page)
+  await expect(viewer).toHaveCount(0)
   expect(await readFile(join(root, EDITED_FILE), "utf8"), "opening and closing the editor writes nothing").toBe(original)
 
-  await edit.click()
+  await openInFiles(page, EDITED_FILE)
   await expect(canvas).toBeVisible()
   await viewer.getByTestId("toolbar-rectangle").click()
   const { x, y } = (await canvas.boundingBox())!
@@ -659,12 +726,13 @@ test("a drawing in a Files tab opens in the editor, which saves a shape and a dr
   expect(image!.mimeType).toBe("image/png")
   expect(pngSize({ data: image!.dataURL.slice(image!.dataURL.indexOf(",") + 1) } as Block), "the editor shrinks a screenshot to its longest side").toEqual({ width: KEPT_SIDE, height: KEPT_SIDE / 2 })
 
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
-  await expect(viewer.getByRole("status"), "the saved drawing draws whole").toHaveText("")
+  await canvas.click({ position: { x: 10, y: 10 } })
+  await drawRectangle(viewer, canvas)
+  await closeTab(page)
+  await expect.poll(async () => (await filed(root)).elements.filter(({ type }) => type === "rectangle").length, "closing the tab saves the last shape").toBe(3)
   await openInFiles(page, EDITED_FILE)
-  await expectDrawn(viewer.getByRole("img"))
-  await expect(viewer.getByRole("status")).toHaveText("")
+  await expect(canvas, "the saved drawing opens in the editor again").toBeVisible()
+  await expect(viewer.getByRole("status")).toHaveText(SAVED)
   await shoot(page, info, SHOTS, "edited")
   expect(errors).toEqual([])
   expect(external).toEqual([])
@@ -675,12 +743,8 @@ test("the editor takes dropped photos into a drawing past 8 MiB until one would 
   const { root, errors, external } = await drawFlow(page, context, info, "drawing-heavy")
   await writeFile(join(root, HEAVY_FILE), drawingFile([BOX]))
   const viewer = await openInFiles(page, HEAVY_FILE)
-  await expectDrawn(viewer.getByRole("img"))
-  const edit = viewer.getByRole("button", { name: EDIT, exact: true })
   if (info.project.name !== "desktop") return
-
-  await edit.click()
-  const canvas = viewer.locator("canvas.interactive")
+  const canvas = viewer.locator(EDITOR_CANVAS)
   await expect(canvas).toBeVisible()
   await canvas.click({ position: { x: 10, y: 10 } })
   const refused = page.locator("[data-sonner-toast]").filter({ hasText: IMAGE_TOO_HEAVY })
@@ -691,14 +755,13 @@ test("the editor takes dropped photos into a drawing past 8 MiB until one would 
     if (!(await refused.isVisible())) taken++
   }
   await expect(refused, "a photo too many is refused").toBeVisible()
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expect(viewer.getByRole("status")).toHaveText(SAVED)
   expect(await shownImages(root, HEAVY_FILE), "the file keeps the photos taken and leaves out the refused one").toBe(taken)
   expect((await stat(join(root, HEAVY_FILE))).size, "the drawing holds more than any other file may").toBeGreaterThan(FILE_BYTES)
 
   await openInFiles(page, HEAVY_FILE)
-  await expectDrawn(viewer.getByRole("img"))
-  await expect(viewer.getByRole("status"), "the drawing draws whole").toHaveText("")
-  await expect(edit, "and stays editable").toBeVisible()
+  await expect(canvas, "the drawing draws whole, so it opens in the editor again").toBeVisible()
+  await expect(viewer.getByRole("status")).toHaveText(SAVED)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
@@ -710,10 +773,8 @@ async function editing(page: Page, context: BrowserContext, info: TestInfo, name
   const original = drawingFile(elements, files)
   await writeFile(join(flow.root, EDITED_FILE), original)
   const viewer = await openInFiles(page, EDITED_FILE)
-  await expectDrawn(viewer.getByRole("img"))
   if (info.project.name !== "desktop") return null
-  await viewer.getByRole("button", { name: EDIT, exact: true }).click()
-  const canvas = viewer.locator("canvas.interactive")
+  const canvas = viewer.locator(EDITOR_CANVAS)
   await expect(canvas).toBeVisible()
   await canvas.click({ position: { x: 10, y: 10 } })
   return { ...flow, original, viewer, canvas }
@@ -775,9 +836,103 @@ test("the editor's Search sidebar, context menu, and keys reach no library, expo
   expect(context.pages(), "no link opened a tab").toHaveLength(pages)
   expect(await page.evaluate(() => (window as unknown as { __reached: string[] }).__reached), "nothing saved, opened, or copied a picture").toEqual([])
   expect(downloads).toEqual([])
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
+  await closeTab(page)
+  await expect(viewer).toHaveCount(0)
   expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+/** Has `add` add a picture and its block to the chat, opens the chat from the toast, sends `prompt`
+ * there, and answers the texts and the sizes of the pictures that prompt carried. */
+async function addAndSend(page: Page, prompts: Block[][], add: () => Promise<void>, prompt: string): Promise<{ texts: string[]; pictures: Size[] }> {
+  await add()
+  await toast(page, ADDED_TWO).last().getByRole("button", { name: "Open chat", exact: true }).click()
+  await expect(page.getByTestId("attachment-chip").filter({ visible: true })).toHaveCount(2)
+  const input = page.getByTestId("prompt")
+  await input.fill(prompt)
+  await input.press("Enter")
+  const sent = () => prompts.find((blocks) => blocks.some((block) => block.text === prompt))
+  await expect.poll(sent).toBeTruthy()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  return { texts: sent()!.flatMap((block) => block.resource?.text ?? []), pictures: sent()!.filter((block) => block.type === "image").map(pngSize) }
+}
+
+test("Add to chat in a drawing's tab adds a picture of the drawing and a block that names its file, and Add selection to chat, from the toolbar or the context menu, a picture of the selected shapes and a block that names each", async ({ page, context }, info) => {
+  const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-add-to-chat")
+  const original = drawingFile([FILLED_BOX, FILLED_NOTE])
+  const path = join(root, EDITED_FILE)
+  await writeFile(path, original)
+  const viewer = await openInFiles(page, EDITED_FILE)
+  const addSelection = viewer.getByRole("button", { name: ADD_SELECTION, exact: true })
+  const addDrawing = () => viewer.getByRole("button", { name: ADD_TO_CHAT, exact: true }).click()
+  if (info.project.name !== "desktop") {
+    await expectDrawn(viewer.locator("img"))
+    await expect(addSelection, "a picture has no selection").toHaveCount(0)
+    const { texts, pictures } = await addAndSend(page, prompts, addDrawing, ADDED_DRAWING)
+    expect(texts).toEqual([drawingBlock(path)])
+    expect(aspect(pictures[0]), "a picture of both shapes, one above the other").toBeLessThan(1)
+    return
+  }
+  const canvas = viewer.locator(EDITOR_CANVAS)
+  const backToDrawing = async () => {
+    await page.locator(`[data-testid="file-tab"][data-path="${EDITED_FILE}"]`).click()
+    await expect(canvas).toBeVisible()
+  }
+  await expect(canvas).toBeVisible()
+  await expect(addSelection, "nothing is selected yet").toBeDisabled()
+  const { width, height } = (await canvas.boundingBox())!
+
+  const whole = await addAndSend(page, prompts, addDrawing, ADDED_DRAWING)
+  expect(whole.texts).toEqual([drawingBlock(path)])
+  expect(aspect(whole.pictures[0]), "a picture of both shapes, one above the other").toBeLessThan(1)
+
+  await backToDrawing()
+  await canvas.click({ position: { x: width / 2, y: height / 2 - SHAPE_OFFSET } })
+  const box = await addAndSend(page, prompts, () => addSelection.click(), ADDED_BOX)
+  expect(box.texts).toEqual([selectionBlock(path, [FILLED_BOX])])
+  expect(aspect(box.pictures[0]), "a picture of one shape").toBeGreaterThan(1)
+
+  await backToDrawing()
+  await canvas.click({ button: "right", position: { x: width / 2, y: height / 2 + SHAPE_OFFSET } })
+  const offered = viewer.locator(`.context-menu [data-testid="${OFFERED_ITEM}"]`)
+  await expect(offered).toHaveText(ADD_SELECTION)
+  const note = await addAndSend(page, prompts, () => offered.click(), ADDED_NOTE)
+  expect(note.texts).toEqual([selectionBlock(path, [FILLED_NOTE])])
+
+  await backToDrawing()
+  await canvas.click({ button: "right", position: { x: CORNER, y: CORNER } })
+  await expect(viewer.locator(".context-menu"), "the canvas's own menu").toBeVisible()
+  await expect(offered, "offers no selection").toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await closeTab(page)
+  expect(await readFile(path, "utf8"), "adding to the chat writes nothing").toBe(original)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("Add to chat in a drawing tab's menu adds the picture of the drawing and the block the toolbar's does, with the shape just drawn", async ({ page, context }, info) => {
+  const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-tab-add-to-chat")
+  const path = join(root, EDITED_FILE)
+  await writeFile(path, drawingFile([FILLED_BOX, FILLED_NOTE]))
+  const viewer = await openInFiles(page, EDITED_FILE)
+  if (info.project.name !== "desktop") return
+  const canvas = viewer.locator(EDITOR_CANVAS)
+  await expect(canvas).toBeVisible()
+  await expect(page.getByTestId("chat"), "the drawing's turn ended, so the prompts below go at once").toHaveAttribute("data-busy", "false")
+  const tab = page.locator(`[data-testid="file-tab"][data-path="${EDITED_FILE}"]`)
+  const fromToolbar = await addAndSend(page, prompts, () => viewer.getByRole("button", { name: ADD_TO_CHAT, exact: true }).click(), ADDED_DRAWING)
+  await tab.click()
+  await expect(canvas).toBeVisible()
+  await drawRectangle(viewer, canvas)
+  const fromMenu = await addAndSend(page, prompts, async () => {
+    await tab.click({ button: "right" })
+    await page.getByRole("menuitem", { name: ADD_TO_CHAT, exact: true }).click()
+  }, ADDED_EDITED)
+
+  expect(fromMenu.texts).toEqual(fromToolbar.texts)
+  expect(fromMenu.pictures[0], "the picture holds the shape drawn just before").not.toEqual(fromToolbar.pictures[0])
+  expect((await liveElements(root)).filter(({ type }) => type === "rectangle")).toHaveLength(2)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
@@ -867,64 +1022,158 @@ test("an image pasted with elements that the package cannot load, though this br
 
   await paste(page, canvas, clipboard([{ ...UNLOADED_PHOTOS[0], x: 300 }], { [UNLOADED_IMAGE.id]: UNLOADED_IMAGE }))
   await expect(toast(page, IMAGE_UNREADABLE)).toBeVisible()
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
-  await expect(viewer.getByRole("status"), "the drawing draws whole").toHaveText("")
-  await expect(viewer.getByRole("button", { name: EDIT, exact: true }), "and stays editable").toBeVisible()
+  await expect(viewer.getByRole("status")).toHaveText(SAVED)
   expect(await shownImages(root, EDITED_FILE)).toBe(0)
+  await openInFiles(page, EDITED_FILE)
+  await expect(canvas, "the drawing draws whole, so it opens in the editor again").toBeVisible()
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
 
-test("Done right after an image goes in waits for the editor to admit it, and saves it", async ({ page, context }, info) => {
-  const opened = await editing(page, context, info, "drawing-done")
-  if (!opened) return
-  const { root, viewer, canvas, errors, external } = opened
-
-  await drop(canvas, { url: await page.evaluate(shadedUrl, SCREENSHOT) })
-  await expect(viewer.getByRole("status")).toHaveText(UNSAVED)
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
-  expect(await shownImages(root, EDITED_FILE)).toBe(1)
-  await expect(viewer.getByRole("status")).toHaveText("")
-  expect(errors).toEqual([])
-  expect(external).toEqual([])
-})
-
-test("Reload after a conflict shows the file as another program wrote it, and the viewer after Done shows the file as it is once read, though another program put back the version the editor opened", async ({ page, context }, info) => {
+test("Reload after a conflict reads the file another program wrote, a picture with why while the editor cannot edit it, and the editor opens again once it can, and follows the file while it holds no edit", async ({ page, context }, info) => {
   const opened = await editing(page, context, info, "drawing-reload")
   if (!opened) return
   const { root, original, viewer, canvas, errors, external } = opened
-  const picture = viewer.getByRole("img")
-  const rectangle = async () => {
-    await viewer.getByTestId("toolbar-rectangle").click()
-    const { x, y } = (await canvas.boundingBox())!
-    await page.mouse.move(x + 300, y + 300)
-    await page.mouse.down()
-    await page.mouse.move(x + 420, y + 380, { steps: 4 })
-    await page.mouse.up()
-  }
+  const status = viewer.getByRole("status")
 
   await writeFile(join(root, EDITED_FILE), drawingFile([BOX, EMBED]))
-  await rectangle()
+  await drawRectangle(viewer, canvas)
   const conflict = viewer.getByTestId("drawing-conflict")
   await conflict.getByRole("button", { name: RELOAD, exact: true }).click()
   await page.getByRole("dialog").getByRole("button", { name: RELOAD, exact: true }).click()
-  await expect(viewer.getByRole("status"), "Reload reads the file from disk").toHaveText(readOnlyText([leftOutText("embeds", 1)]))
+  await expect(status, "Reload reads the file from disk").toHaveText(readOnlyText([leftOutText("embeds", 1)]))
+  await expectDrawn(viewer.getByRole("img"))
 
   await writeFile(join(root, EDITED_FILE), original)
-  await expect(viewer.getByRole("status")).toHaveText("")
-  await expectDrawn(picture)
-  const opening = await naturalSize(picture)
-  await viewer.getByRole("button", { name: EDIT, exact: true }).click()
+  await expect(canvas, "the file another program put back opens in the editor").toBeVisible()
+  await expect(status).toHaveText(SAVED)
   await canvas.click({ position: { x: 10, y: 10 } })
-  await rectangle()
+  await drawRectangle(viewer, canvas)
   await expect.poll(async () => (await filed(root)).elements.length).toBe(2)
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(picture)
-  await expect.poll(async () => aspect(await naturalSize(picture)), "the viewer shows the saved drawing").not.toBeCloseTo(aspect(opening), 1)
-  await writeFile(join(root, EDITED_FILE), original)
-  await expect.poll(async () => aspect(await naturalSize(picture)), "and the file another program put back").toBeCloseTo(aspect(opening), 1)
+  const shown = await canvas.elementHandle()
+  await writeFile(join(root, EDITED_FILE), drawingFile([BOX, NOTE]))
+  await expect.poll(() => shown!.evaluate((element) => element.isConnected), "the editor opens the file another program wrote").toBe(false)
+  await canvas.click({ position: { x: 10, y: 10 } })
+  await drawRectangle(viewer, canvas)
+  await expect.poll(async () => (await liveElements(root)).map(({ type }) => type).sort(), "and saves the next shape over it").toEqual(["ellipse", "rectangle", "rectangle"])
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+/** Lets every turn the scripted model holds go on. */
+async function releaseModel(page: Page) {
+  const { modelOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await page.request.post(`${modelOrigin}/release`)
+}
+
+/** The results of the tool calls the scripted model has been sent. */
+async function toolResults(): Promise<string[]> {
+  const log = await readFile(join(process.env.E2E_ARTIFACTS!, "model.jsonl"), "utf8").catch(() => "")
+  return log.split("\n").filter(Boolean).flatMap((line) => (JSON.parse(line) as { toolResults: string[] }).toolResults)
+}
+
+/** Sends `prompt` from the chat beside the editor. */
+async function sendBeside(page: Page, prompt: string) {
+  await page.getByTestId("prompt").fill(prompt)
+  await page.getByTestId("send").click()
+}
+
+/** Holds each file write the page sends from here on until the function this answers runs. */
+async function holdWrites(page: Page): Promise<() => void> {
+  let letGo = () => {}
+  const held = new Promise<void>((resolve) => (letGo = resolve))
+  await page.route(
+    (url) => url.pathname.endsWith(WRITE_ROUTE),
+    async (route) => {
+      await held
+      await route.continue()
+    },
+  )
+  return letGo
+}
+
+/** Settles once the server asks the page's editors to save, on a socket the page opens from here on. */
+function editorSaveAsked(page: Page): Promise<void> {
+  return new Promise((resolve) => page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => String(payload).includes(EDITOR_SAVE) && resolve())))
+}
+
+test("an agent's call that writes the drawing open in the editor holds it view-only, waits for the person's last shape to save, and its version merges in, which the person's undo, redo and save keep", async ({ page, context }, info) => {
+  const asked = editorSaveAsked(page)
+  const opened = await editing(page, context, info, "drawing-turns", [BOX, NOTE])
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+  const status = viewer.getByRole("status")
+  const tools = viewer.getByTestId("toolbar-rectangle")
+  const shapes = async () => (await liveElements(root)).map(({ id, type, backgroundColor }) => (id === BOX.id ? `${type} ${backgroundColor}` : type)).sort()
+  await canvas.click({ position: { x: 10, y: 10 } })
+  await page.keyboard.press("Control+a")
+  await viewer.locator('[data-openpopup="elementBackground"]').click()
+  await viewer.locator(`button[title*="${PERSON_FILL}"]`).first().click()
+  await page.keyboard.press("Escape")
+  await expect.poll(shapes, "the person's fill saves").toEqual(["ellipse", `rectangle ${PERSON_FILL}`])
+  await besideChat(page, canvas)
+
+  try {
+    await sendBeside(page, DRAWING_TURNS_PROMPT)
+    await expect(page.getByText(DRAWING_TURNS_WAIT, { exact: true })).toBeVisible()
+    const letWritesGo = await holdWrites(page)
+    await canvas.click({ position: { x: 10, y: 10 } })
+    await drawRectangle(viewer, canvas)
+    await releaseModel(page)
+    await expect(status, "the snippet the model writes holds the editor").toHaveText(AGENT_EDITING)
+    await expect(tools, "view-only").toBeHidden()
+    await expect(viewer.getByRole("button", { name: STOP, exact: true })).toBeVisible()
+    await shoot(page, info, SHOTS, "agent-editing")
+
+    await releaseModel(page)
+    const replied = page.getByText(DRAWING_TURNS_REPLY, { exact: true })
+    await Promise.race([asked, replied.waitFor()])
+    expect((await liveElements(root)).length, "the person's shape is still on its way to the file as the call asks for it").toBe(2)
+    letWritesGo()
+    await expect(replied).toBeVisible()
+    await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+    expect(await toolResults(), "the call read the person's shape").toContainEqual(expect.stringContaining(`${DRAWING_SEEN}3`))
+    await expect(status, "the editor takes edits once the call ends").toHaveText(SAVED)
+    await expect(tools).toBeVisible()
+    expect(await shapes(), "the agent's version, with the person's shape").toEqual(["rectangle", `rectangle ${DRAWING_AGENT_FILL}`])
+
+    await viewer.getByTestId("button-undo").click()
+    await expect.poll(shapes, "undo takes back the person's shape alone, and the save keeps the deleted note deleted").toEqual([`rectangle ${DRAWING_AGENT_FILL}`])
+    for (let step = 0; step < HISTORY_STEPS; step++) await viewer.getByTestId("button-undo").click({ force: true })
+    await expect(status).toHaveText(SAVED)
+    expect(await shapes(), "undo skips the person's fill, which the agent's changed since").toEqual([`rectangle ${DRAWING_AGENT_FILL}`])
+    for (let step = 0; step <= HISTORY_STEPS; step++) await viewer.getByTestId("button-redo").click({ force: true })
+    await expect.poll(shapes, "redo brings the person's shape back beside the agent's fill").toEqual(["rectangle", `rectangle ${DRAWING_AGENT_FILL}`])
+    await expect(status).toHaveText(SAVED)
+  } finally {
+    await releaseModel(page)
+  }
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("Stop on an editor an agent's call holds view-only stops the turn, and the editor takes edits again", async ({ page, context }, info) => {
+  const opened = await editing(page, context, info, "drawing-stop")
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+  const status = viewer.getByRole("status")
+  await besideChat(page, canvas)
+
+  try {
+    await sendBeside(page, DRAWING_STOP_PROMPT)
+    await expect(status).toHaveText(AGENT_EDITING)
+    await expect(viewer.getByTestId("toolbar-rectangle"), "view-only").toBeHidden()
+    await viewer.getByRole("button", { name: STOP, exact: true }).click()
+    await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+    await expect(status, "the editor takes edits once the turn stops").toHaveText(SAVED)
+    await canvas.click({ position: { x: 10, y: 10 } })
+    await drawRectangle(viewer, canvas)
+    await expect.poll(async () => (await liveElements(root)).length, "the editor saves the shape").toBe(2)
+    const box = (await liveElements(root)).find(({ id }) => id === BOX.id)
+    expect(box?.backgroundColor, "the stopped call wrote nothing").not.toBe(DRAWING_AGENT_FILL)
+  } finally {
+    await releaseModel(page)
+  }
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
@@ -1045,22 +1294,6 @@ const heldPromptSent = (prompts: Block[][]) => prompts.some((prompt) => prompt.s
 const releaseHeld = (page: Page) => page.evaluate(() => (window as unknown as { __releaseHeld: () => void }).__releaseHeld())
 const heldReads = (page: Page) => page.evaluate(() => (window as unknown as { __heldReads: number }).__heldReads)
 
-test("Done on a drawing with no edit yet waits for an image the editor is still verifying, and saves it", async ({ page, context }, info) => {
-  await holdFiles(page)
-  const opened = await editing(page, context, info, "drawing-done-held")
-  if (!opened) return
-  const { root, viewer, canvas, errors, external } = opened
-
-  await drop(canvas, { url: await page.evaluate(shadedUrl, { width: 40, height: 20 }), name: HELD })
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expect(canvas, "the editor stays while it verifies the image").toBeVisible()
-  await releaseHeld(page)
-  await expectDrawn(viewer.getByRole("img"))
-  expect(await shownImages(root, EDITED_FILE)).toBe(1)
-  expect(errors).toEqual([])
-  expect(external).toEqual([])
-})
-
 test("a prompt sent while the editor verifies an image waits until the file holds it", async ({ page, context }, info) => {
   await holdFiles(page)
   const opened = await editing(page, context, info, "drawing-send-held")
@@ -1088,23 +1321,6 @@ async function besideChat(page: Page, canvas: Locator) {
   await expect(page.getByTestId("center-pane")).toHaveCount(2)
   await expect(canvas, "the editor goes on beside the chat").toBeVisible()
 }
-
-test("Done on a drawing with no edit yet waits for an image pasted while the editor reads what type it is, and saves it", async ({ page, context }, info) => {
-  await holdFiles(page)
-  const opened = await editing(page, context, info, "drawing-done-pasting")
-  if (!opened) return
-  const { root, viewer, canvas, errors, external } = opened
-
-  await paste(page, canvas, { url: await page.evaluate(shadedUrl, { width: 40, height: 20 }), name: HELD_PASTE })
-  await expect.poll(() => heldReads(page), "the editor reads the pasted image's type").toBe(1)
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expect(canvas, "the editor stays while it reads the image").toBeVisible()
-  await releaseHeld(page)
-  await expectDrawn(viewer.getByRole("img"))
-  expect(await shownImages(root, EDITED_FILE)).toBe(1)
-  expect(errors).toEqual([])
-  expect(external).toEqual([])
-})
 
 test("a prompt sent while the editor reads what type a pasted image is waits until the file holds it", async ({ page, context }, info) => {
   await holdFiles(page)
@@ -1156,22 +1372,6 @@ async function pasteFromMenu(page: Page, viewer: Locator, canvas: Locator) {
 
 const shownTypes = ({ elements }: Filed) => elements.filter(({ isDeleted }) => !isDeleted).map(({ type }) => type)
 
-test("Done on a drawing with no edit yet waits for a paste the context menu chose while it reads the clipboard, and saves it", async ({ page, context }, info) => {
-  await holdClipboard(page, MENU_PASTED)
-  const opened = await editing(page, context, info, "drawing-done-menu-paste")
-  if (!opened) return
-  const { root, viewer, canvas, errors, external } = opened
-
-  await pasteFromMenu(page, viewer, canvas)
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expect(canvas, "the editor stays while Paste reads the clipboard").toBeVisible()
-  await releaseHeld(page)
-  await expectDrawn(viewer.getByRole("img"))
-  expect(shownTypes(await filed(root)), "the file holds the text Paste read").toEqual(["rectangle", "text"])
-  expect(errors).toEqual([])
-  expect(external).toEqual([])
-})
-
 test("a prompt sent while a paste the context menu chose reads the clipboard waits until the file holds it", async ({ page, context }, info) => {
   await holdClipboard(page, MENU_PASTED)
   const opened = await editing(page, context, info, "drawing-send-menu-paste")
@@ -1208,10 +1408,8 @@ test("an edit made and a mode turned on while a paste the context menu chose rea
   await page.locator(".Modal__background").click({ position: { x: 1, y: 1 } })
   await expect(failure).toHaveCount(0)
   await expect(exitZen, "the editor stays in zen mode").toBeVisible()
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
-  const { appState } = JSON.parse(await readFile(join(root, EDITED_FILE), "utf8")) as { appState: { gridModeEnabled?: boolean } }
-  expect(appState.gridModeEnabled, "the file keeps the grid turned on during the read").toBe(true)
+  const grid = async () => (JSON.parse(await readFile(join(root, EDITED_FILE), "utf8")) as { appState: { gridModeEnabled?: boolean } }).appState.gridModeEnabled
+  await expect.poll(grid, "the file keeps the grid turned on during the read").toBe(true)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
@@ -1223,10 +1421,11 @@ test("a paste the context menu chose that reads the clipboard until the drawing'
   const { root, original, viewer, canvas, errors, external } = opened
 
   await pasteFromMenu(page, viewer, canvas)
-  await page.getByRole("button", { name: `Close ${EDITED_FILE}`, exact: true }).click()
+  await closeTab(page)
   await expect(viewer).toHaveCount(0)
   await releaseHeld(page)
-  await expectDrawn((await openInFiles(page, EDITED_FILE)).getByRole("img"))
+  await openInFiles(page, EDITED_FILE)
+  await expect(canvas).toBeVisible()
   expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
   expect(errors).toEqual([])
   expect(external).toEqual([])
@@ -1249,7 +1448,7 @@ test("an image dropped before the person pans and zooms, while the editor verifi
   await holdFiles(page)
   const opened = await editing(page, context, info, "drawing-panned-held")
   if (!opened) return
-  const { root, viewer, canvas, errors, external } = opened
+  const { root, canvas, errors, external } = opened
 
   await drop(canvas, { url: await page.evaluate(shadedUrl, { width: 40, height: 20 }), name: HELD })
   await expect.poll(() => heldReads(page), "the editor verifies the dropped image").toBe(1)
@@ -1260,8 +1459,6 @@ test("an image dropped before the person pans and zooms, while the editor verifi
   await releaseHeld(page)
   await expect.poll(() => shownImages(root, EDITED_FILE)).toBe(1)
   expectDroppedOnBox(await imageCentre(root))
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
@@ -1289,20 +1486,22 @@ test("an image dropped into a drawing whose tab is hidden before the editor veri
 
   await page.locator(`[data-testid="file-tab"][data-path="${EDITED_FILE}"]`).click()
   await expect(canvas).toBeVisible()
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
-  expect(await shownImages(root, EDITED_FILE), "the drawing shows it when its tab is back").toBe(1)
+  await expect(viewer.getByRole("status")).toHaveText(SAVED)
+  expect(await shownImages(root, EDITED_FILE), "the drawing holds it when its tab is back").toBe(1)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
 
 /** Makes the file picker hand the page the image `TINY_PNG` holds, named `name`, or else, without
- * `name`, end as when the person cancels it. */
+ * `name`, end as when the person cancels it, and count how often it opened. */
 async function pickerChooses(page: Page, name?: string) {
   await page.addInitScript(({ name, url }) => {
     const bytes = Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (char) => char.charCodeAt(0))
-    Object.assign(window, {
+    const state = { __pickerOpens: 0 }
+    Object.assign(window, state, {
       showOpenFilePicker: async () => {
+        state.__pickerOpens += 1
+        Object.assign(window, state)
         if (name === undefined) throw new DOMException("The user aborted a request.", "AbortError")
         return [{ kind: "file", name, getFile: async () => new File([bytes], name, { type: "image/png" }) }]
       },
@@ -1326,53 +1525,25 @@ async function pickerNeverAnswers(page: Page) {
 }
 const pickerOpens = (page: Page) => page.evaluate(() => (window as unknown as { __pickerOpens: number }).__pickerOpens)
 
-test("Done on a drawing with no edit yet waits for an image picked from the image tool while the editor reads what type it is, and saves it", async ({ page, context }, info) => {
-  await holdFiles(page)
-  await pickerChooses(page, HELD_PASTE)
-  const opened = await editing(page, context, info, "drawing-done-picked")
-  if (!opened) return
-  const { root, viewer, canvas, errors, external } = opened
+test.describe("a prompt sent right after the image tool's file picker", () => {
+  for (const [ended, answer] of [["is cancelled", pickerChooses], ["went away without an answer", pickerNeverAnswers]] as const)
+    test(`${ended} goes at once and leaves the file as it was`, async ({ page, context }, info) => {
+      await answer(page)
+      const opened = await editing(page, context, info, `drawing-unpicked-${answer.name}`)
+      if (!opened) return
+      const { root, original, canvas, prompts, errors, external } = opened
+      await besideChat(page, canvas)
+      await canvas.click({ position: { x: 10, y: 10 } })
 
-  await page.keyboard.press(IMAGE_TOOL_KEY)
-  await expect.poll(() => heldReads(page), "the editor reads the picked image's type").toBe(1)
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expect(canvas, "the editor stays while it reads the image").toBeVisible()
-  await releaseHeld(page)
-  await expectDrawn(viewer.getByRole("img"))
-  expect(await shownImages(root, EDITED_FILE)).toBe(1)
-  expect(errors).toEqual([])
-  expect(external).toEqual([])
-})
-
-test("Done right after the image tool's file picker is cancelled closes the editor at once", async ({ page, context }, info) => {
-  await pickerChooses(page)
-  const opened = await editing(page, context, info, "drawing-done-unpicked")
-  if (!opened) return
-  const { root, original, viewer, canvas, errors, external } = opened
-
-  await page.keyboard.press(IMAGE_TOOL_KEY)
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expect(canvas).toHaveCount(0)
-  await expectDrawn(viewer.getByRole("img"))
-  expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
-  expect(errors).toEqual([])
-  expect(external).toEqual([])
-})
-
-test("Done while the image tool's file picker went away without an answer closes the editor at once", async ({ page, context }, info) => {
-  await pickerNeverAnswers(page)
-  const opened = await editing(page, context, info, "drawing-done-unanswered")
-  if (!opened) return
-  const { root, original, viewer, canvas, errors, external } = opened
-
-  await page.keyboard.press(IMAGE_TOOL_KEY)
-  await expect.poll(() => pickerOpens(page), "the image tool opened the file picker").toBe(1)
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expect(canvas).toHaveCount(0)
-  await expectDrawn(viewer.getByRole("img"))
-  expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
-  expect(errors).toEqual([])
-  expect(external).toEqual([])
+      await page.keyboard.press(IMAGE_TOOL_KEY)
+      await expect.poll(() => pickerOpens(page), "the image tool opened the file picker").toBe(1)
+      await page.getByTestId("prompt").fill(HELD_PROMPT)
+      await page.getByTestId("prompt").press("Enter")
+      await expect.poll(() => heldPromptSent(prompts)).toBe(true)
+      expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
+      expect(errors).toEqual([])
+      expect(external).toEqual([])
+    })
 })
 
 test("an editor closed while an image it took from the image tool waits for its file holds no prompt afterwards", async ({ page, context }, info) => {
@@ -1384,7 +1555,7 @@ test("an editor closed while an image it took from the image tool waits for its 
 
   await page.keyboard.press(IMAGE_TOOL_KEY)
   await expect.poll(() => heldReads(page), "the image tool put in a placeholder and verifies the image").toBe(1)
-  await page.getByRole("button", { name: `Close ${EDITED_FILE}`, exact: true }).click()
+  await closeTab(page)
   await expect(viewer).toHaveCount(0)
   await page.getByTestId("prompt").fill(HELD_PROMPT)
   await page.getByTestId("prompt").press("Enter")
@@ -1407,18 +1578,14 @@ test("each image the editor takes shows its own bytes: a pasted one under an id 
   const residentFile = (id: string) => ({ id, mimeType: "image/png", dataURL: resident, created: 1 })
   await writeFile(join(flow.root, EDITED_FILE), drawingFile([shared, named], { [SHARED_ID]: residentFile(SHARED_ID), [digest]: residentFile(digest) }))
   const viewer = await openInFiles(page, EDITED_FILE)
-  await expectDrawn(viewer.getByRole("img"))
   if (info.project.name !== "desktop") return
-  await viewer.getByRole("button", { name: EDIT, exact: true }).click()
-  const canvas = viewer.locator("canvas.interactive")
+  const canvas = viewer.locator(EDITOR_CANVAS)
   await expect(canvas).toBeVisible()
   await canvas.click({ position: { x: 10, y: 10 } })
 
   await paste(page, canvas, clipboard([{ ...shared, id: "pasted" }], { [SHARED_ID]: { id: SHARED_ID, mimeType: "image/png", dataURL: pasted } }))
   await drop(canvas, { url: dropped })
   await expect.poll(() => shownImages(flow.root, EDITED_FILE)).toBe(4)
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
   const { elements, files } = await filed(flow.root)
   const shown = elements.filter(({ type }) => type === "image").map(({ fileId }) => files[fileId!]!.dataURL)
   expect(shown.slice(0, 3), "the drawing's images, then the pasted one").toEqual([resident, resident, pasted])
@@ -1439,15 +1606,13 @@ test("an image filed under an id a plain object holds as its own field keeps sho
   await page.mouse.down()
   await page.mouse.move(x + 420, y + 380, { steps: 4 })
   await page.mouse.up()
-  await viewer.getByRole("button", { name: DONE, exact: true }).click()
-  await expectDrawn(viewer.getByRole("img"))
+  await expect.poll(async () => (await filed(root)).elements.filter(({ type }) => type === "rectangle").length).toBe(2)
   const { elements, files } = await filed(root)
   const image = elements.find(({ type }) => type === "image")!
   expect([image.fileId === INHERITED_ID, files[image.fileId!]?.dataURL], "the image goes on under an id of its own").toEqual([false, photo])
 
   await openInFiles(page, EDITED_FILE)
-  await expectDrawn(viewer.getByRole("img"))
-  await expect(viewer.getByRole("status"), "and the drawing draws whole").toHaveText("")
+  await expect(canvas, "and the drawing draws whole, so it opens in the editor again").toBeVisible()
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })

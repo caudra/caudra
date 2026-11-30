@@ -1246,6 +1246,7 @@ mod tests {
 
         app.update(agent_msg(AgentEvent::Injected {
             text: PEER_TEXT.into(),
+            message_id: None,
             task_event: None,
             peer_event: Some(origin),
             automation_event: None,

@@ -30,7 +30,7 @@ use caudra_agent::HistorySnapshot;
 use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::context::ContextKey;
 use caudra_agent::headless::RewindError;
-use caudra_agent::notice::stored_notices;
+use caudra_agent::notice::{Conversation, stored_notices};
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
@@ -1304,6 +1304,7 @@ impl App {
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
+            Conversation::Main,
             inserts,
             restored.turns,
             Path::new(&self.state.session.cwd),
@@ -2494,6 +2495,7 @@ fn subagent_display(
         tool_outputs,
         tool_output_lines,
         show_reminders,
+        Conversation::Task,
         restored.rows,
         restored.turns,
         root,

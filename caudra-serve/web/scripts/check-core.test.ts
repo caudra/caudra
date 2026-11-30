@@ -30,3 +30,7 @@ test.each([
 test("shared code can use phone globals and locals named like worker globals", () => {
   expect(() => check('export const read = (caches: string) => ({ caches, data: new TextEncoder().encode(caches), id: crypto.randomUUID() })')).not.toThrow()
 })
+
+test("shared code can wait for React Native's next frame as the browser's", () => {
+  expect(() => check("export const later = (run: () => void) => cancelAnimationFrame(requestAnimationFrame(run))")).not.toThrow()
+})

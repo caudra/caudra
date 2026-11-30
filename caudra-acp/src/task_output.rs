@@ -18,7 +18,7 @@ use crate::dispatch::ext_response;
 use crate::errors::{invalid_request, invalid_target, parse_params};
 use crate::outbound::{Caller, Outbound};
 use crate::server::Server;
-use crate::structured::{EVENT_METHOD, PAGE_BYTES};
+use crate::structured::{shell_lines, shell_tail};
 
 pub(crate) const TASK_OUTPUT: &str = "_caudra/task/output";
 pub(crate) const TASK_OUTPUT_FEATURE: &str = "task/output";
@@ -97,11 +97,6 @@ impl Target {
     }
 }
 
-/// The last [`PAGE_BYTES`] of `text`, cut at a character boundary.
-fn tail(text: &str) -> &str {
-    &text[text.ceil_char_boundary(text.len().saturating_sub(PAGE_BYTES))..]
-}
-
 /// What shell `card` of `cards` printed: `text`, of which only the tail is told.
 fn report(card: &TaskCard, cards: &[TaskCard], text: &str, bytes: usize) -> Value {
     let mut report = json!({
@@ -109,8 +104,9 @@ fn report(card: &TaskCard, cards: &[TaskCard], text: &str, bytes: usize) -> Valu
         "invocationId": card.invocation_id,
         "toolCallId": card.call_id,
         "state": card.state,
-        "tail": tail(text),
+        "tail": shell_tail(text),
         "bytes": bytes,
+        "lines": shell_lines(text),
     });
     if let Some(subagent) = job_subagent(&card.owner, cards) {
         report[SUBAGENT_FIELD] = json!(subagent);
@@ -189,6 +185,14 @@ impl Server {
     }
 }
 
+/// A `taskOutput` event's params, of the shell run `invocation` of
+/// `subagent`, the session's own when absent.
+pub(crate) struct Told {
+    invocation: String,
+    subagent: Option<String>,
+    params: Value,
+}
+
 /// The `taskOutput` events a session's running background shells call for,
 /// each sent once per change of what it printed.
 pub(crate) struct OutputWatch {
@@ -205,9 +209,10 @@ impl OutputWatch {
     }
 
     /// The events for what the running shells of `cards` printed since the
-    /// last look, by the live output `shells` holds. Forgets the shells that
-    /// stopped running.
-    pub(crate) fn observe(&mut self, cards: &[TaskCard], shells: &ShellSnapshot) -> Vec<Value> {
+    /// last look, by the live output `shells` holds, each beside the shell
+    /// run it tells of and the subagent whose shell it is. Forgets the shells
+    /// that stopped running.
+    pub(crate) fn observe(&mut self, cards: &[TaskCard], shells: &ShellSnapshot) -> Vec<Told> {
         let mut events = Vec::new();
         let mut running = HashMap::new();
         for card in cards
@@ -225,7 +230,11 @@ impl OutputWatch {
             {
                 let mut event = live_report(card, cards, lines);
                 event[TYPE_FIELD] = json!(TASK_OUTPUT_EVENT);
-                events.push(json!({ "sessionId": self.parent, "runId": null, "event": event }));
+                events.push(Told {
+                    invocation: card.invocation_id.clone(),
+                    subagent: job_subagent(&card.owner, cards),
+                    params: json!({ "sessionId": self.parent, "runId": null, "event": event }),
+                });
             }
             running.insert(card.invocation_id.clone(), revision);
         }
@@ -236,19 +245,24 @@ impl OutputWatch {
     fn watching(&self) -> bool {
         !self.told.is_empty()
     }
+
+    fn running(&self, invocation: &str) -> bool {
+        self.told.contains_key(invocation)
+    }
 }
 
 /// Tells structured clients what the session's running background shells
 /// print, at most every [`PUSH_INTERVAL`], until the pump that spawned it
-/// drops it.
+/// drops it. A client attaching meanwhile is told the latest of each.
 pub(crate) async fn watch(background: BackgroundTasks, outbound: Outbound, parent: SessionId) {
     let shells = background.shells();
     let mut watch = OutputWatch::new(parent);
     loop {
         let changed = future::or(shells.listen(), background.listen());
-        for params in watch.observe(background.snapshot().cards(), &shells.snapshot()) {
-            outbound.notify_structured(EVENT_METHOD, params);
+        for told in watch.observe(background.snapshot().cards(), &shells.snapshot()) {
+            outbound.task_tail(&told.invocation, told.subagent.as_deref(), told.params);
         }
+        outbound.task_outputs_running(|invocation| watch.running(invocation));
         if watch.watching() {
             Timer::after(PUSH_INTERVAL).await;
         } else {
@@ -273,6 +287,7 @@ mod tests {
         CALL, INVOCATION, RUNNING, SUCCEEDED, TASK, shell_card, shell_result,
     };
     use crate::errors::unknown_session;
+    use crate::structured::{PAGE_BYTES, TAIL_LINES};
     use crate::test_support::{FIXTURE_SESSION_ID, PROMPT_ID, TestServer, web_fixture};
 
     const PARENT: &str = "parent-session";
@@ -316,7 +331,7 @@ mod tests {
         watch
             .observe(cards, shells)
             .into_iter()
-            .map(|params| params["event"].clone())
+            .map(|told| told.params["event"].clone())
             .collect()
     }
 
@@ -337,12 +352,13 @@ mod tests {
             [json!({
                 "type": TASK_OUTPUT_EVENT, "taskId": TASK, "invocationId": INVOCATION,
                 "toolCallId": CALL, "state": RUNNING,
-                "tail": PRINTED, "bytes": PRINTED.len(),
+                "tail": PRINTED, "bytes": PRINTED.len(), "lines": 1,
             })]
         );
         assert!(unchanged.is_empty());
         assert_eq!(changed[0]["tail"], both);
         assert_eq!(changed[0]["bytes"], both.len());
+        assert_eq!(changed[0]["lines"], 2);
     }
 
     #[test]
@@ -376,9 +392,25 @@ mod tests {
         let (_buffer, shells) = printing(&[PRINTED]);
         let mut watch = OutputWatch::new(SessionId::from(PARENT));
 
-        let told = events(&mut watch, &subagent_cards(), &shells);
+        let told = watch.observe(&subagent_cards(), &shells);
 
-        assert_eq!(told[0][SUBAGENT_FIELD], SUBAGENT);
+        assert_eq!(told[0].params["event"][SUBAGENT_FIELD], SUBAGENT);
+        assert_eq!(told[0].subagent.as_deref(), Some(SUBAGENT));
+    }
+
+    #[test]
+    fn a_long_output_tells_how_many_lines_its_tail_leaves_out() {
+        let rows: Vec<String> = (0..2 * TAIL_LINES).map(|row| row.to_string()).collect();
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let (_buffer, shells) = printing(&rows);
+        let mut watch = OutputWatch::new(SessionId::from(PARENT));
+
+        let [event] = events(&mut watch, &[shell_card(RUNNING, None)], &shells)
+            .try_into()
+            .unwrap();
+
+        assert_eq!(event["lines"], 2 * TAIL_LINES);
+        assert_eq!(event["tail"].as_str().unwrap().lines().count(), TAIL_LINES);
     }
 
     #[test]
@@ -476,10 +508,11 @@ mod tests {
         }
         let (_buffer, shells) = printing(&[PRINTED]);
         let cards = subagent_cards();
-        let [pushed] = OutputWatch::new(SessionId::from(FIXTURE_SESSION_ID))
-            .observe(&cards, &shells)
-            .try_into()
-            .unwrap();
+        let [Told { params: pushed, .. }] = <[Told; 1]>::try_from(
+            OutputWatch::new(SessionId::from(FIXTURE_SESSION_ID)).observe(&cards, &shells),
+        )
+        .ok()
+        .unwrap();
         let ended = shell_card(SUCCEEDED, Some(shell_result(PRINTED)));
 
         web_fixture("task-output", &by_task);

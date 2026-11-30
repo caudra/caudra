@@ -11,6 +11,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/com
 import { EVENTS_PATH } from "@/events/stream"
 import { EDITOR_KEYS, TAB_KEYS, type Keybinding } from "#web/lib/keybindings"
 import { SELF_NODE } from "@/lib/node"
+import { offerAttach } from "@/media/editors"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "#web/workbench/editors"
@@ -25,6 +26,7 @@ const ROOT = "/repo"
 const SESSION = "s1"
 const CHANGED = "src/a.ts"
 const OTHER = "b.ts"
+const DRAWING = "flow.excalidraw"
 const COMMIT = "0123456789abcdef0123456789abcdef01234567"
 const file = (path: string): CenterTab => ({ kind: "file", ...WORKTREE, path })
 const SEPARATOR = "---"
@@ -134,6 +136,42 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
     "Split left",
     "Split up",
   ])
+})
+
+test("Add to chat in a file tab's menu adds a mention of the file, and in a drawing's tab adds the drawing as its toolbar does", async () => {
+  const store = setup()
+  const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
+  const drawingTab = tabId(file(OTHER))
+  const drawingAttached: string[] = []
+  const withdraw = offerAttach(drawingTab, () => drawingAttached.push(drawingTab))
+  await openMenu(store, tabId(file(CHANGED)))
+  await act(async () => item("Add to chat").click())
+  closeMenus()
+  await openMenu(store, drawingTab)
+  await act(async () => item("Add to chat").click())
+  withdraw()
+
+  expect(attachments()).toMatchObject([{ name: CHANGED }])
+  expect(drawingAttached).toEqual([drawingTab])
+})
+
+test("Add to chat in a drawing's tab waits until the drawing offers its picture, and adds no mention of the file meanwhile", async () => {
+  const store = setup()
+  const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
+  const drawing = file(DRAWING)
+  const attached: string[] = []
+  store.getState().openCenterTab(drawing, { focus: true })
+  await openMenu(store, tabId(drawing))
+  const loading = item("Add to chat").getAttribute("aria-disabled")
+  await act(async () => item("Add to chat").click())
+  closeMenus()
+  const withdraw = offerAttach(tabId(drawing), () => attached.push(DRAWING))
+  await openMenu(store, tabId(drawing))
+  const offered = item("Add to chat").getAttribute("aria-disabled")
+  await act(async () => item("Add to chat").click())
+  withdraw()
+
+  expect([loading, offered, attachments(), attached]).toEqual(["true", null, [], [DRAWING]])
 })
 
 test.each([WRAP, MINIMAP, "Code intelligence", "Automatic completion"])("%s in a file tab's menu turns the setting over for every editor", async (label) => {

@@ -10,6 +10,7 @@ import { headerDecisions, loudDecisions } from "@/chat/decisions"
 import { noticeStackSummary, observationParts } from "@/chat/observation"
 import { isSecretAsk } from "@/chat/question"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
+import { boxedHeader, boxesOutput } from "@/chat/output-box"
 import { useStreaming } from "@/chat/streaming"
 import type { GroupRow, NoticeGroupRow, TimelineRow } from "@/chat/timeline"
 import { ROW_LABELS } from "@/chat/row-actions"
@@ -34,6 +35,7 @@ import { DeferredBody } from "~/chat/tools/deferred"
 import { Delegated } from "~/chat/tools/delegated"
 import { BodyButton } from "~/chat/tools/kit"
 import { Fold, ToolLine } from "~/chat/tools/line"
+import { useOutputBox } from "~/chat/tools/output-box"
 import { Icon } from "~/ui/icon"
 import { icons, toolIcons } from "~/ui/icons"
 import { StatusPill } from "~/ui/status-pill"
@@ -158,25 +160,29 @@ function settledMedia(call: ToolCallState): MediaItem[] {
 /** A call in its tier: a line that opens on request, or open from the time
  * the web draws it as a card or a window, as a write or a running shell, and
  * open from then on. The reader's choice outlives the row, which the list
- * draws again as it scrolls back. */
+ * draws again as it scrolls back. While a shell command's output box shows,
+ * the box's status line tells its time and how it ended, and the line does not. */
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
-  const [open, setOpen] = useOpen(useFoldKey(id), item?.type === "tool" && tierOf(item.call) !== "row")
-  const openOutput = useOpenOutput(item?.type === "tool" ? item : undefined)
-  if (item?.type !== "tool") return null
-  const parts = headerOf(item.call)
-  const icon = toolIcons[toolEntry(item.call.structured?.card?.family, item.call.toolName).icon]
+  const tool = item?.type === "tool" ? item : undefined
+  const [open, setOpen] = useOpen(useFoldKey(id), tool !== undefined && tierOf(tool.call) !== "row")
+  const openOutput = useOpenOutput(tool)
+  const box = useOutputBox(tool !== undefined && boxesOutput(tool.call), tool?.call.execution ?? "unknown", tool?.id)
+  if (tool === undefined) return null
+  const header = headerOf(tool.call)
+  const parts = open && box.held ? boxedHeader(header) : header
+  const icon = toolIcons[toolEntry(tool.call.structured?.card?.family, tool.call.toolName).icon]
   return (
     <RowActions target={{ kind: "item", key: id }} label={rowName(parts)}>
       {(actions) => (
         <View testID="tool-row" className="gap-2">
           <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
-            <ToolBody item={item} />
-            <OpenFileAction call={item.call} />
+            <ToolBody item={tool} box={box} qualifier={header.qualifier} />
+            <OpenFileAction call={tool.call} />
           </Fold>
-          <DecisionChips decisions={headerDecisions(item)} />
-          {item.call.toolName === DELEGATING_TOOL && <Delegated callId={item.id} />}
-          <MediaList items={settledMedia(item.call)} />
+          <DecisionChips decisions={headerDecisions(tool)} />
+          {tool.call.toolName === DELEGATING_TOOL && <Delegated callId={tool.id} />}
+          <MediaList items={settledMedia(tool.call)} />
         </View>
       )}
     </RowActions>
@@ -185,7 +191,8 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
 
 /** A run of reads, searches and commands as one line that opens to each
  * call, open while any of them or its turn runs, as the web's is. A run of
- * one is its call alone. */
+ * one is its call alone, drawn in the same place, so the call keeps its row,
+ * and its output box, when a second joins and the line comes above it. */
 const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
   const { ids } = row
   const foldKey = useFoldKey(row.key)
@@ -193,7 +200,7 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
   const summary = workSummary(tools)
   const running = useTranscript((transcript) => transcript.turns.byId[row.turn]?.state === "running")
   const [open, setOpen] = useOpen(foldKey, summary.open > 0 || running)
-  if (ids.length === 1) return <ToolRow id={ids[0]} />
+  const single = ids.length === 1
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
       {summary.open > 0 && <ActivityIndicator size="small" />}
@@ -203,15 +210,15 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
     </View>
   )
   return (
-    <View testID="work-group">
-      <Fold line={line} open={open} toggle={() => setOpen(!open)}>
-        <View className="gap-1 pl-4">
+    <View testID={single ? undefined : "work-group"}>
+      <Fold line={line} open={single || open} toggle={single ? null : () => setOpen(!open)} headless={single}>
+        <View className={single ? undefined : "gap-1 pl-4"}>
           {ids.map((id) => (
             <ToolRow key={id} id={id} />
           ))}
         </View>
       </Fold>
-      {!open && <DecisionChips warnings decisions={loudDecisions(tools)} />}
+      {!single && !open && <DecisionChips warnings decisions={loudDecisions(tools)} />}
     </View>
   )
 })

@@ -6,13 +6,19 @@
 use std::collections::HashMap;
 
 use caudra_agent::notice::autopilot::{autopilot_notice, decision_notice};
-use caudra_agent::notice::{InjectedRows, NoticeLogs, NoticeSource, SessionNotice, session_notice};
+use caudra_agent::notice::{
+    Conversation, InjectedOrigin, InjectedRows, NoticeLogs, NoticeSource, SessionNotice,
+    session_notice,
+};
 use caudra_agent::types::AutopilotEvent;
-use caudra_agent::{AgentEvent, GoalVerdict};
+use caudra_agent::{AgentEvent, GoalVerdict, History};
 use caudra_providers::HistoryItem;
 use caudra_storage::auth::now_millis;
 use caudra_storage::autopilot::StoredAutopilotDecision;
+use serde::Serialize;
 use serde_json::{Value, json};
+
+use crate::structured;
 
 /// A structured client of a session offering it is sent `notice` events: live, and replayed
 /// among the stored conversation.
@@ -21,7 +27,10 @@ pub(crate) const NOTICE_EVENT: &str = "notice";
 /// Reminders the harness wrote show as rows: a client folds them, and can hide them.
 const SHOW_REMINDERS: bool = true;
 const STORED_EVENT: &str = "stored";
-const HISTORY_EVENT: &str = "history";
+pub(crate) const HISTORY_EVENT: &str = "history";
+/// Marks an event id that names a message by where it stands, in a transcript whose messages
+/// keep no id of their own.
+pub(crate) const POSITION_MARK: &str = "@";
 
 /// The `notice` event `notice` sends, without what only the agent reads.
 pub(crate) fn notice_event(notice: &SessionNotice) -> Value {
@@ -45,6 +54,15 @@ pub(crate) struct ReplayedNotice {
     pub(crate) position: usize,
     pub(crate) event_id: String,
     pub(crate) event: Value,
+}
+
+/// A notice a page of a task's conversation holds, which the message at `message_index` told.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PageNotice {
+    pub(crate) event_id: String,
+    pub(crate) event: Value,
+    pub(crate) message_index: usize,
 }
 
 /// The notices a replay of `items` tells, in transcript order: what the harness wrote into the
@@ -83,6 +101,55 @@ pub(crate) fn replayed_notices(
     let mut notices: Vec<_> = observations.chain(logged).collect();
     notices.sort_by_key(|notice| notice.position);
     notices
+}
+
+/// The notices a page of a task's conversation holds: for each message from message `from` on
+/// that the harness wrote, the `injected` event its live run told. Where the messages keep
+/// their `ids`, it names the message it is kept under, so a client shown it both ways draws it
+/// once, and every read of the page tells it under the same event id. A history whose items do
+/// not line up with its messages tells none.
+pub(crate) fn task_notices(history: &History, from: usize, ids: bool) -> Vec<PageNotice> {
+    let mut injected = InjectedRows::of(Conversation::Task);
+    let messages: Vec<_> = history
+        .active_items()
+        .chunk_by(|left, right| left.group_id == right.group_id)
+        .collect();
+    if messages.len() != history.len() {
+        return Vec::new();
+    }
+    messages
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, items)| {
+            let row = items
+                .iter()
+                .filter_map(|item| injected.restore(item, SHOW_REMINDERS))
+                .next()?;
+            let (task_event, peer_event, automation_event) = match row.origin {
+                InjectedOrigin::Task(origin) => (Some(origin), None, None),
+                InjectedOrigin::Peer(origin) => (None, Some(origin), None),
+                InjectedOrigin::Automation(origin) => (None, None, Some(origin)),
+                InjectedOrigin::Autopilot | InjectedOrigin::Reminder => (None, None, None),
+            };
+            let event = structured::event(&AgentEvent::Injected {
+                text: row.text,
+                message_id: ids.then_some(items[0].group_id),
+                task_event,
+                peer_event,
+                automation_event,
+                autopilot_event: None,
+            })?;
+            let event_id = match ids {
+                true => format!("{HISTORY_EVENT}:{}", items[0].group_id),
+                false => format!("{HISTORY_EVENT}:{POSITION_MARK}{index}"),
+            };
+            (index >= from).then_some(PageNotice {
+                event_id,
+                event,
+                message_index: index,
+            })
+        })
+        .collect()
 }
 
 /// Follows a main session's events to the rows they draw. A row its log keeps is slotted by its
@@ -227,6 +294,7 @@ mod tests {
     fn stall_prompt() -> AgentEvent {
         AgentEvent::Injected {
             text: STALL_PROMPT.into(),
+            message_id: None,
             task_event: None,
             peer_event: None,
             automation_event: None,

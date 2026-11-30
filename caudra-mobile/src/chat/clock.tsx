@@ -21,9 +21,21 @@ function appClock(): ClockApi {
   return shared
 }
 
-/** How long it is since `since`, kept current by the app's clock: only this leaf draws again as it ticks. */
-export function Clock({ since, prefix, testID = "clock", className = "text-xs text-muted-foreground" }: { since: number; prefix?: string; testID?: string; className?: string }) {
-  const [text, setText] = useState(() => formatElapsed(Math.max(0, Date.now() - since)))
+/** How long it is since `since`, as `format` says it, kept current by the app's clock: only this leaf draws again as it ticks. */
+export function Clock({
+  since,
+  prefix,
+  format = formatElapsed,
+  testID = "clock",
+  className = "text-xs text-muted-foreground",
+}: {
+  since: number
+  prefix?: string
+  format?: (ms: number) => string
+  testID?: string
+  className?: string
+}) {
+  const [text, setText] = useState(() => format(Math.max(0, Date.now() - since)))
   useLayoutEffect(() => {
     const leaf = {
       get textContent() {
@@ -33,8 +45,8 @@ export function Clock({ since, prefix, testID = "clock", className = "text-xs te
         if (value !== null) setText(value)
       },
     }
-    return appClock().watch(leaf, since)
-  }, [since])
+    return appClock().watch(leaf, since, format)
+  }, [since, format])
   return (
     <Text testID={testID} className={className}>
       {prefix}

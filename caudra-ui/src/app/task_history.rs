@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use caudra_agent::notice::Conversation;
 use caudra_agent::{TaskCard, Tracked, background::TaskHistoryPage};
 use caudra_storage::{
     background::{BackgroundCursor, JobKind},
@@ -169,6 +170,7 @@ impl App {
                         &outputs,
                         &lines,
                         reminders,
+                        Conversation::Task,
                         restored.rows,
                         restored.turns,
                         &root,

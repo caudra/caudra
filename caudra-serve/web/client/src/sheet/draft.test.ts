@@ -3,7 +3,7 @@ import { parser as javascript } from "@lezer/javascript"
 
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
-import { activeSessionDrafts, DRAFT_CELLS, DRAFT_COLUMNS, DRAFT_ROWS, draftedWrites, sessionDrafts, type DraftBook, type DraftedWrite } from "./draft"
+import { activeSessionDrafts, DRAFT_CELLS, DRAFT_COLUMNS, DRAFT_ROWS, draftedDrawings, draftedWrites, sessionDrafts, type DraftBook, type DraftedWrite } from "./draft"
 
 const parser = javascript.configure({ dialect: "ts" })
 const PATH = "reports/budget.xlsx"
@@ -19,6 +19,8 @@ const OPENED = `const ${HANDLE} = await sheet.open("${PATH}")\n`
 const ESCAPED = ["\\x41\\u0042\\u{43}\\uD83D\\uDE00", "it\\'s\\\\", "\\0end", "a\\\nb"].join(",")
 const NO_MORE = { rows: 0, columns: 0 }
 const HIGH_SURROGATE = /[\ud800-\udbff]$/
+const DRAWING_PATH = "docs/flow.excalidraw"
+const FLOW = "flow"
 
 function write(book: DraftBook, rows: string[][], complete = true, anchor = ANCHOR): DraftedWrite {
   return { book, anchor, rows, more: NO_MORE, complete }
@@ -226,5 +228,23 @@ describe("sessionDrafts", () => {
     ["writes no sheet", [announced("console.log(1)")]],
   ])("a call that %s drafts nothing", (_name, events) => {
     expect(sessionDrafts(session(...events), parser)).toEqual([])
+  })
+})
+
+describe("draftedDrawings", () => {
+  test.each<[string, string, string[]]>([
+    ["an update naming the path", `await drawing.update("${DRAWING_PATH}", "check", { x: 40 })`, [DRAWING_PATH]],
+    ["an add whose elements the model still writes", `await drawing.add('${DRAWING_PATH}', [{ type: "rect`, [DRAWING_PATH]],
+    ["a delete through a const the help page binds", `const ${FLOW} = "${DRAWING_PATH}"\nawait drawing.delete(${FLOW}, ["a"])`, [DRAWING_PATH]],
+    ["a create through a let", `let ${FLOW} = \`${DRAWING_PATH}\`\nawait drawing.create(${FLOW})`, [DRAWING_PATH]],
+    ["a read", `await drawing.read("${DRAWING_PATH}")`, []],
+    ["a path the model is still writing", `await drawing.update("docs/fl`, []],
+    ["a path a template builds", `await drawing.update(\`docs/\${name}.excalidraw\`, "a", {})`, []],
+    ["a variable set twice", `let ${FLOW} = "${DRAWING_PATH}"\n${FLOW} = "other.excalidraw"\nawait drawing.add(${FLOW}, [])`, []],
+    ["a variable set after the call", `await drawing.add(${FLOW}, [])\nconst ${FLOW} = "${DRAWING_PATH}"`, []],
+    ["a drawing the snippet defines itself", `const drawing = { update() {} }\nawait drawing.update("${DRAWING_PATH}", "a", {})`, []],
+    ["another module's call", `await sheet.update("${DRAWING_PATH}", "a", {})`, []],
+  ])("%s", (_name, code, paths) => {
+    expect(draftedDrawings(code, parser)).toEqual(paths)
   })
 })

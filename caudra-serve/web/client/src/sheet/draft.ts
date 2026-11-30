@@ -12,6 +12,10 @@ export const DRAFT_COLUMNS = 50
 export const DRAFT_CELLS = 2_000
 const SHEET = "sheet"
 const WRITE = "write"
+const DRAWING = "drawing"
+/** The members of `drawing` that write the drawing their first argument names. */
+const DRAWING_WRITES: ReadonlySet<string> = new Set(["create", "add", "update", "delete"])
+const NO_PATHS: readonly string[] = []
 const OPENERS: ReadonlySet<string> = new Set(["open", "create"])
 const BINDINGS: ReadonlySet<string> = new Set(["const", "let"])
 const LITERALS: ReadonlySet<string> = new Set(["String", "TemplateString"])
@@ -92,6 +96,7 @@ interface Parse {
 
 const parses: Parse[] = []
 const sessionsDrafted = new WeakMap<object, { openCalls: readonly string[]; parser: Parser; drafts: readonly CallDrafts[] }>()
+const sessionsDrawing = new WeakMap<object, { openCalls: readonly string[]; parser: Parser; paths: readonly string[] }>()
 
 /** The writes each of `session`'s calls that has yet to start drafts, in the order the calls
  * opened, read again whenever the session changes. The same session gives the same list. */
@@ -108,6 +113,21 @@ export function sessionDrafts(session: Pick<ChatSession, "entities" | "openCalls
   const drafts = found.length === 0 ? NO_DRAFTS : found
   sessionsDrafted.set(session.entities, { openCalls: session.openCalls, parser, drafts })
   return drafts
+}
+
+/** The paths of the drawings that `session`'s calls that have yet to start draft writes to, as their
+ * snippets name them, read again whenever the session changes. */
+export function sessionDrawingDrafts(session: Pick<ChatSession, "entities" | "openCalls">, parser: Parser): readonly string[] {
+  const cached = sessionsDrawing.get(session.entities)
+  if (cached?.openCalls === session.openCalls && cached.parser === parser) return cached.paths
+  const found = session.openCalls.flatMap((key) => {
+    const item = session.entities[key]
+    const snippet = item?.type === "tool" ? unstartedSnippet(item) : null
+    return snippet === null ? [] : draftedDrawings(snippet, parser)
+  })
+  const paths = found.length === 0 ? NO_PATHS : found
+  sessionsDrawing.set(session.entities, { openCalls: session.openCalls, parser, paths })
+  return paths
 }
 
 /** `sessionDrafts` of the session the chat shows. */
@@ -131,11 +151,25 @@ function unstartedSnippet({ call }: ToolItem): string | null {
  * interpolation counts, and a grid the server would refuse once whole counts for nothing. */
 export function draftedWrites(code: string, parser: Parser): DraftedWrite[] {
   if (!code.includes(SHEET)) return []
-  const scan = scanned(code, parser)
+  const scan = scanned(code, parser, (call) => moduleMember(code, call, SHEET) === WRITE, bind)
   if (scan.definitions.has(SHEET)) return []
   return scan.writes.flatMap((call) => {
     const write = draftedWrite(code, call, scan)
     return write === null ? [] : [write]
+  })
+}
+
+/** The paths of the drawings the `drawing` calls that `code` makes write to, as far as it goes, in
+ * order. Only a call whose first argument is a whole string literal counts, or a variable that one
+ * `const` or `let` before it sets to one and nothing assigns again. */
+export function draftedDrawings(code: string, parser: Parser): string[] {
+  if (!code.includes(DRAWING)) return []
+  const scan = scanned(code, parser, (call) => DRAWING_WRITES.has(moduleMember(code, call, DRAWING) ?? ""), bindText)
+  if (scan.definitions.has(DRAWING)) return []
+  return scan.writes.flatMap((call) => {
+    const [target] = argumentsOf(code, call) ?? []
+    const named = target === undefined ? null : bookOf(code, target, call, scan)
+    return named !== null && "path" in named && (target.name === "VariableName" || literalOf(code, target)?.complete) ? [named.path] : []
   })
 }
 
@@ -156,13 +190,14 @@ function syntax(code: string, parser: Parser): Tree {
   return tree
 }
 
-function scanned(code: string, parser: Parser): Scan {
+/** The calls of `code` that `writes` picks, with what `bind` keeps of its declarations. */
+function scanned(code: string, parser: Parser, writes: (call: SyntaxNode) => boolean, bind: (code: string, declaration: SyntaxNode, bindings: Map<string, Binding>) => void): Scan {
   const scan: Scan = { writes: [], definitions: new Map(), assigned: new Set(), bindings: new Map() }
   syntax(code, parser).iterate({
     enter: (ref) => {
       switch (ref.name) {
         case "CallExpression":
-          if (sheetMember(code, ref.node) === WRITE) scan.writes.push(ref.node)
+          if (writes(ref.node)) scan.writes.push(ref.node)
           break
         case "VariableDefinition": {
           const name = code.slice(ref.from, ref.to)
@@ -182,16 +217,34 @@ function scanned(code: string, parser: Parser): Scan {
   return scan
 }
 
-/** The member of `sheet` that `call` calls, if it calls one. */
-function sheetMember(code: string, call: SyntaxNode): string | null {
+/** The member of the module `module` that `call` calls, if it calls one. */
+function moduleMember(code: string, call: SyntaxNode, module: string): string | null {
   const callee = call.firstChild
   const object = callee?.name === "MemberExpression" ? callee.firstChild : null
   const property = callee?.lastChild
-  return object && property && text(code, object) === SHEET ? text(code, property) : null
+  return object && property && text(code, object) === module ? text(code, property) : null
 }
 
 /** Keeps each `const|let name = await sheet.open|create("path", …)` of `declaration`. */
 function bind(code: string, declaration: SyntaxNode, bindings: Map<string, Binding>) {
+  bindValues(code, declaration, bindings, (value) => {
+    const opened = value.name === "AwaitExpression" ? value.lastChild : null
+    if (!opened || !OPENERS.has(moduleMember(code, opened, SHEET) ?? "")) return null
+    const [path] = argumentsOf(code, opened) ?? []
+    return path === undefined ? null : literalOf(code, path)
+  })
+}
+
+/** Keeps each `const|let name = "path"` of `declaration` whose literal is whole. */
+function bindText(code: string, declaration: SyntaxNode, bindings: Map<string, Binding>) {
+  bindValues(code, declaration, bindings, (value) => {
+    const literal = literalOf(code, value)
+    return literal?.complete ? literal : null
+  })
+}
+
+/** Keeps each name `declaration` declares with `const` or `let` whose value `path` reads a path from. */
+function bindValues(code: string, declaration: SyntaxNode, bindings: Map<string, Binding>, path: (value: SyntaxNode) => Literal | null) {
   const keyword = declaration.firstChild
   const scope = declaration.parent
   if (!keyword || !BINDINGS.has(keyword.name) || !scope) return
@@ -200,10 +253,7 @@ function bind(code: string, declaration: SyntaxNode, bindings: Map<string, Bindi
     let equals = name.nextSibling
     if (equals?.name === "TypeAnnotation") equals = equals.nextSibling
     const value = equals?.name === "Equals" ? equals.nextSibling : null
-    const opened = value?.name === "AwaitExpression" ? value.lastChild : null
-    if (!opened || !OPENERS.has(sheetMember(code, opened) ?? "")) continue
-    const [path] = argumentsOf(code, opened) ?? []
-    const literal = path === undefined ? null : literalOf(code, path)
+    const literal = value ? path(value) : null
     if (literal) bindings.set(text(code, name), { path: literal.text, declared: declaration.to, scope: { from: scope.from, to: scope.to } })
   }
 }

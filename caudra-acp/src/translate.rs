@@ -12,6 +12,7 @@ use agent_client_protocol_schema::v1::{
     ToolCallUpdateFields, ToolKind, Usage, UsageUpdate,
 };
 use caudra_agent::mentions;
+use caudra_agent::restart::is_task_nudge;
 use caudra_agent::session::anchor::ThoughtRuns;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::{
@@ -804,11 +805,31 @@ pub fn replay_history_from(
     media: Option<&MediaStore>,
     from: usize,
 ) -> Vec<SessionUpdate> {
-    replay_messages(registry, history, cwd, home, media, from, false).0
+    replay_messages(registry, history, cwd, home, media, from, ReplayOf::Session).0
 }
 
-/// What [`replay_history_from`] shows, each update naming the index of its
-/// message, and how many of its updates are shown once each message is.
+/// What [`replay_history_from`] shows of a task's conversation.
+pub(crate) fn replay_task_history_from(
+    registry: &ToolRegistry,
+    history: &History,
+    cwd: &Path,
+    home: Option<&Path>,
+    media: Option<&MediaStore>,
+    from: usize,
+) -> Vec<SessionUpdate> {
+    let task = ReplayOf::Task { indexed: false };
+    replay_messages(registry, history, cwd, home, media, from, task).0
+}
+
+/// Whose conversation a replay shows, and whether each update names the index of its message.
+#[derive(Clone, Copy)]
+enum ReplayOf {
+    Session,
+    Task { indexed: bool },
+}
+
+/// What [`replay_task_history_from`] shows, each update naming the index of
+/// its message, and how many of its updates are shown once each message is.
 pub(crate) fn replay_history_indexed(
     registry: &ToolRegistry,
     history: &History,
@@ -817,7 +838,8 @@ pub(crate) fn replay_history_indexed(
     media: Option<&MediaStore>,
     from: usize,
 ) -> (Vec<SessionUpdate>, Vec<usize>) {
-    replay_messages(registry, history, cwd, home, media, from, true)
+    let task = ReplayOf::Task { indexed: true };
+    replay_messages(registry, history, cwd, home, media, from, task)
 }
 
 /// What [`replay_history`] shows, and how many of its updates are shown once
@@ -829,7 +851,7 @@ pub(crate) fn replay_history_ends(
     home: Option<&Path>,
     media: Option<&MediaStore>,
 ) -> (Vec<SessionUpdate>, Vec<usize>) {
-    replay_messages(registry, history, cwd, home, media, 0, false)
+    replay_messages(registry, history, cwd, home, media, 0, ReplayOf::Session)
 }
 
 fn replay_messages(
@@ -839,15 +861,17 @@ fn replay_messages(
     home: Option<&Path>,
     media: Option<&MediaStore>,
     from: usize,
-    indexed: bool,
+    of: ReplayOf,
 ) -> (Vec<SessionUpdate>, Vec<usize>) {
     let mut ends = Vec::with_capacity(history.len());
     let ids = message_ids(history);
+    let indexed = matches!(of, ReplayOf::Task { indexed: true });
     let mut replay = Replay {
         registry,
         cwd,
         home,
         media,
+        task: matches!(of, ReplayOf::Task { .. }),
         names: HashMap::new(),
         updates: Vec::new(),
     };
@@ -885,6 +909,8 @@ struct Replay<'a> {
     /// Where the images a restored session references are read back from,
     /// since the protocol carries them inline.
     media: Option<&'a MediaStore>,
+    /// The conversation is a task's, whose prompt can be the reminder a restart wrote.
+    task: bool,
     /// The tool each replayed call ran, which its result names again.
     names: HashMap<&'a str, &'a str>,
     updates: Vec<SessionUpdate>,
@@ -1006,7 +1032,10 @@ impl<'a> Replay<'a> {
         if msg.is_observation() {
             return;
         }
-        if let Some(text) = msg.user_text() {
+        if let Some(text) = msg
+            .user_text()
+            .filter(|text| !(self.task && is_task_nudge(text)))
+        {
             let mut update = user_text(text, id);
             if let Some(commission) = reported_commission(msg) {
                 structured::extend(&mut update, json!({ META_PEER_COMMISSION: commission }));

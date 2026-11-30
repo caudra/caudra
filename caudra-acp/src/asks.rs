@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::child_work::ChildView;
+use crate::editors::CLIENT_EDITOR_SAVES;
 use crate::elicitation::ReplyFormat;
 use crate::outbound::{
     AskCaps, AskKind, Outbound, PendingState, ProjectedAmendment, Rendering, Undeliverable,
@@ -94,6 +95,9 @@ pub(crate) struct ClientProfile {
     /// Whether the structured client announced `caudra/nativeQuestions`: a session it starts
     /// asks the agent's own questions as `_caudra/question`, as a tab's does.
     pub(crate) native_questions: bool,
+    /// Whether the client announced `caudra/editorSaves`: it shows files in editors, which save
+    /// when asked before an agent call works on their file.
+    pub(crate) editor_saves: bool,
 }
 
 /// The session updates ACP lets an agent send only to a client that said it
@@ -112,6 +116,7 @@ impl ClientProfile {
             questions_as_permission: self.asks_via_permission,
             plan_choice: self.plan_choice,
             task_queue: self.task_queue,
+            editor_saves: self.editor_saves,
         }
     }
 
@@ -154,6 +159,7 @@ impl ClientProfile {
             plan_choice: flag(CLIENT_PLAN_CHOICE),
             task_queue: structured && flag(CLIENT_TASK_QUEUE),
             native_questions: structured && flag(CLIENT_NATIVE_QUESTIONS),
+            editor_saves: flag(CLIENT_EDITOR_SAVES),
         }
     }
 
@@ -1586,6 +1592,15 @@ mod tests {
     fn only_a_structured_client_answers_native_questions(capabilities: Value) -> bool {
         let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
         ClientProfile::from_initialize(&serde_json::from_value(request).unwrap()).native_questions
+    }
+
+    #[test_case(json!({"_meta": {CLIENT_EDITOR_SAVES: true}}) => true ; "a_client_that_announced_it")]
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1}}) => false ; "a_client_that_never_did")]
+    fn only_a_client_that_announced_editors_is_asked_to_save(capabilities: Value) -> bool {
+        let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
+        ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
+            .ask_caps()
+            .editor_saves
     }
 
     /// A flagged client's session keeps the agent's own question tools, and its MCP servers
