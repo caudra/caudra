@@ -187,7 +187,8 @@ export async function verifiedBytes(file: Blob): Promise<Uint8Array<ArrayBuffer>
  * Images wait for their file, those on their way in, and those placed before their file is named.
  * One check runs at a time, on the latest scene: at once when it shows an image no check admitted,
  * and otherwise only when a save asks for it. `refuse` takes the images a check refused out of the
- * editor, with the check's reason, and again whenever one comes back, as by redo. Once the editor is
+ * editor, with the check's reason, and again whenever one comes back, as by redo; a check of a scene
+ * the editor no longer shows refuses nothing, and the latest is checked instead. Once the editor is
  * gone, a save waits for nothing it would still bring in. */
 export class Admission<S extends Shown, T> {
   readonly #snapshot: (scene: S) => T
@@ -305,6 +306,7 @@ export class Admission<S extends Shown, T> {
         this.#admitted = { revision, refusals, snapshot }
         continue
       }
+      if (revision !== this.#revision) continue
       const unpassed = [...added].filter(([key]) => !this.#passed.has(key))
       const blamed = unpassed.length > 0 ? unpassed : [...added]
       for (const [key] of blamed) this.#refused.set(key, reason)

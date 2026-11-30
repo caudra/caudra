@@ -247,6 +247,19 @@ test("a check admits only the scene it checked, so a scene that changed while it
   expect((await settling)?.elements).toEqual([BOX, moved])
 })
 
+test("a refusal of a scene the editor no longer shows takes nothing out, and the scene it shows is checked", async () => {
+  const { admitting, checks, refused } = admission()
+  const corrected = { ...PHOTO, x: 10 } as Placed
+  admitting.change(scene([BOX]))
+  admitting.change(scene([BOX, PHOTO]))
+  admitting.change(scene([BOX, corrected]))
+  checks[0].answer(REFUSED)
+  await asked(checks, 2)
+  checks[1].answer(null)
+
+  expect([await settledIds(admitting), refused]).toEqual([[BOX.id, PHOTO.id], []])
+})
+
 test("images that undo and redo bring together, each admitted apart, are checked together", async () => {
   const { admitting, checks, refused } = admission()
   const files = { [PHOTO_FILE.id]: PHOTO_FILE, [OTHER_PHOTO.fileId!]: PHOTO_FILE }
