@@ -1,7 +1,7 @@
-import { useEffect, useId, useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { untitledTitle, type CenterTab, type TabId } from "@/center/model"
+import { untitledTitle, worktreeKey, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -42,6 +42,24 @@ export interface SaveTo {
   refuse?: (read: FileRead) => string | null
   saved: (target: Worktree, path: string) => void
   close: () => void
+  /** What the button that writes says, Save unless given. */
+  submitLabel?: string
+  /** Whether a file already at the path may be replaced once the person confirms. Without it,
+   * the dialog asks for another name. */
+  replaces?: boolean
+  /** The worktree picked at first, when listed, else the one the page shows. */
+  initial?: WorktreeRef
+}
+
+/** Why a new file cannot go where `path` names. */
+export function takenNote(path: string): string {
+  return `A file named ${path.split("/").at(-1)} is already there. Pick another name.`
+}
+
+/** Selects the name before its extension, so typing replaces the name and keeps the extension. */
+function selectStem(input: HTMLInputElement) {
+  const dot = input.value.lastIndexOf(".")
+  input.setSelectionRange(0, dot > 0 ? dot : input.value.length)
 }
 
 function joined(...parts: string[]): string {
@@ -89,7 +107,7 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
 
 /** Asks which worktree, folder and name a file goes to, then writes it there. A file already
  * there is replaced only once the person confirms, and only as it was when they did. */
-export function SaveToDialog({ title, description, suggested, write, refuse, saved, close }: SaveTo) {
+export function SaveToDialog({ title, description, suggested, write, refuse, saved, close, submitLabel = SAVE, replaces = true, initial }: SaveTo) {
   const setCaudraMounts = useApp(state => state.setCaudraMounts)
   const projects = useApp(useShallow(everyProject))
   const worktrees = projects.flatMap(browsable)
@@ -98,7 +116,11 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
     return [node, node === SELF_NODE ? hubName(state) : nodeLabel(state, node)]
   }))))
   const current = useWorktree()
-  const [chosen, setChosen] = useState(() => current ? keyOf(current) : worktrees[0] ? keyOf(worktrees[0]) : null)
+  const [chosen, setChosen] = useState(() => {
+    const asked = initial && worktreeKey(initial)
+    if (asked && worktrees.some(tree => keyOf(tree) === asked)) return asked
+    return current ? keyOf(current) : worktrees[0] ? keyOf(worktrees[0]) : null
+  })
   const parent = worktrees.find(tree => keyOf(tree) === chosen) ?? null
   const mounts = useApp(useShallow(state => parent ? caudraMountsOf(state, parent) : []))
   const [place, setPlace] = useState<Place>(WORKTREE_PLACE)
@@ -107,6 +129,7 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
   const parentClient = useWorkbenchClient(parent?.id ?? "", parent ? nodeOf(parent) : undefined, parent?.instance)
   const [folder, setFolder] = useState("")
   const [name, setName] = useState<string | null>(null)
+  const named = useRef(false)
   const [folders, setFolders] = useState<string[]>([])
   const [replacing, setReplacing] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -149,6 +172,7 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
       saved(target, path)
     } catch (failure) {
       if (!(failure instanceof WorkbenchError) || failure.status !== EXISTS) throw failure
+      if (!replaces) throw new Error(takenNote(path))
       setReplacing(path)
     }
   })
@@ -203,7 +227,11 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
                 <datalist id={listId}>{folders.map(entry => <option key={entry} value={entry} />)}</datalist>
                 <label className="grid min-w-0 gap-1.5 text-sm">
                   Name
-                  <Input autoFocus aria-label="File name" value={fileName} onChange={event => setName(event.target.value)} required autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />
+                  <Input autoFocus aria-label="File name" value={fileName} onChange={event => setName(event.target.value)} onFocus={event => {
+                    if (named.current) return
+                    named.current = true
+                    selectStem(event.currentTarget)
+                  }} required autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />
                 </label>
                 {target && <p className="break-all text-xs text-muted-foreground" data-testid="save-as-path">{`${target.root}/${path}`}</p>}
               </fieldset>}
@@ -211,7 +239,7 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
           </DialogBody>
           <DialogFooter>
             <Button className="min-h-11" variant="outline" type="button" disabled={busy} onClick={close}>Cancel</Button>
-            <Button className="min-h-11" type="submit" disabled={busy || !target || fileName.trim() === ""}>{busy ? "Working…" : SAVE}</Button>
+            <Button className="min-h-11" type="submit" disabled={busy || !target || fileName.trim() === ""}>{busy ? "Working…" : submitLabel}</Button>
           </DialogFooter>
         </DialogForm>}
     </DialogContent>

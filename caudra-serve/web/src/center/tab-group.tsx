@@ -67,8 +67,11 @@ import {
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuPortal,
+  DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
@@ -405,7 +408,7 @@ function OpenInMenu({ item }: { item: NewTabItem }) {
 /** The New tab menu: a plus button in a tab bar, or a labelled one that `wide` stretches across a list. */
 function NewTabMenu({ group, wide = false, opened }: { group: GroupId; wide?: boolean; opened?: () => void }) {
   const opening = useRef(false)
-  const items = useNewTabItems(group, () => {
+  const sections = useNewTabItems(group, () => {
     opening.current = true
     opened?.()
   })
@@ -432,17 +435,25 @@ function NewTabMenu({ group, wide = false, opened }: { group: GroupId; wide?: bo
           opening.current = false
         }}
       >
-        {items.map((item) => (
-          <Fragment key={item.id}>
-            {item.places ? (
-              <OpenInMenu item={item} />
-            ) : (
-              <DropdownMenuItem disabled={item.disabled} onSelect={item.run} data-testid={item.id}>
-                {item.icon}
-                {item.label}
-              </DropdownMenuItem>
-            )}
-            {item.note && <p className="px-2 pb-1 text-xs text-muted-foreground">{item.note}</p>}
+        {sections.map((section, index) => (
+          <Fragment key={section.id}>
+            {index > 0 && <DropdownMenuSeparator />}
+            <DropdownMenuGroup>
+              {section.label && <DropdownMenuLabel>{section.label}</DropdownMenuLabel>}
+              {section.items.map((item) => (
+                <Fragment key={item.id}>
+                  {item.places ? (
+                    <OpenInMenu item={item} />
+                  ) : (
+                    <DropdownMenuItem disabled={item.disabled} onSelect={item.run} data-testid={item.id}>
+                      {item.icon}
+                      {item.label}
+                    </DropdownMenuItem>
+                  )}
+                  {item.note && <p className="px-2 pb-1 text-xs text-muted-foreground">{item.note}</p>}
+                </Fragment>
+              ))}
+            </DropdownMenuGroup>
           </Fragment>
         ))}
       </DropdownMenuContent>

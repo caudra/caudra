@@ -61,6 +61,7 @@ import { storedGroup } from "@/store/sessions"
 import type { TokenStorage } from "@/store/shell"
 import type { OpenTarget } from "@/terminal/open"
 import { CAUDRA_KINDS, type CaudraKind, type CaudraMount } from "@/workbench/schema"
+import type { NewFileKind } from "@/workbench/new-file"
 import { untitledDrafts, type UntitledDrafts } from "@/workbench/untitled"
 
 export const LOOSE_WORKTREES_KEY = "caudra-loose-worktrees"
@@ -96,6 +97,9 @@ export interface Placing {
   /** Leaves the keyboard where it is. */
   background?: boolean
 }
+
+/** The kind of file the New file dialog creates, the pane it opens in, and the worktree it suggests. */
+export type CreatingFile = { kind: NewFileKind; group: GroupId; worktree?: WorktreeRef }
 
 export type OpenFileOptions = Placing & { line?: number; column?: number }
 
@@ -140,6 +144,8 @@ export interface CenterState {
   untitled: UntitledDrafts
   /** The untitled file the Save As dialog saves, closing its tab after when `close`. */
   savingAs: { id: TabId; close?: boolean } | null
+  /** The kind of file the New file dialog creates, and the pane it opens in. */
+  creatingFile: CreatingFile | null
   /** The language each editor tab shows, by name, once its editor loaded it. */
   shownLanguage: Record<TabId, string>
   /** The editor tab whose language the language picker sets. */
@@ -184,6 +190,7 @@ export interface CenterState {
   replaceCenterTab: (from: TabId, tab: CenterTab) => void
   setClosingTabs: (ids: TabId[] | null) => void
   setSavingAs: (saving: { id: TabId; close?: boolean } | null) => void
+  setCreatingFile: (creating: CreatingFile | null) => void
   setShownLanguage: (id: TabId, name: string) => void
   setChoosingLanguage: (id: TabId | null) => void
   focusCenterTab: (id: TabId) => void
@@ -343,6 +350,7 @@ export function createCenterSlice(
       closingTabs: null,
       untitled,
       savingAs: null,
+      creatingFile: null,
       shownLanguage: {},
       choosingLanguage: null,
       looseWorktrees,
@@ -432,6 +440,7 @@ export function createCenterSlice(
       replaceCenterTab: (from, tab) => update((layout) => replaceTab(layout, from, tab)),
       setClosingTabs: (ids) => set({ closingTabs: ids }),
       setSavingAs: (savingAs) => set({ savingAs }),
+      setCreatingFile: (creatingFile) => set({ creatingFile }),
       setShownLanguage: (id, name) => {
         if (get().shownLanguage[id] !== name) set({ shownLanguage: { ...get().shownLanguage, [id]: name } })
       },
