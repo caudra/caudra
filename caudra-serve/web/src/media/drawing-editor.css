@@ -5,3 +5,10 @@
 .drawing-editor .dropdown-menu-item[data-testid="toolbar-embeddable"] {
   display: none;
 }
+
+/* The pasted spreadsheet's previews, which the lockdown draws on canvases, sized as the package sizes
+   the SVGs it would draw instead. */
+.excalidraw .PasteChartDialog .ChartPreview canvas {
+  max-height: 144px;
+  max-width: 100%;
+}

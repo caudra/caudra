@@ -123,6 +123,8 @@ const STORED_COPY = "stored.excalidraw"
 const HELD = "held.png"
 const HELD_PROMPT = "Read the drawing once it holds the image."
 const WRITE_ROUTE = "/write-bytes"
+/** The largest preview of a pasted spreadsheet, as the package sizes it. */
+const PREVIEW_HEIGHT = 144
 const SHARED_ID = "shared"
 /** The key that picks the image tool, which opens the file picker at once. */
 const IMAGE_TOOL_KEY = "9"
@@ -690,9 +692,6 @@ async function editing(page: Page, context: BrowserContext, info: TestInfo, name
   return { ...flow, original, viewer, canvas }
 }
 
-/** What the page's style policy reports of the inline styles in the SVG previews the pinned
- * Excalidraw draws of a pasted spreadsheet's charts. */
-const CHART_PREVIEW_STYLES = /style-src/
 const toast = (page: Page, text: string) => page.locator("[data-sonner-toast]").filter({ hasText: text })
 const LINKED = { ...BOX, backgroundColor: "#a5d8ff", fillStyle: "solid", link: "https://example.com/spec" }
 const PAGE_LINKED = { ...LINKED, id: "page-link", x: 300, link: "/api/workbench/tree" }
@@ -804,7 +803,7 @@ test("a paste goes in only when the editor reads it whole: text and a spreadshee
   await expect(charts, "a spreadsheet offers its chart").toBeVisible()
   await charts.getByRole("button", { name: "Plain text", exact: true }).click()
   await expect.poll(async () => (await filed(root)).elements.map(({ type }) => type), "or goes in as its text").toEqual(["rectangle", "text", "text"])
-  expect(errors.filter((error) => !CHART_PREVIEW_STYLES.test(error)), "the page refuses only the inline styles of the package's chart previews").toEqual([])
+  expect(errors).toEqual([])
   expect(external).toEqual([])
 })
 
@@ -907,6 +906,35 @@ test("an agent's drawing between 8 and 16 MiB keeps a whole stored version, whic
   await expect(dialog).toHaveCount(0)
   expect(await readFile(join(root, STORED_COPY), "utf8"), "the copy is the drawing, whole").toBe(text)
   expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+/** Whether `canvas` holds any pixel that is not transparent. */
+function painted(canvas: HTMLCanvasElement): boolean {
+  const { data } = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height)
+  for (let at = 3; at < data.length; at += 4) if (data[at] > 0) return true
+  return false
+}
+
+test("a pasted spreadsheet's chart and Plain text previews draw on canvases, within the page's style policy", async ({ page, context }, info) => {
+  const opened = await editing(page, context, info, "drawing-charts")
+  if (!opened) return
+  const { canvas, errors, external } = opened
+
+  await paste(page, canvas, "a\t1\nb\t2\nc\t3")
+  const previews = page.locator(".PasteChartDialog .ChartPreview")
+  await expect(previews.first()).toBeVisible()
+  const count = await previews.count()
+  expect(count, "the charts and Plain text each have a preview").toBeGreaterThan(1)
+  for (let at = 0; at < count; at++) {
+    const preview = previews.nth(at).locator("canvas")
+    await expect(preview).toHaveCount(1)
+    await expect.poll(() => preview.evaluate(painted), `${await previews.nth(at).getAttribute("aria-label")} draws`).toBe(true)
+    const { height } = (await preview.boundingBox())!
+    expect(height).toBeLessThanOrEqual(PREVIEW_HEIGHT)
+  }
+  await expect(page.locator(".PasteChartDialog svg.ChartPreview, .PasteChartDialog .ChartPreview__canvas svg")).toHaveCount(0)
+  expect(errors, "the page's policy refuses nothing").toEqual([])
   expect(external).toEqual([])
 })
 

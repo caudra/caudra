@@ -48,6 +48,16 @@ const EDITS: readonly Edit[] = [
     prod: ['className:"HelpDialog",children:[X(Tne,{}),', 'className:"HelpDialog",children:['],
   },
   {
+    what: "draws a pasted spreadsheet's chart previews on a canvas, without the inline styles of an SVG",
+    dev: ['      svg = await exportScene({\n        type: "svg",\n        data: {\n          elements,\n', '      svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements,\n'],
+    prod: ['l=await Rt({type:"svg",data:{elements:s,files:null}', 'l=await Rt({type:"canvas",data:{elements:s,files:null}'],
+  },
+  {
+    what: "draws a pasted spreadsheet's Plain text preview on a canvas, without the inline styles of an SVG",
+    dev: ['const svg = await exportScene({\n        type: "svg",\n        data: {\n          elements: [textElement],', 'const svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements: [textElement],'],
+    prod: ['let a=await Rt({type:"svg",data:{elements:[r],files:null}', 'let a=await Rt({type:"canvas",data:{elements:[r],files:null}'],
+  },
+  {
     what: "never opens files the operating system launches the page with",
     dev: ['if ("launchQueue" in this.ownerWindow && "LaunchParams" in this.ownerWindow) {', "if (false) {"],
     prod: ['"launchQueue"in this.ownerWindow&&"LaunchParams"in this.ownerWindow&&this.ownerWindow.launchQueue.setConsumer(', "!1&&this.ownerWindow.launchQueue.setConsumer("],

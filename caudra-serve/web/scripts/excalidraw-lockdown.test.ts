@@ -10,6 +10,11 @@ const BUILDS: readonly Build[] = ["dev", "prod"]
 const LIBRARY_TAB: Record<Build, string> = { dev: "tab: LIBRARY_SIDEBAR_TAB2", prod: "tab:L3" }
 /** How each build adds the Help dialog's header, which links to the web. */
 const HELP_HEADER: Record<Build, string> = { dev: "jsx154(Header, {})", prod: "X(Tne,{})" }
+/** How each build draws the previews of a pasted spreadsheet's charts and its plain text. */
+const PASTE_PREVIEWS: Record<Build, readonly string[]> = {
+  dev: ['svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements,\n', 'type: "canvas",\n        data: {\n          elements: [textElement],'],
+  prod: ['type:"canvas",data:{elements:s,files:null}', 'type:"canvas",data:{elements:[r],files:null}'],
+}
 const LAUNCH_CONSUMER: Record<Build, string> = {
   dev: '"launchQueue" in this.ownerWindow && "LaunchParams" in this.ownerWindow',
   prod: '"launchQueue"in this.ownerWindow&&"LaunchParams"in this.ownerWindow',
@@ -24,6 +29,7 @@ test.each(BUILDS)("the pinned %s build locks down whole", (build) => {
   expect(locked).not.toContain(LIBRARY_TAB[build])
   expect(locked).not.toContain(LAUNCH_CONSUMER[build])
   expect(locked).not.toContain(HELP_HEADER[build])
+  for (const preview of PASTE_PREVIEWS[build]) expect(locked).toContain(preview)
   expect(locked).toContain(`window.${LINK_HREF}?.(`)
   expect(locked).toContain(`${INSERT_IMAGES}:`)
   expect(locked).toContain(`${WATCH_IMAGE_INSERTS}:`)
