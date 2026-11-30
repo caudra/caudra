@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { BellIcon, ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, RadioTowerIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
+import { BellIcon, ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, RadioTowerIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { EFFECTS, setEffects, useEffects, type Effects } from "#web/components/effects"
@@ -36,6 +36,8 @@ import { useApp, webhooksOn } from "@/store"
 export const SETTINGS = "Settings"
 export const APPEARANCE = "Appearance"
 export const NOTIFICATIONS = "Notifications"
+/** The server's own settings, the global caudra.toml its terminal UI's /settings edits. */
+export const SERVER_SETTINGS = "Server settings"
 export const OPEN_ARTIFACTS = "Open new artifacts beside the chat"
 export const RESTART_SERVER = "Restart server…"
 export const RESTARTING = "Restarting the server. This page reconnects once it is back."
@@ -82,6 +84,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
           { id: "devices", label: "Open Devices", run: shell.openDevices },
           { id: "accounts", label: "Open Accounts", run: shell.openAccounts },
           { id: "nodes", label: "Open Nodes", run: shell.openNodes },
+          { id: "server-settings", label: `Open ${SERVER_SETTINGS}`, run: shell.openSettings },
           { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
           { id: "connect", label: `Open ${CONNECT_INTERFACE}`, run: shell.openConnect },
           { id: "push", label: `Open ${NOTIFICATIONS}`, run: shell.openPush },
@@ -98,7 +101,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openAccounts, openNodes, openIntegrations, openConnect, openPush, openWebhooks, openInbox, askRestart } = useShell()
+  const { openHelp, openDevices, openAccounts, openNodes, openSettings, openIntegrations, openConnect, openPush, openWebhooks, openInbox, askRestart } = useShell()
   const online = useApp((state) => state.connection === "online")
   const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
@@ -175,6 +178,10 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
             <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
               <NetworkIcon />
               Nodes
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={!online} onSelect={opens(openSettings)} data-testid="open-server-settings">
+              <SlidersHorizontalIcon />
+              {SERVER_SETTINGS}
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!online} onSelect={opens(openIntegrations)} data-testid="open-integrations">
               <PlugIcon />

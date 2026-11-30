@@ -4,7 +4,7 @@ import { App } from "#web/App"
 import { AppError } from "#web/components/app-error"
 import { FleetLayout } from "#web/fleet/layout"
 import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet/hub-pages"
-import { NodeAccountsPage, NodeOverviewPage, NodePage, NodesPage } from "#web/fleet/node-pages"
+import { NodeAccountsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
 import { randomId } from "@/lib/random-id"
@@ -14,6 +14,8 @@ import { isSignedIn } from "#web/lib/server-status"
 import { useApp, type AppStore, type SessionRoute, type TokenStorage } from "@/store"
 
 const HOME = "/"
+/** Where a node page's section sits in its path: `/nodes/<node>/<section>`. */
+const NODE_SECTION_SEGMENT = 3
 const rootRoute = createRootRoute({ component: App, errorComponent: AppError })
 const workspaceRoute = createRoute({ getParentRoute: () => rootRoute, id: "workspace", validateSearch: panelSearch })
 const homeRoute = createRoute({ getParentRoute: () => workspaceRoute, path: HOME })
@@ -31,6 +33,8 @@ const nodeIndexRoute = createRoute({
 })
 const nodeOverviewRoute = createRoute({ getParentRoute: () => nodeRoute, path: "overview", component: NodeOverviewPage })
 const nodeAccountsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "accounts", component: NodeAccountsPage })
+const nodeSettingsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings", component: NodeSettingsPage })
+const nodeSettingsSectionRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings/$section", component: NodeSettingsPage })
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: DevicesPage })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
@@ -39,7 +43,7 @@ const routeTree = rootRoute.addChildren([
   workspaceRoute.addChildren([homeRoute, sessionRoute, newSessionRoute]),
   fleetRoute.addChildren([
     nodesRoute,
-    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeAccountsRoute]),
+    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeAccountsRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
     devicesRoute,
     integrationsRoute,
     connectRoute,
@@ -131,7 +135,12 @@ export function useNodeParam(): string | undefined {
 
 /** The section of a node's pages the address shows, overview when none. */
 export function useNodeSection(): NodeSection {
-  return useRouterState({ select: (state) => NODE_SECTIONS.find((section) => state.location.pathname.endsWith(`/${section}`)) ?? "overview" })
+  return useRouterState({ select: (state) => NODE_SECTIONS.find((section) => state.location.pathname.split("/")[NODE_SECTION_SEGMENT] === section) ?? "overview" })
+}
+
+/** The settings section a node's settings address names, undefined when it names none. */
+export function useSettingsSection(): string | undefined {
+  return useRouterState({ select: (state) => (state.matches.find((match) => match.routeId === nodeSettingsSectionRoute.id)?.params as { section?: string } | undefined)?.section })
 }
 
 /** Opens a new session tab offering the prompt that a `/new?prompt=…` address

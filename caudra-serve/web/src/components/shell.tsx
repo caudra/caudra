@@ -25,6 +25,8 @@ export interface Shell {
   openDevices: () => void
   openAccounts: () => void
   openNodes: () => void
+  /** The server's own settings page, as `/settings` edits them in its terminal UI. */
+  openSettings: () => void
   openIntegrations: () => void
   openConnect: () => void
   openPush: () => void

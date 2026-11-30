@@ -1,0 +1,186 @@
+import { describe, expect, test } from "bun:test"
+
+import { Refused } from "@/lib/api"
+import type { NodeInstance } from "@/nodes/api"
+import type { Envelope, SettingField, SettingsSchema } from "@/settings/api"
+import {
+  aboveMax,
+  belowMin,
+  DUPLICATE_ITEM,
+  EMPTY_SECRET,
+  initialInput,
+  NOT_A_CHOICE,
+  NOT_A_DECIMAL,
+  NOT_A_NUMBER,
+  overrideNote,
+  parseInput,
+  pendingEdits,
+  PENDING_KIND,
+  saveFailure,
+  savedNotice,
+  SECRET_SET,
+  SECRET_UNSET,
+  secretState,
+  STALE,
+  type Input,
+} from "@/settings/form"
+
+const REVISION = "abc"
+const CANARY = "sk-canary-77"
+const REFERENCE = "{env:EXA_API_KEY}"
+const MIN = 2
+const MAX = 20
+const VARIABLE = "CAUDRA_ENABLE_UPDATE_CHECK"
+const PENDING_MESSAGE = "caudra.toml cannot be saved until it is upgraded"
+const INVALID_MESSAGE = "Some changes do not fit their keys, so none was saved"
+const WRONG_KIND = "This key takes a whole number."
+
+function field(changes: Partial<SettingField>): SettingField {
+  return {
+    key: "ui.key", name: "key", kind: "text", default: null, default_text: null, min: null, max: null, choices: [], env: null,
+    description: "", secret: false, scope: "both", applies: "now", ...changes,
+  }
+}
+
+function envelope(changes: Partial<Envelope>): Envelope {
+  return { stored: null, effective: null, source: "default", locked_by: null, revision: REVISION, applies: "now", ...changes }
+}
+
+const NUMBER = field({ key: "storage.max", kind: "integer", min: MIN, max: MAX })
+const DECIMAL = field({ key: "agent.ratio", kind: "float", min: MIN, max: MAX })
+const CHOICE = field({ key: "ui.theme", kind: "choice", choices: ["dark", "light"] })
+const LIST = field({ key: "agent.targets", kind: "list", choices: ["project", "local"] })
+const FREE_LIST = field({ key: "web.hosts", kind: "list" })
+const SWITCH = field({ key: "ui.update_check", kind: "bool", default: true, env: VARIABLE })
+const SECRET = field({ key: "websearch.exa.api_key", secret: true })
+const SCHEMA: SettingsSchema = {
+  version: 1,
+  sections: [{ id: "ui", title: "UI", tables: [{ path: ["ui"], docs: "", fields: [NUMBER, CHOICE, SWITCH, SECRET] }] }],
+}
+
+describe("parseInput", () => {
+  test.each<[SettingField, Input, unknown]>([
+    [NUMBER, "12", { value: 12 }],
+    [NUMBER, " 2 ", { value: MIN }],
+    [NUMBER, "2.5", { error: NOT_A_NUMBER }],
+    [NUMBER, "", { error: NOT_A_NUMBER }],
+    [NUMBER, "1", { error: belowMin(MIN) }],
+    [NUMBER, "21", { error: aboveMax(MAX) }],
+    [DECIMAL, "2.5", { value: 2.5 }],
+    [DECIMAL, "Infinity", { error: NOT_A_DECIMAL }],
+    [DECIMAL, "", { error: NOT_A_DECIMAL }],
+    [CHOICE, "light", { value: "light" }],
+    [CHOICE, "blue", { error: NOT_A_CHOICE }],
+    [LIST, ["local", " project "], { value: ["local", "project"] }],
+    [LIST, ["elsewhere"], { error: NOT_A_CHOICE }],
+    [FREE_LIST, ["a", "", "a"], { error: DUPLICATE_ITEM }],
+    [SWITCH, false, { value: false }],
+    [SECRET, "", { error: EMPTY_SECRET }],
+    [SECRET, REFERENCE, { value: REFERENCE }],
+  ])("%o with %o", (shape, input, expected) => {
+    expect(parseInput(shape, input)).toEqual(expected as ReturnType<typeof parseInput>)
+  })
+
+  test("no message repeats what was typed", () => {
+    for (const shape of [NUMBER, DECIMAL, CHOICE]) {
+      const parsed = parseInput(shape, CANARY)
+      expect("error" in parsed && parsed.error.includes(CANARY)).toBe(false)
+    }
+  })
+})
+
+describe("initialInput", () => {
+  test("shows the value in force, else the default", () => {
+    expect(initialInput(NUMBER, envelope({ effective: { state: "value", value: 64 } }))).toBe("64")
+    expect(initialInput(SWITCH, undefined)).toBe(true)
+    expect(initialInput(LIST, envelope({ effective: { state: "value", value: ["local"] } }))).toEqual(["local"])
+  })
+
+  test("a secret starts empty, whatever is in force", () => {
+    expect(initialInput(SECRET, envelope({ effective: { state: "value", value: CANARY } }))).toBe("")
+  })
+})
+
+describe("secretState", () => {
+  test.each<[Envelope | undefined, string]>([
+    [undefined, SECRET_UNSET],
+    [envelope({}), SECRET_UNSET],
+    [envelope({ stored: { state: "hidden" } }), SECRET_SET],
+    [envelope({ effective: { state: "hidden" }, source: "env" }), SECRET_SET],
+    [envelope({ stored: { state: "reference", reference: REFERENCE } }), REFERENCE],
+  ])("%o reads %s", (shown, expected) => {
+    expect(secretState(shown)).toBe(expected)
+  })
+})
+
+test("an override by the environment names the variable, and the global file's own value needs no note", () => {
+  expect(overrideNote(SWITCH, envelope({ source: "env" }))).toContain(VARIABLE)
+  expect(overrideNote(SWITCH, envelope({ source: "global" }))).toBeNull()
+})
+
+test("pending edits follow the schema, reset what is unset, and hold back what does not fit", () => {
+  const { edits, problems } = pendingEdits(SCHEMA, {
+    [SWITCH.key]: { op: "set", input: false },
+    [NUMBER.key]: { op: "set", input: "1" },
+    [CHOICE.key]: { op: "unset" },
+    [SECRET.key]: { op: "set", input: REFERENCE },
+  })
+
+  expect(edits).toEqual([
+    { op: "unset", key: CHOICE.key },
+    { op: "set", key: SWITCH.key, value: false },
+    { op: "set", key: SECRET.key, value: REFERENCE },
+  ])
+  expect(problems).toEqual({ [NUMBER.key]: belowMin(MIN) })
+})
+
+describe("saveFailure", () => {
+  const edits = [
+    { op: "set" as const, key: SWITCH.key, value: false },
+    { op: "set" as const, key: NUMBER.key, value: CANARY },
+    { op: "unset" as const, key: "ui.gone" },
+  ]
+
+  test("a stale revision asks to reload", () => {
+    expect(saveFailure(new Refused("changed", 412, { error: "changed", kind: "stale_revision" }), edits)).toEqual({ kind: "stale", message: STALE })
+  })
+
+  test("a file waiting for its upgrade says so", () => {
+    const refused = new Refused(PENDING_MESSAGE, 409, { error: PENDING_MESSAGE, kind: PENDING_KIND })
+    expect(saveFailure(refused, edits)).toEqual({ kind: "pending", message: PENDING_MESSAGE })
+  })
+
+  test("refused values are named by key, an unknown one by its place", () => {
+    const details = {
+      error: INVALID_MESSAGE,
+      kind: "invalid",
+      errors: [
+        { index: 1, key: NUMBER.key, kind: "wrong_kind", message: WRONG_KIND },
+        { index: 2, key: null, kind: "unknown_key", message: WRONG_KIND },
+      ],
+    }
+    expect(saveFailure(new Refused(INVALID_MESSAGE, 422, details), edits)).toEqual({
+      kind: "invalid",
+      message: INVALID_MESSAGE,
+      problems: { [NUMBER.key]: WRONG_KIND, "ui.gone": WRONG_KIND },
+    })
+  })
+})
+
+describe("savedNotice", () => {
+  const instance = { instance: "i", process_kind: "tui", pid: 42 } as NodeInstance
+
+  test("a change that applies at once needs nothing", () => {
+    expect(savedNotice({ revision: REVISION, changed: [{ key: SWITCH.key, applies: "now" }] }, [instance])).toBeNull()
+  })
+
+  test("a restart names each running process", () => {
+    const notice = savedNotice({ revision: REVISION, changed: [{ key: SWITCH.key, applies: "now" }, { key: NUMBER.key, applies: "restart" }] }, [instance])
+    expect(notice).toContain("Restart")
+    expect(notice).toContain("pid 42")
+  })
+
+  test("a change for new sessions says so", () => {
+    expect(savedNotice({ revision: REVISION, changed: [{ key: SWITCH.key, applies: "new_session" }] }, [])).toContain("New sessions")
+  })
+})

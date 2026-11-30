@@ -48,6 +48,7 @@ import { WebhooksPanel } from "#web/webhooks/webhooks-panel"
 import { InboxPanel } from "#web/inbox/inbox-panel"
 import { WatchSheet } from "#web/watch/watch-sheet"
 import { useLeaveFleet, usePanel } from "#web/router"
+import { SELF_NODE } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
 import { openChildOf, StoreContext, useApp, webhooksOn } from "@/store"
 import { undoHistory } from "@/lib/undo"
@@ -245,6 +246,10 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openDevices: () => show("/hub/devices"),
       openAccounts: () => setSheet("accounts"),
       openNodes: () => show("/nodes"),
+      openSettings: () => {
+        setSheet(null)
+        void router.navigate({ to: "/nodes/$node/settings", params: { node: SELF_NODE } })
+      },
       openIntegrations: () => show("/hub/integrations"),
       openConnect: () => show("/hub/connect"),
       openPush: () => show("/hub/push"),

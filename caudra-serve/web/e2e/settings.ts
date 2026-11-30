@@ -16,7 +16,7 @@ export async function openSettings(page: Page) {
 
 /** Opens a server page from the settings menu, then `next` from the server pages' navigation, and
  * answers the page's main landmark. */
-export async function openServerPage(page: Page, item: "devices" | "nodes" | "integrations" | "connect" | "push", next?: "connect" | "devices") {
+export async function openServerPage(page: Page, item: "devices" | "nodes" | "integrations" | "connect" | "push" | "server-settings", next?: "connect" | "devices") {
   await openSettings(page)
   await page.getByTestId(`open-${item}`).click()
   if (next) await page.getByTestId(`fleet-page-${next}`).click()

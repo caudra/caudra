@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react"
+import { useEffect, useMemo, type ReactNode } from "react"
 import { Link, Outlet, useNavigate } from "@tanstack/react-router"
 import { NetworkIcon, RefreshCwIcon } from "lucide-react"
 import { cn } from "cn"
@@ -13,7 +13,8 @@ import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, type NodeSection } from "@/nodes/fleet"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
-import { useNodeParam, useNodeSection } from "#web/router"
+import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
+import { SettingsPage } from "#web/settings/settings-page"
 import { hubName, listedNodes, useApp } from "@/store"
 
 export const NO_SUCH_NODE = "No node with this id is paired with this server."
@@ -56,13 +57,18 @@ export function NodesPage() {
   )
 }
 
-/** Switches to another machine's page of the same section. */
+/** Switches to another machine's page of the same section, and of the same settings section. */
 function NodePicker({ current, section }: { current: NodeId; section: NodeSection }) {
   const navigate = useNavigate()
   const hub = useApp(hubName)
   const paired = useApp(listedNodes).filter((node) => node.kind === "remote")
+  const settingsSection = useSettingsSection()
+  const pick = (node: string) => {
+    if (section === "settings" && settingsSection !== undefined) void navigate({ to: "/nodes/$node/settings/$section", params: { node, section: settingsSection } })
+    else void navigate({ to: sectionPath(section), params: { node } })
+  }
   return (
-    <Select value={current} onValueChange={(node) => void navigate({ to: sectionPath(section), params: { node } })}>
+    <Select value={current} onValueChange={pick}>
       <SelectTrigger aria-label={NODE_PICKER} size="sm" className="min-w-40 pointer-coarse:min-h-11" data-testid="node-picker">
         <SelectValue />
       </SelectTrigger>
@@ -134,4 +140,15 @@ function NodeAccounts({ node }: { node: NodeId }) {
       {row ? <MachineAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground" data-testid="node-accounts-status">{status}</p>}
     </section>
   )
+}
+
+export function NodeSettingsPage() {
+  const { id, node } = useRoutedNode()
+  const section = useSettingsSection()
+  const listed = useApp(listedNodes)
+  const instances = useMemo(
+    () => (id === SELF_NODE ? listed.filter((local) => local.kind === "local").flatMap((local) => local.instances) : (node?.instances ?? [])),
+    [id, listed, node],
+  )
+  return id === null ? null : <SettingsPage key={id} node={id} section={section} instances={instances} />
 }

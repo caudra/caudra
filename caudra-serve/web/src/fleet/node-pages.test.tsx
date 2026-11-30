@@ -79,7 +79,15 @@ test("a node's pages name it and mark the section shown", async () => {
   expect(tabs.map((tab) => [tab.getAttribute("href"), tab.getAttribute("aria-current")])).toEqual([
     [`/nodes/${GPU}/overview`, null],
     [`/nodes/${GPU}/accounts`, "page"],
+    [`/nodes/${GPU}/settings`, null],
   ])
+})
+
+test("a settings section's address marks the Settings tab", async () => {
+  await mountAt(`/nodes/${GPU}/settings/ui`, <NodePage>{null}</NodePage>)
+
+  const settings = document.querySelector<HTMLAnchorElement>('nav[aria-label="Node pages"] a[data-testid="node-section-settings"]')
+  expect(settings?.getAttribute("aria-current")).toBe("page")
 })
 
 test("the keyboard lands on a node page's heading when it appears and at each section it goes on showing", async () => {
