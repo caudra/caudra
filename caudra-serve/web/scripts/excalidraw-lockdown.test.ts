@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
-import { excalidrawBuild, INSERT_IMAGES, LINK_HREF, lockedDown, WATCH_IMAGE_INSERTS, type Build } from "./excalidraw-lockdown"
+import { excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, WATCH_IMAGE_INSERTS, type Build } from "./excalidraw-lockdown"
 
 const PACKAGE = resolve(import.meta.dirname, "../node_modules/@excalidraw/excalidraw/dist")
 const BUILDS: readonly Build[] = ["dev", "prod"]
@@ -46,4 +46,16 @@ test.each([
   ["/web/src/media/drawing-editor.tsx", null],
 ])("%s is the entry of the %s build", (id, build) => {
   expect(excalidrawBuild(id)).toBe(build as Build | null)
+})
+
+test.each<[string, string | null, boolean, string | null]>([
+  ["a build that locked the entry down", `${PACKAGE}/prod/index.js`, true, null],
+  ["a build whose bundle took no entry it recognised", null, true, NEVER_LOCKED],
+  ["the dev server's prebundle, which may take the entry later", null, false, null],
+])("%s passes or fails as it should", (_, id, required, failure) => {
+  const plugin = excalidrawLockdown({ required })
+  if (id !== null) plugin.transform(entry("prod"), id)
+  const errors: string[] = []
+  plugin.generateBundle.call({ error: (message: string) => void errors.push(message) })
+  expect(errors).toEqual(failure === null ? [] : [failure])
 })

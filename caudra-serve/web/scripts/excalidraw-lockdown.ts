@@ -15,6 +15,7 @@ const UNWATCHED_INSERT = "insertImagesUnwatched"
 const INSERT_WATCHER = "imageInsertWatcher"
 const PACKAGE_ENTRY = /[\\/]@excalidraw[\\/]excalidraw[\\/]dist[\\/](dev|prod)[\\/]index\.js$/
 const LOCK = "__caudraLocked"
+export const NEVER_LOCKED = "The build bundled no entry of the pinned Excalidraw that the lockdown recognises, so it would ship the package unlocked"
 const PRELUDE = `const ${LOCK} = (action) => {
   if (!${JSON.stringify(LOCKED_ACTIONS)}.includes(action.name)) return action;
   const { PanelComponent, ...locked } = action;
@@ -81,6 +82,25 @@ const EDITS: readonly Edit[] = [
     prod: ['y(this,"insertImages",async(n,o,r)=>{', `y(this,"insertImages",(...n)=>{let o=this.${UNWATCHED_INSERT}(...n);return this.${INSERT_WATCHER}?.(o),o});y(this,"${UNWATCHED_INSERT}",async(n,o,r)=>{`],
   },
 ]
+
+/** The plugin that locks the pinned Excalidraw down as `lockedDown` says. A `required` one fails the
+ * build whose bundle took no entry it locked down, as when the package's entry moved where
+ * `excalidrawBuild` does not look, so the build never ships the package unlocked. */
+export function excalidrawLockdown({ required = false } = {}) {
+  let locked = false
+  return {
+    name: "excalidraw-lockdown",
+    transform(code: string, id: string) {
+      const build = excalidrawBuild(id)
+      if (build === null) return null
+      locked = true
+      return lockedDown(code, build)
+    },
+    generateBundle(this: { error: (message: string) => void }) {
+      if (required && !locked) this.error(NEVER_LOCKED)
+    },
+  }
+}
 
 /** Which build of the pinned Excalidraw the module `id` is the entry of, if it is one. */
 export function excalidrawBuild(id: string): Build | null {

@@ -7,7 +7,7 @@ import react, { reactCompilerPreset } from "@vitejs/plugin-react"
 import { build, defineConfig, type Plugin } from "vite"
 
 import { DRAWING_FONT_FOLDERS, LIBERATION_FOLDER } from "./src/media/drawing-fonts.ts"
-import { excalidrawBuild, lockedDown } from "./scripts/excalidraw-lockdown.ts"
+import { excalidrawLockdown } from "./scripts/excalidraw-lockdown.ts"
 import { ENGINE_QUERY, engineFactory, engineId, sharedModule } from "./scripts/ironcalc-engine.ts"
 
 const DEBUG_SERVER = "http://127.0.0.1:22838"
@@ -105,18 +105,6 @@ function imageTiles(): Plugin {
   }
 }
 
-/** Locks the pinned Excalidraw down as `lockedDown` says, in the build and in the dev server's
- * prebundle alike. */
-function excalidrawLockdown() {
-  return {
-    name: "excalidraw-lockdown",
-    transform(code: string, id: string) {
-      const build = excalidrawBuild(id)
-      return build && lockedDown(code, build)
-    },
-  }
-}
-
 /** Serves the fonts drawings render with from one folder whose name carries their digest.
  * `__DRAWING_ASSETS__` names the folder, and the package reads the fonts from its `fonts/`. */
 function drawingFonts(): Plugin {
@@ -181,7 +169,7 @@ function workspaceVersion(): string {
 
 export default defineConfig({
   define: { __CAUDRA_VERSION__: JSON.stringify(workspaceVersion()) },
-  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), { ...excalidrawLockdown(), enforce: "pre" }, drawingFonts(), ironcalcEngines(),
+  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), { ...excalidrawLockdown({ required: true }), enforce: "pre" }, drawingFonts(), ironcalcEngines(),
     standalone("CaudraDomFrame", "src/browser/dom-frame/replayer.ts", "dom-frame/replayer.js"),
     standalone("CaudraNotifications", "src/push/sw.ts", "sw.js"), {
     name: "root-service-worker",
