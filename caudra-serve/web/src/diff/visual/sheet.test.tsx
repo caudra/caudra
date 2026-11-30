@@ -92,6 +92,24 @@ test("Changes only lists the cells, and picking one shows it in the grid", async
   expect(document.querySelector('aside[aria-label="B4"]')).not.toBeNull()
 })
 
+test("a removed cell and the changed cell that moved up to its address each open as themselves", async () => {
+  const old: SheetSide = { sheets: [sheet("Q1", [["id", "name"], ["1", "ada"], ["2", "grace"], ["3", "alan"]])], readOnly: "", dropped: "" }
+  const next: SheetSide = { sheets: [sheet("Q1", [["id", "name"], ["2", "grace hopper"], ["3", "alan"]])], readOnly: "", dropped: "" }
+  await render(view("both", [], { old, new: next }))
+  await click(radio("Sheet layout", LAYOUT_LABELS.list))
+  const rows = () => [...document.querySelectorAll<HTMLElement>(`ol[aria-label="${LAYOUT_LABELS.list}"] button`)]
+  expect(rows().map(row => row.textContent?.split(" ")[0])).toEqual(["Q1!A2", "Q1!B2", "Q1!B2"])
+
+  const opened = async (index: number) => {
+    await click(rows()[index])
+    const panel = document.querySelector("aside")?.textContent ?? ""
+    await click(radio("Sheet layout", LAYOUT_LABELS.list))
+    return panel
+  }
+  const [removed, changed] = [await opened(1), await opened(2)]
+  expect([removed.includes("ada"), removed.includes("hopper"), changed.includes("hopper")]).toEqual([true, false, true])
+})
+
 test("the toggle narrows the changes to formulas or values", async () => {
   const chosen: CompareMode[] = []
   await render(view("both", chosen))

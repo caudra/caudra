@@ -77,6 +77,10 @@ export const sheetKind: VisualKind<SheetSide, SheetDiff[], CompareMode> = {
 export const WorkbookDiff = visualPane(sheetKind)
 
 const changeCount = (diff: SheetDiff) => diff.cells.length + (diff.formats?.count ?? 0)
+/** Where a changed cell sits in the aligned grid: unlike its address, which an old and a new cell
+ * may share, no two changes share it. */
+const place = (row: number, column: number) => `${row}:${column}`
+const placeOf = (cell: DiffCell) => place(cell.row, cell.column)
 
 /** What became of a sheet as a whole, or nothing for one in both workbooks under one name. */
 function sheetChange(diff: SheetDiff): string | null {
@@ -99,15 +103,13 @@ export function SheetDiffView({ sides, changes, options: mode, setOptions }: Vis
     const read = sides[side]
     return read ? [read.readOnly, read.dropped && `${SHOWN_WITHOUT} ${read.dropped}`] : []
   }).filter(notice => !!notice))]
-  const byAddress = useMemo(() => new Map(diff?.cells.map(cell => [cell.cell, cell]) ?? []), [diff])
+  const byPlace = useMemo(() => new Map(diff?.cells.map(cell => [placeOf(cell), cell]) ?? []), [diff])
   if (!diff) return <p role="status" className={NOTE}>{NO_CELL_CHANGES}</p>
-  const shown = focused === null ? null : byAddress.get(focused) ?? null
+  const shown = focused === null ? null : byPlace.get(focused) ?? null
 
-  const pick = (sheet: string, address: string) => {
-    const cell = byAddress.get(address)
-    if (!cell || sheet !== cell.sheet) return
+  const pick = (cell: DiffCell) => {
     setStart({ row: Math.max(0, cell.row - ROWS_ABOVE), column: Math.max(0, cell.column - COLUMNS_BEFORE) })
-    setFocused(cell.cell)
+    setFocused(placeOf(cell))
     setLayout("grid")
   }
   const open = (next: number) => {
@@ -140,16 +142,16 @@ export function SheetDiffView({ sides, changes, options: mode, setOptions }: Vis
     {!diff.aligned && <p className={NOTE}>{BY_ADDRESS}</p>}
     {diff.formats && <p className={NOTE}>{formatLine(diff.formats.count, sheetAddress(diff.formats.sheet, diff.formats.range))}</p>}
     {layout === "list" ? <ChangeList diff={diff} pick={pick} /> : <div className="flex min-h-0 flex-1 flex-col gap-2 md:flex-row">
-      <Grid diff={diff} start={start} setStart={setStart} focus={cell => setFocused(cell.cell)} />
+      <Grid diff={diff} start={start} setStart={setStart} focus={cell => setFocused(placeOf(cell))} />
       <CellPanel cell={shown} />
     </div>}
   </div>
 }
 
-function ChangeList({ diff, pick }: { diff: SheetDiff; pick: (sheet: string, address: string) => void }) {
+function ChangeList({ diff, pick }: { diff: SheetDiff; pick: (cell: DiffCell) => void }) {
   const listed = diff.cells.slice(0, MAX_CHANGE_ROWS)
   return <ol aria-label={LAYOUT_LABELS.list} className="flex flex-col overflow-auto p-1 text-xs">
-    {listed.map(cell => <CellRow key={cell.cell} cell={cell} select={(sheet, rect) => pick(sheet, `${columnName(rect.left)}${rect.top}`)} />)}
+    {listed.map(cell => <CellRow key={placeOf(cell)} cell={cell} select={() => pick(cell)} />)}
     {diff.cells.length > listed.length && <li className="px-2 py-1 text-muted-foreground">{moreCells(diff.cells.length - listed.length)}</li>}
     {diff.cells.length === 0 && <li className="px-2 py-1 text-muted-foreground">{NO_CELL_CHANGES}</li>}
   </ol>
@@ -161,7 +163,7 @@ const lineMark = (line: Line) => line.old === null ? MARKS.added : line.new === 
 
 /** A window of the aligned grid, `start` at its top left. */
 function Grid({ diff, start, setStart, focus }: { diff: SheetDiff; start: { row: number; column: number }; setStart: (start: { row: number; column: number }) => void; focus: (cell: DiffCell) => void }) {
-  const changed = useMemo(() => new Map(diff.cells.map(cell => [`${cell.row}:${cell.column}`, cell])), [diff])
+  const changed = useMemo(() => new Map(diff.cells.map(cell => [placeOf(cell), cell])), [diff])
   const rows = diff.rows.slice(start.row, start.row + WINDOW_ROWS)
   const columns = diff.columns.slice(start.column, start.column + WINDOW_COLUMNS)
   const shownCell = (row: Line, column: Line): BookCell | undefined =>
@@ -177,7 +179,7 @@ function Grid({ diff, start, setStart, focus }: { diff: SheetDiff; start: { row:
           {rows.map((row, rowOffset) => <tr key={rowOffset} className={lineStyle(row)}>
             <th scope="row" className={`${HEADING} left-0 z-10 tabular-nums ${lineStyle(row)}`}>{lineMark(row)}{lineName(row, String)}</th>
             {columns.map((column, columnOffset) => {
-              const cell = changed.get(`${start.row + rowOffset}:${start.column + columnOffset}`)
+              const cell = changed.get(place(start.row + rowOffset, start.column + columnOffset))
               const text = cell ? (cell.change === "removed" ? cell.before.shown : String(cell.after.value)) : shownCell(row, column)?.shown ?? ""
               return <td key={columnOffset} tabIndex={cell ? 0 : undefined} onFocus={() => cell && focus(cell)} onMouseEnter={() => cell && focus(cell)}
                 aria-label={cell ? `${cell.cell} ${CHANGE_LABELS[cell.change]}: ${text}` : undefined}
