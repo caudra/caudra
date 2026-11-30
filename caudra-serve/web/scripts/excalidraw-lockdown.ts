@@ -43,6 +43,11 @@ const EDITS: readonly Edit[] = [
     prod: ["ho(Hn.Tab,{tab:L3,children:ho(Ck,{})}),", ""],
   },
   {
+    what: "leaves the Help dialog's links to the web out of its header",
+    dev: ['        /* @__PURE__ */ jsx154(Header, {}),\n', ""],
+    prod: ['className:"HelpDialog",children:[X(Tne,{}),', 'className:"HelpDialog",children:['],
+  },
+  {
     what: "never opens files the operating system launches the page with",
     dev: ['if ("launchQueue" in this.ownerWindow && "LaunchParams" in this.ownerWindow) {', "if (false) {"],
     prod: ['"launchQueue"in this.ownerWindow&&"LaunchParams"in this.ownerWindow&&this.ownerWindow.launchQueue.setConsumer(', "!1&&this.ownerWindow.launchQueue.setConsumer("],

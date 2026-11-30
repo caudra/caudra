@@ -725,6 +725,12 @@ test("the editor's Search sidebar, context menu, and keys reach no library, expo
   await page.keyboard.press("Escape")
 
   for (const keys of ["Control+S", "Control+Shift+S", "Control+O", "Shift+Alt+C"]) await page.keyboard.press(keys)
+  await viewer.locator(".help-icon").click()
+  const help = page.locator(".HelpDialog")
+  await expect(help, "Help opens outside the editor's own elements").toBeVisible()
+  await expect(help.locator("a"), "with no link to the web").toHaveCount(0)
+  await help.locator(".Modal__background").click({ position: { x: 1, y: 1 } })
+  await expect(help).toHaveCount(0)
   const showLink = async (at: number) => {
     await canvas.click({ position: { x: width / 2 + at, y: height / 2 } })
     await page.mouse.move(x + width / 2 + at + 10, y + height / 2, { steps: 4 })

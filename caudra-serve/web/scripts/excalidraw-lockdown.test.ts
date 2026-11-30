@@ -8,6 +8,8 @@ const PACKAGE = resolve(import.meta.dirname, "../node_modules/@excalidraw/excali
 const BUILDS: readonly Build[] = ["dev", "prod"]
 /** How each build names the Library's tab in the default sidebar. */
 const LIBRARY_TAB: Record<Build, string> = { dev: "tab: LIBRARY_SIDEBAR_TAB2", prod: "tab:L3" }
+/** How each build adds the Help dialog's header, which links to the web. */
+const HELP_HEADER: Record<Build, string> = { dev: "jsx154(Header, {})", prod: "X(Tne,{})" }
 const LAUNCH_CONSUMER: Record<Build, string> = {
   dev: '"launchQueue" in this.ownerWindow && "LaunchParams" in this.ownerWindow',
   prod: '"launchQueue"in this.ownerWindow&&"LaunchParams"in this.ownerWindow',
@@ -21,6 +23,7 @@ test.each(BUILDS)("the pinned %s build locks down whole", (build) => {
   const locked = lockedDown(entry(build), build)
   expect(locked).not.toContain(LIBRARY_TAB[build])
   expect(locked).not.toContain(LAUNCH_CONSUMER[build])
+  expect(locked).not.toContain(HELP_HEADER[build])
   expect(locked).toContain(`window.${LINK_HREF}?.(`)
   expect(locked).toContain(`${INSERT_IMAGES}:`)
   expect(locked).toContain(`${WATCH_IMAGE_INSERTS}:`)
