@@ -149,7 +149,7 @@ const POLICIES: [InboundPolicy; 4] = [
     InboundPolicy::Hold,
     InboundPolicy::Refuse,
 ];
-const BINDINGS: [(Command, KeyCode, KeyModifiers, &str, &str); 16] = [
+const BINDINGS: [(Command, KeyCode, KeyModifiers, &str, &str); 17] = [
     (
         Command::Sessions,
         KeyCode::Char('1'),
@@ -226,6 +226,13 @@ const BINDINGS: [(Command, KeyCode, KeyModifiers, &str, &str); 16] = [
         KeyModifiers::NONE,
         "t",
         " Next thread",
+    ),
+    (
+        Command::PreviousThread,
+        KeyCode::Char('T'),
+        KeyModifiers::NONE,
+        "T",
+        " Previous thread",
     ),
     (
         Command::Subscribe,
@@ -338,6 +345,7 @@ enum Command {
     Policy,
     Older,
     Thread,
+    PreviousThread,
     Subscribe,
     Approve,
     Reject,
@@ -510,6 +518,9 @@ struct History {
     thread: Option<i64>,
     /// The thread starter `t` marked, which Enter opens.
     picked: Option<i64>,
+    /// The topic page and reader an open thread replaced, which Esc brings
+    /// back.
+    topic: Option<(LoadedPage, Reader)>,
 }
 
 impl History {
@@ -1262,12 +1273,15 @@ impl PeerManager {
         self.history.page_error = None;
         self.history.thread = None;
         self.history.picked = None;
+        self.history.topic = None;
         self.message_reader = Reader::default();
     }
 
-    /// Marks the next older thread starter shown, from the newest after the
-    /// oldest, and scrolls the reader to it.
-    fn pick_thread(&mut self) {
+    /// Marks the next `older` or newer thread starter shown and scrolls the
+    /// reader to it. It moves on from the marked one while that is on
+    /// screen, else starts from the screen's last or first row, and wraps
+    /// around past either end.
+    fn pick_thread(&mut self, older: bool) {
         let Some(page) = self
             .history
             .page
@@ -1276,12 +1290,27 @@ impl PeerManager {
         else {
             return;
         };
-        let newest_first = || page.starters.iter().rev();
-        let Some(next) = newest_first()
-            .skip_while(|starter| Some(starter.seq) != self.history.picked)
-            .nth(1)
-            .or_else(|| newest_first().next())
-        else {
+        let starters = &page.starters;
+        let visible = self.message_reader.document.visible();
+        let marked = starters.iter().position(|starter| {
+            Some(starter.seq) == self.history.picked && visible.contains(&starter.row)
+        });
+        let next = match (marked, older) {
+            (Some(index), true) => index.checked_sub(1),
+            (Some(index), false) => Some(index + 1).filter(|next| *next < starters.len()),
+            (None, true) => starters
+                .iter()
+                .rposition(|starter| starter.row < visible.end),
+            (None, false) => starters
+                .iter()
+                .position(|starter| starter.row >= visible.start),
+        };
+        let wrapped = if older {
+            starters.len().checked_sub(1)
+        } else {
+            Some(0)
+        };
+        let Some(next) = next.or(wrapped).and_then(|index| starters.get(index)) else {
             return;
         };
         self.history.picked = Some(next.seq);
@@ -1308,14 +1337,27 @@ impl PeerManager {
         starter.map(|(_, row)| row)
     }
 
-    /// Shows the thread `root` starts in place of its topic, or the topic
-    /// again with that thread marked.
+    /// Shows the thread `root` starts in place of its topic, keeping the
+    /// topic's loaded pages and where the reader was, or the topic again as
+    /// it was left with that thread marked.
     fn show_thread(&mut self, root: i64, open: bool) {
+        let topic = if open {
+            let reader = mem::take(&mut self.message_reader);
+            self.history.page.take().map(|page| (page, reader))
+        } else {
+            self.history.topic.take()
+        };
         self.clear_page();
         if open {
             self.history.thread = Some(root);
+            self.history.topic = topic;
         } else {
             self.history.picked = Some(root);
+            if let Some((page, reader)) = topic {
+                self.history.page = Some(page);
+                self.message_reader = reader;
+                self.show_pick();
+            }
         }
         self.history.request = self.newest_page();
         self.feedback = None;
@@ -1778,9 +1820,13 @@ impl PeerManager {
         {
             return PeerManagerAction::Consumed;
         }
+        let modifiers = match event.code {
+            KeyCode::Char(key) if key.is_uppercase() => event.modifiers - KeyModifiers::SHIFT,
+            _ => event.modifiers,
+        };
         if let Some((command, _, _, _, _)) = BINDINGS
             .iter()
-            .find(|(_, code, modifiers, _, _)| *code == event.code && *modifiers == event.modifiers)
+            .find(|(_, code, bound, _, _)| *code == event.code && *bound == modifiers)
         {
             return self.command(command.clone());
         }
@@ -2042,8 +2088,9 @@ impl PeerManager {
                     self.invalidate_layout();
                 }
             }
-            Command::Thread if self.history_visible() => self.pick_thread(),
-            Command::Thread => {}
+            Command::Thread if self.history_visible() => self.pick_thread(true),
+            Command::PreviousThread if self.history_visible() => self.pick_thread(false),
+            Command::Thread | Command::PreviousThread => {}
             Command::Subscribe => {
                 if let Some(change) = self.subscription_toggle() {
                     self.freshness.barrier();
@@ -4814,6 +4861,88 @@ mod tests {
         tap(&mut manager, KeyCode::Esc);
         assert_eq!(manager.wanted_page(), Some(&newest));
         assert_eq!(manager.history.picked, Some(NEWEST_SEQ));
+        assert!(manager.message_reader.text.contains(OLDER_TEXT));
+        assert_eq!(manager.message_reader.highlight, Some(line));
+    }
+
+    #[test]
+    fn t_and_shift_t_cycle_the_thread_starters_on_screen_both_ways() {
+        let mut manager = browsing(vec![summary(topic())]);
+        let newest = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        let starters = [NEWEST_SEQ, OLDER_SEQ].map(|seq| ChannelMessage {
+            replies: 1,
+            ..message(seq, NEWEST_TEXT)
+        });
+        manager.set_page(
+            newest,
+            Ok(ChannelPage {
+                channel: topic(),
+                messages: starters.to_vec(),
+                before: None,
+            }),
+        );
+        draw(&mut manager, WIDE, HEIGHT);
+
+        let marked = ['t', 't', 'T', 'T'].map(|key| {
+            tap(&mut manager, KeyCode::Char(key));
+            manager.history.picked
+        });
+
+        let (newest, older) = (Some(NEWEST_SEQ), Some(OLDER_SEQ));
+        assert_eq!(marked, [newest, older, newest, older]);
+    }
+
+    #[test]
+    fn esc_from_a_thread_keeps_older_topic_pages_and_the_reader_position() {
+        let lines = (0..MANY_ROWS)
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let starter = ChannelMessage {
+            replies: 1,
+            ..message(NEWEST_SEQ, &lines)
+        };
+        let newest_page = ChannelPage {
+            channel: topic(),
+            messages: vec![starter.clone()],
+            before: Some(NEWEST_SEQ),
+        };
+        let mut manager = browsing(vec![summary(topic())]);
+        let newest = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        manager.set_page(newest.clone(), Ok(newest_page.clone()));
+        manager.handle_key(press(KeyCode::Tab));
+        draw(&mut manager, WIDE, HEIGHT);
+        manager.handle_key(press(KeyCode::Char('o')));
+        let older = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        manager.set_page(
+            older,
+            Ok(page(
+                topic(),
+                message(OLDER_SEQ, OLDER_TEXT),
+                Some(OLDER_SEQ),
+            )),
+        );
+        tap(&mut manager, KeyCode::Char('t'));
+        draw(&mut manager, WIDE, HEIGHT);
+        let before = shown(&manager);
+        tap(&mut manager, KeyCode::Enter);
+        let thread = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        manager.set_page(
+            thread,
+            Ok(ChannelPage {
+                channel: topic(),
+                messages: vec![message(NEWER_SEQ, REPLY_TEXT), starter],
+                before: None,
+            }),
+        );
+        draw(&mut manager, WIDE, HEIGHT);
+
+        tap(&mut manager, KeyCode::Esc);
+        manager.set_page(newest, Ok(newest_page));
+
+        draw(&mut manager, WIDE, HEIGHT);
+        assert!(manager.message_reader.text.contains(OLDER_TEXT));
+        assert_eq!(shown(&manager), before);
     }
 
     #[test]

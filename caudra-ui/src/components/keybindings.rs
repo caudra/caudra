@@ -1809,8 +1809,8 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::PeerManager,
     },
     Keybind {
-        label: KeyLabel::Single("t"),
-        description: "Mark the next older topic message with replies, whose thread Enter opens",
+        label: KeyLabel::Alt("t", "T"),
+        description: "Mark a topic message with replies; Enter opens its thread",
         context: KeybindContext::PeerManager,
     },
     Keybind {
