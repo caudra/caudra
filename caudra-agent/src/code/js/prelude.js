@@ -18,12 +18,28 @@
     return reply.ok;
   };
 
+  const thenable = (value) =>
+    value !== null && (typeof value === "object" || typeof value === "function") && typeof value.then === "function";
+  const refusals = new WeakSet();
+  // JSON.stringify would turn a Promise into `{}` and drop a function. `subject(holder, key)` names
+  // where the refused value sits.
+  const encode = (value, subject, functions) =>
+    stringify(value, function (key, item) {
+      const promise = thenable(item);
+      if (!promise && !(functions && typeof item === "function")) return item;
+      const what = promise ? "a Promise; did you forget await?" : "a function, which cannot cross as JSON";
+      const error = new TypeError(`${subject(this, key)} is ${what}`);
+      refusals.add(error);
+      throw error;
+    });
+
   const host = (name, args) => {
     let json;
     try {
-      json = stringify({ args });
+      const argument = (holder, key) => (holder === args ? `argument ${Number(key) + 1}` : `argument \`${key}\``);
+      json = encode({ args }, (holder, key) => `${argument(holder, key)} of ${name}()`, true);
     } catch (error) {
-      return Promise.reject(new TypeError(`the arguments of ${name}() are not JSON: ${error.message}`));
+      return Promise.reject(refusals.has(error) ? error : new TypeError(`the arguments of ${name}() are not JSON: ${error.message}`));
     }
     return call(name, json);
   };
@@ -116,9 +132,10 @@
     if (typeof key !== "string") throw new TypeError("store() takes a string key");
     let json;
     try {
-      json = stringify(value);
+      const target = `the value of store("${key}")`;
+      json = encode(value, (_holder, member) => (member === "" ? target : `\`${member}\` in ${target}`), true);
     } catch (error) {
-      throw new TypeError(`store("${key}") needs a JSON value: ${error.message}`);
+      throw refusals.has(error) ? error : new TypeError(`store("${key}") needs a JSON value: ${error.message}`);
     }
     syncJson("store", [key, json === undefined ? null : json]);
   });
@@ -130,6 +147,7 @@
 
   const decode = (json) => parse(json);
   decode.reject = reject;
+  decode.result = (value) => encode(value, (_holder, key) => (key === "" ? "the result" : `\`${key}\` in the result`), false);
   decode.describe = describe;
   return decode;
 })()

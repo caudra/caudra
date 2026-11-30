@@ -63,6 +63,10 @@ const NOT_STOPPED: &str = "the cancelled run did not stop";
 const SPIN_AFTER_WRITE: &str = "try { await stub.write(); } catch {}\nwhile (true) {}";
 const RECORDED_TIMEOUT: Duration = Duration::from_secs(60);
 const DEADLINE_LEFT: Duration = Duration::from_secs(2);
+const UNAWAITED_ARGUMENT: &str =
+    "argument `scope` of stub.echo() is a Promise; did you forget await?";
+const UNAWAITED_RESULT: &str = "`p` in the result is a Promise; did you forget await?";
+const STORED_FUNCTION: &str = "the value of store(\"k\") is a function, which cannot cross as JSON";
 const DECLARATIONS: &str = r#"declare function help(topic?: string | null): Promise<string>;
 declare function store(key: string, value: unknown): void;
 declare function load<T = any>(key: string): T | undefined;
@@ -481,6 +485,31 @@ fn a_result_that_is_not_json_is_a_clear_error(code: &str, expected: &str) {
     let exception = output.exception.expect("the result was refused");
     assert_eq!(output.status, ScriptStatus::Exception);
     assert!(exception.message.contains(expected), "{exception:?}");
+}
+
+/// A Promise or a function would cross as `{}` or not at all, so a call or `store()` refuses it.
+#[test_case("try { await stub.echo({ scope: stub.echo(1) }); return null; } catch (error) { return [(error as Error).name, (error as Error).message]; }", UNAWAITED_ARGUMENT ; "an_unawaited_argument")]
+#[test_case("try { store(\"k\", () => 1); return null; } catch (error) { return [(error as Error).name, (error as Error).message]; }", STORED_FUNCTION ; "a_stored_function")]
+fn what_json_would_lose_is_refused_where_it_crosses(code: &str, expected: &str) {
+    assert_eq!(completed(code), json!([TYPE_ERROR, expected]));
+}
+
+#[test]
+fn a_result_holding_a_promise_fails_the_run() {
+    let output = run("return { p: stub.echo(1) };");
+    let exception = output.exception.expect("the result was refused");
+    assert_eq!(output.status, ScriptStatus::Exception);
+    assert_eq!(exception.kind, TYPE_ERROR);
+    assert!(
+        exception.message.starts_with(UNAWAITED_RESULT),
+        "{exception:?}"
+    );
+}
+
+/// The snippet already ran, so a function in its result is dropped as `JSON.stringify` drops it.
+#[test]
+fn a_function_in_the_result_is_dropped() {
+    assert_eq!(completed("return { f: () => 1, a: 1 };"), json!({ "a": 1 }));
 }
 
 #[test]

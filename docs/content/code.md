@@ -43,7 +43,7 @@ return [here.hits.length, everywhere.hits.length];
 
 Up to 8 calls run at once, and later ones wait their turn. One run makes at most 100 calls, excluding `help()`. A call beyond that limit throws where it was made, so the snippet can keep what it gathered with [`store()`](#variables-between-runs) and continue in the next run.
 
-Values cross between the snippet and Caudra as JSON. An integer above 2^53 - 1, which a JavaScript number cannot hold exactly, arrives as a decimal string. A call refuses a `BigInt` argument, so convert it with `String()` or `Number()` first.
+Values cross between the snippet and Caudra as JSON. An integer above 2^53 - 1, which a JavaScript number cannot hold exactly, arrives as a decimal string. A call refuses a `BigInt` argument, so convert it with `String()` or `Number()` first. A call and `store()` also refuse a Promise or a function anywhere in the values they take. A Promise there usually means a missing `await`. A Promise in the returned value fails the run, and a function there is left out.
 
 ## Modules
 
