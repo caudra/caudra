@@ -37,7 +37,7 @@ use crate::child_work::{
     BackgroundOutcome, ChildView, SUBAGENT_CANCEL, StopOutcome, TASK_BACKGROUND, TASK_KILL,
     agent_background, promotion_refused, shell_stop, split_child_session, unknown_task,
 };
-use crate::editors;
+use crate::editors::ConnectionEditors;
 use crate::errors::{
     INITIALIZE_FIRST, PAUSED, PAUSED_KIND, POLICY_DENIED_KIND, SHUTTING_DOWN, being_removed,
     busy_starting, control_error, control_paused, internal, invalid_params, invalid_request,
@@ -500,6 +500,12 @@ impl Server {
         if let Some(connection) = self.connections.get_mut(&connection) {
             connection.outbound.structured(client.structured);
             connection.outbound.renders(&client.ask_caps());
+            connection.editors = client.ask_caps().editor_saves.then(|| {
+                ConnectionEditors::new(
+                    connection.outbound.clone(),
+                    connection.policy_source.clone(),
+                )
+            });
             connection.outbound.child_view(client.child_view);
             connection.client = Some(client);
         }
@@ -1516,8 +1522,12 @@ impl Server {
         let Some(id) = raw.get("id").and_then(Value::as_i64) else {
             return;
         };
-        let saved = |slot: &SessionSlot| matches!(slot, SessionSlot::Active(state) if editors::answered(&state.pending, id, from));
-        if self.sessions.values().any(saved) {
+        if self
+            .connections
+            .get(&from)
+            .and_then(|connection| connection.editors.as_ref())
+            .is_some_and(|editors| editors.answered(id))
+        {
             return;
         }
         for slot in self.sessions.values() {

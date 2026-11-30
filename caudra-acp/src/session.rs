@@ -79,7 +79,6 @@ use crate::child_work::{
 use crate::commands::{CommandCatalog, Invocation};
 use crate::compose::Composing;
 use crate::dispatch::ext_response;
-use crate::editors;
 use crate::errors::{
     AUTH_REQUIRED_DETAILS, STOP_FAILED_KIND, agent_failure, auth_required, invalid_params,
     invalid_target, session_ended,
@@ -1021,7 +1020,6 @@ impl EventPump {
             .parse()
             .ok()
             .map(|session| RenderHost::new(session, move || render_outbound.renders_html()));
-        let _editor_host = editors::host(&sid, outbound.clone(), pending.clone());
         let mut ends = child.task_ends();
         let watch = |background: &Option<BackgroundTasks>, ends: &Option<TaskEnds>| {
             background.as_ref().map(|background| {

@@ -2144,7 +2144,7 @@ await Promise.all([
         project.ctx.session_id = Some(session.clone());
         let (asked, editor_asked) = flume::unbounded();
         let (saved, editor_saved) = flume::unbounded::<()>();
-        let _editor = EditorHost::new(session.id(), move |request| {
+        let _editor = EditorHost::new(move |request| {
             asked.send(request.paths).unwrap();
             let editor_saved = editor_saved.clone();
             Box::pin(async move {

@@ -819,7 +819,7 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let _editor = {
             let (asked, drawing) = (Arc::clone(&asked), drawing.clone());
-            EditorHost::new(session.id(), move |request| {
+            EditorHost::new(move |request| {
                 asked.lock().unwrap().push(request.paths);
                 relabel(&drawing);
                 Box::pin(future::ready(()))
@@ -854,7 +854,7 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let _editor = {
             let asked = Arc::clone(&asked);
-            EditorHost::new(session.id(), move |request| {
+            EditorHost::new(move |request| {
                 asked.lock().unwrap().push(request);
                 Box::pin(future::ready(()))
             })
@@ -867,6 +867,7 @@ mod tests {
         assert_eq!(
             *asked.lock().unwrap(),
             vec![SaveRequest {
+                session,
                 paths: vec![drawing.clone(), link.clone()],
                 named: link,
                 file: drawing,

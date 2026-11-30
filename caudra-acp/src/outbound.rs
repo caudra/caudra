@@ -46,7 +46,7 @@ use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::child_work::{ChildView, project, projected_id};
 use crate::claims::SESSION_CLOSED_METHOD;
-use crate::editors::{EDITOR_SAVE, EditorSave};
+use crate::editors::EDITOR_SAVE;
 use crate::errors::{OBSERVING, OBSERVING_KIND, not_served, replay_changed, still_replaying};
 use crate::locked;
 use crate::structured::{self, Legacy, OutputCache, OutputRequest};
@@ -150,8 +150,6 @@ pub(crate) struct Pending {
     pub(crate) cancel_signal: CancelSignal,
     /// The agent's events stopped, so no turn will answer another prompt.
     pub(crate) agent_gone: bool,
-    /// The `_caudra/editor/save` requests a call waits on, by id.
-    pub(crate) editor_saves: HashMap<i64, EditorSave>,
 }
 
 pub(crate) enum AskKind {
@@ -3063,32 +3061,25 @@ impl Outbound {
         withdrawn
     }
 
-    /// Sends `_caudra/editor/save` request `id`, asking to save the files `params` names, to every
-    /// attached connection that shows files in editors, and names those it was sent.
-    pub(crate) fn ask_editors(&self, id: i64, params: Value) -> BTreeSet<ConnectionId> {
+    /// Sends `_caudra/editor/save` request `id`, asking to save the files `params` names, to this
+    /// connection when its client shows files in editors, and says whether it went out.
+    pub(crate) fn ask_editors(&self, id: i64, params: Value) -> bool {
         let Some(line) = frame(Request {
             id: RequestId::Number(id),
             method: Arc::from(EDITOR_SAVE),
             params: Some(params),
         }) else {
-            return BTreeSet::new();
+            return false;
         };
         let audience = locked(&self.0);
         let keeps = |_: ConnectionId, member: &Member| {
             !member.boundary && member.sees(None) && member.asks.editor_saves
         };
         let unsent = audience.deliver(&line, false, keeps);
-        if audience.closed {
-            return BTreeSet::new();
-        }
-        audience
-            .members
-            .iter()
-            .filter(|&(&connection, member)| {
+        !audience.closed
+            && audience.members.iter().any(|(&connection, member)| {
                 keeps(connection, member) && !unsent.contains(&connection)
             })
-            .map(|(&connection, _)| connection)
-            .collect()
     }
 
     /// Drops `id` once nothing waits on its answer, so a late one is refused
