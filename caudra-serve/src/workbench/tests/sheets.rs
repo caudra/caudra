@@ -8,7 +8,7 @@ use caudra_agent::code::sheet::engine::testing::{
     PAST_THE_VIEWER, holding, past_the_viewer, summed_in_groups,
 };
 use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
-use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, SheetError};
+use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, MAX_FILE_BYTES, SheetError};
 use http::header::CACHE_CONTROL;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -21,7 +21,8 @@ use super::super::BODY_LIMIT;
 use super::super::files::{STALE, hash};
 use super::{DOWNLOAD_TICKET, FILE, Fixture, ticket_url};
 use crate::routes::NO_STORE;
-use crate::test_server::Reply;
+use crate::test_server::{RawReply, Reply, self_path};
+use crate::workbench::SHEET_CONVERT_PATH;
 use crate::workbench::sheets::{
     LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER,
     SHEET_SAVE_REFUSED_HEADER, TAKEN,
@@ -533,4 +534,75 @@ fn a_save_without_access_to_change_the_worktree_is_refused(
     assert_eq!(reply.status, status, "{}", reply.body);
     assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
     assert!(!fixture.root.path().join(COPY_BOOK).exists());
+}
+
+fn convert(fixture: &Fixture, body: Vec<u8>, signed_in: bool) -> RawReply {
+    fixture.server.send_raw(
+        Some(fixture.server.origin()),
+        Method::POST,
+        &self_path(SHEET_CONVERT_PATH),
+        |request| {
+            let request = request.body(body);
+            match signed_in {
+                true => request.bearer_auth(&fixture.token),
+                false => request,
+            }
+        },
+    )
+}
+
+/// A viewer's own `.xlsx` bytes, such as a side of a diff, reach the engine as a worktree's
+/// workbook does.
+#[test]
+fn workbook_bytes_convert_without_a_file() {
+    let fixture = Fixture::new();
+    let xlsx = workbook();
+
+    let reply = convert(&fixture, xlsx.clone(), true);
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers[SHEET_HASH_HEADER], hash(&xlsx).as_str());
+    assert_eq!(reply.headers[SHEET_READ_ONLY_HEADER], "");
+    assert_eq!(reply.headers[CACHE_CONTROL], NO_STORE);
+    let book = Book::from_bytes(&reply.body).unwrap();
+    assert_eq!(book.shown(0, 3, 2), "2400");
+}
+
+/// Formulas past what the viewer's engine takes come back as a read-only copy that names them,
+/// as a worktree's workbook does.
+#[test]
+fn workbook_bytes_past_the_viewers_engine_convert_read_only() {
+    let fixture = Fixture::new();
+
+    let reply = convert(&fixture, past_the_viewer(), true);
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let notice: String = form_urlencoded::parse(reply.headers[SHEET_READ_ONLY_HEADER].as_bytes())
+        .map(|(text, _)| text.into_owned())
+        .collect();
+    assert!(notice.contains(PAST_THE_VIEWER), "{notice}");
+}
+
+#[test_case(b"not a workbook".to_vec(), StatusCode::UNPROCESSABLE_ENTITY ; "bytes_that_are_no_workbook")]
+#[test_case(vec![0; MAX_FILE_BYTES as usize + 1], StatusCode::PAYLOAD_TOO_LARGE ; "past_the_workbook_bound")]
+#[test_case(vec![0; MAX_ENGINE_BYTES as usize + 1], StatusCode::PAYLOAD_TOO_LARGE ; "past_the_body_limit")]
+#[test_case(too_deep().save().unwrap(), StatusCode::PAYLOAD_TOO_LARGE ; "formulas_past_the_limits")]
+fn workbook_bytes_the_engine_cannot_load_are_refused(body: Vec<u8>, status: StatusCode) {
+    let fixture = Fixture::new();
+    let reply = convert(&fixture, body, true);
+    assert_eq!(
+        reply.status,
+        status,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+}
+
+#[test]
+fn workbook_bytes_convert_only_for_a_signed_in_page() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        convert(&fixture, workbook(), false).status,
+        StatusCode::UNAUTHORIZED
+    );
 }

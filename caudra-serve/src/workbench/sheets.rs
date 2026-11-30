@@ -147,6 +147,15 @@ pub(super) async fn sheet(
         .map_err(refused)
 }
 
+/// The `.xlsx` bytes a viewer already holds, such as a side of a diff, in the engine's encoding,
+/// under the bounds and limits a worktree's workbook opens under. Nothing is stored.
+pub(super) async fn convert_bytes(body: Bytes) -> Result<Converted, ApiError> {
+    spawn_blocking(move || convert(&body))
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map_err(refused)
+}
+
 /// Saves the workbook a viewer sends in the engine's encoding as the `.xlsx` file at `path`:
 /// over the file whose hash is `expected_hash`, unless the file has features the engine drops or
 /// formulas past what the viewer's engine takes, or, without one, as a new file and the folders

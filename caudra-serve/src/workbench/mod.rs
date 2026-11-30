@@ -61,6 +61,8 @@ pub(crate) const DOWNLOAD_PATH: &str = "/worktrees/{id}/download";
 pub(crate) const PUBLISH_PATH: &str = "/worktrees/{id}/git/publish";
 pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-templates";
 pub(crate) const OVERVIEW_PATH: &str = "/overview";
+/// Where a viewer sends `.xlsx` bytes it holds to have them in the engine's encoding.
+pub(crate) const SHEET_CONVERT_PATH: &str = "/sheet/convert";
 const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
 pub(crate) const STREAM_TICKET_PATH: &str = "/worktrees/{id}/{stream}/ticket";
 const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
@@ -404,6 +406,10 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
             "/worktrees/{id}/sheet",
             get(sheets::sheet)
                 .merge(put(sheets::save).layer(DefaultBodyLimit::max(MAX_ENGINE_BYTES as usize))),
+        )
+        .route(
+            SHEET_CONVERT_PATH,
+            post(sheets::convert_bytes).layer(DefaultBodyLimit::max(MAX_ENGINE_BYTES as usize)),
         )
         .route(
             "/worktrees/{id}/write",

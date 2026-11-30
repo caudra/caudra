@@ -28,6 +28,7 @@ const SESSIONS_SEGMENT: &str = "sessions";
 const PROJECTS_SEGMENT: &str = "projects";
 const FOLDERS_SEGMENT: &str = "folders";
 const MEDIA_SEGMENT: &str = "media";
+const SHEET_SEGMENT: &str = "sheet";
 
 #[derive(Default, Deserialize)]
 pub(crate) struct Selection {
@@ -144,7 +145,8 @@ impl Selection {
                 }
                 None
             }
-            WORKTREES_SEGMENT | PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT => None,
+            WORKTREES_SEGMENT | PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT
+            | SHEET_SEGMENT => None,
             _ => return None,
         };
         Some(self)
@@ -385,6 +387,7 @@ mod tests {
     #[test_case("/projects", Some(None); "projects")]
     #[test_case("/worktrees/tree/sessions", Some(None); "worktree_sessions")]
     #[test_case("/media/hash/frame-ticket", Some(None); "media")]
+    #[test_case("/sheet/convert", Some(None); "sheet_convert")]
     #[test_case("/terminals/1", Some(Some(LinkService::Terminal)); "terminal")]
     #[test_case("/browser/project/status", Some(Some(LinkService::Browser)); "browser")]
     #[test_case("/f/media/hash/frame", None; "frame_segment")]
