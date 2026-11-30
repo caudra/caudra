@@ -4,6 +4,7 @@ import { createHash } from "node:crypto"
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { crc32 } from "node:zlib"
 
 import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
 import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } from "../client/src/drawing/scene"
@@ -129,6 +130,11 @@ const SHARED_ID = "shared"
 /** The key that picks the image tool, which opens the file picker at once. */
 const IMAGE_TOOL_KEY = "9"
 const SPLIT_RIGHT = "Split right"
+/** The text chunk Excalidraw keeps a drawing in inside a PNG, under its keyword, and the bytes of
+ * the chunk that ends a PNG. */
+const PNG_TEXT_CHUNK = "tEXt"
+const SCENE_PNG_KEYWORD = "application/vnd.excalidraw+json"
+const PNG_END_BYTES = 12
 const INHERITED_ID = "constructor"
 const TINY_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGMwTpv5H4QBESsEY8JFerUAAAAASUVORK5CYII="
 
@@ -576,7 +582,7 @@ function clipboard(elements: unknown[], files: Record<string, unknown> = {}): st
   return JSON.stringify({ type: "excalidraw/clipboard", elements, files })
 }
 
-type Filed = { elements: { type: string; fileId?: string; isDeleted?: boolean; status?: string }[]; files: Record<string, { mimeType: string; dataURL: string }> }
+type Filed = { elements: { id: string; type: string; fileId?: string; isDeleted?: boolean; status?: string }[]; files: Record<string, { mimeType: string; dataURL: string }> }
 
 async function filed(root: string, name = EDITED_FILE): Promise<Filed> {
   return JSON.parse(await readFile(join(root, name), "utf8"))
@@ -755,6 +761,20 @@ test("the editor's Search sidebar, context menu, and keys reach no library, expo
   expect(external).toEqual([])
 })
 
+/** The PNG `url` with the drawing `scene` in a text chunk, as Excalidraw exports a picture that
+ * opens as the drawing it shows. */
+function withScene(url: string, scene: string): string {
+  const bytes = Buffer.from(url.slice(url.indexOf(",") + 1), "base64")
+  const body = Buffer.from(`${SCENE_PNG_KEYWORD}\0${scene}`, "latin1")
+  const chunk = Buffer.concat([Buffer.from(PNG_TEXT_CHUNK, "latin1"), body])
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(body.length)
+  const checksum = Buffer.alloc(4)
+  checksum.writeUInt32BE(crc32(chunk))
+  const end = bytes.length - PNG_END_BYTES
+  return `data:image/png;base64,${Buffer.concat([bytes.subarray(0, end), length, chunk, checksum, bytes.subarray(end)]).toString("base64")}`
+}
+
 test("the editor puts a dropped file in as an image only when its bytes are one of the type it claims, whatever its name, and a refused drop leaves the drawing and its file as they were", async ({ page, context }, info) => {
   const opened = await editing(page, context, info, "drawing-dropped")
   if (!opened) return
@@ -771,6 +791,10 @@ test("the editor puts a dropped file in as an image only when its bytes are one 
   await drop(canvas, { url: png, name: "scene.excalidraw" })
   await expect.poll(() => shownImages(root, EDITED_FILE), "a PNG named as a drawing goes in as an image").toBe(1)
   expect((await filed(root)).elements.map(({ type }) => type)).toEqual(["rectangle", "image"])
+
+  await drop(canvas, { url: withScene(png, drawingFile([{ ...BOX, id: "embedded", x: 500 }])), name: "flow.excalidraw.png" })
+  await expect.poll(() => shownImages(root, EDITED_FILE), "a PNG that holds a whole drawing goes in as an image too").toBe(2)
+  expect((await filed(root)).elements.map(({ id }) => id), "and leaves the drawing it went into as it was").not.toContain("embedded")
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
