@@ -2,8 +2,8 @@ import { expect, test } from "bun:test"
 
 import type { PushChannel } from "../../modules/push"
 import {
-  AFTER_FAILURE, backgroundLimited, CATEGORY_OFF, type CheckDeps, distributorLost, GOOGLE_BACKGROUND, GOOGLE_LOST,
-  NO_SERVICE, PERMISSION_OFF, receivedAfter, RUNNING, runCheck, SERVER_HOLDS_OTHER, SERVER_TOO_OLD, type StepName, type StepResult,
+  AFTER_FAILURE, backgroundLimited, CATEGORY_OFF, type CheckDeps, distributorLost, GOOGLE_BACKGROUND, GOOGLE_LOST, GOOGLE_STILL_REGISTERING,
+  MISSED_IN_APP, MISSED_IN_BACKGROUND, MISSED_TOO_OLD, NO_SERVICE, PERMISSION_OFF, receivedAfter, RUNNING, runCheck, SERVER_HOLDS_OTHER, SERVER_TOO_OLD, type StepName, type StepResult,
   STILL_REGISTERING, TEST_UNCONFIRMED,
 } from "./check"
 import { DISTRIBUTOR_REQUIRED } from "./registration"
@@ -28,6 +28,8 @@ function phone(overrides: Partial<CheckDeps> = {}): CheckDeps {
     sendTest: async () => undefined,
     arrived: async () => { clock += DELAY_MS; return true },
     probe: () => PROBE,
+    keepsMissed: async () => true,
+    catchUpInBackground: () => true,
     now: () => clock,
     signal: new AbortController().signal,
     ...overrides,
@@ -44,10 +46,19 @@ async function check(deps: CheckDeps): Promise<Record<StepName, StepResult>> {
 test("a working phone passes every step, and the round trip says how long the test took", async () => {
   const sent: string[] = []
   const results = await check(phone({ sendTest: async (probe) => void sent.push(probe) }))
-  expect(Object.values(results).map(({ state }) => state)).toEqual(["ok", "ok", "ok", "skipped", "ok", "ok", "ok"])
+  expect(Object.values(results).map(({ state }) => state)).toEqual(["ok", "ok", "ok", "skipped", "ok", "ok", "ok", "ok"])
   expect(results.background.text).toBe(GOOGLE_BACKGROUND)
   expect(results.roundtrip.text).toBe(receivedAfter(DELAY_MS))
+  expect(results.missed.text).toBe(MISSED_IN_BACKGROUND)
   expect(sent).toEqual([PROBE])
+})
+
+test.each([
+  ["a server reached only without HTTPS", { catchUpInBackground: () => false }, { state: "warn", text: MISSED_IN_APP }],
+  ["a server too old to keep missed alerts", { keepsMissed: async () => false }, { state: "skipped", text: MISSED_TOO_OLD }],
+  ["a server that cannot be asked", { keepsMissed: async () => { throw new Error(REFUSED) } }, { state: "warn", text: REFUSED }],
+] as const)("missed alerts never fail the check: %s", async (_, overrides, expected) => {
+  expect((await check(phone(overrides))).missed).toEqual(expected)
 })
 
 test("a failed step skips the rest", async () => {
@@ -82,9 +93,12 @@ test("a server too old to report its subscription sends the test without waiting
   expect(sent).toEqual([PROBE])
 })
 
-test("a registration still under way fails without offering to start another", async () => {
-  const results = await check(phone({ registration: () => ({ enabled: true, status: "starting", detail: null, failure: null }) }))
-  expect(results.registration).toEqual({ state: "fail", text: STILL_REGISTERING })
+test.each([
+  ["a distributor", NTFY, STILL_REGISTERING],
+  ["Google", GOOGLE, GOOGLE_STILL_REGISTERING],
+] as const)("a registration with %s still under way fails without offering to start another", async (_, channel, text) => {
+  const results = await check(phone({ channels: () => [channel], registration: () => ({ enabled: true, status: "starting", detail: null, failure: null }) }))
+  expect(results.registration).toEqual({ state: "fail", text })
 })
 
 test("an aborted check reports nothing after the step under way", async () => {
