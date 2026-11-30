@@ -1,4 +1,4 @@
-import { boxOf, isFields, kindOf, type Box, type Fields } from "./restore"
+import { boxOf, isFields, kindOf, numberOf, type Box, type Fields } from "./restore"
 
 const FRAMES: ReadonlySet<string> = new Set(["frame", "magicframe"])
 /** A frame name's slide number: the digits it starts with, as in "1 Intro" or "2. Goals". */
@@ -30,10 +30,10 @@ export function slidesOf(elements: readonly Fields[]): Slide[] {
     .map(({ slide }) => slide)
 }
 
-/** The elements of `elements` that `slide` shows: its frame and every element whose area overlaps
- * the frame's, whether the frame holds it or not. */
+/** The elements of `elements` that `slide` shows: its frame and every element whose area, turned by
+ * its angle, overlaps the frame's, whether the frame holds it or not. */
 export function slideElements(elements: readonly Fields[], slide: Slide): Fields[] {
-  return elements.filter((element) => !element.isDeleted && (element.id === slide.id || overlaps(boxOf(element), slide.box)))
+  return elements.filter((element) => !element.isDeleted && (element.id === slide.id || overlaps(turnedBox(element), slide.box)))
 }
 
 /** The text of a drawing file that holds what `slide` shows of the parsed drawing file `file`, with
@@ -43,6 +43,18 @@ export function slideFile(file: Fields, slide: Slide): string {
   const shown = new Set(elements.map(({ fileId }) => fileId))
   const files = isFields(file.files) ? Object.fromEntries(Object.entries(file.files).filter(([id]) => shown.has(id))) : {}
   return JSON.stringify({ ...file, elements, files })
+}
+
+/** The upright area that holds `element`'s box turned by its angle about the box's centre, as the
+ * editor turns it. */
+function turnedBox(element: Fields): Box {
+  const box = boxOf(element)
+  const angle = numberOf(element.angle)
+  if (angle === 0) return box
+  const [cos, sin] = [Math.abs(Math.cos(angle)), Math.abs(Math.sin(angle))]
+  const width = box.width * cos + box.height * sin
+  const height = box.width * sin + box.height * cos
+  return { ...box, left: box.left + (box.width - width) / 2, top: box.top + (box.height - height) / 2, width, height }
 }
 
 function overlaps(a: Box, b: Box): boolean {

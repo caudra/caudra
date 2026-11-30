@@ -50,6 +50,12 @@ describe("slideElements", () => {
     const [slide] = slidesOf(elements)
     expect(ids(slideElements(elements, slide))).toEqual(["held", "loose", "f"])
   })
+
+  test("a shape counts by its turned area, so one that reaches into the frame only when turned is shown", () => {
+    const upright = box("upright", SIDE + 5, -SIDE / 2, { width: 10, height: 2 * SIDE })
+    const elements = [frame("f", "1", 0, 0), upright, { ...upright, id: "turned", angle: Math.PI / 2 }]
+    expect(ids(slideElements(elements, slidesOf(elements)[0]))).toEqual(["f", "turned"])
+  })
 })
 
 describe("slideFile", () => {
