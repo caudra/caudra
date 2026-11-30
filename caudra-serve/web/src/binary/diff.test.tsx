@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { BinaryDiff, binaryModes, binaryPreviewKind, MODE_LABELS, type BinaryMode } from "./diff"
 import { MAX_TEXT_BYTES } from "./encoding"
 import type { BinarySideInfo, BinarySideName, BinarySource } from "./source"
+import { MAX_TEXT_LINES, TOO_MANY_LINES } from "./text-diff"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -109,7 +110,15 @@ test("text reads both sides in the encoding their bytes look like, and another w
     picker.value = "utf-8"
     picker.dispatchEvent(new Event("change", { bubbles: true }))
   })
-  expect(document.body.textContent).toContain("caf\uFFFD")
+  await settled(() => document.body.textContent?.includes("caf\uFFFD"))
+})
+
+test("text past the line limit says so and leaves Hex", async () => {
+  await render(readable("log.bin", { old: LATIN1_OLD, new: new TextEncoder().encode("\n".repeat(MAX_TEXT_LINES + 1)) }), () => HEX)
+  await act(async () => option(MODE_LABELS.text).click())
+  await settled(() => document.querySelector('[role="alert"]'))
+
+  expect([document.querySelector('[role="alert"]')!.textContent, document.querySelector('[aria-label="Diff for log.bin"]'), modes()]).toEqual([TOO_MANY_LINES, null, labels(["hex", "text"])])
 })
 
 test.each([

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react"
 
 import { sideBytes, SIDES } from "#web/binary/source"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
+import { workerAnswer } from "#web/lib/worker-answer"
 import { mediaRequest } from "#web/media/client"
 import { CellRow } from "#web/media/sheet-changes"
 import { compiledEngine } from "#web/media/sheet-instance"
@@ -89,19 +90,7 @@ function comparedSides(sides: Sides<SheetSide>, signal: AbortSignal): Promise<Sh
 /** What `worker` answers `request`, ended once it answers, `signal` aborts, or
  * `COMPARE_DEADLINE_MS` passes. */
 export async function answered(worker: Worker, request: SheetCompareRequest, signal: AbortSignal): Promise<SheetDiff[]> {
-  let deadline: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await new Promise<SheetDiff[]>((resolve, reject) => {
-      signal.addEventListener("abort", () => reject(signal.reason), { once: true })
-      deadline = setTimeout(() => reject(new Error(COMPARED_TOO_LONG)), COMPARE_DEADLINE_MS)
-      worker.onmessage = ({ data }: MessageEvent<{ diffs: SheetDiff[] } | { error: string }>) => "diffs" in data ? resolve(data.diffs) : reject(new Error(data.error))
-      worker.onerror = event => reject(new Error(event.message || NOT_COMPARED))
-      worker.postMessage(request)
-    })
-  } finally {
-    clearTimeout(deadline)
-    worker.terminate()
-  }
+  return (await workerAnswer<{ diffs: SheetDiff[] }>(worker, request, signal, COMPARE_DEADLINE_MS, COMPARED_TOO_LONG, NOT_COMPARED)).diffs
 }
 
 export const sheetKind: VisualKind<SheetSide, SheetDiff[], CompareMode> = {
