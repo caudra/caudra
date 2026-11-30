@@ -1,3 +1,4 @@
+import { tabId, type CenterTab } from "@/center/model"
 import { saveWorkbook } from "@/media/sheet"
 import { useApp } from "@/store"
 import type { CreatingFile } from "@/store/center"
@@ -17,10 +18,12 @@ export async function writeNewFile(kind: NewFileKind, client: SaveClient, path: 
   return saveWorkbook(file, { tree: null }, await blankWorkbook(path.split("/").at(-1)!), null, client.send)
 }
 
-/** Asks where a new empty file of `creating.kind` goes, makes it there, and opens it in its pane. */
+/** Asks where a new empty file of `creating.kind` goes, makes it there, and opens it in its pane,
+ * a Markdown file in its editor rather than its preview. */
 export default function CreateFileDialog({ creating: { kind, group, worktree } }: { creating: CreatingFile }) {
   const setCreatingFile = useApp(state => state.setCreatingFile)
   const openTab = useApp(state => state.openCenterTab)
+  const setSourceOpen = useApp(state => state.setSourceOpen)
   return <SaveToDialog
     title={NEW_FILE_TYPES[kind].title}
     description={DESCRIPTION}
@@ -31,7 +34,9 @@ export default function CreateFileDialog({ creating: { kind, group, worktree } }
     write={(client, path) => writeNewFile(kind, client, path)}
     saved={(target, path) => {
       setCreatingFile(null)
-      openTab({ kind: "file", ...worktreeRefOf(target), path }, { group, focus: true })
+      const tab: CenterTab = { kind: "file", ...worktreeRefOf(target), path }
+      if (kind === "markdown") setSourceOpen(tabId(tab), true)
+      openTab(tab, { group, focus: true })
     }}
     close={() => setCreatingFile(null)}
   />
