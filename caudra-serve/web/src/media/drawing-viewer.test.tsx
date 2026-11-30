@@ -19,9 +19,7 @@ import { VIEW_PIXELS } from "./drawing-render"
 import { keptDrawings, SAVE_DELAY_MS } from "./drawing-saver"
 import DrawingViewer from "./drawing-viewer"
 import {
-  DONE,
   DROP_REFUSED,
-  EDIT,
   EMBED_REFUSED,
   EMPTY_DRAWING,
   IMAGE_REFUSED,
@@ -40,7 +38,7 @@ import {
   WEB_IMAGE_REFUSED,
 } from "./drawing-words"
 import { images } from "./image-store"
-import { AGENT_EDITING, CHANGED_ON_DISK, editsKept, KEPT_CHANGED, NOT_SAVED, RELOAD, SAVE_AS_COPY, SAVE_COPY, SAVED, SAVING, STOP, UNSAVED } from "./sheet-words"
+import { AGENT_EDITING, CHANGED_ON_DISK, editsKept, KEPT_CHANGED, NOT_SAVED, RELOAD, SAVE_AS_COPY, SAVE_COPY, SAVED, STOP, UNSAVED } from "./sheet-words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const HASH = "a".repeat(64)
@@ -130,6 +128,12 @@ const pictures = () => document.querySelectorAll('[data-testid="drawing-viewer"]
 const placeholder = () => document.querySelector('[data-testid="drawing-viewer"] .media-placeholder')?.textContent
 const fileText = () => document.querySelector('[data-testid="drawing-text"] pre')?.textContent
 
+/** Shows the worktree drawing `contents` as a Files tab does whose text holds edits, which shows the
+ * drawing as a picture rather than in the editor. */
+function pictured(contents: string) {
+  mount(FILE_ITEM, snapshot(contents), false)
+}
+
 function button(text: string): HTMLButtonElement {
   const found = [...document.querySelectorAll("button")].find((candidate) => candidate.textContent === text)
   if (!found) throw new Error(`no ${text} button`)
@@ -146,7 +150,7 @@ async function settled(check: () => boolean) {
 }
 
 test("a worktree drawing shows as a picture of what it draws, restored once as the export restores it, without its deleted elements, in only the fonts this page serves", async () => {
-  mount(FILE_ITEM, snapshot(drawing([BOX, { ...BOX, id: "gone", isDeleted: true }])))
+  pictured(drawing([BOX, { ...BOX, id: "gone", isDeleted: true }]))
   await settled(() => pictures().length === 1)
 
   expect(status()).toBe("")
@@ -164,7 +168,7 @@ test("a worktree drawing shows as a picture of what it draws, restored once as t
 
 test("a text whose lines pass its box shows whole, framed once its fonts load and measure its lines", async () => {
   const text = { id: "label", type: "text", x: 0, y: 0, width: 8, height: 25, text: "wide line", fontSize: 20, lineHeight: 1.25 }
-  mount(FILE_ITEM, snapshot(drawing([text])))
+  pictured(drawing([text]))
   await settled(() => pictures().length === 1)
 
   expect(shownDrawings.pictures[0].config).toMatchObject(CRAMPED_AREA)
@@ -172,8 +176,8 @@ test("a text whose lines pass its box shows whole, framed once its fonts load an
 
 test("a drawing pictured once shows again without drawing again, until the theme changes", async () => {
   const contents = drawing([BOX])
-  mount(FILE_ITEM, snapshot(contents))
-  mount(FILE_ITEM, snapshot(contents))
+  pictured(contents)
+  pictured(contents)
   await settled(() => pictures().length === 2)
   expect(shownDrawings.pictures).toHaveLength(1)
 
@@ -318,7 +322,7 @@ test.each([
   ["a deleted box", { ...BOX, isDeleted: true }],
   ["a text with no text", { ...BOX, id: "label", type: "text", text: "" }],
 ])("a drawing of only %s says it is empty", async (_, element) => {
-  mount(FILE_ITEM, snapshot(drawing([element])))
+  pictured(drawing([element]))
   await settled(() => placeholder() === EMPTY_DRAWING)
 
   expect(shownDrawings.pictures).toEqual([])
@@ -404,13 +408,17 @@ async function elapse(ms: number) {
 }
 
 /** Shows the worktree drawing of `elements` as its Files tab does, which reads the file anew through
- * `reread`, and opens it in the editor, under StrictMode when `strict`. */
+ * `reread`, and waits for its editor, under StrictMode when `strict`. */
 async function editing(reread?: () => Promise<unknown>, { elements = [BOX], strict = false }: { elements?: object[]; strict?: boolean } = {}) {
   mount(FILE_ITEM, snapshot(drawing(elements)), undefined, reread, strict)
-  await settled(() => pictures().length === 1)
-  jest.useFakeTimers()
-  await act(async () => button(EDIT).click())
   await settled(() => editorRoot() !== null && shownDrawings.editor !== undefined)
+  jest.useFakeTimers()
+}
+
+/** Has the tab that shows the drawing close. */
+async function close() {
+  act(() => mounted.pop()!.unmount())
+  await settle()
 }
 
 /** The image files of a scene that shows none, the same object each time, as the package hands it on. */
@@ -443,26 +451,33 @@ test.each<[string, () => void, DrawingMedia, boolean | undefined]>([
     const phone = maxWidthQuery(PHONE_LAYOUT_PX)
     spies.push(spyOn(window, "matchMedia").mockImplementation((query) => ({ matches: query === phone, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList))
   }, FILE_ITEM, undefined],
-])("%s shows its drawing with no Edit", async (_, setUp, item, editable) => {
+])("%s shows its drawing as a picture, not in the editor", async (_, setUp, item, editable) => {
   setUp()
   if (item.source.type === "media") serve(new Response(drawing([BOX]))).release()
   mount(item, item.source.type === "file" ? snapshot(drawing([BOX])) : undefined, editable)
   await settled(() => pictures().length === 1)
+  await settle()
 
-  expect(buttons()).not.toContain(EDIT)
+  expect([pictures().length, editorRoot()]).toEqual([1, null])
 })
 
-test("a drawing that keeps an image it does not show has no Edit", async () => {
+test("a drawing that keeps an image it does not show stays a picture that says why", async () => {
   mount(FILE_ITEM, snapshot(drawing([BOX, { ...BOX, id: "photo", type: "image", fileId: "missing" }])))
   await settled(() => pictures().length === 1)
+  await settle()
 
-  expect(buttons()).not.toContain(EDIT)
+  expect([status(), editorRoot()]).toEqual([readOnlyText([leftOutText("elsewhere", 1)]), null])
+})
+
+test("a worktree drawing that draws whole opens straight in the editor, with nothing to press to start or end editing", async () => {
+  mount(FILE_ITEM, snapshot(drawing([BOX])))
+  await settled(() => editorRoot() !== null)
+
+  expect([pictures().length, buttons(), status()]).toEqual([0, [], SAVED])
 })
 
 test("an empty worktree drawing opens in the editor", async () => {
   mount(FILE_ITEM, snapshot(drawing([])))
-  await settled(() => placeholder() === EMPTY_DRAWING)
-  await act(async () => button(EDIT).click())
   await settled(() => editorRoot() !== null)
 
   expect(editor().initialData.elements).toEqual([])
@@ -487,8 +502,6 @@ test("the editor opens the elements, images, and settings the viewer admitted, a
   const appState = { viewBackgroundColor: "#fafafa", gridSize: 40, gridModeEnabled: "yes", openSidebar: { name: "default", tab: "library" }, openDialog: { name: "help" } }
   const files = { "photo-file": { id: "inner", mimeType: "image/jpeg", dataURL: PNG_URL, created: 1 } }
   mount(FILE_ITEM, snapshot(drawing([BOX, photo], { appState, files })))
-  await settled(() => pictures().length === 1)
-  await act(async () => button(EDIT).click())
   await settled(() => shownDrawings.editor !== undefined)
   const { initialData } = editor()
 
@@ -593,16 +606,14 @@ test("opening and closing the editor writes nothing, though it settles the scene
   changeTo([BOX])
   changeTo([{ ...BOX, version: 3 }])
   await elapse(SAVE_DELAY_MS)
-  await act(async () => button(DONE).click())
-  await settled(() => pictures().length === 1)
+  await close()
 
   expect(disk.writes).toEqual([])
 })
 
-test("an edit is saved over the version the editor opened a second after the last, and Done shows the saved drawing while the tab reads the file anew", async () => {
+test("an edit is saved over the version the editor opened a second after the last, and the editor stays", async () => {
   const disk = new Disk()
-  const reread = jest.fn(() => new Promise(() => undefined))
-  await editing(reread)
+  await editing()
   await edited()
   expect(status()).toBe(UNSAVED)
 
@@ -610,21 +621,14 @@ test("an edit is saved over the version the editor opened a second after the las
   expect(disk.writes).toEqual([])
   await elapse(1)
   expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
-  expect(status()).toBe(SAVED)
-
-  await act(async () => button(DONE).click())
-  await settled(() => pictures().length === 1)
-  expect(disk.writes).toHaveLength(1)
-  expect(reread).toHaveBeenCalledTimes(1)
-  expect(shownDrawings.pictures.at(-1)!.data.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }])
+  expect([status(), editorRoot() !== null]).toEqual([SAVED, true])
 })
 
 test("an edit in an editor that React set up, cleaned up, and set up again, as StrictMode does, is saved", async () => {
   const disk = new Disk()
   await editing(undefined, { strict: true })
   await edited()
-  await act(async () => button(DONE).click())
-  await settled(() => pictures().length === 1)
+  await close()
 
   expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
 })
@@ -637,14 +641,11 @@ test("a shape moved beside an element at the highest version a number holds exac
   changeTo([shape, worn])
   touch()
   changeTo([MOVED, worn])
-  await act(async () => button(DONE).click())
-  await settled(() => pictures().length === 1)
+  await elapse(SAVE_DELAY_MS)
   expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED, worn]) }])
 
-  act(() => mounted.pop()!.unmount())
+  await close()
   mount(FILE_ITEM, { kind: "text", contents: disk.writes[0].text, hash: SAVED_HASH })
-  await settled(() => pictures().length === 1)
-  await act(async () => button(EDIT).click())
   await settled(() => editorRoot() !== null)
   expect(editor().initialData.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: worn.id, x: worn.x }])
 })
@@ -658,39 +659,9 @@ test("an element moved again past the highest version a number holds exactly, wh
   changeTo([{ ...worn, x: 250, version: worn.version + 1, versionNonce: 2 }])
   const last = { ...worn, x: 300, version: worn.version + 2, versionNonce: 3 }
   changeTo([last])
-  await act(async () => button(DONE).click())
-  await settled(() => pictures().length === 1)
+  await elapse(SAVE_DELAY_MS)
 
   expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([last]) }])
-})
-
-test("once the tab has read the file anew after Done, the viewer holds the file as it is, though another program put back the version the editor opened", async () => {
-  new Disk()
-  let read = () => {}
-  await editing(() => new Promise<void>((resolve) => (read = resolve)))
-  await edited()
-  await act(async () => button(DONE).click())
-  await settled(() => editorRoot() === null && pictures().length === 1)
-  read()
-  await settle()
-  await act(async () => button(EDIT).click())
-  await settled(() => editorRoot() !== null)
-
-  expect(editor().initialData.elements).toEqual([BOX])
-})
-
-test("Done saves the edits at once, then shows the saved drawing", async () => {
-  const disk = new Disk()
-  await editing()
-  await edited()
-  const answer = disk.holdWrites()
-
-  await act(async () => button(DONE).click())
-  await settle()
-  expect([status(), editorRoot() !== null]).toEqual([SAVING, true])
-  answer()
-  await settled(() => pictures().length === 1)
-  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
 })
 
 /** Edits the drawing after another program changed its file, and lets the save find out. */
@@ -719,21 +690,25 @@ test("Save as copy writes the edits to a new file beside the drawing, and Reload
   await settled(() => dialog()?.querySelector("input") != null)
   expect(dialog()!.querySelector("input")!.value).toBe(COPY_NAME)
   await act(async () => within(SAVE_COPY, dialog()!).click())
-  await settled(() => editorRoot() === null)
+  await settled(() => conflict() === null && editorRoot() !== null)
 
   expect(disk.writes.at(-1)).toEqual({ path: COPY_NAME, base: null, text: savedText([MOVED]) })
 })
 
-test("Reload drops the edits and has the tab read the file from disk again", async () => {
+test("Reload drops the edits and has the tab read the file from disk again, then opens the editor on what it read", async () => {
   const disk = new Disk()
-  const reread = jest.fn(async () => {})
+  let read = () => {}
+  const reread = jest.fn(() => new Promise<void>((resolve) => (read = resolve)))
   await conflicted(disk, reread)
 
   await act(async () => within(RELOAD, conflict()!).click())
   await act(async () => within(RELOAD, dialog()!).click())
-  await settled(() => editorRoot() === null)
+  await settle()
+  expect([reread.mock.calls.length, conflict(), editorRoot()]).toEqual([1, null, null])
+  read()
+  await settled(() => editorRoot() !== null)
 
-  expect([disk.writes.length, reread.mock.calls.length]).toEqual([1, 1])
+  expect([disk.writes.length, status()]).toEqual([1, SAVED])
 })
 
 test("an editor that goes saves its edits, and until the file has them a prompt waits and leaving the page asks first", async () => {
@@ -770,10 +745,9 @@ const PHOTO_FILES = { photo: { id: "photo", mimeType: "image/png", dataURL: PNG_
 const writtenIds = (disk: Disk) => disk.writes.map(({ text }) => (JSON.parse(text) as { elements: { id: string }[] }).elements.map(({ id }) => id))
 
 test.each<[string, (gate: ReturnType<typeof createSendGate>) => void, boolean]>([
-  ["Done", () => button(DONE).click(), false],
   ["a prompt", (gate) => void gate.pass(SESSION), false],
   ["the editor going", () => mounted.pop()!.unmount(), false],
-  ["Done after undo", () => button(DONE).click(), true],
+  ["a prompt after undo", (gate) => void gate.pass(SESSION), true],
 ])("%s waits for the check of an image added while it runs, and saves only what the check admits", async (_, leave, undone) => {
   const disk = new Disk()
   const gate = createSendGate(() => () => undefined)
@@ -841,7 +815,7 @@ test("an editor that goes while a save retries an edit the file refused waits fo
   disk.files.set(NAME, HASH)
   const answer = disk.holdWrites()
   const shown = toastsFromNow()
-  await act(async () => button(DONE).click())
+  act(() => void gate.pass(SESSION))
   await settle()
 
   act(() => mounted.pop()!.unmount())
@@ -874,10 +848,7 @@ function dropHeld(): () => void {
   return release
 }
 
-test.each<[string, (gate: ReturnType<typeof createSendGate>) => Promise<unknown>]>([
-  ["Done", async () => button(DONE).click()],
-  ["a prompt", (gate) => gate.pass(SESSION)],
-])("%s on an editor that shows no edit waits for an image it is still verifying, and saves it", async (_, leave) => {
+test("a prompt sent while an editor that shows no edit verifies an image waits for it, and saves it", async () => {
   const disk = new Disk()
   const gate = createSendGate(() => () => undefined)
   store.setState({ flushBeforeSend: gate.register })
@@ -885,14 +856,14 @@ test.each<[string, (gate: ReturnType<typeof createSendGate>) => Promise<unknown>
   changeTo([BOX])
   const release = dropHeld()
   let left = false
-  act(() => void leave(gate).then(() => (left = true)))
+  act(() => void gate.pass(SESSION).then(() => (left = true)))
   await settle()
-  expect([disk.writes, editorRoot() !== null]).toEqual([[], true])
+  expect([disk.writes, left]).toEqual([[], false])
 
   release()
   await settle()
   expect(writtenIds(disk)).toEqual([[BOX.id, PHOTO.id]])
-  await settled(() => left || editorRoot() === null)
+  await settled(() => left)
 })
 
 test("an editor that goes while an image waits for its file holds no prompt afterwards", async () => {
@@ -936,8 +907,6 @@ test("pasted elements whose image file id the drawing holds other bytes under sh
 
 test("an image whose file id a plain object holds as its own field opens in the editor under a fresh id", async () => {
   mount(FILE_ITEM, snapshot(drawing([BOX, { ...PHOTO, fileId: "constructor" }], { files: { constructor: { id: "constructor", mimeType: "image/png", dataURL: PNG_URL } } })))
-  await settled(() => pictures().length === 1)
-  await act(async () => button(EDIT).click())
   await settled(() => shownDrawings.editor !== undefined)
   const { elements, files } = editor().initialData as unknown as { elements: { fileId?: string }[]; files: Record<string, { id: string; dataURL: string }> }
   const fileId = elements[1].fileId!
@@ -969,8 +938,8 @@ function agent(...events: ChatEvent[]) {
 }
 
 /** Shows the worktree drawing of `elements` as its Files tab does, under the path agents name it by,
- * opens it in the editor, which reports the scene it opened, and answers how to show the tab's next
- * read of the file, and the scenes the editor is handed. */
+ * in the editor, which reports the scene it opened, and answers how to show the tab's next read of
+ * the file, and the scenes the editor is handed. */
 async function editingAt(elements: object[]) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
@@ -983,10 +952,8 @@ async function editingAt(elements: object[]) {
       )
     )
   show(snapshot(drawing(elements)))
-  await settled(() => pictures().length === 1)
-  jest.useFakeTimers()
-  await act(async () => button(EDIT).click())
   await settled(() => editorRoot() !== null && shownDrawings.editor !== undefined)
+  jest.useFakeTimers()
   const scenes: { elements: object[]; captureUpdate: unknown }[] = []
   let shown = elements
   const files = {}
@@ -1072,4 +1039,13 @@ test("an agent's version that no longer opens as a picture to edit closes the ed
 
   expect(status()).toBe(readOnlyText([OTHER_BINDINGS]))
   expect(disk.writes.map(({ base }) => base)).toEqual([HASH])
+})
+
+test("an editor holding nothing unsaved opens again on the version another program writes", async () => {
+  new Disk()
+  const { show } = await editingAt([BOX])
+  show({ kind: "text", contents: drawing([MOVED]), hash: OUTSIDE_HASH })
+  await settled(() => editor().initialData.elements[0]?.x === MOVED.x)
+
+  expect([editorRoot() !== null, status()]).toEqual([true, SAVED])
 })
