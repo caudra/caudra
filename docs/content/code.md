@@ -16,9 +16,45 @@ return hits.slice(0, 3).map((hit) => [hit.when, hit.title, hit.snippet]);
 
 A snippet is the body of an async function. `return` gives the result, and the model receives it together with anything the snippet printed with `console.log` or `console.error`. `await` works anywhere in the snippet. Caudra [type-checks](#type-checking) every snippet before it runs.
 
-A snippet that calls nothing outside the runtime runs without a permission prompt. Each call it makes to a module is [reviewed on its own](#permissions). A failed call throws an `Error` and a refused one a `PermissionError`. The snippet can catch either and continue. Calls that ran before a failure keep their effects.
+A snippet that calls nothing outside the runtime runs without a permission prompt. Each call it makes to a module is [reviewed on its own](#permissions).
 
-The error's `code` says why the call failed: `denied`, `cancelled`, `timeout`, `not_found`, `invalid_input`, `interrupted`, `call_limit`, `too_large`, `unavailable`, `read_first`, or `other`. When the snippet names a tool, server, or `help` topic that does not exist, `suggestions` lists the names it may have meant. The `HostError` type declares both:
+A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
+
+```ts
+const [here, everywhere] = await Promise.all([
+  history.search("sqlite pin", { limit: 5 }),
+  history.search("sqlite pin", { scope: "all", limit: 5 }),
+]);
+return [here.hits.length, everywhere.hits.length];
+```
+
+Up to 8 calls run at once, and later ones wait their turn. One run makes at most 100 calls, excluding `help()`. A call beyond that limit throws an `Error` with the code `call_limit` where it was made, so the snippet can keep what it gathered with [`store()`](#variables-between-runs) and continue in the next run. A [resumed run](#runs-that-caudra-stopped) counts the calls it made before Caudra stopped, so a resume never raises the limit.
+
+Values cross between the snippet and Caudra as JSON. An integer above 2^53 - 1, which a JavaScript number cannot hold exactly, arrives as a decimal string. A call refuses a `BigInt` argument, so convert it with `String()` or `Number()` first. A call and `store()` also refuse a Promise or a function anywhere in the values they take, with a `TypeError` that names the argument or key. A Promise there usually means a missing `await`. A Promise in the returned value fails the run, and a function there is left out.
+
+A run keeps the first 256 KiB that the snippet prints with `console.log` and the first 256 KiB of `console.error` and `console.warn`. When the snippet prints more, Caudra cuts the rest, and the model reads that the output was cut and that it should print less or return a summary.
+
+### Errors
+
+A failed call throws an `Error` and a refused one a `PermissionError`. The snippet can catch either and continue. Calls that ran before a failure keep their effects.
+
+The error's `code` says why the call failed:
+
+| `code` | The call |
+|---|---|
+| `denied` | Was refused by a permission rule, a prompt, plan mode, or a read-only agent |
+| `cancelled` | Was stopped before it finished |
+| `timeout` | Ran past its [`withTimeout()`](#run-time) limit or the tool's own timeout |
+| `not_found` | Names a tool, member, server, or item that does not exist |
+| `invalid_input` | Has arguments the module or tool rejects |
+| `interrupted` | Was running when Caudra stopped, and a [resumed run](#runs-that-caudra-stopped) could not safely make it again |
+| `call_limit` | Is past the run's 100 calls |
+| `too_large` | Got an answer of more than 8 MiB |
+| `unavailable` | Uses a module the session cannot reach now, such as one that needs a sign-in, or a server that a resumed run started with and that is gone |
+| `read_first` | Needs its [reference](#modules) read first. The error carries the reference, and repeating the call runs it |
+| `other` | Failed for any other reason |
+
+When the snippet names a tool, server, or `help` topic that does not exist, `suggestions` lists the names it may have meant. The `HostError` type declares `code` and `suggestions`. An error the runtime throws on its own, such as the `TypeError` for a Promise argument, has no `code`:
 
 ```ts
 try {
@@ -29,21 +65,9 @@ try {
 }
 ```
 
-A snippet that does not catch the error ends with it, and the model reads its name, code, and suggestions.
+A snippet that does not catch an error ends with it, and the model reads the error's name, code, message, and suggestions.
 
-A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. A call that fails with nothing awaiting it, like any other promise that rejects unhandled, is listed after the result with its error's name, code, and message. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
-
-```ts
-const [here, everywhere] = await Promise.all([
-  history.search("sqlite pin", { limit: 5 }),
-  history.search("sqlite pin", { scope: "all", limit: 5 }),
-]);
-return [here.hits.length, everywhere.hits.length];
-```
-
-Up to 8 calls run at once, and later ones wait their turn. One run makes at most 100 calls, excluding `help()`. A call beyond that limit throws where it was made, so the snippet can keep what it gathered with [`store()`](#variables-between-runs) and continue in the next run.
-
-Values cross between the snippet and Caudra as JSON. An integer above 2^53 - 1, which a JavaScript number cannot hold exactly, arrives as a decimal string. A call refuses a `BigInt` argument, so convert it with `String()` or `Number()` first. A call and `store()` also refuse a Promise or a function anywhere in the values they take. A Promise there usually means a missing `await`. A Promise in the returned value fails the run, and a function there is left out.
+A promise that rejects while nothing awaits or catches it, such as a call the snippet started and never awaited, does not end the run. The model reads these rejections after the result, or after a failed run's error, each with its error's name, code, and message. It reads up to 32 and a count of the rest. The card counts them and shows the first.
 
 ## Modules
 
@@ -72,7 +96,7 @@ A call takes its required arguments in order, then one object of options, as in 
 
 The snippet returns or prints the page to read it, as in `return await help("history")`.
 
-A module the session cannot reach still exists, so snippets use the same names in every session. Its calls throw an `Error` with the fix, such as signing in or enabling a tool group, and `help()` lists the same reason.
+A module the session cannot reach still exists, so snippets use the same names in every session. Its calls throw an `Error` with the code `unavailable` and the fix, such as signing in or enabling a tool group, and `help()` lists the same reason.
 
 Some calls require the model to read their reference first, including `history.search`, `history.read`, and `image.generate`. The `code` description marks them. Without that reference, the first such call in a conversation does not run. It throws an `Error` with the code `read_first` carrying the full reference, with no transcript row, prompt, or spend. Repeating the call then runs it. Reading `help` for the call or its module first lets the first call run at once. After a compaction, or in a resumed or forked session, the next call asks again because the reference is no longer in the context. A subagent keeps its own record. Calls without this mark run without a reference check.
 
@@ -80,7 +104,7 @@ Some calls require the model to read their reference first, including `history.s
 
 A run stops after `timeoutSec` seconds, 120 by default and at most 3600, counted on the wall clock across computation and calls. The model raises it for long-running calls, such as a `pstack.watch_pr` call that polls a pull request. A run that times out keeps the rows of the calls it made but loses its printed output. The [store](#variables-between-runs) keeps the values from before the run, and the model reads that it ran past `timeoutSec`.
 
-`withTimeout(seconds, start)` gives single calls a shorter limit. It calls `start` at once and returns what `start` returns. A call that `start` makes before its first `await` is cancelled when it runs longer than `seconds`, and it throws an `Error` with the code `timeout`. Calls outside `start` keep running, and so does the run:
+`withTimeout(seconds, start)` gives single calls a shorter limit. It calls `start` at once and returns what `start` returns. A call that `start` makes is cancelled when it runs longer than `seconds`, and it throws an `Error` with the code `timeout`. Calls outside `start` keep running, and so does the run:
 
 ```ts
 const found = await withTimeout(10, () => github.search_issues({ q: "flaky retry test" })).catch(
@@ -91,7 +115,9 @@ const found = await withTimeout(10, () => github.search_issues({ q: "flaky retry
 );
 ```
 
-`seconds` can be a fraction such as `0.5`, and it must be greater than 0. A `withTimeout` inside another gives its calls the smaller limit, and no limit goes past the run's `timeoutSec`. The time starts when Caudra lets the call through, so a permission prompt does not use it up. A call that `start` makes after an `await` has no limit, so a `start` that makes no call before its first `await` throws a `TypeError`. A [resumed run](#runs-that-caudra-stopped) gets the recorded `timeout` error and does not make the call again.
+The limit covers only the calls `start` makes before its first `await`. A call it makes after an `await` has no limit, and a `start` that makes no call before its first `await` throws a `TypeError`. `seconds` can be a fraction such as `0.5`, and it must be greater than 0. A `withTimeout` inside another gives its calls the smaller limit, and no limit goes past the run's `timeoutSec`.
+
+Each call's time starts when Caudra lets the call through, so a permission prompt does not use it up. A call that timed out before Caudra stopped keeps its `timeout` error in a resumed run and is not made again. A wait that a resumed run takes up again, such as a [commission wait](#runs-that-caudra-stopped), gets its whole limit again from the resume.
 
 Inside the runtime, a run may compute for about a billion operations and use 256 MiB of memory. Waiting for a call uses neither. The arguments of calls that have not returned yet may take 64 MiB in all. A run that reaches a limit, or recurses too deeply, stops with a message that names the limit, so a runaway loop ends without waiting for `timeoutSec`. `Esc` stops a run at once, even one that computes before its first call.
 
@@ -122,14 +148,15 @@ The main agent and each subagent have their own store. In a saved session it liv
 
 Caudra writes each call a snippet makes to the session database before it makes the call, and the answer when it arrives. When Caudra stops during a run, such as on a crash or a kill, the next load of the session resumes the run from that journal:
 
-1. The snippet runs again from the start, with the same random seed and the same clock.
-2. Each call that had finished gets its recorded answer and is not made again.
-3. A call that was still running is made again only when it is safe to repeat: a read such as `history.search`, `help`, `mcp.search`, `host.environment`, an MCP tool its server marks read-only, or `messaging.commission`, which the hub answers with the first commission. Any other call throws an `Error` with the code `interrupted`, where the snippet awaits it.
-4. After the last recorded answer, the run continues as a normal run.
+1. The snippet runs again from the start, with the same random seed, clock, and store.
+2. The run sees the modules and MCP servers it started with. A server connected since then is not defined in the run. A call to a server removed since then throws an `Error` with the code `unavailable`.
+3. Each call that had finished gets its recorded answer and is not made again.
+4. A call that was still running is made again only when it is safe to repeat: a read such as `history.search`, `help`, `mcp.search`, `host.environment`, an MCP tool its server marks read-only, or `messaging.commission`, which the hub answers with the first commission. Any other call throws an `Error` with the code `interrupted`, where the snippet awaits it.
+5. After the last recorded answer, the run continues as a normal run.
 
 The card of the original call shows it as interrupted, and the resumed run's result reaches the model as a report in the conversation. If Caudra stops again before the report arrives, the next load of the session delivers it. While recorded answers are fed back, the card notes `replaying 3 of 7`.
 
-Some calls start work that goes on outside the run and then wait for it, such as `messaging.commission(target, text, { wait: true })`. Caudra records what the start returned before the snippet goes on. A resumed run does not start the work again or ask for permission. It waits on the same work, and the call's card is titled `..., resumed`. When Caudra stopped before it recorded the start, the resumed run makes the call again, and the hub answers with the commission the first call requested, as [repeated requests](/docs/messaging/#repeated-requests) describes. `withTimeout()` limits only the wait, and in a resumed run its time starts at the resume.
+Some calls start work that goes on outside the run and then wait for it. `messaging.commission(target, text, { wait: true })` requests a commission and waits for its outcome. Caudra records the commission before the snippet goes on. A resumed run does not request it again or ask for permission. It waits on the same commission, and the call's row reads `messaging.commission(...), resumed`. When Caudra stopped before it recorded the commission, the resumed run makes the call again, and the hub answers with the commission the first call requested, as [Repeated requests](/docs/messaging/#repeated-requests) describes. A [`withTimeout()`](#run-time) around the call limits only the wait. When the wait times out or the run is stopped, the commission goes on.
 
 Caudra does not resume a run whose `timeoutSec` deadline passed while it was stopped, a run whose journal it cannot read, or a subagent's run. Such a run ends as interrupted and leaves the store as it found it. A resumed run keeps its deadline, so the time Caudra was stopped counts toward its `timeoutSec`.
 
@@ -317,7 +344,7 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await messaging.publish(text, { topic, broadcast })` | `publish_message` |
 | `await messaging.read({ topic, broadcast })` | `read_topic` |
 | `await messaging.work()`, `messaging.<action>_work(work, ...)` | `work_assignment` |
-| `await messaging.commission(target, text)`, `messaging.<action>_commission(commission, ...)` | `commission` |
+| `await messaging.commission(target, text, { key, deadline, wait })`, `messaging.<action>_commission(commission, ...)` | `commission` |
 
 A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on, a [remote Workcell](/docs/remote-workspaces/) included. The snippet receives an object: the saved `path` of an image, the host's facts and commands, the automation runtime's records, or the peer tools' answers.
 
