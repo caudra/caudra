@@ -26,6 +26,7 @@ import {
 import { useSidebar } from "#web/components/ui/sidebar"
 import { requestDocsSearch } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
+import type { FleetAddress } from "#web/fleet/layout"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { isSignedIn } from "#web/lib/server-status"
@@ -229,7 +230,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const returnFromHelp = useFocusReturn(help)
   const returnFromSheet = useFocusReturn(sheet !== null)
   const shell = useMemo<Shell>(() => {
-    const show = (to: "/nodes" | "/hub/devices" | "/hub/integrations") => {
+    const show = (to: FleetAddress) => {
       setSheet(null)
       void router.navigate({ to })
     }
@@ -245,6 +246,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openAccounts: () => setSheet("accounts"),
       openNodes: () => show("/nodes"),
       openIntegrations: () => show("/hub/integrations"),
+      openConnect: () => show("/hub/connect"),
+      openPush: () => show("/hub/push"),
       openWebhooks: () => setSheet("webhooks"),
       openInbox: () => setSheet("inbox"),
       openIssues: () => setSheet("issues"),

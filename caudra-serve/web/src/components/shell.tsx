@@ -26,6 +26,8 @@ export interface Shell {
   openAccounts: () => void
   openNodes: () => void
   openIntegrations: () => void
+  openConnect: () => void
+  openPush: () => void
   openWebhooks: () => void
   openInbox: () => void
   openIssues: () => void

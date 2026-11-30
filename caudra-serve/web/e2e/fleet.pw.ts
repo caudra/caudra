@@ -44,13 +44,16 @@ test("the server's pages open from Settings, follow Back, and return to the work
   await expect(main.getByTestId("node-accounts")).toBeVisible()
 
   await page.getByTestId("fleet-page-devices").click()
-  await expect(main.getByRole("heading", { level: 1, name: "Devices", exact: true })).toBeVisible()
+  await expect(main.getByRole("heading", { level: 1, name: "Devices", exact: true })).toBeFocused()
+  await expect(page).toHaveTitle("Devices · Caudra")
   await page.getByTestId("fleet-page-integrations").click()
   await expect.poll(() => path(page)).toBe("/hub/integrations")
   await page.getByTestId("fleet-page-connect").click()
   await expect.poll(() => path(page)).toBe("/hub/connect")
+  await page.getByTestId("fleet-page-push").click()
+  await expect(main.getByRole("heading", { level: 1, name: "Notifications", exact: true })).toBeFocused()
 
-  for (const expected of ["/hub/integrations", "/hub/devices", "/nodes/self/accounts", "/nodes/self/overview", "/nodes"]) {
+  for (const expected of ["/hub/connect", "/hub/integrations", "/hub/devices", "/nodes/self/accounts", "/nodes/self/overview", "/nodes"]) {
     await page.goBack()
     await expect.poll(() => path(page)).toBe(expected)
   }
@@ -85,6 +88,19 @@ test("a node's address opens its overview, survives a reload, and the picker kee
   await page.goto("/hub/devices")
   await expect(main.getByRole("heading", { level: 1, name: "Devices", exact: true })).toBeVisible()
   await expect(main.getByTestId("device-row").first()).toBeVisible()
+})
+
+test("Settings and the palette open caudra connect and Notifications directly", async ({ page }) => {
+  await signIn(page)
+  const main = await openServerPage(page, "connect")
+  await expect.poll(() => path(page)).toBe("/hub/connect")
+  await expect(main.getByRole("heading", { level: 1, name: "caudra connect", exact: true })).toBeVisible()
+
+  await page.keyboard.press("ControlOrMeta+k")
+  const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
+  await palette.getByRole("combobox").fill(">Open Notifications")
+  await palette.getByRole("option", { name: "Open Notifications", exact: true }).click()
+  await expect.poll(() => path(page)).toBe("/hub/push")
 })
 
 test("a reload of Nodes entered from a session stays on Nodes, and leaving returns to the session", async ({ page }) => {

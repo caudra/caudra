@@ -161,9 +161,9 @@ With experimental [agent messaging](/docs/messaging/) on, **Webhooks** in the si
 
 ### Browser notifications (experimental)
 
-Set `push = true` under `[experimental]` in the global `caudra.toml` and restart `caudra serve`. Open the web UI over HTTPS, such as its [Connect](/docs/connect/) address, or on localhost. In **Settings**, select **Turn on browser notifications** and allow notifications when the browser asks. If you previously blocked them, change the permission in the browser settings for this site.
+Set `push = true` under `[experimental]` in the global `caudra.toml` and restart `caudra serve`. Open the web UI over HTTPS, such as its [Connect](/docs/connect/) address, or on localhost. In **Settings**, select **Notifications**, then **Turn on browser notifications**, and allow notifications when the browser asks. If you previously blocked them, change the permission in the browser settings for this site.
 
-The browser's service worker shows alerts when a session needs input, finishes, or fails, and when something new waits in the [inbox](/docs/messaging/#the-inbox-in-the-web-ui) for your review, even after you close the tab. It skips the alert when a Caudra tab on that origin has focus. Browsers do not receive [live progress cards](/docs/mobile/#live-progress-on-android). Select an alert to open its session, or **Inbox** for a review alert. To stop alerts for this browser, select **Turn off browser notifications** in **Settings** or sign this device out.
+The browser's service worker shows alerts when a session needs input, finishes, or fails, and when something new waits in the [inbox](/docs/messaging/#the-inbox-in-the-web-ui) for your review, even after you close the tab. It skips the alert when a Caudra tab on that origin has focus. Browsers do not receive [live progress cards](/docs/mobile/#live-progress-on-android). Select an alert to open its session, or **Inbox** for a review alert. To stop alerts for this browser, select **Turn off browser notifications** on the same page or sign this device out.
 
 ## Web UI
 
@@ -233,7 +233,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 
 ### Server pages
 
-**Devices**, **Nodes**, and **Integrations** in the **Settings** menu, or in the command palette, open the server's pages in place of the workspace. The workspace keeps its tabs, terminals, and drafts behind them. A list of the pages runs down the left side, or across the top on a phone: **Nodes**, **Devices**, **Integrations**, and **caudra connect**. **Workspace** at the top returns to the session you left, and so does a keyboard shortcut that acts on the workspace. Each page has its own address, so Back, a reload, and a link reopen it:
+**Devices**, **Nodes**, **Integrations**, **caudra connect**, and **Notifications** in the **Settings** menu, or in the command palette, open the server's pages in place of the workspace. The workspace keeps its tabs, terminals, and drafts behind them. A list of the pages runs down the left side, or across the top on a phone. **Workspace** at the top returns to the session you left, and so does a keyboard shortcut that acts on the workspace. Opening a page moves keyboard focus to its title, and the browser tab names the page and, on a node's pages, the machine. Each page has its own address, so Back, a reload, and a link reopen it:
 
 | Address | Page |
 |---|---|
@@ -243,6 +243,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 | `/hub/devices` | The signed-in [devices](#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
 | `/hub/connect` | The [caudra connect](/docs/connect/#set-up) status and setup |
+| `/hub/push` | Whether this browser shows the server's [notifications](#browser-notifications-experimental), and the button that turns them on or off |
 
 The server's own machine is `self`, as in `/nodes/self/accounts`. A machine the server does not list shows a notice that no such node is paired.
 
@@ -252,7 +253,7 @@ The **Docs** tab reads the docs that shipped with the server, the same pages as 
 
 Type in **Search the docs** to search every section. The results list each section that holds every word, with the words marked, best first. Search corrects a misspelled word, and the results name the word it used. Choose a result to read its section. Escape clears the search.
 
-A link to `https://caudra.ai/docs/` in a reply or a docs page opens in the tab. Hold Ctrl, Command, or Shift while clicking, or middle-click, to open the site instead. In the **Files**, **Changes**, **Artifacts**, and **Tasks** panels, and in **Devices** and **Nodes**, the **?** button opens the section about that panel. `Mod+/` opens the tab with its search focused. The phone bottom bar has no **Docs** button, so on a phone open the tab from a docs result in the palette, a **?** button, or a docs link.
+A link to `https://caudra.ai/docs/` in a reply or a docs page opens in the tab. Hold Ctrl, Command, or Shift while clicking, or middle-click, to open the site instead. In the **Files**, **Changes**, **Artifacts**, and **Tasks** panels, and in **Devices**, **Nodes**, and **Notifications**, the **?** button opens the section about that panel. `Mod+/` opens the tab with its search focused. The phone bottom bar has no **Docs** button, so on a phone open the tab from a docs result in the palette, a **?** button, or a docs link.
 
 ### Center tabs
 

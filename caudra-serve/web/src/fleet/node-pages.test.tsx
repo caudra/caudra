@@ -82,6 +82,17 @@ test("a node's pages name it and mark the section shown", async () => {
   ])
 })
 
+test("the keyboard lands on a node page's heading when it appears and at each section it goes on showing", async () => {
+  const { router } = await mountAt(`/nodes/${GPU}/accounts`, <NodePage>{null}</NodePage>)
+  const heading = document.querySelector("h1")
+  expect(document.activeElement === heading).toBe(true)
+
+  heading!.blur()
+  await act(async () => router.navigate({ to: "/nodes/$node/overview", params: { node: GPU } }))
+
+  expect(document.activeElement === document.querySelector("h1")).toBe(true)
+})
+
 test("the server's own pages carry its name", async () => {
   await mountAt("/nodes/self/overview", <NodePage>{null}</NodePage>)
 

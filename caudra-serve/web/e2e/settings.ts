@@ -14,9 +14,9 @@ export async function openSettings(page: Page) {
   await expect(page.getByRole("menu", { name: SETTINGS, exact: true })).toBeVisible()
 }
 
-/** Opens Devices, Nodes or Integrations from the settings menu, then `next` from the server pages' navigation, and
+/** Opens a server page from the settings menu, then `next` from the server pages' navigation, and
  * answers the page's main landmark. */
-export async function openServerPage(page: Page, item: "devices" | "nodes" | "integrations", next?: "connect" | "devices") {
+export async function openServerPage(page: Page, item: "devices" | "nodes" | "integrations" | "connect" | "push", next?: "connect" | "devices") {
   await openSettings(page)
   await page.getByTestId(`open-${item}`).click()
   if (next) await page.getByTestId(`fleet-page-${next}`).click()

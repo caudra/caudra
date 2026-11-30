@@ -3,7 +3,7 @@ import { createRootRoute, createRoute, createRouter, redirect, useRouter, useRou
 import { App } from "#web/App"
 import { AppError } from "#web/components/app-error"
 import { FleetLayout } from "#web/fleet/layout"
-import { ConnectPage, DevicesPage, IntegrationsPage } from "#web/fleet/hub-pages"
+import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet/hub-pages"
 import { NodeAccountsPage, NodeOverviewPage, NodePage, NodesPage } from "#web/fleet/node-pages"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
@@ -34,6 +34,7 @@ const nodeAccountsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: DevicesPage })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
+const pushRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/push", component: PushPage })
 const routeTree = rootRoute.addChildren([
   workspaceRoute.addChildren([homeRoute, sessionRoute, newSessionRoute]),
   fleetRoute.addChildren([
@@ -42,6 +43,7 @@ const routeTree = rootRoute.addChildren([
     devicesRoute,
     integrationsRoute,
     connectRoute,
+    pushRoute,
   ]),
 ])
 /** The workspace address each router showed last, which a fleet page leaves the workspace at. */

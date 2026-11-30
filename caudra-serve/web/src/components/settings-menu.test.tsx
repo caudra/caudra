@@ -5,13 +5,14 @@ import { createRoot, type Root } from "react-dom/client"
 import { toast } from "sonner"
 
 import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
-import { APPEARANCE, RESTART_SERVER, RESTARTING, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
+import { APPEARANCE, NOTIFICATIONS, RESTART_SERVER, RESTARTING, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
 import type { Shell } from "#web/components/shell"
 import { Shortcuts } from "#web/components/shortcuts"
 import { setTheme, THEME_KEY, useAppliedTheme } from "#web/components/theme"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
+import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { createAppStore, StoreContext, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
 import { RESTART_PATH } from "@/store/shell"
 
@@ -238,7 +239,7 @@ test("the menu leads with where to go, then Appearance, which names the current 
   await openMenu()
 
   const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] > [role="menuitem"]')].map((item) => item.textContent)
-  expect(items.slice(0, 7)).toEqual([DEVICES, `${INBOX}…`, NODES, INTEGRATIONS, `${ACCOUNTS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
+  expect(items.slice(0, 9)).toEqual([DEVICES, `${INBOX}…`, NODES, INTEGRATIONS, CONNECT_INTERFACE, NOTIFICATIONS, `${ACCOUNTS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
   expect(document.querySelector('[role="menuitemradio"]')).toBeNull()
 })
 
@@ -246,18 +247,18 @@ test("a server out of reach greys out Devices, Nodes and Restart server, in the 
   await mount("unreachable")
   await openMenu()
 
-  expect([DEVICES, NODES, INTEGRATIONS, INBOX, RESTART_SERVER].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true, true])
+  expect([DEVICES, NODES, INTEGRATIONS, CONNECT_INTERFACE, NOTIFICATIONS, INBOX, RESTART_SERVER].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true, true, true, true])
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
 })
 
 test("the palette opens Devices, Nodes and Restart server only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openAccounts: mock(), openNodes: mock(), openIntegrations: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openAccounts: mock(), openNodes: mock(), openIntegrations: mock(), openConnect: mock(), openPush: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
   const labels = (online: boolean, webhooks = false) => settingsActions(shell, online, webhooks).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => settingsActions(shell, false, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", RESTART_SERVER, ...page])
-  expect(labels(true, true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", "Open Webhooks", RESTART_SERVER, ...page])
+  expect(labels(true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", RESTART_SERVER, ...page])
+  expect(labels(true, true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", "Open Webhooks", RESTART_SERVER, ...page])
   expect(labels(false, true)).toEqual(page)
   settingsActions(shell, true, false).find((action) => action.label === "Open Nodes")!.run()
   expect(shell.openNodes).toHaveBeenCalledTimes(1)
