@@ -4,6 +4,7 @@ import type { BinarySource } from "#web/binary/source"
 import { BINARY_CHANGED } from "#web/binary/summary"
 import { DiffPending } from "#web/diff/pending"
 import type { DiffViewProps } from "#web/diff/view"
+import { visualKindOf } from "#web/diff/visual/kind"
 import { workbenchBinarySource } from "./binary-source"
 import type { CachedDiff, workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
@@ -12,6 +13,8 @@ import type { BinarySides, DiffQuery, FileDiff } from "@/workbench/schema"
 const DiffView = lazy(() => import("./diff-view"))
 const BinaryDiff = lazy(async () => ({ default: (await import("#web/binary/diff")).BinaryDiff }))
 const BinaryHex = lazy(async () => ({ default: (await import("#web/binary/hex")).BinaryHex }))
+const VisualDiff = lazy(async () => ({ default: (await import("#web/diff/visual/visual-diff")).VisualDiff }))
+const TextVisualDiff = lazy(async () => ({ default: (await import("#web/diff/visual/visual-diff")).TextVisualDiff }))
 
 type Client = ReturnType<typeof workbenchClient>
 export type DiffState = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; value: FileDiff }
@@ -55,17 +58,23 @@ type DiffBodyProps = { path: string; diff: DiffState; origin?: DiffOrigin; split
  * lines rather than scrolling on its own, and holds `reserve` until it draws
  * them. With `edit`, its new side is a draft. */
 export function DiffBody({ path, diff, origin, split = false, fit = false, reserve, edit, actions }: DiffBodyProps) {
-  return diff.kind === "loading" ? <DiffPending reserve={reserve} />
-    : diff.kind === "error" ? <p role="alert" className="wb-error">{diff.error}</p>
-    : diff.value.binary ? diff.value.sides && origin ? <WorkbenchBinaryDiff origin={origin} sides={diff.value.sides} /> : <p className="wb-empty">{BINARY_CHANGED}</p>
-    : !edit && diff.value.old === diff.value.new ? <p className="wb-empty">No changes in this file.</p>
-    : <Suspense fallback={<DiffPending reserve={reserve} />}><DiffView path={path} old={diff.value.old} next={diff.value.new} structure={diff.value.structure} split={split} fit={fit} reserve={reserve} {...edit} {...actions} /></Suspense>
+  if (diff.kind === "loading") return <DiffPending reserve={reserve} />
+  if (diff.kind === "error") return <p role="alert" className="wb-error">{diff.error}</p>
+  const { value } = diff
+  if (value.binary) return value.sides && origin ? <WorkbenchBinaryDiff origin={origin} sides={value.sides} /> : <p className="wb-empty">{BINARY_CHANGED}</p>
+  if (!edit && value.old === value.new) return <p className="wb-empty">No changes in this file.</p>
+  const text = <Suspense fallback={<DiffPending reserve={reserve} />}><DiffView path={path} old={value.old} next={value.new} structure={value.structure} split={split} fit={fit} reserve={reserve} {...edit} {...actions} /></Suspense>
+  const kind = visualKindOf(path)
+  return kind ? <Suspense fallback={<DiffPending reserve={reserve} />}><TextVisualDiff kind={kind} path={path} old={value.old} next={edit?.next ?? value.new} text={text} hex={hexView} /></Suspense> : text
 }
+
 
 function WorkbenchBinaryDiff({ origin: { client, query }, sides }: { origin: DiffOrigin; sides: BinarySides }) {
   const key = JSON.stringify(query)
   const source = useMemo(() => workbenchBinarySource(client, JSON.parse(key) as DiffQuery, sides), [client, key, sides])
-  return <Suspense fallback={<DiffPending />}><BinaryDiff source={source} hex={source.read ? hexView : undefined} /></Suspense>
+  const kind = visualKindOf(query.path, [sides.old?.kind, sides.new?.kind])
+  return <Suspense fallback={<DiffPending />}>{kind ? <VisualDiff kind={kind} source={source} hex={hexView} summary />
+    : <BinaryDiff source={source} hex={source.read ? hexView : undefined} />}</Suspense>
 }
 
 function hexView(source: BinarySource) {
