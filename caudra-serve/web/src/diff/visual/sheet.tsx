@@ -23,9 +23,12 @@ export const SHEET_REMOVED = "removed"
 export const renamedFrom = (name: string) => `renamed from ${name}`
 export const EARLIER_ROWS = "Earlier rows"
 export const LATER_ROWS = "Later rows"
+export const EARLIER_COLUMNS = "Earlier columns"
+export const LATER_COLUMNS = "Later columns"
 export const BEFORE = "Before"
 export const AFTER = "After"
 export const shownRows = (first: number, last: number, total: number) => `Rows ${first}–${last} of ${total}`
+export const shownColumns = (first: number, last: number, total: number) => `Columns ${first}–${last} of ${total}`
 export const NOT_COMPARED = "The workbooks could not be compared."
 /** The rows and columns of the aligned grid drawn at once. */
 const WINDOW_ROWS = 200
@@ -213,11 +216,30 @@ function Grid({ diff, start, setStart, focus }: { diff: SheetDiff; start: { row:
         </tbody>
       </table>
     </div>
-    {diff.rows.length > WINDOW_ROWS && <div className="flex items-center gap-2 border-t px-2 py-1 text-xs">
-      <button type="button" className="media-action" disabled={start.row === 0} onClick={() => setStart({ ...start, row: Math.max(0, start.row - WINDOW_ROWS) })}>{EARLIER_ROWS}</button>
-      <span className="text-muted-foreground">{shownRows(start.row + 1, start.row + rows.length, diff.rows.length)}</span>
-      <button type="button" className="media-action" disabled={start.row + WINDOW_ROWS >= diff.rows.length} onClick={() => setStart({ ...start, row: start.row + WINDOW_ROWS })}>{LATER_ROWS}</button>
-    </div>}
+    <Pager at={start.row} total={diff.rows.length} size={WINDOW_ROWS} earlier={EARLIER_ROWS} later={LATER_ROWS} shown={shownRows}
+      move={row => setStart({ ...start, row })} />
+    <Pager at={start.column} total={diff.columns.length} size={WINDOW_COLUMNS} earlier={EARLIER_COLUMNS} later={LATER_COLUMNS} shown={shownColumns}
+      move={column => setStart({ ...start, column })} />
+  </div>
+}
+
+type PagerProps = {
+  at: number
+  total: number
+  size: number
+  earlier: string
+  later: string
+  shown: (first: number, last: number, total: number) => string
+  move: (at: number) => void
+}
+
+/** Steps a window of `size` lines starting `at` through `total`, when they do not all fit in one. */
+function Pager({ at, total, size, earlier, later, shown, move }: PagerProps) {
+  if (total <= size) return null
+  return <div className="flex items-center gap-2 border-t px-2 py-1 text-xs">
+    <button type="button" className="media-action" disabled={at === 0} onClick={() => move(Math.max(0, at - size))}>{earlier}</button>
+    <span className="text-muted-foreground">{shown(at + 1, Math.min(at + size, total), total)}</span>
+    <button type="button" className="media-action" disabled={at + size >= total} onClick={() => move(at + size)}>{later}</button>
   </div>
 }
 

@@ -8,7 +8,7 @@ import type { BinarySource } from "#web/binary/source"
 import { SHOWN_WITHOUT } from "#web/media/sheet-words"
 import { compareBooks, MAX_ALIGNED_CELLS, type BookSheet, type CompareMode } from "@/sheet/compare"
 import { DIFF_MODE_LABELS, setDiffMode } from "./kind"
-import { BY_ADDRESS, CHANGE_LABELS, COMPARE_LABELS, LAYOUT_LABELS, renamedFrom, SHEET_ADDED, SHEET_REMOVED, SheetDiffView, sheetKind, type SheetSide } from "./sheet"
+import { BY_ADDRESS, CHANGE_LABELS, COMPARE_LABELS, LATER_COLUMNS, LATER_ROWS, LAYOUT_LABELS, renamedFrom, SHEET_ADDED, SHEET_REMOVED, SheetDiffView, sheetKind, type SheetSide } from "./sheet"
 import { VisualDiff } from "./visual-diff"
 
 declare global {
@@ -68,6 +68,7 @@ function view(mode: CompareMode = "both", chosen: CompareMode[] = [], books = { 
 const tabs = () => [...document.querySelectorAll('[role="tab"]')].map(tab => tab.textContent)
 const cell = (label: string) => document.querySelector<HTMLElement>(`td[aria-label^="${label}"]`)
 const click = (element: HTMLElement) => act(async () => element.click())
+const button = (label: string) => [...document.querySelectorAll<HTMLElement>("button")].find(button => button.textContent === label)!
 const radio = (group: string, label: string) => [...document.querySelectorAll<HTMLElement>(`[role="radiogroup"][aria-label="${group}"] [role="radio"]`)].find(option => option.textContent === label)!
 
 test("each sheet's tab counts its changes and says what became of the sheet", async () => {
@@ -117,6 +118,19 @@ test("a removed cell and the changed cell that moved up to its address each open
   }
   const [removed, changed] = [await opened(1), await opened(2)]
   expect([removed.includes("ada"), removed.includes("hopper"), changed.includes("hopper")]).toEqual([true, false, true])
+})
+
+test("a change past the first rows and columns the grid draws is reached by paging both", async () => {
+  /** A label atop each of 80 columns and a number down 300 rows, with `last` in the bottom right. */
+  const wide = (last: string) => sheet("Q1", Array.from({ length: 300 }, (_, row) => row === 0
+    ? Array.from({ length: 80 }, (_, column) => `h${column}`)
+    : [String(row), ...Array.from({ length: 78 }, () => ""), ...row === 299 ? [last] : []]))
+  await render(view("both", [], { old: book([wide("")]), new: book([wide("late")]) }))
+  expect(cell("CB300")).toBeNull()
+
+  await click(button(LATER_ROWS))
+  await click(button(LATER_COLUMNS))
+  expect(cell("CB300")?.getAttribute("aria-label")).toBe(`CB300 ${CHANGE_LABELS.added}: late`)
 })
 
 test("the toggle narrows the changes to formulas or values", async () => {
