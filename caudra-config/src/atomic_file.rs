@@ -1,6 +1,8 @@
 //! Writes a config file only while it still holds what its writer read, so a
 //! concurrent edit is never lost, and replaces it atomically.
 
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf, absolute};
@@ -14,8 +16,10 @@ use tracing::warn;
 use crate::own_writes;
 
 /// Serializes this process's commits, so two edits from one process cannot both pass the
-/// revision check.
+/// revision check, even where the file system takes no locks.
 static COMMITS: Mutex<()> = Mutex::new(());
+#[cfg(not(unix))]
+const LOCK_SUFFIX: &str = "lock";
 
 #[derive(Debug, Error)]
 pub enum AtomicFileError {
@@ -74,6 +78,11 @@ pub fn commit_after<T>(
         Err(error) if error.kind() == io::ErrorKind::NotFound => absolute(path).map_err(failed)?,
         Err(error) => return Err(failed(error)),
     };
+    let directory = target
+        .parent()
+        .ok_or_else(|| failed(io::ErrorKind::InvalidInput.into()))?;
+    fs::create_dir_all(directory).map_err(failed)?;
+    let _locked = lock_for(directory, &target);
     let current = read_bytes(&target).map_err(failed)?;
     if revision_of(current.as_deref()) != *expected {
         return Err(AtomicFileError::Conflict {
@@ -94,10 +103,6 @@ pub fn commit_after<T>(
     if current.as_deref().unwrap_or_default() == contents {
         return Ok((expected.clone(), prepared));
     }
-    let directory = target
-        .parent()
-        .ok_or_else(|| failed(io::ErrorKind::InvalidInput.into()))?;
-    fs::create_dir_all(directory).map_err(failed)?;
     let mut staged = tempfile::Builder::new()
         .prefix(&staging_prefix(&target))
         .tempfile_in(directory)
@@ -120,6 +125,35 @@ pub fn commit_after<T>(
     Ok((revision_of(Some(contents)), prepared))
 }
 
+/// Holds a lock for `target`'s directory until the guard drops, so another process's commit
+/// waits for this one before it checks the revision. `None` where the file system takes no
+/// locks, as NFS may refuse one with `ENOLCK` or `EBADF`: the commit then goes on with only this
+/// process's commits serialized.
+fn lock_for(directory: &Path, target: &Path) -> Option<File> {
+    lock_handle(directory, target)
+        .and_then(|lock| lock.lock().map(|()| lock))
+        .inspect_err(|error| {
+            warn!(path = %target.display(), %error, "config file lock unavailable, committing unlocked");
+        })
+        .ok()
+}
+
+/// The directory itself, so a lock leaves no file behind in a dotfiles or project folder.
+#[cfg(unix)]
+fn lock_handle(directory: &Path, _target: &Path) -> io::Result<File> {
+    File::open(directory)
+}
+
+/// `.{file}.lock` beside the file, since Windows locks no directory.
+#[cfg(not(unix))]
+fn lock_handle(_directory: &Path, target: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(target.with_file_name(format!("{}{LOCK_SUFFIX}", staging_prefix(target))))
+}
+
 /// `.{file}.`, so a staged file left by a crash names the file it was for and stays hidden.
 fn staging_prefix(target: &Path) -> String {
     let name = target
@@ -139,15 +173,24 @@ fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::fs;
+    use std::io::{BufRead, BufReader, Read};
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
 
     use tempfile::TempDir;
 
     use super::{AtomicFileError, commit, commit_after, read, revision_of};
     use crate::own_writes;
 
+    /// Set in the second writer, to the file both processes commit to.
+    const SECOND_WRITER: &str = "CAUDRA_ATOMIC_FILE_SECOND_WRITER";
+    const SECOND_WRITER_TEST: &str =
+        "atomic_file::tests::a_commit_in_another_process_waits_and_then_conflicts";
+    const SECOND_WRITER_STARTED: &str = "second writer committing";
     const FILE: &str = "mcp.toml";
     const BEFORE: &str = "version = 1\n";
     const AFTER: &str = "version = 1\n[mcp.a]\nenabled = false\n";
@@ -198,6 +241,45 @@ mod tests {
 
         assert!(matches!(error, AtomicFileError::Conflict { .. }), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), ELSEWHERE);
+    }
+
+    /// The first writer starts the second while it holds the file between its check and its
+    /// rename. The second, committing against the same revision, must wait and then conflict
+    /// rather than pass its own check before the first replaced the file.
+    #[test]
+    fn a_commit_in_another_process_waits_and_then_conflicts() {
+        if let Some(path) = env::var_os(SECOND_WRITER) {
+            println!("{SECOND_WRITER_STARTED}");
+            let error = commit(
+                &PathBuf::from(path),
+                &revision_of(Some(BEFORE.as_bytes())),
+                ELSEWHERE.as_bytes(),
+            )
+            .unwrap_err();
+            assert!(matches!(error, AtomicFileError::Conflict { .. }), "{error}");
+            return;
+        }
+        let (_directory, path) = fixture(Some(BEFORE));
+        let revision = revision_of(read(&path).unwrap().as_deref());
+
+        let (mut second, mut output) = commit_after(&path, &revision, AFTER.as_bytes(), || {
+            let mut second = Command::new(env::current_exe()?)
+                .args(["--exact", SECOND_WRITER_TEST, "--nocapture"])
+                .env(SECOND_WRITER, &path)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut output = BufReader::new(second.stdout.take().expect("piped stdout"));
+            let mut line = String::new();
+            while !line.contains(SECOND_WRITER_STARTED) && output.read_line(&mut line)? > 0 {}
+            Ok((second, output))
+        })
+        .unwrap()
+        .1;
+
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert!(second.wait().unwrap().success(), "{rest}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), AFTER);
     }
 
     #[test]
