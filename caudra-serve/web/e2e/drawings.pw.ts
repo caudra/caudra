@@ -132,6 +132,9 @@ const MENU_PASTED = "Pasted from the context menu"
 const CLIPBOARD_UNREAD = "Couldn't paste (couldn't read from system clipboard)."
 /** The keys that turn the editor's grid on or off. */
 const GRID_KEYS = "Control+Quote"
+/** The keys that put the editor in zen mode, and the button it shows there to leave it. */
+const ZEN_KEYS = "Alt+KeyZ"
+const EXIT_ZEN = "Exit zen mode"
 const WRITE_ROUTE = "/write-bytes"
 /** The largest preview of a pasted spreadsheet, as the package sizes it. */
 const PREVIEW_HEIGHT = 144
@@ -1188,7 +1191,7 @@ test("a prompt sent while a paste the context menu chose reads the clipboard wai
   expect(external).toEqual([])
 })
 
-test("an edit made while a paste the context menu chose reads the clipboard stays when the read fails", async ({ page, context }, info) => {
+test("an edit made and a mode turned on while a paste the context menu chose reads the clipboard stay when the read fails", async ({ page, context }, info) => {
   await holdClipboard(page)
   const opened = await editing(page, context, info, "drawing-failed-menu-paste")
   if (!opened) return
@@ -1196,11 +1199,15 @@ test("an edit made while a paste the context menu chose reads the clipboard stay
 
   await pasteFromMenu(page, viewer, canvas)
   await page.keyboard.press(GRID_KEYS)
+  await page.keyboard.press(ZEN_KEYS)
+  const exitZen = viewer.getByRole("button", { name: EXIT_ZEN, exact: true })
+  await expect(exitZen, "the editor is in zen mode").toBeVisible()
   await releaseHeld(page)
   const failure = page.getByText(CLIPBOARD_UNREAD, { exact: true })
   await expect(failure, "the editor says the paste failed").toBeVisible()
   await page.locator(".Modal__background").click({ position: { x: 1, y: 1 } })
   await expect(failure).toHaveCount(0)
+  await expect(exitZen, "the editor stays in zen mode").toBeVisible()
   await viewer.getByRole("button", { name: DONE, exact: true }).click()
   await expectDrawn(viewer.getByRole("img"))
   const { appState } = JSON.parse(await readFile(join(root, EDITED_FILE), "utf8")) as { appState: { gridModeEnabled?: boolean } }

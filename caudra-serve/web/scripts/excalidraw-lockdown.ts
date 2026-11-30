@@ -57,6 +57,10 @@ const ${PREVIEW_SCALE} = (node) => (width, height) => Math.min(
 );
 `
 
+/** The modes of the editor `app` as it holds them now, which it turns off when a state an action
+ * reports leaves them out. */
+const KEPT_MODES = (app: string) => `zenModeEnabled: ${app}.state.zenModeEnabled, viewModeEnabled: ${app}.state.viewModeEnabled, `
+
 export type Build = "dev" | "prod"
 type Edit = { what: string } & Record<Build, readonly [string, string]>
 export const BUILDS: readonly Build[] = ["dev", "prod"]
@@ -144,14 +148,14 @@ const EDITS: readonly Edit[] = [
     ],
   },
   {
-    what: "hands on the paste the context menu read from the clipboard as one it chose, unless the editor went meanwhile, and reports one that failed over the editor's state as it is then, not as it was when chosen",
+    what: "hands on the paste the context menu read from the clipboard as one it chose, unless the editor went meanwhile, and reports one that failed with its error and the modes the editor holds then, which it puts over its state as it is once the report lands, not as it was when chosen",
     dev: [
       "      console.error(`actionPaste ${error.name}: ${error.message}`);\n      if (isFirefox2) {\n        return {\n          captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n          appState: {\n            ...appState,\n            errorMessage: t(\"hints.firefox_clipboard_write\")\n          }\n        };\n      }\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ...appState,\n          errorMessage: t(\"errors.asyncPasteFailedOnRead\")\n        }\n      };\n    }\n    try {\n      app.clipboard.pasteFromClipboard(createPasteEvent({ types }));\n    } catch (error) {\n      console.error(error);\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ...appState,\n          errorMessage: t(\"errors.asyncPasteFailedOnParse\")",
-      `      console.error(\`actionPaste \${error.name}: \${error.message}\`);\n      if (isFirefox2) {\n        return {\n          captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n          appState: {\n            ...app.state,\n            errorMessage: t("hints.firefox_clipboard_write")\n          }\n        };\n      }\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ...app.state,\n          errorMessage: t("errors.asyncPasteFailedOnRead")\n        }\n      };\n    }\n    try {\n      app.unmounted || app.clipboard.pasteFromClipboard(${FROM_MENU}(createPasteEvent({ types })));\n    } catch (error) {\n      console.error(error);\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ...app.state,\n          errorMessage: t("errors.asyncPasteFailedOnParse")`,
+      `      console.error(\`actionPaste \${error.name}: \${error.message}\`);\n      if (isFirefox2) {\n        return {\n          captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n          appState: {\n            ${KEPT_MODES("app")}errorMessage: t("hints.firefox_clipboard_write")\n          }\n        };\n      }\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ${KEPT_MODES("app")}errorMessage: t("errors.asyncPasteFailedOnRead")\n        }\n      };\n    }\n    try {\n      app.unmounted || app.clipboard.pasteFromClipboard(${FROM_MENU}(createPasteEvent({ types })));\n    } catch (error) {\n      console.error(error);\n      return {\n        captureUpdate: CaptureUpdateAction18.EVENTUALLY,\n        appState: {\n          ${KEPT_MODES("app")}errorMessage: t("errors.asyncPasteFailedOnParse")`,
     ],
     prod: [
       "console.error(`actionPaste ${i.name}: ${i.message}`),Iz?{captureUpdate:xn.EVENTUALLY,appState:{...e,errorMessage:h(\"hints.firefox_clipboard_write\")}}:{captureUpdate:xn.EVENTUALLY,appState:{...e,errorMessage:h(\"errors.asyncPasteFailedOnRead\")}})}try{o.clipboard.pasteFromClipboard(k0({types:r}))}catch(i){return console.error(i),{captureUpdate:xn.EVENTUALLY,appState:{...e,errorMessage:h(\"errors.asyncPasteFailedOnParse\")}",
-      `console.error(\`actionPaste \${i.name}: \${i.message}\`),Iz?{captureUpdate:xn.EVENTUALLY,appState:{...o.state,errorMessage:h("hints.firefox_clipboard_write")}}:{captureUpdate:xn.EVENTUALLY,appState:{...o.state,errorMessage:h("errors.asyncPasteFailedOnRead")}})}try{o.unmounted||o.clipboard.pasteFromClipboard(${FROM_MENU}(k0({types:r})))}catch(i){return console.error(i),{captureUpdate:xn.EVENTUALLY,appState:{...o.state,errorMessage:h("errors.asyncPasteFailedOnParse")}`,
+      `console.error(\`actionPaste \${i.name}: \${i.message}\`),Iz?{captureUpdate:xn.EVENTUALLY,appState:{${KEPT_MODES("o")}errorMessage:h("hints.firefox_clipboard_write")}}:{captureUpdate:xn.EVENTUALLY,appState:{${KEPT_MODES("o")}errorMessage:h("errors.asyncPasteFailedOnRead")}})}try{o.unmounted||o.clipboard.pasteFromClipboard(${FROM_MENU}(k0({types:r})))}catch(i){return console.error(i),{captureUpdate:xn.EVENTUALLY,appState:{${KEPT_MODES("o")}errorMessage:h("errors.asyncPasteFailedOnParse")}`,
     ],
   },
   {

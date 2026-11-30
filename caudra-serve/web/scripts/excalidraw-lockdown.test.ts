@@ -116,12 +116,14 @@ test.each(BUILDS)("the %s build's Paste from the context menu hands the clipboar
   }
 })
 
-test.each(BUILDS)("the %s build's Paste from the context menu reports a failed read over the editor's state as it is then", async (build) => {
-  const { app } = pasteTarget(false, { gridModeEnabled: true })
+test.each(BUILDS)("the %s build's Paste from the context menu reports a failed read over the editor's state as it is once the report lands", async (build) => {
+  const returned = { gridModeEnabled: false, zenModeEnabled: true, viewModeEnabled: false }
+  const { app } = pasteTarget(false, returned)
   const logged = spyOn(console, "error").mockImplementation(() => {})
-  const result = await menuPaste(build, async () => Promise.reject(new Error(READ_FAILED)))([], { gridModeEnabled: false }, null, app)
+  const result = await menuPaste(build, async () => Promise.reject(new Error(READ_FAILED)))([], { ...returned, zenModeEnabled: false }, null, app)
   logged.mockRestore()
-  expect(result.appState).toEqual({ gridModeEnabled: true, errorMessage: READ_FAILED })
+  const landed = { ...returned, gridModeEnabled: true }
+  expect({ ...landed, ...result.appState }, "the editor puts a reported state over its own").toEqual({ ...landed, errorMessage: READ_FAILED })
 })
 
 test.each([
