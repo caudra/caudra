@@ -335,6 +335,10 @@ test.each<[string, Record<string, unknown>, string]>([
   ["one image file a byte past the bytes, before it is decoded", { [PHOTO_FILE.id]: { ...PHOTO_FILE, dataURL: `data:${PNG};base64,${"A".repeat(base64Length(MAX_IMAGE_BYTES + 1) - 1)}=` } }, imageTooLarge(MAX_IMAGE_BYTES)],
   ["image files past a drawing's bytes together", Object.fromEntries(Array.from({ length: 6 }, (_, at) => [`f${at}`, { id: `f${at}`, mimeType: PNG, dataURL: `data:${PNG};base64,${"A".repeat(4 * 1024 * 1024)}` }])), pasteTooLarge(DRAWING_LIMITS.bytes)],
   ["two image files two bytes past a drawing's bytes together", Object.fromEntries(["f0", "f1"].map((id) => [id, { id, mimeType: PNG, dataURL: `data:${PNG};base64,${"A".repeat(base64Length(DRAWING_LIMITS.bytes / 2 + 1))}` }])), pasteTooLarge(DRAWING_LIMITS.bytes)],
+  ["one image file of a few bytes padded past the bytes, before it is decoded", { [PHOTO_FILE.id]: { ...PHOTO_FILE, dataURL: `data:${PNG};base64,AAAA${"=".repeat(base64Length(MAX_IMAGE_BYTES))}` } }, imageTooLarge(MAX_IMAGE_BYTES)],
+  ["image files of a few bytes padded past a drawing's bytes together", Object.fromEntries(["f0", "f1"].map((id) => [id, { id, mimeType: PNG, dataURL: `data:${PNG};base64,AAAA${"=".repeat(base64Length(DRAWING_LIMITS.bytes / 2))}` }])), pasteTooLarge(DRAWING_LIMITS.bytes)],
+  ["an image file padded with more than two =", { [PHOTO_FILE.id]: { ...PHOTO_FILE, dataURL: `data:${PNG};base64,AAAA====` } }, IMAGE_REFUSED],
+  ["an image file whose base64 does not come in fours", { [PHOTO_FILE.id]: { ...PHOTO_FILE, dataURL: `data:${PNG};base64,${"A".repeat(base64Length(MAX_IMAGE_BYTES + 1) - 1)}` } }, IMAGE_REFUSED],
 ])("a paste of %s is refused", (_, files, refusal) => {
   expect(pasteRefusal({ files }, MAX_IMAGE_BYTES)).toBe(refusal)
 })
