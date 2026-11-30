@@ -22,7 +22,7 @@ import type { DrawingScene } from "@/drawing/scene"
 import { Admission, dropRefusal, imageFileId, pasteRefusal, rekeyed, rekeyPaste, verifiedBytes, verifiedImage, type Placed } from "./drawing-guards"
 import { agentChanges, mergeable, syncedAfter, versionsOf, type Versioned } from "./drawing-merge"
 import { editRefusal } from "./drawing-render"
-import { ADD_SELECTION } from "./drawing-words"
+import { ADD_SELECTION, DROP_WHILE_AGENT_EDITS } from "./drawing-words"
 import type { DrawingSaver } from "./drawing-saver"
 
 declare global {
@@ -117,6 +117,8 @@ export default function DrawingEditor({
   const touched = useRef(false)
   const shownTheme = useRef(theme)
   shownTheme.current = theme
+  const held = useRef(locked)
+  held.current = locked
   const reported = useRef<{ signature: string; files: BinaryFiles } | null>(null)
   const selected = useRef<AppState["selectedElementIds"] | null>(null)
   const adding = useRef(addSelection)
@@ -235,6 +237,7 @@ export default function DrawingEditor({
     const drop = (event: DragEvent) => {
       event.preventDefault()
       event.stopPropagation()
+      if (held.current) return void toast.error(DROP_WHILE_AGENT_EDITS)
       const files = Array.from(event.dataTransfer?.files ?? [])
       const refusal = dropRefusal(files)
       if (refusal) return void toast.error(refusal)

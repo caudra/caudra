@@ -28,6 +28,7 @@ import {
   ADD_SELECTION,
   ADD_TO_CHAT,
   DROP_REFUSED,
+  DROP_WHILE_AGENT_EDITS,
   EMBED_REFUSED,
   EMPTY_DRAWING,
   IMAGE_REFUSED,
@@ -974,8 +975,10 @@ async function editingAt(elements: object[]) {
   let shown = elements
   const files = {}
   const offers: (Offer | null)[] = []
+  const inserted: File[][] = []
   const api = {
     offerSelection: (offer: Offer | null) => void offers.push(offer),
+    insertImages: async (images: File[]) => void inserted.push(images),
     getSceneElementsIncludingDeleted: () => shown,
     getAppState: () => ({ viewBackgroundColor: "#ffffff" }),
     getFiles: () => files,
@@ -995,7 +998,7 @@ async function editingAt(elements: object[]) {
   }
   /** Has the person select the elements `ids` name. */
   const select = (...ids: string[]) => act(() => editor().onChange(shown as EditorProps["initialData"]["elements"], { ...SHOWN_STATE, selectedElementIds: Object.fromEntries(ids.map((id) => [id, true])) }, NO_FILES))
-  return { show, scenes, change, select, offers }
+  return { show, scenes, change, select, offers, inserted }
 }
 
 const agentVersion = (elements: object[]): TextSnapshot => ({ kind: "text", contents: drawing(elements), hash: AGENT_HASH })
@@ -1046,6 +1049,24 @@ test("while an agent's drawing call writes the file, the editor saves its edits 
   agent(turnStarted, codeStarted, drawingUpdate(), codeEnded)
   await settle()
   expect([status(), editor().viewModeEnabled, buttons().includes(STOP)]).toEqual([SAVED, undefined, false])
+})
+
+test("while an agent's drawing call writes the file, an image dropped on the editor is refused, and one dropped before goes in", async () => {
+  new Disk()
+  const { inserted } = await editingAt([BOX])
+  const dropImage = () => {
+    const drop = new Event("drop", { bubbles: true, cancelable: true })
+    Object.defineProperty(drop, "dataTransfer", { value: { files: [new File([PNG_BYTES], "photo.png", { type: "image/png" })] } })
+    editorRoot()!.dispatchEvent(drop)
+  }
+  dropImage()
+  agent(turnStarted, codeStarted, drawingUpdate())
+  const shown = toastsFromNow()
+  dropImage()
+  await settle()
+
+  expect(inserted).toHaveLength(1)
+  expect(shown()).toMatchObject([{ type: "error", title: DROP_WHILE_AGENT_EDITS }])
 })
 
 test("an agent call about to work on the file has the editor save its edits, and hears once the save ended", async () => {
