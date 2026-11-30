@@ -41,18 +41,23 @@ export function tabAttacher(tab: string): (() => void) | undefined {
   return attachers.get(tab)
 }
 
-/** Saves what each editor of one of the files `paths` names on `node` holds, settling once each save
- * ended, whether the file took it or not. With `link`, the path the call names leads to that file
- * from now on. */
+/** Saves what each editor of one of the files `paths` names on `node` holds, by its path or a link
+ * to it, settling once each save ended, whether the file took it or not. With `link`, the path the
+ * call names leads to that file from now on, and to no other once it is the file itself. */
 export async function saveEditors(node: NodeId, paths: readonly string[], link?: Link): Promise<void> {
-  if (link && link.named !== link.file && links.get(linkKey(node, link.named)) !== link.file) {
-    links.set(linkKey(node, link.named), link.file)
-    linkRevision++
-    for (const listener of linkListeners) listener()
-  }
-  const named = new Set(paths)
-  const saves = [...open].filter(([, file]) => nodeOf(file) === node && named.has(file.path)).map(([save]) => save())
+  if (link) follow(node, link)
+  const named = new Set(paths.map((path) => linkedFile(node, path)))
+  const saves = [...open].filter(([, file]) => nodeOf(file) === node && named.has(linkedFile(node, file.path))).map(([save]) => save())
   await Promise.allSettled(saves)
+}
+
+function follow(node: NodeId, { named, file }: Link) {
+  const key = linkKey(node, named)
+  if (links.get(key) === (named === file ? undefined : file)) return
+  if (named === file) links.delete(key)
+  else links.set(key, file)
+  linkRevision++
+  for (const listener of linkListeners) listener()
 }
 
 /** The file the path `path` on `node` leads to, as far as agent calls told: the path itself unless a
