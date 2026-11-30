@@ -31,6 +31,7 @@ export const taskOutputSchema = z.strictObject({
   state: z.string(),
   tail: z.string(),
   bytes: count,
+  lines: count.optional(),
 })
 export type TaskOutput = z.infer<typeof taskOutputSchema>
 /** Names a background shell by its task, or by the call that started it in the conversation of `subagentId`, the

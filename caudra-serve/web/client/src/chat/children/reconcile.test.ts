@@ -43,6 +43,7 @@ const CALL_ID = "call-read"
 const NESTED_ID = `${CALL_ID}:0`
 const BATCH_TOOL = "batch"
 const PRINTED = "compiling caudra\n"
+const PRINTED_LINES = 40
 const BATCH_OUTPUT = { Batch: { entries: [{ tool: "shell", effect: "mutating", summary: "cargo build", status: "Success" }], text: "" } }
 const LIVE_OUTPUT = { Plain: { text: "live" } }
 const SAVED_OUTPUT = { Plain: { text: "saved" } }
@@ -50,6 +51,8 @@ const CHECKED = { type: "decision", feature: "shell_effect", anchor: { tool: CAL
 const RECALLED = { type: "decision", feature: "memory_recall", anchor: { history: 2 }, mode: "enforce", outcome: "acted", summary: "Recalled a memory", details: [] } as const satisfies StructuredEvent
 const ADVISED = { ...CHECKED, feature: "permission_advisory", summary: "Looks safe to run" } as const satisfies StructuredEvent
 const NOTED = { ...CHECKED, feature: "tool_screening", summary: "Screened the command" } as const satisfies StructuredEvent
+const RESUMED = { type: "injected", text: "<system-reminder>\n# Resumed after interruption\n</system-reminder>", message_id: "reminder-1" } as const satisfies StructuredEvent
+const RESUMED_KEY = `injected:${RESUMED.message_id}`
 
 type Part = { kind: "user" | "agent" | "thought"; id: string; chunks: string[] } | { kind: "call"; id: string; owner: string } | { kind: "result"; id: string }
 
@@ -106,6 +109,11 @@ function update(value: SessionUpdate): ChatEvent {
 function hostingDecisions(value: SessionUpdate, ...decisions: StructuredEvent[]): SessionUpdate {
   const meta = (value._meta ?? {}) as { caudra?: object }
   return { ...value, _meta: { ...meta, caudra: { ...meta.caudra, decisions } } } as SessionUpdate
+}
+
+/** `page` holding `event`, which the message at `messageIndex` told. */
+function holding(page: TranscriptPage, event: StructuredEvent, messageIndex: number): TranscriptPage {
+  return { ...page, notices: [...(page.notices ?? []), { eventId: `history:${messageIndex}`, event, messageIndex }] }
 }
 
 /** `value` carrying the totals of the turn it ends, as a saved page puts them on it. */
@@ -432,6 +440,21 @@ describe("a child's conversation from live frames and saved pages", () => {
     expect([shown.call.structured?.output, shown.call.tail, shown.call.childTails]).toEqual([undefined, undefined, undefined])
   })
 
+  test("a running saved call keeps what its live copy printed and how many lines that was", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const counted = (toolCallId: string) => structured({ type: "shellOutput", toolCallId, tail: PRINTED, bytes: PRINTED.length, lines: PRINTED_LINES })
+    for (const frame of [update({ ...call(CALL_ID, "asking"), _meta: { caudra: { toolName: BATCH_TOOL, messageId: "asking" } } }), counted(CALL_ID), counted(NESTED_ID)]) {
+      conversation = applyLive(conversation, frame, null)
+    }
+    const read = nextRead(conversation)!
+    conversation = applyPage(startRead(conversation, read), read, answer([PROMPT, FIRST, CALL], 3, false, read))
+    const shown = conversation.shown.entities[`tool:${CALL_ID}`]
+    if (shown?.type !== "tool") throw new Error(`no row for ${CALL_ID}`)
+
+    expect([shown.call.tail, shown.call.printedLines]).toEqual([PRINTED, PRINTED_LINES])
+    expect([shown.call.childTails?.[NESTED_ID], shown.call.childLines?.[NESTED_ID]]).toEqual([PRINTED, PRINTED_LINES])
+  })
+
   test("a finished saved call settles the decisions its live copy still waited on", () => {
     const { shown } = savedBatch([structured(CHECKED), structured({ type: "decision_pending", feature: "recall", anchor: { tool: CALL_ID } })])
 
@@ -546,6 +569,56 @@ describe("a child's conversation from live frames and saved pages", () => {
     conversation = applyPage(conversation, read, answer(HISTORY, 2, true, read))
     expect(shownKeys(conversation).slice(0, 2)).toEqual(["user:prompt", "injected:event-1"])
     expect(shownKeys(conversation).filter((key) => key === "injected:event-1")).toHaveLength(1)
+  })
+
+  const ASKED = chunk("user", "prompt", "List every caller.", 0)
+  const ANSWERED = chunk("agent", "first", "First answer.", 2)
+  const told = (updates: SessionUpdate[]) => (read: PageRead) => holding({ ...answer(HISTORY, 2, true, read), updates }, RESUMED, 1)
+
+  test.each([
+    ["after the item before the message it tells", [ASKED, ANSWERED], ["user:prompt", RESUMED_KEY, "agent:first"]],
+    ["first, where no item comes before it", [ANSWERED], [RESUMED_KEY, "agent:first"]],
+    ["alone, on a page of nothing but notices", [], [RESUMED_KEY]],
+  ])("a reloaded child draws a notice its page holds %s", (_, updates, keys) => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const read = nextRead(conversation)!
+    conversation = applyPage(startRead(conversation, read), read, told(updates)(read))
+    expect(shownKeys(conversation)).toEqual(keys)
+    expect(textOf(conversation.shown.entities[RESUMED_KEY])).toBe(RESUMED.text)
+  })
+
+  test("a notice told live and held on a page is drawn once, where the page puts it", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const read = nextRead(conversation)!
+    conversation = startRead(conversation, read)
+    conversation = applyLive(conversation, structured(RESUMED, "event-1"), null)
+    for (const frame of liveFrames(PROMPT)) conversation = applyLive(conversation, update(frame), null)
+    conversation = applyPage(conversation, read, told([ASKED, ANSWERED])(read))
+    expect(shownKeys(conversation)).toEqual(["user:prompt", RESUMED_KEY, "agent:first"])
+  })
+
+  test.each([
+    ["restated under the message it was told in", RESUMED.message_id],
+    ["kept in the tail under a message the rewrite gave it", "reminder-2"],
+  ])("a notice told live, then %s by a compaction, is drawn once", (_, kept) => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const read = nextRead(conversation)!
+    conversation = applyPage(startRead(conversation, read), read, answer(HISTORY, 1, false, read))
+    conversation = applyLive(conversation, structured(RESUMED, "event-1"), null)
+    conversation = applySave(conversation, { type: "task_transcript_saved", taskId: CHILD, invocationId: INVOCATION, messages: 2, snapshotId: "snapshot-2", rewritten: true })
+    expect(shownKeys(conversation)).toEqual([RESUMED_KEY])
+    const again = nextRead(conversation)!
+    conversation = applyPage(startRead(conversation, again), again, holding({ ...answer(HISTORY, 1, false, again), updates: [ASKED] }, { ...RESUMED, message_id: kept }, 1))
+    expect(shownKeys(conversation)).toEqual(["user:prompt", `injected:${kept}`])
+  })
+
+  test("a notice told live after a load follows what the load showed", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const read = nextRead(conversation)!
+    conversation = applyPage(startRead(conversation, read), read, answer(HISTORY, 1, false, read))
+    conversation = applyLive(conversation, structured(RESUMED, "event-1"), null)
+    for (const frame of liveFrames(FIRST)) conversation = applyLive(conversation, update(frame), null)
+    expect(shownKeys(conversation)).toEqual(["user:prompt", RESUMED_KEY, "agent:first"])
   })
 
   test("a pending call draws before its creation, and the creation joins it", () => {

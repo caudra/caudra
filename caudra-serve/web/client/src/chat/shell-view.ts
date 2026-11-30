@@ -1,9 +1,11 @@
 import { shellConflict, type ShellCall, type ShellConflict } from "@/acp/shell"
+import type { DeferredOutput } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import { isOpen } from "@/chat/calls"
 import { nestedChild, toolKey } from "@/chat/draft"
+import { backgroundRun, endedRawText, endedText, nestedEndedText, printedText, printing, ranFor, readerText } from "@/chat/output-box"
 import type { ShellTarget } from "@/chat/side-view"
-import { liveCallOutput, liveTaskOutput } from "@/chat/task-output"
+import { liveTaskOutput } from "@/chat/task-output"
 import { commandOf, exitLabel, settledOutput, STATE_LABELS } from "@/chat/tools/model"
 import { nestedCallOf, parsedOutput, type NestedCall } from "@/chat/tools/nested"
 import { toolEntry } from "@/chat/tools/registry"
@@ -96,14 +98,15 @@ export interface ShellStanding {
 }
 
 /** What `session` holds of the shell command `target`. A command moved to the
- * background after its view opened is found by the call that started it. */
+ * background after its view opened is found by the call that started it,
+ * while it runs and once its report came. */
 export function shownShell(session: ChatSession | undefined, { callId, lane, taskId }: ShellTarget): ShownShell {
   if (session === undefined) return { item: null, runner: null, nested: null, taskId: taskId ?? null, report: null, live: null }
   const entities = lane === null ? session.entities : session.childConversations[lane]?.shown.entities
   const called = entities?.[toolKey(callId)]
   const ran = called === undefined && entities !== undefined ? nestedChild(entities, callId) : null
   const runner = ran === null ? undefined : entities?.[toolKey(ran.root)]
-  const moved = taskId ?? liveCallOutput(session, callId, lane ?? undefined)?.taskId ?? null
+  const moved = taskId ?? backgroundRun(session, callId, lane)?.taskId ?? null
   const task = moved === null ? undefined : entities?.[`task:${moved}`]
   return {
     item: called?.type === "tool" ? called : null,
@@ -141,16 +144,73 @@ export function shellStanding({ item, nested, taskId, report }: ShownShell): She
   return { execution, label: (isOpen(execution) ? null : exitLabel(output)) ?? STATE_LABELS[execution] }
 }
 
+/** How the background task `report` tells of ended: by its exit, else by its state. */
+export function taskEnding(report: TaskReport | null): string {
+  if (report?.signal != null) return `Signal ${report.signal}`
+  if (report?.exitCode != null) return `Exit ${report.exitCode}`
+  return STATE_LABELS[TASK_EXECUTIONS[report?.state ?? RUNNING_TASK] ?? "unknown"]
+}
+
+/** What a shell command's view draws beside what the command printed, which
+ * changes only as the command stands, never as it prints. */
+export interface ShellHead extends ShellStanding {
+  command: string | null
+  taskId: string | null
+  startedAt: number | undefined
+  /** How long it took once it ended in its turn, where that is known. */
+  duration: string | null
+  /** Whether the page holds the call that started it as a row of its own. */
+  inTurn: boolean
+  /** Whether the page holds anything of it. */
+  known: boolean
+  /** Its result, once it ended in its turn, where that was too large to send with its call. */
+  deferred: DeferredOutput | null
+}
+
+/** What `shown` draws beside what it printed. */
+export function shellHead(shown: ShownShell): ShellHead {
+  const { item, nested, taskId } = shown
+  const ended = taskId === null && !isOpen(item?.call.execution ?? nested?.execution ?? "unknown")
+  const output = item === null ? parsedOutput(nested?.output) : settledOutput(item.call)
+  const result = item?.call.structured?.output
+  return {
+    ...shellStanding(shown),
+    command: shellCommand(shown),
+    taskId,
+    startedAt: item?.call.startedAt,
+    duration: ended ? ranFor(output, item?.call.durationMs ?? nested?.durationMs) : null,
+    inTurn: item !== null,
+    known: taskId !== null || item !== null || nested !== null,
+    deferred: ended && result !== undefined && "deferred" in result ? result : null,
+  }
+}
+
+export function sameHead(a: ShellHead, b: ShellHead): boolean {
+  return (Object.keys(a) as (keyof ShellHead)[]).every((key) => a[key] === b[key])
+}
+
+/** What `shown` printed, as its view's box shows it: what it prints while it
+ * runs, then its result, or its task's report once it ran in the background. */
+export function shellBoxText(shown: ShownShell): string {
+  const { item, nested, taskId, report, live } = shown
+  if (taskId !== null) return live?.tail ?? readerText(report?.output ?? "")
+  if (item !== null) return printing(item.call.execution) ? printedText(item.call) : endedText(item.call, settledOutput(item.call))
+  if (nested === null || isOpen(nested.execution)) return nestedTail(shown)
+  return nestedEndedText(parsedOutput(nested.output), nested.error, nestedTail(shown))
+}
+
+/** All `shown` printed once it ended in its turn, where its box shows less by default, else null. */
+export function shellBoxRaw({ item, nested, taskId }: ShownShell): string | null {
+  if (taskId !== null) return null
+  return endedRawText(item === null ? parsedOutput(nested?.output) : settledOutput(item.call))
+}
+
 /** The command `shell` runs, where its call or task says. */
 export function shellCommand({ item, nested, report }: ShownShell): string | null {
   return (item && commandOf(item.call.rawInput)) ?? (nested && commandOf(nested.input)) ?? report?.command ?? null
 }
 
-/** What `shell` printed, as its view shows it now. */
+/** What `shell` printed, as its view shows it now, in full where its box shows less by default. */
 export function shellOutputText(shown: ShownShell): string {
-  const { item, nested, taskId, report, live } = shown
-  if (taskId !== null) return live?.tail ?? report?.output ?? ""
-  const output = item === null ? parsedOutput(nested?.output) : settledOutput(item.call)
-  if (output !== null && "Shell" in output) return [output.Shell.stdout, output.Shell.stderr].filter(Boolean).join("\n")
-  return item === null ? nestedTail(shown) : (item.call.tail ?? "")
+  return shellBoxRaw(shown) ?? shellBoxText(shown)
 }

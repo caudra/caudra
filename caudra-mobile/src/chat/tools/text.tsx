@@ -1,8 +1,9 @@
-import { useMemo } from "react"
+import { useContext, useMemo } from "react"
 import { Text, View } from "react-native"
 
 import { answerSheet } from "@/chat/answered"
 import { NO_ANSWER } from "@/chat/ask-words"
+import { Streaming } from "@/chat/streaming"
 import { AUTOPILOT, commandLine, memorySearch, NOT_PICKED, NOTE, noteTitle, PICKED } from "@/chat/tools/bodies"
 import type { OutputOf } from "@/chat/tools/output"
 import { TodoRow } from "~/chat/todo-sheet"
@@ -22,7 +23,7 @@ export function PlainBody({ value }: BodyProps<OutputOf<"Plain" | "ReadDir">>) {
 }
 
 export function MarkdownBody({ value }: BodyProps<OutputOf<"Markdown">>) {
-  return <Markdown text={value.text} />
+  return <Markdown text={value.text} streaming={useContext(Streaming)} />
 }
 
 export function SkillBody({ value }: BodyProps<OutputOf<"Skill">>) {

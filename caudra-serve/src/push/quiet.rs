@@ -37,6 +37,17 @@ pub(super) enum Verdict {
     Withhold,
 }
 
+impl Verdict {
+    /// Whether the alert goes out now quiet, or none when it does not go
+    /// out now.
+    pub(super) fn sent_quiet(self) -> Option<bool> {
+        match self {
+            Self::Send { quiet } => Some(quiet),
+            Self::Collect { .. } | Self::Withhold => None,
+        }
+    }
+}
+
 /// What `alert` of a session the device set `session` for comes to under
 /// `policy` at `now`.
 pub(super) fn verdict(

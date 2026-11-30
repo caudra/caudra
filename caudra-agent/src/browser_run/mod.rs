@@ -8,7 +8,7 @@ mod compose;
 mod drive;
 mod table;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -17,8 +17,10 @@ use async_trait::async_trait;
 use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentRequest};
 use caudra_browser::codrive::RunEvent;
 use caudra_browser::hold::{HandBack, HandBackState, Held};
+use caudra_browser::names::MAX_NAME;
 use caudra_browser::observe::Op;
 use caudra_config::browser::BrowserDriver;
+use caudra_storage::DescriptiveIdCandidates;
 use caudra_storage::id::BrowserRunId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,6 +50,10 @@ pub(crate) const NO_ENGINE: &str =
     "driver `decisions` needs an active decision endpoint with the `browser` feature on";
 pub(crate) const UNKNOWN_RUN: &str =
     "no run with that id is waiting in this session; it finished, is running, or was dropped";
+const RUN_ID_SHAPE: &str = "run ids look like brn_sign-in-staging, the `run` of a result";
+const RUNS_EXHAUSTED: &str = "this process started too many runs toward that goal; reword it";
+/// What a run is called when its goal spells no id.
+const RUN_LABEL: &str = "run";
 pub(crate) const NOT_WAITING_FOR_TEXT: &str =
     "the run is not waiting for text; pass `inputs` or `guidance` instead";
 /// Where typed text came from when no input held it.
@@ -366,6 +372,8 @@ struct HeldRun {
 struct Holds {
     runs: BTreeMap<BrowserRunId, HeldRun>,
     holds: u64,
+    /// Every id a run of this process went by, so none goes to another run while it runs.
+    minted: HashSet<BrowserRunId>,
 }
 
 impl Holds {
@@ -376,7 +384,7 @@ impl Holds {
             .iter()
             .filter(|(_, held)| of(held))
             .min_by_key(|(_, held)| held.used)
-            .map(|(id, _)| *id);
+            .map(|(id, _)| id.clone());
         if let Some(id) = oldest {
             self.runs.remove(&id);
         }
@@ -420,17 +428,32 @@ fn hold(id: BrowserRunId, session: Option<String>, run: Run) {
     }
 }
 
+/// An id no run of this process went by, spelled after `goal` the way tab names are, such as
+/// `brn_sign-in-staging`.
+fn mint(goal: &str) -> Result<BrowserRunId, &'static str> {
+    let mut holds = held();
+    let id = DescriptiveIdCandidates::short(goal, MAX_NAME)
+        .unwrap_or_else(|| DescriptiveIdCandidates::new(RUN_LABEL, RUN_LABEL))
+        .filter_map(|body| BrowserRunId::from_body(&body).ok())
+        .find(|id| !holds.minted.contains(id))
+        .ok_or(RUNS_EXHAUSTED)?;
+    holds.minted.insert(id.clone());
+    Ok(id)
+}
+
 /// The held run `id` of `session`, which no other call may resume until it is held again.
-fn take(id: &str, session: Option<&str>) -> Result<(BrowserRunId, Run), &'static str> {
-    let id: BrowserRunId = id.parse().map_err(|_| UNKNOWN_RUN)?;
+fn take(id: &str, session: Option<&str>) -> Result<(BrowserRunId, Run), String> {
+    let id: BrowserRunId = id
+        .parse()
+        .map_err(|error| format!("{error}; {RUN_ID_SHAPE}"))?;
     let mut holds = held();
     match holds.runs.get(&id) {
         Some(held) if Some(held.session.as_str()) == session => holds
             .runs
             .remove(&id)
             .map(|held| (id, held.run))
-            .ok_or(UNKNOWN_RUN),
-        _ => Err(UNKNOWN_RUN),
+            .ok_or_else(|| UNKNOWN_RUN.to_owned()),
+        _ => Err(UNKNOWN_RUN.to_owned()),
     }
 }
 
@@ -470,7 +493,7 @@ impl Drop for Lease<'_> {
                 }));
             smol::spawn(ended).detach();
         }
-        hold(self.id, self.driver.session.clone(), run);
+        hold(self.id.clone(), self.driver.session.clone(), run);
     }
 }
 
@@ -523,17 +546,18 @@ impl Driver {
                     .filter(|goal| !goal.trim().is_empty())
                     .ok_or(GOAL_REQUIRED)?;
                 bounded(&spec.inputs, spec.inputs.len())?;
+                let id = mint(&goal)?;
                 let mut run = Run::new(goal, &spec);
                 if let Some(url) = spec.url.clone() {
                     run.tab = Some(self.open(url, &spec).await?);
                 }
-                (BrowserRunId::generate(), run)
+                (id, run)
             }
         };
         let first = run.steps.len();
         let mut lease = Lease {
             driver: self,
-            id,
+            id: id.clone(),
             run: &mut run,
             driving: false,
             released: false,
@@ -544,7 +568,7 @@ impl Driver {
                 lease.driving = true;
                 match self.start(&id, lease.run).await {
                     Ok(()) => {
-                        let mut ending = drive::Drive::new(self, &decisions, id, lease.run, once)
+                        let mut ending = drive::Drive::new(self, &decisions, &id, lease.run, once)
                             .go()
                             .await;
                         self.end(&id, lease.run, &mut ending).await;
@@ -643,8 +667,8 @@ impl Driver {
         }
     }
 
-    /// Opens `url` in the run's tab when the call named one, else in a new tab, and answers with
-    /// the tab.
+    /// Opens `url` in the run's tab when the call named one, else in a new tab named after the
+    /// goal, and answers with the tab.
     async fn open(&self, url: String, spec: &RunSpec) -> Result<String, AgentError> {
         let request = match &spec.tab {
             Some(tab) => AgentRequest::Navigate {
@@ -655,6 +679,7 @@ impl Driver {
                 url,
                 profile: spec.profile.clone(),
                 incognito: spec.incognito,
+                name: spec.goal.clone(),
             },
         };
         let opened = self.ask(request).await?;
@@ -721,12 +746,20 @@ pub(crate) fn op_name(op: Op) -> &'static str {
 #[cfg(test)]
 pub(crate) mod tests {
     use caudra_browser::observe::{Element, LeftOut, Observation, Viewport};
+    use test_case::test_case;
 
     use super::*;
 
     pub(crate) const GOAL: &str = "Sign up for the newsletter";
     pub(crate) const PAGE_URL: &str = "https://shop.example/signup";
     pub(crate) const TAB: &str = "T1";
+    const QUOTA_GOAL: &str = "Fill the quota form";
+    const STAGING_GOAL: &str = "Sign in to staging, then open the dashboard";
+    const STAGING_BODY: &str = "sign-in-staging-open";
+    const STAGING_RUN: &str = "brn_sign-in-staging-open";
+    const UNSPELLABLE_GOAL: &str = "東京";
+    const UNSPELLED_RUN: &str = "brn_run";
+    const SESSION: &str = "shapes";
 
     pub(crate) fn element(id: &str, role: &str, label: &str, ops: &[Op]) -> Element {
         Element {
@@ -782,28 +815,48 @@ pub(crate) mod tests {
     fn a_session_keeps_the_runs_it_used_last() {
         let session = Some("quota".to_owned());
         let ids: Vec<BrowserRunId> = (0..=MAX_SESSION_HELD_RUNS)
-            .map(|_| BrowserRunId::generate())
+            .map(|_| mint(QUOTA_GOAL).unwrap())
             .collect();
         for id in &ids[..MAX_SESSION_HELD_RUNS] {
-            hold(*id, session.clone(), run());
+            hold(id.clone(), session.clone(), run());
         }
-        let (first, taken) = take(&ids[0].to_string(), session.as_deref()).unwrap();
+        let (first, taken) = take(ids[0].as_str(), session.as_deref()).unwrap();
         hold(first, session.clone(), taken);
 
-        hold(ids[MAX_SESSION_HELD_RUNS], session.clone(), run());
+        hold(ids[MAX_SESSION_HELD_RUNS].clone(), session.clone(), run());
 
-        let kept = |id: &BrowserRunId| take(&id.to_string(), session.as_deref()).err();
+        let kept = |id: &BrowserRunId| take(id.as_str(), session.as_deref()).err();
         assert_eq!(kept(&ids[0]), None);
-        assert_eq!(kept(&ids[1]), Some(UNKNOWN_RUN));
+        assert_eq!(kept(&ids[1]).as_deref(), Some(UNKNOWN_RUN));
         assert_eq!(kept(&ids[MAX_SESSION_HELD_RUNS]), None);
     }
 
     #[test]
     fn a_run_of_no_session_is_never_kept() {
-        let id = BrowserRunId::generate();
+        let id = mint(GOAL).unwrap();
 
-        hold(id, None, run());
+        hold(id.clone(), None, run());
 
-        assert_eq!(take(&id.to_string(), None).err(), Some(UNKNOWN_RUN));
+        assert_eq!(take(id.as_str(), None).err().as_deref(), Some(UNKNOWN_RUN));
+    }
+
+    #[test]
+    fn a_run_is_named_after_its_goal_and_never_shares_an_id() {
+        let names: Vec<String> = [STAGING_GOAL, STAGING_GOAL, UNSPELLABLE_GOAL]
+            .into_iter()
+            .map(|goal| mint(goal).unwrap().into_string())
+            .collect();
+
+        assert_eq!(names[0], STAGING_RUN);
+        assert_eq!(names[1], format!("{STAGING_RUN}-2"));
+        assert!(names[2].starts_with(UNSPELLED_RUN), "{}", names[2]);
+    }
+
+    #[test_case(STAGING_BODY ; "bare")]
+    #[test_case("tab_sign-in-staging" ; "foreign_prefix")]
+    fn a_run_id_of_another_shape_is_refused_with_the_shape_it_takes(id: &str) {
+        let refusal = take(id, Some(SESSION)).err().unwrap();
+
+        assert!(refusal.ends_with(RUN_ID_SHAPE), "{refusal}");
     }
 }

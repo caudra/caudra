@@ -106,13 +106,13 @@ test("closing an edited file asks first, then Don't save drops its edits and its
   expect(open(store)).not.toContain(tabId(file(EDITED)))
 })
 
-test("clean tabs, a chat and one terminal close at once, and a file still saving stays", async () => {
+test("clean tabs and one terminal close at once, while a file still saving and Home stay", async () => {
   const { store, discard, closeTerminal } = setup()
   await close(store, HOME_TAB, file(SAVED), file(SAVING))
   await close(store, TERMINAL)
 
   expect(document.querySelector('[role="dialog"]')).toBeNull()
-  expect(open(store).sort()).toEqual([tabId(TERMINAL), tabId(file(EDITED)), tabId(file(SAVING))].sort())
+  expect(open(store).sort()).toEqual([HOME_TAB, tabId(TERMINAL), tabId(file(EDITED)), tabId(file(SAVING))].sort())
   expect(closeTerminal).toHaveBeenCalledWith(1, SELF_NODE)
   expect(discard).not.toHaveBeenCalled()
 })

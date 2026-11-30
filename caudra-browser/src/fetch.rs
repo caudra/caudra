@@ -97,11 +97,14 @@ impl Browser {
     }
 
     async fn load_as_tab(&self, tab: &str, url: &str, max: usize) -> Result<Fetched, FetchError> {
+        let frame = self
+            .target_of(tab)
+            .map_err(|error| FetchError::Failed(error.to_string()))?;
         let reply = self
             .tab_call(
                 tab,
                 "Network.loadNetworkResource",
-                json!({ "frameId": tab, "url": url, "options": { "disableCache": false, "includeCredentials": true } }),
+                json!({ "frameId": frame, "url": url, "options": { "disableCache": false, "includeCredentials": true } }),
             )
             .await?;
         let resource = &reply["resource"];

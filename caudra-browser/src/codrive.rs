@@ -286,8 +286,8 @@ mod tests {
 
     use super::*;
 
-    const RUN: &str = "brn_1";
-    const OTHER_RUN: &str = "brn_2";
+    const RUN: &str = "brn_sign-up";
+    const OTHER_RUN: &str = "brn_check-prices";
     const GOAL: &str = "Sign up";
     const STEER: &str = "use the work address";
     const HANDOFF: &str = "a person has to solve the check";

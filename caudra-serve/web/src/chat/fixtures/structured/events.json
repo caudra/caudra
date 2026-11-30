@@ -7,7 +7,8 @@
       "type": "shellOutput",
       "toolCallId": "structured-call",
       "tail": "hello\n",
-      "bytes": 6
+      "bytes": 6,
+      "lines": 1
     }
   },
   {

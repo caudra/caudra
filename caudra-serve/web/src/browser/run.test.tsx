@@ -13,7 +13,7 @@ declare global {
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 const TAB = "t1"
-const RUN = "brn_1"
+const RUN = "brn_sign-up"
 const DRIVEN: Driving = { run: RUN, goal: "Sign up for the newsletter", paused: false, waiting: null }
 const HUMAN_CHECK = "the page shows a human check"
 const STEERED = "use the work address"
@@ -107,7 +107,7 @@ test("a step about to act boxes its target in the page and lists the likeliest a
 
 test.each([
   ["a waiting step", { ...STEP, status: "waiting" as const }, RUN],
-  ["another run's step", STEP, "brn_2"],
+  ["another run's step", STEP, "brn_check-prices"],
 ])("%s draws no target box", async (_name, step, run) => {
   const feed = pageFeed()
   feed.setState({ step, viewport: PAGE })

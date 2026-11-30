@@ -109,10 +109,10 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
     CHANGED,
     SEPARATOR,
     "Close tab (alt+w)",
-    "Close others (2 tabs)",
+    "Close others (1 tab)",
     "Close to the right (1 tab)",
-    "Close saved (3 tabs)",
-    "Close all (3 tabs · alt+shift+w)",
+    "Close saved (2 tabs)",
+    "Close all (2 tabs · alt+shift+w)",
     SEPARATOR,
     "Copy path (alt+shift+c)",
     "Copy relative path (mod+alt+shift+c)",
@@ -220,24 +220,21 @@ test("a commit's diff tab selects its file at the commit, and Compare with revis
   expect(store.getState().comparingRevision).toMatchObject({ path: CHANGED, rev: COMMIT, kind: "file" })
 })
 
-test("a chat's menu closes it like any tab, and notes that bulk closing skips pinned tabs", async () => {
+test("Home's menu offers no close, pin or split of its own, and bulk closing skips the pinned tabs", async () => {
   const store = setup()
   store.getState().pinCenterTab(tabId(file(OTHER)))
   await openMenu(store, HOME_TAB)
 
-  expect(entries().slice(0, 8)).toEqual([
-    "Close tab (alt+w)",
+  expect(entries()).toEqual([
     "Close others (1 tab)",
     "Close to the right (1 tab)",
-    "Close saved (2 tabs)",
-    "Close all (2 tabs · alt+shift+w)",
+    "Close saved (1 tab)",
+    "Close all (1 tab · alt+shift+w)",
     "Skips pinned tabs",
-    SEPARATOR,
-    "Pin tab (alt+shift+p)",
   ])
   await act(async () => item("Close all").click())
 
-  expect(Object.keys(store.getState().center.tabs)).toEqual([tabId(file(OTHER))])
+  expect(Object.keys(store.getState().center.tabs).sort()).toEqual([HOME_TAB, tabId(file(OTHER))].sort())
 })
 
 async function shortcut(store: AppStore, keys: string) {
@@ -268,8 +265,8 @@ test("closing a pinned tab by key shows the pane's last unpinned tab instead", a
 })
 
 test.each([
-  ["pins", false, 1],
-  ["unpins", true, undefined],
+  ["pins", false, 2],
+  ["unpins", true, 1],
 ])("the pin key %s the shown tab", async (_, pinned, count) => {
   const store = setup()
   if (pinned) store.getState().pinCenterTab(tabId(file(OTHER)))

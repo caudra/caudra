@@ -3,6 +3,8 @@ import { useMemo } from "react"
 import { Text, View } from "react-native"
 
 import { isOpen } from "@/chat/calls"
+import { NO_OUTPUT_YET } from "@/chat/output-box"
+import { Streaming } from "@/chat/streaming"
 import { shownCommand } from "@/chat/tools/model"
 import { rowRunner, type Runner } from "@/chat/tools/nested"
 import { COMMAND_LANGUAGE, PLAIN, SCRIPT_LANGUAGES, shownOf, type Shown } from "@/chat/tools/output"
@@ -14,10 +16,9 @@ import { DeferredBody, type Loaded } from "~/chat/tools/deferred"
 import { ContentDiff } from "~/chat/tools/edit"
 import { BodyFold, LiveOutput, NotApplied, TextBlock } from "~/chat/tools/kit"
 import { FallbackBody, OutputView } from "~/chat/tools/output"
+import { CallOutputBox, type OutputBoxHold } from "~/chat/tools/output-box"
 import { CodeBlock } from "~/markdown/code-block"
 import { Markdown } from "~/markdown/markdown"
-
-export const NO_OUTPUT_YET = "No output yet."
 
 /** What the call `id` prints while it runs, read here so only this leaf draws
  * again as it grows, or that it printed nothing yet where nothing else shows. */
@@ -47,12 +48,12 @@ function ShownBody({ shown, item, runner }: { shown: NonNullable<Shown>; item: T
       return (
         <LiveOutput value={shown.proposed && !ended}>
           <NotApplied value={ended && (shown.proposed || call.execution !== "succeeded")}>
-            <OutputView output={shown.output} depth={0} runner={runner} input={call.rawInput} />
+            <Streaming value={call.execution === "drafting"}>
+              <OutputView output={shown.output} depth={0} runner={runner} input={call.rawInput} />
+            </Streaming>
           </NotApplied>
         </LiveOutput>
       )
-    case "markdown":
-      return <Markdown text={shown.text} streaming={call.execution === "drafting"} />
     case "script":
       return <CodeBlock text={shown.text} language={SCRIPT_LANGUAGES[toolName ?? ""] ?? PLAIN} />
   }
@@ -76,25 +77,35 @@ function ContentPart({ content }: { content: Drawn }) {
 /** What an opened call shows: the command it runs, then the body the app
  * draws for its output or for the preview of it while the model writes it,
  * else what the agent sent of it, else, once it ended with nothing else, its
- * raw output, and under all of it what it prints while it runs. */
-export function ToolBody({ item }: { item: ToolItem }) {
+ * raw output, and under all of it what it prints while it runs. A shell
+ * command prints into its output box instead while `box` holds it, and the
+ * box tells how it ended in place of the header's `qualifier`. A result too
+ * large to send leaves the box only once the reader asks for it. */
+export function ToolBody({ item, box, qualifier }: { item: ToolItem; box: OutputBoxHold; qualifier: string | null }) {
   const { call } = item
   const { structured, toolName } = call
   const shown = useMemo(() => shownOf(structured, toolEntry(structured?.card?.family, toolName).drafts), [structured, toolName])
   const runner = useMemo(() => rowRunner(item), [item])
   const command = shownCommand(call)
   const sent = useMemo(() => (shown === null ? call.content.filter(drawn) : []), [shown, call.content])
-  const raw = shown === null && sent.length === 0 && !isOpen(call.execution) && call.rawOutput != null && call.rawOutput !== ""
+  const ended = !isOpen(call.execution)
+  const raw = shown === null && sent.length === 0 && ended && call.rawOutput != null && call.rawOutput !== ""
   return (
     <BodyFold value={item.id}>
       <View className="ml-5 gap-1">
         {command !== null && <CodeBlock text={command} language={COMMAND_LANGUAGE} />}
-        <CallDecisions value={item.decisions}>
-          {shown !== null && <ShownBody shown={shown} item={item} runner={runner} />}
-          {sent.map((content, index) => <ContentPart key={index} content={content} />)}
-          {raw && <FallbackBody value={call.rawOutput} />}
-        </CallDecisions>
-        <Printed id={item.key} empty={shown === null && sent.length === 0 && !raw} />
+        {box.held ? (
+          <CallOutputBox item={item} qualifier={qualifier} release={ended && shown?.kind === "deferred" ? box.release : undefined} />
+        ) : (
+          <>
+            <CallDecisions value={item.decisions}>
+              {shown !== null && <ShownBody shown={shown} item={item} runner={runner} />}
+              {sent.map((content, index) => <ContentPart key={index} content={content} />)}
+              {raw && <FallbackBody value={call.rawOutput} />}
+            </CallDecisions>
+            <Printed id={item.key} empty={shown === null && sent.length === 0 && !raw} />
+          </>
+        )}
       </View>
     </BodyFold>
   )

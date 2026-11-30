@@ -211,6 +211,7 @@ test("orphan notes never create tool cards; a batch keeps sibling subjects and c
 const BATCH = "batch-call"
 const BATCH_CHILD = `${BATCH}:0`
 const PRINTED = "compiling caudra\n"
+const PRINTED_LINES = 40
 const COLON_CALL = "server:7"
 
 const batchStarted: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: BATCH, title: "Batching 1 tool", status: "in_progress", _meta: { caudra: { toolName: "batch" } } } }
@@ -223,7 +224,7 @@ test("a decision on a snippet's child stays on its outer batch from wait to sett
   const settled = reduce(pending, [decision({ type: "decision_settled", ...recall, anchor, chip: "checked" })], 20)
   expect(itemsOf(settled)).toMatchObject([{ type: "tool", decisions: [{ subject: tool, state: "quiet", took: 10 }] }])
 })
-const printed = (toolCallId: string): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "shellOutput", toolCallId, tail: PRINTED, bytes: PRINTED.length } } })
+const printed = (toolCallId: string): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "shellOutput", toolCallId, tail: PRINTED, bytes: PRINTED.length, lines: PRINTED_LINES } } })
 const plainOutput = (toolCallId: string): ChatEvent => ({ type: "update", update: { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: PRINTED } }] } })
 const childSettled: ChatEvent = {
   type: "structured",
@@ -233,9 +234,10 @@ const childSettled: ChatEvent = {
 test("what a batch's child prints shows on the batch until the child settles, and never as a row of its own", () => {
   const running = reduce(emptySession(SESSION, DIR), [batchStarted, printed(BATCH_CHILD), plainOutput(BATCH_CHILD)])
   expect(Object.keys(running.entities)).toEqual([`tool:${BATCH}`])
-  expect((running.entities[`tool:${BATCH}`] as ToolItem).call.childTails).toEqual({ [BATCH_CHILD]: PRINTED })
+  expect((running.entities[`tool:${BATCH}`] as ToolItem).call).toMatchObject({ childTails: { [BATCH_CHILD]: PRINTED }, childLines: { [BATCH_CHILD]: PRINTED_LINES } })
   const settled = reduce(running, [childSettled])
-  expect((settled.entities[`tool:${BATCH}`] as ToolItem).call.childTails).toEqual({})
+  const { childTails, childLines } = (settled.entities[`tool:${BATCH}`] as ToolItem).call
+  expect([childTails, childLines]).toEqual([{}, {}])
 })
 
 test("what a call run by a batch's snippet prints shows on the batch, and never as a row of its own", () => {

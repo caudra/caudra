@@ -20,6 +20,8 @@ const phoneGlobals = new Set([
   "AbortController", "AbortSignal", "Blob", "FileReader", "FormData", "Headers", "Request", "Response", "TextDecoder",
   "TextDecoderStream", "TextEncoder", "URL", "URLSearchParams", "WebSocket", "atob", "btoa", "clearInterval",
   "clearTimeout", "console", "fetch", "navigator", "performance", "setInterval", "setTimeout", "structuredClone",
+  // React Native's own timers, which run a callback before its next frame as the browser's do.
+  "cancelAnimationFrame", "requestAnimationFrame",
   // caudra-mobile/src/runtime/polyfills.ts and its streams import. The web can be checked without the app checkout.
   "crypto", "ReadableStream", "TransformStream", "WritableStream",
 ])

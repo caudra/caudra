@@ -8,6 +8,7 @@
     "state": "running",
     "tail": "Compiling caudra",
     "bytes": 16,
+    "lines": 1,
     "subagentId": "tsk_explore-1",
     "type": "taskOutput"
   }

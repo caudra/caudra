@@ -1392,6 +1392,7 @@ impl<'h> Agent<'h> {
                 if closed {
                     let _ = self.event_tx.send(AgentEvent::Injected {
                         text: marker.into(),
+                        message_id: history.message_ids().next_back(),
                         task_event: None,
                         peer_event: None,
                         automation_event: None,
@@ -1426,6 +1427,7 @@ impl<'h> Agent<'h> {
                 {
                     let _ = self.event_tx.send(AgentEvent::Injected {
                         text,
+                        message_id: self.history.message_ids().next_back(),
                         task_event: None,
                         peer_event: None,
                         automation_event: None,
@@ -6256,6 +6258,7 @@ pub(super) fn push_injected(history: &mut History, event_tx: &EventSender, messa
             .unwrap_or(text);
         let _ = event_tx.send(AgentEvent::Injected {
             text: shown.clone(),
+            message_id: Some(group_id),
             task_event: message.task_event.clone(),
             peer_event: message.peer_event.clone(),
             automation_event: message.automation_event.clone(),
@@ -8486,6 +8489,18 @@ mod tests {
     const PREFLIGHT_OLD_REPEATS: usize = 4096;
     const PREFLIGHT_SUMMARY_REPEATS: usize = 512;
     const PREFLIGHT_UNREDUCIBLE_REPEATS: usize = 16_384;
+    const RESUME_SUMMARIZED: &str = "the request after a compaction that summarized a restart reminder nothing answered yet must hold it once, after the summary, before the standing reminders";
+    const PROMPTED: &str = "Carry on from where the restart left off.";
+
+    /// What came before a restart's reminder, after the run's first answer.
+    #[derive(Debug, PartialEq)]
+    enum Earlier {
+        None,
+        /// An earlier restart's reminder, which the model answered.
+        Answered,
+        /// An earlier restart's reminder nothing answered, then a prompt.
+        Prompted,
+    }
 
     #[test_case(false; "task_label")]
     #[test_case(true; "phase")]
@@ -8601,6 +8616,107 @@ mod tests {
                 assert!(sent.iter().any(|message| message.standing_reminder
                     == Some(StandingReminderKind::BackgroundWork)));
             }
+        });
+    }
+
+    /// A restarted run reads its reminder as an observation, which no compaction cut can start
+    /// at. A preflight compaction that summarizes it before the model answered restates it
+    /// under the message it was kept under, and only it: a reminder an earlier restart left
+    /// stays summarized however alike the two read, whether the model answered it or a prompt
+    /// came after it and the newer reminder is in the kept tail, under the fresh id the tail
+    /// gives every message it keeps.
+    #[test_case(Earlier::None; "first_restart")]
+    #[test_case(Earlier::Answered; "second_restart")]
+    #[test_case(Earlier::Prompted; "after_a_prompt_over_an_unanswered_restart")]
+    fn a_preflight_compaction_keeps_the_restart_reminder_nothing_answered(earlier: Earlier) {
+        smol::block_on(async {
+            let reminder = nudge(StopCause::Shutdown, true, &[], None).unwrap();
+            let mut messages = vec![
+                Message::user(GO.repeat(PREFLIGHT_OLD_REPEATS)),
+                text_response(StopReason::EndTurn).message,
+            ];
+            match earlier {
+                Earlier::None => {}
+                Earlier::Answered => {
+                    messages.push(Message::observation(reminder.clone()));
+                    messages.push(text_response(StopReason::EndTurn).message);
+                }
+                Earlier::Prompted => {
+                    messages.push(Message::observation(reminder.clone()));
+                    messages.push(Message::user(PROMPTED.into()));
+                }
+            }
+            let current = messages.len();
+            messages.push(Message::observation(reminder.clone()));
+            messages.push(Message::standing_reminder(
+                PRIOR_BACKGROUND.into(),
+                StandingReminderKind::BackgroundWork,
+            ));
+            let mut history = History::new(messages);
+            let kept_under = history.message_ids().nth(current);
+            let provider = MockProvider::new(vec![
+                text_response(StopReason::EndTurn),
+                text_response(StopReason::EndTurn),
+            ]);
+            let captured = Arc::clone(&provider.captured_messages);
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            agent.auto_compact = true;
+            agent.config.compaction_buffer = Some(CompactionBuffer::Tokens(PREFLIGHT_RESERVE));
+            let before = agent.request_context_size();
+            Arc::make_mut(&mut agent.model).context_window = before + PREFLIGHT_RESERVE + 1;
+            Arc::make_mut(&mut agent.model).max_output_tokens = Some(PREFLIGHT_RESERVE);
+            agent.measured = Some(MeasuredContext {
+                reported: before,
+                history_len: agent.history.len(),
+                sent: None,
+            });
+
+            agent.turn().await.unwrap();
+
+            let restated = agent
+                .history
+                .as_slice()
+                .iter()
+                .position(|message| message.user_text() == Some(reminder.as_str()))
+                .and_then(|at| agent.history.message_ids().nth(at));
+            let requests = captured.lock().unwrap();
+            let [_, task] = requests.as_slice() else {
+                panic!("{RESUME_SUMMARIZED}: {} requests", requests.len());
+            };
+            let summary = task
+                .iter()
+                .position(|message| message.is_compaction_summary)
+                .expect(RESUME_SUMMARIZED);
+            let mut after = &task[summary + 1..];
+            if earlier == Earlier::Prompted {
+                assert_eq!(
+                    after.first().and_then(Message::user_text),
+                    Some(PROMPTED),
+                    "{RESUME_SUMMARIZED}"
+                );
+                after = &after[1..];
+            }
+            assert_eq!(
+                after.first().and_then(Message::user_text),
+                Some(reminder.as_str()),
+                "{RESUME_SUMMARIZED}"
+            );
+            assert!(after[0].is_observation(), "{RESUME_SUMMARIZED}");
+            if earlier != Earlier::Prompted {
+                assert_eq!(restated, kept_under, "{RESUME_SUMMARIZED}");
+            }
+            assert!(
+                after[1..].iter().any(|message| message.standing_reminder
+                    == Some(StandingReminderKind::BackgroundWork)),
+                "{RESUME_SUMMARIZED}: {after:#?}"
+            );
+            assert_eq!(
+                task.iter()
+                    .filter(|message| message.user_text() == Some(reminder.as_str()))
+                    .count(),
+                1,
+                "{RESUME_SUMMARIZED}"
+            );
         });
     }
 

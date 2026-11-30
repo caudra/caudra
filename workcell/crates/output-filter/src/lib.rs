@@ -50,7 +50,7 @@ mod rule;
 mod terminal;
 
 pub use compile::{Corpus, Rule, builtin};
-pub use escape::strip_escape_sequences;
+pub use escape::{incomplete_escape_start, strip_escape_sequences};
 pub use pipeline::Filtered;
 pub use progress::collapse_progress_lines;
 pub use rule::RuleTest;

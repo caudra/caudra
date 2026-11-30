@@ -18,6 +18,7 @@ const CALL = "call-1"
 const TASK = "shell-7"
 const COMMAND = "make test"
 const TAIL = "first line\nsecond line\n"
+const UPDATE_SAID = "all 12 suites passed"
 const BATCH = "batch-1"
 const NESTED = `${BATCH}:1`
 const READ: BatchEntry = { tool: "file_read", effect: "read_only", summary: "src/main.rs", status: "Success" }
@@ -26,6 +27,11 @@ const SHELL: BatchEntry = { tool: "shell", effect: "mutating", summary: COMMAND,
 function shellItem(status: ToolCallStatus, output?: unknown): ToolItem {
   const call = { title: COMMAND, toolName: "shell", kind: "execute" as const, ...runAt(status), content: [], rawInput: { command: COMMAND }, rawOutput: null, subagentId: null, tail: TAIL, ...(output !== undefined && { structured: { output } as never }) }
   return { type: "tool", key: toolKey(CALL), id: CALL, early: null, call }
+}
+
+function endedSaying(said: string): ToolItem {
+  const item = shellItem("completed")
+  return { ...item, call: { ...item.call, content: [{ type: "content", content: { type: "text", text: said } }] } }
 }
 
 function report(fields: Partial<TaskReport>): TaskReport {
@@ -86,6 +92,15 @@ describe("what a session holds of a shell command", () => {
 
     expect([shown.taskId, shown.live, shown.report?.state]).toEqual([TASK, LIVE, "running"])
   })
+
+  test("a command moved to the background after its view opened is followed to its report once its task ended", () => {
+    const item = shellItem("completed")
+    const ended = session({ entities: { [item.key]: item, [`task:${TASK}`]: { type: "task", key: `task:${TASK}`, task: report({ state: "completed", exitCode: 0, output: "done" }) } } })
+
+    const shown = shownShell(ended, { callId: CALL, lane: null })
+
+    expect([shown.taskId, shown.live, shown.report?.output, shellOutputText(shown)]).toEqual([TASK, null, "done", "done"])
+  })
 })
 
 describe("how a shell command stands", () => {
@@ -108,6 +123,7 @@ describe("how a shell command stands", () => {
     { name: "once it ended in its turn, its output and errors", fields: { item: shellItem("completed", { Shell: { stdout: "out", stderr: "err" } }) }, text: "out\nerr" },
     { name: "while it runs as a task, its live tail", fields: { taskId: TASK, live: LIVE, item: shellItem("completed") }, text: TAIL },
     { name: "once its task ended, its report", fields: { taskId: TASK, report: report({ state: "completed", output: "done" }) }, text: "done" },
+    { name: "once it ended with only what its last update said, that and never the tail before it", fields: { item: endedSaying(UPDATE_SAID) }, text: UPDATE_SAID },
   ])("its output to copy is, $name", ({ fields, text }) => {
     expect(shellOutputText(shown(fields))).toBe(text)
   })

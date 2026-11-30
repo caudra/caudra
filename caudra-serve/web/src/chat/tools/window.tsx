@@ -1,13 +1,11 @@
 import type { ReactNode } from "react"
 
 import { useFollowingWindow } from "#web/chat/following-window"
+import { LIVE_OUTPUT, PAUSED, RESUME } from "@/chat/output-box"
 import { useLiveTail } from "@/chat/transcript"
 import { Button } from "#web/components/ui/button"
 
 export const FOLLOWING = "Following"
-export const PAUSED = "Paused"
-export const RESUME = "Resume"
-export const LIVE_OUTPUT = "Live output"
 const NO_OUTPUT = "No output yet."
 
 /** The body of a call, and below it what the call prints while it runs. While

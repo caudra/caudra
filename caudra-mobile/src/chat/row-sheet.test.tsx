@@ -65,7 +65,9 @@ function call(id: string, patch: Partial<ToolCallState>): ToolItem {
   }
 }
 
+const WINDOW_CARD = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Shell", window: true }
 const SHELL = call("call-shell", { rawInput: { command: COMMAND }, rawOutput: PRINTED, durationMs: 2500 })
+const RUNNING_SHELL = call("call-live", { rawInput: { command: COMMAND }, wire: { status: "in_progress", stage: null }, execution: "running", tail: PRINTED, startedAt: 1000, structured: { card: WINDOW_CARD } })
 const READ = call("call-read", { toolName: "file_read", kind: "read", rawInput: { filePath: READ_PATH } })
 const DELEGATION = call("call-task", { toolName: DELEGATING_TOOL, kind: "other" })
 
@@ -343,6 +345,26 @@ test("a swipe shows the More button without acting on the row, and the button op
   expect(screen.getByTestId("reply-sheet")).toBeOnTheScreen()
   expect(forkSession).not.toHaveBeenCalled()
   expect(revert).not.toHaveBeenCalled()
+})
+
+/** The view that takes a move that started on the first of `path`, the views from the deepest out, as the
+ * responder system asks: each view's capture from the outermost in, then each view from the deepest out. */
+function claimant(path: readonly string[], by: Point): string | null {
+  const moved = touch({ x: 0, y: 0 }, by, 1)
+  const asks = (testID: string, phase: "onMoveShouldSetResponderCapture" | "onMoveShouldSetResponder") => screen.getByTestId(testID).props[phase]?.(moved) === true
+  return [...path].reverse().find((testID) => asks(testID, "onMoveShouldSetResponderCapture")) ?? path.find((testID) => asks(testID, "onMoveShouldSetResponder")) ?? null
+}
+
+test("a sideways drag that starts in a shell's output box scrolls the box, never the row, and one on its line still shows More", async () => {
+  const sideways = { x: -REVEAL_PX, y: 0 }
+  await renderRow(storeWith([RUNNING_SHELL]), row("tool", RUNNING_SHELL.key))
+  const box = screen.getByTestId("output-box")
+  expect(claimant(["output-box", "row-reveal"], sideways)).toBe("output-box")
+  expect(box.props.onResponderGrant).toBeUndefined()
+  expect(box.props.onResponderTerminationRequest()).toBe(true)
+  expect(screen.queryByTestId("row-more")).toBeNull()
+  expect(await drag(sideways)).toBe(true)
+  expect(screen.getByTestId("row-more")).toBeOnTheScreen()
 })
 
 test("a vertical drag leaves the More button hidden", async () => {

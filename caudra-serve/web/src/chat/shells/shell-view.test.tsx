@@ -1,7 +1,7 @@
 import { RequestError } from "@agentclientprotocol/sdk"
 import type { ToolCallStatus } from "@agentclientprotocol/sdk"
 import { afterEach, describe, expect, test } from "bun:test"
-import { act } from "react"
+import { act, Profiler } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { SHELL_CONTROL_FEATURE, type ShellCall } from "@/acp/shell"
@@ -9,6 +9,7 @@ import { TASK_OUTPUT_FEATURE, type TaskOutputTarget, type TaskReport } from "@/a
 import { toolKey } from "@/chat/draft"
 import { emptySession } from "@/chat/reducer"
 import { LIVE_OUTPUT_UNAVAILABLE, SHELL_CONFLICTS } from "@/chat/shell-view"
+import { STATE_LABELS } from "@/chat/tools/model"
 import type { ChatSession, ToolItem } from "@/chat/types"
 import { createAppStore, NO_CONTROLS, openShellOf, StoreContext, useApp, type AppStore, type ShellTarget } from "@/store"
 import { runAt } from "@/test/transcript"
@@ -24,6 +25,11 @@ const CALL = "call-1"
 const TASK = "shell-9"
 const TAIL = "building…\n"
 const INVALID_REQUEST = -32600
+const BURST = 20
+const DONE = STATE_LABELS.succeeded
+const REPORTED = "all done"
+const HANDLE = "output-1"
+const DEFERRED_BYTES = 4096
 
 const mounted: Root[] = []
 afterEach(() => {
@@ -46,6 +52,7 @@ interface Calls {
   stopped: ShellCall[]
   killed: string[][]
   read: TaskOutputTarget[]
+  pages: unknown[][]
 }
 
 /** The view of `shell` on a ready session holding `fields`, offering `features`, whose server answers a move with `moved`. */
@@ -59,7 +66,7 @@ function view(fields: Partial<ChatSession>, features: string[], shell: ShellTarg
     newPromptId: () => "prompt",
     setTimeout: () => () => undefined,
   })
-  const calls: Calls = { moved: [], stopped: [], killed: [], read: [] }
+  const calls: Calls = { moved: [], stopped: [], killed: [], read: [], pages: [] }
   store.setState({
     chatConnection: "open",
     sessions: { [PARENT]: { ...emptySession(PARENT, null), readiness: "ready", ...fields } },
@@ -70,6 +77,10 @@ function view(fields: Partial<ChatSession>, features: string[], shell: ShellTarg
     },
     stopShell: async (_sessionId: string, call: ShellCall) => void calls.stopped.push(call),
     stopChild: async (...args: string[]) => void calls.killed.push(args),
+    outputPage: (...args: unknown[]) => {
+      calls.pages.push(args)
+      return new Promise(() => undefined)
+    },
     taskOutput: (_sessionId: string, target: TaskOutputTarget) => {
       calls.read.push(target)
       return new Promise(() => undefined)
@@ -80,11 +91,14 @@ function view(fields: Partial<ChatSession>, features: string[], shell: ShellTarg
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
+  const commits = { count: 0 }
   act(() =>
     root.render(
       <StoreContext value={store}>
         <ParentContext value={{ sessionId: PARENT, subscribe: store.subscribe, get: () => store.getState().sessions[PARENT] }}>
-          <Opened />
+          <Profiler id="view" onRender={() => void commits.count++}>
+            <Opened />
+          </Profiler>
         </ParentContext>
       </StoreContext>,
     ),
@@ -93,7 +107,7 @@ function view(fields: Partial<ChatSession>, features: string[], shell: ShellTarg
   const open = () => act(async () => void byTestId("shell-view-menu")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
   const items = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((item) => item.dataset.testid ?? item.textContent)
   const alert = () => container.querySelector('[role="alert"]')?.textContent ?? null
-  return { store, calls, byTestId, open, items, alert }
+  return { store, calls, byTestId, open, items, alert, commits }
 }
 
 function backgroundTask(state: string, output?: string): Partial<ChatSession> {
@@ -104,10 +118,60 @@ function backgroundTask(state: string, output?: string): Partial<ChatSession> {
 describe("a command running in its turn", () => {
   const running = () => ({ entities: { [toolKey(CALL)]: shellItem("in_progress") } })
 
-  test("shows what it prints in a window that follows it", () => {
+  test("shows what it prints in a box that follows it", () => {
     const { byTestId } = view(running(), [], { callId: CALL, lane: null })
 
-    expect([byTestId("shell-view")?.dataset.running, byTestId("tool-window")?.textContent?.includes(TAIL)]).toEqual(["true", true])
+    expect([byTestId("shell-view")?.dataset.running, byTestId("output-box")?.textContent?.includes(TAIL.trim())]).toEqual(["true", true])
+  })
+
+  test("draws only its box, once a frame, for what it prints", async () => {
+    const { store, byTestId, commits } = view(running(), [], { callId: CALL, lane: null })
+    const printed = (count: number) => {
+      const item = shellItem("in_progress")
+      return { ...item, call: { ...item.call, tail: `${TAIL}line ${count}\n` } }
+    }
+    commits.count = 0
+
+    for (let count = 1; count <= BURST; count++) act(() => store.setState({ sessions: { [PARENT]: { ...store.getState().sessions[PARENT], entities: { [toolKey(CALL)]: printed(count) } } } } as never))
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+
+    expect(commits.count).toBe(1)
+    expect(byTestId("output-box")?.textContent).toContain(`line ${BURST}`)
+  })
+
+  test("keeps the same box once it ends, with how it ended said once, in the head's pill", async () => {
+    const { store, byTestId } = view(running(), [], { callId: CALL, lane: null })
+    const box = byTestId("output-box")
+
+    act(() => store.setState({ sessions: { [PARENT]: { ...store.getState().sessions[PARENT], entities: { [toolKey(CALL)]: shellItem("completed") } } } } as never))
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+
+    expect(byTestId("output-box")).toBe(box)
+    expect(box?.dataset.running).toBe("false")
+    expect([byTestId("shell-state")?.textContent, box?.querySelector(".output-box-state")?.textContent]).toEqual([DONE, ""])
+  })
+
+  test("goes on to the report of the task another page moved it to, once the task ended", async () => {
+    const { store, byTestId } = view(running(), [TASK_OUTPUT_FEATURE], { callId: CALL, lane: null })
+    const session = () => store.getState().sessions[PARENT]
+    const live = { [TASK]: { invocationId: "inv", toolCallId: CALL, tail: TAIL, bytes: TAIL.length } }
+
+    act(() => store.setState({ sessions: { [PARENT]: { ...session(), ...backgroundTask("running"), taskOutputs: live } } } as never))
+    act(() => store.setState({ sessions: { [PARENT]: { ...session(), ...backgroundTask("completed", REPORTED), taskOutputs: {} } } } as never))
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+
+    expect([byTestId("shell-view")?.dataset.task, byTestId("output-box")?.querySelector("pre")?.textContent]).toEqual([TASK, REPORTED])
+  })
+
+  test("hands a result too large to send with its call to the body that reads it in full, once the reader asks", async () => {
+    const deferred = { deferred: true, bytes: DEFERRED_BYTES, handle: HANDLE }
+    const ended = { ...shellItem("completed"), call: { ...shellItem("completed").call, structured: { output: deferred } as never } }
+    const { calls, byTestId } = view({ entities: { [toolKey(CALL)]: ended } }, [], { callId: CALL, lane: null })
+
+    expect(calls.pages).toEqual([])
+    await act(async () => byTestId("output-box-full")!.click())
+
+    expect([byTestId("output-box"), calls.pages]).toEqual([null, [[PARENT, CALL, HANDLE, 0]]])
   })
 
   test("moves to the background where the server offers it, and the view follows its task", async () => {
@@ -157,7 +221,7 @@ describe("a command running in the background", () => {
     const { calls, byTestId } = view(fields, [TASK_OUTPUT_FEATURE], { callId: CALL, lane: null, taskId: TASK })
 
     expect(calls.read).toEqual([{ taskId: TASK }])
-    expect(byTestId("tool-window")?.textContent?.includes(TAIL)).toBe(true)
+    expect(byTestId("output-box")?.textContent?.includes(TAIL.trim())).toBe(true)
   })
 
   test("says its output shows once it ends where the server sends none live, then shows its report", () => {
@@ -166,7 +230,7 @@ describe("a command running in the background", () => {
 
     act(() => store.setState({ sessions: { [PARENT]: { ...store.getState().sessions[PARENT], ...backgroundTask("completed", "all done") } } } as never))
 
-    expect([byTestId("shell-note"), byTestId("tool-window")?.textContent]).toEqual([null, "all done"])
+    expect([byTestId("shell-note"), byTestId("output-box")?.querySelector("pre")?.textContent]).toEqual([null, "all done"])
   })
 
   test("stops through its task once the reader confirms", async () => {

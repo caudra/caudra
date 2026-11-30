@@ -6,12 +6,13 @@ import { createRoot, type Root } from "react-dom/client"
 import { HOME_TAB, tabId, type CenterTab, type WorktreeRef } from "@/center/model"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import type { OpenTarget } from "@/chat/machine/messages"
-import Home, { MACHINES, NEEDS_YOU, RECENT_SESSIONS_LABEL } from "#web/home/home"
+import Home, { MACHINES } from "#web/home/home"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import { appRouter } from "#web/router"
-import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { createAppStore, StoreContext, type AppStore, type RecentFile } from "@/store"
+import type { GitGraph } from "@/workbench/schema"
 
 const NODE = nodeIdSchema.parse("r".repeat(43))
 const SEEN = Date.UTC(2026, 9, 30, 12)
@@ -33,6 +34,15 @@ const REMOTE: LinkedNode = {
 }
 const MAIN_REF: WorktreeRef = { node: SELF_NODE, worktree: "main" }
 const PLACE_ACTIONS = ["home-place-board", "home-place-graph", "home-place-terminal"]
+const SCOPE_ACTIONS = ["home-scope-board", "home-scope-graph", "home-scope-terminal"]
+const LINKED: Worktree = { id: "login", root: "/work/app-login", branch: "login", main: false, sessions: [] }
+const GRAPH: GitGraph = {
+  origins: {}, next: null, head: "main", shallow: false, upstream: null,
+  commits: [{ id: "c1", summary: "Fix the build", author: "Ada", email: "ada@example.invalid", body: null, committed: 1_700_000_000, refs: [], boundary: false, remote_only: false, parents: [] }],
+  layout: { rows: [{ id: "c1", kind: "node", column: 0, color: "current", input: [], output: [] }], max_lanes: 1 },
+}
+const PLAN: RecentFile = { node: SELF_NODE, worktree: "main", path: "docs/plan.md", at: 2 }
+const ELSEWHERE: RecentFile = { node: SELF_NODE, worktree: "gone", path: "notes.md", at: 1 }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -41,11 +51,12 @@ afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
   mock.restore()
+  localStorage.clear()
 })
 
-async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], overview = { commits: [COMMIT], cards: [CARD] }): Promise<AppStore> {
+async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], overview = { commits: [COMMIT], cards: [CARD] }, recentFiles: RecentFile[] = []): Promise<AppStore> {
   spyOn(globalThis, "fetch").mockImplementation((async (path: RequestInfo | URL) =>
-    String(path).includes("/overview") ? Response.json(overview) : Response.json([])) as unknown as typeof globalThis.fetch)
+    String(path).includes("/overview") ? Response.json(overview) : String(path).includes("/git/graph") ? Response.json(GRAPH) : Response.json([])) as unknown as typeof globalThis.fetch)
   const store = createAppStore({
     fetch: (async () => Response.json([])) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -55,7 +66,7 @@ async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], 
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ nodeListing: { kind: "listed", nodes }, projectTree: projects, refreshProjects: async () => undefined })
+  store.setState({ nodeListing: { kind: "listed", nodes }, projectTree: projects, refreshProjects: async () => undefined, recentFiles })
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
@@ -76,6 +87,15 @@ async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], 
   return store
 }
 
+async function unfold(testId: string) {
+  const details = document.querySelector<HTMLDetailsElement>(`[data-testid="${testId}"]`)!
+  await act(async () => {
+    details.open = true
+    details.dispatchEvent(new Event("toggle"))
+  })
+  return details
+}
+
 function click(selector: string) {
   act(() => document.querySelector<HTMLElement>(`${selector} button`)!.click())
 }
@@ -86,58 +106,98 @@ async function openPlaceMenu(place: Element) {
   return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
 }
 
-test("only Needs you and Recent sessions show an empty state", async () => {
+test("Home with nothing to show yet offers what it makes and folds nothing", async () => {
   await mountHome([], [], { commits: [], cards: [] })
-  const sections = [...document.querySelectorAll('section[data-testid^="home-"]')]
-  expect(sections.map((section) => section.getAttribute("aria-label"))).toEqual([NEEDS_YOU, RECENT_SESSIONS_LABEL])
-  for (const section of sections) expect(section.querySelector('[data-testid="home-empty"]')).not.toBeNull()
+
+  expect(document.querySelectorAll('section[data-testid^="home-"]:not([data-testid="home-create"]), details[data-testid^="home-"]').length).toBe(0)
+  expect(document.querySelector('[data-testid="home-create"]')).not.toBeNull()
 })
 
-test("a checkout keeps New session inline and opens its graph from the menu", async () => {
+test("a lone checkout names its branch and opens its board, graph and terminal from the header", async () => {
   const store = await mountHome()
-  const place = document.querySelector('[data-testid="home-place"]')!
-  expect(place.querySelector<HTMLButtonElement>('[data-testid="home-place-new-session"]')!.disabled).toBe(false)
-  for (const id of PLACE_ACTIONS) expect(document.querySelector(`[data-testid="${id}"]`)).toBeNull()
 
-  const items = await openPlaceMenu(place)
-  expect(items.map((item) => item.dataset.testid)).toEqual(PLACE_ACTIONS)
-  await act(async () => document.querySelector<HTMLElement>('[data-testid="home-place-graph"]')!.click())
+  expect(document.querySelector('[data-testid="home-branch"]')!.textContent).toBe(MAIN.branch!)
+  expect(document.querySelector('[data-testid="home-places"]')).toBeNull()
+  expect(SCOPE_ACTIONS.map((id) => document.querySelector(`[data-testid="${id}"]`) !== null)).toEqual([true, true, true])
+  await act(async () => document.querySelector<HTMLElement>('[data-testid="home-scope-graph"]')!.click())
   const { groups, activeGroup } = store.getState().center
   expect(groups[activeGroup]!.tabs).toEqual([HOME_TAB, tabId({ kind: "graph", ...MAIN_REF })])
 })
 
-test("offline checkouts disable New session and all menu actions", async () => {
+test("an offline lone checkout disables its header actions", async () => {
   await mountHome([{ ...REMOTE, online: false }], [{ ...APP, node: NODE, worktrees: [{ ...MAIN, node: NODE }] }])
-  const place = document.querySelector('[data-testid="home-place"]')!
-  expect(place.querySelector<HTMLButtonElement>('[data-testid="home-place-new-session"]')!.disabled).toBe(true)
-  const items = await openPlaceMenu(place)
-  expect(items.map((item) => item.dataset.testid)).toEqual(PLACE_ACTIONS)
-  for (const item of items) expect(item.getAttribute("aria-disabled")).toBe("true")
+
+  for (const id of SCOPE_ACTIONS) expect(document.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!.disabled).toBe(true)
 })
 
-test("a recent session opens in a tab of its own", async () => {
+test("places list once there is more than one, each keeping New session inline and the rest in its menu", async () => {
+  await mountHome([], [{ ...APP, worktrees: [MAIN, LINKED] }])
+  const place = document.querySelector('[data-testid="home-place"]')!
+  expect(place.querySelector<HTMLButtonElement>('[data-testid="home-place-new-session"]')!.disabled).toBe(false)
+  expect(document.querySelector('[data-testid="home-branch"]')).toBeNull()
+
+  const items = await openPlaceMenu(place)
+  expect(items.map((item) => item.dataset.testid)).toEqual(PLACE_ACTIONS)
+})
+
+test("the newest session is the one to resume, and opens in a tab of its own", async () => {
   const store = await mountHome()
   const open = mock((_session: OpenTarget, _placement?: unknown) => undefined)
   act(() => store.setState({ open }))
 
-  click('[data-testid="home-session"][data-session-id="s1"]')
+  click('[data-testid="home-resume"] [data-testid="home-session"][data-session-id="s1"]')
 
   expect(open.mock.calls).toEqual([[expect.objectContaining({ id: "s1", cwd: MAIN.root }), "tab"]])
 })
 
-test("a board card opens on its board, and a commit in a tab beside Home", async () => {
+test("recent files list those in scope, and one opens in a tab beside Home", async () => {
+  const store = await mountHome([], [APP], undefined, [PLAN, ELSEWHERE])
+
+  const files = [...document.querySelectorAll<HTMLElement>('[data-testid="home-file"]')]
+  expect(files.map((file) => file.dataset.path)).toEqual([PLAN.path])
+  click('[data-testid="home-file"]')
+
+  const { groups, activeGroup } = store.getState().center
+  expect(groups[activeGroup]!.tabs).toEqual([HOME_TAB, tabId({ kind: "file", ...MAIN_REF, path: PLAN.path })])
+})
+
+test("board cards fold to their count and open on their board", async () => {
   const store = await mountHome()
   const openBoardCard = mock((_worktree: WorktreeRef, _card: string) => undefined)
   act(() => store.setState({ openBoardCard }))
+  expect(document.querySelector('[data-testid="home-cards"] [data-testid="home-summary"]')!.textContent).toBe("1 card")
+  expect(document.querySelector('[data-testid="home-card"]')).toBeNull()
 
+  await unfold("home-cards")
   click('[data-testid="home-card"]')
-  click('[data-testid="home-commit"]')
 
   expect(openBoardCard.mock.calls).toEqual([[MAIN_REF, CARD.card]])
+})
+
+test("the commit graph reads its commits once unfolded, and a commit opens in a tab beside Home", async () => {
+  const store = await mountHome()
+  const graphReads = () => (globalThis.fetch as unknown as ReturnType<typeof mock>).mock.calls.filter(([path]) => String(path).includes("/git/graph"))
+  expect(graphReads()).toEqual([])
+
+  await unfold("home-commits")
+  await act(async () => document.querySelector<HTMLElement>('[data-testid="home-commit"]')!.click())
+
+  expect(graphReads()).toHaveLength(1)
   const commit: CenterTab = { kind: "commit", id: COMMIT.id, ...MAIN_REF }
-  const { tabs, groups, activeGroup } = store.getState().center
-  expect(Object.keys(tabs)).toContain(tabId(commit))
+  const { groups, activeGroup } = store.getState().center
   expect(groups[activeGroup]!.tabs).toEqual([HOME_TAB, tabId(commit)])
+})
+
+test("a section unfolded stays unfolded on the next visit", async () => {
+  await mountHome()
+  await unfold("home-cards")
+  act(() => mounted.splice(0).forEach((root) => root.unmount()))
+  mock.restore()
+
+  await mountHome()
+
+  expect(document.querySelector<HTMLDetailsElement>('[data-testid="home-cards"]')!.open).toBe(true)
+  expect(document.querySelector('[data-testid="home-card"]')).not.toBeNull()
 })
 
 test("machines show only once another machine is paired", async () => {
@@ -148,7 +208,7 @@ test("machines show only once another machine is paired", async () => {
 
   await mountHome([REMOTE])
 
-  const section = document.querySelector('[data-testid="home-machines"]')!
+  const section = await unfold("home-machines")
   expect(section.getAttribute("aria-label")).toBe(MACHINES)
   expect(section.querySelector('[data-testid="home-machine"]')!.textContent).toContain(REMOTE.label)
 })

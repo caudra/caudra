@@ -28,20 +28,23 @@ use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::filters::{FilterEngine, FilterLists};
 use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held, NOT_WAITER};
 use caudra_browser::marks::PNG;
+use caudra_browser::names::TAB_ID_SHAPE;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
 use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
-use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
+use caudra_browser::tabs::{CAPTURE_DEADLINE, Files, Naming};
 use caudra_browser::viewer::{self, Outgoing, ProjectView};
 use caudra_browser::wire::{
     ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
     DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, RegionHeader,
     ServerMessage, ShotArea, TabSummary, TouchEvent, ViewerKind, decode_frame,
 };
-use caudra_browser::{Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor};
+use caudra_browser::{
+    Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor, TabNames,
+};
 use caudra_config::browser::FilterList;
 use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
@@ -126,7 +129,7 @@ const HAND_BACK_NOTE: &str = "signed in";
 const SECOND_TITLE: &str = "Second";
 const HANDOFF_REASON: &str = "solve the captcha";
 const SHORT_SLICE: Duration = Duration::from_millis(50);
-const UNKNOWN_TAB: &str = "unknown";
+const UNKNOWN_TAB: &str = "tab_unknown";
 const NEVER_SHOWN: &str = "never shown";
 const RECORD_KEYS: &str = "window.keys = 0; addEventListener('keydown', () => window.keys++); 1";
 const KEYS_TYPED: &str = "window.keys";
@@ -137,6 +140,12 @@ const DOWNLOAD: &str = "/download";
 const DOWNLOAD_BODY: &str = "downloaded";
 const OCTET_STREAM: &str = "application/octet-stream";
 const BLANK: &str = "about:blank";
+const TAB_PREFIX: &str = "tab_";
+/// Words in the name of a tab the user or a page opened.
+const WORDS: usize = 3;
+const DOCS_LOGIN: &str = "docs login";
+const DOCS_LOGIN_TAB: &str = "tab_docs-login";
+const DOCS_LOGIN_TAB_AGAIN: &str = "tab_docs-login-2";
 const PROFILE: &str = "lab";
 const OTHER_PROFILE: &str = "other";
 const PROFILES: &str = "profiles";
@@ -473,6 +482,7 @@ fn supervisor_loading(
         },
         log: state.join(format!("{name}.log")),
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
+        names: TabNames::default(),
     })
 }
 
@@ -606,6 +616,7 @@ async fn open(lab: &Lab, path: &str) -> String {
             url: format!("{}{path}", lab.site),
             profile: None,
             incognito: false,
+            name: None,
         },
     )
     .await
@@ -620,6 +631,7 @@ async fn open_incognito(lab: &Lab, path: &str) -> String {
             url: format!("{}{path}", lab.site),
             profile: None,
             incognito: true,
+            name: None,
         },
     )
     .await
@@ -682,6 +694,7 @@ async fn the_agent_reads_and_drives_a_page() {
             url: format!("{}{LAB}", lab.site),
             profile: None,
             incognito: false,
+            name: None,
         },
     )
     .await
@@ -776,6 +789,7 @@ async fn the_agent_reads_and_drives_a_page() {
             url: "file:///etc/passwd".to_owned(),
             profile: None,
             incognito: false,
+            name: None,
         },
     )
     .await;
@@ -1178,6 +1192,7 @@ fn opening(lab: &Lab) -> AgentRequest {
         url: format!("{}{LAB}", lab.site),
         profile: None,
         incognito: false,
+        name: None,
     }
 }
 
@@ -1800,15 +1815,15 @@ async fn only_watched_windows_render() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_crashed_browser_starts_again_with_each_projects_tabs() {
+async fn a_crashed_browser_starts_again_with_each_projects_tabs_under_their_names() {
     let Some(lab) = lab() else { return };
-    open(&lab, LAB).await;
-    open(&lab, SECOND).await;
+    let first = open(&lab, LAB).await;
+    let second = open(&lab, SECOND).await;
     open_incognito(&lab, LAB).await;
     let crashed = lab.supervisor.current().unwrap();
     let theirs = format!("{}{DOM}", lab.site);
-    crashed
-        .open(&theirs, Owner::User, OTHER_PROJECT, false)
+    let users = crashed
+        .open(&theirs, Owner::User, OTHER_PROJECT, false, Naming::Words)
         .await
         .unwrap();
     eventually(|| async {
@@ -1837,15 +1852,15 @@ async fn a_crashed_browser_starts_again_with_each_projects_tabs() {
             PROJECT.to_owned(),
             format!("{}{LAB}", lab.site),
             Owner::Agent,
-            false,
+            first,
         ),
         (
             PROJECT.to_owned(),
             format!("{}{SECOND}", lab.site),
             Owner::Agent,
-            false,
+            second,
         ),
-        (OTHER_PROJECT.to_owned(), theirs, Owner::User, false),
+        (OTHER_PROJECT.to_owned(), theirs, Owner::User, users),
     ];
     assert!(crashed.is_closed());
     eventually(|| async {
@@ -1855,13 +1870,79 @@ async fn a_crashed_browser_starts_again_with_each_projects_tabs() {
                 restarted
                     .summaries(project)
                     .into_iter()
-                    .map(move |tab| (project.to_owned(), tab.url, tab.owner, tab.incognito))
+                    .filter(|tab| !tab.incognito)
+                    .map(move |tab| (project.to_owned(), tab.url, tab.owner, tab.id))
             })
             .collect();
         restored.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
         (restored == expected).then_some(())
     })
     .await;
+}
+
+/// Whether `id` is `tab_` and three words, as the user's tabs and popups are named.
+fn worded(id: &str) -> bool {
+    id.strip_prefix(TAB_PREFIX)
+        .is_some_and(|body| body.split('-').count() == WORDS)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tabs_go_by_the_agents_name_their_sites_or_three_words() {
+    let Some(lab) = lab() else { return };
+    let opening = |name: Option<&str>| AgentRequest::Open {
+        url: format!("{}{LAB}", lab.site),
+        profile: None,
+        incognito: false,
+        name: name.map(str::to_owned),
+    };
+    let tab_of =
+        |reply: Result<Value, BrowserError>| reply.unwrap()["tab"].as_str().unwrap().to_owned();
+
+    let named = tab_of(run(&lab, opening(Some(DOCS_LOGIN))).await);
+    let again = tab_of(run(&lab, opening(Some(DOCS_LOGIN))).await);
+    let sited = tab_of(run(&lab, opening(None)).await);
+    let browser = lab.supervisor.current().unwrap();
+    let users = browser
+        .open(BLANK, Owner::User, PROJECT, false, Naming::Words)
+        .await
+        .unwrap();
+    evaluate(
+        &lab,
+        &named,
+        &format!("window.open('{}{SECOND}'), true", lab.site),
+    )
+    .await;
+    let popup = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .map(|tab| tab.id)
+            .find(|tab| ![&named, &again, &sited, &users].contains(&tab))
+    })
+    .await;
+
+    assert_eq!(
+        [named.as_str(), again.as_str()],
+        [DOCS_LOGIN_TAB, DOCS_LOGIN_TAB_AGAIN]
+    );
+    let port = lab.site.rsplit(':').next().unwrap();
+    assert_eq!(sited, format!("{TAB_PREFIX}127-0-0-1-{port}-lab"));
+    assert!(worded(&users), "{users}");
+    assert!(worded(&popup), "{popup}");
+}
+
+#[test_case("docs-login" ; "bare")]
+#[test_case("tsk_docs-login" ; "foreign_prefix")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_named_without_its_prefix_is_refused_with_the_form_it_takes(tab: &str) {
+    let Some(lab) = lab() else { return };
+
+    let refused = run(&lab, evaluating(tab)).await;
+
+    assert!(
+        matches!(&refused, Err(BrowserError::Refused(reason)) if reason.ends_with(TAB_ID_SHAPE)),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1986,7 +2067,7 @@ async fn a_download_reaches_only_the_project_that_started_it(kind: ViewerKind) {
         unreachable!()
     };
     let marker = browser
-        .open(BLANK, Owner::User, OTHER_PROJECT, false)
+        .open(BLANK, Owner::User, OTHER_PROJECT, false, Naming::Words)
         .await
         .unwrap();
     let heard = next_text(&mut other, |message| {
@@ -2008,7 +2089,7 @@ async fn a_viewer_neither_closes_nor_shows_another_projects_tab(kind: ViewerKind
     open(&lab, LAB).await;
     let browser = lab.supervisor.current().unwrap();
     let theirs = browser
-        .open(BLANK, Owner::User, OTHER_PROJECT, false)
+        .open(BLANK, Owner::User, OTHER_PROJECT, false, Naming::Words)
         .await
         .unwrap();
     let (mut outgoing, input) = spawn_viewer(&lab, kind, lab.view());
@@ -2095,6 +2176,7 @@ async fn two_profiles_keep_their_cookies_apart() {
             url: format!("{}{LAB}", lab.site),
             profile: None,
             incognito: false,
+            name: None,
         },
     )
     .await
@@ -2314,6 +2396,7 @@ async fn a_slow_favicon_never_brings_back_an_old_title() {
             url: format!("data:text/html;base64,{}", STANDARD.encode(HELD_ICON_PAGE)),
             profile: None,
             incognito: false,
+            name: None,
         },
     )
     .await
@@ -2347,6 +2430,7 @@ async fn a_frame_title_never_renames_its_tab() {
             url: format!("data:text/html;base64,{}", STANDARD.encode(FRAMED_PAGE)),
             profile: None,
             incognito: false,
+            name: None,
         },
     )
     .await
@@ -3182,6 +3266,7 @@ async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
             url: format!("data:text/html;base64,{}", STANDARD.encode(CONNECTING_PAGE)),
             profile: None,
             incognito: false,
+            name: None,
         },
     )
     .await
@@ -3695,6 +3780,7 @@ async fn a_prerender_sends_none_of_the_profiles_cookies() {
                 url: format!("{}{LAB}", site.site),
                 profile: None,
                 incognito: false,
+                name: None,
             },
         )
     };

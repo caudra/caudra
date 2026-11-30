@@ -17,6 +17,11 @@ pub const DESCRIPTIVE_ID_ATTEMPTS: usize = 4_096;
 const DESCRIPTIVE_ID_BASE_LEN: usize =
     DESCRIPTIVE_ID_MAX_LEN - DESCRIPTIVE_ID_ATTEMPTS.ilog10() as usize - 2;
 const DEFAULT_DESCRIPTIVE_LABEL: &str = "task";
+/// Words a short id leaves out of its label, unless the label holds nothing else.
+const FILLER_WORDS: &[&str] = &[
+    "a", "an", "and", "at", "by", "for", "from", "into", "my", "of", "or", "our", "please", "the",
+    "their", "then", "this", "to", "with", "your",
+];
 
 static ADJECTIVES: LazyLock<Vec<&str>> =
     LazyLock::new(|| load_words(include_str!("words/adjectives.txt")));
@@ -38,6 +43,25 @@ impl DescriptiveIdCandidates {
             base.push_str(DEFAULT_DESCRIPTIVE_LABEL);
         }
         Self { base, next: 1 }
+    }
+
+    /// Candidates from `label` alone without its filler words, the base cut to `max` bytes at
+    /// the last word that fits whole, or mid-word when the first word alone is longer. `None`
+    /// when `label` spells nothing an id may hold.
+    pub fn short(label: &str, max: usize) -> Option<Self> {
+        let mut base = descriptive_base(label);
+        let meaningful: Vec<&str> = base
+            .split('-')
+            .filter(|word| !FILLER_WORDS.contains(word))
+            .collect();
+        if !meaningful.is_empty() {
+            base = meaningful.join("-");
+        }
+        if base.len() > max {
+            let cut = base[..=max].rfind('-').unwrap_or(max);
+            base.truncate(cut);
+        }
+        (!base.is_empty()).then_some(Self { base, next: 1 })
     }
 }
 
@@ -171,6 +195,24 @@ mod tests {
         let mut candidates = DescriptiveIdCandidates::new(label, fallback);
         assert_eq!(candidates.next().as_deref(), Some(expected));
         assert_eq!(candidates.next(), Some(format!("{expected}-2")));
+    }
+
+    #[test_case("Sign in to staging", 24, Some("sign-in-staging"); "filler_left_out")]
+    #[test_case("to the", 24, Some("to-the"); "only_filler")]
+    #[test_case("Deploy preview build abc viewer", 24, Some("deploy-preview-build-abc"); "cut_at_a_word_ending_on_the_cap")]
+    #[test_case("check the documentation website", 24, Some("check-documentation"); "cut_before_the_word_past_the_cap")]
+    #[test_case("supercalifragilisticexpialidocious", 24, Some("supercalifragilisticexpi"); "one_long_word_cut_mid_word")]
+    #[test_case("東京", 24, None; "nothing_to_spell")]
+    fn short_candidates_cut_at_a_word_boundary(label: &str, max: usize, expected: Option<&str>) {
+        let mut candidates = DescriptiveIdCandidates::short(label, max);
+        let first = candidates.as_mut().and_then(Iterator::next);
+        assert_eq!(first.as_deref(), expected);
+        if let Some(expected) = expected {
+            assert_eq!(
+                candidates.and_then(|mut rest| rest.next()),
+                Some(format!("{expected}-2"))
+            );
+        }
     }
 
     #[test_case(false; "alphanumeric_boundary")]

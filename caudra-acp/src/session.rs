@@ -1593,18 +1593,20 @@ impl EventPump {
                     id,
                     reason,
                     finished,
-                } => match calls.abandoned(&id, Abandonment { reason, finished }) {
+                } => {
+                    outbound.shell_done(&id);
+                    match calls.abandoned(&id, Abandonment { reason, finished }) {
+                        Some(update) => update,
+                        None => continue,
+                    }
+                }
+                AgentEvent::ToolOutput { id, content } => match calls.output(&id, &content) {
                     Some(update) => update,
                     None => continue,
                 },
-                AgentEvent::ToolOutput { id, content } => {
-                    let Some(update) = calls.output(&id, &content) else {
-                        continue;
-                    };
-                    update
-                }
                 AgentEvent::ToolDone(event) => {
                     calls.finished(&event);
+                    outbound.shell_done(&event.id);
                     if planning_runs.contains(&run_id)
                         && let Some(written) = event.written_plan()
                     {
@@ -1885,7 +1887,8 @@ impl Calls {
         updates
     }
 
-    /// What the call `id` printed so far. A `batch` or `code` child prints
+    /// What the call `id` printed so far, for plain clients: a structured one
+    /// reads it as a `shellOutput` tail. A `batch` or `code` child prints
     /// under `<parent>:<n>`, an id no client was told of, so only a
     /// structured client hears it, on the row of the call that ran it.
     pub(crate) fn output(&self, id: &str, content: &str) -> Option<SessionUpdate> {
@@ -1893,7 +1896,9 @@ impl Calls {
             return None;
         }
         let name = self.announced.get(id).map(|name| &**name);
-        Some(translate::tool_output(id, name, content))
+        Some(structured::running_output(translate::tool_output(
+            id, name, content,
+        )))
     }
 
     pub(crate) fn finished(&mut self, event: &ToolDoneEvent) {
@@ -2107,6 +2112,9 @@ impl TurnOutput<'_> {
         } = calls;
         asking.clear();
         early.clear();
+        for call in announced.keys() {
+            self.outbound.shell_done(call);
+        }
         drafts.retain(|id, _| !announced.contains_key(id));
         for mut update in translate::cancel_open_calls(announced) {
             structured::extend(&mut update, structured::stage(None));
@@ -3978,29 +3986,35 @@ mod tests {
             .collect()
     }
 
-    /// A batch child prints under an id no client was told of: a plain
-    /// update would draw a card of its own, so only the structured tail,
-    /// which a structured client puts on the batch, carries it.
-    #[test_case(BATCH_CALL, true ; "the_announced_call")]
-    #[test_case(BATCH_CHILD, false ; "a_child_the_call_ran")]
-    fn output_reaches_every_client_only_under_an_announced_id(id: &str, plain: bool) {
-        let events = || {
+    /// A structured client reads what a call printed from its tail alone,
+    /// and a plain one from the call's content. A batch child prints under
+    /// an id no client was told of: a plain update would draw a card of its
+    /// own, so only the tail, which a structured client puts on the batch,
+    /// carries it.
+    #[test_case(BATCH_CALL, false => (true, false) ; "the_announced_call_to_a_plain_client")]
+    #[test_case(BATCH_CALL, true => (false, true) ; "the_announced_call_to_a_structured_client")]
+    #[test_case(BATCH_CHILD, false => (false, false) ; "a_child_the_call_ran_to_a_plain_client")]
+    #[test_case(BATCH_CHILD, true => (false, true) ; "a_child_the_call_ran_to_a_structured_client")]
+    fn output_reaches_a_client_as_its_kind_reads_it(id: &str, structured: bool) -> (bool, bool) {
+        let frames = sent(
+            structured,
             vec![
                 shell_start(BATCH_CALL),
                 AgentEvent::ToolOutput {
                     id: id.into(),
                     content: PRINTED.into(),
                 },
-            ]
-        };
-        let updated = sent_updates(false, events())
-            .iter()
-            .any(|update| update["toolCallId"] == id);
-        let tailed = sent(true, events()).iter().any(|frame| {
+            ],
+        );
+        let updated = frames.iter().any(|frame| {
+            frame.pointer("/params/update/toolCallId") == Some(&json!(id))
+                && frame.pointer("/params/update/content").is_some()
+        });
+        let tailed = frames.iter().any(|frame| {
             frame.pointer("/params/event/type") == Some(&json!(SHELL_OUTPUT))
                 && frame.pointer("/params/event/toolCallId") == Some(&json!(id))
         });
-        assert_eq!((updated, tailed), (plain, true));
+        (updated, tailed)
     }
 
     /// Each update of a call as its kind, its status, and what it says the
@@ -5777,6 +5791,92 @@ mod tests {
             assert_eq!(next["params"]["update"]["content"]["text"], END_MARKER);
             assert!(locked(&pending).turns.busy(), "{STALE_END_ANSWERS_NOTHING}");
         });
+    }
+
+    enum Settle {
+        Running,
+        Done,
+        Abandoned,
+        AuthRequired,
+        Drained,
+    }
+
+    /// A structured client joining is told what a shell printed last only
+    /// while its call runs: once the call is done, abandoned, failed by a
+    /// refused credential, or failed when a cancelled turn did not end in
+    /// time, it is told none.
+    #[test_case(Settle::Running => 1 ; "while_it_runs")]
+    #[test_case(Settle::Done => 0 ; "once_it_is_done")]
+    #[test_case(Settle::Abandoned => 0 ; "once_it_is_abandoned")]
+    #[test_case(Settle::AuthRequired => 0 ; "once_a_credential_was_refused")]
+    #[test_case(Settle::Drained => 0 ; "once_a_cancelled_turn_did_not_end_in_time")]
+    fn a_joiner_is_told_a_shells_tail_only_while_its_call_runs(settle: Settle) -> usize {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (opener, opener_frames) = Outbound::channel();
+            opener.structured(true);
+            let outbound = opener.session();
+            outbound.keep_runs(SavedRun::default());
+            let pending = prompted();
+            EventPump {
+                pending: Arc::clone(&pending),
+                drain_timeout: Duration::ZERO,
+                ..test_pump(events, outbound.clone())
+            }
+            .with_cancels(Arc::new(RunCancels::default()))
+            .spawn();
+            let send = |event| event_tx.send(run_envelope(event, STALE_RUN)).unwrap();
+            send(shell_start(OPEN_CALL));
+            send(AgentEvent::ToolOutput {
+                id: OPEN_CALL.into(),
+                content: PRINTED.into(),
+            });
+            match settle {
+                Settle::Running => {}
+                Settle::Done => {
+                    let mut done = ToolDoneEvent::error(OPEN_CALL.into(), String::new());
+                    done.tool = Arc::from(SHELL_TOOL);
+                    send(AgentEvent::ToolDone(Box::new(done)));
+                }
+                Settle::Abandoned => send(AgentEvent::ToolAbandoned {
+                    id: OPEN_CALL.into(),
+                    reason: AbandonReason::TurnEnded,
+                    finished: false,
+                }),
+                Settle::AuthRequired => send(AgentEvent::AuthRequired {
+                    request_id: String::new(),
+                }),
+                Settle::Drained => {
+                    {
+                        let mut owed = locked(&pending);
+                        owed.turns.cancel(&Outbound::unattached(), None);
+                        owed.cancel_signal.raise();
+                    }
+                    while opener_frames.recv_async().await.unwrap().message()["params"]["update"]["status"]
+                        != FAILED
+                    {}
+                }
+            }
+            send(AgentEvent::TextDelta {
+                text: END_MARKER.into(),
+            });
+            while opener_frames.recv_async().await.unwrap().message()["params"]["update"]["content"]
+                ["text"]
+                != END_MARKER
+            {}
+
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            late.structured(true);
+            outbound
+                .attach_snapshot(&late, &SessionId::from(CALLS_SESSION), Vec::new(), None)
+                .unwrap();
+            late_frames
+                .queue
+                .drain()
+                .filter(|frame| frame.message()["params"]["event"]["type"] == SHELL_OUTPUT)
+                .count()
+        })
     }
 
     const LINK_TEXT: &str = "summarise";

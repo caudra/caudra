@@ -144,7 +144,7 @@ impl Recorder {
         let world = session
             .call(
                 "Page.createIsolatedWorld",
-                json!({ "frameId": session.tab(), "worldName": names.world }),
+                json!({ "frameId": session.target(), "worldName": names.world }),
             )
             .await?;
         session.notify(
@@ -154,7 +154,7 @@ impl Recorder {
         Ok(Self {
             browser: Arc::clone(session.browser()),
             session: session.id().to_owned(),
-            frame: session.tab().to_owned(),
+            frame: session.target().to_owned(),
             names,
             scripts,
             context: None,

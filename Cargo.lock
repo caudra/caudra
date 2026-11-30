@@ -1132,6 +1132,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "workcell-output-filter",
  "workspace-hack",
 ]
 
@@ -1240,6 +1241,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "caudra-config",
+ "caudra-storage",
  "cbc",
  "futures-util",
  "getrandom 0.4.3",

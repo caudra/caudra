@@ -10,7 +10,7 @@ import {
 } from "@/browser/schema"
 
 const PROJECT = "p 1"
-const TAB = "8A1F"
+const TAB = "tab_github-pulls"
 const HOST = "caudra.test:4111"
 const JPEG = [0xff, 0xd8, 0xff, 0xd9]
 const HEADER_LENGTH_BYTES = 4

@@ -19,6 +19,8 @@ import { CallBody } from "#web/chat/tools/bodies/call"
 import { placeOf } from "#web/chat/tools/bodies/registry"
 import { ToolHeader } from "#web/chat/tools/header"
 import { useHeldHeight } from "#web/chat/tools/held-height"
+import { useOutputBox } from "#web/chat/tools/output-box"
+import { boxedHeader, boxesOutput } from "@/chat/output-box"
 import { foldsWithWork, frameOf, headerOf, rowName, tierOf, toolDetails } from "@/chat/tools/model"
 import { Nest, useNestingDepth } from "#web/chat/tools/nesting"
 import { useEver, useOpen } from "@/chat/tools/pins"
@@ -41,13 +43,14 @@ export const REVIEW_APPROVAL = "Review"
  * never does. Its line only opens and closes it; `Open full` takes its
  * file or change to the workbench. While it runs, and after that for as long
  * as it is the last row, its body never gets shorter. Under another row it
- * draws no box (`frameOf`). */
+ * draws no box (`frameOf`). While a shell command's output box shows, the
+ * box's status line tells its time and how it ended, and the header does not. */
 export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
   const { sessionId = "" } = useContext(ServicesContext)
   const depth = useNestingDepth()
   const transcript = useContext(TranscriptContext)
   const { call } = item
-  const parts = useMemo(() => headerOf(call), [call])
+  const box = useOutputBox(boxesOutput(call), call.execution, item.id)
   const live = tierOf(call)
   const ranAsWindow = useEver(`${sessionId}:${item.key}:window`, live === "window") && live !== "window"
   const tier = ranAsWindow ? "card" : live
@@ -55,6 +58,9 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
   const folds = ((ranAsWindow && live === "row") || foldsWithWork(call)) && !standsOut(call)
   const { ref: awayRef, folded } = useFoldOutOfSight(useTranscript((state) => folds && foldsAway(state.turns, state.turns.owner[item.key], density)))
   const [open, setOpen] = useOpen(`${sessionId}:${item.key}`, tier !== "row", folded)
+  const boxed = open && box.held
+  const header = useMemo(() => headerOf(call), [call])
+  const parts = boxed ? boxedHeader(header) : header
   const last = useTranscript((state) => endsTimeline(state, item.key))
   const held = useHeldHeight(isOpen(call.execution) || last, call.attempt)
   const entry = toolEntry(call.structured?.card?.family, call.toolName)
@@ -107,7 +113,7 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
       <Nest>
         {open && (
           <div ref={held} className="tool-body">
-            <CallBody item={item} tier={tier} />
+            <CallBody item={item} tier={tier} box={box} qualifier={header.qualifier} />
             <ProvenanceNote call={call} />
           </div>
         )}

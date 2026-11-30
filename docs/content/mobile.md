@@ -206,9 +206,26 @@ The public Android lock screen alert shows the session title, or **Caudra sessio
 
 On Android 11 and later, with a screen lock and a verified HTTPS address for the paired server, you can deny a call, allow it once if the full operation and target fit, or pick from up to three answers. Android asks for your screen lock before sending. A notification shows one line, so it never allows a call whose command or input holds a line break or a tab. Tap the alert to open the chat for more choices, longer calls or sessions on linked machines, and [approve the call](#approve-a-call) there.
 
-A device gets at most 6 permission requests, questions, and plans a minute, and at most 4 finished turns, errors, and summaries. The two counts are separate, so finished turns never hold back a request. When the push service answers that it is busy or failing, the server tries up to 4 times, waiting 5, 10, and then 20 seconds between tries, or as long as the push service asks, up to 1 hour. The push service keeps an undelivered alert for 1 day. A newer alert for the same session replaces one the phone has not received yet.
+A device gets at most 6 permission requests, questions, and plans a minute, and at most 4 finished turns, errors, and summaries. The two counts are separate, so finished turns never hold back a request. When the push service answers that it is busy or failing, the server tries up to 4 times, waiting 5, 10, and then 20 seconds between tries, or as long as the push service asks, up to 1 hour. The push service keeps an undelivered alert for 1 day. A newer alert for the same session replaces one the phone has not received yet. The Android app [fetches the alerts it missed](#missed-alerts-on-android) from the server.
 
 **Devices** shows which push service a phone uses, such as `Notifications through ntfy.sh`. Signing a phone out deletes its subscription. When the push service answers that the subscription is gone, the server deletes it too.
+
+### Missed alerts on Android
+
+A phone that is offline for hours can miss alerts, for example when the push service drops them or a newer alert replaces them before they arrive. The server keeps the last 64 alerts it sent each phone for 1 day. It keeps them in memory, so restarting `caudra serve` clears them.
+
+The Android app asks each server with notifications on for the alerts it missed:
+
+- 5 seconds after any notification arrives
+- Every 15 minutes while the phone has a network connection
+
+It shows each missed alert once, oldest first. It skips a permission request or question that was answered in the meantime, and closes its alert if the shade still shows it. Opening the app marks the server's alerts as seen without showing them, because the home screen lists every session that waits for you.
+
+The app asks in the background only with a verified HTTPS address for the server, the same address the answer buttons on notifications need. For a server that the app reaches only over HTTP, missed alerts stay missed, and the home screen shows the sessions that wait for you when you open the app.
+
+In the notification shade, each session has one alert for its latest permission request, question, or plan. A newer one replaces it, and a finished turn or error closes it. Finished turns and errors stack, up to the 3 newest per session. The app drops an alert that arrives twice, and never shows an older request in place of a newer one.
+
+To see what reached the phone, run `adb logcat -s CaudraPush`. The app logs each alert with its number, its age in seconds, and whether it showed it, and each catch-up with how many alerts it found.
 
 ### Snooze, mute, and quiet hours
 
@@ -256,8 +273,11 @@ On Android, tap **Check notifications** under a paired server. The check tests e
 | Phone registration | The phone holds a subscription from the push service. |
 | Server subscription | The server holds that same subscription. |
 | Test notification | The test arrives, and the step shows how long it took. |
+| Missed alerts | The server keeps the alerts this phone misses, and the app can fetch them in the background. Without an HTTPS address for the server, this step only warns. |
 
-An older `caudra serve` cannot report the subscription it holds or mark its test, so the check skips the last two steps and only sends the test.
+An older `caudra serve` cannot report the subscription it holds, mark its test, or keep missed alerts. The check skips those steps and only sends the test.
+
+With Google, **Phone registration** fails while Google Play services has not answered. When Google Play services refuses to register the phone, the step shows its error code, such as `PHONE_REGISTRATION_ERROR`.
 
 A failed step offers a fix, such as **Open notification settings** or **Register again**, and the check skips the steps after it. **Run again** repeats the check. The test also shows as an alert in the notification shade.
 

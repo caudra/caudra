@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use crate::child_work::{ChildView, META_SUBAGENT_ID, unknown_task};
 use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, invalid_target, params, parse_params};
+use crate::notices::{self, PageNotice};
 use crate::outbound::Caller;
 use crate::server::Server;
 use crate::{restore, structured, translate};
@@ -224,6 +225,9 @@ struct ChildTranscriptPage {
     settled: Vec<String>,
     finished: bool,
     dropped: bool,
+    /// The notices the page's messages told, which a page with no update to follow still holds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notices: Vec<PageNotice>,
 }
 
 /// What a structured client hears when a running task's transcript saved.
@@ -454,6 +458,7 @@ impl Server {
                             settled: page.settled,
                             finished,
                             dropped,
+                            notices: page.notices,
                         })
                     })
                     .await;
@@ -503,7 +508,7 @@ fn transcript_page(
 ) -> Result<(Vec<SessionUpdate>, PageSpan), AcpError> {
     let span = PageSpan::of(request, messages.len())?;
     messages.truncate(span.end);
-    let updates = translate::replay_history_from(
+    let updates = translate::replay_task_history_from(
         registry,
         &History::new(messages),
         cwd,
@@ -522,6 +527,7 @@ struct Reconciled {
     stable_ids: bool,
     saved: Vec<String>,
     settled: Vec<String>,
+    notices: Vec<PageNotice>,
 }
 
 fn child_transcript_page(
@@ -673,6 +679,7 @@ fn child_transcript_page(
     }
     Ok(Reconciled {
         updates,
+        notices: notices::task_notices(&history, span.start, stable_ids),
         span,
         snapshot_id,
         snapshot_changed,
@@ -689,11 +696,12 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::background::BackgroundTasks;
     use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
+    use caudra_agent::restart::{StopCause, nudge};
     use caudra_agent::session::SessionReadResources;
     use caudra_agent::session::control::{ContinuationOutcome, TaskGuideReceipt};
     use caudra_agent::tools::ToolEffect;
     use caudra_agent::{
-        BatchToolEntry, BatchToolStatus, StoredSession, ToolAccounting, ToolOutput,
+        AgentEvent, BatchToolEntry, BatchToolStatus, StoredSession, ToolAccounting, ToolOutput,
     };
     use caudra_config::decisions::FeatureMode;
     use caudra_providers::{ContentBlock, Role};
@@ -706,6 +714,7 @@ mod tests {
 
     use super::*;
     use crate::child_work::UNKNOWN_TASK;
+    use crate::notices::{HISTORY_EVENT, POSITION_MARK};
     use crate::test_support::{
         FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PROMPT_ID, TestServer, web_fixture,
     };
@@ -754,6 +763,10 @@ mod tests {
     const DECIDED_AT_MS: u64 = 1_700_000_000_000;
     /// The message index of the child's reply, which starts the page after the turn's decision.
     const REPLY_AT: usize = 3;
+    const RESUME_AS_PROMPT: &str = "a restarted task's resume reminder is no prompt of its page";
+    const PASTED_QUESTION: &str = "why did the build stop?";
+    const INJECTED: &str = "injected";
+    const NOTICES_HELD: &str = "a page with no update to follow still holds its notices";
 
     #[test_case(false; "empty_transcript")]
     #[test_case(true; "dropped_final_transcript")]
@@ -1287,6 +1300,131 @@ mod tests {
         }
     }
 
+    fn quoting_a_reminder(reminder: String) -> Message {
+        Message::user(format!("{reminder}\n{PASTED_QUESTION}"))
+    }
+
+    /// The page `read` reads of `history`, its messages kept with their ids or, as a
+    /// transcript saved before messages kept them, without.
+    fn task_page(history: &History, read: &TranscriptRequest, ids: bool) -> Reconciled {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().into());
+        let mut stored = StoredSession::new(STORED_MODEL, STORED_CWD);
+        stored.save(&storage).unwrap();
+        let mut messages = transcript::encode(history.active_items()).unwrap();
+        if !ids {
+            for message in &mut messages {
+                message.caudra_identity = None;
+            }
+        }
+        child_transcript_page(
+            &ToolRegistry::default(),
+            messages,
+            read,
+            &ReconcileRequest::default(),
+            Path::new(STORED_CWD),
+            &storage,
+            stored.id,
+        )
+        .unwrap()
+    }
+
+    /// What a page's notices tell: each event id, event, and the message that told it.
+    fn told(page: &Reconciled) -> Vec<(String, Value, usize)> {
+        page.notices
+            .iter()
+            .map(|notice| {
+                (
+                    notice.event_id.clone(),
+                    notice.event.clone(),
+                    notice.message_index,
+                )
+            })
+            .collect()
+    }
+
+    /// A restarted task keeps its resume reminder as an observation, and a task restarted
+    /// before it did kept it as its prompt: a page shows neither as one, but holds it as the
+    /// `injected` event its live run told, naming the message it is kept under. A transcript
+    /// saved before messages kept ids names it by where it stands, which every read keeps. A
+    /// prompt that quotes a reminder stays a prompt.
+    #[test_case(Message::observation, true, false; "kept_as_an_observation")]
+    #[test_case(Message::user, true, false; "kept_as_a_prompt")]
+    #[test_case(Message::observation, false, false; "kept_without_an_id")]
+    #[test_case(quoting_a_reminder, true, true; "a_prompt_quoting_one")]
+    fn a_page_shows_no_resume_reminder_as_a_prompt(
+        kept: fn(String) -> Message,
+        ids: bool,
+        prompt: bool,
+    ) {
+        let reminder = nudge(StopCause::Shutdown, true, &[], None).unwrap();
+        let message = kept(reminder.clone());
+        let text = message.first_text_content().unwrap().to_owned();
+        let id = MessageId::generate();
+        let mut history = History::new(vec![Message::user(GUIDANCE.into()), assistant(REPLY)]);
+        let index = history.len();
+        history.push_in(message, id);
+        history.push(assistant(REPLY));
+
+        let page = task_page(&history, &read(None, None), ids);
+
+        let prompts: Vec<_> = page
+            .updates
+            .iter()
+            .filter(|update| matches!(update, SessionUpdate::UserMessageChunk(_)))
+            .filter_map(said)
+            .collect();
+        let (shown_prompts, shown_notices) = match (prompt, ids) {
+            (true, _) => (vec![GUIDANCE, text.as_str()], Vec::new()),
+            (false, true) => (
+                vec![GUIDANCE],
+                vec![(
+                    format!("{HISTORY_EVENT}:{id}"),
+                    json!({ "type": INJECTED, "text": reminder, "message_id": id }),
+                    index,
+                )],
+            ),
+            (false, false) => (
+                vec![GUIDANCE],
+                vec![(
+                    format!("{HISTORY_EVENT}:{POSITION_MARK}{index}"),
+                    json!({ "type": INJECTED, "text": reminder }),
+                    index,
+                )],
+            ),
+        };
+        assert_eq!(prompts, shown_prompts, "{RESUME_AS_PROMPT}");
+        assert_eq!(told(&page), shown_notices, "{RESUME_AS_PROMPT}");
+    }
+
+    /// A task restarted before its first reply, or a page whose messages are all the harness's,
+    /// has no update to follow: the page still holds the notices its messages told.
+    #[test_case(Vec::new(), None; "a_restart_before_any_reply")]
+    #[test_case(vec![Message::user(GUIDANCE.into()), assistant(REPLY)], Some(2); "a_page_of_observations_alone")]
+    fn a_page_with_no_update_holds_its_notices(before: Vec<Message>, cursor: Option<usize>) {
+        let reminder = nudge(StopCause::Crash, true, &[], None).unwrap();
+        let mut history = History::new(before);
+        let index = history.len();
+        history.push(Message::observation(reminder.clone()));
+        history.push(Message::observation(PASTED_QUESTION.into()));
+
+        let page = task_page(&history, &read(cursor, None), true);
+
+        let texts: Vec<_> = told(&page)
+            .into_iter()
+            .map(|(_, event, at)| (event["text"].clone(), at))
+            .collect();
+        assert!(page.updates.is_empty(), "{NOTICES_HELD}");
+        assert_eq!(
+            texts,
+            [
+                (json!(reminder), index),
+                (json!(PASTED_QUESTION), index + 1)
+            ],
+            "{NOTICES_HELD}"
+        );
+    }
+
     #[test_case(STORED_TOOL; "creation_does_not_supersede_a_later_live_terminal")]
     fn saved_call_membership_is_distinct_from_terminal_membership(tool: &str) {
         let temp = TempDir::new().unwrap();
@@ -1812,6 +1950,43 @@ mod tests {
             update["messageId"] = json!(FIXTURE_MESSAGE_ID);
         }
         web_fixture("task-transcript-result", &page);
+        let message_id: MessageId = FIXTURE_MESSAGE_ID.parse().unwrap();
+        let reminder = nudge(StopCause::Crash, true, &[], None).unwrap();
+        web_fixture(
+            "task-transcript-child-result",
+            &json!(ChildTranscriptPage {
+                page: TranscriptPage {
+                    task_id: TASK.into(),
+                    invocation_id: INVOCATION.into(),
+                    updates: Vec::new(),
+                    next_cursor: None,
+                    prev_cursor: None,
+                    total: 1,
+                },
+                snapshot_id: None,
+                snapshot_changed: false,
+                stable_ids: true,
+                start: 0,
+                end: 1,
+                saved: Vec::new(),
+                settled: Vec::new(),
+                finished: false,
+                dropped: false,
+                notices: vec![PageNotice {
+                    event_id: format!("{HISTORY_EVENT}:{message_id}"),
+                    event: structured::event(&AgentEvent::Injected {
+                        text: reminder,
+                        message_id: Some(message_id),
+                        task_event: None,
+                        peer_event: None,
+                        automation_event: None,
+                        autopilot_event: None,
+                    })
+                    .unwrap(),
+                    message_index: 0,
+                }],
+            }),
+        );
         let (saved, _) = TranscriptSaves::new(session_id).observe(&save(1, 2), Instant::now());
         web_fixture("task-transcript-saved", &saved[0]);
     }

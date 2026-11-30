@@ -37,6 +37,29 @@ export function useFoldOutOfSight<T extends Element = HTMLElement>(folded: boole
   return { ref, folded: folded && !held }
 }
 
+/** Whether to go on showing what showed while `holding`: from when it held
+ * until the element `ref` holds has left the view after it stopped, so what
+ * the reader is looking at changes only out of sight, or at once where nothing
+ * holds the ref. A component drawn first without `holding` never holds, and
+ * `release` lets go at once of what no longer holds. */
+export function useHeldInSight<T extends Element = HTMLElement>(holding: boolean) {
+  const root = useContext(NearRoot)
+  const [element, ref] = useState<T | null>(null)
+  const [held, setHeld] = useState(holding)
+  if (holding && !held) setHeld(true)
+  const lingering = held && !holding
+  useEffect(() => {
+    if (!lingering) return
+    if (!element) return setHeld(false)
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) setHeld(false)
+    }, { root: root ?? scrollerOf(element) })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [element, root, lingering])
+  return { ref, held: holding || held, release: () => setHeld(false) }
+}
+
 /** Whether the element `ref` holds is within `margin` of the part of its scroller in view. */
 export function useNear<T extends Element = HTMLDivElement>(margin = NEAR_MARGIN) {
   const [element, ref] = useState<T | null>(null)

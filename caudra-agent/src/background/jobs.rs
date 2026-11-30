@@ -3085,7 +3085,7 @@ mod tests {
     }
 
     const SECOND_CALL: &str = "second-call";
-    const WAITED_TAB: &str = "8A1F";
+    const WAITED_TAB: &str = "tab_github-pulls";
     const OTHER_TAB: &str = "9B2E";
     const HOLD: &str = "hld_1";
     const OTHER_HOLD: &str = "hld_2";

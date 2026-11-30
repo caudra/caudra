@@ -17,6 +17,7 @@ const SESSION = "parent"
 const BATCH = "batch-call"
 const SNIPPET_SHELL_TAIL = "snippet shell output"
 const SIBLING_TAIL = "sibling shell output"
+const SIBLING_PRINTED_LINES = 300
 const NESTED_CHIP = "may write"
 const CHILD: Subagent = { id: "trace-the-callers", label: "Trace the callers", state: "working", tokens: null, activity: null, error: null, childSessionId: `${SESSION}/trace-the-callers` }
 const HOSTED_SHELL: CodeCall = { server: "caudra", tool: "shell", title: "cargo test", input: {}, status: "running", hosted: { tool: "shell", effect: "mutating" } }
@@ -30,7 +31,7 @@ const SIBLING: BatchEntry = { tool: "shell", effect: "mutating", summary: "cargo
 const OUTPUT: ToolOutput = { Batch: { entries: [SNIPPET, SIBLING], text: "" } }
 
 const event = (value: object): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event: value } as never })
-const printed = (toolCallId: string, tail: string) => event({ type: "shellOutput", toolCallId, tail, bytes: tail.length })
+const printed = (toolCallId: string, tail: string, count?: number) => event({ type: "shellOutput", toolCallId, tail, bytes: tail.length, lines: count })
 
 function running(): ChatSession {
   const started: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: BATCH, title: "Batching 2 tools", status: "in_progress", _meta: { caudra: { toolName: "batch" } } } }
@@ -77,8 +78,15 @@ const rowOf = (host: HTMLElement, target: string) =>
 test("a shell a batch's snippet runs shows what it printed, never what the batch's own call of the same index did", () => {
   const host = rendered(running())
 
-  expect(rowOf(host, HOSTED_SHELL.title!).querySelector(".tool-tail")!.textContent).toBe(SNIPPET_SHELL_TAIL)
-  expect(rowOf(host, SIBLING.summary).querySelector(".tool-tail")!.textContent).toBe(SIBLING_TAIL)
+  expect(rowOf(host, HOSTED_SHELL.title!).querySelector(".output-box-text")!.textContent).toBe(SNIPPET_SHELL_TAIL)
+  expect(rowOf(host, SIBLING.summary).querySelector(".output-box-text")!.textContent).toBe(SIBLING_TAIL)
+})
+
+test("a shell a batch runs counts every line it printed before those its box shows, where the server says how many", () => {
+  const host = rendered(reduce(running(), [printed(`${BATCH}:1`, SIBLING_TAIL, SIBLING_PRINTED_LINES)]))
+
+  expect(rowOf(host, SIBLING.summary).querySelector(".output-box-above")!.textContent).toBe(`↑ ${SIBLING_PRINTED_LINES - 1} earlier lines`)
+  expect(rowOf(host, HOSTED_SHELL.title!).querySelector(".output-box-above")).toBeNull()
 })
 
 test("a batch in a side answer shows what its calls print, under keys the side thread leads with its exchange's", () => {
@@ -88,8 +96,8 @@ test("a batch in a side answer shows what its calls print, under keys the side t
   const host = rendered(answer, undefined, thread, key)
 
   expect(key).not.toBe(toolKey(BATCH))
-  expect(rowOf(host, HOSTED_SHELL.title!).querySelector(".tool-tail")!.textContent).toBe(SNIPPET_SHELL_TAIL)
-  expect(rowOf(host, SIBLING.summary).querySelector(".tool-tail")!.textContent).toBe(SIBLING_TAIL)
+  expect(rowOf(host, HOSTED_SHELL.title!).querySelector(".output-box-text")!.textContent).toBe(SNIPPET_SHELL_TAIL)
+  expect(rowOf(host, SIBLING.summary).querySelector(".output-box-text")!.textContent).toBe(SIBLING_TAIL)
 })
 
 test("a decision about a shell a batch's snippet ran shows on that shell alone", () => {

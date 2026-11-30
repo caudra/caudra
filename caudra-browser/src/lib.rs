@@ -17,6 +17,7 @@ pub mod filters;
 pub mod hold;
 mod launch;
 pub mod marks;
+pub mod names;
 pub mod observe;
 mod origin;
 pub mod perform;
@@ -34,6 +35,7 @@ pub mod wire;
 
 pub use cdp::CdpError;
 pub use discover::{Flavor, Found, NotFound};
+pub use names::TabNames;
 pub use profile::Profile;
 pub use sandbox::{Sandbox, SandboxBlocker};
 pub use supervisor::{Launch, Supervisor};

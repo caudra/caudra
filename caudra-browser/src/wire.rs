@@ -13,7 +13,7 @@ use crate::discover::{Flavor, Found};
 use crate::extensions::Extension;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 7;
+pub const STREAM_PROTOCOL_VERSION: u32 = 8;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;

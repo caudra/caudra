@@ -11,7 +11,7 @@ import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
 import { ENTER_LABEL } from "../src/terminal/terminal-keys"
 import { finger } from "./finger"
 import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE, UNSCRIPTED_REPLY } from "./model"
-import { chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
+import { barTabs, chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)
@@ -275,7 +275,8 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   } else await expect(keys).toHaveCount(0)
   if (phoneLayout) {
     const bar = page.getByRole("tablist", { name: "Open tabs", exact: true })
-    await expect(bar.getByRole("tab")).toHaveCount(1)
+    await expect(barTabs(page)).toHaveCount(1)
+    await expect(bar.getByTestId("home-tab")).toHaveCount(1)
     const list = await tabsOf(page)
     const rows = list.getByRole("tablist", { name: ALL_TABS, exact: true }).getByRole("tab")
     await expect(rows.first()).toBeVisible()
@@ -284,7 +285,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await shot("tab-list")
     await list.getByTestId("chat-tab").click()
     await expect(page.getByRole("dialog", { name: ALL_TABS, exact: true })).toHaveCount(0)
-    await expect(bar.getByRole("tab")).toHaveCount(1)
+    await expect(barTabs(page)).toHaveCount(1)
     await expect(bar.getByTestId("chat-tab")).toHaveAttribute("aria-selected", "true")
     await chooseTab(page, (scope) => scope.getByTestId("terminal-tab"))
     await expect(bar.getByTestId("terminal-tab")).toHaveAttribute("aria-selected", "true")
