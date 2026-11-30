@@ -128,8 +128,10 @@ const nodePresenceSchema = z.object({
   online: z.boolean(),
   revoked: z.boolean(),
   instances: z.array(instanceSchema),
+  /** Absent once the server holds nothing of the node, as after a revoke. */
+  management: z.enum(["managing", "operational", "opted_out"]).optional(),
 })
-/** Whether a node is linked, whether it was revoked, and each instance's policy. */
+/** Whether a node is linked, whether it was revoked, each instance's policy, and whether it lets the server manage it. */
 export type NodePresence = z.infer<typeof nodePresenceSchema>
 
 export interface BrowserNews {

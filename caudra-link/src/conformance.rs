@@ -118,7 +118,6 @@ struct LegacyHubPin {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct LegacyHubRegistry {
     version: u32,
     hubs: Vec<LegacyHubPin>,
@@ -741,7 +740,7 @@ async fn a_hub_answering_http_instead_of_linking_is_refused_with_what_it_said() 
 
 #[test_case(LinkError::Storage(PrivateFileError::DirectoryPermissions { path: STATE_PARENT.into(), mode: GROUP_WRITABLE_MODE }), true; "a_group_writable_directory")]
 #[test_case(LinkError::CorruptStore("link/hubs.json"), true; "a_corrupt_store")]
-#[test_case(LinkError::StoreVersion { file: "link/hubs.json", version: 2 }, true; "a_newer_store_version")]
+#[test_case(LinkError::StoreVersion { file: "link/hubs.json", version: 3 }, true; "a_newer_store_version")]
 #[test_case(LinkError::Storage(PrivateFileError::Io(io::ErrorKind::Interrupted)), false; "transient_io")]
 #[test_case(LinkError::Storage(PrivateFileError::DurabilityUnknown), false; "uncertain_durability")]
 #[test_case(LinkError::Storage(PrivateFileError::Busy), false; "another_writer_holding_the_lock")]

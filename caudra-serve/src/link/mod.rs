@@ -208,15 +208,16 @@ struct Pairing {
 }
 
 impl Pairing {
-    /// The scopes node `id` holds while it may link, saving the name `label`
-    /// gives it when it has none yet, and whether it lets this hub manage
-    /// it; `None` once it may not.
+    /// The scopes node `id` holds while it may link, and whether it lets
+    /// this hub manage it, as its record holds once `label`, the name it
+    /// gives itself when it has none yet, and `management`, what it tells,
+    /// are saved; `None` once it may not.
     fn admit(
         &self,
         id: &str,
         label: Option<&NodeLabel>,
         management: Management,
-    ) -> Option<BTreeSet<Scope>> {
+    ) -> Option<(BTreeSet<Scope>, Management)> {
         if self.registry.revoked(id) {
             return None;
         }
@@ -234,7 +235,7 @@ impl Pairing {
             .ok()?
             .into_iter()
             .find(|record| record.id == id)
-            .map(|record| record.scopes)
+            .map(|record| (record.scopes, record.management))
     }
 }
 
@@ -312,8 +313,6 @@ struct Attached {
     carries: Carries,
     /// What the process last said of how often the node's lists changed.
     heard: Option<Heard>,
-    /// Whether the process lets this hub manage the node, as it last told.
-    management: Management,
 }
 
 /// What a process's link carries besides its control channel. Only a link
@@ -358,6 +357,9 @@ struct Linked {
     instances: Vec<Attached>,
     sessions: BTreeMap<SessionId, Announced>,
     watched: Watched,
+    /// Whether the node lets this hub manage it, as its record held once
+    /// what it last told was saved: always for a process of this machine.
+    management: Management,
 }
 
 /// Why a server links no process. It opens its key and its paired nodes
@@ -853,8 +855,7 @@ impl LinkHub {
                 attached.link.clone(),
                 Arc::clone(&self.auth),
             ));
-            let managed =
-                linked.kind == NodeKind::Local || attached.management == Management::Managing;
+            let managed = linked.management == Management::Managing;
             return NodeLookup::Found(node, Scope::held(linked.scopes.clone(), managed));
         }
         let pairing = Arc::clone(&self.pairing);
@@ -1099,7 +1100,7 @@ impl LinkHub {
         let (admitted, mut linked) = loop {
             let grants = self.grants.load(Ordering::Relaxed);
             let admitted = match kind {
-                NodeKind::Local => Some(Scope::all()),
+                NodeKind::Local => Some((Scope::all(), Management::Managing)),
                 NodeKind::Remote => self.admit(id, hello.label.clone(), hello.management).await,
             };
             let linked = self.linked();
@@ -1107,7 +1108,7 @@ impl LinkHub {
                 break (admitted, linked);
             }
         };
-        let Some(scopes) = admitted.filter(|_| !self.noted_revoked(id)) else {
+        let Some((scopes, management)) = admitted.filter(|_| !self.noted_revoked(id)) else {
             link.close(CloseCode::Revoked);
             return false;
         };
@@ -1117,8 +1118,10 @@ impl LinkHub {
             instances: Vec::new(),
             sessions: BTreeMap::new(),
             watched: Watched::default(),
+            management,
         });
         node.scopes = scopes;
+        node.management = management;
         if let Some(index) = node
             .instances
             .iter()
@@ -1141,7 +1144,6 @@ impl LinkHub {
             policy: hello.policy.clone().into(),
             carries,
             heard: None,
-            management: hello.management,
         });
         self.note_presence(id, Some(node), false);
         drop(linked);
@@ -1161,7 +1163,7 @@ impl LinkHub {
         id: &str,
         label: Option<NodeLabel>,
         management: Management,
-    ) -> Option<BTreeSet<Scope>> {
+    ) -> Option<(BTreeSet<Scope>, Management)> {
         let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
         blocking(move || pairing.admit(&id, label.as_ref(), management))
             .await
@@ -1280,7 +1282,7 @@ impl LinkHub {
                     return;
                 }
                 Ok(Message::Management { management }) => {
-                    self.note_management(id, instance, management).await;
+                    self.note_management(id, management).await;
                     Ok(())
                 }
                 Ok(Message::PunchRequest { round, local }) => match seen {
@@ -1408,6 +1410,7 @@ impl LinkHub {
             online: node.is_some_and(|node| node.serving().next().is_some()),
             revoked,
             instances: instance_views(node),
+            management: node.map(|node| node.management),
         };
         self.noted_presences()
             .insert(presence.node.clone(), presence);
@@ -1421,35 +1424,31 @@ impl LinkHub {
             .is_some_and(|presence| presence.revoked)
     }
 
-    /// Notes that `instance` of node `id` lets this hub manage the node, or
-    /// no longer does. It saves that for when the node is offline before the
-    /// node's listing shows it, so the listing never changes back.
-    async fn note_management(&self, id: &str, instance: &Locator, management: Management) {
+    /// Notes that remote node `id` lets this hub manage it, or no longer
+    /// does, once that is saved, so the node's listing never changes back.
+    /// The streams tell it. A save that fails changes nothing here either.
+    async fn note_management(&self, id: &str, management: Management) {
         let remote = self
             .linked()
             .get(id)
             .is_some_and(|node| node.kind == NodeKind::Remote);
-        if remote {
-            let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
-            match blocking(move || pairing.registry.told(&id, None, management)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "could not save whether a node lets this hub manage it");
-                }
-                Err(error) => tracing::warn!(%error, "saving a node's management did not finish"),
-            }
+        if !remote {
+            return;
         }
-        {
-            let mut linked = self.linked();
-            let Some(attached) = linked.get_mut(id).and_then(|node| {
-                node.instances
-                    .iter_mut()
-                    .find(|attached| attached.instance == *instance)
-            }) else {
-                return;
-            };
-            attached.management = management;
+        let pairing = Arc::clone(&self.pairing);
+        let saving = id.to_owned();
+        let saved = blocking(move || pairing.registry.told(&saving, None, management)).await;
+        if let Err(error) = saved.and_then(|saved| saved) {
+            tracing::warn!(node = %id, %error, "could not save whether a node lets this hub manage it");
+            return;
         }
+        let mut linked = self.linked();
+        let Some(node) = linked.get_mut(id) else {
+            return;
+        };
+        node.management = management;
+        self.note_presence(id, Some(node), false);
+        drop(linked);
         tracing::info!(node = %id, ?management, "a node changed whether this hub manages it");
         self.changed.notify_one();
     }
@@ -1552,20 +1551,17 @@ fn local_view(id: String, linked: &Linked) -> NodeView {
     }
 }
 
-/// A node as listed, linked now when `linked` holds it, and the management
-/// it told last, which a process linked now tells better.
+/// A node as listed, linked now when `linked` holds it, which lets this hub
+/// manage it as `saved` says, or as `linked` does while it holds the node.
 fn linked_view(
     id: String,
     label: String,
     kind: NodeKind,
     linked: Option<&Linked>,
-    told: Management,
+    saved: Management,
 ) -> NodeView {
     let instances = instance_views(linked);
-    let management = match linked.and_then(|node| node.manager().ok()) {
-        Some(attached) if kind == NodeKind::Remote => attached.management,
-        _ => told,
-    };
+    let management = linked.map_or(saved, |node| node.management);
     let sessions = linked.map_or_else(SessionCounts::default, |node| SessionCounts {
         total: node.sessions.len(),
         offline: node

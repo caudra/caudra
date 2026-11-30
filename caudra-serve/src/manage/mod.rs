@@ -14,7 +14,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use http::StatusCode;
+use caudra_link::{Enrollment, LinkError};
+use http::{Method, StatusCode};
 use serde::Serialize;
 use serde_json::json;
 use tokio::task;
@@ -27,15 +28,117 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
 const OPERATIONS: [&str; 2] = [accounts::READ_OPERATION, accounts::REFRESH_OPERATION];
+const CAPABILITIES_OPERATION: &str = "capabilities.read";
+/// What the hub's audit log names a request no management route answers.
+const UNKNOWN_OPERATION: &str = "unknown";
+/// Each management route, and the operation the hub's audit log names it.
+const ROUTE_OPERATIONS: [(Method, &str, &str); 3] = [
+    (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
+    (
+        Method::GET,
+        accounts::ACCOUNTS_PATH,
+        accounts::READ_OPERATION,
+    ),
+    (
+        Method::POST,
+        accounts::ACCOUNTS_REFRESH_PATH,
+        accounts::REFRESH_OPERATION,
+    ),
+];
 const NOT_MANAGING: &str =
     "This node does not let the hub manage it. On the node, caudra link manage hands it management";
 const NOT_MANAGING_KIND: &str = "not_managing";
+const UNCONFIRMED: &str = "This node could not read which hub manages it. Try again";
+const UNCONFIRMED_KIND: &str = "management_unconfirmed";
 const ERROR_FIELD: &str = "error";
 const KIND_FIELD: &str = "kind";
 
-/// Whether the hub with a key of this fingerprint manages this node. Reads
-/// the node's pins, so it blocks.
-pub(crate) type Managers = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// The node's pins of its hubs, which name the hub that manages it.
+/// Every call reads them, so async code calls it off the runtime's
+/// workers.
+pub(crate) trait Enrollments: Send + Sync {
+    /// The enrollment under which the hub whose key has the fingerprint
+    /// `hub` manages this node now, `None` when it does not.
+    fn enrollment(&self, hub: &str) -> Result<Option<Enrollment>, LinkError>;
+    /// Runs `commit` while `hub` still manages this node under
+    /// `enrollment`, with every write of the pins held off until it
+    /// returns. False, without running it, once it does not.
+    fn while_enrolled(
+        &self,
+        hub: &str,
+        enrollment: Enrollment,
+        commit: &mut dyn FnMut(),
+    ) -> Result<bool, LinkError>;
+}
+
+pub(crate) type Managers = Arc<dyn Enrollments>;
+
+/// What let a management request in. A handler that changes the node
+/// commits through it, so a hand-over that lands after the request was
+/// let in refuses the change.
+#[derive(Clone)]
+pub(crate) enum ManageGuard {
+    /// The hub's command line or a device, on the hub's own node.
+    Own,
+    /// The hub whose key has the fingerprint `hub`, which managed this node
+    /// under `enrollment` when the request came in.
+    Hub {
+        managers: Managers,
+        hub: String,
+        enrollment: Enrollment,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ManageRefusal {
+    #[error("{NOT_MANAGING}")]
+    NotManaging,
+    #[error("{UNCONFIRMED}")]
+    Unconfirmed(LinkError),
+}
+
+impl IntoResponse for ManageRefusal {
+    fn into_response(self) -> Response {
+        let (status, kind) = match &self {
+            Self::NotManaging => (StatusCode::FORBIDDEN, NOT_MANAGING_KIND),
+            Self::Unconfirmed(error) => {
+                tracing::warn!(%error, "could not confirm which hub manages this node");
+                (StatusCode::SERVICE_UNAVAILABLE, UNCONFIRMED_KIND)
+            }
+        };
+        (
+            status,
+            Json(json!({ ERROR_FIELD: self.to_string(), KIND_FIELD: kind })),
+        )
+            .into_response()
+    }
+}
+
+impl ManageGuard {
+    /// Runs `commit` while the hub this guard let in still manages the node
+    /// as it did then, and holds off any hand-over until it returns. Once
+    /// management moved or the hub's pin lapsed, refuses without running
+    /// it. Blocks on the node's pins, so async code calls it off the
+    /// runtime's workers.
+    pub(crate) fn commit<T>(&self, commit: impl FnOnce() -> T) -> Result<T, ManageRefusal> {
+        let Self::Hub {
+            managers,
+            hub,
+            enrollment,
+        } = self
+        else {
+            return Ok(commit());
+        };
+        let mut commit = Some(commit);
+        let mut committed = None;
+        let mut run = || committed = commit.take().map(|commit| commit());
+        match managers.while_enrolled(hub, *enrollment, &mut run) {
+            Ok(true) => committed.ok_or(ManageRefusal::NotManaging),
+            Ok(false) => Err(ManageRefusal::NotManaging),
+            Err(error) => Err(ManageRefusal::Unconfirmed(error)),
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize, Debug, PartialEq))]
@@ -57,6 +160,17 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         ))
 }
 
+/// The operation a `method` request for `path`, relative to a node's
+/// prefix, asks of the node, as the hub's audit log names it. Never the
+/// path itself, which the caller chose.
+pub(crate) fn operation(method: &Method, path: &str) -> &'static str {
+    let path = path.trim_start_matches('/');
+    ROUTE_OPERATIONS
+        .iter()
+        .find(|(routed, route, _)| routed == method && route.trim_start_matches('/') == path)
+        .map_or(UNKNOWN_OPERATION, |(_, _, operation)| operation)
+}
+
 async fn capabilities() -> Json<Capabilities> {
     Json(Capabilities {
         version: CAPABILITIES_VERSION,
@@ -66,43 +180,64 @@ async fn capabilities() -> Json<Capabilities> {
 
 /// Runs `request` for the hub's command line and devices on its own node,
 /// and across a link only for the hub that manages this node, acting for
-/// someone.
+/// someone, with the [`ManageGuard`] that let it in.
 async fn managed_only(
     managers: Option<Managers>,
     principal: Principal,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let managing = match (principal, managers) {
-        (Principal::Cli | Principal::Device(_), None) => true,
+    let guard = match (principal, managers) {
+        (Principal::Cli | Principal::Device(_), None) => Ok(ManageGuard::Own),
         (Principal::Hub(caller), Some(managers)) if caller.on_behalf_of.is_some() => {
-            task::spawn_blocking(move || managers(&caller.hub))
-                .await
-                .unwrap_or_default()
+            task::spawn_blocking(move || match managers.enrollment(&caller.hub) {
+                Ok(Some(enrollment)) => Ok(ManageGuard::Hub {
+                    managers,
+                    hub: caller.hub,
+                    enrollment,
+                }),
+                Ok(None) => Err(ManageRefusal::NotManaging),
+                Err(error) => Err(ManageRefusal::Unconfirmed(error)),
+            })
+            .await
+            .unwrap_or(Err(ManageRefusal::NotManaging))
         }
-        _ => false,
+        _ => Err(ManageRefusal::NotManaging),
     };
-    if managing {
-        return next.run(request).await;
+    match guard {
+        Ok(guard) => {
+            request.extensions_mut().insert(guard);
+            next.run(request).await
+        }
+        Err(refusal) => refusal.into_response(),
     }
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({ ERROR_FIELD: NOT_MANAGING, KIND_FIELD: NOT_MANAGING_KIND })),
-    )
-        .into_response()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use caudra_link::{
+        AddressKind, HubPin, HubTrust, Management, NodeIdentity, PublicIdentity, TrustState,
+    };
     use http::{Method, StatusCode};
     use serde_json::Value;
+    use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{CAPABILITIES_PATH, CAPABILITIES_VERSION, Capabilities, KIND_FIELD};
+    use super::{
+        CAPABILITIES_PATH, CAPABILITIES_VERSION, Capabilities, Enrollments, KIND_FIELD,
+        ManageGuard, ManageRefusal, operation,
+    };
     use crate::node::SELF_FRAME_PREFIX;
-    use crate::test_server::{TestServer, self_path};
+    use crate::test_server::{TestServer, private_dir, self_path};
 
     const OPERATIONS: [&str; 2] = ["accounts.read", "accounts.refresh"];
+    const MANAGING_HUB: &str = "managing";
+    const OTHER_HUB: &str = "other";
+    const HUB_ADDRESS: &str = "https://localhost/link";
+    const COMMITTED: &str = "committed";
+    const UNKNOWN: &str = "unknown";
     const RETIRED_ACCOUNTS_PATH: &str = "/api/accounts";
     const NOT_PERMITTED_KIND: &str = "not_permitted";
 
@@ -144,6 +279,74 @@ mod tests {
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
         let refused: Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(refused[KIND_FIELD], NOT_PERMITTED_KIND);
+    }
+
+    #[test_case(Method::GET, "manage/capabilities", "capabilities.read" ; "capabilities")]
+    #[test_case(Method::GET, "/manage/accounts", "accounts.read" ; "accounts")]
+    #[test_case(Method::POST, "manage/accounts/refresh", "accounts.refresh" ; "refresh")]
+    #[test_case(Method::GET, "manage/accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
+    #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]
+    fn the_audit_names_only_known_operations(method: Method, path: &str, expected: &str) {
+        assert_eq!(operation(&method, path), expected);
+    }
+
+    fn hub(id: &str) -> HubPin {
+        HubPin {
+            id: id.to_owned(),
+            url: HUB_ADDRESS.to_owned(),
+            url_kind: AddressKind::Direct,
+            addresses: Vec::new(),
+            label: id.to_owned(),
+            identity: NodeIdentity::generate().unwrap().public().clone(),
+            state: TrustState::Active,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+            management: Management::Managing,
+        }
+    }
+
+    /// A guard let in for `managing`, of pins that also pair `other`.
+    fn guarded(managing: &HubPin, other: &HubPin) -> (TempDir, Arc<HubTrust>, ManageGuard) {
+        let directory = private_dir();
+        let trust = Arc::new(HubTrust::open(&directory.path().canonicalize().unwrap()).unwrap());
+        trust.save(managing).unwrap();
+        trust.save(other).unwrap();
+        let fingerprint = fingerprint(&managing.identity);
+        let enrollment = Enrollments::enrollment(trust.as_ref(), &fingerprint)
+            .unwrap()
+            .unwrap();
+        let guard = ManageGuard::Hub {
+            managers: Arc::clone(&trust) as _,
+            hub: fingerprint,
+            enrollment,
+        };
+        (directory, trust, guard)
+    }
+
+    fn fingerprint(identity: &PublicIdentity) -> String {
+        identity.fingerprint().to_string()
+    }
+
+    #[test]
+    fn a_change_commits_while_its_hub_manages() {
+        let (_directory, _trust, guard) = guarded(&hub(MANAGING_HUB), &hub(OTHER_HUB));
+
+        assert_eq!(guard.commit(|| COMMITTED).unwrap(), COMMITTED);
+    }
+
+    #[test]
+    fn a_change_never_commits_after_a_hand_over() {
+        let (_directory, trust, guard) = guarded(&hub(MANAGING_HUB), &hub(OTHER_HUB));
+        trust
+            .set_management(OTHER_HUB, Management::Managing)
+            .unwrap();
+        let mut ran = false;
+
+        let refused = guard.commit(|| ran = true);
+
+        assert!(matches!(refused, Err(ManageRefusal::NotManaging)));
+        assert!(!ran);
     }
 
     #[test]

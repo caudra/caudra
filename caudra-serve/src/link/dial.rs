@@ -30,8 +30,8 @@ use caudra_link::control::{LOCAL_CONTROL_SERVICE, Policy};
 use caudra_link::identity::random_id;
 use caudra_link::transport::Frames;
 use caudra_link::{
-    AddressKind, CloseCode, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust, Invitation,
-    Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
+    AddressKind, CloseCode, Enrollment, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust,
+    Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
 };
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
@@ -52,7 +52,7 @@ use super::policy::LiveNodePolicy;
 use super::probe::{self, DirectOffers, FIRST_PROBE, ProbeSchedule, Probing, Target};
 use super::quic::{self, Cycle, Dialed, LinkEndpoint, LinkTransport, QuicHandshake, Raced, Races};
 use super::{blocking, now_ms};
-use crate::manage::Managers;
+use crate::manage::{Enrollments, Managers};
 use crate::print_line;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -98,7 +98,7 @@ pub struct LinkStore {
 /// The hubs a node trusts. Every call reads or writes their file, so async
 /// code calls it off the runtime's workers.
 struct Pins {
-    trust: HubTrust,
+    trust: Arc<HubTrust>,
     /// Runs before every read or write of the file, as a slow disk would
     /// stall it.
     #[cfg(test)]
@@ -135,7 +135,7 @@ impl LinkStore {
         Ok(Self {
             identity,
             pins: Arc::new(Pins {
-                trust,
+                trust: Arc::new(trust),
                 #[cfg(test)]
                 stall: OnceLock::new(),
             }),
@@ -236,11 +236,9 @@ impl LinkStore {
         when_unlocked(|| self.pins.trust()?.set_management(id, management))
     }
 
-    /// Whether a hub manages this node, by its key's fingerprint, as its pin
-    /// says when asked.
+    /// Which hub manages this node, as its pins say when asked.
     pub(crate) fn managers(&self) -> Managers {
-        let pins = Arc::clone(&self.pins);
-        Arc::new(move |hub| manages(pins.list(), hub))
+        Arc::clone(&self.pins.trust) as Managers
     }
 
     /// Notes hub `id` as revoked, so the node never dials it again.
@@ -264,13 +262,58 @@ impl HubPins for LinkStore {
     }
 
     fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
-        let (pins, pin) = (Arc::clone(&self.pins), pin.clone());
+        self.saving(pin.clone())
+    }
+}
+
+impl LinkStore {
+    fn saving(&self, pin: HubPin) -> BoxFuture<'_, Result<(), LinkError>> {
+        let pins = Arc::clone(&self.pins);
         async move {
             blocking(move || pins.trust()?.save(&pin)).await??;
             self.pins_saved.send_replace(());
             Ok(())
         }
         .boxed()
+    }
+}
+
+/// The pins a pairing reads and saves, where a hub new to this node asks
+/// to enroll as `management`, which [`HubTrust::save`] settles in the
+/// write that adds it.
+struct Enrolling<'a> {
+    store: &'a LinkStore,
+    management: Management,
+}
+
+impl HubPins for Enrolling<'_> {
+    fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>, LinkError>> {
+        self.store.load_pin(id)
+    }
+
+    fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
+        self.store.saving(HubPin {
+            management: self.management,
+            ..pin.clone()
+        })
+    }
+}
+
+impl Enrollments for HubTrust {
+    fn enrollment(&self, hub: &str) -> Result<Option<Enrollment>, LinkError> {
+        when_unlocked(|| HubTrust::enrollment(self, hub, now_ms()))
+    }
+
+    fn while_enrolled(
+        &self,
+        hub: &str,
+        enrollment: Enrollment,
+        commit: &mut dyn FnMut(),
+    ) -> Result<bool, LinkError> {
+        when_unlocked(|| {
+            HubTrust::while_enrolled(self, hub, enrollment, now_ms(), &mut *commit)
+                .map(|committed| committed.is_some())
+        })
     }
 }
 
@@ -332,20 +375,14 @@ pub(crate) enum HubEnd {
     Removed,
 }
 
-/// Whether `pins`, as read, name the hub whose key has the fingerprint
-/// `hub` this node's managing hub. Pins that cannot be read name none.
-pub(crate) fn manages(pins: Result<Vec<HubPin>, LinkError>, hub: &str) -> bool {
-    match pins {
-        Ok(pins) => pins.iter().any(|pin| {
-            pin.management == Management::Managing
-                && pin.revoked_at.is_none()
-                && pin.identity.fingerprint().to_string() == hub
-        }),
-        Err(error) => {
-            tracing::debug!(%error, hub, "could not read whether a hub manages this node");
-            false
-        }
-    }
+/// [`enroll`], where a hub new to this node does not manage it.
+#[cfg(test)]
+pub(crate) async fn pair(
+    store: &LinkStore,
+    invitation: &Invitation,
+    label: &str,
+) -> Result<HubPin, LinkError> {
+    enroll(store, invitation, label, Management::Operational).await
 }
 
 /// Pairs with the hub `invitation` names over its WebSocket, and answers
@@ -362,17 +399,21 @@ pub(crate) fn manages(pins: Result<Vec<HubPin>, LinkError>, hub: &str) -> bool {
 /// as QUIC may need longer than the grace to open. A hub that neither
 /// transport completes a handshake with takes up to three connect
 /// deadlines. The link the handshake opened ends here: the node links
-/// again with the pin.
-pub(crate) async fn pair(
+/// again with the pin. A hub new to this node enrolls as `management`
+/// asks, except that it manages the node only when no other hub does. A
+/// hub paired before keeps what it had.
+pub(crate) async fn enroll(
     store: &LinkStore,
     invitation: &Invitation,
     label: &str,
+    management: Management,
 ) -> Result<HubPin, LinkError> {
     let address = HubAddress {
         url: invitation.dial_address().to_string(),
         kind: invitation.kind().clone(),
     };
-    let pairing = |frames| Session::pair(frames, &store.identity, invitation, store, now_ms());
+    let enrolling = Enrolling { store, management };
+    let pairing = |frames| Session::pair(frames, &store.identity, invitation, &enrolling, now_ms());
     let races = quic::races(invitation.dial_address(), invitation.kind());
     let linked = in_turn(races, |cycle| linked(store, &address, cycle, &pairing)).await?;
     let id = linked.session.peer_identity().fingerprint().to_string();

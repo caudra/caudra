@@ -73,8 +73,8 @@ const OPERATIONAL: &str = "does not manage this machine";
 const NO_MANAGE: &str = "may not manage this machine (--no-manage)";
 const MANAGES_LINE: &str =
     "It manages this machine: its owner may change this machine's settings and accounts.";
-const ANOTHER_MANAGES_LINE: &str =
-    "Another hub manages this machine. Hand management over with caudra link manage.";
+const NOT_MANAGING_LINE: &str =
+    "It does not manage this machine. Hand it management with caudra link manage.";
 const NO_MANAGE_LINE: &str = "It may not manage this machine.";
 const NO_MANAGING_HUB_LINE: &str = "No hub manages this machine.";
 #[cfg(not(unix))]
@@ -124,8 +124,9 @@ impl NodeError {
 
 /// Pairs this machine with the hub the invitation `url` names, labelled
 /// `label` or else by its address, and answers what `caudra link` prints.
-/// With `manage`, the hub manages this machine unless another hub already
-/// does; without it, the hub may not manage it.
+/// With `manage`, a hub paired for the first time manages this machine
+/// unless another hub already does, and a hub paired before keeps what it
+/// had. Without it, the hub may not manage it.
 pub fn pair_hub(
     store: &LinkStore,
     url: &str,
@@ -135,7 +136,7 @@ pub fn pair_hub(
     let pin = pair_pin(store, url, label, manage)?;
     let management = match pin.management {
         Management::Managing => MANAGES_LINE,
-        Management::Operational => ANOTHER_MANAGES_LINE,
+        Management::Operational => NOT_MANAGING_LINE,
         Management::OptedOut => NO_MANAGE_LINE,
     };
     Ok(format!(
@@ -157,23 +158,18 @@ pub(super) fn pair_pin(
         return Err(NodeError::RevokedHub(pin.label));
     }
     let label = label.map_or_else(|| address(invitation.dial_address()), str::to_owned);
+    let asked = if manage {
+        Management::Managing
+    } else {
+        Management::OptedOut
+    };
     let mut pin = Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(dial::pair(store, &invitation, &label))?;
-    let managed_elsewhere = store
-        .pins()?
-        .iter()
-        .any(|other| other.id != pin.id && other.management == Management::Managing);
-    let management = match (manage, pin.management) {
-        (false, _) => Management::OptedOut,
-        (true, Management::Managing) => Management::Managing,
-        (true, _) if !managed_elsewhere => Management::Managing,
-        (true, kept) => kept,
-    };
-    if management != pin.management {
-        store.set_management(&pin.id, management)?;
-        pin.management = management;
+        .block_on(dial::enroll(store, &invitation, &label, asked))?;
+    if !manage && pin.management != Management::OptedOut {
+        store.set_management(&pin.id, Management::OptedOut)?;
+        pin.management = Management::OptedOut;
     }
     Ok(pin)
 }

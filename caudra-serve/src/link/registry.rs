@@ -197,9 +197,9 @@ impl NodeRegistry {
     }
 
     /// Notes what node `id` told of itself: whether it lets this hub manage
-    /// it, and `label`, its name, unless it has a name already, so the name
-    /// a node gives itself sticks from its first link, and a rename here
-    /// wins over it.
+    /// it, unless it was revoked, and `label`, its name, unless it has a
+    /// name already, so the name a node gives itself sticks from its first
+    /// link, and a rename here wins over it.
     pub(crate) fn told(
         &self,
         id: &str,
@@ -211,7 +211,9 @@ impl NodeRegistry {
                 if let Some(label) = label {
                     node.label.get_or_insert_with(|| label.to_owned());
                 }
-                node.management = management;
+                if node.revoked_at.is_none() {
+                    node.management = management;
+                }
             }
             Ok(())
         })
@@ -246,6 +248,7 @@ impl NodeRegistry {
         self.update(|nodes| {
             for node in nodes.iter_mut().filter(|node| unsaved.contains(&node.id)) {
                 node.revoked_at.get_or_insert(now_ms);
+                node.management = Management::Operational;
             }
             Ok(())
         })?;
@@ -577,6 +580,23 @@ mod tests {
             reopened.authorize(&node, LATER).unwrap().management,
             management
         );
+    }
+
+    #[test]
+    fn revoking_a_node_takes_its_management_for_good() {
+        let (_directory, registry) = registry();
+        let record = registry.trust(&identity(), PAIRED_AT).unwrap();
+        registry
+            .told(&record.id, None, Management::Managing)
+            .unwrap();
+
+        registry.revoke(&record.id, LATER).unwrap();
+        registry
+            .told(&record.id, None, Management::Managing)
+            .unwrap();
+
+        let listed = registry.list().unwrap().remove(0);
+        assert_eq!(listed.management, Management::Operational);
     }
 
     #[test]

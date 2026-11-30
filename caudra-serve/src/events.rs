@@ -26,6 +26,7 @@ use axum::extract::State;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::peers::{bound_label, listed_shells};
+use caudra_link::Management;
 use caudra_link::control::ProcessKind;
 use caudra_link::todos::TodoSummary;
 use caudra_storage::id::SessionId;
@@ -368,13 +369,17 @@ pub(crate) struct SessionStatus {
 }
 
 /// Whether a node has a process linked now, whether the server revoked it,
-/// and each linked instance's policy, as a stream tells it.
+/// each linked instance's policy, and whether it lets the server manage it,
+/// as a stream tells it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct NodePresence {
     pub node: String,
     pub online: bool,
     pub revoked: bool,
     pub instances: Vec<InstanceView>,
+    /// `None` once the server holds nothing of the node, as after a revoke.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub management: Option<Management>,
 }
 
 /// What the streams were told: every session open anywhere, each node
@@ -2380,6 +2385,7 @@ mod tests {
                         online: true,
                         revoked: false,
                         instances: Vec::new(),
+                        management: None,
                     };
                     (node.clone(), presence)
                 })

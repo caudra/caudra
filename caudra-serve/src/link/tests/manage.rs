@@ -10,7 +10,11 @@ use http::{Method, StatusCode};
 use serde_json::Value;
 use test_case::test_case;
 
-use super::{ID_FIELD, KIND_FIELD, Linked, eventually};
+use super::{
+    ID_FIELD, KIND_FIELD, Linked, MANAGEMENT_FIELD, NODE_FIELD, OPERATIONAL, StatusStream,
+    eventually,
+};
+use crate::events::{NODE_EVENT, NODES_EVENT};
 use crate::manage::CAPABILITIES_PATH;
 use crate::manage::accounts::ACCOUNTS_PATH;
 use crate::routes::NODE_OFFLINE;
@@ -19,6 +23,7 @@ const MANAGED_FIELD: &str = "managed";
 const NO_MANAGE_FIELD: &str = "no_manage";
 const NOT_MANAGING_KIND: &str = "not_managing";
 const NEVER_TOLD_MANAGEMENT: &str = "the hub never heard whether it manages the node";
+const MANAGING: &str = "managing";
 
 /// A node linked to a hub, whose pin names that hub `pinned` and which
 /// tells the hub `told`.
@@ -104,4 +109,27 @@ fn managing_a_node_that_is_not_linked_says_so() {
     let listed = linked.rig.node(&id).unwrap();
     assert_eq!(listed[ID_FIELD], id.as_str());
     assert_eq!(listed[MANAGED_FIELD], true, "{listed}");
+}
+
+/// A page learns from its event stream that a node handed this hub
+/// management, so it reads the node's accounts without asking again.
+#[test]
+fn the_event_stream_tells_when_a_node_hands_the_hub_management() {
+    let linked = linked(Management::Operational, Management::Operational);
+    let mut stream = StatusStream::open(&linked.rig);
+    let opened = stream.presence(&linked.rig, NODES_EVENT, &linked.id);
+    assert_eq!(opened[MANAGEMENT_FIELD], OPERATIONAL, "{opened}");
+
+    linked
+        .open
+        .link
+        .control()
+        .send(ControlMessage::Management {
+            management: Management::Managing,
+        })
+        .unwrap();
+
+    stream.until(&linked.rig, |event, told| {
+        event == NODE_EVENT && told[NODE_FIELD] == linked.id && told[MANAGEMENT_FIELD] == MANAGING
+    });
 }

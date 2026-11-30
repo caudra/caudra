@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::State;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use caudra_config::providers::{ProvidersConfig, resolve_display_name};
 use caudra_providers::accounts::{
     AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow, fetch_account_usage,
@@ -25,6 +26,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 use tokio::task;
 
+use super::ManageGuard;
 use crate::Access;
 use crate::node::NodeState;
 
@@ -34,6 +36,10 @@ pub(crate) const ACCOUNTS_REFRESH_PATH: &str = "/manage/accounts/refresh";
 pub(super) const READ_OPERATION: &str = "accounts.read";
 pub(super) const REFRESH_OPERATION: &str = "accounts.refresh";
 const FULL_PERCENT: f32 = 100.0;
+/// What a provider's error logs say, which never quote the provider's
+/// answer: it may echo a credential or an account's email.
+const LEFT_OUT: &str = "provider left out of the accounts list";
+const NO_NEW_READING: &str = "no new quota reading";
 const MILLIS_PER_SECOND: u64 = 1_000;
 
 /// Where the accounts and their quota readings come from.
@@ -65,7 +71,12 @@ impl AccountSource for Registry {
                     pool,
                 }),
                 Err(error) => {
-                    tracing::warn!(%provider, %error, "provider left out of the accounts list");
+                    tracing::warn!(
+                        %provider,
+                        kind = error.kind(),
+                        status = error.status(),
+                        "{LEFT_OUT}"
+                    );
                     None
                 }
             })
@@ -112,14 +123,23 @@ impl Accounts {
             return;
         }
         let refreshing = Refreshing(self);
-        task::spawn_blocking(move || {
-            let source = &refreshing.0.source;
-            for (provider, account) in subscriptions(&source.pools()) {
-                if let Err(error) = source.read_quota(&provider, &account) {
-                    tracing::warn!(%provider, %account, %error, "no new quota reading");
-                }
-            }
-        });
+        task::spawn_blocking(move || read_subscriptions(refreshing.0.source.as_ref()));
+    }
+}
+
+/// Asks every signed-in subscription `source` lists for a new reading, one
+/// after another.
+fn read_subscriptions(source: &dyn AccountSource) {
+    for (provider, account) in subscriptions(&source.pools()) {
+        if let Err(error) = source.read_quota(&provider, &account) {
+            tracing::warn!(
+                %provider,
+                %account,
+                kind = error.kind(),
+                status = error.status(),
+                "{NO_NEW_READING}"
+            );
+        }
     }
 }
 
@@ -220,9 +240,20 @@ async fn list(State(state): State<Arc<NodeState>>) -> Result<Json<AccountsList>,
         })
 }
 
-async fn refresh(State(state): State<Arc<NodeState>>) -> StatusCode {
-    Arc::clone(&state.accounts).refresh();
-    StatusCode::ACCEPTED
+/// Starts a refresh while the hub that asked still manages this node.
+async fn refresh(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+) -> Response {
+    let accounts = Arc::clone(&state.accounts);
+    match task::spawn_blocking(move || guard.commit(|| accounts.refresh())).await {
+        Ok(Ok(())) => StatusCode::ACCEPTED.into_response(),
+        Ok(Err(refusal)) => refusal.into_response(),
+        Err(error) => {
+            tracing::error!(%error, "a quota refresh did not start");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// The providers with an account, as they stand at `now_ms`.
@@ -320,6 +351,9 @@ mod tests {
     use std::sync::mpsc::{self, Sender};
     use std::time::Duration;
 
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
+
     use caudra_config::providers::SwitchStrategy;
     use caudra_providers::Billing;
     use caudra_providers::accounts::WindowKind;
@@ -349,6 +383,8 @@ mod tests {
     const SWITCH_BELOW: u8 = 5;
     const PREFER_BELOW: u8 = 20;
     const WAIT: Duration = Duration::from_secs(10);
+    const UNAUTHORIZED: u16 = 401;
+    const REFUSED_STATUS: &str = "status=401";
     /// Every field an account lists. One more is a decision to review, as
     /// none may carry a credential.
     const ACCOUNT_FIELDS: [&str; 11] = [
@@ -531,6 +567,52 @@ mod tests {
             was_asked.recv_timeout(WAIT).unwrap(),
             (PROVIDER.to_owned(), SUBSCRIPTION.to_owned())
         );
+    }
+
+    /// A provider that refuses every reading, saying what the account is.
+    struct Refusing(Vec<PoolStatus>);
+
+    impl AccountSource for Refusing {
+        fn pools(&self) -> Vec<ProviderPool> {
+            self.0
+                .iter()
+                .map(|pool| ProviderPool {
+                    display: DISPLAY.to_owned(),
+                    pool: pool.clone(),
+                })
+                .collect()
+        }
+
+        fn read_quota(&self, _: &str, _: &str) -> Result<(), AgentError> {
+            Err(AgentError::api(
+                UNAUTHORIZED,
+                format!("{EMAIL} ({SUBJECT}) may not read {MASKED_KEY}"),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_refused_reading_logs_the_kind_of_failure_and_never_what_the_provider_said() {
+        let logs: &'static Mutex<Vec<u8>> = Box::leak(Box::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || logs.make_writer())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            read_subscriptions(&Refusing(both_kinds()));
+        });
+
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let line = logged
+            .lines()
+            .find(|line| line.contains(NO_NEW_READING))
+            .unwrap();
+        assert!(line.contains(REFUSED_STATUS), "{line}");
+        for secret in [EMAIL, SUBJECT, MASKED_KEY] {
+            assert!(!logged.contains(secret), "{secret} in {logged}");
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@ use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
     Acting, AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
-    LinkOptions, NodeIdentity, Session,
+    LinkOptions, Management, NodeIdentity, Session,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -59,7 +59,7 @@ use url::{Url, form_urlencoded};
 
 use super::api::{INVITATIONS_PATH, NODES_PATH};
 use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
-use super::dial::{self, Dialer, Hub, HubEnd, LinkStore, manages};
+use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::headless::NodePolicy;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::lists::Watched;
@@ -158,6 +158,8 @@ const QR_CODES_FIELD: &str = "qr_codes";
 const INTERFACES_FIELD: &str = "interfaces";
 const ONLINE_FIELD: &str = "online";
 const REVOKED_FIELD: &str = "revoked";
+const MANAGEMENT_FIELD: &str = "management";
+const OPERATIONAL: &str = "operational";
 const POLICY_FIELD: &str = "policy";
 const INSTANCES_FIELD: &str = "instances";
 const ROUTE_FIELD: &str = "route";
@@ -459,9 +461,7 @@ impl TestNode {
                 diffs: Arc::default(),
                 merges: Arc::default(),
                 accounts: Arc::new(Accounts::new(accounts::registry())),
-                managers: Some(Arc::new(move |hub| {
-                    manages(HubTrust::open(&pins).and_then(|trust| trust.list()), hub)
-                })),
+                managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
@@ -1598,7 +1598,13 @@ fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
     let rig = Rig::start();
     let node = TestNode::local(Arc::default());
     let id = node.id();
-    let presence = |online: bool, revoked: bool, instances: Value| json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, INSTANCES_FIELD: instances });
+    let presence = |online: bool, revoked: bool, instances: Value| {
+        let mut told = json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, INSTANCES_FIELD: instances });
+        if !revoked {
+            told[MANAGEMENT_FIELD] = OPERATIONAL.into();
+        }
+        told
+    };
     let mut stream = StatusStream::open(&rig);
     // Pair after the opening snapshot, so the presence arrives as a change rather than in it.
     stream.presence(&rig, SESSIONS_EVENT, SELF_NODE);
@@ -2106,6 +2112,7 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
             instances: Vec::new(),
             sessions: BTreeMap::from([(session, announced)]),
             watched: Watched::default(),
+            management: Management::Operational,
         },
     );
 }

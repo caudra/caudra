@@ -19,6 +19,8 @@ kind = "record"
 name = "link-hubs"
 path = "caudra-link/src/trust.rs"
 const = "HUBS_VERSION"
+# v2 adds the revision a managing hub's enrollment is checked against.
+# Loading a v1 file starts it at 0. An older build refuses a v2 file.
 kind = "record"
 
 [[tracked]]
@@ -341,6 +343,16 @@ reason = "The nodes.json version before scopes, which loading upgrades, fixed hi
 path = "caudra-serve/src/link/registry.rs"
 const = "PRE_MEMORY_NODES_VERSION"
 reason = "The nodes.json version before the memory scope, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-link/src/trust.rs"
+const = "PRE_ENROLLMENT_HUBS_VERSION"
+reason = "The hubs.json version before the management revision, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_MANAGEMENT_WIRE_VERSION"
+reason = "The link wire version before management, which conformance tests send to check a hub refuses it, never spoken"
 
 [[exempt]]
 path = "caudra-serve/src/link/wake.rs"

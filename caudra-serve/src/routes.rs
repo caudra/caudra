@@ -61,6 +61,7 @@ use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
+use crate::manage;
 use crate::node::{
     Caller, FRAME_ROUTES, FRAMES_PREFIX, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE,
 };
@@ -493,7 +494,7 @@ struct ManageAudit {
     acting: Option<Acting>,
     node: String,
     method: Method,
-    operation: String,
+    operation: &'static str,
 }
 
 impl ManageAudit {
@@ -507,7 +508,7 @@ impl ManageAudit {
             acting: caller.principal.as_ref().and_then(Principal::acting),
             node: node.to_owned(),
             method: request.method().clone(),
-            operation: path.to_owned(),
+            operation: manage::operation(request.method(), path),
         })
     }
 
@@ -854,6 +855,7 @@ mod tests {
 
     use crate::acp_socket::BEARER_SCHEME;
     use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED};
+    use crate::manage::CAPABILITIES_PATH;
     use crate::media::PREFIX;
     use crate::node::{AcpClient, SELF_FRAME_PREFIX, SELF_PREFIX};
     #[cfg(not(feature = "web-ui"))]
@@ -891,6 +893,9 @@ mod tests {
     const SOME_VALUE: &str = "someone";
     const FOREIGN_HOST: &str = "elsewhere.example";
     const UNKNOWN_API_PATH: &str = "/api/no-such-route";
+    const LEAKED_SEGMENT: &str = "sk-ant-api03-nEvErLoGgEd";
+    const CAPABILITIES_OPERATION: &str = "capabilities.read";
+    const UNKNOWN_OPERATION: &str = "unknown";
     /// What [`hardened`] sets on every reply, a node's among them.
     const HUB_SET_HEADERS: [HeaderName; 4] = [
         CACHE_CONTROL,
@@ -1108,6 +1113,40 @@ mod tests {
         for ticket in tickets {
             assert!(!logs.contains(ticket), "{ticket} logged in {logs}");
         }
+    }
+
+    /// The audit names each management request by its operation, and one no
+    /// route answers `unknown`, never by the path the caller sent.
+    #[test]
+    fn the_management_audit_never_logs_the_path_it_was_sent() {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(Level::TRACE)
+                .with_ansi(false)
+                .with_writer(|| LOGS.make_writer())
+                .finish(),
+        )
+        .unwrap();
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        for path in [
+            format!("{SELF_PREFIX}{CAPABILITIES_PATH}"),
+            format!("{SELF_PREFIX}/{MANAGE_PREFIX}{LEAKED_SEGMENT}"),
+        ] {
+            server.send(Method::GET, &path, |request| request.bearer_auth(&token));
+        }
+
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        let audited: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains(MANAGED_A_NODE))
+            .collect();
+        assert_eq!(audited.len(), 2, "{logs}");
+        assert!(audited[0].contains(CAPABILITIES_OPERATION), "{logs}");
+        assert!(audited[1].contains(UNKNOWN_OPERATION), "{logs}");
+        assert!(!logs.contains(LEAKED_SEGMENT), "the path logged in {logs}");
     }
 
     #[test_case(UNLINKED_NODE_PROJECTS, StatusCode::NOT_FOUND, UNKNOWN_NODE ; "unknown_node")]
