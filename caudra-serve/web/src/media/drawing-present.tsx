@@ -2,16 +2,20 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, ty
 import { createPortal } from "react-dom"
 import { AtSignIcon, ChevronLeftIcon, ChevronRightIcon, GalleryHorizontalIcon, XIcon } from "lucide-react"
 
+import { NearRoot, useNear } from "#web/chat/near"
 import { useResolvedTheme } from "#web/components/theme"
+import { turns } from "#web/lib/turns"
 import { isFields, type Fields } from "@/drawing/restore"
 import { slideElements, slidesOf, type Slide } from "@/drawing/slides"
 import { NotDrawn, pictureKey, slideCamera, slidePicture, usePicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
-import { ADD_SLIDE, LEAVE_PRESENTING, NEXT_SLIDE, notDrawn, PRESENTING, PREVIOUS_SLIDE, slidePosition, SLIDES, slideTitle } from "./drawing-words"
+import { ADD_SLIDE, BUSY, LEAVE_PRESENTING, NEXT_SLIDE, notDrawn, PRESENTING, PREVIOUS_SLIDE, slidePosition, SLIDES, slideTitle } from "./drawing-words"
 
 /** How long the slide's place and name stay before they fade. */
 const CAPTION_MS = 2_000
 /** A strip picture's pixels. */
 const STRIP_PIXELS = 40_000
+/** How far past the strip's visible part its pictures start drawing. */
+const STRIP_NEAR = "200px"
 /** A horizontal drag at least this long, in CSS pixels, swipes to the next or previous slide. */
 const SWIPE = 50
 /** A tap within this share of the width from either edge goes back or on. */
@@ -55,6 +59,8 @@ export function DrawingPresent({
   const [at, setAt] = useState(0)
   const [captioned, setCaptioned] = useState(true)
   const [strip, setStrip] = useState(false)
+  const [stripView, setStripView] = useState<HTMLElement | null>(null)
+  const [stripTurns] = useState(() => turns(slides.length, BUSY))
   const last = slides.length - 1
   const go = (to: number) => setAt(Math.max(0, Math.min(last, to)))
   const step = useRef(go)
@@ -116,13 +122,14 @@ export function DrawingPresent({
         </button>
       </div>
       {strip && (
-        <nav aria-label={SLIDES} className="flex shrink-0 gap-2 overflow-x-auto p-2" data-testid="slide-strip">
-          {slides.map((each, index) => (
-            <button key={each.id} type="button" aria-current={index === at} className="flex h-20 shrink-0 flex-col items-center rounded border border-white/30 p-1 text-xs aria-[current=true]:border-white" onClick={() => go(index)}>
-              <SlideImage hash={hash} file={file} slide={each} options={{ theme, pixels: STRIP_PIXELS }} alt="" className="min-h-0 flex-1 object-contain" />
-              {slidePosition(index, slides.length)}
-            </button>
-          ))}
+        <nav ref={setStripView} aria-label={SLIDES} className="flex shrink-0 gap-2 overflow-x-auto p-2" data-testid="slide-strip">
+          <NearRoot.Provider value={stripView}>
+            {slides.map((each, index) => (
+              <StripSlide key={each.id} index={index} count={slides.length} current={index === at} go={() => go(index)}>
+                {(near) => <SlideImage hash={hash} file={file} slide={each} options={{ theme, pixels: STRIP_PIXELS }} alt="" className="min-h-0 flex-1 object-contain" deferred={!near} turn={stripTurns.run} />}
+              </StripSlide>
+            ))}
+          </NearRoot.Provider>
         </nav>
       )}
     </div>,
@@ -216,19 +223,37 @@ function Stage({ step, children }: { step: (by: number) => void; children: React
   )
 }
 
-/** The picture of `slide`, or why it does not draw. */
-function SlideImage({ hash, file, slide, options, alt, hidden, className = "max-h-full max-w-full object-contain" }: { hash: string; file: Fields; slide: Slide; options: PictureOptions; alt: string; hidden?: boolean; className?: string }) {
+/** A slide's button in the strip, which draws its picture once the button comes near the strip's
+ * visible part. */
+function StripSlide({ index, count, current, go, children }: { index: number; count: number; current: boolean; go: () => void; children: (near: boolean) => ReactNode }) {
+  const { ref, near } = useNear<HTMLButtonElement>(STRIP_NEAR)
+  return (
+    <button ref={ref} type="button" aria-current={current} className="flex h-20 shrink-0 flex-col items-center rounded border border-white/30 p-1 text-xs aria-[current=true]:border-white" onClick={go}>
+      {children(near)}
+      {slidePosition(index, count)}
+    </button>
+  )
+}
+
+type Turn = <T>(task: () => Promise<T>, signal: AbortSignal) => Promise<T>
+
+/** The picture of `slide`, or why it does not draw. One not drawn yet is drawn once it is not
+ * `deferred`, after waiting its `turn` when given one, so pictures that share a turn ask to be drawn
+ * one at a time. */
+function SlideImage({ hash, file, slide, options, alt, hidden, deferred, turn, className = "max-h-full max-w-full object-contain" }: { hash: string; file: Fields; slide: Slide; options: PictureOptions; alt: string; hidden?: boolean; deferred?: boolean; turn?: Turn; className?: string }) {
   const key = pictureKey(hash, { ...options, camera: slideCamera(slide), frame: slide.id })
   const url = usePicture(key)
   const [refused, setRefused] = useState<{ key: string; reason: string } | null>(null)
   useEffect(() => {
-    if (url !== undefined) return
+    if (url !== undefined || deferred) return
     const controller = new AbortController()
-    slidePicture(hash, file, slide, options, controller.signal).catch((error: unknown) => {
+    const draw = () => slidePicture(hash, file, slide, options, controller.signal)
+    const drawn = turn ? turn(draw, controller.signal) : draw()
+    drawn.catch((error: unknown) => {
       if (!controller.signal.aborted && error instanceof NotDrawn) setRefused({ key, reason: error.message })
     })
     return () => controller.abort()
-  }, [key, url])
+  }, [key, url, deferred])
   if (hidden) return null
   if (refused?.key === key) return <p className="max-w-prose p-4 text-center text-sm" role="status">{notDrawn(refused.reason)}</p>
   return url === undefined ? null : <img src={url} alt={alt} draggable={false} className={className} data-testid="slide-picture" />
