@@ -1,13 +1,15 @@
 import { expect, test } from "bun:test"
 
-import { ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH, fetchAccounts, refreshAccounts } from "@/accounts/api"
+import { accountsPath, accountsRefreshPath, fetchAccounts, refreshAccounts } from "@/accounts/api"
 import { PROVIDER } from "@/accounts/fixture"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED } from "@/store/shell"
 
 const TOKEN = "device-token"
 const ACCEPTED = 202
 const STORAGE = { getItem: (key: string) => (key === DEVICE_TOKEN ? TOKEN : null), setItem: () => undefined, removeItem: () => undefined }
 const LISTED = { providers: [PROVIDER] }
+const LINKED = nodeIdSchema.parse("x".repeat(43))
 
 interface Asked {
   path: string
@@ -26,29 +28,30 @@ function recording(answer: () => Response): { fetch: (path: string, init?: Reque
   }
 }
 
-test("the accounts list is read as the signed-in device", async () => {
+test("a node's accounts are read under its prefix as the signed-in device", async () => {
   const { fetch, asked } = recording(() => Response.json(LISTED))
 
-  expect(await fetchAccounts(fetch, STORAGE)).toEqual(LISTED)
-  expect(asked).toEqual([{ path: ACCOUNTS_PATH, method: "GET", authorization: `Bearer ${TOKEN}` }])
+  expect(await fetchAccounts(fetch, STORAGE, LINKED)).toEqual(LISTED)
+  expect(asked).toEqual([{ path: `/api/n/${LINKED}/manage/accounts`, method: "GET", authorization: `Bearer ${TOKEN}` }])
+  expect(accountsPath(SELF_NODE)).toBe("/api/n/self/manage/accounts")
 })
 
 test("a list of another shape is refused", async () => {
   const { fetch } = recording(() => Response.json({ providers: [{ provider: "anthropic" }] }))
 
-  await expect(fetchAccounts(fetch, STORAGE)).rejects.toThrow()
+  await expect(fetchAccounts(fetch, STORAGE, SELF_NODE)).rejects.toThrow()
 })
 
 test("a refresh posts and needs no answer", async () => {
   const { fetch, asked } = recording(() => new Response(null, { status: ACCEPTED }))
 
-  await refreshAccounts(fetch, STORAGE)
+  await refreshAccounts(fetch, STORAGE, SELF_NODE)
 
-  expect(asked).toEqual([{ path: ACCOUNTS_REFRESH_PATH, method: "POST", authorization: `Bearer ${TOKEN}` }])
+  expect(asked).toEqual([{ path: accountsRefreshPath(SELF_NODE), method: "POST", authorization: `Bearer ${TOKEN}` }])
 })
 
 test("a signed-out device hears it is signed out", async () => {
   const { fetch } = recording(() => new Response(null, { status: UNAUTHORIZED }))
 
-  await expect(fetchAccounts(fetch, STORAGE)).rejects.toBeInstanceOf(SignedOut)
+  await expect(fetchAccounts(fetch, STORAGE, SELF_NODE)).rejects.toBeInstanceOf(SignedOut)
 })

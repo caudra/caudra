@@ -10,6 +10,7 @@ const WHOLE = 100
 
 export const accountStates: Record<Account["state"], string> = { healthy: "Healthy", low: "Low", spent: "Spent", signed_out: "Signed out" }
 export const NO_ACCOUNTS = "This server has no provider accounts."
+export const NODE_NO_ACCOUNTS = "This node has no provider accounts."
 
 export function windowUsage(label: string, used: number) {
   return `${label} · ${PERCENT.format(used)}% used`
@@ -30,6 +31,11 @@ export function resetText(at: string | null, now = Date.now()) {
 
 export function readingAge(seconds: number | null) {
   return seconds === null ? "No quota reading" : `Read ${duration(seconds)} ago`
+}
+
+/** When the page last listed a machine's accounts, which a failed read since leaves shown. */
+export function listedAge(readAt: number, now = Date.now()) {
+  return `Listed ${duration(Math.max(0, (now - readAt) / 1000))} ago`
 }
 
 export function lowestLeft(accounts: readonly Pick<Account, "left_percent">[]) {

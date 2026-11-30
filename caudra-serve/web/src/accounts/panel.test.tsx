@@ -1,22 +1,76 @@
 import { afterEach, expect, test } from "bun:test"
-import { ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH } from "@/accounts/api"
+import { act } from "react"
+
+import { accountsPath, accountsRefreshPath } from "@/accounts/api"
+import { NODE_OFFLINE, NODE_TOO_OLD, NOT_MANAGED } from "@/accounts/fleet"
 import { PROVIDER } from "@/accounts/fixture"
+import { NO_ACCOUNTS, NODE_NO_ACCOUNTS } from "@/accounts/usage"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { NODES_PATH } from "@/nodes/api"
 import AccountsPanel from "#web/accounts/panel"
 import { cleanup, click, mount } from "#web/integrations/testing"
 
+const ACCEPTED = 202
+const OFFLINE = 503
+const NOT_FOUND = 404
+const GPU = nodeIdSchema.parse("g".repeat(43))
+const OLD = nodeIdSchema.parse("o".repeat(43))
+const NAS = nodeIdSchema.parse("n".repeat(43))
+const WORK = nodeIdSchema.parse("w".repeat(43))
+const MACHINES = ["This server", "gpu", "old", "nas", "work"]
+
 afterEach(cleanup)
+
+function linked(id: string, label: string, online: boolean, managed: boolean) {
+  return {
+    id, label, kind: "remote", online, managed, no_manage: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [],
+    created_at: null, last_seen: null, revoked_at: null,
+  }
+}
+
+/** Lets every read the panel started answer. */
+const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 
 test("Accounts shows each reading and lists again after requesting fresh readings", async () => {
   const calls: string[] = []
   await mount(<AccountsPanel close={() => {}} onCloseAutoFocus={() => {}} />, async (path, init) => {
+    if (path === NODES_PATH) return Response.json([])
     calls.push(`${init?.method ?? "GET"} ${path}`)
-    if (path === ACCOUNTS_REFRESH_PATH) return new Response(null, { status: 202 })
+    if (path === accountsRefreshPath(SELF_NODE)) return new Response(null, { status: ACCEPTED })
     return Response.json({ providers: calls.length === 1 ? [PROVIDER] : [] })
   })
+  await settled()
   const dialog = document.querySelector('[role="dialog"]')!
   for (const text of ["Anthropic", "Auto", "work", "Low", "max", "5h · 88% used", "Read 1 min ago"]) expect(dialog.textContent).toContain(text)
   expect(dialog.querySelector("progress")?.getAttribute("value")).toBe("88")
+  expect(dialog.querySelector('[data-testid="machine-accounts"]')).toBeNull()
   await click(dialog.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!)
-  expect(calls).toEqual([`GET ${ACCOUNTS_PATH}`, `POST ${ACCOUNTS_REFRESH_PATH}`, `GET ${ACCOUNTS_PATH}`])
-  expect(dialog.textContent).toContain("This server has no provider accounts.")
+  await settled()
+  const own = accountsPath(SELF_NODE)
+  expect(calls).toEqual([`GET ${own}`, `POST ${accountsRefreshPath(SELF_NODE)}`, `GET ${own}`])
+  expect(dialog.textContent).toContain(NO_ACCOUNTS)
+})
+
+test("Accounts lists each machine on its own, and says why a node shows none", async () => {
+  const asked: string[] = []
+  await mount(<AccountsPanel close={() => {}} onCloseAutoFocus={() => {}} />, async (path, init) => {
+    if (path === NODES_PATH) {
+      return Response.json([linked(GPU, "gpu", true, true), linked(OLD, "old", true, true), linked(NAS, "nas", false, true), linked(WORK, "work", true, false)])
+    }
+    asked.push(`${init?.method ?? "GET"} ${path}`)
+    if (path === accountsPath(SELF_NODE)) return Response.json({ providers: [PROVIDER] })
+    if (path === accountsPath(GPU)) return Response.json({ providers: [] })
+    if (path === accountsPath(OLD)) return new Response("Not found", { status: NOT_FOUND })
+    return new Response("offline", { status: OFFLINE })
+  })
+  await settled()
+  const machines = [...document.querySelectorAll('[data-testid="machine-accounts"]')]
+  expect(machines.map((machine) => machine.getAttribute("aria-label"))).toEqual(MACHINES)
+  const [own, gpu, old, nas, work] = machines.map((machine) => machine.textContent)
+  expect(own).toContain("5h · 88% used")
+  expect(gpu).toContain(NODE_NO_ACCOUNTS)
+  expect(old).toContain(NODE_TOO_OLD)
+  expect(nas).toContain(NODE_OFFLINE)
+  expect(work).toContain(NOT_MANAGED)
+  expect([...new Set(asked)].toSorted()).toEqual([`GET ${accountsPath(GPU)}`, `GET ${accountsPath(OLD)}`, `GET ${accountsPath(SELF_NODE)}`])
 })

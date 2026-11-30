@@ -5,7 +5,8 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 
 import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
-import { fetchAccounts, refreshAccounts, type Accounts } from "@/accounts/api"
+import { fetchAccounts, refreshAccounts } from "@/accounts/api"
+import type { AccountsClient } from "@/accounts/fleet"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
 import { createActivitySlice, type ActivitySourcesState } from "@/store/activity"
@@ -101,7 +102,7 @@ export type AppState = ShellState &
   WebhooksState &
   WatchState &
   InboxState & {
-    accountsClient: { list: () => Promise<Accounts>; refresh: () => Promise<void> }
+    accountsClient: AccountsClient
   }
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
@@ -131,8 +132,8 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
   const deps = { ...storeDeps, page, notify, server: page }
   const store = createStore<AppState>()(devtools((...slice) => ({
     accountsClient: {
-      list: () => fetchAccounts(deps.fetch, deps.storage),
-      refresh: () => refreshAccounts(deps.fetch, deps.storage),
+      list: (node) => fetchAccounts(deps.fetch, deps.storage, node),
+      refresh: (node) => refreshAccounts(deps.fetch, deps.storage, node),
     },
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),

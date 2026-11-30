@@ -1,10 +1,15 @@
 import { z } from "zod"
 
 import { signedIn } from "@/lib/api"
+import { nodePrefix, type NodeId } from "@/lib/node"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
-export const ACCOUNTS_PATH = "/api/accounts"
-export const ACCOUNTS_REFRESH_PATH = "/api/accounts/refresh"
+const ACCOUNTS_PATH = "/manage/accounts"
+const ACCOUNTS_REFRESH_PATH = "/manage/accounts/refresh"
+
+/** Where the server serves `node`'s accounts, to the hub that manages it. */
+export const accountsPath = (node: NodeId) => `${nodePrefix(node)}${ACCOUNTS_PATH}`
+export const accountsRefreshPath = (node: NodeId) => `${nodePrefix(node)}${ACCOUNTS_REFRESH_PATH}`
 
 const time = z.iso.datetime()
 
@@ -53,14 +58,14 @@ export type Account = z.infer<typeof accountSchema>
 export type ProviderAccounts = z.infer<typeof providerSchema>
 export type Accounts = z.infer<typeof accountsSchema>
 
-/** The server's provider accounts, as `/accounts` in the TUI lists them, and where each one's quota stands. */
-export async function fetchAccounts(fetch: Fetch, storage: TokenStorage): Promise<Accounts> {
-  const response = await signedIn(fetch, storage)(ACCOUNTS_PATH)
+/** `node`'s provider accounts, as `/accounts` in the TUI lists them there, and where each one's quota stands. */
+export async function fetchAccounts(fetch: Fetch, storage: TokenStorage, node: NodeId): Promise<Accounts> {
+  const response = await signedIn(fetch, storage)(accountsPath(node))
   return accountsSchema.parse(await response.json())
 }
 
-/** Asks every subscription for a new reading. The server answers before they do,
+/** Asks every subscription on `node` for a new reading. The node answers before they do,
  * and the list shows the readings once they arrive. */
-export async function refreshAccounts(fetch: Fetch, storage: TokenStorage): Promise<void> {
-  await signedIn(fetch, storage)(ACCOUNTS_REFRESH_PATH, { method: "POST" })
+export async function refreshAccounts(fetch: Fetch, storage: TokenStorage, node: NodeId): Promise<void> {
+  await signedIn(fetch, storage)(accountsRefreshPath(node), { method: "POST" })
 }

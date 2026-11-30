@@ -1,8 +1,10 @@
-import { CircleCheckIcon, CircleGaugeIcon, CircleOffIcon, CircleSlashIcon, KeyRoundIcon, PinIcon, RefreshCwIcon, type LucideIcon } from "lucide-react"
+import { CircleCheckIcon, CircleGaugeIcon, CircleOffIcon, CircleSlashIcon, KeyRoundIcon, MonitorIcon, PinIcon, RefreshCwIcon, ServerIcon, type LucideIcon } from "lucide-react"
 import { cn } from "cn"
 
-import type { Account } from "@/accounts/api"
-import { accountStates, NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage } from "@/accounts/usage"
+import type { Account, ProviderAccounts } from "@/accounts/api"
+import type { NodeAccounts } from "@/accounts/fleet"
+import { accountStates, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage } from "@/accounts/usage"
+import { SELF_NODE } from "@/lib/node"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
@@ -10,10 +12,10 @@ import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
-import { useAccounts } from "@/headless/use-accounts"
+import { useFleetAccounts } from "@/headless/use-accounts"
 import { useApp } from "@/store"
 
-export const ACCOUNTS_DETAIL = "Provider quotas on this server. Linked nodes are not included."
+export const ACCOUNTS_DETAIL = "Provider quotas on this server and on each node it manages, machine by machine."
 export const UNPRICED_TURNS = "Some turns have no reported price."
 const STATE_PILLS: Record<Account["state"], { tone: PillTone; icon: LucideIcon }> = {
   healthy: { tone: "ok", icon: CircleCheckIcon },
@@ -49,8 +51,49 @@ function AccountCard({ account }: { account: Account }) {
   )
 }
 
+function ProvidersList({ providers }: { providers: ProviderAccounts[] }) {
+  return providers.map((provider) => (
+    <section key={provider.provider} aria-label={provider.name} className="flex flex-col gap-2">
+      <h4 className="flex items-center gap-2 font-medium">
+        {provider.name}
+        {provider.auto && <StatusPill size="sm" label="Auto" />}
+      </h4>
+      <ul className="flex flex-col gap-2">
+        {provider.accounts.map((account) => (
+          <AccountCard key={account.name} account={account} />
+        ))}
+      </ul>
+    </section>
+  ))
+}
+
+/** One machine's accounts, under its name once the server lists more than its own. */
+function MachineAccounts({ row, named }: { row: NodeAccounts; named: boolean }) {
+  const { accounts, problem, readAt } = row
+  const own = row.node === SELF_NODE
+  const content = (
+    <>
+      {problem && <Notice tone={problem.failed ? "danger" : "info"} role={problem.failed ? "alert" : "status"}>{problem.text}</Notice>}
+      {problem && accounts && readAt !== null && <p className="text-xs text-muted-foreground">{listedAge(readAt)}</p>}
+      {accounts?.providers.length === 0 && <EmptyState icon={KeyRoundIcon}>{own ? NO_ACCOUNTS : NODE_NO_ACCOUNTS}</EmptyState>}
+      {accounts && <ProvidersList providers={accounts.providers} />}
+    </>
+  )
+  if (!named) return content
+  const Icon = own ? ServerIcon : MonitorIcon
+  return (
+    <section aria-label={row.label} data-testid="machine-accounts" className="flex flex-col gap-3">
+      <h3 className="flex items-center gap-2 text-sm font-semibold">
+        <Icon aria-hidden className="size-4 text-muted-foreground" />
+        {row.label}
+      </h3>
+      {content}
+    </section>
+  )
+}
+
 export default function AccountsPanel({ close, onCloseAutoFocus }: { close: () => void; onCloseAutoFocus: (event: Event) => void }) {
-  const { data, error, busy, refresh } = useAccounts()
+  const { nodes, busy, refresh } = useFleetAccounts()
   const totals = useApp((state) => (state.activeSessionId ? state.sessions[state.activeSessionId]?.totals : undefined))
   const facts = sessionUsage(totals)
   return (
@@ -66,22 +109,8 @@ export default function AccountsPanel({ close, onCloseAutoFocus }: { close: () =
           <DialogDescription>{ACCOUNTS_DETAIL}</DialogDescription>
         </DialogHeader>
         <DialogBody className="flex flex-col gap-5">
-          {error && <Notice tone="danger" role="alert">{error}</Notice>}
-          {!data && !error && <p role="status" className="text-muted-foreground">Loading accounts…</p>}
-          {data?.providers.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_ACCOUNTS}</EmptyState>}
-          {data?.providers.map((provider) => (
-            <section key={provider.provider} aria-label={provider.name} className="flex flex-col gap-2">
-              <h3 className="flex items-center gap-2 font-medium">
-                {provider.name}
-                {provider.auto && <StatusPill size="sm" label="Auto" />}
-              </h3>
-              <ul className="flex flex-col gap-2">
-                {provider.accounts.map((account) => (
-                  <AccountCard key={account.name} account={account} />
-                ))}
-              </ul>
-            </section>
-          ))}
+          {!nodes && <p role="status" className="text-muted-foreground">Loading accounts…</p>}
+          {nodes?.map((row) => <MachineAccounts key={row.node} row={row} named={nodes.length > 1} />)}
           {facts.length > 0 && (
             <DetailSection title="Session usage">
               <DetailList>
