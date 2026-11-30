@@ -55,15 +55,20 @@ test("a label selected without its shape is listed as a text", () => {
   expect(selectionBlock(PATH, elements).split("\n").slice(1)).toEqual(['- "box-label" text at (20, 40), 80×20: "Start"'])
 })
 
-test.each<[string, number, number, number]>([
-  ["too many elements", MAX_SELECTION_SHAPES + 3, 0, MAX_SELECTION_SHAPES],
-  ["too many bytes", 60, 500, 33],
-])("a selection of %s lists what fits and counts the rest", (_, count, labelChars, fits) => {
+/** A path of control characters, which JSON quotes at six bytes each. */
+const ESCAPED_PATH = "\u0001".repeat(5000)
+
+test.each<[string, string, number, number, number, number]>([
+  ["too many elements", PATH, MAX_SELECTION_SHAPES + 3, 0, MAX_SELECTION_SHAPES, MAX_SELECTION_BYTES],
+  ["too many bytes", PATH, 60, 100, 57, 0],
+  ["too many bytes under a long escaped path", ESCAPED_PATH, 60, 500, 7, 0],
+])("a selection of %s lists what fits and counts the rest, all within the byte budget", (_, path, count, labelChars, fits, slack) => {
   const elements = Array.from({ length: count }, (_, index) => ({ id: `shape-${index}`, type: "text", x: 0, y: 0, width: 1, height: 1, text: "x".repeat(labelChars) }))
-  const block = selectionBlock(PATH, elements)
+  const block = selectionBlock(path, elements)
   const lines = block.split("\n")
   const listed = lines.filter((line) => line.startsWith("- ")).length
-  expect(byteLength(lines.slice(0, -1).join("\n"))).toBeLessThanOrEqual(MAX_SELECTION_BYTES)
+  expect(byteLength(block)).toBeLessThanOrEqual(MAX_SELECTION_BYTES)
+  expect(byteLength(block) + byteLength(lines[1]!) + slack).toBeGreaterThan(MAX_SELECTION_BYTES)
   expect(listed).toBe(fits)
   expect(lines.at(-1)).toBe(`${count - listed} more selected elements left out. drawing.read lists them.`)
 })
