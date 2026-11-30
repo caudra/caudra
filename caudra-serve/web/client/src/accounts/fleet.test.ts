@@ -7,6 +7,7 @@ import {
   accountsSources,
   eachAtMost,
   MANAGEMENT_OFF,
+  NODE_INCOMPATIBLE,
   NODE_OFFLINE,
   NODE_TOO_OLD,
   NODES_AT_ONCE,
@@ -65,6 +66,7 @@ test("the server's own machine lists first, then each paired node it does not as
     node("n", "nas", { online: false }),
     node("w", "work", { managed: false }),
     node("l", "laptop", { managed: false, no_manage: true }),
+    node("u", "stale", { online: false, managed: false, incompatible: true }),
     node("r", "gone", { revoked_at: NOW }),
     node("s", "tui", { kind: "local" }),
   ]
@@ -75,6 +77,7 @@ test("the server's own machine lists first, then each paired node it does not as
     { node: id("n"), label: "nas", skipped: NODE_OFFLINE },
     { node: id("w"), label: "work", skipped: NOT_MANAGED },
     { node: id("l"), label: "laptop", skipped: MANAGEMENT_OFF },
+    { node: id("u"), label: "stale", skipped: NODE_INCOMPATIBLE },
   ])
 })
 

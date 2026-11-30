@@ -94,6 +94,10 @@ pub(crate) struct NodeView {
     /// The node paired with `--no-manage` or ran `caudra link manage --none`.
     #[serde(default)]
     pub no_manage: bool,
+    /// A process of the node last tried to link speaking another link wire
+    /// version, so the node or this hub needs a Caudra update.
+    #[serde(default)]
+    pub incompatible: bool,
 }
 
 /// One process of a node with a link open.

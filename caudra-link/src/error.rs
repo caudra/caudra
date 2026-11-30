@@ -67,7 +67,7 @@ pub enum LinkError {
     Storage(#[source] PrivateFileError),
     #[error("private link storage is not supported on {0}")]
     UnsupportedStoragePlatform(&'static str),
-    #[error("unsupported {file} version {version}; this build requires version 1")]
+    #[error("{file} has version {version}, which this build cannot read. Update Caudra")]
     StoreVersion { file: &'static str, version: u32 },
     #[error("invalid {0}; restore this file from a trusted backup")]
     CorruptStore(&'static str),

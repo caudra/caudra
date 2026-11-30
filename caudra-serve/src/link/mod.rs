@@ -677,6 +677,10 @@ impl LinkHub {
                 }
                 Some(instance)
             }
+            Err(LinkError::Closed(CloseCode::VersionMismatch)) if kind == NodeKind::Remote => {
+                self.note_incompatible(&id);
+                None
+            }
             Err(error) => {
                 tracing::debug!(node = %id, %error, "a link ended before its hello");
                 None
@@ -952,8 +956,12 @@ impl LinkHub {
             .map(|(id, node)| local_view(id.clone(), node))
             .collect();
         views.extend(records.into_iter().map(|record| {
-            let node = linked.get(&record.id);
-            paired_view(record, node)
+            let (node, incompatible) =
+                (linked.get(&record.id), self.noted_incompatible(&record.id));
+            NodeView {
+                incompatible,
+                ..paired_view(record, node)
+            }
         }));
         Ok(views)
     }
@@ -1146,6 +1154,7 @@ impl LinkHub {
             heard: None,
         });
         self.note_presence(id, Some(node), false);
+        self.note_compatibility(id, false);
         drop(linked);
         tracing::info!(node = %id, ?kind, process = ?hello.process_kind, "a node linked");
         self.changed.notify_one();
@@ -1403,17 +1412,53 @@ impl LinkHub {
 
     /// Notes how node `id` stands, as `node` holds it while the hub keeps
     /// one, for the streams to tell. Called with `linked` held, so a newer
-    /// presence never lands before an older one.
+    /// presence never lands before an older one. Keeps the node
+    /// incompatible until it is revoked or a process of it links.
     fn note_presence(&self, id: &str, node: Option<&Linked>, revoked: bool) {
+        let mut presences = self.noted_presences();
+        let incompatible = !revoked
+            && presences
+                .get(id)
+                .is_some_and(|presence| presence.incompatible);
         let presence = NodePresence {
             node: id.to_owned(),
             online: node.is_some_and(|node| node.serving().next().is_some()),
             revoked,
             instances: instance_views(node),
             management: node.map(|node| node.management),
+            incompatible,
         };
+        presences.insert(presence.node.clone(), presence);
+    }
+
+    /// Notes whether a process of remote node `id` last tried to link
+    /// speaking another link wire version than this hub.
+    fn note_compatibility(&self, id: &str, incompatible: bool) {
+        if let Some(presence) = self.noted_presences().get_mut(id) {
+            presence.incompatible = incompatible;
+        }
+    }
+
+    /// Notes that a process of remote node `id` tried to link speaking
+    /// another link wire version, for the streams to tell.
+    fn note_incompatible(&self, id: &str) {
+        if self.noted_revoked(id) {
+            return;
+        }
+        let linked = self.linked();
+        self.note_presence(id, linked.get(id), false);
+        self.note_compatibility(id, true);
+        drop(linked);
+        tracing::warn!(node = %id, "a node speaks another link wire version than this hub");
+        self.changed.notify_one();
+    }
+
+    /// Whether a process of node `id` last tried to link speaking another
+    /// link wire version.
+    fn noted_incompatible(&self, id: &str) -> bool {
         self.noted_presences()
-            .insert(presence.node.clone(), presence);
+            .get(id)
+            .is_some_and(|presence| presence.incompatible)
     }
 
     /// Whether this hub revoked node `id` since it started. Revoking notes
@@ -1583,6 +1628,7 @@ fn linked_view(
         revoked_at: None,
         managed: management == Management::Managing,
         no_manage: management == Management::OptedOut,
+        incompatible: false,
     }
 }
 

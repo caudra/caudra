@@ -52,6 +52,15 @@ const = "WIRE_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "link-handshake"
+path = "caudra-link/src/handshake.rs"
+const = "HANDSHAKE_VERSION"
+# The version a link's preamble and handshake confirmations carry, 8 from
+# when it split from WIRE_VERSION. It stays put as WIRE_VERSION rises, so a hub
+# authenticates a node of another wire version before refusing it.
+kind = "protocol"
+
+[[tracked]]
 name = "serve-manage-capabilities"
 path = "caudra-serve/src/manage/mod.rs"
 const = "CAPABILITIES_VERSION"
@@ -352,7 +361,7 @@ reason = "The hubs.json version before the management revision, which loading up
 [[exempt]]
 path = "caudra-link/src/conformance.rs"
 const = "PRE_MANAGEMENT_WIRE_VERSION"
-reason = "The link wire version before management, which conformance tests send to check a hub refuses it, never spoken"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]
 path = "caudra-serve/src/link/wake.rs"

@@ -23,7 +23,7 @@ use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
     Acting, AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
-    LinkOptions, Management, NodeIdentity, Session,
+    LinkOptions, Management, NodeIdentity, Session, WIRE_VERSION,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -157,6 +157,7 @@ const URLS_FIELD: &str = "urls";
 const QR_CODES_FIELD: &str = "qr_codes";
 const INTERFACES_FIELD: &str = "interfaces";
 const ONLINE_FIELD: &str = "online";
+const INCOMPATIBLE_FIELD: &str = "incompatible";
 const REVOKED_FIELD: &str = "revoked";
 const MANAGEMENT_FIELD: &str = "management";
 const OPERATIONAL: &str = "operational";
@@ -548,6 +549,16 @@ impl TestNode {
 
     /// Links again to the hub it paired with, now at `hub`.
     fn reconnect(&self, hub: &TestServer) -> Result<OpenLink, LinkError> {
+        self.reconnect_speaking(hub, BTreeSet::from([WIRE_VERSION]))
+    }
+
+    /// Links again to the hub at `hub` as a Caudra that speaks only the
+    /// link wire versions `link_versions`.
+    fn reconnect_speaking(
+        &self,
+        hub: &TestServer,
+        link_versions: BTreeSet<u16>,
+    ) -> Result<OpenLink, LinkError> {
         let pin = self.trust.list()?.pop().ok_or(LinkError::Authentication)?;
         let address = Url::parse(&format!(
             "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
@@ -558,12 +569,22 @@ impl TestNode {
             let frames = WebSocketTransport.dial(&address).await?;
             let session =
                 Session::reconnect(frames, &self.identity, &self.trust, &pin.id, now_ms()).await?;
-            self.serve(session)
+            self.serve_speaking(session, link_versions)
         })
     }
 
     /// Serves the hub at the other end of `session` until the link ends.
     fn serve(&self, session: Session) -> Result<OpenLink, LinkError> {
+        self.serve_speaking(session, BTreeSet::from([WIRE_VERSION]))
+    }
+
+    /// Serves the hub at the other end of `session`, speaking the link wire
+    /// versions `link_versions`, until the link ends.
+    fn serve_speaking(
+        &self,
+        session: Session,
+        link_versions: BTreeSet<u16>,
+    ) -> Result<OpenLink, LinkError> {
         let hub = session.peer_identity().clone();
         let management = self
             .trust
@@ -575,6 +596,7 @@ impl TestNode {
         let options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
+                link_versions,
                 management,
                 policy: Policy {
                     revision: Counter(INITIAL_REVISION),
@@ -1751,6 +1773,42 @@ fn a_node_linked_again_immediately_uses_its_new_hello_policy() {
         shared[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
         SHARED_REVISION
     );
+}
+
+/// A node whose Caudra speaks another link wire version still proves its
+/// keys, so the hub lists it as needing an update rather than as offline,
+/// until a process of it links again.
+#[test]
+fn a_node_speaking_another_wire_version_is_listed_as_incompatible() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start(Arc::default());
+    node.lose(open);
+    rig.until_online(&id, false);
+    let mut stream = StatusStream::open(&rig);
+    stream.presence(&rig, NODES_EVENT, &id);
+
+    let _refused = node
+        .reconnect_speaking(&rig.hub, BTreeSet::from([WIRE_VERSION + 1]))
+        .unwrap();
+    let told = stream.until(&rig, |event, told| {
+        event == NODE_EVENT && told[NODE_FIELD] == id && told[INCOMPATIBLE_FIELD] == true
+    });
+    let listed = rig.node(&id).unwrap();
+    let _relinked = node.reconnect(&rig.hub).unwrap();
+    let relinked = stream.presence(&rig, NODE_EVENT, &id);
+
+    assert_eq!(told[ONLINE_FIELD], false, "{told}");
+    assert_eq!(
+        (&listed[ONLINE_FIELD], &listed[INCOMPATIBLE_FIELD]),
+        (&json!(false), &json!(true)),
+        "{listed}"
+    );
+    assert_eq!(relinked.get(INCOMPATIBLE_FIELD), None, "{relinked}");
+    assert_eq!(rig.node(&id).unwrap()[INCOMPATIBLE_FIELD], false);
 }
 
 #[test]

@@ -55,6 +55,8 @@ export const nodeSchema = z.object({
   managed: z.boolean().optional(),
   /** The node lets no hub manage it until its owner hands one management. */
   no_manage: z.boolean().optional(),
+  /** A process of the node last tried to link speaking another link wire version, so one side needs an update. */
+  incompatible: z.boolean().optional(),
   created_at: millis.nullable(),
   last_seen: millis.nullable(),
   revoked_at: millis.nullable(),

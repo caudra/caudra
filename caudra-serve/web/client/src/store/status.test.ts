@@ -486,6 +486,15 @@ test("a node that hands the hub management is listed as managed without listing 
   expect(listings()).toBe(0)
 })
 
+test("a node that tried to link speaking another wire version reaches the page as a version mismatch until it links", async () => {
+  const { tell, reach } = await presenceStore([LINKED])
+
+  tell({ node: NODE, online: false, revoked: false, instances: [], incompatible: true })
+  await until(() => reach() === "version")
+  tell({ node: NODE, online: true, revoked: false, instances: [] })
+  await until(() => reach() === "online")
+})
+
 test("the nodes a stream opens with apply on top of the list", async () => {
   const { reach, sendOpening, listings } = await presenceStore([{ ...LINKED, online: false }])
 

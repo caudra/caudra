@@ -15,6 +15,7 @@ const NOT_MANAGING_KIND = "not_managing"
 
 export const NODE_OFFLINE = "Offline. Its accounts show once it links again."
 export const NODE_TOO_OLD = "This node's Caudra is too old to share its accounts. Update Caudra on it."
+export const NODE_INCOMPATIBLE = "This node runs a Caudra this server cannot link with. Update Caudra on both machines."
 export const NOT_MANAGED = "Another server manages this node."
 export const MANAGEMENT_OFF = "This node does not let a server manage it. Run caudra link manage on it to hand it to this one."
 export const UNREADABLE = "The server returned unreadable account data."
@@ -61,6 +62,7 @@ export function accountsSources(hub: string, nodes: readonly LinkedNode[]): Acco
 }
 
 function skipReason(node: LinkedNode): string | null {
+  if (node.incompatible === true && !node.online) return NODE_INCOMPATIBLE
   if (!node.managed) return node.no_manage ? MANAGEMENT_OFF : NOT_MANAGED
   return node.online ? null : NODE_OFFLINE
 }

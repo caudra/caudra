@@ -380,6 +380,10 @@ pub(crate) struct NodePresence {
     /// `None` once the server holds nothing of the node, as after a revoke.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub management: Option<Management>,
+    /// A process of the node last tried to link speaking another link wire
+    /// version, so one of the two machines needs a Caudra update.
+    #[serde(skip_serializing_if = "Not::not")]
+    pub incompatible: bool,
 }
 
 /// What the streams were told: every session open anywhere, each node
@@ -2386,6 +2390,7 @@ mod tests {
                         revoked: false,
                         instances: Vec::new(),
                         management: None,
+                        incompatible: false,
                     };
                     (node.clone(), presence)
                 })

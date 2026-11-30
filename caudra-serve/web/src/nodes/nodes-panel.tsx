@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react"
 import { CircleAlertIcon, CloudOffIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, UnlinkIcon } from "lucide-react"
 
-import type { NodeAccounts } from "@/accounts/fleet"
+import { NODE_INCOMPATIBLE, type NodeAccounts } from "@/accounts/fleet"
 import { ConfirmAction, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -25,6 +25,7 @@ export const LOCAL_PROCESSES_DETAIL = "Caudra processes on this machine that sha
 export const USE_HOST_NAME = "Use host name"
 export { OFFLINE, ONLINE, PAUSED }
 export const REVOKED = "Revoked"
+export const NEEDS_UPDATE = "Needs update"
 export const REVOKE_DETAIL =
   "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
 export const GRANTS_DETAIL = "What this server may use on the node. The node's own [link] settings can still narrow it."
@@ -73,6 +74,7 @@ function history(node: LinkedNode): string {
 function Reach({ node }: { node: LinkedNode }) {
   if (node.revoked_at !== null) return <StatusPill size="sm" tone="error" icon={OctagonXIcon} label={REVOKED} title={`${REVOKED} ${formatTime(node.revoked_at)}`} />
   if (node.online) return <StatusPill size="sm" tone="ok" live label={ONLINE} />
+  if (node.incompatible === true) return <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={NEEDS_UPDATE} title={NODE_INCOMPATIBLE} data-testid="node-incompatible" />
   return <StatusPill size="sm" icon={CloudOffIcon} label={OFFLINE} title={node.last_seen === null ? undefined : `Last seen ${formatTime(node.last_seen)}`} />
 }
 

@@ -47,7 +47,7 @@ function listedNode(state: Pick<NodesState, "nodeListing">, node: NodeId): Linke
 /** `node` as `presence` tells it: linked or not, managed or not, and revoked once told so. */
 function heardNode(node: LinkedNode, presence: NodePresence | undefined): LinkedNode {
   if (presence === undefined) return node
-  const heard = { ...node, online: presence.online, instances: presence.instances, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
+  const heard = { ...node, online: presence.online, instances: presence.instances, incompatible: presence.incompatible === true, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
   if (presence.management === undefined) return heard
   return { ...heard, managed: presence.management === "managing", no_manage: presence.management === "opted_out" }
 }
@@ -169,6 +169,7 @@ function reachOf(state: AppState, node: NodeId, sessionId: string | null): Reach
   const listed = listedNode(state, node)
   if (listed?.revoked_at != null) return "revoked"
   if (chat?.ended) return chat.ended
+  if (listed?.online === false && listed.incompatible === true) return "version"
   if ((sessionId !== null && state.statuses[sessionId]?.offline) || listed?.online === false) return "offline"
   if (chat?.connection === "reconnecting" || chat?.connection === "connecting") return "reconnecting"
   if (instancePolicy(listed, instance)?.paused) return "paused"
