@@ -1956,6 +1956,7 @@ mod tests {
                     text: text.into(),
                     reply_to: None,
                     created_ms: NOW_MS,
+                    thread: None,
                 },
                 deadline_ms: None,
                 held_mail: needs_approval.then(|| HELD_MAIL.into()),

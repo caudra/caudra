@@ -298,6 +298,7 @@ fn reservation_response(reserved: Reservation, now: u64) -> Result<Option<Respon
         Reservation::Mismatch => Err(MailError::new(StatusCode::CONFLICT, MISMATCH)),
         Reservation::InFlight => Err(MailError::new(StatusCode::CONFLICT, IN_FLIGHT)),
         Reservation::RateLimited => Err(MailError::limited(RATE_LIMITED, MINUTE_SECONDS)),
+        Reservation::Full => Err(MailError::unavailable()),
         Reservation::DailyMessages => Err(MailError::limited(
             DAILY_MESSAGES,
             DAY_SECONDS - now / 1000 % DAY_SECONDS,

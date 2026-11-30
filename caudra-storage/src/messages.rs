@@ -4,6 +4,7 @@
 
 mod commissions;
 mod groups;
+pub(crate) mod requests;
 
 pub(crate) use commissions::TABLE as COMMISSIONS_TABLE;
 pub use commissions::{
@@ -24,11 +25,15 @@ pub use groups::{
     WorkItem, WorkOutcome, WorkOwner, WorkRefusal, WorkState, Worker,
 };
 pub(crate) use groups::{COMMISSION_GROUP_SCHEMA, SCHEMA as GROUP_SCHEMA};
+pub use requests::{
+    Attempt, MAX_MAIL_REQUESTS, MailRequests, REQUEST_RETENTION_MS, RequestEnvelope, RequestError,
+    RequestKey, RequestNamespace, Reserved, process_run,
+};
 
 use crate::StateDir;
 use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError};
-use rusqlite::types::{ToSql, Type};
+use rusqlite::types::{ToSql, Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -41,14 +46,28 @@ const TOPIC: &str = "topic";
 const BROADCAST: &str = "broadcast";
 /// The status of a recipient nothing reported on yet.
 pub const PENDING: &str = "pending";
+/// Replies one thread holds at most, besides its root.
+pub const MAX_THREAD_REPLIES: u64 = 100;
 /// Every message column of `messages m`, in the order [`stored_message`] reads them.
 const MESSAGE_COLUMNS: &str = "m.seq, m.sender_route, m.message_id, m.kind, m.topic, \
     m.sender_session, m.sender_name, m.sender_handle, m.sender_cwd, m.sender_mode, \
     m.sender_permission, m.external, m.text, m.reply_to, m.created_ms, m.sender_automation, \
-    m.sender_node, m.sender_token, m.sender_node_label, m.sender_hold";
+    m.sender_node, m.sender_token, m.sender_node_label, m.sender_hold, m.root_seq, \
+    (SELECT t.sender_route FROM messages t WHERE t.seq = m.root_seq), \
+    (SELECT t.message_id FROM messages t WHERE t.seq = m.root_seq), m.parent_seq, \
+    (SELECT t.sender_route FROM messages t WHERE t.seq = m.parent_seq), \
+    (SELECT t.message_id FROM messages t WHERE t.seq = m.parent_seq), \
+    (SELECT COUNT(*) FROM messages t WHERE t.root_seq = m.seq)";
+/// How many columns [`MESSAGE_COLUMNS`] names.
+const MESSAGE_COLUMN_COUNT: usize = 27;
 /// Topics arrive as one JSON array rather than a parameter each, so a pattern
-/// may match more topics than SQLite allows parameters.
-const TOPICS_FILTER: &str = "m.kind = 'topic' AND m.topic IN (SELECT value FROM json_each(?3))";
+/// may match more topics than SQLite allows parameters. A topic page lists
+/// thread roots only.
+const TOPICS_FILTER: &str = "m.kind = 'topic' AND m.root_seq IS NULL \
+    AND m.topic IN (SELECT value FROM json_each(?3))";
+const THREAD_FILTER: &str = "(m.seq = ?3 OR m.root_seq = ?3)";
+/// Which thread a message belongs to: its root's sequence number.
+const THREAD_OF: &str = "COALESCE(root_seq, seq)";
 const BROADCAST_FILTER: &str = "m.kind = 'broadcast'";
 const DIRECT_FILTER: &str = "m.kind = 'direct' AND EXISTS (
     SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND (
@@ -64,6 +83,13 @@ ALTER TABLE messages ADD COLUMN sender_node TEXT;
 ALTER TABLE messages ADD COLUMN sender_token TEXT;
 ALTER TABLE messages ADD COLUMN sender_node_label TEXT;
 ALTER TABLE messages ADD COLUMN sender_hold INTEGER NOT NULL DEFAULT 0;
+";
+/// Schema 64: a thread reply names its root and immediate parent by sequence
+/// number. Retention prunes a thread whole, so neither cascades.
+pub(crate) const THREAD_COLUMNS: &str = "
+ALTER TABLE messages ADD COLUMN root_seq INTEGER;
+ALTER TABLE messages ADD COLUMN parent_seq INTEGER;
+CREATE INDEX messages_thread ON messages(root_seq, seq) WHERE root_seq IS NOT NULL;
 ";
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE messages (
@@ -150,6 +176,12 @@ pub enum MessageLogError {
     Refused(#[from] WorkRefusal),
     #[error("could not draw a random lease token: {0}")]
     Random(getrandom::Error),
+    #[error(transparent)]
+    Request(#[from] RequestError),
+    #[error("the thread a reply names is not a topic thread in the history")]
+    UnknownThread,
+    #[error("the thread holds {MAX_THREAD_REPLIES} replies already")]
+    ThreadFull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,12 +249,43 @@ pub struct NewMessage {
     pub text: String,
     pub reply_to: Option<String>,
     pub created_ms: u64,
+    /// Set on a reply in a topic thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<MessageThread>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub seq: i64,
     pub message: NewMessage,
+    /// The replies in the thread this message is the root of.
+    #[serde(default)]
+    pub replies: u64,
+}
+
+/// One recorded message, as a thread names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageRef {
+    pub seq: i64,
+    pub sender_route: String,
+    pub message_id: String,
+}
+
+/// Where a reply sits in a topic thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageThread {
+    pub root: MessageRef,
+    /// The message the reply answers: the root or another reply.
+    pub parent: MessageRef,
+}
+
+/// A recorded message and the thread it would open or extend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadPosition {
+    pub seq: i64,
+    pub audience: MessageAudience,
+    /// The message itself when it is no reply.
+    pub root: StoredMessage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +324,8 @@ pub enum HistoryChannel {
     /// Direct messages to or from whichever session held this messaging
     /// name at the time.
     Named(String),
+    /// The root with this sequence number and its replies.
+    Thread(i64),
     /// Every message.
     All,
 }
@@ -357,6 +422,9 @@ impl MessageLog {
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (seq, inserted) = insert_message(&transaction, message)?;
+        if inserted && let Some(thread) = &message.thread {
+            check_thread(&transaction, thread, message.audience.topic())?;
+        }
         for recipient in recipients {
             transaction.execute(
                 "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
@@ -376,13 +444,58 @@ impl MessageLog {
         let work = match message.audience.topic() {
             Some(topic) if inserted => {
                 append_topic_event(&transaction, seq, topic, message)?;
-                groups::enqueue(&transaction, seq, topic, created, max_work)?
+                if message.thread.is_some() {
+                    Vec::new()
+                } else {
+                    groups::enqueue(&transaction, seq, topic, created, max_work)?
+                }
             }
             Some(_) => groups::queued(&transaction, seq)?,
             None => Vec::new(),
         };
         transaction.commit()?;
         Ok(Recorded { seq, work })
+    }
+
+    /// Where the message `sender_route` sent as `message_id` sits: its own
+    /// audience and the root of its thread, once recorded.
+    pub fn thread_of(
+        &self,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<ThreadPosition>, MessageLogError> {
+        let connection = self.database.connection();
+        let Some((seq, kind, topic, root_seq)) = connection
+            .query_row(
+                &format!(
+                    "SELECT seq, kind, topic, {THREAD_OF} FROM messages
+                     WHERE sender_route = ?1 AND message_id = ?2"
+                ),
+                [sender_route, message_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let audience = audience(kind, topic, 1)?;
+        let root = connection.query_row(
+            &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.seq = ?1"),
+            [root_seq],
+            stored_message,
+        )?;
+        Ok(Some(ThreadPosition {
+            seq,
+            audience,
+            root,
+        }))
     }
 
     /// The sequence number of the message `sender_route` sent as
@@ -466,7 +579,8 @@ impl MessageLog {
         Ok(())
     }
 
-    /// Moves `session`'s cursor on the message's topic forward to it.
+    /// Moves `session`'s cursor on the message's topic forward to it. Only
+    /// thread roots move it, since catch-up offers roots only.
     pub fn mark_seen(
         &self,
         session: &str,
@@ -477,13 +591,14 @@ impl MessageLog {
             "INSERT INTO cursors (session, topic, seq)
              SELECT ?1, topic, seq FROM messages
              WHERE sender_route = ?2 AND message_id = ?3 AND kind = 'topic'
+               AND root_seq IS NULL
              ON CONFLICT (session, topic) DO UPDATE SET seq = MAX(seq, excluded.seq)",
             params![session, sender_route, message_id],
         )?;
         Ok(())
     }
 
-    /// The newest message on each topic `matches` accepts that `session`
+    /// The newest thread root on each topic `matches` accepts that `session`
     /// did not send and has not seen, newest first.
     pub fn unseen(
         &self,
@@ -494,7 +609,7 @@ impl MessageLog {
         let mut statement = self.database.connection().prepare(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM (
                  SELECT topic, MAX(seq) AS seq FROM messages
-                 WHERE kind = 'topic' AND sender_session != ?1
+                 WHERE kind = 'topic' AND root_seq IS NULL AND sender_session != ?1
                  GROUP BY topic
              ) AS newest
              JOIN messages m ON m.seq = newest.seq
@@ -543,12 +658,17 @@ impl MessageLog {
         let limit = i64::try_from(limit).map_err(|_| MessageLogError::Invalid("limit"))?;
         let (filter, values) = match channel {
             HistoryChannel::Topics(topics) if topics.is_empty() => return Ok(Vec::new()),
-            HistoryChannel::Topics(topics) => (TOPICS_FILTER, vec![json_list(topics, "topics")?]),
+            HistoryChannel::Topics(topics) => (
+                TOPICS_FILTER,
+                vec![Value::Text(json_list(topics, "topics")?)],
+            ),
             HistoryChannel::Broadcast => (BROADCAST_FILTER, Vec::new()),
-            HistoryChannel::Direct { session, peer } => {
-                (DIRECT_FILTER, vec![session.clone(), peer.clone()])
-            }
-            HistoryChannel::Named(handle) => (NAMED_FILTER, vec![handle.clone()]),
+            HistoryChannel::Direct { session, peer } => (
+                DIRECT_FILTER,
+                vec![Value::Text(session.clone()), Value::Text(peer.clone())],
+            ),
+            HistoryChannel::Named(handle) => (NAMED_FILTER, vec![Value::Text(handle.clone())]),
+            HistoryChannel::Thread(root) => (THREAD_FILTER, vec![Value::Integer(*root)]),
             HistoryChannel::All => (ALL_FILTER, Vec::new()),
         };
         let mut statement = self.database.connection().prepare(&format!(
@@ -677,28 +797,34 @@ impl MessageLog {
         })
     }
 
-    /// Deletes messages older than `retention.days`, except the newest on
-    /// each topic, then the oldest beyond `retention.max_messages`. Messages
-    /// with unfinished group work survive both until that work finishes;
+    /// Deletes threads whose newest message is older than `retention.days`,
+    /// except the thread of the newest root on each topic, then the oldest
+    /// threads beyond `retention.max_messages`. A thread goes whole, and one
+    /// with unfinished group work survives both until that work finishes;
     /// finished work goes with its message.
     pub fn prune(&self, retention: &Retention, now_ms: u64) -> Result<usize, MessageLogError> {
         let cutoff = sql_ms(now_ms.saturating_sub(retention.days.saturating_mul(MS_PER_DAY)))?;
+        let unfinished = format!(
+            "SELECT {THREAD_OF} FROM messages WHERE seq IN ({})",
+            groups::UNFINISHED_SEQS
+        );
         let aged = self.database.connection().execute(
             &format!(
-                "DELETE FROM messages WHERE created_ms < ?1
-                   AND seq NOT IN (SELECT MAX(seq) FROM messages WHERE kind = 'topic' GROUP BY topic)
-                   AND seq NOT IN ({})",
-                groups::UNFINISHED_SEQS
+                "DELETE FROM messages WHERE {THREAD_OF} IN (
+                     SELECT {THREAD_OF} FROM messages GROUP BY 1 HAVING MAX(created_ms) < ?1
+                     EXCEPT SELECT MAX(seq) FROM messages
+                         WHERE kind = 'topic' AND root_seq IS NULL GROUP BY topic
+                     EXCEPT {unfinished})"
             ),
             [cutoff],
         )?;
         let kept = i64::try_from(retention.max_messages).unwrap_or(i64::MAX);
         let excess = self.database.connection().execute(
             &format!(
-                "DELETE FROM messages
-                 WHERE seq <= (SELECT seq FROM messages ORDER BY seq DESC LIMIT 1 OFFSET ?1)
-                   AND seq NOT IN ({})",
-                groups::UNFINISHED_SEQS
+                "DELETE FROM messages WHERE {THREAD_OF} IN (
+                     SELECT {THREAD_OF} FROM messages GROUP BY 1 HAVING MAX(seq) <= (
+                         SELECT seq FROM messages ORDER BY seq DESC LIMIT 1 OFFSET ?1)
+                     EXCEPT {unfinished})"
             ),
             [kept],
         )?;
@@ -717,9 +843,9 @@ fn insert_message(
         "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
             sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
             text, reply_to, created_ms, sender_automation, sender_node, sender_token,
-            sender_node_label, sender_hold)
+            sender_node_label, sender_hold, root_seq, parent_seq)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19)
+            ?18, ?19, ?20, ?21)
          ON CONFLICT (sender_route, message_id) DO NOTHING",
         params![
             sender.route,
@@ -741,6 +867,8 @@ fn insert_message(
             sender.token,
             sender.node_label,
             sender.hold,
+            message.thread.as_ref().map(|thread| thread.root.seq),
+            message.thread.as_ref().map(|thread| thread.parent.seq),
         ],
     )?;
     let seq = connection.query_row(
@@ -749,6 +877,48 @@ fn insert_message(
         |row| row.get(0),
     )?;
     Ok((seq, inserted > 0))
+}
+
+/// Refuses a reply unless its root is a thread root on its own topic and its
+/// parent is that root or one of its replies, or once the thread is full.
+/// Runs after the reply is inserted, so the count includes it.
+fn check_thread(
+    connection: &Connection,
+    thread: &MessageThread,
+    topic: Option<&str>,
+) -> Result<(), MessageLogError> {
+    let Some(topic) = topic else {
+        return Err(MessageLogError::UnknownThread);
+    };
+    let (root, parent) = (&thread.root, &thread.parent);
+    let known: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE seq = ?1 AND sender_route = ?2
+                 AND message_id = ?3 AND kind = 'topic' AND topic = ?4 AND root_seq IS NULL)
+             AND EXISTS (SELECT 1 FROM messages WHERE seq = ?5 AND sender_route = ?6
+                 AND message_id = ?7 AND (seq = ?1 OR root_seq = ?1))",
+        params![
+            root.seq,
+            root.sender_route,
+            root.message_id,
+            topic,
+            parent.seq,
+            parent.sender_route,
+            parent.message_id
+        ],
+        |row| row.get(0),
+    )?;
+    if !known {
+        return Err(MessageLogError::UnknownThread);
+    }
+    let replies = connection.query_row(
+        "SELECT COUNT(*) FROM messages WHERE root_seq = ?1",
+        [root.seq],
+        |row| row_u64(row, 0),
+    )?;
+    if replies > MAX_THREAD_REPLIES {
+        return Err(MessageLogError::ThreadFull);
+    }
+    Ok(())
 }
 
 /// Appends the `topic` event of the message recorded as `seq`, with the
@@ -765,6 +935,10 @@ fn append_topic_event(
         "message": seq,
         "message_id": message.message_id,
         "reply_to": message.reply_to,
+        "thread": message.thread.as_ref().map(|thread| serde_json::json!({
+            "root": {"message": thread.root.seq, "message_id": thread.root.message_id},
+            "parent": {"message": thread.parent.seq, "message_id": thread.parent.message_id},
+        })),
         "sender": {
             "name": sender.name,
             "handle": sender.handle,
@@ -791,13 +965,35 @@ fn append_topic_event(
     Ok(())
 }
 
+fn audience(
+    kind: String,
+    topic: Option<String>,
+    column: usize,
+) -> rusqlite::Result<MessageAudience> {
+    match (kind.as_str(), topic) {
+        (DIRECT, None) => Ok(MessageAudience::Direct),
+        (TOPIC, Some(topic)) => Ok(MessageAudience::Topic(topic)),
+        (BROADCAST, None) => Ok(MessageAudience::Broadcast),
+        _ => Err(rusqlite::Error::InvalidColumnType(column, kind, Type::Text)),
+    }
+}
+
 fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
-    let kind: String = row.get(3)?;
-    let audience = match (kind.as_str(), row.get::<_, Option<String>>(4)?) {
-        (DIRECT, None) => MessageAudience::Direct,
-        (TOPIC, Some(topic)) => MessageAudience::Topic(topic),
-        (BROADCAST, None) => MessageAudience::Broadcast,
-        _ => return Err(rusqlite::Error::InvalidColumnType(3, kind, Type::Text)),
+    let audience = audience(row.get(3)?, row.get(4)?, 3)?;
+    let thread = match row.get::<_, Option<i64>>(20)? {
+        None => None,
+        Some(root) => Some(MessageThread {
+            root: MessageRef {
+                seq: root,
+                sender_route: row.get(21)?,
+                message_id: row.get(22)?,
+            },
+            parent: MessageRef {
+                seq: row.get(23)?,
+                sender_route: row.get(24)?,
+                message_id: row.get(25)?,
+            },
+        }),
     };
     Ok(StoredMessage {
         seq: row.get(0)?,
@@ -822,7 +1018,9 @@ fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
             text: row.get(12)?,
             reply_to: row.get(13)?,
             created_ms: row_u64(row, 14)?,
+            thread,
         },
+        replies: row_u64(row, 26)?,
     })
 }
 
@@ -844,8 +1042,9 @@ fn sql_ms(value: u64) -> Result<i64, MessageLogError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HistoryChannel, MessageAudience, MessageChannel, MessageLog, MessageLogError,
-        MessageRecipient, MessageSender, NewMessage, Retention, TopicSummary,
+        HistoryChannel, MAX_THREAD_REPLIES, MessageAudience, MessageChannel, MessageLog,
+        MessageLogError, MessageRecipient, MessageRef, MessageSender, MessageThread, NewMessage,
+        Retention, TopicSummary,
     };
     use crate::StateDir;
     use crate::sessions::{SESSIONS_DB_FILE, SessionError};
@@ -927,6 +1126,7 @@ mod tests {
             text: TEXT.into(),
             reply_to: None,
             created_ms: NOW_MS,
+            thread: None,
         }
     }
 
@@ -1660,6 +1860,199 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM deliveries", [], |row| row.get(0))
             .unwrap();
         assert_eq!(deliveries, 1);
+    }
+
+    fn reference(seq: i64, id: &str) -> MessageRef {
+        MessageRef {
+            seq,
+            sender_route: ROUTE.into(),
+            message_id: id.into(),
+        }
+    }
+
+    fn reply(id: &str, session: &str, root: &MessageRef, parent: &MessageRef) -> NewMessage {
+        NewMessage {
+            thread: Some(MessageThread {
+                root: root.clone(),
+                parent: parent.clone(),
+            }),
+            ..message(id, topic(TOPIC), ROUTE, session)
+        }
+    }
+
+    fn record_root(log: &mut MessageLog, id: &str, session: &str) -> MessageRef {
+        let seq = log
+            .record(&message(id, topic(TOPIC), ROUTE, session), &[])
+            .unwrap();
+        reference(seq, id)
+    }
+
+    fn remaining(log: &MessageLog) -> Vec<String> {
+        let mut statement = log
+            .database
+            .connection()
+            .prepare("SELECT message_id FROM messages ORDER BY seq")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_reply_records_its_root_and_immediate_parent() {
+        let (_root, _state, mut log) = fixture();
+        let root = record_root(&mut log, "root", SESSION);
+        let first = reference(
+            log.record(&reply("first", OTHER_SESSION, &root, &root), &[])
+                .unwrap(),
+            "first",
+        );
+        let second = reply("second", SESSION, &root, &first);
+        let seq = log.record(&second, &[]).unwrap();
+        let newest = log
+            .history(&HistoryChannel::All, None, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!((newest.seq, newest.message), (seq, second));
+        let position = log.thread_of(ROUTE, "second").unwrap().unwrap();
+        assert_eq!(
+            (position.seq, position.audience, position.root.seq),
+            (seq, topic(TOPIC), root.seq)
+        );
+        assert_eq!(position.root.replies, 2);
+        let own = log.thread_of(ROUTE, "root").unwrap().unwrap();
+        assert_eq!((own.seq, own.root.seq), (root.seq, root.seq));
+        assert_eq!(log.thread_of(ROUTE, "missing").unwrap(), None);
+    }
+
+    #[test]
+    fn a_thread_read_returns_the_root_and_its_replies() {
+        let (_root, _state, mut log) = fixture();
+        let root = record_root(&mut log, "root", SESSION);
+        let other = record_root(&mut log, "other", OTHER_SESSION);
+        let first = reference(
+            log.record(&reply("a", OTHER_SESSION, &root, &root), &[])
+                .unwrap(),
+            "a",
+        );
+        log.record(&reply("elsewhere", SESSION, &other, &other), &[])
+            .unwrap();
+        let last = log
+            .record(&reply("b", SESSION, &root, &first), &[])
+            .unwrap();
+        let thread = HistoryChannel::Thread(root.seq);
+        assert_eq!(
+            ids(&log.history(&thread, None, LIMIT).unwrap()),
+            ["b", "a", "root"]
+        );
+        assert_eq!(
+            ids(&log.history(&thread, Some(last), LIMIT).unwrap()),
+            ["a", "root"]
+        );
+        let page = log
+            .history(&HistoryChannel::Topics(vec![TOPIC.into()]), None, LIMIT)
+            .unwrap();
+        assert_eq!(ids(&page), ["other", "root"]);
+        assert_eq!(
+            page.iter().map(|root| root.replies).collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn catch_up_offers_only_thread_roots() {
+        let (_root, _state, mut log) = fixture();
+        let root = record_root(&mut log, "root", OTHER_SESSION);
+        log.record(&reply("reply", OTHER_SESSION, &root, &root), &[])
+            .unwrap();
+        let everything = |_: &str| true;
+        assert_eq!(
+            ids(&log.unseen(READER, everything, LIMIT).unwrap()),
+            ["root"]
+        );
+        log.mark_seen(READER, ROUTE, "reply").unwrap();
+        assert_eq!(
+            ids(&log.unseen(READER, everything, LIMIT).unwrap()),
+            ["root"]
+        );
+        log.mark_seen(READER, ROUTE, "root").unwrap();
+        log.record(&reply("later", OTHER_SESSION, &root, &root), &[])
+            .unwrap();
+        assert!(log.unseen(READER, everything, LIMIT).unwrap().is_empty());
+    }
+
+    #[test]
+    fn retention_prunes_a_thread_by_its_newest_message() {
+        let (_root, _state, mut log) = fixture();
+        let old = NOW_MS - (RETENTION_DAYS + 1) * DAY_MS;
+        let mut record = |id: &str, root: Option<&MessageRef>, created_ms: u64| {
+            let mut stored = match root {
+                Some(root) => reply(id, OTHER_SESSION, root, root),
+                None => message(id, topic(TOPIC), ROUTE, SESSION),
+            };
+            stored.created_ms = created_ms;
+            reference(log.record(&stored, &[recipient()]).unwrap(), id)
+        };
+        let stale = record("stale-root", None, old);
+        record("stale-reply", Some(&stale), old);
+        let revived = record("revived-root", None, old);
+        record("fresh-reply", Some(&revived), NOW_MS);
+        let newest = record("newest-root", None, old);
+        record("newest-reply", Some(&newest), old);
+        assert_eq!(log.prune(&retention(), NOW_MS).unwrap(), 2);
+        assert_eq!(
+            remaining(&log),
+            ["revived-root", "fresh-reply", "newest-root", "newest-reply"]
+        );
+        let bound = Retention {
+            days: RETENTION_DAYS,
+            max_messages: 1,
+        };
+        assert_eq!(log.prune(&bound, NOW_MS).unwrap(), 2);
+        assert_eq!(remaining(&log), ["newest-root", "newest-reply"]);
+    }
+
+    #[test]
+    fn a_reply_outside_a_topic_thread_is_refused() {
+        let (_root, _state, mut log) = fixture();
+        let root = record_root(&mut log, "root", SESSION);
+        let direct = reference(
+            log.record(
+                &message("direct", MessageAudience::Direct, ROUTE, SESSION),
+                &[recipient()],
+            )
+            .unwrap(),
+            "direct",
+        );
+        let mut elsewhere = reply("elsewhere", SESSION, &root, &root);
+        elsewhere.audience = topic(OTHER_TOPIC);
+        for refused in [reply("orphan", SESSION, &direct, &direct), elsewhere] {
+            assert!(matches!(
+                log.record(&refused, &[]),
+                Err(MessageLogError::UnknownThread)
+            ));
+        }
+        assert_eq!(remaining(&log), ["root", "direct"]);
+    }
+
+    #[test]
+    fn a_full_thread_refuses_another_reply() {
+        let (_root, _state, mut log) = fixture();
+        let root = record_root(&mut log, "root", SESSION);
+        for index in 0..MAX_THREAD_REPLIES {
+            log.record(&reply(&index.to_string(), SESSION, &root, &root), &[])
+                .unwrap();
+        }
+        assert!(matches!(
+            log.record(&reply("over", SESSION, &root, &root), &[]),
+            Err(MessageLogError::ThreadFull)
+        ));
+        assert_eq!(
+            log.thread_of(ROUTE, "root").unwrap().unwrap().root.replies,
+            MAX_THREAD_REPLIES
+        );
     }
 
     #[test]

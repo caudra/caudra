@@ -8,8 +8,8 @@
 //! lease lapsed can no longer change an item that has moved on without it.
 
 use super::{
-    MESSAGE_COLUMNS, MessageLog, MessageLogError, StoredMessage, commissions, json_list, row_u64,
-    sql_ms, stored_message,
+    MESSAGE_COLUMN_COUNT, MESSAGE_COLUMNS, MessageLog, MessageLogError, StoredMessage, commissions,
+    json_list, row_u64, sql_ms, stored_message,
 };
 use crate::topics::{MAX_PATTERNS, parse_pattern, pattern_matches};
 use crate::words::derived_phrase;
@@ -45,7 +45,7 @@ const ATTEMPT_RETRIED: &str = "retried";
 const ATTEMPT_FAILED: &str = "failed";
 const ATTEMPT_PAUSED: &str = "paused";
 const ATTEMPT_EXPIRED: &str = "expired";
-const FIRST_WORK_COLUMN: usize = 20;
+const FIRST_WORK_COLUMN: usize = MESSAGE_COLUMN_COUNT;
 const WORK_COLUMNS: &str = "w.id, w.name, g.name, w.state, w.attempts, g.max_attempts, \
     w.available_ms, w.owner_session, w.owner_name, w.owner_handle, w.lease_until_ms, w.reason, \
     w.result, w.created_ms, w.updated_ms, w.changed";
@@ -1496,8 +1496,8 @@ mod tests {
     use crate::StateDir;
     use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
-        HistoryChannel, MessageAudience, MessageLog, MessageLogError, MessageSender, NewMessage,
-        Retention,
+        HistoryChannel, MessageAudience, MessageLog, MessageLogError, MessageRef, MessageSender,
+        MessageThread, NewMessage, Retention,
     };
     use crate::topics::{INVALID_PATTERN, MAX_PATTERNS};
     use std::sync::{Arc, Barrier};
@@ -1566,6 +1566,7 @@ mod tests {
             text: TEXT.into(),
             reply_to: None,
             created_ms: NOW_MS,
+            thread: None,
         }
     }
 
@@ -1590,6 +1591,40 @@ mod tests {
         .into_iter()
         .map(|queued| queued.work)
         .collect()
+    }
+
+    #[test]
+    fn a_thread_reply_queues_no_group_work() {
+        let (_root, _state, mut log) = fixture();
+        group(&mut log, &GroupPolicy::default());
+        let root_id = "root";
+        let root = log
+            .record_publication(
+                &message(root_id, MessageAudience::Topic(TOPIC.into()), PUBLISHER),
+                &[],
+                usize::MAX,
+            )
+            .unwrap();
+        assert_eq!(root.work.len(), 1);
+        let root_ref = MessageRef {
+            seq: root.seq,
+            sender_route: ROUTE.into(),
+            message_id: root_id.into(),
+        };
+        let mut reply = message(
+            "reply",
+            MessageAudience::Topic(TOPIC.into()),
+            OTHER_PUBLISHER,
+        );
+        reply.thread = Some(MessageThread {
+            root: root_ref.clone(),
+            parent: root_ref,
+        });
+        for _ in 0..2 {
+            let recorded = log.record_publication(&reply, &[], usize::MAX).unwrap();
+            assert!(recorded.work.is_empty());
+        }
+        assert_eq!(log.count_work(&WorkFilter::default()).unwrap(), 1);
     }
 
     fn worker(session: &str) -> Worker {

@@ -2273,6 +2273,7 @@ pub(crate) mod unix_tests {
                 text: TEXT.into(),
                 reply_to: None,
                 created_ms: wall_ms(),
+                thread: None,
             })
             .collect();
         publisher

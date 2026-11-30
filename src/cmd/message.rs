@@ -1196,7 +1196,9 @@ mod tests {
                 text: text.into(),
                 reply_to: None,
                 created_ms: SENT_MS,
+                thread: None,
             },
+            replies: 0,
         }
     }
 

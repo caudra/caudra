@@ -1398,6 +1398,7 @@ impl Delivery {
             text: self.text.clone(),
             reply_to: self.reply_to.clone(),
             created_ms: recorded_ms,
+            thread: None,
         }
     }
 

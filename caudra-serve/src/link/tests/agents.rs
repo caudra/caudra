@@ -695,6 +695,7 @@ fn paused_work(rig: &Rig) {
         text: TEXT.to_owned(),
         reply_to: None,
         created_ms: now,
+        thread: None,
     };
     log.record_publication(&message, &[], usize::MAX).unwrap();
     let worker = Worker {
