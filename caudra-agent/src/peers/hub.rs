@@ -2784,6 +2784,7 @@ mod tests {
         AdmissionRefusal, AdmissionRequest, Budgets, MAIL_PAUSED, NODE_RATE_LIMITED,
         RECIPIENT_RATE_LIMITED, Stage, WakeAdmission, usd_micros,
     };
+    use crate::peers::RequestIdentity;
     use crate::peers::commission::{CommissionTag, GuidanceFrom, GuidanceTag};
     use crate::peers::ledger::Publication;
     use crate::peers::mail::{
@@ -4675,7 +4676,11 @@ mod tests {
         let target = recipient.route.target();
         let send = || {
             let (session, target) = (session.clone(), target.clone());
-            smol::spawn(async move { session.send(&target, TEXT, None, REQUEST_ID).await })
+            smol::spawn(async move {
+                session
+                    .send(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
+                    .await
+            })
         };
         let (to_hub, at_hub) = flume::unbounded();
         let (to_node, at_node) = flume::unbounded();

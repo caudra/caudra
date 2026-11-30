@@ -16,6 +16,7 @@ use caudra_storage::id::MailTokenId;
 use caudra_storage::mail_ingress::{
     IngressRequest, IngressToken, IngressTokens, Reservation, ScopeKind, SecretHash, TokenPolicy,
 };
+use caudra_storage::messages::check_request_key;
 use caudra_storage::private_file::PrivateFile;
 use caudra_storage::sessions::SessionError;
 use hmac::{Hmac, KeyInit, Mac};
@@ -40,7 +41,6 @@ const BEARER_PREFIX: &str = "Bearer ";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const DIGEST_BYTES: usize = 32;
 const MINUTE_SECONDS: u64 = 60;
-const REQUEST_ID_LIMIT: usize = 128;
 const SIGNATURE_HEADER: &str = "x-caudra-signature";
 const SIGNATURE_PREFIX: &str = "sha256=";
 const KEY_DIRECTORY: &str = "serve/mail-keys";
@@ -156,14 +156,10 @@ impl MailIngress {
         }
         let request: MailRequest =
             serde_json::from_slice(&body).map_err(|_| MailError::bad(INVALID_REQUEST))?;
-        // Bind a request id to both its raw body and its operation.
-        let mut hash = Sha256::new();
-        hash.update([u8::from(publish)]);
-        hash.update(&body);
         let reservation = IngressRequest {
             token: token.id,
             request_id: request.request_id.clone(),
-            body_sha256: hash.finalize().into(),
+            digest: request.digest(publish),
             bytes: request.text.len() as u64,
         };
         let now = now_ms();
@@ -237,8 +233,7 @@ impl MailRequest {
     fn destination(&self, publish: bool) -> Result<&str, MailError> {
         if self.text.trim().is_empty()
             || self.text.len() > TEXT_LIMIT
-            || self.request_id.is_empty()
-            || self.request_id.len() > REQUEST_ID_LIMIT
+            || check_request_key(&self.request_id).is_err()
         {
             return Err(MailError::bad(INVALID_REQUEST));
         }
@@ -247,6 +242,30 @@ impl MailRequest {
             (None, Some(topic), true) if parse_topic(topic).is_ok() => Ok(topic),
             _ => Err(MailError::bad(INVALID_REQUEST)),
         }
+    }
+
+    /// What makes two requests under one `request_id` the same: the
+    /// operation, the destination as written, the text and the label, never
+    /// the timestamp or how the JSON was written.
+    fn digest(&self, publish: bool) -> [u8; DIGEST_BYTES] {
+        let mut hash = Sha256::new();
+        hash.update([u8::from(publish)]);
+        for field in [
+            self.alias.as_deref(),
+            self.topic.as_deref(),
+            Some(self.text.as_str()),
+            self.label.as_deref(),
+        ] {
+            match field {
+                Some(value) => {
+                    hash.update([1]);
+                    hash.update((value.len() as u64).to_le_bytes());
+                    hash.update(value);
+                }
+                None => hash.update([0]),
+            }
+        }
+        hash.finalize().into()
     }
 }
 
@@ -815,6 +834,56 @@ mod tests {
         }
         body["request_id"] = SECOND.into();
         body["topic"] = TOPIC.into();
+        assert_eq!(send(&server, &token, &body, true).status, StatusCode::OK);
+    }
+
+    /// A request signed again with a new timestamp and other JSON spacing
+    /// and field order still means the first one.
+    #[cfg(unix)]
+    #[test]
+    fn resigned_semantic_replay_returns_first_receipt() {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| {
+            spec["signed"] = true.into();
+            spec["daily_messages"] = 1.into();
+        });
+        let key = token.signing_key.as_ref().unwrap().expose();
+        let post = |body: String| {
+            let signature = signature(key, body.as_bytes());
+            server.send(Method::POST, PUBLISH_PATH, |request| {
+                request
+                    .bearer_auth(token.secret.expose())
+                    .header(SIGNATURE_HEADER, signature)
+                    .body(body)
+            })
+        };
+        let first = post(payload(true, TOPIC).to_string());
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let resigned = format!(
+            r#"{{ "timestamp_ms": {}, "topic": "{TOPIC}", "request_id": "{REQUEST}", "text": "{TEXT}" }}"#,
+            now_ms() + 1
+        );
+
+        let replay = post(resigned);
+
+        assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
+        assert_eq!(replay.body, first.body);
+    }
+
+    #[test]
+    fn changed_text_conflicts_without_charging() {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| spec["daily_messages"] = 2.into());
+        let mut body = payload(true, TOPIC);
+        let first = send(&server, &token, &body, true);
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        body["timestamp_ms"] = (now_ms() + 1).into();
+        body["text"] = SECOND.into();
+
+        let changed = send(&server, &token, &body, true);
+
+        refused(changed, StatusCode::CONFLICT, MISMATCH);
+        body["request_id"] = SECOND.into();
         assert_eq!(send(&server, &token, &body, true).status, StatusCode::OK);
     }
 

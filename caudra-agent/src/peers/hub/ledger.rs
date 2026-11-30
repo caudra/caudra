@@ -928,6 +928,7 @@ impl<S: MailStore> MailRouter<S> {
         let destination = delivery.audience.topic().unwrap_or_default().to_owned();
         let request = match &publisher {
             Publisher::Session(endpoint) => {
+                self.refresh_detached();
                 lock(&router.state).keyed(*endpoint, &destination, &mut delivery, key)
             }
             Publisher::External { principal } => {

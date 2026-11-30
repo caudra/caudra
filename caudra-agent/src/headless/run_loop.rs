@@ -4039,7 +4039,7 @@ mod tests {
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
     #[cfg(unix)]
-    use crate::peers::{WorkAction, history_retention};
+    use crate::peers::{RequestIdentity, WorkAction, history_retention};
     use crate::permissions::{
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionRequest,
         RevokedRuleScope,
@@ -8100,7 +8100,7 @@ mod tests {
                 .expect(PEER_WOKEN_ONCE)
                 .target;
             let receipt = sender
-                .send_named(&target, PEERED, None, PEER_REQUEST)
+                .send_named(&target, PEERED, None, RequestIdentity::call(PEER_REQUEST))
                 .await
                 .unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
@@ -8297,12 +8297,22 @@ mod tests {
             .unwrap();
             let moved = handle.peer().current().map(|peer| peer.descriptor().cwd);
             let stale = sender
-                .send(&before, PEER_REQUEST, None, BEFORE_MOVE)
+                .send(
+                    &before,
+                    PEER_REQUEST,
+                    None,
+                    RequestIdentity::call(BEFORE_MOVE),
+                )
                 .await
                 .unwrap();
             let after = session_target(&sender, &handle).await;
             let reached = sender
-                .send(&after, PEER_REQUEST, None, AFTER_MOVE)
+                .send(
+                    &after,
+                    PEER_REQUEST,
+                    None,
+                    RequestIdentity::call(AFTER_MOVE),
+                )
                 .await
                 .unwrap();
             shutdown_interactive(handle).await;
@@ -13440,7 +13450,7 @@ mod tests {
                 topic: WORK_TOPIC.into(),
             };
             let receipt = sender(&host, cwd)
-                .publish(topic, PEERED, WORK_REQUEST)
+                .publish(topic, PEERED, RequestIdentity::call(WORK_REQUEST))
                 .await
                 .unwrap();
             let work = receipt.queued[0].work.clone();
@@ -14679,7 +14689,7 @@ mod tests {
                 .expect(PICKED_AS_PEER)
                 .target;
             sender
-                .send_named(&target, PEERED, None, PEER_REQUEST)
+                .send_named(&target, PEERED, None, RequestIdentity::call(PEER_REQUEST))
                 .await
                 .unwrap();
             within(TURN_NEVER_ENDED, held.recv_async()).await.unwrap();

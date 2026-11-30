@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use caudra_agent::peers::{NO_HUB, PeerHost, PeerSession, STATUS_QUEUED};
+use caudra_agent::peers::{NO_HUB, PeerHost, PeerSession, RequestIdentity, STATUS_QUEUED};
 use caudra_config::{LinkConfig, LinkService};
 use caudra_link::CloseCode;
 use caudra_link::control::Policy;
@@ -61,8 +61,14 @@ impl Messenger {
     fn exchange(&self, peer: &PeerSession) -> [String; 2] {
         let there = listed(&self.session, peer.session_id()).target;
         let back = listed(peer, self.session.session_id()).target;
-        let sent = block_on(self.session.send(&there, TEXT, None, REQUEST)).unwrap();
-        let answered = block_on(peer.send(&back, TEXT, None, REQUEST)).unwrap();
+        let sent =
+            block_on(
+                self.session
+                    .send(&there, TEXT, None, RequestIdentity::Call(REQUEST.into())),
+            )
+            .unwrap();
+        let answered =
+            block_on(peer.send(&back, TEXT, None, RequestIdentity::Call(REQUEST.into()))).unwrap();
         [sent.status, answered.status]
     }
 }

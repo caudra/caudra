@@ -15,8 +15,8 @@ use caudra_agent::peers::commission::GuidanceFrom;
 use caudra_agent::peers::hub::{MailStore, NODE_UNLINKED, SqliteMailStore, WorkReview};
 use caudra_agent::peers::setup::{HubReach, Level, MESSAGING_OFF, SetupReport};
 use caudra_agent::peers::{
-    HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, STATUS_HELD,
-    handle_address, history_retention,
+    HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, RequestIdentity,
+    STATUS_HELD, handle_address, history_retention,
 };
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
@@ -361,7 +361,13 @@ fn create(
 fn mail(sender: &Machine, alias: &str) {
     let from = sender.register(None);
     eventually(NEVER_LINKED, || block_on(from.list()).is_ok());
-    block_on(from.send_named(&handle_address(alias), TEXT, None, REQUEST)).unwrap();
+    block_on(from.send_named(
+        &handle_address(alias),
+        TEXT,
+        None,
+        RequestIdentity::Call(REQUEST.into()),
+    ))
+    .unwrap();
 }
 
 /// Why the hub last could not offer the mail queued for `agent`, once it noted why.

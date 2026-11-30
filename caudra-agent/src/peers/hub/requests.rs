@@ -7,8 +7,9 @@ use caudra_providers::PeerAudience;
 use caudra_storage::chains::ChainStamp;
 use caudra_storage::messages::{
     Attempt, MessageLog, MessageLogError, NewMessage, PENDING, QueuedWork, RequestEnvelope,
-    RequestError, RequestKey, RequestNamespace, Reserved,
+    RequestError, RequestKey, RequestNamespace, Reserved, check_request_key,
 };
+pub use caudra_storage::messages::{INVALID_REQUEST_KEY, MAX_REQUEST_KEY_BYTES};
 use serde::{Deserialize, Serialize};
 
 use super::super::{
@@ -22,12 +23,9 @@ use super::{FORWARD_TIMEOUT, MailStore, RouterState};
 pub const REQUEST_CONFLICT: &str = "This retry key was already used for a different request";
 pub const REQUEST_IN_FLIGHT: &str =
     "The first request under this retry key is still running; try again shortly";
-pub const INVALID_REQUEST_KEY: &str =
-    "A retry key is 1 to 128 bytes of text, not only whitespace, with no control characters";
 pub const REQUESTS_FULL: &str = "The messaging hub holds too many retry keys to take a new one";
 pub const REQUEST_UNREADABLE: &str =
     "The messaging hub could not read what the first request under this retry key recorded";
-pub const MAX_REQUEST_KEY_BYTES: usize = 128;
 const AGENT_PRINCIPAL: &str = "agent:";
 const SESSION_PRINCIPAL: &str = "session:";
 const AUTOMATION_PRINCIPAL: &str = "/automation:";
@@ -97,28 +95,21 @@ impl KeyedRequest {
             automation: delivery.sender.automation.as_deref(),
         })
         .map_err(|_| INVALID_REQUEST_KEY)?;
+        // An automation names no key of its own: the session derives it
+        // from the firing.
+        let namespace = match delivery.sender.automation {
+            Some(_) => RequestNamespace::Automatic,
+            None => RequestNamespace::Caller,
+        };
         Ok(Self {
             key: RequestKey {
                 principal,
-                namespace: RequestNamespace::Caller,
+                namespace,
                 key,
             },
             digest,
         })
     }
-}
-
-/// Refuses a key that is empty, longer than [`MAX_REQUEST_KEY_BYTES`],
-/// only whitespace, or holds a control character.
-fn check_request_key(key: &str) -> Result<(), &'static str> {
-    if key.is_empty()
-        || key.len() > MAX_REQUEST_KEY_BYTES
-        || key.trim().is_empty()
-        || key.chars().any(char::is_control)
-    {
-        return Err(INVALID_REQUEST_KEY);
-    }
-    Ok(())
 }
 
 /// Why a keyed request was refused before it did anything.

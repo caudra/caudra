@@ -1231,7 +1231,6 @@ pub(crate) mod unix_tests {
         check_memberships, picked,
     };
     use crate::decisions::Decisions;
-    use crate::peers::HELD_SCREENED;
     use crate::peers::hub::{
         HubHistory, MailRouter, MemoryMailStore, RouterOptions, attach_remote,
     };
@@ -1239,6 +1238,7 @@ pub(crate) mod unix_tests {
     use crate::peers::screening::testing::{CLEAN, FLAGGED, Reply, screening, source};
     use crate::peers::script::tests::{script, script_hub, script_publish};
     use crate::peers::tests::{Recorder, configured_host, descriptor, directory, host, observe};
+    use crate::peers::{HELD_SCREENED, RequestIdentity};
     use crate::peers::{
         PeerDescriptor, PeerHost, PeerSession, PolicyHold, PublishReceipt, SendFailure,
         SendFailureKind, SendOrigin, WorkCursor, WorkPause, WorkReported, lock, recipient_room,
@@ -1324,7 +1324,10 @@ pub(crate) mod unix_tests {
         let audience = PeerAudience::Topic {
             topic: TOPIC.into(),
         };
-        let receipt = publisher.publish(audience, TEXT, REQUEST_ID).await.unwrap();
+        let receipt = publisher
+            .publish(audience, TEXT, RequestIdentity::call(REQUEST_ID))
+            .await
+            .unwrap();
         receipt.queued[0].work.clone()
     }
 
@@ -2034,7 +2037,7 @@ pub(crate) mod unix_tests {
         let text = format!("{TEXT} {index}");
         let request_id = format!("{REQUEST_ID}-{index}");
         publisher
-            .publish_from(origin, topic(), &text, &request_id)
+            .publish_from(origin, topic(), &text, RequestIdentity::call(&request_id))
             .await
     }
 

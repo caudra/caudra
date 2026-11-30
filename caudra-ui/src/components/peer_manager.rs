@@ -5181,7 +5181,10 @@ mod tests {
 
         use caudra_agent::{
             AgentMode,
-            peers::{MAX_HISTORY_PAGE, PeerDecision, PeerDescriptor, PeerHost, PeerSession},
+            peers::{
+                MAX_HISTORY_PAGE, PeerDecision, PeerDescriptor, PeerHost, PeerSession,
+                RequestIdentity,
+            },
         };
         use caudra_config::InboundPolicy;
         use caudra_storage::{id::SessionId, sessions::PermissionMode};
@@ -5231,7 +5234,8 @@ mod tests {
                 .find(|peer| peer.session_id == receiver.session_id())
                 .unwrap()
                 .target;
-            smol::block_on(sender.send(target, BODY, None, REQUEST)).unwrap();
+            smol::block_on(sender.send(target, BODY, None, RequestIdentity::Call(REQUEST.into())))
+                .unwrap();
             (directory, host, receiver, sender)
         }
 

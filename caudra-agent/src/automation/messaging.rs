@@ -30,10 +30,10 @@ use super::host::not_in_this_build;
 use super::manager::{Topics, spelled};
 use crate::peers::{
     FinishedCommission, HistoryVersion, MessageKey, MessageObserver, ObservedMessage,
-    ObservedSender, PeerSession, PublishReceipt as PeerPublishReceipt, STATUS_CONSUMED,
-    STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
-    SendFailure, SendFailureKind, SendOrigin, SendReceipt as PeerSendReceipt, StoredDelivery,
-    WorkCursor, WorkItem,
+    ObservedSender, PeerSession, PublishReceipt as PeerPublishReceipt, RequestIdentity,
+    STATUS_CONSUMED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
+    STATUS_UNAVAILABLE, SendFailure, SendFailureKind, SendOrigin, SendReceipt as PeerSendReceipt,
+    StoredDelivery, WorkCursor, WorkItem,
 };
 
 const EVENT_KEY_SEPARATOR: char = ':';
@@ -162,7 +162,13 @@ impl Messaging for PeerSession {
         let session = self.clone();
         Box::pin(async move {
             session
-                .send_from(&origin, &target, &text, reply_to.as_ref(), &request_id)
+                .send_from(
+                    &origin,
+                    &target,
+                    &text,
+                    reply_to.as_ref(),
+                    RequestIdentity::Key(request_id),
+                )
                 .await
         })
     }
@@ -177,7 +183,7 @@ impl Messaging for PeerSession {
         let session = self.clone();
         Box::pin(async move {
             session
-                .publish_from(&origin, audience, &text, &request_id)
+                .publish_from(&origin, audience, &text, RequestIdentity::Key(request_id))
                 .await
         })
     }
@@ -412,8 +418,8 @@ impl Outgoing {
     }
 }
 
-/// The idempotency key of a firing's action `seq`, which a retry within the peers' window
-/// reuses.
+/// The retry key of a firing's action `seq`. The hub keeps it for a day, so a firing replayed
+/// after a restart sends once.
 pub(super) fn request_id(fire_id: &str, seq: u64) -> String {
     format!("{REQUEST_ID_PREFIX}:{fire_id}:{seq}")
 }

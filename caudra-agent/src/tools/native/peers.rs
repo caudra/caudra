@@ -7,7 +7,7 @@ use caudra_providers::PeerAudience;
 use caudra_storage::id::CommissionId;
 use caudra_storage::messages::{
     MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS, MAX_GUIDANCE_BYTES, MAX_KEY_BYTES, MAX_REASON_BYTES,
-    MAX_REPORT_BYTES, MAX_RESULT_BYTES, ReportKind,
+    MAX_REPORT_BYTES, MAX_REQUEST_KEY_BYTES, MAX_RESULT_BYTES, ReportKind, check_request_key,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::{
     PeerOutput, ToolOutput,
     peers::{
-        MAX_HISTORY_PAGE, MAX_OUTCOME_BYTES, PeerSession, WorkOutcome,
+        MAX_HISTORY_PAGE, MAX_OUTCOME_BYTES, PeerSession, RequestIdentity, WorkOutcome,
         commission::MAX_LISTED_COMMISSIONS,
         topics::{parse_pattern, parse_topic},
     },
@@ -61,6 +61,7 @@ const UNAVAILABLE: &str = "agent messaging requires an enabled, live local main 
 const READ_ONLY: &str = "sending a peer message is not permitted in a read-only agent";
 const READ_ONLY_REPORT: &str = "reporting a work outcome is not permitted in a read-only agent";
 const MISSING_CALL_ID: &str = "sending a peer message requires a tracked tool invocation";
+const RETRY_KEY_DESCRIPTION: &str = "An optional idempotency key; repeat it to retry the same message safely, even from a later turn. The hub returns the first receipt for a day and refuses different content under a used key. Without it, only a retry of this call within five minutes is recognized.";
 const INVALID_PUBLISH: &str =
     "publish to either a topic or broadcast, with non-empty text within the size limit";
 const PEER_RESOURCE: &str = "peer_session";
@@ -120,6 +121,7 @@ struct SendCall {
     target: String,
     text: String,
     reply_to: Option<String>,
+    key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +131,7 @@ struct PublishCall {
     #[serde(default)]
     broadcast: bool,
     text: String,
+    key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -430,6 +433,28 @@ pub(crate) fn session(ctx: &ToolContext) -> Result<PeerSession, ToolError> {
         .ok_or_else(|| ToolError::new(ToolFailure::NotFound, UNAVAILABLE))
 }
 
+/// Refuses a retry key the hub would refuse.
+fn check_key(key: Option<&str>) -> Result<(), ParseError> {
+    key.map_or(Ok(()), check_request_key)
+        .map_err(ParseError::custom)
+}
+
+/// The caller's retry key, else this tool call, which only this session
+/// recognizes again.
+fn request_identity(key: Option<String>, ctx: &ToolContext) -> Result<RequestIdentity, ToolError> {
+    if let Some(key) = key {
+        return Ok(RequestIdentity::Key(key));
+    }
+    let call_id = ctx
+        .tool_use_id
+        .as_deref()
+        .ok_or_else(|| ToolError::new(ToolFailure::InvalidInput, MISSING_CALL_ID))?;
+    Ok(RequestIdentity::Call(format!(
+        "{}:{call_id}",
+        ctx.event_tx.run_id()
+    )))
+}
+
 impl Tool for ListSessions {
     fn name(&self) -> &str {
         LIST_NAME
@@ -495,7 +520,8 @@ impl Tool for SendMessage {
         json!({"type":"object","additionalProperties":false,"properties":{
             "target":{"type":"string","minLength":1,"description":"A session's @name, or the word-based target of a session without one, from messaging.sessions() or an incoming message's reply_target. Never a title or filesystem path."},
             "text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":"Plain text only; also limited to 32 KiB of UTF-8."},
-            "reply_to":{"type":"string","minLength":1,"description":"Optional incoming message name for correlation with this target."}
+            "reply_to":{"type":"string","minLength":1,"description":"Optional incoming message name for correlation with this target."},
+            "key":{"type":"string","minLength":1,"maxLength":MAX_REQUEST_KEY_BYTES,"description":RETRY_KEY_DESCRIPTION}
         },"required":["target","text"]})
     }
 
@@ -515,6 +541,7 @@ impl Tool for SendMessage {
                 "peer target, text, or reply ID is empty or over the size limit",
             ));
         }
+        check_key(call.key.as_deref())?;
         Ok(Box::new(call))
     }
 }
@@ -569,17 +596,12 @@ impl ToolInvocation for SendCall {
                 Ok(peer) => peer,
                 Err(error) => return ToolExecResult::failed(error.failure, error.message),
             };
-            let Some(call_id) = ctx.tool_use_id.as_deref() else {
-                return ToolExecResult::failed(ToolFailure::InvalidInput, MISSING_CALL_ID);
+            let request = match request_identity(self.key, ctx) {
+                Ok(request) => request,
+                Err(error) => return ToolExecResult::failed(error.failure, error.message),
             };
-            let request_id = format!("{}:{call_id}", ctx.event_tx.run_id());
             match peer
-                .send_named(
-                    &self.target,
-                    &self.text,
-                    self.reply_to.as_deref(),
-                    &request_id,
-                )
+                .send_named(&self.target, &self.text, self.reply_to.as_deref(), request)
                 .await
             {
                 Ok(receipt) => ToolExecResult::from(Ok(ToolOutput::Peers(PeerOutput::Sent {
@@ -609,7 +631,8 @@ impl Tool for PublishMessage {
         json!({"type":"object","additionalProperties":false,"properties":{
             "topic":{"type":"string","minLength":1,"description":"Concrete topic to publish to, such as ci.failures: 1 to 8 dot-separated segments of lowercase letters, digits, hyphens, and underscores. Wildcards are for subscriptions only. Omit when broadcasting."},
             "broadcast":{"type":"boolean","description":"Set true instead of topic to reach every live session that opted in to broadcasts."},
-            "text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":"Plain text only; also limited to 32 KiB of UTF-8."}
+            "text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":"Plain text only; also limited to 32 KiB of UTF-8."},
+            "key":{"type":"string","minLength":1,"maxLength":MAX_REQUEST_KEY_BYTES,"description":RETRY_KEY_DESCRIPTION}
         },"required":["text"]})
     }
 
@@ -625,6 +648,7 @@ impl Tool for PublishMessage {
         if let Some(topic) = &call.topic {
             parse_topic(topic).map_err(ParseError::custom)?;
         }
+        check_key(call.key.as_deref())?;
         Ok(Box::new(call))
     }
 }
@@ -680,11 +704,12 @@ impl ToolInvocation for PublishCall {
                 Ok(peer) => peer,
                 Err(error) => return ToolExecResult::failed(error.failure, error.message),
             };
-            let Some(call_id) = ctx.tool_use_id.as_deref() else {
-                return ToolExecResult::failed(ToolFailure::InvalidInput, MISSING_CALL_ID);
+            let audience = self.audience();
+            let request = match request_identity(self.key, ctx) {
+                Ok(request) => request,
+                Err(error) => return ToolExecResult::failed(error.failure, error.message),
             };
-            let request_id = format!("{}:{call_id}", ctx.event_tx.run_id());
-            match peer.publish(self.audience(), &self.text, &request_id).await {
+            match peer.publish(audience, &self.text, request).await {
                 Ok(receipt) => {
                     ToolExecResult::from(Ok(ToolOutput::Peers(PeerOutput::Published { receipt })))
                 }
@@ -1131,10 +1156,10 @@ mod tests {
         COMMISSION_FAIL_RISK, COMMISSION_RESOURCE, COMPLETE_RISK, CommissionTool, DECLINE_RISK,
         DISCLOSURE_ATTRIBUTE, DISCLOSURE_RISK, FAIL_RISK, FANOUT_ATTRIBUTE, FANOUT_RISK,
         GUIDE_RISK, INTERRUPT_RISK, ListSessions, MAX_EVIDENCE_REFS, MAX_GUIDANCE_BYTES,
-        MAX_HISTORY_PAGE, MAX_KEY_BYTES, MAX_OUTCOME_BYTES, MAX_TEXT_BYTES, OUTCOME_ATTRIBUTE,
-        PEER_RESOURCE, PROGRESS_RISK, PublishMessage, READ_ONLY_COMMISSION, READ_ONLY_REPORT,
-        RETRY_RISK, ReadTopic, SendMessage, WAKE_ATTRIBUTE, WAKE_RISK, WORK_RESOURCE,
-        WorkAssignment,
+        MAX_HISTORY_PAGE, MAX_KEY_BYTES, MAX_OUTCOME_BYTES, MAX_REQUEST_KEY_BYTES, MAX_TEXT_BYTES,
+        OUTCOME_ATTRIBUTE, PEER_RESOURCE, PROGRESS_RISK, PublishMessage, READ_ONLY_COMMISSION,
+        READ_ONLY_REPORT, RETRY_RISK, ReadTopic, SendMessage, WAKE_ATTRIBUTE, WAKE_RISK,
+        WORK_RESOURCE, WorkAssignment,
     };
     use crate::AgentMode;
     use crate::permissions::{PermissionAuthorityProfile, PermissionResourceKind, PermissionRisk};
@@ -1193,6 +1218,10 @@ mod tests {
     #[test_case(json!({"target":"","text":"hello"}), false; "empty_target")]
     #[test_case(json!({"target":"peer","text":" "}), false; "empty_text")]
     #[test_case(json!({"target":"peer","text":"x".repeat(MAX_TEXT_BYTES + 1)}), false; "byte_limit")]
+    #[test_case(json!({"target":"peer","text":"hello","key":PEER_KEY}), true; "key")]
+    #[test_case(json!({"target":"peer","text":"hello","key":" "}), false; "blank_key")]
+    #[test_case(json!({"target":"peer","text":"hello","key":"k\u{7}"}), false; "key_with_control_character")]
+    #[test_case(json!({"target":"peer","text":"hello","key":"k".repeat(MAX_REQUEST_KEY_BYTES + 1)}), false; "key_over_limit")]
     fn validate_send(input: Value, valid: bool) {
         assert_eq!(SendMessage.parse(&input).is_ok(), valid);
     }
@@ -1242,6 +1271,8 @@ mod tests {
     #[test_case(json!({"topic":PEER_TOPIC,"text":" "}), false; "empty_text")]
     #[test_case(json!({"topic":PEER_TOPIC,"text":"x".repeat(MAX_TEXT_BYTES + 1)}), false; "byte_limit")]
     #[test_case(json!({"topic":PEER_TOPIC,"text":PEER_BODY,"target":"peer"}), false; "cannot_name_recipients")]
+    #[test_case(json!({"broadcast":true,"text":PEER_BODY,"key":PEER_KEY}), true; "key")]
+    #[test_case(json!({"topic":PEER_TOPIC,"text":PEER_BODY,"key":"k\n"}), false; "key_with_control_character")]
     fn validate_publish(input: Value, valid: bool) {
         assert_eq!(PublishMessage.parse(&input).is_ok(), valid);
     }

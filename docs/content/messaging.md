@@ -163,7 +163,7 @@ caudra message log --topic 'ci.**' -n 5
 
 The command needs the same global experiment switch. It sends each command to the hub that holds this machine's mail: the server on this machine, or a paired hub over a link of its own, chosen as for any other process. Nothing can connect to the command. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/#caudra-message) lists every option and exit code.
 
-The `--from` label names the sender, `script` by default. Recipients see the message as coming from a script rather than a session, and the label tells scripts apart. A script has no messaging name, mode, or reply target. [Rate limits and duplicate checks](#rate-limits-and-cost) count each label as one sender across runs.
+The `--from` label names the sender, `script` by default. Recipients see the message as coming from a script rather than a session, and the label tells scripts apart. A script has no messaging name, mode, or reply target. A script that may run twice for one event passes `--key` with a [retry key](#retry-keys), such as the build number, so the message goes out once. [Rate limits and duplicate checks](#rate-limits-and-cost) count each label as one sender across runs.
 
 The [message history](#message-history) records script messages like any other. A topic message that no live session receives is still available for catch-up, so a session that subscribes later catches up on the newest one.
 
@@ -207,7 +207,7 @@ Only you control subscriptions, and agents have no tool to change them. The sess
 
 Agents publish with `messaging.publish`, giving either a concrete `topic` or `broadcast: true`. Wildcards belong only in subscriptions. A session that has not opted in to broadcasts never receives one, so a broadcast cannot wake it.
 
-The publisher discovers live sessions once and keeps the matching ones as the fixed recipient set. It sends to at most `max_fanout` of them and reports the rest as skipped. Each recipient checks its own subscriptions again on arrival and refuses the message as not subscribed when they no longer match. The receipt lists every recipient with its own status. A retry under the same identity sends again only to recipients whose status is `unknown`.
+The publisher discovers live sessions once and keeps the matching ones as the fixed recipient set. It sends to at most `max_fanout` of them and reports the rest as skipped. Each recipient checks its own subscriptions again on arrival and refuses the message as not subscribed when they no longer match. The receipt lists every recipient with its own status. A retry under the same [retry key](#retry-keys) sends again only to recipients whose status is `unknown`.
 
 The recipient sees the audience in the message provenance. A reply goes to the publisher alone through `messaging.send`, as a direct message between the two sessions. Published messages pass the same inbound policy, permission review, and rate limits as direct messages.
 
@@ -451,13 +451,13 @@ curl http://localhost:22837/mail/send \
 | `alias` | For `send`, the messaging name, with or without its `@` |
 | `topic` | For `publish`, one concrete topic |
 | `text` | The message, UTF-8 within 32 KiB |
-| `request_id` | At most 128 bytes, new for each message the token sends |
+| `request_id` | A [retry key](#retry-keys), new for each message the token sends |
 | `timestamp_ms` | When the request was made, in Unix milliseconds, within 5 minutes of the hub's clock |
 | `label` | Optional. The sender name recipients see instead of the token's label, under the same rules as `--from` |
 
 The hub refuses any other field, and a body over 40 KiB. It answers an admitted request with the receipt as JSON: `message_id`, and `recipients` with each one's [delivery status](#delivery-receipts-and-lifetime). A send to a name whose session is not linked waits at the hub, as any other send does. A publication reaches the live sessions subscribed to the topic and queues work for its [consumer groups](#consumer-groups).
 
-A retry with the same `request_id` and the same body within 24 hours gets the first receipt and sends nothing again, even after the hub restarts or the timestamp has gone stale. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits, and `--daily-usd` caps what the agent turns the token's messages start may spend in a UTC day.
+A retry with the same `request_id` and the same `alias` or `topic`, `text`, and `label` within 24 hours gets the first receipt and sends nothing again, even after the hub restarts. A retry may carry a new `timestamp_ms` and signature. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits, and `--daily-usd` caps what the agent turns the token's messages start may spend in a UTC day.
 
 Recipients see the message as coming from `<label> (webhook)`, with no reply target. A token made with `--policy hold`, the default, has every message held for review. With `--policy accept`, the recipient's [inbound policy](#inbound-policy-and-screening) decides, and `auto` delivers it only once [content screening](/docs/permissions/#screening-received-messages) finds it clean, as it does a script's message. With `--signed`, each request also needs an `X-Caudra-Signature: sha256=<hex>` header, the HMAC-SHA256 of the raw body under the token's signing key. Signed tokens need a hub on Linux or macOS. The hub refuses a request whose `Origin` header names a site it does not admit, so a web page elsewhere cannot post.
 
@@ -469,7 +469,7 @@ A refusal is JSON such as `{"reason": "out_of_scope"}`:
 | `400` | `stale_timestamp` | `timestamp_ms` is more than 5 minutes from the hub's clock |
 | `403` | `unauthorized` | The token is missing, unknown, or revoked, or the signature does not match |
 | `403` | `out_of_scope` | The token does not list that name or a pattern that matches that topic |
-| `409` | `request_id_conflict` | The token used this `request_id` for another body |
+| `409` | `request_id_conflict` | The token used this `request_id` for another message. The conflict does not count against the token's limits |
 | `409` | `request_in_flight` | The first request with this `request_id` has not finished |
 | `413` | `invalid_request` | The body is over 40 KiB |
 | `429` | `rate_limited`, `daily_messages`, `daily_bytes` | A limit is spent. `Retry-After` gives the seconds to wait, and the daily limits reset at midnight UTC |
@@ -552,6 +552,19 @@ A message that a live session takes at once waits in its inbox only in bounded m
 
 Each body is limited to 32 KiB of UTF-8. The inbox admits at most 50 messages across pending, held, and claimed states, with a 1 MiB session ceiling and an 8 MiB process ceiling. A full inbox rejects new messages rather than evicting older ones.
 
+### Retry keys
+
+A retry key makes a send or a publication safe to repeat. Give the same key and the same message again, and the hub returns the first receipt instead of sending a second copy.
+
+| Sender | Key |
+|---|---|
+| An agent | `key` on `messaging.send` or `messaging.publish`. Without one, Caudra recognizes only a repeat of the same tool call within 5 minutes |
+| A script | `caudra message send`, `publish`, or `broadcast` with `--key <key>` |
+| An automation | Set for you from the firing and the order of its `send()`, `reply()`, `publish()`, and `broadcast()` calls, so a firing replayed after a restart sends once |
+| A webhook | `request_id` |
+
+A key is 1 to 128 bytes of text with no control characters, and not only whitespace. The hub keeps each sender's keys for 24 hours, across restarts. It refuses a key used again for different text, recipient, or topic, and sends nothing. Use a new key for each new message, such as the build number or the event ID the script acts on.
+
 ### Rate limits and cost
 
 A receiving session admits at most 64 messages per minute in total and 16 per minute from any one sender. A message over either limit gets `rate_limited` and never enters the inbox. A session publishes at most 16 topic or broadcast messages per minute. A publication over that rate is refused before anything is sent, and a retry of an earlier publication does not count. Each publication reaches at most 32 recipients. All windows are rolling. Set the limits in the global `caudra.toml`:
@@ -568,7 +581,7 @@ A project file can lower these limits but cannot raise them.
 
 The hub also limits sends, whatever the sessions set: 64 a minute from one process, 256 a minute from one machine, and 128 a minute to one recipient. A send past one of them gets `rate_limited` with the reason.
 
-The same text from the same sender within one minute gets `refused` as a duplicate. A retry of one message under its original identity is not a duplicate and returns the first receipt.
+The same text from the same sender within one minute gets `refused` as a duplicate. A retry under the message's [retry key](#retry-keys) is not a duplicate and returns the first receipt.
 
 The per-sender limit and the duplicate check follow the sending session rather than its process, so a restarted or resumed session keeps its counts. Each `--from` label of a script counts as one sender across runs.
 

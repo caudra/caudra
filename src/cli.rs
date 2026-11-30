@@ -34,7 +34,7 @@ use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
 use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
 use caudra_storage::messages::{
-    MAX_ATTEMPTS, MAX_BACKLOG, MAX_COMMISSION_PAGE, MAX_CONCURRENCY, WorkState,
+    MAX_ATTEMPTS, MAX_BACKLOG, MAX_COMMISSION_PAGE, MAX_CONCURRENCY, WorkState, check_request_key,
 };
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
@@ -1291,6 +1291,10 @@ fn parse_commission_id(value: &str) -> Result<CommissionId, String> {
     value.parse().map_err(|_| INVALID_COMMISSION_ID.to_owned())
 }
 
+fn parse_request_key(value: &str) -> Result<String, &'static str> {
+    check_request_key(value).map(|()| value.to_owned())
+}
+
 fn parse_bare_handle(value: &str) -> Result<String, String> {
     parse_handle(value.strip_prefix('@').unwrap_or(value))
 }
@@ -1615,6 +1619,10 @@ pub struct MessageArgs {
     /// Print the receipt as JSON
     #[arg(long)]
     pub json: bool,
+    /// A retry key: repeating it with the same message returns the first
+    /// receipt instead of sending again, for a day
+    #[arg(long, value_name = "KEY", value_parser = parse_request_key)]
+    pub key: Option<String>,
     /// The message text; read from stdin when omitted
     #[arg(value_name = "TEXT")]
     pub text: Option<String>,

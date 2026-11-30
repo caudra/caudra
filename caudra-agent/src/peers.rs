@@ -34,7 +34,9 @@ pub use caudra_storage::messages::{
     ChannelSummary, HistoryVersion, MessageChannel, QueuedWork, WorkGroup, WorkItem, WorkOutcome,
     WorkState,
 };
-use caudra_storage::messages::{MessageAudience, MessageSender, NewMessage, StoredMessage};
+use caudra_storage::messages::{
+    MessageAudience, MessageSender, NewMessage, StoredMessage, check_request_key,
+};
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
 use caudra_storage::{derived_phrase, random_task_id};
 use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
@@ -51,6 +53,7 @@ use crate::types::{TodoItem, todo_summary};
 #[cfg(debug_assertions)]
 use history::MessageHistory;
 pub use history::history_retention;
+use hub::REQUEST_CONFLICT;
 use ledger::{ChannelRead, HistoryAnswer, HistoryNote, HistoryRead, Ledger, picked};
 pub use mail::SenderNode;
 use mail::{
@@ -134,6 +137,8 @@ const MAX_CORRELATION_BYTES: usize = 256;
 const MAX_TARGET_BYTES: usize = 128;
 const MAX_HANDLE_BYTES: usize = 32;
 const HANDLE_PREFIX: char = '@';
+/// Sets a retry key's entry in the retry tables apart from a call's.
+const KEY_ENTRY_PREFIX: &str = "key:";
 /// Separates a messaging name from the agent a reclaimed name needs named.
 const AGENT_SEPARATOR: char = '#';
 const HANDLE_DOMAIN: &str = "caudra.messaging-name.v1";
@@ -1101,6 +1106,25 @@ struct Issued {
 }
 
 impl Issued {
+    /// Whether a retry of `request` reuses this issue. A keyed retry this
+    /// session can no longer vouch for goes to the hub, which knows it.
+    fn reusable(
+        &self,
+        request: &RequestIdentity,
+        fingerprint: &[u8; 32],
+        epoch: u64,
+    ) -> Result<bool, SendFailure> {
+        match request {
+            RequestIdentity::Call(_) => self.check_retry(fingerprint, epoch).map(|()| true),
+            RequestIdentity::Key(_) if &self.fingerprint != fingerprint => {
+                Err(SendFailure::new(SendFailureKind::Refused, REQUEST_CONFLICT))
+            }
+            RequestIdentity::Key(_) => {
+                Ok(self.epoch == epoch && !retry_expired(self.issued_ms, wall_ms()))
+            }
+        }
+    }
+
     fn check_retry(&self, fingerprint: &[u8; 32], epoch: u64) -> Result<(), SendFailure> {
         if &self.fingerprint != fingerprint {
             Err(SendFailure::invalid(REUSED_REQUEST))
@@ -1114,6 +1138,44 @@ impl Issued {
         } else {
             Ok(())
         }
+    }
+}
+
+/// What makes two sends or publications one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestIdentity {
+    /// A tool call: only this session recognizes a retry, within the retry
+    /// window of the session state it was issued in.
+    Call(String),
+    /// A retry key the caller chose, which the hub keeps for a day.
+    Key(String),
+}
+
+impl RequestIdentity {
+    /// The request's entry in the session's retry tables.
+    fn entry(&self) -> Result<String, SendFailure> {
+        match self {
+            Self::Call(id) if id.is_empty() || id.len() > MAX_CORRELATION_BYTES => {
+                Err(SendFailure::invalid(INVALID_CORRELATION))
+            }
+            Self::Call(id) => Ok(id.clone()),
+            Self::Key(key) => {
+                check_request_key(key).map_err(SendFailure::invalid)?;
+                Ok(format!("{KEY_ENTRY_PREFIX}{key}"))
+            }
+        }
+    }
+
+    fn key(&self) -> Option<String> {
+        match self {
+            Self::Call(_) => None,
+            Self::Key(key) => Some(key.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn call(id: &str) -> Self {
+        Self::Call(id.to_owned())
     }
 }
 
@@ -2744,7 +2806,7 @@ impl PeerSession {
         target: &str,
         text: &str,
         reply_to: Option<&str>,
-        request_id: &str,
+        request: RequestIdentity,
     ) -> Result<SendReceipt, String> {
         let destination = self
             .route_to(target)
@@ -2772,7 +2834,7 @@ impl PeerSession {
                 .as_ref()
                 .map(|identity| identity.message_id.as_str()),
             reply_to.as_ref().map(|identity| identity.sender.as_str()),
-            request_id,
+            request,
         )
         .await
         .and_then(unknown_alias)
@@ -2788,7 +2850,7 @@ impl PeerSession {
         target: &str,
         text: &str,
         reply_to: Option<&MessageKey>,
-        request_id: &str,
+        request: RequestIdentity,
     ) -> Result<SendReceipt, SendFailure> {
         origin.check()?;
         let destination = self.route_to(target).await?;
@@ -2802,7 +2864,7 @@ impl PeerSession {
                 text,
                 reply_to.map(|key| key.message_id.as_str()),
                 reply_to.map(|key| key.sender_route.as_str()),
-                request_id,
+                request,
             )
             .await
             .and_then(unknown_alias)?;
@@ -2875,7 +2937,7 @@ impl PeerSession {
         target: &str,
         text: &str,
         reply_to: Option<&str>,
-        request_id: &str,
+        request: RequestIdentity,
     ) -> Result<SendReceipt, String> {
         self.send_with_reply(
             &SendOrigin::Session,
@@ -2883,7 +2945,7 @@ impl PeerSession {
             text,
             reply_to,
             None,
-            request_id,
+            request,
         )
         .await
         .map_err(|failure| failure.reason)
@@ -2896,17 +2958,15 @@ impl PeerSession {
         text: &str,
         reply_to: Option<&str>,
         reply_sender: Option<&str>,
-        request_id: &str,
+        request: RequestIdentity,
     ) -> Result<SendReceipt, SendFailure> {
         let target = destination.address.as_str();
         if let Some(route) = &destination.route {
             Route::parse(route).map_err(SendFailure::invalid)?;
         }
         check_text(text).map_err(SendFailure::invalid)?;
-        if request_id.is_empty()
-            || request_id.len() > MAX_CORRELATION_BYTES
-            || reply_to.is_some_and(|value| value.len() > MAX_CORRELATION_BYTES)
-        {
+        let entry = request.entry()?;
+        if reply_to.is_some_and(|value| value.len() > MAX_CORRELATION_BYTES) {
             return Err(SendFailure::invalid(INVALID_CORRELATION));
         }
         let fingerprint = digest(&(target, text, reply_to, reply_sender, origin.automation()))
@@ -2914,8 +2974,17 @@ impl PeerSession {
         let (delivery, epoch) = {
             let mut state = lock(&self.0.state);
             state.ensure_can_send(origin)?;
-            let issued = if let Some(previous) = state.outgoing.get(request_id) {
-                previous.issued.check_retry(&fingerprint, state.epoch)?;
+            let previous = match state.outgoing.get(&entry) {
+                Some(previous)
+                    if previous
+                        .issued
+                        .reusable(&request, &fingerprint, state.epoch)? =>
+                {
+                    Some(previous)
+                }
+                _ => None,
+            };
+            let issued = if let Some(previous) = previous {
                 if let Some(receipt) = &previous.receipt
                     && receipt.status != STATUS_UNKNOWN
                 {
@@ -2950,7 +3019,7 @@ impl PeerSession {
                     cause: state.cause.clone(),
                 };
                 state.outgoing.insert(
-                    request_id.to_owned(),
+                    entry.clone(),
                     Outgoing {
                         issued: issued.clone(),
                         receipt: None,
@@ -2973,8 +3042,21 @@ impl PeerSession {
             };
             (delivery, issued.epoch)
         };
-        let receipt = self.deliver(delivery, epoch).await;
-        if let Some(outgoing) = lock(&self.0.state).outgoing.get_mut(request_id) {
+        let issued_id = delivery.message_id.clone();
+        let receipt = self.deliver(delivery, epoch, request.key()).await;
+        let mut state = lock(&self.0.state);
+        if receipt.message_id != issued_id {
+            state.bind_message(
+                receipt.message_id.clone(),
+                MessageIdentity {
+                    sender: self.0.route.target(),
+                    message_id: receipt.message_id.clone(),
+                    recipients: destination.recipients(),
+                },
+            );
+        }
+        if let Some(outgoing) = state.outgoing.get_mut(&entry) {
+            outgoing.issued.message_id.clone_from(&receipt.message_id);
             outgoing.receipt = Some(receipt.clone());
         }
         Ok(receipt)
@@ -2982,15 +3064,15 @@ impl PeerSession {
 
     /// Publishes one message through the hub, which records it and sends it
     /// to every session and persistent agent subscribed to `audience`, up to
-    /// its fan-out. A retry with the same `request_id` reaches the audience
-    /// the hub first chose and resends only unknown outcomes.
+    /// its fan-out. A retry of the same `request` reaches the audience the
+    /// hub first chose and resends only unknown outcomes.
     pub async fn publish(
         &self,
         audience: PeerAudience,
         text: &str,
-        request_id: &str,
+        request: RequestIdentity,
     ) -> Result<PublishReceipt, String> {
-        self.publish_from(&SendOrigin::Session, audience, text, request_id)
+        self.publish_from(&SendOrigin::Session, audience, text, request)
             .await
             .map_err(|failure| failure.reason)
     }
@@ -3002,20 +3084,19 @@ impl PeerSession {
         origin: &SendOrigin,
         audience: PeerAudience,
         text: &str,
-        request_id: &str,
+        request: RequestIdentity,
     ) -> Result<PublishReceipt, SendFailure> {
         origin.check()?;
         check_publication(&audience, text).map_err(SendFailure::invalid)?;
-        if request_id.is_empty() || request_id.len() > MAX_CORRELATION_BYTES {
-            return Err(SendFailure::invalid(INVALID_CORRELATION));
-        }
+        let entry = request.entry()?;
         let fingerprint =
             digest(&(&audience, text, origin.automation())).map_err(SendFailure::invalid)?;
-        let (delivery, epoch) =
-            match self.prepare_publication(origin, audience, text, request_id, fingerprint)? {
-                Ok(prepared) => prepared,
-                Err(settled) => return Ok(settled),
-            };
+        let prepared =
+            self.prepare_publication(origin, audience, text, &request, &entry, fingerprint)?;
+        let (delivery, epoch) = match prepared {
+            Ok(prepared) => prepared,
+            Err(settled) => return Ok(settled),
+        };
         let Some((link, pushed)) = self.0.host.mail() else {
             return Err(SendFailure::unavailable(NO_HUB));
         };
@@ -3025,12 +3106,11 @@ impl PeerSession {
         self.still_sendable(epoch, delivery.sender.automation.is_some())
             .map_err(SendFailure::unavailable)?;
         let message_id = delivery.message_id.clone();
-        let mut receipt = *link
-            .publish(delivery, None)
-            .await
-            .answer
-            .map_err(SendFailure::from)?;
-        if receipt.message_id != message_id {
+        let key = request.key();
+        let keyed = key.is_some();
+        let answered = link.publish(delivery, key).await;
+        let mut receipt = *answered.answer.map_err(SendFailure::from)?;
+        if receipt.message_id != message_id && !(keyed && answered.replay) {
             return Err(SendFailure::unavailable(FOREIGN_RECEIPT));
         }
         let mut state = lock(&self.0.state);
@@ -3041,7 +3121,7 @@ impl PeerSession {
             .collect();
         let earlier = state
             .publications
-            .get(request_id)
+            .get(&entry)
             .and_then(|publication| publication.receipt.as_ref());
         // The hub records no skipped count for a publication without a
         // retry key, so a retry keeps the one its first answer gave.
@@ -3066,34 +3146,41 @@ impl PeerSession {
             };
         }
         state.bind_message(
-            message_id.clone(),
+            receipt.message_id.clone(),
             MessageIdentity {
                 sender: self.0.route.target(),
-                message_id,
+                message_id: receipt.message_id.clone(),
                 recipients: routes,
             },
         );
-        if let Some(publication) = state.publications.get_mut(request_id) {
+        if let Some(publication) = state.publications.get_mut(&entry) {
+            publication
+                .issued
+                .message_id
+                .clone_from(&receipt.message_id);
             publication.receipt = Some(receipt.clone());
         }
         Ok(receipt)
     }
 
-    /// The delivery of the publication `request_id` names, issued now unless
-    /// an earlier attempt issued it, or the receipt the hub settled it with.
+    /// The delivery of the publication `request` names at `entry`, issued
+    /// now unless an earlier attempt issued it, or the receipt the hub
+    /// settled it with.
     fn prepare_publication(
         &self,
         origin: &SendOrigin,
         audience: PeerAudience,
         text: &str,
-        request_id: &str,
+        request: &RequestIdentity,
+        entry: &str,
         fingerprint: [u8; 32],
     ) -> Result<Result<(Delivery, u64), PublishReceipt>, SendFailure> {
         let mut state = lock(&self.0.state);
         state.ensure_can_send(origin)?;
         let epoch = state.epoch;
-        if let Some(previous) = state.publications.get(request_id) {
-            previous.issued.check_retry(&fingerprint, epoch)?;
+        if let Some(previous) = state.publications.get(entry)
+            && previous.issued.reusable(request, &fingerprint, epoch)?
+        {
             return Ok(match previous.settled() {
                 Some(settled) => Err(settled.clone()),
                 None => Ok((previous.delivery(text), epoch)),
@@ -3138,9 +3225,7 @@ impl PeerSession {
         };
         let delivery = publication.delivery(text);
         state.published.push_back(now);
-        state
-            .publications
-            .insert(request_id.to_owned(), publication);
+        state.publications.insert(entry.to_owned(), publication);
         Ok(Ok((delivery, epoch)))
     }
 
@@ -3332,7 +3417,7 @@ impl PeerSession {
 
     /// Sends `delivery` through the hub, telling it this host's roster
     /// first, since it attests the sender by it.
-    async fn deliver(&self, delivery: Delivery, epoch: u64) -> SendReceipt {
+    async fn deliver(&self, delivery: Delivery, epoch: u64, key: Option<String>) -> SendReceipt {
         let message_id = delivery.message_id.clone();
         let Some((link, pushed)) = self.0.host.mail() else {
             return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(NO_HUB));
@@ -3343,14 +3428,12 @@ impl PeerSession {
         if let Err(reason) = self.still_sendable(epoch, delivery.sender.automation.is_some()) {
             return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(&reason));
         }
-        let receipt = link
-            .send(delivery.target.clone(), delivery, None)
-            .await
-            .answer;
-        if receipt.message_id != message_id {
+        let keyed = key.is_some();
+        let answered = link.send(delivery.target.clone(), delivery, key).await;
+        if answered.answer.message_id != message_id && !(keyed && answered.replay) {
             return SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(FOREIGN_RECEIPT));
         }
-        receipt
+        answered.answer
     }
 
     /// Whether a send issued at `epoch` may still go: the last moment a
@@ -5115,14 +5198,14 @@ mod tests {
         NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, Outgoing, PEER_WORDS,
         POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision, PeerDecisionResult,
         PeerDescriptor, PeerHost, PeerInfo, PeerSession, PeerStatus, PeerSummary, PublishReceipt,
-        RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED, RETRY_FULL, RETRY_WINDOW,
-        REUSED_REQUEST, RecipientStatus, Route, SEND_BLOCKED, STALE_REVIEW, STALE_TARGET,
-        STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED,
-        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure,
-        SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
-        UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode,
-        automatically_readable, generated_handles, handle_address, handle_in_use, literal, lock,
-        message_name, token,
+        RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED,
+        RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, RequestIdentity, Route,
+        SEND_BLOCKED, STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED,
+        STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
+        STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure, SendFailureKind, SendOrigin, SendReceipt,
+        Sender, SenderNode, StoredDelivery, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET,
+        UNTIL_RESUMED, WireMode, automatically_readable, generated_handles, handle_address,
+        handle_in_use, literal, lock, message_name, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -5147,6 +5230,7 @@ mod tests {
     const PEER_NAME: &str = "brisk-calm-otter-gentle-bright-falcon";
     const OTHER_PEER_NAME: &str = "gentle-bright-falcon-brisk-calm-otter";
     const REQUEST_ID: &str = "named-request";
+    const RETRY_KEY: &str = "deploy-42";
     const REPLY_REQUEST_ID: &str = "named-reply";
     const ORIGINAL_REQUEST_ID: &str = "original-request";
     const OWN_HUB_NODE: &str = "own-hub";
@@ -5398,12 +5482,23 @@ mod tests {
     fn invalid_named_targets_never_issue_a_delivery(target: &str) {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         assert_eq!(
-            smol::block_on(session.send_named(target, TEXT, None, REQUEST_ID)).unwrap_err(),
+            smol::block_on(session.send_named(
+                target,
+                TEXT,
+                None,
+                RequestIdentity::call(REQUEST_ID)
+            ))
+            .unwrap_err(),
             UNKNOWN_TARGET
         );
         assert_eq!(
-            smol::block_on(session.send_named(&session.0.route.target(), TEXT, None, REQUEST_ID))
-                .unwrap_err(),
+            smol::block_on(session.send_named(
+                &session.0.route.target(),
+                TEXT,
+                None,
+                RequestIdentity::call(REQUEST_ID)
+            ))
+            .unwrap_err(),
             UNKNOWN_TARGET
         );
         let state = lock(&session.0.state);
@@ -5438,7 +5533,12 @@ mod tests {
             let kept = receive_and_commit(&session, delivery(&session));
             assert_eq!(
                 session
-                    .send_named(&evicted.reply_target, OTHER_TEXT, None, REQUEST_ID)
+                    .send_named(
+                        &evicted.reply_target,
+                        OTHER_TEXT,
+                        None,
+                        RequestIdentity::call(REQUEST_ID)
+                    )
                     .await
                     .unwrap_err(),
                 UNKNOWN_TARGET
@@ -5449,7 +5549,7 @@ mod tests {
                         &kept.reply_target,
                         OTHER_TEXT,
                         Some(&evicted.message_id),
-                        REQUEST_ID
+                        RequestIdentity::call(REQUEST_ID)
                     )
                     .await
                     .unwrap_err(),
@@ -6475,14 +6575,25 @@ mod tests {
             assert_eq!(listed[0].session_id, receiver.session_id());
             let target = &listed[0].target;
             let notified = second.notified();
-            let receipt = sender.send(target, TEXT, None, "first").await.unwrap();
+            let receipt = sender
+                .send(target, TEXT, None, RequestIdentity::call("first"))
+                .await
+                .unwrap();
             notified.await;
             assert_eq!(receipt.status, QUEUED);
             assert_eq!(
-                sender.send(target, TEXT, None, "first").await.unwrap(),
+                sender
+                    .send(target, TEXT, None, RequestIdentity::call("first"))
+                    .await
+                    .unwrap(),
                 receipt
             );
-            assert!(sender.send(target, "changed", None, "first").await.is_err());
+            assert!(
+                sender
+                    .send(target, "changed", None, RequestIdentity::call("first"))
+                    .await
+                    .is_err()
+            );
             receiver.claim().unwrap().commit();
             let descriptor = receiver.descriptor();
             receiver.close();
@@ -6491,7 +6602,7 @@ mod tests {
             assert_ne!(replacement.0.route.target(), *target);
             assert_eq!(
                 sender
-                    .send(target, TEXT, None, "stale")
+                    .send(target, TEXT, None, RequestIdentity::call("stale"))
                     .await
                     .unwrap()
                     .status,
@@ -6501,7 +6612,7 @@ mod tests {
             assert_eq!(receiver.list().await.unwrap_err(), CLOSED);
             assert_eq!(
                 receiver
-                    .send(target, TEXT, None, "closed")
+                    .send(target, TEXT, None, RequestIdentity::call("closed"))
                     .await
                     .unwrap_err(),
                 CLOSED
@@ -6541,7 +6652,7 @@ mod tests {
                         target,
                         &format!("{TEXT} {hop}"),
                         None,
-                        &format!("{REQUEST_ID}-{hop}"),
+                        RequestIdentity::call(&format!("{REQUEST_ID}-{hop}")),
                     )
                     .await
                     .unwrap();
@@ -6561,7 +6672,12 @@ mod tests {
             }
 
             let receipt = sender
-                .send_named(target, OTHER_TEXT, None, ORIGINAL_REQUEST_ID)
+                .send_named(
+                    target,
+                    OTHER_TEXT,
+                    None,
+                    RequestIdentity::call(ORIGINAL_REQUEST_ID),
+                )
                 .await
                 .unwrap();
 
@@ -6597,20 +6713,25 @@ mod tests {
             assert_eq!(sender.list_named().await.unwrap()[0].target, *target);
             assert_eq!(
                 sender
-                    .send_named(target, TEXT, Some(MESSAGE_NAME), REQUEST_ID)
+                    .send_named(
+                        target,
+                        TEXT,
+                        Some(MESSAGE_NAME),
+                        RequestIdentity::call(REQUEST_ID)
+                    )
                     .await
                     .unwrap_err(),
                 UNKNOWN_REPLY
             );
             let receipt = sender
-                .send_named(target, TEXT, None, REQUEST_ID)
+                .send_named(target, TEXT, None, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             assert_eq!(receipt.status, QUEUED);
             assert!(minted_message_name(&receipt.message_id));
             assert_eq!(
                 sender
-                    .send_named(target, TEXT, None, REQUEST_ID)
+                    .send_named(target, TEXT, None, RequestIdentity::call(REQUEST_ID))
                     .await
                     .unwrap(),
                 receipt
@@ -6625,7 +6746,7 @@ mod tests {
                     &origin.reply_target,
                     TEXT,
                     Some(&origin.message_id),
-                    REPLY_REQUEST_ID,
+                    RequestIdentity::call(REPLY_REQUEST_ID),
                 )
                 .await
                 .unwrap();
@@ -6656,7 +6777,7 @@ mod tests {
             let listed = sender.list_named().await.unwrap();
             assert_ne!(listed[0].target, *target);
             let stale = sender
-                .send_named(target, TEXT, None, REPLY_REQUEST_ID)
+                .send_named(target, TEXT, None, RequestIdentity::call(REPLY_REQUEST_ID))
                 .await
                 .unwrap();
             assert_eq!(stale.status, REFUSED);
@@ -6665,7 +6786,12 @@ mod tests {
             assert_eq!(receiver.list_named().await.unwrap_err(), CLOSED);
             assert_eq!(
                 receiver
-                    .send_named(&origin.reply_target, TEXT, None, REQUEST_ID)
+                    .send_named(
+                        &origin.reply_target,
+                        TEXT,
+                        None,
+                        RequestIdentity::call(REQUEST_ID)
+                    )
                     .await
                     .unwrap_err(),
                 CLOSED
@@ -6682,7 +6808,7 @@ mod tests {
                 .unwrap();
             let target = sender.list_named().await.unwrap().remove(0).target;
             let receipt = sender
-                .send_named(&target, TEXT, None, REQUEST_ID)
+                .send_named(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             assert_eq!(receipt.status, QUEUED);
@@ -6698,14 +6824,19 @@ mod tests {
             sender.update(changed).unwrap();
             assert_eq!(
                 sender
-                    .send_named(&target, TEXT, None, REQUEST_ID)
+                    .send_named(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
                     .await
                     .unwrap(),
                 receipt
             );
             assert!(
                 sender
-                    .send_named(&target, OTHER_MESSAGE_NAME, None, REQUEST_ID)
+                    .send_named(
+                        &target,
+                        OTHER_MESSAGE_NAME,
+                        None,
+                        RequestIdentity::call(REQUEST_ID)
+                    )
                     .await
                     .is_err()
             );
@@ -6743,7 +6874,7 @@ mod tests {
                 .unwrap();
             receiver.claim().unwrap().commit();
             let delivery = record_outgoing(&sender, &receiver.0.route.target(), MESSAGE_NAME);
-            let receipt = sender.deliver(delivery, 0).await;
+            let receipt = sender.deliver(delivery, 0, None).await;
             assert_eq!(receipt.status, QUEUED);
             let claim = receiver.claim().unwrap();
             let origin = claim.messages()[0].peer_event.clone().unwrap();
@@ -6755,7 +6886,7 @@ mod tests {
                         &origin.reply_target,
                         TEXT,
                         Some(&origin.message_id),
-                        REPLY_REQUEST_ID,
+                        RequestIdentity::call(REPLY_REQUEST_ID),
                     )
                     .await
                     .unwrap()
@@ -6873,8 +7004,8 @@ mod tests {
                 .unwrap();
             let forward = record_outgoing(&first, &second.0.route.target(), MESSAGE_NAME);
             let backward = record_outgoing(&second, &first.0.route.target(), MESSAGE_NAME);
-            assert_eq!(first.deliver(forward, 0).await.status, QUEUED);
-            assert_eq!(second.deliver(backward, 0).await.status, QUEUED);
+            assert_eq!(first.deliver(forward, 0, None).await.status, QUEUED);
+            assert_eq!(second.deliver(backward, 0, None).await.status, QUEUED);
             let claim = first.claim().unwrap();
             let incoming_first = claim.messages()[0].peer_event.clone().unwrap();
             claim.commit();
@@ -6886,7 +7017,7 @@ mod tests {
                     &incoming_second.reply_target,
                     OTHER_TEXT,
                     Some(MESSAGE_NAME),
-                    REQUEST_ID,
+                    RequestIdentity::call(REQUEST_ID),
                 )
                 .await
                 .unwrap();
@@ -6934,7 +7065,7 @@ mod tests {
                         &incoming_second.reply_target,
                         OTHER_TEXT,
                         Some(MESSAGE_NAME),
-                        REQUEST_ID
+                        RequestIdentity::call(REQUEST_ID)
                     )
                     .await
                     .unwrap(),
@@ -6947,7 +7078,7 @@ mod tests {
                         &incoming_second.reply_target,
                         OTHER_TEXT,
                         Some(&incoming_second.message_id),
-                        REQUEST_ID
+                        RequestIdentity::call(REQUEST_ID)
                     )
                     .await
                     .is_err()
@@ -6958,7 +7089,7 @@ mod tests {
                         &incoming_second.reply_target,
                         REPLY_TEXT,
                         Some(&incoming_second.message_id),
-                        REPLY_REQUEST_ID
+                        RequestIdentity::call(REPLY_REQUEST_ID)
                     )
                     .await
                     .unwrap()
@@ -7000,7 +7131,12 @@ mod tests {
             ] {
                 assert_eq!(
                     session
-                        .send_named(target, TEXT, Some(reply_to), REQUEST_ID)
+                        .send_named(
+                            target,
+                            TEXT,
+                            Some(reply_to),
+                            RequestIdentity::call(REQUEST_ID)
+                        )
                         .await
                         .unwrap_err(),
                     UNKNOWN_REPLY
@@ -7044,7 +7180,7 @@ mod tests {
             for _ in 0..=MAX_MESSAGE_NAMES {
                 assert_eq!(
                     sender
-                        .send_named(&target, TEXT, None, REQUEST_ID)
+                        .send_named(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
                         .await
                         .unwrap_err(),
                     RETRY_FULL
@@ -7064,7 +7200,7 @@ mod tests {
             let target = sender.list_named().await.unwrap().remove(0).target;
             fill_retry_records(&sender, wall_ms() - 2 * RETRY_WINDOW.as_millis() as u64);
             let receipt = sender
-                .send_named(&target, TEXT, None, REQUEST_ID)
+                .send_named(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             assert_eq!(receipt.status, QUEUED);
@@ -7089,7 +7225,10 @@ mod tests {
                 let text = format!("{TEXT} {index}");
                 let request = format!("{}-{index}", target.session_id());
                 let route = target.0.route.target();
-                sender.send(&route, &text, None, &request).await.unwrap()
+                sender
+                    .send(&route, &text, None, RequestIdentity::call(&request))
+                    .await
+                    .unwrap()
             };
             for index in 0..DEFAULT_SENDER_PER_MINUTE {
                 assert_eq!(send(&first, index).await.status, QUEUED);
@@ -7486,7 +7625,12 @@ mod tests {
             assert_eq!(listed[0].target, handle_address(HANDLE));
             assert!(lock(&sender.0.state).peer_names.live.is_empty());
             let sent = sender
-                .send_named(&listed[0].target, TEXT, None, REQUEST_ID)
+                .send_named(
+                    &listed[0].target,
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             assert_eq!(sent.status, QUEUED);
@@ -7500,7 +7644,7 @@ mod tests {
                     &origin.reply_target,
                     REPLY_TEXT,
                     Some(&origin.message_id),
-                    REPLY_REQUEST_ID,
+                    RequestIdentity::call(REPLY_REQUEST_ID),
                 )
                 .await
                 .unwrap();
@@ -7567,7 +7711,12 @@ mod tests {
             );
             receiver.claim_handle().unwrap();
             let sent = sender
-                .send_named(&format!("{HANDLE_PREFIX}{handle}"), TEXT, None, REQUEST_ID)
+                .send_named(
+                    &format!("{HANDLE_PREFIX}{handle}"),
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await;
             let Some(refusal) = refusal else {
                 assert_eq!(sent.unwrap().status, QUEUED);
@@ -7598,7 +7747,12 @@ mod tests {
                 })
                 .collect();
             let sent = sender
-                .send_named(&format!("{HANDLE_PREFIX}{HANDLE}"), TEXT, None, REQUEST_ID)
+                .send_named(
+                    &format!("{HANDLE_PREFIX}{HANDLE}"),
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             assert_eq!(sent.status, QUEUED);
@@ -8230,7 +8384,7 @@ mod tests {
                 subscriber(&host, directory.path(), &[], false),
             ];
             let receipt = publisher
-                .publish(audience.clone(), TEXT, REQUEST_ID)
+                .publish(audience.clone(), TEXT, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             assert_eq!(receipt.audience, audience);
@@ -8300,7 +8454,7 @@ mod tests {
                 .map(|_| subscriber(&host, directory.path(), &[TOPIC_PATTERN], false))
                 .collect();
             let receipt = publisher
-                .publish(topic_audience(), TEXT, REQUEST_ID)
+                .publish(topic_audience(), TEXT, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             assert_eq!(receipt.recipients.len(), LOW_FANOUT);
@@ -8325,7 +8479,7 @@ mod tests {
                 let (text, request_id) = attempt(index);
                 receipts.push(
                     publisher
-                        .publish(topic_audience(), &text, &request_id)
+                        .publish(topic_audience(), &text, RequestIdentity::call(&request_id))
                         .await
                         .unwrap(),
                 );
@@ -8333,7 +8487,7 @@ mod tests {
             let (text, request_id) = attempt(LOW_RATE);
             assert_eq!(
                 publisher
-                    .publish(topic_audience(), &text, &request_id)
+                    .publish(topic_audience(), &text, RequestIdentity::call(&request_id))
                     .await
                     .unwrap_err(),
                 PUBLISH_RATE_EXCEEDED
@@ -8341,7 +8495,7 @@ mod tests {
             let (text, request_id) = attempt(0);
             assert_eq!(
                 publisher
-                    .publish(topic_audience(), &text, &request_id)
+                    .publish(topic_audience(), &text, RequestIdentity::call(&request_id))
                     .await
                     .unwrap(),
                 receipts[0]
@@ -8360,7 +8514,7 @@ mod tests {
             let resolved = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
             let unresolved = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
             let receipt = publisher
-                .publish(topic_audience(), TEXT, REQUEST_ID)
+                .publish(topic_audience(), TEXT, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             assert!(
@@ -8379,13 +8533,17 @@ mod tests {
             resolved.close();
             assert_eq!(
                 publisher
-                    .publish(topic_audience(), OTHER_TEXT, REQUEST_ID)
+                    .publish(
+                        topic_audience(),
+                        OTHER_TEXT,
+                        RequestIdentity::call(REQUEST_ID)
+                    )
                     .await
                     .unwrap_err(),
                 REUSED_REQUEST
             );
             let retried = publisher
-                .publish(topic_audience(), TEXT, REQUEST_ID)
+                .publish(topic_audience(), TEXT, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             let outcomes = |receipt: &PublishReceipt| -> HashMap<String, String> {
@@ -8409,7 +8567,7 @@ mod tests {
             let (directory, host, publisher) = publisher_fixture(MessagingConfig::default());
             let receiver = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
             let receipt = publisher
-                .publish(topic_audience(), TEXT, REQUEST_ID)
+                .publish(topic_audience(), TEXT, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             let claim = receiver.claim().unwrap();
@@ -8420,7 +8578,7 @@ mod tests {
                     &origin.reply_target,
                     REPLY_TEXT,
                     Some(&origin.message_id),
-                    REPLY_REQUEST_ID,
+                    RequestIdentity::call(REPLY_REQUEST_ID),
                 )
                 .await
                 .unwrap();
@@ -8485,7 +8643,8 @@ mod tests {
     fn publications_need_a_concrete_topic_or_broadcasts(audience: PeerAudience, error: &str) {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         assert_eq!(
-            smol::block_on(session.publish(audience, TEXT, REQUEST_ID)).unwrap_err(),
+            smol::block_on(session.publish(audience, TEXT, RequestIdentity::call(REQUEST_ID)))
+                .unwrap_err(),
             error
         );
         assert!(lock(&session.0.state).publications.is_empty());
@@ -8502,7 +8661,11 @@ mod tests {
     async fn publish_each(publisher: &PeerSession, texts: &[&str]) {
         for (index, text) in texts.iter().enumerate() {
             publisher
-                .publish(topic_audience(), text, &format!("{REQUEST_ID}-{index}"))
+                .publish(
+                    topic_audience(),
+                    text,
+                    RequestIdentity::call(&format!("{REQUEST_ID}-{index}")),
+                )
                 .await
                 .unwrap();
         }
@@ -8585,12 +8748,21 @@ mod tests {
                 .register(descriptor(directory.path(), InboundPolicy::Auto))
                 .unwrap();
             let sent = sender
-                .send(&receiver.0.route.target(), TEXT, None, REQUEST_ID)
+                .send(
+                    &receiver.0.route.target(),
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             assert_eq!(sent.status, STATUS_UNAVAILABLE);
             let published = sender
-                .publish(topic_audience(), OTHER_TEXT, ORIGINAL_REQUEST_ID)
+                .publish(
+                    topic_audience(),
+                    OTHER_TEXT,
+                    RequestIdentity::call(ORIGINAL_REQUEST_ID),
+                )
                 .await;
             for error in [sent.reason.unwrap(), published.unwrap_err()] {
                 assert!(error.starts_with(NOT_RECORDED), "{error}");
@@ -8665,7 +8837,12 @@ mod tests {
                 (&bystander, REPLY_TEXT, REPLY_REQUEST_ID),
             ] {
                 watcher
-                    .send(&target.0.route.target(), text, None, request)
+                    .send(
+                        &target.0.route.target(),
+                        text,
+                        None,
+                        RequestIdentity::call(request),
+                    )
                     .await
                     .unwrap();
             }
@@ -8691,7 +8868,12 @@ mod tests {
             let watcher = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
             publish_each(&publisher, &[TEXT, OTHER_TEXT]).await;
             watcher
-                .send(&publisher.0.route.target(), REPLY_TEXT, None, REQUEST_ID)
+                .send(
+                    &publisher.0.route.target(),
+                    REPLY_TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             let topic = MessageChannel::Topic(TOPIC.into());
@@ -8888,7 +9070,7 @@ mod tests {
         smol::block_on(async {
             let (directory, host, publisher) = publisher_fixture(MessagingConfig::default());
             let published = publisher
-                .publish(topic_audience(), TEXT, REQUEST_ID)
+                .publish(topic_audience(), TEXT, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             let late = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
@@ -8982,7 +9164,12 @@ mod tests {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
             let recorder = observe(&receiver, Recorder::taking(AUTOMATION));
             sender
-                .send(&receiver.0.route.target(), TEXT, None, REQUEST_ID)
+                .send(
+                    &receiver.0.route.target(),
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             receiver.settle_consumed(&recorder.seen()[0].key, AUTOMATION);
@@ -9001,7 +9188,12 @@ mod tests {
             let restarted = host(directory.path());
             let mut recorder = observe(&receiver, Recorder::taking(AUTOMATION));
             sender
-                .send(&receiver.0.route.target(), TEXT, None, REQUEST_ID)
+                .send(
+                    &receiver.0.route.target(),
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             let consumed = recorder.seen().remove(0);
@@ -9085,7 +9277,12 @@ mod tests {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
             let recorder = observe(&receiver, Recorder::taking(AUTOMATION));
             sender
-                .send(&receiver.0.route.target(), TEXT, None, REQUEST_ID)
+                .send(
+                    &receiver.0.route.target(),
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             let consumed = recorder.seen().remove(0);
@@ -9108,7 +9305,12 @@ mod tests {
             let (_directory, host, sender, receiver) = conversation(InboundPolicy::Accept);
             let recorder = observe(&receiver, Recorder::taking(AUTOMATION));
             sender
-                .send(&receiver.0.route.target(), TEXT, None, REQUEST_ID)
+                .send(
+                    &receiver.0.route.target(),
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             let consumed = recorder.seen().remove(0);
@@ -9131,7 +9333,13 @@ mod tests {
             let origin = SendOrigin::Automation(AUTOMATION.into());
             let target = word_target(&sender, &receiver.0.route);
             sender
-                .send_from(&origin, &target, TEXT, None, REQUEST_ID)
+                .send_from(
+                    &origin,
+                    &target,
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             let claim = receiver.claim().unwrap();
@@ -9164,7 +9372,12 @@ mod tests {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Auto);
             let recorder = observe(&receiver, Recorder::taking(AUTOMATION));
             let sent = sender
-                .send(&receiver.0.route.target(), TEXT, None, REQUEST_ID)
+                .send(
+                    &receiver.0.route.target(),
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             let consumed = recorder.seen().remove(0);
@@ -9178,7 +9391,7 @@ mod tests {
                     handle,
                     REPLY_TEXT,
                     Some(&consumed.key),
-                    REPLY_REQUEST_ID,
+                    RequestIdentity::call(REPLY_REQUEST_ID),
                 )
                 .await
                 .unwrap();
@@ -9274,11 +9487,22 @@ mod tests {
             let target = word_target(&sender, &receiver.0.route);
             stop(&sender);
             let sent = sender
-                .send_from(&origin, &target, TEXT, None, REQUEST_ID)
+                .send_from(
+                    &origin,
+                    &target,
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .map(|receipt| receipt.status);
             let published = sender
-                .publish_from(&origin, topic_audience(), OTHER_TEXT, ORIGINAL_REQUEST_ID)
+                .publish_from(
+                    &origin,
+                    topic_audience(),
+                    OTHER_TEXT,
+                    RequestIdentity::call(ORIGINAL_REQUEST_ID),
+                )
                 .await
                 .map(|receipt| receipt.recipients[0].status.clone());
             let expected = expected
@@ -9300,11 +9524,23 @@ mod tests {
             let target = word_target(&sender, &receiver.0.route);
             let origin = SendOrigin::Automation(AUTOMATION.into());
             let first = sender
-                .send_from(&origin, &target, TEXT, None, REQUEST_ID)
+                .send_from(
+                    &origin,
+                    &target,
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             let retried = sender
-                .send_from(&origin, &target, TEXT, None, REQUEST_ID)
+                .send_from(
+                    &origin,
+                    &target,
+                    TEXT,
+                    None,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             assert_eq!(retried, first);
@@ -9313,7 +9549,13 @@ mod tests {
                 SendOrigin::Automation(OTHER_AUTOMATION.into()),
             ] {
                 let reused = sender
-                    .send_from(&origin, &target, TEXT, None, REQUEST_ID)
+                    .send_from(
+                        &origin,
+                        &target,
+                        TEXT,
+                        None,
+                        RequestIdentity::call(REQUEST_ID),
+                    )
                     .await
                     .unwrap_err();
                 assert_eq!(
@@ -9321,6 +9563,116 @@ mod tests {
                     (SendFailureKind::Invalid, REUSED_REQUEST)
                 );
             }
+            assert_eq!(receiver.claim().unwrap().messages().len(), 1);
+        });
+    }
+
+    fn keyed() -> RequestIdentity {
+        RequestIdentity::Key(RETRY_KEY.into())
+    }
+
+    /// Makes every send `session` issued one it can no longer vouch for.
+    fn outlive_retries(session: &PeerSession, outlive: fn(&mut Issued)) {
+        for outgoing in lock(&session.0.state).outgoing.values_mut() {
+            outlive(&mut outgoing.issued);
+        }
+    }
+
+    fn past_the_window(issued: &mut Issued) {
+        issued.issued_ms -= 2 * RETRY_WINDOW.as_millis() as u64;
+    }
+
+    fn under_another_policy(issued: &mut Issued) {
+        issued.epoch += 1;
+    }
+
+    #[test_case(past_the_window; "past_the_window")]
+    #[test_case(under_another_policy; "under_another_policy")]
+    fn a_keyed_retry_past_the_local_window_asks_the_hub(outlive: fn(&mut Issued)) {
+        smol::block_on(async {
+            let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
+            let target = word_target(&sender, &receiver.0.route);
+            let first = sender
+                .send_named(&target, TEXT, None, keyed())
+                .await
+                .unwrap();
+            outlive_retries(&sender, outlive);
+
+            let retried = sender
+                .send_named(&target, TEXT, None, keyed())
+                .await
+                .unwrap();
+
+            assert_eq!(retried, first);
+            assert_eq!(receiver.claim().unwrap().messages().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_keyed_retry_with_other_text_is_a_conflict_before_it_leaves() {
+        smol::block_on(async {
+            let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
+            let target = word_target(&sender, &receiver.0.route);
+            sender
+                .send_named(&target, TEXT, None, keyed())
+                .await
+                .unwrap();
+
+            let reused = sender
+                .send_named(&target, OTHER_TEXT, None, keyed())
+                .await
+                .unwrap_err();
+
+            assert_eq!(reused, REQUEST_CONFLICT);
+            assert_eq!(receiver.claim().unwrap().messages().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_call_without_a_key_keeps_the_run_and_call_identity() {
+        smol::block_on(async {
+            let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
+            let target = word_target(&sender, &receiver.0.route);
+            let call = || RequestIdentity::call(REQUEST_ID);
+            let first = sender
+                .send_named(&target, TEXT, None, call())
+                .await
+                .unwrap();
+            let retried = sender
+                .send_named(&target, TEXT, None, call())
+                .await
+                .unwrap();
+            assert_eq!(retried, first);
+            assert!(lock(&sender.0.state).outgoing.contains_key(REQUEST_ID));
+            outlive_retries(&sender, past_the_window);
+
+            let expired = sender.send_named(&target, TEXT, None, call()).await;
+
+            assert_eq!(expired.unwrap_err(), RETRY_EXPIRED);
+            assert_eq!(receiver.claim().unwrap().messages().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_keyed_publication_replayed_after_a_restart_keeps_its_first_receipt() {
+        smol::block_on(async {
+            let (directory, host, publisher) = publisher_fixture(MessagingConfig::default());
+            let receiver = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
+            let first = publisher
+                .publish(topic_audience(), TEXT, keyed())
+                .await
+                .unwrap();
+            let descriptor = publisher.descriptor();
+            publisher.close();
+            let restarted = host.register(descriptor).unwrap();
+
+            let replayed = restarted
+                .publish(topic_audience(), TEXT, keyed())
+                .await
+                .unwrap();
+
+            assert_eq!(replayed.message_id, first.message_id);
+            assert_eq!(replayed.recipients.len(), first.recipients.len());
             assert_eq!(receiver.claim().unwrap().messages().len(), 1);
         });
     }
@@ -9409,12 +9761,17 @@ mod tests {
                         &automation,
                         topic_audience(),
                         OTHER_TEXT,
-                        ORIGINAL_REQUEST_ID,
+                        RequestIdentity::call(ORIGINAL_REQUEST_ID),
                     )
                     .await
                     .unwrap();
                 return sender
-                    .publish_from(&automation, topic_audience(), TEXT, REQUEST_ID)
+                    .publish_from(
+                        &automation,
+                        topic_audience(),
+                        TEXT,
+                        RequestIdentity::call(REQUEST_ID),
+                    )
                     .await
                     .unwrap_err();
             }
@@ -9423,13 +9780,24 @@ mod tests {
                     topic: TOPIC_PATTERN.into(),
                 };
                 return sender
-                    .publish_from(&automation, wildcard, TEXT, REQUEST_ID)
+                    .publish_from(
+                        &automation,
+                        wildcard,
+                        TEXT,
+                        RequestIdentity::call(REQUEST_ID),
+                    )
                     .await
                     .unwrap_err();
             }
             Cause::RecipientRate => {
                 sender
-                    .send_from(&automation, &target, OTHER_TEXT, None, ORIGINAL_REQUEST_ID)
+                    .send_from(
+                        &automation,
+                        &target,
+                        OTHER_TEXT,
+                        None,
+                        RequestIdentity::call(ORIGINAL_REQUEST_ID),
+                    )
                     .await
                     .unwrap();
                 (automation, target, TEXT, None)
@@ -9478,7 +9846,13 @@ mod tests {
             Cause::RecipientRefuses | Cause::Unrecorded => (automation, target, TEXT, None),
         };
         sender
-            .send_from(&origin, &target, text, reply_to.as_ref(), REQUEST_ID)
+            .send_from(
+                &origin,
+                &target,
+                text,
+                reply_to.as_ref(),
+                RequestIdentity::call(REQUEST_ID),
+            )
             .await
             .unwrap_err()
     }
@@ -9648,7 +10022,7 @@ mod tests {
             &target,
             TEXT,
             None,
-            REQUEST_ID,
+            RequestIdentity::call(REQUEST_ID),
         ));
         assert_eq!(
             sent.map(|receipt| receipt.status)
@@ -9662,8 +10036,13 @@ mod tests {
         let answers = [STATUS_UNKNOWN, STATUS_UNKNOWN].map(HubAnswer::Status);
         let (_directory, hub, session, target) = scripted(answers);
         for _ in 0..2 {
-            let receipt =
-                smol::block_on(session.send_named(&target, TEXT, None, REQUEST_ID)).unwrap();
+            let receipt = smol::block_on(session.send_named(
+                &target,
+                TEXT,
+                None,
+                RequestIdentity::call(REQUEST_ID),
+            ))
+            .unwrap();
             assert_eq!(receipt.status, UNKNOWN);
         }
         let sent = lock(&hub.sent);
@@ -9770,7 +10149,10 @@ mod tests {
                 generation: token().unwrap(),
             }
             .target();
-            let receipt = session.send(&target, TEXT, None, REQUEST_ID).await.unwrap();
+            let receipt = session
+                .send(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
+                .await
+                .unwrap();
             assert_eq!(
                 (receipt.status.as_str(), receipt.reason.as_deref()),
                 (STATUS_UNAVAILABLE, Some(NO_HUB))

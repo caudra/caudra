@@ -201,7 +201,7 @@ fn execute(
                 from: message.from.clone(),
                 topic,
                 text,
-                key: None,
+                key: message.key.clone(),
             };
             (message, command)
         }
@@ -210,7 +210,7 @@ fn execute(
             let command = MailCommand::Broadcast {
                 from: message.from.clone(),
                 text,
-                key: None,
+                key: message.key.clone(),
             };
             (message, command)
         }
@@ -220,7 +220,7 @@ fn execute(
                 from: message.from.clone(),
                 to,
                 text,
-                key: None,
+                key: message.key.clone(),
             };
             (message, command)
         }
@@ -977,7 +977,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::process::ExitCode;
 
-    use caudra_agent::peers::hub::{HubHistory, MailRouter, MemoryMailStore, RouterOptions};
+    use caudra_agent::peers::hub::{
+        HubHistory, MailRouter, MemoryMailStore, REQUEST_CONFLICT, RouterOptions,
+    };
     use caudra_agent::peers::mail::{CommandAnswer, MailCommand, SenderNode};
     use caudra_agent::peers::setup::{HubReach, Level, SetupFacts, check};
     use caudra_agent::peers::{
@@ -1037,6 +1039,8 @@ mod tests {
     const WORKER_ROUTE: &str = "p1:host:worker:generation";
     const NOT_A_MESSAGE_COMMAND: &str = "expected a message command";
     const HUB_NODE: &str = "hub";
+    const RETRY_KEY: &str = "build-1042";
+    const OTHER_TEXT: &str = "Nightly build 1043 failed";
     /// Keeps the fixed message times above within the hub's history.
     const KEPT_DAYS: u64 = 36_500;
     #[cfg(unix)]
@@ -1738,5 +1742,62 @@ mod tests {
                 .any(|line| line == format!("{}: {NO_HUB}", Level::Error.label())),
             "{printed}"
         );
+    }
+
+    #[test_case(&["send", "--to", HANDLE]; "send")]
+    #[test_case(&["publish", "--topic", TOPIC]; "publish")]
+    #[test_case(&["broadcast"]; "broadcast")]
+    fn key_flag_reaches_the_hub_command(args: &[&str]) {
+        let mut asked = None;
+        let mut ask = |command: MailCommand| {
+            let audience = match command {
+                MailCommand::Send { .. } => PeerAudience::Direct,
+                _ => topic(),
+            };
+            asked = Some(command);
+            Ok(CommandAnswer::Receipt {
+                receipt: receipt(audience, &[QUEUED]),
+                replay: false,
+            })
+        };
+        let args: Vec<&str> = args
+            .iter()
+            .copied()
+            .chain(["--key", RETRY_KEY, TEXT])
+            .collect();
+
+        let (code, ..) = run_with(&mut ask, &args).unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        let key = match asked {
+            Some(
+                MailCommand::Send { key, .. }
+                | MailCommand::Publish { key, .. }
+                | MailCommand::Broadcast { key, .. },
+            ) => key,
+            command => panic!("{NOT_A_MESSAGE_COMMAND}: {command:?}"),
+        };
+        assert_eq!(key.as_deref(), Some(RETRY_KEY));
+    }
+
+    #[test_case(&["send", "--to", HANDLE]; "send")]
+    #[test_case(&["publish", "--topic", TOPIC]; "publish")]
+    fn a_conflicting_key_exits_with_failure(args: &[&str]) {
+        let fixture = history();
+        let keyed = |text| {
+            let args: Vec<&str> = args
+                .iter()
+                .copied()
+                .chain(["--key", RETRY_KEY, text])
+                .collect();
+            run(&fixture, &args)
+        };
+        let (first, _) = keyed(TEXT).unwrap();
+        let (replayed, _) = keyed(TEXT).unwrap();
+        assert_eq!(replayed, first);
+
+        let conflict = keyed(OTHER_TEXT).unwrap_err();
+
+        assert_eq!(conflict.to_string(), REQUEST_CONFLICT);
     }
 }

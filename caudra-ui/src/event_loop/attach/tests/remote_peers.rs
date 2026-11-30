@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use caudra_agent::peers::{
-    PeerDecisionResult, PeerDescriptor, PeerHost, PeerSession, handle_address, history_retention,
+    PeerDecisionResult, PeerDescriptor, PeerHost, PeerSession, RequestIdentity, handle_address,
+    history_retention,
 };
 use caudra_agent::{AgentConfig, AgentMode};
 use caudra_config::{Feature, FeatureFlags, InboundPolicy, MessagingConfig};
@@ -193,7 +194,12 @@ impl Messaging {
                 .expect(UNLISTED)
                 .target;
             self.sender
-                .send(&target, HELD_TEXT, None, HELD_REQUEST)
+                .send(
+                    &target,
+                    HELD_TEXT,
+                    None,
+                    RequestIdentity::Call(HELD_REQUEST.into()),
+                )
                 .await
                 .expect(UNSENT);
         });
@@ -234,7 +240,12 @@ impl Messaging {
         let topic = PeerAudience::Topic {
             topic: WORK_TOPIC.into(),
         };
-        smol::block_on(self.sender.publish(topic, WORK_TEXT, request)).expect(UNPUBLISHED);
+        smol::block_on(self.sender.publish(
+            topic,
+            WORK_TEXT,
+            RequestIdentity::Call(request.into()),
+        ))
+        .expect(UNPUBLISHED);
     }
 
     /// Whether the host's session asked its model about `text` since the last call.

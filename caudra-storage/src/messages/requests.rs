@@ -47,6 +47,9 @@ pub const REQUEST_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 /// Unexpired keys held at most. Past it a new key is refused; no unexpired
 /// key is ever evicted to make room.
 pub const MAX_MAIL_REQUESTS: u64 = 100_000;
+pub const MAX_REQUEST_KEY_BYTES: usize = 128;
+pub const INVALID_REQUEST_KEY: &str =
+    "A retry key is 1 to 128 bytes of text, not only whitespace, with no control characters";
 const TIME_FIELD: &str = "mail_requests time";
 const BYTES_FIELD: &str = "mail_requests.charged_bytes";
 const COUNT_FIELD: &str = "mail_requests count";
@@ -65,6 +68,19 @@ pub struct RequestKey {
     pub principal: String,
     pub namespace: RequestNamespace,
     pub key: String,
+}
+
+/// Refuses a retry key that is empty, longer than
+/// [`MAX_REQUEST_KEY_BYTES`], only whitespace, or holds a control character.
+pub fn check_request_key(key: &str) -> Result<(), &'static str> {
+    if key.is_empty()
+        || key.len() > MAX_REQUEST_KEY_BYTES
+        || key.trim().is_empty()
+        || key.chars().any(char::is_control)
+    {
+        return Err(INVALID_REQUEST_KEY);
+    }
+    Ok(())
 }
 
 /// The attempt asking for a key: which hub run makes it, and how long an
@@ -434,8 +450,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Attempt, MAX_MAIL_REQUESTS, REQUEST_RETENTION_MS, RequestEnvelope, RequestError,
-        RequestKey, RequestNamespace, Reserved,
+        Attempt, INVALID_REQUEST_KEY, MAX_MAIL_REQUESTS, MAX_REQUEST_KEY_BYTES,
+        REQUEST_RETENTION_MS, RequestEnvelope, RequestError, RequestKey, RequestNamespace,
+        Reserved, check_request_key,
     };
     use crate::StateDir;
     use crate::messages::{MessageLog, Retention};
@@ -481,6 +498,22 @@ mod tests {
 
     fn caller_key() -> RequestKey {
         key(PRINCIPAL, RequestNamespace::Caller)
+    }
+
+    #[test_case(KEY.to_owned(), true; "plain")]
+    #[test_case("ünïcode ключ".to_owned(), true; "unicode")]
+    #[test_case("k".repeat(MAX_REQUEST_KEY_BYTES), true; "at_the_limit")]
+    #[test_case("é".repeat(MAX_REQUEST_KEY_BYTES / 2 + 1), false; "over_the_limit_in_bytes")]
+    #[test_case(String::new(), false; "empty")]
+    #[test_case(" \t ".to_owned(), false; "blank")]
+    #[test_case("deploy\n42".to_owned(), false; "control_character")]
+    fn a_retry_key_is_bounded_nonblank_text(key: String, valid: bool) {
+        let expected = if valid {
+            Ok(())
+        } else {
+            Err(INVALID_REQUEST_KEY)
+        };
+        assert_eq!(check_request_key(&key), expected);
     }
 
     fn attempt(run: &str, now_ms: u64) -> Attempt<'_> {

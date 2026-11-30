@@ -26,8 +26,9 @@ pub use groups::{
 };
 pub(crate) use groups::{COMMISSION_GROUP_SCHEMA, SCHEMA as GROUP_SCHEMA};
 pub use requests::{
-    Attempt, MAX_MAIL_REQUESTS, MailRequests, REQUEST_RETENTION_MS, RequestEnvelope, RequestError,
-    RequestKey, RequestNamespace, Reserved, process_run,
+    Attempt, INVALID_REQUEST_KEY, MAX_MAIL_REQUESTS, MAX_REQUEST_KEY_BYTES, MailRequests,
+    REQUEST_RETENTION_MS, RequestEnvelope, RequestError, RequestKey, RequestNamespace, Reserved,
+    check_request_key, process_run,
 };
 
 use crate::StateDir;

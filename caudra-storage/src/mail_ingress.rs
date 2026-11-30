@@ -176,7 +176,8 @@ impl fmt::Debug for SecretHash {
 pub struct IngressRequest {
     pub token: MailTokenId,
     pub request_id: String,
-    pub body_sha256: [u8; SECRET_HASH_BYTES],
+    /// What makes a repeat the same request, never how it was written.
+    pub digest: [u8; SECRET_HASH_BYTES],
     /// Charged against the daily byte budget.
     pub bytes: u64,
 }
@@ -363,7 +364,7 @@ impl IngressTokens {
         Ok(requests::peek(
             connection,
             &request.key(),
-            &request.body_sha256,
+            &request.digest,
             &attempt(now_ms),
         )?
         .map(earlier))
@@ -405,9 +406,7 @@ impl IngressTokens {
         let now = to_i64(now_ms, TIME_FIELD)?;
         let key = request.key();
         let attempt = attempt(now_ms);
-        if let Some(reserved) =
-            requests::existing(&transaction, &key, &request.body_sha256, &attempt)?
-        {
+        if let Some(reserved) = requests::existing(&transaction, &key, &request.digest, &attempt)? {
             let reservation = earlier(reserved);
             if reservation == Reservation::Charged {
                 transaction.commit()?;
@@ -441,13 +440,7 @@ impl IngressTokens {
         if bytes.saturating_add(charged) > daily_bytes {
             return Ok(Reservation::DailyBytes);
         }
-        match requests::insert(
-            &transaction,
-            &key,
-            &request.body_sha256,
-            &attempt,
-            request.bytes,
-        ) {
+        match requests::insert(&transaction, &key, &request.digest, &attempt, request.bytes) {
             Ok(()) => {}
             Err(RequestError::Full) => return Ok(Reservation::Full),
             Err(RequestError::Session(error)) => return Err(error),
@@ -653,7 +646,7 @@ mod tests {
         IngressRequest {
             token,
             request_id: request_id.into(),
-            body_sha256: [body; 32],
+            digest: [body; 32],
             bytes: BODY_BYTES,
         }
     }
