@@ -22,8 +22,10 @@ const PREVIEW_SCALE = "__caudraPreviewScale"
 export const SHOWN_HEIGHT = "__caudraShownHeight"
 const IMAGE_HEIGHT = "__caudraHeight"
 const PACKAGE_ENTRY = /[\\/]@excalidraw[\\/]excalidraw[\\/]dist[\\/](dev|prod)[\\/]index\.js$/
+const EXCALIDRAW_MODULE = /[\\/]@excalidraw[\\/]/
 const LOCK = "__caudraLocked"
 export const NEVER_LOCKED = "The build bundled no entry of the pinned Excalidraw that the lockdown recognises, so it would ship the package unlocked"
+export const UNLOCKED_ENTRY = "The build bundled code of the pinned Excalidraw that the lockdown did not lock, beside the entry it locked, so it would ship the package unlocked"
 const PRELUDE = `const ${LOCK} = (action) => {
   if (!${JSON.stringify(LOCKED_ACTIONS)}.includes(action.name)) return action;
   const { PanelComponent, ...locked } = action;
@@ -129,21 +131,34 @@ const EDITS: readonly Edit[] = [
   },
 ]
 
+/** The text of the pinned Excalidraw that an edit changes, in either build. */
+const UNLOCKED_CODE = EDITS.flatMap(({ dev, prod }) => [dev[0], prod[0]])
+
+type Bundle = Record<string, { type: "chunk"; moduleIds: readonly string[] } | { type: "asset" }>
+
 /** The plugin that locks the pinned Excalidraw down as `lockedDown` says. A `required` one fails the
- * build whose bundle took no entry it locked down, as when the package's entry moved where
- * `excalidrawBuild` does not look, so the build never ships the package unlocked. */
+ * build whose bundle took no entry it locked down, or took a module of the package holding code an
+ * edit changes that it did not lock, as when the package's entry moved where `excalidrawBuild` does
+ * not look, so the build never ships the package unlocked. */
 export function excalidrawLockdown({ required = false } = {}) {
-  let locked = false
+  const locked = new Set<string>()
+  const unlocked = new Set<string>()
   return {
     name: "excalidraw-lockdown",
     transform(code: string, id: string) {
       const build = excalidrawBuild(id)
-      if (build === null) return null
-      locked = true
+      if (build === null) {
+        if (EXCALIDRAW_MODULE.test(id) && UNLOCKED_CODE.some((found) => code.includes(found))) unlocked.add(id)
+        return null
+      }
+      locked.add(id)
       return lockedDown(code, build)
     },
-    generateBundle(this: { error: (message: string) => void }) {
-      if (required && !locked) this.error(NEVER_LOCKED)
+    generateBundle(this: { error: (message: string) => void }, _: unknown, bundle: Bundle) {
+      if (!required) return
+      const bundled = Object.values(bundle).flatMap((output) => (output.type === "chunk" ? output.moduleIds : []))
+      if (!bundled.some((id) => locked.has(id))) this.error(NEVER_LOCKED)
+      else if (bundled.some((id) => unlocked.has(id))) this.error(UNLOCKED_ENTRY)
     },
   }
 }

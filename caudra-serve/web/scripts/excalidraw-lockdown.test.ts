@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
+import { readdirSync, readFileSync } from "node:fs"
+import { join, resolve } from "node:path"
 
-import { excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, SHOWN_HEIGHT, WATCH_INSERTS, type Build } from "./excalidraw-lockdown"
+import { excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, SHOWN_HEIGHT, UNLOCKED_ENTRY, WATCH_INSERTS, type Build } from "./excalidraw-lockdown"
 
 const PACKAGE = resolve(import.meta.dirname, "../node_modules/@excalidraw/excalidraw/dist")
 const BUILDS: readonly Build[] = ["dev", "prod"]
@@ -87,14 +87,40 @@ test.each([
   expect(excalidrawBuild(id)).toBe(build as Build | null)
 })
 
-test.each<[string, string | null, boolean, string | null]>([
-  ["a build that locked the entry down", `${PACKAGE}/prod/index.js`, true, null],
-  ["a build whose bundle took no entry it recognised", null, true, NEVER_LOCKED],
-  ["the dev server's prebundle, which may take the entry later", null, false, null],
-])("%s passes or fails as it should", (_, id, required, failure) => {
+const LOCKED_ENTRY = `${PACKAGE}/prod/index.js`
+/** Where a later version might put the entry, which the lockdown does not recognise. */
+const MOVED_ENTRY = `${PACKAGE}/prod/index.mjs`
+
+/** What the plugin, `required` or not, says of a bundle of the modules `bundled`, of which it
+ * transformed `transformed`, each holding the code of the pinned prod entry. */
+function bundleErrors(required: boolean, transformed: readonly string[], bundled: readonly string[]): string[] {
   const plugin = excalidrawLockdown({ required })
-  if (id !== null) plugin.transform(entry("prod"), id)
+  for (const id of transformed) plugin.transform(entry("prod"), id)
   const errors: string[] = []
-  plugin.generateBundle.call({ error: (message: string) => void errors.push(message) })
-  expect(errors).toEqual(failure === null ? [] : [failure])
+  plugin.generateBundle.call({ error: (message: string) => void errors.push(message) }, {}, { "index.js": { type: "chunk", moduleIds: bundled } })
+  return errors
+}
+
+test.each<[string, string[], string[], boolean, string | null]>([
+  ["a build that locked the entry down", [LOCKED_ENTRY], [LOCKED_ENTRY], true, null],
+  ["a build whose bundle took no entry it recognised", [MOVED_ENTRY], [MOVED_ENTRY], true, NEVER_LOCKED],
+  ["a build whose bundle left out the entry it locked", [LOCKED_ENTRY], [], true, NEVER_LOCKED],
+  ["a build whose bundle took the entry it locked beside one it did not lock", [LOCKED_ENTRY, MOVED_ENTRY], [LOCKED_ENTRY, MOVED_ENTRY], true, UNLOCKED_ENTRY],
+  ["the dev server's prebundle, which may take the entry later", [], [], false, null],
+])("%s passes or fails as it should", (_, transformed, bundled, required, failure) => {
+  expect(bundleErrors(required, transformed, bundled)).toEqual(failure === null ? [] : [failure])
+})
+
+/** Every script file under `folder`. */
+function scripts(folder: string): string[] {
+  return readdirSync(folder, { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".js")).map((name) => join(folder, name))
+}
+
+test.each(BUILDS)("a build that bundles every script of the pinned %s build passes", (build) => {
+  const plugin = excalidrawLockdown({ required: true })
+  const bundled = scripts(`${PACKAGE}/${build}`)
+  for (const id of bundled) plugin.transform(readFileSync(id, "utf8"), id)
+  const errors: string[] = []
+  plugin.generateBundle.call({ error: (message: string) => void errors.push(message) }, {}, { "index.js": { type: "chunk", moduleIds: bundled } })
+  expect(errors).toEqual([])
 })
