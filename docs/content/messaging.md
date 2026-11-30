@@ -338,6 +338,12 @@ The requester also reaches its commissions through the [`task_control`](/docs/to
 
 The outcome and reports go to the requester's messaging name. A session that holds none when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub. The hub generates it from the session id, as it generates other names, and pins it to the session's machine. The tool's answer names it, and the session answers to it from then on. The hub forgets a generated name 30 days after its session was last seen, unless mail still waits for it.
 
+### Repeated requests
+
+Each request has a key. By default it names the `code` call that made the request, and a snippet can pass its own with `{ key }`. When the requester sends a key again with the same target, text, and deadline, the hub creates no new commission. It answers with the first commission and the receipt of its request, so a [resumed run](/docs/code/#runs-that-caudra-stopped) that makes the call again gets the same answer. The same key with a different request fails. If the hub recorded the request but stopped before it mailed it, the repeat mails it, and the assignee never gets it twice.
+
+The hub keeps a key while its commission is unfinished and for as long as it keeps the finished commission, so a run resumed after that requests again. It mails a recorded request on a repeat only within 30 days of the request. A key belongs to the requesting agent, so a session that comes back to the hub as a different agent requests again.
+
 ### Reports and the outcome
 
 While the assignee holds a commission, `messaging.report_commission` mails the requester a report of one of three kinds:

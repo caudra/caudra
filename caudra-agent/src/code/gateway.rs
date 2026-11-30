@@ -1556,6 +1556,7 @@ impl ScriptHost for Gateway {
             args,
             kwargs,
             timeout: None,
+            key: None,
         }
     }
 
@@ -1820,6 +1821,7 @@ mod tests {
                         args: Vec::new(),
                         kwargs: Map::new(),
                         timeout: None,
+                        key: None,
                     })
                 {
                     call.await.expect("the lookup runs");
@@ -1888,6 +1890,7 @@ mod tests {
                 args: Vec::new(),
                 kwargs,
                 timeout: None,
+                key: None,
             },
         )
         .await
@@ -2418,6 +2421,7 @@ mod tests {
             args: Vec::new(),
             kwargs,
             timeout: None,
+            key: None,
         };
         invoke(gateway, call).await
     }
@@ -2583,6 +2587,7 @@ mod tests {
                 args: Vec::new(),
                 kwargs: Map::new(),
                 timeout: None,
+                key: None,
             },
         ))
         .unwrap_err();
@@ -2613,6 +2618,7 @@ mod tests {
                 args: topic.map(Value::from).into_iter().collect(),
                 kwargs: Map::new(),
                 timeout: None,
+                key: None,
             },
         ))
     }
@@ -2805,6 +2811,7 @@ mod tests {
             args: Vec::new(),
             kwargs: Map::new(),
             timeout: None,
+            key: None,
         };
         let reply = smol::block_on(invoke(&gateway, call));
         assert_eq!(verdict(&reply), expected, "{reply:?}");
@@ -2835,6 +2842,7 @@ mod tests {
             args: Vec::new(),
             kwargs: Map::new(),
             timeout: None,
+            key: None,
         };
         let (reply, ()) = smol::block_on(future::zip(invoke(&gateway, call), async {
             gateway.expire();
@@ -2866,6 +2874,7 @@ mod tests {
             args: Vec::new(),
             kwargs: Map::new(),
             timeout: Some(CALL_TIMEOUT),
+            key: None,
         };
         let error = smol::block_on(invoke(&gateway, call)).unwrap_err();
         let settled: Vec<CodeCall> = events
@@ -2906,6 +2915,7 @@ mod tests {
                 args: Vec::new(),
                 kwargs: Map::new(),
                 timeout: None,
+                key: None,
             },
         ))
     }
@@ -3101,6 +3111,7 @@ mod tests {
             args: Vec::new(),
             kwargs: Map::new(),
             timeout,
+            key: None,
         };
         let reply = smol::block_on(invoke(&gateway, call));
         (reply, gateway.finish())
@@ -3271,6 +3282,7 @@ mod tests {
                         args: vec![json!(AUTOMATION_NAME)],
                         kwargs: Map::new(),
                         timeout: None,
+                        key: None,
                     },
                 )
                 .await
@@ -3504,6 +3516,7 @@ mod tests {
                     args: argument.into_iter().map(Value::from).collect(),
                     kwargs: Map::new(),
                     timeout: None,
+                    key: None,
                 },
             )
             .await;

@@ -15,7 +15,7 @@ pub use commissions::{
     MAX_OPEN_PER_ASSIGNEE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REASON_BYTES, MAX_REPORT_BYTES,
     MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_RESULT_BYTES, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE,
     NewCommission, NewGuidance, NewReport, NoteKind, Placement, REPORTS_EXHAUSTED,
-    REPORTS_TOO_FAST, ReportKind, Requested,
+    REPORTS_TOO_FAST, Replay, ReportKind, Requested, request_digest,
 };
 pub use groups::{
     Assignment, DEFAULT_CONCURRENCY, DEFAULT_MAX_ATTEMPTS, GroupChange, GroupPolicy, LEASE_MS,
@@ -46,6 +46,9 @@ const MESSAGE_COLUMNS: &str = "m.seq, m.sender_route, m.message_id, m.kind, m.to
     m.sender_session, m.sender_name, m.sender_handle, m.sender_cwd, m.sender_mode, \
     m.sender_permission, m.external, m.text, m.reply_to, m.created_ms, m.sender_automation, \
     m.sender_node, m.sender_token, m.sender_node_label, m.sender_hold";
+/// Every column of `deliveries`, in the order [`delivery_record`] reads them.
+const DELIVERY_COLUMNS: &str =
+    "seq, recipient_session, recipient_name, recipient_handle, status, reason, updated_ms";
 /// Topics arrive as one JSON array rather than a parameter each, so a pattern
 /// may match more topics than SQLite allows parameters.
 const TOPICS_FILTER: &str = "m.kind = 'topic' AND m.topic IN (SELECT value FROM json_each(?3))";
@@ -357,22 +360,7 @@ impl MessageLog {
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (seq, inserted) = insert_message(&transaction, message)?;
-        for recipient in recipients {
-            transaction.execute(
-                "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
-                    status, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (seq, recipient_session) DO NOTHING",
-                params![
-                    seq,
-                    recipient.session,
-                    recipient.name,
-                    recipient.handle,
-                    PENDING,
-                    created
-                ],
-            )?;
-        }
+        insert_deliveries(&transaction, seq, recipients, created)?;
         let work = match message.audience.topic() {
             Some(topic) if inserted => {
                 append_topic_event(&transaction, seq, topic, message)?;
@@ -647,23 +635,12 @@ impl MessageLog {
         if seqs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut statement = self.database.connection().prepare(
-            "SELECT seq, recipient_session, recipient_name, recipient_handle, status, reason,
-                updated_ms
+        let mut statement = self.database.connection().prepare(&format!(
+            "SELECT {DELIVERY_COLUMNS}
              FROM deliveries WHERE seq IN (SELECT value FROM json_each(?1))
-             ORDER BY seq DESC, recipient_name, recipient_session",
-        )?;
-        let deliveries = statement.query_map([json_list(seqs, "seqs")?], |row| {
-            Ok(DeliveryRecord {
-                seq: row.get(0)?,
-                recipient_session: row.get(1)?,
-                recipient_name: row.get(2)?,
-                recipient_handle: row.get(3)?,
-                status: row.get(4)?,
-                reason: row.get(5)?,
-                updated_ms: row_u64(row, 6)?,
-            })
-        })?;
+             ORDER BY seq DESC, recipient_name, recipient_session"
+        ))?;
+        let deliveries = statement.query_map([json_list(seqs, "seqs")?], delivery_record)?;
         Ok(deliveries.collect::<Result<_, _>>()?)
     }
 
@@ -749,6 +726,44 @@ fn insert_message(
         |row| row.get(0),
     )?;
     Ok((seq, inserted > 0))
+}
+
+/// Adds a pending delivery of message `seq` for each of `recipients` that lacks one.
+fn insert_deliveries(
+    connection: &Connection,
+    seq: i64,
+    recipients: &[MessageRecipient],
+    created: i64,
+) -> Result<(), MessageLogError> {
+    for recipient in recipients {
+        connection.execute(
+            "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
+                status, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (seq, recipient_session) DO NOTHING",
+            params![
+                seq,
+                recipient.session,
+                recipient.name,
+                recipient.handle,
+                PENDING,
+                created
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn delivery_record(row: &Row<'_>) -> rusqlite::Result<DeliveryRecord> {
+    Ok(DeliveryRecord {
+        seq: row.get(0)?,
+        recipient_session: row.get(1)?,
+        recipient_name: row.get(2)?,
+        recipient_handle: row.get(3)?,
+        status: row.get(4)?,
+        reason: row.get(5)?,
+        updated_ms: row_u64(row, 6)?,
+    })
 }
 
 /// Appends the `topic` event of the message recorded as `seq`, with the

@@ -119,10 +119,11 @@ impl JsRunner {
             Ok(image) => image,
             Err(message) => return unavailable(message),
         };
-        let resumed = smol::unblock(move || {
-            StoredJournal::resume(SessionDatabase::open(&state_dir)?, run_id)
-        })
-        .await;
+        let resumed = {
+            let run_id = run_id.clone();
+            smol::unblock(move || StoredJournal::resume(SessionDatabase::open(&state_dir)?, run_id))
+                .await
+        };
         let (journal_sink, journal) = match resumed {
             Ok(resumed) => resumed,
             Err(error) => return unavailable(error.to_string()),
@@ -146,6 +147,7 @@ impl JsRunner {
         let run = Prepared {
             image,
             javascript,
+            run_id,
             journal,
             journal_sink: Some(journal_sink),
             shared: Shared::new(store),
@@ -253,8 +255,9 @@ impl JsRunner {
             inputs: Some(inputs.to_json()),
             call_budget: Some(MAX_HOST_CALLS),
         };
+        let run_id = ScriptRunId::generate().to_string();
         let (journal_sink, journal) = match record {
-            Some(record) => match begin(record, start_record).await {
+            Some(record) => match begin(record, run_id.clone(), start_record).await {
                 Ok((sink, journal)) => (Some(sink), journal),
                 Err(error) => return unavailable(error.to_string()),
             },
@@ -265,6 +268,7 @@ impl JsRunner {
         let run = Prepared {
             image,
             javascript,
+            run_id,
             journal,
             journal_sink,
             shared: shared.clone(),
@@ -337,6 +341,8 @@ impl PhaseSink for Status {
 struct Prepared {
     image: &'static Image,
     javascript: String,
+    /// Names the run in its calls' keys: its journal's id, or one of its own when it keeps none.
+    run_id: String,
     journal: Journal,
     journal_sink: Option<StoredJournal>,
     shared: SharedState,
@@ -358,6 +364,7 @@ impl Prepared {
         let Self {
             image,
             javascript,
+            run_id,
             journal,
             journal_sink,
             shared,
@@ -375,7 +382,10 @@ impl Prepared {
             status: status.clone(),
         };
         let sync = sync_host(namespaces, shared.clone());
-        let policy = Policy(host.clone());
+        let policy = Policy {
+            host: host.clone(),
+            run_id: run_id.clone(),
+        };
         let deadline_unix_ms = journal.start().deadline_unix_ms;
         let created =
             smol::unblock(move || DurableRun::new(image, journal, sync, sink, policy)).await;
@@ -392,7 +402,7 @@ impl Prepared {
             Ok(step) => step,
             Err(error) => return Some(failed(&error, &shared, started)),
         };
-        let mut calls = Calls::new(host, gone, deadline_unix_ms);
+        let mut calls = Calls::new(host, run_id, gone, deadline_unix_ms);
         let mut unhandled = None;
         let state = loop {
             unhandled = unhandled.or(step.unhandled.take());
@@ -472,6 +482,7 @@ enum Arrival {
 /// the host, and a call's timeout ends by the run's deadline.
 struct Calls {
     host: Arc<dyn ScriptHost>,
+    run_id: String,
     gone: Vec<String>,
     deadline_unix_ms: Option<u64>,
     /// Each call with the handle to wait on when a resume reattaches it.
@@ -483,10 +494,16 @@ struct Calls {
 }
 
 impl Calls {
-    fn new(host: Arc<dyn ScriptHost>, gone: Vec<String>, deadline_unix_ms: Option<u64>) -> Self {
+    fn new(
+        host: Arc<dyn ScriptHost>,
+        run_id: String,
+        gone: Vec<String>,
+        deadline_unix_ms: Option<u64>,
+    ) -> Self {
         let (arrivals, arrived) = flume::unbounded();
         Self {
             host,
+            run_id,
             gone,
             deadline_unix_ms,
             queued: VecDeque::new(),
@@ -522,7 +539,7 @@ impl Calls {
 
     fn admit(&mut self, call: &HostCall, handle: Option<Value>) {
         self.unsettled += 1;
-        match script_call(&*self.host, call) {
+        match script_call(&*self.host, &self.run_id, call) {
             Err(error) => self.reply(call.id, Err(error)),
             Ok(ScriptCall {
                 namespace: Some(namespace),
@@ -597,12 +614,16 @@ impl Calls {
 
 /// Which calls a resume may make again, as the host's modules say, which count against the
 /// run's budget (all but `help()`), and how a call the run refuses rejects.
-struct Policy(Arc<dyn ScriptHost>);
+struct Policy {
+    host: Arc<dyn ScriptHost>,
+    run_id: String,
+}
 
 impl CallPolicy for Policy {
     fn classify(&self, call: &HostCall) -> CallClass {
         CallClass {
-            replay_safe: script_call(&*self.0, call).is_ok_and(|call| self.0.replay_safe(&call)),
+            replay_safe: script_call(&*self.host, &self.run_id, call)
+                .is_ok_and(|call| self.host.replay_safe(&call)),
             charged: !is_help(call),
         }
     }
@@ -684,12 +705,13 @@ async fn stored_start(record: &RunRecord) -> Result<Store, String> {
 
 async fn begin(
     record: RunRecord,
+    run_id: String,
     start: StartRecord,
 ) -> Result<(StoredJournal, Journal), ScriptJournalError> {
     smol::unblock(move || {
         StoredJournal::begin(
             SessionDatabase::open(&record.state_dir)?,
-            ScriptRunId::generate().to_string(),
+            run_id,
             record.session_id,
             None,
             Some(record.tool_use_id),

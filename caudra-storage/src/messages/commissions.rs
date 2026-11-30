@@ -6,6 +6,7 @@
 //! transition but the lease holder's checks the revision the caller saw.
 
 use std::fmt;
+use std::slice;
 use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -17,7 +18,9 @@ use super::groups::{
     check_lease, lease_item, recover_expired, renew, work_name,
 };
 use super::{
-    MessageAudience, MessageLog, MessageLogError, NewMessage, insert_message, json_list, sql_ms,
+    DELIVERY_COLUMNS, DeliveryRecord, MESSAGE_COLUMNS, MessageAudience, MessageLog,
+    MessageLogError, MessageRecipient, NewMessage, StoredMessage, delivery_record,
+    insert_deliveries, insert_message, json_list, sql_ms, stored_message,
 };
 use crate::agents::agent_id;
 use crate::chains::{ChainStamp, chain_stamp};
@@ -357,8 +360,11 @@ pub struct NewCommission {
     pub requester_route: String,
     pub assignee: AgentId,
     pub key: String,
-    /// The request as history records it, a direct message to the assignee.
+    /// The assignee as the requester named it, which a repeat of the request names again.
+    pub target: String,
+    /// The request as history records it, a direct message to `recipient`, the assignee.
     pub request: NewMessage,
+    pub recipient: MessageRecipient,
     pub deadline_ms: Option<u64>,
     /// The request mail, serialized, when the owner must approve the
     /// request before it goes out. The hub keeps it until then.
@@ -369,9 +375,18 @@ pub struct NewCommission {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Requested {
-    Created(Commission),
+    Created(Box<Commission>),
     /// The requester sent the same request under the same key before.
-    Replayed(Commission),
+    Replayed(Box<Replay>),
+}
+
+/// The first commission a repeated request answers, with its request mail and what became of
+/// that mail, while history keeps them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replay {
+    pub commission: Commission,
+    pub request: Option<StoredMessage>,
+    pub delivery: Option<DeliveryRecord>,
 }
 
 /// A commission the owner approved, and the request mail its approval
@@ -725,36 +740,39 @@ impl Commissions<'_> {
         Ok(holders)
     }
 
-    /// Records a request with its paused work item. The same key with the
-    /// same request answers the first commission; another request refuses.
+    /// The first commission `requester` requested under `key`, when that request had the
+    /// [`request_digest`] `digest`; another request under the key refuses.
+    pub fn replay(
+        &self,
+        requester: &AgentId,
+        key: &str,
+        digest: &[u8],
+    ) -> Result<Option<Replay>, CommissionError> {
+        replay_on(self.database.connection(), requester, key, digest)
+    }
+
+    /// Records a request with its paused work item and the pending delivery of its mail. The
+    /// same key with the same request answers the first commission; another request refuses.
     pub fn request(
         &mut self,
         new: &NewCommission,
         now_ms: u64,
     ) -> Result<Requested, CommissionError> {
         validate_request(new)?;
-        let digest = request_digest(new);
+        let digest = request_digest(&new.target, &new.request.text, new.deadline_ms);
         let now = sql_ms(now_ms)?;
         let transaction = self.immediate()?;
-        let earlier = transaction
-            .query_row(
-                "SELECT commission_id, digest FROM commissions
-                 WHERE requester_id = ?1 AND idempotency_key = ?2",
-                params![new.requester.to_string(), new.key],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?;
-        if let Some((id, stored)) = earlier {
-            if stored != digest {
-                return Err(CommissionError::IdempotencyMismatch);
-            }
-            let id = parse_id(&id)?;
-            let commission =
-                commission_on(&transaction, &id)?.ok_or(CommissionError::Unknown(id))?;
-            return Ok(Requested::Replayed(commission));
+        if let Some(replay) = replay_on(&transaction, &new.requester, &new.key, &digest)? {
+            return Ok(Requested::Replayed(Box::new(replay)));
         }
         check_open(&transaction, &new.assignee)?;
         let (seq, _) = insert_message(&transaction, &new.request)?;
+        insert_deliveries(
+            &transaction,
+            seq,
+            slice::from_ref(&new.recipient),
+            sql_ms(new.request.created_ms)?,
+        )?;
         let group: i64 = transaction.query_row(
             "SELECT id FROM work_groups WHERE name = ?1 AND internal = 1",
             [COMMISSION_GROUP],
@@ -808,7 +826,7 @@ impl Commissions<'_> {
         let commission = commission_on(&transaction, &id)?.ok_or(CommissionError::Unknown(id))?;
         record_event(&transaction, &commission)?;
         transaction.commit()?;
-        Ok(Requested::Created(commission))
+        Ok(Requested::Created(Box::new(commission)))
     }
 
     /// The owner's approval of a request that needs it, which hands back
@@ -1375,23 +1393,73 @@ fn bounded(value: &str, maximum: usize, refusal: &'static str) -> Result<(), Com
     Ok(())
 }
 
-/// What makes two requests under one key the same request.
-fn request_digest(new: &NewCommission) -> Vec<u8> {
+/// What makes two requests under one key the same request: the assignee as the requester named
+/// it, the text and the deadline. Whether the owner approves the request first is the owner's
+/// setting, which may change between the two.
+pub fn request_digest(target: &str, text: &str, deadline_ms: Option<u64>) -> Vec<u8> {
     let mut hasher = Sha256::new();
-    for field in [
-        new.assignee.to_string().as_bytes(),
-        new.request.text.as_bytes(),
-    ] {
+    for field in [target.as_bytes(), text.as_bytes()] {
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field);
     }
-    hasher.update(new.deadline_ms.map_or([0; 9], |deadline| {
+    hasher.update(deadline_ms.map_or([0; 9], |deadline| {
         let mut bytes = [1; 9];
         bytes[1..].copy_from_slice(&deadline.to_be_bytes());
         bytes
     }));
-    hasher.update([u8::from(new.held_mail.is_some())]);
     hasher.finalize().to_vec()
+}
+
+/// [`Commissions::replay`] on `connection`.
+fn replay_on(
+    connection: &Connection,
+    requester: &AgentId,
+    key: &str,
+    digest: &[u8],
+) -> Result<Option<Replay>, CommissionError> {
+    let earlier = connection
+        .query_row(
+            "SELECT commission_id, digest FROM commissions
+             WHERE requester_id = ?1 AND idempotency_key = ?2",
+            params![requester.to_string(), key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    let Some((id, stored)) = earlier else {
+        return Ok(None);
+    };
+    if stored != digest {
+        return Err(CommissionError::IdempotencyMismatch);
+    }
+    let commission_id = parse_id(&id)?;
+    let commission = commission_on(connection, &commission_id)?
+        .ok_or(CommissionError::Unknown(commission_id))?;
+    let request = connection
+        .query_row(
+            &format!(
+                "SELECT {MESSAGE_COLUMNS} FROM commissions c
+                 JOIN group_work w ON w.id = c.work_id JOIN messages m ON m.seq = w.seq
+                 WHERE c.commission_id = ?1"
+            ),
+            [&id],
+            stored_message,
+        )
+        .optional()?;
+    let delivery = match &request {
+        Some(request) => connection
+            .query_row(
+                &format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE seq = ?1"),
+                [request.seq],
+                delivery_record,
+            )
+            .optional()?,
+        None => None,
+    };
+    Ok(Some(Replay {
+        commission,
+        request,
+        delivery,
+    }))
 }
 
 fn check_open(connection: &Connection, assignee: &AgentId) -> Result<(), CommissionError> {
@@ -1822,14 +1890,14 @@ mod tests {
         GUIDANCE_UNREAD, INTERRUPT_UNREAD, LONG_GUIDANCE, MAX_GUIDANCE, MAX_GUIDANCE_BYTES,
         MAX_GUIDANCE_PER_MINUTE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REPORTS,
         MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE, NewCommission, NewGuidance,
-        NewReport, NoteKind, Placement, REPORT_WINDOW_MS, ReportKind, Requested,
+        NewReport, NoteKind, Placement, REPORT_WINDOW_MS, ReportKind, Requested, request_digest,
     };
     use crate::StateDir;
     use crate::id::{AgentId, CommissionId};
     use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
         Commission, LEASE_MS, MessageAudience, MessageLog, MessageLogError, MessageRecipient,
-        MessageSender, NewMessage, Retention, WorkRefusal, Worker,
+        MessageSender, NewMessage, PENDING, Retention, WorkRefusal, Worker,
     };
 
     const NOW_MS: u64 = 1_800_000_000_000;
@@ -1935,6 +2003,12 @@ mod tests {
                 requester_route: ROUTE.into(),
                 assignee: self.assignee,
                 key: key.into(),
+                target: ASSIGNEE_ADDRESS.into(),
+                recipient: MessageRecipient {
+                    session: ASSIGNEE_ADDRESS.into(),
+                    name: None,
+                    handle: None,
+                },
                 request: NewMessage {
                     message_id: key.into(),
                     audience: MessageAudience::Direct,
@@ -1967,7 +2041,7 @@ mod tests {
         fn request(&mut self, needs_approval: bool) -> Commission {
             let new = self.new_commission(TEXT, needs_approval);
             match self.commissions().request(&new, NOW_MS).unwrap() {
-                Requested::Created(commission) => commission,
+                Requested::Created(commission) => *commission,
                 Requested::Replayed(_) => panic!("a fresh key replayed"),
             }
         }
@@ -2249,20 +2323,49 @@ mod tests {
         assert_eq!(fixture.current(&commission.id), commission);
     }
 
-    #[test_case(TEXT, true; "same_request")]
-    #[test_case(OTHER_TEXT, false; "another_request")]
-    fn a_repeated_key_replays_only_the_same_request(text: &str, replayed: bool) {
+    /// A repeat answers the first commission with its request mail, still pending delivery,
+    /// whether or not the owner's approval setting changed in between.
+    #[test_case(TEXT, false, true; "same_request")]
+    #[test_case(TEXT, true, true; "same_request_once_approval_is_required")]
+    #[test_case(OTHER_TEXT, false, false; "another_request")]
+    fn a_repeated_key_replays_only_the_same_request(
+        text: &str,
+        needs_approval: bool,
+        replayed: bool,
+    ) {
         let mut fixture = Fixture::new();
         let first = fixture.request(false);
         let events = MailEvents::open(&fixture.state).unwrap();
         let logged = events.after(0, usize::MAX).unwrap().len();
 
-        let new = fixture.new_commission(text, false);
+        let new = fixture.new_commission(text, needs_approval);
+        let requester = fixture.requester;
+        let digest = request_digest(&new.target, text, new.deadline_ms);
+        let looked_up = fixture.commissions().replay(&requester, KEY, &digest);
         let again = fixture.commissions().request(&new, NOW_MS);
 
-        match again {
-            Ok(Requested::Replayed(commission)) => assert!(replayed && commission == first),
-            Err(CommissionError::IdempotencyMismatch) => assert!(!replayed),
+        match (looked_up, again) {
+            (Ok(Some(looked_up)), Ok(Requested::Replayed(replay))) => {
+                assert!(replayed);
+                assert_eq!(looked_up, *replay);
+                assert_eq!(replay.commission, first);
+                assert_eq!(
+                    replay.request.map(|stored| stored.message),
+                    Some(fixture.new_commission(TEXT, false).request)
+                );
+                let delivery = replay.delivery.unwrap();
+                assert_eq!(
+                    (
+                        delivery.recipient_session.as_str(),
+                        delivery.status.as_str()
+                    ),
+                    (ASSIGNEE_ADDRESS, PENDING)
+                );
+            }
+            (
+                Err(CommissionError::IdempotencyMismatch),
+                Err(CommissionError::IdempotencyMismatch),
+            ) => assert!(!replayed),
             other => panic!("unexpected repeat outcome: {other:?}"),
         }
         assert_eq!(events.after(0, usize::MAX).unwrap().len(), logged);

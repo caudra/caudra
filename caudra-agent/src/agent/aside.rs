@@ -574,6 +574,7 @@ mod tests {
                         args: Vec::new(),
                         kwargs: Map::new(),
                         timeout: None,
+                        key: None,
                     });
                     reply = invocation.reply().await;
                 }

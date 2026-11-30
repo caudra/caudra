@@ -52,7 +52,7 @@ pub struct MemberDoc {
     pub params: &'static [Param],
     pub returns: Type,
     /// Whether a call still in flight when its run stopped may be made again when the run resumes:
-    /// it changes nothing and bills nothing.
+    /// it changes nothing and bills nothing, or its call key lands a repeat on what the first did.
     pub replay_safe: bool,
     /// Whether its reference must be read before its first call: an agent's first call throws
     /// with the page instead of running, unless `help` already showed it.
@@ -432,7 +432,6 @@ mod tests {
         "messaging.complete_work",
         "messaging.retry_work",
         "messaging.fail_work",
-        "messaging.commission",
         "messaging.accept_commission",
         "messaging.decline_commission",
         "messaging.report_commission",
@@ -483,9 +482,10 @@ mod tests {
         assert_eq!(member.signature(), expected);
     }
 
-    /// A call may be made again after a restart only when it changes nothing and bills nothing.
+    /// A call may be made again after a restart only when it changes nothing and bills nothing,
+    /// or when its call key makes the repeat land on what the first did.
     #[test]
-    fn only_calls_that_change_or_bill_nothing_are_replay_safe() {
+    fn only_calls_that_change_nothing_or_repeat_the_first_are_replay_safe() {
         let unsafe_calls: Vec<String> = MODULE_DOCS
             .iter()
             .copied()

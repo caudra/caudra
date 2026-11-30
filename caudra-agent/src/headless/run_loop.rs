@@ -9570,6 +9570,7 @@ mod tests {
                 args: Vec::new(),
                 kwargs: Map::new(),
                 timeout: None,
+                key: None,
             });
             call.reply().await
         }
@@ -9677,6 +9678,7 @@ mod tests {
                         args: Vec::new(),
                         kwargs,
                         timeout: None,
+                        key: None,
                     });
                     let reply = call.reply().await;
                     if let Err(error) = reply {

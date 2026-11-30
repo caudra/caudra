@@ -1283,6 +1283,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             timeout: None,
+            key: None,
         };
         let ctx = stub_ctx(&AgentMode::Build);
         let Prepared::Tool(plan) = module.prepare(&ctx, call) else {

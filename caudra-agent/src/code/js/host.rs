@@ -85,9 +85,10 @@ struct Rejection<'a> {
     suggestions: &'a [String],
 }
 
-/// The gateway call a guest host call stands for: `help`, or `namespace.member`.
+/// The gateway call a guest host call of run `run_id` stands for: `help`, or `namespace.member`.
 pub(super) fn script_call(
     host: &dyn ScriptHost,
+    run_id: &str,
     call: &HostCall,
 ) -> Result<ScriptCall, ScriptError> {
     let Request { args, timeout_ms } = serde_json::from_str(&call.args).map_err(|_| {
@@ -99,6 +100,7 @@ pub(super) fn script_call(
     };
     Ok(ScriptCall {
         timeout: timeout_ms.map(Duration::from_millis),
+        key: Some(format!("{run_id}:{}", call.id.0)),
         ..host.javascript_call(namespace, name, args)
     })
 }

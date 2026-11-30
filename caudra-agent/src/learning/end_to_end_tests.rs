@@ -162,6 +162,7 @@ impl ScriptRunner for HistoryRunner {
                 args: vec![Value::from(QUERY)],
                 kwargs: Map::new(),
                 timeout: None,
+                key: None,
             };
             let reply = match answer(run.host.call(search())).await {
                 Ok(found) => Ok(found),

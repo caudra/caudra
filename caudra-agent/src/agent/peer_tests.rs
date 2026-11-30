@@ -106,6 +106,7 @@ mod peer_tests {
                 args: self.args.clone(),
                 kwargs: Default::default(),
                 timeout: None,
+                key: None,
             };
             Box::pin(async move {
                 let reply = run.host.call(call).reply().await;

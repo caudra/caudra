@@ -52,6 +52,9 @@ pub struct ScriptCall {
     pub kwargs: Map<String, Value>,
     /// How long the call may run once it is let through, never past the run's deadline.
     pub timeout: Option<Duration>,
+    /// `{run_id}:{call_id}`, the same on every attempt at the call, so a module can make a
+    /// repeated call land on what the first did. `None` for a call no snippet's run made.
+    pub key: Option<String>,
 }
 
 pub enum ScriptInvocation {
@@ -231,6 +234,7 @@ pub trait ScriptHost: Send + Sync {
             args,
             kwargs: Map::new(),
             timeout: None,
+            key: None,
         }
     }
     /// Whether `call`, still in flight when its run stopped, may be made again when it resumes.

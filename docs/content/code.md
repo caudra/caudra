@@ -124,12 +124,12 @@ Caudra writes each call a snippet makes to the session database before it makes 
 
 1. The snippet runs again from the start, with the same random seed and the same clock.
 2. Each call that had finished gets its recorded answer and is not made again.
-3. A call that was still running is made again only when it is safe to repeat: a read such as `history.search`, `help`, `mcp.search`, `host.environment`, or an MCP tool its server marks read-only. Any other call throws an `Error` with the code `interrupted`, where the snippet awaits it.
+3. A call that was still running is made again only when it is safe to repeat: a read such as `history.search`, `help`, `mcp.search`, `host.environment`, an MCP tool its server marks read-only, or `messaging.commission`, which the hub answers with the first commission. Any other call throws an `Error` with the code `interrupted`, where the snippet awaits it.
 4. After the last recorded answer, the run continues as a normal run.
 
 The card of the original call shows it as interrupted, and the resumed run's result reaches the model as a report in the conversation. If Caudra stops again before the report arrives, the next load of the session delivers it. While recorded answers are fed back, the card notes `replaying 3 of 7`.
 
-Some calls start work that goes on outside the run and then wait for it, such as `messaging.commission(target, text, { wait: true })`. Caudra records what the start returned before the snippet goes on. A resumed run does not start the work again or ask for permission. It waits on the same work, and the call's card is titled `..., resumed`. When Caudra stopped before it recorded the start, the call throws `interrupted` as other calls do, and work it may have started goes on. `withTimeout()` limits only the wait, and in a resumed run its time starts at the resume.
+Some calls start work that goes on outside the run and then wait for it, such as `messaging.commission(target, text, { wait: true })`. Caudra records what the start returned before the snippet goes on. A resumed run does not start the work again or ask for permission. It waits on the same work, and the call's card is titled `..., resumed`. When Caudra stopped before it recorded the start, the resumed run makes the call again, and the hub answers with the commission the first call requested, as [repeated requests](/docs/messaging/#repeated-requests) describes. `withTimeout()` limits only the wait, and in a resumed run its time starts at the resume.
 
 Caudra does not resume a run whose `timeoutSec` deadline passed while it was stopped, a run whose journal it cannot read, or a subagent's run. Such a run ends as interrupted and leaves the store as it found it. A resumed run keeps its deadline, so the time Caudra was stopped counts toward its `timeoutSec`.
 

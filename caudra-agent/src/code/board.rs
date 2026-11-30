@@ -758,6 +758,7 @@ mod tests {
             args,
             kwargs: Map::new(),
             timeout: None,
+            key: None,
         }
     }
 

@@ -1093,6 +1093,7 @@ mod tests {
             args: vec![Value::from(QUERY)],
             kwargs: Map::from_iter([(SCOPE_PARAM.to_owned(), scope)]),
             timeout: None,
+            key: None,
         }
     }
 
@@ -1357,6 +1358,7 @@ mod tests {
             args: Vec::new(),
             kwargs,
             timeout: None,
+            key: None,
         };
 
         assert_eq!(invoke(&gateway, call).unwrap_err().kind, kind);
