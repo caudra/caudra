@@ -6,8 +6,15 @@ type EditedFile = { path: string; node?: NodeId }
 /** Saves what an editor holds to its file, settling once the save ends. */
 type Save = () => Promise<unknown>
 
+/** That the path `named` an agent call names, with no link resolved, leads to the file `file`. */
+export type Link = { named: string; file: string }
+
 /** The page's open editors that save when an agent call is about to work on their file. */
 const open = new Map<Save, EditedFile>()
+/** The file each path agent calls named leads to, by node and path, where the two differ. */
+const links = new Map<string, string>()
+const linkListeners = new Set<() => void>()
+let linkRevision = 0
 
 /** Has the editor of `file` save through `save` whenever an agent call is about to read or write the
  * file, until the answer is called. */
@@ -19,9 +26,36 @@ export function openEditor(file: EditedFile, save: Save): () => void {
 }
 
 /** Saves what each editor of one of the files `paths` names on `node` holds, settling once each save
- * ended, whether the file took it or not. */
-export async function saveEditors(node: NodeId, paths: readonly string[]): Promise<void> {
+ * ended, whether the file took it or not. With `link`, the path the call names leads to that file
+ * from now on. */
+export async function saveEditors(node: NodeId, paths: readonly string[], link?: Link): Promise<void> {
+  if (link && link.named !== link.file && links.get(linkKey(node, link.named)) !== link.file) {
+    links.set(linkKey(node, link.named), link.file)
+    linkRevision++
+    for (const listener of linkListeners) listener()
+  }
   const named = new Set(paths)
   const saves = [...open].filter(([, file]) => nodeOf(file) === node && named.has(file.path)).map(([save]) => save())
   await Promise.allSettled(saves)
+}
+
+/** The file the path `path` on `node` leads to, as far as agent calls told: the path itself unless a
+ * call named it as a link. */
+export function linkedFile(node: NodeId, path: string): string {
+  return links.get(linkKey(node, path)) ?? path
+}
+
+/** Hears whenever a call tells of a link it had not before, for `useSyncExternalStore`. */
+export function subscribeLinks(listener: () => void): () => void {
+  linkListeners.add(listener)
+  return () => {
+    linkListeners.delete(listener)
+  }
+}
+
+/** Counts the links calls told of, for `useSyncExternalStore`. */
+export const knownLinks = (): number => linkRevision
+
+function linkKey(node: NodeId, path: string): string {
+  return `${node}\n${path}`
 }

@@ -6,6 +6,7 @@ import { lastTurn } from "@/chat/turns"
 import type { ChatSession, ToolItem } from "@/chat/types"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { resolvePath } from "@/lib/paths"
+import { linkedFile } from "@/media/editors"
 import { sessionDrafts, sessionDrawingDrafts } from "./draft"
 
 /** The modules whose calls a `code` snippet makes to work on workbooks and drawings, and the members
@@ -16,19 +17,21 @@ const WRITES: Readonly<Record<string, ReadonlySet<string>>> = {
   [SHEET_MODULE]: new Set(["create", "write", "set", "format"]),
   [DRAWING_MODULE]: new Set(["create", "add", "update", "delete"]),
 }
+const RUNNING: CodeCall["status"] = "running"
 /** A call that runs, past any approval it needed, or ran. */
-const ACCEPTED: ReadonlySet<CodeCall["status"]> = new Set(["running", "success"])
+const ACCEPTED: ReadonlySet<CodeCall["status"]> = new Set([RUNNING, "success"])
 const PATH_FIELD = "path"
 const BOOK_FIELD = "book"
 const MAX_DEPTH = 8
 const NO_WRITES: readonly Written[] = []
 
-/** A file a call of `module` wrote or writes: its absolute path, and the stored version it left,
- * once it answered. */
+/** A file a call of `module` wrote or writes: its absolute path, the stored version it left, once it
+ * answered, and whether the call runs now. */
 interface Written {
   module: string
   path: string
   version: string | null
+  running: boolean
 }
 
 /** The files each call wrote, read once per version of the call and the session's directory. */
@@ -47,10 +50,10 @@ export function agentEditing(sessions: Readonly<Record<string, ChatSession>>, fi
   return runningOn(sessions, file, (session) => wrote(session, SHEET_MODULE, file.path, false) || (parser !== undefined && drafts(session, file.path, parser)))
 }
 
-/** The session that writes the drawing `file` now: a call of its running turn that is under way
- * holds a `drawing` call that was let through and wrote or writes the file, or a snippet the model
- * is still writing names the file in a `drawing` call that writes. Null while none does. Without
- * `parser`, drafts count for nothing. */
+/** The session that writes the drawing `file` now: a `drawing` call of its running turn that was let
+ * through writes the file, by its path or by a link to it, until that call ends, or a snippet the
+ * model is still writing names the file in a `drawing` call that writes. Null while none does.
+ * Without `parser`, drafts count for nothing. */
 export function agentDrawing(sessions: Readonly<Record<string, ChatSession>>, file: SheetFile, parser: Parser | undefined): string | null {
   return runningOn(sessions, file, (session) => wrote(session, DRAWING_MODULE, file.path, true) || (parser !== undefined && drawingDrafts(session, file.path, parser)))
 }
@@ -63,7 +66,7 @@ export function agentVersion(sessions: Readonly<Record<string, ChatSession>>, fi
   return Object.values(sessions).some(
     (session) =>
       session.node === node &&
-      session.turns.order.some((id) => toolItems(session, session.turns.byId[id].items).some((item) => writtenBy(item, session.cwd).some((write) => write.module === DRAWING_MODULE && write.path === file.path && write.version === hash)))
+      session.turns.order.some((id) => toolItems(session, session.turns.byId[id].items).some((item) => writtenBy(item, session.cwd).some((write) => write.module === DRAWING_MODULE && write.version === hash && sameFile(node, write.path, file.path))))
   )
 }
 
@@ -93,18 +96,25 @@ function toolItems({ entities }: ChatSession, keys: readonly string[]): ToolItem
   })
 }
 
-/** Whether a call of `session`'s latest turn wrote `path` through `module`, or one still under way
- * does when `open`. */
-function wrote(session: ChatSession, module: string, path: string, open: boolean): boolean {
-  return turnItems(session).some((item) => (!open || isOpen(item.call.execution)) && writtenBy(item, session.cwd).some((write) => write.module === module && write.path === path))
+/** Whether a call of `session`'s latest turn wrote `path` through `module`, or, when `running`, one
+ * writes it now. */
+function wrote(session: ChatSession, module: string, path: string, running: boolean): boolean {
+  return turnItems(session).some(
+    (item) => (!running || isOpen(item.call.execution)) && writtenBy(item, session.cwd).some((write) => write.module === module && (!running || write.running) && sameFile(session.node, write.path, path))
+  )
 }
 
 function drafts(session: ChatSession, path: string, parser: Parser): boolean {
-  return sessionDrafts(session, parser).some(({ writes }) => writes.some(({ book }) => "path" in book && resolvePath(book.path, session.cwd) === path))
+  return sessionDrafts(session, parser).some(({ writes }) => writes.some(({ book }) => "path" in book && sameFile(session.node, resolvePath(book.path, session.cwd), path)))
 }
 
 function drawingDrafts(session: ChatSession, path: string, parser: Parser): boolean {
-  return sessionDrawingDrafts(session, parser).some((named) => resolvePath(named, session.cwd) === path)
+  return sessionDrawingDrafts(session, parser).some((named) => sameFile(session.node, resolvePath(named, session.cwd), path))
+}
+
+/** Whether the paths `named` and `path` on `node` lead to the same file, as far as calls told. */
+function sameFile(node: NodeId, named: string | null, path: string): boolean {
+  return named !== null && linkedFile(node, named) === linkedFile(node, path)
 }
 
 function writtenBy(item: ToolItem, cwd: string | null): readonly Written[] {
@@ -134,10 +144,10 @@ function moduleWrite(call: CodeCall, cwd: string | null): Written[] {
   if (!WRITES[call.server].has(call.tool) || !ACCEPTED.has(call.status)) return []
   const answered = toolOutputSchema.safeParse(call.hosted?.output)
   const output = !answered.success ? null : "Sheet" in answered.data ? answered.data.Sheet : "Drawing" in answered.data ? answered.data.Drawing : null
-  if (output !== null) return [{ module: call.server, path: output.path, version: output.media.sha256 }]
+  if (output !== null) return [{ module: call.server, path: output.path, version: output.media.sha256, running: false }]
   const named = inputPath(call.input)
   const path = named === null ? null : resolvePath(named, cwd)
-  return path === null ? [] : [{ module: call.server, path, version: null }]
+  return path === null ? [] : [{ module: call.server, path, version: null, running: call.status === RUNNING }]
 }
 
 /** The path a `sheet` or `drawing` call's input names: `path`, or `book` as a path or as the handle `create`

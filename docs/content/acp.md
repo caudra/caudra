@@ -189,7 +189,7 @@ When `mayMissEdits` is true, new servers always include `unreportedBy`. An empty
 
 ### Editor saves (experimental)
 
-A client that shows files in editors sets `clientCapabilities._meta["caudra/editorSaves"]: true` in `initialize`. Before a `drawing` or `sheet` call reads or writes a file, Caudra sends `_caudra/editor/save` with `{sessionId, paths}` to every attached connection that set the flag. `paths` holds the file's path as the call names it and its path with links resolved. Answer with `{}` once each editor of one of those paths has saved its edits, whether the save succeeded or not. The call waits up to 2 seconds for every connection asked, then goes on. A write still refuses to replace a version of the file that the call did not read.
+A client that shows files in editors sets `clientCapabilities._meta["caudra/editorSaves"]: true` in `initialize`. Before a `drawing` or `sheet` call reads or writes a file, Caudra sends `_caudra/editor/save` with `{sessionId, paths, named, file}` to every attached connection that set the flag. `named` is the path the call names, with no link resolved, and `file` is where it leads. `paths` holds both, and the copy a `sheet` call writes when it writes one. Answer with `{}` once each editor of one of those paths has saved its edits, whether the save succeeded or not. The call waits up to 2 seconds for every connection asked, then goes on. A write still refuses to replace a version of the file that the call did not read.
 
 ### MCP resources (experimental)
 

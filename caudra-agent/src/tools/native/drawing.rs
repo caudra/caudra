@@ -347,7 +347,7 @@ impl ToolInvocation for DrawingCall {
             let Some(store) = crate::media::store_for(ctx.tool_output_store.as_deref()) else {
                 return ToolExecResult::failed(ToolFailure::Other, NO_STATE);
             };
-            editors::saved_before(ctx, &self.raw_path, vec![path.clone()]).await;
+            editors::saved_before(ctx, &self.raw_path, path.clone(), None).await;
             let session = Session {
                 store,
                 versions: ctx.code.drawings().clone(),
@@ -703,6 +703,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), DrawingError> {
 mod tests {
     use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
     use std::future;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::sync::{Arc, Mutex};
 
     use caudra_storage::StateDir;
@@ -712,10 +714,11 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::code::editors::EditorHost;
+    use crate::code::editors::{EditorHost, SaveRequest};
     use crate::tools::test_support::stub_ctx_in;
 
     const FLOW: &str = "flow.excalidraw";
+    const LINK: &str = "link.excalidraw";
     const STATE: &str = "state";
     const NEWER_FORMAT: &str = r#"{"type": "excalidraw", "version": 3, "source": "elsewhere", "elements": [], "appState": {}, "files": {}}"#;
     const NEWER_FORMAT_REASON: &str = "format version 3";
@@ -816,8 +819,8 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let _editor = {
             let (asked, drawing) = (Arc::clone(&asked), drawing.clone());
-            EditorHost::new(session.id(), move |paths| {
-                asked.lock().unwrap().push(paths);
+            EditorHost::new(session.id(), move |request| {
+                asked.lock().unwrap().push(request.paths);
                 relabel(&drawing);
                 Box::pin(future::ready(()))
             })
@@ -835,6 +838,40 @@ mod tests {
             "the call read the drawing before its editor saved"
         );
         assert_eq!(*asked.lock().unwrap(), vec![vec![drawing]]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_by_a_link_tells_the_editors_the_drawing_it_leads_to() {
+        let mut project = Project::new();
+        project.created();
+        let session = SessionRef::generate();
+        project.ctx.session_id = Some(session.clone());
+        let state = StateDir::from_path(project.session.cwd.join(STATE));
+        project.ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state)));
+        let link = project.path(LINK);
+        symlink(project.path(FLOW), &link).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let _editor = {
+            let asked = Arc::clone(&asked);
+            EditorHost::new(session.id(), move |request| {
+                asked.lock().unwrap().push(request);
+                Box::pin(future::ready(()))
+            })
+        };
+        let call = DrawingTool
+            .parse(&json!({"action": "read", "path": LINK}))
+            .unwrap();
+        smol::block_on(call.execute(&project.ctx));
+        let drawing = project.path(FLOW);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![SaveRequest {
+                paths: vec![drawing.clone(), link.clone()],
+                named: link,
+                file: drawing,
+            }]
+        );
     }
 
     #[test]

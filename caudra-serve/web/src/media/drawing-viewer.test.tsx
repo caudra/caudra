@@ -940,6 +940,7 @@ test("an image whose file id a plain object holds as its own field opens in the 
 
 const PROJECT = "/project"
 const FILE_PATH = `${PROJECT}/${NAME}`
+const LINKED_NAME = "links/flow.excalidraw"
 const AGENT_HASH = "d".repeat(64)
 const CODE_CALL = "code"
 const NOTE = { ...BOX, id: "note", x: 200 }
@@ -949,9 +950,9 @@ const codeStarted: ChatEvent = { type: "update", update: { sessionUpdate: "tool_
 const codeEnded: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: CODE_CALL, status: "completed" } }
 
 /** A `drawing.update` of the drawing in a `code` call, under way, or done once it left the version `hash`. */
-function drawingUpdate(hash?: string): ChatEvent {
+function drawingUpdate(hash?: string, named = NAME): ChatEvent {
   const output = hash === undefined ? {} : { output: { Drawing: { action: "update", path: FILE_PATH, media: { sha256: hash, bytes: 1 }, text: "" } } }
-  const call = { server: "drawing", tool: "update", called_as: "drawing.update", input: { path: NAME }, status: hash === undefined ? "running" : "success", hosted: { tool: "drawing", effect: "mutating", ...output } }
+  const call = { server: "drawing", tool: "update", called_as: "drawing.update", input: { path: named }, status: hash === undefined ? "running" : "success", hosted: { tool: "drawing", effect: "mutating", ...output } }
   return { type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "code_progress", id: CODE_CALL, index: 0, call } as never } }
 }
 
@@ -1143,6 +1144,18 @@ test("while an agent's drawing call writes the file, an image dropped on the edi
 
   expect(inserted).toHaveLength(1)
   expect(shown()).toMatchObject([{ type: "error", title: DROP_WHILE_AGENT_EDITS }])
+})
+
+test("a drawing call that names a link to the file holds the editor once the server tells where the link leads", async () => {
+  new Disk()
+  await editingAt([BOX])
+  agent(turnStarted, codeStarted, drawingUpdate(undefined, LINKED_NAME))
+  await settle()
+  expect(editor().viewModeEnabled).toBeUndefined()
+
+  const named = `${PROJECT}/${LINKED_NAME}`
+  await act(() => saveEditors(SELF_NODE, [FILE_PATH, named], { named, file: FILE_PATH }))
+  expect([status(), editor().viewModeEnabled]).toEqual([AGENT_EDITING, true])
 })
 
 test("an agent call about to work on the file has the editor save its edits, and hears once the save ended", async () => {

@@ -5,10 +5,9 @@
 
 use std::collections::BTreeSet;
 use std::future;
-use std::path::PathBuf;
 
 use agent_client_protocol_schema::v1::SessionId;
-use caudra_agent::code::editors::EditorHost;
+use caudra_agent::code::editors::{EditorHost, SaveRequest};
 use caudra_agent::mcp::transport::BoxFuture;
 use serde_json::json;
 
@@ -35,22 +34,25 @@ pub(crate) fn host(
 ) -> Option<EditorHost> {
     let session = sid.0.parse().ok()?;
     let sid = sid.clone();
-    Some(EditorHost::new(session, move |paths| {
-        ask(&outbound, &pending, &sid, paths)
+    Some(EditorHost::new(session, move |request| {
+        ask(&outbound, &pending, &sid, &request)
     }))
 }
 
-/// Asks every connection that shows files in editors to save `paths`, and answers once each
-/// answered. The request is registered before it is sent, so no answer can race past it.
+/// Asks every connection that shows files in editors to save the files `request` names, and
+/// answers once each answered. The request is registered before it is sent, so no answer can race
+/// past it.
 fn ask(
     outbound: &Outbound,
     pending: &PendingState,
     sid: &SessionId,
-    paths: Vec<PathBuf>,
+    request: &SaveRequest,
 ) -> BoxFuture<'static, ()> {
     let id = next_request_id();
     let mut owed = locked(pending);
-    let waiting = outbound.ask_editors(id, json!({ "sessionId": sid, "paths": paths }));
+    let SaveRequest { paths, named, file } = request;
+    let params = json!({ "sessionId": sid, "paths": paths, "named": named, "file": file });
+    let waiting = outbound.ask_editors(id, params);
     if waiting.is_empty() {
         return Box::pin(future::ready(()));
     }
@@ -101,7 +103,7 @@ impl Drop for Forget {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use caudra_agent::code::editors::saved;
     use caudra_storage::id::SessionRef;
@@ -114,7 +116,16 @@ mod tests {
     use crate::test_support::TestServer;
 
     const DRAWING: &str = "/project/plan.excalidraw";
+    const LINK: &str = "/project/link.excalidraw";
     const WAITS: &str = "the call goes on before every editor answered";
+
+    fn request() -> SaveRequest {
+        SaveRequest {
+            paths: vec![PathBuf::from(DRAWING), PathBuf::from(LINK)],
+            named: PathBuf::from(LINK),
+            file: PathBuf::from(DRAWING),
+        }
+    }
 
     fn connection(editors: bool) -> (ConnectionId, Outbound, Receiver<Frame>) {
         let id = ConnectionId::next();
@@ -164,11 +175,13 @@ mod tests {
         let (second, second_out, second_frames) = connection(true);
         let (_, plain_out, plain_frames) = connection(false);
         let session = session(&first_out, &[&second_out, &plain_out]);
-        let mut call = Box::pin(saved(session.reference.id(), vec![PathBuf::from(DRAWING)]));
+        let mut call = Box::pin(saved(session.reference.id(), request()));
         assert!(call.as_mut().now_or_never().is_none(), "{WAITS}");
         let asked = requests(&first_frames);
         assert_eq!(asked.len(), 1, "the editor's connection is asked once");
-        assert_eq!(asked[0]["params"]["paths"], json!([DRAWING]));
+        assert_eq!(asked[0]["params"]["paths"], json!([DRAWING, LINK]));
+        assert_eq!(asked[0]["params"]["named"], LINK);
+        assert_eq!(asked[0]["params"]["file"], DRAWING);
         assert_eq!(
             asked[0]["params"]["sessionId"],
             session.reference.to_string()
@@ -199,7 +212,7 @@ mod tests {
         });
         let _host = host(&test.sid, session.outbound.clone(), session.pending.clone());
         let reference: SessionRef = test.sid.0.parse().expect("a session id");
-        let mut call = Box::pin(saved(reference.id(), vec![PathBuf::from(DRAWING)]));
+        let mut call = Box::pin(saved(reference.id(), request()));
         assert!(call.as_mut().now_or_never().is_none(), "{WAITS}");
         let id = requests(&test.frames)[0]["id"].clone();
         test.server
@@ -214,7 +227,7 @@ mod tests {
     fn a_session_no_editor_shows_goes_on_at_once() {
         let (_, plain_out, plain_frames) = connection(false);
         let session = session(&plain_out, &[]);
-        let mut call = Box::pin(saved(session.reference.id(), vec![PathBuf::from(DRAWING)]));
+        let mut call = Box::pin(saved(session.reference.id(), request()));
         assert!(
             call.as_mut().now_or_never().is_some(),
             "a call waits on nobody"
@@ -227,10 +240,7 @@ mod tests {
     fn an_answer_after_the_wait_ended_is_no_save() {
         let (first, first_out, first_frames) = connection(true);
         let session = session(&first_out, &[]);
-        let mut call = Box::pin(saved(
-            session.reference.id(),
-            vec![Path::new(DRAWING).to_owned()],
-        ));
+        let mut call = Box::pin(saved(session.reference.id(), request()));
         assert!(call.as_mut().now_or_never().is_none(), "{WAITS}");
         let id = requests(&first_frames)[0]["id"]
             .as_i64()

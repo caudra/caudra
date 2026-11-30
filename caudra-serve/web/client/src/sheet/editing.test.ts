@@ -4,7 +4,8 @@ import { parser as javascript } from "@lezer/javascript"
 import type { CodeCall } from "@/acp/structured"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
-import { nodeIdSchema } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { saveEditors } from "@/media/editors"
 import { agentDrawing, agentEditing, agentVersion, type SheetFile } from "./editing"
 
 const parser = javascript.configure({ dialect: "ts" })
@@ -23,6 +24,7 @@ const SNIPPET = `await sheet.write("${BOOK}", "Q1!A1", \`a,b`
 const DRAWING = "docs/flow.excalidraw"
 const DRAWING_FILE: SheetFile = { path: `${CWD}/${DRAWING}` }
 const OTHER_HASH = "b".repeat(64)
+const LINK = "links/flow.excalidraw"
 
 const started: ChatEvent = { type: "turn-started", promptId: PROMPT }
 const ended: ChatEvent = { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }
@@ -42,7 +44,12 @@ function sheetCall(tool: string, input: object, status: CodeCall["status"] = "ru
 
 function drawingCall(tool: string, status: CodeCall["status"] = "running", hash?: string): object {
   const output = hash === undefined ? undefined : { Drawing: { action: tool, path: DRAWING_FILE.path, media: { sha256: hash, bytes: 1 }, text: "" } }
-  return { server: "drawing", tool, called_as: `drawing.${tool}`, input: { path: DRAWING }, status, hosted: { tool: "drawing", effect: "mutating", ...(output ? { output } : {}) } }
+  return { ...drawingCallAt(DRAWING, status), tool, called_as: `drawing.${tool}`, hosted: { tool: "drawing", effect: "mutating", ...(output ? { output } : {}) } }
+}
+
+/** A `drawing.update` of the drawing the path `path` names, with no answer yet. */
+function drawingCallAt(path: string, status: CodeCall["status"]): object {
+  return { server: "drawing", tool: "update", called_as: "drawing.update", input: { path }, status, hosted: { tool: "drawing", effect: "mutating" } }
 }
 
 function session(...events: ChatEvent[]): ChatSession {
@@ -114,10 +121,22 @@ describe("agentDrawing", () => {
     expect(agentDrawing({ [SESSION]: calling(drawingCall(tool)) }, DRAWING_FILE, parser)).toBe(SESSION)
   })
 
-  test("a snippet whose drawing call answered writes the drawing until the snippet ends, though the turn goes on", () => {
-    const write = progress({ type: "code_progress", id: CALL, index: 0, call: drawingCall("update", "success", HASH) })
-    expect(agentDrawing({ [SESSION]: session(started, code(), write) }, DRAWING_FILE, parser)).toBe(SESSION)
-    expect(agentDrawing({ [SESSION]: session(started, code(), write, finished) }, DRAWING_FILE, parser)).toBeNull()
+  test("a drawing call lets the drawing go once it answered, though its snippet goes on, until the snippet's next write", () => {
+    const write = (index: number, status: CodeCall["status"], hash?: string) => progress({ type: "code_progress", id: CALL, index, call: drawingCall("update", status, hash) })
+    const sessions = (...events: ChatEvent[]) => ({ [SESSION]: session(started, code(), ...events) })
+    expect(agentDrawing(sessions(write(0, "running")), DRAWING_FILE, parser)).toBe(SESSION)
+    expect(agentDrawing(sessions(write(0, "success", HASH)), DRAWING_FILE, parser)).toBeNull()
+    expect(agentDrawing(sessions(write(0, "success", HASH), write(1, "running")), DRAWING_FILE, parser)).toBe(SESSION)
+    expect(agentDrawing(sessions(write(0, "success", HASH), write(1, "success", OTHER_HASH), finished), DRAWING_FILE, parser)).toBeNull()
+  })
+
+  test("a call that names a link to the drawing writes it once the server told where the link leads, and another file never", async () => {
+    const linked = drawingCallAt(LINK, "running")
+    expect(agentDrawing({ [SESSION]: calling(linked) }, DRAWING_FILE, parser)).toBeNull()
+    await saveEditors(SELF_NODE, [DRAWING_FILE.path, `${CWD}/${LINK}`], { named: `${CWD}/${LINK}`, file: DRAWING_FILE.path })
+
+    expect(agentDrawing({ [SESSION]: calling(linked) }, DRAWING_FILE, parser)).toBe(SESSION)
+    expect(agentDrawing({ [SESSION]: calling(drawingCallAt("docs/other.excalidraw", "running")) }, DRAWING_FILE, parser)).toBeNull()
   })
 
   test.each<[string, object]>([

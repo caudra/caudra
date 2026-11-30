@@ -255,7 +255,7 @@ export function createChatRuntime(
   function eventsFor(key: string, channel: number, opening: { features: string[]; models: ModelCatalog | null; open: boolean }, node: NodeId): AcpEvents {
     const over = { key, channel }
     return {
-      saveEditors: (paths) => saveEditors(node, paths),
+      saveEditors: (paths, link) => saveEditors(node, paths, link),
       features: (features) => void (opening.features = features),
       models: (models) => (opening.open ? dispatch({ type: "ModelsChanged", ...over, models }) : void (opening.models = models)),
       rewound: (sessionId, messageId) => dispatch({ type: "Rewound", ...over, sessionId, messageId }),

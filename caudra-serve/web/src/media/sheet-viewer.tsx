@@ -17,7 +17,7 @@ import { worktreeRef } from "@/center/model"
 import { textAttachment } from "@/composer/draft"
 import { nodeOf } from "@/lib/node"
 import { useKept } from "@/lib/use-kept"
-import { openEditor } from "@/media/editors"
+import { knownLinks, openEditor, subscribeLinks } from "@/media/editors"
 import { mediaKey, type SheetMedia } from "@/media/model"
 import { copyPath, freeCopyPath, loadWorkbook, rangeAt, rectAddress, saveWorkbook, sheetAddress, writeFileBytes, type CellRect, type LiveSheet, type SheetTarget } from "@/media/sheet"
 import { sessionTarget } from "@/nodes/routing"
@@ -158,6 +158,7 @@ export default function SheetViewer({
   const stop = useApp((state) => state.stop)
   const openFile = useApp((state) => state.openFile)
   const flushBeforeSend = useApp((state) => state.flushBeforeSend)
+  useSyncExternalStore(subscribeLinks, knownLinks)
   const editor = useApp((state) => (live ? agentEditing(state.sessions, { path: live.path, node: live.file.node }, parser) : null))
   const shownFile: SheetFile | null = live ? { path: live.path, node: live.file.node } : item.path !== undefined && item.source.type === "media" ? { path: item.path, node: item.source.node } : null
   const version = live === null && item.source.type === "media" ? item.source.sha256 : null

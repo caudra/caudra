@@ -541,8 +541,8 @@ impl ToolInvocation for SheetCall {
             let Some(store) = crate::media::store_for(ctx.tool_output_store.as_deref()) else {
                 return ToolExecResult::failed(ToolFailure::Other, NO_STATE);
             };
-            let files = vec![target.source.clone(), target.path.clone()];
-            editors::saved_before(ctx, &self.raw_path, files).await;
+            let written = Some(target.path.clone());
+            editors::saved_before(ctx, &self.raw_path, target.source.clone(), written).await;
             let session = Session::new(ctx, store);
             let writes = self.action().writes();
             let hosted = ctx.hosted.clone();
@@ -2144,8 +2144,8 @@ await Promise.all([
         project.ctx.session_id = Some(session.clone());
         let (asked, editor_asked) = flume::unbounded();
         let (saved, editor_saved) = flume::unbounded::<()>();
-        let _editor = EditorHost::new(session.id(), move |paths| {
-            asked.send(paths).unwrap();
+        let _editor = EditorHost::new(session.id(), move |request| {
+            asked.send(request.paths).unwrap();
             let editor_saved = editor_saved.clone();
             Box::pin(async move {
                 editor_saved.recv_async().await.unwrap();

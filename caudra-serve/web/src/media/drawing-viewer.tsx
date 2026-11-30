@@ -15,7 +15,7 @@ import { byteLength } from "@/composer/draft"
 import { readDrawing, type DrawingFile, type DrawingTarget } from "@/drawing/file"
 import { openDrawing, readOnlyReasons, type DrawingScene } from "@/drawing/scene"
 import { nodeOf } from "@/lib/node"
-import { openEditor } from "@/media/editors"
+import { knownLinks, openEditor, subscribeLinks } from "@/media/editors"
 import { mediaKey, type DrawingMedia, type FileSource } from "@/media/model"
 import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
 import { agentDrawing, agentTurn, agentVersion } from "@/sheet/editing"
@@ -280,6 +280,7 @@ export default function DrawingViewer({
   }, [editing])
 
   const agentFile = editing !== null && source !== null && filePath !== undefined ? { path: filePath, node: source.node } : null
+  useSyncExternalStore(subscribeLinks, knownLinks)
   const agent = useApp((state) => (agentFile ? agentDrawing(state.sessions, agentFile, parser) : null))
   const agentPath = agentFile?.path
   const agentNode = agentFile?.node

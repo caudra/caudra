@@ -14,11 +14,21 @@ use crate::tools::{ToolContext, resolve_path};
 
 /// How long a call waits for the editors it asked to save before it goes on without them.
 pub const EDITOR_SAVE_WAIT: Duration = Duration::from_secs(2);
-
-/// Asks every editor that shows one of the paths to save its edits, answering once each asked
-/// settled its save, however it ended.
-type Saver = dyn Fn(Vec<PathBuf>) -> Boxed<()> + Send + Sync;
 static HOSTS: LazyLock<Mutex<Vec<Host>>> = LazyLock::new(Mutex::default);
+
+/// Asks every editor that shows one of the paths a request names to save its edits, answering once
+/// each asked settled its save, however it ended.
+type Saver = dyn Fn(SaveRequest) -> Boxed<()> + Send + Sync;
+
+/// What a call asks a session's editors before it works on a file: to save the files `paths` names,
+/// and that the path `named`, as the call names it with no link resolved, leads to the file `file`,
+/// so an editor that shows the file by either path knows the call works on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveRequest {
+    pub paths: Vec<PathBuf>,
+    pub named: PathBuf,
+    pub file: PathBuf,
+}
 
 struct Host {
     session: SessionId,
@@ -34,7 +44,7 @@ impl EditorHost {
     /// `saver` asks as it is called, before its answer is polled.
     pub fn new(
         session: SessionId,
-        saver: impl Fn(Vec<PathBuf>) -> Boxed<()> + Send + Sync + 'static,
+        saver: impl Fn(SaveRequest) -> Boxed<()> + Send + Sync + 'static,
     ) -> Self {
         let saver: Arc<Saver> = Arc::new(saver);
         let mut hosts = HOSTS.lock().unwrap_or_else(|error| error.into_inner());
@@ -48,24 +58,26 @@ impl EditorHost {
 }
 
 /// Has the editors of the session `ctx` serves save the file a call names `raw`, whose canonical
-/// paths are `files`, before the call reads or writes it. An editor may show the file by the path
-/// the call names or by its canonical one, so it is asked by both.
-pub async fn saved_before(ctx: &ToolContext, raw: &str, files: Vec<PathBuf>) {
+/// path is `file`, and the file `written` when the call writes another, before the call reads or
+/// writes them. An editor may show the file by the path the call names or by its canonical one, so
+/// it is asked by both.
+pub async fn saved_before(ctx: &ToolContext, raw: &str, file: PathBuf, written: Option<PathBuf>) {
     let Some(session) = &ctx.session_id else {
         return;
     };
     let named = resolve_path(raw, &ctx.permissions.project_cwd())
-        .ok()
-        .map(|named| normalize_path(Path::new(&named)));
-    let mut paths: Vec<PathBuf> = named.into_iter().chain(files).collect();
+        .map_or_else(|_| file.clone(), |named| normalize_path(Path::new(&named)));
+    let mut paths = vec![named.clone(), file.clone()];
+    paths.extend(written);
     paths.sort();
     paths.dedup();
-    saved(session.id(), paths).await;
+    saved(session.id(), SaveRequest { paths, named, file }).await;
 }
 
-/// Has every editor of `session` that shows one of `paths` save its edits, and waits until each
-/// did, or for [`EDITOR_SAVE_WAIT`] at most. Returns at once where no front end hosts editors.
-pub async fn saved(session: SessionId, paths: Vec<PathBuf>) {
+/// Has every editor of `session` that shows one of the paths `request` names save its edits, and
+/// waits until each did, or for [`EDITOR_SAVE_WAIT`] at most. Returns at once where no front end
+/// hosts editors.
+pub async fn saved(session: SessionId, request: SaveRequest) {
     let savers: Vec<Arc<Saver>> = HOSTS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -76,7 +88,7 @@ pub async fn saved(session: SessionId, paths: Vec<PathBuf>) {
     if savers.is_empty() {
         return;
     }
-    let answers: Vec<Boxed<()>> = savers.iter().map(|saver| saver(paths.clone())).collect();
+    let answers: Vec<Boxed<()>> = savers.iter().map(|saver| saver(request.clone())).collect();
     future::or(
         async {
             for answer in answers {
@@ -100,8 +112,13 @@ mod tests {
     const ASKED: &str = "the host is asked for the paths the call names";
     const BOUNDED: &str = "an editor that never answers holds the call for the bound only";
 
-    fn paths() -> Vec<PathBuf> {
-        vec![PathBuf::from("/project/plan.excalidraw")]
+    fn request() -> SaveRequest {
+        let file = PathBuf::from("/project/plan.excalidraw");
+        SaveRequest {
+            paths: vec![file.clone()],
+            named: file.clone(),
+            file,
+        }
     }
 
     #[test]
@@ -110,15 +127,15 @@ mod tests {
         let (answer, answered) = flume::bounded::<()>(1);
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&asked);
-        let _host = EditorHost::new(session, move |paths| {
-            seen.lock().unwrap().push(paths);
+        let _host = EditorHost::new(session, move |request| {
+            seen.lock().unwrap().push(request);
             let answered = answered.clone();
             Box::pin(async move {
                 let _ = answered.recv_async().await;
             })
         });
         smol::block_on(async {
-            let mut call = Box::pin(saved(session, paths()));
+            let mut call = Box::pin(saved(session, request()));
             assert!(
                 future::poll_once(&mut call).await.is_none(),
                 "the call goes on before the editor saved"
@@ -126,7 +143,7 @@ mod tests {
             answer.send(()).unwrap();
             call.await;
         });
-        assert_eq!(*asked.lock().unwrap(), vec![paths()], "{ASKED}");
+        assert_eq!(*asked.lock().unwrap(), vec![request()], "{ASKED}");
     }
 
     #[test]
@@ -134,7 +151,7 @@ mod tests {
         let session = SessionId::generate();
         let _host = EditorHost::new(session, |_| Box::pin(future::pending()));
         let started = Instant::now();
-        smol::block_on(saved(session, paths()));
+        smol::block_on(saved(session, request()));
         let waited = started.elapsed();
         assert!(waited >= EDITOR_SAVE_WAIT, "{BOUNDED}: {waited:?}");
         assert!(waited < EDITOR_SAVE_WAIT * 2, "{BOUNDED}: {waited:?}");
@@ -149,7 +166,7 @@ mod tests {
             Box::pin(future::pending())
         });
         let started = Instant::now();
-        smol::block_on(saved(SessionId::generate(), paths()));
+        smol::block_on(saved(SessionId::generate(), request()));
         assert_eq!(
             asked.load(Ordering::Relaxed),
             0,
@@ -166,7 +183,7 @@ mod tests {
         let session = SessionId::generate();
         drop(EditorHost::new(session, |_| Box::pin(future::pending())));
         let started = Instant::now();
-        smol::block_on(saved(session, paths()));
+        smol::block_on(saved(session, request()));
         assert!(
             started.elapsed() < EDITOR_SAVE_WAIT,
             "a gone front end holds the call"
