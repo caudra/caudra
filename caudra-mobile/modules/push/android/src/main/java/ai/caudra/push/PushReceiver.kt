@@ -1,7 +1,5 @@
 package ai.caudra.push
 
-import android.app.ActivityManager
-import android.app.ActivityManager.RunningAppProcessInfo
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -42,6 +40,9 @@ private const val NOTIFICATION_PERMISSION_API = Build.VERSION_CODES.TIRAMISU
 private const val TEST_ID = "push-test"
 private const val DIGEST_ID = "digest"
 private const val PROBE = "probe"
+private const val SUMMARY = "summary"
+private const val HOME_PATH = "/"
+private const val MILLIS_PER_SECOND = 1000
 
 /** Hands push events to the module while JavaScript runs; drops them otherwise. */
 internal object PushEvents {
@@ -73,6 +74,9 @@ internal class PushStore(context: Context) {
   }
 
   fun allowed(instance: String): Boolean = preferences.getBoolean(ALLOWED + instance, false)
+
+  fun allowedInstances(): List<String> =
+    preferences.all.filter { (key, value) -> key.startsWith(ALLOWED) && value == true }.keys.map { it.removePrefix(ALLOWED) }
 
   private fun key(field: String, instance: String): String = "$instance.$field"
 
@@ -159,16 +163,30 @@ class PushReceiver : PushService() {
         PushStore(this).saveProbe(instance, probe)
         PushEvents.emit(PROBE, bundleOf("instance" to instance, PROBE to probe))
       }
-      when (delivery(payload, inForeground())) {
-        Delivery.LIVE_CARD -> LiveCards.receive(this, payload, instance)
-        Delivery.ALERT -> PushNotifications.notify(this, payload, instance)
-        Delivery.SHOWN_IN_APP -> Log.i(TAG, "left out an alert while the app is in the foreground")
+      val delivery = delivery(payload, AppVisibility.visible)
+      val alert = numberedAlert(payload)
+      when {
+        delivery == Delivery.LIVE_CARD -> LiveCards.receive(this, payload, instance)
+        alert != null -> PushNotifications.receive(this, instance, listOf(alert), Source.PUSH)
+        delivery == Delivery.ALERT -> PushNotifications.notify(this, payload, instance, legacyTag(instance, payload.optString("id")))
+        else -> Log.i(TAG, "left out an alert while the app is in the foreground")
       }
     }.onFailure { Log.e(TAG, "could not show a push", it) }
   }
 }
 
 internal enum class Delivery { LIVE_CARD, ALERT, SHOWN_IN_APP }
+
+internal enum class Source(val wire: String) { PUSH("push"), CATCH_UP("catch-up") }
+
+/**
+ * Whether one of the app's activities is in front of the user, as the module hears from the activity lifecycle.
+ * A process that a push started, or that a distributor raised while handing a push over, is not visible.
+ */
+internal object AppVisibility {
+  @Volatile
+  var visible = false
+}
 
 internal data class AlertChannel(val id: String, val name: String, val importance: Int)
 
@@ -206,10 +224,6 @@ internal fun delivery(payload: JSONObject, foreground: Boolean): Delivery = when
   else -> Delivery.ALERT
 }
 
-/** Whether one of the app's activities is in front of the user, unlocked. */
-private fun inForeground(): Boolean =
-  RunningAppProcessInfo().also(ActivityManager::getMyMemoryState).importance == RunningAppProcessInfo.IMPORTANCE_FOREGROUND
-
 /** Caudra's status bar glyph and accent, which `plugins/with-notification-icon.js` writes from the favicon at prebuild. */
 internal fun NotificationCompat.Builder.caudraIcon(context: Context): NotificationCompat.Builder =
   setSmallIcon(R.drawable.ic_stat_caudra).setColor(ContextCompat.getColor(context, R.color.caudra_accent))
@@ -222,8 +236,78 @@ internal object PushNotifications {
 
   @Synchronized fun cancelAnswered(context: Context, instance: String, session: String, request: String) {
     val manager = context.getSystemService(NotificationManager::class.java)
-    val tag = "$instance:$session"
-    if (manager.activeNotifications.any { it.tag == tag && it.notification.extras.getString(EXTRA_REQUEST) == request }) manager.cancel(tag, NOTIFICATION_ID)
+    val tags = setOf(askTag(instance, session), legacyTag(instance, session))
+    manager.activeNotifications.filter { it.tag in tags && it.notification.extras.getString(EXTRA_REQUEST) == request }
+      .forEach { manager.cancel(it.tag, NOTIFICATION_ID) }
+    tidyGroup(manager, instance)
+  }
+
+  /** Takes numbered alerts through server `instance`'s ledger: posts each new one unless the app is visible, and logs what it decided. */
+  @Synchronized fun receive(context: Context, instance: String, alerts: List<Alert>, source: Source) {
+    val store = AlertStore(context)
+    store.save(instance, handle(context, instance, store.ledger(instance), alerts, source))
+  }
+
+  /** Posts what a catch-up found that this phone missed, collapsed, then moves the ledger past the server's cursor. */
+  @Synchronized fun catchUp(context: Context, instance: String, missed: Missed) {
+    val store = AlertStore(context)
+    val ledger = store.ledger(instance)
+    val shown = collapse(missed.alerts, ledger)
+    Log.i(TAG, "catch-up listed=${missed.alerts.size} posting=${shown.size} after=${ledger.floor} cursor=${missed.cursor}")
+    store.save(instance, handle(context, instance, ledger, shown, Source.CATCH_UP).caughtUp(missed.cursor))
+  }
+
+  /** Moves server `instance`'s ledger past `cursor` without posting, as the app shows those alerts itself. */
+  @Synchronized fun seen(context: Context, instance: String, cursor: Long) {
+    val store = AlertStore(context)
+    store.save(instance, store.ledger(instance).caughtUp(cursor))
+  }
+
+  private fun handle(context: Context, instance: String, start: Ledger, alerts: List<Alert>, source: Source): Ledger {
+    val now = System.currentTimeMillis() / MILLIS_PER_SECOND
+    var ledger = start
+    for (alert in alerts) {
+      val verdict = ledger.verdict(alert)
+      val decision = when {
+        verdict != Verdict.NEW -> verdict.name.lowercase()
+        AppVisibility.visible -> "shown-in-app"
+        else -> "posted"
+      }
+      if (decision == "posted") place(context, instance, alert)
+      if (verdict == Verdict.NEW) ledger = ledger.handled(alert)
+      Log.i(TAG, "alert seq=${alert.seq} age=${now - alert.at}s kind=${alert.payload.optString("alert")} decision=$decision source=${source.wire}")
+    }
+    return ledger
+  }
+
+  private fun place(context: Context, instance: String, alert: Alert) {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    val (post, cancel) = placement(instance, alert, manager.activeNotifications.mapNotNull { it.tag })
+    for (tag in cancel) manager.cancel(tag, NOTIFICATION_ID)
+    if (post != null) notify(context, alert.payload, instance, post, grouped = true)
+  }
+
+  /** Cancels server `instance`'s group summary once none of its alerts is left. */
+  private fun tidyGroup(manager: NotificationManager, instance: String) {
+    val grouped = manager.activeNotifications.filter { it.notification.group == instance }
+    if (grouped.all { it.tag == summaryTag(instance) }) manager.cancel(summaryTag(instance), NOTIFICATION_ID)
+  }
+
+  private fun summaryTag(instance: String) = "$instance:$SUMMARY"
+
+  /** The summary Android needs to show server `instance`'s alerts as one group, posted once and silent. */
+  private fun summarize(context: Context, instance: String, channel: String, title: String) {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    if (manager.activeNotifications.any { it.tag == summaryTag(instance) }) return
+    val summary = NotificationCompat.Builder(context, channel)
+      .caudraIcon(context)
+      .setContentTitle(title)
+      .setGroup(instance)
+      .setGroupSummary(true)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setContentIntent(openIntent(context, HOME_PATH, instance))
+      .setAutoCancel(true)
+    NotificationManagerCompat.from(context).notify(summaryTag(instance), NOTIFICATION_ID, summary.build())
   }
 
   fun permitted(context: Context): Boolean {
@@ -232,13 +316,13 @@ internal object PushNotifications {
     return allowed
   }
 
-  @Synchronized fun notify(context: Context, payload: JSONObject, instance: String) {
+  /** Posts `payload` under `tag`; a `grouped` alert joins its server's group. */
+  @Synchronized fun notify(context: Context, payload: JSONObject, instance: String, tag: String, grouped: Boolean = false) {
     if (!permitted(context)) return
     val manager = NotificationManagerCompat.from(context)
     val channel = alertChannel(payload)
     manager.createNotificationChannel(NotificationChannel(channel.id, channel.name, channel.importance))
     val (shown, locked) = alertTexts(payload)
-    val tag = "$instance:${payload.optString("id")}"
     val path = payload.optString("url")
     val detail = runCatching { alertDetail(payload) }.getOrElse { AlertDetail(shown.body) }
     val open = openIntent(context, path, instance)
@@ -256,6 +340,10 @@ internal object PushNotifications {
       && BiometricManager.from(context).canAuthenticate(DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS && AnswerKeys.read(context, instance) != null) {
       notification.addExtras(bundleOf(EXTRA_REQUEST to detail.actions.first().request))
       for (action in detail.actions) notification.addAction(0, action.label, action.intent(context, instance, payload.getString("id"), shown.title, detail.text))
+    }
+    if (grouped) {
+      notification.setGroup(instance)
+      summarize(context, instance, channel.id, locked.title)
     }
     manager.notify(tag, NOTIFICATION_ID, notification.build())
   }

@@ -10,6 +10,8 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.os.bundleOf
 import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -34,10 +36,15 @@ class PushModule : Module() {
         body.putString("type", type)
         sendEvent(EVENT, body)
       }
+      AppVisibility.visible = (appContext.currentActivity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
     }
+
+    OnActivityEntersForeground { AppVisibility.visible = true }
+    OnActivityEntersBackground { AppVisibility.visible = false }
 
     OnDestroy {
       PushEvents.sink = null
+      AppVisibility.visible = false
     }
 
     Function("channels") {
@@ -80,6 +87,7 @@ class PushModule : Module() {
       AnswerKeys.bind(context, instance, null)
       UnifiedPush.unregister(context, instance)
       PushStore(context).clear(instance)
+      AlertStore(context).forget(instance)
       LiveStore(context).forget(instance)
       PushNotifications.cancel(context, instance)
     }
