@@ -578,7 +578,8 @@ impl Root {
     }
 
     /// Renames `from` to `to`, never over an entry already there, nor to a name that holds a file
-    /// the workbench reads whole now to a bound it is past.
+    /// the workbench reads whole now to a bound it is past. A link whose relative target leads
+    /// elsewhere from its new folder no longer holds the file, so its bound never refuses the move.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
         let source = self.entry_path(from)?;
         let destination = self.entry_path(to)?;
@@ -586,6 +587,7 @@ impl Root {
             return Err(Error::Path);
         }
         if let Ok(target) = self.canonical(&source)
+            && self.moved(&source, &destination).as_ref() == Some(&target)
             && let Ok(metadata) = fs::metadata(&target)
             && metadata.is_file()
         {
@@ -604,6 +606,17 @@ impl Root {
             fs::rename(source, destination)?;
         }
         Ok(())
+    }
+
+    /// What the entry `source` resolves to once it moves to `destination`: a link's relative
+    /// target reads from the destination's folder.
+    fn moved(&self, source: &Path, destination: &Path) -> Option<PathBuf> {
+        match fs::read_link(source) {
+            Ok(link) if link.is_relative() => {
+                self.canonical(&destination.parent()?.join(link)).ok()
+            }
+            _ => self.canonical(source).ok(),
+        }
     }
 
     pub fn delete(&self, relative: &str) -> Result<(), Error> {
@@ -1042,6 +1055,10 @@ mod tests {
     const OTHER_DRAWING: &str = "renamed.excalidraw";
     #[cfg(unix)]
     const LINKED_DRAWING: &str = "linked.excalidraw";
+    #[cfg(unix)]
+    const NESTED_LINKED_DRAWING: &str = "folder/linked.excalidraw";
+    #[cfg(unix)]
+    const UP_TO_DRAWING: &str = "../flow.excalidraw";
     const PICTURE: &[u8] = b"\x89PNG\0\xff";
     const EARLIER: &[u8] = b"what the file held earlier";
     const NESTED: &str = "a/b/new.txt";
@@ -1452,6 +1469,31 @@ mod tests {
         let result = root.rename(from, to);
         let kept = if result.is_ok() { to } else { from };
         assert_eq!(names(directory.path()), [kept]);
+        result
+    }
+
+    #[cfg(unix)]
+    #[test_case(LINKED_DRAWING, DRAWING => matches Err(Error::TooLarge); "beside_the_drawing_it_still_leads_to")]
+    #[test_case(NESTED_LINKED_DRAWING, UP_TO_DRAWING => matches Ok(()); "out_of_the_folder_its_relative_target_reads_from")]
+    fn rename_prices_a_link_by_the_file_it_leads_to_from_its_new_name(
+        from: &str,
+        target: &str,
+    ) -> Result<(), Error> {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        File::create(directory.path().join(DRAWING))
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let link = directory.path().join(from);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(target, &link).unwrap();
+        let result = root.rename(from, FILE);
+        assert_eq!(
+            fs::symlink_metadata(&link).is_ok(),
+            result.is_err(),
+            "a refused rename leaves the link"
+        );
         result
     }
 
