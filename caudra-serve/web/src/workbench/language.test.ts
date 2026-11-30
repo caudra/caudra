@@ -16,6 +16,8 @@ test.each([
   ["src/pages/index.astro", "astro"],
   ["A.ASTRO", "astro"],
   ["paper/report.typ", "typst"],
+  ["docs/flow.excalidraw", "json"],
+  ["FLOW.EXCALIDRAW", "json"],
   ["file.unknownextension", null],
 ])("%p loads the %p syntax", async (path, name) => {
   expect((await language(path))?.language.name ?? null).toBe(name)
