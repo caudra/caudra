@@ -449,8 +449,8 @@ const NO_SELECTION = {}
 const SHOWN_STATE = { viewBackgroundColor: "#ffffff", selectedElementIds: NO_SELECTION }
 
 /** Has the editor report its scene as `elements`, as it does once it opens and after each edit. */
-function changeTo(elements: object[]) {
-  act(() => editor().onChange(elements as EditorProps["initialData"]["elements"], SHOWN_STATE, NO_FILES))
+function changeTo(elements: object[], files: object = NO_FILES) {
+  act(() => editor().onChange(elements as EditorProps["initialData"]["elements"], SHOWN_STATE, files as EditorProps["initialData"]["files"]))
 }
 
 /** Has the person point in the editor, which a script cannot fake in a browser. */
@@ -974,7 +974,7 @@ async function editingAt(elements: object[]) {
   jest.useFakeTimers()
   const scenes: { elements: object[]; captureUpdate: unknown }[] = []
   let shown = elements
-  const files = {}
+  const files: Record<string, { id: string; dataURL: string }> = {}
   const offers: (Offer | null)[] = []
   const inserted: File[][] = []
   const api = {
@@ -983,7 +983,9 @@ async function editingAt(elements: object[]) {
     getSceneElementsIncludingDeleted: () => shown,
     getAppState: () => ({ viewBackgroundColor: "#ffffff" }),
     getFiles: () => files,
-    addFiles: () => {},
+    addFiles: (added: { id: string; dataURL: string }[]) => {
+      for (const file of added) files[file.id] = file
+    },
     updateScene: (scene: { elements: object[]; captureUpdate: unknown }) => {
       shown = scene.elements
       scenes.push(scene)
@@ -995,11 +997,11 @@ async function editingAt(elements: object[]) {
   const change = (next: object[]) => {
     touch()
     shown = next
-    changeTo(next)
+    changeTo(next, files)
   }
   /** Has the person select the elements `ids` name. */
   const select = (...ids: string[]) => act(() => editor().onChange(shown as EditorProps["initialData"]["elements"], { ...SHOWN_STATE, selectedElementIds: Object.fromEntries(ids.map((id) => [id, true])) }, NO_FILES))
-  return { show, scenes, change, select, offers, inserted }
+  return { show, scenes, change, select, offers, inserted, files }
 }
 
 const agentVersion = (elements: object[]): TextSnapshot => ({ kind: "text", contents: drawing(elements), hash: AGENT_HASH })
@@ -1049,6 +1051,23 @@ test("an element the person deleted without a save yet stays deleted beside what
   expect(scenes[0].elements).toMatchObject([{ id: BOX.id, isDeleted: true }, { id: ADDED.id }])
   await elapse(SAVE_DELAY_MS)
   expect(filedElements(disk.writes.at(-1)!)).toMatchObject([{ id: ADDED.id }])
+})
+
+test("an agent's image under an id the editor shows other bytes by merges in under an id of its own, and saves so", async () => {
+  const disk = new Disk()
+  const { show, scenes, files, change } = await editingAt([BOX])
+  files[PHOTO.fileId] = { id: PHOTO.fileId, dataURL: PNG_URL }
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  show({ kind: "text", contents: drawing([BOX, PHOTO], { files: { [PHOTO.fileId]: { id: PHOTO.fileId, mimeType: "image/png", dataURL: TALL_PNG_URL } } }), hash: AGENT_HASH })
+  await settled(() => scenes.length === 1)
+
+  const fileId = (scenes[0].elements[1] as { fileId: string }).fileId
+  expect([fileId === PHOTO.fileId, files[fileId]?.dataURL, files[PHOTO.fileId].dataURL]).toEqual([false, TALL_PNG_URL, PNG_URL])
+  change([MOVED, scenes[0].elements[1]])
+  await elapse(SAVE_DELAY_MS)
+  const saved = JSON.parse(disk.writes.at(-1)!.text) as { files: Record<string, { dataURL: string }> }
+  expect(saved.files[fileId]?.dataURL).toBe(TALL_PNG_URL)
 })
 
 test("an agent's version the page sees after the next turn started still merges in", async () => {

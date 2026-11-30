@@ -197,12 +197,12 @@ export default function DrawingEditor({
   /** Merges the agent's version `incoming` into the scene, as the next version the editor's edits
    * build on. */
   const merge = (api: LockedDownApi, { hash, text, drawing }: Incoming) => {
-    const { elements: raw, files } = rekeyed(drawing.elements as unknown as readonly Placed[], drawing.files)
+    const shown = api.getFiles()
+    const { elements: raw, files } = rekeyed(drawing.elements as unknown as readonly Placed[], drawing.files, (id, { dataURL }) => !Object.hasOwn(shown, id) || shown[id].dataURL === dataURL)
     const theirs = restoreElements(raw as unknown as readonly OrderedExcalidrawElement[], null, { repairBindings: true, deleteInvisibleElements: true })
     const edited = !saver.clean()
     const local = mergeable(api.getSceneElementsIncludingDeleted(), theirs, agentChanges(saver.saved.text, drawing.elements as readonly Partial<Versioned>[]), synced.current, (element) => newElementWith(element, { isDeleted: true }))
     const merged = reconcileElements(local, theirs as RemoteExcalidrawElement[], api.getAppState())
-    const shown = api.getFiles()
     const added = Object.values(files).filter(({ id }) => !Object.hasOwn(shown, id))
     if (added.length > 0) api.addFiles(added.map((file) => ({ ...file, created: Date.now() })) as BinaryFiles[string][])
     api.updateScene({ elements: merged, captureUpdate: CaptureUpdateAction.NEVER })
