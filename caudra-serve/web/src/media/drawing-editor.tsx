@@ -1,14 +1,26 @@
 import "@excalidraw/excalidraw/index.css"
 import "./drawing-editor.css"
-import { CaptureUpdateAction, Excalidraw, getNonDeletedElements, MainMenu, newElementWith, serializeAsJSON, viewportCoordsToSceneCoords } from "@excalidraw/excalidraw"
+import {
+  CaptureUpdateAction,
+  Excalidraw,
+  getNonDeletedElements,
+  MainMenu,
+  newElementWith,
+  reconcileElements,
+  restoreElements,
+  serializeAsJSON,
+  viewportCoordsToSceneCoords,
+} from "@excalidraw/excalidraw"
+import type { RemoteExcalidrawElement } from "@excalidraw/excalidraw/data/reconcile"
 import type { OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import type { AppState, BinaryFiles, ExcalidrawImperativeAPI, ExcalidrawInitialDataState, ExcalidrawProps } from "@excalidraw/excalidraw/types"
-import { useEffect, useMemo, useRef } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { linkable } from "@/chat/markdown-blocks"
 import type { DrawingScene } from "@/drawing/scene"
 import { Admission, dropRefusal, imageFileId, pasteRefusal, rekeyed, rekeyPaste, verifiedBytes, verifiedImage, type Placed } from "./drawing-guards"
+import { agentChanges, mergeable, syncedAfter, versionsOf, type Versioned } from "./drawing-merge"
 import { editRefusal } from "./drawing-render"
 import type { DrawingSaver } from "./drawing-saver"
 
@@ -47,6 +59,9 @@ const FNV_PRIME = 0x01000193
 const TOUCHES = ["pointerdown", "keydown", "paste"] as const
 
 type Scene = { elements: readonly OrderedExcalidrawElement[]; appState: AppState; files: BinaryFiles }
+/** A version of the drawing the agent wrote, by its hash, its text, and the drawing the viewer
+ * admitted from it. */
+export type Incoming = { hash: string; text: string; drawing: DrawingScene }
 /** The package's API with what the lockdown adds: putting image files into the drawing as images,
  * and hearing of each paste and each such insert, from any tool, as it starts, and of each pick from
  * the image tool once the person picked files. */
@@ -61,10 +76,36 @@ const refuseEmbeds = () => false
 
 /** Excalidraw on the drawing `drawing`, as the viewer admitted it, whose changes `saver` saves, with
  * every way to open, export or share a drawing, embed the web, or reach a library taken out. Links
- * open through `openLink`. */
-export default function DrawingEditor({ drawing, title, theme, saver, openLink }: { drawing: DrawingScene; title: string; theme: "light" | "dark"; saver: DrawingSaver; openLink: (href: string) => void }) {
+ * open through `openLink`.
+ *
+ * While `locked`, as while an agent writes the drawing, the editor only shows it, once it saved the
+ * edits it held. Each `incoming` version of the file the agent wrote merges into the editor's scene
+ * without a step the person's undo would take back: the agent's changes, the elements it added, and
+ * the deletion of those it left out, beside the person's own edits, which then save over it. */
+export default function DrawingEditor({
+  drawing,
+  title,
+  theme,
+  saver,
+  openLink,
+  locked = false,
+  incoming = null,
+}: {
+  drawing: DrawingScene
+  title: string
+  theme: "light" | "dark"
+  saver: DrawingSaver
+  openLink: (href: string) => void
+  locked?: boolean
+  incoming?: Incoming | null
+}) {
   const root = useRef<HTMLDivElement>(null)
   const excalidraw = useRef<LockedDownApi | null>(null)
+  const [api, setApi] = useState<LockedDownApi | null>(null)
+  /** The version each element had while the editor held what the file it opened, or the agent's
+   * version it merged last, holds. A save writes each element at the version the editor gave it. */
+  const synced = useRef(new Map<string, number>())
+  const touched = useRef(false)
   const shownTheme = useRef(theme)
   shownTheme.current = theme
   const reported = useRef<{ signature: string; files: BinaryFiles } | null>(null)
@@ -98,15 +139,50 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
     return () => admission.release()
   }, [saver, admission])
 
+  useEffect(() => {
+    if (locked) void saver.drain().catch(() => {})
+  }, [locked, saver])
+
+  useEffect(() => {
+    if (incoming === null || api === null) return
+    let current = true
+    void saver.idle().then(() => {
+      if (current && !saver.knows(incoming.hash)) merge(api, incoming)
+    })
+    return () => {
+      current = false
+    }
+  }, [incoming, api, saver])
+
   /** Takes the scene the editor shows now, unless it is the one it took last. */
   const report = (elements: readonly OrderedExcalidrawElement[], appState: AppState, files: BinaryFiles) => {
     const signature = signatureOf(elements, appState)
     if (signature === reported.current?.signature && files === reported.current.files) return
     reported.current = { signature, files }
+    if (!touched.current) synced.current = versionsOf(elements)
     admission.change({ elements, appState, files })
     saver.change(signature)
   }
   const reportNow = (api: LockedDownApi) => report(api.getSceneElementsIncludingDeleted(), api.getAppState(), api.getFiles())
+
+  /** Merges the agent's version `incoming` into the scene, as the next version the editor's edits
+   * build on. */
+  const merge = (api: LockedDownApi, { hash, text, drawing }: Incoming) => {
+    const { elements: raw, files } = rekeyed(drawing.elements as unknown as readonly Placed[], drawing.files)
+    const theirs = restoreElements(raw as unknown as readonly OrderedExcalidrawElement[], null, { repairBindings: true, deleteInvisibleElements: true })
+    const edited = !saver.clean()
+    const local = mergeable(api.getSceneElementsIncludingDeleted(), theirs, agentChanges(saver.saved.text, drawing.elements as readonly Partial<Versioned>[]), synced.current, (element) => newElementWith(element, { isDeleted: true }))
+    const merged = reconcileElements(local, theirs as RemoteExcalidrawElement[], api.getAppState())
+    const shown = api.getFiles()
+    const added = Object.values(files).filter(({ id }) => !Object.hasOwn(shown, id))
+    if (added.length > 0) api.addFiles(added.map((file) => ({ ...file, created: Date.now() })) as BinaryFiles[string][])
+    api.updateScene({ elements: merged, captureUpdate: CaptureUpdateAction.NEVER })
+    synced.current = syncedAfter(merged, theirs, synced.current)
+    const elements = api.getSceneElementsIncludingDeleted()
+    const appState = api.getAppState()
+    saver.rebase(hash, text, signatureOf(elements, appState), edited)
+    report(elements, appState, api.getFiles())
+  }
 
   /** Whether the drawing holds a file under `id` that this editor did not name from the bytes that
    * would go in under it now. */
@@ -135,7 +211,9 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
     const element = root.current
     if (element === null) return
     const touch = (event: Event) => {
-      if (event.isTrusted) saver.touch()
+      if (!event.isTrusted) return
+      touched.current = true
+      saver.touch()
     }
     const drop = (event: DragEvent) => {
       event.preventDefault()
@@ -163,6 +241,7 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
         name={title}
         theme={theme}
         autoFocus
+        viewModeEnabled={locked || undefined}
         aiEnabled={false}
         UIOptions={UI_OPTIONS}
         imageOptions={IMAGE_OPTIONS}
@@ -175,6 +254,7 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
         }}
         onExcalidrawAPI={(api: LockedDownApi | null) => {
           excalidraw.current = api
+          setApi(api)
           api?.watchInserts?.((inserting) => {
             const landed = () => reportNow(api)
             admission.arriving(inserting.then(landed, landed))

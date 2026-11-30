@@ -5,7 +5,7 @@ import type { CodeCall } from "@/acp/structured"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import { nodeIdSchema } from "@/lib/node"
-import { agentEditing, type SheetFile } from "./editing"
+import { agentDrawing, agentEditing, agentVersion, type SheetFile } from "./editing"
 
 const parser = javascript.configure({ dialect: "ts" })
 const SESSION = "s"
@@ -20,6 +20,9 @@ const BATCH = "batch"
 const HASH = "a".repeat(64)
 const OTHER_NODE = nodeIdSchema.parse("n".repeat(43))
 const SNIPPET = `await sheet.write("${BOOK}", "Q1!A1", \`a,b`
+const DRAWING = "docs/flow.excalidraw"
+const DRAWING_FILE: SheetFile = { path: `${CWD}/${DRAWING}` }
+const OTHER_HASH = "b".repeat(64)
 
 const started: ChatEvent = { type: "turn-started", promptId: PROMPT }
 const ended: ChatEvent = { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }
@@ -27,12 +30,19 @@ const code = (status: "in_progress" | "pending" = "in_progress", caudra: object 
   type: "update",
   update: { sessionUpdate: "tool_call", toolCallId: CALL, title: "", status, _meta: { caudra } },
 })
-const drafting = code("pending", { toolName: "code", stage: "drafting", preview: { preview: null, size: null, body: SNIPPET, roster: null, todos: null, patch: null, delegations: [], complete: false } })
+const draftingBody = (body: string) => code("pending", { toolName: "code", stage: "drafting", preview: { preview: null, size: null, body, roster: null, todos: null, patch: null, delegations: [], complete: false } })
+const drafting = draftingBody(SNIPPET)
+const finished: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: CALL, status: "completed" } }
 const progress = (event: object): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event: event as never } })
 
 function sheetCall(tool: string, input: object, status: CodeCall["status"] = "running", path?: string): object {
   const output = path === undefined ? undefined : { Sheet: { action: tool, path, media: { sha256: HASH, bytes: 1 }, sheets: ["Q1"], text: "" } }
   return { server: "sheet", tool, called_as: `sheet.${tool}`, input, status, hosted: { tool: "sheet", effect: "mutating", ...(output ? { output } : {}) } }
+}
+
+function drawingCall(tool: string, status: CodeCall["status"] = "running", hash?: string): object {
+  const output = hash === undefined ? undefined : { Drawing: { action: tool, path: DRAWING_FILE.path, media: { sha256: hash, bytes: 1 }, text: "" } }
+  return { server: "drawing", tool, called_as: `drawing.${tool}`, input: { path: DRAWING }, status, hosted: { tool: "drawing", effect: "mutating", ...(output ? { output } : {}) } }
 }
 
 function session(...events: ChatEvent[]): ChatSession {
@@ -96,5 +106,47 @@ describe("agentEditing", () => {
     const writing = session(started, drafting)
     expect(agentEditing({ [SESSION]: writing }, FILE, parser)).toBe(SESSION)
     expect(agentEditing({ [SESSION]: writing }, FILE, undefined)).toBeNull()
+  })
+})
+
+describe("agentDrawing", () => {
+  test.each(["create", "add", "update", "delete"])("a %s under way writes the drawing", (tool) => {
+    expect(agentDrawing({ [SESSION]: calling(drawingCall(tool)) }, DRAWING_FILE, parser)).toBe(SESSION)
+  })
+
+  test("a snippet whose drawing call answered writes the drawing until the snippet ends, though the turn goes on", () => {
+    const write = progress({ type: "code_progress", id: CALL, index: 0, call: drawingCall("update", "success", HASH) })
+    expect(agentDrawing({ [SESSION]: session(started, code(), write) }, DRAWING_FILE, parser)).toBe(SESSION)
+    expect(agentDrawing({ [SESSION]: session(started, code(), write, finished) }, DRAWING_FILE, parser)).toBeNull()
+  })
+
+  test.each<[string, object]>([
+    ["only reads", drawingCall("read")],
+    ["was refused", drawingCall("update", "refused")],
+    ["is a sheet call", sheetCall("write", { book: DRAWING })],
+  ])("a call that %s leaves the drawing alone", (_name, call) => {
+    expect(agentDrawing({ [SESSION]: calling(call) }, DRAWING_FILE, parser)).toBeNull()
+  })
+
+  test("a snippet the model is still writing writes the drawing it names, once the parser loaded", () => {
+    const writing = session(started, draftingBody(`await drawing.update("${DRAWING}", "check"`))
+    expect(agentDrawing({ [SESSION]: writing }, DRAWING_FILE, parser)).toBe(SESSION)
+    expect(agentDrawing({ [SESSION]: writing }, DRAWING_FILE, undefined)).toBeNull()
+  })
+})
+
+describe("agentVersion", () => {
+  const write = progress({ type: "code_progress", id: CALL, index: 0, call: drawingCall("update", "success", HASH) })
+
+  test("a version a drawing call of the latest turn left is the agent's, after the turn too", () => {
+    expect(agentVersion({ [SESSION]: session(started, code(), write, finished, ended) }, DRAWING_FILE, HASH)).toBe(true)
+  })
+
+  test.each<[string, ChatSession, SheetFile, string]>([
+    ["another version", session(started, code(), write), DRAWING_FILE, OTHER_HASH],
+    ["another file", session(started, code(), write), { path: `${CWD}/other.excalidraw` }, HASH],
+    ["a session on another machine", { ...session(started, code(), write), node: OTHER_NODE }, DRAWING_FILE, HASH],
+  ])("%s is no version of the agent's", (_name, shown, file, hash) => {
+    expect(agentVersion({ [SESSION]: shown }, file, hash)).toBe(false)
   })
 })

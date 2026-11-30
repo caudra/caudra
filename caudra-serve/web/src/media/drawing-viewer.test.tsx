@@ -6,6 +6,8 @@ import { setTheme } from "#web/components/theme"
 import { maxWidthQuery, PHONE_LAYOUT_PX } from "#web/lib/breakpoints"
 import { BROKEN_PNG_URL, DRAWING_ASSETS, GLYPH_WIDTH, PNG_URL, resetShownDrawings, shownDrawings, TALL_PNG_URL, type EditorProps } from "#web/test/excalidraw"
 import { toastsFromNow } from "#web/test/toasts"
+import { emptySession, reduce } from "@/chat/reducer"
+import type { ChatEvent, ChatSession } from "@/chat/types"
 import { DRAWING_LIMITS } from "@/drawing/limits"
 import { leftOutText, OTHER_BINDINGS, OTHER_FILL } from "@/drawing/scene"
 import type { DrawingMedia } from "@/media/model"
@@ -38,7 +40,7 @@ import {
   WEB_IMAGE_REFUSED,
 } from "./drawing-words"
 import { images } from "./image-store"
-import { CHANGED_ON_DISK, editsKept, KEPT_CHANGED, NOT_SAVED, RELOAD, SAVE_AS_COPY, SAVE_COPY, SAVED, SAVING, UNSAVED } from "./sheet-words"
+import { AGENT_EDITING, CHANGED_ON_DISK, editsKept, KEPT_CHANGED, NOT_SAVED, RELOAD, SAVE_AS_COPY, SAVE_COPY, SAVED, SAVING, STOP, UNSAVED } from "./sheet-words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const HASH = "a".repeat(64)
@@ -941,4 +943,133 @@ test("an image whose file id a plain object holds as its own field opens in the 
   const fileId = elements[1].fileId!
 
   expect([fileId === "constructor", Object.keys(files), files[fileId]?.dataURL]).toEqual([false, [fileId], PNG_URL])
+})
+
+const PROJECT = "/project"
+const FILE_PATH = `${PROJECT}/${NAME}`
+const AGENT_HASH = "d".repeat(64)
+const CODE_CALL = "code"
+const NOTE = { ...BOX, id: "note", x: 200 }
+const ADDED = { ...BOX, id: "added", x: 400, version: 1 }
+const turnStarted: ChatEvent = { type: "turn-started", promptId: "p" }
+const codeStarted: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: CODE_CALL, title: "", status: "in_progress", _meta: { caudra: { toolName: "code" } } } }
+const codeEnded: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: CODE_CALL, status: "completed" } }
+
+/** A `drawing.update` of the drawing in a `code` call, under way, or done once it left the version `hash`. */
+function drawingUpdate(hash?: string): ChatEvent {
+  const output = hash === undefined ? {} : { output: { Drawing: { action: "update", path: FILE_PATH, media: { sha256: hash, bytes: 1 }, text: "" } } }
+  const call = { server: "drawing", tool: "update", called_as: "drawing.update", input: { path: NAME }, status: hash === undefined ? "running" : "success", hosted: { tool: "drawing", effect: "mutating", ...output } }
+  return { type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "code_progress", id: CODE_CALL, index: 0, call } as never } }
+}
+
+/** Has the page hold the session working in the project after `events`. */
+function agent(...events: ChatEvent[]) {
+  const session: ChatSession = reduce(emptySession(SESSION, PROJECT), events)
+  act(() => store.setState({ sessions: { [SESSION]: session } }))
+}
+
+/** Shows the worktree drawing of `elements` as its Files tab does, under the path agents name it by,
+ * opens it in the editor, which reports the scene it opened, and answers how to show the tab's next
+ * read of the file, and the scenes the editor is handed. */
+async function editingAt(elements: object[]) {
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  const show = (file: TextSnapshot) =>
+    act(() =>
+      root.render(
+        <StoreContext.Provider value={store}>
+          <DrawingViewer item={FILE_ITEM} snapshot={file} filePath={FILE_PATH} />
+        </StoreContext.Provider>
+      )
+    )
+  show(snapshot(drawing(elements)))
+  await settled(() => pictures().length === 1)
+  jest.useFakeTimers()
+  await act(async () => button(EDIT).click())
+  await settled(() => editorRoot() !== null && shownDrawings.editor !== undefined)
+  const scenes: { elements: object[]; captureUpdate: unknown }[] = []
+  let shown = elements
+  const files = {}
+  const api = {
+    getSceneElementsIncludingDeleted: () => shown,
+    getAppState: () => ({ viewBackgroundColor: "#ffffff" }),
+    getFiles: () => files,
+    addFiles: () => {},
+    updateScene: (scene: { elements: object[]; captureUpdate: unknown }) => {
+      shown = scene.elements
+      scenes.push(scene)
+    },
+  }
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)(api))
+  changeTo(elements)
+  /** Has the person change the scene to `next`. */
+  const change = (next: object[]) => {
+    touch()
+    shown = next
+    changeTo(next)
+  }
+  return { show, scenes, change }
+}
+
+const agentVersion = (elements: object[]): TextSnapshot => ({ kind: "text", contents: drawing(elements), hash: AGENT_HASH })
+const filedElements = (written: Written) => (JSON.parse(written.text) as { elements: object[] }).elements
+
+test("a version an agent's drawing call left merges into the open editor without a step its undo takes back, and with no edits of the person's writes nothing", async () => {
+  const disk = new Disk()
+  const { show, scenes } = await editingAt([BOX])
+  touch()
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([MOVED]))
+  await settled(() => scenes.length === 1)
+
+  expect(scenes[0].captureUpdate).toBe("NEVER")
+  expect(scenes[0].elements).toMatchObject([{ id: BOX.id, x: MOVED.x }])
+  await elapse(SAVE_DELAY_MS * 2)
+  expect([disk.writes, status(), editorRoot() !== null]).toEqual([[], SAVED, true])
+})
+
+test("the person's edits merge with the agent's version, its additions and its deletions, and save over it", async () => {
+  const disk = new Disk()
+  const { show, scenes, change } = await editingAt([BOX, NOTE])
+  change([MOVED, NOTE])
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([BOX, ADDED]))
+  await settled(() => scenes.length === 1)
+  await elapse(SAVE_DELAY_MS)
+
+  expect(disk.writes.map(({ base }) => base)).toEqual([AGENT_HASH])
+  expect(filedElements(disk.writes[0])).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: ADDED.id }])
+})
+
+test("while an agent's drawing call writes the file, the editor saves its edits at once and only shows the drawing, with a Stop that stops the turn", async () => {
+  const disk = new Disk()
+  const stop = jest.fn()
+  act(() => store.setState({ stop }))
+  const { change } = await editingAt([BOX])
+  change([MOVED])
+  agent(turnStarted, codeStarted, drawingUpdate())
+  await settle()
+
+  expect([status(), editor().viewModeEnabled]).toEqual([AGENT_EDITING, true])
+  expect(disk.writes, "the edit reaches the file before the call reads it").toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
+  await act(async () => button(STOP).click())
+  expect(stop).toHaveBeenCalledWith(SESSION)
+  agent(turnStarted, codeStarted, drawingUpdate(), codeEnded)
+  await settle()
+  expect([status(), editor().viewModeEnabled, buttons().includes(STOP)]).toEqual([SAVED, undefined, false])
+})
+
+test("an agent's version that no longer opens as a picture to edit closes the editor, which says why and keeps the edits the file did not take", async () => {
+  const disk = new Disk()
+  const { show, change } = await editingAt([BOX])
+  change([MOVED])
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([BOX, BOUND_ARROW]))
+  await settled(() => editorRoot() === null && kept() !== null)
+
+  expect(status()).toBe(readOnlyText([OTHER_BINDINGS]))
+  expect(disk.writes.map(({ base }) => base)).toEqual([HASH])
 })

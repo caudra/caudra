@@ -1,0 +1,61 @@
+/** The fields of an element a merge reads. */
+export interface Versioned {
+  id: string
+  version: number
+  versionNonce: number
+  isDeleted?: boolean
+}
+
+/** What the agent's version of a drawing did to the version the editor's edits build on: the ids of
+ * the elements that version shows, and of those the agent's changed or added. */
+export interface AgentChanges {
+  base: ReadonlySet<string>
+  changed: ReadonlySet<string>
+}
+
+/** The versions of the elements of `elements` by id. */
+export function versionsOf(elements: readonly Versioned[]): Map<string, number> {
+  return new Map(elements.map(({ id, version }) => [id, version]))
+}
+
+/** What the agent's elements `theirs`, as its file holds them, did to the drawing file `baseText`. */
+export function agentChanges(baseText: string, theirs: readonly Partial<Versioned>[]): AgentChanges {
+  const before = new Map(shownElements(baseText).map((element) => [element.id, element]))
+  const changed = new Set<string>()
+  for (const { id, version, versionNonce } of theirs) {
+    if (id === undefined) continue
+    const earlier = before.get(id)
+    if (earlier === undefined || earlier.version !== version || earlier.versionNonce !== versionNonce) changed.add(id)
+  }
+  return { base: new Set(before.keys()), changed }
+}
+
+/** The editor's elements `local` made ready for the package's reconcile to merge the agent's
+ * restored elements `theirs` into them. An element the agent changed that the person left as it was
+ * while the editor held the base version, as `synced` holds its version then, takes the agent's
+ * change, though the editor gave it a later version as it opened the file. An element of the base
+ * the agent's version leaves out is one the agent deleted, which `deleted` deletes one version on
+ * so reconcile does not keep it. Any other element stays as the person left it, for reconcile to
+ * weigh against the agent's by version. */
+export function mergeable<E extends Versioned>(local: readonly E[], theirs: readonly E[], { base, changed }: AgentChanges, synced: ReadonlyMap<string, number>, deleted: (element: E) => E): E[] {
+  const agent = new Map(theirs.map((element) => [element.id, element]))
+  return local.map((element) => {
+    const their = agent.get(element.id)
+    if (their === undefined) return base.has(element.id) && !element.isDeleted ? deleted(element) : element
+    return changed.has(element.id) && synced.get(element.id) === element.version ? their : element
+  })
+}
+
+/** `synced` once the editor shows `merged`: each element it took whole from `theirs` at the version
+ * the agent's file holds. */
+export function syncedAfter<E extends Versioned>(merged: readonly E[], theirs: readonly E[], synced: ReadonlyMap<string, number>): Map<string, number> {
+  const taken = new Set(theirs)
+  const next = new Map(synced)
+  for (const element of merged) if (taken.has(element)) next.set(element.id, element.version)
+  return next
+}
+
+function shownElements(text: string): Versioned[] {
+  const elements: unknown = (JSON.parse(text) as { elements?: unknown }).elements
+  return Array.isArray(elements) ? (elements as Versioned[]).filter((element) => typeof element?.id === "string" && !element.isDeleted) : []
+}

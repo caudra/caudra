@@ -4,6 +4,7 @@ import { toast } from "sonner"
 import { useResolvedTheme } from "#web/components/theme"
 import { DocsLinks, docsLinkPlace } from "#web/docs/links"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { useSnippetParser } from "#web/hooks/use-snippet-parser"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
 import { worktreeRef } from "@/center/model"
 import { linkable } from "@/chat/markdown-blocks"
@@ -13,6 +14,7 @@ import { openDrawing, readOnlyReasons, type DrawingScene } from "@/drawing/scene
 import { nodeOf } from "@/lib/node"
 import { mediaKey, type DrawingMedia, type FileSource } from "@/media/model"
 import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
+import { agentDrawing, agentVersion } from "@/sheet/editing"
 import { useApp } from "@/store"
 import { EVERY_SESSION } from "@/store/send-gate"
 import type { TextSnapshot } from "@/workbench/model"
@@ -24,7 +26,24 @@ import { DONE, EDIT, EMPTY_DRAWING, LOADING_DRAWING, LOADING_EDITOR, readOnlyTex
 import { conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
 import { images } from "./image-store"
 import { TEXT_CUT, textStart } from "./resource"
-import { COPY_DESCRIPTION, DISCARD, DISCARD_DESCRIPTION, DISCARD_TITLE, editsKept, KEPT_COPY_DESCRIPTION, KEPT_HINT, OPEN, RELOAD, RELOAD_DESCRIPTION, RELOAD_TITLE, SAVE_AS_COPY, SAVE_COPY } from "./sheet-words"
+import type { Incoming } from "./drawing-editor"
+import {
+  AGENT_EDITING,
+  COPY_DESCRIPTION,
+  DISCARD,
+  DISCARD_DESCRIPTION,
+  DISCARD_TITLE,
+  editsKept,
+  KEPT_COPY_DESCRIPTION,
+  KEPT_HINT,
+  OPEN,
+  RELOAD,
+  RELOAD_DESCRIPTION,
+  RELOAD_TITLE,
+  SAVE_AS_COPY,
+  SAVE_COPY,
+  STOP,
+} from "./sheet-words"
 import { ZoomControls } from "./zoom-controls"
 
 const DrawingEditor = lazy(() => loadExcalidraw().then(() => import("./drawing-editor")))
@@ -57,8 +76,25 @@ let holds = 0
  * `editable` or the page is laid out for a phone. The editor saves the person's edits to the file a
  * second after the last, and never over a version of the file it did not open or write: once the
  * file changes under it, it keeps the edits and offers to save them as a copy or reload the file.
- * Done saves and shows the saved file as a picture again. */
-export default function DrawingViewer({ item, snapshot, reread, editable = true }: { item: DrawingMedia; snapshot?: TextSnapshot; reread?: () => Promise<unknown>; editable?: boolean }) {
+ * Done saves and shows the saved file as a picture again.
+ *
+ * With `filePath`, the absolute path agents name the file by, the editor turns view-only with Stop
+ * while an agent's `drawing` call writes the file, and merges each version such a call leaves into
+ * the person's edits rather than stopping. A version that no longer opens as a picture to edit closes
+ * the editor, which keeps the edits the file did not take, as when it closes over a changed file. */
+export default function DrawingViewer({
+  item,
+  snapshot,
+  reread,
+  editable = true,
+  filePath,
+}: {
+  item: DrawingMedia
+  snapshot?: TextSnapshot
+  reread?: () => Promise<unknown>
+  editable?: boolean
+  filePath?: string
+}) {
   const worktree = useMediaWorktree()
   const { node, instance } = useMediaTarget()
   const session = useMediaSession()
@@ -67,6 +103,8 @@ export default function DrawingViewer({ item, snapshot, reread, editable = true 
   const openDocs = useContext(DocsLinks)
   const openFile = useApp((state) => state.openFile)
   const flushBeforeSend = useApp((state) => state.flushBeforeSend)
+  const stop = useApp((state) => state.stop)
+  const parser = useSnippetParser()
   const [read, setRead] = useState<{ key: string; file: DrawingFile } | Failure | null>(null)
   const [failed, setFailed] = useState<{ key: string; error: unknown } | null>(null)
   const [attempt, setAttempt] = useState(0)
@@ -247,17 +285,28 @@ export default function DrawingViewer({ item, snapshot, reread, editable = true 
     }
   }, [editing])
 
+  const agentFile = editing !== null && source !== null && filePath !== undefined ? { path: filePath, node: source.node } : null
+  const agent = useApp((state) => (agentFile ? agentDrawing(state.sessions, agentFile, parser) : null))
+  const locked = agent !== null
   const changed = editing !== null && onDisk !== null && !editing.saver.knows(onDisk.hash)
+  const changedHash = changed ? onDisk.hash : null
+  const fromAgent = useApp((state) => agentFile !== null && changedHash !== null && agentVersion(state.sessions, agentFile, changedHash))
+  const unopened = refusal !== null || error !== null || readOnly.length > 0
+  const pictured = drawn !== null || empty
+  const incoming = useMemo<Incoming | null>(
+    () => (fromAgent && onDisk && file === onDisk && drawing && !unopened && pictured ? { hash: onDisk.hash, text: onDisk.text, drawing: drawing.scene } : null),
+    [fromAgent, onDisk, file, drawing, unopened, pictured]
+  )
   useEffect(() => {
-    if (changed && editing?.saver.clean()) leave()
-  }, [changed, save])
+    if (changed && (fromAgent ? unopened : !locked && editing?.saver.clean())) leave()
+  }, [changed, fromAgent, unopened, locked, save])
 
-  const conflict = editing !== null && save.status === "conflict" ? { saver: editing.saver, error: save.error } : null
+  const conflict = editing !== null && save.status === "conflict" && !locked && !fromAgent ? { saver: editing.saver, error: save.error } : null
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="drawing-viewer">
       <div className="media-toolbar">
         <span className="min-w-0 flex-1 px-1 text-xs break-words" role="status">
-          {editing ? savedText(save) : status}
+          {editing ? (locked ? AGENT_EDITING : savedText(save)) : status}
         </span>
         {!editing && error !== null && (
           <button className="media-action" onClick={retry}>
@@ -272,6 +321,11 @@ export default function DrawingViewer({ item, snapshot, reread, editable = true 
         {!editing && canEdit && (
           <button className="media-action" onClick={edit}>
             {EDIT}
+          </button>
+        )}
+        {editing && agent !== null && (
+          <button className="media-action" onClick={() => stop(agent)}>
+            {STOP}
           </button>
         )}
         {editing && (
@@ -317,7 +371,7 @@ export default function DrawingViewer({ item, snapshot, reread, editable = true 
       )}
       {editing ? (
         <Suspense fallback={<p className="media-placeholder flex-1">{LOADING_EDITOR}</p>}>
-          <DrawingEditor key={editing.hash} drawing={editing.drawing} title={item.title} theme={theme} saver={editing.saver} openLink={openLink} />
+          <DrawingEditor key={editing.hash} drawing={editing.drawing} title={item.title} theme={theme} saver={editing.saver} openLink={openLink} locked={locked} incoming={incoming} />
         </Suspense>
       ) : file && refusal !== null ? (
         <FileText text={file.text} />

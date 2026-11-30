@@ -96,11 +96,32 @@ export class DrawingSaver {
     if (!this.touched) this.filed = signature
     if (signature === this.filed || this.released) return
     this.edited = true
-    if (!saveConflict(this.failure)) {
+    this.saveSoon()
+    this.publish()
+  }
+
+  /** Takes the version `hash` of the file, which holds `text` and which another writer left, as the
+   * one the editor's edits build on, once the editor merged it into its scene, which now shows
+   * `signature`. Unless the editor held `edited` work the file lacked, that scene is the file's and
+   * nothing saves; else it saves a second later. */
+  rebase(hash: string, text: string, signature: string, edited: boolean) {
+    this.versions.add(hash)
+    this.base = hash
+    this.text = text
+    this.failure = null
+    this.latest = signature
+    this.edited = edited
+    if (edited) this.saveSoon()
+    else {
       clearTimeout(this.delay)
-      this.delay = setTimeout(() => void this.save().catch(() => {}), SAVE_DELAY_MS)
+      this.filed = signature
     }
     this.publish()
+  }
+
+  /** Resolves once no save runs or waits to start, however the last ended. */
+  async idle(): Promise<void> {
+    while (this.queued !== null || this.flight !== null) await (this.queued ?? this.flight)!.catch(() => {})
   }
 
   /** Whether the editor holds nothing the file lacks, with no save on its way. */
@@ -153,6 +174,12 @@ export class DrawingSaver {
       () => null,
       async (error: unknown) => ({ text: await text, error })
     )
+  }
+
+  private saveSoon() {
+    if (saveConflict(this.failure) || this.released) return
+    clearTimeout(this.delay)
+    this.delay = setTimeout(() => void this.save().catch(() => {}), SAVE_DELAY_MS)
   }
 
   private settled(): Promise<unknown> {
