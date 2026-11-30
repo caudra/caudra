@@ -330,6 +330,8 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
         exception,
         diagnostic,
         unobserved,
+        stdout_truncated,
+        stderr_truncated,
         ..
     } = output;
     if !stderr.is_empty() {
@@ -371,6 +373,7 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
         result: rendered(&result),
         outcome,
         unobserved,
+        printed_truncated: stdout_truncated || stderr_truncated,
         ..CodeOutput::default()
     }
 }

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::hosted::{Observed, holds};
+use super::js::STREAM_CAPTURE_BYTES;
 use super::sheet::quoted;
 use crate::mcp::SEPARATOR;
 use crate::mcp::output::{McpHelper, McpInteraction, McpOutput};
@@ -29,6 +30,7 @@ const UNTOLD_ADVICE: &str = "Read them again before you change them.";
 const FILES_SEPARATOR: &str = ", ";
 const CALL_NOUN: &str = "call";
 const PRINTED_LABEL: &str = "Printed:";
+const BYTES_PER_KIB: usize = 1024;
 const RESULT_LABEL: &str = "Result:";
 const NOTE_LABEL: &str = "Note:";
 pub(crate) const SUGGESTIONS_LABEL: &str = "Did you mean:";
@@ -118,6 +120,9 @@ pub struct CodeOutput {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Unobserved::is_empty")]
     pub unobserved: Unobserved,
+    /// Whether the snippet printed more than a run keeps, so `stdout` ends where it was cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub printed_truncated: bool,
 }
 
 /// Promises that rejected while nothing awaited or caught them, the snippet's own excepted.
@@ -273,6 +278,14 @@ fn is_zero_count(count: &usize) -> bool {
     *count == 0
 }
 
+/// What the model reads after printed output that passed the cap.
+pub(crate) fn printed_cut_notice() -> String {
+    format!(
+        "Printed output passed {} KiB and was cut. Print less, or return a summary.",
+        STREAM_CAPTURE_BYTES / BYTES_PER_KIB
+    )
+}
+
 impl Unobserved {
     pub fn is_empty(&self) -> bool {
         self.rejections.is_empty() && self.more == 0
@@ -407,6 +420,9 @@ impl CodeOutput {
         let mut parts = Vec::new();
         if !self.stdout.trim().is_empty() {
             parts.push(format!("{PRINTED_LABEL}\n{}", self.stdout.trim_end()));
+        }
+        if self.printed_truncated {
+            parts.push(printed_cut_notice());
         }
         if let Some(result) = &self.result {
             parts.push(format!("{RESULT_LABEL}\n{result}"));

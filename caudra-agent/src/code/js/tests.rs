@@ -24,6 +24,7 @@ use crate::code::gateway;
 use crate::code::names::HELP;
 use crate::code::output::{
     CodeOutcome, SUGGESTIONS_LABEL, UNOBSERVED_LABEL, Unobserved, UnobservedRejection,
+    printed_cut_notice,
 };
 use crate::code::resume::{self, interrupted_runs, owed_reports, plan};
 use crate::code::runner::{ReplLease, ReplSlot, SharedRepl, install};
@@ -561,6 +562,20 @@ fn the_model_reads_an_unawaited_rejection_with_its_code() {
         ErrorCode::NotFound.as_str()
     );
     assert!(text.contains(&listed), "{text}");
+}
+
+/// Through the real gateway, printing past the cap on either stream marks the output cut, and
+/// the model reads so after what was kept.
+#[test_case("log", STREAM_CAPTURE_BYTES, true ; "stdout_past_the_cap")]
+#[test_case("warn", STREAM_CAPTURE_BYTES, true ; "stderr_past_the_cap")]
+#[test_case("log", 1, false ; "within_the_cap")]
+fn printing_past_the_cap_tells_the_model_it_was_cut(stream: &str, bytes: usize, cut: bool) {
+    let ctx = gateway_ctx();
+    let code = format!("console.{stream}(\"x\".repeat({bytes})); return 1;");
+    let output = smol::block_on(gateway::run(&ctx, code, false, DEADLINE));
+    assert_eq!(output.printed_truncated, cut);
+    let text = output.model_text();
+    assert_eq!(text.contains(&printed_cut_notice()), cut, "{text}");
 }
 
 #[test_case("return [(stub as any).nope === undefined, await (stub as any).nope().catch((error: Error) => error.message)];", json!([false, "stub has no member nope"]) ; "an_unknown_member_rejects_with_the_hosts_reason")]

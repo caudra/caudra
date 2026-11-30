@@ -112,6 +112,7 @@ const codeOutput = z.strictObject({
     rejections: z.array(z.strictObject({ name: z.string(), message: z.string(), code: z.string().optional() })).optional(),
     more: count.optional(),
   }).optional(),
+  printed_truncated: z.boolean().optional(),
 })
 export const taskCardSchema = z.strictObject({
   kind: z.string(), owner: json, shell: json.optional(), task_id: z.string(), invocation_id: z.string(),

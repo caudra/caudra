@@ -34,6 +34,7 @@ use workcell_js_runtime::{
     Surface, Termination, Unhandled, source_digest,
 };
 
+pub(crate) use self::capture::STREAM_CAPTURE_BYTES;
 use self::host::{gone, is_help, rejection, script_call, settlement, sync_host};
 use self::store::{CodeSink, Inputs, Shared, SharedState, Store, lock};
 use super::output::{Unobserved, UnobservedRejection};
