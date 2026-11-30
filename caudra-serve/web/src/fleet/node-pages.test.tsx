@@ -6,7 +6,8 @@ import { createRoot, type Root } from "react-dom/client"
 import { accountsPath } from "@/accounts/api"
 import { PROVIDER } from "@/accounts/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { NO_SUCH_NODE, NodeAccountsPage, NodePage } from "#web/fleet/node-pages"
+import { NO_SUCH_NODE, NodeAccountsPage, NodeOverviewPage, NodePage } from "#web/fleet/node-pages"
+import { REVOKED_ACCOUNTS } from "@/nodes/fleet"
 import { nodeIdSchema } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
@@ -21,6 +22,11 @@ const NODE: LinkedNode = {
   scopes: [], created_at: null, last_seen: null, revoked_at: null,
 }
 
+const NAS: LinkedNode = { ...NODE, id: nodeIdSchema.parse("n".repeat(43)), label: "nas" }
+const REVOKED: LinkedNode = { ...NODE, id: nodeIdSchema.parse("r".repeat(43)), label: "old", online: false, revoked_at: 1 }
+const SERVER_ERROR = 500
+const LISTING_FAILED = "listing failed"
+
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
@@ -32,12 +38,12 @@ afterEach(() => {
 /** Lets every read the page started answer. */
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 
-/** Renders `page` at `path` against a hub that pairs `NODE`, noting each account read. */
-async function mountAt(path: string, page: ReactNode) {
+/** Renders `page` at `path` against a hub that lists `nodes`, or answers `nodes` when it is a status, noting each account read. */
+async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number = [NODE]) {
   const asked: string[] = []
   const store = createAppStore({
     fetch: async (requested) => {
-      if (requested === NODES_PATH) return Response.json([NODE])
+      if (requested === NODES_PATH) return typeof nodes === "number" ? new Response(LISTING_FAILED, { status: nodes }) : Response.json(nodes)
       if (!String(requested).endsWith(ACCOUNTS_SUFFIX)) return new Promise<Response>(() => undefined)
       asked.push(String(requested))
       return Response.json({ providers: [PROVIDER] })
@@ -62,7 +68,7 @@ async function mountAt(path: string, page: ReactNode) {
     </RouterContextProvider>,
   ))
   await settled()
-  return { asked }
+  return { asked, router }
 }
 
 test("a node's pages name it and mark the section shown", async () => {
@@ -97,4 +103,27 @@ test("a node's accounts page reads that node's accounts alone", async () => {
 
   expect(asked).toEqual([accountsPath(GPU)])
   expect(document.querySelector('[data-testid="node-accounts"]')?.textContent).toContain("5h · 88% used")
+})
+
+test("a revoked node's accounts page says it is revoked and reads nothing", async () => {
+  const { asked } = await mountAt(`/nodes/${REVOKED.id}/accounts`, <NodeAccountsPage />, [NODE, REVOKED])
+
+  expect(asked).toEqual([])
+  expect(document.querySelector('[data-testid="node-accounts-status"]')?.textContent).toBe(REVOKED_ACCOUNTS)
+})
+
+test("a node's pages say why the hub's node list failed", async () => {
+  await mountAt(`/nodes/${GPU}/overview`, <NodePage>{null}</NodePage>, SERVER_ERROR)
+
+  expect(document.querySelector('[data-testid="nodes-error"]')?.textContent).toContain(LISTING_FAILED)
+})
+
+test("a rename started on one node is dropped when the page shows another", async () => {
+  const { router } = await mountAt(`/nodes/${GPU}/overview`, <NodePage><NodeOverviewPage /></NodePage>, [NODE, NAS])
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="rename-node"]')!.click())
+  expect(document.querySelector<HTMLInputElement>('[data-testid="rename-node-form"] input')?.value).toBe(NODE.label)
+
+  await act(async () => router.navigate({ to: "/nodes/$node/overview", params: { node: NAS.id } }))
+
+  expect(document.querySelector('[data-testid="rename-node-form"]')).toBeNull()
 })

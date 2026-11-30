@@ -14,7 +14,6 @@ const NOT_FOUND_STATUS = 404
 const NOT_MANAGING_KIND = "not_managing"
 
 export const NODE_OFFLINE = "Offline. Its accounts show once it links again."
-export const NODE_TOO_OLD = "This node's Caudra is too old to share its accounts. Update Caudra on it."
 export const NODE_INCOMPATIBLE = "This node runs a Caudra this server cannot link with. Update Caudra on both machines."
 export const NOT_MANAGED = "Another server manages this node."
 export const MANAGEMENT_OFF = "This node does not let a server manage it. Run caudra link manage on it to hand it to this one."
@@ -67,11 +66,12 @@ function skipReason(node: LinkedNode): string | null {
   return node.online ? null : NODE_OFFLINE
 }
 
-/** What a failed read of `node`'s accounts tells the user. */
+/** What a failed read of `node`'s accounts tells the user. Only the server's own machine can lack the route: a
+ * node old enough to lack it speaks another wire version, which the hub lists as incompatible and this skips. */
 export function accountsProblem(cause: unknown, node: NodeId): AccountsProblem {
   if (cause instanceof Refused) {
     if (cause.status === NODE_OFFLINE_STATUS) return { text: NODE_OFFLINE, failed: false }
-    if (cause.status === NOT_FOUND_STATUS) return { text: node === SELF_NODE ? featureNotice("account usage") : NODE_TOO_OLD, failed: false }
+    if (cause.status === NOT_FOUND_STATUS && node === SELF_NODE) return { text: featureNotice("account usage"), failed: false }
     if (refusedKind(cause.details) === NOT_MANAGING_KIND) return { text: NOT_MANAGED, failed: false }
   }
   const text = cause instanceof ZodError || cause instanceof SyntaxError ? UNREADABLE : `Could not load account usage: ${errorMessage(cause)}`

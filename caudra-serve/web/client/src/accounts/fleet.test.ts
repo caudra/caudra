@@ -9,7 +9,6 @@ import {
   MANAGEMENT_OFF,
   NODE_INCOMPATIBLE,
   NODE_OFFLINE,
-  NODE_TOO_OLD,
   NODES_AT_ONCE,
   NOT_MANAGED,
   readAccounts,
@@ -81,7 +80,7 @@ test("the server's own machine lists first, then each paired node it does not as
   ])
 })
 
-test("each machine answers on its own: one that fails or is too old leaves the others listed", async () => {
+test("each machine answers on its own: one that fails or is missing the route leaves the others listed", async () => {
   const { accounts } = client({
     [SELF_NODE]: async () => LISTED,
     [GPU]: async () => { throw new Refused("offline", OFFLINE) },
@@ -93,7 +92,7 @@ test("each machine answers on its own: one that fails or is too old leaves the o
   expect(read).toEqual([
     { node: SELF_NODE, label: HUB, accounts: LISTED, readAt: NOW, problem: null },
     { node: GPU, label: "gpu", accounts: null, readAt: null, problem: { text: NODE_OFFLINE, failed: false } },
-    { node: OLD, label: "old", accounts: null, readAt: null, problem: { text: NODE_TOO_OLD, failed: false } },
+    { node: OLD, label: "old", accounts: null, readAt: null, problem: { text: "Could not load account usage: Not found", failed: true } },
   ])
 })
 

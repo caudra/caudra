@@ -16,7 +16,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/compo
 import { useIntelKeys } from "#web/intel/keys"
 import { nodeOf } from "@/lib/node"
 import { isSignedIn } from "#web/lib/server-status"
-import { routedSession, useLeaveSession, useOpenSession } from "#web/router"
+import { followFocusedChat, useOnFleetPage } from "#web/router"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
 const Home = lazy(() => import("#web/home/home"))
@@ -227,21 +227,16 @@ function TabContent({ id }: { id: TabId }) {
   }
 }
 
-/** Keeps the address on the session of the chat focused last. The address
+/** Keeps the address on the session of the chat focused last, once no fleet page shows. The address
  * a page loads with wins over the chat this browser last focused. */
 function useChatRoute() {
   const router = useRouter()
   const session = useApp((state) => focusedSession(state.center))
-  const openSession = useOpenSession()
-  const leaveSession = useLeaveSession()
+  const fleet = useOnFleetPage()
   const loaded = useRef(false)
   useEffect(() => {
-    const first = !loaded.current
-    loaded.current = true
-    if (first && routedSession(router) !== null) return
-    if (session === null) leaveSession()
-    else openSession(session)
-  }, [session])
+    if (followFocusedChat(router, localStorage, session, !loaded.current)) loaded.current = true
+  }, [session, fleet])
 }
 
 

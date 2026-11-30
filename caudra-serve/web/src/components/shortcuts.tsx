@@ -197,6 +197,7 @@ function ShellPalette({ close, bindings, shell }: { close: () => void; bindings:
   return (
     <Palette
       close={close}
+      reveal={leave}
       actions={[
         ...bindings
           .filter((binding) => binding.run && !PALETTE_SKIPS.has(binding.id))

@@ -28,14 +28,15 @@ interface Loader {
 const IDLE: Loader = { load: async () => {}, startedAt: () => null, changed: () => {} }
 
 /**
- * The accounts of each machine `list` names, polled while `active`, each machine shown as soon as it answers. A caller
+ * The accounts of each machine `list` names, polled while `active`, each machine shown as soon as it answers, and
+ * `sources`, every machine the latest load reads, answered or not. A caller
  * that pauses, as a screen out of focus or an app in the background does, polls again when it resumes, at once if the
  * last load is a poll interval old. A change of `changed` reads again at once. Unmounting cancels every request in
  * flight and every one still waiting its turn.
  */
 function usePolledAccounts(active: boolean, list: ListSources, changed: string) {
   const client = useApp(state => state.accountsClient)
-  const [result, setResult] = useState({ nodes: null as NodeAccounts[] | null, busy: true })
+  const [result, setResult] = useState({ nodes: null as NodeAccounts[] | null, sources: null as AccountsSource[] | null, busy: true })
   const loader = useRef(IDLE)
   const listNow = useRef(list)
   listNow.current = list
@@ -62,10 +63,10 @@ function usePolledAccounts(active: boolean, list: ListSources, changed: string) 
         let shown = read
         const onRow = (row: NodeAccounts) => {
           shown = settledRow(shown, row, sources)
-          setResult({ nodes: shown, busy: true })
+          setResult({ nodes: shown, sources, busy: true })
         }
         read = await readAccounts(client, sources, read, requestReading, { signal: cancel.signal, onRow })
-        if (!cancel.signal.aborted) setResult({ nodes: read, busy: false })
+        if (!cancel.signal.aborted) setResult({ nodes: read, sources, busy: false })
       } catch (cause) {
         if (!cancel.signal.aborted) throw cause
       } finally {
@@ -76,7 +77,7 @@ function usePolledAccounts(active: boolean, list: ListSources, changed: string) 
         await load(false, false)
       }
     }
-    setResult({ nodes: null, busy: true })
+    setResult({ nodes: null, sources: null, busy: true })
     loader.current = {
       load,
       startedAt: () => startedAt,
@@ -120,7 +121,7 @@ function managementKey(nodes: readonly LinkedNode[]): string {
 }
 
 /** The accounts of the server's own machine and of each paired node, or of `only` that machine, read from every
- * node that lets this server manage it. A node that does not, or is offline or too old, lists why. Each poll and
+ * node that lets this server manage it. A node that does not, or is offline or incompatible, lists why. Each poll and
  * refresh lists the nodes again first, so a node handed to this server since is read too. */
 export function useFleetAccounts(active = true, only?: NodeId) {
   const store = useContext(StoreContext)!

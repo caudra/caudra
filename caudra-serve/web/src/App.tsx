@@ -12,13 +12,14 @@ import { Toaster } from "#web/components/ui/sonner"
 import { useKeyboardDismissal } from "#web/hooks/use-keyboard-dismissal"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useVisualViewport } from "#web/hooks/use-visual-viewport"
-import { useOnFleetPage } from "#web/router"
+import { useFleetShown } from "#web/router"
 
 const PHONE_TOAST_OFFSET = { bottom: "calc(4.5rem + env(safe-area-inset-bottom))" }
 
-/** The workspace, which stays mounted behind a fleet page so its tabs, editors and terminals come back as they were. */
+/** The workspace, which stays mounted behind a fleet page so its tabs, editors and terminals come back as they were.
+ * A signed-out page shows the workspace's sign-in instead of the fleet page. */
 function Pages() {
-  const fleet = useOnFleetPage()
+  const fleet = useFleetShown()
   const { setOpenMobile } = useSidebar()
   useEffect(() => {
     if (fleet) setOpenMobile(false)
@@ -28,7 +29,7 @@ function Pages() {
       <div className={fleet ? "hidden" : "contents"} data-testid="workspace">
         <Workspace />
       </div>
-      <Outlet />
+      {fleet && <Outlet />}
     </>
   )
 }

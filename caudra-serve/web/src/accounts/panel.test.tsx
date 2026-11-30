@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
 import { accountsPath, accountsRefreshPath } from "@/accounts/api"
-import { NODE_OFFLINE, NODE_TOO_OLD, NOT_MANAGED } from "@/accounts/fleet"
+import { NODE_OFFLINE, NOT_MANAGED } from "@/accounts/fleet"
 import { PROVIDER } from "@/accounts/fixture"
 import { NO_ACCOUNTS, NODE_NO_ACCOUNTS } from "@/accounts/usage"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
@@ -13,6 +13,7 @@ import { cleanup, click, mount } from "#web/integrations/testing"
 const ACCEPTED = 202
 const OFFLINE = 503
 const NOT_FOUND = 404
+const NOT_FOUND_TEXT = "Not found"
 const GPU = nodeIdSchema.parse("g".repeat(43))
 const OLD = nodeIdSchema.parse("o".repeat(43))
 const NAS = nodeIdSchema.parse("n".repeat(43))
@@ -60,7 +61,7 @@ test("Accounts lists each machine on its own, and says why a node shows none", a
     asked.push(`${init?.method ?? "GET"} ${path}`)
     if (path === accountsPath(SELF_NODE)) return Response.json({ providers: [PROVIDER] })
     if (path === accountsPath(GPU)) return Response.json({ providers: [] })
-    if (path === accountsPath(OLD)) return new Response("Not found", { status: NOT_FOUND })
+    if (path === accountsPath(OLD)) return new Response(NOT_FOUND_TEXT, { status: NOT_FOUND })
     return new Response("offline", { status: OFFLINE })
   })
   await settled()
@@ -69,7 +70,7 @@ test("Accounts lists each machine on its own, and says why a node shows none", a
   const [own, gpu, old, nas, work] = machines.map((machine) => machine.textContent)
   expect(own).toContain("5h · 88% used")
   expect(gpu).toContain(NODE_NO_ACCOUNTS)
-  expect(old).toContain(NODE_TOO_OLD)
+  expect(old).toContain(NOT_FOUND_TEXT)
   expect(nas).toContain(NODE_OFFLINE)
   expect(work).toContain(NOT_MANAGED)
   expect([...new Set(asked)].toSorted()).toEqual([`GET ${accountsPath(GPU)}`, `GET ${accountsPath(OLD)}`, `GET ${accountsPath(SELF_NODE)}`])
@@ -92,6 +93,18 @@ test("a refresh lists the nodes again first, so a node handed to this server sin
 
   expect(asked).toContain(`GET ${accountsPath(WORK)}`)
   expect(document.querySelectorAll('[data-testid="machine-accounts"]')[1]?.textContent).not.toContain(NOT_MANAGED)
+})
+
+test("a node that answers before this server is named as one of several machines", async () => {
+  await mount(<AccountsPanel close={() => {}} onCloseAutoFocus={() => {}} />, async (path) => {
+    if (path === NODES_PATH) return Response.json([linked(GPU, "gpu", true, true)])
+    if (path === accountsPath(GPU)) return Response.json({ providers: [PROVIDER] })
+    return new Promise<Response>(() => undefined)
+  })
+  await settled()
+
+  const machines = [...document.querySelectorAll('[data-testid="machine-accounts"]')]
+  expect(machines.map((machine) => machine.getAttribute("aria-label"))).toEqual(["gpu"])
 })
 
 test("closing Accounts cancels the reads in flight", async () => {

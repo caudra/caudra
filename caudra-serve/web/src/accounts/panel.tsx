@@ -97,7 +97,8 @@ export function MachineAccounts({ row, named, onOpen }: { row: NodeAccounts; nam
 
 /** A quick look at every machine's quotas. `openNode` shows one machine's accounts page, and `openNodes` the Nodes page. */
 export default function AccountsPanel({ close, onCloseAutoFocus, openNode, openNodes }: { close: () => void; onCloseAutoFocus: (event: Event) => void; openNode?: (node: NodeId) => void; openNodes?: () => void }) {
-  const { nodes, busy, refresh } = useFleetAccounts()
+  const { nodes, sources, busy, refresh } = useFleetAccounts()
+  const named = (sources?.length ?? 0) > 1
   const totals = useApp((state) => (state.activeSessionId ? state.sessions[state.activeSessionId]?.totals : undefined))
   const facts = sessionUsage(totals)
   return (
@@ -119,7 +120,7 @@ export default function AccountsPanel({ close, onCloseAutoFocus, openNode, openN
         </DialogHeader>
         <DialogBody className="flex flex-col gap-5">
           {!nodes && <p role="status" className="text-muted-foreground">Loading accounts…</p>}
-          {nodes?.map((row) => <MachineAccounts key={row.node} row={row} named={nodes.length > 1} onOpen={openNode} />)}
+          {nodes?.map((row) => <MachineAccounts key={row.node} row={row} named={named} onOpen={openNode} />)}
           {facts.length > 0 && (
             <DetailSection title="Session usage">
               <DetailList>

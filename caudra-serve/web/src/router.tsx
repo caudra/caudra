@@ -10,7 +10,8 @@ import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelect
 import { randomId } from "@/lib/random-id"
 import { currentSessionId } from "@/lib/typeid"
 import { NEW_SESSION_PATH, parsePromptLink } from "@/navigation/prompt-link"
-import type { AppStore, SessionRoute, TokenStorage } from "@/store"
+import { isSignedIn } from "#web/lib/server-status"
+import { useApp, type AppStore, type SessionRoute, type TokenStorage } from "@/store"
 
 const HOME = "/"
 const rootRoute = createRootRoute({ component: App, errorComponent: AppError })
@@ -113,6 +114,14 @@ export function useOnFleetPage(): boolean {
   return useRouterState({ select: (state) => onFleetPage(router, state.location.pathname) })
 }
 
+/** Whether a fleet page shows in place of the workspace: at its address, unless the page is
+ * signed out, whose workspace then asks to sign in. */
+export function useFleetShown(): boolean {
+  const address = useOnFleetPage()
+  const signedIn = useApp((state) => state.connection === "connecting" || isSignedIn(state))
+  return address && signedIn
+}
+
 /** The node a node page's address names, as written there. */
 export function useNodeParam(): string | undefined {
   return useRouterState({ select: (state) => (state.matches.find((match) => match.routeId === nodeRoute.id)?.params as { node?: string } | undefined)?.node })
@@ -151,13 +160,27 @@ export function useOpenSession(): (sessionId: string) => void {
   return (sessionId) => routerSessionRoute(router, localStorage).write(sessionId)
 }
 
-/** Shows the home route in the panel the page shows now, leaving any open session. */
+/** Shows the home route in the panel the workspace shows, leaving any open session. */
+function leaveSession(router: AppRouter, storage: TokenStorage) {
+  const sessionId = routedSession(router)
+  if (sessionId === null) return
+  const panel = panelSearch(workspaceAt(router, router.latestLocation).search).panel ?? readLayout(storage, sessionId).panel
+  void router.navigate({ to: "/", search: { panel } })
+}
+
 export function useLeaveSession(): () => void {
   const router = useRouter()
-  const { panel } = usePanel()
-  return () => {
-    if (routedSession(router) !== null) void router.navigate({ to: "/", search: { panel } })
-  }
+  return () => leaveSession(router, localStorage)
+}
+
+/** Puts the address on `session`, the chat focused last, or on Home for none. A fleet page keeps
+ * its address and answers false. On the page's `first` call, an address naming a session wins. */
+export function followFocusedChat(router: AppRouter, storage: TokenStorage, session: string | null, first: boolean): boolean {
+  if (onFleetPage(router, router.latestLocation.pathname)) return false
+  if (first && routedSession(router) !== null) return true
+  if (session === null) leaveSession(router, storage)
+  else routerSessionRoute(router, storage).write(session)
+  return true
 }
 
 /** The workspace's panel, which a fleet page leaves as it was. */

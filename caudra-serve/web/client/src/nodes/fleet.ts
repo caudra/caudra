@@ -21,6 +21,9 @@ export const NEEDS_ATTENTION = "Needs attention"
 export const ACCOUNT_SPENT = "An account's quota is spent"
 export const ACCOUNT_LOW = "An account's quota is low"
 export const ACCOUNTS_FAILED = "Reading its accounts failed"
+export const LOADING_ACCOUNTS = "Loading accounts…"
+export const REVOKED_ACCOUNTS = "You revoked this node, so this server no longer reads its accounts."
+export const ACCOUNTS_NOT_READ = "This server does not read this machine's accounts."
 
 /** How far the hub manages `node`: null for a process of its own machine, which it always does. */
 export function management(node: Pick<LinkedNode, "kind" | "managed" | "no_manage">): Management | null {

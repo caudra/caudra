@@ -10,8 +10,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { PageHeader } from "#web/fleet/layout"
 import { useFleetAccounts } from "@/headless/use-accounts"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
-import { NODE_SECTION_LABELS, NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
-import { HubOverview, NodeList, NodeOverview, NODES_DETAIL } from "#web/nodes/nodes-panel"
+import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, type NodeSection } from "@/nodes/fleet"
+import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection } from "#web/router"
 import { hubName, listedNodes, useApp } from "@/store"
@@ -82,16 +82,17 @@ function NodePicker({ current, section }: { current: NodeId; section: NodeSectio
 export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
   const { id, node } = useRoutedNode()
   const hub = useApp(hubName)
-  const listed = useApp((state) => state.nodeListing !== null)
+  const listed = useApp((state) => state.nodeListing?.kind === "listed")
   const section = useNodeSection()
   useListedNodes()
   const known = id === SELF_NODE || node !== undefined
   if (id === null || (listed && !known)) {
     return <EmptyState icon={NetworkIcon} data-testid="no-such-node">{NO_SUCH_NODE}</EmptyState>
   }
+  if (!known) return <NodesProblem />
   return (
     <>
-      <PageHeader title={id === SELF_NODE ? hub : (node?.label ?? "")} actions={<NodePicker current={id} section={section} />} />
+      <PageHeader title={id === SELF_NODE || node === undefined ? hub : node.label} actions={<NodePicker current={id} section={section} />} />
       <nav aria-label="Node pages" className="flex gap-1 overflow-x-auto border-b">
         {NODE_SECTIONS.map((shown) => (
           <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
@@ -99,6 +100,7 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
           </Link>
         ))}
       </nav>
+      <NodesProblem />
       {children}
     </>
   )
@@ -107,7 +109,7 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
 export function NodeOverviewPage() {
   const { id, node } = useRoutedNode()
   if (id === SELF_NODE) return <HubOverview />
-  return node ? <NodeOverview node={node} /> : null
+  return node ? <NodeOverview key={node.id} node={node} /> : null
 }
 
 export function NodeAccountsPage() {
@@ -118,7 +120,9 @@ export function NodeAccountsPage() {
 /** One machine's accounts, polled while the page shows them. */
 function NodeAccounts({ node }: { node: NodeId }) {
   const { nodes, busy, refresh } = useFleetAccounts(true, node)
+  const revoked = useApp((state) => listedNodes(state).some((listed) => listed.id === node && listed.revoked_at !== null))
   const row = nodes?.find((shown) => shown.node === node)
+  const status = nodes === null ? LOADING_ACCOUNTS : revoked ? REVOKED_ACCOUNTS : ACCOUNTS_NOT_READ
   return (
     <section aria-label="Accounts" className="flex flex-col gap-3" data-testid="node-accounts">
       <div className="flex items-center">
@@ -127,7 +131,7 @@ function NodeAccounts({ node }: { node: NodeId }) {
           Refresh
         </Button>
       </div>
-      {row ? <MachineAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground">Loading accounts…</p>}
+      {row ? <MachineAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground" data-testid="node-accounts-status">{status}</p>}
     </section>
   )
 }

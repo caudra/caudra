@@ -316,10 +316,26 @@ function NodeCard({ node, accounts, onOpen }: { node: LinkedNode; accounts: Node
   )
 }
 
+/** Why the hub lists no nodes, or what it refused last: listing, renaming or granting. */
+export function NodesProblem() {
+  const listing = useApp((state) => state.nodeListing)
+  const error = useApp((state) => state.nodesError)
+  return (
+    <>
+      {listing?.kind === "unavailable" && (
+        <Notice tone="warning" role="alert" data-testid="nodes-unavailable">
+          <p className="font-medium">{NO_LINKING}</p>
+          <p className="whitespace-pre-wrap">{listing.reason}</p>
+        </Notice>
+      )}
+      {error && <Notice tone="danger" role="alert" data-testid="nodes-error">{error}</Notice>}
+    </>
+  )
+}
+
 /** The server's own card, then each paired node's, with its quotas from `accounts`. `onOpen` shows a machine's pages. */
 export function NodeList({ accounts, onOpen }: { accounts?: NodeAccounts[] | null; onOpen: (node: NodeId) => void }) {
   const listing = useApp((state) => state.nodeListing)
-  const error = useApp((state) => state.nodesError)
   const listed = listing?.kind === "listed" ? listing.nodes : []
   const locals = listed.filter((node) => node.kind === "local")
   const nodes = listed.filter((node) => node.kind !== "local")
@@ -332,13 +348,7 @@ export function NodeList({ accounts, onOpen }: { accounts?: NodeAccounts[] | nul
           <NodeCard key={node.id} node={node} accounts={accountsOf(node.id)} onOpen={() => onOpen(node.id)} />
         ))}
       </ul>
-      {listing?.kind === "unavailable" && (
-        <Notice tone="warning" role="alert" data-testid="nodes-unavailable">
-          <p className="font-medium">{NO_LINKING}</p>
-          <p className="whitespace-pre-wrap">{listing.reason}</p>
-        </Notice>
-      )}
-      {error && <Notice tone="danger" role="alert" data-testid="nodes-error">{error}</Notice>}
+      <NodesProblem />
       {listing?.kind === "listed" && nodes.length === 0 && <EmptyState icon={NetworkIcon}>{NO_NODES}</EmptyState>}
     </div>
   )
