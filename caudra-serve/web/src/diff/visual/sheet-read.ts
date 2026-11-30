@@ -1,35 +1,85 @@
 import type { Model } from "@ironcalc/wasm"
 
 import { filledCells } from "#web/media/sheet-gate"
-import { compareBooks, type BookCell, type BookSheet, type SheetDiff } from "@/sheet/compare"
+import { columnName } from "@/media/sheet"
+import { compareBooks, type BookCell, type BookSheet, type SheetDiff, type ValueType } from "@/sheet/compare"
 
-/** What IronCalc's `getCellType` answers for a number, a date among them. */
-const NUMBER_TYPE = 1
+/** What IronCalc's `getCellType` answers for each type of value. */
+const VALUE_TYPES: Record<number, ValueType> = { 1: "number", 2: "text", 4: "boolean", 16: "error" }
 const NUMBER_FORMAT = "num_fmt"
-/** A number as its 15 significant digits, the most a double keeps, whatever its format shows. */
-const EXACT_FORMAT = "0.00000000000000E+00"
+/** A number as its 15 significant digits, all the engine writes. */
+const DIGITS_FORMAT = "0.00000000000000E+00"
+/** 2^27 + 1, which splits a double into two halves of at most 26 significant bits each (Veltkamp). */
+const SPLITTER = 134_217_729
+/** Past this, a number times `SPLITTER` overflows, so it splits scaled down by `SCALE`. */
+const HUGE = 1e290
+const HUGE_FORMULA = "1E+290"
+const SCALE = 2 ** 64
+const SCALE_FORMULA = "2^64"
+/** The rows of a sheet, which the halves of the numbers fill a pair of columns at a time. */
+const SHEET_ROWS = 1_048_576
+/** A number as the engine formats it with `DIGITS_FORMAT`, which writes a three-digit exponent
+ * after its first two digits, such as `E+30300` for `E+300`. */
+const FORMATTED = /^(-?\d\.\d+)E([+-])(\d+)$/
 
-/** Every sheet of `model`, with each cell it fills, read once the engine computed them: what it
- * shows, and, for a number, its value apart from its format. Reading the values reformats `model`'s
- * numbers, so read nothing else from it afterwards. */
+/** Every sheet of `model`, with each cell it fills, read once the engine computed them: what was
+ * typed, what it shows, its formatting, and the type and exact value of what it holds. A number's
+ * exact value is read as two halves the engine computes in a sheet added for them, whose 15 digits
+ * hold every bit, so read nothing else from `model` afterwards. */
 export function bookSheets(model: Model): BookSheet[] {
   model.evaluate()
-  return model.getWorksheetsProperties().map(({ name }, index) => {
-    const filled = filledCells(model, index)
+  const numbers: { cell: BookCell; reference: string }[] = []
+  const sheets = model.getWorksheetsProperties().map(({ name }, index) => {
     const rows = new Map<number, Map<number, BookCell>>()
-    let [height, width] = [0, 0]
-    for (const [row, column] of filled) {
+    for (const [row, column] of filledCells(model, index)) {
       const shown = model.getFormattedCellValue(index, row, column)
-      const cells = rows.get(row) ?? rows.set(row, new Map()).get(row)!
-      cells.set(column, { input: model.getCellContent(index, row, column), shown, value: shown, style: JSON.stringify(model.getCellStyle(index, row, column)) })
-      height = Math.max(height, row)
-      width = Math.max(width, column)
+      const type = VALUE_TYPES[model.getCellType(index, row, column)] ?? "text"
+      const cell = { input: model.getCellContent(index, row, column), shown, type, value: shown, style: JSON.stringify(model.getCellStyle(index, row, column)) }
+      ;(rows.get(row) ?? rows.set(row, new Map()).get(row)!).set(column, cell)
+      if (type === "number") numbers.push({ cell, reference: `'${name.replaceAll("'", "''")}'!${columnName(column)}${row}` })
     }
-    if (filled.length > 0) model.updateRangeStyle({ sheet: index, row: 1, column: 1, width, height }, NUMBER_FORMAT, EXACT_FORMAT)
-    for (const [row, column] of filled)
-      if (model.getCellType(index, row, column) === NUMBER_TYPE) rows.get(row)!.get(column)!.value = model.getFormattedCellValue(index, row, column)
     return { name, rows }
   })
+  if (numbers.length > 0) readExactly(model, numbers)
+  return sheets
+}
+
+/** Sets each of `numbers` to the exact value of the cell `reference` names, as JavaScript writes it. */
+function readExactly(model: Model, numbers: readonly { cell: BookCell; reference: string }[]) {
+  model.pauseEvaluation()
+  model.newSheet()
+  const halves = model.getWorksheetsProperties().length - 1
+  const at = (index: number) => ({ row: (index % SHEET_ROWS) + 1, column: Math.floor(index / SHEET_ROWS) * 2 + 1 })
+  numbers.forEach(({ reference: x }, index) => {
+    const { row, column } = at(index)
+    const scaled = `${x}/${SCALE_FORMULA}`
+    model.setUserInput(halves, row, column, `=IF(ABS(${x})>${HUGE_FORMULA},(${scaled}*${SPLITTER}-(${scaled}*${SPLITTER}-${scaled}))*${SCALE_FORMULA},${x}*${SPLITTER}-(${x}*${SPLITTER}-${x}))`)
+    model.setUserInput(halves, row, column + 1, `=${x}-${columnName(column)}${row}`)
+  })
+  model.resumeEvaluation()
+  model.evaluate()
+  for (let column = 1; column <= at(numbers.length - 1).column; column += 2)
+    model.updateRangeStyle({ sheet: halves, row: 1, column, width: 2, height: Math.min(numbers.length - ((column - 1) / 2) * SHEET_ROWS, SHEET_ROWS) }, NUMBER_FORMAT, DIGITS_FORMAT)
+  numbers.forEach(({ cell }, index) => {
+    const { row, column } = at(index)
+    const exact = half(model.getFormattedCellValue(halves, row, column)) + half(model.getFormattedCellValue(halves, row, column + 1))
+    if (!Number.isNaN(exact)) cell.value = String(exact)
+  })
+}
+
+/** A half of a number from its 15 digits, which round to it at its 26 bits: NaN for digits the
+ * engine writes no number in, such as for a number too small for its formatter. */
+function half(text: string): number {
+  const match = FORMATTED.exec(text)
+  if (!match) return NaN
+  const read = Number(`${match[1]}e${match[2]}${match[3].length > 3 ? match[3].slice(2) : match[3]}`)
+  return Math.abs(read) > HUGE ? rounded(read / SCALE) * SCALE : rounded(read)
+}
+
+/** `value` rounded to its 26 leading significant bits. */
+function rounded(value: number): number {
+  const scaled = value * SPLITTER
+  return scaled - (scaled - value)
 }
 
 /** The workbooks `old` and `next`, in the engine's encoding, each opened by `open`, read, freed,

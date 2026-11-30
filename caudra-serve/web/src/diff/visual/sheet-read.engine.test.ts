@@ -15,10 +15,7 @@ const BOLD_PATH = "font.b"
 const TRUE = "true"
 const NUMBER_FORMAT = "num_fmt"
 const TWO_DECIMALS = "0.00"
-/** The significant digits a value keeps apart from its format. */
-const SIGNIFICANT = 15
-
-const exact = (value: number) => String(Number(value.toPrecision(SIGNIFICANT)))
+const QUOTED_SHEET = "Q1 'draft'"
 
 beforeAll(() => {
   initSync({ module: readFileSync(require.resolve(WASM)) })
@@ -69,7 +66,35 @@ test("a number the engine shows in a new format changes no value", () => {
 test("a result the engine moves past the digits shown changes its value", () => {
   const [old, next] = [one("=1/3", TWO_DECIMALS), one("=1.002/3", TWO_DECIMALS)]
   const [diff] = compareBooks(bookSheets(old), bookSheets(next), "values")
-  expect(diff.cells.map(({ cell, before, after }) => [cell, before.shown, after.value])).toEqual([["A1", exact(1 / 3), exact(1.002 / 3)]])
+  expect(diff.cells.map(({ cell, before, after }) => [cell, before.shown, after.value])).toEqual([["A1", String(1 / 3), String(1.002 / 3)]])
+  old.free()
+  next.free()
+})
+
+/** A workbook whose first sheet holds `inputs` down column A, on a sheet named `name` if given. */
+function column(inputs: readonly string[], name?: string): Model {
+  const model = new Model(BOOK, LOCALE, TIMEZONE, LANGUAGE)
+  if (name) model.renameSheet(SHEET, name)
+  inputs.forEach((input, index) => model.setUserInput(SHEET, index + 1, 1, input))
+  return model
+}
+
+test.each([
+  ["equal to 15 digits but not exactly", "=0.1+0.2", "0.3", ["0.30000000000000004", "0.3"]],
+  ["past the multiplier's range", "=1E+300", "=1E+300*(1+2^-52)", ["1e+300", String(1e300 * (1 + 2 ** -52))]],
+  ["small", "=2^-1000*3", "=2^-1000*3*(1+2^-52)", [String(2 ** -1000 * 3), String(2 ** -1000 * 3 * (1 + 2 ** -52))]],
+] as const)("numbers the engine computes %s compare by every bit", (_, before, after, values) => {
+  const [old, next] = [column([before], QUOTED_SHEET), column([after], QUOTED_SHEET)]
+  const [diff] = compareBooks(bookSheets(old), bookSheets(next), "values")
+  expect(diff.cells.map(cell => [cell.before.shown, cell.after.value])).toEqual([[...values]])
+  old.free()
+  next.free()
+})
+
+test("a logical value and the text that reads as it compare as different values", () => {
+  const [old, next] = [column(["=A2", "TRUE"]), column(["=A2", "'TRUE"])]
+  const [diff] = compareBooks(bookSheets(old), bookSheets(next), "values")
+  expect(diff.cells.map(({ cell, before, after }) => [cell, before.shown, after.value])).toEqual([["A1", "TRUE (boolean)", "TRUE (text)"], ["A2", "TRUE (boolean)", "TRUE (text)"]])
   old.free()
   next.free()
 })

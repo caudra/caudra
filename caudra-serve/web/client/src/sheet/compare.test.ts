@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test"
 
 import { alignLines } from "./align"
-import { COMPARE_MODES, compareBooks, compareSheets, MAX_ALIGNED_CELLS, narrowed, sheetName, type BookCell, type BookSheet, type CompareMode } from "./compare"
+import { COMPARE_MODES, compareBooks, compareSheets, MAX_ALIGNED_CELLS, narrowed, sheetName, type BookCell, type BookSheet, type CompareMode, type ValueType } from "./compare"
 
 const BOLD = "bold"
 const PLAIN = ""
+const TEXT: ValueType = "text"
+const NUMBER: ValueType = "number"
 /** More lines than one call takes as arguments. */
 const LONG_RUN = 1_000_000
 
@@ -16,7 +18,7 @@ function sheet(name: string, rows: readonly (readonly (Typed | null)[])[]): Book
   return {
     name,
     rows: new Map(rows.flatMap((cells, row) => {
-      const filled = cells.flatMap((cell, column) => cell === null ? [] : [[column + 1, typeof cell === "string" ? { input: cell, shown: cell, value: cell, style: PLAIN } : { shown: cell.input, value: cell.shown ?? cell.input, style: PLAIN, ...cell }] as const])
+      const filled = cells.flatMap((cell, column) => cell === null ? [] : [[column + 1, typeof cell === "string" ? { input: cell, shown: cell, type: TEXT, value: cell, style: PLAIN } : { shown: cell.input, type: TEXT, value: cell.shown ?? cell.input, style: PLAIN, ...cell }] as const])
       return filled.length ? [[row + 1, new Map(filled)] as const] : []
     })),
   }
@@ -49,16 +51,28 @@ test("a cell retyped to show the same value is no change of values", () => {
 })
 
 test("a number shown in a new format is a formatting change, not a value change", () => {
-  const old = sheet("Q1", [[{ input: "1.2", shown: "1.2", value: "1.2" }]])
-  const next = sheet("Q1", [[{ input: "1.2", shown: "1.20", value: "1.2", style: BOLD }]])
+  const old = sheet("Q1", [[{ input: "1.2", shown: "1.2", type: NUMBER, value: "1.2" }]])
+  const next = sheet("Q1", [[{ input: "1.2", shown: "1.20", type: NUMBER, value: "1.2", style: BOLD }]])
   const diff = compareSheets(old, next, "both")
   expect([diff.cells, diff.formats]).toEqual([[], { sheet: "Q1", count: 1, range: "A1" }])
 })
 
 test("a result that moved past the digits shown is a value change, shown with its digits", () => {
-  const old = sheet("Q1", [[{ input: "=A2/3", shown: "0.33", value: "3.31000000000000E-01" }]])
-  const next = sheet("Q1", [[{ input: "=A2/3", shown: "0.33", value: "3.32000000000000E-01" }]])
+  const old = sheet("Q1", [[{ input: "=A2/3", shown: "0.33", type: NUMBER, value: "0.331" }]])
+  const next = sheet("Q1", [[{ input: "=A2/3", shown: "0.33", type: NUMBER, value: "0.332" }]])
   expect(compareSheets(old, next, "values").cells.map(({ kind, before, after }) => [kind, before.shown, after.value])).toEqual([["value", "0.331", "0.332"]])
+})
+
+test("numbers equal to 15 digits but not exactly are a value change, shown with every digit", () => {
+  const old = sheet("Q1", [[{ input: "=A2+A3", shown: "0.3", type: NUMBER, value: "0.3" }]])
+  const next = sheet("Q1", [[{ input: "=A2+A3", shown: "0.3", type: NUMBER, value: "0.30000000000000004" }]])
+  expect(compareSheets(old, next, "values").cells.map(({ before, after }) => [before.shown, after.value])).toEqual([["0.3", "0.30000000000000004"]])
+})
+
+test("text that reads as the logical value it took the place of is a value change, shown with each type", () => {
+  const old = sheet("Q1", [[{ input: "=B1", shown: "TRUE", type: "boolean", value: "TRUE" }]])
+  const next = sheet("Q1", [[{ input: "=B1", shown: "TRUE", type: TEXT, value: "TRUE" }]])
+  expect(compareSheets(old, next, "values").cells.map(({ before, after }) => [before.shown, after.value])).toEqual([["TRUE (boolean)", "TRUE (text)"]])
 })
 
 const ROWS = [["id", "name"], ["1", "ada"], ["2", "grace"], ["3", "alan"]]
@@ -100,7 +114,7 @@ test("a row inserted beside an edited one leaves the edited one paired with its 
  * limit allows, along a diagonal that stays put whatever `rows` holds. */
 function past(rows: readonly (readonly string[])[]): BookSheet {
   const size = Math.sqrt(MAX_ALIGNED_CELLS) + 1
-  const diagonal = Array.from({ length: size }, (_, index) => [size + index, new Map([[ROWS[0].length + index + 1, { input: "x", shown: "x", value: "x", style: PLAIN }]])] as const)
+  const diagonal = Array.from({ length: size }, (_, index) => [size + index, new Map([[ROWS[0].length + index + 1, { input: "x", shown: "x", type: TEXT, value: "x", style: PLAIN }]])] as const)
   return { name: "Q1", rows: new Map([...sheet("Q1", rows).rows, ...diagonal]) }
 }
 
@@ -111,7 +125,7 @@ test("a sheet past the aligned limit compares cells by address and says so", () 
 })
 
 test("a sheet aligns by the rows and columns it fills, however far apart they are", () => {
-  const far = (cells: readonly string[]) => ({ name: "Q1", rows: new Map(cells.map((input, index) => [(index + 1) * MAX_ALIGNED_CELLS, new Map([[1, { input, shown: input, value: input, style: PLAIN }]])] as const)) })
+  const far = (cells: readonly string[]) => ({ name: "Q1", rows: new Map(cells.map((input, index) => [(index + 1) * MAX_ALIGNED_CELLS, new Map([[1, { input, shown: input, type: TEXT, value: input, style: PLAIN }]])] as const)) })
   const diff = compareSheets(far(["a", "b", "c"]), far(["a", "x", "b", "c"]), "both")
   expect([diff.aligned, diff.rows.length, diff.cells.map(({ cell, change }) => `${cell} ${change}`)]).toEqual([true, 4, [`A${2 * MAX_ALIGNED_CELLS} added`]])
 })

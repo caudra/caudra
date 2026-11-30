@@ -27,7 +27,7 @@ const real = { ...sheetKind }
 function sheet(name: string, rows: readonly (readonly string[])[]): BookSheet {
   return {
     name,
-    rows: new Map(rows.map((cells, row) => [row + 1, new Map(cells.map((input, column) => [column + 1, { input, shown: input, value: input, style: "" }]))])),
+    rows: new Map(rows.map((cells, row) => [row + 1, new Map(cells.map((input, column) => [column + 1, { input, shown: input, type: "text" as const, value: input, style: "" }]))])),
   }
 }
 
@@ -37,7 +37,7 @@ const book = (sheets: BookSheet[], readOnly = "", dropped = ""): Book => ({ shee
 
 /** A sheet that fills one cell in each of its first `size` rows and columns, along the diagonal. */
 function diagonal(size: number): BookSheet {
-  return { name: "Q1", rows: new Map(Array.from({ length: size }, (_, index) => [index + 1, new Map([[index + 1, { input: "x", shown: "x", value: "x", style: "" }]])])) }
+  return { name: "Q1", rows: new Map(Array.from({ length: size }, (_, index) => [index + 1, new Map([[index + 1, { input: "x", shown: "x", type: "text" as const, value: "x", style: "" }]])])) }
 }
 
 const OLD = book([sheet("Q1", [["id", "name"], ["1", "ada"], ["2", "grace"]]), sheet("Draft", [["a"], ["b"]]), sheet("Gone", [["x"]])])

@@ -16,11 +16,16 @@ const FORMULA = "="
 const FIELD = "\u0000"
 const NO_CELLS: ReadonlyMap<number, BookCell> = new Map()
 
-/** A cell as a workbook holds it: what was typed, what it shows, what it holds apart from its
- * format, which for a number keeps every digit the format leaves out, and its formatting as text. */
+/** The type of what a cell holds. */
+export type ValueType = "number" | "text" | "boolean" | "error"
+
+/** A cell as a workbook holds it: what was typed, what it shows, the type of what it holds and
+ * what it holds apart from its format, which for a number is its exact value as JavaScript writes
+ * it, and its formatting as text. */
 export interface BookCell {
   input: string
   shown: string
+  type: ValueType
   value: string
   style: string
 }
@@ -141,7 +146,7 @@ export function compareSheets(old: BookSheet | null, next: BookSheet | null, mod
       const at = row.new !== null && column.new !== null ? { row: row.new, column: column.new } : { row: row.old!, column: column.old! }
       const changed = cellChange(before, after, mode)
       if (changed) cells.push({ ...changed, sheet, cell: `${columnName(at.column)}${at.row}`, row: rowIndex, column: columnIndex })
-      else if (before?.style !== after?.style && (before?.input ?? "") === (after?.input ?? "") && (before?.value ?? "") === (after?.value ?? "")) {
+      else if (before?.style !== after?.style && (before?.input ?? "") === (after?.input ?? "") && sameValue(before, after)) {
         formatted++
         rect = rect ? { top: Math.min(rect.top, at.row), left: Math.min(rect.left, at.column), bottom: Math.max(rect.bottom, at.row), right: Math.max(rect.right, at.column) } : { top: at.row, left: at.column, bottom: at.row, right: at.column }
       }
@@ -150,17 +155,23 @@ export function compareSheets(old: BookSheet | null, next: BookSheet | null, mod
   return { old, new: next, aligned, rows, columns, cells, formats: rect ? { sheet, count: formatted, range: rectAddress(rect) } : null }
 }
 
+/** Whether `before` and `after` hold the same value of the same type. */
+const sameValue = (before: BookCell | undefined, after: BookCell | undefined) => before?.type === after?.type && (before?.value ?? "") === (after?.value ?? "")
+
 /** How `before` became `after` under `mode`, or null when it did not change. A value counts as
- * changed by what the cell holds, not by what its format shows, so a new format changes no value
- * and a result that moved past the digits shown does. */
+ * changed by the type and exact value of what the cell holds, not by what its format shows, so a
+ * new format changes no value, and a result that moved past the digits shown, or text that took
+ * the place of a logical value it reads as, does. */
 function cellChange(before: BookCell | undefined, after: BookCell | undefined, mode: CompareMode): Omit<DiffCell, "sheet" | "cell" | "row" | "column"> | null {
   const was = { input: before?.input ?? "", shown: before?.shown ?? "", value: before?.value ?? "" }
   const is = { input: after?.input ?? "", shown: after?.shown ?? "", value: after?.value ?? "" }
   const retyped = was.input !== is.input
-  const recomputed = was.value !== is.value
+  const recomputed = !sameValue(before, after)
   if (mode === "formulas" ? !retyped : mode === "values" ? !recomputed : !retyped && !recomputed) return null
   const formula = was.input.startsWith(FORMULA) || is.input.startsWith(FORMULA)
-  const [shownBefore, shownAfter] = recomputed && was.shown === is.shown ? [plain(was.value), plain(is.value)] : [was.shown, is.shown]
+  const [shownBefore, shownAfter] = !recomputed || was.shown !== is.shown ? [was.shown, is.shown]
+    : was.value !== is.value ? [was.value, is.value]
+    : [typed(was.value, before?.type), typed(is.value, after?.type)]
   return {
     kind: retyped ? "content" : "value",
     recomputed,
@@ -171,11 +182,8 @@ function cellChange(before: BookCell | undefined, after: BookCell | undefined, m
   }
 }
 
-/** A number's value as JavaScript writes it, for one whose format shows it as it showed another. */
-function plain(value: string): string {
-  const number = Number(value)
-  return Number.isNaN(number) ? value : String(number)
-}
+/** `value` with the type it holds, for one that reads as a value of another type. */
+const typed = (value: string, type: ValueType | undefined) => type ? `${value} (${type})` : value
 
 /** What each of `numbers`, the columns `sheet` fills, types, top to bottom, by row. */
 function columnValues(sheet: BookSheet | null, numbers: readonly number[]): [number, string][][] {
