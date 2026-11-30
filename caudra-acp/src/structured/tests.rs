@@ -577,6 +577,7 @@ fn screened_peer() -> PeerMessageOrigin {
         sender_machine: None,
         delivery: None,
         thread: None,
+        topic_thread: None,
         commission: None,
         screening: Some(Box::new(PeerScreening {
             kind: PeerScreeningKind::Flagged,

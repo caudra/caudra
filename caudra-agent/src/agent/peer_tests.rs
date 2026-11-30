@@ -298,6 +298,7 @@ mod peer_tests {
                 sender_machine: None,
                 delivery: None,
                 thread: Some(self.thread.clone()),
+                topic_thread: None,
                 commission: None,
                 screening: Some(Box::new(PeerScreening {
                     kind: PeerScreeningKind::NotScreened,

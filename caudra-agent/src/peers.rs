@@ -62,8 +62,9 @@ use mail::{
     SettlementOutcome, TurnSpend,
 };
 pub use observe::{
-    FinishedCommission, MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure,
-    SendFailureKind, SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
+    FinishedCommission, MessageKey, MessageObserver, ObservedMessage, ObservedSender,
+    ObservedThread, SendFailure, SendFailureKind, SendOrigin, StoredDelivery, WorkCursor,
+    WorkPause, WorkReported,
 };
 pub use release::{
     NOT_LISTED, RELEASE_BUSY, RELEASE_EXPIRED, RELEASE_LIMIT, RELEASE_REOPENED, RELEASE_SUPPORTED,
@@ -901,6 +902,7 @@ impl InboxItem {
             cwd: sender.canonical_cwd.clone(),
             text: self.delivery.text.clone(),
             reply_to: self.origin.reply_to.clone(),
+            thread: self.delivery.thread.as_ref().map(ThreadStamp::observed),
             held: matches!(self.state, ItemState::Held(_)),
             catch_up: self.passive,
             delivery: StoredDelivery {
@@ -1107,6 +1109,10 @@ impl Naming {
                     hop: chain.hop,
                 })
             }),
+            topic_thread: self
+                .thread
+                .as_ref()
+                .map(|thread| thread.root.0.as_str().to_owned()),
             commission: delivery.commission.as_ref().map(CommissionTag::origin),
             screening: None,
         }
@@ -1455,6 +1461,17 @@ impl ThreadStamp {
         MessageThread {
             root: self.root.clone(),
             parent: self.parent.clone(),
+        }
+    }
+
+    fn observed(&self) -> ObservedThread {
+        let key = |message: &MessageRef| MessageKey {
+            sender_route: message.sender_route.clone(),
+            message_id: message.message_id.clone(),
+        };
+        ObservedThread {
+            root: key(&self.root),
+            parent: key(&self.parent),
         }
     }
 
@@ -3196,24 +3213,49 @@ impl PeerSession {
             .map_err(|failure| failure.reason)
     }
 
+    /// [`Self::publish`] as a reply in the thread of the message this
+    /// session names `reply_to`, if any, which must be on the same topic.
+    pub async fn publish_named(
+        &self,
+        audience: PeerAudience,
+        text: &str,
+        reply_to: Option<&str>,
+        request: RequestIdentity,
+    ) -> Result<PublishReceipt, String> {
+        let parent = reply_to
+            .map(|name| lock(&self.0.state).thread_parent(name, &audience))
+            .transpose()
+            .map_err(|failure| failure.reason)?;
+        self.publish_from(
+            &SendOrigin::Session,
+            audience,
+            text,
+            parent.as_ref(),
+            request,
+        )
+        .await
+        .map_err(|failure| failure.reason)
+    }
+
     /// [`Self::publish`] as `origin` sends it, as a reply in the thread of
-    /// the message this session names `reply_to`, if any, which must be on
-    /// the same topic. Each recipient's outcome stays in the receipt; only
-    /// the publication as a whole fails.
+    /// the message `reply_to` keys, if any, which the hub checks is on the
+    /// same topic. Each recipient's outcome stays in the receipt; only the
+    /// publication as a whole fails.
     pub async fn publish_from(
         &self,
         origin: &SendOrigin,
         audience: PeerAudience,
         text: &str,
-        reply_to: Option<&str>,
+        reply_to: Option<&MessageKey>,
         request: RequestIdentity,
     ) -> Result<PublishReceipt, SendFailure> {
         origin.check()?;
         check_publication(&audience, text).map_err(SendFailure::invalid)?;
         let entry = request.entry()?;
-        let parent = reply_to
-            .map(|name| lock(&self.0.state).thread_parent(name, &audience))
-            .transpose()?;
+        let parent = reply_to.cloned();
+        if let Some(parent) = &parent {
+            Route::parse(&parent.sender_route).map_err(SendFailure::invalid)?;
+        }
         let fingerprint = digest(&(&audience, text, origin.automation(), &parent))
             .map_err(SendFailure::invalid)?;
         let prepared = self.prepare_publication(
@@ -5539,17 +5581,18 @@ mod tests {
         MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
         MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
         MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB, NOT_HELD, NOT_RECORDED,
-        NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, Outgoing, PEER_WORDS,
-        POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision, PeerDecisionResult,
-        PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo, PeerSession, PeerStatus, PeerSummary,
-        PublishReceipt, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED, REQUEST_CONFLICT,
-        RETRY_EXPIRED, RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, RequestIdentity,
-        Route, SEND_BLOCKED, STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED,
-        STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
-        STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure, SendFailureKind, SendOrigin, SendReceipt,
-        Sender, SenderNode, StoredDelivery, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET,
-        UNTIL_RESUMED, WireMode, automatically_readable, generated_handles, handle_address,
-        handle_in_use, literal, lock, message_name, token,
+        NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, ObservedThread, Outgoing,
+        PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
+        PeerDecisionResult, PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo, PeerSession,
+        PeerStatus, PeerSummary, PublishReceipt, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY,
+        REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED, RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST,
+        RecipientStatus, RequestIdentity, Route, SEND_BLOCKED, STALE_REVIEW, STALE_TARGET,
+        STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED,
+        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure,
+        SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
+        UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode,
+        automatically_readable, generated_handles, handle_address, handle_in_use, literal, lock,
+        message_name, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -9181,8 +9224,7 @@ mod tests {
         request: &str,
     ) -> PublishReceipt {
         session
-            .publish_from(
-                &SendOrigin::Session,
+            .publish_named(
                 topic_audience(),
                 text,
                 Some(parent),
@@ -9260,6 +9302,43 @@ mod tests {
             assert!(
                 publisher.claim().is_some(),
                 "the root's author takes the reply"
+            );
+        });
+    }
+
+    #[test]
+    fn observers_see_the_root_and_parent_of_a_thread_reply() {
+        smol::block_on(async {
+            let (directory, host, publisher) = publisher_fixture(MessagingConfig::default());
+            publish_each(&publisher, &[TEXT]).await;
+            let recorder = observe(&publisher, Recorder::default());
+            let replier = host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let root = newest_name(&replier).await;
+            reply_in_thread(&replier, &root, REPLY_TEXT, REQUEST_ID).await;
+            let first_reply = replier
+                .read_thread(&root, None, MAX_HISTORY_PAGE)
+                .await
+                .unwrap()
+                .messages[0]
+                .message
+                .clone();
+
+            reply_in_thread(&replier, &first_reply, OTHER_TEXT, REPLY_REQUEST_ID).await;
+
+            let seen = recorder.seen();
+            let [first, second] = seen.as_slice() else {
+                panic!("expected two replies, saw {seen:?}");
+            };
+            let first_thread = first.thread.clone().unwrap();
+            assert_eq!(first_thread.parent, first_thread.root);
+            assert_eq!(
+                second.thread,
+                Some(ObservedThread {
+                    root: first_thread.root,
+                    parent: first.key.clone(),
+                })
             );
         });
     }

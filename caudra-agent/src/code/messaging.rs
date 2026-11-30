@@ -239,17 +239,34 @@ Example: `const { sessions } = await messaging.sessions()`, then `await messagin
         },
         MemberDoc {
             name: PUBLISH,
-            params: &[TEXT, TOPIC, BROADCAST, RETRY_KEY],
+            params: &[
+                TEXT,
+                TOPIC,
+                BROADCAST,
+                Param::optional(
+                    "reply_to",
+                    Type::Str,
+                    Fallback::Null,
+                    "A topic message's `message` name, to reply in its thread on that `topic`.",
+                ),
+                RETRY_KEY,
+            ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: true,
-            page: "Publishes to every session subscribed to `topic`, or with `broadcast: true` to every session that takes broadcasts. Give one of them. Returns the receipt: `message_id`, `audience`, each recipient's `status`, `skipped`, and the group work it `queued`.",
+            page: "Publishes to every session subscribed to `topic`, or with `broadcast: true` to every session that takes broadcasts. Give one of them. With `reply_to`, replies in that message's thread: every subscriber of the topic and the thread's starter receive it, while `send` with `reply_to` answers one sender privately. Returns the receipt: `message_id`, `audience`, each recipient's `status`, `skipped`, and the group work it `queued`.",
         },
         MemberDoc {
             name: READ,
             params: &[
                 TOPIC,
                 BROADCAST,
+                Param::optional(
+                    "thread",
+                    Type::Str,
+                    Fallback::Null,
+                    "In place of `topic` or `broadcast`, any message's name in a thread, to read that thread.",
+                ),
                 Param::optional(
                     "before",
                     Type::Int,
@@ -266,7 +283,7 @@ Example: `const { sessions } = await messaging.sessions()`, then `await messagin
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Without options, lists stored topics as `{ topics }`. With `topic`, a topic or pattern such as `ci.*`, or `broadcast: true`, reads stored messages newest first as `{ topic, messages, withheld, before }`, for context you missed. Subscribed topics already arrive on their own. Direct messages are never returned.",
+            page: "Without options, lists stored topics as `{ topics }`. With `topic`, a topic or pattern such as `ci.*`, or `broadcast: true`, reads stored messages newest first as `{ topic, messages, withheld, before }`, for context you missed. A topic read lists only messages that start threads, with their `replies` count; each message's `message` name is what `publish` takes as `reply_to`. With `thread`, reads that thread as `{ thread, topic, messages, withheld, before }`. Subscribed topics already arrive on their own. Direct messages are never returned.",
         },
         MemberDoc {
             name: WORK,
@@ -515,6 +532,7 @@ mod tests {
 
     use caudra_config::decisions::FeatureMode;
     use caudra_config::{Feature, FeatureFlags, PermissionsConfig, ToolKey};
+    use caudra_providers::PeerAudience;
     use caudra_storage::id::{CommissionId, SessionId};
     use futures_lite::future;
     use serde_json::{Value, json};
@@ -528,7 +546,7 @@ mod tests {
     use crate::code::runner::{ScriptErrorKind, ScriptHost, ScriptInvocation, ScriptReply};
     use crate::decisions::{Flag, Withholding};
     use crate::peers::screening_testing::{CLEAN, FLAGGED, Reply, screening};
-    use crate::peers::{PeerHost, PeerSession};
+    use crate::peers::{PeerHost, PeerSession, RequestIdentity};
     use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
     use crate::tools::test_support::{stub_ctx, stub_ctx_asking};
     use crate::tools::{READ_ONLY_TOOL_RESTRICTED, ToolFilter, ToolRegistry, native};
@@ -552,6 +570,7 @@ mod tests {
     const BLOCKED: &str = "blocked";
     const EVIDENCE: &str = "a1b2c3d";
     const TOPIC_NAME: &str = "ci.failures";
+    const MESSAGE_NAME: &str = "pmsg_quiet-amber-fox";
     const DIRECT_CALL_ID: &str = "direct-send";
     const PREVIEW_BYTES: usize = 1_024;
     const SURROUNDING_COMMISSIONS: usize = 6;
@@ -665,7 +684,9 @@ mod tests {
     #[test_case(SEND, SEND_NAME, false, &[ASSIGNEE_TARGET, TEXT], json!({"key": KEY}), json!({"target": ASSIGNEE_TARGET, "text": TEXT, "key": KEY}) ; "send_with_key")]
     #[test_case(PUBLISH, PUBLISH_NAME, false, &[TEXT], json!({"topic": TOPIC_NAME}), json!({"text": TEXT, "topic": TOPIC_NAME}) ; "publish")]
     #[test_case(PUBLISH, PUBLISH_NAME, false, &[TEXT], json!({"broadcast": true, "key": KEY}), json!({"text": TEXT, "broadcast": true, "key": KEY}) ; "broadcast_with_key")]
+    #[test_case(PUBLISH, PUBLISH_NAME, false, &[TEXT], json!({"topic": TOPIC_NAME, "reply_to": MESSAGE_NAME}), json!({"text": TEXT, "topic": TOPIC_NAME, "reply_to": MESSAGE_NAME}) ; "thread_reply")]
     #[test_case(READ, READ_NAME, false, &[], json!({"topic": TOPIC_NAME}), json!({"topic": TOPIC_NAME}) ; "read")]
+    #[test_case(READ, READ_NAME, false, &[], json!({"thread": MESSAGE_NAME, "limit": 5}), json!({"thread": MESSAGE_NAME, "limit": 5}) ; "read_thread")]
     #[test_case(COMMISSION, COMMISSION_NAME, false, &[ASSIGNEE_TARGET, TEXT], json!({"key": KEY}), json!({"action": "request", "target": ASSIGNEE_TARGET, "text": TEXT, "key": KEY}) ; "commission")]
     #[test_case(COMMISSIONS, COMMISSION_NAME, false, &[], json!({}), json!({"action": "list"}) ; "commissions")]
     #[test_case(SHOW_COMMISSION, COMMISSION_NAME, true, &[], json!({}), json!({"action": "show"}) ; "show_commission")]
@@ -959,6 +980,56 @@ mod tests {
             assert_eq!(first["status"], QUEUED);
             assert_eq!(again, first);
             assert_eq!(fixture.assignee.claim().unwrap().messages().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_published_reply_to_a_read_message_lands_in_its_thread() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let topic = PeerAudience::Topic {
+                topic: TOPIC_NAME.into(),
+            };
+            let root = fixture
+                .assignee
+                .publish(topic, TEXT, RequestIdentity::call(DIRECT_CALL_ID))
+                .await
+                .unwrap();
+            let gateway = fixture.gateway(&AgentMode::Build, PermissionMode::Yolo);
+            let read = invoke(&gateway, READ, vec![json!({"topic": TOPIC_NAME})])
+                .await
+                .unwrap();
+            let name = read["messages"][0]["message"].clone();
+
+            let published = invoke(
+                &gateway,
+                PUBLISH,
+                vec![
+                    json!(SUMMARY),
+                    json!({"topic": TOPIC_NAME, "reply_to": name}),
+                ],
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(published["recipients"][0]["target"], ASSIGNEE_TARGET);
+            let claim = fixture.assignee.claim().unwrap();
+            let origin = claim.messages()[0].peer_event.clone().unwrap();
+            assert_eq!(
+                (origin.topic_thread, origin.reply_to),
+                (Some(root.message_id.clone()), Some(root.message_id))
+            );
+            let thread = invoke(&gateway, READ, vec![json!({"thread": name})])
+                .await
+                .unwrap();
+            assert_eq!(thread["thread"], name);
+            let texts: Vec<&Value> = thread["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| &message["text"])
+                .collect();
+            assert_eq!(texts, [&json!(SUMMARY), &json!(TEXT)]);
         });
     }
 

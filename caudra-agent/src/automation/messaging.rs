@@ -13,7 +13,8 @@ use arc_swap::ArcSwap;
 use caudra_automation::catalog::CatalogEntry;
 use caudra_automation::event::{
     Admission, Audience, CommissionFinishedDetail, Delivery, Event, EventDetail,
-    MAX_COMMISSION_EVIDENCE, MAX_COMMISSION_TEXT_BYTES, MessageDetail, SenderKind, cap_text,
+    MAX_COMMISSION_EVIDENCE, MAX_COMMISSION_TEXT_BYTES, MessageDetail, MessageThread, SenderKind,
+    cap_text,
 };
 use caudra_automation::host::{
     ActionReply, ActionRequest, Failure, FailureKind, HostError, HostResult, PublishReceipt,
@@ -62,6 +63,7 @@ pub trait Messaging: Send + Sync {
         origin: SendOrigin,
         audience: PeerAudience,
         text: String,
+        reply_to: Option<MessageKey>,
         request_id: String,
     ) -> MessagingFuture<Result<PeerPublishReceipt, SendFailure>>;
     /// [`PeerSession::settle_consumed`], which is cheap and never blocks.
@@ -147,7 +149,10 @@ enum Recipients {
         target: String,
         reply_to: Option<MessageKey>,
     },
-    Published(PeerAudience),
+    Published {
+        audience: PeerAudience,
+        reply_to: Option<MessageKey>,
+    },
 }
 
 impl Messaging for PeerSession {
@@ -178,6 +183,7 @@ impl Messaging for PeerSession {
         origin: SendOrigin,
         audience: PeerAudience,
         text: String,
+        reply_to: Option<MessageKey>,
         request_id: String,
     ) -> MessagingFuture<Result<PeerPublishReceipt, SendFailure>> {
         let session = self.clone();
@@ -187,7 +193,7 @@ impl Messaging for PeerSession {
                     &origin,
                     audience,
                     &text,
-                    None,
+                    reply_to.as_ref(),
                     RequestIdentity::Key(request_id),
                 )
                 .await
@@ -357,23 +363,29 @@ impl Outgoing {
                 &send.text,
                 Recipients::Direct {
                     target: send.to.clone(),
-                    reply_to: send
-                        .reply_to
-                        .as_deref()
-                        .map(str::parse::<MessageKey>)
-                        .transpose()
-                        .map_err(failure)?,
+                    reply_to: message_key(send.reply_to.as_deref())?,
                 },
             ),
-            ActionRequest::Publish { topic, text } => (
+            ActionRequest::Publish {
+                topic,
                 text,
-                Recipients::Published(PeerAudience::Topic {
-                    topic: topic.clone(),
-                }),
+                reply_to,
+            } => (
+                text,
+                Recipients::Published {
+                    audience: PeerAudience::Topic {
+                        topic: topic.clone(),
+                    },
+                    reply_to: message_key(reply_to.as_deref())?,
+                },
             ),
-            ActionRequest::Broadcast { text } => {
-                (text, Recipients::Published(PeerAudience::Broadcast))
-            }
+            ActionRequest::Broadcast { text } => (
+                text,
+                Recipients::Published {
+                    audience: PeerAudience::Broadcast,
+                    reply_to: None,
+                },
+            ),
             _ => return Err(not_in_this_build(request.kind())),
         };
         Ok(Self {
@@ -388,8 +400,7 @@ impl Outgoing {
     pub(super) fn target(&self) -> Option<String> {
         match &self.recipients {
             Recipients::Direct { target, .. } => Some(target.clone()),
-            Recipients::Published(PeerAudience::Topic { topic }) => Some(topic.clone()),
-            Recipients::Published(PeerAudience::Direct | PeerAudience::Broadcast) => None,
+            Recipients::Published { audience, .. } => audience.topic().map(str::to_owned),
         }
     }
 
@@ -410,9 +421,9 @@ impl Outgoing {
                         .map_err(failure)
                 })
             }
-            Recipients::Published(audience) => {
+            Recipients::Published { audience, reply_to } => {
                 let publishing =
-                    messaging.publish(self.origin, audience, self.text, self.request_id);
+                    messaging.publish(self.origin, audience, self.text, reply_to, self.request_id);
                 Box::pin(async move {
                     publishing
                         .await
@@ -446,6 +457,14 @@ fn failure(failure: SendFailure) -> HostError {
     Failure::new(failure_kind(&failure.kind), failure.reason).into()
 }
 
+/// The message a script's `reply_to` names by the key its event carried.
+fn message_key(reply_to: Option<&str>) -> HostResult<Option<MessageKey>> {
+    reply_to
+        .map(str::parse::<MessageKey>)
+        .transpose()
+        .map_err(failure)
+}
+
 /// The sender of the consumed message, with the message as the reply cites it. The engine let
 /// only a session's message through, so a missing sender is a reply with no target.
 fn reply_recipient(event: &Event) -> HostResult<Recipients> {
@@ -475,7 +494,8 @@ fn event_key(key: &MessageKey, admission: Admission) -> String {
 }
 
 /// A message as the event of an automation that did not take it carries it. Its id is the
-/// message key, which `send()` takes back as `reply_to`.
+/// message key, which `send()` and `publish()` take back as `reply_to`, and its thread names
+/// messages by their keys too.
 fn message_detail(message: &ObservedMessage) -> MessageDetail {
     let (sender_kind, sender, sender_automation, sender_label) = match &message.sender {
         ObservedSender::Session { handle } => {
@@ -507,6 +527,10 @@ fn message_detail(message: &ObservedMessage) -> MessageDetail {
         sender_label,
         text: Untrusted::text(&message.text),
         reply_to: message.reply_to.clone(),
+        thread: message.thread.as_ref().map(|thread| MessageThread {
+            root: thread.root.to_string(),
+            parent: thread.parent.to_string(),
+        }),
         admission: if message.held {
             Admission::Held
         } else {

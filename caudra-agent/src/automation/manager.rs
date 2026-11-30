@@ -7827,7 +7827,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
             let body = format!(
                 r#"state.{REPLIED_KEY} = await reply("{ANSWER}");
 state.{SENT_KEY} = await send(event.sender!, "{ANSWER}", {{ reply_to: event.message_id }});
-state.{PUBLISHED_KEY} = await publish("{STATUS_TOPIC}", "{ANSWER}");
+state.{PUBLISHED_KEY} = await publish("{STATUS_TOPIC}", "{ANSWER}", {{ reply_to: event.message_id }});
 state.{BROADCAST_KEY} = await broadcast("{ANSWER}");"#
             );
             fixture.script(TAKER, &[CONSUMING], &[MESSAGING], &body);
@@ -7859,10 +7859,11 @@ state.{BROADCAST_KEY} = await broadcast("{ANSWER}");"#
                 reply_to: Some(message.key.clone()),
                 request_id: request_id.into(),
             };
-            let publish = |audience, request_id: &str| MessagingCall::Publish {
+            let publish = |audience, reply_to, request_id: &str| MessagingCall::Publish {
                 origin: origin.clone(),
                 audience,
                 text: ANSWER.into(),
+                reply_to,
                 request_id: request_id.into(),
             };
             let topic = PeerAudience::Topic {
@@ -7874,8 +7875,8 @@ state.{BROADCAST_KEY} = await broadcast("{ANSWER}");"#
                     settle_call(&message, TAKER),
                     reply(&ids[0]),
                     reply(&ids[1]),
-                    publish(topic, &ids[2]),
-                    publish(PeerAudience::Broadcast, &ids[3]),
+                    publish(topic, Some(message.key.clone()), &ids[2]),
+                    publish(PeerAudience::Broadcast, None, &ids[3]),
                 ],
                 "{SENT_AS_AUTOMATION}"
             );

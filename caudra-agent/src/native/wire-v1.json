@@ -143,6 +143,7 @@
     {"type": "page", "channel": {"type": "topic", "topic": "ci.failures"}, "before": 42, "limit": 50},
     {"type": "page", "channel": {"type": "broadcast"}, "before": null, "limit": 50},
     {"type": "page", "channel": {"type": "direct", "peer": "ses_01m74j70wpepgtc2za8j73va84"}, "before": null, "limit": 10},
+    {"type": "thread", "topic": "ci.failures", "root": 40, "before": null, "limit": 50},
     {"type": "directory", "named": true},
     {"type": "owned_work"},
     {"type": "skipped_work"},

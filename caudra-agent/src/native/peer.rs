@@ -285,6 +285,13 @@ pub enum WirePeerRead {
         before: Option<i64>,
         limit: usize,
     },
+    /// The thread on `topic` whose root has sequence number `root`, answered as a page.
+    Thread {
+        topic: String,
+        root: i64,
+        before: Option<i64>,
+        limit: usize,
+    },
     /// The live directory: its sessions with a messaging name, else every one.
     Directory {
         named: bool,
@@ -474,6 +481,17 @@ impl WirePeerRead {
                         before,
                         limit,
                     )
+                    .await?
+                    .project(),
+            },
+            Self::Thread {
+                topic,
+                root,
+                before,
+                limit,
+            } => WirePeerAnswer::Page {
+                page: peer
+                    .thread_messages(topic, root, before, limit)
                     .await?
                     .project(),
             },
@@ -748,6 +766,26 @@ impl CopiedPeer {
             before,
             limit,
         };
+        self.page(read).await
+    }
+
+    pub async fn thread_messages(
+        &self,
+        topic: String,
+        root: i64,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<ChannelPage, String> {
+        let read = WirePeerRead::Thread {
+            topic,
+            root,
+            before,
+            limit,
+        };
+        self.page(read).await
+    }
+
+    async fn page(&self, read: WirePeerRead) -> Result<ChannelPage, String> {
         self.ask(read, |answer| match answer {
             WirePeerAnswer::Page { page } => Some(ChannelPage::from_wire(page)),
             _ => None,
