@@ -26,6 +26,7 @@ const ROOT = "/repo"
 const SESSION = "s1"
 const CHANGED = "src/a.ts"
 const OTHER = "b.ts"
+const DRAWING = "flow.excalidraw"
 const COMMIT = "0123456789abcdef0123456789abcdef01234567"
 const file = (path: string): CenterTab => ({ kind: "file", ...WORKTREE, path })
 const SEPARATOR = "---"
@@ -152,6 +153,25 @@ test("Add to chat in a file tab's menu adds a mention of the file, and in a draw
 
   expect(attachments()).toMatchObject([{ name: CHANGED }])
   expect(drawingAttached).toEqual([drawingTab])
+})
+
+test("Add to chat in a drawing's tab waits until the drawing offers its picture, and adds no mention of the file meanwhile", async () => {
+  const store = setup()
+  const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
+  const drawing = file(DRAWING)
+  const attached: string[] = []
+  store.getState().openCenterTab(drawing, { focus: true })
+  await openMenu(store, tabId(drawing))
+  const loading = item("Add to chat").getAttribute("aria-disabled")
+  await act(async () => item("Add to chat").click())
+  closeMenus()
+  const withdraw = offerAttach(tabId(drawing), () => attached.push(DRAWING))
+  await openMenu(store, tabId(drawing))
+  const offered = item("Add to chat").getAttribute("aria-disabled")
+  await act(async () => item("Add to chat").click())
+  withdraw()
+
+  expect([loading, offered, attachments(), attached]).toEqual(["true", null, [], [DRAWING]])
 })
 
 test.each([WRAP, MINIMAP, "Code intelligence", "Automatic completion"])("%s in a file tab's menu turns the setting over for every editor", async (label) => {

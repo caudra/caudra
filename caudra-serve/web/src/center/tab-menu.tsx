@@ -43,6 +43,7 @@ import {
 } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
 import { tabAttacher } from "@/media/editors"
+import { previewKind, type PreviewKind } from "@/media/model"
 import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
@@ -68,6 +69,8 @@ import type { GitStatus } from "@/workbench/schema"
 import { findWorktree, keyOf, useWorktree } from "#web/workbench/use-worktree"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
 import { WRAP } from "#web/workbench/wrap-button"
+
+const DRAWING_KIND: PreviewKind = "drawing"
 
 export const NOTIFY_ME = "Notify me when terminals ring"
 export const NEW_TERMINAL_HERE = "New terminal here"
@@ -370,6 +373,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
   const conflicted = tab.kind !== "merge" && (status?.conflicts.some((entry) => entry.path === tab.path) ?? false)
   const mention = cwd && hosted ? worktreeFileMention(cwd, hosted.worktree.root, tab.path) : null
   const attachDrawing = tabAttacher(tabId(tab))
+  const drawing = tab.kind === "file" && previewKind({ filename: tab.path }) === DRAWING_KIND
   return (
     <>
       <Item
@@ -386,7 +390,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
       {conflicted && <Item onSelect={() => open.merge(tab, tab.path)}><GitMergeIcon />{OPEN_IN_MERGE_EDITOR}</Item>}
       {tab.kind !== "file" && <Item onSelect={() => open.file(tab, tab.path)}><FileIcon />Open file</Item>}
       {sessionId !== null && (
-        <Item disabled={!attachDrawing && mention === null} onSelect={() => (attachDrawing ? attachDrawing() : mention && addToChat(mention))}>
+        <Item disabled={!attachDrawing && (drawing || mention === null)} onSelect={() => (attachDrawing ? attachDrawing() : mention && addToChat(mention))}>
           <AtSignIcon />
           Add to chat
         </Item>
