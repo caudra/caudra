@@ -21,9 +21,11 @@ interface Loader {
   load: (requestReading: boolean, fresh: boolean) => Promise<void>
   /** When the last load started, null before the first. */
   startedAt: () => number | null
+  /** Reads again when the live list changed to `key` since the last load listed its machines. */
+  changed: (key: string) => void
 }
 
-const IDLE: Loader = { load: async () => {}, startedAt: () => null }
+const IDLE: Loader = { load: async () => {}, startedAt: () => null, changed: () => {} }
 
 /**
  * The accounts of each machine `list` names, polled while `active`, each machine shown as soon as it answers. A caller
@@ -37,12 +39,13 @@ function usePolledAccounts(active: boolean, list: ListSources, changed: string) 
   const loader = useRef(IDLE)
   const listNow = useRef(list)
   listNow.current = list
-  const seen = useRef(changed)
   useEffect(() => {
     const cancel = new AbortController()
     let pending = false
     let startedAt: number | null = null
     let again = false
+    let listing = false
+    let listedKey: string | null = null
     let read: NodeAccounts[] = []
     async function load(requestReading: boolean, fresh: boolean) {
       if (pending) {
@@ -53,8 +56,9 @@ function usePolledAccounts(active: boolean, list: ListSources, changed: string) 
       startedAt = Date.now()
       setResult(previous => ({ ...previous, busy: true }))
       try {
-        const { sources, key } = await listNow.current(fresh)
-        seen.current = key
+        listing = true
+        const { sources, key } = await listNow.current(fresh).finally(() => { listing = false })
+        listedKey = key
         let shown = read
         const onRow = (row: NodeAccounts) => {
           shown = settledRow(shown, row, sources)
@@ -73,7 +77,13 @@ function usePolledAccounts(active: boolean, list: ListSources, changed: string) 
       }
     }
     setResult({ nodes: null, busy: true })
-    loader.current = { load, startedAt: () => startedAt }
+    loader.current = {
+      load,
+      startedAt: () => startedAt,
+      changed: (key) => {
+        if (!listing && listedKey !== null && key !== listedKey) void load(false, false)
+      },
+    }
     return () => {
       cancel.abort()
       loader.current = IDLE
@@ -92,9 +102,7 @@ function usePolledAccounts(active: boolean, list: ListSources, changed: string) 
     return () => clearTimeout(timer)
   }, [client, active])
   useEffect(() => {
-    if (seen.current === changed) return
-    seen.current = changed
-    if (active) void loader.current.load(false, false)
+    if (active) loader.current.changed(changed)
   }, [changed, active])
   return { ...result, refresh: () => void loader.current.load(true, true) }
 }
