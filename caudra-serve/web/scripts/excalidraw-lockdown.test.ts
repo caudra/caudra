@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
-import { excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, WATCH_IMAGE_INSERTS, type Build } from "./excalidraw-lockdown"
+import { excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, SHOWN_HEIGHT, WATCH_IMAGE_INSERTS, type Build } from "./excalidraw-lockdown"
 
 const PACKAGE = resolve(import.meta.dirname, "../node_modules/@excalidraw/excalidraw/dist")
 const BUILDS: readonly Build[] = ["dev", "prod"]
@@ -15,6 +15,14 @@ const PASTE_PREVIEWS: Record<Build, readonly string[]> = {
   dev: ['svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements,\n', 'type: "canvas",\n        data: {\n          elements: [textElement],'],
   prod: ['type:"canvas",data:{elements:s,files:null}', 'type:"canvas",data:{elements:[r],files:null}'],
 }
+/** Where each build defines how it sizes an image that goes in, and what follows it. */
+const IMAGE_SIZING: Record<Build, readonly [string, string]> = {
+  dev: ['__publicField(this, "getImageNaturalDimensions", ', ');\n    /** updates image cache'],
+  prod: ['y(this,"getImageNaturalDimensions",', ');y(this,"updateImageCache"'],
+}
+const SHOWN = 800
+const NATURAL = { naturalWidth: 300, naturalHeight: 200 }
+const PLACEHOLDER = { x: 0, y: 0, width: 100, height: 100 }
 const LAUNCH_CONSUMER: Record<Build, string> = {
   dev: '"launchQueue" in this.ownerWindow && "LaunchParams" in this.ownerWindow',
   prod: '"launchQueue"in this.ownerWindow&&"LaunchParams"in this.ownerWindow',
@@ -37,6 +45,31 @@ test.each(BUILDS)("the pinned %s build locks down whole", (build) => {
 
 test.each(BUILDS)("a %s build without a place an edit expects fails the lockdown", (build) => {
   expect(() => lockedDown(entry(build).replace(LIBRARY_TAB[build], ""), build)).toThrow("Library")
+})
+
+/** How the locked-down `build` sizes an image that goes in, as an editor in `state` does that last
+ * showed at `shown`. */
+function imageSizing(build: Build, state: { height: number }, shown?: number) {
+  const locked = lockedDown(entry(build), build)
+  const [before, after] = IMAGE_SIZING[build]
+  const start = locked.indexOf(before) + before.length
+  const sizing = locked.slice(start, locked.indexOf(after, start))
+  const editor = { state: { ...state, zoom: { value: 1 } }, [SHOWN_HEIGHT]: shown }
+  return new Function(`return function () { return ${sizing} }`)().call(editor) as (element: typeof PLACEHOLDER, image: typeof NATURAL) => { width: number; height: number }
+}
+
+test.each<[string, number, number | undefined, number]>([
+  ["shown", SHOWN, undefined, NATURAL.naturalHeight],
+  ["hidden after it showed", 0, SHOWN, NATURAL.naturalHeight],
+  ["hidden after it showed small", 0, 300, 150],
+  ["never shown", 0, undefined, NATURAL.naturalHeight],
+])("the %s editor gives an image a size it shows at", (_, height, shown, expected) => {
+  for (const build of BUILDS) expect(imageSizing(build, { height }, shown)(PLACEHOLDER, NATURAL).height, build).toBe(expected)
+})
+
+test.each(BUILDS)("the %s build keeps the height the editor last showed at", (build) => {
+  const locked = lockedDown(entry(build), build)
+  expect(locked.match(new RegExp(`this\\.${SHOWN_HEIGHT} ?= ?\\w+[;)]`, "g"))).toHaveLength(1)
 })
 
 test.each([

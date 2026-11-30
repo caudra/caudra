@@ -1007,6 +1007,35 @@ test("a prompt sent while the editor verifies an image waits until the file hold
   expect(external).toEqual([])
 })
 
+test("an image dropped into a drawing whose tab is hidden before the editor verifies it goes in at a size it shows at, before a prompt sent meanwhile", async ({ page, context }, info) => {
+  await holdFiles(page)
+  const opened = await editing(page, context, info, "drawing-hidden-held")
+  if (!opened) return
+  const { root, viewer, canvas, prompts, errors, external } = opened
+  const sentBeforeWrite = writes(page, prompts)
+
+  await drop(canvas, { url: await page.evaluate(shadedUrl, { width: 40, height: 20 }), name: HELD })
+  await expect.poll(() => heldReads(page), "the editor verifies the dropped image").toBe(1)
+  await page.getByTestId("chat-tab").click()
+  await expect(canvas, "the drawing's tab is hidden").toBeHidden()
+  await page.getByTestId("prompt").fill(HELD_PROMPT)
+  await page.getByTestId("prompt").press("Enter")
+  await releaseHeld(page)
+  await expect.poll(() => heldPromptSent(prompts)).toBe(true)
+  expect(sentBeforeWrite.at(0), "the file took the image before the prompt went").toBe(false)
+  const image = (await filed(root)).elements.find(({ type, isDeleted }) => type === "image" && !isDeleted) as { width: number; height: number } | undefined
+  expect(image, "the file holds the image").toBeDefined()
+  expect(Math.min(image!.width, image!.height), "at a size it shows at").toBeGreaterThan(0)
+
+  await page.locator(`[data-testid="file-tab"][data-path="${EDITED_FILE}"]`).click()
+  await expect(canvas).toBeVisible()
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expectDrawn(viewer.getByRole("img"))
+  expect(await shownImages(root, EDITED_FILE), "the drawing shows it when its tab is back").toBe(1)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
 test("an editor closed while an image it took from the image tool waits for its file holds no prompt afterwards", async ({ page, context }, info) => {
   await holdFiles(page)
   await page.addInitScript(({ name, url }) => {

@@ -13,6 +13,9 @@ export const INSERT_IMAGES = "insertImages"
 export const WATCH_IMAGE_INSERTS = "watchImageInserts"
 const UNWATCHED_INSERT = "insertImagesUnwatched"
 const INSERT_WATCHER = "imageInsertWatcher"
+/** The height the editor last showed at, which a hidden editor's zero height leaves alone. */
+export const SHOWN_HEIGHT = "__caudraShownHeight"
+const IMAGE_HEIGHT = "__caudraHeight"
 const PACKAGE_ENTRY = /[\\/]@excalidraw[\\/]excalidraw[\\/]dist[\\/](dev|prod)[\\/]index\.js$/
 const LOCK = "__caudraLocked"
 export const NEVER_LOCKED = "The build bundled no entry of the pinned Excalidraw that the lockdown recognises, so it would ship the package unlocked"
@@ -80,6 +83,25 @@ const EDITS: readonly Edit[] = [
       `__publicField(this, "insertImages", (...inserted) => {\n      const inserting = this.${UNWATCHED_INSERT}(...inserted);\n      this.${INSERT_WATCHER}?.(inserting);\n      return inserting;\n    });\n    __publicField(this, "${UNWATCHED_INSERT}", async (imageFiles, sceneX, sceneY) => {`,
     ],
     prod: ['y(this,"insertImages",async(n,o,r)=>{', `y(this,"insertImages",(...n)=>{let o=this.${UNWATCHED_INSERT}(...n);return this.${INSERT_WATCHER}?.(o),o});y(this,"${UNWATCHED_INSERT}",async(n,o,r)=>{`],
+  },
+  {
+    what: "keeps the last height the editor showed at",
+    dev: [
+      "        } = excalidrawContainer.getBoundingClientRect();\n        const {\n          width: currentWidth,",
+      `        } = excalidrawContainer.getBoundingClientRect();\n        if (height > 0) this.${SHOWN_HEIGHT} = height;\n        const {\n          width: currentWidth,`,
+    ],
+    prod: ["top:s}=o.getBoundingClientRect(),{width:l,height:c,offsetTop:d,offsetLeft:p}=this.state;", `top:s}=o.getBoundingClientRect(),{width:l,height:c,offsetTop:d,offsetLeft:p}=this.state;i>0&&(this.${SHOWN_HEIGHT}=i);`],
+  },
+  {
+    what: "sizes an image that goes in while the editor is hidden by the height it last showed at, or else by the image's own, never to nothing",
+    dev: [
+      '__publicField(this, "getImageNaturalDimensions", (imageElement, imageHTML) => {\n      const minHeight = Math.max(this.state.height - 120, 160);\n      const maxHeight = Math.min(\n        minHeight,\n        Math.floor(this.state.height * 0.5) / this.state.zoom.value\n      );',
+      `__publicField(this, "getImageNaturalDimensions", (imageElement, imageHTML) => {\n      const ${IMAGE_HEIGHT} = this.state.height || this.${SHOWN_HEIGHT};\n      const minHeight = Math.max(${IMAGE_HEIGHT} - 120, 160);\n      const maxHeight = ${IMAGE_HEIGHT} ? Math.min(\n        minHeight,\n        Math.floor(${IMAGE_HEIGHT} * 0.5) / this.state.zoom.value\n      ) : imageHTML.naturalHeight;`,
+    ],
+    prod: [
+      'y(this,"getImageNaturalDimensions",(n,o)=>{let r=Math.max(this.state.height-120,160),i=Math.min(r,Math.floor(this.state.height*.5)/this.state.zoom.value),',
+      `y(this,"getImageNaturalDimensions",(n,o)=>{let ${IMAGE_HEIGHT}=this.state.height||this.${SHOWN_HEIGHT},r=Math.max(${IMAGE_HEIGHT}-120,160),i=${IMAGE_HEIGHT}?Math.min(r,Math.floor(${IMAGE_HEIGHT}*.5)/this.state.zoom.value):o.naturalHeight,`,
+    ],
   },
 ]
 
