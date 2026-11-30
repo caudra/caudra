@@ -298,6 +298,7 @@ pub(crate) fn begin_test_run(
         fingerprint: String::new(),
         source: String::new(),
         store: None,
+        call_budget: None,
     };
     StoredJournal::begin(
         SessionDatabase::open(state_dir).unwrap(),

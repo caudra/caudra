@@ -64,7 +64,7 @@ pub(crate) struct HostState {
     pub(crate) polls: u64,
     poll_budget: u64,
     host_call_cap: u32,
-    next_call: u32,
+    pub(crate) next_call: u32,
     pub(crate) issued: Vec<HostCall>,
     /// Unsettled call ids with the bytes of their name and arguments.
     outstanding: BTreeMap<u32, usize>,

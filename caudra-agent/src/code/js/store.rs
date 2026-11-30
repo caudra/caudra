@@ -119,6 +119,12 @@ impl JournalSink for CodeSink {
             .map_or(Ok(()), |journal| journal.issued(calls))
     }
 
+    fn started(&mut self, call: CallId, handle: &str) -> Result<(), SessionError> {
+        self.journal
+            .as_mut()
+            .map_or(Ok(()), |journal| journal.started(call, handle))
+    }
+
     fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), SessionError> {
         self.journal
             .as_mut()

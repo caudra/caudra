@@ -515,6 +515,11 @@ impl Run {
         self.guest.store.data().polls
     }
 
+    /// Host calls the script has made so far, which is also the id of its next one.
+    pub fn calls_made(&self) -> u32 {
+        self.guest.store.data().next_call
+    }
+
     /// Host calls the guest still holds promises for.
     pub fn pending_calls(&mut self) -> Result<usize, Error> {
         self.guest

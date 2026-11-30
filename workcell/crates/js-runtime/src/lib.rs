@@ -35,9 +35,9 @@ pub use fingerprint::Fingerprint;
 pub use header::{Header, HeaderError, ScalarKind, parse_header};
 pub use host::{Stop, StopHandle, SyncHost};
 pub use journal::{
-    CallState, Entry, Journal, JournalDivergence, JournalError, MAX_JOURNAL_BYTES,
-    MAX_JOURNAL_ENTRIES, Settlement, Signature, StartRecord, Surface, request_digest,
-    source_digest,
+    CallState, Entry, Journal, JournalDivergence, JournalError, MAX_HANDLE_BYTES,
+    MAX_JOURNAL_BYTES, MAX_JOURNAL_ENTRIES, Settlement, Signature, StartRecord, Surface,
+    request_digest, source_digest,
 };
 pub use run::{Image, Run, script_position};
 pub use syntax::{SourceKind, SyntaxError};

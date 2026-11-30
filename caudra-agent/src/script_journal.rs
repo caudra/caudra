@@ -102,10 +102,17 @@ impl JournalSink for StoredJournal {
                 name: entry.name.clone(),
                 request: entry.request.clone(),
                 replay_safe: entry.replay_safe,
+                charged: entry.charged,
+                handle: None,
                 settlement: None,
             })
             .collect();
         self.database.issue_script_calls(&self.run_id, &calls)
+    }
+
+    fn started(&mut self, call: CallId, handle: &str) -> Result<(), SessionError> {
+        self.database
+            .start_script_call(&self.run_id, call.0, handle)
     }
 
     fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), SessionError> {
@@ -162,14 +169,16 @@ fn entry(call: ScriptCall) -> Entry {
         name: call.name,
         request: call.request,
         replay_safe: call.replay_safe,
-        state: match call.settlement {
-            None => CallState::Issued,
-            Some(settlement) => CallState::Settled(Settlement {
+        charged: call.charged,
+        state: match (call.settlement, call.handle) {
+            (Some(settlement), _) => CallState::Settled(Settlement {
                 seq: settlement.seq,
                 ok: settlement.ok,
                 result: settlement.result,
                 at_unix_micros: settlement.at_unix_micros,
             }),
+            (None, Some(handle)) => CallState::Started { handle },
+            (None, None) => CallState::Issued,
         },
     }
 }
@@ -200,6 +209,7 @@ mod tests {
     const RESUMED_AT_SECONDS: u64 = 100;
     const NO_SYNC_CALLS: &str = "the test prelude makes no synchronous calls";
     const INTERRUPTED: &str = "interrupted";
+    const HANDLE: &str = r#"{"job":1}"#;
     const PRELUDE: &str = r#""use strict";
 (() => {
   const call = globalThis.__call;
@@ -224,12 +234,15 @@ return { a, b, now: Date.now() };
 
     impl CallPolicy for ReplayAll {
         fn classify(&self, _call: &HostCall) -> CallClass {
-            CallClass { replay_safe: true }
+            CallClass {
+                replay_safe: true,
+                ..CallClass::default()
+            }
         }
 
         fn refusal(&self, refusal: Refusal) -> String {
             match refusal {
-                Refusal::Interrupted => INTERRUPTED.to_owned(),
+                Refusal::Interrupted | Refusal::OverBudget { .. } => INTERRUPTED.to_owned(),
             }
         }
     }
@@ -258,6 +271,7 @@ return { a, b, now: Date.now() };
             fingerprint: IMAGE.fingerprint().digest(),
             source: source_digest(SOURCE),
             store: None,
+            call_budget: None,
         }
     }
 
@@ -310,6 +324,38 @@ return { a, b, now: Date.now() };
             .settle(call.id, Ok(&answer(call)), at(seconds))
             .expect("settle");
         (step.dispatch, step.state)
+    }
+
+    #[test]
+    fn a_started_call_is_reattached_from_the_database_with_its_handle() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        let mut session = StoredSession::new(MODEL, CWD);
+        session.save(&state_dir).unwrap();
+
+        let (mut crashed, dispatch) = begin(&state_dir, RUN_ID, session.id);
+        let [first] = &dispatch[..] else {
+            panic!("expected one call to dispatch, got {dispatch:?}");
+        };
+        crashed
+            .started(first.id, HANDLE.to_owned())
+            .expect("started");
+        drop(crashed);
+
+        let database = SessionDatabase::open(&state_dir).unwrap();
+        let (sink, journal) = StoredJournal::resume(database, RUN_ID.to_owned()).unwrap();
+        let (_resumed, step) = DurableRun::open(
+            &IMAGE,
+            SOURCE,
+            journal,
+            refuse_sync,
+            sink,
+            ReplayAll,
+            at(RESUMED_AT_SECONDS),
+        )
+        .expect("open");
+        assert!(step.dispatch.is_empty());
+        assert_eq!(step.reattach, [(first.clone(), HANDLE.to_owned())]);
     }
 
     #[test]

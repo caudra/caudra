@@ -1,10 +1,12 @@
 //! Runs a script against its [`Journal`] so that a crash loses nothing: every host call is
 //! journaled before it is dispatched, every settlement before it is applied, and a resume
 //! re-executes the script in a fresh instance, feeding journaled settlements back in delivery
-//! order without dispatching them.
+//! order without dispatching them. A call past the run's budget is journaled with the rest of
+//! its step, then refused without being dispatched.
 //!
 //! The [`SyncHost`] must answer the same way on every attempt: its replies are not journaled.
 
+use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::future::Future;
 use std::time::Duration;
@@ -33,6 +35,12 @@ pub trait CallPolicy: Send {
 pub struct CallClass {
     /// Whether a resume may dispatch the call again when it was in flight at a crash.
     pub replay_safe: bool,
+    /// Whether the call counts against [`StartRecord::call_budget`](crate::StartRecord::call_budget).
+    pub charged: bool,
+    /// Whether the call's work outlives its start, which hands back a handle for
+    /// [`DurableRun::started`]. It must be replay-safe: a crash between the start and the
+    /// handle's write starts it again.
+    pub durable: bool,
 }
 
 /// Why a run rejects a call without dispatching it.
@@ -41,6 +49,8 @@ pub enum Refusal {
     /// The call was in flight at a crash and is not replay-safe: it may have done part of its
     /// work, so dispatching it again could repeat that.
     Interrupted,
+    /// The call is one past the run's budget of charged calls.
+    OverBudget { budget: u32 },
 }
 
 /// Where a durable run persists its journal. Each method must be durable when it returns: the
@@ -50,6 +60,9 @@ pub trait JournalSink {
 
     /// Calls the script just made, all from one step, before any of them is dispatched.
     fn issued(&mut self, calls: &[(CallId, Entry)]) -> Result<(), Self::Error>;
+
+    /// The handle a durable call's start returned, before the call is waited on.
+    fn started(&mut self, call: CallId, handle: &str) -> Result<(), Self::Error>;
 
     /// A settlement, before the run applies it.
     fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), Self::Error>;
@@ -97,23 +110,37 @@ pub enum DurableError {
     DeadlineExpired { deadline_unix_ms: u64 },
     #[error("no host call {} is waiting for a result", .0.0)]
     UnknownCall(CallId),
+    #[error("{name} is classified durable but not replay-safe, and a durable call's start must be")]
+    UnsafeDurable { name: String },
     #[error("the run has ended")]
     Ended,
 }
 
-/// What the caller does next: dispatch these calls, and the script's state.
+/// What the caller does next: dispatch these calls, wait on these started ones, and the
+/// script's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub dispatch: Vec<HostCall>,
+    /// Durable calls a resume found started, each with its handle: wait on them, never
+    /// dispatch them again.
+    pub reattach: Vec<(HostCall, String)>,
     pub state: State,
 }
 
-/// Calls one step made: new ones, journaled and ready to dispatch, and journaled ones that were
-/// in flight at the crash.
+/// What becomes of the calls one step made, all of them already journaled.
 #[derive(Default)]
 struct Admitted {
-    new: Vec<HostCall>,
-    in_flight: Vec<HostCall>,
+    dispatch: Vec<HostCall>,
+    reattach: Vec<(HostCall, String)>,
+    refuse: Vec<(CallId, Refusal)>,
+}
+
+impl Admitted {
+    fn extend(&mut self, other: Self) {
+        self.dispatch.extend(other.dispatch);
+        self.reattach.extend(other.reattach);
+        self.refuse.extend(other.refuse);
+    }
 }
 
 /// One script run backed by a [`Journal`]. Drop it to abandon the run; [`DurableRun::open`] on
@@ -124,6 +151,8 @@ pub struct DurableRun<S: JournalSink> {
     journal: Journal,
     sink: S,
     policy: Box<dyn CallPolicy>,
+    /// Charged calls admitted so far, in call order.
+    charged: u32,
     drain: bool,
     /// The script's own ending, held back while calls it made are still unsettled.
     held: Option<Ending>,
@@ -167,6 +196,7 @@ impl<S: JournalSink> DurableRun<S> {
             journal,
             sink,
             policy: Box::new(policy),
+            charged: 0,
             drain: false,
             held: None,
             finished: false,
@@ -184,8 +214,9 @@ impl<S: JournalSink> DurableRun<S> {
 
     /// Starts `source`, or resumes it when the journal already holds calls. A resume re-executes
     /// the script and checks each call against the journal. A call journaled without a result is
-    /// dispatched again when it was declared replay-safe, and otherwise rejected with the
-    /// policy's [`Refusal::Interrupted`].
+    /// refused with [`Refusal::OverBudget`] when it is past the budget, dispatched again when it
+    /// was declared replay-safe, and otherwise refused with [`Refusal::Interrupted`]. A started
+    /// call comes back in [`Step::reattach`].
     pub fn start(&mut self, source: &str, now_unix_micros: u64) -> Result<Step, DurableError> {
         let step = match refusal(
             &self.image_fingerprint,
@@ -199,8 +230,9 @@ impl<S: JournalSink> DurableRun<S> {
         self.guard(step)
     }
 
-    /// Settles host call `call` with its JSON result (`Ok`) or an error message (`Err`) at
-    /// wall-clock `at_unix_micros`, which `Date` reads from then on unless it already reads later.
+    /// Settles host call `call`, issued or started, with its JSON result (`Ok`) or an error
+    /// message (`Err`) at wall-clock `at_unix_micros`, which `Date` reads from then on unless it
+    /// already reads later.
     pub fn settle(
         &mut self,
         call: CallId,
@@ -212,12 +244,36 @@ impl<S: JournalSink> DurableRun<S> {
         }
         if !matches!(
             self.journal.get(call).map(|entry| &entry.state),
-            Some(CallState::Issued)
+            Some(CallState::Issued | CallState::Started { .. })
         ) {
             return Err(DurableError::UnknownCall(call));
         }
         let step = self.settle_live(call, outcome, at_unix_micros);
         self.guard(step)
+    }
+
+    /// Journals `handle`, the JSON a durable call's start returned, before the caller waits on
+    /// it, so a resume waits on it again instead of starting the call over.
+    pub fn started(&mut self, call: CallId, handle: String) -> Result<(), DurableError> {
+        if self.ended {
+            return Err(DurableError::Ended);
+        }
+        if !matches!(
+            self.journal.get(call).map(|entry| &entry.state),
+            Some(CallState::Issued)
+        ) {
+            return Err(DurableError::UnknownCall(call));
+        }
+        let written = self
+            .journal
+            .start_call(call, handle.clone())
+            .map_err(DurableError::from)
+            .and_then(|()| {
+                self.sink
+                    .started(call, &handle)
+                    .map_err(|error| DurableError::Sink(Box::new(error)))
+            });
+        self.guard(written)
     }
 
     pub fn journal(&self) -> &Journal {
@@ -298,13 +354,10 @@ impl<S: JournalSink> DurableRun<S> {
                 .into()),
                 other => other.map_err(DurableError::from),
             }?;
-            let more = self.admit(progress.calls, index + 1 < deliveries.len())?;
-            admitted.new.extend(more.new);
-            admitted.in_flight.extend(more.in_flight);
+            admitted.extend(self.admit(progress.calls, index + 1 < deliveries.len())?);
             state = progress.state;
         }
-        let made = admitted.new.len() + admitted.in_flight.len() + deliveries.len();
-        let next = CallId(u32::try_from(made).map_err(|_| JournalError::Full)?);
+        let next = CallId(self.run.calls_made());
         if !matches!(state, State::Terminated(_))
             && let Some(entry) = self.journal.get(next)
         {
@@ -314,23 +367,9 @@ impl<S: JournalSink> DurableRun<S> {
             }
             .into());
         }
-        let mut dispatch = admitted.new;
-        for call in admitted.in_flight {
-            if self
-                .journal
-                .get(call.id)
-                .is_some_and(|entry| entry.replay_safe)
-            {
-                dispatch.push(call);
-            } else if !matches!(state, State::Terminated(_)) {
-                let interrupted = self.policy.refusal(Refusal::Interrupted);
-                let step = self.settle_live(call.id, Err(&interrupted), now_unix_micros)?;
-                dispatch.extend(step.dispatch);
-                state = step.state;
-            }
-        }
-        self.observe(&state)?;
-        Ok(Step { dispatch, state })
+        let step = self.resolve(admitted, state, now_unix_micros)?;
+        self.observe(&step.state)?;
+        Ok(step)
     }
 
     fn settle_live(
@@ -339,6 +378,51 @@ impl<S: JournalSink> DurableRun<S> {
         outcome: Result<&str, &str>,
         at_unix_micros: u64,
     ) -> Result<Step, DurableError> {
+        let (admitted, state) = self.apply(call, outcome, at_unix_micros)?;
+        self.resolve(admitted, state, at_unix_micros)
+    }
+
+    /// Settles every call `admitted` refuses, then every call each refusal lets the script make
+    /// that is refused too, in a loop: a script that keeps calling past its budget runs in
+    /// constant stack.
+    fn resolve(
+        &mut self,
+        admitted: Admitted,
+        state: State,
+        at_unix_micros: u64,
+    ) -> Result<Step, DurableError> {
+        let Admitted {
+            dispatch,
+            reattach,
+            refuse,
+        } = admitted;
+        let mut step = Step {
+            dispatch,
+            reattach,
+            state,
+        };
+        let mut refusals = VecDeque::from(refuse);
+        while let Some((call, refusal)) = refusals.pop_front() {
+            if matches!(step.state, State::Terminated(_)) {
+                break;
+            }
+            let rejection = self.policy.refusal(refusal);
+            let (more, state) = self.apply(call, Err(&rejection), at_unix_micros)?;
+            step.dispatch.extend(more.dispatch);
+            step.reattach.extend(more.reattach);
+            refusals.extend(more.refuse);
+            step.state = state;
+        }
+        Ok(step)
+    }
+
+    /// Journals and applies one settlement, admitting the calls the script makes next.
+    fn apply(
+        &mut self,
+        call: CallId,
+        outcome: Result<&str, &str>,
+        at_unix_micros: u64,
+    ) -> Result<(Admitted, State), DurableError> {
         if let Some(deadline_unix_ms) = expired(&self.journal, at_unix_micros) {
             return Err(DurableError::DeadlineExpired { deadline_unix_ms });
         }
@@ -360,19 +444,18 @@ impl<S: JournalSink> DurableRun<S> {
         let progress = self.run.settle(call, outcome)?;
         let admitted = self.admit(progress.calls, false)?;
         self.observe(&progress.state)?;
-        Ok(Step {
-            dispatch: admitted.new,
-            state: progress.state,
-        })
+        Ok((admitted, progress.state))
     }
 
-    /// Checks calls the journal already holds against it and journals new ones. A new call
-    /// while journaled deliveries remain means the run took another path than the one recorded.
+    /// Checks calls the journal already holds against it and journals new ones, all in one
+    /// write before any is dispatched or refused. A new call while journaled deliveries remain
+    /// means the run took another path than the one recorded.
     fn admit(
         &mut self,
         calls: Vec<HostCall>,
         recorded_left: bool,
     ) -> Result<Admitted, DurableError> {
+        let budget = self.journal.start().call_budget;
         let mut admitted = Admitted::default();
         let mut issued = Vec::new();
         for call in calls {
@@ -392,11 +475,21 @@ impl<S: JournalSink> DurableRun<S> {
                     }
                     .into());
                 }
-                Some(Entry {
-                    state: CallState::Issued,
-                    ..
-                }) => admitted.in_flight.push(call),
-                Some(_) => {}
+                Some(entry) => {
+                    let over = charge(&mut self.charged, entry.charged, budget);
+                    match &entry.state {
+                        CallState::Settled(_) => {}
+                        CallState::Started { handle } => {
+                            admitted.reattach.push((call, handle.clone()));
+                        }
+                        CallState::Issued => {
+                            match over.or((!entry.replay_safe).then_some(Refusal::Interrupted)) {
+                                Some(refusal) => admitted.refuse.push((call.id, refusal)),
+                                None => admitted.dispatch.push(call),
+                            }
+                        }
+                    }
+                }
                 None if recorded_left => {
                     return Err(JournalDivergence::Unjournaled {
                         call: call.id,
@@ -406,10 +499,17 @@ impl<S: JournalSink> DurableRun<S> {
                 }
                 None => {
                     let class = self.policy.classify(&call);
-                    let entry = Entry::issued(call.name.clone(), request, class.replay_safe);
+                    if class.durable && !class.replay_safe {
+                        return Err(DurableError::UnsafeDurable { name: call.name });
+                    }
+                    let entry =
+                        Entry::issued(call.name.clone(), request, class.replay_safe, class.charged);
                     self.journal.issue(call.id, entry.clone())?;
                     issued.push((call.id, entry));
-                    admitted.new.push(call);
+                    match charge(&mut self.charged, class.charged, budget) {
+                        Some(refusal) => admitted.refuse.push((call.id, refusal)),
+                        None => admitted.dispatch.push(call),
+                    }
                 }
             }
         }
@@ -497,6 +597,18 @@ fn expired(journal: &Journal, at_unix_micros: u64) -> Option<u64> {
         .start()
         .deadline_unix_ms
         .filter(|deadline| at_unix_micros > deadline.saturating_mul(MICROS_PER_MILLI))
+}
+
+/// Counts a call against `budget` when it is charged, and refuses it when that takes the count
+/// past the budget.
+fn charge(count: &mut u32, charged: bool, budget: Option<u32>) -> Option<Refusal> {
+    if !charged {
+        return None;
+    }
+    *count = count.saturating_add(1);
+    budget
+        .filter(|budget| *count > *budget)
+        .map(|budget| Refusal::OverBudget { budget })
 }
 
 fn outcome(settlement: &Settlement) -> Result<&str, &str> {

@@ -162,6 +162,22 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 64.
+#[cfg(test)]
+macro_rules! call_state_downgrade {
+    () => {
+        concat!(
+            "DROP INDEX script_calls_by_seq;\n\
+             ALTER TABLE script_calls RENAME TO script_calls_v64;\n",
+            crate::script_runs::tables!(current),
+            "INSERT INTO script_calls (run_id, call_id, name, request, replay_safe, seq, ok, \
+             result, at_us)\n\
+             SELECT run_id, call_id, name, request, replay_safe, seq, ok, result, at_us \
+             FROM script_calls_v64;\nDROP TABLE script_calls_v64;\n"
+        )
+    };
+}
+
 /// Undoes schema 63.
 #[cfg(test)]
 macro_rules! browser_profiles_downgrade {
@@ -228,9 +244,10 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 63 to 60.
+/// Undoes schemas 64 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    call_state_downgrade!(),
     browser_profiles_downgrade!(),
     memory_downgrade!(),
     turn_invocations_downgrade!(),
@@ -318,6 +335,7 @@ macro_rules! tool_call_record_downgrade {
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            call_state_downgrade!(),
             browser_profiles_downgrade!(),
             memory_downgrade!(),
             turn_invocations_downgrade!(),
@@ -390,7 +408,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 63;
+const SCHEMA_VERSION: i64 = 64;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1316,6 +1334,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 63,
         sql: crate::browser_profiles::TABLES,
     },
+    Migration {
+        from: 63,
+        to: 64,
+        sql: crate::script_runs::CALL_STATE_COLUMNS,
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1691,7 +1714,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1724,7 +1747,8 @@ fn full_schema() -> String {
         MESSAGING_SCHEMA.concat(),
         crate::worktree_origins::TABLE,
         MEMORY_SCHEMA.concat(),
-        crate::browser_profiles::TABLES
+        crate::browser_profiles::TABLES,
+        crate::script_runs::CALL_STATE_COLUMNS
     )
 }
 
@@ -8961,6 +8985,7 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        call_state_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -8968,9 +8993,19 @@ mod tests {
         worktree_origins_downgrade!()
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
-    const BROWSER_PROFILES_DOWNGRADE: &str = browser_profiles_downgrade!();
+    const BROWSER_PROFILES_DOWNGRADE: &str =
+        concat!(call_state_downgrade!(), browser_profiles_downgrade!());
     const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
-    const MEMORY_DOWNGRADE: &str = concat!(browser_profiles_downgrade!(), memory_downgrade!());
+    const CALL_STATE_DOWNGRADE: &str = call_state_downgrade!();
+    const CALL_STATE_PREVIOUS_SCHEMA: i64 = 63;
+    const OLD_CALL_KEPT: &str =
+        "a call journaled before schema 64 must load as it was, uncharged and not started";
+    const MEMORY_DOWNGRADE: &str = concat!(
+        call_state_downgrade!(),
+        call_state_downgrade!(),
+        browser_profiles_downgrade!(),
+        memory_downgrade!()
+    );
     const MEMORY_PREVIOUS_SCHEMA: i64 = 61;
     const BACKFILLED_THROUGH: &str =
         "a line built before schema 62 must know the entries written by then";
@@ -8979,6 +9014,7 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        call_state_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -8994,6 +9030,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        call_state_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -9005,6 +9042,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        call_state_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -9017,6 +9055,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        call_state_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -16966,6 +17005,68 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn call_state_migration_keeps_journaled_calls_uncharged_and_not_started() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(CALL_STATE_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO script_runs (run_id, session_id, surface, start, status, created_at, \
+                 updated_at) VALUES ('code', ?1, 'code', '{}', 'running', 0, 0)",
+                params![session.id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO script_calls (run_id, call_id, name, request, replay_safe, seq, ok, \
+                 result, at_us) VALUES ('code', 0, 'agent', 'request', 1, 0, 1, 'null', 0), \
+                 ('code', 1, 'agent', 'request', 0, NULL, NULL, NULL, NULL);",
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", CALL_STATE_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let calls = migrated.load_script_calls("code").unwrap();
+        let kept: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                (
+                    call.call_id,
+                    call.replay_safe,
+                    call.charged,
+                    call.handle.as_deref(),
+                    call.settlement.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [(0, true, false, None, true), (1, false, false, None, false)],
+            "{OLD_CALL_KEPT}"
+        );
+    }
+
+    #[test]
     fn worktree_origins_migration_adds_the_table_and_backs_up_the_old_schema() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -17040,6 +17141,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                call_state_downgrade!(),
                 browser_profiles_downgrade!(),
                 memory_downgrade!(),
                 turn_invocations_downgrade!(),
@@ -17394,6 +17496,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                call_state_downgrade!(),
                 browser_profiles_downgrade!(),
                 memory_downgrade!(),
                 turn_invocations_downgrade!()
@@ -18184,6 +18287,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MEMORY_SCHEMA.concat(), "")
                     .replace(crate::browser_profiles::TABLES, "")
                     .replace(TURN_INVOCATIONS, "")
@@ -18317,6 +18421,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MEMORY_SCHEMA.concat(), "")
                     .replace(crate::browser_profiles::TABLES, "")
                     .replace(TURN_INVOCATIONS, "")

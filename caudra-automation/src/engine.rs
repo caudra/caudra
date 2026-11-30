@@ -168,6 +168,7 @@ const METHOD_REQUIRED: &str = "http() needs a method: GET, POST, PUT, PATCH or D
 const LINE_BREAK_IN_HEADER: &str = "header names and values cannot hold line breaks";
 const UNKNOWN_CALL: &str = "the guest made a call the engine does not know";
 const INTERRUPTED: &str = "interrupted before it finished and may have partially run";
+const OVER_BUDGET: &str = "past the host calls this firing may make";
 
 /// Bounds on one firing. The automation's own limits are the host's, asked through `admit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,6 +520,7 @@ impl CallPolicy for Calls {
     fn refusal(&self, refusal: CallRefusal) -> String {
         match refusal {
             CallRefusal::Interrupted => INTERRUPTED.to_owned(),
+            CallRefusal::OverBudget { .. } => OVER_BUDGET.to_owned(),
         }
     }
 }
@@ -527,6 +529,10 @@ impl JournalSink for Discard {
     type Error = Infallible;
 
     fn issued(&mut self, _: &[(CallId, Entry)]) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn started(&mut self, _: CallId, _: &str) -> Result<(), Infallible> {
         Ok(())
     }
 
@@ -634,6 +640,7 @@ impl Program {
             fingerprint: self.image.fingerprint().digest(),
             source: source_digest(&self.javascript),
             store: None,
+            call_budget: None,
         }
     }
 }

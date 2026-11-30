@@ -231,6 +231,7 @@ impl JsRunner {
             fingerprint: image.fingerprint().digest(),
             source: source_digest(&javascript),
             store: Some(start_json),
+            call_budget: None,
         };
         let (journal_sink, journal) = match record {
             Some(record) => match begin(record, start_record).await {
@@ -499,6 +500,7 @@ impl CallPolicy for Policy {
     fn classify(&self, call: &HostCall) -> CallClass {
         CallClass {
             replay_safe: script_call(&*self.0, call).is_ok_and(|call| self.0.replay_safe(&call)),
+            ..CallClass::default()
         }
     }
 
@@ -507,6 +509,10 @@ impl CallPolicy for Policy {
             Refusal::Interrupted => rejection(
                 &ScriptError::new(ScriptErrorKind::Runtime, INTERRUPTED)
                     .with_code(ErrorCode::Interrupted),
+            ),
+            Refusal::OverBudget { .. } => rejection(
+                &ScriptError::new(ScriptErrorKind::Runtime, CALL_CAP_MESSAGE)
+                    .with_code(ErrorCode::CallLimit),
             ),
         }
     }
