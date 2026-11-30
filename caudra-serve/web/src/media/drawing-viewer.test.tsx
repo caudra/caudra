@@ -1133,6 +1133,18 @@ test("the person's edits merge with the agent's version, its additions and its d
   expect(filedElements(disk.writes[0])).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: ADDED.id }])
 })
 
+test("an element the person and the agent both deleted stays out of the person's undo and redo, beside the person's other edits", async () => {
+  const disk = new Disk()
+  const { show, scenes, change, forgotten } = await editingAt([BOX, NOTE])
+  change([MOVED, { ...NOTE, version: 2, isDeleted: true }])
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion([BOX]))
+  await settled(() => scenes.length === 1)
+
+  expect(forgotten).toEqual([[NOTE.id]])
+})
+
 test("while an agent's drawing call writes the file, the editor saves its edits at once and only shows the drawing, with a Stop that stops the turn", async () => {
   const disk = new Disk()
   const stop = jest.fn()

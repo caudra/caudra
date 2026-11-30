@@ -206,14 +206,15 @@ export default function DrawingEditor({
     const shown = api.getFiles()
     const { elements: raw, files } = rekeyed(drawing.elements as unknown as readonly Placed[], drawing.files, (id, { dataURL }) => !Object.hasOwn(shown, id) || shown[id].dataURL === dataURL)
     const theirs = restoreElements(raw as unknown as readonly OrderedExcalidrawElement[], null, { repairBindings: true, deleteInvisibleElements: true })
-    const local = mergeable(api.getSceneElementsIncludingDeleted(), theirs, agentChanges(saver.saved.text, drawing.elements as readonly Partial<Versioned>[]), synced.current, (element) => newElementWith(element, { isDeleted: true }))
+    const changes = agentChanges(saver.saved.text, drawing.elements as readonly Partial<Versioned>[])
+    const local = mergeable(api.getSceneElementsIncludingDeleted(), theirs, changes, synced.current, (element) => newElementWith(element, { isDeleted: true }))
     const elements = restoreElements(reconcileElements(local, theirs as RemoteExcalidrawElement[], api.getAppState()), null, { repairBindings: true })
     const created = Date.now()
     const added = Object.values(files)
       .filter(({ id }) => !Object.hasOwn(shown, id))
       .map((file) => ({ ...file, created }) as BinaryFiles[string])
     const text = fileText({ elements, appState: api.getAppState(), files: { ...shown, ...Object.fromEntries(added.map((file) => [file.id, file])) } })
-    return { theirs, elements, added, text }
+    return { theirs, elements, added, text, deleted: changes.deleted }
   }
 
   /** Merges the agent's version `incoming` into the scene, as the next version the editor's edits
@@ -236,7 +237,7 @@ export default function DrawingEditor({
       const before = api.getSceneElementsIncludingDeleted()
       if (candidate.added.length > 0) api.addFiles(candidate.added)
       api.updateScene({ elements: candidate.elements, captureUpdate: CaptureUpdateAction.NEVER })
-      api.forgetHistoryOf?.(changedIds(before, candidate.elements))
+      api.forgetHistoryOf?.(new Set([...changedIds(before, candidate.elements), ...candidate.deleted]))
       synced.current = syncedAfter(candidate.elements, candidate.theirs, synced.current)
       const elements = api.getSceneElementsIncludingDeleted()
       const appState = api.getAppState()

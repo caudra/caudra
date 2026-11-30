@@ -7,10 +7,11 @@ export interface Versioned {
 }
 
 /** What the agent's version of a drawing did to the version the editor's edits build on: the ids of
- * the elements that version shows, and of those the agent's changed or added. */
+ * the elements that version shows, of those the agent's changed or added, and of those it deleted. */
 export interface AgentChanges {
   base: ReadonlySet<string>
   changed: ReadonlySet<string>
+  deleted: ReadonlySet<string>
 }
 
 /** The versions of the elements of `elements` by id. */
@@ -22,12 +23,14 @@ export function versionsOf(elements: readonly Versioned[]): Map<string, number> 
 export function agentChanges(baseText: string, theirs: readonly Partial<Versioned>[]): AgentChanges {
   const before = new Map(shownElements(baseText).map((element) => [element.id, element]))
   const changed = new Set<string>()
-  for (const { id, version, versionNonce } of theirs) {
-    if (id === undefined) continue
+  const kept = new Set<string>()
+  for (const { id, version, versionNonce, isDeleted } of theirs) {
+    if (id === undefined || isDeleted) continue
+    kept.add(id)
     const earlier = before.get(id)
     if (earlier === undefined || earlier.version !== version || earlier.versionNonce !== versionNonce) changed.add(id)
   }
-  return { base: new Set(before.keys()), changed }
+  return { base: new Set(before.keys()), changed, deleted: new Set([...before.keys()].filter((id) => !kept.has(id))) }
 }
 
 /** The editor's elements `local` made ready for the package's reconcile to merge the agent's
