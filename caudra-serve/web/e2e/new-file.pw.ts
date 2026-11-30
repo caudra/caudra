@@ -4,8 +4,15 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { expectTabCount, openNewTab } from "./tabs"
+import { chooseTab, expectTabCount, openNewTab } from "./tabs"
 import { startSession } from "./actions"
+
+const CREATE = "Create"
+const MARKDOWN = "notes.md"
+/** What each kind of file the New menu makes is called here, newest last. */
+const CREATED = [["new-markdown", MARKDOWN], ["new-sheet", "budget.xlsx"], ["new-drawing", "sketch.excalidraw"]] as const
+const TAKEN = `A file named ${MARKDOWN} is already there. Pick another name.`
+const ZIP_MAGIC = "PK"
 
 const UNTITLED = "Untitled-1"
 const FOLDER = "notes/new"
@@ -128,6 +135,39 @@ test("the server names the language of long text whose start gives none away", a
   await expect(languageButton(page)).toHaveText("Python")
 })
 
+test("the New menu makes Markdown, spreadsheet and drawing files, never over one, and Home lists them newest first", async ({ page }, info) => {
+  const root = await startIn(page, `new-file-kinds-${info.project.name}`)
+  const dialog = page.getByTestId("save-as")
+  const create = async (item: string, name: string) => {
+    await openNewTab(page, item)
+    const field = dialog.getByRole("textbox", { name: "File name" })
+    await field.focus()
+    await field.fill(name)
+    await expect(dialog.getByTestId("save-as-path")).toHaveText(join(root, name))
+    await dialog.getByRole("button", { name: CREATE, exact: true }).click()
+  }
+  for (const [item, name] of CREATED) {
+    await create(item, name)
+    await expect(dialog).toHaveCount(0)
+    await expectTabCount(page, (scope) => scope.locator(`[data-testid="file-tab"][data-path="${name}"]`), 1)
+  }
+  expect(await readFile(join(root, MARKDOWN), "utf8")).toBe("")
+  expect(JSON.parse(await readFile(join(root, "sketch.excalidraw"), "utf8")).type).toBe("excalidraw")
+  expect((await readFile(join(root, "budget.xlsx"))).subarray(0, ZIP_MAGIC.length).toString()).toBe(ZIP_MAGIC)
+
+  await writeFile(join(root, MARKDOWN), REPLACEMENT)
+  await create("new-markdown", MARKDOWN)
+  await expect(dialog.getByRole("alert")).toHaveText(TAKEN)
+  await page.keyboard.press("Escape")
+  await expect(dialog).toHaveCount(0)
+  expect(await readFile(join(root, MARKDOWN), "utf8")).toBe(REPLACEMENT)
+
+  await chooseTab(page, (scope) => scope.getByTestId("home-tab"))
+  const files = page.getByTestId("home-page").filter({ visible: true }).getByTestId("home-file")
+  await expect(files).toHaveCount(CREATED.length)
+  expect(await files.evaluateAll((rows) => rows.map((row) => row.getAttribute("data-path")))).toEqual(CREATED.map(([, name]) => name).reverse())
+})
+
 test("Alt+N opens the New picker, and closing an untitled file with text asks to save it", async ({ page }, info) => {
   await startIn(page, `new-file-close-${info.project.name}`)
   await expect(page.getByRole("dialog")).toHaveCount(0)
@@ -136,8 +176,9 @@ test("Alt+N opens the New picker, and closing an untitled file with text asks to
   const picker = page.getByRole("dialog", { name: "New", exact: true })
   await expect(picker.getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")
   await page.keyboard.press("ArrowDown")
-  await expect(picker.getByTestId("home")).toHaveAttribute("aria-selected", "true")
-  await page.keyboard.press("ArrowDown")
+  await expect(picker.getByTestId("new-terminal")).toHaveAttribute("aria-selected", "true")
+  await expect(picker.getByTestId("home")).toHaveCount(0)
+  await picker.getByLabel("Filter").fill("Text draft")
   await expect(picker.getByTestId("new-file")).toHaveAttribute("aria-selected", "true")
   await page.keyboard.press("Enter")
   if (info.project.name === "phone") await editor(page).tap()

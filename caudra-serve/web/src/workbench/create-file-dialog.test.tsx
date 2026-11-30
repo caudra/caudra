@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { tabId } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import { appRouter } from "#web/router"
@@ -16,6 +17,8 @@ const SAVED_HASH = { hash: "a".repeat(64) }
 const TREE = "main"
 const ROOT = "/work/app"
 const EXISTS = 409
+const GROUP = "main"
+const NEW_NAME = "untitled.md"
 const PROJECT: Project = { id: "app", root: ROOT, name: "app", worktrees: [{ id: TREE, root: ROOT, branch: "main", main: true, sessions: [] }], sessions: [] }
 
 const sheetInstance = await import("#web/media/sheet-instance")
@@ -62,8 +65,9 @@ test.each<[NewFileKind, string, Sent]>([
   expect(sent).toEqual([expected])
 })
 
-test("a name already taken keeps the dialog open and asks for another", async () => {
-  const { sent, fetch } = recording(EXISTS)
+/** Mounts the dialog making a Markdown file in pane `main`, its server answering `status`, and submits it. */
+async function submitDialog(status: number) {
+  const { sent, fetch } = recording(status)
   globalThis.fetch = ((url: string, init?: RequestInit) =>
     url.includes("/worktrees/") && init?.method !== undefined ? fetch(url, init) : Promise.resolve(Response.json({ entries: [], mounts: [] }))) as typeof globalThis.fetch
   const store = createAppStore({
@@ -76,7 +80,8 @@ test("a name already taken keeps the dialog open and asks for another", async ()
     setTimeout: () => () => undefined,
   })
   store.getState().hearProjects(SELF_NODE, [PROJECT])
-  store.setState({ creatingFile: { kind: "markdown", group: "main" } })
+  const creating = { kind: "markdown", group: GROUP } as const
+  store.setState({ creatingFile: creating })
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
@@ -85,14 +90,30 @@ test("a name already taken keeps the dialog open and asks for another", async ()
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><CreateFileDialog creating={{ kind: "markdown", group: "main" }} /></StoreContext.Provider>
+      <StoreContext.Provider value={store}><CreateFileDialog creating={creating} /></StoreContext.Provider>
     </RouterContextProvider>
   ))
 
   await act(async () => document.querySelector<HTMLFormElement>('[data-testid="save-as"] form')!.requestSubmit())
+  return { store, sent }
+}
+
+test("a file made opens kept in its pane and counts as one opened lately", async () => {
+  const { store } = await submitDialog(200)
+
+  const file = tabId({ kind: "file", node: SELF_NODE, worktree: TREE, path: NEW_NAME })
+  const pane = store.getState().center.groups[GROUP]!
+  expect(pane.active).toBe(file)
+  expect(pane.preview).not.toBe(file)
+  expect(store.getState().recentFiles.map(({ path }) => path)).toEqual([NEW_NAME])
+  expect(store.getState().creatingFile).toBeNull()
+})
+
+test("a name already taken keeps the dialog open and asks for another", async () => {
+  const { store, sent } = await submitDialog(EXISTS)
 
   expect(sent.map(({ method }) => method)).toEqual(["POST"])
-  expect(document.querySelector('[role="alert"]')?.textContent).toBe(takenNote("untitled.md"))
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(takenNote(NEW_NAME))
   expect(document.querySelector('[data-testid="save-as"]')).not.toBeNull()
   expect(store.getState().creatingFile).not.toBeNull()
 })
