@@ -11,7 +11,6 @@ import {
   serializeAsJSON,
   viewportCoordsToSceneCoords,
 } from "@excalidraw/excalidraw"
-import type { RemoteExcalidrawElement } from "@excalidraw/excalidraw/data/reconcile"
 import type { OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import type { AppState, BinaryFiles, ExcalidrawImperativeAPI, ExcalidrawInitialDataState, ExcalidrawProps } from "@excalidraw/excalidraw/types"
 import { useEffect, useMemo, useRef, useState } from "react"
@@ -20,7 +19,7 @@ import { toast } from "sonner"
 import { linkable } from "@/chat/markdown-blocks"
 import type { DrawingScene } from "@/drawing/scene"
 import { Admission, dropRefusal, imageFileId, pasteRefusal, rekeyed, rekeyPaste, verifiedBytes, verifiedImage, type Placed } from "./drawing-guards"
-import { agentChanges, changedIds, mergeable, syncedAfter, versionsOf, type Versioned } from "./drawing-merge"
+import { agentChanges, changedIds, mergedElements, syncedAfter, versionsOf, type MergePackage, type Versioned } from "./drawing-merge"
 import { editRefusal } from "./drawing-render"
 import { ADD_SELECTION, DROP_WHILE_AGENT_EDITS } from "./drawing-words"
 import type { DrawingSaver } from "./drawing-saver"
@@ -34,6 +33,7 @@ declare global {
   }
 }
 
+const PACKAGE: MergePackage = { restoreElements, reconcileElements, newElementWith }
 /** The `source` the `drawing` module writes too. */
 const FILE_SOURCE = "https://caudra.ai"
 /** Each way into the editor's menus that would open, save, export, clear, or retheme the drawing
@@ -207,8 +207,7 @@ export default function DrawingEditor({
     const { elements: raw, files } = rekeyed(drawing.elements as unknown as readonly Placed[], drawing.files, (id, { dataURL }) => !Object.hasOwn(shown, id) || shown[id].dataURL === dataURL)
     const theirs = restoreElements(raw as unknown as readonly OrderedExcalidrawElement[], null, { repairBindings: true, deleteInvisibleElements: true })
     const changes = agentChanges(saver.saved.text, drawing.elements as readonly Partial<Versioned>[])
-    const local = mergeable(api.getSceneElementsIncludingDeleted(), theirs, changes, synced.current, (element) => newElementWith(element, { isDeleted: true }))
-    const elements = restoreElements(reconcileElements(local, theirs as RemoteExcalidrawElement[], api.getAppState()), null, { repairBindings: true })
+    const elements = mergedElements(PACKAGE, api.getSceneElementsIncludingDeleted(), theirs, changes, synced.current, api.getAppState())
     const created = Date.now()
     const added = Object.values(files)
       .filter(({ id }) => !Object.hasOwn(shown, id))

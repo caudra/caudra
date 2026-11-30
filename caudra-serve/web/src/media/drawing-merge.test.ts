@@ -2,7 +2,7 @@ import { reconcileElements } from "@excalidraw/excalidraw"
 import type { OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import { describe, expect, test } from "bun:test"
 
-import { agentChanges, changedIds, mergeable, syncedAfter, versionsOf, type Versioned } from "./drawing-merge"
+import { agentChanges, changedIds, mergeable, syncedAfter, unbound, versionsOf, type Linked, type Versioned } from "./drawing-merge"
 
 type Shape = Versioned & { x: number }
 
@@ -87,4 +87,26 @@ test("once merged, the editor counts each element it took from the agent at the 
     [ARROW.id, ARROW.version],
     [NOTE.id, NOTE.version],
   ])
+})
+
+describe("unbound", () => {
+  const gone: Linked = { id: "gone", version: 1, versionNonce: 50, isDeleted: true }
+  const kept: Linked = { id: "kept", version: 1, versionNonce: 60 }
+  const bumped = (element: Linked, fields: Partial<Linked>): Linked => ({ ...element, ...fields, version: element.version + 1 })
+
+  test.each<[string, Linked, Partial<Linked>]>([
+    ["an arrow's bindings", { ...ARROW, startBinding: { elementId: gone.id }, endBinding: { elementId: "missing" } }, { startBinding: null, endBinding: null }],
+    ["a label's container", { ...NOTE, containerId: gone.id }, { containerId: null }],
+    ["a frame", { ...MINE, frameId: "missing" }, { frameId: null }],
+    ["a shape's bound elements", { ...BOX, boundElements: [{ id: gone.id }, { id: kept.id }] }, { boundElements: [{ id: kept.id }] }],
+  ])("%s naming a deleted or missing element let go of it, one version on", (_, element, fields) => {
+    expect(unbound([gone, kept, element], bumped)).toEqual([gone, kept, { ...element, ...fields, version: element.version + 1 }])
+  })
+
+  test("an element naming only live elements, or itself deleted, stays as it was", () => {
+    const arrow: Linked = { ...ARROW, startBinding: { elementId: kept.id }, boundElements: [{ id: kept.id }] }
+    const deleted: Linked = { ...gone, id: "deleted arrow", startBinding: { elementId: gone.id } }
+    const elements = [gone, kept, arrow, deleted]
+    expect(unbound(elements, bumped)).toEqual(elements)
+  })
 })
