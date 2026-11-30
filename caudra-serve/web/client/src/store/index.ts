@@ -28,6 +28,7 @@ import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createNotificationsSlice, type NotificationsState } from "@/store/notifications"
 import { createOfflineSlice, type OfflineState } from "@/store/offline"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
+import { createRecentFilesSlice, type RecentFilesState } from "@/store/recent-files"
 import { createReviewSlice, type ReviewState } from "@/store/review"
 import { createSeenSlice, heardWaiting, lookedSessions, type SeenState } from "@/store/seen"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
@@ -57,6 +58,7 @@ export * from "@/store/nodes"
 export * from "@/store/notifications"
 export * from "@/store/offline"
 export * from "@/store/projects"
+export * from "@/store/recent-files"
 export * from "@/store/seen"
 export * from "@/store/sessions"
 export * from "@/store/shell"
@@ -84,6 +86,7 @@ export type AppState = ShellState &
   ChatState &
   SessionsState &
   ProjectsState &
+  RecentFilesState &
   ReviewState &
   SeenState &
   StatusState &
@@ -145,6 +148,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createConnectSlice(deps.fetch, deps.storage, page)(...slice),
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
+    ...createRecentFilesSlice(deps.storage)(...slice),
     ...createReviewSlice(...slice),
     ...createSeenSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, bundleBuild: null, announceUpdate: notify.update, ...deps })(...slice),

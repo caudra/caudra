@@ -61,6 +61,9 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const save = useSaveFile(id, path, workbench)
   const changes = useFileChanges({ path, workbench, client, report: setError, confirm: setAction })
   useEffect(() => { if (edited) keep(id) }, [edited, id, keep])
+  const forgetRecentFile = useApp(state => state.forgetRecentFile)
+  const removed = document?.issue === "removed"
+  useEffect(() => { if (removed) forgetRecentFile(tab) }, [removed, tab, forgetRecentFile])
   useEffect(() => {
     if (!focused) return
     const handle = (event: KeyboardEvent) => dispatchKey(event, [{ id: "save", keys: "mod+s", label: "Save file", when: context => !context.dialog && !context.terminal, run: () => { void save() } }], keyContext(event.target, true), /Mac|iPhone|iPad/.test(navigator.platform))

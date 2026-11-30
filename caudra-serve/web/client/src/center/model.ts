@@ -336,6 +336,14 @@ export function activeTab(layout: CenterLayout): TabId {
   return layout.groups[layout.activeGroup]!.active
 }
 
+/** The file tab `after` focuses and keeps, when `before` did not already. A preview is not kept. */
+export function newlyFocusedFile(before: CenterLayout, after: CenterLayout): Extract<CenterTab, { kind: "file" }> | null {
+  const id = activeTab(after)
+  const tab = after.tabs[id]
+  if (tab?.kind !== "file" || after.groups[after.activeGroup]!.preview === id) return null
+  return activeTab(before) === id && before.groups[before.activeGroup]!.preview !== id ? null : tab
+}
+
 function remember(recent: TabId[], id: TabId): TabId[] {
   return [id, ...recent.filter((other) => other !== id)].slice(0, MAX_RECENT)
 }

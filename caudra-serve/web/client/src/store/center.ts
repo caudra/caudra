@@ -13,6 +13,7 @@ import {
   groupOf,
   isWorktreeTab,
   moveTab,
+  newlyFocusedFile,
   openTab,
   parseLayout,
   keepLayout,
@@ -300,6 +301,8 @@ export function createCenterSlice(
       if (next === current) return
       set({ center: next })
       keepLayouts(keepLayout(savedLayouts(), scope, next, now()))
+      const focused = newlyFocusedFile(current, next)
+      if (focused !== null) get().recordRecentFile(focused)
       const shown = new Set(untitledNonces(Object.values(next.tabs)))
       const closed = untitledNonces(Object.values(current.tabs)).filter((nonce) => !shown.has(nonce))
       if (closed.length === 0) return
