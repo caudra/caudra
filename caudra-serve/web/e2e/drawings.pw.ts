@@ -1303,6 +1303,22 @@ async function pickerChooses(page: Page, name?: string) {
   }, { name, url: TINY_PNG })
 }
 
+/** Makes the file picker open and never answer, as one the browser dismissed without telling the
+ * page, and count how often it opened. */
+async function pickerNeverAnswers(page: Page) {
+  await page.addInitScript(() => {
+    const state = { __pickerOpens: 0 }
+    Object.assign(window, state, {
+      showOpenFilePicker: () => {
+        state.__pickerOpens += 1
+        Object.assign(window, state)
+        return new Promise(() => {})
+      },
+    })
+  })
+}
+const pickerOpens = (page: Page) => page.evaluate(() => (window as unknown as { __pickerOpens: number }).__pickerOpens)
+
 test("Done on a drawing with no edit yet waits for an image picked from the image tool while the editor reads what type it is, and saves it", async ({ page, context }, info) => {
   await holdFiles(page)
   await pickerChooses(page, HELD_PASTE)
@@ -1328,6 +1344,22 @@ test("Done right after the image tool's file picker is cancelled closes the edit
   const { root, original, viewer, canvas, errors, external } = opened
 
   await page.keyboard.press(IMAGE_TOOL_KEY)
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expect(canvas).toHaveCount(0)
+  await expectDrawn(viewer.getByRole("img"))
+  expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("Done while the image tool's file picker went away without an answer closes the editor at once", async ({ page, context }, info) => {
+  await pickerNeverAnswers(page)
+  const opened = await editing(page, context, info, "drawing-done-unanswered")
+  if (!opened) return
+  const { root, original, viewer, canvas, errors, external } = opened
+
+  await page.keyboard.press(IMAGE_TOOL_KEY)
+  await expect.poll(() => pickerOpens(page), "the image tool opened the file picker").toBe(1)
   await viewer.getByRole("button", { name: DONE, exact: true }).click()
   await expect(canvas).toHaveCount(0)
   await expectDrawn(viewer.getByRole("img"))

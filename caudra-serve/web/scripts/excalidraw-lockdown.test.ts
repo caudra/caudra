@@ -2,10 +2,9 @@ import { expect, spyOn, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 
-import { excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, SHOWN_HEIGHT, UNLOCKED_ENTRY, WATCH_INSERTS, type Build } from "./excalidraw-lockdown"
+import { BUILDS, excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, NEVER_PICKED, SHOWN_HEIGHT, UNLOCKED_ENTRY, WATCH_INSERTS, type Build } from "./excalidraw-lockdown"
 
 const PACKAGE = resolve(import.meta.dirname, "../node_modules/@excalidraw/excalidraw/dist")
-const BUILDS: readonly Build[] = ["dev", "prod"]
 /** How each build names the Library's tab in the default sidebar. */
 const LIBRARY_TAB: Record<Build, string> = { dev: "tab: LIBRARY_SIDEBAR_TAB2", prod: "tab:L3" }
 /** How each build adds the Help dialog's header, which links to the web. */
@@ -134,22 +133,53 @@ test.each([
   expect(excalidrawBuild(id)).toBe(build as Build | null)
 })
 
+/** Where each build's file picker runs, in which module, and what its code names. */
+const FILE_OPEN: Record<Build, { module: string; body: readonly [string, string]; param: string; names: readonly string[] }> = {
+  dev: { module: "chunk-KIKYBMIR.js", body: ["var fileOpen = async (opts) => {", "\n};\nvar fileSave"], param: "opts", names: ["_fileOpen", "MIME_TYPES", "normalizeFile"] },
+  prod: { module: "chunk-QGKI6IJO.js", body: ["var HU=async e=>{", "},rU="], param: "e", names: ["gi", "mi", "ne"] },
+}
+const PICKED_FILE = "picked.png"
+const PICKER_CANCELLED = "AbortError"
+
+/** The `build`'s file picker as the lockdown leaves it, opening the browser's picker with `open` and
+ * reading each picked file's type with `read`. */
+function fileOpen(build: Build, open: () => Promise<unknown>, read: (file: unknown) => unknown): (opts: { multiple: boolean; picked: () => void }) => Promise<unknown> {
+  const { module, body: [before, after], param, names } = FILE_OPEN[build]
+  const id = `${PACKAGE}/${build}/${module}`
+  const edited = excalidrawLockdown().transform(readFileSync(id, "utf8"), id) ?? ""
+  const start = edited.indexOf(before) + before.length
+  return new Function(...names, `return async (${param}) => {${edited.slice(start, edited.indexOf(after, start))}}`)(open, {}, read)
+}
+
+test.each(BUILDS)("the %s build's file picker tells the image tool once the person picked files, before it reads their type, and not when they cancel", async (build) => {
+  const told: string[] = []
+  const picked = () => void told.push("picked")
+  const read = (file: unknown) => (told.push("read"), file)
+  expect(await fileOpen(build, async () => [PICKED_FILE], read)({ multiple: true, picked })).toEqual([PICKED_FILE])
+  expect(told).toEqual(["picked", "read"])
+  told.length = 0
+  await expect(fileOpen(build, async () => Promise.reject(new DOMException("", PICKER_CANCELLED)), read)({ multiple: true, picked })).rejects.toThrow()
+  expect(told).toEqual([])
+})
+
 const LOCKED_ENTRY = `${PACKAGE}/prod/index.js`
 /** Where a later version might put the entry, which the lockdown does not recognise. */
 const MOVED_ENTRY = `${PACKAGE}/prod/index.mjs`
+const PICKER = `${PACKAGE}/prod/${FILE_OPEN.prod.module}`
 
 /** What the plugin, `required` or not, says of a bundle of the modules `bundled`, of which it
- * transformed `transformed`, each holding the code of the pinned prod entry. */
+ * transformed `transformed`, each holding the code of the pinned prod entry but the file picker's. */
 function bundleErrors(required: boolean, transformed: readonly string[], bundled: readonly string[]): string[] {
   const plugin = excalidrawLockdown({ required })
-  for (const id of transformed) plugin.transform(entry("prod"), id)
+  for (const id of transformed) plugin.transform(id === PICKER ? readFileSync(PICKER, "utf8") : entry("prod"), id)
   const errors: string[] = []
   plugin.generateBundle.call({ error: (message: string) => void errors.push(message) }, {}, { "index.js": { type: "chunk", moduleIds: bundled } })
   return errors
 }
 
 test.each<[string, string[], string[], boolean, string | null]>([
-  ["a build that locked the entry down", [LOCKED_ENTRY], [LOCKED_ENTRY], true, null],
+  ["a build that locked the entry down", [LOCKED_ENTRY, PICKER], [LOCKED_ENTRY, PICKER], true, null],
+  ["a build whose bundle took no file picker it recognised", [LOCKED_ENTRY], [LOCKED_ENTRY], true, NEVER_PICKED],
   ["a build whose bundle took no entry it recognised", [MOVED_ENTRY], [MOVED_ENTRY], true, NEVER_LOCKED],
   ["a build whose bundle left out the entry it locked", [LOCKED_ENTRY], [], true, NEVER_LOCKED],
   ["a build whose bundle took the entry it locked beside one it did not lock", [LOCKED_ENTRY, MOVED_ENTRY], [LOCKED_ENTRY, MOVED_ENTRY], true, UNLOCKED_ENTRY],

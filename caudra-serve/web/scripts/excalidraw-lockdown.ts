@@ -18,6 +18,8 @@ const WATCHED_PASTE = "__caudraWatchedPaste"
 const WATCHED = "__caudraWatched"
 const UNWATCHED_MENU_PASTE = "pasteUnwatched"
 const UNWATCHED_PICK = "pickImagesUnwatched"
+const PICKING = "__caudraPicking"
+const PICKED = "picked"
 const MENU_PASTES = "__caudraMenuPastes"
 const FROM_MENU = "__caudraFromMenu"
 /** The most CSS pixels the previews of a pasted spreadsheet show tall, as the package's styles size
@@ -32,6 +34,7 @@ const EXCALIDRAW_MODULE = /[\\/]@excalidraw[\\/]/
 const LOCK = "__caudraLocked"
 export const NEVER_LOCKED = "The build bundled no entry of the pinned Excalidraw that the lockdown recognises, so it would ship the package unlocked"
 export const UNLOCKED_ENTRY = "The build bundled code of the pinned Excalidraw that the lockdown did not lock, beside the entry it locked, so it would ship the package unlocked"
+export const NEVER_PICKED = "The build bundled no file picker of the pinned Excalidraw that the lockdown recognises, so the image tool would never report the files a person picks"
 const PRELUDE = `const ${LOCK} = (action) => {
   if (!${JSON.stringify(LOCKED_ACTIONS)}.includes(action.name)) return action;
   const { PanelComponent, ...locked } = action;
@@ -41,6 +44,10 @@ const ${WATCHED_PASTE} = (clipboard, batched, paste) => batched((event) => {
   clipboard.app.${INSERT_WATCHER}?.(paste(event));
 });
 const ${WATCHED} = (app, started) => (app.${INSERT_WATCHER}?.(started), started);
+const ${PICKING} = (app, pick) => {
+  const picking = pick(() => ${WATCHED}(app, picking));
+  return picking;
+};
 const ${MENU_PASTES} = new WeakSet();
 const ${FROM_MENU} = (event) => (${MENU_PASTES}.add(event), event);
 const ${PREVIEW_SCALE} = (node) => (width, height) => Math.min(
@@ -52,6 +59,7 @@ const ${PREVIEW_SCALE} = (node) => (width, height) => Math.min(
 
 export type Build = "dev" | "prod"
 type Edit = { what: string } & Record<Build, readonly [string, string]>
+export const BUILDS: readonly Build[] = ["dev", "prod"]
 
 /** Each edit, as the development and the production build of the pin spell it. */
 const EDITS: readonly Edit[] = [
@@ -112,12 +120,17 @@ const EDITS: readonly Edit[] = [
     prod: ['y(this,"pasteFromClipboard",Ge(', `y(this,"pasteFromClipboard",${WATCHED_PASTE}(this,Ge,`],
   },
   {
-    what: "reports each pick of image files from the image tool as it starts, through the files it inserts",
+    what: "reports each pick of image files from the image tool once the person picked them, through the files it inserts",
     dev: [
       '__publicField(this, "onImageToolbarButtonClick", async () => {',
-      `__publicField(this, "onImageToolbarButtonClick", () => ${WATCHED}(this, this.${UNWATCHED_PICK}()));\n    __publicField(this, "${UNWATCHED_PICK}", async () => {`,
+      `__publicField(this, "onImageToolbarButtonClick", () => ${PICKING}(this, (${PICKED}) => this.${UNWATCHED_PICK}(${PICKED})));\n    __publicField(this, "${UNWATCHED_PICK}", async (${PICKED}) => {`,
     ],
-    prod: ['y(this,"onImageToolbarButtonClick",async()=>{', `y(this,"onImageToolbarButtonClick",()=>${WATCHED}(this,this.${UNWATCHED_PICK}()));y(this,"${UNWATCHED_PICK}",async()=>{`],
+    prod: ['y(this,"onImageToolbarButtonClick",async()=>{', `y(this,"onImageToolbarButtonClick",()=>${PICKING}(this,${PICKED}=>this.${UNWATCHED_PICK}(${PICKED})));y(this,"${UNWATCHED_PICK}",async ${PICKED}=>{`],
+  },
+  {
+    what: "asks the file picker to tell the image tool when the person picked files",
+    dev: ["extensions: Object.keys(\n            IMAGE_MIME_TYPES2\n          ),\n          multiple: true\n        });", `extensions: Object.keys(\n            IMAGE_MIME_TYPES2\n          ),\n          multiple: true,\n          ${PICKED}\n        });`],
+    prod: ['description:"Image",extensions:Object.keys(oie),multiple:!0}', `description:"Image",extensions:Object.keys(oie),multiple:!0,${PICKED}}`],
   },
   {
     what: "reports each paste the context menu starts as it starts, before it reads the clipboard",
@@ -181,14 +194,25 @@ const EDITS: readonly Edit[] = [
   },
 ]
 
+/** The edit of the module of the pinned Excalidraw that opens its file picker, which no entry holds. */
+const PICKER_EDIT: Edit = {
+  what: "tells whoever opened the file picker when the person picked files, before it reads what type they are",
+  dev: [
+    "  const files = await _fileOpen({\n    description: opts.description,\n    extensions,\n    mimeTypes,\n    multiple: opts.multiple ?? false\n  });\n",
+    `  const files = await _fileOpen({\n    description: opts.description,\n    extensions,\n    mimeTypes,\n    multiple: opts.multiple ?? false\n  });\n  opts.${PICKED}?.();\n`,
+  ],
+  prod: ["U=await gi({description:e.description,extensions:t,mimeTypes:r,multiple:e.multiple??!1});", `U=await gi({description:e.description,extensions:t,mimeTypes:r,multiple:e.multiple??!1});e.${PICKED}?.();`],
+}
+
 /** The text of the pinned Excalidraw that an edit changes, in either build. */
 const UNLOCKED_CODE = EDITS.flatMap(({ dev, prod }) => [dev[0], prod[0]])
 
 type Bundle = Record<string, { type: "chunk"; moduleIds: readonly string[] } | { type: "asset" }>
 
-/** The plugin that locks the pinned Excalidraw down as `lockedDown` says. A `required` one fails the
- * build whose bundle took no entry it locked down, or took a module of the package holding code an
- * edit changes that it did not lock, as when the package's entry moved where `excalidrawBuild` does
+/** The plugin that locks the pinned Excalidraw down as `lockedDown` says, and makes `PICKER_EDIT` in
+ * the module that opens the file picker. A `required` one fails the build whose bundle took no entry
+ * it locked down or no file picker it edited, or took a module of the package holding code an edit
+ * changes that it did not lock, as when the package's entry moved where `excalidrawBuild` does
  * not look, so the build never ships the package unlocked.
  *
  * It flags only a module under an `@excalidraw/` path that holds, word for word, code one of `EDITS`
@@ -198,22 +222,30 @@ type Bundle = Record<string, { type: "chunk"; moduleIds: readonly string[] } | {
 export function excalidrawLockdown({ required = false } = {}) {
   const locked = new Set<string>()
   const unlocked = new Set<string>()
+  const pickers = new Set<string>()
   return {
     name: "excalidraw-lockdown",
     transform(code: string, id: string) {
       const build = excalidrawBuild(id)
-      if (build === null) {
-        if (EXCALIDRAW_MODULE.test(id) && UNLOCKED_CODE.some((found) => code.includes(found))) unlocked.add(id)
-        return null
+      if (build !== null) {
+        locked.add(id)
+        return lockedDown(code, build)
       }
-      locked.add(id)
-      return lockedDown(code, build)
+      if (!EXCALIDRAW_MODULE.test(id)) return null
+      const picker = BUILDS.find((candidate) => code.includes(PICKER_EDIT[candidate][0]))
+      if (picker !== undefined) {
+        pickers.add(id)
+        return edited(code, PICKER_EDIT, picker)
+      }
+      if (UNLOCKED_CODE.some((found) => code.includes(found))) unlocked.add(id)
+      return null
     },
     generateBundle(this: { error: (message: string) => void }, _: unknown, bundle: Bundle) {
       if (!required) return
       const bundled = Object.values(bundle).flatMap((output) => (output.type === "chunk" ? output.moduleIds : []))
       if (!bundled.some((id) => locked.has(id))) this.error(NEVER_LOCKED)
       else if (bundled.some((id) => unlocked.has(id))) this.error(UNLOCKED_ENTRY)
+      else if (!bundled.some((id) => pickers.has(id))) this.error(NEVER_PICKED)
     },
   }
 }
@@ -226,9 +258,14 @@ export function excalidrawBuild(id: string): Build | null {
 /** The entry `code` of the pinned Excalidraw's `build`, locked down. Throws when an edit does not
  * find exactly one place to make it, as in another version, so it never ships unlocked. */
 export function lockedDown(code: string, build: Build): string {
-  return EDITS.reduce((edited, { what, [build]: [found, replaced] }) => {
-    const at = edited.indexOf(found)
-    if (at < 0 || edited.indexOf(found, at + 1) >= 0) throw new Error(`The pinned Excalidraw no longer ${what} where the lockdown expects`)
-    return edited.slice(0, at) + replaced + edited.slice(at + found.length)
-  }, PRELUDE + code)
+  return EDITS.reduce((locked, edit) => edited(locked, edit, build), PRELUDE + code)
+}
+
+/** `code` with `edit` made as `build` spells it, or an error when it does not find exactly one place
+ * to make it. */
+function edited(code: string, edit: Edit, build: Build): string {
+  const [found, replaced] = edit[build]
+  const at = code.indexOf(found)
+  if (at < 0 || code.indexOf(found, at + 1) >= 0) throw new Error(`The pinned Excalidraw no longer ${edit.what} where the lockdown expects`)
+  return code.slice(0, at) + replaced + code.slice(at + found.length)
 }
