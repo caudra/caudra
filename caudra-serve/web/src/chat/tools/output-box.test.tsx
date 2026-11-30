@@ -6,9 +6,8 @@ import { createRoot, type Root } from "react-dom/client"
 import { ParentContext, type ParentSource } from "#web/chat/children/source"
 import { NestedOutputBox, OutputBox } from "#web/chat/tools/output-box"
 import { ToolRow } from "#web/chat/tools/row"
-import { RESUME } from "#web/chat/tools/window"
 import { COARSE_POINTER } from "#web/lib/soft-keyboard"
-import { BOX_LINES, COARSE_BOX_LINES, NESTED_BOX_LINES, RAW_OUTPUT, WINDOWED_FROM_LINES } from "@/chat/output-box"
+import { BOX_LINES, COARSE_BOX_LINES, LIVE_OUTPUT, NESTED_BOX_LINES, RAW_OUTPUT, RESUME, WINDOWED_FROM_LINES } from "@/chat/output-box"
 import { emptySession, reduce } from "@/chat/reducer"
 import { COPY_LABELS } from "@/chat/row-actions"
 import * as model from "@/chat/tools/model"
@@ -33,7 +32,6 @@ const PRINTED_LINES = 500
 const WIDE_LINE = 300
 const BURST = 20
 const ENDED = "Exit 101 · 8.1s"
-const LIVE_OUTPUT = "Live output"
 const RAN_MS = 12_400
 const RAN = "0:12"
 const FILTERED = "compiling 3 crates\ntest result: FAILED. 27 passed; 1 failed\nerror: test failed, to rerun pass `--lib`"
@@ -42,6 +40,7 @@ const TASK_ID = "shell-1"
 const REPORTED = "all done"
 const QUALIFIER = ".tool-qualifier"
 const PAUSED_PILL = '[data-testid="output-box-pill"]'
+const SCROLLED_PX = 400
 
 const mounted: Root[] = []
 afterEach(() => {
@@ -280,19 +279,20 @@ describe("a shell's output box once the command ends", () => {
     expect(Number(text.style.getPropertyValue("--box-columns"))).toBe(WIDE_LINE)
   })
 
-  test("copies all it shows, though it draws only some of it, and all the command printed once switched to that", async () => {
+  test("copies all it shows as the command gave it, its last newline too, though it draws only some, and all the command printed once switched to that", async () => {
     const copied: string[] = []
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } })
     try {
       const long = lines(WINDOWED_FROM_LINES * 2)
-      const container = mount(<OutputBox text={long} raw={RAW} cap={BOX_LINES} status={{ running: false, label: ENDED }} />)
+      const raw = `${RAW}\n`
+      const container = mount(<OutputBox text={long} raw={raw} cap={BOX_LINES} status={{ running: false, label: ENDED }} />)
       const copyButton = () => container.querySelector<HTMLButtonElement>('[data-testid="output-box-copy"]')!
       await act(async () => copyButton().click())
       act(() => container.querySelector<HTMLButtonElement>('[data-testid="output-box-raw"]')!.click())
       await act(async () => copyButton().click())
 
-      expect(copied).toEqual([long.trimEnd(), RAW])
+      expect(copied).toEqual([long, raw])
     } finally {
       if (clipboard === undefined) Reflect.deleteProperty(navigator, "clipboard")
       else Object.defineProperty(navigator, "clipboard", clipboard)
@@ -356,4 +356,27 @@ test("Resume gives the keyboard back to the box it resumed", () => {
 
   expect(container.querySelector(PAUSED_PILL)).toBeNull()
   expect(document.activeElement).toBe(scroller)
+})
+
+test.each([
+  ["a box the reader clicked into", false],
+  ["the side view's box, which takes the keys at once", true],
+])("%s pauses only on the reader's own scroll back, never on one the page's layout made", (_, fill) => {
+  const container = mount(<OutputBox text={lines(MANY)} cap={fill ? null : BOX_LINES} status={{ running: true, label: "Running" }} />)
+  const scroller = container.querySelector<HTMLElement>('[role="group"]')!
+  Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => SCROLLED_PX * 2 })
+  const scrolledBack = () =>
+    act(() => {
+      scroller.scrollTop = 0
+      scroller.dispatchEvent(new Event("scroll"))
+    })
+  act(() => void scroller.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })))
+  act(() => void window.dispatchEvent(new PointerEvent("pointerup")))
+
+  scrolledBack()
+  expect(container.querySelector(PAUSED_PILL)).toBeNull()
+
+  act(() => void scroller.dispatchEvent(new TouchEvent("touchmove", { bubbles: true })))
+  scrolledBack()
+  expect(container.querySelector(PAUSED_PILL)).not.toBeNull()
 })

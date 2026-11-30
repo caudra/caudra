@@ -215,6 +215,16 @@ async function readAt(page: Page, row: Locator, place: ScrollLogicalPosition = "
 }
 
 /** The first line a box's scroller shows any of. */
+/** Scrolls `scroller` to `line`, or back by `back` lines, as the reader does: with the input a box takes as
+ * theirs before the scroll it makes, as a finger or the wheel gives it, so the box pauses as it would. */
+function readerScroll(scroller: Locator, to: { line: number } | { back: number }): Promise<void> {
+  return scroller.evaluate((node, to) => {
+    node.dispatchEvent(new WheelEvent("wheel", { bubbles: true }))
+    const line = parseFloat(getComputedStyle(node).lineHeight)
+    node.scrollTop = "line" in to ? to.line * line : node.scrollTop - to.back * line
+  }, to)
+}
+
 function firstInView(scroller: Locator): Promise<string | null> {
   return scroller.evaluate((node) => {
     const top = node.getBoundingClientRect().top
@@ -457,7 +467,7 @@ test("a running shell grows its one box by whole lines to its cap, never back, a
   const scroller = box.getByRole("group", { name: "Live output", exact: true })
   if (info.project.use.isMobile === true) {
     await scroller.tap()
-    await scroller.evaluate((node, lines) => { node.scrollTop = node.scrollTop - lines * parseFloat(getComputedStyle(node).lineHeight) }, PAUSE_SCROLL_LINES)
+    await readerScroll(scroller, { back: PAUSE_SCROLL_LINES })
   } else {
     const area = (await scroller.boundingBox())!
     await page.mouse.click(area.x + area.width / 2, area.y + area.height / 2)
@@ -576,7 +586,7 @@ test("a long result draws only the lines around those in view, and scrolls throu
   })
   expect(across).toBeGreaterThan(0)
   const middle = Math.floor(total / 2)
-  await scroller.evaluate((node, [middle, part]) => { node.scrollTop = (middle + part) * parseFloat(getComputedStyle(node).lineHeight) }, [middle, PART_LINE] as const)
+  await readerScroll(scroller, { line: middle + PART_LINE })
   await frames(page)
   await expect(box.getByTestId("output-box-pill")).toContainText(PAUSED)
   await expectWholeLines(box)

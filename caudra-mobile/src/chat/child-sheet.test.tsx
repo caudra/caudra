@@ -235,7 +235,7 @@ test("the todo chip opens this child's list and leaves guidance intact on return
 test("a child with no list reads each earlier page once until the start without showing the parent plan", async () => {
   const store = storeWith()
   const held = newConversation(CHILD.id, CHILD.id, null, true)
-  const page = { start: 20, end: 40, updates: [] }
+  const page = { start: 20, end: 40, updates: [], notices: [] }
   const conversation = { ...held, history: { ...held.history, pages: [page] } }
   const readEarlier = jest.fn<AppState["readEarlier"]>()
   const parent = store.getState().sessions[SESSION]!
@@ -248,7 +248,7 @@ test("a child with no list reads each earlier page once until the start without 
   async function prepend(start: number, end: number) {
     const session = store.getState().sessions[SESSION]!
     const { history } = session.childConversations[CHILD.id]
-    const earlier = { ...held, history: { ...history, pages: [{ start, end, updates: [] }, ...history.pages] } }
+    const earlier = { ...held, history: { ...history, pages: [{ start, end, updates: [], notices: [] }, ...history.pages] } }
     await act(async () => store.setState({ sessions: { [SESSION]: { ...session, childConversations: { [CHILD.id]: earlier } } } }))
   }
   await prepend(10, 20)
@@ -260,7 +260,7 @@ test("a child with no list reads each earlier page once until the start without 
 test("scrolling to the top reads the earlier page, one read at a time", async () => {
   const store = storeWith()
   const held = newConversation(CHILD.id, CHILD.id, null, true)
-  const conversation = { ...held, history: { ...held.history, pages: [{ start: 20, end: 40, updates: [] }] } }
+  const conversation = { ...held, history: { ...held.history, pages: [{ start: 20, end: 40, updates: [], notices: [] }] } }
   const readEarlier = jest.fn<AppState["readEarlier"]>()
   const parent = store.getState().sessions[SESSION]!
   store.setState({ readEarlier, sessions: { [SESSION]: { ...parent, childConversations: { [CHILD.id]: conversation } } } })

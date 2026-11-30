@@ -67,7 +67,8 @@ interface FollowingWindow<T> {
  * until then they scroll the timeline. An `owned` box is the only thing that
  * scrolls where it shows, so they scroll it at once. Scrolling it back pauses
  * it on what it showed then, until the reader resumes or scrolls it to its end again. Only
- * the reader's own input resumes it, never a scroll the window made itself.
+ * the reader's own input pauses or resumes it, never a scroll the window or the page's
+ * layout made.
  * Each change tells the timeline, which follows its own end through `FollowOutput`,
  * and so does what commits later inside it through `follow`. */
 export function useFollowingWindow<T>(content: T, live: boolean, owned = false): FollowingWindow<T> {
@@ -76,6 +77,8 @@ export function useFollowingWindow<T>(content: T, live: boolean, owned = false):
   const [held, setHeld] = useState<{ value: T } | null>(null)
   /** Until when a scroll is the reader's way back to the end. */
   const towardEnd = useRef(0)
+  /** Until when a scroll is the reader's own, any way it goes, which alone pauses the window. */
+  const readerInput = useRef(0)
   const touchY = useRef<number | null>(null)
   const followTimeline = useContext(FollowOutput)
   const paused = live && held !== null
@@ -107,6 +110,9 @@ export function useFollowingWindow<T>(content: T, live: boolean, owned = false):
     towardEnd.current = 0
     pause()
   }
+  const heard = () => {
+    if (readerInput.current !== UNTIL_RELEASED) readerInput.current = performance.now() + SCROLL_INPUT_MS
+  }
   const later = (node: HTMLElement) => {
     if (paused && atEnd(node)) resume()
     else if (towardEnd.current !== UNTIL_RELEASED) towardEnd.current = performance.now() + SCROLL_INPUT_MS
@@ -123,9 +129,11 @@ export function useFollowingWindow<T>(content: T, live: boolean, owned = false):
       onPointerDown: () => {
         setCaptured(true)
         towardEnd.current = UNTIL_RELEASED
+        readerInput.current = UNTIL_RELEASED
         const released = new AbortController()
         const letGo = () => {
           if (towardEnd.current === UNTIL_RELEASED) towardEnd.current = 0
+          if (readerInput.current === UNTIL_RELEASED) readerInput.current = 0
           released.abort()
         }
         for (const release of POINTER_RELEASES) window.addEventListener(release, letGo, { signal: released.signal })
@@ -135,6 +143,7 @@ export function useFollowingWindow<T>(content: T, live: boolean, owned = false):
       onWheel: (event) => {
         if (!capturing) return
         event.stopPropagation()
+        heard()
         if (event.deltaY < 0) earlier()
         else if (event.deltaY > 0) later(event.currentTarget)
       },
@@ -144,19 +153,25 @@ export function useFollowingWindow<T>(content: T, live: boolean, owned = false):
       onTouchMove: (event) => {
         if (!capturing) return
         event.stopPropagation()
+        heard()
         const y = event.touches[0]?.clientY ?? null
         if (y !== null && touchY.current !== null && y < touchY.current) later(event.currentTarget)
         touchY.current = y
       },
       onKeyDown: (event) => {
         if (!capturing) return
-        if (EARLIER_KEYS.has(event.key) || (event.key === SPACE && event.shiftKey)) earlier()
-        else if (LATER_KEYS.has(event.key)) later(event.currentTarget)
+        if (EARLIER_KEYS.has(event.key) || (event.key === SPACE && event.shiftKey)) {
+          heard()
+          earlier()
+        } else if (LATER_KEYS.has(event.key)) {
+          heard()
+          later(event.currentTarget)
+        }
       },
       onScroll: (event) => {
         const node = event.currentTarget
         if (!capturing) return
-        if (!paused && !atEnd(node)) pause()
+        if (!paused && !atEnd(node) && performance.now() <= readerInput.current) pause()
         else if (paused && performance.now() <= towardEnd.current) later(node)
       },
     },

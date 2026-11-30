@@ -20,6 +20,10 @@ export const NO_OUTPUT = "No output."
 export const STATUS_SEPARATOR = " · "
 export const RAW_OUTPUT = "Raw output"
 export const SHOW_FULL_OUTPUT = "Show full output"
+export const PAUSED = "Paused"
+export const RESUME = "Resume"
+export const LIVE_OUTPUT = "Live output"
+export const COMMAND_OUTPUT = "Command output"
 /** A result this long draws only the lines around those in view: a chunk of
  * them, those that fit, and some over either side for a scroll to land in. */
 export const WINDOWED_FROM_LINES = 400

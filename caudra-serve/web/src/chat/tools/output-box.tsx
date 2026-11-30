@@ -2,10 +2,9 @@ import { memo, useCallback, useContext, useMemo, useRef, useState, type CSSPrope
 
 import { ParentContext, useParent } from "#web/chat/children/source"
 import { Clock } from "#web/chat/clock-leaf"
-import { useFramed } from "#web/chat/framed"
+import { useFramed } from "@/chat/framed"
 import { useFollowingWindow } from "#web/chat/following-window"
 import { useHeldInSight } from "#web/chat/near"
-import { LIVE_OUTPUT, PAUSED, RESUME } from "#web/chat/tools/window"
 import { Button } from "#web/components/ui/button"
 import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
@@ -15,6 +14,7 @@ import {
   boxCap,
   boxEnding,
   boxText,
+  COMMAND_OUTPUT,
   commandEnding,
   endedRawText,
   endedText,
@@ -23,11 +23,13 @@ import {
   grownLines,
   lineBand,
   lineCount,
+  LIVE_OUTPUT,
   nestedEndedText,
   nestedPrinted,
   NO_OUTPUT,
   NO_OUTPUT_YET,
   NOTHING_PRINTED,
+  PAUSED,
   printedOf,
   printing,
   ranFor,
@@ -35,6 +37,7 @@ import {
   samePrinted,
   sameRun,
   RAW_OUTPUT,
+  RESUME,
   roomPieces,
   SHOW_FULL_OUTPUT,
   STATUS_SEPARATOR,
@@ -51,7 +54,6 @@ import { ServicesContext, TranscriptContext } from "@/chat/transcript"
 import type { Execution, ToolItem } from "@/chat/types"
 import type { ToolOutput } from "@/acp/structured"
 
-export const COMMAND_OUTPUT = "Command output"
 /** The CSS variables a box's height counts in: its lines, and the room its scrollbar takes under them. */
 const BOX_LINES_VAR = "--box-lines"
 const BOX_GUTTER_VAR = "--box-gutter"
@@ -73,13 +75,14 @@ export interface BoxStatus {
  * command runs and never gets shorter while it shows; where null, it fills
  * the height it is given. It follows the end of what it shows. Once the
  * reader clicked or focused inside it, scrolling it back pauses it a whole
- * line at a time, and a pill over it resumes it. Under its lines, a status
- * line of its own says how the command stands and how many lines lie above,
- * of all it printed where `printedLines` says how many that is.
- * When the command ends, the same box keeps its height and shows the result
- * from its end, with a switch to all the command printed where `raw` holds
- * more than the result, and `action` beside it. A long result draws only the
- * lines in view and some around them. */
+ * line at a time, and a pill over it resumes it; a scroll the reader did not
+ * make never pauses it. Under its lines, a status line of its own says how
+ * the command stands and how many lines lie above, of all it printed where
+ * `printedLines` says how many that is. When the command ends, the same box
+ * keeps its height and shows the result from its end, with a switch to all
+ * the command printed where `raw` holds more than the result, a copy of all
+ * it shows as the command gave it, and `action` beside them. A long result
+ * draws only the lines in view and some around them. */
 export function OutputBox({
   text,
   printedLines,
@@ -98,7 +101,8 @@ export function OutputBox({
   ref?: Ref<HTMLDivElement>
 }) {
   const [showsRaw, setShowsRaw] = useState(false)
-  const shownText = boxText(showsRaw && raw !== null ? raw : text)
+  const source = showsRaw && raw !== null ? raw : text
+  const shownText = boxText(source)
   const lines = lineCount(shownText)
   const [grown, setGrown] = useState(() => grownLines(0, cap ?? 0, lines))
   const height = cap === null || !status.running ? grown : grownLines(grown, cap, lines)
@@ -169,7 +173,7 @@ export function OutputBox({
           </Button>
         )}
         {!status.running && shownLines.length > 0 && (
-          <Button type="button" variant="link" size="xs" className={STATUS_ACTION} onClick={() => copy(shownText, COPY_LABELS.copyOutput, true)} data-testid="output-box-copy">
+          <Button type="button" variant="link" size="xs" className={STATUS_ACTION} onClick={() => copy(source, COPY_LABELS.copyOutput, true)} data-testid="output-box-copy">
             {COPY_LABELS.copy}
           </Button>
         )}

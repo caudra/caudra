@@ -32,7 +32,7 @@ import {
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
 import { ParentContext, useParent, useSubagent } from "#web/chat/children/source"
 import { DeferredBody } from "#web/chat/deferred-output"
-import { useFramed } from "#web/chat/framed"
+import { useFramed } from "@/chat/framed"
 import { ShowInChat } from "#web/chat/show-in-chat"
 import { FullOutputAction, OutputBox, type BoxStatus } from "#web/chat/tools/output-box"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
