@@ -31,6 +31,7 @@ const SIZED = /\/(\d+)x(\d+)$/
 const SETTLE_TIMEOUT_MS = 5000
 const mounted: Root[] = []
 const realImage = globalThis.Image
+const realBitmaps = { OffscreenCanvas: globalThis.OffscreenCanvas, createImageBitmap: globalThis.createImageBitmap }
 const realCompare = imageKind.compare
 
 /** An image that loads at the size its URL names. */
@@ -57,7 +58,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
-  Object.assign(globalThis, { Image: realImage })
+  Object.assign(globalThis, { Image: realImage, ...realBitmaps })
   imageKind.compare = realCompare
 })
 
@@ -106,7 +107,7 @@ test.each([
 })
 
 test("an image diff opens Visual on Highlight when its sides match in size, and outlines each region", async () => {
-  imageKind.compare = async () => ({ highlight: FOUND })
+  imageKind.compare = async (_sides, alignment) => ({ highlight: FOUND, alignment })
   await render(<VisualDiff kind="image" source={images({ old: SMALL, new: SMALL })} hex={() => HEX} />)
   await settled(() => group("Image view"))
 
@@ -123,7 +124,7 @@ test("images of different sizes open side by side, and align for Highlight as ch
   const aligned: string[] = []
   imageKind.compare = async (_sides, alignment) => {
     aligned.push(alignment)
-    return { highlight: FOUND }
+    return { highlight: FOUND, alignment }
   }
   await render(<VisualDiff kind="image" source={images({ old: SMALL, new: LARGE })} />)
   await settled(() => group("Image view"))
@@ -160,10 +161,31 @@ test("Difference is offered only while it draws the sides as aligned within the 
 })
 
 test("past the outline budget, Highlight says it outlines the largest regions", async () => {
-  imageKind.compare = async () => ({ highlight: { ...FOUND, count: 600 } })
+  imageKind.compare = async (_sides, alignment) => ({ highlight: { ...FOUND, count: 600 }, alignment })
   await render(<VisualDiff kind="image" source={images({ old: SMALL, new: SMALL })} />)
   await settled(() => document.querySelector("[data-region]"))
   expect(document.body.textContent).toContain(largestOutlined(FOUND.regions.length))
+})
+
+test("a Highlight that fails to run is refused with why, and leaves the other image views", async () => {
+  Object.assign(globalThis, { OffscreenCanvas: class {}, createImageBitmap: async () => { throw new Error(REFUSED) } })
+  await render(<VisualDiff kind="image" source={images({ old: SMALL, new: SMALL })} />)
+  await settled(() => group("Image view"))
+
+  expect(options("Image view")).toEqual(imageLabels(["2-up", "swipe", "onion", "difference"]))
+  expect(document.body.textContent).toContain(REFUSED)
+})
+
+test("Highlight keeps drawing what it found in its own alignment while the next one compares", async () => {
+  imageKind.compare = (_sides, alignment) => alignment === "top-left" ? Promise.resolve({ highlight: FOUND, alignment }) : new Promise(() => {})
+  await render(<VisualDiff kind="image" source={images({ old: LARGE, new: SMALL })} />)
+  await settled(() => group("Image view"))
+  await choose("Image view", IMAGE_MODE_LABELS.highlight)
+  const shown = () => document.querySelector<HTMLImageElement>('[aria-label="Highlight"] img')?.style.width
+  expect(shown()).toBe(`${(SMALL.width / LARGE.width) * 100}%`)
+
+  await choose("Alignment", ALIGNMENT_LABELS.scale)
+  expect(shown()).toBe(`${(SMALL.width / LARGE.width) * 100}%`)
 })
 
 test("an SVG's text diff draws its sides from their text, with the text diff as Source", async () => {

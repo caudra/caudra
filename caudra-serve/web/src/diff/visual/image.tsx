@@ -7,6 +7,7 @@ import { sideBytes, SIDES, type BinarySideName, type BinarySource } from "#web/b
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { formatBytes } from "#web/lib/bytes"
 import { svgDataUrl } from "#web/media/client"
+import { errorMessage } from "@/lib/error-message"
 import { previewKind } from "@/media/model"
 import type { Sides, VisualKind, VisualProps } from "./kind"
 import { visualPane } from "./pane"
@@ -29,8 +30,8 @@ const NOTE = "px-3 py-6 text-center text-xs text-muted-foreground"
 export type ImageMode = keyof typeof IMAGE_MODE_LABELS
 /** A side drawn: its URL, its decoded image, and its size. */
 export type ImageSide = { url: string; image: HTMLImageElement; width: number; height: number }
-/** What Highlight found, or why it compares nothing. */
-export type ImageChanges = { highlight: Highlight } | { refused: string | null }
+/** What Highlight found with the sides aligned so, or why it compares nothing. */
+export type ImageChanges = { highlight: Highlight; alignment: Alignment } | { refused: string | null }
 
 /** The modes a diff of images offers: Highlight first while both sides are there and comparable,
  * then each side alone or both laid over each other, and Difference while it draws them aligned so. */
@@ -83,7 +84,12 @@ export const imageKind: VisualKind<ImageSide, ImageChanges, Alignment> = {
     if (!old || !next) return { refused: null }
     const refused = highlightRefusal(old, next, alignment)
     if (refused !== null) return { refused }
-    return { highlight: await highlightImages(old.image, next.image, alignment, signal) }
+    try {
+      return { highlight: await highlightImages(old.image, next.image, alignment, signal), alignment }
+    } catch (error) {
+      signal.throwIfAborted()
+      return { refused: errorMessage(error) }
+    }
   },
   View: ImageView,
 }
@@ -109,7 +115,7 @@ function ImageView({ source, sides, changes, options: alignment, setOptions }: V
       </ToggleGroup>}
       {refused && <p role="status" className="text-xs text-muted-foreground">{refused}</p>}
     </div>}
-    {mode === "highlight" && "highlight" in changes && sides.old && sides.new ? <HighlightView next={sides.new} frame={alignedFrame(sides.old, sides.new, alignment)} highlight={changes.highlight} />
+    {mode === "highlight" && "highlight" in changes && sides.old && sides.new ? <HighlightView next={sides.new} frame={alignedFrame(sides.old, sides.new, changes.alignment)} highlight={changes.highlight} />
       : mode === "swipe" || mode === "onion" ? <Overlay mode={mode} sides={sides} />
       : mode === "difference" && sides.old && sides.new ? <Difference old={sides.old} next={sides.new} frame={alignedFrame(sides.old, sides.new, alignment)} />
       : <SideBySide source={source} sides={sides} />}
