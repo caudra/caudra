@@ -83,7 +83,9 @@ const refuseEmbeds = () => false
  * While `locked`, as while an agent writes the drawing, the editor only shows it, once it saved the
  * edits it held. Each `incoming` version of the file the agent wrote merges into the editor's scene
  * without a step the person's undo would take back: the agent's changes, the elements it added, and
- * the deletion of those it left out, beside the person's own edits, which then save over it.
+ * the deletion of those it left out, beside the person's own edits, which then save over it. When
+ * both together would make a drawing that no longer opens to edit, the scene stays as it is and
+ * `unmerged` hears of it.
  *
  * `select` hears the ids of the elements selected each time they change. With `addSelection`, the
  * context menu of selected elements offers to add them to the chat through it. */
@@ -95,6 +97,7 @@ export default function DrawingEditor({
   openLink,
   locked = false,
   incoming = null,
+  unmerged,
   select,
   addSelection = null,
 }: {
@@ -105,6 +108,7 @@ export default function DrawingEditor({
   openLink: (href: string) => void
   locked?: boolean
   incoming?: Incoming | null
+  unmerged?: () => void
   select?: (ids: readonly string[]) => void
   addSelection?: ((ids: readonly string[]) => void) | null
 }) {
@@ -124,6 +128,8 @@ export default function DrawingEditor({
   const selected = useRef<AppState["selectedElementIds"] | null>(null)
   const adding = useRef(addSelection)
   adding.current = addSelection
+  const unmerging = useRef(unmerged)
+  unmerging.current = unmerged
   const offering = addSelection !== null
   /** The ids this editor named image files by from their bytes. */
   const named = useRef(new Set<string>())
@@ -175,9 +181,7 @@ export default function DrawingEditor({
   useEffect(() => {
     if (incoming === null || api === null) return
     let current = true
-    void saver.idle().then(() => {
-      if (current && !saver.knows(incoming.hash)) merge(api, incoming)
-    })
+    void merge(api, incoming, () => current)
     return () => {
       current = false
     }
@@ -194,23 +198,47 @@ export default function DrawingEditor({
   }
   const reportNow = (api: LockedDownApi) => report(api.getSceneElementsIncludingDeleted(), api.getAppState(), api.getFiles())
 
-  /** Merges the agent's version `incoming` into the scene, as the next version the editor's edits
-   * build on. */
-  const merge = (api: LockedDownApi, { hash, text, drawing }: Incoming) => {
+  /** The scene that merging the agent's drawing `drawing` into the editor's would show: the elements,
+   * their bindings repaired across both sides, the images it adds, and its file's text. */
+  const merged = (api: LockedDownApi, drawing: DrawingScene) => {
     const shown = api.getFiles()
     const { elements: raw, files } = rekeyed(drawing.elements as unknown as readonly Placed[], drawing.files, (id, { dataURL }) => !Object.hasOwn(shown, id) || shown[id].dataURL === dataURL)
     const theirs = restoreElements(raw as unknown as readonly OrderedExcalidrawElement[], null, { repairBindings: true, deleteInvisibleElements: true })
-    const edited = !saver.clean()
     const local = mergeable(api.getSceneElementsIncludingDeleted(), theirs, agentChanges(saver.saved.text, drawing.elements as readonly Partial<Versioned>[]), synced.current, (element) => newElementWith(element, { isDeleted: true }))
-    const merged = reconcileElements(local, theirs as RemoteExcalidrawElement[], api.getAppState())
-    const added = Object.values(files).filter(({ id }) => !Object.hasOwn(shown, id))
-    if (added.length > 0) api.addFiles(added.map((file) => ({ ...file, created: Date.now() })) as BinaryFiles[string][])
-    api.updateScene({ elements: merged, captureUpdate: CaptureUpdateAction.NEVER })
-    synced.current = syncedAfter(merged, theirs, synced.current)
-    const elements = api.getSceneElementsIncludingDeleted()
-    const appState = api.getAppState()
-    saver.rebase(hash, text, signatureOf(elements, appState), edited)
-    report(elements, appState, api.getFiles())
+    const elements = restoreElements(reconcileElements(local, theirs as RemoteExcalidrawElement[], api.getAppState()), null, { repairBindings: true })
+    const created = Date.now()
+    const added = Object.values(files)
+      .filter(({ id }) => !Object.hasOwn(shown, id))
+      .map((file) => ({ ...file, created }) as BinaryFiles[string])
+    const text = fileText({ elements, appState: api.getAppState(), files: { ...shown, ...Object.fromEntries(added.map((file) => [file.id, file])) } })
+    return { theirs, elements, added, text }
+  }
+
+  /** Merges the agent's version `incoming` into the scene, as the next version the editor's edits
+   * build on, while `current`, once no save runs and the merged drawing would open to edit as a
+   * save would write it. A scene or base that changed while the check ran is merged and checked
+   * anew. A merged drawing that would not open goes to `unmerged` instead, and the scene stays. */
+  const merge = async (api: LockedDownApi, { hash, text, drawing }: Incoming, current: () => boolean) => {
+    let checked: { key: string; refused: boolean } | null = null
+    for (;;) {
+      await saver.idle()
+      if (!current() || saver.knows(hash)) return
+      const key = `${signatureOf(api.getSceneElementsIncludingDeleted(), api.getAppState())}:${saver.saved.hash}`
+      const candidate = merged(api, drawing)
+      if (checked === null || checked.key !== key) {
+        checked = { key, refused: (await editRefusal(candidate.text, shownTheme.current)) !== null }
+        continue
+      }
+      if (checked.refused) return unmerging.current?.()
+      const edited = !saver.clean()
+      if (candidate.added.length > 0) api.addFiles(candidate.added)
+      api.updateScene({ elements: candidate.elements, captureUpdate: CaptureUpdateAction.NEVER })
+      synced.current = syncedAfter(candidate.elements, candidate.theirs, synced.current)
+      const elements = api.getSceneElementsIncludingDeleted()
+      const appState = api.getAppState()
+      saver.rebase(hash, text, signatureOf(elements, appState), edited)
+      return report(elements, appState, api.getFiles())
+    }
   }
 
   /** Whether the drawing holds a file under `id` that this editor did not name from the bytes that

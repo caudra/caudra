@@ -27,7 +27,7 @@ import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
 import { drawingAttachments } from "./drawing-chat"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
 import { DrawingSaver, keptDrawings, type SaveState, type Unsaved } from "./drawing-saver"
-import { ADD_SELECTION, ADD_TO_CHAT, EMPTY_DRAWING, LOADING_DRAWING, LOADING_EDITOR, NO_SESSION, notDrawn, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
+import { ADD_SELECTION, ADD_TO_CHAT, EMPTY_DRAWING, LOADING_DRAWING, LOADING_EDITOR, MERGE_REFUSED, NO_SESSION, notDrawn, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
 import { agentEditingText, conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
 import { images } from "./image-store"
 import { TEXT_CUT, textStart } from "./resource"
@@ -307,6 +307,19 @@ export default function DrawingViewer({
     if (changed && (fromAgent ? unopened : !locked && !awaited && editing?.saver.clean())) leave()
   }, [changed, fromAgent, unopened, locked, awaited, save])
 
+  /** Closes the editor, whose edits would not merge with the agent's version into a drawing it can
+   * edit, and keeps those edits for the next editor of the file to offer as a copy. */
+  const unmerged = (saver: DrawingSaver) => {
+    const held = saver.clean() ? null : saver.current()
+    saver.discard()
+    leave()
+    void held?.then((text) => {
+      if (fileKey === null) return
+      keptDrawings.keep({ text, error: new Error(MERGE_REFUSED), file: fileKey })
+      toast.error(editsKept(item.title), { description: MERGE_REFUSED })
+    })
+  }
+
   /** Adds a picture of the drawing, or of the elements `ids` name, to the chat, with what the model
    * reads beside it, from the file once it holds every edit the editor made. */
   const attach = (ids: readonly string[] | null) => {
@@ -408,6 +421,7 @@ export default function DrawingViewer({
             openLink={openLink}
             locked={locked}
             incoming={incoming}
+            unmerged={() => unmerged(editing.saver)}
             select={setSelection}
             addSelection={attachable && sessionId ? attach : null}
           />

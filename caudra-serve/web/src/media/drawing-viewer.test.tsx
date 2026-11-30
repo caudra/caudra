@@ -35,6 +35,7 @@ import {
   IMAGE_TOO_HEAVY,
   IMAGE_UNREADABLE,
   LOADING_DRAWING,
+  MERGE_REFUSED,
   NO_EXPORT,
   NO_SESSION,
   PASTE_REFUSED,
@@ -1215,6 +1216,23 @@ test("an agent's version that no longer opens as a picture to edit closes the ed
 
   expect(status()).toBe(readOnlyText([OTHER_BINDINGS]))
   expect(disk.writes.map(({ base }) => base)).toEqual([HASH])
+})
+
+test("an agent's version that would merge with the person's edits into a drawing that no longer opens to edit opens instead, and the edits are kept", async () => {
+  const disk = new Disk()
+  const shown = toastsFromNow()
+  const labelled = (id: string) => [{ ...BOX, boundElements: [{ id, type: "text" }], version: 2 }, { id, type: "text", x: 40, y: 20, width: 8, height: 25, text: "a", fontSize: 20, lineHeight: 1.25, containerId: BOX.id }]
+  const { show, scenes, change } = await editingAt([BOX])
+  change(labelled("mine"))
+  agent(turnStarted, codeStarted, drawingUpdate(AGENT_HASH), codeEnded)
+  disk.files.set(NAME, AGENT_HASH)
+  show(agentVersion(labelled("theirs")))
+  await settled(() => kept() !== null && editorRoot() !== null)
+
+  expect([scenes, disk.writes, editor().initialData.elements.map(({ id }) => id)]).toEqual([[], [], [BOX.id, "theirs"]])
+  expect(keptDrawings.all()).toMatchObject([{ text: savedText(labelled("mine")) }])
+  expect(kept()!.textContent).toContain(MERGE_REFUSED)
+  expect(shown()).toMatchObject([{ type: "error", title: editsKept(NAME), description: MERGE_REFUSED }])
 })
 
 test("an editor holding nothing unsaved opens again on the version another program writes", async () => {
