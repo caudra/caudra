@@ -85,6 +85,10 @@ interface PushModule extends NotificationEvents {
   takeUnregistered(): string[]
   /** The probe of the last test push server `instance` sent that arrived, once. */
   takeProbe(instance: string): string | null
+  /** Marks server `instance`'s alerts up to `cursor` as handled, so a later catch-up posts none of them. */
+  seenAlerts(instance: string, cursor: number): void
+  /** Whether the phone can fetch server `instance`'s missed alerts while the app is closed: only over a paired HTTPS address. */
+  catchUpInBackground(instance: string): boolean
   notificationsAllowed(): boolean
   /** Lets live pushes of follow `gen` (or a newer one) show a card. */
   armFollow(instance: string, node: string, session: string, gen: number): void

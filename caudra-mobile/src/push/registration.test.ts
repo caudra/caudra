@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, jest, test } from "bun:test"
 
-import { ANSWER_WAIT_MS, createRegistration, DELETE_KEY, NO_ANSWER, PREFERENCE_KEY, PUSH_PATH, REGISTRATION_RETRIES, STATUS_KEY, VAPID_PATH, pushFailure, type RegistrationDeps } from "./registration"
+import { Refused } from "@/lib/api"
+
+import { ANSWER_WAIT_MS, createRegistration, DELETE_KEY, MISSED_PATH, NO_ANSWER, PREFERENCE_KEY, PUSH_PATH, REGISTRATION_RETRIES, STATUS_KEY, VAPID_PATH, pushFailure, type RegistrationDeps } from "./registration"
 
 const KEY = "server-vapid-key"
 const SUBSCRIPTION = { endpoint: "https://push.example/subscription", p256dh: "public-key", auth: "auth-secret" }
@@ -8,6 +10,7 @@ const DISABLED = JSON.stringify({ reason: "disabled", message: "Push notificatio
 const UNAVAILABLE = JSON.stringify({ reason: "unavailable", message: "Push notifications could not start on the running server." })
 const UNEXPLAINED = "Conflict"
 const OFFLINE = "Network request failed"
+const CURSOR = 1_764_000_000_000_000
 
 function setup(preference: boolean | null = true) {
   const storage = new Map<string, string>()
@@ -258,5 +261,24 @@ describe("push registration", () => {
     expect(first.registration.state.getState().status).toBe("on")
     expect(first.storage.get(PREFERENCE_KEY)).toBe("true")
     expect(second.requests.every(({ init }) => init?.method !== "PUT")).toBe(true)
+  })
+
+  test("a phone that catches up starts from the server's newest alert once registered", async () => {
+    const { registration, deps } = setup()
+    const seen = Promise.withResolvers<number>()
+    deps.seen = seen.resolve
+    deps.request = async (path) => path === MISSED_PATH ? Response.json({ cursor: CURSOR, alerts: [] }) : new Response(null, { status: 204 })
+    await registration.registered(SUBSCRIPTION)
+    expect(await seen.promise).toBe(CURSOR)
+  })
+
+  test("a server too old to keep missed alerts leaves the phone's record alone", async () => {
+    const { registration, deps } = setup()
+    const seen: number[] = []
+    deps.seen = (cursor) => { seen.push(cursor) }
+    deps.request = async (path) => { if (path === MISSED_PATH) throw new Refused("Not Found", 404); return new Response(null, { status: 204 }) }
+    expect(await registration.missedCursor()).toBeNull()
+    await registration.catchUp()
+    expect(seen).toEqual([])
   })
 })

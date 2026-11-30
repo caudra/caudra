@@ -9,6 +9,9 @@ import type { Subscription } from "../../modules/push"
 
 export const PUSH_PATH = "/api/devices/self/push"
 export const TEST_PUSH_PATH = `${PUSH_PATH}/test`
+export const MISSED_PATH = `${PUSH_PATH}/missed`
+/** Without `after`, the server answers only the newest seq it sent this phone. */
+const missedSchema = z.object({ cursor: z.number() })
 const deliverySchema = z.object({ last_accepted: z.iso.datetime({ offset: true }).nullable() })
 /** An older server leaves `endpoint` out. */
 const heldSchema = z.object({ endpoint: z.string().nullable().optional() })
@@ -26,7 +29,7 @@ export const STATUS_KEY = "caudra.push.status"
 export const DELETE_KEY = "caudra.push.delete"
 const REQUEST_TIMEOUT_MS = 15_000
 const CONFLICT = 409
-const NO_TEST_ROUTE = 404
+const NOT_FOUND = 404
 const METHOD_NOT_ALLOWED = 405
 const TEST_UPGRADE = "Update caudra serve to send test notifications from this server."
 const ACTION_REQUIRED = "ACTION_REQUIRED"
@@ -70,6 +73,8 @@ export interface RegistrationDeps {
   kind(): "fcm" | "unifiedpush" | "apns"
   /** The live payload schema this phone renders as a card, when it renders one. */
   live?: number
+  /** Marks the server's alerts up to `cursor` as handled, on a phone that catches up on missed alerts. */
+  seen?(cursor: number): void
 }
 
 /** What a server that refuses push answers with its 409. */
@@ -163,6 +168,25 @@ export function createRegistration(deps: RegistrationDeps) {
       body: JSON.stringify({ endpoint: subscription.endpoint, p256dh: subscription.p256dh, auth: subscription.auth, kind: deps.kind(), live: deps.live }),
     })
     if (generation === epoch) status("on")
+    if (deps.seen) void catchUp().catch((error: unknown) => console.warn("Caudra could not read the server's missed alerts", error))
+  }
+
+  /** The newest alert the server sent this phone: null from a server too old to keep missed alerts. */
+  async function missedCursor(): Promise<number | null> {
+    try {
+      const response = await request(MISSED_PATH)
+      return missedSchema.parse(await response.json()).cursor
+    } catch (error) {
+      if (error instanceof Refused && (error.status === NOT_FOUND || error.status === METHOD_NOT_ALLOWED)) return null
+      throw error
+    }
+  }
+
+  /** Marks every alert the server sent so far as handled, since the app shows them, so a later catch-up posts none. */
+  async function catchUp() {
+    if (!deps.seen) return
+    const cursor = await missedCursor()
+    if (cursor !== null) deps.seen(cursor)
   }
 
   /** Asks again when the push service neither answers nor fails, as the embedded FCM distributor does when Google Play services is unavailable. */
@@ -215,6 +239,8 @@ export function createRegistration(deps: RegistrationDeps) {
       return heldSchema.parse(await response.json()).endpoint
     },
     subscription: () => deps.subscription(),
+    missedCursor,
+    catchUp,
     /** Sends a test push, carrying `probe` when given so the phone can tell it arrived. */
     async testDelivery(probe?: string) {
       const init: RequestInit = probe === undefined
@@ -222,7 +248,7 @@ export function createRegistration(deps: RegistrationDeps) {
         : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ probe }) }
       const response = await request(TEST_PUSH_PATH, init).catch((error: unknown) => {
         if (!(error instanceof Refused)) throw error
-        if (error.status === NO_TEST_ROUTE || error.status === METHOD_NOT_ALLOWED) throw new Error(TEST_UPGRADE)
+        if (error.status === NOT_FOUND || error.status === METHOD_NOT_ALLOWED) throw new Error(TEST_UPGRADE)
         if (error.status === CONFLICT) {
           let refusal: unknown
           try { refusal = JSON.parse(error.message) } catch { throw error }

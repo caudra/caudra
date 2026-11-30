@@ -73,6 +73,7 @@ function platformDeps(id: string): Omit<RegistrationDeps, "storage" | "request">
     subscription: () => push?.subscriptionFor(id) ?? null,
     kind: () => subscriptionKind(readDevice().channel),
     live: LIVE_SCHEMA,
+    seen: (cursor) => push?.seenAlerts(id, cursor),
   }
 }
 
@@ -211,6 +212,11 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
     syncLive(id: string) {
       if (sendsLive(id)) void live(id)?.reconcile().catch((error: unknown) => console.warn("Caudra could not check its live cards", error))
     },
+    /** Marks server `id`'s alerts as handled while the app shows that server, so a later catch-up posts none of them. */
+    caughtUp(id: string) {
+      const item = registration(id)
+      if (item.state.getState().status === "on") void item.catchUp().catch((error: unknown) => console.warn("Caudra could not read the server's missed alerts", error))
+    },
     /** Whether server `id` sends push: it answers with its push key only then. */
     async sendsPush(id: string) {
       try {
@@ -314,9 +320,15 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
       manager.readAgain()
       manager.flushUnfollows()
       for (const { id } of registry.state.getState().servers) manager.syncLive(id)
+      const shownId = registry.state.getState().activeId
+      if (shownId) manager.caughtUp(shownId)
     })
     return () => { subscription.remove(); lifecycle.remove() }
   }, [manager, registry])
+
+  useEffect(() => {
+    if (activeId) manager.caughtUp(activeId)
+  }, [manager, activeId])
 
   useEffect(() => shown?.subscribe((state, previous) => {
     if (state.connection === ONLINE && previous.connection !== ONLINE) manager.flushUnfollows()

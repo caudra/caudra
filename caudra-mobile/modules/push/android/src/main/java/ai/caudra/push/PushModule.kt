@@ -37,6 +37,7 @@ class PushModule : Module() {
         sendEvent(EVENT, body)
       }
       AppVisibility.visible = (appContext.currentActivity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
+      appContext.reactContext?.let(CatchUpJob::periodic)
     }
 
     OnActivityEntersForeground { AppVisibility.visible = true }
@@ -80,6 +81,7 @@ class PushModule : Module() {
     Function("registerInstance") { vapid: String, instance: String ->
       PushStore(context).allow(instance, true)
       UnifiedPush.register(context, instance, REGISTRATION_NOTE, vapid)
+      CatchUpJob.periodic(context)
     }
 
     Function("unregisterInstance") { instance: String ->
@@ -90,7 +92,11 @@ class PushModule : Module() {
       AlertStore(context).forget(instance)
       LiveStore(context).forget(instance)
       PushNotifications.cancel(context, instance)
+      CatchUpJob.periodic(context)
     }
+
+    Function("seenAlerts") { instance: String, cursor: Double -> PushNotifications.seen(context, instance, cursor.toLong()) }
+    Function("catchUpInBackground") { instance: String -> AnswerKeys.read(context, instance) != null }
 
     Function("subscriptionFor") { instance: String -> PushStore(context).subscription(instance) }
     Function("takeUnregistered") { PushStore(context).takeUnregistered() }

@@ -6,8 +6,8 @@ import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store"
 import { ALL_GOOD, NEEDS_ATTENTION, NotificationCheck } from "~/push/notification-check"
 import { createPushManager, PushProvider, type PushManager } from "~/push/provider"
-import { PUSH_PATH, TEST_PUSH_PATH } from "~/push/registration"
-import { backgroundLimited, GOOGLE_LOST, PERMISSION_OFF, SERVER_TOO_OLD, TEST_UNCONFIRMED } from "~/push/check"
+import { MISSED_PATH, PUSH_PATH, TEST_PUSH_PATH } from "~/push/registration"
+import { backgroundLimited, GOOGLE_LOST, MISSED_IN_APP, MISSED_TOO_OLD, PERMISSION_OFF, SERVER_TOO_OLD, TEST_UNCONFIRMED } from "~/push/check"
 import type { Registry, RegistryState } from "~/servers/registry"
 import { push, type PushChannel } from "../../modules/push"
 
@@ -19,6 +19,7 @@ const GOOGLE: PushChannel = { id: "ai.caudra.app.debug", name: "Google (Firebase
 const NTFY: PushChannel = { id: "io.heckel.ntfy", name: "ntfy", kind: "unifiedpush", saved: true }
 /** Long enough that the test push in flight arrives first, as it would over a push service. */
 const PUSH_DELAY_MS = 10
+const CURSOR = 1_764_000_000_000_000
 
 jest.mock("expo-crypto", () => ({ randomUUID: () => "probe-1" }))
 jest.mock("../../modules/push", () => ({
@@ -41,6 +42,8 @@ jest.mock("../../modules/push", () => ({
     follows: () => [],
     liveSettings: () => ({ followTurns: false, countsOnly: false }),
     promotionStatus: () => "unsupported",
+    seenAlerts: jest.fn(),
+    catchUpInBackground: jest.fn(() => true),
   },
   applePush: null,
 }))
@@ -99,6 +102,7 @@ beforeEach(() => {
       return Response.json({ status: "accepted", last_accepted: null })
     }
     if (path === PUSH_PATH && !init?.method) return Response.json(held === undefined ? { last_accepted: null } : { last_accepted: null, endpoint: held })
+    if (path === MISSED_PATH) return held === undefined ? new Response(null, { status: 404 }) : Response.json({ cursor: CURSOR, alerts: [] })
     if (init?.method) return new Response(null, { status: 204 })
     return Response.json({ public_key: VAPID_KEY })
   })
@@ -106,11 +110,20 @@ beforeEach(() => {
 
 test("on a working phone every step passes and the test push it sent comes back", async () => {
   await renderCheck()
-  expect(await screen.findByTestId("check-roundtrip-ok")).toBeOnTheScreen()
+  expect(await screen.findByTestId("check-missed-ok")).toBeOnTheScreen()
   expect(screen.getByTestId("check-roundtrip")).toHaveTextContent(/^Received after \d+ s\.$/)
   expect(screen.getByTestId("check-summary")).toHaveTextContent(ALL_GOOD)
   expect(fetch).toHaveBeenCalledWith(TEST_PUSH_PATH, expect.objectContaining({ body: JSON.stringify({ probe: PROBE }) }))
-  for (const step of ["permission", "category", "service", "registration", "server"]) expect(screen.getByTestId(`check-${step}-ok`)).toBeOnTheScreen()
+  for (const step of ["permission", "category", "service", "registration", "server", "roundtrip"]) expect(screen.getByTestId(`check-${step}-ok`)).toBeOnTheScreen()
+  expect(native.seenAlerts).toHaveBeenCalledWith(SERVER, CURSOR)
+})
+
+test("a server the phone cannot reach in the background warns that missed alerts wait for the app", async () => {
+  native.catchUpInBackground.mockReturnValue(false)
+  await renderCheck()
+  expect(await screen.findByTestId("check-missed-warn")).toBeOnTheScreen()
+  expect(screen.getByTestId("check-missed")).toHaveTextContent(MISSED_IN_APP)
+  expect(native.catchUpInBackground).toHaveBeenCalledWith(SERVER)
 })
 
 test("blocked notifications fail the first step with a way to fix it, and Run again checks once more", async () => {
@@ -170,7 +183,8 @@ test("an older server skips the subscription and only sends the test, as it drop
   held = undefined
   delivered = false
   await renderCheck()
-  expect(await screen.findByTestId("check-roundtrip-skipped")).toBeOnTheScreen()
+  expect(await screen.findByTestId("check-missed-skipped")).toBeOnTheScreen()
+  expect(screen.getByTestId("check-missed")).toHaveTextContent(MISSED_TOO_OLD)
   expect(screen.getByTestId("check-roundtrip")).toHaveTextContent(TEST_UNCONFIRMED)
   expect(screen.getByTestId("check-server")).toHaveTextContent(SERVER_TOO_OLD)
   expect(screen.getByTestId("check-summary")).toHaveTextContent(ALL_GOOD)

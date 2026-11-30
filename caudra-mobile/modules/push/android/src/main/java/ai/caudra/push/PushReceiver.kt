@@ -167,7 +167,10 @@ class PushReceiver : PushService() {
       val alert = numberedAlert(payload)
       when {
         delivery == Delivery.LIVE_CARD -> LiveCards.receive(this, payload, instance)
-        alert != null -> PushNotifications.receive(this, instance, listOf(alert), Source.PUSH)
+        alert != null -> {
+          PushNotifications.receive(this, instance, listOf(alert), Source.PUSH)
+          CatchUpJob.soon(this)
+        }
         delivery == Delivery.ALERT -> PushNotifications.notify(this, payload, instance, legacyTag(instance, payload.optString("id")))
         else -> Log.i(TAG, "left out an alert while the app is in the foreground")
       }
