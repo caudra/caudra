@@ -310,7 +310,6 @@ test("a subagent's end leaves the calls it left running with no known end, after
     ["child:missed-end", "unknown"],
     ["sibling:sibling-call", "running"],
   ])
-  expect(finished.children).toEqual({ child: ["tool:child:missed-end"], sibling: ["tool:sibling:sibling-call"] })
 })
 
 test("a settings list the host cut short counts the settings left out, and a full list clears it", () => {

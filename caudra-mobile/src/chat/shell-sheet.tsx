@@ -94,18 +94,18 @@ function Note({ title, detail }: { title: string; detail?: string }) {
 
 /** The rows of the conversation that ran `shell` around its result, so it reads that conversation's pages and
  * services as its row there does. */
-function OwningRows({ sessionId, shell, childRows, children }: { sessionId: string; shell: ShellTarget; childRows: boolean; children: ReactNode }) {
+function OwningRows({ sessionId, shell, children }: { sessionId: string; shell: ShellTarget; children: ReactNode }) {
   const lane = shell.lane ?? ""
   const root = useSessionTranscript(sessionId)
   const child = useChildTranscript(sessionId, lane)
   const childSessionId = useApp((state) => state.sessions[sessionId]?.subagents.find((row) => row.id === lane)?.childSessionId)
-  const callSessionId = childRows ? (childSessionId ?? `${sessionId}/${lane}`) : sessionId
+  const callSessionId = shell.lane === null ? sessionId : (childSessionId ?? `${sessionId}/${lane}`)
   const scope = useMemo<RowScope>(
     () => ({ sessionId, callSessionId, nested: shell.lane !== null, ...(shell.lane !== null && { lane: shell.lane }) }),
     [sessionId, callSessionId, shell.lane]
   )
   return (
-    <TranscriptContext value={childRows ? child : root}>
+    <TranscriptContext value={shell.lane === null ? root : child}>
       <RowScopeContext value={scope}>
         <RowServices rootSessionId={sessionId} sessionId={callSessionId}>
           <ScrollView className="flex-1" contentContainerClassName="gap-2 pb-3">{children}</ScrollView>
@@ -123,7 +123,7 @@ function ShellOutput({ sessionId, shell, shown, running, streams }: { sessionId:
   if (taskId !== null && running && !streams) return <Note title={LIVE_OUTPUT_UNAVAILABLE} detail={LIVE_OUTPUT_LATER} />
   const settled = taskId === null && !running
   const ranOutput = settled && nested !== null ? parsedOutput(nested.output) : null
-  const rows = { sessionId, shell, childRows: shown.childRows }
+  const rows = { sessionId, shell }
   if (settled && item !== null) return <OwningRows {...rows}><ToolBody item={item} /></OwningRows>
   if (ranOutput !== null) return <OwningRows {...rows}><OutputView output={ranOutput} depth={0} input={nested?.input} /></OwningRows>
   return <Tail text={(taskId === null ? (item?.call.tail ?? nestedTail(shown)) : running ? live?.tail : report?.output) ?? ""} live={running} />

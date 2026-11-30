@@ -7,14 +7,18 @@ import { TASK_QUEUE_FEATURE } from "@/acp/controls"
 import { toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
 import { GUIDANCE_CAME_BACK, type ReturnedGuidance } from "@/composer/task-lanes"
-import type { Ask, ChatSession, Subagent, ToolItem } from "@/chat/types"
+import type { BatchEntry, CodeCall } from "@/acp/structured"
+import { childCallId } from "@/chat/child-calls"
+import { ARGUMENTS_CHANGED, PROVENANCE_LABELS } from "@/chat/tools/model"
+import { toolEntry } from "@/chat/tools/registry"
+import type { Ask, ChatEvent, ChatSession, Subagent, ToolItem } from "@/chat/types"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 import { DelegationCard, SHOWN_STEPS } from "./delegation-card"
 import { applyLive, newConversation, type ChildConversation } from "@/chat/children/reconcile"
 import { ParentContext } from "./source"
 import { delegationKey } from "@/chat/children/session"
-import { BACKGROUND_CHILD, BRIEF, CANCEL_SUBAGENT, CHILD_DETAILS, CHILD_STATES, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, OPEN_CONVERSATION, STOP_KEEPS, STOPPING, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { BACKGROUND_CHILD, BRIEF, CANCEL_SUBAGENT, CHILD_DETAILS, CHILD_STATES, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, OPEN_CONVERSATION, PHASE_WORDS, STOP_KEEPS, STOPPING, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
 import { fixedTranscript, ServicesContext, TranscriptContext, type ChatServices } from "@/chat/transcript"
 import { BACKGROUND_FEATURE } from "@/orchestration/model"
 
@@ -34,6 +38,15 @@ const BRIEF_TEXT = "List every caller of `reduce`."
 const GUIDANCE = "Look in the tests too."
 const ASKED_CALL = "edit"
 const ACTIVITY = "Reading the callers"
+const THOUGHT_TITLE = "Tracing the callers"
+const BATCH_CALL = "batch"
+const BATCH_ENTRIES: BatchEntry[] = [
+  { tool: "file_read", effect: "read_only", summary: "src/chat/reducer.ts", status: "Success" },
+  { tool: "shell", effect: "mutating", summary: "cargo test", status: "Error" },
+  { tool: "file_grep", effect: "read_only", summary: "reduce(", status: "Running" },
+]
+const BATCH_VERBS = toolEntry(null, "batch").verbs!
+const HOSTED_TASK: CodeCall = { server: "caudra", tool: "task", title: "Read the tests", input: {}, status: "running", hosted: { tool: "task", effect: "orchestrator" } }
 const NOW = 1_000
 const roots: Root[] = []
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -62,14 +75,20 @@ function call(id: string, toolName: string, rawInput: Record<string, unknown>): 
   return { sessionUpdate: "tool_call", toolCallId: id, title: toolName, status: "completed", rawInput, _meta: { caudra: { toolName } } } as SessionUpdate
 }
 
-function conversation(subagentId: string, calls: readonly SessionUpdate[]): ChildConversation {
-  return calls.reduce(
-    (held, update) => applyLive(held, { type: "update", update }, NOW),
+function conversation(subagentId: string, steps: readonly (SessionUpdate | ChatEvent)[]): ChildConversation {
+  return steps.reduce(
+    (held, step) => applyLive(held, "sessionUpdate" in step ? { type: "update", update: step } : step, NOW),
     newConversation(subagentId, `${PARENT}/${subagentId}`, null, false),
   )
 }
 
 const readFile = (index: number) => call(`read-${index}`, "file_read", { filePath: `file-${index}.ts` })
+const said = (sessionUpdate: "agent_message_chunk" | "agent_thought_chunk", messageId: string, text: string) => ({ sessionUpdate, messageId, content: { type: "text", text } }) as SessionUpdate
+const thought = (messageId: string, title?: string) => said("agent_thought_chunk", messageId, title === undefined ? "Weighing it." : `**${title}**\n\nWeighing it.`)
+const batched = (index: number, entry: BatchEntry): ChatEvent => ({ type: "structured", notification: { sessionId: `${PARENT}/${CHILD}`, runId: 1, event: { type: "batch_progress", id: BATCH_CALL, index, entry } } as never })
+/** An open batch of `entries`, each as its progress said it. */
+const batchRun = (entries: readonly BatchEntry[]) => [{ ...call(BATCH_CALL, "batch", {}), status: "in_progress" } as SessionUpdate, ...entries.map((entry, index) => batched(index, entry))]
+const nestedSteps = (row: HTMLElement) => [...row.querySelectorAll<HTMLElement>(':scope > ol[data-calls] > [data-testid="delegation-step"]')]
 
 function appStore() {
   return createAppStore({
@@ -334,6 +353,91 @@ describe("a delegation card", () => {
     expect(steps(shown)).toHaveLength(SHOWN_STEPS)
     expect(shown.querySelector(".delegation-earlier")!.textContent).toBe(earlierSteps(count - SHOWN_STEPS))
     expect(steps(shown)[0].querySelector(".tool-target")!.textContent).toBe(`file-${count - SHOWN_STEPS}.ts`)
+  })
+
+  test.each<[string, Partial<Subagent>, string]>([
+    ["a working child draws the phase it is in last, in the present", {}, PHASE_WORDS.thought.now],
+    ["an ended child draws every phase in the past", { state: "completed", durationMs: 2_000 }, PHASE_WORDS.thought.done],
+  ])("%s, after its thoughts, calls and replies in order", (_, overrides, last) => {
+    const history = [thought("first", THOUGHT_TITLE), readFile(1), said("agent_message_chunk", "reply", RESULT), thought("second")]
+    const shown = card(subagent(overrides), { [CHILD]: conversation(CHILD, history) })
+    unfold(shown)
+
+    const rows = steps(shown).map((step) => [step.dataset.phase ?? null, step.querySelector(".tool-verb")!.textContent, step.querySelector(".tool-target")!.textContent])
+    expect(rows.map(([kind]) => kind)).toEqual(["thought", null, "reply", "thought"])
+    expect(rows.map(([, verb]) => verb).filter((_, index) => index !== 1)).toEqual([PHASE_WORDS.thought.done, PHASE_WORDS.reply.done, last])
+    expect(rows.map(([, , target]) => target)).toEqual([THOUGHT_TITLE, "file-1.ts", "", ""])
+    expect(steps(shown).filter((step) => step.dataset.now !== undefined)).toHaveLength(last === PHASE_WORDS.thought.now ? 1 : 0)
+  })
+
+  test("a batch lists each call it runs under it, with how each stands", () => {
+    const shown = card(subagent(), { [CHILD]: conversation(CHILD, batchRun(BATCH_ENTRIES)) })
+    unfold(shown)
+
+    const [row] = steps(shown)
+    expect(row.dataset.displaced).toBeUndefined()
+    expect(row.querySelector(":scope > .tool-header .tool-verb")!.textContent).toBe(BATCH_VERBS.present)
+    expect(nestedSteps(row).map((step) => [step.dataset.status, step.querySelector(".tool-target")!.textContent])).toEqual([
+      ["succeeded", BATCH_ENTRIES[0].summary],
+      ["failed", BATCH_ENTRIES[1].summary],
+      ["running", BATCH_ENTRIES[2].summary],
+    ])
+  })
+
+  test("an open batch a thought took the place of says it in the past with no state, and its calls keep theirs", () => {
+    const shown = card(subagent(), { [CHILD]: conversation(CHILD, [...batchRun(BATCH_ENTRIES), thought("after")]) })
+    unfold(shown)
+
+    const [batch, latest] = steps(shown)
+    expect(batch.dataset.displaced).toBe("true")
+    expect(batch.querySelector(":scope > .tool-header .tool-verb")!.textContent).toBe(BATCH_VERBS.past)
+    expect(batch.querySelector(":scope > .tool-header .tool-state")!.hasAttribute("data-execution")).toBe(false)
+    expect(nestedSteps(batch).map((step) => step.dataset.status)).toEqual(["succeeded", "failed", "running"])
+    expect([latest.dataset.now, latest.querySelector(".tool-verb")!.textContent]).toEqual(["true", PHASE_WORDS.thought.now])
+  })
+
+  test.each<[string, BatchEntry, (string | null)[]]>([
+    ["started early carries its chip", { ...BATCH_ENTRIES[0], provenance: "early" }, ["succeeded", PROVENANCE_LABELS.early, null]],
+    ["kept with changed arguments says so, and that how it ended is not known", { ...BATCH_ENTRIES[1], provenance: "adopted", revised: true }, ["unknown", null, ARGUMENTS_CHANGED]],
+  ])("a call of a batch %s", (_, entry, said) => {
+    const shown = card(subagent(), { [CHILD]: conversation(CHILD, batchRun([entry])) })
+    unfold(shown)
+
+    const [nested] = nestedSteps(steps(shown)[0])
+    expect([nested.dataset.status ?? null, nested.querySelector('[data-chip="early"]')?.textContent ?? null, nested.querySelector(".tool-qualifier")?.textContent ?? null]).toEqual(said)
+  })
+
+  test.each<[string, BatchEntry, string]>([
+    ["a batch", { tool: "task", effect: "orchestrator", summary: "Read the tests", status: "Running" }, childCallId(BATCH_CALL, 0)],
+    ["a snippet in a batch", { tool: "code", effect: "orchestrator", summary: "Read the tests", status: "Running", output: { Code: { code: "await task()", outcome: { status: "running" }, calls: [HOSTED_TASK] } } }, childCallId(childCallId(BATCH_CALL, 0), 0)],
+  ])("a child that %s started lists its steps under the call that started it", (_, entry, startedBy) => {
+    const conversations = { [CHILD]: conversation(CHILD, batchRun([entry, BATCH_ENTRIES[0]])), [GRANDCHILD]: conversation(GRANDCHILD, [readFile(1)]) }
+    const shown = card(subagent(), conversations, [subagent({ id: GRANDCHILD, label: "Read the tests" })], { [startedBy]: GRANDCHILD })
+    unfold(shown)
+
+    const [delegating, sibling] = nestedSteps(steps(shown)[0])
+    const starter = entry.tool === "task" ? delegating : nestedSteps(delegating)[0]
+    expect(starter.querySelector(':scope > ol[data-depth="1"] [data-testid="delegation-step"] .tool-target')!.textContent).toBe("file-1.ts")
+    expect(sibling.querySelector('ol[data-depth="1"]')).toBeNull()
+  })
+
+  test("a reply and a compaction draw no icon of their own, as in the TUI", () => {
+    const compacted: ChatEvent = { type: "structured", notification: { sessionId: `${PARENT}/${CHILD}`, runId: 1, event: { type: "compaction_done" } } as never }
+    const shown = card(subagent(), { [CHILD]: conversation(CHILD, [thought("first"), said("agent_message_chunk", "reply", RESULT), compacted]) })
+    unfold(shown)
+
+    expect(steps(shown).map((step) => [step.dataset.phase, step.querySelector(".tool-icon")!.tagName.toLowerCase()])).toEqual([["thought", "svg"], ["reply", "span"], ["compaction", "span"]])
+  })
+
+  test("the window counts every earlier step, while the facts count only calls", () => {
+    const history = Array.from({ length: SHOWN_STEPS }, (_, index) => [thought(`thought-${index}`), readFile(index)]).flat()
+    const conversations = { [CHILD]: conversation(CHILD, history) }
+    const shown = card(subagent(), conversations)
+    unfold(shown)
+
+    expect(steps(shown)).toHaveLength(SHOWN_STEPS)
+    expect(shown.querySelector(".delegation-earlier")!.textContent).toBe(earlierSteps(SHOWN_STEPS))
+    expect(facts(subagent(), conversations)).toContain(toolCountText(SHOWN_STEPS))
   })
 
   test("lists the steps of a child its child started under the call that started it", () => {

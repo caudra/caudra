@@ -73,8 +73,8 @@ use crate::asks::{
 };
 use crate::btw::{self, AsideProjection, AsideStream, Btw};
 use crate::child_work::{
-    ChildContext, ChildTier, ChildWork, Children, StopOutcome, TaskEnds, UNKNOWN_SUBAGENT,
-    watch_shells, watch_tasks,
+    ChildContext, ChildWork, Children, StopOutcome, TaskEnds, UNKNOWN_SUBAGENT, watch_shells,
+    watch_tasks,
 };
 use crate::commands::{CommandCatalog, Invocation};
 use crate::compose::Composing;
@@ -193,7 +193,6 @@ pub(crate) struct SessionState {
     /// `[ui] show_decisions` as the session's config said when it opened.
     pub(crate) show_decisions: bool,
     pub(crate) updates: ClientUpdates,
-    pub(crate) child_tier: ChildTier,
     pub(crate) children: Children,
     /// The options the client was last told, so an unchanged list is not
     /// announced again.
@@ -724,11 +723,7 @@ impl SessionState {
         let background = self.owner.background();
         let ends = background
             .clone()
-            .filter(|_| self.child_tier.vendor())
-            .map(|tasks| {
-                TaskEnds::new(tasks, self.id())
-                    .child_sessions(self.child_tier == ChildTier::Sessions)
-            });
+            .map(|tasks| TaskEnds::new(tasks, self.id()));
         let source = self.pump_source();
         EventPump {
             events: self.owner.pump_events(),
@@ -744,7 +739,7 @@ impl SessionState {
             home: paths::home(),
             initial_cost,
             updates: self.updates.clone(),
-            child: ChildWork::new(self.child_tier, self.id(), self.children.clone(), ends),
+            child: ChildWork::new(self.id(), self.children.clone(), ends),
             background,
             task_queue_changes: (!self.remote).then(|| {
                 let registry = self.owner.task_guidance();
@@ -1357,8 +1352,7 @@ impl EventPump {
             {
                 outbound.plan_settled();
             }
-            if (source.tab || source.native_questions) && !(subagent.is_some() && child.sessions())
-            {
+            if (source.tab || source.native_questions) && subagent.is_none() {
                 match &event {
                     AgentEvent::Question(question) if source.tab || question.source.is_none() => {
                         shown_questions.insert(question.request_id.clone());
@@ -1424,6 +1418,8 @@ impl EventPump {
                     cwd: &cwd,
                     home: home.as_deref(),
                     announced: &calls.announced,
+                    tab: source.tab,
+                    native_questions: source.native_questions,
                 };
                 child.observe(&ctx, info, event, Instant::now());
                 continue;
@@ -2442,7 +2438,7 @@ mod tests {
     use super::*;
     use crate::activity::{ActivityChange, ActivitySink, SessionActivity};
     use crate::asks::{ClientProfile, NATIVE_QUESTION, permission_scope_summary};
-    use crate::child_work::SUBAGENT_FINISHED;
+    use crate::child_work::{ChildView, SUBAGENT_FINISHED};
     use crate::errors::DATA_DETAILS;
     use crate::lifecycle::{STOP_WITHIN, close_session};
     use crate::notices::NOTICE_EVENT;
@@ -2731,12 +2727,7 @@ mod tests {
             home: None,
             initial_cost: None,
             updates: ClientUpdates::default(),
-            child: ChildWork::new(
-                ChildTier::Projected,
-                session_id.clone(),
-                Children::default(),
-                None,
-            ),
+            child: ChildWork::new(session_id.clone(), Children::default(), None),
             background: None,
             task_queue_changes: None,
             revert_pending: Arc::default(),
@@ -2778,7 +2769,8 @@ mod tests {
             }));
             test.server.outbound.structured(true);
             test.session().outbound.structured(true);
-            test.session_mut().child_tier = ChildTier::Vendor;
+            test.server.outbound.child_view(ChildView::Sessions);
+            test.session().outbound.child_view(ChildView::Sessions);
             let (_sender, events, _) = SessionEvents::channel(Default::default());
             let pump = smol::spawn(
                 EventPump {

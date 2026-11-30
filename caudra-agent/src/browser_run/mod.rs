@@ -14,8 +14,9 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentRequest};
+use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentRequest};
 use caudra_browser::codrive::RunEvent;
+use caudra_browser::hold::{HandBack, HandBackState, Held};
 use caudra_browser::observe::Op;
 use caudra_config::browser::BrowserDriver;
 use caudra_storage::id::BrowserRunId;
@@ -232,6 +233,8 @@ pub(crate) enum Status {
     Limit,
     /// `browser.step` took its one action.
     Stepped,
+    /// The user holds the run's tab, and the session waits for them to hand it back.
+    Waiting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -250,6 +253,10 @@ pub(crate) struct Ending {
     pub reason: Option<String>,
     pub field: Option<Value>,
     pub observation: Option<Value>,
+    /// The tab goes to the user, whose hand-back the session waits for.
+    pub handoff: bool,
+    /// The user took the run's tab over, and the session waits for them to hand it back.
+    pub held: Option<Held>,
 }
 
 impl Ending {
@@ -260,6 +267,8 @@ impl Ending {
             reason,
             field: None,
             observation: None,
+            handoff: false,
+            held: None,
         }
     }
 
@@ -283,6 +292,32 @@ impl Ending {
         Self {
             need: Some(need),
             ..Self::of(Status::Needs, Some(reason.into()))
+        }
+    }
+
+    /// Hands the tab to the user and waits for them to hand it back.
+    fn handoff(reason: &str) -> Self {
+        Self {
+            status: Status::Waiting,
+            handoff: true,
+            ..Self::needs(Need::User, reason)
+        }
+    }
+
+    /// Waits for the user, who took tab `held` over, to hand it back.
+    fn taken(held: Held) -> Self {
+        Self {
+            status: Status::Waiting,
+            held: Some(held),
+            ..Self::needs(Need::User, drive::TAKEN_OVER)
+        }
+    }
+
+    /// How a refused call ends the run: waiting for the user when they took the tab over.
+    fn refused(error: AgentError) -> Self {
+        match error {
+            AgentError::Held(held) => Self::taken(held),
+            AgentError::Refused(message) => Self::blocked(message),
         }
     }
 
@@ -320,7 +355,7 @@ fn resolve(
     }
 }
 
-struct Held {
+struct HeldRun {
     session: String,
     run: Run,
     /// When the run was last held, in holds of this process.
@@ -329,13 +364,13 @@ struct Held {
 
 #[derive(Default)]
 struct Holds {
-    runs: BTreeMap<BrowserRunId, Held>,
+    runs: BTreeMap<BrowserRunId, HeldRun>,
     holds: u64,
 }
 
 impl Holds {
     /// Drops the run used longest ago of those `of` picks.
-    fn evict(&mut self, of: impl Fn(&Held) -> bool) {
+    fn evict(&mut self, of: impl Fn(&HeldRun) -> bool) {
         let oldest = self
             .runs
             .iter()
@@ -365,7 +400,7 @@ fn hold(id: BrowserRunId, session: Option<String>, run: Run) {
     let used = holds.holds;
     holds.runs.insert(
         id,
-        Held {
+        HeldRun {
             session: session.clone(),
             run,
             used,
@@ -470,14 +505,14 @@ pub(crate) struct Driver {
 
 impl Driver {
     /// Runs or resumes a run, taking one action at most when `once`, and answers with its result.
-    pub(crate) async fn call(&self, spec: RunSpec, once: bool) -> Result<Value, String> {
+    pub(crate) async fn call(&self, spec: RunSpec, once: bool) -> Result<Value, AgentError> {
         let mode = resolve(spec.driver, self.configured, self.decisions.as_ref())?;
         let (id, mut run) = match spec.resume.clone() {
             Some(id) => {
                 let (id, mut run) = take(&id, self.session.as_deref())?;
                 if let Err(refusal) = run.resume(spec) {
                     hold(id, self.session.clone(), run);
-                    return Err(refusal);
+                    return Err(refusal.into());
                 }
                 (id, run)
             }
@@ -509,16 +544,19 @@ impl Driver {
                 lease.driving = true;
                 match self.start(&id, lease.run).await {
                     Ok(()) => {
-                        let ending = drive::Drive::new(self, &decisions, id, lease.run, once)
+                        let mut ending = drive::Drive::new(self, &decisions, id, lease.run, once)
                             .go()
                             .await;
-                        self.end(&id, lease.run, &ending).await;
+                        self.end(&id, lease.run, &mut ending).await;
                         ending
                     }
-                    Err(error) => Ending::blocked(error),
+                    Err(error) => Ending::refused(error),
                 }
             }
         };
+        if let Some(held) = &ending.held {
+            lease.run.tab = Some(held.tab.clone());
+        }
         lease.release();
         let value = result(&id, &run, first, &ending);
         if ending.status != Status::Done {
@@ -527,7 +565,7 @@ impl Driver {
         Ok(value)
     }
 
-    async fn ask(&self, request: AgentRequest) -> Result<Value, String> {
+    async fn ask(&self, request: AgentRequest) -> Result<Value, AgentError> {
         self.reach.call(self.agent_call(request)).await.into()
     }
 
@@ -535,19 +573,19 @@ impl Driver {
         AgentCall {
             version: AGENT_PROTOCOL_VERSION,
             directory: self.directory.clone(),
+            session: self.session.clone(),
             request,
         }
     }
 
     /// Marks the run's tab driven by run `id`, which the agent controls from then on.
-    async fn start(&self, id: &BrowserRunId, run: &mut Run) -> Result<(), String> {
+    async fn start(&self, id: &BrowserRunId, run: &mut Run) -> Result<(), AgentError> {
         let started = self
             .ask(AgentRequest::Drive {
                 tab: run.tab.clone(),
                 event: RunEvent::Start {
                     run: id.to_string(),
                     goal: run.goal.clone(),
-                    session: self.session.clone(),
                 },
             })
             .await?;
@@ -557,12 +595,40 @@ impl Driver {
         Ok(())
     }
 
-    /// Leaves the run's tab waiting for the user when the run stopped for them, else undriven.
-    async fn end(&self, id: &BrowserRunId, run: &Run, ending: &Ending) {
-        let waiting = ending
-            .reason
-            .clone()
-            .filter(|_| ending.need == Some(Need::User));
+    /// Hands the run's tab to the user when the run stopped for them to act on it, the ending
+    /// then naming the hold the session waits for, else leaves it waiting for them when the run
+    /// stopped for them otherwise, else undriven.
+    async fn end(&self, id: &BrowserRunId, run: &Run, ending: &mut Ending) {
+        if ending.handoff
+            && let Some(reason) = ending.reason.clone()
+        {
+            let handed = self
+                .ask(AgentRequest::Handoff {
+                    tab: run.tab.clone(),
+                    reason: reason.clone(),
+                })
+                .await
+                .and_then(|answer| {
+                    serde_json::from_value::<HandBack>(answer)
+                        .map_err(|error| AgentError::Refused(error.to_string()))
+                });
+            match handed {
+                Ok(HandBack {
+                    tab,
+                    hold: Some(hold),
+                    state: HandBackState::Waiting,
+                    ..
+                }) => ending.held = Some(Held { tab, hold }),
+                Ok(_) => *ending = Ending::needs(Need::User, reason),
+                Err(error) => {
+                    tracing::warn!(%error, run = %id, "a run's tab was not handed to the user");
+                    *ending = Ending::blocked(error.to_string());
+                }
+            }
+        }
+        let waiting = ending.reason.clone().filter(|_| {
+            ending.need == Some(Need::User) && !ending.handoff && ending.held.is_none()
+        });
         let ended = self
             .ask(AgentRequest::Drive {
                 tab: run.tab.clone(),
@@ -579,7 +645,7 @@ impl Driver {
 
     /// Opens `url` in the run's tab when the call named one, else in a new tab, and answers with
     /// the tab.
-    async fn open(&self, url: String, spec: &RunSpec) -> Result<String, String> {
+    async fn open(&self, url: String, spec: &RunSpec) -> Result<String, AgentError> {
         let request = match &spec.tab {
             Some(tab) => AgentRequest::Navigate {
                 tab: Some(tab.clone()),
@@ -610,7 +676,7 @@ impl Driver {
                 }
                 Ending::agent(observation, reason)
             }
-            Err(error) => Ending::blocked(error),
+            Err(error) => Ending::refused(error),
         }
     }
 }
@@ -625,6 +691,7 @@ fn result(id: &BrowserRunId, run: &Run, first: usize, ending: &Ending) -> Value 
         "untrusted": true,
     });
     let extra = [
+        ("hold", ending.held.as_ref().map(|held| json!(held.hold))),
         ("needs", ending.need.map(|need| json!(need))),
         ("reason", ending.reason.as_ref().map(|reason| json!(reason))),
         ("field", ending.field.clone()),

@@ -180,6 +180,7 @@ pub enum JobKind {
     Agent,
     Shell,
     Question,
+    BrowserWait,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -214,6 +215,20 @@ pub struct QuestionJobMetadata {
     pub label: String,
 }
 
+/// A browser tab the user took over, which the session waits to get back: their hold `hold` of
+/// it. `run` names the browser run the takeover paused, if one did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserWaitMetadata {
+    pub call_id: String,
+    pub root_call_id: String,
+    pub tab: String,
+    #[serde(default)]
+    pub hold: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "metadata", rename_all = "snake_case")]
 pub enum JobPayload {
@@ -221,6 +236,7 @@ pub enum JobPayload {
     Agent,
     Shell(ShellJobMetadata),
     Question(QuestionJobMetadata),
+    BrowserWait(BrowserWaitMetadata),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +286,7 @@ impl TaskRecord {
             JobPayload::Agent => JobKind::Agent,
             JobPayload::Shell(_) => JobKind::Shell,
             JobPayload::Question(_) => JobKind::Question,
+            JobPayload::BrowserWait(_) => JobKind::BrowserWait,
         }
     }
 

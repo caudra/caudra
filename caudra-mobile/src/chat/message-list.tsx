@@ -11,7 +11,7 @@ import { ConversationRunning } from "@/chat/streaming"
 import type { TimelineRow } from "@/chat/timeline"
 import { openRow } from "@/chat/tools/pins"
 import { TranscriptContext, useRows, useSessionTranscript, type TranscriptSource } from "@/chat/transcript"
-import { TimelineItem, ToolRow } from "~/chat/rows"
+import { TimelineItem } from "~/chat/rows"
 import { FoldScope } from "~/chat/services"
 import { useListFollow } from "~/chat/list-follow"
 import { TurnFooter } from "~/chat/turn-footer"
@@ -33,8 +33,6 @@ const REVEAL_FADE_MS = 1600
 
 const rowKey = (row: TimelineRow) => row.key
 const rowSize = (row: TimelineRow) => row.size
-const callKey = (key: string) => key
-const lastCallOf = (keys: readonly string[], wanted: readonly string[]) => keys.findLastIndex((key) => wanted.includes(key))
 
 /** The row a reveal landed on, until its highlight fades or the reader scrolls, and how to let it go. */
 const RevealedRow = createContext<{ key: string | null; settle: () => void }>({ key: null, settle: () => undefined })
@@ -123,15 +121,6 @@ function RevealStatus({ seeking, lost, dismiss }: { seeking: boolean; lost: bool
       ) : (
         <Text accessibilityLiveRegion="polite" className="rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground">{FINDING_CALL}</Text>
       )}
-    </View>
-  )
-}
-
-function renderCall({ item }: { item: string }) {
-  return (
-    <View className="px-4 py-1.5">
-      <ToolRow id={item} />
-      <RevealMark rowKey={item} />
     </View>
   )
 }
@@ -242,39 +231,3 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
     </TranscriptContext>
   )
 })
-
-/** The calls `keys` of the transcript of `sessionId`, as a list of their
- * own, which stays at its end while it grows, and scrolls to `reveal`'s call. */
-export function CallList({ sessionId, keys, reveal, onRevealed }: { sessionId: string; keys: readonly string[]; reveal?: CallSite; onRevealed?: () => void }) {
-  const list = useRef<LegendListRef>(null)
-  const land = useCallback((key: string, index: number) => {
-    void list.current?.scrollToIndex({ index, viewPosition: REVEAL_AT, animated: false })
-    return key
-  }, [])
-  const revealing = useRowReveal(keys, reveal, onRevealed, lastCallOf, land)
-  return (
-    <TranscriptContext value={useSessionTranscript(sessionId)}>
-      <View className="flex-1">
-        <RevealedRow value={revealing.revealed}>
-          <LegendList
-            ref={list}
-            testID="call-list"
-            data={keys}
-            keyExtractor={callKey}
-            renderItem={renderCall}
-            recycleItems={false}
-            estimatedItemSize={ESTIMATED_ROW_PX}
-            initialScrollAtEnd
-            alignItemsAtEnd
-            maintainScrollAtEnd={revealing.revealed.key === null}
-            onScrollBeginDrag={revealing.revealed.settle}
-            keyboardShouldPersistTaps="handled"
-            style={LIST_STYLE}
-            contentContainerStyle={CONTENT_STYLE}
-          />
-        </RevealedRow>
-        <RevealStatus seeking={revealing.seeking} lost={revealing.lost} dismiss={revealing.dismiss} />
-      </View>
-    </TranscriptContext>
-  )
-}

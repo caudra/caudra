@@ -1,4 +1,4 @@
-import { useContext, useMemo, type ReactNode } from "react"
+import { useContext, useMemo } from "react"
 
 import { isOpen } from "@/chat/calls"
 import { nestedScope } from "@/chat/child-calls"
@@ -26,9 +26,8 @@ import { ServicesContext } from "@/chat/transcript"
 
 /** One call inside another, drawn by the same header and the same bodies as a
  * call of the turn's own, its pin kept under its parent's `scope`. While it
- * runs, what it prints so far shows under its body, and `children`, the card
- * of a Vendor child it started, go under that one level deeper. */
-function NestedRow({ call, depth, scope, children }: { call: NestedCall; depth: number; scope: string; children?: ReactNode }) {
+ * runs, what it prints so far shows under its body. */
+function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; scope: string }) {
   const { sessionId = "" } = useContext(ServicesContext)
   const output = useMemo(() => parsedOutput(call.output), [call.output])
   const [open, setOpen] = useOpen(`${sessionId}:${scope}`, nestedOpened(call, output))
@@ -59,7 +58,6 @@ function NestedRow({ call, depth, scope, children }: { call: NestedCall; depth: 
             <ProvenanceNote call={call} />
           </div>
         )}
-        {children && <div className="tool-child">{children}</div>}
       </Nest>
     </section>
   )
@@ -72,11 +70,9 @@ export function NestedCalls({ calls, depth, scope }: { calls: readonly NestedCal
     <div className="tool-nested">
       <Entries entries={calls}>
         {(call, index) => (
-          <DelegatedCall
-            key={index}
-            callId={call.tool === DELEGATING_TOOL ? (call.ranBy?.id ?? null) : null}
-            call={(card) => <NestedRow call={call} depth={depth} scope={nestedScope(scope, index)}>{card}</NestedRow>}
-          />
+          <DelegatedCall key={index} callId={call.tool === DELEGATING_TOOL ? (call.ranBy?.id ?? null) : null}>
+            <NestedRow call={call} depth={depth} scope={nestedScope(scope, index)} />
+          </DelegatedCall>
         )}
       </Entries>
     </div>

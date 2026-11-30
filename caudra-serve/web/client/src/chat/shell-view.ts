@@ -87,8 +87,6 @@ export interface ShownShell {
   report: TaskReport | null
   /** What the task printed so far while it runs, where the server said. */
   live: LiveTaskOutput | null
-  /** The call's rows are the child's own conversation's, not the calls its parent was told of. */
-  childRows: boolean
 }
 
 /** How a shell command stands, as its view's pill says. */
@@ -100,11 +98,9 @@ export interface ShellStanding {
 /** What `session` holds of the shell command `target`. A command moved to the
  * background after its view opened is found by the call that started it. */
 export function shownShell(session: ChatSession | undefined, { callId, lane, taskId }: ShellTarget): ShownShell {
-  if (session === undefined) return { item: null, runner: null, nested: null, taskId: taskId ?? null, report: null, live: null, childRows: false }
-  const key = toolKey(callId)
-  const childRows = lane !== null && session.children[lane]?.includes(key) !== true
-  const entities = childRows ? session.childConversations[lane]?.shown.entities : session.entities
-  const called = entities?.[key]
+  if (session === undefined) return { item: null, runner: null, nested: null, taskId: taskId ?? null, report: null, live: null }
+  const entities = lane === null ? session.entities : session.childConversations[lane]?.shown.entities
+  const called = entities?.[toolKey(callId)]
   const ran = called === undefined && entities !== undefined ? nestedChild(entities, callId) : null
   const runner = ran === null ? undefined : entities?.[toolKey(ran.root)]
   const moved = taskId ?? liveCallOutput(session, callId, lane ?? undefined)?.taskId ?? null
@@ -116,13 +112,12 @@ export function shownShell(session: ChatSession | undefined, { callId, lane, tas
     taskId: moved,
     report: task?.type === "task" ? task.task : null,
     live: moved === null ? null : liveTaskOutput(session, moved),
-    childRows,
   }
 }
 
 /** The same as `b` where it matters: the nested call is drawn afresh from its runner's row, so the row decides. */
 export function sameShell(a: ShownShell, b: ShownShell): boolean {
-  return a.item === b.item && a.runner === b.runner && a.taskId === b.taskId && a.report === b.report && a.live === b.live && a.childRows === b.childRows
+  return a.item === b.item && a.runner === b.runner && a.taskId === b.taskId && a.report === b.report && a.live === b.live
 }
 
 /** What a command a batch or snippet ran printed so far, as its runner's row keeps it. */

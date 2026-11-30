@@ -32,6 +32,13 @@ const QUIET: Duration = Duration::from_millis(500);
 /// How much longer than its own limit a settle may take to answer.
 const SETTLE_SLACK: Duration = Duration::from_millis(500);
 const NAVIGATION_WAIT: Duration = Duration::from_secs(10);
+/// The longest the user's input taking a tab over waits for the agent's action under way: as
+/// long as that action's page may take to settle.
+pub(crate) const FENCE_WAIT: Duration = MAX_WAIT.saturating_add(SETTLE_SLACK);
+/// What a viewer's user hears when their input waited for the agent's action longer than
+/// [`FENCE_WAIT`], which drops it.
+pub const ACTION_STILL_RUNNING: &str =
+    "The agent's action is still running. Try again in a moment.";
 const DEFAULT_KEY: &str = "Enter";
 const CLEAR_KEY: &str = "Backspace";
 /// Named keys `press` knows: `key`, `code`, and Windows virtual key code.

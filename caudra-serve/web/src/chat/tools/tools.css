@@ -503,12 +503,6 @@
     min-height: 1.5rem;
   }
 }
-.tool-child {
-  padding: 0 0 0.25rem var(--body-indent);
-}
-.tool:is([data-frame="card"], [data-frame="window"]) > .tool-child {
-  padding: 0.25rem 0.75rem 0.5rem;
-}
 
 .tool-details {
   min-width: 0;

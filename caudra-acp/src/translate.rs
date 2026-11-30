@@ -804,9 +804,11 @@ pub fn replay_history_from(
     media: Option<&MediaStore>,
     from: usize,
 ) -> Vec<SessionUpdate> {
-    replay_history_indexed(registry, history, cwd, home, media, from, false)
+    replay_messages(registry, history, cwd, home, media, from, false).0
 }
 
+/// What [`replay_history_from`] shows, each update naming the index of its
+/// message, and how many of its updates are shown once each message is.
 pub(crate) fn replay_history_indexed(
     registry: &ToolRegistry,
     history: &History,
@@ -814,9 +816,8 @@ pub(crate) fn replay_history_indexed(
     home: Option<&Path>,
     media: Option<&MediaStore>,
     from: usize,
-    indexed: bool,
-) -> Vec<SessionUpdate> {
-    replay_messages(registry, history, cwd, home, media, from, indexed).0
+) -> (Vec<SessionUpdate>, Vec<usize>) {
+    replay_messages(registry, history, cwd, home, media, from, true)
 }
 
 /// What [`replay_history`] shows, and how many of its updates are shown once

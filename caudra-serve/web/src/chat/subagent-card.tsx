@@ -3,16 +3,10 @@ import { useContext, useState, type ReactNode } from "react"
 
 import { useBackgroundAction } from "#web/chat/children/background-child"
 import { COPY_SKIP } from "#web/chat/selection-markdown"
-import { Details, Entries } from "#web/chat/tools/bodies/kit"
-import { ToolRow } from "#web/chat/tools/row"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { CANCEL_SUBAGENT, STOP_FAILED, STOP_KEEPS, STOP_TASK, STOPPING_CHILD } from "@/chat/children/words"
-import { ServicesContext, useChildCalls } from "@/chat/transcript"
-
-export function openTranscriptText(calls: number): string {
-  return `Open transcript · ${calls} calls`
-}
+import { ServicesContext } from "@/chat/transcript"
 
 export function childMenuLabel(label: string): string {
   return `Actions for ${label}`
@@ -89,24 +83,13 @@ export function ChildActions({ children, ...menu }: ChildMenuProps & { children?
   )
 }
 
-/** A child's calls, folded under how many there are. */
-export function ChildCalls({ id }: { id: string }) {
-  const tools = useChildCalls(id)
-  if (tools.length === 0) return null
-  return (
-    <Details title={openTranscriptText(tools.length)}>
-      <Entries entries={tools}>{(key) => <ToolRow key={key} id={key} />}</Entries>
-    </Details>
-  )
-}
-
-/** A child's calls, and the menu that stops it or moves it to the background while it works. */
+/** The menu that stops a child or moves it to the background while it works. */
 export function ChildControls({ id, kind, active, background = false }: { id: string; kind: ChildKind; active: boolean; background?: boolean }) {
   const { sessionId } = useContext(ServicesContext)
+  if (!active) return null
   return (
     <div className="flex flex-col gap-2">
-      <ChildCalls id={id} />
-      {active && <ChildActions sessionId={sessionId} id={id} kind={kind} label={id} active background={background} />}
+      <ChildActions sessionId={sessionId} id={id} kind={kind} label={id} active background={background} />
     </div>
   )
 }

@@ -6,7 +6,6 @@ import { structuredEventNotificationSchema, type BatchEntry, type CodeCall, type
 import { EMPTY_THREAD } from "@/btw/reducer"
 import { delegationKey, reduceChildren } from "@/chat/children/session"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
-import { projectedId } from "@/chat/children/vendor/ids"
 import { conversationLabel } from "@/chat/children/words"
 import { toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
@@ -26,7 +25,6 @@ const BATCH = "batch-1"
 const SNIPPET = "code-1"
 const CHILD: Subagent = { id: "child-1", label: "Fix the parser", state: "working", tokens: null, activity: null, error: null }
 const GRANDCHILD: Subagent = { ...CHILD, id: "grandchild-1", label: "Read the lexer" }
-const VENDOR: Subagent = { ...CHILD, id: "vendor-1", label: "Survey the tests" }
 const CHILD_SESSION = `${SESSION}/${CHILD.id}`
 const PRINTED = "compiling caudra\n"
 const MISSING = "No such file: src/lexer.rs"
@@ -38,8 +36,6 @@ const TASK: BatchEntry = { tool: DELEGATING_TOOL, effect: "orchestrator", summar
 const READ: BatchEntry = { tool: "file_read", effect: "read_only", summary: "src/lexer.rs", status: "Running" }
 const HOSTED_SHELL: CodeCall = { server: "caudra", tool: "shell", input: { command: "cargo test" }, status: "running", hosted: { tool: "shell", effect: "mutating" } }
 const ROOT: RowScope = { sessionId: SESSION, callSessionId: SESSION, nested: false }
-const VENDOR_CALL = projectedId(VENDOR.id, "call-1")
-const VENDOR_ANSWER = "The tests live under tests/."
 
 const structured = (event: object): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event } as never })
 const started = (id: string, toolName: string): ChatEvent => ({
@@ -273,24 +269,4 @@ test.each([
   })
   await renderSaved(settledCall(BATCH, "batch", { Batch: { entries: [nested(levels)], text: "" } }))
   expect(screen.queryByText(TOO_DEEP) !== null).toBe(tooDeep)
-})
-
-test("a Vendor child shows the calls its parent's transcript holds until a conversation of its own arrives", async () => {
-  const key = toolKey(VENDOR_CALL)
-  const call: ToolItem = { ...settledCall(VENDOR_CALL, "file_glob", { Plain: { text: "tests/" } }), key }
-  const projected = sessionWith([], { subagents: [VENDOR], entities: { [key]: { ...call, call: { ...call.call, subagentId: VENDOR.id } } }, children: { [VENDOR.id]: [key] } })
-  const store = openStore(projected, [])
-  store.setState({ openChild: jest.fn<AppState["openChild"]>() })
-  await render(
-    <StoreContext value={store}>
-      <ChildSheet sessionId={SESSION} subagentId={VENDOR.id} ready onClose={jest.fn()} />
-    </StoreContext>
-  )
-  expect(screen.getByTestId("call-list")).toBeOnTheScreen()
-  expect(screen.getAllByTestId("tool-row")).toHaveLength(1)
-
-  const said: ChatEvent[] = [{ type: "child", subagentId: VENDOR.id, event: { type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: VENDOR_ANSWER } } } }]
-  await act(async () => store.setState({ sessions: { [SESSION]: reduceChildren(projected, said, null, true) } }))
-  expect(screen.queryByTestId("call-list")).toBeNull()
-  expect(screen.getByTestId("agent-message")).toHaveTextContent(VENDOR_ANSWER)
 })

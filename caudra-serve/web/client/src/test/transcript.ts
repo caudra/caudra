@@ -14,15 +14,12 @@ export function runAt(status: ToolCallStatus, said: Omit<Said, "status"> = {}): 
 /** A session whose transcript is `items`, in order: each prompt starts a turn. */
 export function sessionOf(items: readonly ChatItem[], id = "session"): ChatSession {
   const draft = draftOf(emptySession(id, null), null, null)
-  const children: Record<string, string[]> = {}
   const openCalls: string[] = []
   for (const item of items) {
     put(draft, item)
-    if (item.type !== "tool") continue
-    if (item.call.subagentId !== null) (children[item.call.subagentId] ??= []).push(item.key)
-    if (isOpen(item.call.execution)) openCalls.push(item.key)
+    if (item.type === "tool" && isOpen(item.call.execution)) openCalls.push(item.key)
   }
-  return { ...settled(draft), children, openCalls }
+  return { ...settled(draft), openCalls }
 }
 
 export function sourceOf(items: readonly ChatItem[]): TranscriptSource {

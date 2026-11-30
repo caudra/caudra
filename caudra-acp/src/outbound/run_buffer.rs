@@ -4,7 +4,9 @@ use std::sync::Arc;
 use caudra_agent::headless::SavedRun;
 
 use super::Line;
-use super::child_states::{ChildFrame, ChildStates};
+use super::child_states::{ChildFrame, ChildLines, ChildStates};
+use super::live_child::LiveChildren;
+use crate::child_work::ChildView;
 
 /// What a session keeps of the runs its storage does not hold yet.
 pub(super) const RUN_BUFFER_BYTES: usize = 32 * 1024 * 1024;
@@ -19,8 +21,8 @@ pub(super) struct Buffered {
 /// names, and the buffer every later one. A run that outgrows the buffer is
 /// kept no more, so a connection attaching before storage holds it gets
 /// storage plus the runs after it, and sees that run on its next load. It
-/// also holds the session's subagents as they stand, which storage never
-/// holds.
+/// also holds the session's subagents as they stand, and what each one
+/// running sent since its latest message started, which storage never holds.
 pub(super) struct RunBuffer {
     pub(super) saved: SavedRun,
     pub(super) readers: usize,
@@ -31,6 +33,7 @@ pub(super) struct RunBuffer {
     /// updates and earlier ones are kept no more.
     stored: Option<u64>,
     pub(super) children: ChildStates,
+    pub(super) live: LiveChildren,
 }
 
 impl RunBuffer {
@@ -43,6 +46,7 @@ impl RunBuffer {
             overflowed: None,
             stored: None,
             children: ChildStates::default(),
+            live: LiveChildren::default(),
         }
     }
 
@@ -73,21 +77,21 @@ impl RunBuffer {
     /// What a connection whose replay held every run through `loaded_through`
     /// was not sent: the subagents as they stand, then the later runs'
     /// updates, which include what the subagents did, then how those that
-    /// ended did.
-    pub(super) fn missed(&self, loaded_through: Option<u64>) -> Vec<Line> {
+    /// ended did, the subagents as `view` shows them.
+    pub(super) fn missed(&self, loaded_through: Option<u64>, view: ChildView) -> Vec<Line> {
         let updates = self
             .entries
             .iter()
             .filter(|kept| loaded_through.is_none_or(|through| kept.run > through))
             .map(|kept| Arc::clone(&kept.line));
         self.children
-            .standing()
+            .standing(view)
             .chain(updates)
-            .chain(self.children.ended())
+            .chain(self.children.ended(view))
             .collect()
     }
 
-    /// Keeps `line`, the `frame` of `subagent` sent while `run` was the
+    /// Keeps `lines`, the `frame` of `subagent` sent while `run` was the
     /// latest session run. A subagent ending once storage holds the run that
     /// announced it is kept no more.
     pub(super) fn keep_child(
@@ -95,9 +99,9 @@ impl RunBuffer {
         subagent: &str,
         frame: ChildFrame,
         run: Option<u64>,
-        line: &Line,
+        lines: &ChildLines,
     ) {
-        self.children.keep(subagent, frame, run, line);
+        self.children.keep(subagent, frame, run, lines);
         if matches!(frame, ChildFrame::Ended) {
             self.release_stored();
         }

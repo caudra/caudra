@@ -44,7 +44,7 @@ describe("what a session holds of a shell command", () => {
 
     const shown = shownShell(session({ entities: { [item.key]: item } }), { callId: CALL, lane: null })
 
-    expect(shown).toEqual({ item, runner: null, nested: null, taskId: null, report: null, live: null, childRows: false })
+    expect(shown).toEqual({ item, runner: null, nested: null, taskId: null, report: null, live: null })
   })
 
   test("a command a batch ran is its entry in the batch's row, with what it printed so far", () => {
@@ -69,15 +69,13 @@ describe("what a session holds of a shell command", () => {
     expect([shown.item, shown.runner, shown.nested]).toEqual([null, null, null])
   })
 
-  test.each([
-    { name: "the child's own conversation", childRows: true, fields: (item: ToolItem) => ({ childConversations: { [CHILD]: { ...newConversation(CHILD, null, null, false), shown: { ...emptySession(CHILD, null), entities: { [item.key]: item } } } } }) },
-    { name: "the calls its parent was told it made", childRows: false, fields: (item: ToolItem) => ({ entities: { [item.key]: item }, children: { [CHILD]: [item.key] } }) },
-  ])("a subagent's command is read from $name", ({ childRows, fields }) => {
+  test("a subagent's command is read from the child's own conversation", () => {
     const item = shellItem("in_progress")
+    const conversation = { ...newConversation(CHILD, null, null, false), shown: { ...emptySession(CHILD, null), entities: { [item.key]: item } } }
 
-    const shown = shownShell(session(fields(item)), { callId: CALL, lane: CHILD })
+    const shown = shownShell(session({ childConversations: { [CHILD]: conversation } }), { callId: CALL, lane: CHILD })
 
-    expect([shown.item, shown.childRows]).toEqual([item, childRows])
+    expect(shown.item).toBe(item)
   })
 
   test("a command moved to the background after its view opened is followed by its call to its task", () => {
@@ -91,7 +89,7 @@ describe("what a session holds of a shell command", () => {
 })
 
 describe("how a shell command stands", () => {
-  const shown = (fields: Partial<ShownShell>): ShownShell => ({ item: null, runner: null, nested: null, taskId: null, report: null, live: null, childRows: false, ...fields })
+  const shown = (fields: Partial<ShownShell>): ShownShell => ({ item: null, runner: null, nested: null, taskId: null, report: null, live: null, ...fields })
 
   test.each([
     { name: "running in its turn", fields: { item: shellItem("in_progress") }, standing: { execution: "running", label: STATE_LABELS.running } },

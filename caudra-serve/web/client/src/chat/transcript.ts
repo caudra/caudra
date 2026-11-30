@@ -35,7 +35,6 @@ export interface ChatServices {
 }
 
 const NEVER_CHANGES = () => () => undefined
-const NO_KEYS: readonly string[] = []
 const LIVE_FIELDS: ReadonlySet<keyof ToolCallState> = new Set(["tail", "childTails"])
 
 const NO_TRANSCRIPT: TranscriptSource = { subscribe: NEVER_CHANGES, get: () => EMPTY_TRANSCRIPT }
@@ -133,11 +132,6 @@ export function useMessageText(key: string): string {
     const item = transcript.entities[key]
     return item?.type === "message" ? item.text : ""
   })
-}
-
-/** The calls the subagent `id` made, as item keys. */
-export function useChildCalls(id: string): readonly string[] {
-  return useTranscript((transcript) => transcript.children[id] ?? NO_KEYS)
 }
 
 function sameItems(a: readonly ChatItem[], b: readonly ChatItem[]): boolean {

@@ -26,6 +26,7 @@ use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
 use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::filters::{FilterEngine, FilterLists};
+use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held, NOT_WAITER};
 use caudra_browser::marks::PNG;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
@@ -36,9 +37,9 @@ use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
 use caudra_browser::viewer::{self, Outgoing, ProjectView};
 use caudra_browser::wire::{
-    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies, DownloadState,
-    FrameHeader, MouseButton, MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary,
-    TouchEvent, ViewerKind, decode_frame,
+    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
+    DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, RegionHeader,
+    ServerMessage, ShotArea, TabSummary, TouchEvent, ViewerKind, decode_frame,
 };
 use caudra_browser::{Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor};
 use caudra_config::browser::FilterList;
@@ -90,6 +91,11 @@ const ICON_REQUESTED: &str = "typeof releaseIcon == 'function'";
 const RENAME: &str = "document.title = 'After'";
 const RENAMED: &str = "After";
 const RELEASE_ICON: &str = "releaseIcon()";
+const FRAMED_PAGE: &str = "<!doctype html><title>Outer</title><body>";
+const OUTER_TITLE: &str = "Outer";
+/// Adds a frame with a title of its own and alerts once it loaded, so the dialog reaches the
+/// browser after anything the frame reported.
+const ADD_TITLED_FRAME: &str = "const frame = document.createElement('iframe'); frame.srcdoc = '<title>Inner</title>'; frame.onload = () => setTimeout(() => alert('framed')); document.body.append(frame)";
 const HTML: &str = "text/html";
 const CSS: &str = "text/css";
 const SVG: &str = "image/svg+xml";
@@ -114,6 +120,18 @@ paint.fillRect(0, 0, 200, 100);
 const DOM_STYLES: &str = "#go { width: 200px; height: 60px } #pad { width: 200px; height: 100px; background: url(dot.svg) } canvas { display: block }";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8" fill="teal"/></svg>"#;
 const PROJECT: &str = "p1";
+const SESSION: &str = "s1";
+const OTHER_SESSION: &str = "s2";
+const HAND_BACK_NOTE: &str = "signed in";
+const SECOND_TITLE: &str = "Second";
+const HANDOFF_REASON: &str = "solve the captcha";
+const SHORT_SLICE: Duration = Duration::from_millis(50);
+const UNKNOWN_TAB: &str = "unknown";
+const NEVER_SHOWN: &str = "never shown";
+const RECORD_KEYS: &str = "window.keys = 0; addEventListener('keydown', () => window.keys++); 1";
+const KEYS_TYPED: &str = "window.keys";
+const AWAIT_FINISH: &str = "new Promise(resolve => window.finish = resolve)";
+const FINISH: &str = "window.finish(1)";
 const OTHER_PROJECT: &str = "p2";
 const DOWNLOAD: &str = "/download";
 const DOWNLOAD_BODY: &str = "downloaded";
@@ -543,7 +561,15 @@ fn page(request: &str) -> (&'static str, &'static str) {
 }
 
 async fn run(lab: &Lab, request: AgentRequest) -> Result<Value, BrowserError> {
-    agent::run(&lab.supervisor, PROJECT, request).await
+    run_as(lab, Some(SESSION), request).await
+}
+
+async fn run_as(
+    lab: &Lab,
+    session: Option<&str>,
+    request: AgentRequest,
+) -> Result<Value, BrowserError> {
+    agent::run(&lab.supervisor, PROJECT, session, request).await
 }
 
 /// Retries `check` until it yields a value or [`DEADLINE`] passes.
@@ -1031,7 +1057,7 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     let Some(lab) = lab() else { return };
     let tab = open(&lab, LAB).await;
     let browser = lab.supervisor.current().unwrap();
-    browser.release(&tab);
+    browser.hand_back(&tab, None).unwrap();
     let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
     let (out, mut outgoing) = mpsc::unbounded_channel();
     tokio::spawn(viewer::run(
@@ -1095,7 +1121,7 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
         },
     )
     .await;
-    assert_eq!(refused, Err(BrowserError::UserControls));
+    assert_eq!(refused, Err(BrowserError::UserControls(tab.clone())));
 
     eventually(|| async {
         let summaries = browser.summaries(PROJECT);
@@ -1107,6 +1133,474 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
         (title == CLICKED).then_some(())
     })
     .await;
+}
+
+/// The hold [`SESSION`] waits for once the user takes over `tab`, which its agent drove.
+async fn take_over(browser: &Browser, tab: &str) -> Held {
+    browser.claim_for_user(tab).await.unwrap();
+    browser.awaited_by(PROJECT, Some(SESSION)).unwrap()
+}
+
+/// A tab the agent of [`SESSION`] opened, which the user then took over, and the hold of it.
+async fn taken_over(lab: &Lab) -> (Arc<Browser>, String, Held) {
+    let tab = open(lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let held = take_over(&browser, &tab).await;
+    (browser, tab, held)
+}
+
+/// Awaits the end of [`SESSION`]'s hold `held` on a task of its own.
+fn awaiting(lab: &Lab, held: &Held) -> tokio::task::JoinHandle<HandBack> {
+    let supervisor = Arc::clone(&lab.supervisor);
+    let Held { tab, hold } = held.clone();
+    tokio::spawn(async move {
+        let answer = agent::run(
+            &supervisor,
+            PROJECT,
+            Some(SESSION),
+            AgentRequest::AwaitHandBack { tab, hold },
+        )
+        .await
+        .unwrap();
+        serde_json::from_value(answer).unwrap()
+    })
+}
+
+fn evaluating(tab: &str) -> AgentRequest {
+    AgentRequest::Evaluate {
+        tab: Some(tab.to_owned()),
+        expression: "1".to_owned(),
+    }
+}
+
+fn opening(lab: &Lab) -> AgentRequest {
+    AgentRequest::Open {
+        url: format!("{}{LAB}", lab.site),
+        profile: None,
+        incognito: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_back_wakes_the_waiting_session_with_the_note_and_whether_the_page_changed() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, held) = taken_over(&lab).await;
+    let waiting = awaiting(&lab, &held);
+
+    browser
+        .navigate(&tab, &format!("{}{SECOND}", lab.site))
+        .await
+        .unwrap();
+    eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .iter()
+            .any(|summary| summary.id == tab && summary.title == SECOND_TITLE)
+            .then_some(())
+    })
+    .await;
+    browser
+        .hand_back(&tab, Some(format!(" {HAND_BACK_NOTE} ")))
+        .unwrap();
+    let answer = time::timeout(DEADLINE, waiting).await.unwrap().unwrap();
+
+    assert_eq!(
+        (
+            answer.state,
+            answer.note.as_deref(),
+            answer.changed,
+            answer.title.as_deref()
+        ),
+        (
+            HandBackState::HandedBack,
+            Some(HAND_BACK_NOTE),
+            true,
+            Some(SECOND_TITLE)
+        )
+    );
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+    assert_eq!(evaluate(&lab, &tab, "1").await, json!(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_takeover_keeps_the_first_hand_back_for_its_waiter() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, first) = taken_over(&lab).await;
+    browser
+        .hand_back(&tab, Some(HAND_BACK_NOTE.to_owned()))
+        .unwrap();
+
+    let second = take_over(&browser, &tab).await;
+    let ended = time::timeout(DEADLINE, awaiting(&lab, &first))
+        .await
+        .unwrap()
+        .unwrap();
+    let again = awaiting(&lab, &first).await.unwrap();
+    let pending = browser
+        .await_hand_back(&tab, &second.hold, Some(SESSION), SHORT_SLICE)
+        .await
+        .unwrap();
+
+    assert_ne!(first.hold, second.hold);
+    assert_eq!(
+        (ended.state, ended.note.as_deref()),
+        (HandBackState::HandedBack, Some(HAND_BACK_NOTE))
+    );
+    assert_eq!(again, HandBack::closed(&tab));
+    assert_eq!(pending, HandBack::waiting(&tab));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_after_a_hand_back_answers_it_and_leaves_the_tab_to_the_agent() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, held) = taken_over(&lab).await;
+    browser.hand_back(&tab, None).unwrap();
+
+    let answer: HandBack = serde_json::from_value(
+        run(
+            &lab,
+            AgentRequest::Handoff {
+                tab: Some(tab.clone()),
+                reason: HANDOFF_REASON.to_owned(),
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(answer.state, HandBackState::HandedBack);
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+    assert_eq!(
+        awaiting(&lab, &held).await.unwrap().state,
+        HandBackState::HandedBack
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_tab_keeps_its_page_from_the_agent_and_its_waiter_from_opening_tabs() {
+    let Some(lab) = lab() else { return };
+    let (_browser, tab, held) = taken_over(&lab).await;
+
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+    let listed = status["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|listed| listed["id"] == tab.as_str())
+        .unwrap();
+
+    assert_eq!(listed["held_by_user"], true);
+    assert!(listed.get("url").is_none() && listed.get("title").is_none());
+    assert_eq!(
+        run(&lab, evaluating(&tab)).await,
+        Err(BrowserError::UserHolds(held.clone()))
+    );
+    assert_eq!(
+        run_as(&lab, Some(OTHER_SESSION), evaluating(&tab)).await,
+        Err(BrowserError::UserControls(tab.clone()))
+    );
+    assert_eq!(
+        run(&lab, opening(&lab)).await,
+        Err(BrowserError::UserHolds(held))
+    );
+    assert!(
+        run_as(&lab, Some(OTHER_SESSION), opening(&lab))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_ends_the_agents_wait_on_the_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let supervisor = Arc::clone(&lab.supervisor);
+    let waiting = tokio::spawn({
+        let tab = tab.clone();
+        async move {
+            let request = AgentRequest::WaitFor {
+                tab: Some(tab),
+                text: Some(NEVER_SHOWN.to_owned()),
+                selector: None,
+                url: None,
+                timeout_ms: Some(2 * DEADLINE.as_millis() as u64),
+            };
+            agent::run(&supervisor, PROJECT, Some(SESSION), request).await
+        }
+    });
+
+    let held = take_over(&browser, &tab).await;
+
+    let answer = time::timeout(DEADLINE, waiting).await.unwrap().unwrap();
+    assert_eq!(answer, Err(BrowserError::UserHolds(held)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_the_user_started_stays_from_the_agent() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, _held) = taken_over(&lab).await;
+    let (mut viewer, _input) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
+
+    browser
+        .navigate(&tab, &format!("{}{DOWNLOAD}", lab.site))
+        .await
+        .ok();
+    let ServerMessage::Download { download, .. } = next_text(&mut viewer, |message| {
+        matches!(message, ServerMessage::Download { download, .. } if download.state == DownloadState::Completed)
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+
+    assert!(browser.download(&download.guid, PROJECT).is_some());
+    assert!(browser.agent_download(&download.guid, PROJECT).is_none());
+    assert_eq!(status["downloads"], json!([]));
+    assert_eq!(
+        run(
+            &lab,
+            AgentRequest::Download {
+                guid: download.guid.clone()
+            }
+        )
+        .await,
+        Err(BrowserError::Refused(format!(
+            "{NO_DOWNLOAD}: {}",
+            download.guid
+        )))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_wait_keeps_the_tab_the_users_and_frees_the_session() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, held) = taken_over(&lab).await;
+
+    run(
+        &lab,
+        AgentRequest::ForgetWait {
+            tab: tab.clone(),
+            hold: held.hold.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let summary = browser
+        .summaries(PROJECT)
+        .into_iter()
+        .find(|summary| summary.id == tab)
+        .unwrap();
+    assert_eq!((summary.owner, summary.hold), (Owner::User, None));
+    assert_eq!(awaiting(&lab, &held).await.unwrap(), HandBack::closed(&tab));
+    assert!(run(&lab, opening(&lab)).await.is_ok());
+    browser.hand_back(&tab, None).unwrap();
+    assert_eq!(browser.owner(&tab), Some(Owner::Unclaimed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_wait_keeps_the_tab_the_users_and_frees_the_session() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, held) = taken_over(&lab).await;
+
+    browser.stop_waiting(&tab).unwrap();
+    let answer = awaiting(&lab, &held).await.unwrap();
+
+    assert_eq!(answer.state, HandBackState::Stopped);
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
+    assert_eq!(
+        run(&lab, evaluating(&tab)).await,
+        Err(BrowserError::UserControls(tab.clone()))
+    );
+    assert!(run(&lab, opening(&lab)).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_tab_that_goes_answers_closed() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, held) = taken_over(&lab).await;
+    let waiting = awaiting(&lab, &held);
+    let unknown = Held {
+        tab: UNKNOWN_TAB.to_owned(),
+        hold: held.hold.clone(),
+    };
+
+    browser.close_tab(&tab).await.unwrap();
+
+    let answer = time::timeout(DEADLINE, waiting).await.unwrap().unwrap();
+    assert_eq!(answer, HandBack::closed(&tab));
+    assert_eq!(
+        awaiting(&lab, &unknown).await.unwrap(),
+        HandBack::closed(UNKNOWN_TAB)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_that_stops_ends_the_wait_as_closed() {
+    let Some(lab) = lab() else { return };
+    let (_browser, tab, held) = taken_over(&lab).await;
+    let waiting = awaiting(&lab, &held);
+
+    lab.supervisor.stop().await;
+
+    let answer = time::timeout(DEADLINE, waiting).await.unwrap().unwrap();
+    assert_eq!(answer, HandBack::closed(&tab));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_await_answers_waiting_after_its_slice_and_only_to_the_waiter() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, held) = taken_over(&lab).await;
+
+    let answer = browser
+        .await_hand_back(&tab, &held.hold, Some(SESSION), SHORT_SLICE)
+        .await
+        .unwrap();
+    let other = browser
+        .await_hand_back(&tab, &held.hold, Some(OTHER_SESSION), SHORT_SLICE)
+        .await;
+
+    assert_eq!(answer, HandBack::waiting(&tab));
+    assert_eq!(other, Err(BrowserError::Refused(NOT_WAITER.to_owned())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_hands_a_tab_over_for_a_reason_the_alert_carries() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let handoff = |session| {
+        run_as(
+            &lab,
+            session,
+            AgentRequest::Handoff {
+                tab: Some(tab.clone()),
+                reason: HANDOFF_REASON.to_owned(),
+            },
+        )
+    };
+
+    assert_eq!(
+        handoff(None).await,
+        Err(BrowserError::Refused(HANDOFF_NEEDS_SESSION.to_owned()))
+    );
+    let answer: HandBack = serde_json::from_value(handoff(Some(SESSION)).await.unwrap()).unwrap();
+
+    assert_eq!(
+        (answer.state, answer.hold),
+        (
+            HandBackState::Waiting,
+            browser
+                .awaited_by(PROJECT, Some(SESSION))
+                .map(|held| held.hold)
+        )
+    );
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
+    let alerts = browser.waiting();
+    assert!(
+        alerts.iter().any(|waiting| waiting.tab == tab
+            && waiting.reason == HANDOFF_REASON
+            && waiting.session.as_deref() == Some(SESSION)),
+        "{alerts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_input_waits_for_the_agents_action_under_way() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let fence = browser.fence(&tab).unwrap();
+    let acting = fence.lock().await;
+
+    let claiming = tokio::spawn({
+        let browser = Arc::clone(&browser);
+        let tab = tab.clone();
+        async move { browser.claim_for_user(&tab).await }
+    });
+    eventually(|| async { (browser.owner(&tab) == Some(Owner::User)).then_some(()) }).await;
+
+    assert!(!claiming.is_finished());
+    drop(acting);
+    time::timeout(DEADLINE, claiming)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+fn key_a() -> KeyInput {
+    KeyInput {
+        event: KeyEvent::KeyDown,
+        key: "a".to_owned(),
+        code: "KeyA".to_owned(),
+        key_code: 65,
+        text: "a".to_owned(),
+        modifiers: 0,
+        location: 0,
+        repeat: false,
+        commands: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_during_the_agents_action_reaches_the_page_only_after_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    evaluate(&lab, &tab, RECORD_KEYS).await;
+    let watcher = browser.attach(&tab).await.unwrap();
+    let page = |expression: &str| {
+        watcher.call(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true }),
+        )
+    };
+    let (mut outgoing, to_viewer) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
+    to_viewer
+        .send(ClientMessage::Attach {
+            id: Some(tab.clone()),
+        })
+        .await
+        .unwrap();
+    let supervisor = Arc::clone(&lab.supervisor);
+    let acting = tokio::spawn({
+        let tab = tab.clone();
+        async move {
+            let request = AgentRequest::Evaluate {
+                tab: Some(tab),
+                expression: AWAIT_FINISH.to_owned(),
+            };
+            agent::run(&supervisor, PROJECT, Some(SESSION), request).await
+        }
+    });
+    let fence = browser.fence(&tab).unwrap();
+    eventually(|| async { fence.try_lock().is_err().then_some(()) }).await;
+
+    to_viewer.send(ClientMessage::Key(key_a())).await.unwrap();
+    to_viewer
+        .send(ClientMessage::Ping { t: 1.0 })
+        .await
+        .unwrap();
+    next_text(&mut outgoing, |message| {
+        matches!(message, ServerMessage::Pong { .. })
+    })
+    .await;
+    let typed_during = page(KEYS_TYPED).await.unwrap();
+    page(FINISH).await.unwrap();
+    let answer = time::timeout(DEADLINE, acting).await.unwrap().unwrap();
+
+    assert_eq!(typed_during["result"]["value"], 0);
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
+    assert!(
+        matches!(answer, Err(BrowserError::UserHolds(_))),
+        "{answer:?}"
+    );
+    eventually(|| async { (page(KEYS_TYPED).await.ok()?["result"]["value"] == 1).then_some(()) })
+        .await;
 }
 
 /// Where a step of a gesture points: the left edge of a character of `#first`, or the bottom edge
@@ -1192,7 +1686,11 @@ impl Screencast {
             })
             .await;
         viewer.spots = serde_json::from_value(evaluate(lab, &tab, CHARACTER_SPOTS).await).unwrap();
-        lab.supervisor.current().unwrap().release(&tab);
+        lab.supervisor
+            .current()
+            .unwrap()
+            .hand_back(&tab, None)
+            .unwrap();
         viewer
     }
 
@@ -1592,6 +2090,7 @@ async fn two_profiles_keep_their_cookies_apart() {
     let opened = agent::run(
         &other,
         PROJECT,
+        Some(SESSION),
         AgentRequest::Open {
             url: format!("{}{LAB}", lab.site),
             profile: None,
@@ -1603,6 +2102,7 @@ async fn two_profiles_keep_their_cookies_apart() {
     let seen = agent::run(
         &other,
         PROJECT,
+        Some(SESSION),
         AgentRequest::Evaluate {
             tab: opened["tab"].as_str().map(str::to_owned),
             expression: COOKIES.to_owned(),
@@ -1835,6 +2335,35 @@ async fn a_slow_favicon_never_brings_back_an_old_title() {
     evaluate(&lab, &tab, RELEASE_ICON).await;
     eventually(|| async { summary().favicon.is_some().then_some(()) }).await;
     assert_eq!(summary().title, RENAMED);
+}
+
+/// A frame's document, such as the blank one the DOM recorder adds, never renames its tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_title_never_renames_its_tab() {
+    let Some(lab) = lab() else { return };
+    let opened = run(
+        &lab,
+        AgentRequest::Open {
+            url: format!("data:text/html;base64,{}", STANDARD.encode(FRAMED_PAGE)),
+            profile: None,
+            incognito: false,
+        },
+    )
+    .await
+    .unwrap();
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    let browser = lab.supervisor.current().unwrap();
+    title_is(&browser, &tab, OUTER_TITLE).await;
+
+    evaluate(&lab, &tab, ADD_TITLED_FRAME).await;
+    let summary = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.id == tab && summary.dialog.is_some())
+    })
+    .await;
+    assert_eq!(summary.title, OUTER_TITLE);
 }
 
 /// Chromium never answers a capture, clipped ones above all, that a navigation overtakes.
@@ -2276,7 +2805,7 @@ async fn a_dom_viewer_copies_a_page_without_its_scripts_and_aims_input_at_nodes(
     let Some(lab) = lab() else { return };
     let tab = open(&lab, DOM).await;
     let browser = lab.supervisor.current().unwrap();
-    browser.release(&tab);
+    browser.hand_back(&tab, None).unwrap();
     let mut viewer = DomViewer::open(&lab, &tab).await;
 
     let capability = viewer.capability().await;
@@ -2509,7 +3038,11 @@ async fn a_dom_viewer_keeps_showing_the_tab_it_opened() {
 async fn two_dom_viewers_of_one_tab_keep_their_own_recorders() {
     let Some(lab) = lab() else { return };
     let tab = open(&lab, DOM).await;
-    lab.supervisor.current().unwrap().release(&tab);
+    lab.supervisor
+        .current()
+        .unwrap()
+        .hand_back(&tab, None)
+        .unwrap();
     let mut first = DomViewer::open(&lab, &tab).await;
     let mut second = DomViewer::open(&lab, &tab).await;
     let (first_capability, second_capability) =
@@ -3011,6 +3544,7 @@ impl PageRenderer for LabRenderer {
         let page = agent::run(
             &self.0,
             PROJECT,
+            None,
             prerender_call(request.url.to_string(), rules),
         )
         .await

@@ -1,16 +1,17 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
+import { z } from "zod"
 
 import { caudraMeta } from "@/acp/meta"
-import { carriedTurnTotals } from "@/acp/structured"
+import { carriedTurnTotals, structuredEventSchema, type StructuredEvent } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
-import { toolKey } from "@/chat/draft"
+import { settleCallDecisions } from "@/chat/decisions"
+import { defined, toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
 import { editTurns, NO_TURNS, NO_USAGE, type Turn, type Turns } from "@/chat/turns"
-import type { ChatEvent, ChatItem, ChatSession, MessageItem, Transcript } from "@/chat/types"
+import type { ChatEvent, ChatItem, ChatSession, Decision, MessageItem, ToolItem, Transcript } from "@/chat/types"
 import { TRANSCRIPT_PAGE_MESSAGES, type TaskRun, type TranscriptPage, type TranscriptSaved } from "@/orchestration/model"
 import { MAX_HAVE_ID_BYTES, MAX_HAVE_IDS } from "@/sessions/meta"
 
-import { positionalIds } from "./vendor/ids"
 import { NOT_SAVED_TEXT } from "./words"
 
 const THOUGHT_INFIX = ":thought:"
@@ -23,8 +24,11 @@ const NOT_SAVED_KEY = "notice:not-saved"
 const TOOL_PREFIX = "tool:"
 const DRAFTING = "drafting"
 const AWAITING_APPROVAL = "awaitingApproval"
+const carriedDecisionsSchema = z.object({ caudra: z.object({ decisions: z.array(z.unknown()) }) })
 const encoder = new TextEncoder()
 const timedMessages = new WeakMap<MessageItem, MessageItem>()
+const detailed = new WeakMap<ToolItem, { live: ToolItem; shown: ToolItem }>()
+const decided = new WeakMap<ToolItem, { saved: ToolItem; shown: ToolItem }>()
 
 export type ReadPosition = number | "end"
 
@@ -85,7 +89,7 @@ export interface Injected {
  * pages read, and the transcript the two make by the rule the server keeps. */
 export interface ChildConversation {
   subagentId: string
-  /** The child's own session, or null for a child whose calls the parent is told. */
+  /** The child's own session, or null for one read from saved pages alone. */
   sessionId: string | null
   /** The call that started it: on the parent, or on the child that delegated it. */
   parentToolCallId: string | null
@@ -131,9 +135,8 @@ function liveSession(id: string): ChatSession {
 
 const NO_SAVED: ChildConversation["saved"] = { transcript: liveSession(""), ids: {} }
 
-/** A child's conversation before any frame of it. A child whose calls the
- * parent is told is read from saved pages only, as one saved without ids,
- * and so is a past `run`. */
+/** A child's conversation before any frame of it. One without a session,
+ * such as a past `run`, is read from saved pages only, as one saved without ids. */
 export function newConversation(subagentId: string, sessionId: string | null, parentToolCallId: string | null, paged: boolean, run: TaskRun | null = null): ChildConversation {
   return {
     subagentId,
@@ -149,7 +152,7 @@ export function newConversation(subagentId: string, sessionId: string | null, pa
     notices: [],
     history: sessionId === null ? { ...EMPTY_HISTORY, stableIds: false } : EMPTY_HISTORY,
     saved: NO_SAVED,
-    shown: { entities: {}, turns: NO_TURNS, children: {}, openCalls: [], revision: 0 },
+    shown: { entities: {}, turns: NO_TURNS, openCalls: [], revision: 0 },
   }
 }
 
@@ -294,16 +297,42 @@ export function applyLive(conversation: ChildConversation, event: ChatEvent, now
   return compose({ ...next, live: reduce(live, [applied], now) })
 }
 
+/** A page's messages under ids made from where they stand, since a page
+ * without stable ids mints new ones at each read: the same message keeps its row. */
+function positionalIds(updates: readonly SessionUpdate[], start: number): SessionUpdate[] {
+  const ids = new Map<string, string>()
+  return updates.map((update) => {
+    if (!("messageId" in update) || typeof update.messageId !== "string") return update
+    let id = ids.get(update.messageId)
+    if (id === undefined) {
+      id = `${start}:${ids.size}`
+      ids.set(update.messageId, id)
+    }
+    return { ...update, messageId: id }
+  })
+}
+
 function insertPage(pages: readonly HeldPage[], page: HeldPage): HeldPage[] {
   const kept = pages.filter((held) => held.start !== page.start && !(held.start < page.end && page.start < held.end))
   return [...kept, page].sort((a, b) => a.start - b.start)
 }
 
-/** A saved update, then the totals of the turn it ends, which the page carries on it. */
+/** The decisions a saved page's update hosts, in the order they were made, each as the event its note sent live. */
+function carriedDecisions(meta: unknown): StructuredEvent[] {
+  const envelope = carriedDecisionsSchema.safeParse(meta)
+  if (!envelope.success) return []
+  return envelope.data.caudra.decisions.flatMap((decision) => {
+    const event = structuredEventSchema.safeParse(decision)
+    return event.success ? [event.data] : []
+  })
+}
+
+/** A saved update, then the decisions it hosts and the totals of the turn
+ * it ends, which the page carries on it, as a load tells them after it. */
 function savedEvents(update: SessionUpdate): ChatEvent[] {
   const totals = carriedTurnTotals(update._meta)
-  const shown: ChatEvent = { type: "update", update }
-  return totals === undefined ? [shown] : [shown, { type: "structured", notification: { sessionId: "", runId: null, event: totals } }]
+  const carried = totals === undefined ? carriedDecisions(update._meta) : [...carriedDecisions(update._meta), totals]
+  return [{ type: "update", update }, ...carried.map((event): ChatEvent => ({ type: "structured", notification: { sessionId: "", runId: null, event } }))]
 }
 
 function savedOf(pages: readonly HeldPage[]): ChildConversation["saved"] {
@@ -550,6 +579,57 @@ function timedMessage(saved: MessageItem, durationMs: number): MessageItem {
   return timed
 }
 
+/** The decisions a call's saved and live copies hold together: the saved
+ * ones, then each live one past as many of its subject and feature, the
+ * reducer's identity of a decision, as the saved ones hold, but none still
+ * pending on a call that `ended`. */
+function mergedDecisions(saved: readonly Decision[] | undefined, live: readonly Decision[] | undefined, ended: boolean): readonly Decision[] | undefined {
+  const fresh = ended && live ? settleCallDecisions(live) : live
+  if (saved === undefined || fresh === undefined) return saved ?? fresh
+  const key = ({ subject, feature }: Decision) => JSON.stringify([subject, feature])
+  const unmatched = new Map<string, number>()
+  for (const decision of saved) unmatched.set(key(decision), (unmatched.get(key(decision)) ?? 0) + 1)
+  const added = fresh.filter((decision) => {
+    const left = unmatched.get(key(decision)) ?? 0
+    unmatched.set(key(decision), left - 1)
+    return left <= 0
+  })
+  return added.length === 0 ? saved : [...saved, ...added]
+}
+
+/** The live copy of a call drawn in place of its saved one, with the
+ * decisions the saved one holds too. The same object for as long as both
+ * copies are. */
+function withSavedDecisions(live: ToolItem, saved: ToolItem): ToolItem {
+  const known = decided.get(live)
+  if (known?.saved === saved) return known.shown
+  const decisions = mergedDecisions(saved.decisions, live.decisions, terminal(live))
+  const shown = decisions === live.decisions ? live : { ...live, ...defined({ decisions }) }
+  decided.set(live, { saved, shown })
+  return shown
+}
+
+/** A saved call with what only its live copy says: the structured output
+ * it ended with, where the page carries none, the decisions made on it
+ * that the page does not carry, settled once the saved call ended, and
+ * what it printed while it still runs. The same object for as long as the
+ * live copy is. */
+function withLiveDetail(saved: ToolItem, live: ToolItem): ToolItem {
+  const known = detailed.get(saved)
+  if (known?.live === live) return known.shown
+  const { call } = saved
+  const ended = terminal(saved)
+  const output = call.structured?.output ?? (terminal(live) ? live.call.structured?.output : undefined)
+  const decisions = mergedDecisions(saved.decisions, live.decisions, ended)
+  const tail = call.tail ?? (ended ? undefined : live.call.tail)
+  const childTails = call.childTails ?? (ended ? undefined : live.call.childTails)
+  const carried = output !== call.structured?.output || decisions !== saved.decisions || tail !== call.tail || childTails !== call.childTails
+  const structured = output === undefined ? undefined : { ...call.structured, output }
+  const shown = carried ? { ...saved, ...defined({ decisions }), call: { ...call, ...defined({ structured, tail, childTails }) } } : saved
+  detailed.set(saved, { live, shown })
+  return shown
+}
+
 function noticeTurn(id: string): Turn {
   return { id, prompt: null, items: [], state: "finished", startedAt: null, endedAt: null, usage: NO_USAGE }
 }
@@ -562,7 +642,7 @@ export function compose(conversation: ChildConversation): ChildConversation {
   const { live, saved, history, notices, paged, verdicts } = conversation
   const previous = conversation.shown
   if (!paged && !history.dropped && notices.length === 0 && Object.keys(verdicts).length === 0) {
-    return { ...conversation, shown: { entities: live.entities, turns: live.turns, children: {}, openCalls: [], revision: previous.revision + 1 } }
+    return { ...conversation, shown: { entities: live.entities, turns: live.turns, openCalls: [], revision: previous.revision + 1 } }
   }
   const draws = drawer(conversation)
   const minted = !paged || (history.stableIds && !whole(conversation))
@@ -606,7 +686,8 @@ export function compose(conversation: ChildConversation): ChildConversation {
       const key = toolKey(id)
       const mine = live.entities[key]
       const kept = saved.transcript.entities[key]
-      if (mine !== undefined && kept !== undefined && !terminal(kept) && (terminal(mine) || !history.settled[id])) entities[key] = mine
+      if (mine?.type !== "tool" || kept?.type !== "tool") continue
+      entities[key] = !terminal(kept) && (terminal(mine) || !history.settled[id]) ? withSavedDecisions(mine, kept) : withLiveDetail(kept, mine)
     }
     for (const [key, mine] of Object.entries(live.entities)) {
       const kept = saved.transcript.entities[key]
@@ -638,5 +719,5 @@ export function compose(conversation: ChildConversation): ChildConversation {
   }
   const unchanged = sameItems(order, previous.turns.order) && order.every((id) => byId[id] === previous.turns.byId[id] && revs[id] === previous.turns.revs[id])
   const turns: Turns = unchanged ? previous.turns : { order, byId, owner, revs, minted: 0 }
-  return { ...conversation, shown: { entities, turns, children: {}, openCalls: [], revision: previous.revision + 1 } }
+  return { ...conversation, shown: { entities, turns, openCalls: [], revision: previous.revision + 1 } }
 }

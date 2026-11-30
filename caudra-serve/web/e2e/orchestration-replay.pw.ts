@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
-import { cardDetails, closeConversation, delegationCard, openConversation, shoot, stopFromView, textsInOrder } from "./timeline"
+import { CALL_STEP, cardDetails, closeConversation, delegationCard, openConversation, shoot, stopFromView, textsInOrder } from "./timeline"
 import { askedBy } from "../src/chat/attention"
 import { CHILD_STATES, DOCK_REASONS, NEEDS_ANSWER, NOT_SAVED_TEXT, OPEN_CONVERSATION, STOPPING } from "../client/src/chat/children/words"
 import { startSession } from "./actions"
@@ -135,7 +135,7 @@ test("recorded child sessions: an ask, a stream reset, a failure, and a dropped 
   for (const child of [FIRST, SECOND]) await expect(card(page, child)).toHaveAttribute("data-state", "working")
 
   await heard(page, parent, recorded(...GUIDED))
-  await expect((await cardDetails(card(page, FIRST))).getByTestId("delegation-step")).toHaveCount(1)
+  await expect((await cardDetails(card(page, FIRST))).locator(CALL_STEP)).toHaveCount(1)
   await heard(page, parent, recorded(ASKED))
   const seat = page.getByTestId("attention-seat")
   await expect(seat).toContainText(askedBy("Find the callers"))

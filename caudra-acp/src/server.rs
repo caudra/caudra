@@ -48,7 +48,6 @@ use crate::activity::ActivitySink;
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::auth::AuthOutcome;
 use crate::catalog::ModelSpecs;
-use crate::child_work::ChildTier;
 use crate::claims::{
     Activity, Agreement, ClaimedRoot, ClaimedRoots, Claims, IdleClose, Left, SESSION_CLOSED_METHOD,
     Vacated, WorktreeClaim, asked_activity,
@@ -1077,7 +1076,6 @@ fn native_profile() -> ClientProfile {
             compaction: true,
             notices: true,
         },
-        child_tier: ChildTier::Vendor,
         ..ClientProfile::default()
     }
 }

@@ -93,6 +93,10 @@ pub struct TranscriptMessage {
     pub caudra_documents: Vec<DocumentSource>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub caudra_tool_documents: BTreeMap<String, Vec<DocumentSource>>,
+    /// The summary a compaction left, ahead of which the history archived
+    /// items this transcript no longer holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caudra_compaction_summary: bool,
 }
 
 pub fn encode(items: &[HistoryItem]) -> Result<Vec<TranscriptMessage>, String> {
@@ -112,6 +116,7 @@ pub fn encode(items: &[HistoryItem]) -> Result<Vec<TranscriptMessage>, String> {
             caudra_reasoning_source: message.reasoning_source.clone(),
             caudra_documents: message.documents.clone(),
             caudra_tool_documents: message.tool_result_documents.clone(),
+            caudra_compaction_summary: message.is_compaction_summary,
             message,
             caudra_identity: Some(MessageIdentity { id, generation }),
         })
@@ -124,6 +129,7 @@ pub fn history(messages: Vec<TranscriptMessage>) -> History {
         message.message.reasoning_source = message.caudra_reasoning_source;
         message.message.documents = message.caudra_documents;
         message.message.tool_result_documents = message.caudra_tool_documents;
+        message.message.is_compaction_summary = message.caudra_compaction_summary;
         match message.caudra_identity {
             Some(identity) => history.push_in(message.message, identity.id),
             None => history.push(message.message),
@@ -241,5 +247,30 @@ mod tests {
         let messages: Vec<TranscriptMessage> = serde_json::from_str(&saved).unwrap();
         assert!(messages[0].caudra_identity.is_none());
         assert_eq!(history(messages).as_slice()[0].user_text(), Some(text));
+    }
+
+    /// A saved transcript still tells which message a compaction left, which
+    /// the provider message alone does not serialize.
+    #[test_case(true ; "compaction_summary")]
+    #[test_case(false ; "plain_reply")]
+    fn task_transcripts_keep_the_compaction_summary(summary: bool) {
+        let mut source = History::default();
+        source.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: ANSWER.into(),
+            }],
+            is_compaction_summary: summary,
+            ..Message::default()
+        });
+        let saved = serde_json::to_string(&encode(source.active_items()).unwrap()).unwrap();
+
+        let messages: Vec<TranscriptMessage> = serde_json::from_str(&saved).unwrap();
+
+        assert_eq!(messages[0].caudra_compaction_summary, summary);
+        assert_eq!(
+            history(messages).as_slice()[0].is_compaction_summary,
+            summary
+        );
     }
 }

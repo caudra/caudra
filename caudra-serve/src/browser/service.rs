@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use caudra_browser::agent::{self, AgentRequest};
+use caudra_browser::agent::{self, AgentError, AgentRequest};
 use caudra_browser::codrive::Waiting;
 use caudra_browser::cookies::{self, CookieError, Cookies};
 use caudra_browser::devtools::Assets;
@@ -26,13 +26,14 @@ use caudra_browser::tabs::Files;
 use caudra_browser::viewer::ProjectView;
 use caudra_browser::wire::{
     BrowserStatus, CookieImport, CookieReport, Download, InstallProgress, ProfileView,
-    ServerMessage, TabSummary,
+    ServerMessage, TabHold, TabSummary,
 };
 use caudra_browser::{Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor};
 use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
 use caudra_storage::browser_profiles::{BrowserProfile, ProfileRemoval};
-use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::id::SessionId;
+use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
 use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -44,7 +45,7 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use crate::link::now_ms;
-use crate::node::NodeChanges;
+use crate::node::{NodeChanges, SessionNames};
 
 /// How long a browser nobody watches and the agent does not call keeps running.
 pub(crate) const IDLE_STOP: Duration = Duration::from_secs(5 * 60);
@@ -188,6 +189,8 @@ pub(crate) struct Browsers {
     filtering: Arc<Mutex<HashMap<String, Vec<FilterList>>>>,
     /// `[browser] extensions`: a project's own profile's, and a new named profile's.
     extensions: Vec<PathBuf>,
+    /// The titles of the sessions that wait for a tab the user holds.
+    names: Mutex<SessionNames>,
 }
 
 /// Whose profile a cookie import writes to.
@@ -239,6 +242,7 @@ impl Browsers {
             filter_lists: Vec::new(),
             filtering: Arc::default(),
             extensions: Vec::new(),
+            names: Mutex::default(),
         }
     }
 
@@ -630,7 +634,25 @@ impl Browsers {
                 ..tab
             })
             .collect();
-        (tabs, active)
+        (self.titled(tabs), active)
+    }
+
+    /// `tabs` with the title of each session that waits for one, from the session store. A
+    /// session it does not hold, such as a linked node's, stays untitled.
+    fn titled(&self, mut tabs: Vec<TabSummary>) -> Vec<TabSummary> {
+        let waiter = |hold: &TabHold| hold.session.parse::<SessionId>().ok();
+        let waiters: Vec<SessionId> = tabs
+            .iter()
+            .filter_map(|tab| tab.hold.as_ref().and_then(waiter))
+            .collect();
+        let names = locked(&self.names).of(&self.storage, &waiters);
+        for hold in tabs.iter_mut().filter_map(|tab| tab.hold.as_mut()) {
+            hold.title = match waiter(hold).and_then(|session| names.get(&session)) {
+                Some(SessionName::Title(title)) => Some(title.clone()),
+                _ => None,
+            };
+        }
+        tabs
     }
 
     /// Project `project`'s tabs in every browser, as a viewer sends them.
@@ -814,15 +836,28 @@ impl Browsers {
     /// browser holds it; any other on the browser holding the project's active tab, else the
     /// project's own. A `status` lists the project's tabs and downloads in every browser and the
     /// named profiles. An `open` holds the project's switch and
-    /// its profile's guard, so neither a switch nor a deletion strands its tab.
+    /// its profile's guard, so neither a switch nor a deletion strands its tab. Session `session`
+    /// opens no tab while it waits for one the user holds in any browser.
     pub(crate) async fn agent(
         &self,
         project: &str,
+        session: Option<&str>,
         request: AgentRequest,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, AgentError> {
+        if agent::opens_without_a_tab(&request)
+            && let Some(held) = self
+                .running_browsers()
+                .iter()
+                .find_map(|browser| browser.awaited_by(project, session))
+        {
+            return Err(BrowserError::UserHolds(held).into());
+        }
         if let AgentRequest::Download { guid } = &request {
-            return agent::downloaded(self.download(project, guid), guid)
-                .map_err(|error| error.to_string());
+            let found = self
+                .running_browsers()
+                .iter()
+                .find_map(|browser| browser.agent_download(guid, project));
+            return Ok(agent::downloaded(found, guid)?);
         }
         let switch = self.switches.of(project);
         let _switching = match request {
@@ -844,10 +879,9 @@ impl Browsers {
                 if profile.name != profile::auto_name(project)
                     && !self.names().await?.contains(&profile.name)
                 {
-                    return Err(NO_SUCH_PROFILE.to_owned());
+                    return Err(NO_SUCH_PROFILE.to_owned().into());
                 }
-                self.serving(profile, Some(project))
-                    .map_err(|error| error.to_string())?
+                self.serving(profile, Some(project))?
             }
             AgentRequest::Status | AgentRequest::Render { .. } | AgentRequest::Prerender { .. } => {
                 self.supervisor(project).await.map_err(failed)?
@@ -861,13 +895,11 @@ impl Browsers {
             },
         };
         let listing = matches!(request, AgentRequest::Status);
-        let mut answer = agent::run(&supervisor, project, request)
-            .await
-            .map_err(|error| error.to_string())?;
+        let mut answer = agent::run(&supervisor, project, session, request).await?;
         if listing {
             let (running, tabs, active) = self.project_state(project, &supervisor.profile().name);
             answer[RUNNING_FIELD] = json!(running);
-            answer[TABS_FIELD] = json!(tabs);
+            answer[TABS_FIELD] = json!(agent::listed(&tabs));
             answer[ACTIVE_FIELD] = json!(active);
             answer[PROFILES_FIELD] = json!(self.names().await?);
             answer[DOWNLOADS_FIELD] = json!(
@@ -1396,5 +1428,71 @@ async fn tell_progress(mut progress: watch::Receiver<InstallProgress>, changes: 
             break;
         }
         time::sleep(PROGRESS_EVERY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_browser::wire::Owner;
+    use caudra_storage::sessions::Session;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::sessions::tests::Message;
+
+    const MODEL: &str = "anthropic/claude-test";
+    const CWD: &str = "/project";
+    const TITLE: &str = "Order the parts";
+    const NOT_A_SESSION: &str = "cli";
+
+    fn held_by(session: String) -> TabSummary {
+        TabSummary {
+            id: session.clone(),
+            url: String::new(),
+            title: String::new(),
+            loading: false,
+            favicon: None,
+            owner: Owner::User,
+            incognito: false,
+            active: false,
+            can_back: false,
+            can_forward: false,
+            dialog: None,
+            file_chooser: None,
+            driving: None,
+            blocked: 0,
+            hold: Some(TabHold {
+                session,
+                title: None,
+                reason: None,
+                since: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_held_tab_names_the_waiting_session_by_its_title_only_when_the_store_has_one() {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let mut store = SessionDatabase::open_state(&state).unwrap();
+        let mut titled = Session::<Message, Value, Value>::new(MODEL, CWD);
+        titled.set_title(TITLE.to_owned());
+        store.save(&titled, None).unwrap();
+        let untitled = Session::<Message, Value, Value>::new(MODEL, CWD);
+        store.save(&untitled, None).unwrap();
+        let browsers = Browsers::new(&state);
+
+        let tabs = browsers.titled(vec![
+            held_by(titled.id.to_string()),
+            held_by(untitled.id.to_string()),
+            held_by(SessionId::generate().to_string()),
+            held_by(NOT_A_SESSION.to_owned()),
+        ]);
+
+        let titles: Vec<Option<&str>> = tabs
+            .iter()
+            .map(|tab| tab.hold.as_ref().unwrap().title.as_deref())
+            .collect();
+        assert_eq!(titles, [Some(TITLE), None, None, None]);
     }
 }

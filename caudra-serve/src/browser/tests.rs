@@ -25,6 +25,7 @@ use caudra_browser::dom::GRAB_CHANGED;
 use caudra_browser::extensions::Extension;
 #[cfg(unix)]
 use caudra_browser::extensions::HEADLESS_SHELL;
+use caudra_browser::hold::Held;
 use caudra_browser::ports::ListeningPort;
 use caudra_browser::profile::{self, NAME_INVALID, NAME_RESERVED};
 use caudra_browser::render::{Frame, Theme};
@@ -32,13 +33,13 @@ use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::wire::{
     AssignProfile, BrowserStatus, ClientMessage, ConsoleEntry, CookieFormat, CookieImport,
-    CookieReport, CreateProfile, DevtoolsTicketReply, DomainCookies,
-    DevtoolsTicketRequest, Dialog, DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest,
-    DomInputError, DomInputKind, DomTarget, DomTouchPoint, Download, DownloadState,
-    FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent,
-    KeyInput, MouseButton, MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader,
-    STREAM_PROTOCOL_VERSION, ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea,
-    TabSummary, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
+    CookieReport, CreateProfile, DevtoolsTicketReply, DevtoolsTicketRequest, Dialog,
+    DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest, DomInputError, DomInputKind,
+    DomTarget, DomTouchPoint, DomainCookies, Download, DownloadState, FRAME_FORMAT_VERSION,
+    FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton,
+    MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader, STREAM_PROTOCOL_VERSION,
+    ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea, TabHold, TabSummary, TouchEvent,
+    TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
@@ -138,6 +139,7 @@ const SKIPPED: &str = "skipped: no Chrome or Chromium on this machine";
 const CAPABILITY: &str = "c00112233445566778899aabbccddeeff";
 const DOC: &str = "d1";
 const PROJECT_ID: &str = "p1";
+const SESSION: &str = "s1";
 const OTHER_PROJECT_ID: &str = "p2";
 const WORK_PROFILE: &str = "work";
 const QA_PROFILE: &str = "qa";
@@ -431,6 +433,7 @@ fn call_in(directory: &Path, request: AgentRequest) -> AgentCall {
     AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: directory.to_owned(),
+        session: Some(SESSION.to_owned()),
         request,
     }
 }
@@ -841,6 +844,7 @@ fn a_terminal_without_a_server_is_told_to_start_one() {
     let call = AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
+        session: None,
         request: AgentRequest::Status,
     };
 
@@ -1392,7 +1396,7 @@ fn a_shared_profile_keeps_each_projects_tabs_to_itself() {
 }
 
 #[test]
-fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it() {
+fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_from_the_session() {
     let Some(fixture) = Fixture::with_real_browser() else {
         return;
     };
@@ -1446,9 +1450,23 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it()
             .body,
     )
     .unwrap();
+    let AgentReply::Ok(held) = fixture.agent(&fixture.call(AgentRequest::Status)) else {
+        panic!("no status for the project once the user took its tab");
+    };
+    let reopened = fixture.agent(&fixture.call(open(PAGE.to_owned())));
 
     assert!(matches!(observed, AgentReply::Ok(_)), "{observed:?}");
     assert_eq!(listed["profile"], profile::auto_name(&fixture.id));
+    let held = &held["tabs"][0];
+    assert_eq!(
+        (&held["held_by_user"], held.get("title"), held.get("url")),
+        (&json!(true), None, None),
+        "{held}"
+    );
+    assert!(
+        matches!(&reopened, AgentReply::Held(Held { tab: held, .. }) if *held == tab),
+        "{reopened:?}"
+    );
     assert_eq!(
         listed["tabs"]
             .as_array()
@@ -2358,6 +2376,24 @@ fn tab_summary() -> TabSummary {
         }),
         driving: None,
         blocked: 3,
+        hold: None,
+    }
+}
+
+/// A tab the user took from a session, which waits for them to hand it back.
+fn held_tab_summary() -> TabSummary {
+    TabSummary {
+        id: "8A21".to_owned(),
+        active: false,
+        dialog: None,
+        file_chooser: None,
+        hold: Some(TabHold {
+            session: "7f9c2ba4-e88f-4c3b-9d1e-2a6b0f0c3d55".to_owned(),
+            title: Some("Order the parts".to_owned()),
+            reason: Some("log in to the shop".to_owned()),
+            since: 1_764_400_000_000,
+        }),
+        ..tab_summary()
     }
 }
 
@@ -2389,7 +2425,7 @@ fn server_messages() -> Vec<ServerMessage> {
             devtools: true,
         },
         ServerMessage::Tabs {
-            tabs: vec![tab_summary(), driven_tab_summary()],
+            tabs: vec![tab_summary(), driven_tab_summary(), held_tab_summary()],
             active: Some(tab()),
         },
         ServerMessage::Viewport {
@@ -2440,7 +2476,6 @@ fn server_messages() -> Vec<ServerMessage> {
             },
             project: String::new(),
         },
-        ServerMessage::OwnerBlocked { tab: tab() },
         ServerMessage::AgentCursor {
             tab: tab(),
             x: 120.5,
@@ -2718,7 +2753,11 @@ fn client_messages() -> Vec<ClientMessage> {
             }],
         },
         ClientMessage::TakeControl,
-        ClientMessage::Release,
+        ClientMessage::HandBack {
+            note: Some("logged in, the cart is ready".to_owned()),
+        },
+        ClientMessage::HandBack { note: None },
+        ClientMessage::StopWaiting,
         ClientMessage::Steer {
             text: "use the work address".to_owned(),
         },

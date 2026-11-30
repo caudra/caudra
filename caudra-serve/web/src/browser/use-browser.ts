@@ -28,7 +28,7 @@ import {
 } from "./console"
 import { browserFor, holdDiscovery } from "./discovery"
 import type { DomMessage } from "./dom-messages"
-import { installing, ownership, startable } from "./model"
+import { installing, startable } from "./model"
 import type {
   BrowserStatus,
   ClientMessage,
@@ -46,7 +46,6 @@ type AgentCursor = Extract<ServerMessage, { type: "agentCursor" }>
 export type PageSize = { width: number; height: number }
 const MAX_DOWNLOADS = 30
 const NO_LINES: ConsoleLine[] = []
-const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
 const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
 
 /** What the page's socket tells most often. Only the parts that show a value read it, so a console
@@ -163,16 +162,11 @@ export function useBrowserPage(
   )
   const send = useCallback(
     (message: ClientMessage) => {
-      const tab = currentRef.current
-      if (tab && ownership(tab, message) === "takeControl") {
-        setError(OWNER_BLOCKED)
-        return
-      }
       if (message.type === "newTab")
         waitingForNewTab.current = new Set(feed.getState().tabs.map((tab) => tab.id))
       rawSend(message)
     },
-    [feed, rawSend, setError]
+    [feed, rawSend]
   )
   const subscribe = useCallback((listener: (frame: Frame) => void) => {
     frameListener.current = listener
@@ -294,10 +288,6 @@ export function useBrowserPage(
                 message.download
               ].slice(-MAX_DOWNLOADS)
             )
-            break
-          case "ownerBlocked":
-            setGrabbing(false)
-            setError(OWNER_BLOCKED)
             break
           case "error":
             waitingForNewTab.current = null

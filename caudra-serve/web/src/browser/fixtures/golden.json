@@ -1,10 +1,10 @@
 {
-  "protocol": 6,
+  "protocol": 7,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 6,
+      "protocol": 7,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -32,7 +32,8 @@
             "mode": "selectMultiple"
           },
           "driving": null,
-          "blocked": 3
+          "blocked": 3,
+          "hold": null
         },
         {
           "id": "8A20",
@@ -53,7 +54,30 @@
             "paused": true,
             "waiting": "the page shows a human check"
           },
-          "blocked": 3
+          "blocked": 3,
+          "hold": null
+        },
+        {
+          "id": "8A21",
+          "url": "http://localhost:5173/",
+          "title": "Dev server",
+          "loading": false,
+          "favicon": "data:image/png;base64,iVBORw0KGgo=",
+          "owner": "user",
+          "incognito": false,
+          "active": false,
+          "canBack": true,
+          "canForward": false,
+          "dialog": null,
+          "fileChooser": null,
+          "driving": null,
+          "blocked": 3,
+          "hold": {
+            "session": "7f9c2ba4-e88f-4c3b-9d1e-2a6b0f0c3d55",
+            "title": "Order the parts",
+            "reason": "log in to the shop",
+            "since": 1764400000000
+          }
         }
       ],
       "active": "8A1F"
@@ -114,10 +138,6 @@
         "state": "completed",
         "bytes": 2048
       }
-    },
-    {
-      "type": "ownerBlocked",
-      "tab": "8A1F"
     },
     {
       "type": "agentCursor",
@@ -239,7 +259,7 @@
     },
     {
       "type": "hello",
-      "protocol": 6,
+      "protocol": 7,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -438,7 +458,15 @@
       "type": "takeControl"
     },
     {
-      "type": "release"
+      "type": "handBack",
+      "note": "logged in, the cart is ready"
+    },
+    {
+      "type": "handBack",
+      "note": null
+    },
+    {
+      "type": "stopWaiting"
     },
     {
       "type": "steer",
@@ -1008,7 +1036,8 @@
           "mode": "selectMultiple"
         },
         "driving": null,
-        "blocked": 3
+        "blocked": 3,
+        "hold": null
       }
     ],
     "install": {

@@ -421,6 +421,7 @@ mod tests {
         "browser.dialog",
         "browser.run",
         "browser.step",
+        "browser.handoff",
         "pstack.log",
         "pstack.orch",
         "pstack.statechart",

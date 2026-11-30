@@ -128,9 +128,9 @@ const NAVIGATE: ClientMessage = { type: "navigate", url: "https://example.org/" 
 const DRIVING = { run: "brn_1", goal: "Sign up", paused: false, waiting: null }
 
 test.each([
-  ["sends input to an agent tab a run drives", DRIVING, [NAVIGATE]],
-  ["holds input back from an agent tab no run drives", null, []],
-])("%s", async (_name, driving, expected) => {
+  ["sends input to an agent tab a run drives", DRIVING],
+  ["sends input to an agent tab no run drives, which the server then gives the user", null],
+])("%s", async (_name, driving) => {
   const page = await mountPage()
   await act(async () => {
     tell({ type: "hello", protocol: STREAM_PROTOCOL_VERSION, frameFormat: FRAME_FORMAT_VERSION, kind: "dom", devtools: false })
@@ -140,7 +140,7 @@ test.each([
 
   act(() => page.shown!.send(NAVIGATE))
 
-  expect(sent).toEqual(expected)
+  expect(sent).toEqual([NAVIGATE])
 })
 
 test("a run's steps and the page size reach the feed without drawing the page", async () => {

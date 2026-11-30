@@ -4,11 +4,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use std::time::Duration;
 
-use caudra_browser::USER_CONTROLS;
-use caudra_browser::agent::AgentRequest;
-use caudra_browser::codrive::{
-    Likely, MAX_LIKELY, RUN_PAUSED, RunEvent, RunStep, StepStatus, USER_ACTIVE,
-};
+use caudra_browser::agent::{AgentError, AgentRequest};
+use caudra_browser::codrive::{Likely, MAX_LIKELY, RUN_PAUSED, RunEvent, RunStep, StepStatus};
 use caudra_browser::marks::{Image, JPEG};
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_decision::{
@@ -33,10 +30,10 @@ const BAD_REQUEST: u16 = 400;
 const MAX_STALE_RETRIES: usize = 3;
 /// Actions in a row the browser may refuse otherwise.
 const MAX_FAILED_ACTIONS: usize = 3;
-/// Actions in a row the user's input may hold back once the run saw them idle.
+/// Actions in a row the user's pause may hold back once the run saw it lifted.
 const MAX_HELD_ACTIONS: usize = 10;
-/// How long one call of a run waits in all for the user to resume it or stop using the tab before
-/// it stops for them. It fits well within the `code` call that runs it.
+/// How long one call of a run waits in all for the user to resume it before it stops for them.
+/// It fits well within the `code` call that runs it.
 pub(super) const HOLD_WAIT: Duration = Duration::from_secs(30);
 /// How often a held run looks again.
 pub(super) const HOLD_POLL: Duration = Duration::from_millis(250);
@@ -55,8 +52,6 @@ pub(super) const CHALLENGE_HANDOFF: &str =
 const CHALLENGE_STOP: &str = "the page shows a human check the engine would not get past";
 pub(super) const PAUSED: &str =
     "the user paused the run; resume it once they let it go on, or ask them to";
-pub(super) const USER_BUSY: &str =
-    "the user kept using the tab; resume the run once they are done";
 pub(super) const TAKEN_OVER: &str =
     "the user took the tab over; resume the run once they hand it back";
 const DIALOG_OPEN: &str =
@@ -95,7 +90,7 @@ enum Took {
     Step,
     Stale,
     Failed,
-    /// The user's input held the action back.
+    /// The user's pause held the action back.
     Held,
 }
 
@@ -158,7 +153,7 @@ impl<'a> Drive<'a> {
                 Ok(Took::Held) => {
                     held += 1;
                     if held > MAX_HELD_ACTIONS {
-                        return Ending::needs(Need::User, USER_BUSY);
+                        return Ending::needs(Need::User, PAUSED);
                     }
                     continue;
                 }
@@ -207,7 +202,7 @@ impl<'a> Drive<'a> {
                 };
                 return Err(ending.into());
             }
-            Plan::Handoff(_) => return Err(Ending::needs(Need::User, CHALLENGE_HANDOFF).into()),
+            Plan::Handoff(_) => return Err(Ending::handoff(CHALLENGE_HANDOFF).into()),
             Plan::Stop(_) => return Err(Ending::blocked(CHALLENGE_STOP).into()),
             Plan::Guess(p) => return Err(self.lost(guessed(p)).into()),
             Plan::Unsure(candidates) => {
@@ -228,14 +223,14 @@ impl<'a> Drive<'a> {
         Ok(took)
     }
 
-    /// The page once the user lets the run act: after their input stops and out of their pause,
-    /// waiting for both while the call's [`HOLD_WAIT`] lasts.
+    /// The page once the user lets the run act, out of their pause, waiting for it while the
+    /// call's [`HOLD_WAIT`] lasts.
     async fn ready(&mut self, screen: bool) -> Result<Observation, Halt> {
         let mut observation = self.observe(screen, Vec::new()).await?;
         let mut held_back = false;
-        while let Some(reason) = held(&observation) {
+        while paused(&observation) {
             if self.waited >= HOLD_WAIT {
-                return Err(Ending::needs(Need::User, reason).into());
+                return Err(Ending::needs(Need::User, PAUSED).into());
             }
             self.driver.clock.sleep(HOLD_POLL).await;
             self.waited += HOLD_POLL;
@@ -310,9 +305,9 @@ impl<'a> Drive<'a> {
             crops,
             run: Some(self.id.to_string()),
         };
-        let observed = self.driver.ask(request).await.map_err(Ending::blocked)?;
-        let mut observation: Observation = serde_json::from_value(observed)
-            .map_err(|error| Ending::blocked(error.to_string()))?;
+        let observed = self.driver.ask(request).await.map_err(Ending::refused)?;
+        let mut observation: Observation =
+            serde_json::from_value(observed).map_err(|error| Ending::blocked(error.to_string()))?;
         self.run.tab = Some(observation.tab.clone());
         if let Some(allowed) = &self.run.allowed_origins
             && !allowed_origin(&observation.url, allowed)
@@ -514,14 +509,14 @@ impl<'a> Drive<'a> {
                 }
                 (outcome(&reply), Took::Step)
             }
-            Err(message) if message.contains(STALE_ELEMENT) => return Ok(Took::Stale),
-            Err(message) if message.contains(USER_ACTIVE) || message.contains(RUN_PAUSED) => {
+            Err(AgentError::Held(held)) => return Err(Ending::taken(held).into()),
+            Err(AgentError::Refused(message)) if message.contains(STALE_ELEMENT) => {
+                return Ok(Took::Stale);
+            }
+            Err(AgentError::Refused(message)) if message.contains(RUN_PAUSED) => {
                 return Ok(Took::Held);
             }
-            Err(message) if message.contains(USER_CONTROLS) => {
-                return Err(Ending::needs(Need::User, TAKEN_OVER).into());
-            }
-            Err(message) => (
+            Err(AgentError::Refused(message)) => (
                 format!("failed: {}", clip(&message, ERROR_CHARS)),
                 Took::Failed,
             ),
@@ -789,16 +784,12 @@ fn outcome(reply: &Value) -> String {
     }
 }
 
-/// Why the user holds the run back, `None` when it may act.
-fn held(observation: &Observation) -> Option<&'static str> {
-    let control = observation.run.as_ref()?;
-    if control.user_active {
-        Some(USER_BUSY)
-    } else if control.paused && !control.step {
-        Some(PAUSED)
-    } else {
-        None
-    }
+/// Whether the user's pause holds the run back.
+fn paused(observation: &Observation) -> bool {
+    observation
+        .run
+        .as_ref()
+        .is_some_and(|control| control.paused && !control.step)
 }
 
 /// The step status viewers see for `plan`, `None` while it is still being decided.

@@ -5,7 +5,6 @@ import { ACTIVE_TASKS } from "@/acp/tasks"
 import { attribution, type Attribution, type BatchEntry, type DeferredOutput, type StructuredEvent, type StructuredNotification, type ToolOutput } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
 import { childCallId, childPath } from "@/chat/child-calls"
-import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { recordDecision, type DecisionEvent } from "@/chat/decisions"
 import { applyTool, callFields, defined, draftOf, markOpen, mint, nestedChild, notice, put, settled, tool, type Draft } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
@@ -27,7 +26,7 @@ const CHUNK_ROLES = {
   agent_thought_chunk: "thought",
 } as const satisfies Record<string, Role>
 
-export const EMPTY_TRANSCRIPT: Transcript = { entities: {}, turns: NO_TURNS, children: {}, openCalls: [], revision: 0 }
+export const EMPTY_TRANSCRIPT: Transcript = { entities: {}, turns: NO_TURNS, openCalls: [], revision: 0 }
 
 export function guidanceQueuedText(label: string): string {
   return `Guidance queued for ${label}.`
@@ -59,7 +58,6 @@ export function emptySession(id: string, cwd: string | null, node: NodeId = SELF
     usage: null,
     childConversations: {},
     delegations: {},
-    childTier: null,
     prefill: NO_PREFILL,
     childPrefill: {},
   }
@@ -87,8 +85,7 @@ export function itemsOf(transcript: Pick<Transcript, "entities" | "turns">): Cha
   return transcriptKeys(transcript.turns).map((key) => transcript.entities[key])
 }
 
-/** The session as it was before the prompt `key` and all that followed it.
- * A Vendor child's calls belong to no turn, so they stay. */
+/** The session as it was before the prompt `key` and all that followed it. */
 export function sessionBefore(session: ChatSession, key: string): ChatSession | null {
   const turns = turnsBefore(session.turns, key)
   if (turns === null) return null
@@ -98,7 +95,6 @@ export function sessionBefore(session: ChatSession, key: string): ChatSession | 
     totals = addUsage(totals, turnUsage(turns.byId[id]))
     for (const kept of turnKeys(turns.byId[id])) entities[kept] = session.entities[kept]
   }
-  for (const calls of Object.values(session.children)) for (const call of calls) entities[call] = session.entities[call]
   const openCalls = session.openCalls.filter((key) => key in entities)
   return { ...session, entities, turns, openCalls, totals, revision: session.revision + 1 }
 }
@@ -553,11 +549,6 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       session.subagents = known
         ? session.subagents.map((existing) => (existing === known ? row : existing))
         : [...session.subagents, row]
-      if (row.childSessionId === undefined) {
-        const key = vendorCardKey(row.id)
-        const card = draft.entities[key]
-        put(draft, card?.type === "subagent" ? { ...card, subagent: row } : { type: "subagent", key, subagent: row })
-      }
       if (row.state !== "working") {
         unsettle(draft, (subagentId) => subagentId === row.id)
       }

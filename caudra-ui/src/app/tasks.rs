@@ -1025,7 +1025,7 @@ impl App {
         let listed = |card: &&TaskCard| match card.kind {
             JobKind::Agent => true,
             JobKind::Question => card.active(),
-            JobKind::Shell => false,
+            JobKind::Shell | JobKind::BrowserWait => false,
         };
         for card in runtime.iter().filter(listed) {
             if rows.insert(Arc::from(card.task_id.as_str())) {

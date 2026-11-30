@@ -1450,7 +1450,6 @@ impl Starter<'_> {
             boolean_options: self.ctx.client.boolean_options,
             show_decisions,
             updates: self.ctx.client.updates.clone(),
-            child_tier: self.ctx.client.child_tier,
             children: Children::default(),
             announced: Vec::new(),
             commands: Vec::new(),

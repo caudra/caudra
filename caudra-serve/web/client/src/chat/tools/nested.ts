@@ -14,6 +14,9 @@ export const PRINTED = "Printed"
 export const RETURNED = "Returned"
 const REFUSED = "Refused"
 
+const parsedByValue = new WeakMap<object, ToolOutput | null>()
+const callsByEntry = new WeakMap<BatchEntry | CodeCall, NestedCall>()
+
 /** Outputs made to be looked at, and the todo list, which a call inside another one shows open. */
 const SHOWN_OUTPUTS: ReadonlySet<OutputKind> = new Set(["Image", "SavedImage", "HtmlRender", "TodoList"])
 
@@ -179,27 +182,56 @@ export function snippetSource(input: unknown): string {
 /** A nested call's output, where it reads as one. */
 export function parsedOutput(value: unknown): ToolOutput | null {
   if (value === undefined) return null
+  if (typeof value !== "object" || value === null) return parse(value)
+  const known = parsedByValue.get(value)
+  if (known !== undefined) return known
+  const parsed = parse(value)
+  parsedByValue.set(value, parsed)
+  return parsed
+}
+
+function parse(value: unknown): ToolOutput | null {
   const parsed = toolOutputSchema.safeParse(value)
   return parsed.success ? parsed.data : null
+}
+
+/** The nested call an entry made under `ranBy`, the one made before while
+ * neither changed, so a progress frame leaves the calls it did not touch alone. */
+function sameCall<T extends BatchEntry | CodeCall>(entry: T, ranBy: Runner | undefined, make: (entry: T, ranBy: Runner | undefined) => NestedCall): NestedCall {
+  const known = callsByEntry.get(entry)
+  if (known !== undefined && known.ranBy?.key === ranBy?.key && known.ranBy?.id === ranBy?.id) return known
+  const call = make(entry, ranBy)
+  callsByEntry.set(entry, call)
+  return call
 }
 
 /** The calls `output` ran as nested calls of `runner`: a batch's entries or a snippet's host calls. */
 function callsOf(output: ToolOutput | null, runner: Runner | undefined): NestedCall[] {
   if (output === null) return []
-  if ("Batch" in output) return batchCalls(output.Batch.entries, runner)
-  return "Code" in output ? snippetCalls(output.Code.calls, runner) : []
+  if ("Batch" in output) return output.Batch.entries.map((entry, index) => sameCall(entry, ranByCall(runner, index), batchCall))
+  return "Code" in output ? (output.Code.calls ?? []).map((call, index) => sameCall(call, ranByCall(runner, index), hostCall)) : []
+}
+
+/** The calls the batch or snippet `call` ran, as nested calls of it. */
+export function innerCalls(call: NestedCall): NestedCall[] {
+  return callsOf(parsedOutput(call.output), call.ranBy)
+}
+
+/** The calls the batch or snippet of the row `root` ran so far, as nested calls of it. */
+export function rowCalls(root: ToolItem): NestedCall[] {
+  const output = root.call.structured?.output
+  return callsOf(output === undefined || "deferred" in output ? null : output, rowRunner(root))
 }
 
 /** The call `id` that the batch or snippet of the row `root` ran, itself or through
  * calls of its own, as its row draws it, or null where its output does not hold it yet. */
 export function nestedCallOf(root: ToolItem, id: string): NestedCall | null {
-  const output = root.call.structured?.output
-  let calls = callsOf(output === undefined || "deferred" in output ? null : output, rowRunner(root))
+  let calls = rowCalls(root)
   let found: NestedCall | null = null
   for (const index of childPath(root.id, id)) {
     found = calls[index] ?? null
     if (found === null) return null
-    calls = callsOf(parsedOutput(found.output), found.ranBy)
+    calls = innerCalls(found)
   }
   return found
 }

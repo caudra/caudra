@@ -1,4 +1,4 @@
-import { memo, useContext, useMemo, type ReactNode } from "react"
+import { memo, useContext, useMemo } from "react"
 
 import { askAbout, attend, attendCall } from "#web/chat/attention"
 import { isOpen } from "@/chat/calls"
@@ -41,9 +41,8 @@ export const REVIEW_APPROVAL = "Review"
  * never does. Its line only opens and closes it; `Open full` takes its
  * file or change to the workbench. While it runs, and after that for as long
  * as it is the last row, its body never gets shorter. Under another row it
- * draws no box (`frameOf`), and `children`, a Vendor child's card, go under
- * its body one level deeper. */
-export const ToolView = memo(function ToolView({ item, children }: { item: ToolItem; children?: ReactNode }) {
+ * draws no box (`frameOf`). */
+export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
   const { sessionId = "" } = useContext(ServicesContext)
   const depth = useNestingDepth()
   const transcript = useContext(TranscriptContext)
@@ -112,21 +111,21 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
             <ProvenanceNote call={call} />
           </div>
         )}
-        {children && <div className="tool-child">{children}</div>}
       </Nest>
     </section>
   )
 })
 
 /** The call `id` names in the transcript around it, or the card of the child
- * it started, with the documents it made. A Vendor child's card goes under
- * the call, inside its frame. */
+ * it started, with the documents it made. */
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
   if (item?.type !== "tool") return null
   return (
     <>
-      <DelegatedCall callId={item.call.toolName === DELEGATING_TOOL ? item.id : null} item={item} call={(card) => <ToolView item={item}>{card}</ToolView>} />
+      <DelegatedCall callId={item.call.toolName === DELEGATING_TOOL ? item.id : null} item={item}>
+        <ToolView item={item} />
+      </DelegatedCall>
       {documentMedia(item.call.structured?.documents).map((document) => (
         <MediaRow key={mediaKey(document)} item={document} />
       ))}

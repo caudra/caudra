@@ -41,6 +41,7 @@ const CANCELLED_STATE: &str = "cancelled";
 pub(crate) const QUESTION_WAITING: &str = "waiting for your answer";
 const QUESTION_ANSWERED: &str = "answered";
 const QUESTION_WITHDRAWN: &str = "withdrawn";
+const BROWSER_WAITING: &str = "waiting for you to hand the tab back";
 const QUESTION_DELIVERY_LEAD: &str = "Question";
 
 pub(crate) fn is_shell_delivery(origin: &TaskEventOrigin, text: &str) -> bool {
@@ -96,7 +97,9 @@ fn indented(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 pub(crate) fn details(task: &TaskCard, width: u16) -> (Vec<Line<'static>>, LinkMap) {
     match task.kind {
         JobKind::Agent => markdown_body(&task_details(task), width),
-        JobKind::Shell | JobKind::Question => literal_body(&task_details(task), width),
+        JobKind::Shell | JobKind::Question | JobKind::BrowserWait => {
+            literal_body(&task_details(task), width)
+        }
     }
 }
 
@@ -107,6 +110,7 @@ pub(crate) fn shown_state(task: &TaskCard) -> &str {
         (JobKind::Question, _) if task.active() => QUESTION_WAITING,
         (JobKind::Question, SUCCEEDED_STATE) => QUESTION_ANSWERED,
         (JobKind::Question, CANCELLED_STATE) => QUESTION_WITHDRAWN,
+        (JobKind::BrowserWait, _) if task.active() => BROWSER_WAITING,
         (_, state) => state,
     }
 }
@@ -267,7 +271,7 @@ pub(crate) fn render(
             rows.push(None);
         }
         let title = match task.kind {
-            JobKind::Agent | JobKind::Question => &task.label,
+            JobKind::Agent | JobKind::Question | JobKind::BrowserWait => &task.label,
             JobKind::Shell => &task.task_id,
         };
         let mut heading = vec![

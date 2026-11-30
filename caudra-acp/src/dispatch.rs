@@ -34,7 +34,7 @@ use crate::asks::{ClientProfile, cancel_unsent, permission_answer, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
 use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
 use crate::child_work::{
-    BackgroundOutcome, ChildTier, SUBAGENT_CANCEL, StopOutcome, TASK_BACKGROUND, TASK_KILL,
+    BackgroundOutcome, ChildView, SUBAGENT_CANCEL, StopOutcome, TASK_BACKGROUND, TASK_KILL,
     agent_background, promotion_refused, shell_stop, split_child_session, unknown_task,
 };
 use crate::errors::{
@@ -493,18 +493,19 @@ impl Server {
             catalog,
             client.structured,
         );
-        if ChildTier::of(&request.client_capabilities) == ChildTier::Sessions {
+        if client.child_view == ChildView::Sessions {
             methods::advertise_child_sessions(&mut response);
         }
         if let Some(connection) = self.connections.get_mut(&connection) {
             connection.outbound.structured(client.structured);
             connection.outbound.renders(&client.ask_caps());
+            connection.outbound.child_view(client.child_view);
             connection.client = Some(client);
         }
         Ok(AgentResponse::InitializeResponse(response))
     }
 
-    fn client(&self, connection: ConnectionId) -> Option<&ClientProfile> {
+    pub(crate) fn client(&self, connection: ConnectionId) -> Option<&ClientProfile> {
         self.connections.get(&connection)?.client.as_ref()
     }
 
@@ -519,11 +520,7 @@ impl Server {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        if let Some((parent, _)) = split_child_session(&request.session_id)
-            && self
-                .active(&parent)
-                .is_ok_and(|state| state.child_tier == ChildTier::Sessions)
-        {
+        if let Some((parent, _)) = split_child_session(&request.session_id) {
             request.session_id = parent;
         }
         let session = self

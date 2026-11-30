@@ -26,7 +26,7 @@ import { dockBlock } from "@/chat/children/dock"
 import type { Standing } from "@/chat/children/standing"
 import { earlierThan } from "@/chat/children/reconcile"
 import { childPath, childShown, listedChild, type ChildShown } from "@/chat/children/session"
-import { childTranscript, ParentContext, projectedTranscript, useParent, useStanding, useSubagent } from "./source"
+import { childTranscript, ParentContext, useParent, useStanding, useSubagent } from "./source"
 import { UnreadGuidance } from "./unread-guidance"
 import {
   CLOSE_CONVERSATION,
@@ -40,7 +40,7 @@ import {
   TRY_AGAIN,
 } from "@/chat/children/words"
 
-const SHOWN_TEXT: Record<Exclude<ChildShown, "rows" | "calls">, string> = {
+const SHOWN_TEXT: Record<Exclude<ChildShown, "rows">, string> = {
   loading: LOADING_CONVERSATION,
   empty: NO_MESSAGES,
   failed: CONVERSATION_FAILED,
@@ -140,7 +140,7 @@ function useDockBlock(sessionId: string, subagent: Subagent | undefined, past: b
 }
 
 /** Why the view shows no rows: it loads, the conversation is empty, or it cannot be read here. */
-function ShownLine({ shown, retry }: { shown: Exclude<ChildShown, "rows" | "calls">; retry: () => void }) {
+function ShownLine({ shown, retry }: { shown: Exclude<ChildShown, "rows">; retry: () => void }) {
   return (
     <div className="child-shown" role="status" data-testid="child-shown" data-shown={shown}>
       <p>{SHOWN_TEXT[shown]}</p>
@@ -158,8 +158,7 @@ function ShownLine({ shown, retry }: { shown: Exclude<ChildShown, "rows" | "call
  * the parent chat's `actions` in its head where it covers the parent's strip.
  * `subagentId` is the key the conversation is kept under: a child's id, a
  * listed task's, or a past run's. A child the session holds no row of stands
- * on the row its listed task makes, and one whose conversation this page
- * cannot read shows the calls its parent was told of. On a phone it is a
+ * on the row its listed task makes. On a phone it is a
  * dialog over the page, which keeps focus inside it. */
 export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }: { sessionId: string; subagentId: string; mode: SideViewMode; ready: boolean; seat?: ReactNode; actions?: ReactNode }) {
   const parent = useContext(ParentContext)!
@@ -182,22 +181,20 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
   const stopChild = useApp((state) => state.stopChild)
   const editDiff = useApp((state) => state.editDiff)
   const childSessionId = subagent?.childSessionId ?? `${sessionId}/${task?.task_id ?? subagentId}`
-  const calls = shown === "calls"
-  const rowsSessionId = calls ? sessionId : childSessionId
   const showDecisions = useApp(state => state.sessionControls[sessionId]?.showDecisions ?? true)
-  const transcript = useMemo(() => (calls ? projectedTranscript : childTranscript)(parent, subagentId), [calls, parent, subagentId])
+  const transcript = useMemo(() => childTranscript(parent, subagentId), [parent, subagentId])
   const services = useMemo<ChatServices>(
     () => ({
-      sessionId: rowsSessionId,
+      sessionId: childSessionId,
       rootSessionId: sessionId,
       childConversation: true,
       lane: subagentId,
       showDecisions,
-      outputPage: (id, handle, offset) => outputPage(rowsSessionId, id, handle, offset),
+      outputPage: (id, handle, offset) => outputPage(childSessionId, id, handle, offset),
       stopChild: ready ? (id, kind) => stopChild(sessionId, id, kind) : undefined,
       editDiff: (request) => editDiff(sessionId, request),
     }),
-    [rowsSessionId, sessionId, subagentId, outputPage, stopChild, editDiff, ready, showDecisions]
+    [childSessionId, sessionId, subagentId, outputPage, stopChild, editDiff, ready, showDecisions]
   )
   const read = useCallback(() => readEarlier(sessionId, subagentId), [readEarlier, sessionId, subagentId])
   const earlier = useMemo<EarlierPage | null>(() => (earlierAt === null ? null : { reading: readingEarlier, failed, read }), [earlierAt, readingEarlier, failed, read])
@@ -242,9 +239,9 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
       head={head}
       marks={{ "data-testid": "child-view", "data-child": subagentId, [FIND_LANE]: true }}
     >
-      {shown === "rows" || calls ? (
+      {shown === "rows" ? (
         <ServicesContext value={services}>
-          <MessageList key={rowsSessionId} transcript={transcript} sessionId={rowsSessionId} rootSessionId={sessionId} scope={childSessionId} running={working} turnFooter={calls ? undefined : childTurnFooter} earlier={calls ? null : earlier} reveal={reveal?.keys} expand={reveal?.expand} onRevealed={revealed} />
+          <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} rootSessionId={sessionId} scope={childSessionId} running={working} turnFooter={childTurnFooter} earlier={earlier} reveal={reveal?.keys} expand={reveal?.expand} onRevealed={revealed} />
         </ServicesContext>
       ) : (
         <ShownLine shown={shown} retry={read} />

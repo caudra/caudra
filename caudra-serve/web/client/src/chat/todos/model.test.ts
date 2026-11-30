@@ -3,7 +3,6 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import type { ToolPreview } from "@/acp/structured"
 import { childReads, reduceChildren } from "@/chat/children/session"
-import { projectedId } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
 import focusVectors from "@/chat/todos/focus-vectors.json"
@@ -49,8 +48,8 @@ function session(events: ChatEvent[], now: number | null = NOW, base = emptySess
   return reduceChildren(reduce(base, events, now), events, now, now !== null)
 }
 
-function spawned(childSessionId?: string): ChatEvent {
-  return { type: "subagent", report: { sessionId: PARENT, subagentId: CHILD, label: LABEL, state: "working", ...(childSessionId === undefined ? {} : { childSessionId, parentToolCallId: "delegate" }) } }
+function spawned(childSessionId: string): ChatEvent {
+  return { type: "subagent", report: { sessionId: PARENT, subagentId: CHILD, label: LABEL, state: "working", childSessionId, parentToolCallId: "delegate" } }
 }
 
 const inChild = (event: ChatEvent): ChatEvent => ({ type: "child", subagentId: CHILD, event })
@@ -108,13 +107,6 @@ describe("the list a conversation shows", () => {
 describe("a child's list", () => {
   test("comes from the conversation of a child with a session of its own, apart from the parent's", () => {
     const shown = session([written(FIRST_CALL, FIRST), spawned(`${PARENT}/${CHILD}`), inChild(written(SECOND_CALL, SECOND))])
-
-    expect(todosOf(shown, CHILD)).toEqual(SECOND)
-    expect(todosOf(shown, null)).toEqual(FIRST)
-  })
-
-  test("comes from the calls the server projects on the parent for a Vendor child", () => {
-    const shown = session([written(FIRST_CALL, FIRST), spawned(), wire(projectedId(CHILD, SECOND_CALL), "completed", { subagentId: CHILD, output: { TodoList: SECOND } }, "tool_call")])
 
     expect(todosOf(shown, CHILD)).toEqual(SECOND)
     expect(todosOf(shown, null)).toEqual(FIRST)

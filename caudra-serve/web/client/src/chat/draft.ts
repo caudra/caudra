@@ -4,7 +4,6 @@ import { caudraMeta } from "@/acp/meta"
 import { structuredTool, type StructuredTool } from "@/acp/structured"
 import { advance, clears, isOpen, runOf, UNANNOUNCED_RUN, type CallRun, type Said } from "@/chat/calls"
 import { runsCalls, splitChildId } from "@/chat/child-calls"
-import { projected } from "@/chat/children/vendor/ids"
 import { settleCallDecisions } from "@/chat/decisions"
 import { editTurns, type TurnsEdit } from "@/chat/turns"
 import type { CallDetail, ChatItem, ChatSession, NoticeItem, ToolCallState, ToolItem } from "@/chat/types"
@@ -16,9 +15,8 @@ const TOOL_PREFIX = "tool:"
 export interface Draft {
   session: ChatSession
   entities: Record<string, ChatItem>
-  children: Record<string, readonly string[]>
   openCalls: string[]
-  owned: { entities: boolean; children: boolean }
+  ownsEntities: boolean
   turns: TurnsEdit
   /** When the events happened, or null for ones a load replays. */
   now: number | null
@@ -29,9 +27,8 @@ export function draftOf(session: ChatSession, now: number | null, live: number |
   return {
     session: { ...session },
     entities: session.entities as Record<string, ChatItem>,
-    children: session.children as Record<string, readonly string[]>,
     openCalls: session.openCalls as string[],
-    owned: { entities: false, children: false },
+    ownsEntities: false,
     turns: editTurns(session.turns),
     now,
     live,
@@ -39,14 +36,14 @@ export function draftOf(session: ChatSession, now: number | null, live: number |
 }
 
 export function settled(draft: Draft): ChatSession {
-  const { session, entities, children, openCalls } = draft
-  return { ...session, entities, children, openCalls, turns: draft.turns.done() }
+  const { session, entities, openCalls } = draft
+  return { ...session, entities, openCalls, turns: draft.turns.done() }
 }
 
 function ownEntities(draft: Draft) {
-  if (draft.owned.entities) return
+  if (draft.ownsEntities) return
   draft.entities = { ...draft.entities }
-  draft.owned.entities = true
+  draft.ownsEntities = true
 }
 
 /** Stores `item` apart from the turns. */
@@ -191,26 +188,15 @@ function childTail(draft: Draft, root: ToolItem, id: string, tail: string) {
   putTool(draft, { ...root, call: { ...root.call, childTails: { ...root.call.childTails, [id]: tail } } }, root)
 }
 
-/** Stores a call, and keeps the lists of open calls and of each Vendor
- * child's calls with it. A Vendor child's call belongs to its child's card,
- * not to the parent's turns. */
+/** Stores a call, and keeps the list of open calls with it. */
 function putTool(draft: Draft, item: ToolItem, previous: ToolItem | undefined) {
   if (item.decisions && previous && isOpen(previous.call.execution) && !isOpen(item.call.execution)) {
     item = { ...item, decisions: settleCallDecisions(item.decisions) }
   }
-  const child = projected(item) ? item.call.subagentId : null
-  if (child === null) put(draft, item)
-  else keep(draft, item)
+  put(draft, item)
   const open = isOpen(item.call.execution)
   if (open !== (previous !== undefined && isOpen(previous.call.execution))) {
     draft.openCalls = open ? [...draft.openCalls, item.key] : draft.openCalls.filter((key) => key !== item.key)
-  }
-  if (child !== null && previous?.call.subagentId !== child) {
-    if (!draft.owned.children) {
-      draft.children = { ...draft.children }
-      draft.owned.children = true
-    }
-    draft.children[child] = [...(draft.children[child] ?? []), item.key]
   }
 }
 

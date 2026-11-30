@@ -8,8 +8,6 @@ import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
 import { Activity, CardTitle, ChildFrame, ChildSummary, Facts } from "#web/chat/children/delegation-card"
 import { NOTICE_ICONS, NoticeStack, ObservationRow } from "#web/chat/notices/stack"
-import { VendorCard } from "#web/chat/children/vendor/card"
-import { projected } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-words"
 import { CHILD_DETAILS } from "@/chat/children/words"
@@ -24,7 +22,7 @@ import { ROW_LABELS } from "@/chat/row-actions"
 import { Thinking } from "#web/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "#web/chat/show-more"
-import { ChildCalls, ChildMenu } from "#web/chat/subagent-card"
+import { ChildMenu } from "#web/chat/subagent-card"
 import { WorkGroup } from "#web/chat/tools/group"
 import { DecisionChips } from "#web/chat/tools/decisions"
 import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
@@ -147,7 +145,7 @@ function answersOnCard(ask: Ask, call: ToolCallState): boolean {
  * the answers. */
 function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?: string }) {
   const asked = useItem(askedCall(ask))
-  const call = asked?.type === "tool" && !projected(asked) ? asked.call : null
+  const call = asked?.type === "tool" ? asked.call : null
   if (!settled && ask.kind === "permission" && call?.execution === "awaitingApproval") return null
   if (settled && call !== null && answersOnCard(ask, call)) return null
   const secret = isSecretAsk(ask)
@@ -208,7 +206,6 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
             task.truncated ? `Output truncated · ${task.outputTotalBytes?.toLocaleString()} bytes total` : undefined,
           ]}
         />
-        <ChildCalls id={task.taskId} />
       </Details>
     </ChildFrame>
   )
@@ -232,8 +229,6 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
           <DecisionChips decisions={item.decisions} />
         </div>
       )
-    case "subagent":
-      return <VendorCard subagent={item.subagent} />
     case "task":
       return <><BackgroundTaskRow task={item.task} /><DecisionChips decisions={item.decisions} /></>
     case "ask":

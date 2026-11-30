@@ -32,7 +32,7 @@ import {
 import { ServicesContext, TranscriptContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
 import { Clock } from "#web/chat/clock-leaf"
-import { childTranscript, ParentContext, projectedTranscript, useParent, useSubagent } from "#web/chat/children/source"
+import { childTranscript, ParentContext, useParent, useSubagent } from "#web/chat/children/source"
 import { ShowInChat } from "#web/chat/show-in-chat"
 import { CallBody } from "#web/chat/tools/bodies/call"
 import { OutputBody } from "#web/chat/tools/bodies/output"
@@ -154,15 +154,12 @@ function ShellOutput({ shown, running, streams }: { shown: ShownShell; running: 
 
 /** The rows around the call that started `shell`, so its result reads its
  * conversation's pages, decisions and services as its card there does. */
-function useOwningRows(sessionId: string, shell: ShellTarget, owner: Subagent | undefined, childRows: boolean) {
+function useOwningRows(sessionId: string, shell: ShellTarget, owner: Subagent | undefined) {
   const parent = useContext(ParentContext)!
   const root = useSessionTranscript(sessionId)
   const outputPage = useApp((state) => state.outputPage)
-  const rowsSessionId = childRows ? (owner?.childSessionId ?? `${sessionId}/${shell.lane}`) : sessionId
-  const transcript = useMemo(
-    () => (shell.lane === null ? root : (childRows ? childTranscript : projectedTranscript)(parent, shell.lane)),
-    [shell.lane, root, childRows, parent]
-  )
+  const rowsSessionId = shell.lane === null ? sessionId : (owner?.childSessionId ?? `${sessionId}/${shell.lane}`)
+  const transcript = useMemo(() => (shell.lane === null ? root : childTranscript(parent, shell.lane)), [shell.lane, root, parent])
   const services = useMemo<ChatServices>(
     () => ({
       sessionId: rowsSessionId,
@@ -191,7 +188,7 @@ export function ShellView({ sessionId, shell, mode, ready, seat, actions }: { se
   const taskOutput = useApp((state) => state.taskOutput)
   const openChild = useApp((state) => state.openChild)
   const close = useCallback(() => openChild(sessionId, null), [openChild, sessionId])
-  const { transcript, services } = useOwningRows(sessionId, shell, owner, shown.childRows)
+  const { transcript, services } = useOwningRows(sessionId, shell, owner)
   const { taskId } = shown
   const startedAt = shown.item?.call.startedAt
   useEffect(() => {

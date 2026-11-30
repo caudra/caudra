@@ -52,15 +52,15 @@ impl BrowserReach for Lab {
     fn call(&self, call: AgentCall) -> Reply {
         let supervisor = Arc::clone(&self.supervisor);
         let answering = self.runtime.spawn(async move {
-            agent::run(&supervisor, PROJECT, call.request)
+            agent::run(&supervisor, PROJECT, call.session.as_deref(), call.request)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(AgentError::from)
         });
         Box::pin(async move {
             AgentReply::from(
                 answering
                     .await
-                    .unwrap_or_else(|error| Err(error.to_string())),
+                    .unwrap_or_else(|error| Err(error.to_string().into())),
             )
         })
     }
@@ -194,6 +194,7 @@ fn a_run_fills_and_sends_a_form_in_chromium() {
         .block_on(agent::run(
             &supervisor,
             PROJECT,
+            Some(SESSION),
             AgentRequest::Evaluate {
                 tab: None,
                 expression: "document.body.innerText".to_owned(),
@@ -330,6 +331,7 @@ fn calibrate_against_the_live_engine() {
         .block_on(agent::run(
             &supervisor,
             PROJECT,
+            Some(SESSION),
             AgentRequest::Evaluate {
                 tab: None,
                 expression: "document.body.innerText".to_owned(),

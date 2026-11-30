@@ -121,7 +121,8 @@
   padding-left: 0.375rem;
 }
 .delegation-steps[data-depth="1"],
-.delegation-steps[data-depth="2"] {
+.delegation-steps[data-depth="2"],
+.delegation-steps[data-calls] {
   margin-left: 0.4375rem;
   padding-left: 0.75rem;
   border-left: 1px solid var(--border);

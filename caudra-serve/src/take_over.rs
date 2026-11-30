@@ -132,7 +132,6 @@ const PROTOCOL_VERSION: u16 = 1;
 const PAGE_NAME: &str = "caudra-web";
 const PAGE_TITLE: &str = "Caudra web";
 const PAGE_VERSION: &str = "0";
-const CHILD_WORK_META: &str = "caudra/childWork";
 const CAUDRA_META: &str = "caudra";
 /// Asks the host to leave what a restart cut off for the page that attaches
 /// next, which is the one to show it, not this opening.
@@ -567,7 +566,6 @@ async fn open_here(
         PROTOCOL_VERSION_FIELD: PROTOCOL_VERSION,
         CLIENT_CAPABILITIES_FIELD: {
             ELICITATION_FIELD: { FORM_FIELD: {} },
-            META_FIELD: { CHILD_WORK_META: true },
         },
         CLIENT_INFO_FIELD: { NAME_FIELD: PAGE_NAME, TITLE_FIELD: PAGE_TITLE, VERSION_FIELD: PAGE_VERSION },
     });

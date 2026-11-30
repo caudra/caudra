@@ -1,5 +1,6 @@
 import type { SubagentState } from "@/acp/meta"
 import type { DockBlock } from "@/chat/children/dock"
+import { THINKING_LABEL, THOUGHT_LABEL } from "@/chat/reasoning-summary"
 import { formatTokens } from "@/chat/turn/facts"
 
 export const OPEN_CONVERSATION = "Open conversation"
@@ -13,6 +14,13 @@ export const DELEGATING = "Delegating"
 export const SUBAGENT = "Subagent"
 export const BRIEF = "Brief"
 export const CHILD_DETAILS = "Details"
+/** What a child's Details call each phase that is not a call, as the TUI's
+ * history does: while it is the one the child is in, then once it is done. */
+export const PHASE_WORDS = {
+  thought: { now: THINKING_LABEL, done: THOUGHT_LABEL },
+  reply: { now: "Responding", done: "Responded" },
+  compaction: { now: "Compacting", done: "Compacted" },
+} as const
 /** What heads what a child said last: its answer, a report it sent while it
  * worked or what it had when it stopped, its blocker, or how it failed. */
 export const ENDINGS = { result: "Result", update: "Update", blocked: BLOCKED, error: "Error" } as const
