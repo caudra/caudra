@@ -1195,7 +1195,11 @@ test("an agent's drawing between 8 and 16 MiB keeps a whole stored version, whic
   await expect(viewer.getByRole("status"), "too heavy to draw, it shows as its text").toHaveText(shownAsText(`${TOO_COMPLEX} images`))
   await panel.getByRole("button", { name: "Save to project", exact: true }).click()
   const dialog = page.getByTestId("save-as")
-  await dialog.getByRole("textbox", { name: "File name" }).fill(STORED_COPY)
+  const name = dialog.getByRole("textbox", { name: "File name" })
+  // The phone opens the dialog unfocused, and the first focus selects only the name's stem.
+  await name.focus()
+  await name.fill(STORED_COPY)
+  await expect(dialog.getByTestId("save-as-path")).toHaveText(join(root, STORED_COPY))
   await dialog.getByRole("button", { name: "Save", exact: true }).click()
   await expect(dialog).toHaveCount(0)
   expect(await readFile(join(root, STORED_COPY), "utf8"), "the copy is the drawing, whole").toBe(text)
