@@ -134,10 +134,15 @@ impl ProjectSettings {
 
     /// Whether the file sets `key` of the table at `table`. An empty `table` is the root.
     pub fn sets(&self, table: &[&str], key: &str) -> bool {
+        self.get(table, key).is_some()
+    }
+
+    /// What the file sets `key` of the table at `table` to. An empty `table` is the root.
+    pub fn get(&self, table: &[&str], key: &str) -> Option<&toml::Value> {
         table
             .iter()
-            .try_fold(&self.table, |current, name| current.get(*name)?.as_table())
-            .is_some_and(|current| current.contains_key(key))
+            .try_fold(&self.table, |current, name| current.get(*name)?.as_table())?
+            .get(key)
     }
 }
 

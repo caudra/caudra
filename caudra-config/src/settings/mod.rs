@@ -12,7 +12,7 @@ use toml_edit::Item;
 
 use crate::global_file::GlobalFileError;
 use crate::interpolation::is_whole_reference;
-use crate::settings_file::{GlobalSettingsFile, KeyChange};
+use crate::settings_file::{GlobalSettingsFile, KeyChange, ProjectSettings};
 use crate::{
     AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, FieldScope, MessagingConfig,
     ProviderConfig, RetentionConfig, SKILL_OPTIONS, SnapshotsConfig, StorageConfig,
@@ -25,6 +25,11 @@ pub use field::{
     written_text,
 };
 pub use timing::{Applies, ApplyTiming, NOW_KEYS, apply_timing, timing_of};
+
+/// How an environment variable spells a switch turned on, and off.
+const ENV_TRUE: [&str; 2] = ["1", "true"];
+const ENV_FALSE: [&str; 2] = ["0", "false"];
+const ENV_LIST_SEPARATOR: char = ',';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -244,6 +249,49 @@ impl SettingKey {
     pub fn stored(self, file: &GlobalSettingsFile) -> Option<Stored> {
         file.get(self.table, self.field.name)
             .map(|item| Stored::of(self.field, item))
+    }
+
+    /// What a project file sets the key to, `None` while it leaves it or only the global file
+    /// may set it.
+    pub fn in_project(self, project: &ProjectSettings) -> Option<Stored> {
+        if self.field.scope == FieldScope::Global {
+            return None;
+        }
+        let value = project.get(self.table, self.field.name)?;
+        let item = value.to_string().parse().map_or(Item::None, Item::Value);
+        Some(Stored::of(self.field, &item))
+    }
+
+    /// The value the key's environment variable, holding `text`, gives it: read as the key's
+    /// kind where it spells one, else as the text, and a secret only as hidden.
+    pub fn from_env(self, text: &str) -> Stored {
+        if self.field.secret {
+            return Stored::Hidden;
+        }
+        let value = match self.kind() {
+            Some(FieldKind::Bool) if ENV_TRUE.contains(&text) => Some(SettingValue::Bool(true)),
+            Some(FieldKind::Bool) if ENV_FALSE.contains(&text) => Some(SettingValue::Bool(false)),
+            Some(FieldKind::Integer) => text.parse().ok().map(SettingValue::Integer),
+            Some(FieldKind::Float) => text.parse().ok().map(SettingValue::Float),
+            Some(FieldKind::List) => Some(SettingValue::List(
+                text.split(ENV_LIST_SEPARATOR)
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )),
+            _ => None,
+        };
+        Stored::Value {
+            value: value.unwrap_or_else(|| SettingValue::Text(text.to_owned())),
+        }
+    }
+
+    /// The default as a stored value, `None` for a secret key or one only prose states.
+    pub fn default_value(self) -> Option<Stored> {
+        SettingValue::default_of(self.field)
+            .filter(|_| !self.field.secret)
+            .map(|value| Stored::Value { value })
     }
 }
 
@@ -694,6 +742,51 @@ api_key = "{CANARY}"
     fn a_path_finds_its_key(path: &str, name: &str) {
         let key = SettingKey::find(path).unwrap();
         assert_eq!((key.field.name, key.path()), (name, path.to_owned()));
+    }
+
+    #[test_case(UPDATE_CHECK, "0", SettingValue::Bool(false); "a_switch_turned_off")]
+    #[test_case(UPDATE_CHECK, "true", SettingValue::Bool(true); "a_switch_turned_on")]
+    #[test_case(UPDATE_CHECK, "maybe", SettingValue::Text("maybe".into()); "text_that_spells_no_switch")]
+    #[test_case(MAX_EAGER_LOAD, "64", SettingValue::Integer(64); "a_number")]
+    fn a_variable_reads_as_its_keys_kind(path: &str, text: &str, expected: SettingValue) {
+        let key = SettingKey::find(path).unwrap();
+        assert_eq!(key.from_env(text), Stored::Value { value: expected });
+    }
+
+    #[test]
+    fn a_secret_variable_never_shows() {
+        let key = SettingKey {
+            table: SECRET_TABLE.path,
+            field: &SECRET_TABLE.fields[0],
+        };
+        assert_eq!(key.from_env(CANARY), Stored::Hidden);
+        assert_eq!(key.default_value(), None);
+    }
+
+    #[test]
+    fn a_project_file_shows_what_it_sets_for_keys_it_may_set() {
+        let (_directory, path) = written(&format!("[ui]\ntheme = \"{REFUSE}\"\n"));
+        let project = ProjectSettings::load(&path).unwrap();
+        let theme = SettingKey::find(THEME).unwrap();
+        let global_only = SettingKey {
+            table: &["ui"],
+            field: &ConfigField {
+                name: "theme",
+                ty: "string",
+                ..ConfigField::GLOBAL
+            },
+        };
+        assert_eq!(
+            theme.in_project(&project),
+            Some(Stored::Value {
+                value: SettingValue::Text(REFUSE.into())
+            })
+        );
+        assert_eq!(global_only.in_project(&project), None);
+        assert_eq!(
+            SettingKey::find(UPDATE_CHECK).unwrap().in_project(&project),
+            None
+        );
     }
 
     #[test]
