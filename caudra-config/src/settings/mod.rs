@@ -24,7 +24,7 @@ pub use field::{
     current_bool, current_choice, current_list, editable_fields, key_path, list_value, next_choice,
     written_text,
 };
-pub use timing::{ApplyTiming, NOW_KEYS, apply_timing, timing_of};
+pub use timing::{Applies, ApplyTiming, NOW_KEYS, apply_timing, timing_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -398,7 +398,7 @@ pub struct FieldSchema {
     pub description: &'static str,
     pub secret: bool,
     pub scope: FieldScope,
-    pub applies: ApplyTiming,
+    pub applies: Applies,
 }
 
 /// Every section with the keys a settings page can change.
@@ -436,7 +436,7 @@ fn table_schema(table: &'static SettingsTable) -> TableSchema {
                 description: field.description,
                 secret: field.secret,
                 scope: field.scope,
-                applies: key.timing(),
+                applies: key.timing().applies(),
             })
         })
         .collect();
@@ -725,7 +725,7 @@ api_key = "{CANARY}"
             ),
             (
                 &json!(FieldScope::Global),
-                &json!(ApplyTiming::NextTurn),
+                &json!(Applies::Now),
                 &json!(FieldKind::Integer),
                 &json!(false)
             )

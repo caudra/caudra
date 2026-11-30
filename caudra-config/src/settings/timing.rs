@@ -23,12 +23,25 @@ const LIVE_SUFFIX: &str = "from the next turn";
 const RELOAD_SUFFIX: &str = "after /reload";
 const RESTART_SUFFIX: &str = "after a restart";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+/// When a change takes effect, as the terminal says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyTiming {
     Now,
     NextTurn,
     Reload,
+    Restart,
+}
+
+/// When a change takes effect, as a client of a node is told it: what a running instance
+/// needs before it acts on the change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Applies {
+    /// Running sessions act on it, at once or from their next turn.
+    Now,
+    /// New sessions act on it. A running terminal session does after `/reload`.
+    NewSession,
+    /// Only a restarted process acts on it.
     Restart,
 }
 
@@ -43,6 +56,16 @@ impl ApplyTiming {
             Self::NextTurn => LIVE_SUFFIX,
             Self::Reload => RELOAD_SUFFIX,
             Self::Restart => RESTART_SUFFIX,
+        }
+    }
+
+    /// A key a session adopts at its next turn needs nothing of a running one, and a key it
+    /// reads on `/reload` reaches every new session.
+    pub const fn applies(self) -> Applies {
+        match self {
+            Self::Now | Self::NextTurn => Applies::Now,
+            Self::Reload => Applies::NewSession,
+            Self::Restart => Applies::Restart,
         }
     }
 }
@@ -97,5 +120,13 @@ mod tests {
     #[test_case(&["experimental"], "serve", ApplyTiming::Restart; "a_startup_switch")]
     fn timing_follows_the_table(table: &[&str], key: &str, expected: ApplyTiming) {
         assert_eq!(timing_of(table, key), expected);
+    }
+
+    #[test_case(ApplyTiming::Now, "now"; "at_once")]
+    #[test_case(ApplyTiming::NextTurn, "now"; "from_the_next_turn")]
+    #[test_case(ApplyTiming::Reload, "new_session"; "after_a_reload")]
+    #[test_case(ApplyTiming::Restart, "restart"; "after_a_restart")]
+    fn a_client_is_told_what_a_running_instance_needs(timing: ApplyTiming, expected: &str) {
+        assert_eq!(serde_json::to_value(timing.applies()).unwrap(), expected);
     }
 }

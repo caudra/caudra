@@ -2254,7 +2254,7 @@ impl ToolPermissions {
             env: None,
             choices: &[],
             description: "Vouches that this plugin tool changes nothing, so it runs in plan mode and read-only agents. Only your global file counts, and it applies once you approve it in /permissions. Ask and deny rules still apply. It has no effect on Caudra's own tools",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
     ];
 }
@@ -2314,7 +2314,7 @@ impl McpPermissions {
             env: None,
             choices: &[],
             description: "Tools you vouch change nothing, in the same forms as `allow`, so they run in plan mode and read-only agents. Only your global file counts, and only for the server defined in your global mcp.toml. It applies once you approve it in /permissions, and ask and deny rules still apply",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
     ];
 }
@@ -9479,6 +9479,17 @@ allow = [\"list_issues\"]
 
         assert_eq!(permissions.default, DefaultEffect::Prompt);
         assert!(permissions.read_only_tools.is_empty());
+    }
+
+    /// As [`a_project_read_only_vouch_is_ignored`] enforces.
+    #[test_case(ToolPermissions::FIELDS ; "plugin_tool")]
+    #[test_case(McpPermissions::FIELDS ; "mcp_server")]
+    fn a_read_only_vouch_is_global_only(fields: &[ConfigField]) {
+        let read_only = fields
+            .iter()
+            .find(|field| field.name == READ_ONLY_KEY)
+            .unwrap();
+        assert_eq!(read_only.scope, FieldScope::Global);
     }
 
     #[test]
