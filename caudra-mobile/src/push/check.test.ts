@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import type { PushChannel } from "../../modules/push"
 import {
-  AFTER_FAILURE, backgroundLimited, CATEGORY_OFF, type CheckDeps, distributorLost, GOOGLE_BACKGROUND, GOOGLE_LOST,
+  AFTER_FAILURE, backgroundLimited, CATEGORY_OFF, type CheckDeps, distributorLost, GOOGLE_BACKGROUND, GOOGLE_LOST, GOOGLE_STILL_REGISTERING,
   MISSED_IN_APP, MISSED_IN_BACKGROUND, MISSED_TOO_OLD, NO_SERVICE, PERMISSION_OFF, receivedAfter, RUNNING, runCheck, SERVER_HOLDS_OTHER, SERVER_TOO_OLD, type StepName, type StepResult,
   STILL_REGISTERING, TEST_UNCONFIRMED,
 } from "./check"
@@ -93,9 +93,12 @@ test("a server too old to report its subscription sends the test without waiting
   expect(sent).toEqual([PROBE])
 })
 
-test("a registration still under way fails without offering to start another", async () => {
-  const results = await check(phone({ registration: () => ({ enabled: true, status: "starting", detail: null, failure: null }) }))
-  expect(results.registration).toEqual({ state: "fail", text: STILL_REGISTERING })
+test.each([
+  ["a distributor", NTFY, STILL_REGISTERING],
+  ["Google", GOOGLE, GOOGLE_STILL_REGISTERING],
+] as const)("a registration with %s still under way fails without offering to start another", async (_, channel, text) => {
+  const results = await check(phone({ channels: () => [channel], registration: () => ({ enabled: true, status: "starting", detail: null, failure: null }) }))
+  expect(results.registration).toEqual({ state: "fail", text })
 })
 
 test("an aborted check reports nothing after the step under way", async () => {

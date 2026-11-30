@@ -8,6 +8,9 @@ import xml.etree.ElementTree as ET
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 DISTRIBUTOR_PACKAGE = "org.unifiedpush.android.embedded_fcm_distributor."
 FCM_RECEIVE = "com.google.android.c2dm.intent.RECEIVE"
+FCM_REGISTRATION = "com.google.android.c2dm.intent.REGISTRATION"
+C2DM_PERMISSION = "com.google.android.c2dm.permission.RECEIVE"
+REGISTRATION_RECEIVER = "ai.caudra.push.GoogleRegistrationReceiver"
 
 
 def analyze(apkanalyzer, *arguments):
@@ -25,30 +28,45 @@ def distributor_classes(apkanalyzer, apk):
     )
 
 
-def fcm_receivers(apkanalyzer, apk):
-    manifest = ET.fromstring(analyze(apkanalyzer, "manifest", "print", apk))
+def receivers_of(manifest, action_name):
     return [
         receiver.get(ANDROID + "name")
         for receiver in manifest.iter("receiver")
         if any(
-            action.get(ANDROID + "name") == FCM_RECEIVE
+            action.get(ANDROID + "name") == action_name
             for action in receiver.iter("action")
         )
     ]
 
 
+def requests_c2dm(manifest):
+    return any(
+        permission.get(ANDROID + "name") == C2DM_PERMISSION
+        for permission in manifest.iter("uses-permission")
+    )
+
+
 def check(apkanalyzer, apk, enabled):
     classes = distributor_classes(apkanalyzer, apk)
-    receivers = fcm_receivers(apkanalyzer, apk)
-    if enabled and (classes == 0 or not receivers):
+    manifest = ET.fromstring(analyze(apkanalyzer, "manifest", "print", apk))
+    receivers = receivers_of(manifest, FCM_RECEIVE)
+    registration = receivers_of(manifest, FCM_REGISTRATION)
+    permission = requests_c2dm(manifest)
+    if enabled and (
+        classes == 0
+        or not receivers
+        or REGISTRATION_RECEIVER not in registration
+        or not permission
+    ):
         raise SystemExit(
-            f"{apk} was built with Google push but lacks the embedded FCM distributor "
-            f"({classes} classes, {len(receivers)} FCM receivers)"
+            f"{apk} was built with Google push but lacks part of it ({classes} embedded FCM distributor classes, "
+            f"FCM receivers {receivers}, registration receivers {registration}, {C2DM_PERMISSION} requested: {permission})"
         )
-    if not enabled and (classes or receivers):
+    if not enabled and (classes or receivers or registration or permission):
         raise SystemExit(
-            f"{apk} was built without Google push but holds {classes} embedded FCM distributor classes "
-            f"and the FCM receivers {receivers}"
+            f"{apk} was built without Google push but holds {classes} embedded FCM distributor classes, "
+            f"the FCM receivers {receivers}, the registration receivers {registration}, "
+            f"and {C2DM_PERMISSION} requested: {permission}"
         )
     state = "holds" if enabled else "leaves out"
     print(f"{apk} {state} Google push (the embedded FCM distributor)")

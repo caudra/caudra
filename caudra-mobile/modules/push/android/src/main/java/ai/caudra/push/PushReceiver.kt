@@ -40,6 +40,7 @@ private const val NOTIFICATION_PERMISSION_API = Build.VERSION_CODES.TIRAMISU
 private const val TEST_ID = "push-test"
 private const val DIGEST_ID = "digest"
 private const val PROBE = "probe"
+private const val FAILURE = "failure"
 private const val SUMMARY = "summary"
 private const val HOME_PATH = "/"
 private const val MILLIS_PER_SECOND = 1000
@@ -127,6 +128,17 @@ internal class PushStore(context: Context) {
     return probe
   }
 
+  /** Keeps why the push service refused to register, so a check that resumes after JavaScript paused still sees it. */
+  fun saveFailure(instance: String, reason: String) {
+    preferences.edit().putString(key(FAILURE, instance), reason).apply()
+  }
+
+  fun takeFailure(instance: String): String? {
+    val reason = preferences.getString(key(FAILURE, instance), null) ?: return null
+    preferences.edit().remove(key(FAILURE, instance)).apply()
+    return reason
+  }
+
   fun takeUnregistered(): List<String> {
     val pending = preferences.getStringSet(UNREGISTERED, emptySet()).orEmpty().toList()
     preferences.edit().remove(UNREGISTERED).apply()
@@ -139,6 +151,7 @@ class PushReceiver : PushService() {
     val store = PushStore(this)
     if (!store.allowed(instance)) return
     store.save(endpoint, instance)
+    store.takeFailure(instance)
     PushEvents.emit("registered", store.subscription(instance) ?: Bundle())
   }
 

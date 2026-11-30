@@ -102,6 +102,7 @@ class PushModule : Module() {
     Function("takeUnregistered") { PushStore(context).takeUnregistered() }
     Function("takeOpenedNotification") { PushStore(context).takeOpenedNotification() }
     Function("takeProbe") { instance: String -> PushStore(context).takeProbe(instance) }
+    Function("takeFailure") { instance: String -> PushStore(context).takeFailure(instance) }
     Function("notificationsAllowed") { NotificationManagerCompat.from(context).areNotificationsEnabled() }
 
     Function("armFollow") { instance: String, node: String, session: String, generation: Double ->

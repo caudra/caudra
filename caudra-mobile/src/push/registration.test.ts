@@ -2,7 +2,10 @@ import { afterEach, describe, expect, jest, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
 
-import { ANSWER_WAIT_MS, createRegistration, DELETE_KEY, MISSED_PATH, NO_ANSWER, PREFERENCE_KEY, PUSH_PATH, REGISTRATION_RETRIES, STATUS_KEY, VAPID_PATH, pushFailure, type RegistrationDeps } from "./registration"
+import {
+  ANSWER_WAIT_MS, createRegistration, DELETE_KEY, DISTRIBUTOR_REQUIRED, GOOGLE_NO_ANSWER, GOOGLE_UNAVAILABLE, googleRefused, MISSED_PATH, NO_ANSWER,
+  PREFERENCE_KEY, PUSH_PATH, REGISTRATION_FAILED, REGISTRATION_RETRIES, STATUS_KEY, VAPID_PATH, pushFailure, type RegistrationDeps,
+} from "./registration"
 
 const KEY = "server-vapid-key"
 const SUBSCRIPTION = { endpoint: "https://push.example/subscription", p256dh: "public-key", auth: "auth-secret" }
@@ -261,6 +264,29 @@ describe("push registration", () => {
     expect(first.registration.state.getState().status).toBe("on")
     expect(first.storage.get(PREFERENCE_KEY)).toBe("true")
     expect(second.requests.every(({ init }) => init?.method !== "PUT")).toBe(true)
+  })
+
+  test("Google that never answers says to let Play services run in the background", async () => {
+    jest.useFakeTimers()
+    const { registration, deps } = setup()
+    deps.kind = () => "fcm"
+    const registrations = countRegistrations(deps)
+    await registration.start()
+    for (let attempt = 0; attempt < REGISTRATION_RETRIES; attempt++) await registrations.after(ANSWER_WAIT_MS * 2 ** attempt)
+    jest.advanceTimersByTime(ANSWER_WAIT_MS * 2 ** REGISTRATION_RETRIES)
+    expect(registration.state.getState()).toMatchObject({ status: "error", detail: GOOGLE_NO_ANSWER, failure: { kind: "push-service-silent" } })
+  })
+
+  test.each([
+    ["unifiedpush", "ACTION_REQUIRED", DISTRIBUTOR_REQUIRED, "no-distributor"],
+    ["fcm", "ACTION_REQUIRED", GOOGLE_UNAVAILABLE, "no-distributor"],
+    ["fcm", "GOOGLE:PHONE_REGISTRATION_ERROR", googleRefused("PHONE_REGISTRATION_ERROR"), "push-service"],
+    ["fcm", "INTERNAL_ERROR", REGISTRATION_FAILED, "push-service"],
+  ] as const)("a %s registration failing with %s says what to do", (kind, reason, detail, failure) => {
+    const { registration, deps } = setup()
+    deps.kind = () => kind
+    registration.failed(reason)
+    expect(registration.state.getState()).toMatchObject({ status: "error", detail, failure: { kind: failure } })
   })
 
   test("a phone that catches up starts from the server's newest alert once registered", async () => {

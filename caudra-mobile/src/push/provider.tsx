@@ -305,7 +305,10 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
       const item = manager.registration(event.instance)
       if (event.type === "registered") void item.registered(event)
       else if (event.type === "unregistered") void item.unregistered()
-      else item.failed(event.reason)
+      else {
+        push?.takeFailure(event.instance)
+        item.failed(event.reason)
+      }
     })
     const waiting = notifications.takeOpenedNotification()
     if (waiting) setOpened(waiting)
@@ -319,7 +322,11 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
       if (pending) setOpened(pending)
       manager.readAgain()
       manager.flushUnfollows()
-      for (const { id } of registry.state.getState().servers) manager.syncLive(id)
+      for (const { id } of registry.state.getState().servers) {
+        manager.syncLive(id)
+        const failure = push?.takeFailure(id)
+        if (failure) manager.registration(id).failed(failure)
+      }
       const shownId = registry.state.getState().activeId
       if (shownId) manager.caughtUp(shownId)
     })

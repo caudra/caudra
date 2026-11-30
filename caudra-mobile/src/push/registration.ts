@@ -34,7 +34,7 @@ const METHOD_NOT_ALLOWED = 405
 const TEST_UPGRADE = "Update caudra serve to send test notifications from this server."
 const ACTION_REQUIRED = "ACTION_REQUIRED"
 const INVALID_KEY = "The server returned no push key."
-const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
+export const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
 /** How a request that timed out or was cancelled fails. */
 const TRANSPORT_ABORTS: ReadonlySet<string> = new Set(["TimeoutError", "AbortError"])
 export const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, then try again. Allow it to run in the background and exempt it from battery optimization."
@@ -42,6 +42,14 @@ export const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, th
 export const ANSWER_WAIT_MS = 10_000
 export const REGISTRATION_RETRIES = 3
 export const NO_ANSWER = "The push service did not answer. Check the phone's connection and try again, or change the push service."
+export const GOOGLE_UNAVAILABLE = "Google Play services is missing or turned off. Turn it on, or choose another push service."
+export const GOOGLE_NO_ANSWER = "Google Play services did not answer. Allow it to run in the background, then try again."
+const GOOGLE_PREFIX = "GOOGLE:"
+
+/** What a Play services error code, such as `PHONE_REGISTRATION_ERROR`, tells the user. */
+export function googleRefused(code: string): string {
+  return `Google Play services refused to register this phone (${code}).`
+}
 
 export type PushStatus = "off" | "starting" | "on" | "server-off" | "unavailable" | "permission" | "error"
 /** What kind of thing failed, from a fixed list, so a report can name it without quoting the message. */
@@ -116,6 +124,13 @@ export function pushFailure(error: unknown): Pick<RegistrationState, "status" | 
     return { status: pushDisabled(error) ? "server-off" : "unavailable", detail: null, failure: null }
   }
   return { status: "error", detail: errorMessage(error), failure: httpStatus === null ? known(failureKind(error)) : { kind: "server-refused", httpStatus } }
+}
+
+/** What a push service's registration failure tells the user, worded for Google Play services when it is the channel. */
+function failureText(reason: string, google: boolean): string {
+  if (reason.startsWith(GOOGLE_PREFIX)) return googleRefused(reason.slice(GOOGLE_PREFIX.length))
+  if (reason === ACTION_REQUIRED) return google ? GOOGLE_UNAVAILABLE : DISTRIBUTOR_REQUIRED
+  return REGISTRATION_FAILED
 }
 
 export function createRegistration(deps: RegistrationDeps) {
@@ -199,7 +214,7 @@ export function createRegistration(deps: RegistrationDeps) {
         return
       }
       ++epoch
-      status("error", NO_ANSWER, known("push-service-silent"))
+      status("error", deps.kind() === "fcm" ? GOOGLE_NO_ANSWER : NO_ANSWER, known("push-service-silent"))
     }, ANSWER_WAIT_MS * 2 ** attempt)
   }
 
@@ -301,7 +316,7 @@ export function createRegistration(deps: RegistrationDeps) {
       if (!state.getState().enabled) return
       ++epoch
       const required = reason === ACTION_REQUIRED
-      status("error", required ? DISTRIBUTOR_REQUIRED : REGISTRATION_FAILED, known(required ? "no-distributor" : "push-service"))
+      status("error", failureText(reason, deps.kind() === "fcm"), known(required ? "no-distributor" : "push-service"))
     },
     forget() {
       forgotten = true

@@ -42,6 +42,7 @@ export const GOOGLE_BACKGROUND = "Google Play services delivers in the backgroun
 export const NOT_REGISTERED = "This phone is not registered with the push service."
 export const REGISTERED = "This phone is registered with the push service."
 export const STILL_REGISTERING = "This phone is still registering with the push service. Run the check again in a minute."
+export const GOOGLE_STILL_REGISTERING = "Google Play services has not answered yet. Allow it to run in the background, then run the check again in a minute."
 export const SERVER_TOO_OLD = "Update caudra serve to check the subscription it holds."
 export const TEST_UNCONFIRMED = "The server sent a test notification. Update caudra serve to confirm that it arrives."
 export const SERVER_HOLDS_NONE = "The server holds no subscription for this phone."
@@ -127,10 +128,10 @@ const CHECKS: Record<StepName, Step> = {
     if (allowed === false) return { state: "warn", text: backgroundLimited(channel.name), fix: "open-service" }
     return { state: "ok", text: backgroundAllowed(channel.name) }
   },
-  registration: async (deps) => {
+  registration: async (deps, { channel }) => {
     const state = await deps.registration()
     if (state.status === "on" && deps.subscription()) return { state: "ok", text: REGISTERED }
-    if (state.status === "starting") return { state: "fail", text: STILL_REGISTERING }
+    if (state.status === "starting") return { state: "fail", text: channel?.kind === "google" ? GOOGLE_STILL_REGISTERING : STILL_REGISTERING }
     return { state: "fail", text: state.detail ?? NOT_REGISTERED, fix: "register" }
   },
   server: async (deps, found) => {
