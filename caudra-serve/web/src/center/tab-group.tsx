@@ -34,7 +34,9 @@ import {
   activeTab,
   browserProjectKey,
   flatTabs,
+  groupOf,
   groupOrder,
+  HOME_TAB,
   isWorktreeTab,
   worktreeKey,
   isPinned,
@@ -77,7 +79,7 @@ import { ALL_TABS, TAB_SWITCHER } from "#web/lib/menu-labels"
 import { nodeOf } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { COARSE_POINTER } from "#web/lib/soft-keyboard"
-import { NO_PROJECTS } from "@/projects/api"
+import { NO_PROJECTS, PLACE_SEPARATOR } from "@/projects/api"
 import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention, sessionMode } from "@/sessions/organization"
 import { MODE_TONES } from "#web/sessions/session-row"
@@ -163,6 +165,8 @@ interface TabFace {
   /** Where the tab's content lives, narrowest first, as the page's title names it. */
   place?: TitlePart[]
   unsaved?: boolean
+  /** Whether a tab bar shows only its icon, naming it by its title. */
+  iconOnly?: boolean
 }
 
 /** What a diff tab compares: the index, the working tree, a commit, or a range of commits. */
@@ -214,7 +218,14 @@ export function useTabFace(tab: CenterTab): TabFace {
   const written = useSyncExternalStore(drafts.subscribe, () => tab.kind === "untitled" && drafts.text(tab.nonce) !== "")
   switch (tab.kind) {
     case "home":
-      return { icon: <HouseIcon aria-hidden />, label: HOME_LABEL, data: { "data-testid": "home-tab" }, place: [scopeName] }
+      return {
+        icon: <HouseIcon aria-hidden />,
+        label: HOME_LABEL,
+        title: scopeName === null ? HOME_LABEL : `${HOME_LABEL}${PLACE_SEPARATOR}${scopeName}`,
+        iconOnly: true,
+        data: { "data-testid": "home-tab" },
+        place: [scopeName],
+      }
     case "chat":
       return {
         icon:
@@ -454,7 +465,8 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
   const tab = useApp((state) => state.center.tabs[id])!
   const face = useTabFace(tab)
   const waiting = useWaiting(tab.kind === "chat" && !shown ? tab.session : null)
-  const last = useApp((state) => tab.kind === "home" && Object.keys(state.center.tabs).length === 1)
+  const fixed = id === HOME_TAB
+  const iconOnly = face.iconOnly && layout === "strip"
   const focus = useApp((state) => state.focusCenterTab)
   const preview = usePreview(id)
   const keep = useApp((state) => state.keepCenterTab)
@@ -481,7 +493,7 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
             role="tab"
             aria-selected={shown}
             tabIndex={shown ? 0 : -1}
-            draggable={!flat && !coarse}
+            draggable={!flat && !coarse && !fixed}
             onDragStart={(event) => startTabDrag(event.dataTransfer, id)}
             onDragEnd={endDrag}
             onClick={() => {
@@ -493,7 +505,7 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
               if (event.button === MIDDLE_BUTTON) event.preventDefault()
             }}
             onAuxClick={(event) => {
-              if (event.button !== MIDDLE_BUTTON || pinned) return
+              if (event.button !== MIDDLE_BUTTON || pinned || fixed) return
               event.preventDefault()
               close([id])
             }}
@@ -502,14 +514,14 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
               layout !== "strip" && "flex-1",
               layout === "row" && "px-4 text-sm"
             )}
-            aria-label={waiting ? `${face.label}, ${attachmentsWaiting(waiting)}` : undefined}
+            aria-label={iconOnly ? face.title : waiting ? `${face.label}, ${attachmentsWaiting(waiting)}` : undefined}
             title={face.title}
             data-preview={preview || undefined}
             data-pinned={pinned || undefined}
             {...face.data}
           >
             {face.icon}
-            <span className={cn("truncate", preview && "italic")}>{face.label}</span>
+            {!iconOnly && <span className={cn("truncate", preview && "italic")}>{face.label}</span>}
             {face.extra}
             {waiting > 0 && (
               <span className="rounded-full bg-primary px-1.5 text-[0.65rem] text-primary-foreground tabular-nums" data-testid="chat-waiting">
@@ -517,7 +529,7 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
               </span>
             )}
           </button>
-          {pinned ? (
+          {fixed ? null : pinned ? (
             <button
               type="button"
               aria-label={`Unpin ${face.label}`}
@@ -529,19 +541,17 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
               <PinIcon />
             </button>
           ) : (
-            !last && (
-              <button
-                type="button"
-                aria-label={`Close ${face.label}`}
-                title={`Close ${face.label}`}
-                disabled={face.busy}
-                onClick={() => close([id])}
-                data-testid={tab.kind === "terminal" ? "close-terminal" : "close-tab"}
-                className={TAB_ACTION}
-              >
-                <XIcon />
-              </button>
-            )
+            <button
+              type="button"
+              aria-label={`Close ${face.label}`}
+              title={`Close ${face.label}`}
+              disabled={face.busy}
+              onClick={() => close([id])}
+              data-testid={tab.kind === "terminal" ? "close-terminal" : "close-tab"}
+              className={TAB_ACTION}
+            >
+              <XIcon />
+            </button>
           )}
         </div>
       </ContextMenuTrigger>
@@ -612,6 +622,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
   const pinnedCount = useApp((state) => state.center.groups[group ?? groupOrder(state.center.root)[0]!]?.pinned ?? 0)
   const shown = useApp((state) => (group === null ? activeTab(state.center) : state.center.groups[group]?.active))
   const ownGroup = useApp((state) => group ?? state.center.activeGroup)
+  const homeGroup = useApp((state) => (flat ? groupOf(state.center, HOME_TAB) : undefined))
   const panes = useApp(useShallow((state) => groupOrder(state.center.root)))
   const focused = useApp((state) => group !== null && state.center.activeGroup === group && Object.keys(state.center.groups).length > 1)
   const cornered = useApp((state) => group !== null && topRightGroup(state.center.root) === group)
@@ -696,7 +707,10 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
         {edges && <edges.Start />}
         <div role="tablist" aria-label="Open tabs" onKeyDown={moveTabFocus} className="flex min-w-1/3 flex-1" data-testid="main-tabs">
           {flat ? (
-            shown !== undefined && <TabButton id={shown} group={ownGroup} shown layout="fill" />
+            <>
+              {shown !== HOME_TAB && homeGroup !== undefined && <TabButton id={HOME_TAB} group={homeGroup} shown={false} />}
+              {shown !== undefined && <TabButton id={shown} group={ownGroup} shown layout="fill" />}
+            </>
           ) : (
             <>
               {pinnedCount > 0 && (

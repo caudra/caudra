@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import type { Tab } from "@/browser/schema"
 import { attachmentsWaiting } from "#web/browser/target"
 import { CenterArea } from "#web/center/center-area"
-import { activeTab, chatTab, chatTabId, HOME_TAB, tabId } from "@/center/model"
+import { activeTab, chatTab, chatTabId, groupOrder, HOME_TAB, tabId } from "@/center/model"
 import { sessionTitle } from "#web/chat/chat-pane"
 import { emptySession } from "@/chat/reducer"
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -87,7 +87,7 @@ async function mount(store: AppStore, flat = false, path = "/") {
   return container
 }
 
-const tabNames = (pane: Element) => [...pane.querySelectorAll(TAB)].map((tab) => tab.textContent)
+const tabNames = (pane: Element) => [...pane.querySelectorAll(TAB)].map((tab) => tab.getAttribute("aria-label") ?? tab.textContent)
 
 test("one pane shows its tabs, and only the chosen one's content", async () => {
   await mount(signedOutStore())
@@ -127,15 +127,16 @@ test("a split shows two panes and moves the content without remounting it", asyn
   await mount(store)
   const chat = document.querySelector(SIGN_IN)
 
-  await act(async () => store.getState().splitCenterTab(HOME_TAB, "main", "right"))
+  await act(async () => store.getState().splitCenterTab(tabId(SECOND), "main", "right"))
+  await act(async () => store.getState().moveCenterTab(tabId(FIRST), groupOrder(store.getState().center.root)[1]!, 0))
 
   const panes = document.querySelectorAll(PANE)
   expect(panes).toHaveLength(2)
-  expect(tabNames(panes[0]!)).toEqual(["Terminal", "Terminal"])
-  expect(tabNames(panes[1]!)).toEqual(["Home"])
+  expect(tabNames(panes[0]!)).toEqual(["Home"])
+  expect(tabNames(panes[1]!)).toEqual(["Terminal", "Terminal"])
   expect(panes[1]!.getAttribute("aria-label")).toBe("Pane 2")
   expect(document.querySelector(SIGN_IN)).toBe(chat)
-  expect(panes[1]!.contains(chat)).toBe(true)
+  expect(panes[0]!.contains(chat)).toBe(true)
 })
 
 test("two chats sit side by side, each showing its own session", async () => {
@@ -199,7 +200,7 @@ test.each<["right" | "bottom" | "left" | "top", number]>([
   await mount(store)
   expect(document.querySelectorAll(PANEL_TOGGLE)).toHaveLength(1)
 
-  await act(async () => store.getState().splitCenterTab(HOME_TAB, "main", edge))
+  await act(async () => store.getState().splitCenterTab(tabId(SECOND), "main", edge))
 
   const panes = [...document.querySelectorAll(PANE)]
   expect(panes.map((pane) => pane.querySelector(PANEL_TOGGLE) !== null)).toEqual([corner === 0, corner === 1])
@@ -274,16 +275,24 @@ test("pinned tabs lead the bar, and their pin button unpins them", async () => {
   store.getState().pinCenterTab(tabId(SECOND))
   await mount(store)
 
-  const pinned = document.querySelector(PINNED)!
-  expect(tabNames(pinned)).toEqual(["Terminal"])
-  expect(pinned.querySelector(TAB)!.getAttribute("data-pinned")).toBe("true")
+  const pinned = () => document.querySelector(PINNED)!
+  expect(tabNames(pinned())).toEqual(["Home", "Terminal"])
+  expect([...pinned().querySelectorAll(TAB)].map((tab) => tab.getAttribute("data-pinned"))).toEqual(["true", "true"])
+  expect(document.querySelectorAll(UNPIN)).toHaveLength(1)
   expect(document.querySelectorAll('[data-testid="close-terminal"]')).toHaveLength(1)
 
   await act(async () => document.querySelector<HTMLElement>(UNPIN)!.click())
 
-  expect(document.querySelector(PINNED)).toBeNull()
-  expect(store.getState().center.groups.main).toMatchObject({ tabs: [tabId(SECOND), HOME_TAB, tabId(FIRST)] })
-  expect(store.getState().center.groups.main!.pinned).toBeUndefined()
+  expect(tabNames(pinned())).toEqual(["Home"])
+  expect(store.getState().center.groups.main).toMatchObject({ tabs: [HOME_TAB, tabId(SECOND), tabId(FIRST)], pinned: 1 })
+})
+
+test("Home has no close or unpin button, and does not drag", async () => {
+  await mount(signedOutStore())
+  const home = document.querySelector(`[data-tab-id="${HOME_TAB}"]`)!
+
+  expect(home.querySelectorAll("button")).toHaveLength(1)
+  expect(home.querySelector(TAB)!.getAttribute("draggable")).toBe("false")
 })
 
 test.each([
@@ -314,7 +323,7 @@ test("a narrow screen's bar shows the shown tab, and its count opens every pane'
 
   const pane = document.querySelector(PANE)!
   expect(document.querySelectorAll(PANE)).toHaveLength(1)
-  expect([...pane.querySelectorAll(TAB)].map((tab) => tab.closest("[data-tab-id]")!.getAttribute("data-tab-id"))).toEqual([tabId(FIRST)])
+  expect([...pane.querySelectorAll(TAB)].map((tab) => tab.closest("[data-tab-id]")!.getAttribute("data-tab-id"))).toEqual([HOME_TAB, tabId(FIRST)])
   expect(pane.querySelector(`[aria-label="${TAB_ACTIONS}"], [aria-label="${NEW_TAB}"]`)).toBeNull()
   expect(switcher().getAttribute("aria-label")).toBe(`${ALL_TABS}, 3`)
   expect(allTabs()).toBeNull()
@@ -322,11 +331,12 @@ test("a narrow screen's bar shows the shown tab, and its count opens every pane'
   await act(async () => switcher().click())
 
   const rows = [...allTabs()!.querySelectorAll<HTMLElement>(TAB)]
-  expect(rows.map((row) => row.closest("[data-tab-id]")!.getAttribute("data-tab-id"))).toEqual([tabId(SECOND), HOME_TAB, tabId(FIRST)])
+  expect(rows.map((row) => row.closest("[data-tab-id]")!.getAttribute("data-tab-id"))).toEqual([HOME_TAB, tabId(SECOND), tabId(FIRST)])
+  expect(rows[0]!.textContent).toBe("Home")
   expect(rows.map((row) => row.getAttribute("aria-selected"))).toEqual(["false", "false", "true"])
   expect(document.querySelector(`[role="dialog"] button[aria-haspopup="menu"]`)!.textContent).toBe(NEW_TAB)
 
-  await act(async () => rows[0]!.click())
+  await act(async () => rows[1]!.click())
 
   expect(activeTab(store.getState().center)).toBe(tabId(SECOND))
   expect(allTabs()).toBeNull()
