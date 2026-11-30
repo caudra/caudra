@@ -1,11 +1,14 @@
 import { lazy, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { AtSignIcon, TextQuoteIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { useResolvedTheme } from "#web/components/theme"
 import { DocsLinks, docsLinkPlace } from "#web/docs/links"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useSnippetParser } from "#web/hooks/use-snippet-parser"
+import { usePanel } from "#web/router"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
+import { useAddToChat } from "#web/workbench/open"
 import { worktreeRef } from "@/center/model"
 import { linkable } from "@/chat/markdown-blocks"
 import { byteLength } from "@/composer/draft"
@@ -20,9 +23,10 @@ import { EVERY_SESSION } from "@/store/send-gate"
 import type { TextSnapshot } from "@/workbench/model"
 import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
+import { drawingAttachments } from "./drawing-chat"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
 import { DrawingSaver, keptDrawings, type SaveState, type Unsaved } from "./drawing-saver"
-import { EMPTY_DRAWING, LOADING_DRAWING, LOADING_EDITOR, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
+import { ADD_SELECTION, ADD_TO_CHAT, EMPTY_DRAWING, LOADING_DRAWING, LOADING_EDITOR, NO_SESSION, notDrawn, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
 import { conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
 import { images } from "./image-store"
 import { TEXT_CUT, textStart } from "./resource"
@@ -36,6 +40,7 @@ import {
   editsKept,
   KEPT_COPY_DESCRIPTION,
   KEPT_HINT,
+  NOT_ATTACHED,
   OPEN,
   RELOAD,
   RELOAD_DESCRIPTION,
@@ -50,6 +55,7 @@ const DrawingEditor = lazy(() => loadExcalidraw().then(() => import("./drawing-e
 const NEW_TAB = "_blank"
 const NO_OPENER = "noopener,noreferrer"
 const NO_PATHS: ReadonlySet<string> = new Set()
+const NONE_SELECTED: readonly string[] = []
 const NOT_EDITING: SaveState = { status: "saved" }
 const NO_UNSUBSCRIBE = () => {}
 const notEditing = () => NOT_EDITING
@@ -109,6 +115,10 @@ export default function DrawingViewer({
   const [editing, setEditing] = useState<Editing | null>(null)
   const [rereading, setRereading] = useState(false)
   const [action, setAction] = useState<ActionDialog | null>(null)
+  const [selection, setSelection] = useState(NONE_SELECTED)
+  const [adding, setAdding] = useState(false)
+  const { sessionId } = usePanel()
+  const addToChat = useAddToChat()
   const gateKey = useId()
   const save = useSyncExternalStore(editing?.saver.subscribe ?? subscribeNone, editing?.saver.state ?? notEditing)
   const source = item.source.type === "file" ? item.source : null
@@ -283,6 +293,26 @@ export default function DrawingViewer({
     if (changed && (fromAgent ? unopened : !locked && editing?.saver.clean())) leave()
   }, [changed, fromAgent, unopened, locked, save])
 
+  /** Adds a picture of the drawing, or of the elements `ids` name, to the chat, with what the model
+   * reads beside it, from the file once it holds every edit the editor made. */
+  const attach = (ids: readonly string[] | null) => {
+    if (filePath === undefined) return
+    const saver = editing?.saver
+    setAdding(true)
+    void (async () => {
+      if (saver && !saver.clean())
+        await saver.drain().catch((error: unknown) => {
+          throw new Error(unsavedReason(item.title, error))
+        })
+      const shown = saver?.saved ?? file
+      if (shown) addToChat(...(await drawingAttachments(filePath, item.title, shown, ids)))
+    })()
+      .catch((error: unknown) => toast.error(`${NOT_ATTACHED}: ${error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)}`))
+      .finally(() => setAdding(false))
+  }
+  const attachable = filePath !== undefined && (editing !== null || url !== undefined)
+  const addTitle = sessionId ? undefined : NO_SESSION
+
   const conflict = editing !== null && save.status === "conflict" && !locked && !fromAgent ? { saver: editing.saver, error: save.error } : null
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="drawing-viewer">
@@ -303,6 +333,18 @@ export default function DrawingViewer({
         {editing && agent !== null && (
           <button className="media-action" onClick={() => stop(agent)}>
             {STOP}
+          </button>
+        )}
+        {attachable && (
+          <button className="media-action" disabled={!sessionId || adding} title={addTitle} onClick={() => attach(null)}>
+            <AtSignIcon className="size-4" />
+            {ADD_TO_CHAT}
+          </button>
+        )}
+        {attachable && editing && (
+          <button className="media-action" disabled={!sessionId || adding || selection.length === 0} title={addTitle} onClick={() => attach(selection)}>
+            <TextQuoteIcon className="size-4" />
+            {ADD_SELECTION}
           </button>
         )}
         {!editing && !canEdit && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
@@ -343,7 +385,18 @@ export default function DrawingViewer({
       )}
       {editing ? (
         <Suspense fallback={<p className="media-placeholder flex-1">{LOADING_EDITOR}</p>}>
-          <DrawingEditor key={editing.hash} drawing={editing.drawing} title={item.title} theme={theme} saver={editing.saver} openLink={openLink} locked={locked} incoming={incoming} />
+          <DrawingEditor
+            key={editing.hash}
+            drawing={editing.drawing}
+            title={item.title}
+            theme={theme}
+            saver={editing.saver}
+            openLink={openLink}
+            locked={locked}
+            incoming={incoming}
+            select={setSelection}
+            addSelection={attachable && sessionId ? attach : null}
+          />
         </Suspense>
       ) : canEdit ? (
         <p className="media-placeholder flex-1">{LOADING_EDITOR}</p>

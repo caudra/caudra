@@ -22,6 +22,7 @@ import type { DrawingScene } from "@/drawing/scene"
 import { Admission, dropRefusal, imageFileId, pasteRefusal, rekeyed, rekeyPaste, verifiedBytes, verifiedImage, type Placed } from "./drawing-guards"
 import { agentChanges, mergeable, syncedAfter, versionsOf, type Versioned } from "./drawing-merge"
 import { editRefusal } from "./drawing-render"
+import { ADD_SELECTION } from "./drawing-words"
 import type { DrawingSaver } from "./drawing-saver"
 
 declare global {
@@ -68,6 +69,7 @@ export type Incoming = { hash: string; text: string; drawing: DrawingScene }
 type LockedDownApi = ExcalidrawImperativeAPI & {
   insertImages?: (files: File[], sceneX: number, sceneY: number) => Promise<void>
   watchInserts?: (watch: (inserting: Promise<void>) => void) => void
+  offerSelection?: (offer: { label: string; take: (ids: readonly string[]) => void } | null) => void
 }
 
 window.EXCALIDRAW_EXPORT_SOURCE = FILE_SOURCE
@@ -81,7 +83,10 @@ const refuseEmbeds = () => false
  * While `locked`, as while an agent writes the drawing, the editor only shows it, once it saved the
  * edits it held. Each `incoming` version of the file the agent wrote merges into the editor's scene
  * without a step the person's undo would take back: the agent's changes, the elements it added, and
- * the deletion of those it left out, beside the person's own edits, which then save over it. */
+ * the deletion of those it left out, beside the person's own edits, which then save over it.
+ *
+ * `select` hears the ids of the elements selected each time they change. With `addSelection`, the
+ * context menu of selected elements offers to add them to the chat through it. */
 export default function DrawingEditor({
   drawing,
   title,
@@ -90,6 +95,8 @@ export default function DrawingEditor({
   openLink,
   locked = false,
   incoming = null,
+  select,
+  addSelection = null,
 }: {
   drawing: DrawingScene
   title: string
@@ -98,6 +105,8 @@ export default function DrawingEditor({
   openLink: (href: string) => void
   locked?: boolean
   incoming?: Incoming | null
+  select?: (ids: readonly string[]) => void
+  addSelection?: ((ids: readonly string[]) => void) | null
 }) {
   const root = useRef<HTMLDivElement>(null)
   const excalidraw = useRef<LockedDownApi | null>(null)
@@ -109,6 +118,10 @@ export default function DrawingEditor({
   const shownTheme = useRef(theme)
   shownTheme.current = theme
   const reported = useRef<{ signature: string; files: BinaryFiles } | null>(null)
+  const selected = useRef<AppState["selectedElementIds"] | null>(null)
+  const adding = useRef(addSelection)
+  adding.current = addSelection
+  const offering = addSelection !== null
   /** The ids this editor named image files by from their bytes. */
   const named = useRef(new Set<string>())
   const initialData = useMemo(() => editorInput(drawing), [drawing])
@@ -142,6 +155,10 @@ export default function DrawingEditor({
   useEffect(() => {
     if (locked) void saver.drain().catch(() => {})
   }, [locked, saver])
+
+  useEffect(() => {
+    api?.offerSelection?.(offering ? { label: ADD_SELECTION, take: (ids) => adding.current?.(ids) } : null)
+  }, [api, offering])
 
   useEffect(() => {
     if (incoming === null || api === null) return
@@ -260,7 +277,13 @@ export default function DrawingEditor({
             admission.arriving(inserting.then(landed, landed))
           })
         }}
-        onChange={report}
+        onChange={(elements, appState, files) => {
+          if (appState.selectedElementIds !== selected.current) {
+            selected.current = appState.selectedElementIds
+            select?.(Object.keys(appState.selectedElementIds).filter((id) => appState.selectedElementIds[id]))
+          }
+          report(elements, appState, files)
+        }}
       >
         <MainMenu>
           <MainMenu.DefaultItems.SearchMenu />

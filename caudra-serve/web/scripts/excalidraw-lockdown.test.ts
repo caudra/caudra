@@ -2,7 +2,23 @@ import { expect, spyOn, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 
-import { BUILDS, excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, NEVER_PICKED, SHOWN_HEIGHT, UNLOCKED_ENTRY, WATCH_INSERTS, type Build } from "./excalidraw-lockdown"
+import {
+  BUILDS,
+  CAPTION,
+  excalidrawBuild,
+  excalidrawLockdown,
+  INSERT_IMAGES,
+  LINK_HREF,
+  lockedDown,
+  NEVER_LOCKED,
+  NEVER_PICKED,
+  OFFER_SELECTION,
+  OFFERED_ITEM,
+  SHOWN_HEIGHT,
+  UNLOCKED_ENTRY,
+  WATCH_INSERTS,
+  type Build,
+} from "./excalidraw-lockdown"
 
 const PACKAGE = resolve(import.meta.dirname, "../node_modules/@excalidraw/excalidraw/dist")
 /** How each build names the Library's tab in the default sidebar. */
@@ -124,6 +140,41 @@ test.each(BUILDS)("the %s build's Paste from the context menu reports a failed r
   logged.mockRestore()
   const landed: Record<string, unknown> = { ...returned, gridModeEnabled: true }
   expect({ ...landed, ...result.appState }, "the editor puts a reported state over its own").toEqual({ ...landed, errorMessage: READ_FAILED })
+})
+
+/** How each build's context menu reads an item's label, once locked down. */
+const MENU_CAPTION: Record<Build, string> = { dev: `let label = item.${CAPTION} ?? "";`, prod: `p=l.${CAPTION}??"";` }
+const WITH_OFFER = "const __caudraWithOffer = "
+const OFFER_LABEL = "Offer the selection"
+const ELEMENT_ITEMS = ["copy", "separator", "paste"]
+
+type MenuItem = { name: string; [CAPTION]?: string; predicate: (elements: unknown[], appState: unknown) => boolean; perform: (elements: unknown[], appState: unknown) => unknown }
+type Offer = { label: string; take: (ids: string[]) => void }
+
+/** The locked-down `build`'s context menu items for a click on `type`, from an editor offering `offer`. */
+function offeredItems(build: Build, type: string, offer: Offer | undefined): readonly (MenuItem | string)[] {
+  const locked = lockedDown(entry(build), build)
+  const start = locked.indexOf(WITH_OFFER) + WITH_OFFER.length
+  const withOffer = new Function(`return ${locked.slice(start, locked.indexOf("\n};\n", start) + 2)}`)()
+  return withOffer({ selectionOffer: offer }, type, ELEMENT_ITEMS)
+}
+
+test.each(BUILDS)("the %s build offers the selection first in the context menu of selected elements, and only there", (build) => {
+  const locked = lockedDown(entry(build), build)
+  expect(locked).toContain(`${OFFER_SELECTION}:`)
+  expect(locked).toContain(MENU_CAPTION[build])
+  const taken: string[][] = []
+  const offer = { label: OFFER_LABEL, take: (ids: string[]) => void taken.push(ids) }
+  expect(offeredItems(build, "canvas", offer)).toEqual(ELEMENT_ITEMS)
+  expect(offeredItems(build, "element", undefined)).toEqual(ELEMENT_ITEMS)
+  const [offered, ...rest] = offeredItems(build, "element", offer) as [MenuItem, ...string[]]
+  expect(rest).toEqual(["separator", ...ELEMENT_ITEMS])
+  expect({ name: offered.name, caption: offered[CAPTION] }).toEqual({ name: OFFERED_ITEM, caption: OFFER_LABEL })
+  expect(offered.predicate([], { selectedElementIds: { box: false } })).toBe(false)
+  const selection = { selectedElementIds: { box: true, note: true, gone: false } }
+  expect(offered.predicate([], selection)).toBe(true)
+  expect(offered.perform([], selection), "the offer changes nothing in the editor").toBe(false)
+  expect(taken).toEqual([["box", "note"]])
 })
 
 test.each([

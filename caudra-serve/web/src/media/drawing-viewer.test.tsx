@@ -1,14 +1,18 @@
 import { afterEach, beforeAll, beforeEach, expect, jest, spyOn, test } from "bun:test"
-import { act, StrictMode } from "react"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act, StrictMode, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { setTheme } from "#web/components/theme"
 import { maxWidthQuery, PHONE_LAYOUT_PX } from "#web/lib/breakpoints"
+import { appRouter } from "#web/router"
 import { BROKEN_PNG_URL, DRAWING_ASSETS, GLYPH_WIDTH, PNG_URL, resetShownDrawings, shownDrawings, TALL_PNG_URL, type EditorProps } from "#web/test/excalidraw"
 import { toastsFromNow } from "#web/test/toasts"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import { DRAWING_LIMITS } from "@/drawing/limits"
+import { Refused } from "@/lib/api"
+import { drawingBlock, selectionBlock } from "@/drawing/selection"
 import { leftOutText, OTHER_BINDINGS, OTHER_FILL } from "@/drawing/scene"
 import type { DrawingMedia } from "@/media/model"
 import { EXPECTED_HASH_FIELD } from "@/media/sheet"
@@ -19,6 +23,8 @@ import { VIEW_PIXELS } from "./drawing-render"
 import { keptDrawings, SAVE_DELAY_MS } from "./drawing-saver"
 import DrawingViewer from "./drawing-viewer"
 import {
+  ADD_SELECTION,
+  ADD_TO_CHAT,
   DROP_REFUSED,
   EMBED_REFUSED,
   EMPTY_DRAWING,
@@ -27,18 +33,21 @@ import {
   IMAGE_UNREADABLE,
   LOADING_DRAWING,
   NO_EXPORT,
+  NO_SESSION,
   PASTE_REFUSED,
   PAINT_FAILED,
   readOnlyText,
   RESTORE_CUTS,
   RETRY,
+  selectionName,
   shownAsText,
   STORED_VERSION,
   UNPRICED_SCALE,
   WEB_IMAGE_REFUSED,
 } from "./drawing-words"
+import { unsavedReason } from "./held-edits"
 import { images } from "./image-store"
-import { AGENT_EDITING, CHANGED_ON_DISK, editsKept, KEPT_CHANGED, NOT_SAVED, RELOAD, SAVE_AS_COPY, SAVE_COPY, SAVED, STOP, UNSAVED } from "./sheet-words"
+import { AGENT_EDITING, CHANGED_ON_DISK, editsKept, KEPT_CHANGED, NOT_ATTACHED, NOT_SAVED, RELOAD, SAVE_AS_COPY, SAVE_COPY, SAVED, STOP, UNSAVED } from "./sheet-words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const HASH = "a".repeat(64)
@@ -60,11 +69,12 @@ const STORED_ITEM: DrawingMedia = { kind: "drawing", title: NAME, source: { type
 const mounted: Root[] = []
 const spies: { mockRestore: () => void }[] = []
 let store: AppStore
+let router: ReturnType<typeof appRouter>
 
 /** Loads the editor before any test opens it, so its first opening waits on no compile. */
 beforeAll(() => import("./drawing-editor"))
 
-beforeEach(() => {
+beforeEach(async () => {
   store = createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -74,6 +84,8 @@ beforeEach(() => {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
+  router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
+  await router.load()
   for (const entry of keptDrawings.all()) keptDrawings.drop(entry)
 })
 
@@ -109,16 +121,21 @@ function serve(...replies: Response[]) {
   return { fetch, release }
 }
 
+/** `node` in the page's router and store, as the app shows it. */
+function inApp(node: ReactNode) {
+  return (
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}>{node}</StoreContext.Provider>
+    </RouterContextProvider>
+  )
+}
+
 /** Shows `item` as a tab does, under React's StrictMode when `strict`, which sets each component up,
  * cleans it up, and sets it up again as it mounts. */
 function mount(item: DrawingMedia, file?: TextSnapshot, editable?: boolean, reread?: () => Promise<unknown>, strict = false) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  const viewer = (
-    <StoreContext.Provider value={store}>
-      <DrawingViewer item={item} snapshot={file} reread={reread} editable={editable} />
-    </StoreContext.Provider>
-  )
+  const viewer = inApp(<DrawingViewer item={item} snapshot={file} reread={reread} editable={editable} />)
   act(() => root.render(strict ? <StrictMode>{viewer}</StrictMode> : viewer))
   return root
 }
@@ -329,6 +346,7 @@ test.each([
 })
 
 const SAVED_HASH = "b".repeat(64)
+const PRECONDITION_FAILED = 412
 const OUTSIDE_HASH = "c".repeat(64)
 const WRITE_ROUTE = "/write-bytes"
 const STALE = "The file changed since it was read; reload it before saving"
@@ -339,6 +357,7 @@ const LINK = "https://example.com/spec"
 const MOVED = { ...BOX, x: 40, version: 2 }
 
 type Written = { path: string; base: string | null; text: string }
+type Offer = { label: string; take: (ids: readonly string[]) => void }
 
 /** The worktree's files as the write route serves them: a write over a version the file no longer
  * holds is refused, and one without a version makes a new file. */
@@ -372,7 +391,7 @@ class Disk {
       this.files.set(path, SAVED_HASH)
       return Response.json({ hash: SAVED_HASH })
     }
-    if (this.files.get(path) !== base) return new Response(STALE, { status: 412 })
+    if (this.files.get(path) !== base) return new Response(STALE, { status: PRECONDITION_FAILED })
     this.files.set(path, SAVED_HASH)
     return Response.json({ hash: SAVED_HASH })
   }
@@ -423,10 +442,12 @@ async function close() {
 
 /** The image files of a scene that shows none, the same object each time, as the package hands it on. */
 const NO_FILES = {}
+const NO_SELECTION = {}
+const SHOWN_STATE = { viewBackgroundColor: "#ffffff", selectedElementIds: NO_SELECTION }
 
 /** Has the editor report its scene as `elements`, as it does once it opens and after each edit. */
 function changeTo(elements: object[]) {
-  act(() => editor().onChange(elements as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, NO_FILES))
+  act(() => editor().onChange(elements as EditorProps["initialData"]["elements"], SHOWN_STATE, NO_FILES))
 }
 
 /** Has the person point in the editor, which a script cannot fake in a browser. */
@@ -540,7 +561,7 @@ test.each<[string, string, string | null, string | undefined]>([
   const api = { getSceneElementsIncludingDeleted: () => [BOX, photo], updateScene: (update: object) => updates.push(update) }
   act(() => (editor().onExcalidrawAPI as (api: object) => void)(api))
   changeTo([BOX])
-  act(() => editor().onChange([BOX, photo] as EditorProps["initialData"]["elements"], {}, { photo: { id: "photo", mimeType: "image/png", dataURL } }))
+  act(() => editor().onChange([BOX, photo] as EditorProps["initialData"]["elements"], { selectedElementIds: NO_SELECTION }, { photo: { id: "photo", mimeType: "image/png", dataURL } }))
   await settle()
 
   expect(updates).toEqual(refusal ? [{ elements: [BOX, { ...photo, isDeleted: true, version: 1 }], appState: { selectedElementIds: {} }, captureUpdate: "NEVER" }] : [])
@@ -553,7 +574,7 @@ test("an image added past the bytes a drawing may hold goes again, and the notic
   const photo = { ...BOX, id: "photo", type: "image", fileId: "photo", padding: " ".repeat(DRAWING_LIMITS.bytes) }
   act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getSceneElementsIncludingDeleted: () => [BOX, photo], updateScene: () => {} }))
   changeTo([BOX])
-  act(() => editor().onChange([BOX, photo] as EditorProps["initialData"]["elements"], {}, { photo: { id: "photo", mimeType: "image/png", dataURL: PNG_URL } }))
+  act(() => editor().onChange([BOX, photo] as EditorProps["initialData"]["elements"], { selectedElementIds: NO_SELECTION }, { photo: { id: "photo", mimeType: "image/png", dataURL: PNG_URL } }))
   await settle()
 
   expect(shown()).toMatchObject([{ type: "error", title: IMAGE_TOO_HEAVY }])
@@ -757,7 +778,7 @@ test.each<[string, (gate: ReturnType<typeof createSendGate>) => void, boolean]>(
   changeTo([BOX])
   touch()
   const release = holdDecodes()
-  act(() => editor().onChange([BOX, PHOTO] as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, PHOTO_FILES))
+  act(() => editor().onChange([BOX, PHOTO] as EditorProps["initialData"]["elements"], SHOWN_STATE, PHOTO_FILES))
   if (undone) changeTo([MOVED])
   act(() => leave(gate))
   await settle()
@@ -840,7 +861,7 @@ function dropHeld(): () => void {
       return super.arrayBuffer()
     }
   }
-  const insertImages = async () => editor().onChange([BOX, PHOTO] as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, PHOTO_FILES)
+  const insertImages = async () => editor().onChange([BOX, PHOTO] as EditorProps["initialData"]["elements"], SHOWN_STATE, PHOTO_FILES)
   act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getSceneElementsIncludingDeleted: () => [BOX, PHOTO], updateScene: () => {}, getAppState: () => ({}), insertImages }))
   const drop = new Event("drop", { bubbles: true, cancelable: true })
   Object.defineProperty(drop, "dataTransfer", { value: { files: [new HeldFile([PNG_BYTES], "photo.png", { type: "image/png" })] } })
@@ -873,7 +894,7 @@ test("an editor that goes while an image waits for its file holds no prompt afte
   await editing()
   changeTo([BOX])
   touch()
-  act(() => editor().onChange([BOX, { ...PHOTO, fileId: null }] as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, {}))
+  act(() => editor().onChange([BOX, { ...PHOTO, fileId: null }] as EditorProps["initialData"]["elements"], SHOWN_STATE, {}))
 
   act(() => mounted.pop()!.unmount())
   let passed = false
@@ -943,21 +964,16 @@ function agent(...events: ChatEvent[]) {
 async function editingAt(elements: object[]) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  const show = (file: TextSnapshot) =>
-    act(() =>
-      root.render(
-        <StoreContext.Provider value={store}>
-          <DrawingViewer item={FILE_ITEM} snapshot={file} filePath={FILE_PATH} />
-        </StoreContext.Provider>
-      )
-    )
+  const show = (file: TextSnapshot) => act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={file} filePath={FILE_PATH} />)))
   show(snapshot(drawing(elements)))
   await settled(() => editorRoot() !== null && shownDrawings.editor !== undefined)
   jest.useFakeTimers()
   const scenes: { elements: object[]; captureUpdate: unknown }[] = []
   let shown = elements
   const files = {}
+  const offers: (Offer | null)[] = []
   const api = {
+    offerSelection: (offer: Offer | null) => void offers.push(offer),
     getSceneElementsIncludingDeleted: () => shown,
     getAppState: () => ({ viewBackgroundColor: "#ffffff" }),
     getFiles: () => files,
@@ -975,7 +991,9 @@ async function editingAt(elements: object[]) {
     shown = next
     changeTo(next)
   }
-  return { show, scenes, change }
+  /** Has the person select the elements `ids` name. */
+  const select = (...ids: string[]) => act(() => editor().onChange(shown as EditorProps["initialData"]["elements"], { ...SHOWN_STATE, selectedElementIds: Object.fromEntries(ids.map((id) => [id, true])) }, NO_FILES))
+  return { show, scenes, change, select, offers }
 }
 
 const agentVersion = (elements: object[]): TextSnapshot => ({ kind: "text", contents: drawing(elements), hash: AGENT_HASH })
@@ -1048,4 +1066,73 @@ test("an editor holding nothing unsaved opens again on the version another progr
   await settled(() => editor().initialData.elements[0]?.x === MOVED.x)
 
   expect([editorRoot() !== null, status()]).toEqual([true, SAVED])
+})
+
+const attached = () => store.getState().drafts[SESSION]?.attachments ?? []
+const drawnIds = () => shownDrawings.pictures.at(-1)!.data.elements.map(({ id }) => id)
+
+test("Add to chat saves the editor's edits, then adds a picture of the drawing and a block that names its file", async () => {
+  const disk = new Disk()
+  const { change } = await editingAt([BOX, NOTE])
+  change([MOVED, NOTE])
+  await act(async () => button(ADD_TO_CHAT).click())
+  await settled(() => attached().length === 2)
+
+  expect(disk.writes.map(({ base }) => base)).toEqual([HASH])
+  expect(attached()).toMatchObject([
+    { kind: "image", name: `${NAME}.png`, mimeType: "image/png" },
+    { kind: "text", name: NAME, text: drawingBlock(FILE_PATH) },
+  ])
+  expect(shownDrawings.pictures.at(-1)!.data.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: NOTE.id }])
+})
+
+test("Add selection to chat adds a picture of only the selected elements and a block that names each by id", async () => {
+  new Disk()
+  const { select } = await editingAt([BOX, NOTE])
+  expect(button(ADD_SELECTION).disabled, "nothing is selected yet").toBe(true)
+  select(NOTE.id)
+  await act(async () => button(ADD_SELECTION).click())
+  await settled(() => attached().length === 2)
+
+  expect(attached()).toMatchObject([
+    { kind: "image", name: `${selectionName(NAME)}.png` },
+    { kind: "text", name: selectionName(NAME), text: selectionBlock(FILE_PATH, [NOTE]) },
+  ])
+  expect(drawnIds()).toEqual([NOTE.id])
+})
+
+test("the context menu of selected elements offers to add them to the chat", async () => {
+  new Disk()
+  const { offers } = await editingAt([BOX, NOTE])
+  const offer = offers.at(-1)!
+  expect(offer.label).toBe(ADD_SELECTION)
+  await act(async () => offer.take([BOX.id]))
+  await settled(() => attached().length === 2)
+
+  expect(attached()[1]).toMatchObject({ text: selectionBlock(FILE_PATH, [BOX]) })
+  expect(drawnIds()).toEqual([BOX.id])
+})
+
+test("without a session, Add to chat says to open one, and the context menu offers nothing", async () => {
+  router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  await router.load()
+  new Disk()
+  const { offers, select } = await editingAt([BOX])
+  select(BOX.id)
+
+  for (const text of [ADD_TO_CHAT, ADD_SELECTION]) expect([button(text).disabled, button(text).title]).toEqual([true, NO_SESSION])
+  expect(offers.at(-1)).toBeNull()
+})
+
+test("an edit the file refuses keeps Add to chat from adding a drawing the agent would not read", async () => {
+  const disk = new Disk()
+  const shown = toastsFromNow()
+  const { change } = await editingAt([BOX])
+  disk.files.set(NAME, OUTSIDE_HASH)
+  change([MOVED])
+  await act(async () => button(ADD_TO_CHAT).click())
+  await settled(() => shown().length > 0)
+
+  expect(attached()).toEqual([])
+  expect(shown()).toMatchObject([{ type: "error", title: `${NOT_ATTACHED}: ${unsavedReason(NAME, new Refused(STALE, PRECONDITION_FAILED))}` }])
 })

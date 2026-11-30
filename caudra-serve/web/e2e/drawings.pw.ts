@@ -9,7 +9,9 @@ import { crc32 } from "node:zlib"
 import { MAX_IMAGE_BYTES } from "../client/src/composer/draft"
 import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } from "../client/src/drawing/scene"
 import type { WorkPart } from "../client/src/drawing/work"
-import { DROP_REFUSED, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
+import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
+import { ADD_SELECTION, ADD_TO_CHAT, DROP_REFUSED, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
@@ -174,6 +176,16 @@ const INHERITED_ID = "constructor"
 /** Why a test of a picture of a drawing someone may edit runs only on a phone. */
 const EDITED_ON_DESKTOP = "a desktop opens a drawing someone may edit in the editor, so only a phone shows its picture"
 const EDITOR_CANVAS = "canvas.interactive"
+/** A box above a note, filled so a click inside either selects it, which the editor opens with the
+ * centre of the two at the centre of its canvas, each `SHAPE_OFFSET` from it. */
+const FILLED_BOX = { ...BOX, backgroundColor: "#a5d8ff", fillStyle: "solid" }
+const FILLED_NOTE = { ...NOTE, backgroundColor: "#ffc9c9", fillStyle: "solid" }
+const SHAPE_OFFSET = 80
+const CORNER = 10
+const ADDED_TWO = "Added 2 files to the chat"
+const ADDED_DRAWING = "What does the attached drawing show?"
+const ADDED_BOX = "What does the selected box show?"
+const ADDED_NOTE = "What does the selected note show?"
 const TINY_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGMwTpv5H4QBESsEY8JFerUAAAAASUVORK5CYII="
 
 type Size = { width: number; height: number }
@@ -677,7 +689,7 @@ test("a drawing in a Files tab opens straight in the editor, which saves a shape
   }
 
   await expect(canvas).toBeVisible()
-  await expect(viewer.locator(".media-toolbar button"), "nothing to press to start or end editing").toHaveCount(0)
+  await expect(viewer.locator(".media-toolbar button"), "nothing to press to start or end editing").toHaveText([ADD_TO_CHAT, ADD_SELECTION])
   await expect(page.locator(".default-sidebar-trigger"), "the Library stays out").toBeHidden()
   await closeTab(page)
   await expect(viewer).toHaveCount(0)
@@ -820,6 +832,74 @@ test("the editor's Search sidebar, context menu, and keys reach no library, expo
   await closeTab(page)
   await expect(viewer).toHaveCount(0)
   expect(await readFile(join(root, EDITED_FILE), "utf8")).toBe(original)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+/** Has `add` add a picture and its block to the chat, opens the chat from the toast, sends `prompt`
+ * there, and answers the texts and the sizes of the pictures that prompt carried. */
+async function addAndSend(page: Page, prompts: Block[][], add: () => Promise<void>, prompt: string): Promise<{ texts: string[]; pictures: Size[] }> {
+  await add()
+  await toast(page, ADDED_TWO).last().getByRole("button", { name: "Open chat", exact: true }).click()
+  await expect(page.getByTestId("attachment-chip").filter({ visible: true })).toHaveCount(2)
+  const input = page.getByTestId("prompt")
+  await input.fill(prompt)
+  await input.press("Enter")
+  const sent = () => prompts.find((blocks) => blocks.some((block) => block.text === prompt))
+  await expect.poll(sent).toBeTruthy()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  return { texts: sent()!.flatMap((block) => block.resource?.text ?? []), pictures: sent()!.filter((block) => block.type === "image").map(pngSize) }
+}
+
+test("Add to chat in a drawing's tab adds a picture of the drawing and a block that names its file, and Add selection to chat, from the toolbar or the context menu, a picture of the selected shapes and a block that names each", async ({ page, context }, info) => {
+  const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-add-to-chat")
+  const original = drawingFile([FILLED_BOX, FILLED_NOTE])
+  const path = join(root, EDITED_FILE)
+  await writeFile(path, original)
+  const viewer = await openInFiles(page, EDITED_FILE)
+  const addSelection = viewer.getByRole("button", { name: ADD_SELECTION, exact: true })
+  const addDrawing = () => viewer.getByRole("button", { name: ADD_TO_CHAT, exact: true }).click()
+  if (info.project.name !== "desktop") {
+    await expectDrawn(viewer.locator("img"))
+    await expect(addSelection, "a picture has no selection").toHaveCount(0)
+    const { texts, pictures } = await addAndSend(page, prompts, addDrawing, ADDED_DRAWING)
+    expect(texts).toEqual([drawingBlock(path)])
+    expect(aspect(pictures[0]), "a picture of both shapes, one above the other").toBeLessThan(1)
+    return
+  }
+  const canvas = viewer.locator(EDITOR_CANVAS)
+  const backToDrawing = async () => {
+    await page.locator(`[data-testid="file-tab"][data-path="${EDITED_FILE}"]`).click()
+    await expect(canvas).toBeVisible()
+  }
+  await expect(canvas).toBeVisible()
+  await expect(addSelection, "nothing is selected yet").toBeDisabled()
+  const { width, height } = (await canvas.boundingBox())!
+
+  const whole = await addAndSend(page, prompts, addDrawing, ADDED_DRAWING)
+  expect(whole.texts).toEqual([drawingBlock(path)])
+  expect(aspect(whole.pictures[0]), "a picture of both shapes, one above the other").toBeLessThan(1)
+
+  await backToDrawing()
+  await canvas.click({ position: { x: width / 2, y: height / 2 - SHAPE_OFFSET } })
+  const box = await addAndSend(page, prompts, () => addSelection.click(), ADDED_BOX)
+  expect(box.texts).toEqual([selectionBlock(path, [FILLED_BOX])])
+  expect(aspect(box.pictures[0]), "a picture of one shape").toBeGreaterThan(1)
+
+  await backToDrawing()
+  await canvas.click({ button: "right", position: { x: width / 2, y: height / 2 + SHAPE_OFFSET } })
+  const offered = viewer.locator(`.context-menu [data-testid="${OFFERED_ITEM}"]`)
+  await expect(offered).toHaveText(ADD_SELECTION)
+  const note = await addAndSend(page, prompts, () => offered.click(), ADDED_NOTE)
+  expect(note.texts).toEqual([selectionBlock(path, [FILLED_NOTE])])
+
+  await backToDrawing()
+  await canvas.click({ button: "right", position: { x: CORNER, y: CORNER } })
+  await expect(viewer.locator(".context-menu"), "the canvas's own menu").toBeVisible()
+  await expect(offered, "offers no selection").toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await closeTab(page)
+  expect(await readFile(path, "utf8"), "adding to the chat writes nothing").toBe(original)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
