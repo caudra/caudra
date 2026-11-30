@@ -28,7 +28,9 @@ use caudra_browser::wire::{
     BrowserStatus, CookieImport, CookieReport, Download, InstallProgress, ProfileView,
     ServerMessage, TabHold, TabSummary,
 };
-use caudra_browser::{Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor};
+use caudra_browser::{
+    Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor, TabNames,
+};
 use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
 use caudra_storage::browser_profiles::{BrowserProfile, ProfileRemoval};
@@ -191,6 +193,8 @@ pub(crate) struct Browsers {
     extensions: Vec<PathBuf>,
     /// The titles of the sessions that wait for a tab the user holds.
     names: Mutex<SessionNames>,
+    /// The tab names every profile's browser draws from, so none repeats while the server runs.
+    tab_names: TabNames,
 }
 
 /// Whose profile a cookie import writes to.
@@ -243,6 +247,7 @@ impl Browsers {
             filtering: Arc::default(),
             extensions: Vec::new(),
             names: Mutex::default(),
+            tab_names: TabNames::default(),
         }
     }
 
@@ -743,6 +748,7 @@ impl Browsers {
                 incognito: files.join(INCOGNITO_DIRECTORY),
             },
             sandbox: self.sandbox.clone(),
+            names: self.tab_names.clone(),
         }
     }
 

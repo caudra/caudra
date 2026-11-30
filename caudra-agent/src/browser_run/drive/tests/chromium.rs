@@ -11,7 +11,7 @@ use std::time::Instant;
 use caudra_browser::agent;
 use caudra_browser::discover::{Places, discover};
 use caudra_browser::tabs::Files;
-use caudra_browser::{Launch, Profile, Sandbox, Supervisor};
+use caudra_browser::{Launch, Profile, Sandbox, Supervisor, TabNames};
 use caudra_config::proxy_route;
 use caudra_decision::HttpDecisionClient;
 use tempfile::TempDir;
@@ -28,6 +28,8 @@ const NAME_KEY: &str = "name";
 const NAME: &str = "Ada Lovelace";
 const PLAN_KEY: &str = "plan";
 const PLAN: &str = "Weekly digest";
+/// The tab a run toward [`GOAL`] opens.
+const GOAL_TAB: &str = "tab_sign-up-newsletter";
 /// A newsletter form that thanks the subscriber in place once it is sent.
 const FORM_PAGE: &str = r#"<!doctype html><title>Newsletter</title>
 <h1>Join the newsletter</h1>
@@ -94,6 +96,7 @@ fn supervisor(state: &Path) -> Option<Arc<Supervisor>> {
         },
         log: state.join("browser.log"),
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
+        names: TabNames::default(),
     }))
 }
 
@@ -190,6 +193,7 @@ fn a_run_fills_and_sends_a_form_in_chromium() {
 
     assert_eq!(result["status"], "done", "{result}");
     assert_eq!(ops(&result), ["type", "click", "done"]);
+    assert_eq!(result["tab"], GOAL_TAB);
     let shown = runtime
         .block_on(agent::run(
             &supervisor,

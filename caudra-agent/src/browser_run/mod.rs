@@ -643,8 +643,8 @@ impl Driver {
         }
     }
 
-    /// Opens `url` in the run's tab when the call named one, else in a new tab, and answers with
-    /// the tab.
+    /// Opens `url` in the run's tab when the call named one, else in a new tab named after the
+    /// goal, and answers with the tab.
     async fn open(&self, url: String, spec: &RunSpec) -> Result<String, AgentError> {
         let request = match &spec.tab {
             Some(tab) => AgentRequest::Navigate {
@@ -655,6 +655,7 @@ impl Driver {
                 url,
                 profile: spec.profile.clone(),
                 incognito: spec.incognito,
+                name: spec.goal.clone(),
             },
         };
         let opened = self.ask(request).await?;

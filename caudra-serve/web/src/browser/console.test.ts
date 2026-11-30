@@ -12,7 +12,7 @@ import {
   type ConsoleLog
 } from "./console"
 
-const TAB = "8A1F"
+const TAB = "tab_github-pulls"
 const OTHER = "9B2E"
 const PAGE = "http://127.0.0.1:5173/"
 const SCRIPT = "http://127.0.0.1:5173/main.js"

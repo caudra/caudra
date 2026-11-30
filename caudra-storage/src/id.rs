@@ -300,6 +300,8 @@ pub fn canonical(prefix: &'static str, s: &str) -> Result<String, IdParseError> 
 /// What a kind of readable id is about, and the bodies its ids may have.
 pub trait SlugKind: 'static {
     const PREFIX: &'static str;
+    /// Whether parsing takes a body without the prefix, as ids that were once bare do.
+    const BARE: bool = true;
 
     /// The canonical spelling of `body`, when an id of this kind may have
     /// it: a slug, or kept verbatim the bare legacy id such ids once were.
@@ -327,10 +329,21 @@ slug_kinds! {
     Output / OutputId,
     /// A message between peer sessions: `pmsg_quiet-amber-otter`.
     PeerMessage / PeerMessageId,
+    /// A tab of the built-in browser: `tab_github-pulls`.
+    BrowserTab / BrowserTabId,
 }
 
 impl SlugKind for Task {
     const PREFIX: &'static str = "tsk";
+}
+
+impl SlugKind for BrowserTab {
+    const PREFIX: &'static str = "tab";
+    const BARE: bool = false;
+
+    fn canonical_body(body: &str) -> Option<String> {
+        is_slug(body).then(|| body.to_owned())
+    }
 }
 
 impl SlugKind for PeerMessage {
@@ -437,7 +450,14 @@ impl<K: SlugKind> FromStr for SlugId<K> {
     type Err = IdParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_body(strip_kind_prefix(K::PREFIX, s)?)
+        let body = strip_kind_prefix(K::PREFIX, s)?;
+        if !K::BARE && body.len() == s.len() {
+            return Err(IdParseError::WrongKind {
+                expected: K::PREFIX,
+                found: s.to_owned(),
+            });
+        }
+        Self::from_body(body)
     }
 }
 
@@ -771,6 +791,17 @@ mod tests {
     #[test_case("" ; "empty")]
     fn a_task_id_refuses(raw: &str) {
         assert!(raw.parse::<TaskId>().is_err());
+    }
+
+    #[test_case("tab_github-pulls", Ok("github-pulls") ; "prefixed")]
+    #[test_case("github-pulls", Err(IdParseError::WrongKind { expected: "tab", found: "github-pulls".to_owned() }) ; "bare")]
+    #[test_case("tsk_github-pulls", Err(IdParseError::WrongKind { expected: "tab", found: "tsk_github-pulls".to_owned() }) ; "foreign_prefix")]
+    #[test_case("tab_0123456789abcdef0123456789ABCDEF", Err(IdParseError::InvalidSlug { kind: "tab", body: "0123456789abcdef0123456789ABCDEF".to_owned() }) ; "chromium_target")]
+    fn a_tab_id_needs_its_prefix(raw: &str, body: Result<&str, IdParseError>) {
+        assert_eq!(
+            raw.parse::<BrowserTabId>().map(|id| id.body().to_owned()),
+            body.map(str::to_owned)
+        );
     }
 
     #[test_case(0, true ; "at_bound")]

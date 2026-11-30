@@ -22,7 +22,7 @@ use crate::origin;
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
-use crate::tabs::{Browser, ViewerSession};
+use crate::tabs::{Browser, Naming, ViewerSession};
 use crate::wire::{
     ClientMessage, DomInputError, DomInputKind, FRAME_FORMAT_VERSION, FrameHeader, KeyEvent,
     KeyInput, MouseEvent, Owner, STREAM_PROTOCOL_VERSION, ServerMessage, ViewerKind, encode_frame,
@@ -537,7 +537,13 @@ pub(crate) async fn open_tab(
         return Err(switched());
     }
     let id = browser
-        .open(url.unwrap_or(BLANK), Owner::User, &view.project, incognito)
+        .open(
+            url.unwrap_or(BLANK),
+            Owner::User,
+            &view.project,
+            incognito,
+            Naming::Words,
+        )
         .await?;
     if view.retired.is_cancelled() {
         browser.close_tab(&id).await?;

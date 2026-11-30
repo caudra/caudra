@@ -206,15 +206,16 @@ fn guess_type(path: &str) -> &'static str {
     }
 }
 
-/// Relays one DevTools frontend socket to tab `target` until `incoming` ends. The frontend talks
+/// Relays one DevTools frontend socket to tab `tab` until `incoming` ends. The frontend talks
 /// to its own session as if it were the browser's only one; messages naming any session besides
 /// it and the children it attached are dropped.
 pub async fn proxy(
     browser: Arc<Browser>,
-    target: String,
+    tab: String,
     mut incoming: mpsc::Receiver<String>,
     outgoing: mpsc::UnboundedSender<String>,
 ) -> Result<(), BrowserError> {
+    let target = browser.target_of(&tab)?;
     let cdp = Arc::clone(&browser.cdp);
     let attached = cdp
         .call(

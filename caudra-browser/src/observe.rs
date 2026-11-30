@@ -181,11 +181,12 @@ pub(crate) async fn call(
     args: Value,
 ) -> Result<Value, BrowserError> {
     let session = browser.session_of(tab)?;
+    let frame = browser.target_of(tab)?;
     let world = browser
         .cdp
         .call(
             "Page.createIsolatedWorld",
-            json!({ "frameId": tab, "worldName": WORLD }),
+            json!({ "frameId": frame, "worldName": WORLD }),
             Some(&session),
         )
         .await?;

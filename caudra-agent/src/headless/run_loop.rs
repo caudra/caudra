@@ -5691,7 +5691,7 @@ mod tests {
     #[test]
     fn a_hand_back_wakes_the_idle_session_once_with_the_users_note() {
         const CALL: &str = "handoff-call";
-        const TAB: &str = "8A1F";
+        const TAB: &str = "tab_github-pulls";
         const HOLD: &str = "hld_1";
         const NOTE: &str = "Logged in, carry on";
         smol::block_on(async {

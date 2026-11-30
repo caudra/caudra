@@ -1,10 +1,10 @@
 {
-  "protocol": 7,
+  "protocol": 8,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 7,
+      "protocol": 8,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -13,7 +13,7 @@
       "type": "tabs",
       "tabs": [
         {
-          "id": "8A1F",
+          "id": "tab_github-pulls",
           "url": "http://localhost:5173/",
           "title": "Dev server",
           "loading": false,
@@ -80,7 +80,7 @@
           }
         }
       ],
-      "active": "8A1F"
+      "active": "tab_github-pulls"
     },
     {
       "type": "viewport",
@@ -91,7 +91,7 @@
     },
     {
       "type": "console",
-      "tab": "8A1F",
+      "tab": "tab_github-pulls",
       "entry": {
         "level": "error",
         "text": "Uncaught TypeError",
@@ -101,7 +101,7 @@
     },
     {
       "type": "picker",
-      "tab": "8A1F",
+      "tab": "tab_github-pulls",
       "picker": {
         "selected": 1,
         "rect": [
@@ -126,7 +126,7 @@
     },
     {
       "type": "selection",
-      "tab": "8A1F",
+      "tab": "tab_github-pulls",
       "text": "copied text"
     },
     {
@@ -141,14 +141,14 @@
     },
     {
       "type": "agentCursor",
-      "tab": "8A1F",
+      "tab": "tab_github-pulls",
       "x": 120.5,
       "y": 64.0,
       "action": "click"
     },
     {
       "type": "runStep",
-      "tab": "8A1F",
+      "tab": "tab_github-pulls",
       "run": "brn_1",
       "op": "click",
       "target": [
@@ -171,7 +171,7 @@
     },
     {
       "type": "runStep",
-      "tab": "8A1F",
+      "tab": "tab_github-pulls",
       "run": "brn_1",
       "op": null,
       "target": null,
@@ -180,7 +180,7 @@
     },
     {
       "type": "needSwitch",
-      "id": "8A1F"
+      "id": "tab_github-pulls"
     },
     {
       "type": "stats",
@@ -203,7 +203,7 @@
     },
     {
       "type": "screenshot",
-      "tab": "8A1F",
+      "tab": "tab_github-pulls",
       "area": {
         "kind": "region",
         "x": 10.0,
@@ -237,7 +237,7 @@
     },
     {
       "type": "screenshot",
-      "tab": "8A1F",
+      "tab": "tab_github-pulls",
       "area": {
         "kind": "full"
       },
@@ -255,11 +255,11 @@
     },
     {
       "type": "error",
-      "message": "no tab 8A1F"
+      "message": "no tab tab_github-pulls"
     },
     {
       "type": "hello",
-      "protocol": 7,
+      "protocol": 8,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -321,7 +321,7 @@
     },
     {
       "type": "attach",
-      "id": "8A1F"
+      "id": "tab_github-pulls"
     },
     {
       "type": "resize",
@@ -410,11 +410,11 @@
     },
     {
       "type": "closeTab",
-      "id": "8A1F"
+      "id": "tab_github-pulls"
     },
     {
       "type": "switchTab",
-      "id": "8A1F"
+      "id": "tab_github-pulls"
     },
     {
       "type": "grab",
@@ -979,11 +979,11 @@
     "url": "/f/self/browser/p1/dom/frame/c00112233445566778899aabbccddeeff?ticket=t1"
   },
   "devtoolsTicketRequest": {
-    "tab": "8A1F"
+    "tab": "tab_github-pulls"
   },
   "devtoolsTicketReply": {
     "frontend": "/f/self/browser/p1/devtools-ui/devtools_app.html",
-    "socket": "/f/self/browser/p1/devtools/8A1F/t1"
+    "socket": "/f/self/browser/p1/devtools/tab_github-pulls/t1"
   },
   "status": {
     "executable": {
@@ -1017,7 +1017,7 @@
     ],
     "tabs": [
       {
-        "id": "8A1F",
+        "id": "tab_github-pulls",
         "url": "http://localhost:5173/",
         "title": "Dev server",
         "loading": false,
