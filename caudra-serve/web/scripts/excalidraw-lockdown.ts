@@ -14,6 +14,10 @@ export const WATCH_INSERTS = "watchInserts"
 const UNWATCHED_INSERT = "insertImagesUnwatched"
 const INSERT_WATCHER = "insertWatcher"
 const WATCHED_PASTE = "__caudraWatchedPaste"
+/** The most CSS pixels the previews of a pasted spreadsheet show tall, as the package's styles size
+ * them, which `drawing-editor.css` holds to on the canvases the lockdown draws them on. */
+export const PREVIEW_PIXELS = 144
+const PREVIEW_SCALE = "__caudraPreviewScale"
 /** The height the editor last showed at, which a hidden editor's zero height leaves alone. */
 export const SHOWN_HEIGHT = "__caudraShownHeight"
 const IMAGE_HEIGHT = "__caudraHeight"
@@ -28,6 +32,11 @@ const PRELUDE = `const ${LOCK} = (action) => {
 const ${WATCHED_PASTE} = (clipboard, batched, paste) => batched((event) => {
   clipboard.app.${INSERT_WATCHER}?.(paste(event));
 });
+const ${PREVIEW_SCALE} = (node) => (width, height) => Math.min(
+  1,
+  (${PREVIEW_PIXELS} * window.devicePixelRatio) / height,
+  ((node.clientWidth || ${PREVIEW_PIXELS}) * window.devicePixelRatio) / width
+);
 `
 
 export type Build = "dev" | "prod"
@@ -56,14 +65,20 @@ const EDITS: readonly Edit[] = [
     prod: ['className:"HelpDialog",children:[X(Tne,{}),', 'className:"HelpDialog",children:['],
   },
   {
-    what: "draws a pasted spreadsheet's chart previews on a canvas, without the inline styles of an SVG",
-    dev: ['      svg = await exportScene({\n        type: "svg",\n        data: {\n          elements,\n', '      svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements,\n'],
-    prod: ['l=await Rt({type:"svg",data:{elements:s,files:null}', 'l=await Rt({type:"canvas",data:{elements:s,files:null}'],
+    what: "draws a pasted spreadsheet's chart previews on a canvas, without the inline styles of an SVG, no larger than it shows",
+    dev: [
+      '      svg = await exportScene({\n        type: "svg",\n        data: {\n          elements,\n          files: null\n        },\n        config: {\n',
+      `      svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements,\n          files: null\n        },\n        config: {\n          scale: ${PREVIEW_SCALE}(previewNode),\n`,
+    ],
+    prod: ['l=await Rt({type:"svg",data:{elements:s,files:null},config:{', `l=await Rt({type:"canvas",data:{elements:s,files:null},config:{scale:${PREVIEW_SCALE}(c),`],
   },
   {
-    what: "draws a pasted spreadsheet's Plain text preview on a canvas, without the inline styles of an SVG",
-    dev: ['const svg = await exportScene({\n        type: "svg",\n        data: {\n          elements: [textElement],', 'const svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements: [textElement],'],
-    prod: ['let a=await Rt({type:"svg",data:{elements:[r],files:null}', 'let a=await Rt({type:"canvas",data:{elements:[r],files:null}'],
+    what: "draws a pasted spreadsheet's Plain text preview on a canvas, without the inline styles of an SVG, no larger than it shows",
+    dev: [
+      'const svg = await exportScene({\n        type: "svg",\n        data: {\n          elements: [textElement],\n          files: null\n        },\n        config: {\n',
+      `const svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements: [textElement],\n          files: null\n        },\n        config: {\n          scale: ${PREVIEW_SCALE}(previewNode),\n`,
+    ],
+    prod: ['let a=await Rt({type:"svg",data:{elements:[r],files:null},config:{', `let a=await Rt({type:"canvas",data:{elements:[r],files:null},config:{scale:${PREVIEW_SCALE}(i),`],
   },
   {
     what: "never opens files the operating system launches the page with",

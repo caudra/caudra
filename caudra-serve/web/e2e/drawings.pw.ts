@@ -129,6 +129,9 @@ const HELD_PROMPT = "Read the drawing once it holds the image."
 const WRITE_ROUTE = "/write-bytes"
 /** The largest preview of a pasted spreadsheet, as the package sizes it. */
 const PREVIEW_HEIGHT = 144
+/** A spreadsheet whose charts are far wider, and whose Plain text far taller and wider, than a
+ * preview shows. */
+const LARGE_SHEET = Array.from({ length: 60 }, (_, row) => `${row === 0 ? "a long label ".repeat(30) : `row ${row}`}\t${row}`).join("\n")
 const SHARED_ID = "shared"
 /** The key that picks the image tool, which opens the file picker at once. */
 const IMAGE_TOOL_KEY = "9"
@@ -965,6 +968,31 @@ test("a pasted spreadsheet's chart and Plain text previews draw on canvases, wit
     expect(height).toBeLessThanOrEqual(PREVIEW_HEIGHT)
   }
   await expect(page.locator(".PasteChartDialog svg.ChartPreview, .PasteChartDialog .ChartPreview__canvas svg")).toHaveCount(0)
+  expect(errors, "the page's policy refuses nothing").toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a pasted spreadsheet's chart and Plain text previews of a large sheet draw on canvases of no more pixels than they show", async ({ page, context }, info) => {
+  const opened = await editing(page, context, info, "drawing-large-charts")
+  if (!opened) return
+  const { canvas, errors, external } = opened
+
+  await paste(page, canvas, LARGE_SHEET)
+  const previews = page.locator(".PasteChartDialog .ChartPreview")
+  await expect(previews.first()).toBeVisible()
+  const count = await previews.count()
+  expect(count, "the charts and Plain text each have a preview").toBeGreaterThan(1)
+  for (let at = 0; at < count; at++) {
+    const preview = previews.nth(at).locator("canvas")
+    const name = await previews.nth(at).getAttribute("aria-label")
+    await expect.poll(() => preview.evaluate(painted), `${name} draws`).toBe(true)
+    const pixels = await preview.evaluate((drawn: HTMLCanvasElement, tallest) => {
+      const ratio = window.devicePixelRatio
+      return { width: drawn.width, height: drawn.height, most: { width: Math.ceil(drawn.parentElement!.clientWidth * ratio), height: Math.ceil(tallest * ratio) } }
+    }, PREVIEW_HEIGHT)
+    expect(pixels.width, `${name} is no wider than it shows`).toBeLessThanOrEqual(pixels.most.width)
+    expect(pixels.height, `${name} is no taller than it shows`).toBeLessThanOrEqual(pixels.most.height)
+  }
   expect(errors, "the page's policy refuses nothing").toEqual([])
   expect(external).toEqual([])
 })

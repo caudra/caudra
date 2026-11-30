@@ -12,8 +12,11 @@ const LIBRARY_TAB: Record<Build, string> = { dev: "tab: LIBRARY_SIDEBAR_TAB2", p
 const HELP_HEADER: Record<Build, string> = { dev: "jsx154(Header, {})", prod: "X(Tne,{})" }
 /** How each build draws the previews of a pasted spreadsheet's charts and its plain text. */
 const PASTE_PREVIEWS: Record<Build, readonly string[]> = {
-  dev: ['svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements,\n', 'type: "canvas",\n        data: {\n          elements: [textElement],'],
-  prod: ['type:"canvas",data:{elements:s,files:null}', 'type:"canvas",data:{elements:[r],files:null}'],
+  dev: [
+    'type: "canvas",\n        data: {\n          elements,\n          files: null\n        },\n        config: {\n          scale: __caudraPreviewScale(previewNode),',
+    'type: "canvas",\n        data: {\n          elements: [textElement],\n          files: null\n        },\n        config: {\n          scale: __caudraPreviewScale(previewNode),',
+  ],
+  prod: ['type:"canvas",data:{elements:s,files:null},config:{scale:__caudraPreviewScale(c),', 'type:"canvas",data:{elements:[r],files:null},config:{scale:__caudraPreviewScale(i),'],
 }
 /** How each build reports a paste as it starts. */
 const WATCHED_PASTE: Record<Build, string> = { dev: '"pasteFromClipboard", __caudraWatchedPaste(this, withBatchedUpdates,', prod: '"pasteFromClipboard",__caudraWatchedPaste(this,Ge,' }
