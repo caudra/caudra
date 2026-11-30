@@ -4,6 +4,12 @@ import { filledCells } from "#web/media/sheet-gate"
 import { columnName } from "@/media/sheet"
 import { compareBooks, type BookCell, type BookSheet, type SheetDiff, type ValueType } from "@/sheet/compare"
 
+/** The most a comparison reads and answers: filled cells in each workbook, and cells, rows and
+ * columns in its result, which the page receives whole. */
+export const COMPARE_BUDGET = { cells: 200_000, results: 1_000_000 }
+export const tooManyCells = (most: number) => `Visual compares workbooks of at most ${most.toLocaleString("en-US")} filled cells.`
+export const tooManyResults = (most: number) => `Visual shows at most ${most.toLocaleString("en-US")} changed cells, rows and columns.`
+
 /** What IronCalc's `getCellType` answers for each type of value. */
 const VALUE_TYPES: Record<number, ValueType> = { 1: "number", 2: "text", 4: "boolean", 16: "error" }
 const NUMBER_FORMAT = "num_fmt"
@@ -25,13 +31,21 @@ const FORMATTED = /^(-?\d\.\d+)E([+-])(\d+)$/
 /** Every sheet of `model`, with each cell it fills, read once the engine computed them: what was
  * typed, what it shows, its formatting, and the type and exact value of what it holds. A number's
  * exact value is read as two halves the engine computes in a sheet added for them, whose 15 digits
- * hold every bit, so read nothing else from `model` afterwards. */
-export function bookSheets(model: Model): BookSheet[] {
+ * hold every bit, so read nothing else from `model` afterwards. Refused past `most` filled cells,
+ * before any is read. */
+export function bookSheets(model: Model, most = COMPARE_BUDGET.cells): BookSheet[] {
   model.evaluate()
+  let left = most
+  const filled = model.getWorksheetsProperties().map((_, index) => {
+    const cells = filledCells(model, index, left)
+    left -= cells.length
+    if (left < 0) throw new Error(tooManyCells(most))
+    return cells
+  })
   const numbers: { cell: BookCell; reference: string }[] = []
   const sheets = model.getWorksheetsProperties().map(({ name }, index) => {
     const rows = new Map<number, Map<number, BookCell>>()
-    for (const [row, column] of filledCells(model, index)) {
+    for (const [row, column] of filled[index]) {
       const shown = model.getFormattedCellValue(index, row, column)
       const type = VALUE_TYPES[model.getCellType(index, row, column)] ?? "text"
       const cell = { input: model.getCellContent(index, row, column), shown, type, value: shown, style: JSON.stringify(model.getCellStyle(index, row, column)) }
@@ -83,16 +97,19 @@ function rounded(value: number): number {
 }
 
 /** The workbooks `old` and `next`, in the engine's encoding, each opened by `open`, read, freed,
- * and compared with every change counted; null stands for a side without the file. */
-export function compareWorkbooks(open: (bytes: Uint8Array) => Model, old: Uint8Array | null, next: Uint8Array | null): SheetDiff[] {
+ * and compared with every change counted; null stands for a side without the file. Refused past
+ * `budget`. */
+export function compareWorkbooks(open: (bytes: Uint8Array) => Model, old: Uint8Array | null, next: Uint8Array | null, budget = COMPARE_BUDGET): SheetDiff[] {
   const read = (bytes: Uint8Array | null) => {
     if (!bytes) return []
     const model = open(bytes)
     try {
-      return bookSheets(model)
+      return bookSheets(model, budget.cells)
     } finally {
       model.free()
     }
   }
-  return compareBooks(read(old), read(next), "both")
+  const diffs = compareBooks(read(old), read(next), "both")
+  if (diffs.reduce((sum, diff) => sum + diff.cells.length + diff.rows.length + diff.columns.length, 0) > budget.results) throw new Error(tooManyResults(budget.results))
+  return diffs
 }

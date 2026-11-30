@@ -1,6 +1,6 @@
 import "#web/test/ironcalc"
 
-import { afterEach, beforeEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, jest, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -8,7 +8,7 @@ import type { BinarySource } from "#web/binary/source"
 import { SHOWN_WITHOUT } from "#web/media/sheet-words"
 import { compareBooks, MAX_ALIGNED_CELLS, type BookSheet, type CompareMode } from "@/sheet/compare"
 import { DIFF_MODE_LABELS, setDiffMode } from "./kind"
-import { BY_ADDRESS, CHANGE_LABELS, COMPARE_LABELS, LATER_COLUMNS, LATER_ROWS, LAYOUT_LABELS, renamedFrom, SHEET_ADDED, SHEET_REMOVED, SheetDiffView, sheetKind, type SheetSide } from "./sheet"
+import { answered, BY_ADDRESS, CHANGE_LABELS, COMPARE_DEADLINE_MS, COMPARE_LABELS, COMPARED_TOO_LONG, LATER_COLUMNS, LATER_ROWS, LAYOUT_LABELS, renamedFrom, SHEET_ADDED, SHEET_REMOVED, SheetDiffView, sheetKind, type SheetSide } from "./sheet"
 import { VisualDiff } from "./visual-diff"
 
 declare global {
@@ -169,4 +169,18 @@ test("a workbook's diff opens Visual first, with Source and Hex beside it", asyn
     await act(async () => { await Bun.sleep(1) })
   }
   expect([...document.querySelectorAll('[aria-label="Diff view"] [role="radio"]')].map(option => option.textContent)).toEqual([DIFF_MODE_LABELS.visual, DIFF_MODE_LABELS.source, DIFF_MODE_LABELS.hex])
+})
+
+test("a comparison that runs past the deadline is refused and its worker ended", async () => {
+  const ended: boolean[] = []
+  const silent = { postMessage() {}, terminate: () => ended.push(true) } as unknown as Worker
+  jest.useFakeTimers()
+  try {
+    const answer = answered(silent, { module: {} as WebAssembly.Module, old: null, next: null, language: "en" }, new AbortController().signal)
+    jest.advanceTimersByTime(COMPARE_DEADLINE_MS)
+    expect(await answer.catch((error: Error) => error.message)).toBe(COMPARED_TOO_LONG)
+  } finally {
+    jest.useRealTimers()
+  }
+  expect(ended).toEqual([true])
 })

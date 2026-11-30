@@ -30,6 +30,9 @@ export const AFTER = "After"
 export const shownRows = (first: number, last: number, total: number) => `Rows ${first}–${last} of ${total}`
 export const shownColumns = (first: number, last: number, total: number) => `Columns ${first}–${last} of ${total}`
 export const NOT_COMPARED = "The workbooks could not be compared."
+/** How long a comparison runs before its worker is ended. */
+export const COMPARE_DEADLINE_MS = 60_000
+export const COMPARED_TOO_LONG = `Comparing the workbooks took longer than ${COMPARE_DEADLINE_MS / 1000} seconds.`
 /** The rows and columns of the aligned grid drawn at once. */
 const WINDOW_ROWS = 200
 const WINDOW_COLUMNS = 50
@@ -66,18 +69,8 @@ function comparedSides(sides: Sides<SheetSide>, signal: AbortSignal): Promise<Sh
   const running = (async () => {
     const module = await compiledEngine()
     signal.throwIfAborted()
-    const worker = new Worker(new URL("./sheet.worker.ts", import.meta.url), { type: "module" })
-    try {
-      return await new Promise<SheetDiff[]>((resolve, reject) => {
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true })
-        worker.onmessage = ({ data }: MessageEvent<{ diffs: SheetDiff[] } | { error: string }>) => "diffs" in data ? resolve(data.diffs) : reject(new Error(data.error))
-        worker.onerror = event => reject(new Error(event.message || NOT_COMPARED))
-        const request: SheetCompareRequest = { module, old: sides.old?.bytes ?? null, next: sides.new?.bytes ?? null, language: LANGUAGE }
-        worker.postMessage(request)
-      })
-    } finally {
-      worker.terminate()
-    }
+    const request: SheetCompareRequest = { module, old: sides.old?.bytes ?? null, next: sides.new?.bytes ?? null, language: LANGUAGE }
+    return answered(new Worker(new URL("./sheet.worker.ts", import.meta.url), { type: "module" }), request, signal)
   })()
   const forget = () => {
     if (compared.get(sides) === running) compared.delete(sides)
@@ -86,6 +79,24 @@ function comparedSides(sides: Sides<SheetSide>, signal: AbortSignal): Promise<Sh
   signal.addEventListener("abort", forget, { once: true })
   running.then(() => signal.removeEventListener("abort", forget), forget)
   return running
+}
+
+/** What `worker` answers `request`, ended once it answers, `signal` aborts, or
+ * `COMPARE_DEADLINE_MS` passes. */
+export async function answered(worker: Worker, request: SheetCompareRequest, signal: AbortSignal): Promise<SheetDiff[]> {
+  let deadline: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await new Promise<SheetDiff[]>((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+      deadline = setTimeout(() => reject(new Error(COMPARED_TOO_LONG)), COMPARE_DEADLINE_MS)
+      worker.onmessage = ({ data }: MessageEvent<{ diffs: SheetDiff[] } | { error: string }>) => "diffs" in data ? resolve(data.diffs) : reject(new Error(data.error))
+      worker.onerror = event => reject(new Error(event.message || NOT_COMPARED))
+      worker.postMessage(request)
+    })
+  } finally {
+    clearTimeout(deadline)
+    worker.terminate()
+  }
 }
 
 export const sheetKind: VisualKind<SheetSide, SheetDiff[], CompareMode> = {

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { initSync, Model } from "@ironcalc/wasm"
 
 import { compareBooks } from "@/sheet/compare"
-import { bookSheets, compareWorkbooks } from "./sheet-read"
+import { bookSheets, COMPARE_BUDGET, compareWorkbooks, tooManyCells, tooManyResults } from "./sheet-read"
 
 const WASM = "@ironcalc/wasm/wasm_bg.wasm"
 const BOOK = "Book"
@@ -115,4 +115,21 @@ test("a workbook only one side holds compares as added, and every workbook opene
   expect([diff.old, diff.cells.map(({ cell, change }) => `${cell} ${change}`)]).toEqual([null, ["A1 added", "B1 added", "C1 added", "D1 added"]])
   expect(opened).toHaveLength(1)
   for (const read of opened) expect(() => read.toBytes()).toThrow()
+})
+
+/** `inputs` down column A, in the engine's encoding. */
+function encoded(inputs: readonly string[]): Uint8Array {
+  const model = column(inputs)
+  const bytes = model.toBytes()
+  model.free()
+  return bytes
+}
+
+const opened = (bytes: Uint8Array) => Model.fromBytes(bytes, LANGUAGE)
+
+test.each([
+  ["filled cells in a workbook", { ...COMPARE_BUDGET, cells: 2 }, tooManyCells(2)],
+  ["cells, rows and columns in the result", { ...COMPARE_BUDGET, results: 2 }, tooManyResults(2)],
+] as const)("a comparison past its budget of %s is refused with why", (_, budget, refusal) => {
+  expect(() => compareWorkbooks(opened, encoded(["1", "2"]), encoded(["1", "3", "4"]), budget)).toThrow(refusal)
 })
