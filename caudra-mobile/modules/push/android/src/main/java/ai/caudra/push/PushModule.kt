@@ -46,6 +46,7 @@ class PushModule : Module() {
     OnDestroy {
       PushEvents.sink = null
       AppVisibility.visible = false
+      AppVisibility.shown = null
     }
 
     Function("channels") {
@@ -89,13 +90,22 @@ class PushModule : Module() {
       AnswerKeys.bind(context, instance, null)
       UnifiedPush.unregister(context, instance)
       PushStore(context).clear(instance)
-      AlertStore(context).forget(instance)
+      PushNotifications.forget(context, instance)
       LiveStore(context).forget(instance)
-      PushNotifications.cancel(context, instance)
       CatchUpJob.periodic(context)
     }
 
-    Function("seenAlerts") { instance: String, cursor: Double -> PushNotifications.seen(context, instance, cursor.toLong()) }
+    Function("showServer") { instance: String? -> AppVisibility.shown = instance }
+    Function("alertLedger") { instance: String ->
+      val store = AlertStore(context)
+      bundleOf("generation" to store.generation(instance).toDouble(), "seeded" to (store.ledger(instance).floor != null))
+    }
+    Function("seedAlerts") { instance: String, generation: Double, cursor: Double ->
+      PushNotifications.seed(context, instance, generation.toLong(), cursor.toLong())
+    }
+    Function("seenAlerts") { instance: String, generation: Double, cursor: Double ->
+      PushNotifications.seen(context, instance, generation.toLong(), cursor.toLong())
+    }
     Function("catchUpInBackground") { instance: String -> AnswerKeys.read(context, instance) != null }
 
     Function("subscriptionFor") { instance: String -> PushStore(context).subscription(instance) }

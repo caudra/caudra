@@ -81,8 +81,17 @@ export interface RegistrationDeps {
   kind(): "fcm" | "unifiedpush" | "apns"
   /** The live payload schema this phone renders as a card, when it renders one. */
   live?: number
-  /** Marks the server's alerts up to `cursor` as handled, on a phone that catches up on missed alerts. */
-  seen?(cursor: number): void
+  /** The phone's record of the server's alerts, on a phone that catches up on missed alerts. */
+  alerts?: AlertRecord
+}
+
+/** Where a catch-up starts. Forgetting the server raises its `generation`, so an answer that arrives after it changes nothing. */
+export interface AlertRecord {
+  read(): { generation: number; seeded: boolean }
+  /** Starts the record at `cursor` unless it holds one already. */
+  seed(generation: number, cursor: number): boolean
+  /** Marks the alerts up to `cursor` handled without posting them, only while the app shows this server. */
+  seen(generation: number, cursor: number): boolean
 }
 
 /** What a server that refuses push answers with its 409. */
@@ -183,7 +192,7 @@ export function createRegistration(deps: RegistrationDeps) {
       body: JSON.stringify({ endpoint: subscription.endpoint, p256dh: subscription.p256dh, auth: subscription.auth, kind: deps.kind(), live: deps.live }),
     })
     if (generation === epoch) status("on")
-    if (deps.seen) void catchUp().catch((error: unknown) => console.warn("Caudra could not read the server's missed alerts", error))
+    if (deps.alerts?.read().seeded === false) void record("seed", generation).catch((error: unknown) => console.warn("Caudra could not read the server's missed alerts", error))
   }
 
   /** The newest alert the server sent this phone: null from a server too old to keep missed alerts. */
@@ -197,11 +206,13 @@ export function createRegistration(deps: RegistrationDeps) {
     }
   }
 
-  /** Marks every alert the server sent so far as handled, since the app shows them, so a later catch-up posts none. */
-  async function catchUp() {
-    if (!deps.seen) return
+  /** Hands the server's cursor to the phone's record, unless this registration or the record changed while it was read. */
+  async function record(mark: "seed" | "seen", generation: number) {
+    const alerts = deps.alerts
+    if (!alerts) return
+    const ledger = alerts.read().generation
     const cursor = await missedCursor()
-    if (cursor !== null) deps.seen(cursor)
+    if (cursor !== null && !forgotten && generation === epoch) alerts[mark](ledger, cursor)
   }
 
   /** Asks again when the push service neither answers nor fails, as the embedded FCM distributor does when Google Play services is unavailable. */
@@ -255,7 +266,8 @@ export function createRegistration(deps: RegistrationDeps) {
     },
     subscription: () => deps.subscription(),
     missedCursor,
-    catchUp,
+    /** Marks every alert the server sent so far handled while the app shows this server, so a later catch-up posts none. */
+    acknowledge: () => record("seen", epoch),
     /** Sends a test push, carrying `probe` when given so the phone can tell it arrived. */
     async testDelivery(probe?: string) {
       const init: RequestInit = probe === undefined

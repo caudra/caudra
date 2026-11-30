@@ -42,7 +42,10 @@ jest.mock("../../modules/push", () => ({
     follows: () => [],
     liveSettings: () => ({ followTurns: false, countsOnly: false }),
     promotionStatus: () => "unsupported",
-    seenAlerts: jest.fn(),
+    showServer: jest.fn(),
+    alertLedger: jest.fn(() => ({ generation: 0, seeded: false })),
+    seedAlerts: jest.fn(() => true),
+    seenAlerts: jest.fn(() => true),
     catchUpInBackground: jest.fn(() => true),
   },
   applePush: null,
@@ -115,10 +118,11 @@ test("on a working phone every step passes and the test push it sent comes back"
   expect(screen.getByTestId("check-summary")).toHaveTextContent(ALL_GOOD)
   expect(fetch).toHaveBeenCalledWith(TEST_PUSH_PATH, expect.objectContaining({ body: JSON.stringify({ probe: PROBE }) }))
   for (const step of ["permission", "category", "service", "registration", "server", "roundtrip"]) expect(screen.getByTestId(`check-${step}-ok`)).toBeOnTheScreen()
-  expect(native.seenAlerts).toHaveBeenCalledWith(SERVER, CURSOR)
+  expect(native.seedAlerts).toHaveBeenCalledWith(SERVER, 0, CURSOR)
+  expect(native.showServer).toHaveBeenCalledWith(SERVER)
 })
 
-test("a server the phone cannot reach in the background warns that missed alerts wait for the app", async () => {
+test("a server the phone cannot reach in the background says background recovery is unavailable", async () => {
   native.catchUpInBackground.mockReturnValue(false)
   await renderCheck()
   expect(await screen.findByTestId("check-missed-warn")).toBeOnTheScreen()

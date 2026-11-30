@@ -44,6 +44,7 @@ private const val FAILURE = "failure"
 private const val SUMMARY = "summary"
 private const val HOME_PATH = "/"
 private const val MILLIS_PER_SECOND = 1000
+private const val EXTRA_SEQ = "ai.caudra.push.SEQ"
 
 /** Hands push events to the module while JavaScript runs; drops them otherwise. */
 internal object PushEvents {
@@ -176,12 +177,12 @@ class PushReceiver : PushService() {
         PushStore(this).saveProbe(instance, probe)
         PushEvents.emit(PROBE, bundleOf("instance" to instance, PROBE to probe))
       }
-      val delivery = delivery(payload, AppVisibility.visible)
+      val delivery = delivery(payload, AppVisibility.shows(instance))
       val alert = numberedAlert(payload)
       when {
         delivery == Delivery.LIVE_CARD -> LiveCards.receive(this, payload, instance)
         alert != null -> {
-          PushNotifications.receive(this, instance, listOf(alert), Source.PUSH)
+          PushNotifications.receive(this, instance, listOf(alert))
           CatchUpJob.soon(this)
         }
         delivery == Delivery.ALERT -> PushNotifications.notify(this, payload, instance, legacyTag(instance, payload.optString("id")))
@@ -196,12 +197,18 @@ internal enum class Delivery { LIVE_CARD, ALERT, SHOWN_IN_APP }
 internal enum class Source(val wire: String) { PUSH("push"), CATCH_UP("catch-up") }
 
 /**
- * Whether one of the app's activities is in front of the user, as the module hears from the activity lifecycle.
- * A process that a push started, or that a distributor raised while handing a push over, is not visible.
+ * Which server the app shows the user: `visible` follows the module's activity lifecycle, and `shown` is the server
+ * JavaScript has on screen. A process that a push started, or that a distributor raised while handing a push over,
+ * shows none.
  */
 internal object AppVisibility {
   @Volatile
   var visible = false
+
+  @Volatile
+  var shown: String? = null
+
+  fun shows(instance: String): Boolean = visible && shown == instance
 }
 
 internal data class AlertChannel(val id: String, val name: String, val importance: Int)
@@ -250,6 +257,18 @@ internal object PushNotifications {
     manager.activeNotifications.filter { it.tag?.startsWith("$instance:") == true }.forEach { manager.cancel(it.tag, it.id) }
   }
 
+  /** Forgets server `instance`'s alerts and clears them from the shade, under the lock every post and save takes. */
+  @Synchronized fun forget(context: Context, instance: String) {
+    AlertStore(context).forget(instance)
+    cancel(context, instance)
+  }
+
+  /** Server `instance`'s tags in the shade, each with the seq of the alert it shows. */
+  @Synchronized fun shown(context: Context, instance: String): Map<String, Long?> =
+    context.getSystemService(NotificationManager::class.java).activeNotifications
+      .filter { it.tag?.startsWith("$instance:") == true }
+      .associate { it.tag to it.notification.extras.getLong(EXTRA_SEQ, -1).takeIf { seq -> seq >= 0 } }
+
   @Synchronized fun cancelAnswered(context: Context, instance: String, session: String, request: String) {
     val manager = context.getSystemService(NotificationManager::class.java)
     val tags = setOf(askTag(instance, session), legacyTag(instance, session))
@@ -258,49 +277,69 @@ internal object PushNotifications {
     tidyGroup(manager, instance)
   }
 
-  /** Takes numbered alerts through server `instance`'s ledger: posts each new one unless the app is visible, and logs what it decided. */
-  @Synchronized fun receive(context: Context, instance: String, alerts: List<Alert>, source: Source) {
+  /**
+   * Takes pushed alerts through server `instance`'s ledger: posts each new one unless the app shows that server, and
+   * logs what it decided. Does nothing once the server was turned off, even if the push arrived before.
+   */
+  @Synchronized fun receive(context: Context, instance: String, alerts: List<Alert>) {
+    if (!PushStore(context).allowed(instance)) return
     val store = AlertStore(context)
-    store.save(instance, handle(context, instance, store.ledger(instance), alerts, source))
+    store.commit(instance, store.generation(instance)) { handle(context, instance, it, alerts, Source.PUSH).ledger }
   }
 
-  /** Posts what a catch-up found that this phone missed, collapsed, then moves the ledger past the server's cursor. */
-  @Synchronized fun catchUp(context: Context, instance: String, missed: Missed) {
-    val store = AlertStore(context)
-    val ledger = store.ledger(instance)
-    val shown = collapse(missed.alerts, ledger)
-    Log.i(TAG, "catch-up listed=${missed.alerts.size} posting=${shown.size} after=${ledger.floor} cursor=${missed.cursor}")
-    store.save(instance, handle(context, instance, ledger, shown, Source.CATCH_UP).caughtUp(missed.cursor))
-  }
+  /**
+   * Clears the asks the server's log marks resolved, posts what this phone missed, collapsed, then moves the ledger to
+   * the server's cursor, short of any alert it could not post. Does nothing if the server was forgotten since
+   * `generation`; says whether it applied.
+   */
+  @Synchronized fun catchUp(context: Context, instance: String, generation: Long, missed: Missed): Boolean =
+    AlertStore(context).commit(instance, generation) { ledger ->
+      val manager = context.getSystemService(NotificationManager::class.java)
+      val resolved = resolvedAsks(instance, missed.alerts, shown(context, instance))
+      for (tag in resolved) manager.cancel(tag, NOTIFICATION_ID)
+      if (resolved.isNotEmpty()) tidyGroup(manager, instance)
+      val fresh = collapse(missed.alerts, ledger)
+      val handled = handle(context, instance, ledger, fresh, Source.CATCH_UP)
+      Log.i(TAG, "catch-up listed=${missed.alerts.size} resolved=${resolved.size} posting=${fresh.size} unposted=${handled.unposted.size} after=${ledger.floor} cursor=${missed.cursor}")
+      handled.ledger.caughtUp(settledCursor(missed.cursor, handled.unposted))
+    }
 
-  /** Moves server `instance`'s ledger past `cursor` without posting, as the app shows those alerts itself. */
-  @Synchronized fun seen(context: Context, instance: String, cursor: Long) {
-    val store = AlertStore(context)
-    store.save(instance, store.ledger(instance).caughtUp(cursor))
-  }
+  /** Starts server `instance`'s ledger at `cursor` when it has none yet, so a later catch-up only looks past it. */
+  @Synchronized fun seed(context: Context, instance: String, generation: Long, cursor: Long): Boolean =
+    AlertStore(context).commit(instance, generation) { if (it.floor == null) it.caughtUp(cursor) else it }
 
-  private fun handle(context: Context, instance: String, start: Ledger, alerts: List<Alert>, source: Source): Ledger {
+  /** Moves server `instance`'s ledger past `cursor` without posting, only while the app shows that server's sessions. */
+  @Synchronized fun seen(context: Context, instance: String, generation: Long, cursor: Long): Boolean =
+    AppVisibility.shows(instance) && AlertStore(context).commit(instance, generation) { it.caughtUp(cursor) }
+
+  private class Handled(val ledger: Ledger, val unposted: List<Long>)
+
+  private fun handle(context: Context, instance: String, start: Ledger, alerts: List<Alert>, source: Source): Handled {
     val now = System.currentTimeMillis() / MILLIS_PER_SECOND
     var ledger = start
+    val unposted = mutableListOf<Long>()
     for (alert in alerts) {
       val verdict = ledger.verdict(alert)
       val decision = when {
         verdict != Verdict.NEW -> verdict.name.lowercase()
-        AppVisibility.visible -> "shown-in-app"
-        else -> "posted"
+        AppVisibility.shows(instance) -> "shown-in-app"
+        place(context, instance, alert) -> "posted"
+        else -> "unposted"
       }
-      if (decision == "posted") place(context, instance, alert)
-      if (verdict == Verdict.NEW) ledger = ledger.handled(alert)
+      if (decision == "unposted") unposted += alert.seq
+      else if (verdict == Verdict.NEW) ledger = ledger.handled(alert)
       Log.i(TAG, "alert seq=${alert.seq} age=${now - alert.at}s kind=${alert.payload.optString("alert")} decision=$decision source=${source.wire}")
     }
-    return ledger
+    return Handled(ledger, unposted)
   }
 
-  private fun place(context: Context, instance: String, alert: Alert) {
+  /** Posts `alert` where [placement] puts it; false when the phone may not post notifications. */
+  private fun place(context: Context, instance: String, alert: Alert): Boolean {
+    if (!permitted(context)) return false
+    val (post, cancel) = placement(instance, alert, shown(context, instance))
     val manager = context.getSystemService(NotificationManager::class.java)
-    val (post, cancel) = placement(instance, alert, manager.activeNotifications.mapNotNull { it.tag })
     for (tag in cancel) manager.cancel(tag, NOTIFICATION_ID)
-    if (post != null) notify(context, alert.payload, instance, post, grouped = true)
+    return post == null || notify(context, alert.payload, instance, post, alert.seq)
   }
 
   /** Cancels server `instance`'s group summary once none of its alerts is left. */
@@ -332,9 +371,9 @@ internal object PushNotifications {
     return allowed
   }
 
-  /** Posts `payload` under `tag`; a `grouped` alert joins its server's group. */
-  @Synchronized fun notify(context: Context, payload: JSONObject, instance: String, tag: String, grouped: Boolean = false) {
-    if (!permitted(context)) return
+  /** Posts `payload` under `tag`, saying whether it could; a numbered alert keeps its `seq` and joins its server's group. */
+  @Synchronized fun notify(context: Context, payload: JSONObject, instance: String, tag: String, seq: Long? = null): Boolean {
+    if (!permitted(context)) return false
     val manager = NotificationManagerCompat.from(context)
     val channel = alertChannel(payload)
     manager.createNotificationChannel(NotificationChannel(channel.id, channel.name, channel.importance))
@@ -357,11 +396,12 @@ internal object PushNotifications {
       notification.addExtras(bundleOf(EXTRA_REQUEST to detail.actions.first().request))
       for (action in detail.actions) notification.addAction(0, action.label, action.intent(context, instance, payload.getString("id"), shown.title, detail.text))
     }
-    if (grouped) {
-      notification.setGroup(instance)
+    if (seq != null) {
+      notification.addExtras(bundleOf(EXTRA_SEQ to seq)).setGroup(instance)
       summarize(context, instance, channel.id, locked.title)
     }
     manager.notify(tag, NOTIFICATION_ID, notification.build())
+    return true
   }
 
   fun openIntent(context: Context, path: String, instance: String): PendingIntent {

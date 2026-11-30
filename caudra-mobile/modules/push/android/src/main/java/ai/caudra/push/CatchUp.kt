@@ -7,7 +7,9 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 private const val TAG = "CaudraPush"
@@ -22,32 +24,45 @@ internal object CatchUp {
   /**
    * Fetches what server `instance` sent this phone since the ledger's cursor and posts what still matters. A ledger
    * without a cursor starts from the server's newest alert. Needs the server's answer binding: a paired HTTPS origin.
+   * Applies nothing once `stopped`, or once the server was forgotten while the request ran.
    */
-  fun run(context: Context, instance: String) {
-    val floor = AlertStore(context).ledger(instance).floor
-    val reply = deviceCall(context, instance, MISSED_PATH, floor?.let { "after=$it" }) ?: return
+  fun run(context: Context, instance: String, stopped: AtomicBoolean) {
+    val store = AlertStore(context)
+    val generation = store.generation(instance)
+    val floor = store.ledger(instance).floor
+    val after = catchUpAfter(floor, PushNotifications.shown(context, instance))
+    val reply = deviceCall(context, instance, MISSED_PATH, after?.let { "after=$it" }) ?: return
     when {
-      reply.status in OLDER_SERVER -> return
+      stopped.get() || reply.status in OLDER_SERVER -> return
       reply.status != 200 -> Log.w(TAG, "catch-up status=${reply.status}")
-      floor == null -> PushNotifications.seen(context, instance, parseMissed(reply.body).cursor)
-      else -> PushNotifications.catchUp(context, instance, parseMissed(reply.body))
+      floor == null -> PushNotifications.seed(context, instance, generation, parseMissed(reply.body).cursor)
+      else -> PushNotifications.catchUp(context, instance, generation, parseMissed(reply.body))
     }
   }
 }
 
 /** Catches up on every server with push on: soon after a push arrives, and every 15 minutes while any server sends push. */
 class CatchUpJob : JobService() {
+  private val running = ConcurrentHashMap<Int, AtomicBoolean>()
+
   override fun onStartJob(params: JobParameters): Boolean {
+    val stopped = AtomicBoolean(false)
+    running[params.jobId] = stopped
     thread {
       for (instance in PushStore(this).allowedInstances()) {
-        runCatching { CatchUp.run(this, instance) }.onFailure { Log.w(TAG, "could not catch up on missed alerts", it) }
+        if (stopped.get()) break
+        runCatching { CatchUp.run(this, instance, stopped) }.onFailure { Log.w(TAG, "could not catch up on missed alerts", it) }
       }
-      jobFinished(params, false)
+      if (running.remove(params.jobId, stopped)) jobFinished(params, false)
     }
     return true
   }
 
-  override fun onStopJob(params: JobParameters): Boolean = params.jobId == SOON_JOB
+  /** Stops the worker of a job the system ended or a newer push replaced; only the one-shot job runs again. */
+  override fun onStopJob(params: JobParameters): Boolean {
+    running.remove(params.jobId)?.set(true)
+    return params.jobId == SOON_JOB
+  }
 
   companion object {
     private fun component(context: Context) = ComponentName(context, CatchUpJob::class.java)

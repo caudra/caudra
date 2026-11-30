@@ -1,6 +1,7 @@
 package ai.caudra.push
 
 import android.content.Context
+import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -11,6 +12,7 @@ private const val ALERTS = "ai.caudra.push.alerts"
 private const val FLOOR = "floor"
 private const val RECENT = "recent"
 private const val LATEST = "latest"
+private const val GENERATION = "generation."
 private const val ASK_SUFFIX = ":ask"
 private const val TURN_SEGMENT = ":turn:"
 private val ASKS = setOf("permission", "question", "plan", "secret", "browser", "review")
@@ -43,10 +45,11 @@ internal enum class Verdict { NEW, DUPLICATE, STALE }
  * covers every alert up to it, `recent` the seqs handled since, and `latest` the newest seq each subject showed.
  */
 internal data class Ledger(val floor: Long? = null, val recent: List<Long> = emptyList(), val latest: Map<String, Long> = emptyMap()) {
+  /** Asks and digests replace one another, so an older one is stale; outcomes stack, so an older one still shows. */
   fun verdict(alert: Alert): Verdict = when {
     floor != null && alert.seq <= floor -> Verdict.DUPLICATE
     alert.seq in recent -> Verdict.DUPLICATE
-    (latest[alert.subject] ?: Long.MIN_VALUE) > alert.seq -> Verdict.STALE
+    alert.kind != AlertKind.OUTCOME && (latest[alert.subject] ?: Long.MIN_VALUE) > alert.seq -> Verdict.STALE
     else -> Verdict.NEW
   }
 
@@ -93,25 +96,47 @@ internal fun legacyTag(instance: String, subject: String): String = "$instance:$
 
 /**
  * Asks keep one notification per subject, which a newer ask replaces and a later outcome cancels. Outcomes stack,
- * the newest [MAX_OUTCOMES_PER_SESSION] of a subject kept. A digest keeps its one tag. `shown` are the tags in the shade.
+ * the newest [MAX_OUTCOMES_PER_SESSION] of a subject kept. A digest keeps its one tag. `shown` maps each tag in the
+ * shade to the seq of the alert it shows, null for a notification from before alerts were numbered.
  */
-internal fun placement(instance: String, alert: Alert, shown: Collection<String>): Placement {
-  val legacy = listOf(legacyTag(instance, alert.subject)).filter(shown::contains)
+internal fun placement(instance: String, alert: Alert, shown: Map<String, Long?>): Placement {
+  val legacy = listOf(legacyTag(instance, alert.subject)).filter(shown::containsKey)
+  val ask = askTag(instance, alert.subject)
+  val askSeq = shown[ask]
   return when (alert.kind) {
     AlertKind.DIGEST -> Placement(legacyTag(instance, alert.subject), emptyList())
-    AlertKind.ASK -> Placement(askTag(instance, alert.subject), legacy)
+    AlertKind.ASK -> if (askSeq != null && askSeq > alert.seq) Placement(null, emptyList()) else Placement(ask, legacy)
     AlertKind.OUTCOME -> {
       val prefix = "$instance:${alert.subject}$TURN_SEGMENT"
-      val turns = shown.mapNotNull { tag -> tag.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)?.toLongOrNull() }
+      val turns = shown.keys.mapNotNull { tag -> tag.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)?.toLongOrNull() }
       val kept = (turns + alert.seq).distinct().sortedDescending().take(MAX_OUTCOMES_PER_SESSION)
-      val ask = listOf(askTag(instance, alert.subject)).filter(shown::contains)
+      val answered = listOf(ask).filter { shown.containsKey(it) && (askSeq ?: Long.MIN_VALUE) < alert.seq }
       Placement(
         turnTag(instance, alert.subject, alert.seq).takeIf { alert.seq in kept },
-        ask + legacy + turns.filterNot(kept::contains).map { turnTag(instance, alert.subject, it) },
+        answered + legacy + turns.filterNot(kept::contains).map { turnTag(instance, alert.subject, it) },
       )
     }
   }
 }
+
+/** Shown asks whose alert the server's log marks resolved, matched by seq so a newer ask that replaced one stays. */
+internal fun resolvedAsks(instance: String, missed: List<MissedAlert>, shown: Map<String, Long?>): List<String> =
+  missed.filter { it.resolved && it.alert.kind == AlertKind.ASK }
+    .map { askTag(instance, it.alert.subject) to it.alert.seq }
+    .filter { (tag, seq) -> shown[tag] == seq }
+    .map { it.first }
+
+/**
+ * Where a catch-up starts: the ledger's floor, or earlier when an ask in the shade is older, so the server's log says
+ * whether that ask was resolved since. Null asks for the server's cursor alone.
+ */
+internal fun catchUpAfter(floor: Long?, shown: Map<String, Long?>): Long? {
+  val oldestAsk = shown.filterKeys { it.endsWith(ASK_SUFFIX) }.values.filterNotNull().minOrNull() ?: return floor
+  return floor?.let { minOf(it, oldestAsk - 1) }
+}
+
+/** The cursor a catch-up may move the floor to: never past an alert it failed to post, so the next one tries again. */
+internal fun settledCursor(cursor: Long, unposted: Collection<Long>): Long = unposted.minOrNull()?.let { minOf(cursor, it - 1) } ?: cursor
 
 /** A missed alert as the server's log lists it. */
 internal data class MissedAlert(val alert: Alert, val resolved: Boolean)
@@ -150,17 +175,25 @@ internal fun collapse(missed: List<MissedAlert>, ledger: Ledger): List<Alert> {
   }.map { it.alert }
 }
 
-/** Each server's [Ledger], kept on the device so a push and a catch-up never show the same alert twice. */
-internal class AlertStore(context: Context) {
-  private val preferences = context.getSharedPreferences(ALERTS, Context.MODE_PRIVATE)
+/**
+ * Each server's [Ledger], kept on the device so a push and a catch-up never show the same alert twice. Forgetting a
+ * server raises its generation, so work that read an older one cannot write the ledger of a later registration.
+ */
+internal class AlertStore(private val preferences: SharedPreferences) {
+  constructor(context: Context) : this(context.getSharedPreferences(ALERTS, Context.MODE_PRIVATE))
 
   fun ledger(instance: String): Ledger = Ledger.decode(preferences.getString(instance, null))
 
-  fun save(instance: String, ledger: Ledger) {
-    preferences.edit().putString(instance, ledger.encode()).commit()
+  fun generation(instance: String): Long = preferences.getLong(GENERATION + instance, 0)
+
+  /** Saves `update` of the ledger unless the server was forgotten since `generation`; says whether it saved. */
+  fun commit(instance: String, generation: Long, update: (Ledger) -> Ledger): Boolean {
+    if (generation(instance) != generation) return false
+    preferences.edit().putString(instance, update(ledger(instance)).encode()).commit()
+    return true
   }
 
   fun forget(instance: String) {
-    preferences.edit().remove(instance).commit()
+    preferences.edit().remove(instance).putLong(GENERATION + instance, generation(instance) + 1).commit()
   }
 }

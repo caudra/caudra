@@ -49,8 +49,8 @@ export const SERVER_HOLDS_NONE = "The server holds no subscription for this phon
 export const SERVER_HOLDS_OTHER = "The server holds an older subscription for this phone."
 export const SERVER_HOLDS_THIS = "The server holds this phone's subscription."
 export const GOOGLE_LOST = `The push service accepted the test, but it did not arrive within ${ARRIVAL_WAIT}. Check that the phone is online and Google Play services is up to date.`
-export const MISSED_IN_BACKGROUND = "This phone fetches the alerts it missed while offline."
-export const MISSED_IN_APP = "This phone fetches missed alerts only when you open Caudra. It fetches them in the background only from a server it reaches over HTTPS."
+export const MISSED_IN_BACKGROUND = "This phone can recover missed alerts in the background."
+export const MISSED_IN_APP = "Background recovery is unavailable for this server. It needs an HTTPS address. Open Caudra to check your sessions."
 export const MISSED_TOO_OLD = "Update caudra serve to fetch the alerts this phone missed while offline."
 
 export function delivering(name: string): string {
@@ -92,7 +92,7 @@ export interface CheckDeps {
   probe(): string
   /** Whether the server keeps the alerts this phone missed, which older servers do not. */
   keepsMissed(): Promise<boolean>
-  /** Whether the phone fetches them while the app is closed, which needs an answer binding. */
+  /** Whether the phone may fetch them while the app is closed, which needs an answer binding. */
   catchUpInBackground(): boolean
   now(): number
   /** Stops the check: no step starts or reports after it aborts. */
