@@ -230,7 +230,7 @@ export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("task_transcript_saved"), taskId: z.string(), invocationId: z.string(), messages: count, snapshotId: z.string().nullable().optional(), rewritten: z.boolean().optional() }),
   z.strictObject({ type: z.literal("stream_reset"), messageId: z.string() }),
   z.strictObject({
-    type: z.literal("injected"), text: z.string(),
+    type: z.literal("injected"), text: z.string(), message_id: z.string().optional(),
     task_event: json.optional(), peer_event: json.optional(), automation_event: json.optional(), autopilot_event: json.optional(),
   }),
   z.strictObject({ type: z.literal("tool_pending"), id: z.string(), name: z.string() }),

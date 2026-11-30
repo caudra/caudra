@@ -41,7 +41,7 @@ use super::{
 use crate::asks::ClientProfile;
 use crate::notices::NOTICE_EVENT;
 use crate::outbound::{ConnectionId, Frame, Frames, Outbound};
-use crate::test_support::{Wire, transports};
+use crate::test_support::{FIXTURE_MESSAGE_ID, Wire, transports};
 use crate::{restore, translate};
 
 const CALL: &str = "structured-call";
@@ -528,6 +528,7 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
         (
             AgentEvent::Injected {
                 text: BODY.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: None,
@@ -538,6 +539,18 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
         (
             AgentEvent::Injected {
                 text: BODY.into(),
+                message_id: Some(FIXTURE_MESSAGE_ID.parse().unwrap()),
+                task_event: None,
+                peer_event: None,
+                automation_event: None,
+                autopilot_event: None,
+            },
+            json!({"type": "injected", "text": BODY, "message_id": FIXTURE_MESSAGE_ID}),
+        ),
+        (
+            AgentEvent::Injected {
+                text: BODY.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: Some(screened_peer()),
                 automation_event: None,
@@ -631,6 +644,7 @@ fn oversized_runtime_event_is_readable(_: ()) {
         let message = UNICODE.repeat(INLINE_BYTES);
         let event = AgentEvent::Injected {
             text: message.clone(),
+            message_id: None,
             task_event: None,
             peer_event: None,
             automation_event: None,

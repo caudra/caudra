@@ -27,7 +27,7 @@ use crate::markdown::truncate_output;
 use crate::selection::Selection;
 use caudra_agent::background::TaskSnapshot;
 use caudra_agent::decisions::{DecisionFeature, DecisionNote, PendingDecision, ScreeningVerdict};
-use caudra_agent::notice::{InjectedRows, is_injected_item, log_row_position};
+use caudra_agent::notice::{Conversation, InjectedRows, is_injected_item, log_row_position};
 use caudra_agent::permissions::PermissionRequest;
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::question::asked_questions;
@@ -1308,6 +1308,7 @@ pub fn history_to_display(
         tool_outputs,
         tool_output_lines,
         show_reminders,
+        Conversation::Main,
         Vec::new(),
         Vec::new(),
         root,
@@ -1445,11 +1446,13 @@ fn stored_decision_row(row: &StoredEngineDecision) -> DisplayMessage {
 /// sharing a position keep their order, and a position past the end lands
 /// after everything. Each of a turn's `decisions` goes on the last row that
 /// can carry it once its position is reached, after the rows placed there.
+#[allow(clippy::too_many_arguments)]
 pub fn interleaved_history_to_display(
     items: &[HistoryItem],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
     show_reminders: bool,
+    conversation: Conversation,
     mut inserts: Vec<(usize, DisplayMessage)>,
     mut decisions: Vec<(usize, CardDecision)>,
     root: &Path,
@@ -1473,7 +1476,7 @@ pub fn interleaved_history_to_display(
     }
     let mut display = Vec::new();
     let mut restore_items: Vec<caudra_lua::RestoreItem> = Vec::new();
-    let mut injected = InjectedRows::default();
+    let mut injected = InjectedRows::of(conversation);
     let mut stall_row: Option<(String, usize)> = None;
     let mut last_producer: Option<Producer> = None;
     for (index, item) in items.iter().enumerate() {
@@ -1489,7 +1492,7 @@ pub fn interleaved_history_to_display(
             // An injected item is its own row rather than a candidate for the
             // turn's bubble, so it must not consume the group: a reminder and
             // the message it trails can share one.
-            HistoryItemKind::User { .. } if is_injected_item(item) => {
+            HistoryItemKind::User { .. } if is_injected_item(item, conversation) => {
                 if let Some(row) = injected.restore(item, show_reminders) {
                     let slot = row.slot.clone();
                     let message = DisplayMessage::injected_row(row);
@@ -3496,6 +3499,7 @@ pub(crate) mod tests {
             live.handle_event(
                 AgentEvent::Injected {
                     text: BACKGROUND_REMINDER.into(),
+                    message_id: None,
                     task_event: None,
                     peer_event: None,
                     automation_event: None,
@@ -3531,6 +3535,7 @@ pub(crate) mod tests {
         live.handle_event(
             AgentEvent::Injected {
                 text: reminder.clone(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: None,
@@ -3545,6 +3550,34 @@ pub(crate) mod tests {
         assert_eq!(live.message_count(), 1);
         assert_eq!(live.message_at(0).unwrap().role, DisplayRole::Injected);
         assert_eq!(live.message_at(0).unwrap().text, reminder);
+    }
+
+    /// A task restarted before its reminder was kept as an observation holds that reminder,
+    /// whole, as its prompt, which a task's restored conversation draws as the reminder's row.
+    /// In a main session the same text is a person's prompt.
+    #[test_case(Conversation::Main, DisplayRole::User; "main_session")]
+    #[test_case(Conversation::Task, DisplayRole::Injected; "task")]
+    fn a_prompt_reading_as_a_task_reminder_is_one_only_in_a_task(
+        conversation: Conversation,
+        role: DisplayRole,
+    ) {
+        let reminder = nudge(StopCause::Crash, true, &[], None).unwrap();
+        let history = crate::history_items(&[Message::user(reminder)]);
+        let (display, _) = interleaved_history_to_display(
+            &history,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            false,
+            conversation,
+            Vec::new(),
+            Vec::new(),
+            Path::new(TEST_ROOT),
+        );
+
+        assert_eq!(
+            display.iter().map(|row| &row.role).collect::<Vec<_>>(),
+            [&role]
+        );
     }
 
     #[test_case(false; "reminders_hidden")]
@@ -3579,6 +3612,7 @@ pub(crate) mod tests {
         live.handle_event(
             AgentEvent::Injected {
                 text: body.clone(),
+                message_id: None,
                 task_event: None,
                 peer_event: Some(origin.clone()),
                 automation_event: None,
@@ -3649,6 +3683,7 @@ pub(crate) mod tests {
         live.handle_event(
             AgentEvent::Injected {
                 text: text.clone(),
+                message_id: None,
                 task_event: Some(origin.clone()),
                 peer_event: None,
                 automation_event: None,
@@ -3747,6 +3782,7 @@ pub(crate) mod tests {
         chat.handle_event(
             AgentEvent::Injected {
                 text,
+                message_id: None,
                 task_event: origin,
                 peer_event: None,
                 automation_event: None,
@@ -3786,6 +3822,7 @@ pub(crate) mod tests {
         live.handle_event(
             AgentEvent::Injected {
                 text: AUTOMATION_TEXT.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: Some(origin.clone()),
@@ -4371,6 +4408,7 @@ pub(crate) mod tests {
         chat.handle_event(
             AgentEvent::Injected {
                 text: INJECTED_TEXT.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: None,
@@ -4545,6 +4583,7 @@ pub(crate) mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            Conversation::Main,
             rows,
             Vec::new(),
             Path::new(TEST_ROOT),
@@ -4574,6 +4613,7 @@ pub(crate) mod tests {
         chat.handle_event(
             AgentEvent::Injected {
                 text: AUTOPILOT_TEXT.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: None,
@@ -5397,6 +5437,7 @@ pub(crate) mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            Conversation::Main,
             restored.rows,
             restored.turns,
             Path::new(TEST_ROOT),
@@ -5472,6 +5513,7 @@ pub(crate) mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            Conversation::Main,
             restored.rows,
             restored.turns,
             Path::new(TEST_ROOT),
@@ -5720,6 +5762,7 @@ pub(crate) mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             true,
+            Conversation::Main,
             inserts,
             Vec::new(),
             Path::new(TEST_ROOT),

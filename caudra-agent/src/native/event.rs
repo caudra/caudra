@@ -305,6 +305,8 @@ pub enum WireEvent {
     },
     Injected {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
         task_event: Option<TaskEventOrigin>,
         peer_event: Option<PeerMessageOrigin>,
         automation_event: Option<AutomationEventOrigin>,
@@ -951,12 +953,14 @@ impl Project for AgentEvent {
             },
             Self::Injected {
                 text,
+                message_id,
                 task_event,
                 peer_event,
                 automation_event,
                 autopilot_event,
             } => WireEvent::Injected {
                 text: text.clone(),
+                message_id: *message_id,
                 task_event: task_event.clone(),
                 peer_event: peer_event.clone(),
                 automation_event: automation_event.clone(),
@@ -1393,12 +1397,14 @@ impl FromWire for AgentEvent {
             WireEvent::Nudge { attempt, limit } => Self::Nudge { attempt, limit },
             WireEvent::Injected {
                 text,
+                message_id,
                 task_event,
                 peer_event,
                 automation_event,
                 autopilot_event,
             } => Self::Injected {
                 text,
+                message_id,
                 task_event,
                 peer_event,
                 automation_event,
@@ -2135,6 +2141,7 @@ pub(crate) mod tests {
             },
             AgentEvent::Injected {
                 text: TEXT.to_owned(),
+                message_id: Some(MessageId::generate()),
                 task_event: None,
                 peer_event: None,
                 automation_event: None,

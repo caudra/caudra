@@ -1374,6 +1374,7 @@ pub(crate) mod tests {
     use caudra_agent::code::output::CodeProgressEvent;
     use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
     use caudra_agent::headless::SavedRun;
+    use caudra_agent::restart::{StopCause, nudge};
     use caudra_agent::tools::ToolEffect;
     use caudra_agent::types::{
         AskedQuestion, QuestionEvent, ShellOutput, ToolAccounting, ToolDoneEvent, ToolStartEvent,
@@ -1399,8 +1400,8 @@ pub(crate) mod tests {
     use crate::server::Server;
     use crate::structured::PAGE_BYTES;
     use crate::test_support::{
-        CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owe, permission_manager, permission_request,
-        thought_timeline,
+        CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, USER_MESSAGE_CHUNK, owe, permission_manager,
+        permission_request, thought_timeline,
     };
     use crate::translate::tests::{FIRST_PART, SECOND_PART};
 
@@ -1468,6 +1469,8 @@ pub(crate) mod tests {
     const NEXT_RUN: u64 = PARENT_RUN + 1;
     const ASKED_ONCE: &str = "the child's ask reaches every view once";
     const ONE_REQUEST_ID: &str = "every form of an ask shares one request id";
+    const RESUME_AS_PROMPT: &str =
+        "a restarted task's resume reminder reaches its session as an observation, never a prompt";
 
     /// The view of child work the connection that answers an ask reads.
     #[derive(Debug, PartialEq)]
@@ -1534,6 +1537,7 @@ pub(crate) mod tests {
         h.feed(
             AgentEvent::Injected {
                 text: PROMPT.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: None,
@@ -1551,6 +1555,68 @@ pub(crate) mod tests {
             assert_eq!(notices[0]["params"]["sessionId"], child_sid());
             assert_eq!(notices[0]["params"]["event"]["text"], PROMPT);
         }
+    }
+
+    /// A restarted task opens with no prompt and reads its resume reminder as
+    /// an observation, the events `a_restarted_task_reads_its_reminder_as_an_observation`
+    /// in caudra-agent checks a restart tells: its session announces no prompt and
+    /// shows the reminder as an injected notice naming its message, never as a prompt.
+    #[test_case(StopCause::Crash, true ; "after_a_crash")]
+    #[test_case(StopCause::Shutdown, true ; "after_a_shutdown")]
+    #[test_case(StopCause::Crash, false ; "from_a_build_naming_no_message")]
+    fn sessions_show_a_restarted_tasks_reminder_as_an_observation(cause: StopCause, stamped: bool) {
+        let mut h = Harness::new(ChildView::Sessions);
+        h.outbound.structured(true);
+        let restarted = SubagentInfo {
+            prompt: None,
+            ..info()
+        };
+        let reminder = nudge(cause, true, &[], None).unwrap();
+        let message = stamped.then(MessageId::generate);
+        h.feed_as(
+            &restarted,
+            AgentEvent::Injected {
+                text: reminder.clone(),
+                message_id: message,
+                task_event: None,
+                peer_event: None,
+                automation_event: None,
+                autopilot_event: None,
+            },
+            Duration::ZERO,
+        );
+        let frames = h.sent();
+
+        let announced = frames
+            .iter()
+            .find(|frame| frame["method"] == SUBAGENT_SPAWNED)
+            .unwrap();
+        let prompts = frames
+            .iter()
+            .filter(|frame| frame["params"]["update"]["sessionUpdate"] == USER_MESSAGE_CHUNK)
+            .count();
+        let notices: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["params"]["event"]["type"] == INJECTED)
+            .map(|frame| {
+                (
+                    &frame["params"]["sessionId"],
+                    &frame["params"]["event"]["text"],
+                    &frame["params"]["event"]["message_id"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            announced["params"]["prompt"],
+            Value::Null,
+            "{RESUME_AS_PROMPT}"
+        );
+        assert_eq!(prompts, 0, "{RESUME_AS_PROMPT}");
+        assert_eq!(
+            notices,
+            [(&json!(child_sid()), &json!(reminder), &json!(message))],
+            "{RESUME_AS_PROMPT}"
+        );
     }
 
     /// A child's request adds to its turn on the child's own session, as a

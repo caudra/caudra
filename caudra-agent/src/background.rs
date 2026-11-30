@@ -3653,6 +3653,9 @@ impl BackgroundTasks {
         owned.live_sink = None;
         let mut prepared =
             PreparedTask::prepare(&owned, request, Some(reporter.clone()), None).await?;
+        if matches!(continuation, Some(Continuation::Restart(_))) {
+            prepared.as_reminder();
+        }
         let checkpoint = (|| {
             let snapshot = if let Some(messages) = continuation_transcript {
                 let snapshot =
@@ -8813,6 +8816,7 @@ mod tests {
             assert!(!fixture.tasks.event_is_current(&envelope));
             envelope.event = AgentEvent::Injected {
                 text: RESULT.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: None,
