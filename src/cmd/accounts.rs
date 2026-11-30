@@ -8,9 +8,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 
 use caudra_providers::Timeouts;
-use caudra_providers::accounts::login_flow::{
-    LoginCancel, LoginInput, LoginOptions, LoginRequest, begin,
-};
+use caudra_providers::accounts::login_flow::{LoginInput, LoginOptions, LoginRequest, begin};
 use caudra_providers::accounts::{
     AccountKind, AccountStatus, AccountTier, LoginCredential, LoginTarget, PoolStatus, SavedLogin,
     fetch_account_usage, login_target, pool_status, rename_account, save_login, select_account,
@@ -296,8 +294,7 @@ pub(super) fn save_key(
     let request = LoginRequest::ApiKey {
         provider: slug.to_owned(),
     };
-    let finished = begin(request, &LoginOptions::default())?
-        .finish(LoginInput::ApiKey(api_key), &LoginCancel::default())?;
+    let finished = begin(request, &LoginOptions::default())?.finish(LoginInput::ApiKey(api_key))?;
     save(storage, slug, finished.credential, name)
 }
 

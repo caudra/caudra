@@ -16,8 +16,7 @@ use tracing::{debug, warn};
 use crate::AgentError;
 use crate::accounts::LoginCredential;
 use crate::accounts::login_flow::{
-    Challenge, LOGIN_EXPIRED, LoginCancel, NO_CALLBACK_LISTENER, PastedLines, Redirect,
-    config_error, expiry,
+    Challenge, LoginCancel, LoginError, LoginErrorKind, PastedLines, Redirect, expiry,
 };
 use crate::providers::oauth::{AccountStore, RefreshReason};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
@@ -30,6 +29,9 @@ const DEFAULT_EXPIRES_SECS: u64 = 3600;
 const REDIRECT_HOST: &str = "127.0.0.1";
 const REDIRECT_URI_HOST: &str = "localhost";
 const REDIRECT_PATH: &str = "/callback";
+/// Where a login with no listener sends the browser, which the user pastes
+/// back from the address bar. Anthropic accepts any loopback port.
+pub(crate) const PASTE_REDIRECT_URI: &str = "http://localhost:54545/callback";
 
 pub(crate) const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub(crate) const AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
@@ -41,9 +43,6 @@ pub(crate) const SCOPES: &str = "org:create_api_key user:profile user:inference 
 /// told about, and its 400 names the minimum version. This has to move when a
 /// new Claude ships.
 pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.322";
-
-const CALLBACK_TIMEOUT_MESSAGE: &str = "timed out waiting for Anthropic OAuth callback";
-const STATE_MISMATCH: &str = "Anthropic authorization failed: state mismatch";
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -73,10 +72,9 @@ struct RefreshRequest<'a> {
     client_id: &'static str,
 }
 
-#[derive(Debug)]
 struct CallbackResult {
     code: Option<String>,
-    error: Option<String>,
+    denied: bool,
 }
 
 fn http_client() -> Result<HttpClient, AgentError> {
@@ -237,17 +235,21 @@ pub(crate) struct PendingOAuth {
     state: String,
     redirect_uri: String,
     listener: Option<TcpListener>,
-    deadline: Instant,
+    pub(crate) deadline: Instant,
 }
 
-pub(crate) fn begin(loopback: bool) -> Result<(Challenge, PendingOAuth), AgentError> {
+pub(crate) fn begin(loopback: bool) -> Result<(Challenge, PendingOAuth), LoginError> {
     let (verifier, challenge) = pkce_pair()?;
     let state = random_token()?;
-    let listener = bind_callback()?;
-    let redirect_uri = format!(
-        "http://{REDIRECT_URI_HOST}:{}{REDIRECT_PATH}",
-        listener.local_addr()?.port()
-    );
+    let (listener, redirect_uri) = if loopback {
+        let (listener, port) = bind_callback()?;
+        (
+            Some(listener),
+            format!("http://{REDIRECT_URI_HOST}:{port}{REDIRECT_PATH}"),
+        )
+    } else {
+        (None, PASTE_REDIRECT_URI.to_owned())
+    };
     let authorize_url = build_authorize_url(&redirect_uri, &challenge, &state);
     let (deadline, expires_at) = expiry(CALLBACK_TIMEOUT);
     Ok((
@@ -260,7 +262,7 @@ pub(crate) fn begin(loopback: bool) -> Result<(Challenge, PendingOAuth), AgentEr
             verifier,
             state,
             redirect_uri,
-            listener: loopback.then_some(listener),
+            listener,
             deadline,
         },
     ))
@@ -270,26 +272,23 @@ pub(crate) fn finish(
     pending: &PendingOAuth,
     redirect: Redirect,
     cancel: &LoginCancel,
-) -> Result<LoginCredential, AgentError> {
+) -> Result<LoginCredential, LoginError> {
     let callback = match redirect {
         Redirect::Pasted(_) if Instant::now() >= pending.deadline => {
-            return Err(config_error(LOGIN_EXPIRED));
+            return Err(LoginErrorKind::Expired.into());
         }
         Redirect::Pasted(pasted) => parse_callback_input(&pasted, &pending.state)?,
         Redirect::Callback if pending.listener.is_none() => {
-            return Err(config_error(NO_CALLBACK_LISTENER));
+            return Err(LoginErrorKind::NoCallbackListener.into());
         }
         Redirect::Callback => wait_for_callback(pending, None, cancel)?,
         Redirect::Lines(lines) => wait_for_callback(pending, Some(lines), cancel)?,
     };
-    if let Some(error) = callback.error {
-        return Err(AgentError::Config {
-            message: format!("Anthropic authorization failed: {error}"),
-        });
+    if callback.denied {
+        return Err(LoginErrorKind::Denied.into());
     }
-    let code = callback.code.ok_or_else(|| AgentError::Config {
-        message: "Anthropic authorization returned no code".into(),
-    })?;
+    let code = callback.code.ok_or(LoginErrorKind::NoCode)?;
+    cancel.check()?;
     let response = post_token(&ExchangeRequest {
         grant_type: "authorization_code",
         code: &code,
@@ -298,7 +297,8 @@ pub(crate) fn finish(
         code_verifier: &pending.verifier,
         state: &pending.state,
     })?;
-    let tokens = into_oauth_tokens(response, None)?;
+    cancel.check()?;
+    let tokens = into_oauth_tokens(response, None).map_err(|_| LoginErrorKind::InvalidResponse)?;
     let identity = fetch_identity(&tokens).unwrap_or_else(|error| {
         warn!(%error, "could not read the Anthropic account profile");
         AccountIdentity::default()
@@ -346,29 +346,27 @@ fn build_authorize_url(redirect_uri: &str, challenge: &str, state: &str) -> Stri
     )
 }
 
-fn bind_callback() -> Result<TcpListener, AgentError> {
-    let listener = TcpListener::bind((REDIRECT_HOST, 0)).map_err(|error| AgentError::Config {
-        message: format!("Anthropic OAuth callback server: {error}"),
-    })?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| AgentError::Config {
-            message: format!("Anthropic OAuth callback server: {error}"),
-        })?;
-    Ok(listener)
+fn bind_callback() -> Result<(TcpListener, u16), LoginError> {
+    let bound = TcpListener::bind((REDIRECT_HOST, 0)).and_then(|listener| {
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        Ok((listener, port))
+    });
+    bound.map_err(|error| {
+        warn!(%error, "could not listen for the Anthropic OAuth callback");
+        LoginErrorKind::CallbackServer.into()
+    })
 }
 
 fn wait_for_callback(
     pending: &PendingOAuth,
     mut lines: Option<PastedLines>,
     cancel: &LoginCancel,
-) -> Result<CallbackResult, AgentError> {
+) -> Result<CallbackResult, LoginError> {
     loop {
-        if cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
-        }
+        cancel.check()?;
         if Instant::now() >= pending.deadline {
-            return Err(config_error(CALLBACK_TIMEOUT_MESSAGE));
+            return Err(LoginErrorKind::Expired.into());
         }
         if let Some(lines) = &mut lines
             && let Some(pasted) = lines.next()
@@ -392,14 +390,13 @@ fn wait_for_callback(
 fn accept_callback(
     listener: &TcpListener,
     expected_state: &str,
-) -> Result<Option<CallbackResult>, AgentError> {
+) -> Result<Option<CallbackResult>, LoginError> {
     let mut stream = match listener.accept() {
         Ok((stream, _)) => stream,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
         Err(error) => {
-            return Err(AgentError::Config {
-                message: format!("Anthropic OAuth callback: {error}"),
-            });
+            warn!(%error, "the Anthropic OAuth callback listener failed");
+            return Err(LoginErrorKind::CallbackServer.into());
         }
     };
     let mut buffer = [0u8; 4096];
@@ -444,25 +441,25 @@ fn write_http(stream: &mut impl Write, status: u16, message: &str) -> io::Result
     )
 }
 
-fn parse_callback_target(target: &str, expected_state: &str) -> Result<CallbackResult, AgentError> {
+fn parse_callback_target(target: &str, expected_state: &str) -> Result<CallbackResult, LoginError> {
     parse_callback_query(
         target.split_once('?').map_or("", |(_, query)| query),
         expected_state,
     )
 }
 
-fn parse_callback_input(input: &str, expected_state: &str) -> Result<CallbackResult, AgentError> {
+fn parse_callback_input(input: &str, expected_state: &str) -> Result<CallbackResult, LoginError> {
     let value = input.trim();
     if let Some((code, state)) = value.split_once('#')
         && !code.is_empty()
         && !state.is_empty()
     {
         if percent_decode(state) != expected_state {
-            return Err(config_error(STATE_MISMATCH));
+            return Err(LoginErrorKind::StateMismatch.into());
         }
         return Ok(CallbackResult {
             code: Some(percent_decode(code)),
-            error: None,
+            denied: false,
         });
     }
     let query = if let Some(index) = value.find('?') {
@@ -470,30 +467,28 @@ fn parse_callback_input(input: &str, expected_state: &str) -> Result<CallbackRes
     } else if value.contains('=') {
         value
     } else {
-        return Err(config_error(
-            "paste the complete Anthropic redirect URL or CODE#STATE",
-        ));
+        return Err(LoginErrorKind::MalformedPaste.into());
     };
     parse_callback_query(query, expected_state)
 }
 
-fn parse_callback_query(query: &str, expected_state: &str) -> Result<CallbackResult, AgentError> {
+fn parse_callback_query(query: &str, expected_state: &str) -> Result<CallbackResult, LoginError> {
     let mut code = None;
     let mut state = None;
-    let mut error = None;
+    let mut denied = false;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
             "code" => code = Some(percent_decode(value)),
             "state" => state = Some(percent_decode(value)),
-            "error" => error = Some(percent_decode(value)),
+            "error" => denied = true,
             _ => {}
         }
     }
     if state.as_deref() != Some(expected_state) {
-        return Err(config_error(STATE_MISMATCH));
+        return Err(LoginErrorKind::StateMismatch.into());
     }
-    Ok(CallbackResult { code, error })
+    Ok(CallbackResult { code, denied })
 }
 
 fn percent_decode(input: &str) -> String {
@@ -552,7 +547,7 @@ mod tests {
     const REDIRECT_URI: &str = "http://localhost:1234/callback";
     const DENIED_REDIRECT: &str =
         "http://localhost:1234/callback?error=access_denied&state=expected";
-    const DENIED: &str = "Anthropic authorization failed: access_denied";
+    const CANARY: &str = "canary-41b7";
     const LIFETIME: Duration = Duration::from_secs(60);
 
     fn pending(listener: Option<TcpListener>, deadline: Instant) -> PendingOAuth {
@@ -569,10 +564,10 @@ mod tests {
         pending(listener, Instant::now() + LIFETIME)
     }
 
-    fn message(error: AgentError) -> String {
-        match error {
-            AgentError::Config { message } => message,
-            other => panic!("unexpected error: {other:?}"),
+    fn kind<T>(result: Result<T, LoginError>) -> LoginErrorKind {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error.kind().clone(),
         }
     }
 
@@ -612,14 +607,16 @@ mod tests {
     fn callback_input_is_accepted(input: &str) {
         let parsed = parse_callback_input(input, EXPECTED_STATE).unwrap();
         assert_eq!(parsed.code.as_deref(), Some(AUTH_CODE));
-        assert!(parsed.error.is_none());
+        assert!(!parsed.denied);
     }
 
     #[test_case("http://localhost:1234/callback?code=auth-code&state=wrong"; "redirect_url")]
     #[test_case("auth-code#wrong"; "code_and_state")]
     fn callback_input_requires_matching_state(input: &str) {
-        let error = parse_callback_input(input, EXPECTED_STATE).unwrap_err();
-        assert!(matches!(error, AgentError::Config { message } if message == STATE_MISMATCH));
+        assert_eq!(
+            kind(parse_callback_input(input, EXPECTED_STATE)),
+            LoginErrorKind::StateMismatch
+        );
     }
 
     #[test_case("http://localhost:1234/callback?code=auth-code&state=wrong"; "redirect_url")]
@@ -628,45 +625,68 @@ mod tests {
         let login = live(None);
         let cancel = LoginCancel::default();
 
-        let error = finish(&login, Redirect::Pasted(input.into()), &cancel).unwrap_err();
-        assert_eq!(message(error), STATE_MISMATCH);
+        let result = finish(&login, Redirect::Pasted(input.into()), &cancel);
+        assert_eq!(kind(result), LoginErrorKind::StateMismatch);
 
-        let error = finish(&login, Redirect::Pasted(DENIED_REDIRECT.into()), &cancel).unwrap_err();
-        assert_eq!(message(error), DENIED);
+        let result = finish(&login, Redirect::Pasted(DENIED_REDIRECT.into()), &cancel);
+        assert_eq!(kind(result), LoginErrorKind::Denied);
+    }
+
+    #[test]
+    fn a_pasted_denial_never_echoes_its_error_text() {
+        let pasted = format!("{REDIRECT_URI}?error={CANARY}&state={EXPECTED_STATE}");
+
+        let error = finish(
+            &live(None),
+            Redirect::Pasted(pasted),
+            &LoginCancel::default(),
+        )
+        .err()
+        .unwrap();
+
+        assert_eq!(error.kind(), &LoginErrorKind::Denied);
+        assert!(!format!("{error} {error:?}").contains(CANARY));
     }
 
     #[test]
     fn a_paste_after_expiry_is_refused() {
-        let error = finish(
+        let result = finish(
             &pending(None, Instant::now()),
             Redirect::Pasted(DENIED_REDIRECT.into()),
             &LoginCancel::default(),
-        )
-        .unwrap_err();
+        );
 
-        assert_eq!(message(error), LOGIN_EXPIRED);
+        assert_eq!(kind(result), LoginErrorKind::Expired);
     }
 
     #[test]
     fn waiting_needs_a_listener() {
-        let error = finish(&live(None), Redirect::Callback, &LoginCancel::default()).unwrap_err();
+        let result = finish(&live(None), Redirect::Callback, &LoginCancel::default());
 
-        assert_eq!(message(error), NO_CALLBACK_LISTENER);
+        assert_eq!(kind(result), LoginErrorKind::NoCallbackListener);
+    }
+
+    #[test]
+    fn a_paste_only_login_binds_no_listener() {
+        let (challenge, pending) = begin(false).unwrap();
+
+        assert!(pending.listener.is_none());
+        assert_eq!(pending.redirect_uri, PASTE_REDIRECT_URI);
+        assert!(matches!(
+            challenge,
+            Challenge::Paste { redirect_uri, .. } if redirect_uri == PASTE_REDIRECT_URI
+        ));
     }
 
     #[test]
     fn cancelling_stops_the_callback_wait() {
         let cancel = LoginCancel::default();
         cancel.cancel();
+        let (listener, _) = bind_callback().unwrap();
 
-        let error = finish(
-            &live(Some(bind_callback().unwrap())),
-            Redirect::Callback,
-            &cancel,
-        )
-        .unwrap_err();
+        let result = finish(&live(Some(listener)), Redirect::Callback, &cancel);
 
-        assert!(matches!(error, AgentError::Cancelled));
+        assert_eq!(kind(result), LoginErrorKind::Cancelled);
     }
 
     #[test]
@@ -677,19 +697,18 @@ mod tests {
         sender.send("auth-code#wrong".to_owned()).unwrap();
         sender.send(DENIED_REDIRECT.to_owned()).unwrap();
         let lines = PastedLines::new(lines, move |error| {
-            seen.lock().unwrap().push(error.to_string());
+            seen.lock().unwrap().push(error.kind().clone());
         });
 
-        let error =
-            finish(&live(None), Redirect::Lines(lines), &LoginCancel::default()).unwrap_err();
+        let result = finish(&live(None), Redirect::Lines(lines), &LoginCancel::default());
 
-        assert_eq!(message(error), DENIED);
-        assert_eq!(*rejected.lock().unwrap(), [STATE_MISMATCH]);
+        assert_eq!(kind(result), LoginErrorKind::Denied);
+        assert_eq!(*rejected.lock().unwrap(), [LoginErrorKind::StateMismatch]);
     }
 
     #[test]
     fn a_browser_callback_completes_the_wait() {
-        let listener = bind_callback().unwrap();
+        let (listener, _) = bind_callback().unwrap();
         let address = listener.local_addr().unwrap();
         let login = live(Some(listener));
         let browser = thread::spawn(move || {
@@ -702,9 +721,9 @@ mod tests {
             io::read_to_string(stream).unwrap()
         });
 
-        let error = finish(&login, Redirect::Callback, &LoginCancel::default()).unwrap_err();
+        let result = finish(&login, Redirect::Callback, &LoginCancel::default());
 
-        assert_eq!(message(error), DENIED);
+        assert_eq!(kind(result), LoginErrorKind::Denied);
         assert!(browser.join().unwrap().starts_with("HTTP/1.1 200 OK"));
     }
 

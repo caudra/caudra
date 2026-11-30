@@ -9,8 +9,8 @@ use std::thread;
 use tracing::warn;
 
 use super::{
-    CatalogRefresh, Challenge, FinishedLogin, LoginCancel, LoginInput, LoginOptions, LoginRequest,
-    PastedLines, Subscription, XaiMethod, begin, config_error,
+    Answer, CatalogRefresh, Challenge, FinishedLogin, LoginInput, LoginOptions, LoginRequest,
+    PastedLines, Subscription, XaiMethod, begin,
 };
 use crate::AgentError;
 use crate::accounts::LoginCredential;
@@ -46,8 +46,8 @@ pub fn login(subscription: Subscription) -> Result<LoginCredential, AgentError> 
         notice_accepted: true,
     };
     let pending = begin(request, &options)?;
-    let input = present(pending.request(), pending.challenge())?;
-    let finished = pending.finish(input, &LoginCancel::default())?;
+    let answer = present(pending.request(), pending.challenge())?;
+    let finished = pending.attempt(answer)?;
     Ok(announce(&signed_in, finished))
 }
 
@@ -70,7 +70,7 @@ pub fn login_xai() -> Result<LoginCredential, AgentError> {
     login(Subscription::Xai(select_xai_method()?))
 }
 
-fn present(request: &LoginRequest, challenge: &Challenge) -> Result<LoginInput, AgentError> {
+fn present(request: &LoginRequest, challenge: &Challenge) -> Result<Answer, AgentError> {
     match challenge {
         Challenge::DeviceCode {
             verification_uri,
@@ -86,7 +86,7 @@ fn present(request: &LoginRequest, challenge: &Challenge) -> Result<LoginInput, 
                 open_browser(verification_uri);
             }
             println!("Waiting for authorization...");
-            Ok(LoginInput::Wait)
+            Ok(Answer::Input(LoginInput::Wait))
         }
         Challenge::Paste {
             authorize_url,
@@ -101,7 +101,7 @@ fn present(request: &LoginRequest, challenge: &Challenge) -> Result<LoginInput, 
             };
             println!("Waiting for {provider} OAuth callback on {redirect_uri}...");
             println!("{hint}");
-            Ok(LoginInput::Lines(PastedLines::new(
+            Ok(Answer::Lines(PastedLines::new(
                 spawn_line_reader(),
                 |error| eprintln!("Ignored OAuth callback: {error}"),
             )))
@@ -198,4 +198,10 @@ fn spawn_line_reader() -> mpsc::Receiver<String> {
         }
     });
     receiver
+}
+
+fn config_error(message: impl Into<String>) -> AgentError {
+    AgentError::Config {
+        message: message.into(),
+    }
 }
