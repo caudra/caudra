@@ -48,6 +48,8 @@ use super::api::{
 use super::encryption::tests::{UNCOMPRESSED_POINT, open};
 use super::encryption::{AUTH_BYTES, PUBLIC_KEY_BYTES};
 use super::follows::{FollowKey, MAX_FOLLOWS, Timing};
+use super::ledger::Missed;
+use super::ledger::wire::{ALERT_FIELD, AT_FIELD, SEQ_FIELD};
 use super::live::{LIVE_KIND, LIVE_TTL, topic};
 use super::triggers::{
     APP_URL_PREFIX, ASK_BURST, FINISH_GRACE, FINISHED_BODY, KEEP_FOR, PERMISSION_BODY,
@@ -62,7 +64,7 @@ use crate::Access;
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::Principal;
 use crate::device_sessions::DeviceSessions;
-use crate::devices::{DEVICES_PATH, DeviceId};
+use crate::devices::{DEVICES_PATH, DeviceId, Devices};
 use crate::events::{Activity, StatusFeed};
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::SELF_NODE;
@@ -150,9 +152,6 @@ const SILENT: &str = "silent";
 const MUTED_FIELD: &str = "muted";
 const SNOOZED_UNTIL_FIELD: &str = "snoozed_until";
 const QUIET_FIELD: &str = "quiet";
-const SEQ_FIELD: &str = "seq";
-const AT_FIELD: &str = "at";
-const ALERT_FIELD: &str = "alert";
 const CURSOR_FIELD: &str = "cursor";
 const ALERTS_FIELD: &str = "alerts";
 const RESOLVED_FIELD: &str = "resolved";
@@ -1270,6 +1269,7 @@ fn missed_push_api_needs_a_device(command_line: bool, expected: StatusCode) {
 /// the sockets and session settings it reads.
 struct Rig {
     push: Arc<WebPush>,
+    devices: Arc<Devices>,
     sockets: Arc<Sockets>,
     settings: Arc<DeviceSessions>,
     _runtime: Runtime,
@@ -1314,19 +1314,24 @@ impl Rig {
         .start(stop.clone());
         Self {
             push,
+            devices: Arc::clone(server.server.auth.devices()),
             sockets,
             settings,
             _runtime: runtime,
         }
     }
 
-    /// The `(alert, resolved)` of each alert logged for `device` at
-    /// `endpoint`, oldest first.
-    fn logged(&self, device: &DeviceId, endpoint: &str) -> Vec<(Value, bool)> {
+    /// What was logged for `device` at the subscription it holds.
+    fn missed(&self, device: &DeviceId) -> Missed {
         self.push
             .ledger
-            .book()
-            .missed(device, Some(endpoint), Some(0), Timestamp::now())
+            .missed(&self.devices, device, Some(0), Timestamp::now())
+    }
+
+    /// The `(alert, resolved)` of each alert logged for `device`, oldest
+    /// first.
+    fn logged(&self, device: &DeviceId) -> Vec<(Value, bool)> {
+        self.missed(device)
             .alerts
             .into_iter()
             .map(|alert| {
@@ -1359,27 +1364,34 @@ fn alerts_carry_a_growing_seq_and_each_is_logged_as_pushed() {
 
     working(&feed, session, PERMISSION);
     let asked = subscriber.read(&service.received.recv_timeout(WAIT).expect(NO_PUSH));
-    let subscriber = resubscribe(&server, &device, &service.endpoint);
     working(&feed, session, PaneState::Error);
-    let failed = subscriber.read(&service.received.recv_timeout(WAIT).expect(NO_PUSH));
+    service.received.recv_timeout(WAIT).expect(NO_PUSH);
 
-    assert!(asked[SEQ_FIELD].as_u64().unwrap() < failed[SEQ_FIELD].as_u64().unwrap());
-    assert!(asked[AT_FIELD].as_i64().unwrap() >= before);
-    assert!(failed[AT_FIELD].as_i64() >= asked[AT_FIELD].as_i64());
+    let missed = rig.missed(&device);
+    let logged: Vec<Value> = missed
+        .alerts
+        .iter()
+        .map(|alert| serde_json::from_slice(&alert.payload).unwrap())
+        .collect();
+    let seqs: Vec<u64> = missed.alerts.iter().map(|alert| alert.stamp.seq).collect();
+    assert_eq!(logged[0], asked);
     assert_eq!(
-        rig.logged(&device, &service.endpoint),
+        logged
+            .iter()
+            .map(|pushed| pushed[SEQ_FIELD].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        seqs
+    );
+    assert!(seqs[0] < seqs[1]);
+    assert!(asked[AT_FIELD].as_i64().unwrap() >= before);
+    assert!(logged[1][AT_FIELD].as_i64() >= asked[AT_FIELD].as_i64());
+    assert_eq!(
+        rig.logged(&device),
         [
             (json!(PERMISSION_ALERT), true),
             (json!(FAILED_ALERT), false)
         ]
     );
-    let book =
-        rig.push
-            .ledger
-            .book()
-            .missed(&device, Some(&service.endpoint), Some(0), Timestamp::now());
-    let logged: Value = serde_json::from_slice(&book.alerts[0].payload).unwrap();
-    assert_eq!(logged, asked);
     stop.cancel();
 }
 
@@ -1429,11 +1441,8 @@ fn nothing_is_logged_for_a_device_an_alert_skips(skipped: Skipped) {
     working(&feed, session, PERMISSION);
 
     service.received.recv_timeout(WAIT).expect(NO_PUSH);
-    assert!(rig.logged(&skipping, &service.endpoint).is_empty());
-    assert_eq!(
-        rig.logged(&reached, &second),
-        [(json!(PERMISSION_ALERT), false)]
-    );
+    assert!(rig.logged(&skipping).is_empty());
+    assert_eq!(rig.logged(&reached), [(json!(PERMISSION_ALERT), false)]);
     assert!(service.received.try_recv().is_err());
     stop.cancel();
 }
@@ -1462,7 +1471,7 @@ fn nothing_is_logged_for_an_ask_past_the_rate() {
     for _ in 0..=ASK_BURST {
         service.received.recv_timeout(WAIT).expect(NO_PUSH);
     }
-    let logged = rig.logged(&device, &service.endpoint);
+    let logged = rig.logged(&device);
     let asks = logged
         .iter()
         .filter(|(alert, _)| *alert == json!(PERMISSION_ALERT))

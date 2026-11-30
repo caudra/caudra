@@ -118,6 +118,11 @@ pub(crate) enum PushError {
     StoredKey { path: PathBuf, source: KeyRejected },
     #[error("web push key storage failed: {0}")]
     Storage(#[from] PrivateFileError),
+    #[error("the push sequence file {} does not read ({source}); remove it to start from the clock", .path.display())]
+    StoredSeq {
+        path: PathBuf,
+        source: PrivateFileError,
+    },
     #[error("could not encode the VAPID claims: {0}")]
     Claims(#[from] serde_json::Error),
     #[error("could not build the push client: {0}")]
@@ -195,9 +200,21 @@ pub(crate) struct Registration {
     /// none gets no live pushes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<u32>,
+    /// Tells this subscription of the device apart from an earlier or a
+    /// later one. Never stored, so a restart numbers them anew.
+    #[serde(skip)]
+    pub generation: u64,
 }
 
 impl Registration {
+    /// Whether `other` is this subscription, whatever their generations.
+    pub(crate) fn same_subscription(&self, other: &Self) -> bool {
+        Self {
+            generation: other.generation,
+            ..self.clone()
+        } == *other
+    }
+
     pub(crate) fn renders_live(&self) -> bool {
         !self.browser && self.live.is_some_and(|version| version >= LIVE_VERSION)
     }
@@ -304,7 +321,7 @@ impl WebPush {
         Ok(Self {
             vapid: Vapid::open(state_dir)?,
             tests: TestDeliveries::default(),
-            ledger: Ledger::default(),
+            ledger: Ledger::open(state_dir)?,
             tls: Arc::unwrap_or_clone(client_tls(&RelayNetwork::default())?),
             allow_private,
             #[cfg(test)]
@@ -324,7 +341,7 @@ impl WebPush {
             vapid: Vapid::open(state_dir)?,
             tls: Arc::unwrap_or_clone(client_tls(&network)?),
             tests: TestDeliveries::default(),
-            ledger: Ledger::default(),
+            ledger: Ledger::open(state_dir)?,
             allow_private: false,
             local: true,
         })

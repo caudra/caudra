@@ -426,16 +426,9 @@ async fn missed(
         Ok(id) => id,
         Err(refusal) => return refusal.into_response(),
     };
-    let now = Timestamp::now();
-    let endpoint = state
-        .auth
-        .devices()
-        .push_registration(&id, now)
-        .map(|registration| registration.endpoint);
     let missed = push
         .ledger
-        .book()
-        .missed(&id, endpoint.as_deref(), query.after, now);
+        .missed(state.auth.devices(), &id, query.after, Timestamp::now());
     let alerts = missed
         .alerts
         .iter()

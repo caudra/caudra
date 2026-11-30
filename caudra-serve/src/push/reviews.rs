@@ -115,6 +115,14 @@ struct Seen {
     capped: bool,
 }
 
+impl Seen {
+    /// Whether nothing of this kind waits for review, unknown when more
+    /// waited than were read.
+    fn empty(&self) -> Option<bool> {
+        (!self.capped).then_some(self.waiting.is_empty())
+    }
+}
+
 /// What waited in the inbox when the server last read it, and when it reads
 /// it next.
 pub(super) struct Reviews {
@@ -147,11 +155,13 @@ impl Reviews {
         self.due = None;
     }
 
-    /// Whether the last read found nothing waiting at all.
+    /// Whether the last read found nothing waiting for review. Paused work
+    /// counts items paused for other reasons than screening in its total, so
+    /// only what was read tells, and a capped read cannot.
     pub(super) fn nothing_waits(&self) -> bool {
         self.seen
             .as_ref()
-            .is_some_and(|seen| seen.values().all(|seen| seen.total == 0))
+            .is_some_and(|seen| seen.values().all(|seen| seen.empty() == Some(true)))
     }
 
     /// What waits now: a push's title when anything began to wait since the
@@ -309,8 +319,9 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{INBOX_URL, REVIEW_ID, Reviews, SETTLE, Waits, payload, reviews};
+    use super::{INBOX_URL, MAX_READ, REVIEW_ID, Reviews, SETTLE, Waits, payload, reviews};
     use crate::push::ledger::Stamp;
+    use crate::push::ledger::wire::{ALERT_FIELD, AT, AT_FIELD, SEQ, SEQ_FIELD};
     use crate::push::triggers::REVIEW_BODY;
 
     const ALIAS: &str = "deployer";
@@ -328,12 +339,7 @@ mod tests {
     const TITLE_FIELD: &str = "title";
     const BODY_FIELD: &str = "body";
     const URL_FIELD: &str = "url";
-    const SEQ_FIELD: &str = "seq";
-    const AT_FIELD: &str = "at";
-    const ALERT_FIELD: &str = "alert";
     const REVIEW_ALERT: &str = "review";
-    const SEQ: u64 = 1_795_000_000_000_000;
-    const AT: i64 = 1_795_000_000;
 
     #[derive(Clone, Copy, Debug)]
     enum Case {
@@ -492,6 +498,28 @@ mod tests {
         );
 
         assert_eq!(reviews.read(read), None);
+    }
+
+    /// Work paused for another reason than screening waits for no review,
+    /// so the inbox reads empty once nothing else waits, unless more work
+    /// waited than was read.
+    #[test_case(1, true ; "read_whole")]
+    #[test_case(MAX_READ + 1, false ; "more_paused_than_read")]
+    fn the_inbox_reads_empty_with_only_work_paused_for_another_reason(
+        paused_total: usize,
+        empty: bool,
+    ) {
+        let mut reviews = seeded();
+        let read = super::reviews(
+            whole(Vec::new()),
+            whole(Vec::new()),
+            (vec![paused(COMPLETION_REQUIRED)], paused_total),
+            |_| None,
+        );
+
+        reviews.read(read);
+
+        assert_eq!(reviews.nothing_waits(), empty);
     }
 
     #[test_case(&[ROW, OTHER_ROW], 3, &[OTHER_ROW, THIRD_ROW], 2, None; "one_moving_in_after_the_owner_handled_one")]

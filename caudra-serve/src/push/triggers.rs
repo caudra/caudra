@@ -9,7 +9,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future;
 use std::ops::Not;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_browser::codrive::Waiting;
@@ -24,7 +24,7 @@ use tokio::task;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::ledger::{About, Raised, Stamp, Wait};
+use super::ledger::{About, Ledger, Raised, Recipient, Stamp, Wait};
 use super::live::{LIVE_BUDGET_BYTES, wake_at};
 use super::quiet::{Collected, Digests, Verdict, verdict};
 use super::reviews::{self, REVIEW_ID, Reviews};
@@ -180,20 +180,40 @@ struct DigestPayload {
     alert: &'static str,
 }
 
-#[derive(Clone)]
-struct AlertPayloads {
+/// A push to one device, stamped and logged as its first try goes out,
+/// whose every later try sends the same bytes.
+struct Logged<'a> {
+    ledger: &'a Ledger,
+    to: Recipient<'a>,
+    at: Timestamp,
+    about: About,
     topic: Topic,
-    loud: Arc<[u8]>,
-    quiet: Arc<[u8]>,
+    sent: OnceLock<(Arc<[u8]>, bool)>,
 }
 
-impl AlertPayloads {
-    fn message(&self, verdict: Verdict) -> Option<Message<'_>> {
-        let Verdict::Send { quiet } = verdict else {
-            return None;
+impl Logged<'_> {
+    /// The message of a try that goes out `quiet` or loud, or none when
+    /// `quiet` is none, the delivery stopped, or a try already went out the
+    /// other way.
+    fn message(
+        &self,
+        quiet: Option<bool>,
+        encode: impl FnOnce(&Stamp, bool) -> Result<Vec<u8>, serde_json::Error>,
+    ) -> Option<Message<'_>> {
+        let quiet = quiet?;
+        let (payload, sent_quiet) = match self.sent.get() {
+            Some(sent) => sent,
+            None => {
+                let payload =
+                    self.ledger
+                        .commit(&self.to, self.at, self.about.clone(), |stamp| {
+                            encode(stamp, quiet)
+                        })?;
+                self.sent.get_or_init(|| (payload, quiet))
+            }
         };
-        Some(Message {
-            payload: if quiet { &self.quiet } else { &self.loud },
+        (*sent_quiet == quiet).then(|| Message {
+            payload: &payload[..],
             ttl: KEEP_FOR,
             topic: Some(self.topic.clone()),
             urgency: if quiet {
@@ -458,6 +478,47 @@ impl Deferred {
     }
 }
 
+/// The ask each linked node's session was last seen in, with when, kept
+/// while it is out of sight, as its node went offline, so an ask the
+/// session left meanwhile settles once it shows again, or its node tells it
+/// closed. A node only tells its sessions' state as it is now, so an ask
+/// answered and asked again of the same kind between two looks stays one.
+#[derive(Default)]
+struct Asking(HashMap<(String, SessionId), (PaneState, Instant)>);
+
+impl Asking {
+    /// Notes `session` on `node` seen in `state` at `now`, and whether that
+    /// left the ask it was last seen in.
+    fn seen(&mut self, node: &str, session: SessionId, state: PaneState, now: Instant) -> bool {
+        let key = (node.to_owned(), session);
+        let before = if matches!(state, PaneState::Blocked(_)) {
+            self.0.insert(key, (state, now))
+        } else {
+            self.0.remove(&key)
+        };
+        before.is_some_and(|(before, _)| before != state)
+    }
+
+    /// The asks of the sessions `closed` tells closed, which they left, and
+    /// forgets those out of sight for [`KEEP_FOR`], whose pushes the ledger
+    /// dropped.
+    fn closed(
+        &mut self,
+        now: Instant,
+        closed: impl Fn(&str, SessionId) -> bool,
+    ) -> Vec<(String, SessionId)> {
+        let mut left = Vec::new();
+        self.0.retain(|(node, session), (_, seen)| {
+            if closed(node, *session) {
+                left.push((node.clone(), *session));
+                return false;
+            }
+            now.duration_since(*seen) < KEEP_FOR
+        });
+        left
+    }
+}
+
 /// What a push tells, so a live update never cancels an alert's retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Channel {
@@ -567,6 +628,7 @@ impl Notifier {
         let mut outbox = Outbox::default();
         let mut tabs = self.browsers.tabs_changes();
         let mut told = Told::new();
+        let mut asking = Asking::default();
         loop {
             let wake = [
                 deferred.wakes(),
@@ -627,7 +689,9 @@ impl Notifier {
             }
             for (session, seen) in &now {
                 let before = linked.get(session).map(|linked| linked.state);
-                self.left(*session, &seen.node, before, seen.state);
+                if asking.seen(&seen.node, *session, seen.state, woke) {
+                    self.settle(&Subject::session(&seen.node, *session), Wait::Answer);
+                }
                 let alert = deferred.moved(
                     *session,
                     &seen.node,
@@ -640,6 +704,16 @@ impl Notifier {
                     let raised = self.raise(*session, &seen.node, alert);
                     (*session, seen.node.clone(), alert, raised)
                 }));
+            }
+            let closed = asking.closed(woke, |node, session| {
+                !now.contains_key(&session)
+                    && self
+                        .links
+                        .as_ref()
+                        .is_some_and(|links| links.session_closed(node, session))
+            });
+            for (node, session) in closed {
+                self.settle(&Subject::session(&node, session), Wait::Answer);
             }
             let finished = deferred.due(woke, |node, session| {
                 if let Some(seen) = now.get(&session).filter(|seen| seen.node == node) {
@@ -710,10 +784,7 @@ impl Notifier {
 
     /// Resolves the asks of `subject` about `wait`, which ended.
     fn settle(&self, subject: &Subject, wait: Wait) {
-        self.push
-            .ledger
-            .book()
-            .settle(subject, wait, Timestamp::now());
+        self.push.ledger.book().settle(subject, wait);
     }
 
     /// Resolves the asks of `session` on `node` as it leaves the wait it
@@ -756,7 +827,7 @@ impl Notifier {
             Subject::Review,
             Alert::Review,
             &raised,
-            |stamp, _| reviews::payload(&title, stamp),
+            move |stamp, _| reviews::payload(&title, stamp),
             Topic::of(REVIEW_ID),
         );
     }
@@ -801,7 +872,7 @@ impl Notifier {
                 subject,
                 alert,
                 &raised,
-                |stamp, quiet| {
+                move |stamp, quiet| {
                     payload(session, &node, &title, alert, detail.as_ref(), stamp, quiet)
                 },
                 Topic::of(&session.to_string()),
@@ -830,7 +901,7 @@ impl Notifier {
                 .map(|(device, _)| device.clone())
                 .collect::<Vec<_>>(),
         );
-        self.push.ledger.book().keep(&subscribed);
+        self.push.ledger.keep(&self.devices, wall);
         let now = Instant::now();
         let Outbox {
             limit,
@@ -881,68 +952,48 @@ impl Notifier {
             .collect()
     }
 
-    /// Stamps `alert` of `subject`, raised as `raised`, and sends what
-    /// `encode` makes of the stamp under `topic` to each of `recipients`:
-    /// loud, or quiet at normal urgency to one its policy sends without
-    /// sound. Each push is logged for its device, so the app can fetch it
-    /// when it missed it.
+    /// Sends `alert` of `subject`, raised as `raised`, under `topic` to each
+    /// of `recipients`: what `encode` makes of its stamp, loud, or quiet at
+    /// normal urgency to one its policy sends without sound. Each push is
+    /// stamped and logged for its device as its first try goes out, so the
+    /// app can fetch it when it missed it.
     fn deliver_all(
         self: &Arc<Self>,
         recipients: Vec<(Registration, PendingDelivery)>,
         subject: Subject,
         alert: Alert,
         raised: &Raised,
-        encode: impl Fn(&Stamp, bool) -> Result<Vec<u8>, serde_json::Error>,
+        encode: impl Fn(&Stamp, bool) -> Result<Vec<u8>, serde_json::Error> + Send + Sync + 'static,
         topic: Topic,
     ) {
-        if recipients.is_empty() {
-            return;
-        }
-        let wall = Timestamp::now();
-        let verdicts: Vec<Verdict> = recipients
-            .iter()
-            .map(|(_, delivery)| {
-                subject.verdict(&self.device_sessions, &delivery.key.device, alert, wall)
-            })
-            .collect();
-        let mut book = self.push.ledger.book();
-        let stamp = book.stamp(raised.at, wall);
-        let (loud, quiet): (Arc<[u8]>, Arc<[u8]>) =
-            match (encode(&stamp, false), encode(&stamp, true)) {
-                (Ok(loud), Ok(quiet)) => (loud.into(), quiet.into()),
-                (Err(error), _) | (_, Err(error)) => {
-                    tracing::error!(%error, ?subject, ?alert, "could not encode a push");
-                    return;
-                }
-            };
-        for ((registration, delivery), verdict) in recipients.iter().zip(verdicts) {
-            if let Verdict::Send { quiet: hushed } = verdict {
-                let payload = if hushed { &quiet } else { &loud };
-                let about = About::alert(subject.clone(), alert, raised);
-                book.record(
-                    &delivery.key.device,
-                    &registration.endpoint,
-                    &stamp,
-                    about,
-                    Arc::clone(payload),
-                    wall,
-                );
-            }
-        }
-        drop(book);
-        let payloads = AlertPayloads { topic, loud, quiet };
+        let about = About::alert(subject, alert, raised);
+        let encode = Arc::new(encode);
         for (registration, delivery) in recipients {
             let notifier = Arc::clone(self);
-            let payloads = payloads.clone();
+            let encode = Arc::clone(&encode);
+            let (at, about, topic) = (raised.at, about.clone(), topic.clone());
             tokio::spawn(async move {
                 let device = &delivery.key.device;
-                let message = |now| {
-                    payloads.message(delivery.key.subject.verdict(
-                        &notifier.device_sessions,
+                let logged = Logged {
+                    ledger: &notifier.push.ledger,
+                    to: Recipient {
+                        devices: &notifier.devices,
                         device,
-                        alert,
-                        now,
-                    ))
+                        registration: &registration,
+                        stop: &delivery.stop,
+                    },
+                    at,
+                    about,
+                    topic,
+                    sent: OnceLock::new(),
+                };
+                let message = |now| {
+                    let verdict =
+                        delivery
+                            .key
+                            .subject
+                            .verdict(&notifier.device_sessions, device, alert, now);
+                    logged.message(verdict.sent_quiet(), |stamp, quiet| encode(stamp, quiet))
                 };
                 deliver(
                     &notifier.push,
@@ -1015,30 +1066,22 @@ impl Notifier {
                             .await,
                     );
                 }
-                let payload: Arc<[u8]> = {
-                    let wall = Timestamp::now();
-                    let mut book = notifier.push.ledger.book();
-                    let stamp = book.stamp(wall, wall);
-                    let payload = match digest_payload(&collected, &titles, quiet, &stamp) {
-                        Ok(payload) => Arc::from(payload),
-                        Err(error) => {
-                            tracing::error!(%error, %device, "could not encode a digest");
-                            return;
-                        }
-                    };
-                    book.record(
-                        &device,
-                        &registration.endpoint,
-                        &stamp,
-                        About::Digest,
-                        Arc::clone(&payload),
-                        wall,
-                    );
-                    payload
+                let logged = Logged {
+                    ledger: &notifier.push.ledger,
+                    to: Recipient {
+                        devices: &notifier.devices,
+                        device: &device,
+                        registration: &registration,
+                        stop: &stop,
+                    },
+                    at: wall,
+                    about: About::Digest,
+                    topic: Topic::of(DIGEST_ID),
+                    sent: OnceLock::new(),
                 };
                 let message = |now| {
                     let policy = notifier.device_sessions.device_policy(&device);
-                    if policy.quiet_until(now).is_some()
+                    let held = policy.quiet_until(now).is_some()
                         || (policy.completions == Completions::Silent) != quiet
                         || collected.iter().any(|c| {
                             notifier
@@ -1046,19 +1089,9 @@ impl Notifier {
                                 .policy(&device, &c.node, c.session)
                                 .1
                                 .holds(now)
-                        })
-                    {
-                        return None;
-                    }
-                    Some(Message {
-                        payload: &payload,
-                        ttl: KEEP_FOR,
-                        topic: Some(Topic::of(DIGEST_ID)),
-                        urgency: if quiet {
-                            Urgency::Normal
-                        } else {
-                            Urgency::High
-                        },
+                        });
+                    logged.message((!held).then_some(quiet), |stamp, quiet| {
+                        digest_payload(&collected, &titles, quiet, stamp)
                     })
                 };
                 deliver(
@@ -1356,7 +1389,7 @@ impl Payload {
 #[cfg(test)]
 mod tests {
     use std::iter;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
     use base64::Engine;
@@ -1374,18 +1407,19 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        APP_URL_PREFIX, ASK_BURST, Alert, AlertPayloads, BROWSER_BODY, BrowserWaits, Budget,
-        Channel, Collected, DIGEST_ALERT, DIGEST_ID, DIGEST_URL, Deferred, FAILED_BODY,
-        FINISH_GRACE, FINISHED_BODY, FIRST_BACKOFF, MAX_ATTEMPTS, MAX_TITLE_CHARS, PERMISSION_BODY,
-        PLAN_BODY, Pending, PendingDelivery, PendingKey, Progress, RATE_WINDOW, ROUTINE_BURST,
-        RateLimit, SECRET_BODY, SESSION_SEGMENT, Subject, TITLE_SEPARATOR, Timing, Told, UNTITLED,
-        backoff, browser_waits, deliver, digest_payload, payload,
+        APP_URL_PREFIX, ASK_BURST, Alert, Asking, BROWSER_BODY, BrowserWaits, Budget, Channel,
+        Collected, DIGEST_ALERT, DIGEST_ID, DIGEST_URL, Deferred, FAILED_BODY, FINISH_GRACE,
+        FINISHED_BODY, FIRST_BACKOFF, KEEP_FOR, Logged, MAX_ATTEMPTS, MAX_TITLE_CHARS,
+        PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery, PendingKey, Progress, RATE_WINDOW,
+        ROUTINE_BURST, RateLimit, SECRET_BODY, SESSION_SEGMENT, Subject, TITLE_SEPARATOR, Timing,
+        Told, UNTITLED, backoff, browser_waits, deliver, digest_payload, payload,
     };
     use crate::device_sessions::DeviceSessions;
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
     use crate::node::SELF_NODE;
     use crate::notification_policy::SessionPolicy;
-    use crate::push::ledger::Stamp;
+    use crate::push::ledger::wire::{ALERT_FIELD, AT, AT_FIELD, SEQ, SEQ_FIELD};
+    use crate::push::ledger::{About, Ledger, Recipient, Stamp};
     use crate::push::quiet::Verdict;
     use crate::push::service_tests::{PushService, Subscriber, WAIT};
     use crate::push::{Registration, Topic, WebPush};
@@ -1416,11 +1450,6 @@ mod tests {
     const OTHER_TITLE: &str = "Ship the retry fix";
     const REPLACEMENT_ENDPOINT: &str = "https://push.example.test/replaced";
     const NO_ATTEMPT: &str = "the first push attempt never arrived";
-    const SEQ_FIELD: &str = "seq";
-    const AT_FIELD: &str = "at";
-    const ALERT_FIELD: &str = "alert";
-    const SEQ: u64 = 1_795_000_000_000_000;
-    const AT: i64 = 1_795_000_000;
 
     fn stamp() -> Stamp {
         Stamp { seq: SEQ, at: AT }
@@ -1452,14 +1481,11 @@ mod tests {
         let token = server.device_token();
         let device = DeviceId::try_from(server.device_id(&token)).unwrap();
         let devices = Arc::clone(server.server.auth.devices());
-        let registration: Registration =
+        let subscribed: Registration =
             serde_json::from_value(Subscriber::new().registration(&service.endpoint)).unwrap();
         let now = Timestamp::now();
-        assert!(
-            devices
-                .set_push(&device, Some(registration.clone()), now)
-                .unwrap()
-        );
+        assert!(devices.set_push(&device, Some(subscribed), now).unwrap());
+        let registration = devices.push_registration(&device, now).unwrap();
         assert!(devices.has_push(&device, &registration, now));
         assert!(!devices.has_push(&device, &registration, now + DEVICE_LIFETIME));
         let push =
@@ -1490,18 +1516,27 @@ mod tests {
             assert!(devices.sign_out(&device).unwrap());
         }
         let task = runtime.spawn(async move {
-            let payloads = AlertPayloads {
+            let logged = Logged {
+                ledger: &push.ledger,
+                to: Recipient {
+                    devices: &task_devices,
+                    device: &task_device,
+                    registration: &registration,
+                    stop: &delivery.stop,
+                },
+                at: wall,
+                about: About::Digest,
                 topic: Topic::of(&session.to_string()),
-                loud: Arc::default(),
-                quiet: Arc::default(),
+                sent: OnceLock::new(),
             };
             let message = |_| {
-                payloads.message(delivery.key.subject.verdict(
+                let verdict = delivery.key.subject.verdict(
                     &task_settings,
                     &task_device,
                     Alert::Finished,
                     wall,
-                ))
+                );
+                logged.message(verdict.sent_quiet(), |_, _| Ok(Vec::new()))
             };
             deliver(
                 &push,
@@ -1563,6 +1598,135 @@ mod tests {
         assert!(service.received.try_recv().is_err());
         drop(newer);
         assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[derive(Clone, Copy)]
+    enum BeforeTheTry {
+        Nothing,
+        Superseded,
+        Resubscribed,
+        SignedOut,
+    }
+
+    /// A push is logged only as its first try goes out, for the
+    /// subscription the device holds then, and every later try sends the
+    /// same bytes, or none once its policy would send it the other way.
+    #[test_case(BeforeTheTry::Nothing, true ; "still_subscribed")]
+    #[test_case(BeforeTheTry::Superseded, false ; "superseded")]
+    #[test_case(BeforeTheTry::Resubscribed, false ; "subscribed_again_at_the_same_endpoint")]
+    #[test_case(BeforeTheTry::SignedOut, false ; "signed_out")]
+    fn a_push_is_logged_as_it_goes_out_to_the_subscription_held(
+        before: BeforeTheTry,
+        logged: bool,
+    ) {
+        let server = TestServer::start();
+        let token = server.device_token();
+        let device = DeviceId::try_from(server.device_id(&token)).unwrap();
+        let devices = server.server.auth.devices();
+        let subscribed: Registration =
+            serde_json::from_value(Subscriber::new().registration(REPLACEMENT_ENDPOINT)).unwrap();
+        let now = Timestamp::now();
+        assert!(
+            devices
+                .set_push(&device, Some(subscribed.clone()), now)
+                .unwrap()
+        );
+        let registration = devices.push_registration(&device, now).unwrap();
+        let ledger = Ledger::open(server.state_dir.persistent_path()).unwrap();
+        let (pending, stop) = (Pending::default(), CancellationToken::new());
+        let key = pending_key(device.clone(), SessionId::generate(), Channel::Alert);
+        let delivery = PendingDelivery::start(&pending, key.clone(), &stop);
+        let _newer = match before {
+            BeforeTheTry::Nothing => None,
+            BeforeTheTry::Superseded => Some(PendingDelivery::start(&pending, key, &stop)),
+            BeforeTheTry::Resubscribed => {
+                assert!(devices.set_push(&device, None, now).unwrap());
+                assert!(devices.set_push(&device, Some(subscribed), now).unwrap());
+                None
+            }
+            BeforeTheTry::SignedOut => {
+                assert!(devices.sign_out(&device).unwrap());
+                None
+            }
+        };
+        let logged_push = Logged {
+            ledger: &ledger,
+            to: Recipient {
+                devices,
+                device: &device,
+                registration: &registration,
+                stop: &delivery.stop,
+            },
+            at: now,
+            about: About::Digest,
+            topic: Topic::of(DIGEST_ID),
+            sent: OnceLock::new(),
+        };
+        let encode = |stamp: &Stamp, quiet: bool| -> Result<Vec<u8>, serde_json::Error> {
+            Ok(format!("{}{quiet}", stamp.seq).into_bytes())
+        };
+
+        let first = logged_push
+            .message(Some(false), encode)
+            .map(|message| message.payload.to_vec());
+        let other_way = logged_push.message(Some(true), encode).is_some();
+        let again = logged_push
+            .message(Some(false), encode)
+            .map(|message| message.payload.to_vec());
+
+        let missed = ledger.missed(devices, &device, Some(0), Timestamp::now());
+        assert_eq!(first.is_some(), logged);
+        assert!(!other_way);
+        assert_eq!(again, first);
+        let listed: Vec<Vec<u8>> = missed
+            .alerts
+            .iter()
+            .map(|alert| alert.payload.to_vec())
+            .collect();
+        assert_eq!(listed, Vec::from_iter(first));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Meanwhile {
+        BackWorking,
+        BackInTheSameAsk,
+        BackInAnotherAsk,
+        Closed,
+        StillOffline,
+        OfflinePastKeeping,
+    }
+
+    /// A linked node going offline settles none of its sessions' asks. An
+    /// ask settles once its session shows again out of it, or its node
+    /// tells it closed.
+    #[test_case(Meanwhile::BackWorking, true ; "back_working")]
+    #[test_case(Meanwhile::BackInTheSameAsk, false ; "back_in_the_same_ask")]
+    #[test_case(Meanwhile::BackInAnotherAsk, true ; "back_in_another_ask")]
+    #[test_case(Meanwhile::Closed, true ; "closed_while_away")]
+    #[test_case(Meanwhile::StillOffline, false ; "still_offline")]
+    #[test_case(Meanwhile::OfflinePastKeeping, false ; "offline_past_its_pushes")]
+    fn a_linked_ask_settles_once_its_session_shows_out_of_it(meanwhile: Meanwhile, settled: bool) {
+        let mut asking = Asking::default();
+        let session = SessionId::generate();
+        let start = Instant::now();
+        assert!(!asking.seen(LINKED_NODE, session, PERMISSION, start));
+        let back = start + FINISH_GRACE;
+
+        let left = match meanwhile {
+            Meanwhile::BackWorking => asking.seen(LINKED_NODE, session, PaneState::Working, back),
+            Meanwhile::BackInTheSameAsk => asking.seen(LINKED_NODE, session, PERMISSION, back),
+            Meanwhile::BackInAnotherAsk => asking.seen(LINKED_NODE, session, QUESTION, back),
+            Meanwhile::Closed => {
+                asking.closed(back, |_, _| true) == [(LINKED_NODE.to_owned(), session)]
+            }
+            Meanwhile::StillOffline => !asking.closed(back, |_, _| false).is_empty(),
+            Meanwhile::OfflinePastKeeping => {
+                assert!(asking.closed(start + KEEP_FOR, |_, _| false).is_empty());
+                asking.seen(LINKED_NODE, session, PaneState::Working, start + KEEP_FOR)
+            }
+        };
+
+        assert_eq!(left, settled);
     }
 
     #[test_case(true ; "older_finishes_first")]
