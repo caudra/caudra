@@ -411,9 +411,12 @@ async function editing(reread?: () => Promise<unknown>, { elements = [BOX], stri
   await settled(() => editorRoot() !== null && shownDrawings.editor !== undefined)
 }
 
+/** The image files of a scene that shows none, the same object each time, as the package hands it on. */
+const NO_FILES = {}
+
 /** Has the editor report its scene as `elements`, as it does once it opens and after each edit. */
 function changeTo(elements: object[]) {
-  act(() => editor().onChange(elements as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, {}))
+  act(() => editor().onChange(elements as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, NO_FILES))
 }
 
 /** Has the person point in the editor, which a script cannot fake in a browser. */
@@ -622,6 +625,41 @@ test("an edit in an editor that React set up, cleaned up, and set up again, as S
   await settled(() => pictures().length === 1)
 
   expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED]) }])
+})
+
+test("a shape moved beside an element at the highest version a number holds exactly is saved, and opens moved", async () => {
+  const disk = new Disk()
+  const worn = { ...BOX, id: "worn", x: 200, version: Number.MAX_SAFE_INTEGER }
+  const shape = { ...BOX, version: 1 }
+  await editing(undefined, { elements: [shape, worn] })
+  changeTo([shape, worn])
+  touch()
+  changeTo([MOVED, worn])
+  await act(async () => button(DONE).click())
+  await settled(() => pictures().length === 1)
+  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([MOVED, worn]) }])
+
+  act(() => mounted.pop()!.unmount())
+  mount(FILE_ITEM, { kind: "text", contents: disk.writes[0].text, hash: SAVED_HASH })
+  await settled(() => pictures().length === 1)
+  await act(async () => button(EDIT).click())
+  await settled(() => editorRoot() !== null)
+  expect(editor().initialData.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: worn.id, x: worn.x }])
+})
+
+test("an element moved again past the highest version a number holds exactly, which its version no longer counts, is saved as it was moved last", async () => {
+  const disk = new Disk()
+  const worn = { ...BOX, id: "worn", x: 200, version: Number.MAX_SAFE_INTEGER, versionNonce: 1 }
+  await editing(undefined, { elements: [worn] })
+  changeTo([worn])
+  touch()
+  changeTo([{ ...worn, x: 250, version: worn.version + 1, versionNonce: 2 }])
+  const last = { ...worn, x: 300, version: worn.version + 2, versionNonce: 3 }
+  changeTo([last])
+  await act(async () => button(DONE).click())
+  await settled(() => pictures().length === 1)
+
+  expect(disk.writes).toEqual([{ path: NAME, base: HASH, text: savedText([last]) }])
 })
 
 test("once the tab has read the file anew after Done, the viewer holds the file as it is, though another program put back the version the editor opened", async () => {

@@ -1,6 +1,6 @@
 import "@excalidraw/excalidraw/index.css"
 import "./drawing-editor.css"
-import { CaptureUpdateAction, Excalidraw, getNonDeletedElements, getSceneVersion, MainMenu, newElementWith, serializeAsJSON, viewportCoordsToSceneCoords } from "@excalidraw/excalidraw"
+import { CaptureUpdateAction, Excalidraw, getNonDeletedElements, MainMenu, newElementWith, serializeAsJSON, viewportCoordsToSceneCoords } from "@excalidraw/excalidraw"
 import type { OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import type { AppState, BinaryFiles, ExcalidrawImperativeAPI, ExcalidrawInitialDataState, ExcalidrawProps } from "@excalidraw/excalidraw/types"
 import { useEffect, useMemo, useRef } from "react"
@@ -40,6 +40,9 @@ const LOCAL = "local"
 const IMAGE = "image"
 /** The `status` of an image element whose file the drawing holds. */
 const SAVED_IMAGE = "saved" as const
+/** The 32-bit FNV-1a offset basis and prime, which `sceneToken` hashes versions with. */
+const FNV_OFFSET = 0x811c9dc5
+const FNV_PRIME = 0x01000193
 /** What the person does in the editor that marks a change after it as theirs. */
 const TOUCHES = ["pointerdown", "keydown", "paste"] as const
 
@@ -213,7 +216,20 @@ function fileText({ elements, appState, files }: Scene): string {
 
 /** What changes whenever what a save writes of the scene does. */
 function signatureOf(elements: readonly OrderedExcalidrawElement[], appState: AppState): string {
-  return JSON.stringify([getSceneVersion(elements), FILED_STATE.map((field) => appState[field])])
+  return JSON.stringify([sceneToken(elements), FILED_STATE.map((field) => appState[field])])
+}
+
+/** What changes whenever an element of `elements` does: a 32-bit FNV-1a hash of their versions and
+ * one of their nonces, as the pinned Excalidraw gives a changed element the next version and a fresh
+ * random `versionNonce`. The package's scene version, a sum of versions, stops counting past 2^53. */
+function sceneToken(elements: readonly OrderedExcalidrawElement[]): string {
+  let versions = FNV_OFFSET
+  let nonces = FNV_OFFSET
+  for (const { version, versionNonce } of elements) {
+    versions = Math.imul(versions ^ version, FNV_PRIME)
+    nonces = Math.imul(nonces ^ versionNonce, FNV_PRIME)
+  }
+  return `${elements.length}:${versions >>> 0}:${nonces >>> 0}`
 }
 
 /** Puts the image files `files` into the drawing as images where `at` dropped them, once each is
