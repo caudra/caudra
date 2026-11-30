@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
+use caudra_config::config_file::CONFIG_FILE;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Control, Counter, DIRECT_FEATURE, Hello, Holder, Message as ControlMessage,
     Policy, ProcessKind,
@@ -462,6 +463,7 @@ impl TestNode {
                 diffs: Arc::default(),
                 merges: Arc::default(),
                 accounts: Arc::new(Accounts::new(accounts::registry())),
+                config_path: Some(state_dir.persistent_path().join(CONFIG_FILE)),
                 managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());

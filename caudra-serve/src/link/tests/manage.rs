@@ -17,6 +17,7 @@ use super::{
 use crate::events::{NODE_EVENT, NODES_EVENT};
 use crate::manage::CAPABILITIES_PATH;
 use crate::manage::accounts::ACCOUNTS_PATH;
+use crate::manage::settings::{SCHEMA_PATH, SETTINGS_PATH};
 use crate::routes::NODE_OFFLINE;
 
 const MANAGED_FIELD: &str = "managed";
@@ -55,6 +56,8 @@ fn kind(body: &str) -> Value {
 
 #[test_case(CAPABILITIES_PATH ; "capabilities")]
 #[test_case(ACCOUNTS_PATH ; "accounts")]
+#[test_case(SCHEMA_PATH ; "settings_schema")]
+#[test_case(SETTINGS_PATH ; "settings")]
 fn the_managing_hub_reads_a_nodes_management(path: &str) {
     let linked = linked(Management::Managing, Management::Managing);
 
@@ -80,13 +83,12 @@ fn a_hub_the_node_does_not_name_managing_refuses_to_manage_it(management: Manage
 
 /// A hub told it manages a node whose own pin says otherwise reaches the
 /// node, which refuses.
-#[test]
-fn a_node_refuses_management_its_pin_never_handed_the_hub() {
+#[test_case(Method::GET, CAPABILITIES_PATH ; "capabilities")]
+#[test_case(Method::PATCH, SETTINGS_PATH ; "a_settings_write")]
+fn a_node_refuses_management_its_pin_never_handed_the_hub(method: Method, path: &str) {
     let linked = linked(Management::Operational, Management::Managing);
 
-    let reply = linked
-        .rig
-        .send(Method::GET, &linked.path(CAPABILITIES_PATH), None);
+    let reply = linked.rig.send(method, &linked.path(path), None);
 
     assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
     assert_eq!(kind(&reply.body), NOT_MANAGING_KIND);

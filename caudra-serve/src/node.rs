@@ -5,6 +5,7 @@
 //! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -406,6 +407,9 @@ pub(crate) struct NodeState {
     pub diffs: Arc<Diffs>,
     pub merges: Arc<Merges>,
     pub accounts: Arc<Accounts>,
+    /// The global `caudra.toml` its settings edit, `None` without a
+    /// configuration directory.
+    pub config_path: Option<PathBuf>,
     /// Which hub manages the node, `None` for the hub's own node.
     pub managers: Option<Managers>,
 }

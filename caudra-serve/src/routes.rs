@@ -61,7 +61,7 @@ use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
-use crate::manage;
+use crate::manage::{self, settings};
 use crate::node::{
     Caller, FRAME_ROUTES, FRAMES_PREFIX, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE,
 };
@@ -163,6 +163,12 @@ const ROUTING_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const INVALID_DIRECTORY_REQUEST: &str = "Send a JSON object naming the directory\n";
 /// What a node's management routes start with, relative to its prefix.
 const MANAGE_PREFIX: &str = "manage/";
+const AUDITED_KEYS_SEPARATOR: &str = ",";
+/// The longest setting key, and the most keys, the audit names.
+const MAX_AUDITED_KEY: usize = 128;
+const MAX_AUDITED_KEYS: usize = 64;
+/// What a setting key holds besides letters and digits.
+const AUDITED_KEY_PUNCTUATION: &[u8] = b"._-";
 const MANAGED_A_NODE: &str = "a request managed a node";
 
 #[derive(Clone, Serialize)]
@@ -478,12 +484,16 @@ fn noted_caller(state: &AppState, request: &Request) -> Caller {
 /// why the hub refused it. Each request that manages a node is audited.
 async fn delivered(nodes: &Nodes, class: NodeClass, caller: Caller, request: Request) -> Response {
     let audit = ManageAudit::of(class, &caller, &request);
-    let response = match addressed(nodes, class, caller, request).await {
-        Ok((node, request)) => class.confined(node.http(request).await),
-        Err(refusal) => *refusal,
+    let (response, keys) = match addressed(nodes, class, caller, request).await {
+        Ok((node, request)) => {
+            let reply = node.http(request).await;
+            let keys = audit.as_ref().and_then(|_| audited_keys(&reply));
+            (class.confined(reply), keys)
+        }
+        Err(refusal) => (*refusal, None),
     };
     if let Some(audit) = audit {
-        audit.log(response.status());
+        audit.log(response.status(), keys);
     }
     response
 }
@@ -512,16 +522,35 @@ impl ManageAudit {
         })
     }
 
-    fn log(self, status: StatusCode) {
+    fn log(self, status: StatusCode, keys: Option<String>) {
         tracing::info!(
             acting = ?self.acting,
             node = self.node,
             method = %self.method,
             operation = self.operation,
+            keys,
             status = status.as_u16(),
             "{MANAGED_A_NODE}"
         );
     }
+}
+
+/// The setting keys a node's reply says a write named, each only as long
+/// as it spells a key, so a node never writes anything else into the log.
+/// The header stops at the hub.
+fn audited_keys(reply: &Response) -> Option<String> {
+    let named = reply.headers().get(settings::KEYS_HEADER)?.to_str().ok()?;
+    let keys: Vec<&str> = named
+        .split(AUDITED_KEYS_SEPARATOR)
+        .filter(|key| {
+            (1..=MAX_AUDITED_KEY).contains(&key.len())
+                && key.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || AUDITED_KEY_PUNCTUATION.contains(&byte)
+                })
+        })
+        .take(MAX_AUDITED_KEYS)
+        .collect();
+    Some(keys.join(AUDITED_KEYS_SEPARATOR))
 }
 
 /// The node `request`'s path names, and the request as that node takes it:

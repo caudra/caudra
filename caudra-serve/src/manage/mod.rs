@@ -1,11 +1,13 @@
 //! `manage/`: what a node serves the hub that manages it, beside its
-//! workloads: which management operations it answers, and its accounts.
+//! workloads: which management operations it answers, its accounts, and
+//! its settings.
 //! The hub's own node serves them to the hub's command line and devices.
 //! A node across a link serves them only to the hub its pin names its
 //! managing hub, acting for someone. Management is not a workload, so
 //! pausing and the `[link]` services list leave it open.
 
 pub(crate) mod accounts;
+pub(crate) mod settings;
 
 use std::sync::Arc;
 
@@ -27,12 +29,17 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 2] = [accounts::READ_OPERATION, accounts::REFRESH_OPERATION];
+const OPERATIONS: [&str; 4] = [
+    accounts::READ_OPERATION,
+    accounts::REFRESH_OPERATION,
+    settings::READ_OPERATION,
+    settings::WRITE_OPERATION,
+];
 const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 3] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 6] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (
         Method::GET,
@@ -43,6 +50,17 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 3] = [
         Method::POST,
         accounts::ACCOUNTS_REFRESH_PATH,
         accounts::REFRESH_OPERATION,
+    ),
+    (Method::GET, settings::SCHEMA_PATH, settings::READ_OPERATION),
+    (
+        Method::GET,
+        settings::SETTINGS_PATH,
+        settings::READ_OPERATION,
+    ),
+    (
+        Method::PATCH,
+        settings::SETTINGS_PATH,
+        settings::WRITE_OPERATION,
     ),
 ];
 const NOT_MANAGING: &str =
@@ -153,6 +171,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
     Router::new()
         .route(CAPABILITIES_PATH, get(capabilities))
         .merge(accounts::routes())
+        .merge(settings::routes())
         .route_layer(middleware::from_fn(
             move |principal: Extension<Principal>, request: Request, next: Next| {
                 managed_only(managers.clone(), principal.0, request, next)
@@ -232,7 +251,12 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 2] = ["accounts.read", "accounts.refresh"];
+    const OPERATIONS: [&str; 4] = [
+        "accounts.read",
+        "accounts.refresh",
+        "settings.read",
+        "settings.write",
+    ];
     const MANAGING_HUB: &str = "managing";
     const OTHER_HUB: &str = "other";
     const HUB_ADDRESS: &str = "https://localhost/link";
@@ -284,6 +308,8 @@ mod tests {
     #[test_case(Method::GET, "manage/capabilities", "capabilities.read" ; "capabilities")]
     #[test_case(Method::GET, "/manage/accounts", "accounts.read" ; "accounts")]
     #[test_case(Method::POST, "manage/accounts/refresh", "accounts.refresh" ; "refresh")]
+    #[test_case(Method::PATCH, "manage/settings", "settings.write" ; "settings_write")]
+    #[test_case(Method::GET, "manage/settings/schema", "settings.read" ; "settings_schema")]
     #[test_case(Method::GET, "manage/accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
     #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]
     fn the_audit_names_only_known_operations(method: Method, path: &str, expected: &str) {

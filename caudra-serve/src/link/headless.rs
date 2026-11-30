@@ -425,6 +425,7 @@ impl LinkedProcess {
             diffs: Arc::default(),
             merges: Arc::default(),
             accounts: Arc::new(Accounts::new(accounts::registry())),
+            config_path: caudra_config::global_config_path(),
             managers: Some(store.managers()),
         }));
         let sessions = Arc::new(HostedSessions::new(

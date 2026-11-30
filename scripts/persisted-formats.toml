@@ -65,7 +65,15 @@ name = "serve-manage-capabilities"
 path = "caudra-serve/src/manage/mod.rs"
 const = "CAPABILITIES_VERSION"
 # v1 lists the management operations a node answers under `manage/`:
-# `accounts.read` and `accounts.refresh`.
+# `accounts.read`, `accounts.refresh`, `settings.read` and `settings.write`.
+kind = "protocol"
+
+[[tracked]]
+name = "serve-manage-settings-schema"
+path = "caudra-serve/src/manage/settings.rs"
+const = "SCHEMA_VERSION"
+# v1 describes the sections and keys `manage/settings` reads and writes, as
+# `caudra_config::settings::schema` builds them.
 kind = "protocol"
 
 [[tracked]]
