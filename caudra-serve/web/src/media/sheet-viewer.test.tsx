@@ -868,6 +868,22 @@ test("an agent call about to work on the workbook has the view save its edits at
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
 })
 
+test("an agent call about to work on the workbook waits until the file holds the edits made while the view's save was on its way", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  const answer = disk.holdSaves()
+
+  await edit(7)
+  let saved = false
+  const asked = saveEditors(SELF_NODE, [`${ROOT}/${BOOK}`]).then(() => (saved = true))
+  await settle()
+  await edit(8)
+  answer()
+  await act(() => asked)
+  expect(saved).toBe(true)
+  expect(disk.files.get(BOOK)?.bytes).toEqual([...LOADED, 7, 8])
+})
+
 test("a workbook the server would refuse to save says why and stays editable, a save that still holds the formula is not saved, and the notice goes once one is", async () => {
   const disk = new Disk()
   disk.saveRefused = SAVE_REFUSAL

@@ -398,7 +398,7 @@ export default function SheetViewer({
 
   const wasLocked = useRef(locked)
   useEffect(() => {
-    if (locked) void saver.save().catch(() => {})
+    if (locked) void saver.drain().catch(() => {})
     else if (wasLocked.current) reloadSoon()
     wasLocked.current = locked
   }, [locked, reloadSoon, saver])
@@ -407,7 +407,7 @@ export default function SheetViewer({
   const liveNode = live?.file.node
   useEffect(() => {
     if (livePath === undefined) return
-    return openEditor({ path: livePath, node: liveNode }, () => saver.save())
+    return openEditor({ path: livePath, node: liveNode }, () => saver.drain())
   }, [livePath, liveNode, saver])
 
   const holding = save.status !== "saved"
