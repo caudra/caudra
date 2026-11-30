@@ -623,7 +623,10 @@ fn history_read(peer: &FollowedPeer) -> ([String; 3], bool) {
             .and_then(|channels| channels.first())
             .map(|summary| summary.channel.clone());
         let page = match first.clone() {
-            Some(channel) => format!("{:?}", peer.channel_messages(channel, None, PAGE).await),
+            Some(channel) => format!(
+                "{:?}",
+                peer.channel_messages(channel, None, None, PAGE).await
+            ),
             None => String::new(),
         };
         (

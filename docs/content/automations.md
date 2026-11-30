@@ -259,6 +259,8 @@ With agent messaging on, an automation can take part in a group of sessions on t
 
 `message_received` fires when a message from another session or a script reaches this session. Its options filter by audience, topic pattern, sender `@name`, script label, and whether the message was queued or held for your review. By default it ignores what other sessions' automations send, so two automations cannot keep each other going. `from_automations: true` lifts that.
 
+A message that replies in a topic thread carries `thread`, with the keys of the message that started the thread in `root` and of the message it answers in `parent`. `thread` is `null` for every other message. To answer a topic message in its thread, call `publish(event.topic!, text, { reply_to: event.message_id })`. `reply()` and `send()` with `reply_to` answer the sender privately.
+
 With `consume: true`, the trigger takes each message it matches from the model and hands it to the automation alone. The message goes back to normal delivery when the firing calls `release()`, fails, or is stopped, and when its event is dropped. When a firing completes without releasing the message, the model never receives it. Only messages already admitted as queued are consumed, so a held message still waits for your review.
 
 Sending needs the `messaging` capabilities in the header:
@@ -268,6 +270,7 @@ Sending needs the `messaging` capabilities in the header:
 | `reply(text)` | an answer to the sender of the consumed message | `reply: true` |
 | `send(to, text)` | a direct message to an `@name` | a matching entry in `send` |
 | `publish(topic, text)` | a message on a topic, which also queues work in the consumer groups on it | the topic in `publish` |
+| `publish(topic, text, { reply_to })` | a reply in the [thread](/docs/messaging/#threads) of a message on that topic | the topic in `publish` |
 | `broadcast(text)` | a message to every session that receives broadcasts | `"broadcast"` in `publish` |
 
 A message goes out as the session, marked as the automation's. Recipients see `sender_kind: "automation"` and the automation's name, and their inbound policy judges it as it judges the session's own messages. An automation can send while the session waits on you, or after a failed run stopped its automatic wakes. The rate limits and group limits apply, a ReadOnly session cannot send, and the message history records every message.

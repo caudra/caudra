@@ -75,7 +75,7 @@ Each send prints a receipt with one line per recipient and its [delivery status]
 | `--broadcast` | Only broadcasts |
 | `--with <NAME>` | Only direct messages to or from the session that held this messaging name |
 | `-n`, `--limit <COUNT>` | How many of the newest messages to print, from 1 to 1000 |
-| `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients` |
+| `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients`. A [thread](/docs/messaging/#threads) reply adds `thread`, with the `seq` and `message_id` of its `root` and `parent` |
 
 The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids. `caudra message` rejects `--ephemeral` and remote Workcell selectors.
 

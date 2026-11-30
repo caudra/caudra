@@ -208,6 +208,7 @@ wire_struct!(
     own: bool,
     sent_ms: u64,
     text: String,
+    replies: u64,
     recipients: Vec<WireRecipientStatus>,
 });
 

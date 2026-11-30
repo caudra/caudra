@@ -549,6 +549,8 @@ pub struct ChannelMessage {
     pub own: bool,
     pub sent_ms: u64,
     pub text: String,
+    /// The replies in the topic thread this message starts.
+    pub replies: u64,
     pub recipients: Vec<RecipientStatus>,
 }
 
@@ -1539,6 +1541,9 @@ pub struct QueuedSummary {
     pub external: bool,
     pub webhook: bool,
     pub text: String,
+    /// The topic whose thread the message replies in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_topic: Option<String>,
 }
 
 impl QueuedSummary {
@@ -1546,6 +1551,10 @@ impl QueuedSummary {
     /// longer reads.
     pub fn of(delivery: &str) -> Option<Self> {
         let delivery: Delivery = serde_json::from_str(delivery).ok()?;
+        let thread_topic = match (&delivery.thread, delivery.audience) {
+            (Some(_), PeerAudience::Topic { topic }) => Some(topic),
+            _ => None,
+        };
         Some(Self {
             sender_name: delivery.sender.name,
             sender_handle: delivery.sender.handle,
@@ -1553,6 +1562,7 @@ impl QueuedSummary {
             external: delivery.sender.external,
             webhook: delivery.sender.ingress_token.is_some(),
             text: delivery.text,
+            thread_topic,
         })
     }
 }
@@ -3631,6 +3641,7 @@ impl PeerSession {
                     external: message.sender.external,
                     sent_ms: message.created_ms,
                     text: message.text,
+                    replies: stored.replies,
                     recipients: recipients.remove(&stored.seq).unwrap_or_default(),
                 }
             })
@@ -5554,7 +5565,9 @@ mod tests {
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
     use caudra_storage::agents::DEFAULT_MAX_HOPS;
     use caudra_storage::id::{CommissionId, SessionId};
-    use caudra_storage::messages::{CommissionState, HistoryChannel, ReportKind};
+    use caudra_storage::messages::{
+        CommissionState, HistoryChannel, MessageRef, MessageThread, ReportKind,
+    };
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
     use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
     use futures_lite::future::poll_once;
@@ -5584,13 +5597,13 @@ mod tests {
         NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, ObservedThread, Outgoing,
         PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
         PeerDecisionResult, PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo, PeerSession,
-        PeerStatus, PeerSummary, PublishReceipt, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY,
-        REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED, RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST,
-        RecipientStatus, RequestIdentity, Route, SEND_BLOCKED, STALE_REVIEW, STALE_TARGET,
-        STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED,
-        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure,
-        SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
-        UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode,
+        PeerStatus, PeerSummary, PublishReceipt, QueuedSummary, RATE_EXCEEDED, RATE_WINDOW,
+        REFUSED_POLICY, REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED, RETRY_FULL, RETRY_WINDOW,
+        REUSED_REQUEST, RecipientStatus, RequestIdentity, Route, SEND_BLOCKED, STALE_REVIEW,
+        STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
+        STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
+        SendFailure, SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
+        ThreadStamp, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode,
         automatically_readable, generated_handles, handle_address, handle_in_use, literal, lock,
         message_name, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
@@ -5951,6 +5964,30 @@ mod tests {
             assert!(minted_message_name(&renamed.message_id));
             assert!(lock(&session.0.state).outgoing.is_empty());
         });
+    }
+
+    #[test_case(true => Some(TOPIC.to_owned()); "thread_reply")]
+    #[test_case(false => None; "thread_starter")]
+    fn a_queued_summary_names_the_topic_of_the_thread_it_replies_in(reply: bool) -> Option<String> {
+        let (_directory, _host, session) = fixture(InboundPolicy::Auto);
+        let mut delivery = delivery(&session);
+        delivery.audience = PeerAudience::Topic {
+            topic: TOPIC.into(),
+        };
+        let root = MessageRef {
+            seq: 1,
+            sender_route: delivery.sender.route.target(),
+            message_id: delivery.message_id.clone(),
+        };
+        delivery.thread = reply.then(|| {
+            ThreadStamp::new(&MessageThread {
+                parent: root.clone(),
+                root,
+            })
+        });
+        QueuedSummary::of(&serde_json::to_string(&delivery).unwrap())
+            .unwrap()
+            .thread_topic
     }
 
     #[test]

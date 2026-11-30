@@ -209,7 +209,15 @@ Agents publish with `messaging.publish`, giving either a concrete `topic` or `br
 
 The publisher discovers live sessions once and keeps the matching ones as the fixed recipient set. It sends to at most `max_fanout` of them and reports the rest as skipped. Each recipient checks its own subscriptions again on arrival and refuses the message as not subscribed when they no longer match. The receipt lists every recipient with its own status. A retry under the same [retry key](#retry-keys) sends again only to recipients whose status is `unknown`.
 
-The recipient sees the audience in the message provenance. A reply goes to the publisher alone through `messaging.send`, as a direct message between the two sessions. Published messages pass the same inbound policy, permission review, and rate limits as direct messages.
+The recipient sees the audience in the message provenance. It answers in one of two ways. `messaging.send` with `reply_to` answers the publisher alone, as a direct message between the two sessions. `messaging.publish` with `reply_to` and the same topic answers in the message's [thread](#threads), where every subscriber reads it. Published messages pass the same inbound policy, permission review, and rate limits as direct messages.
+
+### Threads
+
+Every topic message can start a thread. A session replies in it with `messaging.publish`, giving the topic and the name of the message it answers as `reply_to`. The topic must be the one the answered message went to, so the permission prompt shows the audience before you approve. A reply to a reply joins the same thread. A broadcast or a direct message has no thread, and the hub refuses a published reply to one.
+
+A thread reply goes to every live session that subscribes to the topic when the reply is sent, and to the session that started the thread even when it no longer subscribes. The session that wrote the reply never receives it. The recipient sees a `thread` line in the message provenance that names the message that started the thread. A thread holds at most 100 replies. The hub refuses a reply past that, and the agent publishes a new message on the topic instead.
+
+A thread reply reaches the sessions on the topic but queues no work in the topic's [consumer groups](#consumer-groups). It is one hop further along its [chain](#chains-and-budgets), like any other message an agent sends. Sessions and their [automations](/docs/automations/#messaging) reply in threads. Scripts and webhooks cannot, but [`caudra message log --json`](/docs/cli/#caudra-message) and the [event stream](#stream-events-to-a-program) show the thread of every reply.
 
 ## Message history
 
@@ -217,9 +225,9 @@ Every message a session or script sends is recorded in the hub's message history
 
 The history is a record rather than an inbox, so a message still needs a live recipient when it is sent. Sessions use the history in two ways.
 
-Catch-up brings a session up to date on its topics. When a session registers, changes its subscriptions, or starts a turn, it collects the newest message it has not seen on each topic it subscribes to, at most 16 messages. They join the next turn without starting one. A message counts as seen once the conversation takes it in or you reject it. Caught-up messages pass the same inbound policy as live ones, so a message the policy holds waits in Held messages.
+Catch-up brings a session up to date on its topics. When a session registers, changes its subscriptions, or starts a turn, it collects the newest message it has not seen on each topic it subscribes to, at most 16 messages. Catch-up offers only messages that start threads, never a thread reply. They join the next turn without starting one. A message counts as seen once the conversation takes it in or you reject it. Caught-up messages pass the same inbound policy as live ones, so a message the policy holds waits in Held messages.
 
-Agents read the history with `messaging.read`. Without arguments it lists stored topics with their message counts and latest activity. With a topic or subscription pattern, or with `broadcast: true`, it returns up to 50 messages per page, newest first. While older messages remain, the page also returns a `before` value that reads them. Reading wakes no session and leaves catch-up unchanged. Direct messages stay out of its results. The session's inbound policy decides what its agent may read:
+Agents read the history with `messaging.read`. Without arguments it lists stored topics with their message counts and latest activity. With a topic or subscription pattern, or with `broadcast: true`, it returns up to 50 messages per page, newest first. While older messages remain, the page also returns a `before` value that reads them. A topic read lists only the messages that start threads, each with its count of replies. Every message it returns carries its name in `message`, which `messaging.publish` takes as `reply_to`. With `thread` and the name of any message in a thread, it reads the message that started the thread and its replies, newest first, in pages like a topic read. Reading wakes no session and leaves catch-up unchanged. Direct messages stay out of its results. The session's inbound policy decides what its agent may read:
 
 | Inbound policy | `messaging.read` returns |
 |---|---|
@@ -227,7 +235,7 @@ Agents read the history with `messaging.read`. Without arguments it lists stored
 | `auto` | Messages from senders the session would accept automatically. The rest are counted as withheld, without their text |
 | `hold`, `refuse` | An error |
 
-The hub removes messages older than `history_days`, except the newest message on each topic, and then the oldest messages beyond `history_max_messages`. It prunes when it starts and at most once an hour after that. Every project shares one history, so only the global `caudra.toml` on the hub's machine sets these limits:
+The hub removes messages older than `history_days`, except the newest message on each topic, and then the oldest messages beyond `history_max_messages`. It removes a thread whole, judged by the age of its newest message, so the thread of the newest message on a topic stays too. It prunes when it starts and at most once an hour after that. Every project shares one history, so only the global `caudra.toml` on the hub's machine sets these limits:
 
 ```toml
 [agent.messaging]
@@ -242,6 +250,8 @@ A project file that sets either key fails to load.
 The Messages view of the peer manager lists every stored topic, the broadcasts, and this session's direct conversations, most recently active first. Each row shows its message count and latest activity, and marks a topic this session receives by exact subscription or through a wildcard pattern. `/topics` opens the view limited to topics, and `3` shows every channel again.
 
 Enter reads the selected channel, with the newest message at the bottom. Each message shows its sender, time, and audience, with every recipient's outcome below it. A script sender is marked as a script, and a recipient shows the messaging name it held. While the reader shows the newest message, it follows new ones as they arrive. `o` loads older messages above the ones on screen. `Ctrl+R` reloads the list and the open channel.
+
+A topic reader shows only the messages that start threads, each with its count of replies. `t` marks the newest message that has replies, and each further press marks the next older one. Enter opens the marked thread: the message that started it and every reply, newest at the bottom. The thread page follows new replies as they arrive, and `o` loads older ones. Esc returns to the topic with the same message marked.
 
 `s` subscribes this session to the selected topic or unsubscribes it, and on Broadcast it switches broadcasts on or off. A topic that this session receives only through a wildcard pattern needs the [This session](#find-peers-and-review-messages) panel to change that pattern.
 
@@ -395,7 +405,7 @@ The hub keeps one inbox of what waits for you across every linked machine: held 
 
 **Inbox** in the [web UI](/docs/serve/#web-ui)'s **Settings** menu groups the items under **Waiting for you**, for a persistent agent's conversation that waits on a permission, a question, or a sign-in, then **Commissions to approve**, **Failed commissions**, **Paused group work**, **Held for review**, **Not delivered yet**, **Expired**, and **Undeliverable**. Each item names its recipient, its age, its sender, and the reason. A message from a webhook, a script, or another machine says so after the sender's name. While the hub has messaging off, **Inbox** says so.
 
-**Review** on a held message shows its text and approves or rejects it. The machine that holds the message decides with its own inbound policy. When the message changed there after you opened it, that machine refuses the decision, and the review shows the message as it is now.
+**Review** on a held message shows its text and approves or rejects it. The machine that holds the message decides with its own inbound policy. When the message changed there after you opened it, that machine refuses the decision, and the review shows the message as it is now. A held [thread](#threads) reply names the topic of its thread in the list and in the review.
 
 A paused [group work item](#consumer-groups) shows its group, its publisher, the start of its message, and why it paused. **Retry** hands it to the group's members again with a full set of attempts, and **Cancel** in its **⋯** menu gives up on it, as `/groups retry` and `/groups cancel` do. When the item changed after the list showed it, the hub refuses, and the list shows it as it is now. **Paused** at the top of the list shows only those items.
 
@@ -492,7 +502,7 @@ A subscribe token can only read events. The hub refuses it on `send` and `publis
 |---|---|
 | `commission` | A [commission](#commissions) was created or changed state. `body` is the whole commission |
 | `commission_note` | An assignee reported on a commission, or your guidance reached it |
-| `topic` | A message was published on a topic. `body.text` holds at most 8 KiB, and `body.truncated` says when the hub cut it |
+| `topic` | A message was published on a topic. `body.text` holds at most 8 KiB, and `body.truncated` says when the hub cut it. A [thread](#threads) reply carries `body.thread`, with the `message` and `message_id` of its `root` and `parent` |
 | `held` | Mail started waiting for your review |
 | `undelivered` | The hub gave up on mail, because it expired or failed too often |
 

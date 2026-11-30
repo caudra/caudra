@@ -77,6 +77,9 @@ const FROM_OWNER: &str = "from the owner";
 const FROM_REQUESTER: &str = "from the requester";
 const INTERRUPTING: &str = ", interrupt";
 const SCREENING_LABEL: &str = "Screening: ";
+const THREAD_LABEL: &str = "Thread: ";
+const REPLY_NOUN: &str = "reply";
+const REPLIES_NOUN: &str = "replies";
 pub(crate) const ON_MACHINE: &str = " on ";
 
 pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Line<'static>>, bool) {
@@ -408,6 +411,12 @@ pub(crate) fn delivery(
         Line::from(heading),
         Line::from(Span::styled(details, theme.tool_dim)),
     ];
+    if let Some(root) = &origin.topic_thread {
+        lines.push(Line::from(vec![
+            Span::styled(THREAD_LABEL, theme.tool_dim),
+            Span::styled(literal(root, false), theme.tool_path),
+        ]));
+    }
     if let Some(work) = &origin.assignment {
         lines.push(Line::from(vec![
             Span::styled(WORK_LABEL, theme.tool_dim),
@@ -471,6 +480,9 @@ fn topic_line(activity: &TopicActivity) -> Line<'static> {
 
 fn history_lines(page: &PeerHistoryPage, lines: &mut Vec<Line<'static>>) {
     let theme = theme::current();
+    if let Some(root) = &page.thread {
+        lines.push(labelled(THREAD_LABEL, root, theme.tool_path));
+    }
     if page.messages.is_empty() && page.withheld == 0 {
         lines.push(Line::from(Span::styled(NO_MESSAGES, theme.tool_dim)));
     }
@@ -509,6 +521,12 @@ fn history_lines(page: &PeerHistoryPage, lines: &mut Vec<Line<'static>>) {
             format!("{SEPARATOR}{}", sent_at(message.sent_ms)),
             theme.tool_dim,
         ));
+        if message.replies > 0 {
+            heading.push(Span::styled(
+                format!("{SEPARATOR}{}", reply_count(message.replies)),
+                theme.tool_dim,
+            ));
+        }
         lines.push(Line::from(heading));
         lines.extend(
             message
@@ -670,6 +688,15 @@ fn sent_at(ms: u64) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn reply_count(replies: u64) -> String {
+    let noun = if replies == 1 {
+        REPLY_NOUN
+    } else {
+        REPLIES_NOUN
+    };
+    format!("{replies} {noun}")
+}
+
 fn receipt_state(status: &str) -> (&'static str, &'static str) {
     match status {
         "queued" => ("Queued", "accepted, not proof of delivery or completion"),
@@ -760,8 +787,8 @@ mod tests {
         INTERRUPT_DOWNGRADED, INTERRUPTING, NAME_LABEL, NO_COMMISSIONS, NO_MESSAGES, NO_RECIPIENTS,
         NO_TOPICS, NO_WORK, OLDER, ON_MACHINE, PROGRESS_LABEL, QUEUED_LABEL, QUEUED_MEANING,
         REASON_LABEL, REPLY_TARGET_LABEL, REPORT_LABEL, REQUEST_LABEL, RESULT_LABEL,
-        SCREENING_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL, TO_LABEL, TOPICS_LABEL,
-        WAKES_ON_MAIL, WITHHELD_LABEL, delivery, render,
+        SCREENING_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL, THREAD_LABEL, TO_LABEL,
+        TOPICS_LABEL, WAKES_ON_MAIL, WITHHELD_LABEL, delivery, render,
     };
     use crate::components::code_view::{BatchViews, RenderLimits, RowTarget, render_tool_content};
     use crate::components::commission_watch::{WATCH_HINT, watched_in};
@@ -795,6 +822,8 @@ mod tests {
     const MAX_ATTEMPTS: u32 = 3;
     const MACHINE: &str = "build-box";
     const SCREENING_FLAG: &str = "chunk 1 of 1: 97% injection, 99% addressed to agent";
+    const THREAD_ROOT: &str = "pmsg_still-green-pine";
+    const PARENT: &str = "pmsg_quiet-silver-harbor";
 
     fn stored(topic: Option<&str>, text: &str) -> StoredPeerMessage {
         StoredPeerMessage {
@@ -1721,6 +1750,39 @@ mod tests {
             chip.as_deref(),
             "{drawn}"
         );
+    }
+
+    #[test]
+    fn a_thread_reply_card_names_its_thread() {
+        let origin = PeerMessageOrigin {
+            audience: PeerAudience::Topic {
+                topic: TOPIC.into(),
+            },
+            reply_to: Some(PARENT.into()),
+            topic_thread: Some(THREAD_ROOT.into()),
+            ..delivered()
+        };
+        let drawn = delivered_text(&origin, BODY_LINES[0]);
+        assert_eq!(
+            drawn
+                .lines()
+                .filter(|line| line.starts_with(THREAD_LABEL))
+                .collect::<Vec<_>>(),
+            [format!("{THREAD_LABEL}{THREAD_ROOT}")],
+            "{drawn}"
+        );
+    }
+
+    #[test_case(PeerAudience::Topic { topic: TOPIC.into() }, None; "thread_starter")]
+    #[test_case(PeerAudience::Direct, Some(PARENT); "private_reply")]
+    fn a_card_outside_a_thread_has_no_thread_line(audience: PeerAudience, reply_to: Option<&str>) {
+        let origin = PeerMessageOrigin {
+            audience,
+            reply_to: reply_to.map(str::to_owned),
+            ..delivered()
+        };
+        let drawn = delivered_text(&origin, BODY_LINES[0]);
+        assert!(!drawn.contains(THREAD_LABEL), "{drawn}");
     }
 
     #[test_case(None; "sender_on_this_machine")]

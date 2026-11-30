@@ -1053,8 +1053,10 @@ mod tests {
         Retention, TopicSummary,
     };
     use crate::StateDir;
+    use crate::mail_events::MailEvents;
     use crate::sessions::{SESSIONS_DB_FILE, SessionError};
     use rusqlite::{Connection, params};
+    use serde_json::{Value, json};
     #[cfg(unix)]
     use std::fs::{self, Permissions};
     #[cfg(unix)]
@@ -1931,6 +1933,29 @@ mod tests {
         let own = log.thread_of(ROUTE, "root").unwrap().unwrap();
         assert_eq!((own.seq, own.root.seq), (root.seq, root.seq));
         assert_eq!(log.thread_of(ROUTE, "missing").unwrap(), None);
+    }
+
+    #[test]
+    fn a_reply_topic_event_names_its_root_and_parent() {
+        let (_root, state, mut log) = fixture();
+        let root = record_root(&mut log, "root", SESSION);
+        log.record(&reply("first", OTHER_SESSION, &root, &root), &[])
+            .unwrap();
+        let events = MailEvents::open(&state)
+            .unwrap()
+            .after(0, usize::MAX)
+            .unwrap();
+        let threads: Vec<Value> = events
+            .iter()
+            .map(|event| {
+                serde_json::from_str::<Value>(&event.event.body).unwrap()["thread"].clone()
+            })
+            .collect();
+        let named = json!({"message": root.seq, "message_id": "root"});
+        assert_eq!(
+            threads,
+            [Value::Null, json!({"root": named, "parent": named})]
+        );
     }
 
     #[test]

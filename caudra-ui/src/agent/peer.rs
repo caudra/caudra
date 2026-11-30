@@ -181,17 +181,28 @@ impl FollowedPeer {
         }
     }
 
+    /// A page of `channel`, or of the topic thread whose first message is
+    /// `thread`.
     pub(crate) fn channel_messages(
         &self,
         channel: MessageChannel,
+        thread: Option<i64>,
         before: Option<i64>,
         limit: usize,
     ) -> impl Future<Output = Result<ChannelPage, String>> + Send + 'static {
         let peer = self.clone();
         async move {
-            match peer {
-                Self::Live(live) => live.channel_messages(channel, before, limit).await,
-                Self::Copied(copy) => copy.peer.channel_messages(channel, before, limit).await,
+            match (thread, channel) {
+                (Some(root), MessageChannel::Topic(topic)) => match peer {
+                    Self::Live(live) => live.thread_messages(topic, root, before, limit).await,
+                    Self::Copied(copy) => {
+                        copy.peer.thread_messages(topic, root, before, limit).await
+                    }
+                },
+                (_, channel) => match peer {
+                    Self::Live(live) => live.channel_messages(channel, before, limit).await,
+                    Self::Copied(copy) => copy.peer.channel_messages(channel, before, limit).await,
+                },
             }
         }
     }

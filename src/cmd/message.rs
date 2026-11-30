@@ -21,8 +21,8 @@ use caudra_providers::{PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerAudience};
 use caudra_serve::{hub_reach, mail_command, pause_mail};
 use caudra_storage::StateDir;
 use caudra_storage::messages::{
-    DeliveryRecord, GroupChange, GroupPolicy, MessageSender, StoredMessage, WorkAttempt,
-    WorkCounts, WorkDetail, WorkFilter, WorkGroup, WorkItem, WorkOwner, WorkState,
+    DeliveryRecord, GroupChange, GroupPolicy, MessageRef, MessageSender, StoredMessage,
+    WorkAttempt, WorkCounts, WorkDetail, WorkFilter, WorkGroup, WorkItem, WorkOwner, WorkState,
 };
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, bail, eyre};
@@ -572,7 +572,31 @@ struct LogEntry<'a> {
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_to: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread: Option<LogThread<'a>>,
     recipients: Vec<LogRecipient<'a>>,
+}
+
+/// The first message of the topic thread a reply belongs to, and the message it answers.
+#[derive(Serialize)]
+struct LogThread<'a> {
+    root: LogReference<'a>,
+    parent: LogReference<'a>,
+}
+
+#[derive(Serialize)]
+struct LogReference<'a> {
+    seq: i64,
+    message_id: &'a str,
+}
+
+impl<'a> LogReference<'a> {
+    fn new(reference: &'a MessageRef) -> Self {
+        Self {
+            seq: reference.seq,
+            message_id: &reference.message_id,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -608,6 +632,10 @@ impl<'a> LogEntry<'a> {
             sender: LogSender::new(&message.sender),
             text: &message.text,
             reply_to: message.reply_to.as_deref(),
+            thread: message.thread.as_ref().map(|thread| LogThread {
+                root: LogReference::new(&thread.root),
+                parent: LogReference::new(&thread.parent),
+            }),
             recipients: recipients
                 .iter()
                 .map(|recipient| LogRecipient {
@@ -990,9 +1018,9 @@ mod tests {
     use caudra_serve::hub_reach;
     use caudra_storage::StateDir;
     use caudra_storage::messages::{
-        Assignment, DeliveryRecord, GroupPolicy, MessageAudience, MessageLog, MessageSender,
-        NewMessage, QueuedWork, StoredMessage, WorkFence, WorkOutcome, WorkRefusal, WorkState,
-        Worker,
+        Assignment, DeliveryRecord, GroupPolicy, MessageAudience, MessageLog, MessageRef,
+        MessageSender, MessageThread, NewMessage, QueuedWork, StoredMessage, WorkFence,
+        WorkOutcome, WorkRefusal, WorkState, Worker,
     };
     use clap::Parser;
     use color_eyre::Result;
@@ -1018,6 +1046,10 @@ mod tests {
     const TITLE: &str = "Parser review";
     const SESSION: &str = "0193a5f6-0000-7000-8000-000000000001";
     const ROUTE: &str = "p1:host:session:generation";
+    const ROOT_SEQ: i64 = 3;
+    const ROOT_NAME: &str = "steady-pale-lark";
+    const PARENT_SEQ: i64 = 5;
+    const PARENT_NAME: &str = "quick-dark-moth";
     const CWD: &str = "/work/project";
     const QUEUED: &str = "queued";
     const HELD: &str = "held";
@@ -1326,6 +1358,29 @@ mod tests {
             !encoded.contains(SESSION) && !encoded.contains(ROUTE),
             "{encoded}"
         );
+    }
+
+    #[test]
+    fn json_log_entries_name_the_thread_a_reply_belongs_to() {
+        let mut message = stored(LABEL, TEXT, false);
+        let reference = |seq, message_id: &str| MessageRef {
+            seq,
+            sender_route: ROUTE.into(),
+            message_id: message_id.into(),
+        };
+        message.message.thread = Some(MessageThread {
+            root: reference(ROOT_SEQ, ROOT_NAME),
+            parent: reference(PARENT_SEQ, PARENT_NAME),
+        });
+        let entry: Value = serde_json::to_value(LogEntry::new(&message, &[])).unwrap();
+        assert_eq!(
+            entry["thread"],
+            json!({
+                "root": {"seq": ROOT_SEQ, "message_id": ROOT_NAME},
+                "parent": {"seq": PARENT_SEQ, "message_id": PARENT_NAME},
+            })
+        );
+        assert!(!entry.to_string().contains(ROUTE), "{entry}");
     }
 
     #[test]

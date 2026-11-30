@@ -58,6 +58,11 @@ export function senderName(sender: InboxSender): string {
   return sender.sender_handle ? `${sender.sender_name} (@${sender.sender_handle})` : sender.sender_name
 }
 
+/** The thread a held reply belongs to, as in "Reply in a ci.failures thread". */
+export function threadContext(sender: Pick<InboxSender, "thread_topic">): string | null {
+  return sender.thread_topic === undefined ? null : `Reply in a ${sender.thread_topic} thread`
+}
+
 /** What kind of sender a script or webhook was, which no session sent. */
 export function senderKind(sender: InboxSender): string | null {
   if (sender.webhook) return WEBHOOK_LABEL

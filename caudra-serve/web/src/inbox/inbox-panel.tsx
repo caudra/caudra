@@ -16,7 +16,7 @@ import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionState, type CommissionView, type Decision, type HeldReview, type InboxItem, type ItemKind, type PausedWork, type WorkAction } from "@/inbox/api"
-import { awaitsApproval, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, itemKey, latestNote, MESSAGING_OFF, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, sections, senderKind, senderName, STATE_LABELS, watchable, why } from "@/inbox/model"
+import { awaitsApproval, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, itemKey, latestNote, MESSAGING_OFF, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, sections, senderKind, senderName, STATE_LABELS, threadContext, watchable, why } from "@/inbox/model"
 import { failureText, useApp, type AppState } from "@/store"
 import { CommissionGuide } from "#web/watch/commission-guide"
 import { relativeTime } from "#web/workbench/source-control/graph/format"
@@ -130,6 +130,11 @@ function ReviewHeld({ item, onClose }: { item: InboxItem | null; onClose: () => 
               <DetailList>
                 <DetailRow name="From">{item.sender ? senderName(item.sender) : review.summary.sender_name}</DetailRow>
                 <DetailRow name="To">{recipient(item)}</DetailRow>
+                {item.sender?.thread_topic !== undefined && (
+                  <DetailRow name="Thread" testId="held-thread">
+                    {item.sender.thread_topic}
+                  </DetailRow>
+                )}
                 <DetailRow name="Held because">{review.summary.reason}</DetailRow>
                 {review.summary.screening && (
                   <DetailRow name="Screening" testId="held-screening">
@@ -291,6 +296,7 @@ function ItemCard({ item, now, busy, onReview, onWork }: { item: InboxItem; now:
   const work = item.work
   const reason = why(item)
   const sender = item.sender && [`From ${senderName(item.sender)}`, senderKind(item.sender), item.sender.sender_machine?.label].filter(Boolean).join(" · ")
+  const thread = item.sender && threadContext(item.sender)
   return (
     <ListCard
       icon={ITEM_ICONS[item.kind]}
@@ -310,6 +316,11 @@ function ItemCard({ item, now, busy, onReview, onWork }: { item: InboxItem; now:
       }
       menu={work && <RowMenu label={`Actions for ${recipient(item)}`} actions={[{ label: "Cancel", icon: BanIcon, destructive: true, disabled: busy, onSelect: () => onWork(work, "cancel"), testId: "cancel-work" }]} />}
     >
+      {thread && (
+        <p className="mt-1 text-xs break-all text-muted-foreground" data-testid="inbox-thread">
+          {thread}
+        </p>
+      )}
       {item.sender && <p className="mt-1 line-clamp-2 text-sm break-words whitespace-pre-wrap">{item.sender.text}</p>}
       {reason && (
         <p className="text-xs text-muted-foreground" data-testid="inbox-reason">
