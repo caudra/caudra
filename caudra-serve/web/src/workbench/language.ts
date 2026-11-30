@@ -4,7 +4,8 @@ import { LanguageDescription, type LanguageSupport } from "@codemirror/language"
 const SAMPLE_CHARS = 4096
 const EXTENSION_LANGUAGES: Record<string, string> = {
   cu: "cpp",
-  cuh: "cpp"
+  cuh: "cpp",
+  excalidraw: "json",
 }
 /** Programs a `#!` line names, by the language they run. */
 const INTERPRETERS: Record<string, string> = {
