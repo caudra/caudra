@@ -13,12 +13,13 @@ use caudra_storage::messages::{
     WorkFence, WorkFilter, WorkRefusal, Worker,
 };
 use futures_lite::future;
+use serde::{Deserialize, Serialize};
 
 use super::super::ledger::{
     ChannelRead, HistoryAnswer, HistoryNote, HistoryRead, LedgerFailure, PublishRefusal,
     PublishRefusalKind, WorkAnswer, WorkClaim, WorkOp,
 };
-use super::super::mail::{MailError, MailFrame};
+use super::super::mail::{Answered, MailError, MailFrame};
 use super::super::topics::pattern_matches;
 use super::super::work::{parked_by_screening, tally};
 use super::super::{
@@ -29,9 +30,12 @@ use super::super::{
     check_publication, forget_shared_handles, handle_address, lock, recipient_room, subscribed,
 };
 use super::command::{HubHistory, NO_HUB_HISTORY, rows};
+use super::requests::{
+    self, Admitted, Earlier, KeyRefusal, KeyedRequest, Plan, REQUEST_IN_FLIGHT, Settled,
+};
 use super::{
     Admission, HUB_FULL, HUB_STORE, MailConnection, MailRouter, MailStore, MailTask, NOT_ATTESTED,
-    QUEUED_AT_HUB, QueueRefusal, Router, RouterState, Subscriber,
+    QUEUED_AT_HUB, QueueRefusal, Router, RouterOptions, RouterState, Subscriber, root,
 };
 
 /// What a session may report became of a message it received.
@@ -45,17 +49,26 @@ const NOTED_STATUSES: [&str; 6] = [
 ];
 
 /// The status a recipient's delivery settled with, and why.
-type Outcome = (String, Option<String>);
+pub(super) type Outcome = (String, Option<String>);
 
-/// One destination of a publication, and the session the history keys its
+/// One destination of a message, and the session the history keys its
 /// outcome by.
-#[derive(Debug, Clone)]
-struct Destination {
-    /// A route, or `@alias#agt_...` for a persistent agent's queue.
-    target: String,
-    session: String,
-    title: String,
-    handle: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Destination {
+    /// A route, an `@alias`, or `@alias#agt_...` for a persistent agent's
+    /// queue.
+    pub(super) target: String,
+    pub(super) session: String,
+    pub(super) title: String,
+    pub(super) handle: Option<String>,
+}
+
+/// Who publishes: a session of the linked instance `Session` names, which
+/// the hub attests, or a sender outside every session whose retry keys
+/// belong to `principal`.
+pub(super) enum Publisher {
+    Session(u64),
+    External { principal: String },
 }
 
 impl Destination {
@@ -90,7 +103,7 @@ impl Destination {
         }
     }
 
-    fn receipt(&self, status: String, reason: Option<String>) -> RecipientReceipt {
+    pub(super) fn receipt(&self, status: String, reason: Option<String>) -> RecipientReceipt {
         RecipientReceipt {
             target: self.target.clone(),
             title: self.title.clone(),
@@ -537,6 +550,7 @@ impl<S: MailStore> MailConnection<S> {
         &self,
         id: u64,
         delivery: Delivery,
+        key: Option<String>,
     ) -> Result<Option<MailTask>, MailError> {
         let outbound = {
             let state = lock(&self.router.0.state);
@@ -545,9 +559,15 @@ impl<S: MailStore> MailConnection<S> {
         };
         let (router, endpoint) = (self.router.clone(), self.endpoint);
         Ok(Some(Box::pin(async move {
-            let result = router.publish(endpoint, delivery).await.map(Box::new);
+            let (result, replay) = match router
+                .fan_out(delivery, Publisher::Session(endpoint), key)
+                .await
+            {
+                Ok(answered) => (Ok(Box::new(answered.answer)), answered.replay),
+                Err(refusal) => (Err(refusal), false),
+            };
             let _ = outbound
-                .send_async(MailFrame::Published { id, result })
+                .send_async(MailFrame::Published { id, result, replay })
                 .await;
         })))
     }
@@ -614,9 +634,172 @@ impl<S: MailStore> MailConnection<S> {
                     receipt.reason.clone(),
                 );
             }
-            let _ = outbound.send_async(MailFrame::Sent { id, receipt }).await;
+            let _ = outbound
+                .send_async(MailFrame::Sent {
+                    id,
+                    receipt,
+                    replay: false,
+                })
+                .await;
         }))
     }
+
+    /// [`Self::send_recorded`] under the retry `key`. A repeat of a send
+    /// the hub kept answers what the first one got, sending again only to
+    /// a recipient whose outcome is still unknown within its delivery
+    /// window.
+    pub(super) fn send_keyed(
+        &self,
+        id: u64,
+        target: String,
+        mut delivery: Delivery,
+        key: String,
+    ) -> Result<MailTask, MailError> {
+        let router = &self.router.0;
+        let now = (router.options.clock)();
+        let (request, outbound) = {
+            let mut state = lock(&router.state);
+            state.helloed(self.endpoint)?;
+            let request = state.keyed(self.endpoint, &target, &mut delivery, key);
+            (request, state.endpoints[&self.endpoint].outbound.clone())
+        };
+        let message_id = delivery.message_id.clone();
+        let refused = |status: &str, reason: &str| {
+            Ok(sent(
+                outbound.clone(),
+                id,
+                SendReceipt::new(status, &message_id, Some(reason)),
+                false,
+            ))
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err((status, reason)) => return refused(status, reason),
+        };
+        let ledger = match router.ledger() {
+            Ok(ledger) => ledger,
+            Err(failure) => return refused(STATUS_UNAVAILABLE, &failure.reason()),
+        };
+        let run = Arc::clone(&router.options.run);
+        let reserved = future::block_on(ledger.history.query({
+            let (request, run) = (request.clone(), Arc::clone(&run));
+            move |log| requests::reserve(log, &request, &run, now)
+        }));
+        let earlier = match reserved {
+            Err(error) => return refused(STATUS_UNAVAILABLE, &format!("{NOT_RECORDED}: {error}")),
+            Ok(Err(refusal)) => return refused(refusal.status(), refusal.reason()),
+            Ok(Ok(Admitted::Earlier(earlier))) => Some(earlier),
+            Ok(Ok(Admitted::Fresh)) => None,
+        };
+        if let Some(earlier) = earlier {
+            let router = self.router.clone();
+            return Ok(Box::pin(async move {
+                let earlier = router.resend(delivery, &request, *earlier).await;
+                let _ = outbound
+                    .send_async(MailFrame::Sent {
+                        id,
+                        receipt: earlier.send_receipt(),
+                        replay: true,
+                    })
+                    .await;
+            }));
+        }
+        let placed =
+            lock(&router.state).placed(self.endpoint, &target, &mut delivery, now, &router.options);
+        let stamp = match placed {
+            Ok(stamp) => stamp,
+            Err(answer) => {
+                ledger
+                    .history
+                    .report(move |log| requests::abandon(log, &request));
+                return Ok(Arc::clone(router).answer(id, *answer, outbound));
+            }
+        };
+        let session = recipient_session(&target);
+        let plan = Plan {
+            issued_ms: now,
+            stamp: stamp.clone(),
+            destinations: vec![Destination {
+                target: target.clone(),
+                session: session.clone(),
+                title: String::new(),
+                handle: None,
+            }],
+            skipped: 0,
+        };
+        let sender_route = delivery.sender.route.target();
+        let recipient = MessageRecipient {
+            session: session.clone(),
+            name: None,
+            handle: None,
+        };
+        let recorded = future::block_on(ledger.history.query({
+            let (request, run) = (request.clone(), Arc::clone(&run));
+            let entry = delivery.history_entry(now);
+            move |log| {
+                requests::record_frozen(log, &request, &run, &entry, &plan, |log| {
+                    log.record(&entry, &[recipient])
+                })
+            }
+        }));
+        match recorded {
+            Ok(Ok(_)) => {}
+            Ok(Err(refusal)) => return refused(refusal.status(), refusal.reason()),
+            Err(error) => {
+                return refused(STATUS_UNAVAILABLE, &format!("{NOT_RECORDED}: {error}"));
+            }
+        }
+        let admission = lock(&router.state).route(&target, delivery, stamp, now, &router.options);
+        let router = Arc::clone(router);
+        Ok(Box::pin(async move {
+            let recorded = matches!(admission, Admission::Forward(_) | Admission::Queued { .. });
+            let receipt = Arc::clone(&router).settle(admission).await;
+            if let Ok(ledger) = router.ledger() {
+                if recorded {
+                    ledger.history.receipt(
+                        sender_route,
+                        message_id,
+                        session,
+                        receipt.status.clone(),
+                        receipt.reason.clone(),
+                    );
+                }
+                let settled = Settled {
+                    run: Some(run.to_string()),
+                    outcomes: vec![(receipt.status.clone(), receipt.reason.clone())],
+                    queued: Vec::new(),
+                };
+                ledger
+                    .history
+                    .report(move |log| requests::settle(log, &request, &settled));
+            }
+            let _ = outbound
+                .send_async(MailFrame::Sent {
+                    id,
+                    receipt,
+                    replay: false,
+                })
+                .await;
+        }))
+    }
+}
+
+/// Answers the send `id` with `receipt`.
+fn sent(
+    outbound: flume::Sender<MailFrame>,
+    id: u64,
+    receipt: SendReceipt,
+    replay: bool,
+) -> MailTask {
+    Box::pin(async move {
+        let _ = outbound
+            .send_async(MailFrame::Sent {
+                id,
+                receipt,
+                replay,
+            })
+            .await;
+    })
 }
 
 /// The session a direct message to `target` is recorded for: the route's,
@@ -626,6 +809,78 @@ fn recipient_session(target: &str) -> String {
         return target.to_owned();
     }
     Route::parse(target).map_or_else(|_| target.to_owned(), |route| route.session.to_string())
+}
+
+/// Why a publication could not be recorded.
+fn unrecorded(error: &str) -> PublishRefusal {
+    PublishRefusal::new(
+        PublishRefusalKind::Unavailable,
+        format!("{NOT_RECORDED}: {error}"),
+    )
+}
+
+/// The refusal of a publication whose sender the hub refused with `status`.
+fn refusal_kind(status: &str) -> PublishRefusalKind {
+    match status {
+        STATUS_RATE_LIMITED => PublishRefusalKind::RateLimited,
+        STATUS_UNAVAILABLE => PublishRefusalKind::Unavailable,
+        _ => PublishRefusalKind::Refused,
+    }
+}
+
+fn key_refusal(refusal: KeyRefusal) -> PublishRefusal {
+    PublishRefusal::new(refusal_kind(refusal.status()), refusal.reason())
+}
+
+/// Each recipient's outcome, in order.
+fn outcomes(receipts: &[RecipientReceipt]) -> Vec<Outcome> {
+    receipts
+        .iter()
+        .map(|receipt| (receipt.status.clone(), receipt.reason.clone()))
+        .collect()
+}
+
+impl<S: MailStore> RouterState<S> {
+    /// Attests the sender of `delivery` from `publisher`, counting it
+    /// against its rates, and places it in its chain.
+    fn published(
+        &mut self,
+        publisher: &Publisher,
+        delivery: &mut Delivery,
+        now: u64,
+        options: &RouterOptions,
+    ) -> Result<(ChainStamp, Option<PeerInfo>), PublishRefusal> {
+        let Publisher::Session(endpoint) = publisher else {
+            return Ok((root(delivery), None));
+        };
+        let sender = self
+            .attest(*endpoint, delivery, now, options)
+            .map_err(|(status, reason)| PublishRefusal::new(refusal_kind(status), reason))?;
+        let stamp = self
+            .place(*endpoint, &sender, delivery)
+            .map_err(QueueRefusal::publish_refusal)?;
+        Ok((stamp, Some(sender)))
+    }
+
+    /// The keyed request a session of `endpoint` makes to `destination`,
+    /// once the hub attests its sender, counting nothing against its rates.
+    pub(super) fn keyed(
+        &mut self,
+        endpoint: u64,
+        destination: &str,
+        delivery: &mut Delivery,
+        key: String,
+    ) -> Result<KeyedRequest, (&'static str, &'static str)> {
+        let sender = self.identify(endpoint, delivery)?;
+        let principal = self
+            .key_principal(endpoint, &sender, delivery.sender.automation.as_deref())
+            .map_err(|error| {
+                tracing::warn!(%error, "retry key owner not read");
+                (STATUS_UNAVAILABLE, HUB_STORE)
+            })?;
+        KeyedRequest::new(principal, key, destination, delivery)
+            .map_err(|reason| (STATUS_REFUSED, reason))
+    }
 }
 
 impl QueueRefusal {
@@ -645,71 +900,108 @@ impl QueueRefusal {
 }
 
 impl<S: MailStore> MailRouter<S> {
-    /// Publishes `delivery` from a session of `endpoint`, once the hub
-    /// attests it, in a chain its cause places it in.
-    async fn publish(
-        &self,
-        endpoint: u64,
-        delivery: Delivery,
-    ) -> Result<PublishReceipt, PublishRefusal> {
-        let router = &self.0;
-        let now = (router.options.clock)();
-        self.fan_out(delivery, |state, delivery| {
-            let sender = state
-                .attest(endpoint, delivery, now, &router.options)
-                .map_err(|(status, reason)| {
-                    let kind = match status {
-                        STATUS_RATE_LIMITED => PublishRefusalKind::RateLimited,
-                        STATUS_UNAVAILABLE => PublishRefusalKind::Unavailable,
-                        _ => PublishRefusalKind::Refused,
-                    };
-                    PublishRefusal::new(kind, reason)
-                })?;
-            let stamp = state
-                .place(endpoint, &sender, delivery)
-                .map_err(QueueRefusal::publish_refusal)?;
-            Ok((stamp, Some(sender)))
-        })
-        .await
-    }
-
-    /// Records `delivery`, a topic or broadcast message `placed` attests and
-    /// stamps, with the work it queues for consumer groups, and sends it to
-    /// every live session it reaches and every persistent agent whose
-    /// definition subscribes to it, up to the history's fan-out. Sending a
-    /// recorded message again reaches the audience it first had, again
-    /// only where its outcome is still unknown.
+    /// Records `delivery`, a topic or broadcast message `publisher` sends,
+    /// with the work it queues for consumer groups, and sends it to every
+    /// live session it reaches and every persistent agent whose definition
+    /// subscribes to it, up to the history's fan-out. Sending a recorded
+    /// message again reaches the audience it first had, again only where
+    /// its outcome is still unknown. Under a retry `key` the publisher used
+    /// before, it answers what the first publication got instead.
     pub(super) async fn fan_out(
         &self,
         mut delivery: Delivery,
-        placed: impl FnOnce(
-            &mut RouterState<S>,
-            &mut Delivery,
-        ) -> Result<(ChainStamp, Option<PeerInfo>), PublishRefusal>,
+        publisher: Publisher,
+        key: Option<String>,
+    ) -> Result<Answered<PublishReceipt>, PublishRefusal> {
+        let router = &self.0;
+        let ledger = router.ledger().map_err(|failure| {
+            PublishRefusal::new(PublishRefusalKind::Unavailable, failure.reason())
+        })?;
+        check_publication(&delivery.audience, &delivery.text)
+            .map_err(|reason| PublishRefusal::new(PublishRefusalKind::Refused, reason))?;
+        let Some(key) = key else {
+            return self
+                .publish_once(delivery, &publisher, None)
+                .await
+                .map(Answered::fresh);
+        };
+        let destination = delivery.audience.topic().unwrap_or_default().to_owned();
+        let request = match &publisher {
+            Publisher::Session(endpoint) => {
+                lock(&router.state).keyed(*endpoint, &destination, &mut delivery, key)
+            }
+            Publisher::External { principal } => {
+                KeyedRequest::new(principal.clone(), key, &destination, &delivery)
+                    .map_err(|reason| (STATUS_REFUSED, reason))
+            }
+        }
+        .map_err(|(status, reason)| PublishRefusal::new(refusal_kind(status), reason))?;
+        let now = (router.options.clock)();
+        let admitted = ledger
+            .history
+            .query({
+                let (request, run) = (request.clone(), Arc::clone(&router.options.run));
+                move |log| requests::reserve(log, &request, &run, now)
+            })
+            .await
+            .map_err(|error| unrecorded(&error))?
+            .map_err(key_refusal)?;
+        match admitted {
+            Admitted::Fresh => {
+                let published = self
+                    .publish_once(delivery, &publisher, Some(request.clone()))
+                    .await;
+                if published
+                    .as_ref()
+                    .is_err_and(|refusal| refusal.reason != REQUEST_IN_FLIGHT)
+                {
+                    ledger
+                        .history
+                        .report(move |log| requests::abandon(log, &request));
+                }
+                published.map(Answered::fresh)
+            }
+            Admitted::Earlier(earlier) => {
+                let audience = delivery.audience.clone();
+                let earlier = self.resend(delivery, &request, *earlier).await;
+                Ok(Answered {
+                    answer: earlier.publish_receipt(audience),
+                    replay: true,
+                })
+            }
+        }
+    }
+
+    /// One publication of `delivery`, freezing its plan for `request` when
+    /// it has a retry key.
+    async fn publish_once(
+        &self,
+        mut delivery: Delivery,
+        publisher: &Publisher,
+        request: Option<KeyedRequest>,
     ) -> Result<PublishReceipt, PublishRefusal> {
         let router = &self.0;
         let ledger = router.ledger().map_err(|failure| {
             PublishRefusal::new(PublishRefusalKind::Unavailable, failure.reason())
         })?;
-        let unrecorded = |error: String| {
-            PublishRefusal::new(
-                PublishRefusalKind::Unavailable,
-                format!("{NOT_RECORDED}: {error}"),
-            )
-        };
-        check_publication(&delivery.audience, &delivery.text)
-            .map_err(|reason| PublishRefusal::new(PublishRefusalKind::Refused, reason))?;
+        if request.is_none()
+            && let Some(receipt) = self.republish(&mut delivery, publisher, ledger).await?
+        {
+            return Ok(receipt);
+        }
         let groups = ledger
             .history
             .group_destinations(&delivery.audience)
             .await
-            .map_err(unrecorded)?;
+            .map_err(|error| unrecorded(&error))?;
         let room = recipient_room(groups, ledger.max_fanout)
             .map_err(|reason| PublishRefusal::new(PublishRefusalKind::GroupFull, reason))?;
         self.refresh_detached();
+        let now = (router.options.clock)();
         let (stamp, chosen, skipped) = {
             let mut state = lock(&router.state);
-            let (stamp, sender) = placed(&mut state, &mut delivery)?;
+            let (stamp, sender) =
+                state.published(publisher, &mut delivery, now, &router.options)?;
             let subscribers = state.store.subscribers().map_err(|error| {
                 tracing::warn!(%error, "subscribed agents not read");
                 PublishRefusal::new(PublishRefusalKind::Unavailable, HUB_STORE)
@@ -731,21 +1023,38 @@ impl<S: MailStore> MailRouter<S> {
         let entry = delivery.history_entry((router.options.clock)());
         let recipients: Vec<MessageRecipient> = chosen.iter().map(Destination::recipient).collect();
         let max_work = ledger.max_fanout.saturating_sub(chosen.len());
+        let plan = Plan {
+            issued_ms: now,
+            stamp: stamp.clone(),
+            destinations: chosen.clone(),
+            skipped,
+        };
         let (queued, earlier) = ledger
             .history
-            .decide(move |log| {
-                let earlier = log.recorded(&entry.sender.route, &entry.message_id)?;
-                let recipients = if earlier.is_some() {
-                    Vec::new()
-                } else {
-                    recipients
-                };
-                let recorded = log.record_publication(&entry, &recipients, max_work)?;
-                let earlier = earlier.map(|seq| log.deliveries(&[seq])).transpose()?;
-                Ok((recorded.work, earlier))
+            .decide({
+                let (request, run) = (request.clone(), Arc::clone(&router.options.run));
+                move |log| {
+                    let record = |log: &mut MessageLog| {
+                        let earlier = log.recorded(&entry.sender.route, &entry.message_id)?;
+                        let recipients = if earlier.is_some() {
+                            Vec::new()
+                        } else {
+                            recipients
+                        };
+                        let recorded = log.record_publication(&entry, &recipients, max_work)?;
+                        let earlier = earlier.map(|seq| log.deliveries(&[seq])).transpose()?;
+                        Ok((recorded.work, earlier))
+                    };
+                    match &request {
+                        Some(request) => {
+                            requests::record_frozen(log, request, &run, &entry, &plan, record)
+                        }
+                        None => record(log).map(Ok),
+                    }
+                }
             })
             .await
-            .map_err(unrecorded)?
+            .map_err(|error| unrecorded(&error))?
             .map_err(|refusal| {
                 let kind = match refusal {
                     WorkRefusal::BacklogFull(_)
@@ -754,7 +1063,8 @@ impl<S: MailStore> MailRouter<S> {
                     _ => PublishRefusalKind::Unavailable,
                 };
                 PublishRefusal::new(kind, refusal.to_string())
-            })?;
+            })?
+            .map_err(key_refusal)?;
         let (destinations, settled) = match earlier {
             None => {
                 let pending = vec![None; chosen.len()];
@@ -771,6 +1081,16 @@ impl<S: MailStore> MailRouter<S> {
                 (router.options.clock)(),
             )
             .await;
+        if let Some(request) = request {
+            let settled = Settled {
+                run: Some(router.options.run.to_string()),
+                outcomes: outcomes(&receipts),
+                queued: queued.clone(),
+            };
+            ledger
+                .history
+                .report(move |log| requests::settle(log, &request, &settled));
+        }
         Ok(PublishReceipt {
             message_id: delivery.message_id,
             audience: delivery.audience,
@@ -778,6 +1098,84 @@ impl<S: MailStore> MailRouter<S> {
             skipped,
             queued,
         })
+    }
+
+    /// Sends a publication the history recorded already to the audience it
+    /// first had, again only where its outcome is still unknown, with the
+    /// work it first queued. `None` when nothing recorded it yet.
+    async fn republish(
+        &self,
+        delivery: &mut Delivery,
+        publisher: &Publisher,
+        ledger: &HubHistory,
+    ) -> Result<Option<PublishReceipt>, PublishRefusal> {
+        let router = &self.0;
+        let (sender_route, message_id) =
+            (delivery.sender.route.target(), delivery.message_id.clone());
+        let recorded = ledger
+            .history
+            .query(move |log| {
+                let Some(seq) = log.recorded(&sender_route, &message_id)? else {
+                    return Ok(None);
+                };
+                Ok(Some((log.deliveries(&[seq])?, log.queued_work(seq)?)))
+            })
+            .await
+            .map_err(|error| unrecorded(&error))?;
+        let Some((deliveries, queued)) = recorded else {
+            return Ok(None);
+        };
+        let now = (router.options.clock)();
+        let (stamp, _) =
+            lock(&router.state).published(publisher, delivery, now, &router.options)?;
+        let (destinations, settled) = self.recover(deliveries);
+        let recipients = self
+            .send_publication(delivery, stamp, &destinations, settled, now)
+            .await;
+        Ok(Some(PublishReceipt {
+            message_id: delivery.message_id.clone(),
+            audience: delivery.audience.clone(),
+            recipients,
+            skipped: 0,
+            queued,
+        }))
+    }
+
+    /// `earlier`, having sent `delivery` again, under the identity its
+    /// first attempt froze, to each recipient whose outcome its run does
+    /// not know yet within the delivery window. Nothing else goes out.
+    pub(super) async fn resend(
+        &self,
+        mut delivery: Delivery,
+        request: &KeyedRequest,
+        mut earlier: Earlier,
+    ) -> Earlier {
+        let router = &self.0;
+        let Ok(sender_route) = Route::parse(&earlier.sender_route) else {
+            return earlier;
+        };
+        if !earlier.resend {
+            return earlier;
+        }
+        delivery.sender.route = sender_route;
+        delivery.message_id.clone_from(&earlier.message_id);
+        let receipts = self
+            .send_publication(
+                &delivery,
+                earlier.plan.stamp.clone(),
+                &earlier.plan.destinations,
+                earlier.standing(),
+                (router.options.clock)(),
+            )
+            .await;
+        earlier.settled.outcomes = outcomes(&receipts);
+        if let Ok(ledger) = router.ledger() {
+            let (request, settled) = (request.clone(), earlier.settled.clone());
+            ledger
+                .history
+                .report(move |log| requests::settle(log, &request, &settled));
+        }
+        earlier
     }
 
     /// The audience a recorded publication first had, each with its outcome

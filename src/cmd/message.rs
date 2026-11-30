@@ -201,6 +201,7 @@ fn execute(
                 from: message.from.clone(),
                 topic,
                 text,
+                key: None,
             };
             (message, command)
         }
@@ -209,6 +210,7 @@ fn execute(
             let command = MailCommand::Broadcast {
                 from: message.from.clone(),
                 text,
+                key: None,
             };
             (message, command)
         }
@@ -218,6 +220,7 @@ fn execute(
                 from: message.from.clone(),
                 to,
                 text,
+                key: None,
             };
             (message, command)
         }
@@ -270,7 +273,7 @@ fn unexpected(answer: CommandAnswer) -> Report {
 
 fn receipt(answer: CommandAnswer) -> Result<PublishReceipt> {
     match answer {
-        CommandAnswer::Receipt { receipt } => Ok(receipt),
+        CommandAnswer::Receipt { receipt, .. } => Ok(receipt),
         answer => Err(unexpected(answer)),
     }
 }

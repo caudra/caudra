@@ -198,6 +198,18 @@ impl MailRequests<'_> {
         Ok(settle(self.database.connection(), key, result)?)
     }
 
+    /// Replaces a settled receipt once a repeat learned more of what became
+    /// of the request; answers whether one was replaced.
+    pub fn resettle(&self, key: &RequestKey, result: &str) -> Result<bool, RequestError> {
+        Ok(self.database.connection().execute(
+            &format!(
+                "UPDATE mail_requests SET result = ?4
+                 WHERE {KEY_FILTER} AND result IS NOT NULL"
+            ),
+            params![key.principal, key.namespace.as_str(), key.key, result],
+        )? > 0)
+    }
+
     /// Frees an unsettled key whose attempt sent nothing, so a repeat runs
     /// afresh.
     pub fn abandon(&self, key: &RequestKey) -> Result<bool, RequestError> {

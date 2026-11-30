@@ -196,18 +196,18 @@ impl MailIngress {
         }
         let admitted = if publish {
             self.router
-                .publish_external(&sender, destination, &request.text)
+                .publish_external(&sender, destination, &request.text, None)
                 .await
         } else {
             self.router
-                .admit_external(&sender, destination, &request.text)
+                .admit_external(&sender, destination, &request.text, None)
                 .await
         };
         let id = token.id;
         let request_id = request.request_id;
         match admitted {
             Ok(receipt) => {
-                let result = serde_json::to_string(&receipt).map_err(MailError::internal)?;
+                let result = serde_json::to_string(&receipt.answer).map_err(MailError::internal)?;
                 let stored = result.clone();
                 self.database(move |tokens| tokens.settle(&id, &request_id, &stored))
                     .await?;

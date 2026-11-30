@@ -516,6 +516,11 @@ impl MessageLog {
             .optional()?)
     }
 
+    /// The work recording the message at `seq` queued for consumer groups.
+    pub fn queued_work(&self, seq: i64) -> Result<Vec<QueuedWork>, MessageLogError> {
+        groups::queued(self.database.connection(), seq)
+    }
+
     /// Applies the sender's receipt for one recipient, unless that recipient
     /// has already reported what became of the message.
     pub fn record_receipt(

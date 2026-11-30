@@ -15,14 +15,15 @@ use caudra_storage::messages::{
 use caudra_storage::sessions::PermissionMode;
 
 use super::super::history::{HistoryWriter, MessageHistory};
-use super::super::mail::{CommandAnswer, LogChannel, LogEntry, MailCommand, SenderNode};
+use super::super::mail::{Answered, CommandAnswer, LogChannel, LogEntry, MailCommand, SenderNode};
 use super::super::script::{parse_label, script_session};
 use super::super::topics::pattern_matches;
 use super::super::{
-    Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, RecipientReceipt, Route,
-    SendReceipt, Sender, WireMode, check_text, handle_address, lock, message_name,
-    parse_handle_address, token, wall_ms,
+    Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, Route, Sender, WireMode,
+    check_text, handle_address, lock, message_name, parse_handle_address, token, wall_ms,
 };
+use super::ledger::{Destination, Publisher};
+use super::requests::{self, Admitted, KeyedRequest, Plan, Settled};
 use super::{MailRouter, MailStore, RouterState, root};
 
 pub const NO_HUB_HISTORY: &str =
@@ -76,13 +77,15 @@ pub struct ExternalSender {
 impl<S: MailStore> MailRouter<S> {
     /// Sends `text` from `sender` to the session holding `alias`, or queues
     /// it until one does. Only the hub calls this, for its own ingress and
-    /// commands; a node's sends stay on the attested path.
+    /// commands; a node's sends stay on the attested path. Under a retry
+    /// `key` the sender used before, it answers what the first send got.
     pub async fn admit_external(
         &self,
         sender: &ExternalSender,
         alias: &str,
         text: &str,
-    ) -> Result<PublishReceipt, String> {
+        key: Option<String>,
+    ) -> Result<Answered<PublishReceipt>, String> {
         let history = self.history()?;
         let (bare, agent) = match alias.split_once('#') {
             Some((alias, agent)) => (
@@ -102,51 +105,103 @@ impl<S: MailStore> MailRouter<S> {
         };
         check_text(text)?;
         let delivery = external_delivery(sender, PeerAudience::Direct, text)?;
-        self.refresh_detached();
         let router = &self.0;
+        let now = (router.options.clock)();
+        let request = key
+            .map(|key| {
+                let principal = sender.key_principal(&delivery.sender.name);
+                KeyedRequest::new(principal, key, &target, &delivery)
+            })
+            .transpose()?;
+        if let Some(request) = &request {
+            let admitted = history
+                .history
+                .query({
+                    let (request, run) = (request.clone(), Arc::clone(&router.options.run));
+                    move |log| requests::reserve(log, &request, &run, now)
+                })
+                .await
+                .map_err(|error| format!("{NOT_RECORDED}: {error}"))?
+                .map_err(|refusal| refusal.reason().to_owned())?;
+            if let Admitted::Earlier(earlier) = admitted {
+                let earlier = self.resend(delivery, request, *earlier).await;
+                return Ok(Answered {
+                    answer: untargeted(earlier.publish_receipt(PeerAudience::Direct)),
+                    replay: true,
+                });
+            }
+        }
+        self.refresh_detached();
         let holder = lock(&router.state).alias_holder(&handle);
-        let recipient = MessageRecipient {
+        let destination = Destination {
+            target: target.clone(),
             session: holder.as_ref().map_or_else(
                 || handle_address(&handle),
                 |peer| peer.session_id.to_string(),
             ),
-            name: holder.as_ref().map(|peer| peer.name.clone()),
+            title: holder
+                .as_ref()
+                .map_or_else(|| handle_address(&handle), |peer| peer.name.clone()),
             handle: Some(handle.clone()),
         };
-        history
-            .history
-            .record(
-                delivery.history_entry((router.options.clock)()),
-                vec![recipient.clone()],
-            )
-            .await
-            .map_err(|error| format!("{NOT_RECORDED}: {error}"))?;
+        let recipient = MessageRecipient {
+            session: destination.session.clone(),
+            name: holder.as_ref().map(|peer| peer.name.clone()),
+            handle: Some(handle),
+        };
+        let stamp = root(&delivery);
+        let entry = delivery.history_entry(now);
+        let recorded = match &request {
+            Some(request) => {
+                let plan = Plan {
+                    issued_ms: now,
+                    stamp: stamp.clone(),
+                    destinations: vec![destination.clone()],
+                    skipped: 0,
+                };
+                let (request, run) = (request.clone(), Arc::clone(&router.options.run));
+                history
+                    .history
+                    .query(move |log| {
+                        requests::record_frozen(log, &request, &run, &entry, &plan, |log| {
+                            log.record(&entry, &[recipient])
+                        })
+                    })
+                    .await
+            }
+            None => history.history.record(entry, vec![recipient]).await.map(Ok),
+        };
+        recorded
+            .map_err(|error| format!("{NOT_RECORDED}: {error}"))?
+            .map_err(|refusal| refusal.reason().to_owned())?;
         let (sender_route, message_id) =
             (delivery.sender.route.target(), delivery.message_id.clone());
-        let admission = {
-            let now = (router.options.clock)();
-            let stamp = root(&delivery);
-            lock(&router.state).route(&target, delivery, stamp, now, &router.options)
-        };
+        let admission = lock(&router.state).route(&target, delivery, stamp, now, &router.options);
         let sent = Arc::clone(router).settle(admission).await;
         history.history.receipt(
             sender_route,
             message_id.clone(),
-            recipient.session,
+            destination.session.clone(),
             sent.status.clone(),
             sent.reason.clone(),
         );
-        Ok(PublishReceipt {
+        if let Some(request) = request {
+            let settled = Settled {
+                run: Some(router.options.run.to_string()),
+                outcomes: vec![(sent.status.clone(), sent.reason.clone())],
+                queued: Vec::new(),
+            };
+            history
+                .history
+                .report(move |log| requests::settle(log, &request, &settled));
+        }
+        Ok(Answered::fresh(untargeted(PublishReceipt {
             message_id,
             audience: PeerAudience::Direct,
-            recipients: vec![recipient_receipt(
-                recipient.name.unwrap_or_else(|| handle_address(&handle)),
-                Some(handle),
-                sent,
-            )],
+            recipients: vec![destination.receipt(sent.status, sent.reason)],
             skipped: 0,
             queued: Vec::new(),
-        })
+        })))
     }
 
     /// Publishes `text` from `sender` on `topic` to every listed session and
@@ -157,11 +212,12 @@ impl<S: MailStore> MailRouter<S> {
         sender: &ExternalSender,
         topic: &str,
         text: &str,
-    ) -> Result<PublishReceipt, String> {
+        key: Option<String>,
+    ) -> Result<Answered<PublishReceipt>, String> {
         let audience = PeerAudience::Topic {
             topic: topic.to_owned(),
         };
-        self.fan_out_external(sender, audience, text).await
+        self.fan_out_external(sender, audience, text, key).await
     }
 
     /// Sends `text` from `sender` to every listed session and subscribed
@@ -172,17 +228,19 @@ impl<S: MailStore> MailRouter<S> {
         sender: &ExternalSender,
         audience: PeerAudience,
         text: &str,
-    ) -> Result<PublishReceipt, String> {
+        key: Option<String>,
+    ) -> Result<Answered<PublishReceipt>, String> {
         self.history()?;
         let delivery = external_delivery(sender, audience, text)?;
-        let mut receipt = self
-            .fan_out(delivery, |_, delivery| Ok((root(delivery), None)))
+        let principal = sender.key_principal(&delivery.sender.name);
+        let answered = self
+            .fan_out(delivery, Publisher::External { principal }, key)
             .await
             .map_err(|refusal| refusal.reason)?;
-        for recipient in &mut receipt.recipients {
-            recipient.target.clear();
-        }
-        Ok(receipt)
+        Ok(Answered {
+            answer: untargeted(answered.answer),
+            replay: answered.replay,
+        })
     }
 
     /// Runs `command` from a client outside every session on the machine
@@ -202,17 +260,25 @@ impl<S: MailStore> MailRouter<S> {
         };
         let now = (self.0.options.clock)();
         Ok(match command {
-            MailCommand::Send { from, to, text } => CommandAnswer::Receipt {
-                receipt: self.admit_external(&script(from), &to, &text).await?,
-            },
-            MailCommand::Publish { from, topic, text } => CommandAnswer::Receipt {
-                receipt: self.publish_external(&script(from), &topic, &text).await?,
-            },
-            MailCommand::Broadcast { from, text } => CommandAnswer::Receipt {
-                receipt: self
-                    .fan_out_external(&script(from), PeerAudience::Broadcast, &text)
+            MailCommand::Send {
+                from,
+                to,
+                text,
+                key,
+            } => receipt(self.admit_external(&script(from), &to, &text, key).await?),
+            MailCommand::Publish {
+                from,
+                topic,
+                text,
+                key,
+            } => receipt(
+                self.publish_external(&script(from), &topic, &text, key)
                     .await?,
-            },
+            ),
+            MailCommand::Broadcast { from, text, key } => receipt(
+                self.fan_out_external(&script(from), PeerAudience::Broadcast, &text, key)
+                    .await?,
+            ),
             MailCommand::Log { channel, limit } => CommandAnswer::Log {
                 entries: self.query(move |log| read_log(log, channel, limit)).await?,
             },
@@ -363,14 +429,20 @@ fn read_log(
         .collect())
 }
 
-fn recipient_receipt(title: String, handle: Option<String>, sent: SendReceipt) -> RecipientReceipt {
-    RecipientReceipt {
-        target: String::new(),
-        title,
-        handle,
-        status: sent.status,
-        reason: sent.reason,
+fn receipt(answered: Answered<PublishReceipt>) -> CommandAnswer {
+    CommandAnswer::Receipt {
+        receipt: answered.answer,
+        replay: answered.replay,
     }
+}
+
+/// `receipt` without the addresses a sender outside every session cannot
+/// reach anyone at.
+fn untargeted(mut receipt: PublishReceipt) -> PublishReceipt {
+    for recipient in &mut receipt.recipients {
+        recipient.target.clear();
+    }
+    receipt
 }
 
 /// A delivery from `sender` on a fresh route nothing listens on, under the

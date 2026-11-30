@@ -124,6 +124,7 @@ async fn linked_commands_have_hub_history(publish: bool) {
             topic: ALIAS.to_owned(),
             text: TEXT.to_owned(),
             from: CONTROLLER.to_owned(),
+            key: None,
         }
     } else {
         MailCommand::Log {
@@ -547,6 +548,7 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
         from: CONTROLLER.to_owned(),
         topic: ALIAS.to_owned(),
         text: TEXT.to_owned(),
+        key: None,
     })
     .unwrap();
     let logged = send(log_of(ALIAS)).unwrap();

@@ -3025,7 +3025,11 @@ impl PeerSession {
         self.still_sendable(epoch, delivery.sender.automation.is_some())
             .map_err(SendFailure::unavailable)?;
         let message_id = delivery.message_id.clone();
-        let mut receipt = *link.publish(delivery).await.map_err(SendFailure::from)?;
+        let mut receipt = *link
+            .publish(delivery, None)
+            .await
+            .answer
+            .map_err(SendFailure::from)?;
         if receipt.message_id != message_id {
             return Err(SendFailure::unavailable(FOREIGN_RECEIPT));
         }
@@ -3038,7 +3042,13 @@ impl PeerSession {
         let earlier = state
             .publications
             .get(request_id)
-            .and_then(|publication| publication.receipt.as_ref())
+            .and_then(|publication| publication.receipt.as_ref());
+        // The hub records no skipped count for a publication without a
+        // retry key, so a retry keeps the one its first answer gave.
+        if let Some(earlier) = earlier {
+            receipt.skipped = earlier.skipped;
+        }
+        let earlier = earlier
             .filter(|earlier| earlier.recipients.len() == receipt.recipients.len())
             .map(|earlier| earlier.recipients.clone());
         for (index, recipient) in receipt.recipients.iter_mut().enumerate() {
@@ -3333,7 +3343,10 @@ impl PeerSession {
         if let Err(reason) = self.still_sendable(epoch, delivery.sender.automation.is_some()) {
             return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(&reason));
         }
-        let receipt = link.send(delivery.target.clone(), delivery).await;
+        let receipt = link
+            .send(delivery.target.clone(), delivery, None)
+            .await
+            .answer;
         if receipt.message_id != message_id {
             return SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(FOREIGN_RECEIPT));
         }
@@ -5087,7 +5100,7 @@ mod tests {
         MailRouter, MemoryMailStore, RouterOptions,
     };
     use super::mail::{
-        CommandAnswer, Directory, HUB_LOST, HubStatus, MailCommand, MailFuture, MailLink,
+        Answered, CommandAnswer, Directory, HUB_LOST, HubStatus, MailCommand, MailFuture, MailLink,
     };
     use super::script::tests::{hosted, script, script_hub, script_publish, script_send};
     use super::setup::HubReach;
@@ -9564,13 +9577,18 @@ mod tests {
             Box::pin(async { Ok(Directory::default()) })
         }
 
-        fn send(&self, _target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {
+        fn send(
+            &self,
+            _target: String,
+            delivery: Delivery,
+            _key: Option<String>,
+        ) -> MailFuture<'_, Answered<SendReceipt>> {
             let (status, message_id) = match lock(&self.answers).pop_front().unwrap() {
                 HubAnswer::Status(status) => (status, delivery.message_id.clone()),
                 HubAnswer::Mismatched => (STATUS_QUEUED, token().unwrap()),
             };
             lock(&self.sent).push(delivery);
-            Box::pin(async move { SendReceipt::new(status, &message_id, None) })
+            Box::pin(async move { Answered::fresh(SendReceipt::new(status, &message_id, None)) })
         }
 
         fn roster(&self, _peers: Vec<PeerInfo>) -> MailFuture<'_, ()> {
@@ -9668,8 +9686,15 @@ mod tests {
             Box::pin(async { Ok(Directory::default()) })
         }
 
-        fn send(&self, _target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {
-            Box::pin(async move { SendReceipt::new(STATUS_UNKNOWN, &delivery.message_id, None) })
+        fn send(
+            &self,
+            _target: String,
+            delivery: Delivery,
+            _key: Option<String>,
+        ) -> MailFuture<'_, Answered<SendReceipt>> {
+            Box::pin(async move {
+                Answered::fresh(SendReceipt::new(STATUS_UNKNOWN, &delivery.message_id, None))
+            })
         }
 
         fn roster(&self, _peers: Vec<PeerInfo>) -> MailFuture<'_, ()> {
