@@ -43,3 +43,8 @@ export function pictureNote(omitted: readonly string[]): string {
 export function imageTooLarge(bytes: number): string {
   return `Pasted images over ${bytes / 1024 / 1024} MiB do not go into a drawing.`
 }
+
+/** Why the editor refuses a paste whose images hold over `bytes` together. */
+export function pasteTooLarge(bytes: number): string {
+  return `Pasted images over ${bytes / 1024 / 1024} MiB together do not go into a drawing.`
+}

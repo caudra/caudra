@@ -238,3 +238,25 @@ test("an editor that goes with edits saves them first, and changes after it went
   await settle()
   expect(calls).toHaveLength(1)
 })
+
+test.each<[string, () => Promise<unknown> | null]>([
+  ["a save asked for", () => saver.drain()],
+  ["the editor going", () => saver.release()],
+])("input on its way into an editor that shows no edit yet is an edit, and %s writes it once the editor admits it", async (_, flush) => {
+  let pending = true
+  let admit = (_text: string) => {}
+  saver.attach(
+    () => new Promise((resolve) => (admit = resolve)),
+    () => pending
+  )
+  expect(saver.clean()).toBe(false)
+  const flushed = flush()
+  await settle()
+
+  pending = false
+  admit("arrived")
+  await settle()
+  calls[0].answer(FIRST_SAVE)
+  await flushed
+  expect([calls.map(({ text }) => text), saver.clean()]).toEqual([["arrived"], true])
+})

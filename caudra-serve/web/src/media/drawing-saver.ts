@@ -34,6 +34,7 @@ export class DrawingSaver {
   /** The versions of the file this editor opened or wrote. */
   private readonly versions: Set<string>
   private scene: (() => Promise<string>) | null = null
+  private pending: () => boolean = () => false
   private touched = false
   /** The signature of the scene the file holds, as far as the saver knows. */
   private filed: string | null = null
@@ -77,9 +78,11 @@ export class DrawingSaver {
   }
 
   /** Reads the editor's scene as the file's text whenever a save starts, once the editor has
-   * admitted what the scene holds. */
-  attach(scene: () => Promise<string>) {
+   * admitted what the scene holds. While `pending` says input is on its way into the editor, such
+   * as an image it verifies, the editor holds an edit, whatever the scene shows yet. */
+  attach(scene: () => Promise<string>, pending: () => boolean = () => false) {
     this.scene = scene
+    this.pending = pending
   }
 
   /** Tells the saver that the person pointed or typed in the editor. */
@@ -102,7 +105,7 @@ export class DrawingSaver {
 
   /** Whether the editor holds nothing the file lacks, with no save on its way. */
   clean(): boolean {
-    return !this.edited && this.flight === null && this.queued === null
+    return !this.edited && !this.pending() && this.flight === null && this.queued === null
   }
 
   /** Saves the edits now, once the save in flight ends. Resolves once the file holds them, and
@@ -157,7 +160,7 @@ export class DrawingSaver {
 
   private send(): Promise<void> {
     const { scene, base } = this
-    if (!this.edited || scene === null) return Promise.resolve()
+    if ((!this.edited && !this.pending()) || scene === null) return Promise.resolve()
     clearTimeout(this.delay)
     this.edited = false
     this.filed = this.latest

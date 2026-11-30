@@ -8,6 +8,11 @@ export const LINK_HREF = "EXCALIDRAW_LINK_HREF"
 /** What the drawing editor calls on the package's API to put image files into the drawing as images,
  * and only as images. */
 export const INSERT_IMAGES = "insertImages"
+/** What the drawing editor calls on the package's API to hear of each insert of image files, from
+ * any tool, paste, or drop, as it starts: the promise of the insert. */
+export const WATCH_IMAGE_INSERTS = "watchImageInserts"
+const UNWATCHED_INSERT = "insertImagesUnwatched"
+const INSERT_WATCHER = "imageInsertWatcher"
 const PACKAGE_ENTRY = /[\\/]@excalidraw[\\/]excalidraw[\\/]dist[\\/](dev|prod)[\\/]index\.js$/
 const LOCK = "__caudraLocked"
 const PRELUDE = `const ${LOCK} = (action) => {
@@ -48,9 +53,17 @@ const EDITS: readonly Edit[] = [
     prod: ['ss("a",{href:xb(t.link||""),', `ss("a",{href:window.${LINK_HREF}?.(t.link||""),`],
   },
   {
-    what: "lets the editor insert image files as images",
-    dev: ["addFiles: this.addFiles,", `addFiles: this.addFiles,\n      ${INSERT_IMAGES}: this.insertImages,`],
-    prod: ["addFiles:this.addFiles,", `addFiles:this.addFiles,${INSERT_IMAGES}:this.insertImages,`],
+    what: "lets the editor insert image files as images, and hear of each insert",
+    dev: ["addFiles: this.addFiles,", `addFiles: this.addFiles,\n      ${INSERT_IMAGES}: this.insertImages,\n      ${WATCH_IMAGE_INSERTS}: (watch) => {\n        this.${INSERT_WATCHER} = watch;\n      },`],
+    prod: ["addFiles:this.addFiles,", `addFiles:this.addFiles,${INSERT_IMAGES}:this.insertImages,${WATCH_IMAGE_INSERTS}:t=>{this.${INSERT_WATCHER}=t},`],
+  },
+  {
+    what: "inserts image files through one method that reports each insert",
+    dev: [
+      '__publicField(this, "insertImages", async (imageFiles, sceneX, sceneY) => {',
+      `__publicField(this, "insertImages", (...inserted) => {\n      const inserting = this.${UNWATCHED_INSERT}(...inserted);\n      this.${INSERT_WATCHER}?.(inserting);\n      return inserting;\n    });\n    __publicField(this, "${UNWATCHED_INSERT}", async (imageFiles, sceneX, sceneY) => {`,
+    ],
+    prod: ['y(this,"insertImages",async(n,o,r)=>{', `y(this,"insertImages",(...n)=>{let o=this.${UNWATCHED_INSERT}(...n);return this.${INSERT_WATCHER}?.(o),o});y(this,"${UNWATCHED_INSERT}",async(n,o,r)=>{`],
   },
 ]
 

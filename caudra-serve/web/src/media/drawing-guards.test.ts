@@ -1,14 +1,16 @@
 import { expect, test } from "bun:test"
 
 import { PNG_URL } from "#web/test/excalidraw"
-import { Admission, dropRefusal, pasteRefusal, verifiedImage, type Placed, type Shown } from "./drawing-guards"
-import { DROP_REFUSED, EMBED_REFUSED, IMAGE_REFUSED, imageTooLarge, PASTE_REFUSED, UNFILED_IMAGE, WEB_IMAGE_REFUSED } from "./drawing-words"
+import { DRAWING_LIMITS } from "@/drawing/limits"
+import { Admission, dropRefusal, imageFileId, pasteRefusal, rekeyPaste, verifiedImage, type Placed, type Shown } from "./drawing-guards"
+import { DROP_REFUSED, EMBED_REFUSED, IMAGE_REFUSED, imageTooLarge, PASTE_REFUSED, pasteTooLarge, UNFILED_IMAGE, WEB_IMAGE_REFUSED } from "./drawing-words"
 
 const PNG = "image/png"
 const JPEG = "image/jpeg"
 const PNG_BYTES = Uint8Array.from(atob(PNG_URL.slice(PNG_URL.indexOf(",") + 1)), (char) => char.charCodeAt(0))
 const MAX_IMAGE_BYTES = 1024
 const REFUSED = "refused"
+const MAX_ROUNDS = 1_000
 const BOX: Placed = { id: "box", type: "rectangle" }
 const PHOTO: Placed = { id: "photo", type: "image", fileId: "photo-file" }
 const OTHER_PHOTO: Placed = { id: "other", type: "image", fileId: "other-file" }
@@ -84,15 +86,22 @@ test("a paste of an image file over the bytes an inserted image may hold is refu
 function admission() {
   const checks: { ids: string[]; answer: (refusal: string | null) => void }[] = []
   const refused: [string[], string][] = []
-  const admitting = new Admission<Shown>(
+  const admitting = new Admission<Shown, Shown>(
+    (scene) => scene,
     ({ elements }) => new Promise((answer) => checks.push({ ids: elements.map(({ id }) => id), answer })),
     (ids, reason) => refused.push([[...ids], reason])
   )
   return { admitting, checks, refused }
 }
 
+/** Lets the admission run until it asked `count` checks, failing when it never does. */
+async function asked(checks: readonly unknown[], count: number) {
+  for (let round = 0; round < MAX_ROUNDS && checks.length < count; round++) await Promise.resolve()
+  expect(checks).toHaveLength(count)
+}
+
 const scene = (elements: Placed[], files: Record<string, unknown> = { [PHOTO_FILE.id]: PHOTO_FILE }): Shown => ({ elements, files })
-const settledIds = async (admitting: Admission<Shown>) => (await admitting.settled())?.elements.map(({ id }) => id)
+const settledIds = async (admitting: Admission<Shown, Shown>) => (await admitting.settled())?.elements.map(({ id }) => id)
 
 test("the images a drawing opens with need no check, and an image moved is no new image", async () => {
   const { admitting, checks } = admission()
@@ -152,7 +161,7 @@ test("a save waits for images on their way into the editor, and takes what the s
 
   expect(saved).toBeUndefined()
   insert()
-  while (checks.length === 0) await Promise.resolve()
+  await asked(checks, 1)
   checks[0].answer(null)
   await settling
   expect(saved).toEqual([BOX.id, PHOTO.id])
@@ -198,7 +207,8 @@ test("images shown together are checked together, and refused together", async (
 
 test("a check that fails refuses the images it checks", async () => {
   const refused: string[] = []
-  const admitting = new Admission<Shown>(
+  const admitting = new Admission<Shown, Shown>(
+    (scene) => scene,
     () => Promise.reject(new Error("failed")),
     (ids) => refused.push(...ids)
   )
@@ -207,4 +217,107 @@ test("a check that fails refuses the images it checks", async () => {
 
   expect(await settledIds(admitting)).toEqual([BOX.id])
   expect(refused).toEqual([PHOTO.id])
+})
+
+test("a save after an added image moves, once its check admitted it, waits for a check of the scene it writes", async () => {
+  const { admitting, checks } = admission()
+  const moved = { ...PHOTO, x: 10 } as Placed
+  admitting.change(scene([BOX]))
+  admitting.change(scene([BOX, PHOTO]))
+  checks[0].answer(null)
+  admitting.change(scene([BOX, moved]))
+  const settling = admitting.settled()
+  await asked(checks, 2)
+  checks[1].answer(REFUSED)
+
+  expect((await settling)?.elements).toEqual([BOX])
+})
+
+test("a check admits only the scene it checked, so a scene that changed while it ran is checked again", async () => {
+  const { admitting, checks } = admission()
+  const moved = { ...PHOTO, x: 10 } as Placed
+  admitting.change(scene([BOX]))
+  admitting.change(scene([BOX, PHOTO]))
+  admitting.change(scene([BOX, moved]))
+  const settling = admitting.settled()
+  checks[0].answer(null)
+  await asked(checks, 2)
+  checks[1].answer(null)
+
+  expect((await settling)?.elements).toEqual([BOX, moved])
+})
+
+test("images that undo and redo bring together, each admitted apart, are checked together", async () => {
+  const { admitting, checks, refused } = admission()
+  const files = { [PHOTO_FILE.id]: PHOTO_FILE, [OTHER_PHOTO.fileId!]: PHOTO_FILE }
+  admitting.change(scene([BOX], files))
+  admitting.change(scene([BOX, PHOTO], files))
+  checks[0].answer(null)
+  admitting.change(scene([BOX, OTHER_PHOTO], files))
+  await asked(checks, 2)
+  checks[1].answer(null)
+  await admitting.settled()
+  admitting.change(scene([BOX, PHOTO, OTHER_PHOTO], files))
+  const settling = settledIds(admitting)
+  await asked(checks, 3)
+  checks[2].answer(REFUSED)
+
+  expect([await settling, checks[2].ids, refused]).toEqual([[BOX.id], [BOX.id, PHOTO.id, OTHER_PHOTO.id], [[[PHOTO.id, OTHER_PHOTO.id], REFUSED]]])
+})
+
+test("a scene a check admitted saves again without another check", async () => {
+  const { admitting, checks } = admission()
+  admitting.change(scene([BOX]))
+  admitting.change(scene([BOX, PHOTO]))
+  checks[0].answer(null)
+  await settledIds(admitting)
+
+  expect([await settledIds(admitting), checks.length]).toEqual([[BOX.id, PHOTO.id], 1])
+})
+
+test.each<[string, (admitting: Admission<Shown, Shown>) => void]>([
+  ["an image placed without its file", (admitting) => admitting.change(scene([BOX, { ...PHOTO, fileId: null }], {}))],
+  ["an image on its way in", (admitting) => admitting.arriving(new Promise(() => {}))],
+])("once the editor goes, a save waits no longer for %s, and takes the scene admitted", async (_, arrive) => {
+  const { admitting } = admission()
+  admitting.change(scene([BOX]))
+  arrive(admitting)
+  const settling = settledIds(admitting)
+  expect(admitting.pending()).toBe(true)
+  admitting.release()
+
+  expect([await settling, admitting.pending()]).toEqual([[BOX.id], false])
+})
+
+test("a paste whose image files the drawing holds other bytes under, or named as a plain object's own fields, shows its own images under fresh ids", () => {
+  const held = { id: PHOTO_FILE.id, mimeType: PNG, dataURL: "data:image/png;base64,other" }
+  const same = { ...OTHER_PHOTO, fileId: "same-file" }
+  const inherited = { ...OTHER_PHOTO, id: "inherited", fileId: "constructor" }
+  const pasted = {
+    elements: [BOX, PHOTO, same, inherited],
+    files: { [PHOTO_FILE.id]: PHOTO_FILE, "same-file": { ...PHOTO_FILE, id: "same-file" }, constructor: { ...PHOTO_FILE, id: "constructor" } },
+  }
+  rekeyPaste(pasted, (id, { dataURL }) => id === held.id && dataURL !== held.dataURL)
+  const [, photo, kept, renamed] = pasted.elements
+
+  expect([kept.fileId, Object.keys(pasted.files).filter((id) => id !== photo.fileId && id !== renamed.fileId)]).toEqual(["same-file", ["same-file"]])
+  for (const { fileId } of [photo, renamed]) {
+    expect(fileId).toMatch(/^[0-9a-f]{40}$/)
+    expect(pasted.files[fileId!]).toEqual({ ...PHOTO_FILE, id: fileId! })
+  }
+})
+
+test("an image the drawing holds no other file for goes in under the digest of its bytes, and else under a fresh id", async () => {
+  const digest = new Bun.CryptoHasher("sha1").update(PNG_BYTES).digest("hex")
+
+  expect(await imageFileId(PNG_BYTES, () => false)).toBe(digest)
+  const fresh = await imageFileId(PNG_BYTES, (id) => id === digest)
+  expect([fresh === digest, fresh]).toEqual([false, expect.stringMatching(/^[0-9a-f]{40}$/)])
+})
+
+test.each<[string, Record<string, unknown>, string]>([
+  ["one image file past the bytes, before it is decoded", { [PHOTO_FILE.id]: { ...PHOTO_FILE, dataURL: `data:${PNG};base64,${"A".repeat(4 * 1024)}` } }, imageTooLarge(MAX_IMAGE_BYTES)],
+  ["image files past a drawing's bytes together", Object.fromEntries(Array.from({ length: 6 }, (_, at) => [`f${at}`, { id: `f${at}`, mimeType: PNG, dataURL: `data:${PNG};base64,${"A".repeat(4 * 1024 * 1024)}` }])), pasteTooLarge(DRAWING_LIMITS.bytes)],
+])("a paste of %s is refused", (_, files, refusal) => {
+  expect(pasteRefusal({ files }, MAX_IMAGE_BYTES)).toBe(refusal)
 })

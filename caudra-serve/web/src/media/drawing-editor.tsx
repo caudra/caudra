@@ -8,7 +8,7 @@ import { toast } from "sonner"
 
 import { linkable } from "@/chat/markdown-blocks"
 import type { DrawingScene } from "@/drawing/scene"
-import { Admission, dropRefusal, pasteRefusal, verifiedImage } from "./drawing-guards"
+import { Admission, dropRefusal, imageFileId, pasteRefusal, rekeyed, rekeyPaste, verifiedBytes, verifiedImage, type Placed } from "./drawing-guards"
 import { editRefusal } from "./drawing-render"
 import type { DrawingSaver } from "./drawing-saver"
 
@@ -40,14 +40,16 @@ const LOCAL = "local"
 const IMAGE = "image"
 /** The `status` of an image element whose file the drawing holds. */
 const SAVED_IMAGE = "saved" as const
-/** The digest the pinned Excalidraw names an image file by. */
-const FILE_ID_DIGEST = "SHA-1"
 /** What the person does in the editor that marks a change after it as theirs. */
 const TOUCHES = ["pointerdown", "keydown", "paste"] as const
 
 type Scene = { elements: readonly OrderedExcalidrawElement[]; appState: AppState; files: BinaryFiles }
-/** The package's API with what the lockdown adds: putting image files into the drawing as images. */
-type LockedDownApi = ExcalidrawImperativeAPI & { insertImages?: (files: File[], sceneX: number, sceneY: number) => Promise<void> }
+/** The package's API with what the lockdown adds: putting image files into the drawing as images,
+ * and hearing of each such insert, from any tool, as it starts. */
+type LockedDownApi = ExcalidrawImperativeAPI & {
+  insertImages?: (files: File[], sceneX: number, sceneY: number) => Promise<void>
+  watchImageInserts?: (watch: (inserting: Promise<void>) => void) => void
+}
 
 window.EXCALIDRAW_EXPORT_SOURCE = FILE_SOURCE
 window.EXCALIDRAW_LINK_HREF = (link) => linkable(link) ?? undefined
@@ -62,11 +64,14 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
   const shownTheme = useRef(theme)
   shownTheme.current = theme
   const reported = useRef<{ signature: string; files: BinaryFiles } | null>(null)
+  /** The ids this editor named image files by from their bytes. */
+  const named = useRef(new Set<string>())
   const initialData = useMemo(() => editorInput(drawing), [drawing])
   const admission = useMemo(
     () =>
-      new Admission<Scene>(
-        (scene) => editRefusal(fileText(scene), shownTheme.current),
+      new Admission<Scene, string>(
+        fileText,
+        (text) => editRefusal(text, shownTheme.current),
         (ids, reason) => {
           const api = excalidraw.current
           api?.updateScene({
@@ -80,14 +85,46 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
     []
   )
 
-  useEffect(
-    () =>
-      saver.attach(async () => {
-        const scene = await admission.settled()
-        return scene ? fileText(scene) : saver.saved.text
-      }),
-    [saver, admission]
-  )
+  useEffect(() => {
+    saver.attach(
+      async () => (await admission.settled()) ?? saver.saved.text,
+      () => admission.pending()
+    )
+    return () => admission.release()
+  }, [saver, admission])
+
+  /** Takes the scene the editor shows now, unless it is the one it took last. */
+  const report = (elements: readonly OrderedExcalidrawElement[], appState: AppState, files: BinaryFiles) => {
+    const signature = signatureOf(elements, appState)
+    if (signature === reported.current?.signature && files === reported.current.files) return
+    reported.current = { signature, files }
+    admission.change({ elements, appState, files })
+    saver.change(signature)
+  }
+  const reportNow = (api: LockedDownApi) => report(api.getSceneElementsIncludingDeleted(), api.getAppState(), api.getFiles())
+
+  /** Whether the drawing holds a file under `id` that this editor did not name from the bytes that
+   * would go in under it now. */
+  const foreign = (id: string) => Object.hasOwn(excalidraw.current?.getFiles() ?? {}, id) && !named.current.has(id)
+
+  const chosenImage = async (file: File): Promise<string> => {
+    const bytes = await verifiedBytes(file)
+    if (typeof bytes === "string") throw new Error(bytes)
+    const id = await imageFileId(bytes, foreign)
+    named.current.add(id)
+    return id
+  }
+
+  const takePaste = (pasted: unknown): boolean => {
+    const refusal = pasteRefusal(pasted, MAX_IMAGE_BYTES)
+    if (refusal) {
+      toast.error(refusal)
+      return false
+    }
+    const files = excalidraw.current?.getFiles() ?? {}
+    rekeyPaste(pasted as Parameters<typeof rekeyPaste>[0], (id, { dataURL }) => (Object.hasOwn(files, id) ? files[id].dataURL !== dataURL : named.current.has(id)))
+    return true
+  }
 
   useEffect(() => {
     const element = root.current
@@ -104,7 +141,7 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
       const api = excalidraw.current
       if (api === null) return
       touch(event)
-      admission.arriving(insertImages(api, event, files).then(() => admission.change({ elements: api.getSceneElementsIncludingDeleted(), appState: api.getAppState(), files: api.getFiles() })))
+      admission.arriving(insertImages(api, event, files))
     }
     for (const kind of TOUCHES) element.addEventListener(kind, touch, true)
     element.addEventListener("drop", drop, true)
@@ -126,19 +163,19 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
         imageOptions={IMAGE_OPTIONS}
         validateEmbeddable={refuseEmbeds}
         generateIdForFile={chosenImage}
-        onPaste={refusePaste}
+        onPaste={takePaste}
         onLinkOpen={(element, event) => {
           event.preventDefault()
           if (element.link) openLink(element.link)
         }}
-        onExcalidrawAPI={(api) => (excalidraw.current = api)}
-        onChange={(elements, appState, files) => {
-          const signature = signatureOf(elements, appState)
-          if (signature === reported.current?.signature && files === reported.current.files) return
-          reported.current = { signature, files }
-          admission.change({ elements, appState, files })
-          saver.change(signature)
+        onExcalidrawAPI={(api: LockedDownApi | null) => {
+          excalidraw.current = api
+          api?.watchImageInserts?.((inserting) => {
+            const landed = () => reportNow(api)
+            admission.arriving(inserting.then(landed, landed))
+          })
         }}
+        onChange={report}
       >
         <MainMenu>
           <MainMenu.DefaultItems.SearchMenu />
@@ -153,11 +190,12 @@ export default function DrawingEditor({ drawing, title, theme, saver, openLink }
 
 /** What the editor opens: the elements and images of `drawing`, framed to show all of it, with its
  * canvas colour and the settings its file keeps, and no other state the file holds. */
-function editorInput({ elements, files, background, settings }: DrawingScene): ExcalidrawInitialDataState {
+function editorInput(drawing: DrawingScene): ExcalidrawInitialDataState {
+  const { elements, files } = rekeyed(drawing.elements as unknown as readonly Placed[], drawing.files)
   const created = Date.now()
   return {
     elements: elements as unknown as ExcalidrawInitialDataState["elements"],
-    appState: { ...settings, viewBackgroundColor: background },
+    appState: { ...drawing.settings, viewBackgroundColor: drawing.background },
     files: Object.fromEntries(Object.entries(files).map(([id, file]) => [id, { ...file, created }])) as BinaryFiles,
     scrollToContent: true,
   }
@@ -177,29 +215,16 @@ function signatureOf(elements: readonly OrderedExcalidrawElement[], appState: Ap
   return JSON.stringify([getSceneVersion(elements), FILED_STATE.map((field) => appState[field])])
 }
 
-/** Names an image the pinned Excalidraw inserts as it would, by the digest of its bytes, once they
- * are an image of the type it claims that a picture of the drawing draws: throwing stops the insert,
- * and the editor shows the message. */
-async function chosenImage(file: File): Promise<string> {
-  const verified = await verifiedImage(file)
-  if (typeof verified === "string") throw new Error(verified)
-  const digest = new Uint8Array(await crypto.subtle.digest(FILE_ID_DIGEST, await verified.arrayBuffer()))
-  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("")
-}
-
-function refusePaste(pasted: unknown): boolean {
-  const refusal = pasteRefusal(pasted, MAX_IMAGE_BYTES)
-  if (refusal) toast.error(refusal)
-  return refusal === null
-}
-
 /** Puts the image files `files` into the drawing as images where `at` dropped them, once each is
  * verified, and none when one is not. */
 async function insertImages(api: LockedDownApi, at: { clientX: number; clientY: number }, files: readonly File[]) {
-  const verified = await Promise.all(files.map(verifiedImage))
-  const refusal = verified.find((image) => typeof image === "string")
-  if (refusal !== undefined) return void toast.error(refusal)
+  const verified: File[] = []
+  for (const file of files) {
+    const image = await verifiedImage(file)
+    if (typeof image === "string") return void toast.error(image)
+    verified.push(image)
+  }
   if (!api.insertImages) return
   const { x, y } = viewportCoordsToSceneCoords(at, api.getAppState())
-  await api.insertImages(verified as File[], x, y)
+  await api.insertImages(verified, x, y)
 }

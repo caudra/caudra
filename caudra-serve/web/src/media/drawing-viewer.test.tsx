@@ -781,3 +781,94 @@ test("edits a going editor's file refuses wait for the drawing's next view, whic
 
   expect(disk.writes.at(-1)).toEqual({ path: COPY_NAME, base: null, text: savedText([MOVED]) })
 })
+
+/** Has the person drop `files` on the editor, whose package puts each into the scene as `PHOTO`
+ * once the editor hands them on, and holds the reading of each file until the function this
+ * answers runs. */
+function dropHeld(): () => void {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => (release = resolve))
+  class HeldFile extends File {
+    override async arrayBuffer() {
+      await held
+      return super.arrayBuffer()
+    }
+  }
+  const insertImages = async () => editor().onChange([BOX, PHOTO] as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, PHOTO_FILES)
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getSceneElementsIncludingDeleted: () => [BOX, PHOTO], updateScene: () => {}, getAppState: () => ({}), insertImages }))
+  const drop = new Event("drop", { bubbles: true, cancelable: true })
+  Object.defineProperty(drop, "dataTransfer", { value: { files: [new HeldFile([PNG_BYTES], "photo.png", { type: "image/png" })] } })
+  editorRoot()!.dispatchEvent(drop)
+  return release
+}
+
+test.each<[string, (gate: ReturnType<typeof createSendGate>) => Promise<unknown>]>([
+  ["Done", async () => button(DONE).click()],
+  ["a prompt", (gate) => gate.pass(SESSION)],
+])("%s on an editor that shows no edit waits for an image it is still verifying, and saves it", async (_, leave) => {
+  const disk = new Disk()
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
+  await editing()
+  changeTo([BOX])
+  const release = dropHeld()
+  let left = false
+  act(() => void leave(gate).then(() => (left = true)))
+  await settle()
+  expect([disk.writes, editorRoot() !== null]).toEqual([[], true])
+
+  release()
+  await settle()
+  expect(writtenIds(disk)).toEqual([[BOX.id, PHOTO.id]])
+  await settled(() => left || editorRoot() === null)
+})
+
+test("an editor that goes while an image waits for its file holds no prompt afterwards", async () => {
+  new Disk()
+  const gate = createSendGate(() => () => undefined)
+  store.setState({ flushBeforeSend: gate.register })
+  await editing()
+  changeTo([BOX])
+  touch()
+  act(() => editor().onChange([BOX, { ...PHOTO, fileId: null }] as EditorProps["initialData"]["elements"], { viewBackgroundColor: "#ffffff" }, {}))
+
+  act(() => mounted.pop()!.unmount())
+  let passed = false
+  void gate.pass(SESSION).then(() => (passed = true))
+  await settle()
+  expect([passed, gate.holds(SESSION)]).toEqual([true, false])
+})
+
+test("an image goes in under a fresh id when the drawing holds another file under its digest, and under its digest again once the editor named that from its bytes", async () => {
+  await editing()
+  const files: Record<string, object> = { [PNG_ID]: { id: PNG_ID, mimeType: "image/png", dataURL: TALL_PNG_URL } }
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getFiles: () => files }))
+  const name = () => (editor().generateIdForFile as (file: File) => Promise<string>)(new File([PNG_BYTES], "image.png", { type: "image/png" }))
+  const foreign = await name()
+  delete files[PNG_ID]
+  const own = await name()
+  files[PNG_ID] = { id: PNG_ID, mimeType: "image/png", dataURL: PNG_URL }
+
+  expect([foreign === PNG_ID, own, await name()]).toEqual([false, PNG_ID, PNG_ID])
+})
+
+test("pasted elements whose image file id the drawing holds other bytes under show their own image", async () => {
+  await editing()
+  act(() => (editor().onExcalidrawAPI as (api: object) => void)({ getFiles: () => ({ shared: { id: "shared", mimeType: "image/png", dataURL: TALL_PNG_URL } }) }))
+  const pasted: { elements: { fileId: string }[]; files: Record<string, object> } = { elements: [{ ...PHOTO, fileId: "shared" }], files: { shared: { id: "shared", mimeType: "image/png", dataURL: PNG_URL } } }
+
+  expect((editor().onPaste as (data: object) => boolean)(pasted)).toBe(true)
+  const [{ fileId }] = pasted.elements
+  expect([fileId === "shared", pasted.files]).toEqual([false, { [fileId]: { id: fileId, mimeType: "image/png", dataURL: PNG_URL } }])
+})
+
+test("an image whose file id a plain object holds as its own field opens in the editor under a fresh id", async () => {
+  mount(FILE_ITEM, snapshot(drawing([BOX, { ...PHOTO, fileId: "constructor" }], { files: { constructor: { id: "constructor", mimeType: "image/png", dataURL: PNG_URL } } })))
+  await settled(() => pictures().length === 1)
+  await act(async () => button(EDIT).click())
+  await settled(() => shownDrawings.editor !== undefined)
+  const { elements, files } = editor().initialData as unknown as { elements: { fileId?: string }[]; files: Record<string, { id: string; dataURL: string }> }
+  const fileId = elements[1].fileId!
+
+  expect([fileId === "constructor", Object.keys(files), files[fileId]?.dataURL]).toEqual([false, [fileId], PNG_URL])
+})

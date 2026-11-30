@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
-import { excalidrawBuild, INSERT_IMAGES, LINK_HREF, lockedDown, type Build } from "./excalidraw-lockdown"
+import { excalidrawBuild, INSERT_IMAGES, LINK_HREF, lockedDown, WATCH_IMAGE_INSERTS, type Build } from "./excalidraw-lockdown"
 
 const PACKAGE = resolve(import.meta.dirname, "../node_modules/@excalidraw/excalidraw/dist")
 const BUILDS: readonly Build[] = ["dev", "prod"]
@@ -23,6 +23,7 @@ test.each(BUILDS)("the pinned %s build locks down whole", (build) => {
   expect(locked).not.toContain(LAUNCH_CONSUMER[build])
   expect(locked).toContain(`window.${LINK_HREF}?.(`)
   expect(locked).toContain(`${INSERT_IMAGES}:`)
+  expect(locked).toContain(`${WATCH_IMAGE_INSERTS}:`)
 })
 
 test.each(BUILDS)("a %s build without a place an edit expects fails the lockdown", (build) => {
