@@ -9,18 +9,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use caudra_agent::code::sheet::engine::Engine;
 use caudra_agent::code::sheet::{SheetError, require_xlsx, within_bound};
 use caudra_files::fs::confined::{self, Root};
+use futures_util::StreamExt;
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderName, StatusCode};
 use serde::Deserialize;
-use tokio::sync::Semaphore;
-use tokio::task::JoinError;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::timeout;
 use url::form_urlencoded;
 
@@ -54,6 +54,14 @@ pub(super) const MAX_CONVERSIONS: usize = 4;
 pub(super) const CONVERSION_WAIT: Duration = Duration::from_secs(5);
 pub(super) const CONVERSIONS_BUSY: &str =
     "Too many workbooks are converting. Try again in a moment";
+/// How long an admitted conversion's body may take to arrive whole, so a slow upload never keeps
+/// one of [`CONVERSIONS`].
+pub(super) const BODY_DEADLINE: Duration = match cfg!(test) {
+    true => Duration::from_secs(1),
+    false => Duration::from_secs(30),
+};
+pub(super) const BODY_TOO_SLOW: &str = "The workbook took too long to arrive. Try again";
+pub(super) const BODY_CUT: &str = "The workbook did not arrive whole. Try again";
 pub(crate) const WORKBOOK_FAILED: &str = "The workbook could not be converted or saved. Try again, and see the server log if it keeps failing";
 
 pub(super) static CONVERSIONS: Semaphore = Semaphore::const_new(MAX_CONVERSIONS);
@@ -185,10 +193,13 @@ pub(super) async fn sheet(
         .map_err(refused)
 }
 
-/// Lets a conversion's body in only while one of [`CONVERSIONS`] is free, waiting no longer than
-/// [`CONVERSION_WAIT`] for one, so a burst of uploads never holds more than that many bodies or
-/// queues more blocking work. A body declared past the workbook bound is refused unread.
-pub(super) async fn conversion_permit(request: Request, next: Next) -> Result<Response, ApiError> {
+/// The `.xlsx` bytes a viewer already holds, such as a side of a diff, in the engine's encoding,
+/// under the bounds and limits a worktree's workbook opens under. Nothing is stored. A body
+/// declared past the workbook bound is refused unread. The rest wait no longer than
+/// [`CONVERSION_WAIT`] for one of [`CONVERSIONS`], so a burst of uploads never holds more than that
+/// many bodies or queues more blocking work, and must arrive within [`BODY_DEADLINE`]. The
+/// conversion keeps its slot until the engine is done with the body, even when the page is gone.
+pub(super) async fn convert_bytes(request: Request) -> Result<Converted, ApiError> {
     let declared = request
         .headers()
         .get(CONTENT_LENGTH)
@@ -196,21 +207,42 @@ pub(super) async fn conversion_permit(request: Request, next: Next) -> Result<Re
     if let Some(size) = declared {
         within_bound(size).map_err(refused)?;
     }
-    let _permit = timeout(CONVERSION_WAIT, CONVERSIONS.acquire())
+    let permit = timeout(CONVERSION_WAIT, CONVERSIONS.acquire())
         .await
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, CONVERSIONS_BUSY))?;
-    Ok(next.run(request).await)
-}
-
-/// The `.xlsx` bytes a viewer already holds, such as a side of a diff, in the engine's encoding,
-/// under the bounds and limits a worktree's workbook opens under. Nothing is stored.
-pub(super) async fn convert_bytes(body: Bytes) -> Result<Converted, ApiError> {
-    spawn_blocking(move || convert(&body))
+    let body = timeout(BODY_DEADLINE, bounded_body(request.into_body()))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, BODY_TOO_SLOW))??;
+    blocking_with(permit, move || convert(&body))
         .await
         .map_err(failed)?
         .map_err(refused)
+}
+
+/// `body` whole, refused once it passes the workbook bound.
+async fn bounded_body(body: Body) -> Result<Vec<u8>, ApiError> {
+    let mut stream = body.into_data_stream();
+    let mut read = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk: Bytes = chunk.map_err(|_| ApiError::bad(BODY_CUT))?;
+        read.extend_from_slice(&chunk);
+        within_bound(read.len() as u64).map_err(refused)?;
+    }
+    Ok(read)
+}
+
+/// `work` run off the async runtime with `permit` held until it returns, however long the caller
+/// waits for it.
+pub(super) fn blocking_with<R: Send + 'static>(
+    permit: SemaphorePermit<'static>,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> JoinHandle<R> {
+    spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
 }
 
 /// Saves the workbook a viewer sends in the engine's encoding as the `.xlsx` file at `path`:

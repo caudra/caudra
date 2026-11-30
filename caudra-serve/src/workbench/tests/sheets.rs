@@ -4,6 +4,7 @@ use std::future::ready;
 use std::io::{Cursor, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+use std::sync::mpsc;
 
 use axum::body::Bytes;
 use caudra_agent::code::sheet::book::{Book, CellInput};
@@ -18,6 +19,7 @@ use http::{Method, StatusCode};
 use reqwest::Body;
 use serde_json::{Value, json};
 use test_case::test_case;
+use tokio::time::timeout;
 use url::form_urlencoded;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -29,9 +31,9 @@ use crate::routes::NO_STORE;
 use crate::test_server::{RawReply, Reply, self_path};
 use crate::workbench::SHEET_CONVERT_PATH;
 use crate::workbench::sheets::{
-    CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, LOSSY, MAX_CONVERSIONS, SHEET_DROPPED_HEADER,
-    SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER, TAKEN, WORKBOOK_FAILED,
-    refusal,
+    BODY_TOO_SLOW, CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, LOSSY, MAX_CONVERSIONS,
+    SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER,
+    TAKEN, WORKBOOK_FAILED, blocking_with, refusal,
 };
 
 const BOOK: &str = "budget.xlsx";
@@ -678,6 +680,39 @@ fn bytes_past_the_conversions_at_once_wait_unread_and_are_refused() {
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(body["error"], CONVERSIONS_BUSY);
+}
+
+#[test]
+fn an_admitted_body_that_stops_arriving_is_refused_and_frees_its_slot() {
+    let fixture = Fixture::new();
+
+    let reply = convert_unread(&fixture, MAX_FILE_BYTES);
+
+    assert_eq!(reply.status, StatusCode::REQUEST_TIMEOUT);
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["error"], BODY_TOO_SLOW);
+    assert_eq!(CONVERSIONS.available_permits(), MAX_CONVERSIONS);
+}
+
+#[test]
+fn a_conversion_keeps_its_slot_until_the_engine_is_done_with_the_body() {
+    let fixture = Fixture::new();
+    let (finish, finished) = mpsc::channel::<()>();
+    fixture.server.block_on(async {
+        let permit = CONVERSIONS.acquire().await.unwrap();
+        drop(blocking_with(permit, move || finished.recv()));
+    });
+
+    assert_eq!(CONVERSIONS.available_permits(), MAX_CONVERSIONS - 1);
+    finish.send(()).unwrap();
+    let freed = fixture.server.block_on(async {
+        timeout(
+            CONVERSION_WAIT,
+            CONVERSIONS.acquire_many(MAX_CONVERSIONS as u32),
+        )
+        .await
+    });
+    assert!(freed.is_ok_and(|permits| permits.is_ok()));
 }
 
 #[test]
