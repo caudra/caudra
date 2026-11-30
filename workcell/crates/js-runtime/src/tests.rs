@@ -21,6 +21,7 @@ use crate::{
 mod delivery;
 mod durable;
 mod syntax;
+mod unhandled;
 
 const PRELUDE: &str = include_str!("test_prelude.js");
 const START_UNIX_MS: u64 = 1_767_225_600_000;

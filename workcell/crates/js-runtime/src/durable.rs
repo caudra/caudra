@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::future::Future;
+use std::mem;
 use std::time::Duration;
 
 use smol::future;
@@ -17,7 +18,10 @@ use crate::journal::{
     CallState, Entry, Journal, JournalDivergence, JournalError, Settlement, Signature,
     request_digest, source_digest,
 };
-use crate::{CallId, Error, HostCall, Image, Run, State, StopHandle, SyncHost, Termination};
+use crate::{
+    CallId, Error, HostCall, Image, Progress, Run, State, StopHandle, SyncHost, Termination,
+    Unhandled,
+};
 
 const MICROS_PER_MILLI: u64 = 1_000;
 
@@ -125,6 +129,8 @@ pub struct Step {
     /// dispatch them again.
     pub reattach: Vec<(HostCall, String)>,
     pub state: State,
+    /// Set on the step that ends the run, as [`Progress::unhandled`] is.
+    pub unhandled: Option<Unhandled>,
 }
 
 /// What becomes of the calls one step made, all of them already journaled.
@@ -336,17 +342,16 @@ impl<S: JournalSink> DurableRun<S> {
             .map(|(call, settlement)| (call, settlement.clone()))
             .collect();
         deliveries.sort_by_key(|(_, settlement)| settlement.seq);
-        let progress = self.run.start(source)?;
-        let mut admitted = self.admit(progress.calls, !deliveries.is_empty())?;
-        let mut state = progress.state;
+        let mut progress = self.run.start(source)?;
+        let mut admitted = self.admit(mem::take(&mut progress.calls), !deliveries.is_empty())?;
         for (index, (call, settlement)) in deliveries.iter().enumerate() {
-            if matches!(state, State::Terminated(_)) {
+            if matches!(progress.state, State::Terminated(_)) {
                 break;
             }
             self.sink.replaying(index, deliveries.len());
             self.advance_clock_to(settlement.at_unix_micros);
             let outcome = outcome(settlement);
-            let progress = match self.run.settle(*call, outcome) {
+            let mut next = match self.run.settle(*call, outcome) {
                 Err(Error::UnknownCall(_)) => Err(JournalDivergence::NotStarted {
                     seq: settlement.seq,
                     call: *call,
@@ -354,11 +359,11 @@ impl<S: JournalSink> DurableRun<S> {
                 .into()),
                 other => other.map_err(DurableError::from),
             }?;
-            admitted.extend(self.admit(progress.calls, index + 1 < deliveries.len())?);
-            state = progress.state;
+            admitted.extend(self.admit(mem::take(&mut next.calls), index + 1 < deliveries.len())?);
+            progress = progress.then(next);
         }
         let next = CallId(self.run.calls_made());
-        if !matches!(state, State::Terminated(_))
+        if !matches!(progress.state, State::Terminated(_))
             && let Some(entry) = self.journal.get(next)
         {
             return Err(JournalDivergence::Missing {
@@ -367,7 +372,7 @@ impl<S: JournalSink> DurableRun<S> {
             }
             .into());
         }
-        let step = self.resolve(admitted, state, now_unix_micros)?;
+        let step = self.resolve(admitted, progress, now_unix_micros)?;
         self.observe(&step.state)?;
         Ok(step)
     }
@@ -378,8 +383,8 @@ impl<S: JournalSink> DurableRun<S> {
         outcome: Result<&str, &str>,
         at_unix_micros: u64,
     ) -> Result<Step, DurableError> {
-        let (admitted, state) = self.apply(call, outcome, at_unix_micros)?;
-        self.resolve(admitted, state, at_unix_micros)
+        let (admitted, progress) = self.apply(call, outcome, at_unix_micros)?;
+        self.resolve(admitted, progress, at_unix_micros)
     }
 
     /// Settles every call `admitted` refuses, then every call each refusal lets the script make
@@ -388,7 +393,7 @@ impl<S: JournalSink> DurableRun<S> {
     fn resolve(
         &mut self,
         admitted: Admitted,
-        state: State,
+        progress: Progress,
         at_unix_micros: u64,
     ) -> Result<Step, DurableError> {
         let Admitted {
@@ -399,7 +404,8 @@ impl<S: JournalSink> DurableRun<S> {
         let mut step = Step {
             dispatch,
             reattach,
-            state,
+            state: progress.state,
+            unhandled: progress.unhandled,
         };
         let mut refusals = VecDeque::from(refuse);
         while let Some((call, refusal)) = refusals.pop_front() {
@@ -407,22 +413,24 @@ impl<S: JournalSink> DurableRun<S> {
                 break;
             }
             let rejection = self.policy.refusal(refusal);
-            let (more, state) = self.apply(call, Err(&rejection), at_unix_micros)?;
+            let (more, progress) = self.apply(call, Err(&rejection), at_unix_micros)?;
             step.dispatch.extend(more.dispatch);
             step.reattach.extend(more.reattach);
             refusals.extend(more.refuse);
-            step.state = state;
+            step.state = progress.state;
+            step.unhandled = step.unhandled.take().or(progress.unhandled);
         }
         Ok(step)
     }
 
-    /// Journals and applies one settlement, admitting the calls the script makes next.
+    /// Journals and applies one settlement, admitting the calls the script makes next. The
+    /// progress it returns has its calls taken into the admitted ones.
     fn apply(
         &mut self,
         call: CallId,
         outcome: Result<&str, &str>,
         at_unix_micros: u64,
-    ) -> Result<(Admitted, State), DurableError> {
+    ) -> Result<(Admitted, Progress), DurableError> {
         if let Some(deadline_unix_ms) = expired(&self.journal, at_unix_micros) {
             return Err(DurableError::DeadlineExpired { deadline_unix_ms });
         }
@@ -441,10 +449,10 @@ impl<S: JournalSink> DurableRun<S> {
             .settled(call, &settlement)
             .map_err(|error| DurableError::Sink(Box::new(error)))?;
         self.advance_clock_to(settlement.at_unix_micros);
-        let progress = self.run.settle(call, outcome)?;
-        let admitted = self.admit(progress.calls, false)?;
+        let mut progress = self.run.settle(call, outcome)?;
+        let admitted = self.admit(mem::take(&mut progress.calls), false)?;
         self.observe(&progress.state)?;
-        Ok((admitted, progress.state))
+        Ok((admitted, progress))
     }
 
     /// Checks calls the journal already holds against it and journals new ones, all in one

@@ -24,6 +24,8 @@ mod value;
 
 use std::time::Duration;
 
+use serde::Deserialize;
+
 pub use checker::{Category, Checked, Checker, Diagnostic, Location, SourceMap};
 pub use delivery::{Delivery, Divergence};
 pub use digest::{HEX_DIGEST_LEN, canonical_json, sha256_hex};
@@ -205,4 +207,30 @@ pub enum State {
 pub struct Progress {
     pub calls: Vec<HostCall>,
     pub state: State,
+    /// Set on the one step that ends the run: the script settled and no host call it made is
+    /// outstanding. `None` on every other step, and when describing them ran out of budget.
+    pub unhandled: Option<Unhandled>,
+}
+
+impl Progress {
+    /// This step and the `next` one taken as one.
+    fn then(mut self, next: Self) -> Self {
+        self.calls.extend(next.calls);
+        Self {
+            calls: self.calls,
+            state: next.state,
+            unhandled: self.unhandled.or(next.unhandled),
+        }
+    }
+}
+
+/// Promises that rejected while nothing handled them and never gained a handler, the script's own
+/// promise excluded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Unhandled {
+    /// The first rejections' reasons in rejection order, each described as a rejected script's
+    /// would be and cut to 4 KiB.
+    pub reasons: Vec<String>,
+    /// How many rejected past those.
+    pub more: usize,
 }

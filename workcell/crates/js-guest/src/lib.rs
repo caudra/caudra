@@ -47,6 +47,10 @@ const MODULE_LINE_OFFSET: u32 = 0;
 const UNKNOWN_POSITION: u32 = 0;
 const RANDOM_BITS: u32 = 53;
 const RANDOM_SHIFT: u32 = u64::BITS - RANDOM_BITS;
+/// Unhandled rejections [`unhandled`] describes; it counts the rest.
+const MAX_UNHANDLED: usize = 32;
+/// The most bytes of one unhandled rejection's description.
+const MAX_UNHANDLED_BYTES: usize = 4 << 10;
 
 type Intrinsics = (
     Date,
@@ -62,6 +66,8 @@ type Intrinsics = (
 
 type Resolvers = (Persistent<Function<'static>>, Persistent<Function<'static>>);
 type Hook = Option<Persistent<Function<'static>>>;
+/// A rejected promise and its reason.
+type Rejection = (Persistent<Value<'static>>, Persistent<Value<'static>>);
 
 /// The prelude's decoder and the optional hooks it carries as properties. A missing hook keeps the
 /// guest's own behaviour.
@@ -80,10 +86,15 @@ struct Guest {
     context: Context,
     bridge: Bridge,
     main: Option<Persistent<Promise<'static>>>,
+    /// What [`state`] answers once the script settled, so its hooks run once.
+    settled: Option<(i32, Vec<u8>)>,
 }
 
 thread_local! {
     static GUEST: RefCell<Option<Guest>> = const { RefCell::new(None) };
+    /// Promises that rejected with no handler and have not gained one since, in rejection order.
+    /// Kept apart from [`GUEST`], which is borrowed while the rejection tracker fills this.
+    static UNHANDLED: RefCell<Vec<Rejection>> = const { RefCell::new(Vec::new()) };
     static PENDING: RefCell<BTreeMap<u32, Resolvers>> = const { RefCell::new(BTreeMap::new()) };
     static TERMINATED: Cell<bool> = const { Cell::new(false) };
     static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -214,6 +225,24 @@ fn describe<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
         .unwrap_or_else(|| format!("{value:?}"))
 }
 
+/// QuickJS's rejection tracker. It runs inside engine calls, so it runs no JavaScript and touches
+/// nothing but [`UNHANDLED`]; [`unhandled`] describes the reasons later.
+fn track<'js>(ctx: Ctx<'js>, promise: Value<'js>, reason: Value<'js>, handled: bool) {
+    let promise = Persistent::save(&ctx, promise);
+    let gained_handler = UNHANDLED.with(|unhandled| {
+        let mut unhandled = unhandled.borrow_mut();
+        if !handled {
+            unhandled.push((promise, Persistent::save(&ctx, reason)));
+            return None;
+        }
+        let index = unhandled
+            .iter()
+            .position(|(tracked, _)| *tracked == promise)?;
+        Some(unhandled.remove(index))
+    });
+    drop(gained_handler);
+}
+
 fn with_guest(f: impl FnOnce(&mut Guest) -> i32) -> i32 {
     GUEST.with(|guest| match guest.borrow_mut().as_mut() {
         Some(guest) => f(guest),
@@ -243,6 +272,7 @@ fn init(prelude: Option<&str>, stack_limit: usize) -> i32 {
         }
         terminated()
     })));
+    runtime.set_host_promise_rejection_tracker(Some(Box::new(track)));
     let Ok(context) = Context::custom::<Intrinsics>(&runtime) else {
         return fail(CONTEXT_FAILED);
     };
@@ -257,6 +287,7 @@ fn init(prelude: Option<&str>, stack_limit: usize) -> i32 {
                     context,
                     bridge,
                     main: None,
+                    settled: None,
                 });
             });
             STATUS_OK
@@ -289,6 +320,7 @@ fn run(body: Option<&str>) -> i32 {
         match main {
             Ok(Some(main)) => {
                 guest.main = Some(main);
+                guest.settled = None;
                 STATUS_OK
             }
             Ok(None) => STATUS_TERMINATED,
@@ -453,31 +485,109 @@ fn state() -> i32 {
         return STATUS_TERMINATED;
     }
     with_guest(|guest| {
-        let Some(main) = guest.main.clone() else {
-            return fail(NOT_STARTED);
+        if let Some((status, output)) = &guest.settled {
+            OUTPUT.with(|cached| output.clone_into(&mut cached.borrow_mut()));
+            return *status;
+        }
+        let status = main_state(guest);
+        if matches!(status, STATUS_FULFILLED | STATUS_REJECTED) {
+            guest.settled = Some((status, OUTPUT.with(|output| output.borrow().clone())));
+        }
+        status
+    })
+}
+
+fn main_state(guest: &Guest) -> i32 {
+    let Some(main) = guest.main.clone() else {
+        return fail(NOT_STARTED);
+    };
+    guest.context.with(|ctx| {
+        let promise = match main.restore(&ctx) {
+            Ok(promise) => promise,
+            Err(error) => return fail(&error.to_string()),
         };
-        guest.context.with(|ctx| {
-            let promise = match main.restore(&ctx) {
-                Ok(promise) => promise,
-                Err(error) => return fail(&error.to_string()),
-            };
-            match promise.state() {
-                PromiseState::Pending => STATUS_PENDING,
-                PromiseState::Resolved => match promise.result::<Value>() {
-                    Some(Ok(value)) => fulfilled(&ctx, &guest.bridge, value),
-                    _ => fail(&describe(&ctx, ctx.catch())),
-                },
-                PromiseState::Rejected => {
-                    let hook = &guest.bridge.describe;
-                    let error = match promise.result::<Value>() {
-                        Some(Err(_)) => described(&ctx, hook, ctx.catch()),
-                        Some(Ok(value)) => described(&ctx, hook, value),
-                        None => String::new(),
-                    };
-                    set_output(&error);
-                    STATUS_REJECTED
-                }
+        match promise.state() {
+            PromiseState::Pending => STATUS_PENDING,
+            PromiseState::Resolved => match promise.result::<Value>() {
+                Some(Ok(value)) => fulfilled(&ctx, &guest.bridge, value),
+                _ => fail(&describe(&ctx, ctx.catch())),
+            },
+            PromiseState::Rejected => {
+                let hook = &guest.bridge.describe;
+                let error = match promise.result::<Value>() {
+                    Some(Err(_)) => described(&ctx, hook, ctx.catch()),
+                    Some(Ok(value)) => described(&ctx, hook, value),
+                    None => String::new(),
+                };
+                set_output(&error);
+                STATUS_REJECTED
             }
+        }
+    })
+}
+
+/// The promises that rejected with nothing handling them, the script's own excluded, as
+/// `{"reasons":[...],"more":n}`: the first [`MAX_UNHANDLED`] reasons described as a rejected
+/// script's are, each cut to [`MAX_UNHANDLED_BYTES`], and how many more there were. Call it once,
+/// when the script has settled and no host call is outstanding.
+fn unhandled() -> i32 {
+    if terminated() {
+        return STATUS_TERMINATED;
+    }
+    let rejections = UNHANDLED.take();
+    with_guest(|guest| {
+        guest.context.with(|ctx| {
+            let main = guest
+                .main
+                .clone()
+                .and_then(|main| main.restore(&ctx).ok())
+                .map(Promise::into_value);
+            let mut reasons = Vec::new();
+            let mut more = 0_usize;
+            for (promise, reason) in rejections {
+                let (Ok(promise), Ok(reason)) = (promise.restore(&ctx), reason.restore(&ctx))
+                else {
+                    continue;
+                };
+                if Some(&promise) == main.as_ref() {
+                    continue;
+                }
+                if reasons.len() == MAX_UNHANDLED {
+                    more += 1;
+                    continue;
+                }
+                let mut text = described(&ctx, &guest.bridge.describe, reason);
+                text.truncate(text.floor_char_boundary(MAX_UNHANDLED_BYTES));
+                reasons.push(json_string(&text));
+            }
+            if terminated() {
+                return STATUS_TERMINATED;
+            }
+            set_output(&format!(
+                r#"{{"reasons":[{}],"more":{more}}}"#,
+                reasons.join(",")
+            ));
+            STATUS_OK
         })
     })
+}
+
+/// `text` as a JSON string literal, written here rather than by `JSON.stringify`, which a script
+/// can redirect through a `toJSON` it defines.
+fn json_string(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            control if control < ' ' => quoted.push_str(&format!("\\u{:04x}", control as u32)),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
 }

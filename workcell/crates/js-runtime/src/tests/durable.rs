@@ -62,6 +62,9 @@ const a = await host("a", 1);
 const b = await host("b", a);
 return { w: await w, b };
 "#;
+const LATE_REJECTION: &str = r#"host("late", 1); return await host("awaited", 2);"#;
+const AWAITED_REPLY: &str = "2";
+const LATE_REASON: &str = "late failure";
 
 /// Declares every call replay-safe or none, charges every call but [`FREE`], marks [`WAIT`]
 /// durable, and rejects with [`INTERRUPTED`] or [`OVER_BUDGET`].
@@ -755,6 +758,50 @@ fn a_started_call_is_reattached_after_a_crash_and_never_dispatched_again() {
     assert_eq!(resumed.reattached, [(wait, HANDLE.to_owned())]);
     resumed.settle(&[0, 2], 0);
     assert!(matches!(resumed.state, State::Fulfilled(Some(_))));
+}
+
+#[test]
+fn a_draining_run_reports_a_late_rejection_once_its_last_call_settles_and_again_on_a_replay() {
+    let image = image(Limits::default());
+    let journal = Journal::new(start_record(&image, LATE_REJECTION));
+    let sink = Memory::new(&journal);
+    let mut durable = DurableRun::new(
+        &image,
+        journal,
+        Recorder::default().host(),
+        sink.clone(),
+        Policy { replay_safe: true },
+    )
+    .expect("new")
+    .draining();
+    let started = durable.start(LATE_REJECTION, at(0)).expect("start");
+    assert_eq!(started.unhandled, None);
+    let returned = durable
+        .settle(CallId(1), Ok(AWAITED_REPLY), at(1))
+        .expect("settle awaited");
+    assert_eq!(
+        returned.state,
+        State::Fulfilled(Some(AWAITED_REPLY.to_owned()))
+    );
+    assert_eq!((returned.unhandled, sink.ending()), (None, None));
+
+    let ended = durable
+        .settle(CallId(0), Err(LATE_REASON), at(2))
+        .expect("settle late");
+    let unhandled = ended.unhandled.expect("read once every call settled");
+    assert_eq!(unhandled.reasons.len(), 1);
+    assert!(unhandled.reasons[0].contains(LATE_REASON));
+    assert!(sink.ending().is_some());
+
+    let (_, replayed, _) = open(
+        &image,
+        LATE_REJECTION,
+        sink.journal(),
+        true,
+        Recorder::default().host(),
+    )
+    .expect("replay");
+    assert_eq!(replayed.unhandled, Some(unhandled));
 }
 
 #[test]
