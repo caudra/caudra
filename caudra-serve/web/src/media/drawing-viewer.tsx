@@ -15,6 +15,7 @@ import { byteLength } from "@/composer/draft"
 import { readDrawing, type DrawingFile, type DrawingTarget } from "@/drawing/file"
 import { openDrawing, readOnlyReasons, type DrawingScene } from "@/drawing/scene"
 import { nodeOf } from "@/lib/node"
+import { openEditor } from "@/media/editors"
 import { mediaKey, type DrawingMedia, type FileSource } from "@/media/model"
 import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
 import { agentDrawing, agentVersion } from "@/sheet/editing"
@@ -27,12 +28,11 @@ import { drawingAttachments } from "./drawing-chat"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
 import { DrawingSaver, keptDrawings, type SaveState, type Unsaved } from "./drawing-saver"
 import { ADD_SELECTION, ADD_TO_CHAT, EMPTY_DRAWING, LOADING_DRAWING, LOADING_EDITOR, NO_SESSION, notDrawn, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
-import { conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
+import { agentEditingText, conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
 import { images } from "./image-store"
 import { TEXT_CUT, textStart } from "./resource"
 import type { Incoming } from "./drawing-editor"
 import {
-  AGENT_EDITING,
   COPY_DESCRIPTION,
   DISCARD,
   DISCARD_DESCRIPTION,
@@ -281,6 +281,13 @@ export default function DrawingViewer({
 
   const agentFile = editing !== null && source !== null && filePath !== undefined ? { path: filePath, node: source.node } : null
   const agent = useApp((state) => (agentFile ? agentDrawing(state.sessions, agentFile, parser) : null))
+  const agentPath = agentFile?.path
+  const agentNode = agentFile?.node
+  useEffect(() => {
+    if (editing === null || agentPath === undefined) return
+    const { saver } = editing
+    return openEditor({ path: agentPath, node: agentNode }, () => saver.drain())
+  }, [editing, agentPath, agentNode])
   const locked = agent !== null
   const changed = editing !== null && file !== null && !editing.saver.knows(file.hash)
   const changedHash = changed ? file.hash : null
@@ -318,7 +325,7 @@ export default function DrawingViewer({
     <section className="flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="drawing-viewer">
       <div className="media-toolbar">
         <span className="min-w-0 flex-1 px-1 text-xs break-words" role="status">
-          {editing ? (locked ? AGENT_EDITING : savedText(save)) : status}
+          {editing ? (locked ? agentEditingText(save) : savedText(save)) : status}
         </span>
         {!editing && error !== null && (
           <button className="media-action" onClick={retry}>

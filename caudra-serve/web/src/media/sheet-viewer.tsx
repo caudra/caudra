@@ -17,6 +17,7 @@ import { worktreeRef } from "@/center/model"
 import { textAttachment } from "@/composer/draft"
 import { nodeOf } from "@/lib/node"
 import { useKept } from "@/lib/use-kept"
+import { openEditor } from "@/media/editors"
 import { mediaKey, type SheetMedia } from "@/media/model"
 import { copyPath, freeCopyPath, loadWorkbook, rangeAt, rectAddress, saveWorkbook, sheetAddress, writeFileBytes, type CellRect, type LiveSheet, type SheetTarget } from "@/media/sheet"
 import { sessionTarget } from "@/nodes/routing"
@@ -32,14 +33,13 @@ import { SheetChanges } from "./sheet-changes"
 import { remeasure, reveal, selection, sheetCells } from "./sheet-engine"
 import { sharedEngine, stopping } from "./sheet-faults"
 import { gated, settingRefused, type Refusal } from "./sheet-gate"
-import { changedOnDisk, conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
+import { agentEditingText, changedOnDisk, conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
 import { ViewEngine } from "./sheet-instance"
 import { forgetStop, hold, release, rememberStop, settle, stoppedBefore } from "./sheet-stops"
 import { keptEdits, SheetSaver, type Unsaved, type WriteSheet } from "./sheet-saver"
 import {
-  AGENT_EDITING,
   ASK_ABOUT_SELECTION,
   COPY_DESCRIPTION,
   COPY_FORMULA,
@@ -401,6 +401,13 @@ export default function SheetViewer({
     wasLocked.current = locked
   }, [locked, reloadSoon])
 
+  const livePath = live?.path
+  const liveNode = live?.file.node
+  useEffect(() => {
+    if (livePath === undefined) return
+    return openEditor({ path: livePath, node: liveNode }, () => saver.save())
+  }, [livePath, liveNode, saver])
+
   const holding = save.status !== "saved"
   /** Whether the view may hold edits the file lacks, counting those made since the saver last
    * asked the engine for them. */
@@ -527,7 +534,7 @@ export default function SheetViewer({
             : phone
               ? ON_A_PHONE
               : locked
-                ? AGENT_EDITING
+                ? agentEditingText(save)
                 : savedText(save)
   const revert = writes === null || live === null || model === null ? null : revertCheck(writes.outputs, { phone, agent: locked, unsaved: holding, disk: saver.version || null })
   const saveRefused = workbook !== null && !workbook.readOnly && (live === null || saver.version === workbook.hash) ? workbook.saveRefused : ""

@@ -19,6 +19,8 @@ import { SIDECAR_FORMAT, SIDECAR_VERSION, parseSidecar, serializeSidecar, sideca
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
 import { formatTime } from "@/devices/text"
+import { SELF_NODE } from "@/lib/node"
+import { saveEditors } from "@/media/editors"
 import type { FileSource, SheetMedia } from "@/media/model"
 import type { SheetCell, SheetOutput } from "@/media/schema"
 import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER, type LiveSheet } from "@/media/sheet"
@@ -855,6 +857,15 @@ test("an edit made just before an agent turn makes the view read-only is saved",
   runningTurn()
   await elapse(SAVE_DELAY_MS)
   expect(canEdit()).toBe(false)
+  expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+})
+
+test("an agent call about to work on the workbook has the view save its edits at once", async () => {
+  const disk = new Disk()
+  await opened(disk)
+
+  await edit(7)
+  await act(() => saveEditors(SELF_NODE, [`${ROOT}/${BOOK}`]))
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
 })
 

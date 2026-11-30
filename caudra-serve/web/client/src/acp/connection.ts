@@ -34,6 +34,7 @@ import { rewoundSchema, rewindSchema, serverFeatures } from "@/acp/composer"
 import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
+  EDITOR_SAVE,
   INTERRUPTION_ENDED,
   MODELS_LIST,
   MODELS_CHANGED,
@@ -113,6 +114,7 @@ const renameResultSchema = z.object({ title: z.string() })
 const forkedSchema = z.object({ sessionId: z.string(), _meta: z.unknown().optional() })
 export const refusedRequestSchema = z.object({ sessionId: z.string(), requestId: z.union([z.string(), z.number(), z.null()]), kind: z.enum(["paused", "policy_denied"]), message: z.string() })
 const deliveryNoticeSchema = z.object({ sessionId: z.string(), kind: z.enum(["retrying", "recovered", STOP_FAILED_KIND]), message: z.string() })
+const editorSaveSchema = z.object({ paths: z.array(z.string()) })
 const runSeenSchema = z.looseObject({ sessionId: z.string(), runId: z.number().int().nonnegative().nullish() })
 const CLIENT_VERSION = "0"
 
@@ -161,6 +163,9 @@ export interface AcpEvents {
   taskQueue?: (changed: TaskQueueChanged) => void
   questionResolved?: (resolved: QuestionResolved) => void
   permissionResolved?: (resolved: Omit<QuestionResolved, "status">) => void
+  /** Saves what the page's editors of the files `paths` names hold, settling once each save ends,
+   * however it ends. */
+  saveEditors?: (paths: readonly string[]) => Promise<void>
 }
 
 export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse | NativeAnswer
@@ -360,6 +365,11 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
         },
         signal
       )
+    })
+    .onRequest(EDITOR_SAVE, identity, async ({ params }) => {
+      const parsed = editorSaveSchema.safeParse(params)
+      if (parsed.success) await events.saveEditors?.(parsed.data.paths)
+      return {}
     })
     .onNotification(QUESTION_RESOLVED, identity, ({ params }) => {
       const parsed = questionResolvedSchema.safeParse(params)

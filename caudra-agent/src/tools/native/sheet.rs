@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
 use crate::agent::tool_dispatch::unasked_read_target;
+use crate::code::editors;
 use crate::code::hosted::HostedRun;
 use crate::code::sheet::address::{Address, sheet_prefix};
 use crate::code::sheet::book::{Book, Format};
@@ -540,6 +541,8 @@ impl ToolInvocation for SheetCall {
             let Some(store) = crate::media::store_for(ctx.tool_output_store.as_deref()) else {
                 return ToolExecResult::failed(ToolFailure::Other, NO_STATE);
             };
+            let files = vec![target.source.clone(), target.path.clone()];
+            editors::saved_before(ctx, &self.raw_path, files).await;
             let session = Session::new(ctx, store);
             let writes = self.action().writes();
             let hosted = ctx.hosted.clone();
@@ -1253,8 +1256,11 @@ mod tests {
     use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
     use caudra_providers::{ContentBlock, HistoryItem, Message, Role, expand_message};
     use caudra_storage::StateDir;
+    use caudra_storage::id::SessionRef;
     use caudra_storage::tool_outputs::ToolOutputStore;
+    use futures_lite::future;
     use ironcalc::base::Model;
+    use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
     use zip::write::SimpleFileOptions;
@@ -1263,6 +1269,7 @@ mod tests {
     use super::*;
     use crate::agent::History;
     use crate::agent::tool_dispatch::{self, Emit};
+    use crate::code::editors::{EDITOR_SAVE_WAIT, EditorHost};
     use crate::code::hosted::HostedCall;
     use crate::code::js::JsRunner;
     use crate::code::output::{CodeCallStatus, CodeOutcome};
@@ -1479,9 +1486,14 @@ await Promise.all([
 
         /// Runs `input` as dispatch runs a snippet's module call, permissions and all.
         fn dispatched(&self, input: Value) -> ToolDoneEvent {
+            smol::block_on(self.dispatching(input))
+        }
+
+        /// [`Self::dispatched`], answering once the call is done.
+        async fn dispatching(&self, input: Value) -> ToolDoneEvent {
             let mut ctx = self.ctx.clone();
             ctx.hosted = Some(HostedCall::new(NAME, input[ACTION_FIELD].to_string()));
-            smol::block_on(tool_dispatch::run(
+            tool_dispatch::run(
                 &ctx.registry,
                 None,
                 CALL_ID.to_owned(),
@@ -1489,7 +1501,8 @@ await Promise.all([
                 &input,
                 &ctx,
                 Emit::Silent,
-            ))
+            )
+            .await
         }
 
         /// Runs `snippet` as the model's `code` call, on the embedded runtime and the real
@@ -2120,6 +2133,48 @@ await Promise.all([
         assert_eq!(undelivered.len(), 1);
         assert_eq!(project.changed(), undelivered);
         assert!(project.changed().is_empty());
+    }
+
+    /// The open editor saves the person's edit when the call asks, and the call reads it.
+    #[test]
+    fn a_call_works_on_what_the_open_editor_saves_when_asked() {
+        let mut project = Project::new();
+        project.created();
+        let session = SessionRef::generate();
+        project.ctx.session_id = Some(session.clone());
+        let (asked, editor_asked) = flume::unbounded();
+        let (saved, editor_saved) = flume::unbounded::<()>();
+        let _editor = EditorHost::new(session.id(), move |paths| {
+            asked.send(paths).unwrap();
+            let editor_saved = editor_saved.clone();
+            Box::pin(async move {
+                editor_saved.recv_async().await.unwrap();
+            })
+        });
+        let (done, paths) = smol::block_on(future::zip(
+            project.dispatching(json!({"action": "read", "book": BOOK})),
+            future::or(
+                async {
+                    let paths = editor_asked.recv_async().await.unwrap();
+                    project.edit_elsewhere(json!({"Q1!B2": 1350}));
+                    saved.send(()).unwrap();
+                    paths
+                },
+                async {
+                    Timer::after(EDITOR_SAVE_WAIT).await;
+                    Vec::new()
+                },
+            ),
+        ));
+        let ToolOutput::Sheet(output) = done.output else {
+            panic!("the read failed: {:?}", done.output);
+        };
+        assert_eq!(
+            output.media.sha256,
+            project.version(),
+            "the call read before the editor saved"
+        );
+        assert_eq!(paths, vec![project.path(BOOK)]);
     }
 
     /// The version a call's result names counts as seen once the result is in the conversation,

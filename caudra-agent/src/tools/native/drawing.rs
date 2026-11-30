@@ -29,6 +29,7 @@ use crate::code::drawing::{
     Camera, Change, Description, DrawingAction, DrawingError, DrawingOutput, Filter,
     MAX_FILE_BYTES, Scene, Unbound, create, read_drawing, require_excalidraw, within_bound,
 };
+use crate::code::editors;
 use crate::code::versions::SeenVersions;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
@@ -346,6 +347,7 @@ impl ToolInvocation for DrawingCall {
             let Some(store) = crate::media::store_for(ctx.tool_output_store.as_deref()) else {
                 return ToolExecResult::failed(ToolFailure::Other, NO_STATE);
             };
+            editors::saved_before(ctx, &self.raw_path, vec![path.clone()]).await;
             let session = Session {
                 store,
                 versions: ctx.code.drawings().clone(),
@@ -700,11 +702,17 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), DrawingError> {
 #[cfg(test)]
 mod tests {
     use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
+    use std::future;
+    use std::sync::{Arc, Mutex};
+
     use caudra_storage::StateDir;
+    use caudra_storage::id::SessionRef;
+    use caudra_storage::tool_outputs::ToolOutputStore;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::code::editors::EditorHost;
     use crate::tools::test_support::stub_ctx_in;
 
     const FLOW: &str = "flow.excalidraw";
@@ -764,11 +772,7 @@ mod tests {
 
         /// Saves the drawing `name` with box `a` labeled anew, as the user's editor would.
         fn relabel_elsewhere(&self, name: &str) {
-            let path = self.path(name);
-            let mut scene = Scene::load(&fs::read(&path).unwrap()).unwrap();
-            let label = json!({ "label": BEGIN });
-            scene.update("a", label.as_object().unwrap()).unwrap();
-            fs::write(&path, scene.to_json()).unwrap();
+            relabel(&self.path(name));
         }
 
         fn call(&self, input: Value) -> Result<(DrawingOutput, Value), DrawingError> {
@@ -790,6 +794,47 @@ mod tests {
         fn created(&self) -> (DrawingOutput, Value) {
             self.create(FLOW)
         }
+    }
+
+    /// Saves the drawing at `path` with box `a` labeled anew, as the user's editor would.
+    fn relabel(path: &Path) {
+        let mut scene = Scene::load(&fs::read(path).unwrap()).unwrap();
+        let label = json!({ "label": BEGIN });
+        scene.update("a", label.as_object().unwrap()).unwrap();
+        fs::write(path, scene.to_json()).unwrap();
+    }
+
+    #[test]
+    fn a_call_works_on_what_the_open_editor_saves_when_asked() {
+        let mut project = Project::new();
+        project.created();
+        let session = SessionRef::generate();
+        project.ctx.session_id = Some(session.clone());
+        let state = StateDir::from_path(project.session.cwd.join(STATE));
+        project.ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state)));
+        let drawing = project.path(FLOW);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let _editor = {
+            let (asked, drawing) = (Arc::clone(&asked), drawing.clone());
+            EditorHost::new(session.id(), move |paths| {
+                asked.lock().unwrap().push(paths);
+                relabel(&drawing);
+                Box::pin(future::ready(()))
+            })
+        };
+        let call = DrawingTool
+            .parse(&json!({"action": "read", "path": FLOW}))
+            .unwrap();
+        let done = smol::block_on(call.execute(&project.ctx));
+        let Ok(ToolOutput::Drawing(output)) = done.output else {
+            panic!("the read failed: {:?}", done.output);
+        };
+        assert_eq!(
+            output.media.sha256,
+            MediaHash::of(&fs::read(&drawing).unwrap()),
+            "the call read the drawing before its editor saved"
+        );
+        assert_eq!(*asked.lock().unwrap(), vec![vec![drawing]]);
     }
 
     #[test]

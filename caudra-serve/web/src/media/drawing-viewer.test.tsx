@@ -12,8 +12,10 @@ import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import { DRAWING_LIMITS } from "@/drawing/limits"
 import { Refused } from "@/lib/api"
+import { SELF_NODE } from "@/lib/node"
 import { drawingBlock, selectionBlock } from "@/drawing/selection"
 import { leftOutText, OTHER_BINDINGS, OTHER_FILL } from "@/drawing/scene"
+import { saveEditors } from "@/media/editors"
 import type { DrawingMedia } from "@/media/model"
 import { EXPECTED_HASH_FIELD } from "@/media/sheet"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -1044,6 +1046,33 @@ test("while an agent's drawing call writes the file, the editor saves its edits 
   agent(turnStarted, codeStarted, drawingUpdate(), codeEnded)
   await settle()
   expect([status(), editor().viewModeEnabled, buttons().includes(STOP)]).toEqual([SAVED, undefined, false])
+})
+
+test("an agent call about to work on the file has the editor save its edits, and hears once the save ended", async () => {
+  const disk = new Disk()
+  const { change } = await editingAt([BOX])
+  change([MOVED])
+  const release = disk.holdWrites()
+  let saved = false
+  const saving = saveEditors(SELF_NODE, [FILE_PATH]).then(() => (saved = true))
+  await settle()
+
+  expect([disk.writes, saved]).toEqual([[{ path: NAME, base: HASH, text: savedText([MOVED]) }], false])
+  release()
+  await act(() => saving)
+  await saveEditors(SELF_NODE, [`${PROJECT}/other.excalidraw`])
+  expect(disk.writes).toHaveLength(1)
+})
+
+test("while an agent's drawing call writes the file, a save the file refused shows beside Agent is editing", async () => {
+  const disk = new Disk()
+  const { change } = await editingAt([BOX])
+  disk.files.set(NAME, OUTSIDE_HASH)
+  change([MOVED])
+  agent(turnStarted, codeStarted, drawingUpdate())
+  await settle()
+
+  expect(status()).toBe(`${AGENT_EDITING}. ${NOT_SAVED}`)
 })
 
 test("an agent's version that no longer opens as a picture to edit closes the editor, which says why and keeps the edits the file did not take", async () => {

@@ -37,6 +37,7 @@ use crate::child_work::{
     BackgroundOutcome, ChildView, SUBAGENT_CANCEL, StopOutcome, TASK_BACKGROUND, TASK_KILL,
     agent_background, promotion_refused, shell_stop, split_child_session, unknown_task,
 };
+use crate::editors;
 use crate::errors::{
     INITIALIZE_FIRST, PAUSED, PAUSED_KIND, POLICY_DENIED_KIND, SHUTTING_DOWN, being_removed,
     busy_starting, control_error, control_paused, internal, invalid_params, invalid_request,
@@ -1515,6 +1516,10 @@ impl Server {
         let Some(id) = raw.get("id").and_then(Value::as_i64) else {
             return;
         };
+        let saved = |slot: &SessionSlot| matches!(slot, SessionSlot::Active(state) if editors::answered(&state.pending, id, from));
+        if self.sessions.values().any(saved) {
+            return;
+        }
         for slot in self.sessions.values() {
             let SessionSlot::Active(state) = slot else {
                 continue;

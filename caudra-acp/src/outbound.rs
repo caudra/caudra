@@ -46,6 +46,7 @@ use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::child_work::{ChildView, project, projected_id};
 use crate::claims::SESSION_CLOSED_METHOD;
+use crate::editors::{EDITOR_SAVE, EditorSave};
 use crate::errors::{OBSERVING, OBSERVING_KIND, not_served, replay_changed, still_replaying};
 use crate::locked;
 use crate::structured::{self, Legacy, OutputCache, OutputRequest};
@@ -149,6 +150,8 @@ pub(crate) struct Pending {
     pub(crate) cancel_signal: CancelSignal,
     /// The agent's events stopped, so no turn will answer another prompt.
     pub(crate) agent_gone: bool,
+    /// The `_caudra/editor/save` requests a call waits on, by id.
+    pub(crate) editor_saves: HashMap<i64, EditorSave>,
 }
 
 pub(crate) enum AskKind {
@@ -200,6 +203,9 @@ pub(crate) struct AskCaps {
     /// Whether the connection keeps task guidance queues, and so is told how they change and
     /// counts present to the sessions it attaches to.
     pub(crate) task_queue: bool,
+    /// Whether the connection shows files in editors, and so is asked to save them before an
+    /// agent call works on one.
+    pub(crate) editor_saves: bool,
 }
 
 impl AskCaps {
@@ -1294,6 +1300,7 @@ impl Outbound {
             questions_as_permission: true,
             plan_choice: false,
             task_queue: false,
+            editor_saves: true,
         });
         (outbound, frames.queue)
     }
@@ -3056,6 +3063,34 @@ impl Outbound {
         withdrawn
     }
 
+    /// Sends `_caudra/editor/save` request `id`, asking to save the files `params` names, to every
+    /// attached connection that shows files in editors, and names those it was sent.
+    pub(crate) fn ask_editors(&self, id: i64, params: Value) -> BTreeSet<ConnectionId> {
+        let Some(line) = frame(Request {
+            id: RequestId::Number(id),
+            method: Arc::from(EDITOR_SAVE),
+            params: Some(params),
+        }) else {
+            return BTreeSet::new();
+        };
+        let audience = locked(&self.0);
+        let keeps = |_: ConnectionId, member: &Member| {
+            !member.boundary && member.sees(None) && member.asks.editor_saves
+        };
+        let unsent = audience.deliver(&line, false, keeps);
+        if audience.closed {
+            return BTreeSet::new();
+        }
+        audience
+            .members
+            .iter()
+            .filter(|&(&connection, member)| {
+                keeps(connection, member) && !unsent.contains(&connection)
+            })
+            .map(|(&connection, _)| connection)
+            .collect()
+    }
+
     /// Drops `id` once nothing waits on its answer, so a late one is refused
     /// and no connection that attaches later is asked it.
     pub(crate) fn forget(&self, pending: &PendingState, id: i64) {
@@ -3373,6 +3408,7 @@ mod tests {
         questions_as_permission: false,
         plan_choice: false,
         task_queue: false,
+        editor_saves: false,
     };
 
     /// A queue change meant for structured clients reaches no plain one, each revision

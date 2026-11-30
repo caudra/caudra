@@ -187,6 +187,10 @@ Sessions that list `tokens/estimate` in their features take `_caudra/tokens/esti
 
 When `mayMissEdits` is true, new servers always include `unreportedBy`. An empty array means no unreported calls were counted, so clients should show no extra notice. If the field is absent, clients can use a generic explanation for older servers. Turns with no listed files need no notice either.
 
+### Editor saves (experimental)
+
+A client that shows files in editors sets `clientCapabilities._meta["caudra/editorSaves"]: true` in `initialize`. Before a `drawing` or `sheet` call reads or writes a file, Caudra sends `_caudra/editor/save` with `{sessionId, paths}` to every attached connection that set the flag. `paths` holds the file's path as the call names it and its path with links resolved. Answer with `{}` once each editor of one of those paths has saved its edits, whether the save succeeded or not. The call waits up to 2 seconds for every connection asked, then goes on. A write still refuses to replace a version of the file that the call did not read.
+
 ### MCP resources (experimental)
 
 | Method | What it does |
@@ -778,4 +782,5 @@ A desktop app or orchestrator such as [Orca](https://github.com/stablyai/orca) r
 - **Child work.** With structured output, advertise `clientCapabilities._meta["caudra/childWork"]: true` and `"caudra/childSessions": true` for subagent sessions with structured calls and `_caudra/*` subagent and background task notifications, with `_caudra/subagent/cancel` and `_caudra/task/kill` to stop one. Advertise `clientCapabilities.subagents` for ACP subagent sessions instead. See [Subagents and background tasks](#subagents-and-background-tasks).
 - **Task guidance.** With structured output, set `clientCapabilities._meta["caudra/taskQueue"]: true` to list, edit, reorder, and delete the guidance waiting for each subagent, and to get back the guidance a subagent ends without reading. See [Task guidance queue](#task-guidance-queue-experimental).
 - **Questions.** Advertise form elicitation, or set `clientCapabilities._meta["caudra/questionsViaPermission"]: true` and claim permission requests whose tool call id starts with `interaction_`, so a full-access host does not answer them on its own. With structured output, set `clientCapabilities._meta["caudra/nativeQuestions"]: true` instead to get them as `_caudra/question`, with notes and answers given later. See [Permissions and questions](#permissions-and-questions).
+- **Editors.** Set `clientCapabilities._meta["caudra/editorSaves"]: true` and answer `_caudra/editor/save` once your editors of the named files have saved, so a `drawing` or `sheet` call works on the person's latest edits. See [Editor saves](#editor-saves-experimental).
 - **History.** `session/list` lists the sessions, and `caudra storage sessions --json` lists them without a running server, with each session's `model`, `first_prompt`, and `last_prompt`. To continue a chat in a terminal, close it with `session/close` and run `caudra --resume <id>` in its directory, or `session/fork` it and resume the copy while the chat stays open.

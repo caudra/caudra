@@ -13,6 +13,7 @@ import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
 import { ADD_SELECTION, ADD_TO_CHAT, DROP_REFUSED, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
+import { EDITOR_SAVE } from "../client/src/acp/wire"
 import { startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
 import {
@@ -1045,7 +1046,27 @@ async function sendBeside(page: Page, prompt: string) {
   await page.getByTestId("send").click()
 }
 
-test("an agent's call that writes the drawing open in the editor holds it view-only once the person's last shape is saved, and its version merges in, which the person's undo and save keep", async ({ page, context }, info) => {
+/** Holds each file write the page sends from here on until the function this answers runs. */
+async function holdWrites(page: Page): Promise<() => void> {
+  let letGo = () => {}
+  const held = new Promise<void>((resolve) => (letGo = resolve))
+  await page.route(
+    (url) => url.pathname.endsWith(WRITE_ROUTE),
+    async (route) => {
+      await held
+      await route.continue()
+    },
+  )
+  return letGo
+}
+
+/** Settles once the server asks the page's editors to save, on a socket the page opens from here on. */
+function editorSaveAsked(page: Page): Promise<void> {
+  return new Promise((resolve) => page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => String(payload).includes(EDITOR_SAVE) && resolve())))
+}
+
+test("an agent's call that writes the drawing open in the editor holds it view-only, waits for the person's last shape to save, and its version merges in, which the person's undo and save keep", async ({ page, context }, info) => {
+  const asked = editorSaveAsked(page)
   const opened = await editing(page, context, info, "drawing-turns", [BOX, NOTE])
   if (!opened) return
   const { root, viewer, canvas, errors, external } = opened
@@ -1057,17 +1078,21 @@ test("an agent's call that writes the drawing open in the editor holds it view-o
   try {
     await sendBeside(page, DRAWING_TURNS_PROMPT)
     await expect(page.getByText(DRAWING_TURNS_WAIT, { exact: true })).toBeVisible()
+    const letWritesGo = await holdWrites(page)
     await canvas.click({ position: { x: 10, y: 10 } })
     await drawRectangle(viewer, canvas)
     await releaseModel(page)
     await expect(status, "the snippet the model writes holds the editor").toHaveText(AGENT_EDITING)
     await expect(tools, "view-only").toBeHidden()
     await expect(viewer.getByRole("button", { name: STOP, exact: true })).toBeVisible()
-    await expect.poll(async () => (await liveElements(root)).length, "the editor saves the person's shape before the call runs").toBe(3)
     await shoot(page, info, SHOTS, "agent-editing")
 
     await releaseModel(page)
-    await expect(page.getByText(DRAWING_TURNS_REPLY, { exact: true })).toBeVisible()
+    const replied = page.getByText(DRAWING_TURNS_REPLY, { exact: true })
+    await Promise.race([asked, replied.waitFor()])
+    expect((await liveElements(root)).length, "the person's shape is still on its way to the file as the call asks for it").toBe(2)
+    letWritesGo()
+    await expect(replied).toBeVisible()
     await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
     expect(await toolResults(), "the call read the person's shape").toContainEqual(expect.stringContaining(`${DRAWING_SEEN}3`))
     await expect(status, "the editor takes edits once the call ends").toHaveText(SAVED)
