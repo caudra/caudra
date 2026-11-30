@@ -1422,6 +1422,7 @@ mod tests {
                 hop: HOP,
             }),
             commission: None,
+            thread: None,
         }
     }
 

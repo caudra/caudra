@@ -17,7 +17,7 @@ use super::super::{
     STATUS_UNKNOWN, SendReceipt, digest,
 };
 use super::command::ExternalSender;
-use super::ledger::{Destination, Outcome};
+use super::ledger::{Destination, Outcome, ThreadPlace};
 use super::{FORWARD_TIMEOUT, MailStore, RouterState};
 
 pub const REQUEST_CONFLICT: &str = "This retry key was already used for a different request";
@@ -91,7 +91,7 @@ impl KeyedRequest {
             text: &delivery.text,
             reply_to: delivery.reply_to.as_deref(),
             reply_sender: delivery.reply_sender.as_deref(),
-            thread: false,
+            thread: !delivery.audience.is_direct() && delivery.reply_to.is_some(),
             automation: delivery.sender.automation.as_deref(),
         })
         .map_err(|_| INVALID_REQUEST_KEY)?;
@@ -147,6 +147,9 @@ pub(super) struct Plan {
     pub(super) stamp: ChainStamp,
     pub(super) destinations: Vec<Destination>,
     pub(super) skipped: usize,
+    /// Where a thread reply sits, which a repeat stamps again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) thread: Option<ThreadPlace>,
 }
 
 /// What became of a keyed request, in its plan's order, as the hub run

@@ -2692,6 +2692,7 @@ mod tests {
     const WITHHELD_FLAG_REASON: &str = "chunk 1 of 1 (injection 100%, addressed to agent 100%)";
     const WITHHELD_FAILURE_REASON: &str = "the decision engine failed";
     const PEER_TOPIC: &str = "ci.failures";
+    const PEER_MESSAGE: &str = "pmsg_brisk-calm-otter";
     const PEER_SENDER: &str = "Review bot";
     const PEER_ROUTE: &str = "peer-route";
     const PEER_KEY: &str = "nightly-failure";
@@ -3510,10 +3511,13 @@ mod tests {
                 },
                 Self::TopicHistory => PeerOutput::History {
                     page: PeerHistoryPage {
+                        thread: None,
                         topic: Some(PEER_TOPIC.into()),
                         messages: vec![StoredPeerMessage {
                             seq: 1,
+                            message: PEER_MESSAGE.into(),
                             topic: Some(PEER_TOPIC.into()),
+                            replies: 0,
                             sender_name: PEER_SENDER.into(),
                             sender_handle: None,
                             external: false,

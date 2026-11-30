@@ -2037,7 +2037,13 @@ pub(crate) mod unix_tests {
         let text = format!("{TEXT} {index}");
         let request_id = format!("{REQUEST_ID}-{index}");
         publisher
-            .publish_from(origin, topic(), &text, RequestIdentity::call(&request_id))
+            .publish_from(
+                origin,
+                topic(),
+                &text,
+                None,
+                RequestIdentity::call(&request_id),
+            )
             .await
     }
 

@@ -2358,6 +2358,7 @@ impl<S: MailStore> RouterState<S> {
             .ok_or((STATUS_REFUSED, NOT_ATTESTED))?;
         delivery.sender.node = Some(linked.node.clone());
         delivery.commission = None;
+        delivery.thread = None;
         Ok(listed)
     }
 
@@ -2754,15 +2755,14 @@ mod tests {
         Settlement,
     };
     use caudra_storage::messages::{
-        GroupPolicy, HistoryChannel, MessageLog, Retention, WorkFilter,
+        GroupPolicy, HistoryChannel, MAX_THREAD_REPLIES, MessageLog, MessageRef, MessageThread,
+        Retention, WorkFilter,
     };
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::future;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
-    #[cfg(unix)]
-    use tempfile::TempDir;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
     #[cfg(unix)]
@@ -2800,10 +2800,11 @@ mod tests {
     use crate::peers::tests::{descriptor, directory};
     use crate::peers::{
         CLOSED, Delivery, EXPIRED_DELIVERY, FULL, HELD_FOR_REVIEW, HELD_INGRESS, MessageKey,
-        PeerInfo, PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route, SCREENING,
-        STALE_TARGET, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
-        STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, Sender, UNKNOWN_HANDLE, WireMode,
-        handle_address, lock, token, wall_ms,
+        NO_THREAD, PeerInfo, PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route,
+        SCREENING, STALE_TARGET, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
+        STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, Sender, THREAD_FULL,
+        THREAD_TOPIC_MISMATCH, ThreadStamp, UNKNOWN_HANDLE, WireMode, handle_address, lock, token,
+        wall_ms,
     };
     #[cfg(unix)]
     use crate::peers::{PeerHost, PeerSession};
@@ -2816,6 +2817,8 @@ mod tests {
     const TOKEN: &str = "mtk_brisk-calm-otter";
     const GROUP: &str = "builders";
     const TOPIC: &str = "ci.builds";
+    const OTHER_TOPIC: &str = "ci.deploys";
+    const NO_GROUP_WORK: &str = "a thread reply queues no consumer-group work";
     const CALL: u64 = 1;
     const ALIAS: &str = "ci-watcher";
     const WAKEABLE_ALIAS: &str = "night-owl";
@@ -3188,6 +3191,7 @@ mod tests {
             cause: None,
             chain: None,
             commission: None,
+            thread: None,
         }
     }
 
@@ -5874,5 +5878,318 @@ mod tests {
 
         assert_eq!(first.queued.len(), 1);
         assert_eq!(again.queued, first.queued);
+    }
+
+    /// Who took part in a thread on `TOPIC`: `author` published its root,
+    /// which `replier` and `watcher` subscribe to and took.
+    struct Thread {
+        _directory: TempDir,
+        hub: Hub,
+        author: Node,
+        replier: Node,
+        watcher: Node,
+        root: Delivery,
+    }
+
+    impl Thread {
+        fn new() -> Self {
+            let directory = tempdir().unwrap();
+            let hub = Hub::recorded(directory.path());
+            let author = Node::link(&hub, NODE, None);
+            let replier = Node::link(&hub, OTHER_NODE, None);
+            let watcher = Node::link(&hub, THIRD_NODE, None);
+            replier.subscribe();
+            watcher.subscribe();
+            let root = Delivery {
+                audience: topic(),
+                ..delivery(&author.route)
+            };
+            publish(&author, root.clone());
+            for node in [&replier, &watcher] {
+                let (id, received) = node.delivered();
+                node.answer(id, &received);
+            }
+            author.published().0.unwrap();
+            Self {
+                _directory: directory,
+                hub,
+                author,
+                replier,
+                watcher,
+                root,
+            }
+        }
+
+        /// Takes what `nodes` were sent of the last publication, then its
+        /// receipt from `publisher`.
+        fn taken(&self, publisher: &Node, nodes: &[&Node]) -> (Vec<Delivery>, Publication) {
+            let received = nodes
+                .iter()
+                .map(|node| {
+                    let (id, received) = node.delivered();
+                    node.answer(id, &received);
+                    received
+                })
+                .collect();
+            (received, publisher.published().0)
+        }
+    }
+
+    fn publish(node: &Node, delivery: Delivery) {
+        node.receive(MailFrame::Publish {
+            id: CALL,
+            delivery: Box::new(delivery),
+            key: None,
+        });
+    }
+
+    /// A reply from `node` on `TOPIC` in the thread of `parent`.
+    fn reply(node: &Node, parent: &Delivery) -> Delivery {
+        Delivery {
+            audience: topic(),
+            reply_to: Some(parent.message_id.clone()),
+            reply_sender: Some(parent.sender.route.target()),
+            ..delivery(&node.route)
+        }
+    }
+
+    /// Who sent the message `stamp` names, and as what.
+    fn named(stamp: &MessageRef) -> (&str, &str) {
+        (&stamp.sender_route, &stamp.message_id)
+    }
+
+    fn refusal(publication: Publication) -> String {
+        publication.unwrap_err().reason
+    }
+
+    #[test]
+    fn a_thread_reply_reaches_every_subscriber_of_the_root_topic() {
+        let thread = Thread::new();
+        thread.author.command(MailCommand::CreateGroup {
+            name: GROUP.into(),
+            patterns: vec![TOPIC.into()],
+            policy: GroupPolicy::default(),
+        });
+
+        publish(&thread.replier, reply(&thread.replier, &thread.root));
+
+        let (received, receipt) = thread.taken(&thread.replier, &[&thread.watcher, &thread.author]);
+        let stamp = received[0].thread.clone().unwrap();
+        let root = (
+            thread.root.sender.route.target(),
+            thread.root.message_id.clone(),
+        );
+        let root = (root.0.as_str(), root.1.as_str());
+        assert_eq!(
+            (named(&stamp.root), named(&stamp.parent), stamp.root_author),
+            (root, root, false)
+        );
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.recipients.len(), 2);
+        assert!(receipt.queued.is_empty(), "{NO_GROUP_WORK}");
+    }
+
+    #[test]
+    fn a_thread_reply_reaches_the_unsubscribed_root_author() {
+        let thread = Thread::new();
+
+        publish(&thread.replier, reply(&thread.replier, &thread.root));
+
+        let (received, receipt) = thread.taken(&thread.replier, &[&thread.watcher, &thread.author]);
+        let author_target = thread.author.route.target();
+        let author = receipt
+            .unwrap()
+            .recipients
+            .into_iter()
+            .find(|recipient| recipient.target == author_target)
+            .map(|recipient| recipient.status);
+        assert_eq!(author.as_deref(), Some(STATUS_QUEUED));
+        assert!(received[1].thread.as_ref().unwrap().root_author);
+    }
+
+    #[test]
+    fn a_thread_reply_never_returns_to_its_author() {
+        let thread = Thread::new();
+        thread.author.subscribe();
+
+        publish(&thread.author, reply(&thread.author, &thread.root));
+
+        let (_, receipt) = thread.taken(&thread.author, &[&thread.replier, &thread.watcher]);
+        assert_eq!(receipt.unwrap().recipients.len(), 2);
+        assert!(thread.author.frames.is_empty());
+    }
+
+    #[test_case(PeerAudience::Direct; "direct")]
+    #[test_case(PeerAudience::Broadcast; "broadcast")]
+    fn a_reply_to_a_direct_or_broadcast_message_has_no_thread(audience: PeerAudience) {
+        let mut thread = Thread::new();
+        let parent = Delivery {
+            audience: audience.clone(),
+            ..delivery(&thread.author.route)
+        };
+        if audience.is_direct() {
+            thread
+                .author
+                .send(&thread.replier.route.target(), parent.clone());
+            let (id, received) = thread.replier.delivered();
+            thread.replier.answer(id, &received);
+            thread.author.sent();
+        } else {
+            publish(&thread.author, parent.clone());
+            thread
+                .taken(&thread.author, &[&thread.replier, &thread.watcher])
+                .1
+                .unwrap();
+        }
+
+        publish(&thread.replier, reply(&thread.replier, &parent));
+
+        assert_eq!(refusal(thread.replier.published().0), NO_THREAD);
+    }
+
+    #[test]
+    fn a_mismatched_topic_is_refused() {
+        let thread = Thread::new();
+        let elsewhere = Delivery {
+            audience: PeerAudience::Topic {
+                topic: OTHER_TOPIC.into(),
+            },
+            ..reply(&thread.replier, &thread.root)
+        };
+
+        publish(&thread.replier, elsewhere);
+
+        assert_eq!(refusal(thread.replier.published().0), THREAD_TOPIC_MISMATCH);
+    }
+
+    #[test]
+    fn a_thread_past_its_reply_cap_is_refused() {
+        let thread = Thread::new();
+        let root = thread.root.clone();
+        smol::block_on(
+            thread
+                .hub
+                .router
+                .0
+                .history
+                .as_ref()
+                .unwrap()
+                .history
+                .query(move |log| {
+                    let sender_route = root.sender.route.target();
+                    let seq = log.recorded(&sender_route, &root.message_id)?.unwrap();
+                    let root_ref = MessageRef {
+                        seq,
+                        sender_route,
+                        message_id: root.message_id.clone(),
+                    };
+                    let stamp = ThreadStamp::new(&MessageThread {
+                        root: root_ref.clone(),
+                        parent: root_ref,
+                    });
+                    for _ in 0..MAX_THREAD_REPLIES {
+                        let reply = Delivery {
+                            audience: topic(),
+                            thread: Some(stamp.clone()),
+                            ..delivery(&root.sender.route)
+                        };
+                        log.record(&reply.history_entry(wall_ms()), &[])?;
+                    }
+                    Ok(())
+                }),
+        )
+        .unwrap();
+
+        publish(&thread.replier, reply(&thread.replier, &thread.root));
+
+        assert_eq!(refusal(thread.replier.published().0), THREAD_FULL);
+        assert!(thread.watcher.frames.is_empty());
+    }
+
+    #[test]
+    fn thread_replies_keep_the_chain_hop_limit() {
+        let thread = Thread::new();
+        let cause = delivery(&thread.author.route);
+        lock(&thread.hub.router.0.state)
+            .store
+            .link(&MailLink {
+                recipient: LinkRecipient::Session(thread.replier.route.session.to_string()),
+                sender_route: cause.sender.route.target(),
+                message_id: cause.message_id.clone(),
+                stamp: ChainStamp {
+                    hop: DEFAULT_MAX_HOPS,
+                    ..root(&cause)
+                },
+                created_ms: wall_ms(),
+            })
+            .unwrap();
+        let mut answer = reply(&thread.replier, &thread.root);
+        answer.cause = Some(key(&cause));
+
+        publish(&thread.replier, answer);
+
+        let receipt = thread.replier.published().0.unwrap();
+        let outcomes: Vec<_> = receipt
+            .recipients
+            .iter()
+            .map(|recipient| (recipient.status.as_str(), recipient.reason.as_deref()))
+            .collect();
+        assert_eq!(outcomes, [(STATUS_REFUSED, Some(HOP_LIMIT)); 2]);
+        assert!(thread.watcher.frames.is_empty() && thread.author.frames.is_empty());
+    }
+
+    #[test_case(PeerAudience::Direct; "direct")]
+    #[test_case(topic(); "publication")]
+    fn a_sender_cannot_set_the_thread_stamp(audience: PeerAudience) {
+        let mut thread = Thread::new();
+        let root = MessageRef {
+            seq: 1,
+            sender_route: thread.root.sender.route.target(),
+            message_id: thread.root.message_id.clone(),
+        };
+        let forged = Delivery {
+            audience: audience.clone(),
+            thread: Some(ThreadStamp {
+                root_author: true,
+                ..ThreadStamp::new(&MessageThread {
+                    root: root.clone(),
+                    parent: root,
+                })
+            }),
+            ..delivery(&thread.replier.route)
+        };
+
+        let received = if audience.is_direct() {
+            thread.replier.send(&thread.watcher.route.target(), forged);
+            let (id, received) = thread.watcher.delivered();
+            thread.watcher.answer(id, &received);
+            thread.replier.sent();
+            received
+        } else {
+            publish(&thread.replier, forged);
+            let (mut received, _) = thread.taken(&thread.replier, &[&thread.watcher]);
+            received.remove(0)
+        };
+
+        assert_eq!(received.thread, None);
+        assert!(thread.author.frames.is_empty());
+    }
+
+    #[test]
+    fn a_keyed_thread_reply_replays_its_first_receipt() {
+        let thread = Thread::new();
+        thread
+            .replier
+            .publish_keyed(topic(), reply(&thread.replier, &thread.root), RETRY_KEY);
+        let (_, first) = thread.taken(&thread.replier, &[&thread.watcher, &thread.author]);
+
+        thread
+            .replier
+            .publish_keyed(topic(), reply(&thread.replier, &thread.root), RETRY_KEY);
+
+        let (again, replay) = thread.replier.published();
+        assert!(replay);
+        assert_eq!(again.unwrap(), first.unwrap());
+        assert!(thread.watcher.frames.is_empty() && thread.author.frames.is_empty());
     }
 }

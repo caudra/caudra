@@ -35,7 +35,8 @@ pub use caudra_storage::messages::{
     WorkState,
 };
 use caudra_storage::messages::{
-    MessageAudience, MessageSender, NewMessage, StoredMessage, check_request_key,
+    MessageAudience, MessageRef, MessageSender, MessageThread, NewMessage, StoredMessage,
+    check_request_key,
 };
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
 use caudra_storage::{derived_phrase, random_task_id};
@@ -224,6 +225,13 @@ const REJECTED: &str = "Rejected by the local receiver";
 const HISTORY_HELD: &str =
     "Reading stored peer messages needs the inbound policy accept or auto in this session";
 const NOT_RECORDED: &str = "Not sent, because the message history could not record it";
+pub const NO_THREAD: &str = "Only a topic message has a thread; answer a direct message or a broadcast with `messaging.send`";
+pub const THREAD_TOPIC_MISMATCH: &str =
+    "A thread reply goes to the topic of the message it answers";
+pub const THREAD_FULL: &str =
+    "This thread reached its reply limit; publish a new message on its topic instead";
+pub const UNKNOWN_THREAD: &str = "The message history no longer keeps the thread of that message";
+const UNKNOWN_MESSAGE: &str = "Unknown or expired peer message name";
 pub const MESSAGING_OFF: &str = "Agent messaging is off in this Caudra";
 /// Why a controller's request of a session's peer finds nothing to act on.
 pub const NO_PEER: &str = "The session has no peer registration";
@@ -490,8 +498,13 @@ pub struct TopicActivity {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredPeerMessage {
     pub seq: i64,
+    /// The message's name in this session, which a thread reply answers by.
+    pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
+    /// The replies in the thread this message is the root of.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub replies: u64,
     pub sender_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_handle: Option<String>,
@@ -504,7 +517,11 @@ pub struct StoredPeerMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerHistoryPage {
-    /// The topic pattern read, or none for broadcasts.
+    /// The name of the root of the thread read, unless the page withholds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// The topic pattern read, the topic of the thread read, or none for
+    /// broadcasts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
     pub messages: Vec<StoredPeerMessage>,
@@ -990,11 +1007,24 @@ struct MessageIdentity {
     /// the retry record is gone. A publication keeps its frozen recipients,
     /// at most `max_fanout` of them.
     recipients: Vec<String>,
+    /// Where the message went, so a thread reply to it names its topic.
+    audience: PeerAudience,
 }
 
 impl MessageIdentity {
     fn involves(&self, peer: &str) -> bool {
         self.sender == peer || self.recipients.iter().any(|recipient| recipient == peer)
+    }
+
+    fn is(&self, sender: &str, message_id: &str) -> bool {
+        self.sender == sender && self.message_id == message_id
+    }
+
+    fn key(&self) -> MessageKey {
+        MessageKey {
+            sender_route: self.sender.clone(),
+            message_id: self.message_id.clone(),
+        }
     }
 }
 
@@ -1026,6 +1056,20 @@ struct Naming {
     identity: MessageIdentity,
     alias: Option<Name>,
     name: Name,
+    thread: Option<ThreadNames>,
+}
+
+/// The names of a thread reply's root and parent, which the receiver may
+/// never have seen. A reply to the root has no parent of its own.
+struct ThreadNames {
+    root: (Name, MessageIdentity),
+    parent: Option<(Name, MessageIdentity)>,
+}
+
+impl ThreadNames {
+    fn parent(&self) -> &str {
+        self.parent.as_ref().unwrap_or(&self.root).0.as_str()
+    }
 }
 
 impl Naming {
@@ -1046,7 +1090,11 @@ impl Naming {
             sender_name: delivery.sender.name.clone(),
             sender_handle: delivery.sender.handle.clone(),
             reply_target,
-            reply_to,
+            reply_to: reply_to.or_else(|| {
+                self.thread
+                    .as_ref()
+                    .map(|thread| thread.parent().to_owned())
+            }),
             external: delivery.unanswerable(),
             ingress: delivery.sender.ingress_token.is_some(),
             automation: delivery.sender.automation.clone(),
@@ -1189,6 +1237,8 @@ struct Outgoing {
 struct Publication {
     issued: Issued,
     audience: PeerAudience,
+    /// The message a thread reply answers, which the hub resolves.
+    parent: Option<MessageKey>,
     /// What the hub last answered.
     receipt: Option<PublishReceipt>,
 }
@@ -1201,12 +1251,16 @@ impl Publication {
             target: String::new(),
             sender: self.issued.sender.clone(),
             text: text.to_owned(),
-            reply_to: None,
-            reply_sender: None,
+            reply_to: self.parent.as_ref().map(|parent| parent.message_id.clone()),
+            reply_sender: self
+                .parent
+                .as_ref()
+                .map(|parent| parent.sender_route.clone()),
             audience: self.audience.clone(),
             cause: self.issued.cause.clone(),
             chain: None,
             commission: None,
+            thread: None,
         }
     }
 
@@ -1369,6 +1423,47 @@ pub struct Delivery {
     /// overwrites whatever a sender put here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     commission: Option<CommissionTag>,
+    /// Where the hub placed this publication in a topic thread. The hub
+    /// overwrites whatever a sender put here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<ThreadStamp>,
+}
+
+/// A thread reply's root and the message it answers, as the hub resolved
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadStamp {
+    root: MessageRef,
+    parent: MessageRef,
+    /// This copy went to the root's author, who may not subscribe to the
+    /// topic and takes it all the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    root_author: bool,
+}
+
+impl ThreadStamp {
+    fn new(thread: &MessageThread) -> Self {
+        Self {
+            root: thread.root.clone(),
+            parent: thread.parent.clone(),
+            root_author: false,
+        }
+    }
+
+    fn history_entry(&self) -> MessageThread {
+        MessageThread {
+            root: self.root.clone(),
+            parent: self.parent.clone(),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        [&self.root, &self.parent].into_iter().all(|message| {
+            Route::parse(&message.sender_route).is_ok()
+                && message.message_id.len() <= MAX_CORRELATION_BYTES
+        })
+    }
 }
 
 impl Sender {
@@ -1460,7 +1555,7 @@ impl Delivery {
             text: self.text.clone(),
             reply_to: self.reply_to.clone(),
             created_ms: recorded_ms,
-            thread: None,
+            thread: self.thread.as_ref().map(ThreadStamp::history_entry),
         }
     }
 
@@ -1496,6 +1591,7 @@ impl Delivery {
             cause: None,
             chain: None,
             commission: None,
+            thread: None,
         };
         delivery.has_valid_metadata().then_some(delivery)
     }
@@ -1545,6 +1641,9 @@ impl Delivery {
             })
             && self.chain.as_ref().is_none_or(|chain| {
                 !chain.chain_id.is_empty() && chain.chain_id.len() <= MAX_CHAIN_ID_BYTES
+            })
+            && self.thread.as_ref().is_none_or(|thread| {
+                self.audience.topic().is_some() && !self.sender.external && thread.is_valid()
             })
     }
 }
@@ -1724,10 +1823,23 @@ impl<T> NameTable<T> {
     fn fresh(
         &self,
         preferred: Option<&str>,
+        candidate: impl FnMut() -> Result<String, String>,
+    ) -> Result<String, String> {
+        self.fresh_besides(preferred, candidate, &[])
+    }
+
+    /// [`Self::fresh`], other than each of `taken`, which the caller binds
+    /// along with it.
+    fn fresh_besides(
+        &self,
+        preferred: Option<&str>,
         mut candidate: impl FnMut() -> Result<String, String>,
+        taken: &[&str],
     ) -> Result<String, String> {
         let free = |name: &str| {
-            !self.live.contains_key(name) && !self.retired.contains(&retired_key(name))
+            !self.live.contains_key(name)
+                && !self.retired.contains(&retired_key(name))
+                && !taken.contains(&name)
         };
         if let Some(preferred) = preferred.filter(|name| free(name)) {
             return Ok(preferred.to_owned());
@@ -1744,12 +1856,12 @@ impl<T> NameTable<T> {
     /// Binds a name from [`Self::fresh`]. Queued messages cite at most a few
     /// names per item, far below capacity, so an unpinned entry is always
     /// there to evict.
-    fn bind(&mut self, name: String, value: T, pinned: impl Fn(&str) -> bool) {
+    fn bind(&mut self, name: String, value: T, pinned: impl Fn(&str, &T) -> bool) {
         if self.live.len() >= self.capacity
             && let Some(evicted) = self
                 .live
                 .iter()
-                .filter(|(name, _)| !pinned(name))
+                .filter(|(name, named)| !pinned(name, &named.value))
                 .min_by_key(|(_, named)| named.used)
                 .map(|(name, _)| name.clone())
         {
@@ -1806,6 +1918,10 @@ fn check_text(text: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 fn digest(content: &impl Serialize) -> Result<[u8; 32], String> {
@@ -3008,6 +3124,7 @@ impl PeerSession {
                         sender: self.0.route.target(),
                         message_id: message_id.clone(),
                         recipients: destination.recipients(),
+                        audience: PeerAudience::Direct,
                     },
                 );
                 let issued = Issued {
@@ -3039,6 +3156,7 @@ impl PeerSession {
                 cause: issued.cause,
                 chain: None,
                 commission: None,
+                thread: None,
             };
             (delivery, issued.epoch)
         };
@@ -3052,6 +3170,7 @@ impl PeerSession {
                     sender: self.0.route.target(),
                     message_id: receipt.message_id.clone(),
                     recipients: destination.recipients(),
+                    audience: PeerAudience::Direct,
                 },
             );
         }
@@ -3072,27 +3191,39 @@ impl PeerSession {
         text: &str,
         request: RequestIdentity,
     ) -> Result<PublishReceipt, String> {
-        self.publish_from(&SendOrigin::Session, audience, text, request)
+        self.publish_from(&SendOrigin::Session, audience, text, None, request)
             .await
             .map_err(|failure| failure.reason)
     }
 
-    /// [`Self::publish`] as `origin` sends it. Each recipient's outcome stays
-    /// in the receipt; only the publication as a whole fails.
+    /// [`Self::publish`] as `origin` sends it, as a reply in the thread of
+    /// the message this session names `reply_to`, if any, which must be on
+    /// the same topic. Each recipient's outcome stays in the receipt; only
+    /// the publication as a whole fails.
     pub async fn publish_from(
         &self,
         origin: &SendOrigin,
         audience: PeerAudience,
         text: &str,
+        reply_to: Option<&str>,
         request: RequestIdentity,
     ) -> Result<PublishReceipt, SendFailure> {
         origin.check()?;
         check_publication(&audience, text).map_err(SendFailure::invalid)?;
         let entry = request.entry()?;
-        let fingerprint =
-            digest(&(&audience, text, origin.automation())).map_err(SendFailure::invalid)?;
-        let prepared =
-            self.prepare_publication(origin, audience, text, &request, &entry, fingerprint)?;
+        let parent = reply_to
+            .map(|name| lock(&self.0.state).thread_parent(name, &audience))
+            .transpose()?;
+        let fingerprint = digest(&(&audience, text, origin.automation(), &parent))
+            .map_err(SendFailure::invalid)?;
+        let prepared = self.prepare_publication(
+            origin,
+            (audience, parent),
+            text,
+            &request,
+            &entry,
+            fingerprint,
+        )?;
         let (delivery, epoch) = match prepared {
             Ok(prepared) => prepared,
             Err(settled) => return Ok(settled),
@@ -3151,6 +3282,7 @@ impl PeerSession {
                 sender: self.0.route.target(),
                 message_id: receipt.message_id.clone(),
                 recipients: routes,
+                audience: receipt.audience.clone(),
             },
         );
         if let Some(publication) = state.publications.get_mut(&entry) {
@@ -3169,7 +3301,7 @@ impl PeerSession {
     fn prepare_publication(
         &self,
         origin: &SendOrigin,
-        audience: PeerAudience,
+        (audience, parent): (PeerAudience, Option<MessageKey>),
         text: &str,
         request: &RequestIdentity,
         entry: &str,
@@ -3209,6 +3341,7 @@ impl PeerSession {
                 sender: self.0.route.target(),
                 message_id: message_id.clone(),
                 recipients: Vec::new(),
+                audience: audience.clone(),
             },
         );
         let publication = Publication {
@@ -3221,6 +3354,7 @@ impl PeerSession {
                 cause: state.cause.clone(),
             },
             audience,
+            parent,
             receipt: None,
         };
         let delivery = publication.delivery(text);
@@ -3290,33 +3424,59 @@ impl PeerSession {
         let mut stored = picked(stored.await, recalled_messages)?;
         let older = stored.len() > limit;
         stored.truncate(limit);
-        let state = lock(&self.0.state);
-        let every_message = state.reads_every_message()?;
         let before = stored.last().filter(|_| older).map(|oldest| oldest.seq);
-        let mut withheld = 0;
-        let messages = stored
-            .into_iter()
-            .filter_map(|stored| {
-                let sender = &stored.message.sender;
-                if !every_message && !automatically_readable(sender) {
-                    withheld += 1;
-                    return None;
-                }
-                Some(StoredPeerMessage {
-                    seq: stored.seq,
-                    topic: match stored.message.audience {
-                        MessageAudience::Topic(topic) => Some(topic),
-                        MessageAudience::Direct | MessageAudience::Broadcast => None,
-                    },
-                    sender_name: stored.message.sender.name,
-                    sender_handle: stored.message.sender.handle,
-                    external: stored.message.sender.external,
-                    sent_ms: stored.message.created_ms,
-                    text: stored.message.text,
-                })
-            })
-            .collect();
+        let (messages, withheld) = lock(&self.0.state).readable(stored)?;
         Ok(PeerHistoryPage {
+            thread: None,
+            topic,
+            messages,
+            withheld,
+            before,
+        })
+    }
+
+    /// The thread of the message this session names `message`, its root
+    /// and replies, newest first, filtered as [`Self::read_history`] does.
+    /// Reading it moves no catch-up cursor.
+    pub async fn read_thread(
+        &self,
+        message: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<PeerHistoryPage, String> {
+        let limit = limit.clamp(1, MAX_HISTORY_PAGE);
+        let member = {
+            let mut state = lock(&self.0.state);
+            state.reads_every_message()?;
+            state
+                .message_names
+                .get(message)
+                .cloned()
+                .ok_or(UNKNOWN_MESSAGE)?
+        };
+        if member.audience.topic().is_none() {
+            return Err(NO_THREAD.into());
+        }
+        let read = self.ledger().recall(HistoryRead::Thread {
+            sender_route: member.sender,
+            message_id: member.message_id,
+            before,
+            limit: page_limit(limit + 1),
+        });
+        let (root, mut stored) = picked(read.await, |answer| match answer {
+            HistoryAnswer::Thread { root, messages, .. } => Some((root, messages)),
+            _ => None,
+        })?;
+        let root = root.ok_or(UNKNOWN_THREAD)?;
+        let older = stored.len() > limit;
+        stored.truncate(limit);
+        let before = stored.last().filter(|_| older).map(|oldest| oldest.seq);
+        let topic = root.message.audience.topic().map(str::to_owned);
+        let mut state = lock(&self.0.state);
+        let (messages, withheld) = state.readable(stored)?;
+        let (mut roots, _) = state.readable(vec![*root])?;
+        Ok(PeerHistoryPage {
+            thread: roots.pop().map(|root| root.message),
             topic,
             messages,
             withheld,
@@ -3343,8 +3503,6 @@ impl PeerSession {
         before: Option<i64>,
         limit: usize,
     ) -> Result<ChannelPage, String> {
-        let session = self.session_id().to_string();
-        let limit = limit.clamp(1, MAX_HISTORY_PAGE);
         let read = match &channel {
             MessageChannel::Topic(topic) => ChannelRead::Topic {
                 topic: parse_topic(topic)?,
@@ -3352,6 +3510,43 @@ impl PeerSession {
             MessageChannel::Broadcast => ChannelRead::Broadcast,
             MessageChannel::Direct(peer) => ChannelRead::Direct { peer: peer.clone() },
         };
+        let (messages, before) = self.channel_page(read, before, limit).await?;
+        Ok(ChannelPage {
+            channel,
+            messages,
+            before,
+        })
+    }
+
+    /// The thread on `topic` whose root has sequence number `root`, newest
+    /// first, as [`Self::channel_messages`] pages its topic.
+    pub async fn thread_messages(
+        &self,
+        topic: String,
+        root: i64,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<ChannelPage, String> {
+        let read = ChannelRead::Thread {
+            topic: parse_topic(&topic)?,
+            root,
+        };
+        let (messages, before) = self.channel_page(read, before, limit).await?;
+        Ok(ChannelPage {
+            channel: MessageChannel::Topic(topic),
+            messages,
+            before,
+        })
+    }
+
+    async fn channel_page(
+        &self,
+        read: ChannelRead,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<ChannelMessage>, Option<i64>), String> {
+        let session = self.session_id().to_string();
+        let limit = limit.clamp(1, MAX_HISTORY_PAGE);
         let page = self.ledger().recall(HistoryRead::Page {
             channel: read,
             before,
@@ -3398,11 +3593,7 @@ impl PeerSession {
                 }
             })
             .collect();
-        Ok(ChannelPage {
-            channel,
-            messages,
-            before,
-        })
+        Ok((messages, before))
     }
 
     /// Changes whenever the shared history does, so a browser reloads only
@@ -4025,6 +4216,26 @@ impl SessionState {
             .ok_or_else(|| UNKNOWN_REPLY.into())
     }
 
+    /// The message this session names `name`, which a reply published to
+    /// `audience` extends the thread of.
+    fn thread_parent(
+        &mut self,
+        name: &str,
+        audience: &PeerAudience,
+    ) -> Result<MessageKey, SendFailure> {
+        let parent = self
+            .message_names
+            .get(name)
+            .ok_or_else(|| SendFailure::invalid(UNKNOWN_REPLY))?;
+        match parent.audience.topic() {
+            None => Err(SendFailure::invalid(NO_THREAD)),
+            Some(topic) if audience.topic() != Some(topic) => {
+                Err(SendFailure::invalid(THREAD_TOPIC_MISMATCH))
+            }
+            Some(_) => Ok(parent.key()),
+        }
+    }
+
     /// How this session addresses `peer`: by its messaging name, or by a
     /// word target local to this registration when it has none.
     fn address(&mut self, peer: &PeerInfo) -> Result<String, String> {
@@ -4046,18 +4257,67 @@ impl SessionState {
 
     fn bind_peer(&mut self, name: String, route: String) {
         let inbox = &self.inbox;
-        self.peer_names.bind(name, route, |name| {
+        self.peer_names.bind(name, route, |name, _| {
             inbox.iter().any(|item| item.origin.reply_target == name)
         });
     }
 
     fn bind_message(&mut self, name: String, identity: MessageIdentity) {
         let inbox = &self.inbox;
-        self.message_names.bind(name, identity, |name| {
+        self.message_names.bind(name, identity, |name, identity| {
             inbox.iter().any(|item| {
-                item.origin.message_id == name || item.origin.reply_to.as_deref() == Some(name)
+                item.origin.message_id == name
+                    || item.origin.reply_to.as_deref() == Some(name)
+                    || item.delivery.thread.as_ref().is_some_and(|thread| {
+                        identity.is(&thread.root.sender_route, &thread.root.message_id)
+                    })
             })
         });
+    }
+
+    /// The name of the message `sender` sent as `message_id` to `audience`:
+    /// bound already, else fresh and not one of `taken`, with the identity
+    /// the caller binds it to.
+    fn message_naming(
+        &mut self,
+        sender: &str,
+        message_id: &str,
+        audience: &PeerAudience,
+        taken: &[&str],
+    ) -> Result<(Name, MessageIdentity), String> {
+        let identity = MessageIdentity {
+            sender: sender.to_owned(),
+            message_id: message_id.to_owned(),
+            recipients: Vec::new(),
+            audience: audience.clone(),
+        };
+        if let Some(name) = self
+            .message_names
+            .find(|known| known.is(sender, message_id))
+        {
+            return Ok((Name::Bound(name), identity));
+        }
+        let preferred = self::message_id(message_id);
+        let name = self.message_names.fresh_besides(
+            preferred.as_ref().map(PeerMessageId::as_str),
+            message_name,
+            taken,
+        )?;
+        Ok((Name::Fresh(name), identity))
+    }
+
+    /// [`Self::message_naming`], bound at once.
+    fn bound_message_name(
+        &mut self,
+        sender: &str,
+        message_id: &str,
+        audience: &PeerAudience,
+    ) -> Result<String, String> {
+        let (name, identity) = self.message_naming(sender, message_id, audience, &[])?;
+        if let Name::Fresh(fresh) = &name {
+            self.bind_message(fresh.clone(), identity);
+        }
+        Ok(name.as_str().to_owned())
     }
 
     /// The names `delivery` goes by in this registration's conversation.
@@ -4067,6 +4327,7 @@ impl SessionState {
             sender: sender.clone(),
             message_id: delivery.message_id.clone(),
             recipients: Vec::new(),
+            audience: delivery.audience.clone(),
         };
         let preferred = message_id(&delivery.message_id);
         let alias = (!delivery.unanswerable() && delivery.sender.handle.is_none())
@@ -4077,12 +4338,45 @@ impl SessionState {
             preferred.as_ref().map(PeerMessageId::as_str),
             message_name,
         )?;
+        let thread = delivery
+            .thread
+            .as_ref()
+            .map(|thread| self.thread_naming(thread, &delivery.audience, name.as_str()))
+            .transpose()?;
         Ok(Naming {
             sender,
             identity,
             alias,
             name,
+            thread,
         })
+    }
+
+    /// The names of the root and parent `thread` stamps on a reply this
+    /// session names `reply`.
+    fn thread_naming(
+        &mut self,
+        thread: &ThreadStamp,
+        audience: &PeerAudience,
+        reply: &str,
+    ) -> Result<ThreadNames, String> {
+        let root = self.message_naming(
+            &thread.root.sender_route,
+            &thread.root.message_id,
+            audience,
+            &[reply],
+        )?;
+        let parent = (thread.parent != thread.root)
+            .then(|| {
+                self.message_naming(
+                    &thread.parent.sender_route,
+                    &thread.parent.message_id,
+                    audience,
+                    &[reply, root.0.as_str()],
+                )
+            })
+            .transpose()?;
+        Ok(ThreadNames { root, parent })
     }
 
     fn bind_names(&mut self, naming: Naming) {
@@ -4091,6 +4385,13 @@ impl SessionState {
         }
         if let Name::Fresh(name) = naming.name {
             self.bind_message(name, naming.identity);
+        }
+        if let Some(thread) = naming.thread {
+            for (name, identity) in iter::once(thread.root).chain(thread.parent) {
+                if let Name::Fresh(name) = name {
+                    self.bind_message(name, identity);
+                }
+            }
         }
     }
 
@@ -4205,6 +4506,44 @@ impl SessionState {
             InboundPolicy::Auto => Ok(false),
             InboundPolicy::Hold | InboundPolicy::Refuse => Err(HISTORY_HELD.into()),
         }
+    }
+
+    /// What this session may read of `stored` under its inbound policy now,
+    /// each message under a name a thread reply can answer, and how many
+    /// it withholds, with neither text, sender nor name.
+    fn readable(
+        &mut self,
+        stored: Vec<StoredMessage>,
+    ) -> Result<(Vec<StoredPeerMessage>, usize), String> {
+        let every_message = self.reads_every_message()?;
+        let mut withheld = 0;
+        let mut messages = Vec::with_capacity(stored.len());
+        for StoredMessage {
+            seq,
+            message,
+            replies,
+        } in stored
+        {
+            if !every_message && !automatically_readable(&message.sender) {
+                withheld += 1;
+                continue;
+            }
+            let audience = peer_audience(message.audience);
+            let name =
+                self.bound_message_name(&message.sender.route, &message.message_id, &audience)?;
+            messages.push(StoredPeerMessage {
+                seq,
+                message: name,
+                topic: audience.topic().map(str::to_owned),
+                replies,
+                sender_name: message.sender.name,
+                sender_handle: message.sender.handle,
+                external: message.sender.external,
+                sent_ms: message.created_ms,
+                text: message.text,
+            });
+        }
+        Ok((messages, withheld))
     }
 
     /// Whether `sender` is on this machine: the hub attests it is, or it
@@ -4738,7 +5077,12 @@ impl SessionInner {
             let receipt = item.receipt();
             self.host.changed.notify(usize::MAX);
             receipt
-        } else if !subscribed(&delivery.audience, &state.topics, state.broadcasts) {
+        } else if !subscribed(&delivery.audience, &state.topics, state.broadcasts)
+            && !delivery
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.root_author)
+        {
             SendReceipt::new(STATUS_REFUSED, &delivery.message_id, Some(NOT_SUBSCRIBED))
         } else if state.descriptor.inbound == InboundPolicy::Refuse
             || delivery.sender.mode == WireMode::ReadOnly
@@ -5197,10 +5541,10 @@ mod tests {
         MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB, NOT_HELD, NOT_RECORDED,
         NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, Outgoing, PEER_WORDS,
         POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision, PeerDecisionResult,
-        PeerDescriptor, PeerHost, PeerInfo, PeerSession, PeerStatus, PeerSummary, PublishReceipt,
-        RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED,
-        RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, RequestIdentity, Route,
-        SEND_BLOCKED, STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED,
+        PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo, PeerSession, PeerStatus, PeerSummary,
+        PublishReceipt, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED, REQUEST_CONFLICT,
+        RETRY_EXPIRED, RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, RequestIdentity,
+        Route, SEND_BLOCKED, STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED,
         STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
         STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure, SendFailureKind, SendOrigin, SendReceipt,
         Sender, SenderNode, StoredDelivery, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET,
@@ -5348,6 +5692,7 @@ mod tests {
             cause: None,
             chain: None,
             commission: None,
+            thread: None,
         }
     }
 
@@ -5386,6 +5731,7 @@ mod tests {
                 sender: session.0.route.target(),
                 message_id: message_id.into(),
                 recipients: vec![target.into()],
+                audience: PeerAudience::Direct,
             },
         );
         let epoch = state.epoch;
@@ -5410,7 +5756,7 @@ mod tests {
     #[test_case(PEER_NAME, OTHER_PEER_NAME; "peer_names")]
     fn name_allocation_skips_forced_collisions(used: &str, free: &str) {
         let mut names = NameTable::new(MAX_PEER_NAMES);
-        names.bind(used.to_owned(), TEXT, |_| false);
+        names.bind(used.to_owned(), TEXT, |_, _| false);
         let mut candidates = [used, free].into_iter();
         assert_eq!(
             names
@@ -5426,10 +5772,10 @@ mod tests {
     #[test_case(true; "retired_name")]
     fn name_allocation_exhaustion_preserves_bindings(retired: bool) {
         let mut names = NameTable::new(MAX_PEER_NAMES);
-        names.bind(PEER_NAME.to_owned(), TEXT, |_| false);
+        names.bind(PEER_NAME.to_owned(), TEXT, |_, _| false);
         if retired {
             names.capacity = names.live.len();
-            names.bind(OTHER_PEER_NAME.to_owned(), TEXT, |_| false);
+            names.bind(OTHER_PEER_NAME.to_owned(), TEXT, |_, _| false);
         }
         let mut attempts = 0;
         let error = names
@@ -5449,13 +5795,13 @@ mod tests {
         let bound = [MESSAGE_NAME, OTHER_MESSAGE_NAME, THIRD_MESSAGE_NAME];
         let mut names = NameTable::new(bound.len());
         for name in bound {
-            names.bind(name.to_owned(), name, |_| false);
+            names.bind(name.to_owned(), name, |_, _| false);
         }
         assert_eq!(names.get(MESSAGE_NAME), Some(&MESSAGE_NAME));
         names.bind(
             FOURTH_MESSAGE_NAME.to_owned(),
             FOURTH_MESSAGE_NAME,
-            |name| Some(name) == pinned,
+            |name, _| Some(name) == pinned,
         );
         assert_eq!(names.live.len(), bound.len());
         assert!(names.get(evicted).is_none());
@@ -5638,6 +5984,7 @@ mod tests {
                     sender: recipient,
                     message_id: OTHER_MESSAGE_NAME.into(),
                     recipients: Vec::new(),
+                    audience: PeerAudience::Direct,
                 };
                 state.bind_message(OTHER_MESSAGE_NAME.into(), identity);
             }
@@ -8825,6 +9172,156 @@ mod tests {
         });
     }
 
+    /// Publishes `text` on `TOPIC` from `session` as a reply in the thread
+    /// of the message it names `parent`.
+    async fn reply_in_thread(
+        session: &PeerSession,
+        parent: &str,
+        text: &str,
+        request: &str,
+    ) -> PublishReceipt {
+        session
+            .publish_from(
+                &SendOrigin::Session,
+                topic_audience(),
+                text,
+                Some(parent),
+                RequestIdentity::call(request),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The name `reader` reads the newest message on `TOPIC` by.
+    async fn newest_name(reader: &PeerSession) -> String {
+        reader
+            .read_history(Some(TOPIC.into()), None, MAX_HISTORY_PAGE)
+            .await
+            .unwrap()
+            .messages[0]
+            .message
+            .clone()
+    }
+
+    fn texts(page: &PeerHistoryPage) -> Vec<&str> {
+        page.messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn topic_reads_return_roots_with_reply_counts() {
+        smol::block_on(async {
+            let (directory, host, publisher) = publisher_fixture(MessagingConfig::default());
+            publish_each(&publisher, &[TEXT]).await;
+            let replier = host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let root = newest_name(&replier).await;
+            reply_in_thread(&replier, &root, REPLY_TEXT, REQUEST_ID).await;
+            reply_in_thread(&replier, &root, OTHER_TEXT, REPLY_REQUEST_ID).await;
+
+            let page = publisher
+                .read_history(Some(TOPIC.into()), None, MAX_HISTORY_PAGE)
+                .await
+                .unwrap();
+
+            let roots: Vec<_> = page
+                .messages
+                .iter()
+                .map(|message| (message.text.as_str(), message.replies))
+                .collect();
+            assert_eq!(roots, [(TEXT, 2)]);
+        });
+    }
+
+    #[test]
+    fn read_results_carry_names_that_reply_in_thread() {
+        smol::block_on(async {
+            let (directory, host, publisher) = publisher_fixture(MessagingConfig::default());
+            publish_each(&publisher, &[TEXT]).await;
+            let reader = host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let root = newest_name(&reader).await;
+
+            reply_in_thread(&reader, &root, REPLY_TEXT, REQUEST_ID).await;
+
+            let page = reader
+                .read_thread(&root, None, MAX_HISTORY_PAGE)
+                .await
+                .unwrap();
+            assert_eq!(texts(&page), [REPLY_TEXT, TEXT]);
+            assert_eq!(
+                (page.thread.as_deref(), page.topic.as_deref()),
+                (Some(root.as_str()), Some(TOPIC))
+            );
+            assert!(
+                publisher.claim().is_some(),
+                "the root's author takes the reply"
+            );
+        });
+    }
+
+    #[test]
+    fn a_thread_reply_from_an_unseen_parent_binds_fresh_names() {
+        smol::block_on(async {
+            let (directory, host, publisher) = publisher_fixture(MessagingConfig::default());
+            publish_each(&publisher, &[TEXT]).await;
+            let replier = host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let root = newest_name(&replier).await;
+            let first = reply_in_thread(&replier, &root, REPLY_TEXT, REQUEST_ID).await;
+            let late = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
+
+            reply_in_thread(&replier, &first.message_id, OTHER_TEXT, REPLY_REQUEST_ID).await;
+
+            let parent = lock(&late.0.state).inbox[0]
+                .origin
+                .reply_to
+                .clone()
+                .unwrap();
+            let page = late
+                .read_thread(&parent, None, MAX_HISTORY_PAGE)
+                .await
+                .unwrap();
+            assert_eq!(texts(&page), [OTHER_TEXT, REPLY_TEXT, TEXT]);
+            let thread = page.thread.unwrap();
+            assert!(minted_message_name(&thread) && thread != parent);
+            reply_in_thread(&late, &thread, TODO_TEXT, REQUEST_ID).await;
+        });
+    }
+
+    #[test]
+    fn a_thread_read_withholds_untrusted_senders_under_auto() {
+        smol::block_on(async {
+            let (directory, host, _publisher) = publisher_fixture(MessagingConfig::default());
+            let hub = script_hub(directory.path(), &MessagingConfig::default());
+            script(&hub, script_publish(SCRIPT_LABEL, TOPIC, TEXT))
+                .await
+                .unwrap();
+            let trusting = host
+                .register(descriptor(directory.path(), InboundPolicy::Accept))
+                .unwrap();
+            let reader = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
+            let root = newest_name(&trusting).await;
+            reply_in_thread(&trusting, &root, REPLY_TEXT, REQUEST_ID).await;
+            let reply = lock(&reader.0.state).inbox[0].origin.message_id.clone();
+
+            let page = reader
+                .read_thread(&reply, None, MAX_HISTORY_PAGE)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                (texts(&page), page.withheld, page.thread.as_deref()),
+                (vec![REPLY_TEXT], 1, None)
+            );
+        });
+    }
+
     #[test]
     fn the_manager_lists_topics_and_only_this_sessions_conversations() {
         smol::block_on(async {
@@ -9501,6 +9998,7 @@ mod tests {
                     &origin,
                     topic_audience(),
                     OTHER_TEXT,
+                    None,
                     RequestIdentity::call(ORIGINAL_REQUEST_ID),
                 )
                 .await
@@ -9761,6 +10259,7 @@ mod tests {
                         &automation,
                         topic_audience(),
                         OTHER_TEXT,
+                        None,
                         RequestIdentity::call(ORIGINAL_REQUEST_ID),
                     )
                     .await
@@ -9770,6 +10269,7 @@ mod tests {
                         &automation,
                         topic_audience(),
                         TEXT,
+                        None,
                         RequestIdentity::call(REQUEST_ID),
                     )
                     .await
@@ -9784,6 +10284,7 @@ mod tests {
                         &automation,
                         wildcard,
                         TEXT,
+                        None,
                         RequestIdentity::call(REQUEST_ID),
                     )
                     .await

@@ -183,7 +183,13 @@ impl Messaging for PeerSession {
         let session = self.clone();
         Box::pin(async move {
             session
-                .publish_from(&origin, audience, &text, RequestIdentity::Key(request_id))
+                .publish_from(
+                    &origin,
+                    audience,
+                    &text,
+                    None,
+                    RequestIdentity::Key(request_id),
+                )
                 .await
         })
     }

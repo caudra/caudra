@@ -5563,7 +5563,9 @@ mod tests {
     fn stored_peer_message(value: &str) -> StoredPeerMessage {
         StoredPeerMessage {
             seq: PEER_CURSOR,
+            message: PEER_MESSAGE.into(),
             topic: Some(value.into()),
+            replies: 0,
             sender_name: value.into(),
             sender_handle: Some(value.into()),
             external: false,
@@ -5575,6 +5577,7 @@ mod tests {
     fn peer_history(shown: usize, withheld: usize, before: Option<i64>) -> ToolOutput {
         ToolOutput::Peers(PeerOutput::History {
             page: PeerHistoryPage {
+                thread: None,
                 topic: Some(PEER_PATTERN.into()),
                 messages: (0..shown)
                     .map(|_| StoredPeerMessage {
@@ -5662,6 +5665,7 @@ mod tests {
     fn peer_history_tells_script_senders_from_sessions(external: bool, kind: &str) {
         let output = ToolOutput::Peers(PeerOutput::History {
             page: PeerHistoryPage {
+                thread: None,
                 topic: Some(PEER_PATTERN.into()),
                 messages: vec![StoredPeerMessage {
                     external,
@@ -5858,6 +5862,7 @@ mod tests {
     fn hostile_history() -> PeerOutput {
         PeerOutput::History {
             page: PeerHistoryPage {
+                thread: None,
                 topic: Some(PEER_HOSTILE.into()),
                 messages: vec![stored_peer_message(PEER_HOSTILE)],
                 withheld: 0,

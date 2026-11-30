@@ -799,7 +799,9 @@ mod tests {
     fn stored(topic: Option<&str>, text: &str) -> StoredPeerMessage {
         StoredPeerMessage {
             seq: HISTORY_SEQ,
+            message: MESSAGE.into(),
             topic: topic.map(str::to_owned),
+            replies: 0,
             sender_name: NAME.into(),
             sender_handle: Some(HANDLE.into()),
             external: false,
@@ -815,6 +817,7 @@ mod tests {
     ) -> PeerOutput {
         PeerOutput::History {
             page: PeerHistoryPage {
+                thread: None,
                 topic: Some(PATTERN.into()),
                 messages,
                 withheld,

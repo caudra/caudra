@@ -158,6 +158,7 @@ impl<S: MailStore> MailRouter<S> {
                     stamp: stamp.clone(),
                     destinations: vec![destination.clone()],
                     skipped: 0,
+                    thread: None,
                 };
                 let (request, run) = (request.clone(), Arc::clone(&router.options.run));
                 history
@@ -481,5 +482,6 @@ fn external_delivery(
         cause: None,
         chain: None,
         commission: None,
+        thread: None,
     })
 }
