@@ -46,12 +46,15 @@ export function mergeable<E extends Versioned>(local: readonly E[], theirs: read
   })
 }
 
-/** `synced` once the editor shows `merged`: each element it took whole from `theirs` at the version
- * the agent's file holds. */
+/** `synced` once the editor shows `merged`: each element it took from `theirs`, at the version and
+ * nonce the agent's file holds, at that version. */
 export function syncedAfter<E extends Versioned>(merged: readonly E[], theirs: readonly E[], synced: ReadonlyMap<string, number>): Map<string, number> {
-  const taken = new Set(theirs)
+  const agent = new Map(theirs.map((element) => [element.id, element]))
   const next = new Map(synced)
-  for (const element of merged) if (taken.has(element)) next.set(element.id, element.version)
+  for (const { id, version, versionNonce } of merged) {
+    const their = agent.get(id)
+    if (their?.version === version && their.versionNonce === versionNonce) next.set(id, version)
+  }
   return next
 }
 

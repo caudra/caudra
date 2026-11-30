@@ -74,11 +74,13 @@ test("the agent's changes are the elements its file adds or holds at another ver
   expect([[...changes.base], [...changes.changed]]).toEqual([[BOX.id, ARROW.id], [ARROW.id, NOTE.id]])
 })
 
-test("once merged, the editor counts each element it took from the agent at the agent's version", () => {
-  const theirs = [{ ...BOX, version: 2 }]
-  const synced = syncedAfter([...theirs, NOTE], theirs, versionsOf([{ ...BOX, version: 7 }, NOTE]))
+test("once merged, the editor counts each element it took from the agent at the agent's version, though the merge restored it anew", () => {
+  const theirs = [{ ...BOX, version: 2 }, ARROW]
+  const mine = { ...ARROW, version: 2, versionNonce: 21 }
+  const synced = syncedAfter([{ ...theirs[0] }, mine, NOTE], theirs, versionsOf([{ ...BOX, version: 7 }, ARROW, NOTE]))
   expect([...synced]).toEqual([
     [BOX.id, 2],
+    [ARROW.id, ARROW.version],
     [NOTE.id, NOTE.version],
   ])
 })
