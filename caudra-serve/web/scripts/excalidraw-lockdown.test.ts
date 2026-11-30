@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
-import { excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, SHOWN_HEIGHT, WATCH_IMAGE_INSERTS, type Build } from "./excalidraw-lockdown"
+import { excalidrawBuild, excalidrawLockdown, INSERT_IMAGES, LINK_HREF, lockedDown, NEVER_LOCKED, SHOWN_HEIGHT, WATCH_INSERTS, type Build } from "./excalidraw-lockdown"
 
 const PACKAGE = resolve(import.meta.dirname, "../node_modules/@excalidraw/excalidraw/dist")
 const BUILDS: readonly Build[] = ["dev", "prod"]
@@ -15,6 +15,8 @@ const PASTE_PREVIEWS: Record<Build, readonly string[]> = {
   dev: ['svg = await exportScene({\n        type: "canvas",\n        data: {\n          elements,\n', 'type: "canvas",\n        data: {\n          elements: [textElement],'],
   prod: ['type:"canvas",data:{elements:s,files:null}', 'type:"canvas",data:{elements:[r],files:null}'],
 }
+/** How each build reports a paste as it starts. */
+const WATCHED_PASTE: Record<Build, string> = { dev: '"pasteFromClipboard", __caudraWatchedPaste(this, withBatchedUpdates,', prod: '"pasteFromClipboard",__caudraWatchedPaste(this,Ge,' }
 /** Where each build defines how it sizes an image that goes in, and what follows it. */
 const IMAGE_SIZING: Record<Build, readonly [string, string]> = {
   dev: ['__publicField(this, "getImageNaturalDimensions", ', ');\n    /** updates image cache'],
@@ -40,7 +42,8 @@ test.each(BUILDS)("the pinned %s build locks down whole", (build) => {
   for (const preview of PASTE_PREVIEWS[build]) expect(locked).toContain(preview)
   expect(locked).toContain(`window.${LINK_HREF}?.(`)
   expect(locked).toContain(`${INSERT_IMAGES}:`)
-  expect(locked).toContain(`${WATCH_IMAGE_INSERTS}:`)
+  expect(locked).toContain(`${WATCH_INSERTS}:`)
+  expect(locked).toContain(WATCHED_PASTE[build])
 })
 
 test.each(BUILDS)("a %s build without a place an edit expects fails the lockdown", (build) => {

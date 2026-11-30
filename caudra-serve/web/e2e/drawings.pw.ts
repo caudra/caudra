@@ -122,6 +122,9 @@ const FILE_BYTES = 8 * 1024 * 1024
 const STORED_COPY = "stored.excalidraw"
 /** The name of the files whose bytes a test holds from being read. */
 const HELD = "held.png"
+/** The name of the pasted files whose first bytes, which the pinned Excalidraw reads to learn an
+ * image's type, a test holds from being read. */
+const HELD_PASTE = "held-paste.png"
 const HELD_PROMPT = "Read the drawing once it holds the image."
 const WRITE_ROUTE = "/write-bytes"
 /** The largest preview of a pasted spreadsheet, as the package sizes it. */
@@ -565,16 +568,20 @@ async function drop(target: Locator, { url, link, name = "dropped", type }: { ur
   )
 }
 
-/** Pastes `text` on the middle of `canvas`, where the pointer rests, as the system clipboard hands
- * it to the page. */
-async function paste(page: Page, canvas: Locator, text: string) {
+/** Pastes on the middle of `canvas`, where the pointer rests, `text`, or the bytes the data URL
+ * `url` holds as a file named `name`, as the system clipboard hands them to the page. */
+async function paste(page: Page, canvas: Locator, pasted: string | { url: string; name: string }) {
   const { x, y, width, height } = (await canvas.boundingBox())!
   await page.mouse.move(x + width / 2, y + height / 2)
-  await canvas.evaluate((element, text) => {
+  await canvas.evaluate((element, pasted) => {
     const clipboardData = new DataTransfer()
-    clipboardData.setData("text/plain", text)
+    if (typeof pasted === "string") clipboardData.setData("text/plain", pasted)
+    else {
+      const { url, name } = pasted
+      clipboardData.items.add(new File([Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (char) => char.charCodeAt(0))], name, { type: url.slice("data:".length, url.indexOf(";")) }))
+    }
     element.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }))
-  }, text)
+  }, pasted)
 }
 
 /** What Excalidraw puts on the clipboard when it copies `elements` showing `files`. */
@@ -962,20 +969,28 @@ test("a pasted spreadsheet's chart and Plain text previews draw on canvases, wit
   expect(external).toEqual([])
 })
 
-/** Holds the bytes of every file named `HELD` from being read until the page runs `__releaseHeld`. */
+/** Holds the bytes of every file named `HELD`, and of every part of a file named `HELD_PASTE`, from
+ * being read until the page runs `__releaseHeld`. */
 async function holdFiles(page: Page) {
-  await page.addInitScript((name) => {
+  await page.addInitScript(({ name, pasted }) => {
     const read = Blob.prototype.arrayBuffer
+    const slice = Blob.prototype.slice
+    const parts = new WeakSet<Blob>()
     let release = () => {}
     const held = new Promise<void>((resolve) => (release = resolve))
     const state = { __releaseHeld: () => release(), __heldReads: 0 }
     Object.assign(window, state)
+    Blob.prototype.slice = function (this: Blob, ...range: Parameters<Blob["slice"]>) {
+      const part = slice.apply(this, range)
+      if (this instanceof File && this.name === pasted) parts.add(part)
+      return part
+    }
     Blob.prototype.arrayBuffer = function (this: Blob) {
-      if (!(this instanceof File) || this.name !== name) return read.call(this)
+      if (!parts.has(this) && !(this instanceof File && this.name === name)) return read.call(this)
       ;(window as unknown as typeof state).__heldReads++
       return held.then(() => read.call(this))
     }
-  }, HELD)
+  }, { name: HELD, pasted: HELD_PASTE })
 }
 
 /** Whether `HELD_PROMPT` was among the `prompts` the page sent, as each write of a file ends. */
@@ -1013,14 +1028,56 @@ test("a prompt sent while the editor verifies an image waits until the file hold
   if (!opened) return
   const { root, canvas, prompts, errors, external } = opened
   const sentBeforeWrite = writes(page, prompts)
+  await besideChat(page, canvas)
 
+  await drop(canvas, { url: await page.evaluate(shadedUrl, { width: 40, height: 20 }), name: HELD })
+  await expect.poll(() => heldReads(page), "the editor verifies the dropped image").toBe(1)
+  await page.getByTestId("prompt").fill(HELD_PROMPT)
+  await page.getByTestId("prompt").press("Enter")
+  await releaseHeld(page)
+  await expect.poll(() => heldPromptSent(prompts)).toBe(true)
+  expect(await shownImages(root, EDITED_FILE)).toBe(1)
+  expect(sentBeforeWrite.at(0), "the file took the image before the prompt went").toBe(false)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+/** Splits the chat beside the drawing's tab, whose editor goes on there. */
+async function besideChat(page: Page, canvas: Locator) {
   await page.locator(`[data-testid="file-tab"][data-path="${EDITED_FILE}"]`).click({ button: "right" })
   await page.getByRole("menuitem", { name: SPLIT_RIGHT, exact: true }).click()
   await expect(page.getByTestId("center-pane")).toHaveCount(2)
   await expect(canvas, "the editor goes on beside the chat").toBeVisible()
+}
 
-  await drop(canvas, { url: await page.evaluate(shadedUrl, { width: 40, height: 20 }), name: HELD })
-  await expect.poll(() => heldReads(page), "the editor verifies the dropped image").toBe(1)
+test("Done on a drawing with no edit yet waits for an image pasted while the editor reads what type it is, and saves it", async ({ page, context }, info) => {
+  await holdFiles(page)
+  const opened = await editing(page, context, info, "drawing-done-pasting")
+  if (!opened) return
+  const { root, viewer, canvas, errors, external } = opened
+
+  await paste(page, canvas, { url: await page.evaluate(shadedUrl, { width: 40, height: 20 }), name: HELD_PASTE })
+  await expect.poll(() => heldReads(page), "the editor reads the pasted image's type").toBe(1)
+  await viewer.getByRole("button", { name: DONE, exact: true }).click()
+  await expect(canvas, "the editor stays while it reads the image").toBeVisible()
+  await releaseHeld(page)
+  await expectDrawn(viewer.getByRole("img"))
+  expect(await shownImages(root, EDITED_FILE)).toBe(1)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+test("a prompt sent while the editor reads what type a pasted image is waits until the file holds it", async ({ page, context }, info) => {
+  await holdFiles(page)
+  const opened = await editing(page, context, info, "drawing-send-pasting")
+  if (!opened) return
+  const { root, canvas, prompts, errors, external } = opened
+  const sentBeforeWrite = writes(page, prompts)
+  await besideChat(page, canvas)
+  await canvas.click({ position: { x: 10, y: 10 } })
+
+  await paste(page, canvas, { url: await page.evaluate(shadedUrl, { width: 40, height: 20 }), name: HELD_PASTE })
+  await expect.poll(() => heldReads(page), "the editor reads the pasted image's type").toBe(1)
   await page.getByTestId("prompt").fill(HELD_PROMPT)
   await page.getByTestId("prompt").press("Enter")
   await releaseHeld(page)

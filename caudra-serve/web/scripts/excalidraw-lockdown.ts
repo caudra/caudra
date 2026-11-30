@@ -8,11 +8,12 @@ export const LINK_HREF = "EXCALIDRAW_LINK_HREF"
 /** What the drawing editor calls on the package's API to put image files into the drawing as images,
  * and only as images. */
 export const INSERT_IMAGES = "insertImages"
-/** What the drawing editor calls on the package's API to hear of each insert of image files, from
- * any tool, paste, or drop, as it starts: the promise of the insert. */
-export const WATCH_IMAGE_INSERTS = "watchImageInserts"
+/** What the drawing editor calls on the package's API to hear of each paste and each insert of image
+ * files, from any tool or drop, as it starts: the promise of the paste or the insert. */
+export const WATCH_INSERTS = "watchInserts"
 const UNWATCHED_INSERT = "insertImagesUnwatched"
-const INSERT_WATCHER = "imageInsertWatcher"
+const INSERT_WATCHER = "insertWatcher"
+const WATCHED_PASTE = "__caudraWatchedPaste"
 /** The height the editor last showed at, which a hidden editor's zero height leaves alone. */
 export const SHOWN_HEIGHT = "__caudraShownHeight"
 const IMAGE_HEIGHT = "__caudraHeight"
@@ -24,6 +25,9 @@ const PRELUDE = `const ${LOCK} = (action) => {
   const { PanelComponent, ...locked } = action;
   return { ...locked, perform: () => false, keyTest: () => false, predicate: () => false };
 };
+const ${WATCHED_PASTE} = (clipboard, batched, paste) => batched((event) => {
+  clipboard.app.${INSERT_WATCHER}?.(paste(event));
+});
 `
 
 export type Build = "dev" | "prod"
@@ -72,9 +76,14 @@ const EDITS: readonly Edit[] = [
     prod: ['ss("a",{href:xb(t.link||""),', `ss("a",{href:window.${LINK_HREF}?.(t.link||""),`],
   },
   {
-    what: "lets the editor insert image files as images, and hear of each insert",
-    dev: ["addFiles: this.addFiles,", `addFiles: this.addFiles,\n      ${INSERT_IMAGES}: this.insertImages,\n      ${WATCH_IMAGE_INSERTS}: (watch) => {\n        this.${INSERT_WATCHER} = watch;\n      },`],
-    prod: ["addFiles:this.addFiles,", `addFiles:this.addFiles,${INSERT_IMAGES}:this.insertImages,${WATCH_IMAGE_INSERTS}:t=>{this.${INSERT_WATCHER}=t},`],
+    what: "lets the editor insert image files as images, and hear of each paste and insert",
+    dev: ["addFiles: this.addFiles,", `addFiles: this.addFiles,\n      ${INSERT_IMAGES}: this.insertImages,\n      ${WATCH_INSERTS}: (watch) => {\n        this.${INSERT_WATCHER} = watch;\n      },`],
+    prod: ["addFiles:this.addFiles,", `addFiles:this.addFiles,${INSERT_IMAGES}:this.insertImages,${WATCH_INSERTS}:t=>{this.${INSERT_WATCHER}=t},`],
+  },
+  {
+    what: "reports each paste as it starts, before it reads the clipboard",
+    dev: ['__publicField(this, "pasteFromClipboard", withBatchedUpdates(\n', `__publicField(this, "pasteFromClipboard", ${WATCHED_PASTE}(this, withBatchedUpdates,\n`],
+    prod: ['y(this,"pasteFromClipboard",Ge(', `y(this,"pasteFromClipboard",${WATCHED_PASTE}(this,Ge,`],
   },
   {
     what: "inserts image files through one method that reports each insert",
