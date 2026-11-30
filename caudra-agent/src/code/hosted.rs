@@ -86,6 +86,7 @@ pub struct HostedCall {
     pub called_as: String,
     value: Arc<Mutex<Option<Value>>>,
     run: HostedRun,
+    covered: bool,
 }
 
 impl HostedCall {
@@ -95,12 +96,26 @@ impl HostedCall {
             called_as,
             value: Arc::default(),
             run: HostedRun::default(),
+            covered: false,
         }
     }
 
     /// The same call, made by the `code` run whose calls share `run`.
     pub fn in_run(self, run: HostedRun) -> Self {
         Self { run, ..self }
+    }
+
+    /// The same call as the read that ends a durable call's wait. The start it follows was let
+    /// through, so dispatch asks nothing for it as long as it only reads.
+    pub fn covered(self) -> Self {
+        Self {
+            covered: true,
+            ..self
+        }
+    }
+
+    pub fn is_covered(&self) -> bool {
+        self.covered
     }
 
     pub fn run(&self) -> &HostedRun {

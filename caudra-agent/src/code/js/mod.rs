@@ -17,6 +17,7 @@ mod store;
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,7 +40,7 @@ use super::output::{Unobserved, UnobservedRejection};
 use super::runner::{
     ErrorCode, ReplNote, ReplState, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
     ScriptException, ScriptHost, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptReply,
-    ScriptResume, ScriptRun, ScriptRunner, ScriptStatus,
+    ScriptResume, ScriptRun, ScriptRunner, ScriptStatus, Started,
 };
 use crate::cancel::CancelToken;
 use crate::script_journal::{ScriptJournalError, StoredJournal};
@@ -70,6 +71,8 @@ const INTERRUPTED: &str =
     "Caudra stopped while this call ran. Its effects are unknown, so it was not made again";
 const INPUTS_UNREADABLE: &str =
     "the values and namespaces this run started with are not valid JSON";
+const HANDLE_UNREADABLE: &str =
+    "the journaled handle of this call's started work is not valid JSON, so it cannot be waited on";
 
 static IMAGE: OnceCell<Image> = OnceCell::new();
 
@@ -95,8 +98,9 @@ impl JsRunner {
     }
 
     /// Resumes a stored code run, which a crash left running, from its journal. Calls the run
-    /// already settled are fed back, not made again; one in flight at the crash is made again only
-    /// when its module says that is safe, and otherwise rejects where it was awaited.
+    /// already settled are fed back, not made again; a durable call whose start had returned is
+    /// waited on again; any other in flight at the crash is made again only when its module says
+    /// that is safe, and otherwise rejects where it was awaited.
     async fn pick_up(&self, resume: ScriptResume) -> ScriptOutcome {
         let ScriptResume {
             state_dir,
@@ -392,7 +396,8 @@ impl Prepared {
         let mut unhandled = None;
         let state = loop {
             unhandled = unhandled.or(step.unhandled.take());
-            calls.dispatch(step.dispatch);
+            calls.dispatch(mem::take(&mut step.dispatch));
+            calls.reattach(mem::take(&mut step.reattach));
             let waiting = calls.waiting();
             if matches!(step.state, State::Terminated(_))
                 || (step.state != State::Pending && waiting == 0)
@@ -409,8 +414,22 @@ impl Prepared {
                 "waiting on {waiting} call{}",
                 if waiting == 1 { "" } else { "s" }
             ));
-            let Ok((call, reply)) = cancel.race(calls.next()).await else {
-                break stopped(&step.state);
+            let (call, reply) = match cancel.race(calls.next()).await {
+                Ok(Arrival::Settled(call, reply)) => (call, reply),
+                Ok(Arrival::Started(call, handle)) => {
+                    let (back, written) = durable
+                        .off_thread(cancel.cancelled(), move |durable| {
+                            durable.started(call, handle)
+                        })
+                        .await;
+                    durable = back;
+                    match written {
+                        Ok(()) => continue,
+                        Err(_) if step.state != State::Pending => break step.state.clone(),
+                        Err(error) => return Some(failed(&error, &shared, started)),
+                    }
+                }
+                Err(_) => break stopped(&step.state),
             };
             status.set(RUNNING);
             let (back, settled) = durable
@@ -440,23 +459,32 @@ impl Prepared {
     }
 }
 
+/// What reaches a run's driver from its calls, in the order it happened: a durable call's handle
+/// always before that call's reply.
+enum Arrival {
+    Started(CallId, String),
+    Settled(CallId, Result<String, String>),
+}
+
 /// The host calls a run has made and not yet settled: at most [`MAX_CONCURRENT_CALLS`] running,
-/// the rest queued, and their replies in the order they arrive. A call on a namespace in `gone`
-/// is refused without reaching the host, and a call's timeout ends by the run's deadline.
+/// the rest queued, and what they report in the order it arrives. A durable call holds its slot
+/// through its start and its wait. A call on a namespace in `gone` is refused without reaching
+/// the host, and a call's timeout ends by the run's deadline.
 struct Calls {
     host: Arc<dyn ScriptHost>,
     gone: Vec<String>,
     deadline_unix_ms: Option<u64>,
-    queued: VecDeque<(CallId, ScriptCall)>,
+    /// Each call with the handle to wait on when a resume reattaches it.
+    queued: VecDeque<(CallId, ScriptCall, Option<Value>)>,
     running: HashMap<CallId, Task<()>>,
     unsettled: usize,
-    replies: flume::Sender<(CallId, Result<String, String>)>,
-    arrived: flume::Receiver<(CallId, Result<String, String>)>,
+    arrivals: flume::Sender<Arrival>,
+    arrived: flume::Receiver<Arrival>,
 }
 
 impl Calls {
     fn new(host: Arc<dyn ScriptHost>, gone: Vec<String>, deadline_unix_ms: Option<u64>) -> Self {
-        let (replies, arrived) = flume::unbounded();
+        let (arrivals, arrived) = flume::unbounded();
         Self {
             host,
             gone,
@@ -464,48 +492,81 @@ impl Calls {
             queued: VecDeque::new(),
             running: HashMap::new(),
             unsettled: 0,
-            replies,
+            arrivals,
             arrived,
         }
     }
 
     fn dispatch(&mut self, calls: Vec<HostCall>) {
         for call in calls {
-            self.unsettled += 1;
-            match script_call(&*self.host, &call) {
-                Err(error) => self.reply(call.id, Err(error)),
-                Ok(ScriptCall {
-                    namespace: Some(namespace),
-                    ..
-                }) if self.gone.contains(&namespace) => {
-                    self.reply(call.id, Err(gone(&namespace)));
+            self.admit(&call, None);
+        }
+        self.start_queued();
+    }
+
+    /// Waits again on durable calls a resume found started, each on its journaled handle.
+    fn reattach(&mut self, calls: Vec<(HostCall, String)>) {
+        for (call, handle) in calls {
+            match serde_json::from_str(&handle) {
+                Ok(handle) => self.admit(&call, Some(handle)),
+                Err(_) => {
+                    self.unsettled += 1;
+                    let error = ScriptError::new(ScriptErrorKind::Runtime, HANDLE_UNREADABLE)
+                        .with_code(ErrorCode::Unavailable);
+                    self.reply(call.id, Err(error));
                 }
-                Ok(script) => self.queued.push_back((call.id, script)),
             }
         }
         self.start_queued();
     }
 
+    fn admit(&mut self, call: &HostCall, handle: Option<Value>) {
+        self.unsettled += 1;
+        match script_call(&*self.host, call) {
+            Err(error) => self.reply(call.id, Err(error)),
+            Ok(ScriptCall {
+                namespace: Some(namespace),
+                ..
+            }) if self.gone.contains(&namespace) => {
+                self.reply(call.id, Err(gone(&namespace)));
+            }
+            Ok(script) => self.queued.push_back((call.id, script, handle)),
+        }
+    }
+
     fn start_queued(&mut self) {
         while self.running.len() < MAX_CONCURRENT_CALLS
-            && let Some((id, call)) = self.queued.pop_front()
+            && let Some((id, call, handle)) = self.queued.pop_front()
         {
             let timeout = call.timeout.map(|timeout| self.until_deadline(timeout));
-            match self.host.call(ScriptCall { timeout, ..call }) {
-                ScriptInvocation::Ready(reply) => self.reply(id, reply),
-                ScriptInvocation::Deferred(reply) => {
-                    let replies = self.replies.clone();
-                    let task = smol::spawn(async move {
-                        let _ = replies.send((id, settlement(reply.await)));
-                    });
-                    self.running.insert(id, task);
+            let call = ScriptCall { timeout, ..call };
+            let invocation = match handle {
+                None => self.host.call(call),
+                Some(handle) => self.host.reattach(call, handle),
+            };
+            let reply = match invocation {
+                ScriptInvocation::Ready(reply) => {
+                    self.reply(id, reply);
+                    continue;
                 }
-            }
+                ScriptInvocation::Deferred(reply) => reply,
+                ScriptInvocation::Durable(start) => {
+                    let arrivals = self.arrivals.clone();
+                    start(Started::new(move |handle| {
+                        let _ = arrivals.send(Arrival::Started(id, handle.to_string()));
+                    }))
+                }
+            };
+            let arrivals = self.arrivals.clone();
+            let task = smol::spawn(async move {
+                let _ = arrivals.send(Arrival::Settled(id, settlement(reply.await)));
+            });
+            self.running.insert(id, task);
         }
     }
 
     fn reply(&self, id: CallId, reply: ScriptReply) {
-        let _ = self.replies.send((id, settlement(reply)));
+        let _ = self.arrivals.send(Arrival::Settled(id, settlement(reply)));
     }
 
     /// `timeout`, cut to the time left before the run's deadline.
@@ -521,13 +582,16 @@ impl Calls {
         self.unsettled
     }
 
-    async fn next(&mut self) -> (CallId, Result<String, String>) {
+    /// The next arrival. Only a settlement frees its call's slot.
+    async fn next(&mut self) -> Arrival {
         let arrived = self.arrived.recv_async().await;
-        let (id, reply) = arrived.unwrap_or_else(|_| unreachable!("the calls hold a sender"));
-        self.unsettled -= 1;
-        self.running.remove(&id);
-        self.start_queued();
-        (id, reply)
+        let arrival = arrived.unwrap_or_else(|_| unreachable!("the calls hold a sender"));
+        if let Arrival::Settled(id, _) = &arrival {
+            self.unsettled -= 1;
+            self.running.remove(id);
+            self.start_queued();
+        }
+        arrival
     }
 }
 
@@ -540,7 +604,6 @@ impl CallPolicy for Policy {
         CallClass {
             replay_safe: script_call(&*self.0, call).is_ok_and(|call| self.0.replay_safe(&call)),
             charged: !is_help(call),
-            ..CallClass::default()
         }
     }
 

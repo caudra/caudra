@@ -17,7 +17,7 @@ use super::relative_paths::{MAX_SUGGESTIONS, PathBase, PathSuggestion};
 use crate::background::{
     JobScope, RunningShell, ShellJobMetadata, ShellLive, Unsettled, WaitNudge,
 };
-use crate::code::hosted::direct_call_refusal;
+use crate::code::hosted::{HostedCall, direct_call_refusal};
 use crate::decisions::output_pointers::{self, OmittedOutput};
 use crate::decisions::{
     DecisionFeature, Flag, NoteAnchor, NoteDraft, NoteOutcome, NoteSink, Screening,
@@ -1165,7 +1165,10 @@ async fn run_inner(
             }
         }
 
+        let covered_read = call_effect == ToolEffect::ReadOnly
+            && ctx.hosted.as_ref().is_some_and(HostedCall::is_covered);
         if (!remote_plan_target || plan_write.is_some())
+            && !covered_read
             && let Err(refusal) = enforce_permission(
                 invocation.as_ref(),
                 prepared_intent.as_ref(),

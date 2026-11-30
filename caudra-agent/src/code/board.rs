@@ -671,7 +671,7 @@ mod tests {
             gateway::Gateway,
             module::HostModule,
             names::BOARD_MODULE,
-            runner::{ScriptCall, ScriptErrorKind, ScriptHost, ScriptInvocation, ScriptReply},
+            runner::{ScriptCall, ScriptErrorKind, ScriptHost, ScriptReply},
         },
         history::tests::seed,
         permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode},
@@ -763,10 +763,7 @@ mod tests {
 
     fn invoke(gateway: &Gateway, method: &str, args: Vec<Value>) -> ScriptReply {
         let call = gateway.javascript_call(Some(BOARD_MODULE), method, args);
-        match gateway.call(call) {
-            ScriptInvocation::Ready(reply) => reply,
-            ScriptInvocation::Deferred(future) => smol::block_on(future),
-        }
+        smol::block_on(gateway.call(call).reply())
     }
 
     #[test_case(CREATE, vec![json!({"title": TITLE, "labels": LABEL})], BAD_LABELS; "labels_are_an_array")]

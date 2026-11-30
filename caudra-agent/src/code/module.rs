@@ -4,6 +4,7 @@
 //! permission, opens the run's change record, runs it, and settles its row, so no module can let a
 //! call skip any of that.
 
+use futures_lite::future;
 use serde_json::Value;
 
 use super::gateway::Permission;
@@ -20,6 +21,7 @@ use crate::tools::{ToolContext, ToolFailure};
 const MODULE_INTERFACE: &str = "Module";
 const OPTIONS_SUFFIX: &str = "Options";
 const OPTIONS_PARAM: &str = "options";
+const NO_WAIT: &str = "this module starts no work to wait on";
 /// Follows the call's name in what a read-first call throws before its reference was read.
 pub const UNREAD_NOTE: &str =
     " did not run: its reference comes first, and follows. Call it again with what it says.";
@@ -277,6 +279,21 @@ pub trait HostModule: Send + Sync {
     }
     /// What a call to one of the module's names becomes.
     fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared;
+    /// Waits until the work a [`Prepared::Durable`] call started under `handle` is done, then
+    /// names the read whose answer the snippet receives. It must stop once `ctx` is cancelled
+    /// and leave the work itself running.
+    fn wait(
+        &self,
+        _ctx: &ToolContext,
+        _call: &ScriptCall,
+        _handle: Value,
+    ) -> BoxFuture<'static, Result<ToolRead, ScriptError>> {
+        Box::pin(future::ready(Err(ScriptError::new(
+            ScriptErrorKind::Runtime,
+            NO_WAIT,
+        )
+        .with_code(ErrorCode::Unavailable))))
+    }
     /// What the module can add to a type checker's rejection of the snippet.
     fn rejection_hints(&self, _diagnostic: &str) -> Vec<String> {
         Vec::new()
@@ -326,6 +343,25 @@ pub enum Prepared {
     /// A registered tool the gateway runs through tool dispatch, which holds it to the session's
     /// mode, asks under the tool's own rules and records it, exactly as a call the model made.
     Tool(Box<ToolCallPlan>),
+    /// Work that outlives its start: the gateway runs `start` as it runs [`Prepared::Tool`],
+    /// reports the handle its answer holds, then answers once the module's
+    /// [`wait`](HostModule::wait) does. A resume prepares the call again for its row and only
+    /// waits.
+    Durable(Box<DurablePlan>),
+}
+
+pub struct DurablePlan {
+    pub call: ScriptCall,
+    pub start: ToolCallPlan,
+    /// What a resume waits on, read from the start's answer before screening.
+    pub handle: fn(&Value) -> Option<Value>,
+}
+
+/// A registered tool's read the gateway runs through tool dispatch, so its answer is screened as
+/// any tool's is.
+pub struct ToolRead {
+    pub tool: &'static str,
+    pub input: Value,
 }
 
 pub struct ToolCallPlan {

@@ -180,10 +180,7 @@ impl ScriptRunner for HistoryRunner {
 }
 
 async fn answer(invocation: ScriptInvocation) -> ScriptReply {
-    match invocation {
-        ScriptInvocation::Ready(reply) => reply,
-        ScriptInvocation::Deferred(future) => future.await,
-    }
+    invocation.reply().await
 }
 
 fn response(content: Vec<ContentBlock>, stop: StopReason) -> StreamResponse {

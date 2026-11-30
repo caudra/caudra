@@ -23,6 +23,7 @@ use crate::cancel::CancelToken;
 use crate::tools::ToolFailure;
 
 const NO_RESUME: &str = "this code runner keeps no journal to resume a run from";
+const NO_REATTACH: &str = "this host cannot wait again on work an earlier attempt started";
 
 pub type ScriptReply = Result<Value, ScriptError>;
 /// A deferred call. It must do nothing until first polled: a call the snippet never awaits is
@@ -58,6 +59,33 @@ pub enum ScriptInvocation {
     Ready(ScriptReply),
     /// Answered later, as an awaitable.
     Deferred(ScriptFuture),
+    /// Answered once work that outlives its start is done. The future reports the handle the
+    /// start returned to [`Started`] before it waits, so a resume waits on that work again.
+    Durable(Box<dyn FnOnce(Started) -> ScriptFuture + Send>),
+}
+
+impl ScriptInvocation {
+    /// The reply, for a caller that keeps no journal and so ignores a durable call's handle.
+    pub async fn reply(self) -> ScriptReply {
+        match self {
+            Self::Ready(reply) => reply,
+            Self::Deferred(future) => future.await,
+            Self::Durable(start) => start(Started::new(drop)).await,
+        }
+    }
+}
+
+/// Where a durable call reports the handle its start returned.
+pub struct Started(Box<dyn FnOnce(Value) + Send>);
+
+impl Started {
+    pub fn new(report: impl FnOnce(Value) + Send + 'static) -> Self {
+        Self(Box::new(report))
+    }
+
+    pub fn report(self, handle: Value) {
+        (self.0)(handle);
+    }
 }
 
 /// The error a refused or failed call throws inside the snippet.
@@ -179,6 +207,12 @@ impl ScriptError {
 /// The host side of one run.
 pub trait ScriptHost: Send + Sync {
     fn call(&self, call: ScriptCall) -> ScriptInvocation;
+    /// Waits again on `call`, a durable call whose start an earlier attempt of the run already
+    /// made and which returned `handle`, without starting it again or asking again.
+    fn reattach(&self, _call: ScriptCall, _handle: Value) -> ScriptInvocation {
+        ScriptInvocation::Ready(Err(ScriptError::new(ScriptErrorKind::Runtime, NO_REATTACH)
+            .with_code(ErrorCode::Unavailable)))
+    }
     /// TypeScript declarations for everything the host exposes, checked before the snippet runs.
     fn declarations(&self) -> String {
         String::new()

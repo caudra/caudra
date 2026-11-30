@@ -155,6 +155,11 @@ impl CommissionTag {
             && newer.report == Some(ReportKind::Progress)
     }
 
+    /// Whether it is the hub's outcome mail for a finished commission.
+    pub(super) fn is_outcome(&self) -> bool {
+        self.outcome.is_some_and(CommissionState::is_finished)
+    }
+
     /// How the commission finished, when this is the hub's outcome mail. The hub fails a
     /// commission past its deadline with [`DEADLINE_EXCEEDED`] as its reason.
     pub(super) fn finished(&self) -> Option<Box<FinishedCommission>> {

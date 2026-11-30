@@ -66,8 +66,8 @@ const LATE_REJECTION: &str = r#"host("late", 1); return await host("awaited", 2)
 const AWAITED_REPLY: &str = "2";
 const LATE_REASON: &str = "late failure";
 
-/// Declares every call replay-safe or none, charges every call but [`FREE`], marks [`WAIT`]
-/// durable, and rejects with [`INTERRUPTED`] or [`OVER_BUDGET`].
+/// Declares every call replay-safe or none, charges every call but [`FREE`], and rejects with
+/// [`INTERRUPTED`] or [`OVER_BUDGET`].
 struct Policy {
     replay_safe: bool,
 }
@@ -77,7 +77,6 @@ impl CallPolicy for Policy {
         CallClass {
             replay_safe: self.replay_safe,
             charged: call.name != FREE,
-            durable: call.name == WAIT,
         }
     }
 
@@ -804,12 +803,34 @@ fn a_draining_run_reports_a_late_rejection_once_its_last_call_settles_and_again_
     assert_eq!(replayed.unhandled, Some(unhandled));
 }
 
-#[test]
-fn a_durable_call_that_is_not_replay_safe_ends_the_run() {
+/// A durable call whose start is not replay-safe is interrupted when a crash came before its
+/// handle was journaled, and reattached once it was.
+#[test_case(false ; "interrupted_before_its_handle")]
+#[test_case(true ; "reattached_after_its_handle")]
+fn an_unsafe_durable_call_is_reattached_only_once_its_handle_is_journaled(started: bool) {
     let image = image(Limits::default());
-    let journal = Journal::new(start_record(&image, STARTED));
-    let error = open(&image, STARTED, journal, false, Recorder::default().host())
-        .err()
-        .expect("refused");
-    assert!(matches!(error, DurableError::UnsafeDurable { ref name } if name == WAIT));
+    let fresh = Journal::new(start_record(&image, STARTED));
+    let mut crashed = Attempt::open(&image, STARTED, fresh, false);
+    let wait = crashed.dispatched[0].clone();
+    if started {
+        crashed
+            .durable
+            .started(wait.id, HANDLE.to_owned())
+            .expect("started");
+    }
+    let journal = crashed.sink.journal();
+    drop(crashed);
+
+    let resumed = Attempt::open(&image, STARTED, journal, false);
+    assert!(resumed.dispatched.is_empty(), "{:?}", resumed.dispatched);
+    let reattached = match started {
+        true => vec![(wait.clone(), HANDLE.to_owned())],
+        false => Vec::new(),
+    };
+    assert_eq!(resumed.reattached, reattached);
+    let interrupted = matches!(
+        resumed.sink.journal().get(wait.id).map(|entry| &entry.state),
+        Some(CallState::Settled(settlement)) if settlement.result == INTERRUPTED
+    );
+    assert_eq!(interrupted, !started);
 }

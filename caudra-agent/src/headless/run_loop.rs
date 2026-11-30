@@ -3999,8 +3999,7 @@ mod tests {
     #[cfg(unix)]
     use crate::code::runner::ScriptReply;
     use crate::code::runner::{
-        RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptResume, ScriptRun,
-        ScriptRunner, install,
+        RunFuture, ScriptCall, ScriptOutcome, ScriptResume, ScriptRun, ScriptRunner, install,
     };
     use crate::code::sheet::{Book, edit};
     use crate::code::versions::retraced;
@@ -9572,10 +9571,7 @@ mod tests {
                 kwargs: Map::new(),
                 timeout: None,
             });
-            match call {
-                ScriptInvocation::Ready(reply) => reply,
-                ScriptInvocation::Deferred(reply) => reply.await,
-            }
+            call.reply().await
         }
     }
 
@@ -9682,10 +9678,7 @@ mod tests {
                         kwargs,
                         timeout: None,
                     });
-                    let reply = match call {
-                        ScriptInvocation::Ready(reply) => reply,
-                        ScriptInvocation::Deferred(reply) => reply.await,
-                    };
+                    let reply = call.reply().await;
                     if let Err(error) = reply {
                         let _ = raised.send(error.message);
                     }

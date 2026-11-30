@@ -41,10 +41,6 @@ pub struct CallClass {
     pub replay_safe: bool,
     /// Whether the call counts against [`StartRecord::call_budget`](crate::StartRecord::call_budget).
     pub charged: bool,
-    /// Whether the call's work outlives its start, which hands back a handle for
-    /// [`DurableRun::started`]. It must be replay-safe: a crash between the start and the
-    /// handle's write starts it again.
-    pub durable: bool,
 }
 
 /// Why a run rejects a call without dispatching it.
@@ -114,8 +110,6 @@ pub enum DurableError {
     DeadlineExpired { deadline_unix_ms: u64 },
     #[error("no host call {} is waiting for a result", .0.0)]
     UnknownCall(CallId),
-    #[error("{name} is classified durable but not replay-safe, and a durable call's start must be")]
-    UnsafeDurable { name: String },
     #[error("the run has ended")]
     Ended,
 }
@@ -259,7 +253,8 @@ impl<S: JournalSink> DurableRun<S> {
     }
 
     /// Journals `handle`, the JSON a durable call's start returned, before the caller waits on
-    /// it, so a resume waits on it again instead of starting the call over.
+    /// it, so a resume waits on it again instead of starting the call over. A crash before this
+    /// write leaves the call issued, so a resume makes it again only when it is replay-safe.
     pub fn started(&mut self, call: CallId, handle: String) -> Result<(), DurableError> {
         if self.ended {
             return Err(DurableError::Ended);
@@ -507,9 +502,6 @@ impl<S: JournalSink> DurableRun<S> {
                 }
                 None => {
                     let class = self.policy.classify(&call);
-                    if class.durable && !class.replay_safe {
-                        return Err(DurableError::UnsafeDurable { name: call.name });
-                    }
                     let entry =
                         Entry::issued(call.name.clone(), request, class.replay_safe, class.charged);
                     self.journal.issue(call.id, entry.clone())?;

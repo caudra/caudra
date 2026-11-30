@@ -28,8 +28,8 @@ use super::history::HistoryModule;
 use super::hosted::{HostedCall, HostedRun};
 use super::messaging::MessagingModule;
 use super::module::{
-    AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
-    ToolCallPlan,
+    AbsentModule, CallFailure, DurablePlan, HostCallPlan, HostModule, MemberDoc, ModuleDoc,
+    Prepared, ToolCallPlan,
 };
 use super::names::{HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
 use super::output::{
@@ -41,7 +41,7 @@ use super::repeats::{Answer, printed_repeats, result_repeats};
 use super::runner::{
     ErrorCode, ReplLease, ReplNote, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
     ScriptHost, ScriptInvocation, ScriptName, ScriptOutcome, ScriptOutput, ScriptReply,
-    ScriptResume, ScriptRun, ScriptStatus, installed,
+    ScriptResume, ScriptRun, ScriptStatus, Started, installed,
 };
 use super::tool_module::{ToolModule, output_value};
 use super::types::{Fallback, Param, Type};
@@ -78,6 +78,11 @@ const HELP_PARAMS: &[&str] = &[HELP_TOPIC];
 const HELP_TOPIC: &str = "topic";
 const HELP_INDEX: &str = "Modules (`help(\"<module>\")` for one, `help(\"<module>.<name>\")` for a call, `help(\"<server>\")` for an MCP server):";
 const AVAILABLE: &str = "available";
+/// Follows the call on the row of a durable call a resume waits on again.
+pub(super) const RESUMED_SUFFIX: &str = ", resumed";
+const NO_HANDLE: &str = "started work but its answer names nothing to wait on";
+const NOT_DURABLE: &str =
+    "this call started work Caudra could wait on before it stopped, and now starts none";
 /// How long a call past its `withTimeout()` has to stop once cancelled, before it settles anyway.
 const TIMEOUT_GRACE: Duration = Duration::from_secs(1);
 const NO_RUNNER: &str =
@@ -650,14 +655,15 @@ impl Gateway {
     }
 
     /// A hosted tool has started: its row takes the card the tool introduced itself with, so the
-    /// header and body it draws on its own show while it works.
-    fn started(&self, index: usize, start: &ToolStartEvent) {
+    /// header and body it draws on its own show while it works, and the tool's summary as its
+    /// title when `retitle`.
+    fn started(&self, index: usize, start: &ToolStartEvent, retitle: bool) {
         let call = {
             let mut calls = self.calls();
             let Some(call) = calls.get_mut(index) else {
                 return;
             };
-            if !start.summary.is_empty() {
+            if retitle && !start.summary.is_empty() {
                 call.title = Some(start.summary.clone());
             }
             let card = call
@@ -763,8 +769,42 @@ impl Gateway {
         match within(timeout, future::ready(()), run(child)).await {
             Ok(Ok((output, value))) => self.succeeded(index, started, output, value),
             Ok(Err(failure)) => self.failed(index, started, failure),
-            Err(after) => self.expired(index, started, after, None),
+            Err(after) => {
+                let message = timed_out(&self.called_as(index), after);
+                self.expired(index, started, message, None)
+            }
         }
+    }
+
+    /// The module that answers `call`, unless the call names nothing defined or a namespace that
+    /// cannot answer now.
+    fn owner(&self, call: &ScriptCall) -> Result<&Arc<dyn HostModule>, ScriptError> {
+        let owner = match &call.namespace {
+            Some(namespace) => self.defining(namespace, &ScriptName::Namespace),
+            None => self.defining(&call.name, &ScriptName::Function),
+        };
+        let Some(module) = owner else {
+            let name = call.namespace.as_deref().unwrap_or(&call.name);
+            let message = renamed(name).unwrap_or_else(|| format!("`{name}` is not defined"));
+            return Err(
+                ScriptError::new(ScriptErrorKind::Name, message).with_code(ErrorCode::NotFound)
+            );
+        };
+        if call.namespace.as_deref() == Some(module.doc().namespace)
+            && let Some(reason) = module.unavailable()
+        {
+            return Err(ScriptError::new(ScriptErrorKind::Runtime, reason)
+                .with_code(ErrorCode::Unavailable));
+        }
+        Ok(module)
+    }
+
+    /// The call at `index` as the snippet wrote it.
+    fn called_as(&self, index: usize) -> String {
+        self.calls()
+            .get(index)
+            .map(|call| call.called_as.clone())
+            .unwrap_or_default()
     }
 
     /// Runs a registered tool for a module call through tool dispatch, which holds it to the
@@ -772,44 +812,202 @@ impl Gateway {
     /// call the model made. The row keeps the tool's own result for its card and the ledger.
     /// `timeout` counts from the tool's start, which follows its permission prompt.
     async fn run_tool(self, plan: ToolCallPlan, timeout: Option<Duration>) -> ScriptReply {
-        let ToolCallPlan {
-            mut row,
-            tool,
-            input,
-        } = plan;
-        self.within_allowance()?;
+        let ToolCallPlan { row, tool, input } = plan;
         let name = row.called_as.clone();
-        if self.0.ctx.policy().is_read_only() && changes_state(&self.0.ctx, tool, &input) {
-            let index = self.begin(row);
-            return self.refused(
-                index,
-                Instant::now(),
-                ScriptError::new(
-                    ScriptErrorKind::Permission,
-                    format!("{READ_ONLY_TOOL_RESTRICTED}: {name}"),
-                ),
-            );
+        let index = match self.begin_tool(row, tool, &input) {
+            Ok(index) => index,
+            Err(reply) => return reply,
+        };
+        let started = Instant::now();
+        match self
+            .hosted(index, started, tool, &input, timeout, Hosting::Call)
+            .await
+        {
+            Ok(answer) => self.settle_hosted(index, started, &name, answer),
+            Err(reply) => reply,
         }
-        let hosted = HostedCall::new(tool, prompt_action(&name, &row.input, None))
-            .in_run(self.0.hosted.clone());
+    }
+
+    /// Starts a durable call's work as [`Self::run_tool`] runs a tool, reports the handle its
+    /// answer holds to `reported`, then waits on `module` for the outcome. The row runs until the
+    /// outcome settles it, and `timeout` bounds only the wait.
+    async fn run_durable(
+        self,
+        module: Arc<dyn HostModule>,
+        plan: DurablePlan,
+        reported: Started,
+    ) -> ScriptReply {
+        let DurablePlan {
+            call,
+            start: ToolCallPlan { row, tool, input },
+            handle,
+        } = plan;
+        let name = row.called_as.clone();
+        let index = match self.begin_tool(row, tool, &input) {
+            Ok(index) => index,
+            Err(reply) => return reply,
+        };
+        let started = Instant::now();
+        let answer = match self
+            .hosted(index, started, tool, &input, None, Hosting::Call)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(reply) => return reply,
+        };
+        if answer.failure.is_some() {
+            return self.settle_hosted(index, started, &name, answer);
+        }
+        let Some(handle) = answer.structured.as_ref().and_then(handle) else {
+            let message = format!("`{name}` {NO_HANDLE}");
+            return self.failed(
+                index,
+                started,
+                CallFailure::new(ToolFailure::Other, message),
+            );
+        };
+        reported.report(handle.clone());
+        if let Some(row) = self.calls().get_mut(index) {
+            row.hosted = answer.card;
+        }
+        self.republish(index);
+        self.wait_out(module, index, started, &call, handle).await
+    }
+
+    /// Waits again on the durable call a resume found started with `handle`, in a row marked
+    /// resumed. The start was let through before, so nothing is asked or counted again.
+    async fn rejoin(
+        self,
+        module: Arc<dyn HostModule>,
+        plan: DurablePlan,
+        handle: Value,
+    ) -> ScriptReply {
+        let DurablePlan {
+            call,
+            start: ToolCallPlan { mut row, tool, .. },
+            ..
+        } = plan;
+        row.title = Some(format!("{}{RESUMED_SUFFIX}", row.called_as));
+        row.hosted = Some(Box::new(HostedResult::pending(tool)));
+        let index = self.begin(row);
+        self.wait_out(module, index, Instant::now(), &call, handle)
+            .await
+    }
+
+    /// Waits on `module` for the outcome of the durable `call` at `index`, for at most its
+    /// timeout from now, then settles the row with the answer of the read the module names, run
+    /// through tool dispatch so it is screened. A wait that times out leaves the work running.
+    async fn wait_out(
+        &self,
+        module: Arc<dyn HostModule>,
+        index: usize,
+        started: Instant,
+        call: &ScriptCall,
+        handle: Value,
+    ) -> ScriptReply {
+        let mut child = self.child(index);
+        let timeout = CallTimeout::arm(call.timeout, &mut child);
+        let name = self.called_as(index);
+        let waited = within(
+            timeout,
+            future::ready(()),
+            module.wait(&child, call, handle),
+        )
+        .await;
+        let card = || self.calls().get(index).and_then(|row| row.hosted.clone());
+        let read = match waited {
+            Ok(Ok(read)) => read,
+            Ok(Err(error)) => {
+                self.settle(
+                    index,
+                    started,
+                    Ending {
+                        status: CodeCallStatus::Error,
+                        failure: Some(ToolFailure::Other),
+                        error: Some(error.message.clone()),
+                        hosted: card(),
+                        ..Ending::default()
+                    },
+                );
+                return Err(error);
+            }
+            Err(after) => {
+                return self.expired(index, started, wait_timed_out(&name, after), card());
+            }
+        };
+        match self
+            .hosted(
+                index,
+                started,
+                read.tool,
+                &read.input,
+                None,
+                Hosting::Outcome,
+            )
+            .await
+        {
+            Ok(answer) => self.settle_hosted(index, started, &name, answer),
+            Err(reply) => reply,
+        }
+    }
+
+    /// Shows a module's call of `tool` as a row, unless the run has used its calls, or read-only
+    /// mode refuses `input`, when its reply is the refusal.
+    fn begin_tool(
+        &self,
+        mut row: CodeCall,
+        tool: &'static str,
+        input: &Value,
+    ) -> Result<usize, ScriptReply> {
+        self.within_allowance().map_err(Err)?;
+        if self.0.ctx.policy().is_read_only() && changes_state(&self.0.ctx, tool, input) {
+            let error = ScriptError::new(
+                ScriptErrorKind::Permission,
+                format!("{READ_ONLY_TOOL_RESTRICTED}: {}", row.called_as),
+            );
+            let index = self.begin(row);
+            return Err(self.refused(index, Instant::now(), error));
+        }
         row.title = Some(self.0.ctx.registry.resolve_header(
             tool,
-            &input,
+            input,
             &self.0.ctx.permissions.project_cwd(),
         ));
         row.hosted = Some(Box::new(HostedResult::pending(tool)));
-        let index = self.begin(row);
+        Ok(self.begin(row))
+    }
+
+    /// Runs `tool` with `input` through tool dispatch for the row at `index`, for at most
+    /// `timeout` from the tool's start: what it answered, or the reply of a call that ran past
+    /// its timeout.
+    async fn hosted(
+        &self,
+        index: usize,
+        started: Instant,
+        tool: &'static str,
+        input: &Value,
+        timeout: Option<Duration>,
+        hosting: Hosting,
+    ) -> Result<HostedAnswer, ScriptReply> {
+        let prompt = self.calls().get(index).map_or_else(String::new, |row| {
+            prompt_action(&row.called_as, &row.input, None)
+        });
+        let hosted = HostedCall::new(tool, prompt).in_run(self.0.hosted.clone());
+        let hosted = match hosting {
+            Hosting::Call => hosted,
+            Hosting::Outcome => hosted.covered(),
+        };
+        let retitle = hosting == Hosting::Call;
         let mut child = self.child(index);
         child.live_sink = None;
         child.hosted = Some(hosted.clone());
         let timeout = CallTimeout::arm(timeout, &mut child);
-        let started = Instant::now();
         let id = child.tool_use_id.clone().unwrap_or_default();
         let gateway = self.clone();
         let (begin_timer, timer_begun) = flume::bounded(1);
         let mut on_start = move |start: &ToolStartEvent| {
             let _ = begin_timer.try_send(());
-            gateway.started(index, start);
+            gateway.started(index, start, retitle);
         };
         let begun = async {
             if timer_begun.recv_async().await.is_err() {
@@ -824,7 +1022,7 @@ impl Gateway {
                 child.mcp.as_ref(),
                 id,
                 tool,
-                &input,
+                input,
                 &child,
                 Emit::Capture(&mut on_start),
             ),
@@ -834,7 +1032,8 @@ impl Gateway {
             Ok(dispatched) => dispatched,
             Err(after) => {
                 let card = Box::new(self.hosted_card(index, tool));
-                return self.expired(index, started, after, Some(card));
+                let message = timed_out(&self.called_as(index), after);
+                return Err(self.expired(index, started, message, Some(card)));
             }
         };
         let failure = match (done.is_error, done.accounting.outcome) {
@@ -842,25 +1041,49 @@ impl Gateway {
             (true, outcome) => Some(outcome.map_or(ToolFailure::Other, failure_of)),
         };
         let text = done.composed_model_output();
-        let offered = hosted.take();
-        let structured = || offered.or_else(|| output_value(&done.output));
+        let structured = hosted.take().or_else(|| output_value(&done.output));
+        let card = Some(Box::new(HostedResult {
+            source: done.accounting.source.as_deref().map(str::to_owned),
+            output: Some(done.output),
+            annotation: done.annotation,
+            ..self.hosted_card(index, tool)
+        }));
+        Ok(HostedAnswer {
+            failure,
+            text,
+            screened,
+            structured,
+            card,
+        })
+    }
+
+    /// Settles the row at `index`, the call `name`, with what its hosted tool answered: the
+    /// snippet receives only what screening let through.
+    fn settle_hosted(
+        &self,
+        index: usize,
+        started: Instant,
+        name: &str,
+        answer: HostedAnswer,
+    ) -> ScriptReply {
+        let HostedAnswer {
+            failure,
+            text,
+            screened,
+            structured,
+            card,
+        } = answer;
         let value = match screened {
             Screened::Withheld | Screened::Preview => Value::String(text.clone()),
-            Screened::Cautioned => match structured() {
+            Screened::Cautioned => match structured {
                 Some(Value::Object(mut fields)) => {
                     fields.insert(CAUTION_FIELD.into(), CONTENT_CAUTION.into());
                     Value::Object(fields)
                 }
                 _ => Value::String(text.clone()),
             },
-            Screened::Quiet => structured().unwrap_or_else(|| Value::String(text.clone())),
+            Screened::Quiet => structured.unwrap_or_else(|| Value::String(text.clone())),
         };
-        let result = Some(Box::new(HostedResult {
-            source: done.accounting.source.as_deref().map(str::to_owned),
-            output: Some(done.output),
-            annotation: done.annotation,
-            ..self.hosted_card(index, tool)
-        }));
         let (status, error) = match failure {
             None => {
                 let size = serde_json::to_vec(&value).map_or(0, |bytes| bytes.len());
@@ -870,7 +1093,7 @@ impl Gateway {
                         started,
                         Ending {
                             status: CodeCallStatus::Success,
-                            hosted: result,
+                            hosted: card,
                             ..Ending::default()
                         },
                     );
@@ -878,7 +1101,7 @@ impl Gateway {
                 }
                 (
                     CodeCallStatus::Error,
-                    ScriptError::new(ScriptErrorKind::Runtime, too_large(&name, size))
+                    ScriptError::new(ScriptErrorKind::Runtime, too_large(name, size))
                         .with_code(ErrorCode::TooLarge),
                 )
             }
@@ -898,7 +1121,7 @@ impl Gateway {
                 status,
                 failure: failure.or(Some(ToolFailure::Other)),
                 error: Some(error.message.clone()),
-                hosted: result,
+                hosted: card,
                 ..Ending::default()
             },
         );
@@ -1063,22 +1286,17 @@ impl Gateway {
         Err(error.with_code(failure))
     }
 
-    /// The call at `index` ran past its `withTimeout()`, which allowed it `after`. A hosted call
-    /// keeps its tool's `card`.
+    /// The call at `index` ran past its `withTimeout()`, as `message` says. A hosted call keeps
+    /// its tool's `card`.
     fn expired(
         &self,
         index: usize,
         started: Instant,
-        after: Duration,
+        message: String,
         card: Option<Box<HostedResult>>,
     ) -> ScriptReply {
-        let name = self
-            .calls()
-            .get(index)
-            .map(|call| call.called_as.clone())
-            .unwrap_or_default();
-        let error = ScriptError::new(ScriptErrorKind::Runtime, timed_out(&name, after))
-            .with_code(ErrorCode::Timeout);
+        let error =
+            ScriptError::new(ScriptErrorKind::Runtime, message).with_code(ErrorCode::Timeout);
         self.settle(
             index,
             started,
@@ -1152,6 +1370,32 @@ fn timed_out(name: &str, after: Duration) -> String {
     )
 }
 
+fn wait_timed_out(name: &str, after: Duration) -> String {
+    format!(
+        "`{name}` waited past its {} ms timeout; the work it started goes on",
+        after.as_millis()
+    )
+}
+
+/// What a module call runs a hosted tool for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hosting {
+    /// The call itself, whose tool's summary titles its row.
+    Call,
+    /// The read that ends a durable call's wait, covered by the start and under the row's title.
+    Outcome,
+}
+
+/// What a hosted tool answered a module call, before the call's row settles.
+struct HostedAnswer {
+    failure: Option<ToolFailure>,
+    text: String,
+    screened: Screened,
+    /// What the tool offered the snippet before screening.
+    structured: Option<Value>,
+    card: Option<Box<HostedResult>>,
+}
+
 /// How a call ended, as its row keeps it.
 #[derive(Default)]
 struct Ending {
@@ -1199,26 +1443,10 @@ impl ScriptHost for Gateway {
         if call.namespace.is_none() && call.name == HELP {
             return ScriptInvocation::Ready(self.help(&call));
         }
-        let owner = match &call.namespace {
-            Some(namespace) => self.defining(namespace, &ScriptName::Namespace),
-            None => self.defining(&call.name, &ScriptName::Function),
+        let module = match self.owner(&call) {
+            Ok(module) => module,
+            Err(error) => return ScriptInvocation::Ready(Err(error)),
         };
-        let Some(module) = owner else {
-            let name = call.namespace.as_deref().unwrap_or(&call.name);
-            let message = renamed(name).unwrap_or_else(|| format!("`{name}` is not defined"));
-            return ScriptInvocation::Ready(Err(
-                ScriptError::new(ScriptErrorKind::Name, message).with_code(ErrorCode::NotFound)
-            ));
-        };
-        if call.namespace.as_deref() == Some(module.doc().namespace)
-            && let Some(reason) = module.unavailable()
-        {
-            return ScriptInvocation::Ready(Err(ScriptError::new(
-                ScriptErrorKind::Runtime,
-                reason,
-            )
-            .with_code(ErrorCode::Unavailable)));
-        }
         if let Some(refusal) = self.unread(module.doc(), &call) {
             return ScriptInvocation::Ready(Err(refusal));
         }
@@ -1244,6 +1472,33 @@ impl ScriptHost for Gateway {
                     gateway.run_tool(*plan, timeout).await
                 }))
             }
+            Prepared::Durable(plan) => {
+                let gateway = self.clone();
+                let module = Arc::clone(module);
+                ScriptInvocation::Durable(Box::new(move |reported| {
+                    Box::pin(async move { gateway.run_durable(module, *plan, reported).await })
+                }))
+            }
+        }
+    }
+
+    fn reattach(&self, call: ScriptCall, handle: Value) -> ScriptInvocation {
+        let module = match self.owner(&call) {
+            Ok(module) => Arc::clone(module),
+            Err(error) => return ScriptInvocation::Ready(Err(error)),
+        };
+        match module.prepare(&self.0.ctx, call) {
+            Prepared::Durable(plan) => {
+                let gateway = self.clone();
+                ScriptInvocation::Deferred(Box::pin(async move {
+                    gateway.rejoin(module, *plan, handle).await
+                }))
+            }
+            _ => ScriptInvocation::Ready(Err(ScriptError::new(
+                ScriptErrorKind::Runtime,
+                NOT_DURABLE,
+            )
+            .with_code(ErrorCode::Unavailable))),
         }
     }
 
@@ -1639,10 +1894,7 @@ mod tests {
     }
 
     async fn invoke(gateway: &Gateway, call: ScriptCall) -> ScriptReply {
-        match gateway.call(call) {
-            ScriptInvocation::Ready(reply) => reply,
-            ScriptInvocation::Deferred(future) => future.await,
-        }
+        gateway.call(call).reply().await
     }
 
     fn verdict(reply: &ScriptReply) -> Verdict {
