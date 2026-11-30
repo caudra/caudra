@@ -826,7 +826,7 @@ test("a read-only view holds no prompt", async () => {
   expect(held).toEqual([])
 })
 
-test("an agent turn that writes the workbook makes the view read-only with Stop, reloads it at each change, and lets it go at its end", async () => {
+test("an agent's sheet call that writes the workbook makes the view read-only with Stop until the call ends, and the view loads the version it left and takes edits while the turn goes on", async () => {
   const stopped: string[] = []
   store.setState({ stop: (sessionId) => void stopped.push(sessionId) })
   const disk = new Disk()
@@ -840,22 +840,21 @@ test("an agent turn that writes the workbook makes the view read-only with Stop,
 
   show(disk.write(BOOK, OUTSIDE_EDIT))
   await elapse(RELOAD_DELAY_MS)
-  expect([...shownModel()!.bytes]).toEqual(OUTSIDE_EDIT)
-  expect(canEdit()).toBe(false)
+  expect([[...shownModel()!.bytes], canEdit()]).toEqual([OUTSIDE_EDIT, false])
 
-  runningTurn(ended)
+  runningTurn(progress(0, { ...RUNNING_WRITE, status: "success", hosted: { ...RUNNING_WRITE.hosted, output: { Sheet: { action: "write", path: `${ROOT}/${BOOK}`, media: { sha256: disk.hash(), bytes: 1 }, sheets: STAND_IN_SHEETS, text: "" } } } }))
   await elapse(RELOAD_DELAY_MS)
   expect([status(), canEdit()]).toEqual([SAVED, true])
   expect(disk.reads).toHaveLength(3)
 })
 
-test("an edit made just before an agent turn makes the view read-only is saved", async () => {
+test("an edit made just before an agent's call makes the view read-only is saved at once", async () => {
   const disk = new Disk()
   await opened(disk)
 
   shownModel()!.edit(7)
   runningTurn()
-  await elapse(SAVE_DELAY_MS)
+  await settle()
   expect(canEdit()).toBe(false)
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
 })

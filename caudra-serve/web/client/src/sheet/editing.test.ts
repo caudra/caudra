@@ -66,9 +66,16 @@ describe("agentEditing", () => {
     ["a set whose book is the handle open returned", sheetCall("set", { book: { path: FILE.path, version: HASH }, cells: {} })],
     ["a format", sheetCall("format", { book: `./${BOOK}`, range: "Q1!A1" })],
     ["a create", sheetCall("create", { path: BOOK })],
-    ["a write that answered", sheetCall("write", { book: BOOK }, "success", FILE.path)],
-  ])("%s in the running turn edits the workbook", (_name, call) => {
+  ])("%s under way edits the workbook", (_name, call) => {
     expect(agentEditing({ [SESSION]: calling(call) }, FILE, parser)).toBe(SESSION)
+  })
+
+  test("a sheet call lets the workbook go once it answered, though its snippet goes on, until the snippet's next write", () => {
+    const write = (index: number, status: CodeCall["status"], path?: string) => progress({ type: "code_progress", id: CALL, index, call: sheetCall("write", { book: BOOK }, status, path) })
+    const sessions = (...events: ChatEvent[]) => ({ [SESSION]: session(started, code(), ...events) })
+    expect(agentEditing(sessions(write(0, "success", FILE.path)), FILE, parser)).toBeNull()
+    expect(agentEditing(sessions(write(0, "success", FILE.path), write(1, "running")), FILE, parser)).toBe(SESSION)
+    expect(agentEditing(sessions(write(0, "success", FILE.path), write(1, "success", FILE.path), finished), FILE, parser)).toBeNull()
   })
 
   test.each<[string, object]>([
@@ -80,10 +87,6 @@ describe("agentEditing", () => {
     ["is another module's", { ...sheetCall("write", { book: BOOK }), server: "files" }],
   ])("a call that %s leaves the workbook alone", (_name, call) => {
     expect(agentEditing({ [SESSION]: calling(call) }, FILE, parser)).toBeNull()
-  })
-
-  test("a copy a write made is what the turn edits", () => {
-    expect(agentEditing({ [SESSION]: calling(sheetCall("write", { book: BOOK }, "success", COPY)) }, { path: COPY }, parser)).toBe(SESSION)
   })
 
   test("a write a batch's snippet makes edits the workbook", () => {

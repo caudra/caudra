@@ -43,11 +43,12 @@ export interface SheetFile {
   node?: NodeId
 }
 
-/** The session whose running turn writes the workbook `file`: a `sheet` call of the turn that was
- * let through wrote it or writes it now, or a snippet the model is still writing drafts a write to
- * it. Null while no turn does. Without `parser`, drafts count for nothing. */
+/** The session that writes the workbook `file` now: a `sheet` call of its running turn that was let
+ * through writes the file, by its path or by a link to it, until that call ends, or a snippet the
+ * model is still writing drafts a write to it. Null while none does. Without `parser`, drafts count
+ * for nothing. */
 export function agentEditing(sessions: Readonly<Record<string, ChatSession>>, file: SheetFile, parser: Parser | undefined): string | null {
-  return runningOn(sessions, file, (session) => wrote(session, SHEET_MODULE, file.path, false) || (parser !== undefined && drafts(session, file.path, parser)))
+  return runningOn(sessions, file, (session) => writes(session, SHEET_MODULE, file.path) || (parser !== undefined && drafts(session, file.path, parser)))
 }
 
 /** The session that writes the drawing `file` now: a `drawing` call of its running turn that was let
@@ -55,7 +56,7 @@ export function agentEditing(sessions: Readonly<Record<string, ChatSession>>, fi
  * model is still writing names the file in a `drawing` call that writes. Null while none does.
  * Without `parser`, drafts count for nothing. */
 export function agentDrawing(sessions: Readonly<Record<string, ChatSession>>, file: SheetFile, parser: Parser | undefined): string | null {
-  return runningOn(sessions, file, (session) => wrote(session, DRAWING_MODULE, file.path, true) || (parser !== undefined && drawingDrafts(session, file.path, parser)))
+  return runningOn(sessions, file, (session) => writes(session, DRAWING_MODULE, file.path) || (parser !== undefined && drawingDrafts(session, file.path, parser)))
 }
 
 /** Whether a `drawing` call of any turn the page holds of a session on the node that holds `file` left
@@ -96,12 +97,9 @@ function toolItems({ entities }: ChatSession, keys: readonly string[]): ToolItem
   })
 }
 
-/** Whether a call of `session`'s latest turn wrote `path` through `module`, or, when `running`, one
- * writes it now. */
-function wrote(session: ChatSession, module: string, path: string, running: boolean): boolean {
-  return turnItems(session).some(
-    (item) => (!running || isOpen(item.call.execution)) && writtenBy(item, session.cwd).some((write) => write.module === module && (!running || write.running) && sameFile(session.node, write.path, path))
-  )
+/** Whether a call of `session`'s latest turn writes `path` through `module` now. */
+function writes(session: ChatSession, module: string, path: string): boolean {
+  return turnItems(session).some((item) => isOpen(item.call.execution) && writtenBy(item, session.cwd).some((write) => write.module === module && write.running && sameFile(session.node, write.path, path)))
 }
 
 function drafts(session: ChatSession, path: string, parser: Parser): boolean {

@@ -398,9 +398,10 @@ export default function SheetViewer({
 
   const wasLocked = useRef(locked)
   useEffect(() => {
-    if (wasLocked.current && !locked) reloadSoon()
+    if (locked) void saver.save().catch(() => {})
+    else if (wasLocked.current) reloadSoon()
     wasLocked.current = locked
-  }, [locked, reloadSoon])
+  }, [locked, reloadSoon, saver])
 
   const livePath = live?.path
   const liveNode = live?.file.node

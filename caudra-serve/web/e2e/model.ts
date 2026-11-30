@@ -185,8 +185,8 @@ export const SHEET_RAISED_RENT = 1300
 const SHEET_GRID = `Item,Cost\nRent,${SHEET_RENT}\nTotal,=SUM(B2:B2)`
 export const SHEET_AGENT_PROMPT = "Raise the rent once more in the open budget."
 export const SHEET_AGENT_RENT = 1400
-export const SHEET_AGENT_WAIT = "The rent is raised, and the turn waits to be stopped."
-const SHEET_AGENT_REPLY = "The turn finished without a stop."
+export const SHEET_AGENT_WAIT = "The rent is raised, and the turn waits."
+export const SHEET_AGENT_REPLY = "The turn finished after the rent went up."
 export const SHEET_BATCHES_PROMPT = "Raise the budget's rent, then add when each cost is due."
 export const SHEET_BATCHES_REPLY = "The budget has the higher rent and a column for when each cost is due."
 export const SHEET_BATCH_RENT = 1350
@@ -198,6 +198,8 @@ export const SHEET_AGAIN_RENT = 1450
 export const SHEET_AGAIN_REPLY = "The rent is raised again, beside your edit."
 /** A `code` call that sets `cells` of the budget workbook. */
 const setBudget = (cells: Record<string, string | number>) => ({ name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, ${JSON.stringify(cells)})` } })
+/** The start of a `sheet.write` of the budget's rent, as far as a draft names the workbook and starts its grid. */
+const WRITING_RENT = `sheet.write(${JSON.stringify(SHEET_BOOK)}, "Q1!B2", "${String(SHEET_AGENT_RENT).slice(0, 2)}`
 export const DRAWING_PROMPT = "Draw the review flow, then mark its check."
 export const DRAWING_REPLY = "The review flow is drawn, with its check marked."
 export const DRAWING_FILE = "flow.excalidraw"
@@ -230,14 +232,15 @@ const DRAWING_STOP_REPLY = "The box is coloured without a stop."
 const SHARED = JSON.stringify(DRAWING_SHARED_FILE)
 const NAMED_BOX = `drawing.update(${SHARED}, ${JSON.stringify(DRAWING_SHARED_BOX)}`
 const COLOUR_BOX = `await ${NAMED_BOX}, { backgroundColor: ${JSON.stringify(DRAWING_AGENT_FILL)} })`
-/** A `code` call running `code`, its arguments sent in two parts with a pause once the `update`
- * call names its drawing and element, so the snippet drafts the write while the model holds it. */
-function draftedDrawingCall(code: string): ScriptedCall {
+/** A `code` call running `code`, its arguments sent in two parts with a pause once `named`, the start
+ * of a call that writes, so the snippet drafts the write while the model holds it. */
+function draftedCall(code: string, named: string): ScriptedCall {
   const args = JSON.stringify({ code })
-  const named = JSON.stringify(NAMED_BOX).slice(1, -1)
-  const cut = args.indexOf(named) + named.length
+  const escaped = JSON.stringify(named).slice(1, -1)
+  const cut = args.indexOf(escaped) + escaped.length
   return { name: "code", parts: [args.slice(0, cut), args.slice(cut)] }
 }
+const draftedDrawingCall = (code: string) => draftedCall(code, NAMED_BOX)
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
 export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
 <style>.exported-bar{fill:#a5bcdf}</style>
@@ -560,7 +563,7 @@ export const SCENARIOS: Scenario[] = [{
     { text: SHEET_REPLY },
   ] },
   { prompt: SHEET_AGENT_PROMPT, turns: [
-    { tool: setBudget({ "Q1!B2": SHEET_AGENT_RENT }) },
+    { tool: draftedCall(`return await ${WRITING_RENT}${String(SHEET_AGENT_RENT).slice(2)}")`, WRITING_RENT) },
     { text: SHEET_AGENT_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
     { text: SHEET_AGENT_REPLY },
   ] },
