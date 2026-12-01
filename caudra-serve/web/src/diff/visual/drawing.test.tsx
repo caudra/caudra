@@ -10,7 +10,8 @@ import { resetShownDrawings, shownDrawings } from "#web/test/excalidraw"
 import { compareTexts, notCompared } from "@/drawing/compare"
 import { DRAWING_LIMITS } from "@/drawing/limits"
 import { TOO_MANY_ELEMENTS, TOO_LARGE } from "@/drawing/scene"
-import { CHANGE_LABELS, diffFrame, DRAWING_MODE_LABELS, drawingKind, NO_ELEMENT_CHANGES, SHOW_ALL, sideNote, zoomFor, type DrawingSide } from "./drawing"
+import { diffFrame, drawingKind, sideNote, zoomFor, type DrawingSide } from "./drawing"
+import { CHANGE_LABELS, CHANGES_LIST, DRAWING_CHANGES, DRAWING_MODE_LABELS, NO_ELEMENT_CHANGES, SHOW_ALL } from "./drawing-words"
 import { DIFF_MODE_LABELS, setDiffMode } from "./kind"
 import { VisualDiff } from "./visual-diff"
 
@@ -61,7 +62,7 @@ async function settled(check: () => unknown) {
 }
 
 const marks = (figure: string) => [...document.querySelectorAll<HTMLElement>(`figure[aria-label="${figure}"] [data-mark]`)]
-const rows = () => [...document.querySelectorAll<HTMLButtonElement>('ul[aria-label="Changed elements"] button')]
+const rows = () => [...document.querySelectorAll<HTMLButtonElement>(`ul[aria-label="${CHANGES_LIST}"] button`)]
 const modes = () => [...document.querySelectorAll('[role="radiogroup"][aria-label="Drawing view"] [role="radio"]')].map(option => option.textContent)
 const pictured = () => document.querySelectorAll(`figure[aria-label="${DRAWING_MODE_LABELS.changes}"] img`).length > 0
 
@@ -79,7 +80,7 @@ test("Visual lays every change over the new side, each kind marked its own way, 
     `${CHANGE_LABELS.added}rectangle`,
     `${CHANGE_LABELS.removed}rectangle`,
   ])
-  expect(document.querySelector('section[aria-label="Drawing changes"] [role="status"]')!.textContent).toBe("2 changed, 1 added, 1 removed")
+  expect(document.querySelector(`section[aria-label="${DRAWING_CHANGES}"] [role="status"]`)!.textContent).toBe("2 changed, 1 added, 1 removed")
   expect(modes()).toEqual(Object.values(DRAWING_MODE_LABELS))
 })
 
@@ -151,8 +152,8 @@ test("text from the file shows as text, never as markup", async () => {
 
 test("sides that hold the same drawing list no changes", async () => {
   await render(textSource(PATH, OLD, OLD))
-  await settled(() => document.querySelector('section[aria-label="Drawing changes"]'))
-  expect([document.querySelector('section[aria-label="Drawing changes"] [role="status"]')!.textContent, rows()]).toEqual([NO_ELEMENT_CHANGES, []])
+  await settled(() => document.querySelector(`section[aria-label="${DRAWING_CHANGES}"]`))
+  expect([document.querySelector(`section[aria-label="${DRAWING_CHANGES}"] [role="status"]`)!.textContent, rows()]).toEqual([NO_ELEMENT_CHANGES, []])
 })
 
 test("diffFrame holds both sides' drawn areas and every listed change; zoomFor stays within 1 and 8", () => {

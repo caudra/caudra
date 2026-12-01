@@ -18,15 +18,9 @@ import { cyrb53 } from "@/lib/hash"
 import type { DrawingCompareRequest } from "./drawing.worker"
 import { Overlay } from "./image"
 import type { Sides, VisualKind, VisualProps } from "./kind"
+import { backgroundChanged, CHANGE_LABELS, CHANGES_LIST, DRAWING_CHANGES, DRAWING_MODE_LABELS, NO_ELEMENT_CHANGES, notListed, SHOW_ALL } from "./drawing-words"
 import { visualPane } from "./pane"
 
-export const DRAWING_MODE_LABELS = { changes: "Changes", "2-up": "2-up", swipe: "Swipe", onion: "Onion skin" }
-export const CHANGE_LABELS: Record<ChangeKind, string> = { changed: "Changed", added: "Added", removed: "Removed", reordered: "Reordered" }
-export const NO_ELEMENT_CHANGES = "No elements changed."
-export const SHOW_ALL = "Show all"
-export const CHANGES_LIST = "Changed elements"
-export const backgroundChanged = (old: string, next: string) => `Canvas colour ${old} → ${next}`
-export const notListed = (count: number) => `${count.toLocaleString("en-US")} more not listed.`
 export const sideNote = (side: BinarySideName, note: string) => `${SIDE_LABELS[side]}: ${note}`
 export const elementName = ({ type, label }: ElementChange) => (label === null ? type : `${type} ${JSON.stringify(label)}`)
 /** How long a comparison runs before its worker is ended. */
@@ -238,7 +232,7 @@ function Stage({ frame, base, ghost, marks, zoom, focus }: { frame: Frame; base:
 function ChangeList({ changes, focus, onFocus }: { changes: DrawingChanges; focus: number | null; onFocus: (index: number) => void }) {
   const unlisted = CHANGE_KINDS.reduce((sum, kind) => sum + changes.counts[kind], 0) - changes.changes.length
   return (
-    <section aria-label="Drawing changes" className="flex min-w-0 flex-col gap-2 text-xs">
+    <section aria-label={DRAWING_CHANGES} className="flex min-w-0 flex-col gap-2 text-xs">
       <p role="status" className="font-medium">{countsText(changes.counts) ?? NO_ELEMENT_CHANGES}</p>
       {changes.background && <p className="text-muted-foreground">{backgroundChanged(changes.background.old, changes.background.new)}</p>}
       {changes.changes.length > 0 && (
