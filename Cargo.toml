@@ -84,6 +84,7 @@ workspace-hack.workspace = true
 [dev-dependencies]
 portable-pty = { workspace = true }
 async-lock = { workspace = true }
+caudra-pdf = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 test-case = { workspace = true }
 tokio-tungstenite = { workspace = true }

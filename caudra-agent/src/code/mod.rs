@@ -18,6 +18,7 @@ pub mod messaging;
 pub mod module;
 pub mod names;
 pub mod output;
+pub mod pdf;
 pub mod pstack;
 pub mod render;
 pub mod repeats;
