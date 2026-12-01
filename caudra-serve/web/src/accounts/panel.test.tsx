@@ -4,7 +4,7 @@ import { act } from "react"
 import { accountsPath, accountsRefreshPath } from "@/accounts/api"
 import { NODE_OFFLINE, NOT_MANAGED } from "@/accounts/fleet"
 import { PROVIDER } from "@/accounts/fixture"
-import { NO_ACCOUNTS, NODE_NO_ACCOUNTS } from "@/accounts/usage"
+import { accountName, accountStates, NO_ACCOUNTS, NODE_NO_ACCOUNTS } from "@/accounts/usage"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { NODES_PATH } from "@/nodes/api"
 import AccountsPanel from "#web/accounts/panel"
@@ -120,4 +120,18 @@ test("closing Accounts cancels the reads in flight", async () => {
   cleanup()
 
   expect(signals.map((signal) => signal.aborted)).toEqual([true])
+})
+
+test("a hub account shows under the hub's name, and says when its hub cannot be reached", async () => {
+  const lent = { ...PROVIDER.accounts[0]!, name: "work-hub", hub_account: "work", state: "hub_unreachable" as const, windows: [] }
+  await mount(<AccountsPanel close={() => {}} onCloseAutoFocus={() => {}} />, async (path) => {
+    if (path === NODES_PATH) return Response.json([])
+    return Response.json({ providers: [{ ...PROVIDER, accounts: [lent] }] })
+  })
+  await settled()
+
+  const dialog = document.querySelector('[role="dialog"]')!
+  expect(dialog.textContent).toContain(accountName(lent))
+  expect(dialog.textContent).toContain(accountStates.hub_unreachable)
+  expect(dialog.textContent).not.toContain(lent.name)
 })

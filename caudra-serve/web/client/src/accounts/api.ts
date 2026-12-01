@@ -23,8 +23,11 @@ const windowSchema = z.object({
 
 const accountSchema = z.object({
   name: z.string(),
+  /** The hub's name for an account a hub lends the node. */
+  hub_account: z.string().optional(),
   kind: z.enum(["subscription", "api_key", "keyless", "signed_out"]),
-  state: z.enum(["healthy", "low", "spent", "signed_out"]),
+  /** `hub_unreachable`: a hub account with no lease while its hub cannot be reached. */
+  state: z.enum(["healthy", "low", "spent", "signed_out", "hub_unreachable"]),
   pinned: z.boolean(),
   /** A key Auto may move a conversation onto once every subscription is spent. */
   fallback: z.boolean(),

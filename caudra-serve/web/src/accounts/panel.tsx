@@ -3,7 +3,7 @@ import { cn } from "cn"
 
 import type { Account, ProviderAccounts } from "@/accounts/api"
 import type { NodeAccounts } from "@/accounts/fleet"
-import { accountStates, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage } from "@/accounts/usage"
+import { accountName, accountStates, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage } from "@/accounts/usage"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -23,6 +23,7 @@ const STATE_PILLS: Record<Account["state"], { tone: PillTone; icon: LucideIcon }
   low: { tone: "warn", icon: CircleGaugeIcon },
   spent: { tone: "error", icon: CircleSlashIcon },
   signed_out: { tone: "muted", icon: CircleOffIcon },
+  hub_unreachable: { tone: "warn", icon: CircleOffIcon },
 }
 
 function AccountCard({ account }: { account: Account }) {
@@ -30,7 +31,7 @@ function AccountCard({ account }: { account: Account }) {
   return (
     <ListCard
       icon={KeyRoundIcon}
-      title={account.name}
+      title={accountName(account)}
       pills={
         <>
           <StatusPill size="sm" tone={tone} icon={icon} label={accountStates[account.state]} />
@@ -45,7 +46,7 @@ function AccountCard({ account }: { account: Account }) {
             <span>{windowUsage(window.label, window.used_percent)}</span>
             <span className="text-muted-foreground">{resetText(window.resets_at)}</span>
           </div>
-          <progress aria-label={`${account.name} ${window.label} used`} className="block h-1.5 w-full overflow-hidden rounded-full accent-primary" value={window.used_percent} max={100} />
+          <progress aria-label={`${accountName(account)} ${window.label} used`} className="block h-1.5 w-full overflow-hidden rounded-full accent-primary" value={window.used_percent} max={100} />
         </div>
       ))}
     </ListCard>
