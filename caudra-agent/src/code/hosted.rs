@@ -85,10 +85,17 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
 pub struct HostedCall {
     tool: &'static str,
     pub called_as: String,
-    value: Arc<Mutex<Option<Value>>>,
-    lost: Arc<AtomicBool>,
+    answer: Arc<HostedAnswer>,
     run: HostedRun,
     covered: bool,
+}
+
+/// What the tool leaves its module call. Kept behind one pointer, so every context that carries
+/// the call, and every nested dispatch future holding one, stays as small as it can.
+#[derive(Debug, Default)]
+struct HostedAnswer {
+    value: Mutex<Option<Value>>,
+    lost: AtomicBool,
 }
 
 impl HostedCall {
@@ -96,8 +103,7 @@ impl HostedCall {
         Self {
             tool,
             called_as,
-            value: Arc::default(),
-            lost: Arc::default(),
+            answer: Arc::default(),
             run: HostedRun::default(),
             covered: false,
         }
@@ -130,7 +136,11 @@ impl HostedCall {
     }
 
     pub fn offer(&self, value: Value) {
-        *self.value.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+        *self
+            .answer
+            .value
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(value);
     }
 
     /// Offers a runtime's answer, tagged as `{"kind", "detail"}`, as its `detail`: the record
@@ -142,7 +152,8 @@ impl HostedCall {
     }
 
     pub fn take(&self) -> Option<Value> {
-        self.value
+        self.answer
+            .value
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
@@ -151,11 +162,11 @@ impl HostedCall {
     /// Marks the call failed because the service it reads could not answer, or did not know
     /// this session yet: a later try may get through, unlike a refusal.
     pub fn mark_lost(&self) {
-        self.lost.store(true, Ordering::Release);
+        self.answer.lost.store(true, Ordering::Release);
     }
 
     pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
+        self.answer.lost.load(Ordering::Acquire)
     }
 }
 
