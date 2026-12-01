@@ -1812,14 +1812,22 @@ mod tests {
         );
     }
 
-    /// A session compacted before seams were recorded joins its transcript by store order, and
-    /// the item stored before the summary may be the tip of a branch a rewind left. What that
-    /// branch rendered opens to neither a fresh ticket nor a download; a seam compaction
-    /// recorded opens it.
-    #[test_case(false => [StatusCode::NOT_FOUND; 2]; "across_a_seam_guessed_from_store_order")]
-    #[test_case(true => [StatusCode::OK; 2]; "across_a_recorded_seam")]
-    fn a_page_behind_a_compaction_opens_only_across_a_recorded_seam(
-        recorded: bool,
+    enum Seam {
+        OneBranchGuessed,
+        AbandonedBranchGuessed,
+        AbandonedBranchRecorded,
+    }
+
+    /// A session compacted before seams were recorded joins its transcript by store order. Over a
+    /// single branch that guess is the only one, and what the stretch before the summary rendered
+    /// opens. Where the item stored before the summary is the tip of a branch a rewind left, what
+    /// that branch rendered opens to neither a fresh ticket nor a download, unless compaction
+    /// recorded the seam.
+    #[test_case(Seam::OneBranchGuessed => [StatusCode::OK; 2]; "guessed_over_one_branch")]
+    #[test_case(Seam::AbandonedBranchGuessed => [StatusCode::NOT_FOUND; 2]; "guessed_over_an_abandoned_branch")]
+    #[test_case(Seam::AbandonedBranchRecorded => [StatusCode::OK; 2]; "recorded")]
+    fn a_page_behind_a_compaction_opens_across_a_recorded_seam_or_one_branch(
+        seam: Seam,
     ) -> [StatusCode; 2] {
         let server = TestServer::start();
         let media = MediaStore::new(&server.state_dir)
@@ -1827,7 +1835,14 @@ mod tests {
             .unwrap();
         let path = html_render::url(&media);
         let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
-        push(&mut session, call_turn(CALL, html_render::NAME));
+        if !matches!(seam, Seam::OneBranchGuessed) {
+            push(&mut session, call_turn(TASK_CALL, TASK_TOOL));
+        }
+        let mut branch = History::new(call_turn(CALL, html_render::NAME)).into_items();
+        branch[0].parent_id = session.messages().first().map(|item| item.id);
+        branch
+            .into_iter()
+            .for_each(|item| session.push_message(item));
         session.insert_tool_output(CALL.into(), rendered(media));
         let branch_tip = session.messages().last().map(|item| item.id);
         let mut compacted = History::new(vec![
@@ -1848,7 +1863,7 @@ mod tests {
             },
         ])
         .into_items();
-        if recorded {
+        if matches!(seam, Seam::AbandonedBranchRecorded) {
             compacted[0].supersedes = branch_tip;
         }
         session.meta.history_head = compacted.last().map(|item| item.id);

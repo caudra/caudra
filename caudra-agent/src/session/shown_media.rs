@@ -8,8 +8,8 @@ use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use caudra_providers::{
-    DocumentSource, HistoryItem, HistoryItemKind, ImageSource, TokenUsage,
-    recorded_transcript_history_items, resolve_history_head,
+    DocumentSource, HistoryItem, HistoryItemKind, ImageSource, TokenUsage, resolve_history_head,
+    unambiguous_transcript_history_items,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -70,11 +70,12 @@ impl ShownMedia {
     }
 
     /// What the conversation the session stands at shows: its transcript across the seams
-    /// compaction recorded, the subagent streams a call it reaches launched, and the results of
-    /// the calls those reach. The turns a rewind, revert or fork stepped away from stay stored
-    /// for an undo and show nothing until it comes, and a seam guessed from store order may lead
-    /// to them. A result no reached call owns shows nothing: a run's results are its own until
-    /// it stores its transcript, and [`live_media`] grants them while it runs.
+    /// compaction recorded, or guessed from store order over a single branch, the subagent
+    /// streams a call it reaches launched, and the results of the calls those reach. The turns a
+    /// rewind, revert or fork stepped away from stay stored for an undo and show nothing until it
+    /// comes, and no seam is guessed across them, since the guess may lead to them. A result no
+    /// reached call owns shows nothing: a run's results are its own until it stores its
+    /// transcript, and [`live_media`] grants them while it runs.
     fn of_session(session: &StoredSession) -> Self {
         let messages = session.messages();
         let head = resolve_history_head(
@@ -82,7 +83,7 @@ impl ShownMedia {
             session.meta.history_head,
             session.meta.pending_revert.is_some(),
         );
-        let transcript = recorded_transcript_history_items(messages, head).unwrap_or_else(|error| {
+        let transcript = unambiguous_transcript_history_items(messages, head).unwrap_or_else(|error| {
             warn!(session_id = %session.id, %error, "showing no media of a conversation that cannot be read");
             Vec::new()
         });
