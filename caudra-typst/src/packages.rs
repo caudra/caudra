@@ -3,10 +3,11 @@
 //! missed in [`crate::Compiled::missing_packages`].
 
 use std::fmt::{self, Display, Formatter};
-use std::io::{self, Cursor, Read};
+use std::fs;
+use std::io::{self, Cursor, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_config::client::{self, ClientError};
 use flate2::read::GzDecoder;
@@ -38,6 +39,9 @@ const TOO_MANY_ENTRIES: &str = "the archive holds more entries than its limit";
 const UNSUPPORTED_ENTRY: &str = "the archive holds an entry that is neither a file nor a folder";
 const ENTRY_OUTSIDE: &str = "the archive holds an entry outside its folder";
 const OUTSIDE_CACHE: &str = "the package's folder leads outside Caudra's package cache";
+const LINKED_FOLDER: &str = "a folder of Caudra's package cache is a link, and packages are stored only in real folders there";
+/// What the name of the folder a package unpacks into before it moves into place starts with.
+const STAGING_PREFIX: &str = ".tmp-";
 
 /// A package as `@namespace/name:version`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -113,14 +117,68 @@ pub fn download(package: &PackageId, dirs: &PackageDirs) -> Result<(), DownloadE
         return Err(DownloadError::NotUniverse(package.clone()));
     }
     let archive = fetch(package)?;
-    let stored = FsPackages::new(&dirs.cache).store(spec, |directory| {
-        unpack(Cursor::new(archive), directory)
-            .map_err(|error| PackageError::MalformedArchive(Some(error.to_string().into())))
-    });
-    stored.map_err(|error| DownloadError::Store {
+    store(&dirs.cache, spec, &archive).map_err(|error| DownloadError::Store {
         package: package.clone(),
         why: error.to_string(),
     })
+}
+
+/// Unpacks `archive` as `spec`'s folder in the cache at `cache`, first into a staging folder
+/// beside it, then moved into place. Every folder below the cache on the way is a real folder,
+/// created when missing, never a link, so nothing is written outside the cache. A package another
+/// process stored first is kept.
+fn store(cache: &Path, spec: &PackageSpec, archive: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(cache)?;
+    let mut folder = cache.canonicalize()?;
+    for part in [spec.namespace.as_str(), spec.name.as_str()] {
+        folder.push(part);
+        match fs::create_dir(&folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        if !fs::symlink_metadata(&folder)?.is_dir() {
+            return Err(io::Error::other(LINKED_FOLDER));
+        }
+    }
+    let staging = Staging::create(&folder, spec)?;
+    unpack(Cursor::new(archive), &staging.0)?;
+    match fs::rename(&staging.0, folder.join(spec.version.to_string())) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A folder a package unpacks into, removed with what it holds unless it moved into place.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn create(folder: &Path, spec: &PackageSpec) -> io::Result<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        let path = folder.join(format!(
+            "{STAGING_PREFIX}{}-{}-{nanos}",
+            spec.version,
+            std::process::id()
+        ));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Where Typst Universe serves the archive of `package`, which [`download`] fetches.
@@ -283,6 +341,7 @@ mod tests {
     const LINK_TARGET: &str = "/etc/passwd";
     const ESCAPING: &[u8] = b"../escaped.typ";
     const FILE_MODE: u32 = 0o644;
+    const PACKAGE: &str = "@preview/greeter:0.2.0";
 
     /// An archive entry as a test builds it: a kind, a path, and the size its header claims.
     struct Entry {
@@ -412,5 +471,36 @@ mod tests {
             .unwrap();
         let spec: PackageSpec = "@preview/linked:0.1.0".parse().unwrap();
         assert!(dirs.find(&spec).is_err());
+    }
+
+    #[test]
+    fn a_package_is_stored_in_the_cache() {
+        let cache = TempDir::new().unwrap();
+        let spec: PackageSpec = PACKAGE.parse().unwrap();
+        store(cache.path(), &spec, &archive([Entry::file(LIBRARY)])).unwrap();
+        let dirs = PackageDirs {
+            cache: cache.path().to_path_buf(),
+            data: None,
+        };
+        let found = dirs.find(&spec).unwrap().unwrap();
+        assert_eq!(fs::read(found.join(LIBRARY)).unwrap(), CONTENTS);
+        let names: Vec<_> = fs::read_dir(found.parent().unwrap()).unwrap().collect();
+        assert_eq!(names.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_version_below_a_linked_folder_is_not_stored() {
+        let directory = TempDir::new().unwrap();
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let cache = directory.path().join("cache");
+        fs::create_dir_all(cache.join(UNIVERSE_NAMESPACE)).unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join(UNIVERSE_NAMESPACE).join("greeter"))
+            .unwrap();
+        let spec: PackageSpec = PACKAGE.parse().unwrap();
+        let refused = store(&cache, &spec, &archive([Entry::file(LIBRARY)]));
+        assert_eq!(refusal(refused), LINKED_FOLDER);
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
     }
 }
