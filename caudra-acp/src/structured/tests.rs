@@ -132,6 +132,13 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
             "camera": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
             "text": "Changed flow.excalidraw: 2 added, 2 updated."
         }}),
+        json!({"Typst": {
+            "action": "compile", "path": "/project/report.typ",
+            "written": ["/project/report.pdf"],
+            "media": [{"sha256": STORED_HASH, "bytes": 5}],
+            "pages": 3, "errors": 0, "warnings": 1,
+            "text": "Compiled report.typ to report.pdf (3 pages). 1 warning."
+        }}),
         json!({"Tasks": []}),
         json!({"Peers": {"kind": "sessions", "sessions": []}}),
         json!({"Mcp": {"blocks": [{"kind": "text", "text": BODY}, {"kind": "structured", "value": {"answer": 42}}]}}),
@@ -230,6 +237,7 @@ pub(crate) fn variant(output: &ToolOutput) -> &'static str {
         ToolOutput::HtmlRender { .. } => "HtmlRender",
         ToolOutput::Sheet(_) => "Sheet",
         ToolOutput::Drawing(_) => "Drawing",
+        ToolOutput::Typst(_) => "Typst",
         ToolOutput::Tasks(_) => "Tasks",
         ToolOutput::Peers(_) => "Peers",
         ToolOutput::Mcp(_) => "Mcp",

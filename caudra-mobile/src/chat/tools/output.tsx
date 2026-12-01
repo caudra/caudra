@@ -65,6 +65,7 @@ const BODIES: { [K in Exclude<OutputKind, MediaKind>]: Body<K> } = {
   Code: CodeBody,
   Sheet: PlainBody,
   Drawing: PlainBody,
+  Typst: PlainBody,
 }
 
 /** What a value no body is known for reads as: its text, else its JSON. */

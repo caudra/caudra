@@ -1,0 +1,148 @@
+//! What a `typst` call reports: the structured output a card, the web's live view and a session
+//! replay read, kept serde-stable because sessions store it.
+//!
+//! `ToolOutput::Typst` carries one [`TypstOutput`]. Its JSON is
+//! `{ action, path, written?, media?, pages, shown?, previews?, errors, warnings, text }`:
+//! `path` is the main file, `written` the files a compilation wrote and `media` their versions in
+//! the media store, in the same order. `shown` names the pages a preview rendered, and `previews`
+//! holds their images, kept in the media store, which the model sees after the call's result.
+
+use caudra_providers::ImageSource;
+use caudra_storage::media::StoredMedia;
+use serde::{Deserialize, Serialize};
+
+const PAGE_NOUN: (&str, &str) = ("page", "pages");
+pub(crate) const ERROR_NOUN: (&str, &str) = ("error", "errors");
+pub(crate) const WARNING_NOUN: (&str, &str) = ("warning", "warnings");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TypstAction {
+    Compile,
+    Check,
+    Preview,
+}
+
+impl TypstAction {
+    pub const ALL: [Self; 3] = [Self::Compile, Self::Check, Self::Preview];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Compile => "compile",
+            Self::Check => "check",
+            Self::Preview => "preview",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.name() == name)
+    }
+
+    /// Whether the call writes files.
+    pub fn writes(self) -> bool {
+        self == Self::Compile
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TypstOutput {
+    pub action: TypstAction,
+    /// The main file's canonical path.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub written: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<StoredMedia>,
+    /// The pages the document has, or 0 when it did not compile.
+    pub pages: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previews: Vec<ImageSource>,
+    pub errors: usize,
+    pub warnings: usize,
+    /// What the model read.
+    pub text: String,
+}
+
+impl TypstOutput {
+    /// What a card's header says: the pages, or the errors that kept the document from
+    /// compiling, and the warnings.
+    pub fn annotation(&self) -> String {
+        let mut parts = Vec::new();
+        match (self.errors, self.action) {
+            (0, TypstAction::Preview) => parts.push(format!(
+                "{} of {}",
+                self.shown.len(),
+                counted(self.pages, PAGE_NOUN)
+            )),
+            (0, _) => parts.push(counted(self.pages, PAGE_NOUN)),
+            (errors, _) => parts.push(counted(errors, ERROR_NOUN)),
+        }
+        if self.warnings > 0 {
+            parts.push(counted(self.warnings, WARNING_NOUN));
+        }
+        parts.join(", ")
+    }
+}
+
+/// `count` with the singular or plural of `noun`, such as `1 page` or `3 pages`.
+pub(crate) fn counted(count: usize, (one, many): (&str, &str)) -> String {
+    match count {
+        1 => format!("1 {one}"),
+        count => format!("{count} {many}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::*;
+
+    const HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    fn output(fields: Value) -> TypstOutput {
+        let mut wire = json!({
+            "action": "compile", "path": "/project/report.typ", "pages": 6, "errors": 0,
+            "warnings": 0, "text": "",
+        });
+        wire.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(wire).unwrap()
+    }
+
+    #[test]
+    fn an_output_keeps_its_wire_shape() {
+        let wire = json!({
+            "action": "preview",
+            "path": "/project/report.typ",
+            "pages": 6,
+            "shown": [1, 2],
+            "previews": [{"type": "media", "media_type": "image/png", "sha256": HASH, "bytes": 5, "width": 2, "height": 1}],
+            "errors": 0,
+            "warnings": 1,
+            "text": "Previewed report.typ",
+        });
+        let output: TypstOutput = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&output).unwrap(), wire);
+    }
+
+    #[test_case(json!({}), "6 pages" ; "a_compiled_document")]
+    #[test_case(json!({"pages": 1, "warnings": 2}), "1 page, 2 warnings" ; "with_warnings")]
+    #[test_case(json!({"pages": 0, "errors": 1}), "1 error" ; "a_failed_compilation")]
+    #[test_case(json!({"action": "preview", "shown": [1, 2]}), "2 of 6 pages" ; "a_preview")]
+    fn a_card_header_counts_pages_or_errors(fields: Value, annotation: &str) {
+        assert_eq!(output(fields).annotation(), annotation);
+    }
+
+    #[test_case(TypstAction::Compile, true ; "compile")]
+    #[test_case(TypstAction::Check, false ; "check")]
+    #[test_case(TypstAction::Preview, false ; "preview")]
+    fn only_compile_writes(action: TypstAction, writes: bool) {
+        assert_eq!(action.writes(), writes);
+        assert_eq!(TypstAction::parse(action.name()), Some(action));
+    }
+}

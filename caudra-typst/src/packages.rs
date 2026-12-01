@@ -105,18 +105,22 @@ pub fn download(package: &PackageId, dirs: &PackageDirs) -> Result<(), DownloadE
     })
 }
 
+/// Where Typst Universe serves the archive of `package`, which [`download`] fetches.
+pub fn archive_url(package: &PackageId) -> String {
+    let spec = &package.0;
+    format!(
+        "{UNIVERSE_URL}/{UNIVERSE_NAMESPACE}/{}-{}.tar.gz",
+        spec.name, spec.version
+    )
+}
+
 /// The compressed archive of `package`.
 fn fetch(package: &PackageId) -> Result<Vec<u8>, DownloadError> {
-    let spec = &package.0;
     let network = |why: String| DownloadError::Network {
         package: package.clone(),
         why,
     };
-    let url = Url::parse(&format!(
-        "{UNIVERSE_URL}/{UNIVERSE_NAMESPACE}/{}-{}.tar.gz",
-        spec.name, spec.version
-    ))
-    .map_err(|error| network(error.to_string()))?;
+    let url = Url::parse(&archive_url(package)).map_err(|error| network(error.to_string()))?;
     let client = client::builder(&caudra_config::proxy_route(&url))
         .map_err(|error: ClientError| network(error.to_string()))?
         .timeout(DOWNLOAD_TIMEOUT)

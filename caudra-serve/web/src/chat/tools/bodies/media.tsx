@@ -143,3 +143,14 @@ export function DrawingBody({ value, scope }: BodyProps<OutputOf<"Drawing">>) {
     </>
   )
 }
+
+/** A Typst document as a `typst` call compiled, checked or previewed it: the files a compilation
+ * wrote, then the call's note with its diagnostics. The card's header counts pages or errors. */
+export function TypstBody({ value }: BodyProps<OutputOf<"Typst">>) {
+  return (
+    <>
+      {value.written?.map((path) => <FileLink key={path} path={path} />)}
+      <Text text={value.text} />
+    </>
+  )
+}

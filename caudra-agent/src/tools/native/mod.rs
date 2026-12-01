@@ -28,6 +28,7 @@ pub mod task;
 pub mod task_control;
 pub mod todo_write;
 pub(crate) mod tool_output;
+pub mod typst;
 pub mod view_image;
 
 use std::path::Path;
@@ -134,6 +135,7 @@ fn entries(
             ToolEffect::Mutating,
             drawing::DESCRIPTION,
         ),
+        entry(typst::TypstTool, ToolEffect::Mutating, typst::DESCRIPTION),
         entry(skill, ToolEffect::ReadOnly, skill::DESCRIPTION),
         entry(task::TaskTool, ToolEffect::Orchestrator, task::DESCRIPTION),
         entry(

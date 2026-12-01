@@ -1,4 +1,4 @@
-//! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `host`,
+//! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `typst`, `host`,
 //! `automation` and `browser`.
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
@@ -9,13 +9,13 @@ use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
 use super::names::{
     AUTOMATION_MODULE, BROWSER_MODULE, DRAWING_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE,
-    SHEET_MODULE,
+    SHEET_MODULE, TYPST_MODULE,
 };
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, Param, Type};
 use crate::automation::handle::AutomationHandle;
-use crate::tools::native::{automation, browser, drawing, html_render, sheet};
+use crate::tools::native::{automation, browser, drawing, html_render, sheet, typst};
 use crate::tools::{
     AUTOMATION_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
 };
@@ -70,6 +70,10 @@ const THEME_PARAM: &str = "theme";
 const ELEMENTS_PARAM: &str = "elements";
 const IDS_PARAM: &str = "ids";
 const THEMES: &[&str] = &["light", "dark"];
+const PAGES_PARAM: &str = "pages";
+const PPI_PARAM: &str = "ppi";
+const STANDARD_PARAM: &str = "standard";
+const TYPST_FORMATS: &[&str] = &["pdf", "png", "svg"];
 const ALIGNMENTS: &[&str] = &["left", "center", "right"];
 const BOOK: Param = Param::required(
     "book",
@@ -591,6 +595,115 @@ Example: `const flow = \"docs/flow.excalidraw\"`, `await drawing.create(flow, { 
     ],
 };
 
+static TYPST: ToolBacking = ToolBacking {
+    doc: &TYPST_DOC,
+    tool: typst::NAME,
+    methods: &[action("compile"), action("check"), action("preview")],
+};
+
+const TYPST_PATH: Param = Param::required(
+    PATH_FIELD,
+    Type::Str,
+    "The main `.typ` file, relative to the project directory unless absolute.",
+);
+const TYPST_PAGES: Param = Param::optional(
+    PAGES_PARAM,
+    Type::Any,
+    Fallback::Null,
+    "Pages as ranges such as `\"1-3,5\"` or `\"4-\"`, or one page number.",
+);
+const TYPST_INPUTS: Param = Param::optional(
+    INPUTS_PARAM,
+    Type::Dict,
+    Fallback::Null,
+    "Strings the document reads as `sys.inputs`, such as `{ client: \"Bluefin\" }`.",
+);
+
+pub static TYPST_DOC: ModuleDoc = ModuleDoc {
+    cues: &[
+        "pdf", "typeset", "typst", "report", "letter", "invoice", "cv", "latex", "docx", "document",
+    ],
+    namespace: TYPST_MODULE,
+    summary: "`typst`: write PDF documents such as reports, letters and CVs in Typst, then check, compile and preview them. Read `help(\"typst\")` first.",
+    page: "typst: Typst 0.15.1 documents in the project, compiled on this machine. Load the `typst` skill before writing a document: it has the syntax, templates and fixes for common errors. Write the `.typ` file with the file tools, then `typst.check` it, `typst.compile` it, and `typst.preview` the pages to check the layout.\n\
+Every call compiles the whole document in a separate process that gets 60 seconds and 2 GiB of memory. A document reads files only inside the project directory, or inside the main file's folder when that file is outside the project. Paths in a document are relative to the file that names them, and a path starting with `/` starts at that root. Fonts: New Computer Modern, New Computer Modern Math, Libertinus Serif and DejaVu Sans Mono are built in, and system fonts and fonts in the project's `fonts/` folder work too.\n\
+`check` and `preview` need the same permission as file reads, and `compile` the same as a file write for its output. Reading other files the document uses asks as a file read does when the rules do not allow it. Importing a Typst Universe package (`#import \"@preview/name:1.0.0\"`) that is not in Caudra's cache asks permission to download it from packages.typst.org. A cached package needs no permission.\n\
+Every call returns `errors` and `warnings`, each `{ file, line, column, message, hints }`, with `file` relative to the root and `null` when Typst gives no place. A document with errors compiles to nothing: fix every error, then call again. Treat warnings as errors to fix: an unknown font is only a warning, and the text falls back to another font.\n\
+Typst 0.15 changed names that older examples use:\n\
+- Math symbols: `sect` is `inter`, `angle.l` and `angle.r` are `chevron.l` and `chevron.r`, `hbar` is `planck`, and `pm` is `plus.minus`.\n\
+- An email address in markup reads as a reference to a label: write `jane\\@example.com`.\n\
+- A bare `$` in markup starts math: write `\\$100`.\n\
+- Math groups with parentheses, which do not print: `$x^(2n)$`. Braces print, so `$x^{2n}$` shows them.\n\
+- A reference prints its own supplement, so write `@fig:x`, not `Figure @fig:x`.\n\
+- The `.decode` functions are gone: pass bytes, as in `json(bytes(text))`.\n\
+- `pattern` is `tiling`, and shapes use `curve`; `path` is the type of file paths.\n\
+Example: `const done = await typst.compile(\"docs/report.typ\")`, then `if (done.errors.length) return done.errors`, then `await typst.preview(\"docs/report.typ\", { pages: \"1-2\" })`.",
+    members: &[
+        MemberDoc {
+            name: "compile",
+            params: &[
+                TYPST_PATH,
+                Param::optional(
+                    OUT_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "Where to write: for a PDF, `<name>.pdf` beside the main file when left out. For PNG and SVG, `{p}` stands for the page number, `{0p}` for it padded with zeros, and `<name>-{p}.png` beside the main file when left out.",
+                ),
+                Param::optional(
+                    FORMAT_PARAM,
+                    Type::OneOf(TYPST_FORMATS),
+                    Fallback::Null,
+                    "`pdf` when left out, or `png` or `svg`, one file per page.",
+                ),
+                TYPST_PAGES,
+                Param::optional(
+                    PPI_PARAM,
+                    Type::Float,
+                    Fallback::Null,
+                    "PNG resolution in pixels per inch: 144 when left out, from 1 to 1200.",
+                ),
+                TYPST_INPUTS,
+                Param::optional(
+                    STANDARD_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "PDF standards, comma-separated, such as `\"pdf/a-2b\"` or `\"pdf/ua-1\"`.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Compiles the document and writes the output, replacing files of the same name. Returns `{ out, pages, warnings, errors }`: `out` is the path written, relative to the project, or for PNG and SVG an array of paths, one per page, and `null` when errors kept anything from being written. `pages` counts the document's pages. A PNG or SVG `out` without `{p}` works only when one page is written. PNG and SVG write at most 64 pages a call. PDF/A-1a, 2a, 3a and PDF/UA-1 need the whole document, so they take no `pages`.",
+        },
+        MemberDoc {
+            name: "check",
+            params: &[TYPST_PATH, TYPST_INPUTS],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Compiles the document without writing anything. Returns `{ pages, warnings, errors }`.",
+        },
+        MemberDoc {
+            name: "preview",
+            params: &[
+                TYPST_PATH,
+                TYPST_PAGES,
+                Param::optional(
+                    PPI_PARAM,
+                    Type::Float,
+                    Fallback::Null,
+                    "Resolution in pixels per inch: 96 when left out. Pages wider or taller than 1568 pixels are scaled down.",
+                ),
+                TYPST_INPUTS,
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Renders pages as PNG images and shows them to you after the `code` result, in page order, writing nothing. Shows at most 8 pages a call: the first 8 when `pages` is left out. Returns `{ pages, shown, warnings, errors }`: `shown` lists the page numbers of the images. Needs a model that reads images. Look for text running off the page or into other text, tables wider than the page, blank pages, and content pushed onto an extra page.",
+        },
+    ],
+};
+
 static HOST: ToolBacking = ToolBacking {
     doc: &HOST_DOC,
     tool: EXECUTION_ENVIRONMENT_TOOL_NAME,
@@ -1082,6 +1195,10 @@ impl ToolModule {
         Self::of(ctx, &DRAWING, drawing::UNAVAILABLE, drawing::available(ctx))
     }
 
+    pub fn typst(ctx: &ToolContext) -> Self {
+        Self::of(ctx, &TYPST, typst::UNAVAILABLE, typst::available(ctx))
+    }
+
     pub fn image(ctx: &ToolContext) -> Self {
         Self::of(ctx, &IMAGE, IMAGE_UNAVAILABLE, true)
     }
@@ -1259,6 +1376,7 @@ mod tests {
     #[test_case(&RENDER ; "render")]
     #[test_case(&SHEET ; "sheet")]
     #[test_case(&DRAWING ; "drawing")]
+    #[test_case(&TYPST ; "typst")]
     #[test_case(&HOST ; "host")]
     #[test_case(&AUTOMATION ; "automation")]
     #[test_case(&BROWSER ; "browser")]

@@ -410,6 +410,7 @@ mod tests {
         "drawing.add",
         "drawing.update",
         "drawing.delete",
+        "typst.compile",
         "automation.arm",
         "automation.disarm",
         "automation.delete",
