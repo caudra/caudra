@@ -1,21 +1,23 @@
 //! `typst`: Typst documents a `code` snippet compiles, checks and previews through the `typst`
 //! module, each compilation in the Typst engine's child process.
 //!
-//! Every call asks as a file read of the main file would, and `compile` as a file write of its
-//! output too. Other files a document reads ask as file reads, each by the file a link leads to,
-//! after each compilation and before anything they hold reaches the model or a file, or a package
-//! download is asked. A package missing from the cache asks to download it from Typst Universe,
-//! then the document compiles again. Once allowed, the call downloads the packages those import
-//! without asking again, unless a rule asks about or denies them. A read-only session downloads
-//! none. An output path with a page placeholder names its files once the document compiled, and
-//! asks to write those then. A compilation with errors writes nothing. Written files and preview
-//! pages go into the media store, and preview pages reach the model as images after the call's
-//! result.
+//! `compile`, `check` and `preview` ask as a file read of the main file would, and `compile` as a
+//! file write of its output too. Other files a document reads ask as file reads, each by the path
+//! the compilation opened it at, after each compilation and before anything they hold reaches the
+//! model or a file, or a package download is asked. A package missing from the cache asks to
+//! download it from Typst Universe, then the document compiles again. A package that a downloaded
+//! package imports downloads without asking again, unless a rule asks about or denies it; any
+//! other asks anew. A read-only session downloads none. An output path with a page placeholder
+//! names its files once the document compiled, and asks to write those then. Every output is
+//! written only at the path asked for. A compilation with errors writes nothing. Written files and
+//! preview pages go into the media store, and preview pages reach the model as images after the
+//! call's result.
 //!
 //! `templates` lists the builtin, user and project templates, asking as a listing of the
-//! project's templates folder would. `new` copies a template into the folder of the path it names
-//! and asks to write each file it creates, all known before it runs. It never replaces a file and
-//! never writes outside the project.
+//! project's templates folder would, and leaves out a template whose `typst.toml` a rule denies
+//! reading. `new` copies a template into the folder of the path it names and asks to read each
+//! file of a user or project template and to write each file it creates, all known before it
+//! runs. It never replaces a file and never writes outside the project.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -29,7 +31,7 @@ use caudra_files::fs::read::save;
 use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
 use caudra_typst::packages::{self, DownloadError, PackageDirs, UNIVERSE_NAMESPACE, archive_url};
-use caudra_typst::templates::{Catalog, Plan, TemplateError, project_dir};
+use caudra_typst::templates::{Catalog, Plan, Source, TemplateError, project_dir};
 use caudra_typst::{
     Compiled, Diagnostic, Format, Hint, OutputOptions, PackageId, PageRange, PdfStandard, Severity,
     main_path,
@@ -90,6 +92,8 @@ const STANDARD_PREFIX: &str = "pdf/";
 const STANDARD_SEPARATOR: char = ',';
 const PAGES_SEPARATOR: char = ',';
 const RANGE_SEPARATOR: char = '-';
+/// What separates a package from the path of its file in a diagnostic's file name.
+const PACKAGE_PATH_SEPARATOR: char = '/';
 const PDF_EXTENSION: &str = "pdf";
 const PNG_EXTENSION: &str = "png";
 const SVG_EXTENSION: &str = "svg";
@@ -128,6 +132,12 @@ const NO_DOWNLOADS: &str = "is not in Caudra's package cache, and typst download
 const NOT_DOWNLOADED: &str = "was not downloaded";
 const DOWNLOADED: &str = "Downloaded from Typst Universe:";
 const PLAN_TAKEN: &str = "the template's files were already created by this call";
+const TEMPLATE_REQUIRED: &str = "template is required: a name typst.templates() lists";
+const OUTPUT_MOVED: &str = "the output's path leads elsewhere than when it was approved";
+const OUTPUT_OUTSIDE_FOLDER: &str = "a page's file leads outside the folder out names";
+const MANIFEST_WITHHELD: &str = "a rule denies reading its typst.toml";
+const TEMPLATES_FIELD: &str = "templates";
+const SKIPPED_FIELD: &str = "skipped";
 
 /// Fetches a package into the cache of the directories given.
 type Download = fn(&PackageId, &PackageDirs) -> Result<(), DownloadError>;
@@ -207,10 +217,16 @@ struct TypstCall {
     options: Options,
     input: Value,
     target: OnceLock<Target>,
-    /// For `new`: the files it creates, settled once.
-    created: OnceLock<Vec<PathBuf>>,
+    /// For `new`: the files it creates and those it copies from, settled once.
+    created: OnceLock<PlannedFiles>,
     /// For `new`: what it creates, taken when it runs.
     plan: Mutex<Option<Plan>>,
+}
+
+/// The files `new` writes, and the files of a user or project template it reads.
+struct PlannedFiles {
+    writes: Vec<PathBuf>,
+    reads: Vec<PathBuf>,
 }
 
 /// The files a call works on, settled once: the main file, the root the document reads below,
@@ -247,13 +263,12 @@ impl TypstCall {
             TypstAction::Templates => String::new(),
             _ => field(input, PATH_FIELD)?.ok_or_else(|| invalid("path is required"))?,
         };
-        let template =
-            match action {
-                TypstAction::New => Some(field(input, TEMPLATE_FIELD)?.ok_or_else(|| {
-                    invalid("template is required: a name typst.templates() lists")
-                })?),
-                _ => None,
-            };
+        let template = match action {
+            TypstAction::New => {
+                Some(field(input, TEMPLATE_FIELD)?.ok_or_else(|| invalid(TEMPLATE_REQUIRED))?)
+            }
+            _ => None,
+        };
         let inputs = field(input, INPUTS_FIELD)?.unwrap_or_default();
         let options = match action {
             TypstAction::Templates | TypstAction::New => Options::default(),
@@ -321,7 +336,11 @@ impl TypstCall {
     fn targets(&self, writes: bool) -> Vec<PathBuf> {
         if self.action == TypstAction::New {
             return match writes {
-                true => self.created.get().cloned().unwrap_or_default(),
+                true => self
+                    .created
+                    .get()
+                    .map(|planned| planned.writes.clone())
+                    .unwrap_or_default(),
                 false => Vec::new(),
             };
         }
@@ -334,8 +353,9 @@ impl TypstCall {
         }
     }
 
-    /// The files `new` creates, planned off the executor the first time they are asked for.
-    async fn planned(&self, ctx: &ToolContext) -> Result<&[PathBuf], ToolError> {
+    /// The files `new` creates and reads, planned off the executor the first time they are asked
+    /// for.
+    async fn planned(&self, ctx: &ToolContext) -> Result<&PlannedFiles, ToolError> {
         if let Some(created) = self.created.get() {
             return Ok(created);
         }
@@ -344,10 +364,14 @@ impl TypstCall {
             self.template.clone().unwrap_or_default(),
             ctx.permissions.project_cwd(),
         );
-        let plan = smol::unblock(move || plan_new(&raw, &template, &cwd)).await?;
-        let created = plan.paths();
+        let catalog = self.catalog(ctx).await;
+        let plan = smol::unblock(move || plan_new(&catalog, &raw, &template, &cwd)).await?;
+        let planned = PlannedFiles {
+            writes: plan.paths(),
+            reads: plan.sources().to_vec(),
+        };
         *self.plan.lock().unwrap_or_else(PoisonError::into_inner) = Some(plan);
-        Ok(self.created.get_or_init(|| created))
+        Ok(self.created.get_or_init(|| planned))
     }
 
     /// Whether this call may download packages: never in a read-only or planning session.
@@ -488,7 +512,7 @@ fn locate(
     let out = match (writes, out) {
         (false, _) => None,
         (true, Some(out)) => Some(resolve(out)?),
-        (true, None) => Some(default_out(&source, format)),
+        (true, None) => Some(canonical(&default_out(&source, format).to_string_lossy())?),
     };
     if out.as_ref() == Some(&source) {
         return Err(ToolError::new(ToolFailure::InvalidInput, SOURCE_AS_OUTPUT));
@@ -608,6 +632,29 @@ fn download_intent(packages: &[PackageId]) -> PermissionIntent {
     .with_authority(PermissionAuthorityProfile::Url)
 }
 
+/// This tool's trusted source in the registry, as the permission checks name it.
+fn trusted_source(ctx: &ToolContext) -> Option<TrustedToolSource> {
+    ctx.registry
+        .get(NAME)
+        .and_then(|entry| TrustedToolSource::from_registered(&entry, None))
+}
+
+/// What the rules say of `intent` without asking anyone.
+fn standing(ctx: &ToolContext, intent: &PermissionIntent, input: &Value) -> UnaskedStanding {
+    let source = trusted_source(ctx);
+    ctx.permissions.standing_unasked(
+        &ToolKey::native(NAME),
+        intent,
+        input,
+        source
+            .as_ref()
+            .map(|source| (source.subject().clone(), source.executor().clone())),
+        source
+            .as_ref()
+            .is_some_and(TrustedToolSource::builtin_allows),
+    )
+}
+
 /// Asks for `intent` while the call runs, as dispatch asks before it runs, refusing the call when
 /// the rules or the user do. With [`WhenUnsettled::Allow`], the user is asked only when a rule
 /// asks about `intent`.
@@ -622,10 +669,7 @@ async fn ask(
     if let Some(refusal) = ctx.outside_read_roots(&intent) {
         return Err(denied(refusal));
     }
-    let source = ctx
-        .registry
-        .get(NAME)
-        .and_then(|entry| TrustedToolSource::from_registered(&entry, None));
+    let source = trusted_source(ctx);
     let identity = source
         .as_ref()
         .map(|source| (source.subject().clone(), source.executor().clone()));
@@ -637,13 +681,7 @@ async fn ask(
         None => intent,
     };
     if unsettled == WhenUnsettled::Allow {
-        match ctx.permissions.standing_unasked(
-            &ToolKey::native(NAME),
-            &intent,
-            input,
-            identity.clone(),
-            builtin_allows,
-        ) {
+        match standing(ctx, &intent, input) {
             UnaskedStanding::Denies(error) => return Err(denied(&error.to_string())),
             UnaskedStanding::Asks => {}
             UnaskedStanding::Allows | UnaskedStanding::Unsettled => return Ok(()),
@@ -720,9 +758,11 @@ impl ToolInvocation for TypstCall {
         }
     }
 
-    /// Every call asks to read the main file, and `compile` to write its output when the output
+    /// A compilation asks to read the main file, and `compile` to write its output when the output
     /// names one file, as the file tools ask, so the rules that hold their reads and writes hold
-    /// it too. Pages written through a placeholder ask once the document compiled.
+    /// it too. Pages written through a placeholder ask once the document compiled. `templates`
+    /// asks to list the project's templates folder, and `new` to read the files of a user or
+    /// project template and to write the files it creates.
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -745,11 +785,17 @@ impl ToolInvocation for TypstCall {
                     )));
                 }
                 TypstAction::New => {
-                    let created = self.planned(ctx).await?;
-                    let accesses: Vec<(&Path, PermissionResourceAccess)> = created
+                    let planned = self.planned(ctx).await?;
+                    let reads = planned
+                        .reads
                         .iter()
-                        .map(|path| (path.as_path(), PermissionResourceAccess::Write))
-                        .collect();
+                        .map(|path| (path.as_path(), PermissionResourceAccess::Read));
+                    let writes = planned
+                        .writes
+                        .iter()
+                        .map(|path| (path.as_path(), PermissionResourceAccess::Write));
+                    let accesses: Vec<(&Path, PermissionResourceAccess)> =
+                        reads.chain(writes).collect();
                     return Ok(Some(filesystem_intent(
                         PermissionResourceKind::File,
                         &accesses,
@@ -799,10 +845,7 @@ impl TypstCall {
         download: Download,
     ) -> Result<(TypstOutput, Value), ToolError> {
         match self.action {
-            TypstAction::Templates => {
-                let cwd = ctx.permissions.project_cwd();
-                return Ok(smol::unblock(move || list_templates(&cwd)).await);
-            }
+            TypstAction::Templates => return Ok(self.list_templates(ctx).await),
             TypstAction::New => return self.create(ctx).await,
             TypstAction::Compile | TypstAction::Check | TypstAction::Preview => {}
         }
@@ -815,9 +858,15 @@ impl TypstCall {
             (Some(template), true) => {
                 let (template, format, source) =
                     (template.clone(), self.options.format, target.source.clone());
+                let folder = target.out_folder().map(Path::to_path_buf);
                 let (pages, page_count) = (compiled.pages.clone(), compiled.page_count);
                 smol::unblock(move || {
-                    concrete_outputs(&template, format, &pages, page_count, &source, &read)
+                    let named = Named {
+                        template: &template,
+                        folder: folder.as_deref(),
+                        format,
+                    };
+                    concrete_outputs(&named, &pages, page_count, &source, &read)
                 })
                 .await?
             }
@@ -880,12 +929,13 @@ impl TypstCall {
         Ok((output, json!({FILES_FIELD: created, MAIN_FIELD: main})))
     }
 
-    /// Compiles the document, asking to read the files each compilation used before anything
+    /// Compiles the document, asking to read the files each compilation opened before anything
     /// else, then downloading the Universe packages it misses once the rules or the user allow
-    /// it, and compiling again. Allowing the first download allows the packages it imports in
-    /// later rounds, unless a rule asks about or denies them. A download that fails, or one past
-    /// the limits, ends the rounds with an error beside the document's own. Gives the files read,
-    /// each as a link leads, and the packages downloaded.
+    /// it, and compiling again. A package whose failing import is in a package this call
+    /// downloaded needs no new answer, unless a rule asks about or denies it; any other missing
+    /// package asks. A download that fails, or one past the limits, ends the rounds with an error
+    /// beside the document's own. Gives the files read, each as a link leads, and the packages
+    /// downloaded.
     async fn compile(
         &self,
         ctx: &ToolContext,
@@ -953,18 +1003,25 @@ impl TypstCall {
                 );
                 return Ok((compiled, read, downloaded));
             }
-            let unsettled = match downloaded.is_empty() {
-                true => WhenUnsettled::Ask,
-                false => WhenUnsettled::Allow,
-            };
-            ask(
-                ctx,
-                download_intent(&missing),
-                &self.input,
-                DOWNLOAD_REFUSED,
-                unsettled,
-            )
-            .await?;
+            let (imported, direct): (Vec<PackageId>, Vec<PackageId>) = missing
+                .iter()
+                .cloned()
+                .partition(|package| imported_by(&compiled, package, &downloaded));
+            for (packages, unsettled) in [
+                (&direct, WhenUnsettled::Ask),
+                (&imported, WhenUnsettled::Allow),
+            ] {
+                if !packages.is_empty() {
+                    ask(
+                        ctx,
+                        download_intent(packages),
+                        &self.input,
+                        DOWNLOAD_REFUSED,
+                        unsettled,
+                    )
+                    .await?;
+                }
+            }
             for package in missing {
                 if ctx.cancel.is_cancelled() {
                     return Err(engine_error(TypstError::Cancelled));
@@ -982,8 +1039,9 @@ impl TypstCall {
         }
     }
 
-    /// Asks to read the files `compiled` used that no earlier compilation of this call did, each
-    /// as the file a link leads to, so a rule on the file holds whatever name the document uses.
+    /// Asks to read the files `compiled` opened that no earlier compilation of this call did, each
+    /// by the path it was opened at once its links resolved, so a rule on the file holds whatever
+    /// name the document uses.
     async fn ask_reads(
         &self,
         ctx: &ToolContext,
@@ -991,15 +1049,11 @@ impl TypstCall {
         compiled: &Compiled,
         read: &mut Vec<PathBuf>,
     ) -> Result<(), ToolError> {
-        let (root, files, source) = (
-            target.root.clone(),
-            compiled.files.clone(),
-            target.source.clone(),
-        );
-        let used = smol::unblock(move || used_files(&root, &files, &source)).await;
-        let unasked: Vec<PathBuf> = used
-            .into_iter()
-            .filter(|path| !read.contains(path))
+        let unasked: Vec<PathBuf> = compiled
+            .opened
+            .iter()
+            .filter(|path| **path != target.source && !read.contains(path))
+            .cloned()
             .collect();
         if unasked.is_empty() {
             return Ok(());
@@ -1016,6 +1070,40 @@ impl TypstCall {
         ask(ctx, intent, &self.input, READ_REFUSED, WhenUnsettled::Ask).await?;
         read.extend(unasked);
         Ok(())
+    }
+
+    /// Every template the project can start from, leaving out those [`Self::catalog`] does.
+    async fn list_templates(&self, ctx: &ToolContext) -> (TypstOutput, Value) {
+        let catalog = self.catalog(ctx).await;
+        listed_templates(&catalog, &ctx.permissions.project_cwd())
+    }
+
+    /// Every template the project can start from, leaving out a user or project template whose
+    /// `typst.toml` a rule denies reading, without asking anyone.
+    async fn catalog(&self, ctx: &ToolContext) -> Catalog {
+        let cwd = ctx.permissions.project_cwd();
+        let discovered = cwd.clone();
+        let mut catalog = smol::unblock(move || Catalog::discover(&discovered)).await;
+        let manifests: Vec<(String, PathBuf)> = [Source::User, Source::Project]
+            .into_iter()
+            .flat_map(|source| catalog.manifests(source))
+            .collect();
+        for (name, manifest) in manifests {
+            let intent = filesystem_intent(
+                PermissionResourceKind::File,
+                &[(manifest.as_path(), PermissionResourceAccess::Read)],
+                &cwd,
+            );
+            let withheld = ctx.outside_read_roots(&intent).is_some()
+                || matches!(
+                    standing(ctx, &intent, &self.input),
+                    UnaskedStanding::Denies(_)
+                );
+            if withheld {
+                catalog.withhold(&name, MANIFEST_WITHHELD);
+            }
+        }
+        catalog
     }
 
     /// Asks to write `outputs` and holds them from other calls while they are written, when the
@@ -1067,9 +1155,9 @@ impl TypstCall {
     }
 }
 
-/// What starting `raw`, named from the project at `cwd`, from `template` creates, refused when
-/// `raw` leads out of the project.
-fn plan_new(raw: &str, template: &str, cwd: &Path) -> Result<Plan, ToolError> {
+/// What starting `raw`, named from the project at `cwd`, from `template` of `catalog` creates,
+/// refused when `raw` leads out of the project.
+fn plan_new(catalog: &Catalog, raw: &str, template: &str, cwd: &Path) -> Result<Plan, ToolError> {
     let outside = || template_error(TemplateError::Outside(raw.to_owned()));
     let named =
         resolve_path(raw, cwd).map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
@@ -1079,9 +1167,7 @@ fn plan_new(raw: &str, template: &str, cwd: &Path) -> Result<Plan, ToolError> {
         .and_then(Path::to_str)
         .map(|main| main.replace('\\', "/"))
         .ok_or_else(outside)?;
-    Catalog::discover(cwd)
-        .plan(template, cwd, &main)
-        .map_err(template_error)
+    catalog.plan(template, cwd, &main).map_err(template_error)
 }
 
 fn template_error(error: TemplateError) -> ToolError {
@@ -1092,9 +1178,9 @@ fn template_error(error: TemplateError) -> ToolError {
     ToolError::new(failure, error.to_string())
 }
 
-/// Every template the project at `cwd` can start from, with a warning for each one skipped.
-fn list_templates(cwd: &Path) -> (TypstOutput, Value) {
-    let catalog = Catalog::discover(cwd);
+/// Every template in `catalog`, with a warning for each one skipped, as the project at `cwd`
+/// lists them.
+fn listed_templates(catalog: &Catalog, cwd: &Path) -> (TypstOutput, Value) {
     let templates = catalog.summaries();
     let mut text = format!(
         "{}: {}.",
@@ -1108,7 +1194,7 @@ fn list_templates(cwd: &Path) -> (TypstOutput, Value) {
     for skipped in &catalog.skipped {
         text.push_str(&format!("\nwarning: {skipped}"));
     }
-    let value = json!(templates);
+    let value = json!({TEMPLATES_FIELD: templates, SKIPPED_FIELD: catalog.skipped});
     let output = TypstOutput {
         action: TypstAction::Templates,
         path: project_dir(cwd).display().to_string(),
@@ -1125,27 +1211,20 @@ fn list_templates(cwd: &Path) -> (TypstOutput, Value) {
     (output, value)
 }
 
-/// The files of the project at `root` that a compilation of `source` used besides it, `files`
-/// relative to the root, each as the file a link leads to, sorted once each.
-fn used_files(root: &Path, files: &[String], source: &Path) -> Vec<PathBuf> {
-    let mut used: Vec<PathBuf> = files
-        .iter()
-        .map(|file| root.join(file))
-        .filter(|path| path.is_file())
-        .filter_map(|path| path.canonicalize().ok())
-        .filter(|path| path != source)
-        .collect();
-    used.sort();
-    used.dedup();
-    used
+/// An output path as the call named it: the path, possibly with a page placeholder, the deepest
+/// folder above the placeholder, and the format written.
+struct Named<'a> {
+    template: &'a Path,
+    folder: Option<&'a Path>,
+    format: Format,
 }
 
-/// The files `template` names for the `pages` of a document of `page_count` pages, each as a link
-/// leads, refused when one would replace the main file `source` or a file in `read`, or two name
-/// the same file.
+/// The files `named` names for the `pages` of a document of `page_count` pages, each as a link
+/// leads, refused when one would replace the main file `source` or a file in `read`, two name the
+/// same file, a path without a placeholder leads elsewhere than when it was approved, or a page
+/// leads outside the folder above the placeholder, which the call's record covers.
 fn concrete_outputs(
-    template: &Path,
-    format: Format,
+    named: &Named,
     pages: &[usize],
     page_count: usize,
     source: &Path,
@@ -1153,8 +1232,24 @@ fn concrete_outputs(
 ) -> Result<Vec<PathBuf>, ToolError> {
     let refused = |message: String| ToolError::new(ToolFailure::InvalidInput, message);
     let mut outputs = Vec::new();
-    for path in output_paths(template, format, pages, page_count)? {
+    let folder = named
+        .folder
+        .map(|folder| canonical(&folder.to_string_lossy()))
+        .transpose()?;
+    for path in output_paths(named.template, named.format, pages, page_count)? {
         let path = canonical(&path.to_string_lossy())?;
+        if folder.is_none() && path != named.template {
+            return Err(refused(format!("{OUTPUT_MOVED}. {NOTHING_WRITTEN}")));
+        }
+        if folder
+            .as_ref()
+            .is_some_and(|folder| !path.starts_with(folder))
+        {
+            return Err(refused(format!(
+                "{OUTPUT_OUTSIDE_FOLDER}: {}. {NOTHING_WRITTEN}",
+                path.display()
+            )));
+        }
         if path == source {
             return Err(refused(SOURCE_AS_OUTPUT.to_owned()));
         }
@@ -1211,6 +1306,24 @@ fn hint_missing(compiled: &mut Compiled, missing: &[PackageId], why: &str) {
             });
         }
     }
+}
+
+/// Whether the failing import of `package` in `compiled` is in a file of a package in
+/// `downloaded`, so the answer that allowed that package covers it.
+fn imported_by(compiled: &Compiled, package: &PackageId, downloaded: &[PackageId]) -> bool {
+    let named = package.to_string();
+    compiled
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.message.contains(&named))
+        .filter_map(|diagnostic| diagnostic.location.as_ref())
+        .any(|at| {
+            downloaded.iter().any(|importer| {
+                at.file
+                    .strip_prefix(&importer.to_string())
+                    .is_some_and(|rest| rest.starts_with(PACKAGE_PATH_SEPARATOR))
+            })
+        })
 }
 
 /// Writes what `compiled` produced to `outputs` and keeps it as `action` asks, and reports it. A
@@ -1413,6 +1526,9 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
     }
+    if incremental_canonicalize(path).as_deref() != Some(path) {
+        return Err(failed(OUTPUT_MOVED.to_owned()));
+    }
     save(path, bytes, None)
         .map(|_| ())
         .map_err(|error| failed(error.to_string()))
@@ -1432,6 +1548,7 @@ mod tests {
     use caudra_config::{Effect, PermissionRule, PermissionsConfig};
     use caudra_storage::StateDir;
     use caudra_storage::tool_outputs::ToolOutputStore;
+    use caudra_typst::templates::{EXISTS, OUTSIDE as NOT_IN_PROJECT};
     use flume::Receiver;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -2028,6 +2145,30 @@ mod tests {
         }
     }
 
+    /// A document that imports two missing packages itself asks for each, though the user
+    /// allowed the first: only the packages a downloaded package imports come without asking.
+    #[test]
+    fn a_package_the_document_imports_itself_asks_though_another_was_allowed() {
+        let [_, first] = fake_packages("caudra-test-direct-first");
+        let [_, second] = fake_packages("caudra-test-direct-second");
+        let (project, events) = Project::asking(
+            &format!(
+                "#import \"{first}\": inner\n#import \"{second}\": inner as other\n#inner #other"
+            ),
+            Vec::new(),
+        );
+        let input = json!({"action": "check", "path": MAIN});
+        let (asked, called) = smol::block_on(answering(
+            &project,
+            &events,
+            input,
+            PermissionAnswer::AllowOnce,
+            fake_download,
+        ));
+        assert_eq!(asked, [[archive_url(&first)], [archive_url(&second)]]);
+        assert_eq!(called.unwrap().1[ERRORS_FIELD], json!([]));
+    }
+
     /// The test binary's own package cache, which nextest makes anew for each run, starts without
     /// the packages. The first call asks once, to download CeTZ, also downloads the package CeTZ
     /// imports, and runs CeTZ's wasm plugin. A second call finds both cached and asks nothing.
@@ -2136,11 +2277,13 @@ mod tests {
     const LETTER: &str = "letter";
     const NEW_LETTER: &str = "letters/okafor.typ";
     const PROJECT_TEMPLATE: &str = ".caudra/typst-templates/letter";
+    const PROJECT_TEMPLATE_MAIN: &str = ".caudra/typst-templates/letter/template/main.typ";
+    const PROJECT_MANIFEST: &str = ".caudra/typst-templates/letter/typst.toml";
     const OWN_MANIFEST: &str = "[package]\nname = \"letter\"\nversion = \"0.1.0\"\nentrypoint = \"lib.typ\"\ndescription = \"our letter\"\n\n[template]\npath = \"template\"\nentrypoint = \"main.typ\"\n";
     const OWN_LETTER: &str = "= Our letter\n";
 
     fn templates_by_name(value: &Value) -> BTreeMap<String, (String, String)> {
-        value
+        value[TEMPLATES_FIELD]
             .as_array()
             .unwrap()
             .iter()
@@ -2162,10 +2305,7 @@ mod tests {
         let builtin = project.call(json!({"action": "templates"})).unwrap().1;
         assert_eq!(templates_by_name(&builtin)[LETTER].0, "builtin");
 
-        let folder = project.root.join(PROJECT_TEMPLATE);
-        fs::create_dir_all(folder.join("template")).unwrap();
-        fs::write(folder.join(MANIFEST), OWN_MANIFEST).unwrap();
-        fs::write(folder.join("template/main.typ"), OWN_LETTER).unwrap();
+        with_project_letter(&project);
         let (output, value) = project.call(json!({"action": "templates"})).unwrap();
         let listed = templates_by_name(&value);
         assert_eq!(
@@ -2212,7 +2352,7 @@ mod tests {
         let error = project
             .call(json!({"action": "new", "path": MAIN, "template": LETTER}))
             .unwrap_err();
-        refused_as(error, ToolFailure::InvalidInput, "already exists");
+        refused_as(error, ToolFailure::InvalidInput, EXISTS);
         assert_eq!(
             fs::read_to_string(project.root.join(MAIN)).unwrap(),
             TWO_PAGES
@@ -2226,11 +2366,7 @@ mod tests {
         let error = project
             .call(json!({"action": "new", "path": path, "template": LETTER}))
             .unwrap_err();
-        refused_as(
-            error,
-            ToolFailure::InvalidInput,
-            "is not a path inside the project",
-        );
+        refused_as(error, ToolFailure::InvalidInput, NOT_IN_PROJECT);
         assert_eq!(project.files(), [MAIN]);
     }
 
@@ -2243,15 +2379,71 @@ mod tests {
         assert_eq!(project.files(), [MAIN]);
     }
 
+    /// A project's own letter template, its starting file at [`PROJECT_TEMPLATE_MAIN`].
+    fn with_project_letter(project: &Project) {
+        let folder = project.root.join(PROJECT_TEMPLATE);
+        fs::create_dir_all(folder.join("template")).unwrap();
+        fs::write(folder.join(MANIFEST), OWN_MANIFEST).unwrap();
+        fs::write(folder.join("template/main.typ"), OWN_LETTER).unwrap();
+    }
+
+    #[test]
+    fn new_asks_to_read_a_project_templates_files() {
+        let project = Project::under(TWO_PAGES, deny(PROJECT_TEMPLATE_MAIN));
+        with_project_letter(&project);
+        let done =
+            project.dispatched(json!({"action": "new", "path": NEW_LETTER, "template": LETTER}));
+        assert!(done.is_error, "{:?}", done.output);
+        assert!(!project.root.join(NEW_LETTER).exists());
+    }
+
+    #[test]
+    fn templates_leaves_out_one_whose_manifest_a_rule_denies() {
+        let project = Project::under(TWO_PAGES, deny(PROJECT_MANIFEST));
+        with_project_letter(&project);
+        let (_, value) = project.call(json!({"action": "templates"})).unwrap();
+        assert!(!templates_by_name(&value).contains_key(LETTER), "{value}");
+        let skipped = value[SKIPPED_FIELD].to_string();
+        assert!(skipped.contains(MANIFEST_WITHHELD), "{skipped}");
+        let error = project
+            .call(json!({"action": "new", "path": NEW_LETTER, "template": LETTER}))
+            .unwrap_err();
+        refused_as(error, ToolFailure::InvalidInput, MANIFEST_WITHHELD);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_that_leads_outside_the_folder_out_names_is_refused() {
+        let project = Project::new(TWO_PAGES);
+        let elsewhere = project.root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir(project.root.join("pages")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, project.root.join("pages/1")).unwrap();
+        let error = project
+            .call(json!({"action": "compile", "path": MAIN, "format": "svg", "out": "pages/{p}/page.svg"}))
+            .unwrap_err();
+        refused_as(error, ToolFailure::InvalidInput, OUTPUT_OUTSIDE_FOLDER);
+        assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_whose_folder_became_a_link_is_not_written() {
+        let project = Project::new(TWO_PAGES);
+        let elsewhere = project.root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, project.root.join("out")).unwrap();
+        let error = write(&project.root.join("out").join(PDF), PDF_MAGIC).unwrap_err();
+        refused_as(error, ToolFailure::Other, OUTPUT_MOVED);
+        assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+    }
+
     #[test]
     fn new_needs_a_template() {
         let refused = TypstCall::parse(&json!({"action": "new", "path": NEW_LETTER}))
             .err()
             .unwrap();
-        assert!(
-            refused.to_string().contains("template is required"),
-            "{refused}"
-        );
+        assert!(refused.to_string().contains(TEMPLATE_REQUIRED), "{refused}");
     }
 
     #[test]

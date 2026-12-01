@@ -34,7 +34,7 @@ The calls are in the `typst` module of the `code` tool, and `help("typst")` list
 
 ```js
 await typst.templates();
-// [{ name: "cv", description: "...", source: "builtin" }, ...], sorted by name
+// { templates: [{ name: "cv", description: "...", source: "builtin" }, ...], skipped: [] }
 await typst.new("report.typ", { template: "report" });
 // { files: ["report.typ"], main: "report.typ" }
 
