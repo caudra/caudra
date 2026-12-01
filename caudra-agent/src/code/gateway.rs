@@ -89,6 +89,10 @@ const NOT_DURABLE: &str =
 const DURABLE_REPLAY_SAFE: &str = "a durable call's start must not be replay-safe";
 /// How long a call past its `withTimeout()` has to stop once cancelled, before it settles anyway.
 const TIMEOUT_GRACE: Duration = Duration::from_secs(1);
+/// How long a durable call waits before it reads again after its outcome read was lost, doubled
+/// on each loss up to [`LOST_READ_BACKOFF_MOST`].
+const LOST_READ_BACKOFF_FIRST: Duration = Duration::from_millis(250);
+const LOST_READ_BACKOFF_MOST: Duration = Duration::from_secs(30);
 const NO_RUNNER: &str =
     "The `code` tool is unavailable: no code runner is installed in this process";
 const GONE_NOTE: &str = "The values earlier `code` runs in this conversation kept with `store()` are gone (Caudra restarted, or the conversation was resumed, rewound or forked). This run started empty. Fetch what you need again.";
@@ -909,9 +913,9 @@ impl Gateway {
 
     /// Waits on `module` for the outcome of the durable `call` at `index`, for at most its
     /// timeout from now, then settles the row with the answer of the read the module names, run
-    /// through tool dispatch so it is screened. A read that failed in a way a later one may get
-    /// past waits again, so the module tells a lost read from a refusal. A wait that times out
-    /// leaves the work running.
+    /// through tool dispatch so it is screened. A read its tool marked lost waits again after a
+    /// growing pause, within the same deadline; any other failure settles the row. A wait that
+    /// times out leaves the work running.
     async fn wait_out(
         &self,
         module: Arc<dyn HostModule>,
@@ -925,15 +929,21 @@ impl Gateway {
             || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let name = self.called_as(index);
         let card = || self.calls().get(index).and_then(|row| row.hosted.clone());
+        let mut backoff = None;
         loop {
+            if remaining().is_some_and(|left| left.is_zero()) {
+                let message = wait_timed_out(&name, call.timeout.unwrap_or_default());
+                return self.expired(index, started, message, card());
+            }
             let mut child = self.child(index);
             let timeout = CallTimeout::arm(remaining(), &mut child);
-            let waited = within(
-                timeout,
-                future::ready(()),
-                module.wait(&child, call, handle.clone()),
-            )
-            .await;
+            let waiting = async {
+                if let Some(pause) = backoff {
+                    let _ = child.cancel.race(Timer::after(pause)).await;
+                }
+                module.wait(&child, call, handle.clone()).await
+            };
+            let waited = within(timeout, future::ready(()), waiting).await;
             let read = match waited {
                 Ok(Ok(read)) => read,
                 Ok(Err(error)) => {
@@ -971,9 +981,12 @@ impl Gateway {
                 Ok(answer) => answer,
                 Err(reply) => return reply,
             };
-            if !answer.failure.is_some_and(transient) {
+            if !answer.lost {
                 return self.settle_hosted(index, started, &name, answer);
             }
+            backoff = Some(backoff.map_or(LOST_READ_BACKOFF_FIRST, |pause: Duration| {
+                (pause * 2).min(LOST_READ_BACKOFF_MOST)
+            }));
         }
     }
 
@@ -1079,6 +1092,7 @@ impl Gateway {
             ..self.hosted_card(index, tool)
         }));
         Ok(HostedAnswer {
+            lost: failure.is_some() && hosted.is_lost(),
             failure,
             text,
             screened,
@@ -1102,6 +1116,7 @@ impl Gateway {
             screened,
             structured,
             card,
+            ..
         } = answer;
         let value = match screened {
             Screened::Withheld | Screened::Preview => Value::String(text.clone()),
@@ -1401,13 +1416,6 @@ fn timed_out(name: &str, after: Duration) -> String {
     )
 }
 
-/// Whether a durable call's outcome read that failed with `failure` may get through on a later
-/// try, as when the service was out of reach. The module's wait, run again, tells such a failure
-/// from a refusal.
-fn transient(failure: ToolFailure) -> bool {
-    matches!(failure, ToolFailure::Other | ToolFailure::NotFound)
-}
-
 fn wait_timed_out(name: &str, after: Duration) -> String {
     format!(
         "`{name}` waited past its {} ms timeout; the work it started goes on",
@@ -1428,6 +1436,8 @@ enum Hosting {
 /// What a hosted tool answered a module call, before the call's row settles.
 struct HostedAnswer {
     failure: Option<ToolFailure>,
+    /// The tool failed because the service it reads could not answer it yet.
+    lost: bool,
     text: String,
     screened: Screened,
     /// What the tool offered the snippet before screening.

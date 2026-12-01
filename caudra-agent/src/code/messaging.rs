@@ -636,8 +636,8 @@ mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use caudra_config::decisions::FeatureMode;
     use caudra_config::{
@@ -654,7 +654,7 @@ mod tests {
     use super::*;
     use crate::StoredSession;
     use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened};
-    use crate::cancel::CancelToken;
+    use crate::cancel::{CancelToken, CancelTrigger};
     use crate::code::gateway::{Gateway, RESUMED_SUFFIX};
     use crate::code::hosted::hosted_module;
     use crate::code::js::JsRunner;
@@ -709,6 +709,12 @@ mod tests {
     const FIRST_CALL: u32 = 0;
     const CALL_KEYED: &str = "a commission must be keyed by the call that requested it";
     const NOT_CANCELLED: &str = "the run was not cancelled";
+    const UNKNOWN_TOOL: &str = "no_such_tool";
+    const SETTLED_AT_ONCE: &str = "a read that was not lost must not wait again";
+    /// Long enough for a second try after the first pause, too short for a third.
+    const BACKOFF_TIMEOUT_SECONDS: f64 = 0.6;
+    const MOST_BACKED_OFF_WAITS: usize = 3;
+    const CANCELLED_AT_WAIT: usize = 3;
 
     /// Fails when `text`, a JSON answer, has a key the requester keeps to itself.
     fn assert_no_internal_fields(text: &str) {
@@ -863,6 +869,16 @@ mod tests {
         /// The newest commission the requester's agent requested.
         async fn newest_commission(&self) -> CommissionId {
             self.requester.commissions(1).await.unwrap()[0].id
+        }
+
+        /// A commission the requester asked the assignee for under `key`.
+        async fn request(&self, key: &str) -> CommissionId {
+            self.requester
+                .request_commission(ASSIGNEE_TARGET, TEXT, key, None)
+                .await
+                .unwrap()
+                .commission
+                .id
         }
 
         /// How many commissions the requester's agent requested.
@@ -1706,12 +1722,11 @@ mod tests {
     }
 
     /// The messaging module, except that the hub link drops as its first wait ends, so the read
-    /// that follows fails as lost, and with `relink` comes back as the next wait starts.
+    /// that follows fails as lost, and comes back as the next wait starts.
     struct Unlinking {
         module: MessagingModule,
         host: PeerHost,
         link: Arc<dyn MailLink>,
-        relink: bool,
         waits: AtomicUsize,
     }
 
@@ -1738,33 +1753,21 @@ mod tests {
                     host.detach_mail(&link);
                     read
                 }),
-                _ if self.relink => Box::pin(async move {
+                _ => Box::pin(async move {
                     let (read, ()) = future::zip(waiting, async { host.attach_mail(link) }).await;
                     read
                 }),
-                _ => waiting,
             }
         }
     }
 
-    /// A read ending a wait that the hub could not answer waits again: it returns the outcome
-    /// once the link is back, and otherwise times out within the call's own timeout.
-    #[test_case(true, None, Ok(DECLINED) ; "the_link_back")]
-    #[test_case(false, Some(WAIT_TIMEOUT_SECONDS), Err(ErrorCode::Timeout) ; "the_link_gone")]
-    fn a_lost_outcome_read_waits_again(
-        relink: bool,
-        timeout: Option<f64>,
-        expected: Result<&str, ErrorCode>,
-    ) {
+    /// A read ending a wait that the hub could not answer waits again, and returns the outcome
+    /// once the link is back.
+    #[test]
+    fn a_lost_outcome_read_waits_again() {
         smol::block_on(async {
             let fixture = Fixture::new().await;
-            let id = fixture
-                .requester
-                .request_commission(ASSIGNEE_TARGET, TEXT, KEY, None)
-                .await
-                .unwrap()
-                .commission
-                .id;
+            let id = fixture.request(KEY).await;
             fixture
                 .assignee
                 .decline_commission(id, REASON)
@@ -1775,24 +1778,128 @@ mod tests {
                 module: MessagingModule::for_session(&ctx),
                 host: fixture.host.clone(),
                 link: fixture.host.mail_link().expect("linked to the hub"),
-                relink,
                 waits: AtomicUsize::new(0),
             });
             let gateway = Gateway::new(ctx, vec![module.clone()]);
-            let mut call = gateway.javascript_call(
-                Some(MESSAGING_MODULE),
-                COMMISSION,
-                vec![json!(ASSIGNEE_TARGET), json!(TEXT), json!({ WAIT: true })],
-            );
-            call.timeout = timeout.map(Duration::from_secs_f64);
-            let handle = json!({ COMMISSION_FIELD: id.to_string() });
-            let reply = gateway.reattach(call, handle).reply().await;
-            let outcome = match &reply {
-                Ok(answer) => Ok(answer["commission"]["state"].as_str().unwrap_or_default()),
-                Err(error) => Err(error.code),
+            let answer = reattached(&gateway, id, None).await.unwrap();
+            assert_eq!(answer["commission"]["state"], DECLINED, "{answer}");
+            assert_eq!(module.waits.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    /// Waits again on commission `id` through `gateway`, as a resume does, for at most
+    /// `timeout` seconds.
+    async fn reattached(gateway: &Gateway, id: CommissionId, timeout: Option<f64>) -> ScriptReply {
+        let mut call = gateway.javascript_call(
+            Some(MESSAGING_MODULE),
+            COMMISSION,
+            vec![json!(ASSIGNEE_TARGET), json!(TEXT), json!({ WAIT: true })],
+        );
+        call.timeout = timeout.map(Duration::from_secs_f64);
+        let handle = json!({ COMMISSION_FIELD: id.to_string() });
+        gateway.reattach(call, handle).reply().await
+    }
+
+    /// The messaging module, except that its wait names a read of `tool` at once, and cancels
+    /// the run on the wait `cancel_at` counts to.
+    struct Rereading {
+        module: MessagingModule,
+        tool: &'static str,
+        waits: AtomicUsize,
+        cancel_at: Option<usize>,
+        trigger: Mutex<Option<CancelTrigger>>,
+    }
+
+    impl Rereading {
+        fn new(ctx: &ToolContext, tool: &'static str, cancel_at: Option<usize>) -> Self {
+            Self {
+                module: MessagingModule::for_session(ctx),
+                tool,
+                waits: AtomicUsize::new(0),
+                cancel_at,
+                trigger: Mutex::default(),
+            }
+        }
+    }
+
+    impl HostModule for Rereading {
+        fn doc(&self) -> &'static ModuleDoc {
+            self.module.doc()
+        }
+
+        fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
+            self.module.prepare(ctx, call)
+        }
+
+        fn wait(
+            &self,
+            ctx: &ToolContext,
+            _call: &ScriptCall,
+            handle: Value,
+        ) -> BoxFuture<'static, Result<ToolRead, ScriptError>> {
+            let waits = self.waits.fetch_add(1, Ordering::SeqCst) + 1;
+            if Some(waits) == self.cancel_at {
+                drop(self.trigger.lock().unwrap().take());
+            }
+            let read = match ctx.cancel.is_cancelled() {
+                true => Err(ScriptError::new(ScriptErrorKind::Runtime, WAIT_CANCELLED)
+                    .with_code(ErrorCode::Cancelled)),
+                false => Ok(ToolRead {
+                    tool: self.tool,
+                    input: json!({ ACTION_FIELD: SHOW_ACTION, COMMISSION_FIELD: handle[COMMISSION_FIELD] }),
+                }),
             };
-            assert_eq!(outcome, expected.map_err(Some), "{reply:?}");
-            assert!(module.waits.load(Ordering::SeqCst) > 1, "{reply:?}");
+            Box::pin(future::ready(read))
+        }
+    }
+
+    /// An outcome read that failed for any reason but a lost hub settles the call at once.
+    #[test_case(UNKNOWN_TOOL, true, ErrorCode::NotFound ; "an_unknown_tool")]
+    #[test_case(COMMISSION_NAME, false, ErrorCode::Other ; "a_commission_the_hub_does_not_know")]
+    fn an_outcome_read_that_was_not_lost_settles_at_once(
+        tool: &'static str,
+        known: bool,
+        expected: ErrorCode,
+    ) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = match known {
+                true => fixture.request(KEY).await,
+                false => CommissionId::generate(),
+            };
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let module = Arc::new(Rereading::new(&ctx, tool, None));
+            let gateway = Gateway::new(ctx, vec![module.clone()]);
+            let error = reattached(&gateway, id, None).await.unwrap_err();
+            assert_eq!(error.code, Some(expected), "{error:?}");
+            assert_eq!(module.waits.load(Ordering::SeqCst), 1, "{SETTLED_AT_ONCE}");
+        });
+    }
+
+    /// Outcome reads the hub keeps losing pause between tries, and stop at the call's deadline
+    /// or when the run is cancelled.
+    #[test_case(Some(BACKOFF_TIMEOUT_SECONDS), None, ErrorCode::Timeout ; "at_the_deadline")]
+    #[test_case(None, Some(CANCELLED_AT_WAIT), ErrorCode::Cancelled ; "on_a_cancel")]
+    fn lost_outcome_reads_back_off(
+        timeout: Option<f64>,
+        cancel_at: Option<usize>,
+        expected: ErrorCode,
+    ) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.request(KEY).await;
+            let link = fixture.host.mail_link().expect("linked to the hub");
+            fixture.host.detach_mail(&link);
+            let (trigger, cancel) = CancelToken::new();
+            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            ctx.cancel = cancel;
+            let module = Arc::new(Rereading::new(&ctx, COMMISSION_NAME, cancel_at));
+            *module.trigger.lock().unwrap() = Some(trigger);
+            let gateway = Gateway::new(ctx, vec![module.clone()]);
+            let error = reattached(&gateway, id, timeout).await.unwrap_err();
+            assert_eq!(error.code, Some(expected), "{error:?}");
+            let waits = module.waits.load(Ordering::SeqCst);
+            assert!((2..=MOST_BACKED_OFF_WAITS).contains(&waits), "{waits}");
         });
     }
 

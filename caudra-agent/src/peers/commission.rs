@@ -400,6 +400,14 @@ pub enum CommissionRead {
     Refused(String),
 }
 
+impl CommissionRead {
+    pub fn into_reason(self) -> String {
+        match self {
+            Self::Lost(reason) | Self::Refused(reason) => reason,
+        }
+    }
+}
+
 fn commission_of(answer: CommissionAnswer) -> Option<Commission> {
     match answer {
         CommissionAnswer::Commission { commission } => Some(*commission),
@@ -471,19 +479,29 @@ impl PeerSession {
     }
 
     pub async fn commission(&self, id: CommissionId) -> Result<Commission, String> {
-        self.shown_commission(id)
+        self.awaited_commission(id)
             .await
-            .map(|(commission, _)| commission)
+            .map_err(CommissionRead::into_reason)
     }
 
     /// Commission `id` for a wait that outlasts the hub link, telling a read a later one may
     /// get past from a refusal.
     pub async fn awaited_commission(&self, id: CommissionId) -> Result<Commission, CommissionRead> {
+        self.shown_commission(id)
+            .await
+            .map(|(commission, _)| commission)
+    }
+
+    /// Commission `id` with its latest reports, oldest first.
+    pub async fn shown_commission(
+        &self,
+        id: CommissionId,
+    ) -> Result<(Commission, Vec<CommissionNote>), CommissionRead> {
         let showing = self
             .ledger()
             .commission(CommissionOp::Show { commission: id });
         match showing.await {
-            Ok(CommissionAnswer::Shown { commission, .. }) => Ok(*commission),
+            Ok(CommissionAnswer::Shown { commission, notes }) => Ok((*commission, notes)),
             Ok(_) => Err(CommissionRead::Refused(UNEXPECTED_ANSWER.into())),
             Err(LedgerFailure::Unavailable { reason }) => Err(CommissionRead::Lost(reason)),
             Err(LedgerFailure::Refused { reason })
@@ -493,20 +511,6 @@ impl PeerSession {
             }
             Err(LedgerFailure::Refused { reason }) => Err(CommissionRead::Refused(reason)),
         }
-    }
-
-    /// Commission `id` with its latest reports, oldest first.
-    pub async fn shown_commission(
-        &self,
-        id: CommissionId,
-    ) -> Result<(Commission, Vec<CommissionNote>), String> {
-        let showing = self
-            .ledger()
-            .commission(CommissionOp::Show { commission: id });
-        picked(showing.await, |answer| match answer {
-            CommissionAnswer::Shown { commission, notes } => Some((*commission, notes)),
-            _ => None,
-        })
     }
 
     /// The commissions this session's agent requested or is assigned, most

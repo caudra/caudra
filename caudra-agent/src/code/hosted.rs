@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::media::MediaHash;
@@ -78,13 +79,14 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
 
 /// One module call of a hosted tool, carried on the call's context: dispatch accepts the tool for
 /// it alone, shows `called_as` in the permission prompt, and the tool leaves what the snippet
-/// receives in `value` when it has more than its text. `run` is what the earlier calls of its
-/// `code` run left.
+/// receives in `value` when it has more than its text, and marks it `lost` when the service it
+/// reads was out of reach. `run` is what the earlier calls of its `code` run left.
 #[derive(Clone, Debug)]
 pub struct HostedCall {
     tool: &'static str,
     pub called_as: String,
     value: Arc<Mutex<Option<Value>>>,
+    lost: Arc<AtomicBool>,
     run: HostedRun,
     covered: bool,
 }
@@ -95,6 +97,7 @@ impl HostedCall {
             tool,
             called_as,
             value: Arc::default(),
+            lost: Arc::default(),
             run: HostedRun::default(),
             covered: false,
         }
@@ -143,6 +146,16 @@ impl HostedCall {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// Marks the call failed because the service it reads could not answer, or did not know
+    /// this session yet: a later try may get through, unlike a refusal.
+    pub fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 }
 
