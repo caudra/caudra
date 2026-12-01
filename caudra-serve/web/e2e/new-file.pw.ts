@@ -13,6 +13,10 @@ const MARKDOWN = "notes.md"
 const CREATED = [["new-markdown", MARKDOWN], ["new-sheet", "budget.xlsx"], ["new-drawing", "sketch.excalidraw"]] as const
 const TAKEN = `A file named ${MARKDOWN} is already there. Pick another name.`
 const ZIP_MAGIC = "PK"
+const LETTER_TEMPLATE = "letter"
+const LETTER = "letter.typ"
+const DATA_BLOCK = "#let data = ("
+const COMPILE_TIMEOUT = 60_000
 
 const UNTITLED = "Untitled-1"
 const FOLDER = "notes/new"
@@ -167,6 +171,27 @@ test("the New menu makes Markdown, spreadsheet and drawing files, never over one
   const files = page.getByTestId("home-page").filter({ visible: true }).getByTestId("home-file")
   await expect(files).toHaveCount(CREATED.length)
   expect(await files.evaluateAll((rows) => rows.map((row) => row.getAttribute("data-path")))).toEqual(CREATED.map(([, name]) => name).reverse())
+})
+
+test("New > Typst document starts a letter from its template, which opens and previews", async ({ page }, info) => {
+  test.setTimeout(180_000)
+  const root = await startIn(page, `new-document-${info.project.name}`)
+  await openNewTab(page, "new-document")
+  const dialog = page.getByTestId("save-as")
+  const create = dialog.getByRole("button", { name: CREATE, exact: true })
+  await expect(create).toBeDisabled()
+  await dialog.getByRole("combobox", { name: "Worktree", exact: true }).selectOption({ label: `new-document-${info.project.name}` })
+
+  await dialog.getByRole("radio", { name: LETTER_TEMPLATE, exact: true }).check()
+  await expect(dialog.getByTestId("save-as-path")).toHaveText(join(root, LETTER))
+  await create.click()
+
+  await expect(dialog).toHaveCount(0)
+  await expectTabCount(page, (scope) => scope.locator(`[data-testid="file-tab"][data-path="${LETTER}"]`), 1)
+  const preview = page.getByRole("region", { name: "Typst preview", exact: true })
+  await expect(preview.locator('canvas[aria-label="Page 1"]')).toHaveAttribute("data-ready", "true", { timeout: COMPILE_TIMEOUT })
+  await expect(preview.getByRole("list", { name: "Typst problems", exact: true })).toHaveCount(0)
+  expect(await readFile(join(root, LETTER), "utf8")).toContain(DATA_BLOCK)
 })
 
 test("Alt+N opens the New picker, and closing an untitled file with text asks to save it", async ({ page }, info) => {

@@ -391,6 +391,7 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/commit", get(git::commit_detail))
         .route(TEMPLATES_PATH, get(git::templates))
         .route("/worktrees/{id}/typst", get(typst::preview))
+        .route("/worktrees/{id}/typst/templates", get(typst::templates))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
@@ -420,6 +421,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
             "/worktrees/{id}/create",
             post(files::create).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
         )
+        .route("/worktrees/{id}/typst/new", post(typst::new_document))
         .route("/worktrees/{id}/rename", post(files::rename))
         .route("/worktrees/{id}/delete", post(files::delete))
         .route("/worktrees/{id}/upload", put(upload::upload))

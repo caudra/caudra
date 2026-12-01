@@ -196,7 +196,7 @@ test("the menu groups what it opens and the files it makes, without Home", async
   await nowhere()
 
   const items = [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.getAttribute("data-testid"))
-  expect(items).toEqual(["new-chat", "new-terminal", "new-browser-tab", "new-markdown", "new-sheet", "new-drawing", "new-file"])
+  expect(items).toEqual(["new-chat", "new-terminal", "new-browser-tab", "new-markdown", "new-sheet", "new-drawing", "new-document", "new-file"])
   const labels = [...document.querySelectorAll('[data-slot="dropdown-menu-label"]')].map((label) => label.textContent)
   expect(labels).toEqual([OPEN_SECTION, NEW_FILE])
 })
@@ -215,6 +215,7 @@ test.each<[string, NewFileKind]>([
   ["new-markdown", "markdown"],
   ["new-sheet", "sheet"],
   ["new-drawing", "drawing"],
+  ["new-document", "document"],
 ])("%s asks where the new file goes, for the pane", async (testId, kind) => {
   const { store } = await nowhere()
 

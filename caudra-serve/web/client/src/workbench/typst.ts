@@ -18,6 +18,11 @@ export const typstDiagnosticSchema = z.object({
 /** What a Typst preview's reply starts with: the document's pages, the project files the compile
  * read, and every error and warning. */
 export const typstHeadSchema = z.object({ pages: z.number().int().nonnegative(), files: z.array(z.string()), diagnostics: z.array(typstDiagnosticSchema) })
+export const typstTemplateSchema = z.object({ name: z.string(), description: z.string(), source: z.enum(["builtin", "user", "project"]) })
+export const typstTemplatesSchema = z.object({ templates: z.array(typstTemplateSchema) })
+/** What starting a document from a template created, relative to the worktree. */
+export const typstCreatedSchema = z.object({ files: z.array(z.string()), main: z.string() })
+export type TypstTemplate = z.infer<typeof typstTemplateSchema>
 export type TypstDiagnostic = z.infer<typeof typstDiagnosticSchema>
 /** A Typst preview of a worktree file: its head, and the PDF when the document compiled. */
 export type TypstReply = z.infer<typeof typstHeadSchema> & { pdf: Uint8Array<ArrayBuffer> | null }

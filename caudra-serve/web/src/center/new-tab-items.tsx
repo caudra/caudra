@@ -26,7 +26,7 @@ export const ADDS_PROJECT = "Adds this directory as a project first."
 const TERMINAL = "Terminal"
 const BROWSER_TAB = "Browser tab"
 
-const NEW_FILE_IDS = { markdown: "new-markdown", sheet: "new-sheet", drawing: "new-drawing" } as const satisfies Record<NewFileKind, string>
+const NEW_FILE_IDS = { markdown: "new-markdown", sheet: "new-sheet", drawing: "new-drawing", document: "new-document" } as const satisfies Record<NewFileKind, string>
 
 /** A place a new tab can open in, named with its machine. */
 export interface OpenPlace {

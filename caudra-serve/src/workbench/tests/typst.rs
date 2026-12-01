@@ -1,5 +1,7 @@
 use std::fs;
 
+use caudra_config::PROJECT_DIR;
+use caudra_typst::templates::{MANIFEST_FILE, TEMPLATES_SUBDIR};
 use http::header::CONTENT_TYPE;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -7,6 +9,7 @@ use test_case::test_case;
 
 use super::super::typst::{NOT_DOWNLOADED, NOT_TYPST, TYPST_HEAD_HEADER};
 use super::{FILE, Fixture};
+use crate::test_server::Reply;
 
 const DOCUMENT: &str = "report.typ";
 const NESTED_DOCUMENT: &str = "chapters/intro.typ";
@@ -21,6 +24,16 @@ const MISSING_PACKAGE: &str = "@preview/caudra-never-published:0.1.0";
 const PDF_MAGIC: &[u8] = b"%PDF";
 const OCTET_STREAM: &str = "application/octet-stream";
 const UNKNOWN_VARIABLE: &str = "unknown variable";
+const TYPST_TEMPLATES: &str = "typst/templates";
+const TYPST_NEW: &str = "typst/new";
+const BUILTIN_TEMPLATES: [&str; 7] = [
+    "cv", "invoice", "letter", "math", "paper", "report", "slides",
+];
+const LETTER: &str = "letter";
+const NEW_LETTER: &str = "letters/okafor.typ";
+const PROJECT_LETTER: &str = "The project's own letter";
+const TEMPLATE_FOLDER: &str = "template";
+const ENTRYPOINT: &str = "main.typ";
 
 /// A preview's JSON head, and the PDF's bytes after it.
 fn preview(fixture: &Fixture, path: &str) -> (Value, Vec<u8>) {
@@ -146,6 +159,131 @@ fn a_preview_the_worktree_cannot_give_is_refused(path: &str, status: StatusCode,
 
     assert_eq!(reply.status, status, "{}", reply.body);
     assert!(reply.body.contains(message), "{}", reply.body);
+}
+
+fn project_template(fixture: &Fixture, name: &str, description: &str, body: &str) {
+    let package = fixture
+        .root
+        .path()
+        .join(PROJECT_DIR)
+        .join(TEMPLATES_SUBDIR)
+        .join(name);
+    fs::create_dir_all(package.join(TEMPLATE_FOLDER)).unwrap();
+    fs::write(
+        package.join(MANIFEST_FILE),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nentrypoint = \"{TEMPLATE_FOLDER}/{ENTRYPOINT}\"\ndescription = \"{description}\"\n\n[template]\npath = \"{TEMPLATE_FOLDER}\"\nentrypoint = \"{ENTRYPOINT}\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(package.join(TEMPLATE_FOLDER).join(ENTRYPOINT), body).unwrap();
+}
+
+fn start(fixture: &Fixture, path: &str, template: &str) -> Reply {
+    fixture.post(TYPST_NEW, json!({ "path": path, "template": template }))
+}
+
+#[test]
+fn the_templates_list_every_builtin_one_by_name() {
+    let fixture = Fixture::new();
+
+    let listed = fixture.json(TYPST_TEMPLATES);
+
+    let templates = listed["templates"].as_array().unwrap();
+    let names: Vec<&str> = templates
+        .iter()
+        .map(|template| template["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, BUILTIN_TEMPLATES);
+    assert!(
+        templates
+            .iter()
+            .all(|template| template["source"] == "builtin"
+                && !template["description"].as_str().unwrap().is_empty()),
+        "{listed}"
+    );
+}
+
+#[test]
+fn a_project_template_replaces_the_builtin_one_of_its_name() {
+    let fixture = Fixture::new();
+    project_template(&fixture, LETTER, PROJECT_LETTER, COMPILES);
+
+    let listed = fixture.json(TYPST_TEMPLATES);
+    let reply = start(&fixture, NEW_LETTER, LETTER);
+
+    let letter = listed["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|template| template["name"] == LETTER)
+        .unwrap();
+    assert_eq!(
+        *letter,
+        json!({ "name": LETTER, "description": PROJECT_LETTER, "source": "project" })
+    );
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(NEW_LETTER)).unwrap(),
+        COMPILES
+    );
+}
+
+#[test]
+fn a_document_started_from_a_template_previews_without_a_diagnostic() {
+    let fixture = Fixture::new();
+
+    let reply = start(&fixture, NEW_LETTER, LETTER);
+
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let created: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        created,
+        json!({ "files": [NEW_LETTER], "main": NEW_LETTER })
+    );
+    let (head, pdf) = preview(&fixture, NEW_LETTER);
+    assert!(pdf.starts_with(PDF_MAGIC));
+    assert_eq!(head["diagnostics"], Value::Array(Vec::new()));
+}
+
+#[test]
+fn a_document_never_starts_over_a_file() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(DOCUMENT), COMPILES).unwrap();
+
+    let reply = start(&fixture, DOCUMENT, LETTER);
+
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(DOCUMENT)).unwrap(),
+        COMPILES
+    );
+}
+
+#[test_case("../outside.typ", LETTER, StatusCode::FORBIDDEN ; "outside_the_worktree")]
+#[test_case("notes.md", LETTER, StatusCode::BAD_REQUEST ; "not_typst")]
+#[test_case(DOCUMENT, "no-such-template", StatusCode::NOT_FOUND ; "unknown_template")]
+fn a_document_the_worktree_cannot_take_is_refused(path: &str, template: &str, status: StatusCode) {
+    let fixture = Fixture::new();
+
+    let reply = start(&fixture, path, template);
+
+    assert_eq!(reply.status, status, "{}", reply.body);
+    assert!(!fixture.root.path().join(DOCUMENT).exists());
+}
+
+#[test]
+fn starting_a_document_requires_a_credential() {
+    let fixture = Fixture::new();
+
+    let reply = fixture
+        .server
+        .send(Method::POST, &fixture.url(TYPST_NEW), |request| {
+            request.json(&json!({ "path": DOCUMENT, "template": LETTER }))
+        });
+
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert!(!fixture.root.path().join(DOCUMENT).exists());
 }
 
 #[test]

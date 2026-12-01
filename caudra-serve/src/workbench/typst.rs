@@ -8,6 +8,10 @@
 //!
 //! The preview never downloads packages: one the document needs that is not in Caudra's cache gets
 //! a hint saying that the agent's `typst.compile`, which asks first, fetches it.
+//!
+//! The worktree's templates list the builtin, user and project ones the agent's `typst.templates`
+//! lists, and a new document starts from one as the agent's `typst.new` starts it, never over a
+//! file.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -15,19 +19,21 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
+use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::code::typst::engine::{self, TypstError};
 use caudra_agent::code::typst::output::traced_value;
 use caudra_typst::packages::UNIVERSE_NAMESPACE;
+use caudra_typst::templates::{Catalog, Summary, TemplateError};
 use caudra_typst::{
     CompileError, Compiled, Diagnostic, Hint, MAX_OUTPUT_BYTES, OutputOptions, Severity, main_path,
 };
 use futures_util::{StreamExt, stream};
 use http::header::CONTENT_TYPE;
 use http::{HeaderName, HeaderValue, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::files::{EMPTY_PATH, FileQuery};
@@ -71,6 +77,25 @@ struct PreviewHead {
     pages: usize,
     files: Vec<String>,
     diagnostics: Vec<Value>,
+}
+
+#[derive(Serialize)]
+pub(super) struct TemplatesReply {
+    templates: Vec<Summary>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct NewDocument {
+    /// The new document's main file, relative to the worktree.
+    path: String,
+    template: String,
+}
+
+/// What starting a document created, relative to the worktree.
+#[derive(Serialize)]
+struct Created {
+    files: Vec<String>,
+    main: String,
 }
 
 /// A preview of the file at `source`, numbered in the order the requests came in.
@@ -201,6 +226,49 @@ fn refused(error: TypstError) -> ApiError {
         ),
         error => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, error),
     }
+}
+
+/// Every template a document in the worktree can start from, sorted by name.
+pub(super) async fn templates(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+) -> Result<Json<TemplatesReply>, ApiError> {
+    run(state, id, Access::Read, |root, _| {
+        Ok(Json(TemplatesReply {
+            templates: Catalog::discover(root.path()).summaries(),
+        }))
+    })
+    .await
+}
+
+/// Starts the document at `path` from a template, creating every file of the template and none
+/// over a file already there.
+pub(super) async fn new_document(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<NewDocument>,
+) -> Result<Response, ApiError> {
+    run(state, id, Access::Write, move |root, _| {
+        let plan = Catalog::discover(root.path())
+            .plan(&request.template, root.path(), &request.path)
+            .map_err(template_refused)?;
+        let main = plan.main().to_owned();
+        let files = plan.create().map_err(template_refused)?;
+        Ok((StatusCode::CREATED, Json(Created { files, main })).into_response())
+    })
+    .await
+}
+
+fn template_refused(error: TemplateError) -> ApiError {
+    let status = match error {
+        TemplateError::Unknown { .. } => StatusCode::NOT_FOUND,
+        TemplateError::NotTypst(_) => StatusCode::BAD_REQUEST,
+        TemplateError::Outside(_) => StatusCode::FORBIDDEN,
+        TemplateError::Exists(_) => StatusCode::CONFLICT,
+        TemplateError::Malformed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        TemplateError::Write { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError::new(status, error)
 }
 
 /// The reply for `compiled`, which holds `place` until its body is sent or dropped.
