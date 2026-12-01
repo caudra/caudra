@@ -373,6 +373,53 @@
         }
       }
     },
+    "two-face@0.4.5": {
+      "reason": "Exact 0.4.5 archive and upstream revision verified; typst-library 0.15.1 pulls it in beside Caudra's own 0.5.2. typst-library calls only two_face::syntax::extra_no_newlines() with syntect-fancy, never the bundled themes. The packaged README, LICENSE-MIT, LICENSE-APACHE, generated dumps and sources match their Git blobs at the reported revision, and so does the upstream generated/acknowledgements_full.md, whose 63 syntax license/notice entries TwoFace-0.4.5.txt keeps verbatim under their source paths with the packaged bat NOTICE. Every entry is permissive (MIT, Apache-2.0, BSD, WTFPL or the Sublime Packages grant); against 0.5.2 the set adds LiveScript and hosts/LICENSE.md and lacks GDScript, Idris2, the Lean submodules, SmartVHDL, Odin and Typst.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/TwoFace-0.4.5.txt",
+          "sha256": "786a8b350d2bad8281bd5d0033019d30d232a7b07e7a167f5465be0a2c2f779c"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/TwoFace-0.4.5.txt"
+      ],
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "39e51b6e60e545cfdae5a4639ff423818f52372211a8d9a3e892b4b0761f76b2",
+        "declared_license": "MIT OR Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "4f766bcb4499f6340e8d6dd715ab64f52c6e8ca4"
+          },
+          "path_in_vcs": ""
+        }
+      },
+      "review_evidence": {
+        "repository": "https://github.com/CosmicHorrorDev/two-face",
+        "upstream_revision": "4f766bcb4499f6340e8d6dd715ab64f52c6e8ca4",
+        "syntax_license_entries": 63,
+        "upstream_acknowledgements_sha256": "55be6f98f911df5cecc95275d95b75a916c3f4efb5f0dd322c7f835a60aedeab",
+        "source_files_sha256": {
+          "Cargo.toml.orig": "327de996010e95938696f45a57ddee1df3cd5222747a428cfe3c7580bae10c9c",
+          "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "LICENSE-MIT": "aa1a8099209547c3bfa01e9976e2075e45dcc71b9b677bde86b356cb89a05069",
+          "README.md": "8278f43047f025b277721f7b8a2163986edf9871ef66e0abba076a7f890fa0af",
+          "generated/acknowledgements_full.bin": "105d547e77f3019f361fb99a7fb3486755455a04de2167355aaf2ffe8a74b4e2",
+          "generated/syntaxes-fancy-newlines.bin": "ea0da56d0446cefc5df95e277ce25d1d1b2ada6d143946d12493bcfe93134fe5",
+          "generated/syntaxes-fancy-no-newlines.bin": "b8a5120c20678a290d16ac86e5223a68352e13828e4d52a4741c6f96fde571fc",
+          "generated/syntaxes-onig-newlines.bin": "9ad5dd570c605d1df3bf4e98f8f7f2368578facf4c1df1d180dd6e716b04f6ef",
+          "generated/syntaxes-onig-no-newlines.bin": "6f0679139b708de51db33f665bb1d4bbd8dab60958144a3534489d82c849224e",
+          "generated/themes.bin": "9544eb93d5e397205cca3e87f4baf174e2f777fc3097ebcb2f601b5326fa6c99",
+          "src/acknowledgement/core_types.rs": "91f20010827d7d1da2cdf1507357971cf67bc0f10eb69fc0b49126f80a7e14f2",
+          "src/acknowledgement/mod.rs": "3a8c28403955fd9235495314e328a7ffbe87f16ffcc21624f82faa3cb3fa7009",
+          "src/lib.rs": "9b85c52f7e841a9ff53882b5e15d6e36b4f34163ed28201f75ebb554f2f5622e",
+          "src/syntax.rs": "8dd27829491244b7a208a6c22184e2005aefb120a1776ba01eaee7b48ad6d46d",
+          "src/theme/core_types.rs": "dc84060cf2e2568e81c6909caf85e25662ace7170c7ae6cc2e3afbd395e78433",
+          "src/theme/mod.rs": "cbe270f546e28d2122331c0dd99043a8dc5bfc45dee3fc6d1ec6668cc029f634"
+        }
+      }
+    },
     "aws-lc-sys@0.46.0": {
       "reason": "Checksum-verified 0.46.0 archive (aws-lc-rs revision 9df497501436596d4da77109217806b3af7f56cb) preserves the exact declared conjunctive expression. LICENSE, aws-lc/LICENSE and fiat/LICENSE are byte-identical to 0.44.0. Native notice inventory grows from 1580 to 1613: 91 added paths and 58 removed, with every retained-path notice unchanged. Added ML-DSA/ML-KEM assembly retains Arm, Hanno Becker, Amin Abdulrahman, Matthias Kannwischer and project-author notices and public-domain derivation statements under Apache-2.0 OR ISC OR MIT; Brainpool, Keccak and provider files use Apache-2.0 OR ISC. Retain every native notice, not just target-compiled files.",
       "required_files": [
