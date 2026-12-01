@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useReducer, useState } from "react"
 
 import { errorMessage } from "@/lib/error-message"
+import { randomId } from "@/lib/random-id"
 import { WorkbenchError } from "@/workbench/client"
 import { editorPlace, includedChanged, inWorktree, NO_PREVIEW, SUPERSEDED_REASON, typstPreviewed, type TypstDiagnostic, type TypstPreview } from "@/workbench/typst"
 import type { HostedWorkbench } from "./editors"
@@ -17,9 +18,11 @@ const VIA = "Via"
 
 /** The preview of the `.typ` file at `path` while `shown`: compiled again, after a short wait,
  * whenever `version`, the hash of the file on disk, changes, or a change in `workbench`'s
- * latest batch touches another file the last compile read. Each compile stops the one before. */
+ * latest batch touches another file the last compile read. Each compile stops the one before
+ * from this view, while other views of the file compile on their own. */
 export function useTypstPreview({ client, workbench: { batch } }: Pick<HostedWorkbench, "client" | "workbench">, path: string, version: string | undefined, shown: boolean): TypstPreview {
   const [preview, dispatch] = useReducer(typstPreviewed, NO_PREVIEW)
+  const [viewer] = useState(randomId)
   const [included, setIncluded] = useState(batch.sequence)
   if (included !== batch.sequence && includedChanged(preview.files, path, batch)) setIncluded(batch.sequence)
   useEffect(() => {
@@ -27,7 +30,7 @@ export function useTypstPreview({ client, workbench: { batch } }: Pick<HostedWor
     const controller = new AbortController()
     const timer = setTimeout(() => {
       dispatch({ type: "started" })
-      client.typst(path, controller.signal).then(
+      client.typst(path, viewer, controller.signal).then(
         reply => { if (!controller.signal.aborted) dispatch({ type: "compiled", reply }) },
         (error: unknown) => {
           if (controller.signal.aborted) return
@@ -39,7 +42,7 @@ export function useTypstPreview({ client, workbench: { batch } }: Pick<HostedWor
       clearTimeout(timer)
       controller.abort()
     }
-  }, [client, path, version, included, shown])
+  }, [client, path, viewer, version, included, shown])
   return preview
 }
 

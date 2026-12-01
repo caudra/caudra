@@ -175,8 +175,9 @@ export function workbenchClient(id: string, options: Options) {
     hash: (filePath: string, version: string) => get(versionHashSchema, "hash", { path: filePath, [VERSION_FIELD]: version }),
     /** The `.typ` file `filePath` compiled to a PDF for a preview, which the server never writes.
      * Aborting `signal` stops the compile. */
-    async typst(filePath: string, signal?: AbortSignal) {
-      const response = await request(path("typst", { path: filePath }), { signal })
+    /** `viewer` names the view asking: a preview stops only the one before it from that view. */
+    async typst(filePath: string, viewer: string, signal?: AbortSignal) {
+      const response = await request(path("typst", { path: filePath, viewer }), { signal })
       return typstReply(new Uint8Array(await response.arrayBuffer()), response.headers.get(TYPST_HEAD_HEADER))
     },
     /** The Typst templates a document here can start from: the builtin ones, then the user's and

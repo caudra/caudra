@@ -38,7 +38,7 @@ export const BAD_HEAD = "The server sent a Typst preview that Caudra could not r
  * diagnostics and files of the latest compile; whether one runs now; and why the latest one gave
  * no answer. `stale` says the PDF is older than the latest compile. */
 export type TypstPreview = { pdf: Uint8Array<ArrayBuffer> | null; pages: number; files: string[]; diagnostics: TypstDiagnostic[]; compiling: boolean; error: string | null; stale: boolean }
-/** `superseded` is a compile another tab's newer preview of the file replaced. */
+/** `superseded` is a compile a newer preview from the same view replaced. */
 export type TypstEvent = { type: "started" } | { type: "compiled"; reply: TypstReply } | { type: "failed"; message: string } | { type: "superseded" }
 /** A problem as the editor marks it. */
 export type EditorProblem = { range: Range; severity: "error" | "warning"; message: string }

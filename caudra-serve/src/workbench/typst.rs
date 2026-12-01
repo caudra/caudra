@@ -1,7 +1,7 @@
 //! The workbench's Typst preview: a worktree's `.typ` file compiled to a PDF by the Typst engine's
 //! bounded child process, off the async runtime and with no claim on the worktree. The PDF goes
-//! only to the viewer, never into the worktree. A newer preview of a file stops the one still
-//! compiling it, and so does a client that leaves before its reply.
+//! only to the viewer, never into the worktree. A newer preview of a file from the same view stops
+//! the one still compiling it, and so does a client that leaves before its reply.
 //!
 //! A reply's body is a JSON head, as many bytes as [`TYPST_HEAD_HEADER`] says, followed by the
 //! PDF's own bytes when the document compiled.
@@ -13,10 +13,10 @@
 //! lists, and a new document starts from one as the agent's `typst.new` starts it, never over a
 //! file.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use axum::Json;
@@ -36,7 +36,7 @@ use http::{HeaderName, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::files::{EMPTY_PATH, FileQuery};
+use super::files::EMPTY_PATH;
 use super::{Access, ApiError, NOT_FOUND, run};
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
@@ -65,10 +65,10 @@ const SEVERITY_FIELD: &str = "severity";
 const END_LINE_FIELD: &str = "end_line";
 const END_COLUMN_FIELD: &str = "end_column";
 
-/// The newest preview of each file, by the main file's path.
-static RUNNING: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Mutex::default);
-static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
-static REPLIES: AtomicUsize = AtomicUsize::new(0);
+static PREVIEWS: LazyLock<Previews> = LazyLock::new(Previews::default);
+
+/// The main file's path and the view that asked: each view of a file gets its own compile.
+type Key = (PathBuf, String);
 
 /// What a reply's body starts with: the document's page count, the project files the compilation
 /// read, and every error and warning.
@@ -98,64 +98,154 @@ struct Created {
     main: String,
 }
 
-/// A preview of the file at `source`, numbered in the order the requests came in.
-#[derive(Clone)]
-struct Run {
-    source: PathBuf,
+#[derive(Deserialize)]
+pub(super) struct PreviewQuery {
+    #[serde(default)]
+    path: String,
+    /// The view asking. A preview replaces only the one before it from the same view.
+    #[serde(default)]
+    viewer: String,
+}
+
+/// The previews running and the replies they hold.
+#[derive(Default)]
+struct Previews {
+    runs: Mutex<Runs>,
+    replies: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Runs {
+    /// The id the next preview gets, in the order the requests came in.
+    next: u64,
+    /// Every preview whose request still lasts, admitted or still being admitted.
+    live: BTreeSet<u64>,
+    /// The newest preview of each [`Key`]. It outlives its request while an older preview is
+    /// still live, so that one never compiles as the newest once it registers.
+    newest: HashMap<Key, Newest>,
+}
+
+struct Newest {
     id: u64,
+    /// Whether its request still lasts.
+    running: bool,
 }
 
-impl Run {
-    /// Whether a newer preview of the file replaced this one, or its request ended.
-    fn stopped(&self) -> bool {
-        running().get(&self.source) != Some(&self.id)
+impl Previews {
+    fn runs(&self) -> MutexGuard<'_, Runs> {
+        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-/// A [`Run`] registered while its request lasts: the newest of its file unless a newer one came
-/// first. Dropping it, as a client that leaves does, stops the compilation.
-struct Registration(Run);
-
-impl Registration {
-    fn new(run: Run) -> Self {
-        let mut running = running();
-        let newest = running.entry(run.source.clone()).or_insert(run.id);
-        *newest = (*newest).max(run.id);
-        Self(run)
+    /// A new preview, numbered after every one before it and live until it is dropped.
+    fn admit(&self) -> Pending<'_> {
+        let mut runs = self.runs();
+        let id = runs.next;
+        runs.next += 1;
+        runs.live.insert(id);
+        Pending { previews: self, id }
     }
-}
 
-impl Drop for Registration {
-    fn drop(&mut self) {
-        let mut running = running();
-        if running.get(&self.0.source) == Some(&self.0.id) {
-            running.remove(&self.0.source);
-        }
-    }
-}
-
-fn running() -> MutexGuard<'static, HashMap<PathBuf, u64>> {
-    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// One of the [`MAX_REPLIES`] places, held from the request until its reply is sent, or until
-/// its compilation ends when the client left first.
-struct ReplyPlace;
-
-impl ReplyPlace {
-    fn take() -> Option<Self> {
-        REPLIES
+    /// One of the [`MAX_REPLIES`] places, or none when every one is taken.
+    fn place(&self) -> Option<ReplyPlace<'_>> {
+        self.replies
             .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
                 (taken < MAX_REPLIES).then_some(taken + 1)
             })
             .ok()
-            .map(|_| Self)
+            .map(|_| ReplyPlace(self))
     }
 }
 
-impl Drop for ReplyPlace {
+/// A preview admitted and not yet registered under its [`Key`].
+struct Pending<'a> {
+    previews: &'a Previews,
+    id: u64,
+}
+
+impl<'a> Pending<'a> {
+    /// Registers the preview as the newest of `key`, unless a newer one came first.
+    fn register(self, key: Key) -> Registration<'a> {
+        let mut runs = self.previews.runs();
+        let newest = runs.newest.entry(key.clone()).or_insert(Newest {
+            id: self.id,
+            running: false,
+        });
+        if newest.id <= self.id {
+            *newest = Newest {
+                id: self.id,
+                running: true,
+            };
+        }
+        drop(runs);
+        Registration { pending: self, key }
+    }
+}
+
+impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        REPLIES.fetch_sub(1, Ordering::AcqRel);
+        let mut runs = self.previews.runs();
+        runs.live.remove(&self.id);
+        let oldest = runs.live.first().copied();
+        runs.newest.retain(|_, newest| {
+            newest.running || oldest.is_some_and(|oldest| oldest < newest.id)
+        });
+    }
+}
+
+/// A preview registered while its request lasts. Dropping it, as a client that leaves does,
+/// stops the compilation.
+struct Registration<'a> {
+    pending: Pending<'a>,
+    key: Key,
+}
+
+impl<'a> Registration<'a> {
+    fn ticket(&self) -> Run<'a> {
+        Run {
+            previews: self.pending.previews,
+            key: self.key.clone(),
+            id: self.pending.id,
+        }
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut runs = self.pending.previews.runs();
+        if let Some(newest) = runs.newest.get_mut(&self.key)
+            && newest.id == self.pending.id
+        {
+            newest.running = false;
+        }
+    }
+}
+
+/// What a compilation checks to learn whether its preview stopped.
+#[derive(Clone)]
+struct Run<'a> {
+    previews: &'a Previews,
+    key: Key,
+    id: u64,
+}
+
+impl Run<'_> {
+    /// Whether a newer preview from the same view replaced this one, or its request ended.
+    fn stopped(&self) -> bool {
+        self.previews
+            .runs()
+            .newest
+            .get(&self.key)
+            .is_none_or(|newest| newest.id != self.id || !newest.running)
+    }
+}
+
+/// One of the [`MAX_REPLIES`] places, held from the request until its reply is sent, or until
+/// its compilation ends when the client left first.
+struct ReplyPlace<'a>(&'a Previews);
+
+impl Drop for ReplyPlace<'_> {
+    fn drop(&mut self) {
+        self.0.replies.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -163,16 +253,19 @@ impl Drop for ReplyPlace {
 pub(super) async fn preview(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
-    Query(query): Query<FileQuery>,
+    Query(query): Query<PreviewQuery>,
 ) -> Result<Response, ApiError> {
-    let run_id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-    let place = ReplyPlace::take()
+    let previews: &'static Previews = &PREVIEWS;
+    let place = previews
+        .place()
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, TypstError::Busy))?;
+    let pending = previews.admit();
+    let PreviewQuery { path, viewer } = query;
     let (root, source) = run(state, id, Access::Read, move |root, _| {
-        if query.path.is_empty() {
+        if path.is_empty() {
             return Err(ApiError::bad(EMPTY_PATH));
         }
-        let source = root.resolve(&query.path)?;
+        let source = root.resolve(&path)?;
         if !source.is_file() {
             return Err(ApiError::new(StatusCode::NOT_FOUND, NOT_FOUND));
         }
@@ -186,8 +279,8 @@ pub(super) async fn preview(
     })
     .await?;
     let main = main_path(&root, &source);
-    let registration = Registration::new(Run { source, id: run_id });
-    let ticket = registration.0.clone();
+    let registration = pending.register((source, viewer));
+    let ticket = registration.ticket();
     let (compiled, place) = spawn_blocking(move || {
         let output = OutputOptions {
             max_bytes: Some(MAX_PDF_BYTES),
@@ -272,7 +365,7 @@ fn template_refused(error: TemplateError) -> ApiError {
 }
 
 /// The reply for `compiled`, which holds `place` until its body is sent or dropped.
-fn reply(compiled: Compiled, place: ReplyPlace) -> Result<Response, ApiError> {
+fn reply(compiled: Compiled, place: ReplyPlace<'static>) -> Result<Response, ApiError> {
     let (head, pdf) = preview_parts(compiled);
     let head = serde_json::to_vec(&head).map_err(|error| {
         ApiError::new(
@@ -358,45 +451,73 @@ fn preview_diagnostic(diagnostic: &Diagnostic) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     const SOURCE: &str = "/project/superseded.typ";
+    const VIEWER: &str = "editor";
+    const OTHER_VIEWER: &str = "phone";
 
-    fn registered(id: u64) -> Registration {
-        Registration::new(Run {
-            source: PathBuf::from(SOURCE),
-            id,
-        })
+    fn key(viewer: &str) -> Key {
+        (PathBuf::from(SOURCE), viewer.to_owned())
     }
 
-    #[test]
-    fn a_newer_preview_of_a_file_replaces_the_one_running() {
-        let older = registered(1);
-        let newer = registered(2);
+    #[test_case(true ; "registered_in_order")]
+    #[test_case(false ; "the_older_registered_late")]
+    fn the_newer_of_two_previews_from_a_view_is_the_one_that_compiles(in_order: bool) {
+        let previews = Previews::default();
+        let older = previews.admit();
+        let newer = previews.admit();
 
-        assert!(older.0.stopped());
-        assert!(!newer.0.stopped());
+        let (older, newer) = match in_order {
+            true => {
+                let older = older.register(key(VIEWER));
+                (older, newer.register(key(VIEWER)))
+            }
+            false => {
+                let newer = newer.register(key(VIEWER));
+                (older.register(key(VIEWER)), newer)
+            }
+        };
+
+        assert!(older.ticket().stopped());
+        assert!(!newer.ticket().stopped());
         drop(older);
-        assert!(!newer.0.stopped());
+        assert!(!newer.ticket().stopped());
         drop(newer);
-        assert!(!running().contains_key(&PathBuf::from(SOURCE)));
+        assert!(previews.runs().newest.is_empty());
     }
 
     #[test]
-    fn an_older_preview_registered_late_never_replaces_a_newer_one() {
-        let newer = registered(2);
-        let older = registered(1);
+    fn an_older_preview_never_compiles_after_a_newer_one_finished() {
+        let previews = Previews::default();
+        let older = previews.admit();
+        let newer = previews.admit().register(key(VIEWER));
+        drop(newer);
 
-        assert!(older.0.stopped());
-        assert!(!newer.0.stopped());
+        let older = older.register(key(VIEWER));
+
+        assert!(older.ticket().stopped());
         drop(older);
-        assert!(!newer.0.stopped());
+        assert!(previews.runs().newest.is_empty());
+    }
+
+    #[test]
+    fn two_views_of_a_file_never_stop_each_other() {
+        let previews = Previews::default();
+        let first = previews.admit().register(key(VIEWER));
+        let second = previews.admit().register(key(OTHER_VIEWER));
+
+        assert!(!first.ticket().stopped());
+        assert!(!second.ticket().stopped());
     }
 
     #[test]
     fn a_preview_stops_once_its_request_is_dropped() {
-        let registration = registered(1);
-        let ticket = registration.0.clone();
+        let previews = Previews::default();
+        let registration = previews.admit().register(key(VIEWER));
+        let ticket = registration.ticket();
 
         assert!(!ticket.stopped());
         drop(registration);
@@ -405,12 +526,13 @@ mod tests {
 
     #[test]
     fn previews_past_the_reply_limit_are_refused_until_a_place_frees() {
-        let places: Vec<ReplyPlace> = (0..MAX_REPLIES).map_while(|_| ReplyPlace::take()).collect();
+        let previews = Previews::default();
+        let places: Vec<ReplyPlace> = (0..MAX_REPLIES).map_while(|_| previews.place()).collect();
 
         assert_eq!(places.len(), MAX_REPLIES);
-        assert!(ReplyPlace::take().is_none());
+        assert!(previews.place().is_none());
         drop(places);
-        assert!(ReplyPlace::take().is_some());
+        assert!(previews.place().is_some());
     }
 
     #[test]
