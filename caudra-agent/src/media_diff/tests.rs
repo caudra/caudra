@@ -3,7 +3,7 @@ use test_case::test_case;
 
 use super::drawing::{self, ChangeKind};
 use super::sheet::{BookCell, BookSheet, ValueType, compare_books};
-use super::summary::{self, MAX_BYTES, MAX_LINES};
+use super::summary::{self, MAX_BYTES, MAX_LINES, MAX_QUOTED_BYTES};
 use super::{Counts, MediaKind, SummaryError, compacted, js_number, summarize};
 use crate::code::sheet::book::{Book, CellInput};
 
@@ -243,6 +243,23 @@ fn drawing_summary_quotes_and_escapes_text_from_the_file() {
 }
 
 #[test]
+fn plain_text_from_the_file_past_the_quote_bound_is_cut() {
+    let long_id = "a".repeat(MAX_QUOTED_BYTES * 2);
+    let document = json!({"type": "excalidraw", "elements": [{"id": long_id, "type": "rectangle"}]});
+    let summary = summarize(
+        MediaKind::Drawing,
+        None,
+        Some(document.to_string().as_bytes()),
+    )
+    .unwrap();
+    assert!(
+        !summary.text.contains(&long_id[..MAX_QUOTED_BYTES]),
+        "{}",
+        summary.text
+    );
+}
+
+#[test]
 fn an_unchanged_drawing_says_so() {
     let text = drawing_text("ignored_fields_change_nothing");
     assert!(text.starts_with(NO_ELEMENT), "{text}");
@@ -256,9 +273,19 @@ fn many_boxes(count: usize, label: &str) -> String {
     json!({"type": "excalidraw", "elements": elements}).to_string()
 }
 
-#[test_case(MAX_LINES + 7, "x", MAX_LINES; "lines")]
-#[test_case(150, &"long text ".repeat(20), 0; "bytes")]
-fn summary_is_bounded_and_counts_the_rest(count: usize, label: &str, listed: usize) {
+#[test]
+fn summary_lines_are_bounded_and_the_rest_counted() {
+    assert_bounded(MAX_LINES + 7, "x", Some(MAX_LINES));
+}
+
+#[test]
+fn summary_bytes_leave_room_to_count_the_rest() {
+    for width in MAX_QUOTED_BYTES / 2..MAX_QUOTED_BYTES {
+        assert_bounded(MAX_LINES - 1, &"x".repeat(width), None);
+    }
+}
+
+fn assert_bounded(count: usize, label: &str, listed: Option<usize>) {
     let summary = summarize(
         MediaKind::Drawing,
         None,
@@ -266,15 +293,15 @@ fn summary_is_bounded_and_counts_the_rest(count: usize, label: &str, listed: usi
     )
     .unwrap();
     let text = summary.text;
-    assert!(text.len() <= MAX_BYTES, "{}", text.len());
+    assert!(text.len() <= MAX_BYTES, "{} for {label}", text.len());
     let shown = text
         .lines()
         .filter(|line| line.starts_with("added"))
         .count();
-    if listed > 0 {
+    if let Some(listed) = listed {
         assert_eq!(shown, listed);
     }
-    assert!(shown < count);
+    assert!(shown < count, "{label}");
     let last = text.lines().last().unwrap();
     assert_eq!(last, format!("{MORE}{} more changes", count - shown));
 }
@@ -327,6 +354,29 @@ fn workbook_summary_tells_sheets_and_cells() {
         typed.contains(r#"  A1: TRUE value "TRUE (text)" → "TRUE (boolean)""#),
         "{typed}"
     );
+}
+
+#[test]
+fn the_engine_lists_no_more_cells_than_a_summary_shows() {
+    let sheet = |name: &str, count: usize| {
+        let rows: Vec<Value> = (0..count).map(|row| json!([format!("v{row}")])).collect();
+        json!({"name": name, "rows": rows})
+    };
+    let extra = 10;
+    let new = vector_book(&json!([sheet("A", MAX_LINES), sheet("B", extra)]));
+    let comparison = compacted(compare_books(&[], &new));
+    let listed: Vec<usize> = comparison
+        .sheets
+        .iter()
+        .map(|sheet| sheet.listed.len())
+        .collect();
+    let cells: Vec<usize> = comparison
+        .sheets
+        .iter()
+        .map(|sheet| sheet.counts.cells)
+        .collect();
+    assert_eq!(listed, [MAX_LINES, 0]);
+    assert_eq!(cells, [MAX_LINES, extra]);
 }
 
 fn xlsx(cells: &[(i32, i32, &str)]) -> Vec<u8> {

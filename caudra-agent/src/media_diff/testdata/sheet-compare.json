@@ -713,6 +713,76 @@
   ]
  },
  {
+  "name": "value_without_input_is_no_added_cell",
+  "old": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      {
+       "input": "",
+       "shown": "7",
+       "type": "number",
+       "value": "7"
+      }
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      {
+       "input": "7",
+       "shown": "7",
+       "type": "number",
+       "value": "7"
+      }
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "S",
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": false,
+      "change": "changed",
+      "before": {
+       "input": "",
+       "shown": "7"
+      },
+      "after": {
+       "input": "7",
+       "value": "7"
+      },
+      "values": null,
+      "cell": "A1"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ },
+ {
   "name": "added_and_removed_cells",
   "old": [
    {

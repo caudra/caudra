@@ -315,10 +315,23 @@ mod tests {
     #[test_case("abcd", "acd", "0=0 1- 2=1 3=2"; "deleted")]
     #[test_case("abcabc", "cab", "0- 1- 2=0 3=1 4=2 5-"; "common_run")]
     #[test_case("xyz", "uvw", "0=0 1=1 2=2"; "nothing_shared_pairs_in_order")]
+    #[test_case("Xaa", "aaX", "+0 +1 0=2 1- 2-"; "unique_line_anchors_over_a_longer_run")]
     fn aligns_lines(old: &str, new: &str, expected: &str) {
         assert_eq!(
             shown(&align_lines(&lines(old), &lines(new), None)),
             expected
+        );
+    }
+
+    #[test]
+    fn similar_lines_pair_before_the_rest_pair_in_order() {
+        let (old, new) = (lines("ab"), lines("aXB"));
+        let similar = |old_index: usize, new_index: usize| {
+            old[old_index].eq_ignore_ascii_case(&new[new_index])
+        };
+        assert_eq!(
+            shown(&align_lines(&old, &new, Some(&similar))),
+            "0=0 +1 1=2"
         );
     }
 }

@@ -284,6 +284,21 @@
      "versionNonce": 1,
      "updated": 1,
      "isDeleted": true
+    },
+    {
+     "id": "live",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "isDeleted": false
     }
    ],
    "appState": {
@@ -336,6 +351,21 @@
      "versionNonce": 1,
      "updated": 1,
      "isDeleted": true
+    },
+    {
+     "id": "live",
+     "type": "rectangle",
+     "x": 9,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "isDeleted": false
     }
    ],
    "appState": {
@@ -344,6 +374,19 @@
   },
   "expected": {
    "changes": [
+    {
+     "id": "live",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "move",
+       "dx": 9,
+       "dy": 0
+      }
+     ]
+    },
     {
      "id": "back",
      "kind": "added",
@@ -360,7 +403,7 @@
     }
    ],
    "counts": {
-    "changed": 0,
+    "changed": 1,
     "added": 1,
     "removed": 1,
     "reordered": 0

@@ -13,7 +13,7 @@ pub const MAX_LINES: usize = 200;
 /// The most bytes a summary takes, heading and the count of the rest included.
 pub const MAX_BYTES: usize = 8 * 1024;
 /// The most bytes a text from the file takes in a line, quotes and escapes included.
-const MAX_QUOTED_BYTES: usize = 96;
+pub(super) const MAX_QUOTED_BYTES: usize = 96;
 /// What a text from the file may hold besides ASCII letters and digits and still show bare.
 const PLAIN_MARKS: [char; 6] = ['_', '.', '-', '+', '%', ','];
 /// Room kept for the line that counts what a summary leaves out.
