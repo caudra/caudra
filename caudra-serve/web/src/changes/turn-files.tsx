@@ -5,6 +5,7 @@ import { FileLink } from "#web/chat/file-link"
 import { ChangeDiff } from "#web/chat/change-diff"
 import { DiffPending } from "#web/diff/pending"
 import { changeTree, type ChangeNode } from "#web/changes/tree"
+import { keepFoldInSight, measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { useApp } from "@/store"
 
 const KIND_MARKS = { added: "A", modified: "M", deleted: "D" } as const
@@ -67,8 +68,16 @@ function Node({
 }) {
   const [open, setOpen] = useState(node.kind === "directory")
   return (
-    <li className="min-w-0">
-      <button className={ROW} aria-expanded={open} onClick={() => setOpen(!open)}>
+    <li className={`min-w-0 ${STICKY_SCOPE}`}>
+      <button
+        ref={measureHeader}
+        className={`${ROW} ${STICKY_HEADER}`}
+        aria-expanded={open}
+        onClick={(event) => {
+          if (open) keepFoldInSight(event.currentTarget)
+          setOpen(!open)
+        }}
+      >
         <span aria-hidden>{open ? "▾" : "▸"}</span>
         <span className="min-w-0 flex-1 truncate font-mono">{node.name}</span>
         {node.kind === "file" && (
