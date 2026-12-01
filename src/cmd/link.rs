@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 
+use caudra_config::LinkService;
 use caudra_serve::{
     LimitsChange, LinkStore, NodeError, change_limits, hub_lines, hub_status, limit_lines,
     manage_hub, pair_hub, remove_hub,
@@ -35,6 +37,7 @@ pub fn run(
                 allow_new_sessions,
                 max_permission_mode,
                 services,
+                no_services,
                 reset,
             }),
             _,
@@ -44,7 +47,7 @@ pub fn run(
                 roots: (!roots.is_empty()).then_some(roots),
                 allow_new_sessions,
                 max_permission_mode,
-                services: (!services.is_empty()).then(|| services.into_iter().collect()),
+                services: services_change(services, no_services),
             };
             if change.changes_nothing() {
                 limit_lines(&store)
@@ -67,4 +70,57 @@ pub fn run(
 pub(super) fn failed(error: &NodeError) -> ExitCode {
     eprintln!("{error}");
     ExitCode::FAILURE
+}
+
+/// The services `caudra link limits` sets: those named, none with `none`,
+/// and no change when it names neither.
+fn services_change(named: Vec<LinkService>, none: bool) -> Option<BTreeSet<LinkService>> {
+    (none || !named.is_empty()).then(|| named.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use caudra_config::LinkService;
+    use clap::Parser;
+    use test_case::test_case;
+
+    use super::services_change;
+    use crate::cli::{Cli, Command, LinkAction};
+
+    #[test_case(&[], None ; "unchanged")]
+    #[test_case(&["--no-services"], Some(BTreeSet::new()) ; "none")]
+    #[test_case(&["--service", "mail"], Some(BTreeSet::from([LinkService::Mail])) ; "named")]
+    fn link_limits_set_the_services_named(flags: &[&str], expected: Option<BTreeSet<LinkService>>) {
+        let args = ["caudra", "link", "limits"].iter().chain(flags);
+        let Some(Command::Link {
+            action:
+                Some(LinkAction::Limits {
+                    services,
+                    no_services,
+                    ..
+                }),
+            ..
+        }) = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("{flags:?}");
+        };
+
+        assert_eq!(services_change(services, no_services), expected);
+    }
+
+    #[test]
+    fn link_limits_take_no_services_or_named_ones() {
+        let args = [
+            "caudra",
+            "link",
+            "limits",
+            "--no-services",
+            "--service",
+            "mail",
+        ];
+
+        assert!(Cli::try_parse_from(args).is_err());
+    }
 }

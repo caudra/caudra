@@ -97,9 +97,13 @@ pub(crate) trait Enrollments: Send + Sync {
     fn while_enrolled(
         &self,
         hub: &str,
-        enrollment: Enrollment,
+        enrollment: &Enrollment,
         commit: &mut dyn FnMut(),
     ) -> Result<bool, LinkError>;
+    /// Runs `commit` while no hub manages this node, with every write of
+    /// the pins held off until it returns. False, without running it, while
+    /// one does.
+    fn while_unmanaged(&self, commit: &mut dyn FnMut()) -> Result<bool, LinkError>;
 }
 
 pub(crate) type Managers = Arc<dyn Enrollments>;
@@ -148,12 +152,12 @@ impl IntoResponse for ManageRefusal {
 impl ManageGuard {
     /// The hub this guard let in, with the enrollment it held then, `None`
     /// on the hub's own node.
-    pub(crate) fn managing_hub(&self) -> Option<(&str, Enrollment)> {
+    pub(crate) fn managing_hub(&self) -> Option<(&str, &Enrollment)> {
         match self {
             Self::Own => None,
             Self::Hub {
                 hub, enrollment, ..
-            } => Some((hub, *enrollment)),
+            } => Some((hub, enrollment)),
         }
     }
 
@@ -174,7 +178,7 @@ impl ManageGuard {
         let mut commit = Some(commit);
         let mut committed = None;
         let mut run = || committed = commit.take().map(|commit| commit());
-        match managers.while_enrolled(hub, *enrollment, &mut run) {
+        match managers.while_enrolled(hub, enrollment, &mut run) {
             Ok(true) => committed.ok_or(ManageRefusal::NotManaging),
             Ok(false) => Err(ManageRefusal::NotManaging),
             Err(error) => Err(ManageRefusal::Unconfirmed(error)),

@@ -324,11 +324,18 @@ impl Enrollments for HubTrust {
     fn while_enrolled(
         &self,
         hub: &str,
-        enrollment: Enrollment,
+        enrollment: &Enrollment,
         commit: &mut dyn FnMut(),
     ) -> Result<bool, LinkError> {
         when_unlocked(|| {
             HubTrust::while_enrolled(self, hub, enrollment, now_ms(), &mut *commit)
+                .map(|committed| committed.is_some())
+        })
+    }
+
+    fn while_unmanaged(&self, commit: &mut dyn FnMut()) -> Result<bool, LinkError> {
+        when_unlocked(|| {
+            HubTrust::while_unmanaged(self, now_ms(), &mut *commit)
                 .map(|committed| committed.is_some())
         })
     }

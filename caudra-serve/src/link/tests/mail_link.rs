@@ -3,6 +3,7 @@
 //! link that carries only mail: the hub opens nothing on it, lists no node
 //! for it, and routes nothing else through it.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,13 +22,13 @@ use test_case::test_case;
 use super::headless::{parts, state_dir};
 use super::mail::{Machine, REQUEST, TEXT, listed, messaging, register, routing_mail};
 use super::relay::{Process, hub_hosting};
-use super::{HUB_LABEL, INSTANCES_FIELD, ONLINE_FIELD, Rig};
-use crate::link::MailLink;
+use super::{HUB_LABEL, INSTANCES_FIELD, ONLINE_FIELD, Rig, eventually};
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
 use crate::link::mail::mail_only_policy;
 use crate::link::mail_client::FIRST_TRY_WAIT;
 use crate::link::registry::node_id;
+use crate::link::{LimitsChange, MailLink, change_limits};
 use crate::test_server::{TestServer, private_dir};
 
 const NOT_LINKED: &str = "the process found no hub to link to";
@@ -150,6 +151,35 @@ fn a_process_messages_through_its_paired_hub_without_showing_as_a_node() {
         (&node[ONLINE_FIELD], &node[INSTANCES_FIELD]),
         (&json!(false), &json!([]))
     );
+}
+
+#[test]
+fn a_process_drops_its_mail_link_while_the_limits_leave_out_mail() {
+    let rig = routing_mail(None);
+    let machine = Machine::linked(&rig);
+    let in_tui = machine.register(None);
+    let state = private_dir();
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), false).unwrap();
+    let workspace = private_dir();
+    let process = Messenger::new(workspace.path());
+    let _link = process.link(&state_dir(&state), &paired_only());
+    let limit_services = |services: BTreeSet<LinkService>| {
+        let change = LimitsChange {
+            services: Some(services),
+            ..LimitsChange::default()
+        };
+        change_limits(&store, change).unwrap();
+    };
+    assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
+
+    limit_services(BTreeSet::new());
+    eventually("the process kept its mail link", || {
+        block_on(process.session.list()).map(drop) == Err(NO_HUB.to_owned())
+    });
+    limit_services(BTreeSet::from([LinkService::Mail]));
+
+    assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
 }
 
 #[test]

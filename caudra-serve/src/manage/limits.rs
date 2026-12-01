@@ -6,8 +6,9 @@
 //! the managing hub's across a link, the machine's own on the hub's own
 //! node while no other hub manages it. A node that no hub manages refuses
 //! them to every hub, so the limits stay its own. A write never goes ahead
-//! without the store's file lock. Every running process applies a change
-//! without a restart, the answering one before it replies.
+//! without the store's file lock, saves each root resolved, and answers
+//! whether the answering process applied it. Every running process applies
+//! a change without a restart.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,19 +21,19 @@ use axum::{Extension, Json, Router};
 use caudra_config::link_limits::{
     HubLimits, LimitsError, LimitsSource, LimitsStore, LinkLimits, ROOTS_KEY, StoredLimits,
 };
-use caudra_link::{Enrollment, HubTrust};
+use caudra_link::{HubTrust, LinkError};
 use caudra_storage::private_file::PrivateFileError;
-use http::header::ETAG;
+use http::header::{ETAG, IF_MATCH};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task::{self, JoinError};
 
 use super::settings::{
     INVALID_BODY_KIND, INVALID_KIND, KEYS_HEADER, REVISION_REQUIRED_KIND, STALE_KIND,
-    WRITE_FAILED_KIND, if_match, quoted, refused,
+    WRITE_FAILED_KIND, quoted, refused,
 };
-use super::{LOCK_UNAVAILABLE_KIND, ManageGuard, ManageRefusal};
-use crate::link::now_ms;
+use super::{LOCK_UNAVAILABLE_KIND, ManageGuard, ManageRefusal, Managers};
+use crate::link::limits_in_force;
 use crate::node::NodeState;
 
 pub(crate) const LIMITS_PATH: &str = "/manage/limits";
@@ -40,13 +41,15 @@ pub(crate) const LIMITS_PATH: &str = "/manage/limits";
 pub(super) const READ_OPERATION: &str = "limits.read";
 pub(super) const WRITE_OPERATION: &str = "limits.write";
 const KEYS_SEPARATOR: &str = ",";
-const REVISION_REQUIRED: &str = "Send the revision the limits were read at in If-Match";
+const QUOTE: char = '"';
+const REVISION_REQUIRED: &str = "Send the ETag the limits were read with in If-Match";
 const STALE: &str =
     "The link limits changed since they were read. Read them again and make the change again";
 const INVALID_BODY: &str = "Send {\"limits\": {...}} with roots, allow_new_sessions, max_permission_mode and services, each null to unset it";
 const RELATIVE_ROOT: &str = "Each root must be an absolute path";
 const UNRESOLVED_ROOT: &str = "A root does not exist on this node";
 const UNREADABLE: &str = "This node's link limits file does not load, so it cannot be changed here";
+const NOT_MOVED: &str = "This node's caudra.toml still sets its link limits under [link]. Start Caudra on the node, or run caudra config migrate there, to move them";
 const UNREADABLE_KIND: &str = "limits_unreadable";
 const WRITE_FAILED: &str = "The node could not save its link limits";
 const NOT_SAVED: &str = "link limits not saved";
@@ -66,6 +69,14 @@ pub(crate) struct LimitsReply {
     pub own: LinkLimits,
     /// What the hub that manages the node set, null until it sets them.
     pub managed: Option<LinkLimits>,
+    /// Whether a hub other than the requester manages the node, so the
+    /// requester cannot change its limits.
+    pub managed_elsewhere: bool,
+    /// After a write, whether the answering process holds its hubs to the
+    /// saved limits. False when they saved but did not read there, which
+    /// leaves its hubs nothing to reach until they do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -130,8 +141,12 @@ impl IntoResponse for Failure {
     }
 }
 
-async fn read(State(state): State<Arc<NodeState>>) -> Response {
-    let answered = task::spawn_blocking(move || reply(&store(&state)?.load()?, &state)).await;
+async fn read(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+) -> Response {
+    let answered =
+        task::spawn_blocking(move || reply(&store(&state)?.load()?, &state, &guard)).await;
     answer(answered)
 }
 
@@ -141,14 +156,14 @@ async fn write(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(expected) = if_match(&headers) else {
+    let Some(expected) = headers.get(IF_MATCH) else {
         return refused(
             StatusCode::PRECONDITION_REQUIRED,
             REVISION_REQUIRED.to_owned(),
             REVISION_REQUIRED_KIND,
         );
     };
-    let Ok(expected) = expected.parse::<u64>() else {
+    let Some(expected) = strong_revision(expected) else {
         return refused(
             StatusCode::PRECONDITION_FAILED,
             STALE.to_owned(),
@@ -162,41 +177,103 @@ async fn write(
             INVALID_BODY_KIND,
         );
     };
-    let named = limits.set_keys().collect::<Vec<_>>().join(KEYS_SEPARATOR);
     let committed = task::spawn_blocking(move || {
-        if let Some(problem) = problem(&limits) {
-            return Err(Failure::Invalid(problem));
-        }
-        let store = store(&state)?;
-        let saved = guard
-            .commit(|| match guard.managing_hub() {
-                Some((hub, enrollment)) => Ok(store.set_managed(
-                    Some(expected),
-                    HubLimits {
-                        hub: hub.to_owned(),
-                        management_revision: enrollment.revision(),
-                        limits,
-                    },
-                )?),
-                None => match managing(&state)? {
-                    Some(_) => Err(Failure::ManagedElsewhere),
-                    None => Ok(store.set_own(Some(expected), limits)?),
-                },
-            })
-            .map_err(Failure::Refused)??;
-        if let Some(limits) = &state.limits
-            && let Err(error) = limits.apply()
-        {
-            tracing::warn!(%error, "saved link limits did not apply to this process yet");
-        }
-        reply(&saved, &state)
+        let mut touched = limits.set_keys().collect::<Vec<_>>();
+        let saved = save(&state, &guard, expected, limits, &mut touched);
+        (saved, touched)
     })
     .await;
-    let mut response = answer(committed);
-    if let Ok(keys) = HeaderValue::from_str(&named) {
+    let (answered, touched) = match committed {
+        Ok((saved, touched)) => (Ok(saved), touched),
+        Err(error) => (Err(error), Vec::new()),
+    };
+    let mut response = answer(answered);
+    if let Ok(keys) = HeaderValue::from_str(&touched.join(KEYS_SEPARATOR)) {
         response.headers_mut().insert(KEYS_HEADER, keys);
     }
     response
+}
+
+/// The revision a strong `If-Match` validator names, written as the read's
+/// `ETag`: quoted, never weak.
+fn strong_revision(value: &HeaderValue) -> Option<u64> {
+    let named = value
+        .to_str()
+        .ok()?
+        .strip_prefix(QUOTE)?
+        .strip_suffix(QUOTE)?;
+    named
+        .parse::<u64>()
+        .ok()
+        .filter(|revision| revision.to_string() == named)
+}
+
+/// Saves `limits` as the requester's set while the store is at revision
+/// `expected`, naming in `touched` each key it changes, cleared ones
+/// included.
+fn save(
+    state: &NodeState,
+    guard: &ManageGuard,
+    expected: u64,
+    limits: LinkLimits,
+    touched: &mut Vec<&'static str>,
+) -> Result<LimitsReply, Failure> {
+    if let Some(problem) = problem(&limits) {
+        return Err(Failure::Invalid(problem));
+    }
+    let limits = limits.canonical();
+    let store = store(state)?;
+    let current = store.load()?;
+    let replaced = match guard.managing_hub() {
+        Some((hub, enrollment)) => current
+            .managed_by(hub, &enrollment.tenure())
+            .cloned()
+            .unwrap_or_default(),
+        None => current.own,
+    };
+    *touched = replaced.changed_keys(&limits).collect();
+    let saved = guard
+        .commit(|| match guard.managing_hub() {
+            Some((hub, enrollment)) => Ok(store.set_managed(
+                Some(expected),
+                HubLimits {
+                    hub: hub.to_owned(),
+                    tenure: enrollment.tenure(),
+                    limits,
+                },
+            )?),
+            None => save_own(state, &store, expected, limits),
+        })
+        .map_err(Failure::Refused)??;
+    let applied = state.limits.as_ref().map(|limits| match limits.apply() {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "saved link limits did not apply to this process");
+            false
+        }
+    });
+    Ok(LimitsReply {
+        applied,
+        ..reply(&saved, state, guard)?
+    })
+}
+
+/// Saves the machine's own limits while no hub manages it, holding off a
+/// hand-over until they are saved.
+fn save_own(
+    state: &NodeState,
+    store: &LimitsStore,
+    expected: u64,
+    limits: LinkLimits,
+) -> Result<StoredLimits, Failure> {
+    let mut saved = None;
+    let unmanaged = managers(state)?
+        .while_unmanaged(&mut || saved = Some(store.set_own(Some(expected), limits.clone())))
+        .map_err(unconfirmed)?;
+    match saved {
+        Some(saved) if unmanaged => Ok(saved?),
+        _ => Err(Failure::ManagedElsewhere),
+    }
 }
 
 fn root(state: &NodeState) -> Result<PathBuf, PrivateFileError> {
@@ -207,28 +284,41 @@ fn store(state: &NodeState) -> Result<LimitsStore, LimitsError> {
     LimitsStore::open(&root(state)?)
 }
 
-/// The hub that manages the node now, as its pins say: the ones the node
-/// checks management against across a link, else the state's own.
-fn managing(state: &NodeState) -> Result<Option<(String, Enrollment)>, Failure> {
-    let managing = match &state.managers {
-        Some(managers) => managers.managing(),
-        None => HubTrust::open(&root(state).map_err(LimitsError::from)?)
-            .and_then(|trust| trust.managing_hub(now_ms())),
-    };
-    managing.map_err(|error| Failure::Refused(ManageRefusal::Unconfirmed(error)))
+/// The node's pins: the ones it checks management against across a link,
+/// else the state's own.
+fn managers(state: &NodeState) -> Result<Managers, Failure> {
+    match &state.managers {
+        Some(managers) => Ok(Arc::clone(managers)),
+        None => Ok(Arc::new(
+            HubTrust::open(&root(state).map_err(LimitsError::from)?).map_err(unconfirmed)?,
+        )),
+    }
 }
 
-/// What a read answers of `stored`, with the hub that manages the node now.
-fn reply(stored: &StoredLimits, state: &NodeState) -> Result<LimitsReply, Failure> {
-    let managing = managing(state)?;
-    let hub = managing.as_ref().map(|(hub, _)| hub.as_str());
-    let (effective, source) = stored.in_force(hub);
+fn unconfirmed(error: LinkError) -> Failure {
+    Failure::Refused(ManageRefusal::Unconfirmed(error))
+}
+
+/// What a read answers of `stored`, with the hub that manages the node now,
+/// for the requester `guard` let in.
+fn reply(
+    stored: &StoredLimits,
+    state: &NodeState,
+    guard: &ManageGuard,
+) -> Result<LimitsReply, Failure> {
+    let managing = managers(state)?.managing().map_err(unconfirmed)?;
+    let (effective, source) = limits_in_force(stored, managing.as_ref());
     Ok(LimitsReply {
         revision: stored.revision.to_string(),
         source,
         effective: effective.clone(),
         own: stored.own.clone(),
-        managed: hub.and_then(|hub| stored.managed_by(hub)).cloned(),
+        managed: managing
+            .as_ref()
+            .and_then(|(hub, enrollment)| stored.managed_by(hub, &enrollment.tenure()))
+            .cloned(),
+        managed_elsewhere: guard.managing_hub().is_none() && managing.is_some(),
+        applied: None,
     })
 }
 
@@ -273,7 +363,11 @@ fn refusal(error: &LimitsError) -> Response {
             RELATIVE_ROOT.to_owned(),
             INVALID_KIND,
         ),
-        LimitsError::Corrupt | LimitsError::Version(_) => {
+        LimitsError::NotMoved => {
+            tracing::warn!(%error, "{NOT_SAVED}");
+            refused(StatusCode::CONFLICT, NOT_MOVED.to_owned(), UNREADABLE_KIND)
+        }
+        LimitsError::Corrupt | LimitsError::Version(_) | LimitsError::Legacy(_) => {
             tracing::warn!(%error, "{NOT_SAVED}");
             refused(StatusCode::CONFLICT, UNREADABLE.to_owned(), UNREADABLE_KIND)
         }
@@ -298,40 +392,71 @@ fn refusal(error: &LimitsError) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::ErrorKind;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::sync::Mutex;
 
     use axum::body::to_bytes;
     use caudra_config::link_limits::{LimitsError, LimitsStore};
+    use caudra_link::{AddressKind, HubPin, HubTrust, Management, NodeIdentity, TrustState};
     use caudra_storage::private_file::PrivateFileError;
     use futures_lite::future;
     use http::header::IF_MATCH;
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
+    use tracing_subscriber::fmt::MakeWriter;
 
-    use super::{LIMITS_PATH, LimitsReply, refusal};
-    use crate::test_server::{Reply, TestServer, self_path};
+    use super::{LIMITS_PATH, LimitsReply, WRITE_OPERATION, refusal};
+    use crate::test_server::{Reply, TestServer, private_dir, self_path};
 
     const KIND_FIELD: &str = "kind";
     const LOCK_UNAVAILABLE_KIND: &str = "config_lock_unavailable";
     const STALE_KIND: &str = "stale_revision";
     const INVALID_KIND: &str = "invalid";
+    const MANAGED_ELSEWHERE_KIND: &str = "managed_elsewhere";
     const FIRST_REVISION: &str = "0";
     const RELATIVE_ROOT: &str = "projects";
     const MISSING_ROOT: &str = "/caudra-test-missing-root";
+    const CLEARED_KEYS: &str = "max_permission_mode,services";
+    const MANAGED_A_NODE: &str = "a request managed a node";
+    const TARGET: &str = "target";
+    const LINK: &str = "link";
+    const HUB: &str = "elsewhere";
+    const HUB_ADDRESS: &str = "https://localhost/link";
 
-    fn write(server: &TestServer, revision: &str, limits: Value) -> Reply {
+    fn write_matching(server: &TestServer, if_match: &str, limits: Value) -> Reply {
         let token = server.device_token();
         server.send(Method::PATCH, &self_path(LIMITS_PATH), |request| {
             request
                 .bearer_auth(&token)
-                .header(IF_MATCH, format!("\"{revision}\""))
+                .header(IF_MATCH, if_match)
                 .json(&json!({ "limits": limits }))
         })
     }
 
+    fn write(server: &TestServer, revision: &str, limits: Value) -> Reply {
+        write_matching(server, &format!("\"{revision}\""), limits)
+    }
+
+    fn read(server: &TestServer) -> LimitsReply {
+        let token = server.device_token();
+        let reply = server.send(Method::GET, &self_path(LIMITS_PATH), |request| {
+            request.bearer_auth(&token)
+        });
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
     fn kind(reply: &Reply) -> Value {
         serde_json::from_str::<Value>(&reply.body).unwrap()[KIND_FIELD].clone()
+    }
+
+    fn stored(server: &TestServer) -> LimitsStore {
+        let root = server.state_dir.persistent_path().canonicalize().unwrap();
+        LimitsStore::open(&root).unwrap()
     }
 
     #[test]
@@ -348,8 +473,8 @@ mod tests {
         let saved: LimitsReply = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(saved.effective, saved.own);
         assert_eq!(saved.managed, None);
-        let root = server.state_dir.persistent_path().canonicalize().unwrap();
-        let stored = LimitsStore::open(&root).unwrap().load().unwrap();
+        assert!(!saved.managed_elsewhere);
+        let stored = stored(&server).load().unwrap();
         assert_eq!(stored.own, saved.own);
         assert_eq!(stored.revision.to_string(), saved.revision);
         let again = write(&server, FIRST_REVISION, json!({}));
@@ -360,6 +485,111 @@ mod tests {
             again.body
         );
         assert_eq!(kind(&again), STALE_KIND);
+    }
+
+    #[test_case("W/\"0\"" ; "weak")]
+    #[test_case("0" ; "unquoted")]
+    #[test_case("\"+0\"" ; "spelled_otherwise")]
+    fn only_the_etag_the_read_gave_matches(if_match: &str) {
+        let server = TestServer::start();
+
+        let reply = write_matching(&server, if_match, json!({ "max_permission_mode": "ask" }));
+
+        assert_eq!(
+            reply.status,
+            StatusCode::PRECONDITION_FAILED,
+            "{}",
+            reply.body
+        );
+        assert_eq!(kind(&reply), STALE_KIND);
+        assert_eq!(stored(&server).load().unwrap().revision, 0);
+    }
+
+    #[test]
+    fn a_reset_names_each_key_it_clears() {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(|| LOGS.make_writer())
+                .finish(),
+        )
+        .unwrap();
+        let server = TestServer::start();
+        let set = write(
+            &server,
+            FIRST_REVISION,
+            json!({ "max_permission_mode": "ask", "services": ["terminal"] }),
+        );
+        let revision = serde_json::from_str::<LimitsReply>(&set.body)
+            .unwrap()
+            .revision;
+
+        let reset = write(&server, &revision, json!({}));
+
+        assert_eq!(reset.status, StatusCode::OK, "{}", reset.body);
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        let audited = logs
+            .lines()
+            .rfind(|line| line.contains(MANAGED_A_NODE) && line.contains(WRITE_OPERATION))
+            .unwrap_or_default();
+        assert!(
+            audited.contains(&format!("keys=\"{CLEARED_KEYS}\"")),
+            "{logs}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_is_saved_as_it_resolves() {
+        let server = TestServer::start();
+        let directory = private_dir();
+        let target = directory.path().join(TARGET);
+        fs::create_dir(&target).unwrap();
+        let link = directory.path().join(LINK);
+        symlink(&target, &link).unwrap();
+
+        let reply = write(&server, FIRST_REVISION, json!({ "roots": [link] }));
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(
+            stored(&server).load().unwrap().own.roots,
+            Some(vec![target.canonicalize().unwrap()])
+        );
+    }
+
+    #[test]
+    fn the_hubs_own_node_keeps_its_limits_while_another_hub_manages_it() {
+        let server = TestServer::start();
+        let root = server.state_dir.persistent_path().canonicalize().unwrap();
+        HubTrust::open(&root)
+            .unwrap()
+            .save(&HubPin {
+                id: HUB.to_owned(),
+                url: HUB_ADDRESS.to_owned(),
+                url_kind: AddressKind::Direct,
+                addresses: Vec::new(),
+                label: HUB.to_owned(),
+                identity: NodeIdentity::generate().unwrap().public().clone(),
+                state: TrustState::Active,
+                created_at: 0,
+                expires_at: None,
+                revoked_at: None,
+                management: Management::Managing,
+            })
+            .unwrap();
+
+        let shown = read(&server);
+        let refused = write(
+            &server,
+            FIRST_REVISION,
+            json!({ "max_permission_mode": "ask" }),
+        );
+
+        assert!(shown.managed_elsewhere);
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(kind(&refused), MANAGED_ELSEWHERE_KIND);
+        assert_eq!(stored(&server).load().unwrap().revision, 0);
     }
 
     #[test_case(RELATIVE_ROOT ; "relative")]

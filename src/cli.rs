@@ -1721,6 +1721,9 @@ pub enum LinkAction {
         /// memory. Repeat for more
         #[arg(long = "service", value_name = "SERVICE", value_parser = parse_link_service)]
         services: Vec<LinkService>,
+        /// Let hubs reach none of the services
+        #[arg(long, conflicts_with = "services")]
+        no_services: bool,
         /// Clear every limit before setting the ones named, so the others
         /// take their defaults
         #[arg(long)]

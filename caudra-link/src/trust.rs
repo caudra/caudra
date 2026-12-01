@@ -6,11 +6,12 @@ use url::Url;
 
 use crate::{
     Invitation, LinkError, Result,
-    identity::{PublicIdentity, PublicKey},
+    identity::{Encoded, Locator, PublicIdentity, PublicKey, random_id},
 };
 
-/// v2 counts each change of which hub manages the node, and an older
-/// build, which would drop each pin's management as it saved, refuses it.
+/// v2 counts each change of which hub manages the node and names each hub's
+/// tenure, and an older build, which would drop each pin's management as it
+/// saved, refuses it.
 pub const HUBS_VERSION: u32 = 2;
 const PRE_ENROLLMENT_HUBS_VERSION: u32 = 1;
 const REGISTRY_LIMIT: usize = 1024 * 1024;
@@ -79,13 +80,29 @@ impl Management {
 
 /// Which management of this node a hub was found to hold, so a change it
 /// was let in for commits only while the same management holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Enrollment(u64);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enrollment {
+    revision: u64,
+    tenure: Locator,
+    lapses_at: Option<u64>,
+}
 
 impl Enrollment {
     /// The node's management revision this enrollment was found under.
-    pub fn revision(self) -> u64 {
-        self.0
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Names the hub's time managing this node. A new one starts each time
+    /// a hub starts managing it, after a hand-over or a new pairing, and
+    /// none ends while the hub keeps managing.
+    pub fn tenure(&self) -> String {
+        self.tenure.to_string()
+    }
+
+    /// When the hub's pin lapses, which ends its management with no write.
+    pub fn lapses_at(&self) -> Option<u64> {
+        self.lapses_at
     }
 }
 
@@ -128,24 +145,46 @@ struct Registry {
     /// its hub manages this node.
     #[serde(default)]
     management_revision: u64,
+    /// The tenure of the hub whose pin manages this node, absent while no
+    /// pin does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    management_tenure: Option<Locator>,
     hubs: Vec<HubPin>,
 }
 
 impl Registry {
+    /// The pin of the hub that manages this node at `now_ms`: it names it
+    /// the managing hub and still authorizes.
+    fn managing_pin(&self, now_ms: u64) -> Option<&HubPin> {
+        self.hubs
+            .iter()
+            .find(|pin| pin.management == Management::Managing && pin.authorize(now_ms).is_ok())
+    }
+
     /// Whether the hub whose key has the fingerprint `hub` manages this node
-    /// at `now_ms`: its pin names it the managing hub and still authorizes.
+    /// at `now_ms`.
     fn managing(&self, hub: &str, now_ms: u64) -> bool {
-        self.hubs.iter().any(|pin| {
-            pin.management == Management::Managing
-                && pin.authorize(now_ms).is_ok()
-                && pin.identity.fingerprint().to_string() == hub
-        })
+        self.managing_pin(now_ms)
+            .is_some_and(|pin| pin.identity.fingerprint().to_string() == hub)
+    }
+
+    fn managing_id(&self) -> Option<&str> {
+        self.hubs
+            .iter()
+            .find(|pin| pin.management == Management::Managing)
+            .map(|pin| pin.id.as_str())
     }
 
     fn managed(&self) -> bool {
-        self.hubs
-            .iter()
-            .any(|pin| pin.management == Management::Managing)
+        self.managing_id().is_some()
+    }
+
+    fn enrollment(&self, pin: &HubPin) -> Option<Enrollment> {
+        Some(Enrollment {
+            revision: self.management_revision,
+            tenure: self.management_tenure.clone()?,
+            lapses_at: pin.expires_at,
+        })
     }
 }
 
@@ -191,6 +230,7 @@ impl HubTrust {
             return Ok(Registry {
                 version: HUBS_VERSION,
                 management_revision: 0,
+                management_tenure: None,
                 hubs: Vec::new(),
             });
         };
@@ -216,6 +256,11 @@ impl HubTrust {
             hub.identity
                 .verify()
                 .map_err(|_| LinkError::CorruptStore(HUBS_FILE))?;
+        }
+        if registry.management_tenure.is_none() && registry.managed() {
+            registry.management_tenure = Some(Encoded(
+                u128::from(registry.management_revision).to_be_bytes(),
+            ));
         }
         Ok(registry)
     }
@@ -282,26 +327,22 @@ impl HubTrust {
     /// The enrollment under which the hub whose key has the fingerprint
     /// `hub` manages this node at `now_ms`, `None` when it does not.
     pub fn enrollment(&self, hub: &str, now_ms: u64) -> Result<Option<Enrollment>> {
-        let registry = Self::decode(self.file.load()?.data.as_deref())?;
-        Ok(registry
-            .managing(hub, now_ms)
-            .then_some(Enrollment(registry.management_revision)))
+        Ok(self
+            .managing_hub(now_ms)?
+            .filter(|(managing, _)| managing == hub)
+            .map(|(_, enrollment)| enrollment))
     }
 
     /// The fingerprint of the key of the hub that manages this node at
     /// `now_ms`, with its enrollment, `None` when no hub does.
     pub fn managing_hub(&self, now_ms: u64) -> Result<Option<(String, Enrollment)>> {
         let registry = Self::decode(self.file.load()?.data.as_deref())?;
-        Ok(registry
-            .hubs
-            .iter()
-            .find(|pin| pin.management == Management::Managing && pin.authorize(now_ms).is_ok())
-            .map(|pin| {
-                (
-                    pin.identity.fingerprint().to_string(),
-                    Enrollment(registry.management_revision),
-                )
-            }))
+        Ok(registry.managing_pin(now_ms).and_then(|pin| {
+            Some((
+                pin.identity.fingerprint().to_string(),
+                registry.enrollment(pin)?,
+            ))
+        }))
     }
 
     /// Runs `commit` when hub `hub` still manages this node at `now_ms`
@@ -312,15 +353,25 @@ impl HubTrust {
     pub fn while_enrolled<T>(
         &self,
         hub: &str,
-        enrollment: Enrollment,
+        enrollment: &Enrollment,
         now_ms: u64,
         commit: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
         let _held = self.file.try_lease(false)?;
         let registry = Self::decode(self.file.load()?.data.as_deref())?;
         let current =
-            registry.management_revision == enrollment.0 && registry.managing(hub, now_ms);
+            registry.management_revision == enrollment.revision && registry.managing(hub, now_ms);
         Ok(current.then(commit))
+    }
+
+    /// Runs `commit` while no hub manages this node at `now_ms`, and holds
+    /// off every write of the pins until it returns, so no hub starts
+    /// managing mid-commit. `None`, without running `commit`, while one
+    /// does. Fails `Busy` while a writer holds the pins.
+    pub fn while_unmanaged<T>(&self, now_ms: u64, commit: impl FnOnce() -> T) -> Result<Option<T>> {
+        let _held = self.file.try_lease(false)?;
+        let registry = Self::decode(self.file.load()?.data.as_deref())?;
+        Ok(registry.managing_pin(now_ms).is_none().then(commit))
     }
 
     /// Forgets hub `id`, revoked or not, so this node stops dialing it and
@@ -337,11 +388,20 @@ impl HubTrust {
 
     /// Applies `change` to the hubs as stored now, again on a fresh read
     /// whenever another writer saved first, so no writer loses another's pin.
+    /// A hub that starts managing gets a new tenure.
     fn update<T>(&self, mut change: impl FnMut(&mut Registry) -> Result<T>) -> Result<T> {
         loop {
             let snapshot = self.file.load()?;
             let mut registry = Self::decode(snapshot.data.as_deref())?;
+            let before = registry.managing_id().map(str::to_owned);
             let changed = change(&mut registry)?;
+            match registry.managing_id() {
+                None => registry.management_tenure = None,
+                Some(after) if before.as_deref() != Some(after) => {
+                    registry.management_tenure = Some(random_id()?);
+                }
+                Some(_) => {}
+            }
             match self
                 .file
                 .compare_exchange(&snapshot.revision, Some(&serde_json::to_vec(&registry)?))
@@ -577,7 +637,7 @@ mod tests {
         let enrollment = trust.enrollment(&hub, NOW_MS).unwrap().unwrap();
 
         let committed = trust
-            .while_enrolled(&hub, enrollment, NOW_MS, || COMMITTED)
+            .while_enrolled(&hub, &enrollment, NOW_MS, || COMMITTED)
             .unwrap();
 
         assert_eq!(committed, Some(COMMITTED));
@@ -615,7 +675,7 @@ mod tests {
         }
 
         let committed = trust
-            .while_enrolled(&hub, enrollment, NOW_MS, || COMMITTED)
+            .while_enrolled(&hub, &enrollment, NOW_MS, || COMMITTED)
             .unwrap();
 
         assert_eq!(committed, None);
@@ -636,11 +696,89 @@ mod tests {
         let enrollment = trust.enrollment(&hub, before).unwrap().unwrap();
 
         assert_eq!(trust.enrollment(&hub, NOW_MS).unwrap(), None);
+        assert_eq!(enrollment.lapses_at(), Some(NOW_MS));
         assert_eq!(
             trust
-                .while_enrolled(&hub, enrollment, NOW_MS, || COMMITTED)
+                .while_enrolled(&hub, &enrollment, NOW_MS, || COMMITTED)
                 .unwrap(),
             None
         );
+    }
+
+    fn tenure(trust: &HubTrust) -> Option<String> {
+        trust
+            .managing_hub(NOW_MS)
+            .unwrap()
+            .map(|(_, enrollment)| enrollment.tenure())
+    }
+
+    #[test]
+    fn pairing_another_hub_keeps_the_tenure() {
+        let (_directory, trust) = trusting(&[FIRST]);
+        trust.set_management(FIRST, Management::Managing).unwrap();
+        let before = tenure(&trust);
+
+        trust.save(&pin(SECOND, Management::Operational)).unwrap();
+        trust.set_management(FIRST, Management::Managing).unwrap();
+
+        assert!(before.is_some());
+        assert_eq!(tenure(&trust), before);
+    }
+
+    #[test]
+    fn pairing_the_same_key_again_starts_a_new_tenure() {
+        let directory = private_directory();
+        let trust = HubTrust::open(directory.path()).unwrap();
+        let managing = pin(FIRST, Management::Managing);
+        trust.save(&managing).unwrap();
+        let before = tenure(&trust).unwrap();
+
+        trust.remove(FIRST).unwrap();
+        assert_eq!(tenure(&trust), None);
+        trust.save(&managing).unwrap();
+
+        assert_ne!(tenure(&trust).unwrap(), before);
+    }
+
+    #[test]
+    fn handing_management_away_and_back_starts_a_new_tenure() {
+        let (_directory, trust) = trusting(&[FIRST, SECOND]);
+        trust.set_management(FIRST, Management::Managing).unwrap();
+        let before = tenure(&trust).unwrap();
+
+        trust.set_management(SECOND, Management::Managing).unwrap();
+        let handed = tenure(&trust).unwrap();
+        trust.set_management(FIRST, Management::Managing).unwrap();
+
+        assert_ne!(handed, before);
+        assert_ne!(tenure(&trust).unwrap(), before);
+        assert_ne!(tenure(&trust).unwrap(), handed);
+    }
+
+    #[test_case(Management::Managing, false ; "managed")]
+    #[test_case(Management::OptedOut, true ; "opted_out")]
+    fn a_change_of_the_nodes_own_commits_only_while_no_hub_manages(
+        management: Management,
+        commits: bool,
+    ) {
+        let (_directory, trust) = trusting(&[FIRST]);
+        trust.set_management(FIRST, management).unwrap();
+
+        let committed = trust.while_unmanaged(NOW_MS, || COMMITTED).unwrap();
+
+        assert_eq!(committed.is_some(), commits);
+    }
+
+    #[test]
+    fn no_hub_starts_managing_while_a_change_of_the_nodes_own_commits() {
+        let (_directory, trust) = trusting(&[FIRST]);
+
+        let handed = trust
+            .while_unmanaged(NOW_MS, || trust.set_management(FIRST, Management::Managing))
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(handed, Err(LinkError::Storage(_))), "{handed:?}");
+        assert_eq!(managements(&trust), [Management::Operational]);
     }
 }

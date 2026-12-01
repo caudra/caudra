@@ -33,6 +33,11 @@ impl Roots {
             .map(|roots| Self(RootSource::Fixed(roots)))
     }
 
+    /// `roots`, each resolved already, taken as they are.
+    pub(crate) fn resolved(roots: Vec<PathBuf>) -> Self {
+        Self(RootSource::Fixed(roots))
+    }
+
     /// Each root as it resolved.
     pub fn paths(&self) -> Cow<'_, [PathBuf]> {
         match &self.0 {

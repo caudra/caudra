@@ -106,8 +106,8 @@ pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
     NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub,
 };
-pub(crate) use limits::NodeLimits;
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
+pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
