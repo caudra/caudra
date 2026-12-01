@@ -26,6 +26,8 @@ const MEMBER_SEPARATOR: char = '.';
 const NOT_JSON: &str = "the call did not arrive as its JSON request";
 pub(super) const GONE: &str =
     "existed when this run started and is gone or bound elsewhere now, so the call was not made";
+pub(super) const UNSTARTED: &str =
+    "was not connected when this run started, so the call was not made";
 
 /// The synchronous calls the prelude makes, answered `{"ok": …}` or `{"err": "…"}`. `namespaces`
 /// are the ones the run started with, so a resume sees the globals the run first saw.
@@ -110,6 +112,15 @@ pub(super) fn script_call(
 pub(super) fn gone(namespace: &str) -> ScriptError {
     ScriptError::new(ScriptErrorKind::Runtime, format!("`{namespace}` {GONE}"))
         .with_code(ErrorCode::Unavailable)
+}
+
+/// Why a call reaching `namespace`, which the run did not start with, was not made.
+pub(super) fn unstarted(namespace: &str) -> ScriptError {
+    ScriptError::new(
+        ScriptErrorKind::Runtime,
+        format!("`{namespace}` {UNSTARTED}"),
+    )
+    .with_code(ErrorCode::Unavailable)
 }
 
 pub(super) fn is_help(call: &HostCall) -> bool {

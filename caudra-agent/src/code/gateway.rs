@@ -464,9 +464,6 @@ struct Inner {
     record: AsyncMutex<Option<Recording>>,
     /// What the run's hosted calls left for the calls after them.
     hosted: HostedRun,
-    /// Whether the run resumed from its journal, whose snippet passed the read-first gate when
-    /// it was written, before a restart emptied the agent's read markers.
-    resumed: AtomicBool,
 }
 
 impl Gateway {
@@ -481,7 +478,6 @@ impl Gateway {
             answers: Mutex::new(Vec::new()),
             record: AsyncMutex::new(None),
             hosted: HostedRun::default(),
-            resumed: AtomicBool::new(false),
         }))
     }
 
@@ -1215,12 +1211,9 @@ impl Gateway {
 
     /// A read-first call this agent has not been shown the reference of throws with it instead of
     /// running, before any row, prompt or spend. It counts as read from then on, so the retry
-    /// runs: the gate guides the model, it does not guard anything. A resumed run's snippet was
-    /// written before, so its calls pass as they did then.
+    /// runs: the gate guides the model, it does not guard anything.
     fn unread(&self, doc: &ModuleDoc, call: &ScriptCall) -> Option<ScriptError> {
-        if call.namespace.as_deref() != Some(doc.namespace)
-            || self.0.resumed.load(Ordering::Acquire)
-        {
+        if call.namespace.as_deref() != Some(doc.namespace) {
             return None;
         }
         let member = doc.member(&call.name).filter(|member| member.read_first)?;
@@ -1560,8 +1553,17 @@ impl ScriptHost for Gateway {
             .collect()
     }
 
-    fn resuming(&self) {
-        self.0.resumed.store(true, Ordering::Release);
+    fn read(&self) -> Vec<String> {
+        self.0.ctx.code.read_references()
+    }
+
+    fn resuming(&self, read: Vec<String>) {
+        self.0.ctx.code.mark_read(read);
+    }
+
+    fn reached(&self, call: &ScriptCall) -> Option<String> {
+        self.defining(call.namespace.as_deref()?, &ScriptName::Namespace)?
+            .reached(call)
     }
 
     /// Positional parameters come first, as the member's page lists them; a further object is its
@@ -3026,6 +3028,22 @@ mod tests {
         gateway.0.ctx.code.forget_references();
 
         assert!(call_fake(&gateway, FAKE_READ_FIRST_METHOD).is_err());
+    }
+
+    /// A resume restores only the reads its run had: a call its run read the reference of runs at
+    /// once, and a call of any other still meets the gate.
+    #[test_case(FAKE_READ_FIRST_METHOD, true ; "a_call_the_run_had_read")]
+    #[test_case(FAKE_METHOD, false ; "a_call_it_had_not")]
+    fn a_resume_restores_only_the_reads_its_run_had(read: &str, ran: bool) {
+        let (_dir, gateway, runs) = read_first_gateway();
+
+        gateway.resuming(vec![format!("{FAKE_MODULE}.{read}")]);
+
+        let code = call_fake(&gateway, FAKE_READ_FIRST_METHOD)
+            .err()
+            .and_then(|error| error.code);
+        assert_eq!(code, (!ran).then_some(ErrorCode::ReadFirst));
+        assert_eq!(runs.load(Ordering::SeqCst), usize::from(ran));
     }
 
     const HISTORY_READ: &str = "history.read";

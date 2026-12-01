@@ -129,6 +129,13 @@ impl CodeSession {
         self.read().contains(call)
     }
 
+    /// Every reference read, sorted.
+    pub fn read_references(&self) -> Vec<String> {
+        let mut read: Vec<String> = self.read().iter().cloned().collect();
+        read.sort();
+        read
+    }
+
     pub fn mark_read(&self, calls: impl IntoIterator<Item = String>) {
         self.read().extend(calls);
     }

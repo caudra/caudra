@@ -35,7 +35,7 @@ use workcell_js_runtime::{
 };
 
 pub(crate) use self::capture::STREAM_CAPTURE_BYTES;
-use self::host::{gone, is_help, rejection, script_call, settlement, sync_host};
+use self::host::{gone, is_help, rejection, script_call, settlement, sync_host, unstarted};
 use self::store::{CodeSink, Inputs, RunJournal, Shared, SharedState, Store, lock};
 use super::output::{Unobserved, UnobservedRejection};
 use super::runner::{
@@ -71,7 +71,7 @@ const NEVER_SETTLES: &str =
 const INTERRUPTED: &str =
     "Caudra stopped while this call ran. Its effects are unknown, so it was not made again";
 const INPUTS_UNREADABLE: &str =
-    "the values and namespaces this run started with are not valid JSON";
+    "the values and namespaces this run started with are missing or unreadable";
 const HANDLE_UNREADABLE: &str =
     "the journaled handle of this call's started work is not valid JSON, so it cannot be waited on";
 
@@ -129,33 +129,26 @@ impl JsRunner {
             Ok(resumed) => resumed,
             Err(error) => return unavailable(error.to_string()),
         };
-        let inputs = journal
-            .start()
-            .inputs
-            .as_deref()
-            .map(Inputs::parse)
-            .transpose();
-        let Ok(inputs) = inputs else {
-            return unavailable(INPUTS_UNREADABLE.to_owned());
-        };
-        let Inputs {
+        let Some(Ok(Inputs {
             store,
             namespaces,
             bindings,
-        } = inputs.unwrap_or_default();
+            read,
+        })) = journal.start().inputs.as_deref().map(Inputs::parse)
+        else {
+            return unavailable(INPUTS_UNREADABLE.to_owned());
+        };
         let defined = host.namespaces();
         let bound = host.bindings();
         let gone = namespaces
             .iter()
             .filter(|namespace| {
-                !defined.contains(namespace)
-                    || bindings
-                        .get(*namespace)
-                        .is_some_and(|binding| bound.get(*namespace) != Some(binding))
+                !defined.contains(namespace) || bindings.get(*namespace) != bound.get(*namespace)
             })
             .cloned()
             .collect();
-        host.resuming();
+        let journaled = journal.entries().map(|(_, entry)| entry.name.clone());
+        host.resuming(read.into_iter().chain(journaled).collect());
         let run = Prepared {
             image,
             javascript,
@@ -254,6 +247,7 @@ impl JsRunner {
             store: start,
             namespaces: host.namespaces(),
             bindings: host.bindings(),
+            read: host.read(),
         };
         let now_ms = now_unix_micros() / MICROS_PER_MILLI;
         let start_record = StartRecord {
@@ -397,7 +391,7 @@ impl Prepared {
             shared: shared.clone(),
             status: status.clone(),
         };
-        let sync = sync_host(namespaces, shared.clone());
+        let sync = sync_host(namespaces.clone(), shared.clone());
         let policy = Policy {
             host: host.clone(),
             run_id: run_id.clone(),
@@ -418,7 +412,7 @@ impl Prepared {
             Ok(step) => step,
             Err(error) => return Some(failed(&error, &shared, started)),
         };
-        let mut calls = Calls::new(host, run_id, gone, deadline_unix_ms);
+        let mut calls = Calls::new(host, run_id, (namespaces, gone), deadline_unix_ms);
         let mut unhandled = None;
         let state = loop {
             unhandled = unhandled.or(step.unhandled.take());
@@ -494,11 +488,13 @@ enum Arrival {
 
 /// The host calls a run has made and not yet settled: at most [`MAX_CONCURRENT_CALLS`] running,
 /// the rest queued, and what they report in the order it arrives. A durable call holds its slot
-/// through its start and its wait. A call on a namespace in `gone` is refused without reaching
-/// the host, and a call's timeout ends by the run's deadline.
+/// through its start and its wait. A call on a namespace in `gone`, or one reaching through an
+/// argument a namespace the run did not start with or that is in `gone`, is refused without
+/// reaching the host, and a call's timeout ends by the run's deadline.
 struct Calls {
     host: Arc<dyn ScriptHost>,
     run_id: String,
+    namespaces: Vec<String>,
     gone: Vec<String>,
     deadline_unix_ms: Option<u64>,
     /// Each call with the handle to wait on when a resume reattaches it.
@@ -513,13 +509,14 @@ impl Calls {
     fn new(
         host: Arc<dyn ScriptHost>,
         run_id: String,
-        gone: Vec<String>,
+        (namespaces, gone): (Vec<String>, Vec<String>),
         deadline_unix_ms: Option<u64>,
     ) -> Self {
         let (arrivals, arrived) = flume::unbounded();
         Self {
             host,
             run_id,
+            namespaces,
             gone,
             deadline_unix_ms,
             queued: VecDeque::new(),
@@ -563,7 +560,15 @@ impl Calls {
             }) if self.gone.contains(&namespace) => {
                 self.reply(call.id, Err(gone(&namespace)));
             }
-            Ok(script) => self.queued.push_back((call.id, script, handle)),
+            Ok(script) => match self.host.reached(&script) {
+                Some(reached) if self.gone.contains(&reached) => {
+                    self.reply(call.id, Err(gone(&reached)));
+                }
+                Some(reached) if !self.namespaces.contains(&reached) => {
+                    self.reply(call.id, Err(unstarted(&reached)));
+                }
+                _ => self.queued.push_back((call.id, script, handle)),
+            },
         }
     }
 

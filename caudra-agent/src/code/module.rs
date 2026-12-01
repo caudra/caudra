@@ -275,6 +275,11 @@ pub trait HostModule: Send + Sync {
     fn bindings(&self) -> Vec<(String, Value)> {
         Vec::new()
     }
+    /// Which of those namespaces `call` reaches through an argument that names one now. A run
+    /// refuses the call when that namespace is not one it started with as it was bound then.
+    fn reached(&self, _call: &ScriptCall) -> Option<String> {
+        None
+    }
     /// Whether a call to `namespace.name` still in flight when its run stopped may be made again
     /// when the run resumes.
     fn replay_safe(&self, _namespace: &str, name: &str) -> bool {

@@ -149,7 +149,7 @@ The main agent and each subagent have their own store. In a saved session it liv
 Caudra writes each call a snippet makes to the session database before it makes the call, and the answer when it arrives. When Caudra stops during a run, such as on a crash or a kill, the next load of the session resumes the run from that journal:
 
 1. The snippet runs again from the start, with the same random seed, clock, and store.
-2. The run sees the modules and MCP servers it started with. A server connected since then is not defined in the run. A call to a server removed since then throws an `Error` with the code `unavailable`.
+2. The run sees the modules and MCP servers it started with. A server connected since then is not defined in the run. A call to a server removed or rebound since then throws an `Error` with the code `unavailable`, as does an `mcp.*` helper call that names such a server or one connected since.
 3. Each call that had finished gets its recorded answer and is not made again.
 4. A call that was still running is made again only when it is safe to repeat: a read such as `history.search`, `help`, `mcp.search`, `host.environment`, or an MCP tool its server marks read-only. Any other call throws an `Error` with the code `interrupted`, where the snippet awaits it.
 5. After the last recorded answer, the run continues as a normal run.

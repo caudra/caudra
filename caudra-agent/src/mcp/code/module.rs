@@ -500,6 +500,26 @@ impl HostModule for McpModule {
             .collect()
     }
 
+    /// The namespace of the server a helper's `server` argument names, by namespace or by
+    /// configured name.
+    fn reached(&self, call: &ScriptCall) -> Option<String> {
+        if call.namespace.as_deref() != Some(MCP_MODULE) {
+            return None;
+        }
+        let (called, params) = match call.name.as_str() {
+            SEARCH_HELPER => (SEARCH_CALL, SEARCH_PARAMS),
+            RESOURCES_HELPER => (RESOURCES_CALL, RESOURCES_PARAMS),
+            READ_RESOURCE_HELPER => (READ_RESOURCE_CALL, READ_RESOURCE_PARAMS),
+            _ => return None,
+        };
+        let arguments = bind(called, params, call).ok()?;
+        let requested = text(&arguments, called, SERVER_PARAM).ok()??;
+        match self.names.server(&requested) {
+            Some(_) => Some(requested),
+            None => self.names.namespace(&requested).map(str::to_owned),
+        }
+    }
+
     /// A server's tool is made again only when a recognised server annotated it `readOnlyHint`.
     fn replay_safe(&self, namespace: &str, name: &str) -> bool {
         if namespace == MCP_MODULE {

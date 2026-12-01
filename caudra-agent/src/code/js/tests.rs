@@ -20,7 +20,7 @@ use test_case::test_case;
 use workcell_js_runtime::{Checker, MAX_SAFE_INTEGER, StartRecord};
 
 use super::capture::STREAM_CAPTURE_BYTES;
-use super::host::GONE;
+use super::host::{GONE, UNSTARTED};
 use super::*;
 use crate::code::gateway;
 use crate::code::names::HELP;
@@ -47,6 +47,9 @@ const FIRST: &str = "first";
 const SECOND: &str = "second";
 const READ: &str = "read";
 const WRITE: &str = "write";
+const REACH: &str = "reach";
+/// The reference every [`FakeHost`] says the agent had read when a run started.
+const RECORDED_READ: &str = "stub.recorded";
 const REFUSED: &str = "the user said no";
 const PERMISSION_ERROR: &str = "PermissionError";
 const REFERENCE_ERROR: &str = "ReferenceError";
@@ -98,6 +101,7 @@ declare const stub: {
   second(): Promise<string>;
   read(): Promise<string>;
   write(): Promise<string>;
+  reach(namespace: string): Promise<string>;
 };
 "#;
 
@@ -117,6 +121,8 @@ struct FakeHost {
     most: Arc<AtomicUsize>,
     /// The server every namespace is bound to, when they are bound at all.
     server: Option<&'static str>,
+    /// What a resume marked read again.
+    restored: Mutex<Vec<String>>,
 }
 
 /// What a test sees of a [`FakeHost`]: the run's status as it changes, which calls started, and
@@ -162,6 +168,7 @@ impl FakeHost {
             in_flight: Arc::default(),
             most: Arc::default(),
             server,
+            restored: Mutex::default(),
         });
         let controls = Controls {
             status: status_rx,
@@ -224,7 +231,7 @@ impl ScriptHost for FakeHost {
             }
             let _ = started.send(name.clone());
             match name.as_str() {
-                ECHO => Ok(argument),
+                ECHO | REACH => Ok(argument),
                 REFUSE => Err(ScriptError::new(ScriptErrorKind::Permission, REFUSED)
                     .with_code(ErrorCode::Denied)),
                 BIG => Ok(json!(BIG_INTEGER)),
@@ -281,6 +288,21 @@ impl ScriptHost for FakeHost {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn read(&self) -> Vec<String> {
+        vec![RECORDED_READ.to_owned()]
+    }
+
+    fn resuming(&self, read: Vec<String>) {
+        *self.restored.lock().unwrap_or_else(PoisonError::into_inner) = read;
+    }
+
+    /// `reach(namespace)` reaches the namespace it names.
+    fn reached(&self, call: &ScriptCall) -> Option<String> {
+        (call.name == REACH)
+            .then(|| call.args.first()?.as_str().map(str::to_owned))
+            .flatten()
     }
 
     fn replay_safe(&self, call: &ScriptCall) -> bool {
@@ -1018,7 +1040,8 @@ fn a_namespace_gone_since_the_start_resolves_but_its_calls_are_unavailable() {
 /// that the resume would make again is never made.
 #[test_case(Some(FIRST_SERVER), Some(FIRST_SERVER), true ; "bound_the_same")]
 #[test_case(Some(FIRST_SERVER), Some(OTHER_SERVER), false ; "bound_otherwise")]
-#[test_case(None, Some(OTHER_SERVER), true ; "unbound_at_the_start")]
+#[test_case(None, Some(OTHER_SERVER), false ; "unbound_at_the_start")]
+#[test_case(None, None, true ; "never_bound")]
 fn a_namespace_bound_otherwise_since_the_start_makes_no_call(
     started: Option<&'static str>,
     resumed: Option<&'static str>,
@@ -1052,6 +1075,54 @@ fn a_namespace_added_since_the_start_stays_undefined() {
     let (host, _controls) = FakeHost::serving(false, &[NAMESPACE, EXTRA]);
     let fresh = run_with(&code, &host, Options::default()).unwrap();
     assert_eq!(fresh.result, json!(false), "a fresh run sees the namespace");
+}
+
+/// A resume marks read again what its run had read: the references recorded at its start, and
+/// every call its journal holds, which passed the read-first gate or was refused by it.
+#[test]
+fn a_resume_restores_the_reads_its_run_had() {
+    let code = "await stub.echo(1);\nreturn await stub.read();";
+    let resumed = FakeHost::new(false).0;
+    crash_then_resume(code, FakeHost::new(true), Arc::clone(&resumed));
+    let restored = resumed
+        .restored
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        restored,
+        [
+            RECORDED_READ.to_owned(),
+            format!("{NAMESPACE}.{ECHO}"),
+            format!("{NAMESPACE}.{READ}")
+        ]
+    );
+}
+
+/// A call reaching a namespace through an argument is made only when that namespace is one the
+/// run started with, bound as it was then.
+#[test_case(&[NAMESPACE, EXTRA], &[NAMESPACE, EXTRA], None ; "one_it_started_with")]
+#[test_case(&[NAMESPACE], &[NAMESPACE, EXTRA], Some(UNSTARTED) ; "one_connected_since")]
+#[test_case(&[NAMESPACE, EXTRA], &[NAMESPACE], Some(GONE) ; "one_gone_since")]
+fn a_call_reaching_a_namespace_through_an_argument_is_checked_against_the_start(
+    started: &[&str],
+    resumed: &[&str],
+    refused: Option<&str>,
+) {
+    let code = format!(
+        "await stub.read();\ntry {{ return await stub.reach({EXTRA:?}); }} catch (error) {{ return (error as HostError).message; }}"
+    );
+    let (result, dispatched) = crash_then_resume(
+        &code,
+        FakeHost::serving(true, started),
+        FakeHost::serving(false, resumed).0,
+    );
+    let read = format!("{NAMESPACE}.{READ}");
+    let expected = match refused {
+        Some(reason) => (json!(format!("`{EXTRA}` {reason}")), vec![read]),
+        None => (json!(EXTRA), vec![read, format!("{NAMESPACE}.{REACH}")]),
+    };
+    assert_eq!((result, dispatched), expected);
 }
 
 /// A context whose gateway runs snippets on the installed runtime, with `stub` an MCP server.

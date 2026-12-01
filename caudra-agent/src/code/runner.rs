@@ -232,8 +232,18 @@ pub trait ScriptHost: Send + Sync {
     fn bindings(&self) -> BTreeMap<String, Value> {
         BTreeMap::new()
     }
-    /// Says the run resumed from its journal, so its snippet was written and checked before.
-    fn resuming(&self) {}
+    /// The references the agent has read, which a run records when it starts.
+    fn read(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Marks `read` as read again on resume: what the run recorded at its start, and each call
+    /// its journal holds, which passed the read-first gate or was refused by it then.
+    fn resuming(&self, _read: Vec<String>) {}
+    /// The namespace a call reaches through an argument, as `mcp.read_resource(server, uri)`
+    /// reaches the server's, when the argument names one now.
+    fn reached(&self, _call: &ScriptCall) -> Option<String> {
+        None
+    }
     /// A JavaScript call `name(...args)`: positional arguments, then the options object a member
     /// takes as keywords.
     fn javascript_call(&self, namespace: Option<&str>, name: &str, args: Vec<Value>) -> ScriptCall {

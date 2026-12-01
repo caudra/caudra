@@ -2639,6 +2639,8 @@ mod tests {
     use test_case::test_case;
 
     use crate::code::module::HostModule;
+    use crate::code::names::{MCP_MODULE, READ_RESOURCE_HELPER, RESOURCES_HELPER, SEARCH_HELPER};
+    use crate::code::runner::ScriptCall;
     use crate::mcp::code::module::McpModule;
     use crate::mcp::inbound::Inbound;
     use crate::mcp::message::Notification;
@@ -4086,6 +4088,7 @@ mod tests {
     const LOOKUP_TOOL: &str = "ha.lookup";
     /// The server every stub session's tools belong to.
     const STUB_SERVER: &str = "stub";
+    const RESOURCE_URI: &str = "file:///notes.md";
     const WHOLE_STUB_SERVER: &str = "stub.*";
     const STUB_LOOKUP: &str = "stub.lookup";
     const STUB_OTHER: &str = "stub.other";
@@ -4202,6 +4205,34 @@ mod tests {
             McpModule::new(session).replay_safe(STUB_SERVER, LOOKUP_RAW),
             safe
         );
+    }
+
+    /// A helper's `server` argument reaches that server's namespace, so a resumed run checks it
+    /// against what the namespace was bound to when the run started.
+    #[test_case(Some(MCP_MODULE), READ_RESOURCE_HELPER, vec![json!(STUB_SERVER), json!(RESOURCE_URI)], json!({}), Some(STUB_SERVER) ; "a_resource_read")]
+    #[test_case(Some(MCP_MODULE), RESOURCES_HELPER, vec![json!(STUB_SERVER)], json!({}), Some(STUB_SERVER) ; "a_resource_list")]
+    #[test_case(Some(MCP_MODULE), SEARCH_HELPER, vec![json!(LOOKUP_RAW)], json!({ "server": STUB_SERVER }), Some(STUB_SERVER) ; "a_search_of_one_server")]
+    #[test_case(Some(MCP_MODULE), SEARCH_HELPER, vec![json!(LOOKUP_RAW)], json!({}), None ; "a_search_of_every_server")]
+    #[test_case(Some(MCP_MODULE), READ_RESOURCE_HELPER, vec![json!(OTHER_SERVER), json!(RESOURCE_URI)], json!({}), None ; "an_unknown_server")]
+    #[test_case(Some(STUB_SERVER), LOOKUP_RAW, Vec::new(), json!({}), None ; "a_tool_call")]
+    fn a_helper_reaches_the_server_its_argument_names(
+        namespace: Option<&str>,
+        name: &str,
+        args: Vec<Value>,
+        options: Value,
+        reached: Option<&str>,
+    ) {
+        let session =
+            recognised_stub_session(LOOKALIKE_SERVER_NAME, &[(LOOKUP_TOOL, true)], json!({}));
+        let call = ScriptCall {
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+            args,
+            kwargs: options.as_object().cloned().unwrap_or_default(),
+            timeout: None,
+            key: None,
+        };
+        assert_eq!(McpModule::new(session).reached(&call).as_deref(), reached);
     }
 
     /// Recognition and annotations add to a prompt, never to the contract a

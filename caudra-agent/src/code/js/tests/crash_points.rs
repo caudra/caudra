@@ -149,6 +149,7 @@ fn prepare(code: &str) -> (String, StartRecord) {
         store: Store::default(),
         namespaces: host.namespaces(),
         bindings: host.bindings(),
+        read: host.read(),
     };
     let start = StartRecord {
         surface: Surface::Code,
