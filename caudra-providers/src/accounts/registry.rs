@@ -1300,6 +1300,8 @@ pub async fn fetch_account_usage(
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::slice;
+
     use super::*;
 
     pub(crate) fn slot(credential: AccountCredential, fallback: bool) -> AccountSlot {
@@ -1310,6 +1312,23 @@ pub(crate) mod test_support {
             fallback,
             configured: true,
         }
+    }
+
+    /// `slots` with `assignment` added as the hub account it is, signed in
+    /// with `lease`, or with no credential while the hub lent none.
+    pub(crate) fn with_hub_slot(
+        mut slots: Vec<AccountSlot>,
+        assignment: &HubAssignment,
+        lease: Option<Lease>,
+    ) -> Vec<AccountSlot> {
+        add_hub_slots(
+            &mut slots,
+            &assignment.provider,
+            slice::from_ref(assignment),
+            None,
+            |_| lease.clone(),
+        );
+        slots
     }
 
     pub(crate) fn snapshot(

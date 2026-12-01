@@ -244,6 +244,12 @@ fn lend_with(
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{self, Child, Command, Stdio};
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
@@ -267,8 +273,14 @@ mod tests {
     const COPILOT: &str = "copilot";
     const RENEWED: &str = "renewed-access";
     const NODES: usize = 8;
+    const NODE_PROCESSES: usize = 4;
+    const LENDER_ENV: &str = "CAUDRA_TEST_HUB_LENDER_DIR";
+    const LENDER_TEST: &str =
+        "accounts::hub::tests::separate_processes_and_the_hubs_own_session_renew_a_token_once";
+    const REFRESH_LOG_FILE: &str = "refreshes.log";
 
     static REFRESHES: AtomicUsize = AtomicUsize::new(0);
+    static REFRESH_LOG: OnceLock<PathBuf> = OnceLock::new();
 
     fn stored(secret: StoredSecret) -> StoredAccount {
         StoredAccount {
@@ -415,6 +427,73 @@ mod tests {
             };
             assert_eq!(tokens.access, RENEWED);
         }
+    }
+
+    /// Notes each refresh in [`REFRESH_LOG`], which every process of
+    /// [`separate_processes_and_the_hubs_own_session_renew_a_token_once`]
+    /// appends to.
+    fn logged_refresh(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentError> {
+        let log = REFRESH_LOG.get().expect("the test names its log");
+        let mut file = OpenOptions::new().create(true).append(true).open(log)?;
+        writeln!(file, "{}", process::id())?;
+        Ok(OAuthTokens {
+            access: RENEWED.into(),
+            ..tokens.clone()
+        })
+    }
+
+    /// The hub's vault in `dir`: what a node process asks it for after the
+    /// provider refused [`ACCESS`].
+    fn lend_as_a_node(dir: &Path) -> Option<Lease> {
+        let state = StateDir::from_path(dir.to_path_buf());
+        let id = AccountId::new(anthropic::PROVIDER, AccountName::new(ACCOUNT).unwrap());
+        lend_with(&state, &id, Some(ACCESS), Some(logged_refresh)).unwrap()
+    }
+
+    /// Node links in separate processes, and a session of the hub's own
+    /// that signs in with the same account, all see one token refused at
+    /// once: the account's lock lets one of them renew it.
+    #[test]
+    fn separate_processes_and_the_hubs_own_session_renew_a_token_once() {
+        if let Some(dir) = env::var_os(LENDER_ENV) {
+            let dir = PathBuf::from(dir);
+            REFRESH_LOG.set(dir.join(REFRESH_LOG_FILE)).unwrap();
+            let Some(Lease::Access(tokens)) = lend_as_a_node(&dir) else {
+                panic!("expected an access lease");
+            };
+            assert_eq!(tokens.access, RENEWED);
+            return;
+        }
+        let (temp, dir, name) = saved(anthropic::PROVIDER, oauth());
+        REFRESH_LOG.set(temp.path().join(REFRESH_LOG_FILE)).unwrap();
+        let nodes: Vec<Child> = (0..NODE_PROCESSES)
+            .map(|_| {
+                Command::new(env::current_exe().unwrap())
+                    .args(["--exact", LENDER_TEST, "--nocapture"])
+                    .env(LENDER_ENV, temp.path())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let rejected = vec![ACCESS.to_owned()];
+
+        let own = refresh_from_storage(
+            &dir,
+            &AccountId::new(anthropic::PROVIDER, name),
+            RefreshReason::for_rejected(&rejected),
+            logged_refresh,
+        )
+        .unwrap();
+
+        for node in nodes {
+            let output = node.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        assert_eq!(own.access, RENEWED);
+        let refreshes = fs::read_to_string(temp.path().join(REFRESH_LOG_FILE)).unwrap();
+        assert_eq!(refreshes.lines().count(), 1, "{refreshes}");
     }
 
     #[test]
