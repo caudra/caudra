@@ -24,6 +24,8 @@ pub const ENGINE_KEY: &str = "engine";
 const REDACTED: &str = "[REDACTED]";
 const STRING: &str = "string";
 const UNSET: ConfigValue = ConfigValue::Unset;
+const ENVIRONMENT_LIST_SEPARATOR: char = ',';
+const ENVIRONMENT_DISABLED: &str = "disabled";
 
 /// How the ready backends answer a search.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -128,6 +130,55 @@ pub fn is_secret_key(key: &str) -> bool {
     !matches!(key, URL_KEY | ENGINE_KEY)
 }
 
+/// Backends `WORKCELL_WEBSEARCH_BACKEND` lists, as Workcell reads it: `disabled` lists none, and
+/// with nothing set `exa-mcp` answers. A name Workcell does not know is left out.
+pub fn environment_backends(value: Option<&str>) -> Vec<WebsearchBackendName> {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        None => vec![WebsearchBackendName::ExaMcp],
+        Some(ENVIRONMENT_DISABLED) => Vec::new(),
+        Some(list) => list
+            .split(ENVIRONMENT_LIST_SEPARATOR)
+            .filter_map(|name| WebsearchBackendName::parse(name.trim()))
+            .fold(Vec::new(), |mut listed, backend| {
+                if !listed.contains(&backend) {
+                    listed.push(backend);
+                }
+                listed
+            }),
+    }
+}
+
+/// The backends `WORKCELL_WEBSEARCH_BACKEND`, holding `value`, lists as Workcell checks it:
+/// `disabled` alone lists none. `None` for a list Workcell refuses, one with an empty entry, a
+/// name it does not know, or a backend twice.
+pub fn environment_backend_list(value: &str) -> Option<Vec<WebsearchBackendName>> {
+    let value = value.trim().to_ascii_lowercase();
+    if value == ENVIRONMENT_DISABLED {
+        return Some(Vec::new());
+    }
+    value
+        .split(ENVIRONMENT_LIST_SEPARATOR)
+        .try_fold(Vec::new(), |mut listed, name| {
+            let backend = WebsearchBackendName::parse(name.trim())?;
+            (!listed.contains(&backend)).then(|| {
+                listed.push(backend);
+                listed
+            })
+        })
+}
+
+/// The mode `WORKCELL_WEBSEARCH_MODE` names, `fallback` when it names none.
+pub fn environment_mode(value: Option<&str>) -> WebsearchMode {
+    value
+        .map(str::trim)
+        .and_then(|value| {
+            WebsearchMode::ALL
+                .into_iter()
+                .find(|mode| mode.as_str() == value)
+        })
+        .unwrap_or_default()
+}
+
 /// A setting that may hold a credential, so `Debug` never shows it.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
@@ -195,8 +246,9 @@ impl WebsearchConfig {
             min: None,
             max: None,
             env: Some("WORKCELL_WEBSEARCH_MODE"),
-            choices: &[],
+            choices: &["single", "fallback", "all"],
             description: "How the ready backends answer: `single` uses the first ready one, `fallback` tries them in order when one fails, and `all` lets the model pick one, trying them in order when it does not",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: BACKENDS_KEY,
@@ -209,6 +261,7 @@ impl WebsearchConfig {
             env: Some("WORKCELL_WEBSEARCH_BACKEND"),
             choices: &[],
             description: "Backends in priority order: exa-mcp, searxng, exa, brave, kagi, or serpapi. A backend that is not set up correctly is skipped with a warning. An empty list turns websearch off",
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -283,6 +336,18 @@ const fn field(name: &'static str, env: &'static str, description: &'static str)
         env: Some(env),
         choices: &[],
         description,
+        ..ConfigField::GLOBAL
+    }
+}
+
+const fn secret_field(
+    name: &'static str,
+    env: &'static str,
+    description: &'static str,
+) -> ConfigField {
+    ConfigField {
+        secret: true,
+        ..field(name, env, description)
     }
 }
 
@@ -292,32 +357,36 @@ const SEARXNG_FIELDS: &[ConfigField] = &[
         "SEARXNG_URL",
         "SearXNG base URL, HTTPS when a credential is set and never with credentials in it",
     ),
-    field(
+    secret_field(
         API_KEY_KEY,
         "SEARXNG_API_KEY",
         "API key sent to SearXNG. Set at most one of api_key, bearer_token, or user and password",
     ),
-    field(
+    secret_field(
         BEARER_TOKEN_KEY,
         "SEARXNG_BEARER_TOKEN",
         "Bearer token sent to SearXNG",
     ),
-    field(
+    secret_field(
         USER_KEY,
         "SEARXNG_USER",
         "Basic authentication user, set with password",
     ),
-    field(
+    secret_field(
         PASSWORD_KEY,
         "SEARXNG_PASSWORD",
         "Basic authentication password, set with user",
     ),
 ];
-const EXA_FIELDS: &[ConfigField] = &[field(API_KEY_KEY, "EXA_API_KEY", "Exa API key")];
-const BRAVE_FIELDS: &[ConfigField] = &[field(API_KEY_KEY, "BRAVE_API_KEY", "Brave Search API key")];
-const KAGI_FIELDS: &[ConfigField] = &[field(API_KEY_KEY, "KAGI_API_KEY", "Kagi API key")];
+const EXA_FIELDS: &[ConfigField] = &[secret_field(API_KEY_KEY, "EXA_API_KEY", "Exa API key")];
+const BRAVE_FIELDS: &[ConfigField] = &[secret_field(
+    API_KEY_KEY,
+    "BRAVE_API_KEY",
+    "Brave Search API key",
+)];
+const KAGI_FIELDS: &[ConfigField] = &[secret_field(API_KEY_KEY, "KAGI_API_KEY", "Kagi API key")];
 const SERPAPI_FIELDS: &[ConfigField] = &[
-    field(API_KEY_KEY, "SERPAPI_API_KEY", "SerpApi API key"),
+    secret_field(API_KEY_KEY, "SERPAPI_API_KEY", "SerpApi API key"),
     field(
         ENGINE_KEY,
         "SERPAPI_ENGINE",
@@ -428,7 +497,7 @@ mod tests {
     use crate::config_file::{CONFIG_FILE, load_global_config};
 
     const ORIGINAL: &str =
-        "# my settings\nversion = 8\n\n[ui]\n# keep this\ntheme = \"dark\" # trailing\n";
+        "# my settings\nversion = 9\n\n[ui]\n# keep this\ntheme = \"dark\" # trailing\n";
     const URL: &str = "http://100.64.0.2:8787";
     const SECRET: &str = "secret-canary";
     const KEY_REFERENCE: &str = "{env:HOME}";
@@ -640,5 +709,36 @@ mod tests {
     #[test_case(PASSWORD_KEY, true; "password")]
     fn credentials_are_secret(key: &str, secret: bool) {
         assert_eq!(is_secret_key(key), secret);
+    }
+
+    #[test_case(None, &[WebsearchBackendName::ExaMcp]; "unset")]
+    #[test_case(Some("  "), &[WebsearchBackendName::ExaMcp]; "blank")]
+    #[test_case(Some("disabled"), &[]; "disabled")]
+    #[test_case(Some("searxng, brave,altavista,brave"), &[WebsearchBackendName::Searxng, WebsearchBackendName::Brave]; "list")]
+    fn the_environment_list_reads_as_workcell_reads_it(
+        value: Option<&str>,
+        expected: &[WebsearchBackendName],
+    ) {
+        assert_eq!(environment_backends(value), expected);
+    }
+
+    #[test_case(" SearXNG , exa-mcp ", Some(&[WebsearchBackendName::Searxng, WebsearchBackendName::ExaMcp]); "a_list")]
+    #[test_case("disabled", Some(&[]); "disabled")]
+    #[test_case("brave,disabled", None; "disabled_among_others")]
+    #[test_case("brave,,exa", None; "an_empty_entry")]
+    #[test_case("altavista", None; "an_unknown_name")]
+    #[test_case("brave,BRAVE", None; "a_backend_twice")]
+    fn the_environment_list_is_checked_as_workcell_checks_it(
+        value: &str,
+        expected: Option<&[WebsearchBackendName]>,
+    ) {
+        assert_eq!(environment_backend_list(value).as_deref(), expected);
+    }
+
+    #[test_case(None, WebsearchMode::Fallback; "unset")]
+    #[test_case(Some("all"), WebsearchMode::All; "all")]
+    #[test_case(Some("random"), WebsearchMode::Fallback; "unknown")]
+    fn the_environment_mode_defaults_to_fallback(value: Option<&str>, expected: WebsearchMode) {
+        assert_eq!(environment_mode(value), expected);
     }
 }

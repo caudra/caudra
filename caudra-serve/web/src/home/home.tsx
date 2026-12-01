@@ -1,6 +1,7 @@
 import { ChevronDownIcon, FilePlusIcon, GitBranchIcon, GitGraphIcon, KanbanIcon, MessageSquarePlusIcon, SearchIcon, SquareTerminalIcon } from "lucide-react"
 import { cn } from "cn"
 import { useContext, useEffect, useMemo, type ReactNode } from "react"
+import { useNavigate } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { groupOf, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
@@ -166,7 +167,7 @@ function FileItem({ file: { file, place }, group }: { file: HomeFile; group: str
 }
 
 function MachineItem({ machine }: { machine: { id: NodeId; label: string; sessions: { total: number } } }) {
-  const shell = useContext(ShellContext)
+  const navigate = useNavigate()
   const reachable = useApp((state) => machineReachable(state, machine.id))
   return (
     <Row
@@ -174,7 +175,7 @@ function MachineItem({ machine }: { machine: { id: NodeId; label: string; sessio
       data-node={machine.id}
       title={machine.label}
       details={[reachable ? "Online" : "Offline", count(machine.sessions.total, "session")]}
-      onOpen={() => shell?.openNodes()}
+      onOpen={() => void navigate({ to: "/nodes/$node/overview", params: { node: machine.id } })}
     />
   )
 }

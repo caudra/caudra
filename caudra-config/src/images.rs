@@ -12,7 +12,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::workcell::{WorkcellEndpoint, WorkcellEndpointError};
-use crate::{ConfigError, ConfigField, ConfigValue};
+use crate::{ConfigError, ConfigField, ConfigValue, FieldScope};
 
 /// The `providers.toml` table holding named image endpoints.
 pub const IMAGES_TABLE: &str = "images";
@@ -207,7 +207,7 @@ impl fmt::Display for ImageSpec {
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, ConfigSection)]
 #[serde(default, deny_unknown_fields)]
-#[config(section = "images")]
+#[config(section = "images", scope = "global")]
 pub struct ImagesConfig {
     #[config(default = None, ty = "string", default_varies = "the first backend you are signed in to",
              desc = "Image model behind `image_generate`, as `<backend>/<model>`, such as `chatgpt/gpt-image-2.5-sunburst`, `openai/gpt-image-2.5-flare` or `bfl/flux-2-pro`. A model picked on the Images page of `/model` takes precedence")]
@@ -307,6 +307,7 @@ impl ImageEndpoint {
             env: None,
             choices: &["openai", "openrouter", "gemini", "bfl", "fal"],
             description: "The API the endpoint speaks. `openai` covers any server with OpenAI's `/images/generations` and `/images/edits`, such as Together, DeepInfra, Z.AI, Alibaba Model Studio's compatible mode, LocalAI or stable-diffusion.cpp.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "base_url",
@@ -317,6 +318,8 @@ impl ImageEndpoint {
             env: None,
             choices: &[],
             description: "API base URL, such as `https://api.together.xyz/v1`. HTTPS is required, except for numeric loopback HTTP or with `allow_http`.",
+            secret: true,
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "api_key_env",
@@ -327,6 +330,7 @@ impl ImageEndpoint {
             env: None,
             choices: &[],
             description: "Environment variable holding the key when none is saved for this endpoint, never the key itself. A keyless endpoint, such as a local server, leaves it unset.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "allow_http",
@@ -337,6 +341,7 @@ impl ImageEndpoint {
             env: None,
             choices: &[],
             description: "Opt-in for plain HTTP to a non-loopback host.",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "models",
@@ -347,6 +352,7 @@ impl ImageEndpoint {
             env: None,
             choices: &[],
             description: "Model ids the Images page of `/model` offers for this endpoint, its default first.",
+            ..ConfigField::GLOBAL
         },
     ];
 }

@@ -127,7 +127,7 @@ impl Node {
     fn paired(rig: &Rig) -> Self {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
-        pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+        pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
         let mut node = Self {
             id: node_id(store.identity().public()),
             linked: None,

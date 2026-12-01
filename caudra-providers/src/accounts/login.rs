@@ -1,6 +1,8 @@
 //! What a sign-in brings back, and which stored account it lands in: the one
 //! it names, the one it signs in as again, or a new one named after it.
 
+use std::fmt;
+
 use caudra_storage::accounts::{
     AccountId, AccountIdentity, AccountName, DEFAULT_ACCOUNT, StoredAccount, StoredSecret,
     list_accounts, load_account, save_account,
@@ -13,12 +15,28 @@ use crate::AgentError;
 
 const NUMBERED_ACCOUNT_PREFIX: &str = "account";
 const FIRST_NUMBERED_ACCOUNT: usize = 2;
+const OAUTH_KIND: &str = "oauth";
+const API_KEY_KIND: &str = "api_key";
 
-/// A credential a login produced, not yet stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A credential a login produced, not yet stored. Its `Debug` shows only the kind of secret,
+/// never the secret or who it signs in as.
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoginCredential {
     pub secret: StoredSecret,
     pub identity: AccountIdentity,
+}
+
+impl fmt::Debug for LoginCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.secret {
+            StoredSecret::OAuth(_) => OAUTH_KIND,
+            StoredSecret::ApiKey(_) => API_KEY_KIND,
+        };
+        formatter
+            .debug_struct("LoginCredential")
+            .field("kind", &kind)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

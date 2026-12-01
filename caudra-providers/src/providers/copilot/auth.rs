@@ -3,8 +3,7 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use caudra_config::client::{HttpClient, Response};
@@ -24,6 +23,10 @@ use super::{
     PUBLIC_SLUG, PUBLIC_TOKEN_ENV,
 };
 use crate::AgentError;
+use crate::accounts::login_flow::{
+    Challenge, DevicePolling, LoginCancel, LoginClock, LoginError, LoginErrorKind,
+    POLL_REQUEST_TIMEOUT, Poll, SystemClock, poll_device,
+};
 use crate::accounts::{AccountCredential, CredentialSource, LoginCredential};
 
 const PUBLIC_TOKEN_ENV_VARS: &[&str] = &[PUBLIC_TOKEN_ENV, "COPILOT_GITHUB_TOKEN"];
@@ -57,7 +60,6 @@ const DEVICE_CODE_PATH: &str = "/login/device/code";
 const ACCESS_TOKEN_PATH: &str = "/login/oauth/access_token";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -81,11 +83,8 @@ const SLOW_DOWN: &str = "slow_down";
 const ACCESS_DENIED: &str = "access_denied";
 const EXPIRED_TOKEN: &str = "expired_token";
 
-const DEVICE_DENIED: &str = "GitHub device authorization was denied";
-const DEVICE_EXPIRED: &str = "GitHub device authorization expired; run the login again";
-const DEVICE_MALFORMED: &str = "GitHub returned a malformed device authorization response";
-const TOKEN_MALFORMED: &str = "GitHub returned a malformed access token response";
 const RESPONSE_TOO_LARGE: &str = "GitHub returned an oversized OAuth response";
+const USER_REQUEST_FAILED: &str = "GitHub user request failed";
 
 /// Which credential slot a Copilot provider reads. The two never share a
 /// token, so a personal and an enterprise account can stay signed in together.
@@ -346,25 +345,57 @@ fn not_authenticated(identity: CopilotIdentity) -> String {
     }
 }
 
-pub fn login(account: &CopilotAccount) -> Result<LoginCredential, AgentError> {
-    let token = login_with(&NetworkIo::new()?, account, present_challenge)?;
-    Ok(signed_in(account, token))
+/// A device login waiting for approval. Its challenge holds the device code.
+pub(crate) struct PendingDevice {
+    account: CopilotAccount,
+    challenge: DeviceChallenge,
+    pub(crate) deadline: Instant,
 }
 
-fn login_with(
+pub(crate) fn begin(account: CopilotAccount) -> Result<(Challenge, PendingDevice), LoginError> {
+    begin_with(&NetworkIo::new()?, account)
+}
+
+fn begin_with(
     io: &impl DeviceFlowIo,
-    account: &CopilotAccount,
-    present: impl FnOnce(&DeviceChallenge),
-) -> Result<String, AgentError> {
-    let host = account.host();
-    let token = device_login(io, host, present).inspect_err(|error| {
+    account: CopilotAccount,
+) -> Result<(Challenge, PendingDevice), LoginError> {
+    let challenge = request_challenge(io, account.host())?;
+    let lifetime = challenge.expires_in.min(MAX_LOGIN_DURATION);
+    let shown = Challenge::DeviceCode {
+        verification_uri: challenge.verification_uri.clone(),
+        user_code: challenge.user_code.clone(),
+        expires_at: SystemTime::now() + lifetime,
+        interval: challenge.interval,
+    };
+    let deadline = io.now() + lifetime;
+    Ok((
+        shown,
+        PendingDevice {
+            account,
+            challenge,
+            deadline,
+        },
+    ))
+}
+
+pub(crate) fn finish(
+    pending: &PendingDevice,
+    cancel: &LoginCancel,
+) -> Result<LoginCredential, LoginError> {
+    let token = device_token(&NetworkIo::new()?, pending, cancel)?;
+    Ok(signed_in(&pending.account, token))
+}
+
+fn device_token(
+    io: &impl DeviceFlowIo,
+    pending: &PendingDevice,
+    cancel: &LoginCancel,
+) -> Result<String, LoginError> {
+    let host = pending.account.host();
+    poll_for_token(io, host, &pending.challenge, pending.deadline, cancel).inspect_err(|error| {
         warn!(%error, host, "Copilot device authorization failed");
-    })?;
-    println!(
-        "Authenticated with {} ({host}).",
-        account.identity().display_name()
-    );
-    Ok(token)
+    })
 }
 
 pub fn import(account: &CopilotAccount) -> Result<LoginCredential, AgentError> {
@@ -415,7 +446,7 @@ fn fetch_identity(account: &CopilotAccount, token: &str) -> Result<AccountIdenti
     let mut response = NetworkIo::new()?.client.send_blocking(request)?;
     let status = response.status().as_u16();
     if status != HTTP_OK {
-        return Err(http_failure(status));
+        return Err(AgentError::api(status, USER_REQUEST_FAILED));
     }
     Ok(github_identity(&read_bounded(&mut response)?)?)
 }
@@ -449,10 +480,8 @@ struct HttpReply {
 }
 
 /// The network and the clock of a device login, apart so tests can drive both.
-trait DeviceFlowIo {
-    fn post_json(&self, url: &str, body: &JsonValue) -> Result<HttpReply, AgentError>;
-    fn now(&self) -> Instant;
-    fn sleep(&self, duration: Duration);
+trait DeviceFlowIo: LoginClock {
+    fn post_json(&self, url: &str, body: &JsonValue) -> Result<HttpReply, LoginError>;
 }
 
 struct NetworkIo {
@@ -464,27 +493,33 @@ impl NetworkIo {
         let client = crate::providers::exchange_client(
             &caudra_config::https_proxy_route(),
             CONNECT_TIMEOUT,
-            REQUEST_TIMEOUT,
+            POLL_REQUEST_TIMEOUT,
         )?;
         Ok(Self { client })
     }
 }
 
 impl DeviceFlowIo for NetworkIo {
-    fn post_json(&self, url: &str, body: &JsonValue) -> Result<HttpReply, AgentError> {
+    fn post_json(&self, url: &str, body: &JsonValue) -> Result<HttpReply, LoginError> {
         let mut response = self.client.send_blocking(oauth_request(url, body)?)?;
+        let body = read_bounded(&mut response).map_err(|error| match error {
+            AgentError::Io(_) => LoginErrorKind::Network,
+            _ => LoginErrorKind::InvalidResponse,
+        })?;
         Ok(HttpReply {
             status: response.status().as_u16(),
-            body: read_bounded(&mut response)?,
+            body,
         })
     }
+}
 
+impl LoginClock for NetworkIo {
     fn now(&self) -> Instant {
-        Instant::now()
+        SystemClock.now()
     }
 
-    fn sleep(&self, duration: Duration) {
-        thread::sleep(duration);
+    fn wait(&self, duration: Duration, cancel: &LoginCancel) {
+        SystemClock.wait(duration, cancel);
     }
 }
 
@@ -531,46 +566,23 @@ enum PollOutcome {
     SlowDown(Option<u64>),
 }
 
-fn present_challenge(challenge: &DeviceChallenge) {
-    println!(
-        "Open this URL in your browser:\n\n  {}\n",
-        challenge.verification_uri
-    );
-    println!("Enter code: {}\n", challenge.user_code);
-    if let Err(error) = open::that(&challenge.verification_uri) {
-        warn!(%error, "failed to open browser");
-    }
-    println!("Waiting for authorization...");
-}
-
-fn device_login(
-    io: &impl DeviceFlowIo,
-    host: &str,
-    present: impl FnOnce(&DeviceChallenge),
-) -> Result<String, AgentError> {
-    let challenge = request_challenge(io, host)?;
-    let started = io.now();
-    present(&challenge);
-    poll_for_token(io, host, &challenge, started)
-}
-
-fn request_challenge(io: &impl DeviceFlowIo, host: &str) -> Result<DeviceChallenge, AgentError> {
+fn request_challenge(io: &impl DeviceFlowIo, host: &str) -> Result<DeviceChallenge, LoginError> {
     let reply = io.post_json(
         &oauth_url(host, DEVICE_CODE_PATH),
         &json!({ "client_id": CLIENT_ID, "scope": OAUTH_SCOPE }),
     )?;
     let parsed: Option<DeviceCodeReply> = serde_json::from_str(&reply.body).ok();
     if let Some(code) = parsed.as_ref().and_then(|reply| reply.error.as_deref()) {
-        return Err(oauth_failure(code));
+        return Err(oauth_failure(code, reply.status));
     }
     if reply.status != HTTP_OK {
-        return Err(http_failure(reply.status));
+        return Err(LoginError::rejected(reply.status));
     }
-    validate_challenge(parsed.ok_or_else(|| config_error(DEVICE_MALFORMED))?, host)
+    validate_challenge(parsed.ok_or(LoginErrorKind::InvalidResponse)?, host)
 }
 
-fn validate_challenge(reply: DeviceCodeReply, host: &str) -> Result<DeviceChallenge, AgentError> {
-    let malformed = || config_error(DEVICE_MALFORMED);
+fn validate_challenge(reply: DeviceCodeReply, host: &str) -> Result<DeviceChallenge, LoginError> {
+    let malformed = || LoginErrorKind::InvalidResponse;
     let device_code = reply
         .device_code
         .filter(|code| is_bounded_token(code, MAX_DEVICE_CODE_LEN))
@@ -585,7 +597,7 @@ fn validate_challenge(reply: DeviceCodeReply, host: &str) -> Result<DeviceChalle
         .ok_or_else(malformed)?;
     let expires_in = match reply.expires_in {
         None => DEFAULT_EXPIRY,
-        Some(0) => return Err(malformed()),
+        Some(0) => return Err(malformed().into()),
         Some(secs) => Duration::from_secs(secs),
     };
     let interval = reply
@@ -627,34 +639,32 @@ fn poll_for_token(
     io: &impl DeviceFlowIo,
     host: &str,
     challenge: &DeviceChallenge,
-    started: Instant,
-) -> Result<String, AgentError> {
-    let deadline = started + challenge.expires_in.min(MAX_LOGIN_DURATION);
+    deadline: Instant,
+    cancel: &LoginCancel,
+) -> Result<String, LoginError> {
     let url = oauth_url(host, ACCESS_TOKEN_PATH);
     let body = json!({
         "client_id": CLIENT_ID,
         "device_code": challenge.device_code,
         "grant_type": DEVICE_GRANT,
     });
-    let mut interval = challenge.interval;
-    loop {
-        let remaining = deadline.saturating_duration_since(io.now());
-        if remaining.is_zero() {
-            return Err(config_error(DEVICE_EXPIRED));
-        }
-        io.sleep((interval + POLL_MARGIN).min(remaining));
-        if io.now() >= deadline {
-            return Err(config_error(DEVICE_EXPIRED));
-        }
-        match poll_outcome(&io.post_json(&url, &body)?)? {
-            PollOutcome::Token(token) => return Ok(token),
-            PollOutcome::Pending => {}
-            PollOutcome::SlowDown(server_secs) => interval = next_interval(interval, server_secs),
-        }
-    }
+    let polling = DevicePolling {
+        deadline,
+        interval: challenge.interval,
+        margin: POLL_MARGIN,
+    };
+    poll_device(io, cancel, polling, |interval| {
+        Ok(match poll_outcome(&io.post_json(&url, &body)?)? {
+            PollOutcome::Token(token) => Poll::Ready(token),
+            PollOutcome::Pending => Poll::Pending,
+            PollOutcome::SlowDown(server_secs) => {
+                Poll::SlowDown(next_interval(interval, server_secs))
+            }
+        })
+    })
 }
 
-fn poll_outcome(reply: &HttpReply) -> Result<PollOutcome, AgentError> {
+fn poll_outcome(reply: &HttpReply) -> Result<PollOutcome, LoginError> {
     if reply.status == HTTP_TOO_MANY_REQUESTS {
         return Ok(PollOutcome::SlowDown(None));
     }
@@ -669,16 +679,16 @@ fn poll_outcome(reply: &HttpReply) -> Result<PollOutcome, AgentError> {
         }) => match code.as_str() {
             AUTHORIZATION_PENDING => Ok(PollOutcome::Pending),
             SLOW_DOWN => Ok(PollOutcome::SlowDown(interval)),
-            ACCESS_DENIED => Err(config_error(DEVICE_DENIED)),
-            EXPIRED_TOKEN => Err(config_error(DEVICE_EXPIRED)),
-            other => Err(oauth_failure(other)),
+            ACCESS_DENIED => Err(LoginErrorKind::Denied.into()),
+            EXPIRED_TOKEN => Err(LoginErrorKind::Expired.into()),
+            other => Err(oauth_failure(other, reply.status)),
         },
-        _ if reply.status != HTTP_OK => Err(http_failure(reply.status)),
+        _ if reply.status != HTTP_OK => Err(LoginError::rejected(reply.status)),
         Some(TokenReply {
             access_token: Some(token),
             ..
         }) if is_bounded_token(&token, MAX_ACCESS_TOKEN_LEN) => Ok(PollOutcome::Token(token)),
-        _ => Err(config_error(TOKEN_MALFORMED)),
+        _ => Err(LoginErrorKind::InvalidResponse.into()),
     }
 }
 
@@ -689,17 +699,14 @@ fn next_interval(current: Duration, server_secs: Option<u64>) -> Duration {
         .min(MAX_INTERVAL)
 }
 
-fn oauth_failure(code: &str) -> AgentError {
-    config_error(format!(
-        "GitHub device authorization failed: {}",
-        sanitized_error_code(code)
-    ))
-}
-
-fn http_failure(status: u16) -> AgentError {
-    config_error(format!(
-        "GitHub device authorization request failed (HTTP {status})"
-    ))
+/// GitHub's refusal, which keeps its OAuth error code out of the error and
+/// in a debug log.
+fn oauth_failure(code: &str, status: u16) -> LoginError {
+    debug!(
+        code = sanitized_error_code(code),
+        status, "GitHub refused the device authorization"
+    );
+    LoginError::rejected(status)
 }
 
 fn sanitized_error_code(code: &str) -> &str {
@@ -863,6 +870,7 @@ mod tests {
 
     const HOST: &str = "myco.ghe.com";
     const DEVICE_CODE: &str = "device-secret-3584d83530557fdd";
+    const UNSAFE_ERROR_CODE: &str = "<script>alert(1)</script>";
     const USER_CODE: &str = "WDJB-MJHT";
     const ACCESS_TOKEN: &str = "gho_access_token";
     const ENTERPRISE_ENV_TOKEN: &str = "enterprise-env-token";
@@ -1172,7 +1180,7 @@ mod tests {
     }
 
     impl DeviceFlowIo for FakeIo {
-        fn post_json(&self, url: &str, body: &JsonValue) -> Result<HttpReply, AgentError> {
+        fn post_json(&self, url: &str, body: &JsonValue) -> Result<HttpReply, LoginError> {
             self.requests
                 .borrow_mut()
                 .push((url.to_owned(), body.clone()));
@@ -1182,12 +1190,14 @@ mod tests {
                 .pop_front()
                 .expect("unexpected request"))
         }
+    }
 
+    impl LoginClock for FakeIo {
         fn now(&self) -> Instant {
             self.start + self.elapsed.get()
         }
 
-        fn sleep(&self, duration: Duration) {
+        fn wait(&self, duration: Duration, _cancel: &LoginCancel) {
             self.sleeps.borrow_mut().push(duration);
             self.elapsed.set(self.elapsed.get() + duration);
         }
@@ -1214,8 +1224,21 @@ mod tests {
         )
     }
 
-    fn run(io: &FakeIo, host: &str) -> Result<String, AgentError> {
-        device_login(io, host, |_| {})
+    fn account_on(host: &str) -> CopilotAccount {
+        if host == PUBLIC_HOST {
+            CopilotAccount::Public
+        } else {
+            CopilotAccount::Enterprise(EnterpriseHost::parse(host).unwrap())
+        }
+    }
+
+    fn run(io: &FakeIo, host: &str) -> Result<String, LoginError> {
+        let (_, pending) = begin_with(io, account_on(host))?;
+        device_token(io, &pending, &LoginCancel::default())
+    }
+
+    fn kind(result: Result<String, LoginError>) -> LoginErrorKind {
+        result.unwrap_err().kind().clone()
     }
 
     #[test]
@@ -1257,19 +1280,21 @@ mod tests {
         assert_eq!(io.sleep_secs(), [8, 13, 13]);
     }
 
-    #[test_case(json!({"error": ACCESS_DENIED}), DEVICE_DENIED ; "denied")]
-    #[test_case(json!({"error": EXPIRED_TOKEN}), DEVICE_EXPIRED ; "expired")]
-    #[test_case(json!({"error": "device_flow_disabled"}), "device_flow_disabled" ; "unsupported")]
-    #[test_case(json!({"error": "<script>alert(1)</script>"}), UNKNOWN_ERROR_CODE ; "unsafe_code")]
-    #[test_case(json!({"token_type": "bearer"}), TOKEN_MALFORMED ; "missing_token")]
-    #[test_case(json!({"access_token": "two words"}), TOKEN_MALFORMED ; "unsafe_token")]
-    fn oauth_errors_on_http_200_end_the_login(reply: JsonValue, expected: &str) {
+    #[test_case(json!({"error": ACCESS_DENIED}), LoginErrorKind::Denied ; "denied")]
+    #[test_case(json!({"error": EXPIRED_TOKEN}), LoginErrorKind::Expired ; "expired")]
+    #[test_case(json!({"error": "device_flow_disabled"}), LoginErrorKind::Rejected ; "unsupported")]
+    #[test_case(json!({"error": UNSAFE_ERROR_CODE}), LoginErrorKind::Rejected ; "unsafe_code")]
+    #[test_case(json!({"token_type": "bearer"}), LoginErrorKind::InvalidResponse ; "missing_token")]
+    #[test_case(json!({"access_token": "two words"}), LoginErrorKind::InvalidResponse ; "unsafe_token")]
+    fn oauth_errors_on_http_200_end_the_login(reply: JsonValue, expected: LoginErrorKind) {
         let io = FakeIo::new(vec![(HTTP_OK, challenge(HOST)), (HTTP_OK, reply)]);
 
-        let error = message(run(&io, HOST).err().unwrap());
+        let error = run(&io, HOST).unwrap_err();
 
-        assert!(error.contains(expected), "{error}");
-        assert!(!error.contains(DEVICE_CODE));
+        assert_eq!(error.kind(), &expected);
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(DEVICE_CODE), "{shown}");
+        assert!(!shown.contains(UNSAFE_ERROR_CODE), "{shown}");
     }
 
     #[test_case(302 ; "redirect_not_followed")]
@@ -1277,9 +1302,10 @@ mod tests {
     fn unexpected_status_ends_the_login(status: u16) {
         let io = FakeIo::new(vec![(HTTP_OK, challenge(HOST)), (status, json!("<html>"))]);
 
-        let error = message(run(&io, HOST).err().unwrap());
+        let error = run(&io, HOST).unwrap_err();
 
-        assert!(error.contains(&format!("HTTP {status}")), "{error}");
+        assert_eq!(error.kind(), &LoginErrorKind::Rejected);
+        assert_eq!(error.status(), Some(status));
         assert_eq!(io.requests.borrow().len(), 2);
     }
 
@@ -1289,9 +1315,7 @@ mod tests {
         short["expires_in"] = json!(10);
         let io = FakeIo::new(vec![(HTTP_OK, short), pending()]);
 
-        let error = message(run(&io, HOST).err().unwrap());
-
-        assert_eq!(error, DEVICE_EXPIRED);
+        assert_eq!(kind(run(&io, HOST)), LoginErrorKind::Expired);
         assert_eq!(io.sleep_secs(), [8, 2]);
         assert_eq!(io.requests.borrow().len(), 2);
     }
@@ -1307,7 +1331,7 @@ mod tests {
         replies.extend(std::iter::repeat_with(pending).take(polls));
         let io = FakeIo::new(replies);
 
-        assert_eq!(message(run(&io, HOST).err().unwrap()), DEVICE_EXPIRED);
+        assert_eq!(kind(run(&io, HOST)), LoginErrorKind::Expired);
         assert!(io.elapsed.get() <= MAX_LOGIN_DURATION);
     }
 
@@ -1316,6 +1340,8 @@ mod tests {
     #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!("https://evil.example/login/device") ; "other_origin")]
     #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!("http://myco.ghe.com/login/device") ; "insecure_uri")]
     #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!(format!("https://myco.ghe.com/login/device?code={DEVICE_CODE}")) ; "uri_leaks_device_code")]
+    #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!(format!("https://myco.ghe.com/{}", "a".repeat(MAX_VERIFICATION_URI_LEN))) ; "oversized_uri")]
+    #[test_case(|c: &mut JsonValue| c["verification_uri"] = json!("https://myco.ghe.com@evil.example/login/device") ; "forged_authority")]
     #[test_case(|c: &mut JsonValue| c["expires_in"] = json!(0) ; "zero_expiry")]
     #[test_case(|c: &mut JsonValue| c["device_code"] = json!("x".repeat(MAX_DEVICE_CODE_LEN + 1)) ; "oversized_device_code")]
     fn malformed_challenges_are_rejected(edit: fn(&mut JsonValue)) {
@@ -1323,9 +1349,34 @@ mod tests {
         edit(&mut reply);
         let io = FakeIo::new(vec![(HTTP_OK, reply)]);
 
-        let error = message(run(&io, HOST).err().unwrap());
+        assert_eq!(kind(run(&io, HOST)), LoginErrorKind::InvalidResponse);
+        assert_eq!(io.requests.borrow().len(), 1);
+    }
 
-        assert_eq!(error, DEVICE_MALFORMED);
+    #[test]
+    fn the_shown_challenge_never_carries_the_device_code() {
+        let io = FakeIo::new(vec![(HTTP_OK, challenge(HOST))]);
+
+        let (shown, _) = begin_with(&io, account_on(HOST)).unwrap();
+
+        assert!(!format!("{shown:?}").contains(DEVICE_CODE));
+        assert!(matches!(
+            shown,
+            Challenge::DeviceCode { user_code, .. } if user_code == USER_CODE
+        ));
+    }
+
+    #[test]
+    fn cancelling_stops_polling_before_the_next_request() {
+        let io = FakeIo::new(vec![(HTTP_OK, challenge(HOST))]);
+        let (_, pending) = begin_with(&io, account_on(HOST)).unwrap();
+        let cancel = LoginCancel::default();
+        cancel.cancel();
+
+        assert_eq!(
+            kind(device_token(&io, &pending, &cancel)),
+            LoginErrorKind::Cancelled
+        );
         assert_eq!(io.requests.borrow().len(), 1);
     }
 
@@ -1341,15 +1392,16 @@ mod tests {
     }
 
     #[test]
-    fn device_code_error_reports_only_the_code() {
+    fn a_device_code_error_reports_only_its_status() {
         let io = FakeIo::new(vec![(
             HTTP_OK,
             json!({"error": "unauthorized_client", "error_description": DEVICE_CODE}),
         )]);
 
-        let error = message(run(&io, HOST).err().unwrap());
+        let error = run(&io, HOST).unwrap_err();
 
-        assert!(error.ends_with("unauthorized_client"), "{error}");
+        assert_eq!(error.kind(), &LoginErrorKind::Rejected);
+        assert!(!format!("{error} {error:?}").contains(DEVICE_CODE));
     }
 
     #[test_case(CopilotAccount::Public, PUBLIC_HOST, None ; "public")]
@@ -1361,7 +1413,8 @@ mod tests {
     ) {
         let io = FakeIo::new(vec![(HTTP_OK, challenge(host)), granted()]);
 
-        let token = login_with(&io, &account, |_| {}).unwrap();
+        let (_, pending) = begin_with(&io, account.clone()).unwrap();
+        let token = device_token(&io, &pending, &LoginCancel::default()).unwrap();
         let login = login_credential(&account, token, AccountIdentity::default());
 
         assert_eq!(

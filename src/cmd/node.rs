@@ -8,8 +8,8 @@ use caudra_agent::worktree::Backend;
 #[cfg(unix)]
 use caudra_serve::TerminalHolders;
 use caudra_serve::{
-    HeadlessNode, HostSessions, LinkStore, LiveNodePolicy, NodeLabel, NodeParts, NodePolicy,
-    Projects, Roots, StatusFeed, print_line,
+    HeadlessNode, HostSessions, LimitDefaults, LinkStore, LiveNodePolicy, NodeError, NodeLabel,
+    NodeParts, Projects, StatusFeed, print_line,
 };
 use caudra_storage::{StateDir, hold_instance, paths};
 use color_eyre::Result;
@@ -24,13 +24,14 @@ use super::serve::{SharedHost, told_to};
 use crate::cli::Cli;
 use crate::setup;
 
-/// A hub may start sessions on a `caudra node` unless `[link]` says not.
+/// A hub may start sessions on a `caudra node` unless the link limits say
+/// not.
 const NODE_ALLOWS_NEW_SESSIONS: bool = true;
 
 /// `caudra node`: serves this machine to the hubs it paired with, inside
-/// `roots`, or `[link] roots`, or the current directory, until stopped, as
-/// `name` to a hub that has no name for it yet. Exits at once, before any
-/// dial, when the link storage refuses.
+/// the link limits, until stopped, as `name` to a hub that has no name for
+/// it yet. `roots` replace the roots of the machine's own limits. Exits at
+/// once, before any dial, when the link storage refuses.
 pub fn run(
     roots: Vec<PathBuf>,
     hubs: Vec<String>,
@@ -52,7 +53,10 @@ pub fn run(
             ephemeral_root,
             logging,
         },
-    ) = node_parts(served, roots, hubs, name)?;
+    ) = match node_parts(&store, served, roots, hubs, name)? {
+        Ok(prepared) => prepared,
+        Err(error) => return Ok(failed(&error)),
+    };
     #[cfg(unix)]
     let holders = TerminalHolders::of_node(&parts.state_dir);
     let node = match HeadlessNode::start(store, parts) {
@@ -83,14 +87,16 @@ pub fn run(
 
 /// What `caudra node` serves its hubs with, from what `acp::prepare` set up,
 /// and the guards to hold while it runs: the host of its sessions, held to
-/// its `[link]` policy inside `roots`, else `[link] roots`, else the current
-/// directory.
+/// the link limits in force, with `roots`, else the current directory, where
+/// the machine's own limits name none. Fails inside when the limits do not
+/// load.
 fn node_parts(
+    store: &LinkStore,
     served: Served,
     roots: Vec<PathBuf>,
     hubs: Vec<String>,
     name: Option<NodeLabel>,
-) -> Result<(NodeParts, ServedGuards)> {
+) -> Result<Result<(NodeParts, ServedGuards), NodeError>> {
     let Served {
         params,
         storage,
@@ -107,18 +113,19 @@ fn node_parts(
         messaging: _,
         memory_sync,
     } = served;
-    let roots = match (roots.is_empty(), link.roots.is_empty()) {
-        (false, _) => roots,
-        (true, false) => link.roots,
-        (true, true) => vec![env::current_dir().context("resolve the current directory")?],
+    let defaults = LimitDefaults {
+        allow_new_sessions: NODE_ALLOWS_NEW_SESSIONS,
+        replace_roots: !roots.is_empty(),
+        roots: if roots.is_empty() {
+            vec![env::current_dir().context("resolve the current directory")?]
+        } else {
+            roots
+        },
     };
-    let roots = Arc::new(Roots::new(&roots).context("resolve the node's roots")?);
-    let policy = LiveNodePolicy::from(NodePolicy {
-        allow_new_sessions: link.allow_new_sessions.unwrap_or(NODE_ALLOWS_NEW_SESSIONS),
-        roots,
-        max_permission_mode: link.max_permission_mode,
-        services: link.services,
-    });
+    let policy = match store.node_policy(&defaults) {
+        Ok(policy) => LiveNodePolicy::from(policy),
+        Err(error) => return Ok(Err(error)),
+    };
     let status = StatusFeed::default();
     let host = caudra_acp::host(params, storage.clone(), Some(told_to(&status)));
     let host = Arc::new(SharedHost::for_hubs(host, policy.clone()));
@@ -146,8 +153,9 @@ fn node_parts(
         peer_host: peer_host.as_deref().cloned(),
         mail_hub: link.mail_hub,
         memory: memory_sync,
+        limits: Some(defaults),
     };
-    Ok((parts, guards))
+    Ok(Ok((parts, guards)))
 }
 
 #[cfg(all(test, unix))]

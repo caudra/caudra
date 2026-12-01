@@ -168,7 +168,7 @@ async function connect(page: Page) {
   const token = await gh("auth", "token", "--hostname", HOST)
   await openSettings(page)
   await page.getByTestId("open-integrations").click()
-  const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
+  const settings = page.getByRole("main")
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
   await service.getByRole("button", { name: "Add connection", exact: true }).click()
   await service.getByRole("radio", { name: "Token", exact: true }).check()
@@ -179,7 +179,7 @@ async function connect(page: Page) {
   }
   await write(page, "/api/integrations/connections", "POST", 201, () => service.getByRole("button", { name: "Connect", exact: true }).click())
   await expect(service.getByText("Connected", { exact: true })).toBeVisible()
-  await settings.getByRole("button", { name: "Close", exact: true }).click()
+  await page.getByTestId("leave-fleet").click()
   await hideSidebarSheet(page)
 }
 

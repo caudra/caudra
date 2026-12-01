@@ -24,9 +24,9 @@ import {
   DialogTitle,
 } from "#web/components/ui/dialog"
 import { useSidebar } from "#web/components/ui/sidebar"
-import { DevicesPanel } from "#web/devices/devices-panel"
 import { requestDocsSearch } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
+import type { FleetAddress } from "#web/fleet/layout"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { isSignedIn } from "#web/lib/server-status"
@@ -44,15 +44,16 @@ import {
   standalone,
   type Keybinding,
 } from "#web/lib/keybindings"
-import { NodesPanel } from "#web/nodes/nodes-panel"
 import { WebhooksPanel } from "#web/webhooks/webhooks-panel"
 import { InboxPanel } from "#web/inbox/inbox-panel"
 import { WatchSheet } from "#web/watch/watch-sheet"
-import { usePanel } from "#web/router"
+import { useLeaveFleet, usePanel } from "#web/router"
+import { SELF_NODE } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
 import { openChildOf, StoreContext, useApp, webhooksOn } from "@/store"
 import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "#web/lib/toast"
+import type { PaletteAction } from "#web/palette/palette"
 import { recordVisit } from "#web/palette/ranking"
 import { shownOrder, stepped } from "@/sessions/organization"
 import { RENAME_KEY } from "#web/sessions/rename-form"
@@ -74,11 +75,12 @@ import { followInboxRequests, openedForInbox } from "#web/push/open-inbox"
 const WorkbenchPicker = lazy(() => import("#web/workbench/picker"))
 const Palette = lazy(() => import("#web/palette/palette"))
 const AccountsPanel = lazy(() => import("#web/accounts/panel"))
-const IntegrationsDialog = lazy(() => import("#web/integrations/settings-dialog"))
 const IssuesDialog = lazy(() => import("#web/integrations/issues/dialog"))
 const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
 /** Bindings the palette leaves out: itself, and the other keys of one action. */
 const PALETTE_SKIPS = new Set(["palette", "new-tab-alt", "new-tab-app"])
+/** Bindings that work on a fleet page as they are. Any other returns to the workspace first. */
+const FLEET_BINDINGS = new Set(["help", "palette"])
 /** What the keyboard does on a focused sidebar row, on a question, or in a text field, beside the shell's keys. */
 const FIELD_KEYS: [string, [string, string][]][] = [
   ["Sidebar", [
@@ -188,6 +190,8 @@ function ShellPalette({ close, bindings, shell }: { close: () => void; bindings:
   const openPullRequests = useOpenPullRequests()
   const openInTab = useOpenInTab()
   const { data: integrations } = useIntegrations()
+  const leave = useLeaveFleet()
+  const inWorkspace = (action: PaletteAction): PaletteAction => ({ ...action, run: () => { leave(); action.run() } })
   const requestsNoun = searchNoun((integrations?.connections ?? []).filter(connection => !worktree?.remote || sameHost(connection.host, worktree.remote.host)).flatMap(connection => {
     const descriptor = integrations?.integrations.find(descriptor => descriptor.id === connection.integration)
     return descriptor?.capabilities.change_requests ? [{ descriptor }] : []
@@ -195,17 +199,20 @@ function ShellPalette({ close, bindings, shell }: { close: () => void; bindings:
   return (
     <Palette
       close={close}
+      reveal={leave}
       actions={[
         ...bindings
           .filter((binding) => binding.run && !PALETTE_SKIPS.has(binding.id))
           .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
-        ...(online ? [{ id: "new-session", label: NEW_SESSION, run: shell.newSession }] : []),
-        { id: "new-file", label: NEW_FILE, run: () => openUntitled(activeGroup) },
-        ...(editorShown ? [{ id: "change-language", label: CHANGE_LANGUAGE, run: () => chooseLanguage(shownTab) }] : []),
-        ...chatActions,
+        ...[
+          ...(online ? [{ id: "new-session", label: NEW_SESSION, run: shell.newSession }] : []),
+          { id: "new-file", label: NEW_FILE, run: () => openUntitled(activeGroup) },
+          ...(editorShown ? [{ id: "change-language", label: CHANGE_LANGUAGE, run: () => chooseLanguage(shownTab) }] : []),
+          ...chatActions,
+          ...(online && boardTree ? [{ id: "open-board", label: "Open board", run: () => openInTab.board(worktreeRefOf(boardTree)) }] : []),
+          ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
+        ].map(inWorkspace),
         ...settingsActions(shell, online, webhooks),
-        ...(online && boardTree ? [{ id: "open-board", label: "Open board", run: () => openInTab.board(worktreeRefOf(boardTree)) }] : []),
-        ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
         ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
       ]}
     />
@@ -220,11 +227,15 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
   const [newTab, setNewTab] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | "accounts" | "integrations" | "webhooks" | "inbox" | "issues" | "restart" | null>(null)
+  const [sheet, setSheet] = useState<"accounts" | "webhooks" | "inbox" | "issues" | "restart" | null>(null)
   const returnFromHelp = useFocusReturn(help)
   const returnFromSheet = useFocusReturn(sheet !== null)
-  const shell = useMemo<Shell>(
-    () => ({
+  const shell = useMemo<Shell>(() => {
+    const show = (to: FleetAddress) => {
+      setSheet(null)
+      void router.navigate({ to })
+    }
+    return {
       openPalette: () => setPalette(true),
       newSession: () => {
         const state = store.getState()
@@ -232,17 +243,23 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         void router.navigate({ to: "/", search: { panel: "chat" } })
       },
       openHelp: () => setHelp(true),
-      openDevices: () => setSheet("devices"),
+      openDevices: () => show("/hub/devices"),
       openAccounts: () => setSheet("accounts"),
-      openNodes: () => setSheet("nodes"),
-      openIntegrations: () => setSheet("integrations"),
+      openNodes: () => show("/nodes"),
+      openSettings: () => {
+        setSheet(null)
+        void router.navigate({ to: "/nodes/$node/settings", params: { node: SELF_NODE } })
+      },
+      openIntegrations: () => show("/hub/integrations"),
+      openConnect: () => show("/hub/connect"),
+      openPush: () => show("/hub/push"),
       openWebhooks: () => setSheet("webhooks"),
       openInbox: () => setSheet("inbox"),
       openIssues: () => setSheet("issues"),
       askRestart: () => setSheet("restart"),
-    }),
-    [store, router]
-  )
+    }
+  }, [store, router])
+  const leave = useLeaveFleet()
   const { panel, setPanel } = usePanel()
   const docs = useDocsNavigation()
   const { toggleSidebar } = useSidebar()
@@ -279,7 +296,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     if (active) recordVisit(localStorage, active)
   }, [active])
   const mac = /Mac|iPhone|iPad/.test(navigator.platform)
-  const bindings: Keybinding[] = [
+  const keys: Keybinding[] = [
     {
       id: "new-tab",
       keys: NEW_TAB_KEYS.ctrl,
@@ -412,6 +429,10 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       when: shellContext,
     })),
   ]
+  const bindings = keys.map((binding) => {
+    const run = binding.run
+    return run && !FLEET_BINDINGS.has(binding.id) ? { ...binding, run: () => { leave(); run() } } : binding
+  })
   useEffect(() => {
     const handle = (event: KeyboardEvent) =>
       dispatchKey(event, bindings, keyContext(event.target, online), mac)
@@ -435,16 +456,6 @@ export function Shortcuts({ children }: { children: ReactNode }) {
           <ShellPalette close={() => setPalette(false)} bindings={bindings} shell={shell} />
         </Suspense>
       )}
-      <DevicesPanel
-        open={sheet === "devices"}
-        onOpenChange={(open) => setSheet(open ? "devices" : null)}
-        onCloseAutoFocus={returnFromSheet}
-      />
-      <NodesPanel
-        open={sheet === "nodes"}
-        onOpenChange={(open) => setSheet(open ? "nodes" : null)}
-        onCloseAutoFocus={returnFromSheet}
-      />
       <WebhooksPanel
         open={sheet === "webhooks"}
         onOpenChange={(open) => setSheet(open ? "webhooks" : null)}
@@ -459,9 +470,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       <WatchSheet />
       <PageTitle />
       <SeenSessions />
-      {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
-      {sheet === "accounts" && <Suspense fallback={null}><AccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
+      {sheet === "accounts" && <Suspense fallback={null}><AccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} openNodes={shell.openNodes} openNode={(node) => { setSheet(null); void router.navigate({ to: "/nodes/$node/accounts", params: { node } }) }} /></Suspense>}
       <Dialog open={help} onOpenChange={setHelp}>
         <DialogContent
           className="sm:max-w-lg"

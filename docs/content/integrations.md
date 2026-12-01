@@ -18,7 +18,7 @@ This page says pull request throughout. On GitLab, the same controls name merge 
 
 ## Connect a service
 
-Open **Settings** > **Integrations**, or run **Integrations** from the command palette. Each service has a card that lists its connections. **Add connection** on the card opens the form.
+Open **Settings** > **Integrations**, or run **Integrations** from the command palette, to open the `/hub/integrations` [page](/docs/serve/#server-pages). Each service has a card that lists its connections. **Add connection** on the card opens the form.
 
 - **GitHub.** Enter the host, which is `github.com` or your GitHub Enterprise Server host. Then pick one way to sign in:
   - **Token.** Paste a personal access token. **Create a token** opens GitHub's token page. The token needs read access to the repositories you open, and write access to pull requests and issues for reviews and merges. Other actions need the matching permission on GitHub, and Caudra hides or disables an action your account cannot take.

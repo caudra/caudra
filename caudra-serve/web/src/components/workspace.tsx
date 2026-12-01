@@ -17,7 +17,7 @@ import { isEdgeSwipe, type Point } from "#web/lib/edge-swipe"
 import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type PanelSelection } from "#web/lib/layout"
 import { undoToast } from "#web/lib/toast"
 import { useArtifactAutoOpen } from "#web/media/auto-open"
-import { usePanel } from "#web/router"
+import { useFleetShown, usePanel } from "#web/router"
 import { useApp } from "@/store"
 import { useCaudraFilesView } from "#web/workbench/files-view-setting"
 import { fileLocation } from "@/workbench/model"
@@ -227,7 +227,8 @@ export function Workspace() {
   useArtifactAutoOpen(isMobile)
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
   useEffect(() => { if (sessionId !== null) setOpenMobile(false) }, [sessionId, setOpenMobile])
-  useSwipeBack(isMobile, () => panel === "chat" ? setOpenMobile(true) : setPanel("chat"))
+  const fleet = useFleetShown()
+  useSwipeBack(isMobile && !fleet, () => panel === "chat" ? setOpenMobile(true) : setPanel("chat"))
   const { open } = useDocsNavigation()
   return <DocsLinks.Provider value={open}>
     {isMobile ? <>

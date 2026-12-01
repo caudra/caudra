@@ -7,15 +7,17 @@ use std::path::{Path, PathBuf};
 use caudra_agent::pstack::roles::{self, Kind};
 use caudra_config::config_file::{load_global_config, project_config_path};
 use caudra_config::settings_file::{GlobalSettingsFile, ProjectSettings};
-use caudra_config::websearch::{BACKENDS_KEY, GlobalWebsearchFile, MODE_KEY, WebsearchConfig};
+use caudra_config::websearch::{
+    BACKENDS_KEY, GlobalWebsearchFile, MODE_KEY, WebsearchConfig, environment_backends,
+    environment_mode,
+};
 use caudra_workcell::WebsearchControl;
 use flume::{Receiver, TryRecvError};
 
 use super::App;
 use crate::components::settings_modal::{
     PstackAction, PstackRoles, RoleEdit, SettingsAction, SettingsData, SettingsEdit, SettingsFiles,
-    SettingsModal, SettingsReply, SettingsRequest, apply_role_edit, environment_backends,
-    environment_mode,
+    SettingsModal, SettingsReply, SettingsRequest, apply_role_edit,
 };
 use crate::components::{Action, Overlay};
 use crate::repaint::Dirty;

@@ -13,7 +13,7 @@ use caudra_link::control::{Counter, Hello, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
-    CloseCode, HubAuthenticator, HubTrust, Invitation, Link, LinkOptions, NodeIdentity,
+    CloseCode, HubAuthenticator, HubTrust, Invitation, Link, LinkOptions, Management, NodeIdentity,
     PublicIdentity, Session,
 };
 use test_case::test_case;
@@ -114,9 +114,14 @@ impl Call {
                 .unwrap(),
             Self::Admit => {
                 assert!(
-                    hub.admit(&id, SELF_NAMED.parse::<NodeLabel>().ok())
-                        .await
-                        .is_some()
+                    hub.admit(
+                        &id,
+                        SELF_NAMED.parse::<NodeLabel>().ok(),
+                        Management::Operational,
+                        None,
+                    )
+                    .await
+                    .is_some()
                 );
                 assert_eq!(registry.list().unwrap()[0].label(), SELF_NAMED);
             }

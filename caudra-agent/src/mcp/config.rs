@@ -18,7 +18,7 @@ use super::kind::McpServerKind;
 use super::protocol::ServerDiscovery;
 use crate::permissions::canonical_json_sha256;
 use crate::tools::is_builtin_tool;
-use caudra_config::atomic_file::{self, AtomicFileError};
+use caudra_config::atomic_file::{self, AtomicFileError, Locking};
 use caudra_config::interpolation::{self, Lookup};
 use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MCP_FILE, MCP_FORMAT};
 use caudra_config::migration::{self, ConfigFormat, ReadError};
@@ -876,9 +876,14 @@ fn write_enabled(
         .as_table_like_mut()
         .ok_or_else(|| McpError::Config(format!("[mcp.{server_name}] is not a table")))?;
     set_value(server, ENABLED_KEY, Value::from(enabled));
-    atomic_file::commit(config_path, &revision, doc.to_string().as_bytes())
-        .map(drop)
-        .map_err(file_error)
+    atomic_file::commit(
+        config_path,
+        &revision,
+        doc.to_string().as_bytes(),
+        Locking::BestEffort,
+    )
+    .map(drop)
+    .map_err(file_error)
 }
 
 /// Whether `text`, the global MCP file at `path` in the latest format, loads.

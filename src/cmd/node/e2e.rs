@@ -5,6 +5,7 @@
 //! fresh, because a session's store resolves from the process's own.
 
 mod commissions;
+mod hub_accounts;
 mod messaging;
 mod tui;
 mod tui_stack;
@@ -726,6 +727,7 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
             &store,
             invitation["urls"][0].as_str().unwrap(),
             Some(HUB_LABEL),
+            true,
         )
         .unwrap();
         let cli = Cli::try_parse_from(["caudra", "node"]).unwrap();
@@ -747,11 +749,13 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
         let project = root.join(PROJECT_DIRECTORY);
         git_init(&project);
         let (parts, _guards) = node_parts(
+            &store,
             served,
             vec![root],
             Vec::new(),
             NODE_NAME.parse::<NodeLabel>().ok(),
         )
+        .unwrap()
         .unwrap();
         let node = HeadlessNode::start(store, parts).unwrap();
         let id = hub.until_linked();

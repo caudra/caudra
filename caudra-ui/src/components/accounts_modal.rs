@@ -39,6 +39,11 @@ const IN_USE_MARK: &str = "●";
 const IDLE_MARK: &str = "○";
 const MARK_CHARS: usize = 1;
 const SEPARATOR: &str = " · ";
+/// What a hub account's name shows with, as `work (hub)`.
+const HUB_SUFFIX: &str = " (hub)";
+const HUB_SUBSCRIPTION: &str = "hub subscription";
+const HUB_KEY: &str = "hub key";
+const HUB_UNREACHABLE: &str = "hub unreachable";
 const INDENT: &str = "  ";
 const GAUGE_CELLS: usize = 10;
 const FULL_PERCENT: f32 = 100.0;
@@ -1113,9 +1118,13 @@ fn account_row(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
+    let name = match &account.hub_account {
+        Some(hub_account) => format!("{hub_account}{HUB_SUFFIX}"),
+        None => account.name.clone(),
+    };
     let label = match several {
-        true => format!("{mark} {}{SEPARATOR}{}", pool.display, account.name),
-        false => format!("{mark} {}", account.name),
+        true => format!("{mark} {}{SEPARATOR}{name}", pool.display),
+        false => format!("{mark} {name}"),
     };
     AccountRow {
         key: RowKey {
@@ -1126,7 +1135,10 @@ fn account_row(
         detail: account_detail(account, view.now_ms),
         info,
         tier: account.tier,
-        signed_out: account.kind == AccountKind::SignedOut,
+        signed_out: matches!(
+            account.kind,
+            AccountKind::SignedOut | AccountKind::HubUnreachable
+        ),
     }
 }
 
@@ -1148,6 +1160,11 @@ pub(crate) fn account_detail(account: &AccountStatus, now_ms: u64) -> String {
         )],
         AccountKind::Keyless => vec!["no key needed".into()],
         AccountKind::SignedOut => vec!["signed out".into()],
+        AccountKind::HubSubscription => {
+            vec![plan.clone().unwrap_or_else(|| HUB_SUBSCRIPTION.into())]
+        }
+        AccountKind::HubKey => vec![HUB_KEY.into()],
+        AccountKind::HubUnreachable => vec![HUB_UNREACHABLE.into()],
     };
     details.extend(email.as_ref().or(organization.as_ref()).cloned());
     if account.fallback {
@@ -1403,6 +1420,7 @@ pub(crate) mod tests {
     fn account(name: &str, kind: AccountKind, billing: Billing) -> AccountStatus {
         AccountStatus {
             name: name.into(),
+            hub_account: None,
             kind,
             billing,
             fallback: false,

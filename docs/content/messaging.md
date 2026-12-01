@@ -38,18 +38,18 @@ warning: No decision engine is configured, so messages are delivered unscreened.
 It checks these, in order:
 
 - The `agent_messaging` and `serve` switches.
-- Whether `[link] services` carries `mail`.
+- Whether the [link limits](/docs/serve/#link-limits) serve `mail`.
 - The hub that holds this machine's mail, which is this machine's server or a paired hub, and whether it answers. With no hub, the check says how to start or pair one.
 - Whether the hub's owner paused mail.
 - This machine's [persistent agents](#persistent-agents), and whether mail wakes each one now.
 - The decision engine that [screens received messages](/docs/permissions/#screening-received-messages). With no engine, or with `content_screening` off, messages are delivered unscreened, and the check warns.
 - Push notifications, when the hub is this machine's server.
 
-The hub answers the same check, as it sees it, at [`GET /api/messaging/status`](#agents-and-the-inbox-over-http). `/peers` runs the check too, each time it opens or you refresh it. Above the Sessions list, it shows the lines that are not `ok`, or `Messaging setup: ready` when every line is `ok`. It leaves out the `[link] services` line and push notifications, which a TUI does not read. A tab attached to a session running in another process shows no check.
+The hub answers the same check, as it sees it, at [`GET /api/messaging/status`](#agents-and-the-inbox-over-http). `/peers` runs the check too, each time it opens or you refresh it. Above the Sessions list, it shows the lines that are not `ok`, or `Messaging setup: ready` when every line is `ok`. It leaves out the link limits line and push notifications, which a TUI does not read. A tab attached to a session running in another process shows no check.
 
 ## The hub
 
-Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default, and the hub's `mail` [scope](/docs/serve/#node-scopes) for that node. The hub wakes the node's persistent agents only with the `mail:wake` scope. Pairing grants both. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
+Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which the [link limits](/docs/serve/#link-limits) allow by default, and the hub's `mail` [scope](/docs/serve/#node-scopes) for that node. The hub wakes the node's persistent agents only with the `mail:wake` scope. Pairing grants both. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
 
 A process that links to several hubs sends its mail through one of them: the hub that `[link] mail_hub` names by id or label, else the server on this machine, else the only hub it links to. With several paired hubs and no local server, set `mail_hub`, or the process does not take part in messaging and logs which key to set.
 

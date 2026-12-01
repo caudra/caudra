@@ -148,6 +148,13 @@ impl OpenHeader {
     }
 }
 
+/// The wire version of a header, read before its fields, which another
+/// version may name differently.
+#[derive(Deserialize)]
+struct Versioned {
+    v: u16,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum OpenResponse {
@@ -638,9 +645,12 @@ async fn negotiate(
         let mut stream = incoming
             .await
             .map_err(|_| LinkError::Closed(CloseCode::LinkLost))?;
-        let header: OpenHeader = read_json(&mut stream, MAX_HANDSHAKE).await?;
-        if header.v != WIRE_VERSION
-            || header.kind != ChannelKind::Control.as_str()
+        let opened = read_bytes(&mut stream, MAX_HANDSHAKE).await?;
+        if serde_json::from_slice::<Versioned>(&opened)?.v != WIRE_VERSION {
+            return Err(LinkError::Closed(CloseCode::VersionMismatch));
+        }
+        let header: OpenHeader = serde_json::from_slice(&opened)?;
+        if header.kind != ChannelKind::Control.as_str()
             || header.controller.is_empty()
             || header.request_id.is_empty()
         {

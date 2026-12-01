@@ -1,15 +1,17 @@
-//! `GET /api/accounts`: every provider account `/accounts` in the TUI lists,
-//! with where its quota stands, and `POST /api/accounts/refresh`, which asks
-//! every subscription for a new reading, as `Ctrl+R` there does, and answers
-//! before they do. The list never carries a credential, a masked key, an
-//! environment variable, or an account's email or id at its provider.
+//! `GET manage/accounts`: every provider account `/accounts` in the node's
+//! TUI lists, with where its quota stands, and `POST
+//! manage/accounts/refresh`, which asks every subscription for a new
+//! reading, as `Ctrl+R` there does, and answers before they do. The list
+//! never carries a credential, a masked key, an environment variable, or an
+//! account's email or id at its provider.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::State;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use caudra_config::providers::{ProvidersConfig, resolve_display_name};
 use caudra_providers::accounts::{
     AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow, fetch_account_usage,
@@ -24,12 +26,21 @@ use jiff::Timestamp;
 use serde::Serialize;
 use tokio::task;
 
+use super::ManageGuard;
+use super::logins::Logins;
 use crate::Access;
-use crate::routes::AppState;
+use crate::node::NodeState;
 
-pub(crate) const ACCOUNTS_PATH: &str = "/api/accounts";
-pub(crate) const ACCOUNTS_REFRESH_PATH: &str = "/api/accounts/refresh";
+pub(crate) const ACCOUNTS_PATH: &str = "/manage/accounts";
+pub(crate) const ACCOUNTS_REFRESH_PATH: &str = "/manage/accounts/refresh";
+/// The operations [`super::Capabilities`] lists for these routes.
+pub(super) const READ_OPERATION: &str = "accounts.read";
+pub(super) const REFRESH_OPERATION: &str = "accounts.refresh";
 const FULL_PERCENT: f32 = 100.0;
+/// What a provider's error logs say, which never quote the provider's
+/// answer: it may echo a credential or an account's email.
+const LEFT_OUT: &str = "provider left out of the accounts list";
+const NO_NEW_READING: &str = "no new quota reading";
 const MILLIS_PER_SECOND: u64 = 1_000;
 
 /// Where the accounts and their quota readings come from.
@@ -61,7 +72,12 @@ impl AccountSource for Registry {
                     pool,
                 }),
                 Err(error) => {
-                    tracing::warn!(%provider, %error, "provider left out of the accounts list");
+                    tracing::warn!(
+                        %provider,
+                        kind = error.kind(),
+                        status = error.status(),
+                        "{LEFT_OUT}"
+                    );
                     None
                 }
             })
@@ -75,20 +91,23 @@ impl AccountSource for Registry {
 
 #[cfg(test)]
 pub(crate) fn source(access: &Access) -> Arc<dyn AccountSource> {
-    access
-        .accounts
-        .clone()
-        .unwrap_or_else(|| Arc::new(Registry))
+    access.accounts.clone().unwrap_or_else(registry)
 }
 
 #[cfg(not(test))]
 pub(crate) fn source(_: &Access) -> Arc<dyn AccountSource> {
+    registry()
+}
+
+/// The accounts of this machine's providers' registry.
+pub(crate) fn registry() -> Arc<dyn AccountSource> {
     Arc::new(Registry)
 }
 
 pub(crate) struct Accounts {
     source: Arc<dyn AccountSource>,
     refreshing: AtomicBool,
+    pub logins: Logins,
 }
 
 impl Accounts {
@@ -96,6 +115,7 @@ impl Accounts {
         Self {
             source,
             refreshing: AtomicBool::new(false),
+            logins: Logins::default(),
         }
     }
 
@@ -106,14 +126,23 @@ impl Accounts {
             return;
         }
         let refreshing = Refreshing(self);
-        task::spawn_blocking(move || {
-            let source = &refreshing.0.source;
-            for (provider, account) in subscriptions(&source.pools()) {
-                if let Err(error) = source.read_quota(&provider, &account) {
-                    tracing::warn!(%provider, %account, %error, "no new quota reading");
-                }
-            }
-        });
+        task::spawn_blocking(move || read_subscriptions(refreshing.0.source.as_ref()));
+    }
+}
+
+/// Asks every signed-in subscription `source` lists for a new reading, one
+/// after another.
+fn read_subscriptions(source: &dyn AccountSource) {
+    for (provider, account) in subscriptions(&source.pools()) {
+        if let Err(error) = source.read_quota(&provider, &account) {
+            tracing::warn!(
+                %provider,
+                %account,
+                kind = error.kind(),
+                status = error.status(),
+                "{NO_NEW_READING}"
+            );
+        }
     }
 }
 
@@ -151,6 +180,10 @@ pub(crate) struct ProviderAccounts {
 #[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
 pub(crate) struct Account {
     pub name: String,
+    /// The hub's own name for an account the hub lends, which the page
+    /// shows as `work (hub)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_account: Option<String>,
     pub kind: Kind,
     pub state: AccountState,
     pub pinned: bool,
@@ -185,6 +218,8 @@ pub(crate) enum AccountState {
     Low,
     Spent,
     SignedOut,
+    /// A hub account with no lease while its hub is unreachable.
+    HubUnreachable,
 }
 
 #[derive(Debug, Serialize)]
@@ -197,13 +232,13 @@ pub(crate) struct Window {
     pub resets_at: Option<Timestamp>,
 }
 
-pub(crate) fn routes() -> Router<Arc<AppState>> {
+pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(ACCOUNTS_PATH, get(list))
         .route(ACCOUNTS_REFRESH_PATH, post(refresh))
 }
 
-async fn list(State(state): State<Arc<AppState>>) -> Result<Json<AccountsList>, StatusCode> {
+async fn list(State(state): State<Arc<NodeState>>) -> Result<Json<AccountsList>, StatusCode> {
     let accounts = Arc::clone(&state.accounts);
     task::spawn_blocking(move || listing(accounts.source.pools(), now_millis()))
         .await
@@ -214,9 +249,20 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<AccountsList>, 
         })
 }
 
-async fn refresh(State(state): State<Arc<AppState>>) -> StatusCode {
-    Arc::clone(&state.accounts).refresh();
-    StatusCode::ACCEPTED
+/// Starts a refresh while the hub that asked still manages this node.
+async fn refresh(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+) -> Response {
+    let accounts = Arc::clone(&state.accounts);
+    match task::spawn_blocking(move || guard.commit(|| accounts.refresh())).await {
+        Ok(Ok(())) => StatusCode::ACCEPTED.into_response(),
+        Ok(Err(refusal)) => refusal.into_response(),
+        Err(error) => {
+            tracing::error!(%error, "a quota refresh did not start");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// The providers with an account, as they stand at `now_ms`.
@@ -250,20 +296,25 @@ fn listing(pools: Vec<ProviderPool>, now_ms: u64) -> AccountsList {
 
 fn listed(account: &AccountStatus, pinned: Option<&str>, now_ms: u64) -> Account {
     let kind = match account.kind {
-        AccountKind::Subscription => Kind::Subscription,
-        AccountKind::StoredKey | AccountKind::EnvKey | AccountKind::ConfigKey => Kind::ApiKey,
+        AccountKind::Subscription | AccountKind::HubSubscription => Kind::Subscription,
+        AccountKind::StoredKey
+        | AccountKind::EnvKey
+        | AccountKind::ConfigKey
+        | AccountKind::HubKey => Kind::ApiKey,
         AccountKind::Keyless => Kind::Keyless,
-        AccountKind::SignedOut => Kind::SignedOut,
+        AccountKind::SignedOut | AccountKind::HubUnreachable => Kind::SignedOut,
     };
-    let state = match (kind, account.tier) {
-        (Kind::SignedOut, _) => AccountState::SignedOut,
-        (_, AccountTier::Healthy) => AccountState::Healthy,
-        (_, AccountTier::Low) => AccountState::Low,
-        (_, AccountTier::Spent) => AccountState::Spent,
+    let state = match (account.kind, kind, account.tier) {
+        (AccountKind::HubUnreachable, ..) => AccountState::HubUnreachable,
+        (_, Kind::SignedOut, _) => AccountState::SignedOut,
+        (.., AccountTier::Healthy) => AccountState::Healthy,
+        (.., AccountTier::Low) => AccountState::Low,
+        (.., AccountTier::Spent) => AccountState::Spent,
     };
     let observed = (account.observed_at > 0).then_some(account.observed_at);
     Account {
         name: account.name.clone(),
+        hub_account: account.hub_account.clone(),
         kind,
         state,
         pinned: pinned == Some(account.name.as_str()),
@@ -290,15 +341,21 @@ fn window(reading: &QuotaWindow, now_ms: u64) -> Window {
     }
 }
 
-/// Every signed-in subscription, as `(provider, account)`. Keys report no
-/// quota to ask for.
+/// Every signed-in subscription, a hub's included, whose reading the node
+/// tells that hub, as `(provider, account)`. Keys report no quota to ask
+/// for.
 fn subscriptions(pools: &[ProviderPool]) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
             pool.accounts
                 .iter()
-                .filter(|account| account.kind == AccountKind::Subscription)
+                .filter(|account| {
+                    matches!(
+                        account.kind,
+                        AccountKind::Subscription | AccountKind::HubSubscription
+                    )
+                })
                 .map(|account| (pool.provider.clone(), account.name.clone()))
         })
         .collect()
@@ -314,6 +371,9 @@ mod tests {
     use std::sync::mpsc::{self, Sender};
     use std::time::Duration;
 
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
+
     use caudra_config::providers::SwitchStrategy;
     use caudra_providers::Billing;
     use caudra_providers::accounts::WindowKind;
@@ -323,12 +383,13 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::test_server::TestServer;
+    use crate::test_server::{TestServer, self_path};
 
     const PROVIDER: &str = "anthropic";
     const DISPLAY: &str = "Anthropic";
     const SUBSCRIPTION: &str = "work";
     const KEY: &str = "spare";
+    const HUB_SUBSCRIPTION: &str = "work-hub";
     const MASKED_KEY: &str = "sk-ant-...WXYZ";
     const ENV_VAR: &str = "ANTHROPIC_API_KEY";
     const EMAIL: &str = "ada@example.com";
@@ -343,6 +404,8 @@ mod tests {
     const SWITCH_BELOW: u8 = 5;
     const PREFER_BELOW: u8 = 20;
     const WAIT: Duration = Duration::from_secs(10);
+    const UNAUTHORIZED: u16 = 401;
+    const REFUSED_STATUS: &str = "status=401";
     /// Every field an account lists. One more is a decision to review, as
     /// none may carry a credential.
     const ACCOUNT_FIELDS: [&str; 11] = [
@@ -388,6 +451,7 @@ mod tests {
     fn account(name: &str, kind: AccountKind, tier: AccountTier) -> AccountStatus {
         AccountStatus {
             name: name.to_owned(),
+            hub_account: None,
             kind,
             billing: match kind {
                 AccountKind::Subscription => Billing::Subscription,
@@ -478,7 +542,7 @@ mod tests {
     fn accounts_need_a_sign_in(method: Method, path: &str) {
         let (server, _) = serving(both_kinds());
 
-        let refused = server.send(method, path, |request| request);
+        let refused = server.send(method, &self_path(path), |request| request);
 
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
     }
@@ -488,7 +552,7 @@ mod tests {
         let (server, _) = serving(both_kinds());
         let token = server.device_token();
 
-        let reply = server.send(Method::GET, ACCOUNTS_PATH, |request| {
+        let reply = server.send(Method::GET, &self_path(ACCOUNTS_PATH), |request| {
             request.bearer_auth(&token)
         });
 
@@ -516,7 +580,7 @@ mod tests {
         let (server, was_asked) = serving(both_kinds());
         let token = server.device_token();
 
-        let reply = server.send(Method::POST, ACCOUNTS_REFRESH_PATH, |request| {
+        let reply = server.send(Method::POST, &self_path(ACCOUNTS_REFRESH_PATH), |request| {
             request.bearer_auth(&token)
         });
 
@@ -525,6 +589,73 @@ mod tests {
             was_asked.recv_timeout(WAIT).unwrap(),
             (PROVIDER.to_owned(), SUBSCRIPTION.to_owned())
         );
+    }
+
+    #[test]
+    fn refresh_asks_for_a_hub_subscriptions_reading() {
+        let lent = account(
+            HUB_SUBSCRIPTION,
+            AccountKind::HubSubscription,
+            AccountTier::Healthy,
+        );
+        let (server, was_asked) = serving(vec![pool(AccountSelection::Auto, vec![lent])]);
+        let token = server.device_token();
+
+        let reply = server.send(Method::POST, &self_path(ACCOUNTS_REFRESH_PATH), |request| {
+            request.bearer_auth(&token)
+        });
+
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(
+            was_asked.recv_timeout(WAIT).unwrap(),
+            (PROVIDER.to_owned(), HUB_SUBSCRIPTION.to_owned())
+        );
+    }
+
+    /// A provider that refuses every reading, saying what the account is.
+    struct Refusing(Vec<PoolStatus>);
+
+    impl AccountSource for Refusing {
+        fn pools(&self) -> Vec<ProviderPool> {
+            self.0
+                .iter()
+                .map(|pool| ProviderPool {
+                    display: DISPLAY.to_owned(),
+                    pool: pool.clone(),
+                })
+                .collect()
+        }
+
+        fn read_quota(&self, _: &str, _: &str) -> Result<(), AgentError> {
+            Err(AgentError::api(
+                UNAUTHORIZED,
+                format!("{EMAIL} ({SUBJECT}) may not read {MASKED_KEY}"),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_refused_reading_logs_the_kind_of_failure_and_never_what_the_provider_said() {
+        let logs: &'static Mutex<Vec<u8>> = Box::leak(Box::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || logs.make_writer())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            read_subscriptions(&Refusing(both_kinds()));
+        });
+
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let line = logged
+            .lines()
+            .find(|line| line.contains(NO_NEW_READING))
+            .unwrap();
+        assert!(line.contains(REFUSED_STATUS), "{line}");
+        for secret in [EMAIL, SUBJECT, MASKED_KEY] {
+            assert!(!logged.contains(secret), "{secret} in {logged}");
+        }
     }
 
     #[test]
@@ -568,6 +699,7 @@ mod tests {
                 prefer_below: PREFER_BELOW,
                 accounts: vec![Account {
                     name: SUBSCRIPTION.to_owned(),
+                    hub_account: None,
                     kind: Kind::Subscription,
                     state: AccountState::Healthy,
                     pinned: true,

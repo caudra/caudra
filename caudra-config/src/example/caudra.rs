@@ -75,10 +75,10 @@ const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, b
      localhost and the addresses it listens on. The web server needs `serve = true` under \
      [experimental]. Only the global caudra.toml may hold this table, \
      and a change applies when the server starts.";
-const LINK_ABOUT: &str = "What a hub this process links to may do here: `caudra node` on \
-     a machine of its own, or the TUI. A session a hub starts, the files it reads, and the \
-     terminals it opens stay inside `roots`. Only the global caudra.toml may hold this table, and \
-     a change applies when the process starts.";
+const LINK_ABOUT: &str = "Which hubs a process links to from here: `caudra node` on a \
+     machine of its own, or the TUI. What those hubs may do here is the machine's link limits, \
+     which `caudra link limits` shows. Only the global caudra.toml may hold this table, and a \
+     change applies when the process starts.";
 const CONNECT_ABOUT: &str = "Whether `caudra serve` keeps a tunnel to a relay open, so browsers \
      and linked nodes reach it from anywhere. It needs `connect = true` under [experimental]. Only \
      the global caudra.toml may hold this table, and `caudra connect` writes `enabled` there.";

@@ -18,7 +18,7 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_config::{Config, Feature, FeatureFlags, LinkConfig, LinkService};
 use caudra_lua::PluginHost;
 use caudra_providers::{PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerAudience};
-use caudra_serve::{hub_reach, mail_command, pause_mail};
+use caudra_serve::{hub_reach, mail_command, pause_mail, services_in_force};
 use caudra_storage::StateDir;
 use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, MessageSender, StoredMessage, WorkAttempt,
@@ -101,7 +101,9 @@ fn setup_facts(state: &StateDir, config: &Config, features: FeatureFlags) -> Res
     Ok(SetupFacts {
         messaging: features.enabled(Feature::AgentMessaging),
         serve: features.enabled(Feature::Serve),
-        mail_service: Some(config.link.services.contains(&LinkService::Mail)),
+        mail_service: services_in_force(state.persistent_path())
+            .ok()
+            .map(|services| services.contains(&LinkService::Mail)),
         hub,
         screening: Some(Screening {
             engine: decisions.endpoint.map(|endpoint| endpoint.name),

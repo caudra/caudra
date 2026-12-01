@@ -231,7 +231,7 @@ impl Machine {
     pub(super) fn linked(rig: &Rig) -> Self {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
-        pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+        pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
         let peers = private_dir();
         let host =
             PeerHost::unlinked_in(peers.path().canonicalize().unwrap(), Arc::default()).unwrap();
@@ -539,6 +539,7 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
         &LinkStore::open(state.path()).unwrap(),
         &rig.invite(),
         Some(HUB_LABEL),
+        true,
     )
     .unwrap();
     let send = |command| mail_command(&state_dir(&state), &LinkConfig::default(), command);

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use caudra_agent::code::sheet::engine;
 use caudra_config::FeatureFlags;
+use caudra_config::settings::CommandLine;
 #[cfg(unix)]
 use caudra_terminal_holder::{HOLD_COMMAND, ZYGOTE_COMMAND, hold_main, zygote_main};
 use clap::error::ErrorKind;
@@ -94,6 +95,11 @@ fn run() -> ExitCode {
         Ok(cli) => cli,
         Err(err) => return report_parse_error(&err),
     };
+    CommandLine {
+        no_rtk: cli.no_rtk,
+        no_snapshots: cli.no_snapshots,
+    }
+    .record();
     progress::install();
     let mut held = HeldToExit::default();
     let result = cmd::dispatch(cli, startup, &mut held);

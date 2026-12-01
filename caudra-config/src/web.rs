@@ -114,6 +114,7 @@ impl WebConfig {
             env: None,
             choices: &[],
             description: "Exact `HOST:PORT` targets on loopback or private networks that `webfetch` may reach, such as `\"localhost:3000\"` or `\"[fd7a::1]:80\"`. The port is required",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: ALLOW_PRIVATE_NETWORKS_FIELD,
@@ -124,6 +125,7 @@ impl WebConfig {
             env: None,
             choices: &[],
             description: "Networks `webfetch` may reach on any port: `loopback`, `private`, `cgnat`, `tailscale`, or a CIDR such as `\"10.20.0.0/16\"`. Every private address a name resolves to must be inside one",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: USER_AGENT_FIELD,
@@ -134,6 +136,7 @@ impl WebConfig {
             env: None,
             choices: &[],
             description: "The `User-Agent` header `webfetch` and `websearch` send. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: RENDER_FALLBACK_FIELD,
@@ -144,6 +147,7 @@ impl WebConfig {
             env: None,
             choices: &[],
             description: "Lets `webfetch` load a page with little readable text again in the built-in browser, which may start the project's browser. Off by default: the page's WebRTC traffic leaves the browser directly, outside these network rules",
+            ..ConfigField::GLOBAL
         },
     ];
 

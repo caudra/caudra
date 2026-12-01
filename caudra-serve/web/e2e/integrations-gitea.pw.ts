@@ -65,7 +65,7 @@ async function write(page: Page, path: string, status: number, action: () => Pro
 async function openIntegrations(page: Page) {
   await openSettings(page)
   await page.getByTestId("open-integrations").click()
-  return page.getByRole("dialog", { name: "Integrations", exact: true })
+  return page.getByRole("main")
 }
 
 function service(settings: Locator, name: string) {
@@ -87,8 +87,8 @@ async function disconnect(page: Page, section: Locator, host: string) {
   await expect(row).toHaveCount(0)
 }
 
-async function closeIntegrations(page: Page, settings: Locator) {
-  await settings.getByRole("button", { name: "Close", exact: true }).click()
+async function closeIntegrations(page: Page) {
+  await page.getByTestId("leave-fleet").click()
   await hideSidebarSheet(page)
 }
 
@@ -130,7 +130,7 @@ test("connects Forgejo, reviews a range of #7 and merges it, and shows issue #3 
   await expect(forgejo.getByRole("link", { name: "Create a token", exact: true })).toHaveAttribute("href", `https://${FORGEJO_HOST}/user/settings/applications`)
   const connection = await connect(page, forgejo, FORGEJO_HOST, 201)
   expect(connection).toEqual({ integration: "forgejo", host: FORGEJO_HOST, source: "token", fields: { token: TOKEN } })
-  await closeIntegrations(page, settings)
+  await closeIntegrations(page)
 
   const section = await openRequest(page, session)
   await expect(page.getByText(BODY, { exact: true }).filter({ visible: true })).toBeVisible()
@@ -179,7 +179,7 @@ test("connects Forgejo, reviews a range of #7 and merges it, and shows issue #3 
 
   settings = await openIntegrations(page)
   await disconnect(page, service(settings, "Forgejo"), FORGEJO_HOST)
-  await closeIntegrations(page, settings)
+  await closeIntegrations(page)
 })
 
 test("connects Codeberg without a host and drafts single-line comments on Gitea", async ({ page }) => {
@@ -198,7 +198,7 @@ test("connects Codeberg without a host and drafts single-line comments on Gitea"
   const gitea = service(settings, "Gitea")
   await gitea.getByRole("button", { name: "Add connection", exact: true }).click()
   await connect(page, gitea, GITEA_HOST, 201)
-  await closeIntegrations(page, settings)
+  await closeIntegrations(page)
 
   const section = await openRequest(page, session)
   const diff = await mainDiff(page, section)
@@ -213,5 +213,5 @@ test("connects Codeberg without a host and drafts single-line comments on Gitea"
   settings = await openIntegrations(page)
   await disconnect(page, service(settings, "Codeberg"), CODEBERG_HOST)
   await disconnect(page, service(settings, "Gitea"), GITEA_HOST)
-  await closeIntegrations(page, settings)
+  await closeIntegrations(page)
 })

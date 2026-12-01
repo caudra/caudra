@@ -8,8 +8,6 @@ use thiserror::Error;
 use toml_edit::{Item, Table, Value};
 use url::Url;
 
-use crate::config_file::CONFIG_VERSION;
-use crate::config_version::CONFIG_VERSION_KEY;
 use crate::global_file::{GlobalDocument, GlobalFileError};
 use crate::toml_document::set_value;
 use crate::{ConfigField, ConfigValue};
@@ -131,6 +129,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked nodes reach the server from anywhere. `caudra connect` turns it on and `caudra connect disable` off",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: DEVICE_ZONE_FIELD,
@@ -141,6 +140,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "The DNS zone for a self-hosted relay's device names. Ignored when relay is unset, since hosted locations always use d.caudra.net",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: DIRECT_FIELD,
@@ -151,6 +151,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "Lets clients reach the server directly over the UDP socket of its QUIC tunnel, skipping the relay when the network allows. The server then accepts QUIC on that socket and shows its addresses in `caudra connect status`. Has no effect when the tunnel runs over WebSocket or through a proxy",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: HTTP3_FIELD,
@@ -161,6 +162,7 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "Serves browsers over HTTP/3 when the relay accepts QUIC, and tells them so with an Alt-Svc header. Off keeps every browser on HTTP/2 and HTTP/1.1",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: LOCATION_FIELD,
@@ -171,6 +173,7 @@ impl ConnectConfig {
             env: None,
             choices: &LOCATION_CHOICES,
             description: "The hosted relay location. Auto measures latency from this server at registration and keeps the fastest location. Changing location gives the device a new address",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: RELAY_FIELD,
@@ -181,6 +184,8 @@ impl ConnectConfig {
             env: None,
             choices: &[],
             description: "A self-hosted relay URL. Leave unset to use the hosted locations. When set, location must be auto or unset. The relay sees host names, addresses, timing, and volume, never content",
+            secret: true,
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -249,12 +254,6 @@ pub fn set_connect_location(path: &Path, choice: LocationChoice) -> Result<(), C
 fn set_connect_value(path: &Path, field: &str, value: Value) -> Result<(), ConnectWriteError> {
     let file = GlobalDocument::load(path)?;
     let mut document = file.document.clone();
-    if document.as_table().is_empty() {
-        document.insert(
-            CONFIG_VERSION_KEY,
-            Item::Value(Value::from(i64::from(CONFIG_VERSION))),
-        );
-    }
     let Some(connect) = document
         .entry(CONNECT_TABLE)
         .or_insert(Item::Table(Table::new()))
@@ -298,7 +297,7 @@ mod tests {
     const LOCAL_RELAY: &str = "http://127.0.0.1:8443/";
     const OWN_ZONE: &str = "d.example.net";
     const KEPT: &str =
-        "version = 8\n# keep this\n[connect]\nrelay = \"https://relay.example.net\"\n";
+        "version = 9\n# keep this\n[connect]\nrelay = \"https://relay.example.net\"\n";
 
     fn connect(text: &str) -> Result<ConnectConfig, ConnectConfigError> {
         ConnectConfig::from_file(toml::from_str(text).unwrap())

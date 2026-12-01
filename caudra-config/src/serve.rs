@@ -69,6 +69,7 @@ impl ServeConfig {
             env: None,
             choices: &[],
             description: "More host names the web server answers to on any port, besides localhost and the addresses it listens on, such as a Tailscale MagicDNS name `\"box.tailnet.ts.net\"`. Any other name gets 421",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: ALLOWED_ORIGINS_FIELD,
@@ -79,6 +80,7 @@ impl ServeConfig {
             env: None,
             choices: &[],
             description: "Origins of pages that may send the web server requests that change something and open its sockets, besides the server's own, such as a TLS proxy at `\"https://box.tailnet.ts.net\"`. Any other origin gets 403",
+            ..ConfigField::GLOBAL
         },
     ];
 
