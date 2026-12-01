@@ -114,7 +114,9 @@ impl OwnerRefusal {
             CommissionError::RevisionConflict { expected, current } => {
                 Self::Stale { expected, current }
             }
-            CommissionError::Invalid(_) => Self::Invalid(error.to_string()),
+            CommissionError::Invalid(_) | CommissionError::HeldMail(_) => {
+                Self::Invalid(error.to_string())
+            }
             CommissionError::Log(MessageLogError::Refused(refusal)) => {
                 Self::WrongState(refusal.to_string())
             }
@@ -454,24 +456,17 @@ fn kept_answer(kept: &str) -> Option<CommissionAnswer> {
 }
 
 /// The owner's approval of `id` at revision `expected`, with the request mail it releases,
-/// whose pending delivery the approval records.
+/// whose pending delivery the approval records. A held mail that does not read commits nothing.
 fn approve_held(
     log: &mut MessageLog,
     id: CommissionId,
     expected: u32,
     now: u64,
-) -> Result<(Commission, Option<Result<Delivery, String>>), CommissionError> {
-    let mut held_mail = None;
-    let commission = log.commissions().approve(&id, expected, now, |mail| {
-        let delivery = serde_json::from_str::<Delivery>(mail).map_err(|error| error.to_string());
-        let recipient = delivery
-            .as_ref()
-            .ok()
-            .map(|delivery| assignee_recipient(&delivery.target));
-        held_mail = Some(delivery);
-        recipient
-    })?;
-    Ok((commission, held_mail))
+) -> Result<(Commission, Delivery), CommissionError> {
+    log.commissions().approve(&id, expected, now, |mail| {
+        let delivery = serde_json::from_str::<Delivery>(mail).map_err(|error| error.to_string())?;
+        Ok((assignee_recipient(&delivery.target), delivery))
+    })
 }
 
 /// The recipient the history records for request mail to the assignee at `address`.
@@ -932,21 +927,16 @@ impl<S: MailStore> Router<S> {
     async fn release(
         self: &Arc<Self>,
         commission: Commission,
-        held_mail: Result<Delivery, String>,
+        mut delivery: Delivery,
     ) -> Result<Commission, OwnerRefusal> {
-        let reason = match held_mail {
-            Ok(mut delivery) => {
-                delivery.commission = Some(request_tag(&commission, true));
-                let target = delivery.target.clone();
-                let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
-                match self.mail_once(commission.assignee, delivery, &target, stamp)? {
-                    Some(receipt) if receipt.status != STATUS_QUEUED => {
-                        receipt.reason.unwrap_or(receipt.status)
-                    }
-                    _ => return Ok(commission),
-                }
+        delivery.commission = Some(request_tag(&commission, true));
+        let target = delivery.target.clone();
+        let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
+        let reason = match self.mail_once(commission.assignee, delivery, &target, stamp)? {
+            Some(receipt) if receipt.status != STATUS_QUEUED => {
+                receipt.reason.unwrap_or(receipt.status)
             }
-            Err(error) => error,
+            _ => return Ok(commission),
         };
         let (id, now) = (commission.id, (self.options.clock)());
         let cancelled = owned(self.ledger()?, move |log| {
@@ -1682,10 +1672,7 @@ impl<S: MailStore> MailRouter<S> {
         })
         .await?;
         self.0.inbox_changed();
-        match held_mail {
-            Some(held_mail) => self.0.release(commission, held_mail).await,
-            None => Ok(commission),
-        }
+        self.0.release(commission, held_mail).await
     }
 
     /// Rejects the request `id` at revision `expected`, which declines it
@@ -2529,12 +2516,7 @@ mod tests {
             let repeated = fixture.request(TEXT, None).await.unwrap();
             assert_eq!(repeated.receipt, first.receipt, "{SAME_RECEIPT}");
             assert_eq!(fixture.queued_rows(), queued + 1, "{MAILED_ONCE}");
-            fixture
-                .hub
-                .0
-                .release(approved, held_mail.unwrap())
-                .await
-                .unwrap();
+            fixture.hub.0.release(approved, held_mail).await.unwrap();
             assert_eq!(fixture.queued_rows(), queued + 1, "{MAILED_ONCE}");
         });
     }

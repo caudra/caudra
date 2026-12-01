@@ -190,6 +190,7 @@ const LONG_RESULT: &str = "result is too long";
 const TOO_MUCH_EVIDENCE: &str = "evidence holds at most 16 references";
 const LONG_EVIDENCE: &str = "an evidence reference is too long";
 const LONG_REASON: &str = "reason is too long";
+const NO_HELD_MAIL: &str = "no request mail is held";
 pub const LONG_REPORT: &str = "report is too long";
 const KIND_FIELD: &str = "commission_notes.kind";
 const REPORT_WINDOW_MS: u64 = 60_000;
@@ -303,6 +304,8 @@ pub enum CommissionError {
     GuidanceUnread,
     #[error("{INTERRUPT_UNREAD}")]
     InterruptUnread,
+    #[error("the request mail held for approval cannot be sent: {0}")]
+    HeldMail(String),
 }
 
 impl From<rusqlite::Error> for CommissionError {
@@ -865,17 +868,19 @@ impl Commissions<'_> {
             .ok_or(CommissionError::Unknown(*id))
     }
 
-    /// The owner's approval of a request that needs it. `release` reads the request mail it
-    /// held, and the recipient it names gets that mail's pending delivery in the same
-    /// transaction, so an approved request is never left unmailed.
-    pub fn approve(
+    /// The owner's approval of a request that needs it, with what `release` read of the request
+    /// mail it held. The recipient `release` names gets that mail's pending delivery in the same
+    /// transaction, so an approved request is never left unmailed. A held mail that is missing,
+    /// or that `release` cannot read, leaves the request awaiting approval.
+    pub fn approve<T>(
         &mut self,
         id: &CommissionId,
         expected: u32,
         now_ms: u64,
-        release: impl FnOnce(&str) -> Option<MessageRecipient>,
-    ) -> Result<Commission, CommissionError> {
-        self.transition(
+        release: impl FnOnce(&str) -> Result<(MessageRecipient, T), String>,
+    ) -> Result<(Commission, T), CommissionError> {
+        let mut released = None;
+        let commission = self.transition(
             id,
             Some(expected),
             now_ms,
@@ -887,13 +892,17 @@ impl Commissions<'_> {
                 [commission.id.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-                if let Some(recipient) = mail.as_deref().and_then(release) {
-                    insert_deliveries(transaction, seq, slice::from_ref(&recipient), now)?;
-                }
+                let mail =
+                    mail.ok_or_else(|| CommissionError::HeldMail(NO_HELD_MAIL.to_owned()))?;
+                let (recipient, read) = release(&mail).map_err(CommissionError::HeldMail)?;
+                insert_deliveries(transaction, seq, slice::from_ref(&recipient), now)?;
+                released = Some(read);
                 commission.approval = Approval::Approved;
                 Ok(())
             },
-        )
+        )?;
+        let read = released.ok_or_else(|| CommissionError::HeldMail(NO_HELD_MAIL.to_owned()))?;
+        Ok((commission, read))
     }
 
     /// The owner's refusal of a request that needs approval, which declines it.
@@ -2019,6 +2028,7 @@ mod tests {
     const RETENTION_DAYS: u64 = 30;
     const MAX_MESSAGES: u64 = 1_000;
     const HELD_MAIL: &str = "{\"text\":\"Review the change\"}";
+    const UNREADABLE: &str = "the held mail does not parse";
     const PAGE: usize = 2;
     const NODE: &str = "node-builder";
     const GENERATION: &str = "gen1";
@@ -2217,7 +2227,9 @@ mod tests {
             let recipient = self.new_commission(TEXT, true).recipient;
             let (id, mut store) = (commission.id, self.commissions());
             match action {
-                Action::Approve => store.approve(&id, revision, NOW_MS, |_| Some(recipient)),
+                Action::Approve => store
+                    .approve(&id, revision, NOW_MS, |_| Ok((recipient, ())))
+                    .map(|(approved, ())| approved),
                 Action::Reject => store.reject(&id, revision, REASON, NOW_MS),
                 Action::Accept => store.accept(&id, &caller, revision, NOW_MS),
                 Action::Decline => store.decline(&id, &caller, revision, REASON, NOW_MS),
@@ -2677,15 +2689,14 @@ mod tests {
 
         let released = match action {
             Action::Approve => {
-                let mut released = None;
-                fixture
+                let recipient = fixture.new_commission(TEXT, true).recipient;
+                let (_, released) = fixture
                     .commissions()
                     .approve(&commission.id, commission.revision, NOW_MS, |mail| {
-                        released = Some(mail.to_owned());
-                        None
+                        Ok((recipient, mail.to_owned()))
                     })
                     .unwrap();
-                released
+                Some(released)
             }
             _ => {
                 fixture
@@ -2697,6 +2708,43 @@ mod tests {
 
         assert_eq!(released.as_deref(), handed);
         assert_eq!(fixture.held_mail(&commission.id), None);
+    }
+
+    /// An approval whose held mail cannot be read commits nothing, so the request still awaits
+    /// approval with its mail, and no delivery was recorded for it.
+    #[test]
+    fn an_unreadable_held_mail_leaves_the_request_awaiting_approval() {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(Stage::AwaitingApproval);
+
+        let error = fixture
+            .commissions()
+            .approve::<()>(&commission.id, commission.revision, NOW_MS, |_| {
+                Err(UNREADABLE.to_owned())
+            })
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, CommissionError::HeldMail(reason) if reason == UNREADABLE),
+            "{error:?}"
+        );
+        let current = fixture.current(&commission.id);
+        assert_eq!(
+            (current.revision, current.approval),
+            (commission.revision, Approval::Pending)
+        );
+        assert_eq!(
+            fixture.held_mail(&commission.id).as_deref(),
+            Some(HELD_MAIL)
+        );
+        let new = fixture.new_commission(TEXT, true);
+        let digest = request_digest(&new.target, TEXT, new.deadline_ms);
+        let requester = fixture.requester;
+        let replay = fixture.commissions().replay(&requester, KEY, &digest);
+        let Ok(Some(Replay::Kept(kept))) = replay else {
+            panic!("{KEPT}: {replay:?}");
+        };
+        assert!(kept.delivery.is_none(), "{:?}", kept.delivery);
     }
 
     #[test]
