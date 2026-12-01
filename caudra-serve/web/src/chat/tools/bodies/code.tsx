@@ -8,7 +8,7 @@ import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import { Caption, Entries, Text, Unstarted, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { NestedCalls } from "#web/chat/tools/bodies/nested"
 import { SheetDrafts } from "#web/chat/tools/bodies/sheet-drafts"
-import { PRINTED, RETURNED, rowRunner, SNIPPET_LANGUAGE, snippetCalls, snippetEnding, snippetSource } from "@/chat/tools/nested"
+import { PRINTED, RETURNED, rowRunner, SNIPPET_LANGUAGE, snippetCalls, snippetEnding, snippetSource, snippetUnobserved } from "@/chat/tools/nested"
 
 /** A value the snippet returned: a tree where it reads as JSON, its text otherwise. */
 function Returned({ text }: { text: string }) {
@@ -25,6 +25,7 @@ export function CodeBody({ value, depth, scope, runner, input }: BodyProps<Outpu
   const prints = useMemo(() => printedPieces(value.stdout ?? ""), [value.stdout])
   const source = value.code || snippetSource(input)
   const outcome = snippetEnding(value.outcome)
+  const unobserved = snippetUnobserved(value.unobserved)
   const unstarted = useContext(Unstarted)
   return (
     <>
@@ -53,6 +54,7 @@ export function CodeBody({ value, depth, scope, runner, input }: BodyProps<Outpu
         </>
       )}
       {outcome && <p className="text-destructive" data-outcome={value.outcome.status}>{outcome}</p>}
+      {unobserved && <p className="text-amber-600 dark:text-amber-400" data-unobserved>{unobserved}</p>}
       {value.state_note && <p className="text-muted-foreground">{value.state_note}</p>}
     </>
   )

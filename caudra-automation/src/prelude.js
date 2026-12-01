@@ -162,7 +162,7 @@
   define("http", (request) => action("http", [request]));
   define("reply", (text) => action("reply", [text]));
   define("send", (to, text, options) => action("send", [to, text, options ?? null]));
-  define("publish", (topic, text) => action("publish", [topic, text]));
+  define("publish", (topic, text, options) => action("publish", [topic, text, options ?? null]));
   define("broadcast", (text) => action("broadcast", [text]));
   define("pause_automations", (reason) => action("pause_automations", [reason]));
   const shown = (part) =>

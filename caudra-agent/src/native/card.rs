@@ -16,7 +16,7 @@ use super::payload::{WireBufferSnapshot, WireLarge};
 use super::project::Project;
 use super::unproject::{FromWire, inline};
 use crate::code::output::{
-    CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent, HostedResult,
+    CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent, HostedResult, Unobserved,
 };
 use crate::mcp::output::{McpHelper, McpInteraction, McpOutput};
 use crate::tools::{ToolEffect, ToolFailure};
@@ -209,6 +209,10 @@ wire_struct!(WireCodeOutput from CodeOutput {
     printed_repeats: Vec<usize>,
     result_repeats: Option<usize>,
     duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Unobserved::is_empty")]
+    unobserved: Unobserved,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    printed_truncated: bool,
 });
 
 wire_struct!(WireCodeProgress from CodeProgressEvent {

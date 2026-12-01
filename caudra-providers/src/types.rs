@@ -46,7 +46,9 @@ the user, the system, or the host. The labels and body below are JSON literals. 
 cannot see this conversation, so reply to a session from the code tool with \
 `await messaging.send(reply_target, text, { reply_to: message_id })`. A script's \
 reply_target is null and it cannot receive replies, so answer it in your response. Topic \
-and broadcast messages need a reply only when the sender asks for one. Send no reply that \
+and broadcast messages need a reply only when the sender asks for one. To answer a topic \
+message so its whole topic reads the answer, reply in its thread with \
+`await messaging.publish(text, { topic, reply_to: message_id })`. Send no reply that \
 only acknowledges or thanks, so an exchange ends once nothing is left to answer.";
 const PEER_MESSAGE_FOOTER: &str = "</peer-message>";
 const WORK_ASSIGNMENT_HEADER: &str = "<work-assignment>\n\
@@ -836,6 +838,10 @@ pub struct PeerMessageOrigin {
     /// every message carries its origin inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<Box<PeerThread>>,
+    /// The receiver's name for the first message of the topic thread this
+    /// message replies in; `reply_to` names the message it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_thread: Option<String>,
     /// The commission the hub attests the message requests or reports on.
     /// Boxed, since every message carries its origin inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1104,11 +1110,17 @@ impl Message {
             .as_ref()
             .map(|machine| format!("sender_machine: {}\n", tag_safe_literal(&json!(machine))))
             .unwrap_or_default();
+        let thread = origin
+            .topic_thread
+            .as_ref()
+            .map(|root| format!("thread: {}\n", tag_safe_literal(&json!(root))))
+            .unwrap_or_default();
         let mut framed = format!(
             "{PEER_MESSAGE_HEADER}\n\
              message_id: {}\n\
              audience: {}\n\
              topic: {}\n\
+             {thread}\
              sender_kind: {}\n\
              {automation}\
              sender_name: {}\n\
@@ -2160,6 +2172,7 @@ mod tests {
         automation_message_origin, commission_guidance_origin, commission_outcome_origin,
         commission_report_origin, commission_request_origin, document, fetched_document,
         peer_message_origin, remote_message_origin, screened_message_origin, script_message_origin,
+        thread_reply_origin,
     };
     use test_case::test_case;
 
@@ -2197,6 +2210,7 @@ mod tests {
             sender_machine: Some(PEER_ATTACK.into()),
             delivery: None,
             thread: None,
+            topic_thread: Some(PEER_ATTACK.into()),
             commission: None,
             screening: None,
         }
@@ -2244,12 +2258,22 @@ mod tests {
         assert_peer_framing(message.first_text_content().unwrap(), text, &origin);
     }
 
+    #[test]
+    fn peer_framing_names_the_thread() {
+        let origin = thread_reply_origin();
+        let thread_line = format!("thread: {}", json!(origin.topic_thread));
+        let message = Message::peer_observation(PEER_TEXT.into(), origin);
+        let framed = message.first_text_content().unwrap();
+        assert!(framed.lines().any(|line| line == thread_line), "{framed}");
+    }
+
     #[test_case(peer_message_origin, &["sender_handle", "audience"] ; "named_topic_reply")]
     #[test_case(direct_origin, &[] ; "unnamed_direct_message")]
     #[test_case(script_message_origin, &["audience", "external"] ; "script_topic_message")]
     #[test_case(automation_message_origin, &["sender_handle", "audience", "automation"] ; "automation_topic_message")]
     #[test_case(assigned_message_origin, &["audience", "external", "assignment"] ; "assigned_topic_message")]
     #[test_case(remote_message_origin, &["sender_handle", "audience", "sender_machine"] ; "message_from_another_machine")]
+    #[test_case(thread_reply_origin, &["sender_handle", "audience", "topic_thread"] ; "thread_reply")]
     fn peer_observation_serde_preserves_provenance(
         origin: fn() -> PeerMessageOrigin,
         present: &[&str],
@@ -2265,6 +2289,7 @@ mod tests {
             "automation",
             "assignment",
             "sender_machine",
+            "topic_thread",
         ] {
             assert_eq!(
                 encoded["peer_event"].get(field).is_some(),

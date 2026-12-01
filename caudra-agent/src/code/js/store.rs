@@ -5,10 +5,12 @@
 //! their own. Only a run that returns keeps what it stored; any other ending hands on the store it
 //! started from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::sessions::SessionError;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use workcell_js_runtime::{CallId, Ending, Entry, JournalSink, Settlement};
 
 use super::Status;
@@ -22,7 +24,8 @@ pub(super) const MAX_STORE_BYTES: usize = 1024 * 1024;
 
 /// Keys and the JSON text of their values. The text is kept as written, so nothing is lost or
 /// reordered between runs.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub(super) struct Store(BTreeMap<String, String>);
 
 impl Store {
@@ -39,6 +42,27 @@ impl Store {
             .iter()
             .map(|(key, value)| key.len() + value.len())
             .sum()
+    }
+}
+
+/// What a run starts from, kept in its start record so a resume starts from the same: the store,
+/// the sorted namespaces the snippet could name, what those that could name something else later
+/// were bound to, and the references the agent had read.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Inputs {
+    pub(super) store: Store,
+    pub(super) namespaces: Vec<String>,
+    pub(super) bindings: BTreeMap<String, Value>,
+    pub(super) read: Vec<String>,
+}
+
+impl Inputs {
+    pub(super) fn parse(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    pub(super) fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
     }
 }
 
@@ -103,11 +127,50 @@ pub(super) fn lock(shared: &SharedState) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Journals a run in caudra.db when it has a record, keeping the store it ends on beside it.
+/// Where a run's journal is kept: caudra.db for a run with a record, memory in tests.
+pub(super) trait RunJournal: JournalSink<Error = SessionError> + Send {
+    /// How the run ended, with the store it ended on, which the next run starts from.
+    fn end(&mut self, ending: &Ending, store: &str) -> Result<(), SessionError>;
+    /// A settlement, with the references its call showed the agent.
+    fn settled_reading(
+        &mut self,
+        call: CallId,
+        settlement: &Settlement,
+        read: Vec<String>,
+    ) -> Result<(), SessionError>;
+}
+
+impl RunJournal for StoredJournal {
+    fn end(&mut self, ending: &Ending, store: &str) -> Result<(), SessionError> {
+        self.finish_with_store(ending, Some(store))
+    }
+
+    fn settled_reading(
+        &mut self,
+        call: CallId,
+        settlement: &Settlement,
+        read: Vec<String>,
+    ) -> Result<(), SessionError> {
+        StoredJournal::settled_reading(self, call, settlement, read)
+    }
+}
+
+/// The references each call showed the agent when the host answered it, until its settlement
+/// journals them.
+pub(super) type Shown = Arc<Mutex<HashMap<CallId, Vec<String>>>>;
+
+pub(super) fn shown(shown: &Shown) -> MutexGuard<'_, HashMap<CallId, Vec<String>>> {
+    shown.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Journals a run when it keeps a journal, keeping the store it ends on beside it, and with each
+/// settlement the references that call showed the agent, so a crash never keeps a reference a
+/// call whose settlement was lost had shown.
 pub(super) struct CodeSink {
-    pub(super) journal: Option<StoredJournal>,
+    pub(super) journal: Option<Box<dyn RunJournal>>,
     pub(super) shared: SharedState,
     pub(super) status: Arc<Status>,
+    pub(super) shown: Shown,
 }
 
 impl JournalSink for CodeSink {
@@ -119,10 +182,17 @@ impl JournalSink for CodeSink {
             .map_or(Ok(()), |journal| journal.issued(calls))
     }
 
-    fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), SessionError> {
+    fn started(&mut self, call: CallId, handle: &str) -> Result<(), SessionError> {
         self.journal
             .as_mut()
-            .map_or(Ok(()), |journal| journal.settled(call, settlement))
+            .map_or(Ok(()), |journal| journal.started(call, handle))
+    }
+
+    fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), SessionError> {
+        let read = shown(&self.shown).remove(&call).unwrap_or_default();
+        self.journal.as_mut().map_or(Ok(()), |journal| {
+            journal.settled_reading(call, settlement, read)
+        })
     }
 
     fn finish(&mut self, ending: &Ending) -> Result<(), SessionError> {
@@ -132,7 +202,7 @@ impl JournalSink for CodeSink {
         let end = lock(&self.shared)
             .end(matches!(ending, Ending::Fulfilled(_)))
             .to_json();
-        journal.finish_with_store(ending, Some(&end))
+        journal.end(ending, &end)
     }
 
     fn replaying(&mut self, delivered: usize, total: usize) {

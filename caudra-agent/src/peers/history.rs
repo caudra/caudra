@@ -20,7 +20,7 @@ use super::wall_ms;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const WRITER_THREAD: &str = "caudra-message-history";
 const UNAVAILABLE: &str = "Message history is unavailable";
-const STOPPED: &str = "The message history writer stopped";
+pub(super) const STOPPED: &str = "The message history writer stopped";
 
 type Job = Box<dyn FnOnce(&mut MessageLog) + Send>;
 
@@ -214,8 +214,8 @@ fn write(mut log: MessageLog, queue: &Receiver<Job>, retention: &Retention) {
     }
 }
 
-/// Drops the messages past `retention` and the finished commissions past
-/// theirs, as of `now_ms`.
+/// Drops the messages past `retention`, the finished commissions past
+/// theirs, and the expired retry keys, as of `now_ms`.
 fn prune(log: &mut MessageLog, retention: &Retention, now_ms: u64) {
     if let Err(error) = log.prune(retention, now_ms) {
         tracing::warn!(%error, "message history pruning failed");
@@ -224,5 +224,10 @@ fn prune(log: &mut MessageLog, retention: &Retention, now_ms: u64) {
         Ok(0) => {}
         Ok(pruned) => tracing::debug!(pruned, "pruned finished commissions"),
         Err(error) => tracing::warn!(%error, "commission pruning failed"),
+    }
+    match log.requests().prune(now_ms) {
+        Ok(0) => {}
+        Ok(pruned) => tracing::debug!(pruned, "pruned expired retry keys"),
+        Err(error) => tracing::warn!(%error, "retry key pruning failed"),
     }
 }

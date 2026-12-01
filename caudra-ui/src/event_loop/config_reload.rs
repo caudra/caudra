@@ -1203,6 +1203,8 @@ pub(super) mod tests {
     const MATTPOCOCK_KEY: &str = "plugins.skill.mattpocock";
     const EMIL_ON: &str = "[plugins.skill]\npstack = false\nemil = true\n";
     const EMIL_KEY: &str = "plugins.skill.emil";
+    const KNOWLEDGE_WORK_ON: &str = "[plugins.skill]\npstack = false\nknowledge_work = true\n";
+    const KNOWLEDGE_WORK_KEY: &str = "plugins.skill.knowledge_work";
     const PLUGINS_TABLE: &str = "plugins";
     const DECISIONS_ADDED: &str = "[agent]\nmax_output_lines = 10\n\n[ui]\ntheme = \"dark\"\n\n[decisions.features]\nmemory_search = \"enforce\"\n";
     const LOADING_PROFILE: (&str, &str) = ("review", "Review carefully.");
@@ -1617,6 +1619,7 @@ pub(super) mod tests {
     #[test_case(PSTACK_OFF, PSTACK_ON, &[(PSTACK_KEY, false)] ; "the_pstack_switch_alone")]
     #[test_case(PSTACK_OFF, MATTPOCOCK_ON, &[(MATTPOCOCK_KEY, false)] ; "the_mattpocock_switch_alone")]
     #[test_case(PSTACK_OFF, EMIL_ON, &[(EMIL_KEY, false)] ; "the_emil_switch_alone")]
+    #[test_case(PSTACK_OFF, KNOWLEDGE_WORK_ON, &[(KNOWLEDGE_WORK_KEY, false)] ; "the_knowledge_work_switch_alone")]
     #[test_case(PSTACK_OFF, PSTACK_ON_DOCS_OFF, &[(PLUGINS_TABLE, true), (PSTACK_KEY, false)] ; "the_switch_beside_another_skill_flag")]
     #[test_case(PSTACK_ON, PSTACK_ON_DOCS_OFF, &[(PLUGINS_TABLE, true)] ; "another_skill_flag_alone")]
     fn a_nested_key_that_applies_at_once_is_named_by_its_path(

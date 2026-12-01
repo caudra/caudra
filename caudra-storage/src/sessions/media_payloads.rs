@@ -22,7 +22,6 @@ use memchr::{memchr2, memmem};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OpenFlags, Row, Transaction, params, params_from_iter};
 use serde::Deserialize;
-use serde_json::Value;
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -41,17 +40,12 @@ use crate::{StateDir, StorageError, atomic_write_permissions};
 
 /// The first schema whose payloads hold media references.
 pub(super) const MEDIA_SCHEMA: i64 = 44;
-const MEDIA_SESSION_COLUMN: usize = 1;
 const NEWEST_SESSIONS: &str = "SELECT id FROM sessions ORDER BY updated_at DESC, id DESC";
 const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const INLINE_TYPE: &str = "base64";
 /// What a payload holding an inline image must contain, as serde writes it.
 const INLINE_DATA_NEEDLE: &[u8] = b"\"data\":\"";
 const IMAGE_KEYS: [&[u8]; 3] = [b"\"type\"", b"\"media_type\"", b"\"data\""];
-const NESTED_OUTPUTS: [(&str, &str); 2] = [
-    ("/Batch/entries", "/output"),
-    ("/Code/calls", "/hosted/output"),
-];
 const TOOL_INPUT_KEY: &[u8] = b"\"input\"";
 const MAX_SCAN_DEPTH: usize = 256;
 const PROGRESS_INTERVAL: u64 = 512;
@@ -640,66 +634,22 @@ pub(crate) struct MediaCleanupReport {
 }
 
 impl SessionDatabase {
-    pub fn references_html_render(&self, hash: &MediaHash) -> Result<bool, SessionError> {
-        self.references_html_render_where(hash, |_| true)
-    }
-
-    pub fn references_html_render_where(
-        &self,
-        hash: &MediaHash,
-        visible: impl Fn(SessionId) -> bool,
-    ) -> Result<bool, SessionError> {
-        let mut select = self.connection().prepare(
-            "SELECT payload, session_id FROM tool_outputs WHERE session_id IN (SELECT id FROM sessions)",
-        )?;
+    /// Every saved session, the most recently updated first, so a search for
+    /// the one that shows a file finds a recent one without reading the rest.
+    pub fn sessions_newest_first(&self) -> Result<Vec<SessionId>, SessionError> {
+        let mut select = self.connection().prepare(NEWEST_SESSIONS)?;
         let mut rows = select.query([])?;
+        let mut sessions = Vec::new();
         while let Some(row) = rows.next()? {
-            if !visible(id_from_row(row, MEDIA_SESSION_COLUMN)?) {
-                continue;
-            }
-            let payload: Vec<u8> = row.get(0)?;
-            let payload = decompress_payload(&payload, "tool_outputs.payload")?;
-            let output = serde_json::from_str(&payload).map_err(|error| {
-                SessionError::CorruptDatabaseValue {
-                    field: "tool_outputs.payload",
-                    reason: error.to_string(),
-                }
-            })?;
-            if rendered_media(&output, hash) {
-                return Ok(true);
-            }
+            sessions.push(id_from_row(row, 0)?);
         }
-        Ok(false)
+        Ok(sessions)
     }
 
-    /// Checks current session payloads, excluding global state, archives and backups.
-    /// A scan avoids keeping grants alive after a session or its history is removed.
-    pub fn references_media(&self, hash: &MediaHash) -> Result<bool, SessionError> {
-        self.references_media_where(hash, |_| true)
-    }
-
-    /// Visits sessions most recently updated first, each through its own
-    /// keys, so a hash a recent session shows is found without reading the
-    /// rest, and a session `visible` refuses is never read.
-    pub fn references_media_where(
-        &self,
-        hash: &MediaHash,
-        visible: impl Fn(SessionId) -> bool,
-    ) -> Result<bool, SessionError> {
-        let transaction = self.connection().unchecked_transaction()?;
-        let mut select = transaction.prepare(NEWEST_SESSIONS)?;
-        let mut rows = select.query([])?;
-        while let Some(row) = rows.next()? {
-            let session = id_from_row(row, 0)?;
-            if visible(session) && session_references_media(&transaction, hash, session)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Whether `session`'s own payloads name `hash`: what a viewer showing
-    /// that session asks first. False for a session that is not saved.
+    /// Whether any of `session`'s own payloads names `hash`, read as raw text:
+    /// it can only over-match, so a reader that checks what the session shows
+    /// skips a session for which this is false. False for a session that is
+    /// not saved.
     pub fn references_media_in_session(
         &self,
         hash: &MediaHash,
@@ -796,25 +746,6 @@ fn session_references_media(
         }
     }
     Ok(false)
-}
-
-fn rendered_media(output: &Value, hash: &MediaHash) -> bool {
-    output
-        .pointer("/HtmlRender/media/sha256")
-        .and_then(Value::as_str)
-        == Some(hash.as_str())
-        || NESTED_OUTPUTS.iter().any(|(entries, nested)| {
-            output
-                .pointer(entries)
-                .and_then(Value::as_array)
-                .is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry
-                            .pointer(nested)
-                            .is_some_and(|output| rendered_media(output, hash))
-                    })
-                })
-        })
 }
 
 /// Deletes each `<backup>.media` whose backup is gone, or counts them in a
@@ -1784,27 +1715,22 @@ mod tests {
     }
 
     #[test]
-    fn a_search_of_every_session_still_finds_the_oldest_reference() {
+    fn sessions_come_most_recently_updated_first() {
         let fixture = PruneFixture::new();
-        let (_, reference) = fixture.old_file(b"old");
         let connection = &fixture.database.connection;
-        let (oldest, newest) = (SessionId::generate(), SessionId::generate());
-        insert_session(connection, oldest, &drafted(&reference));
-        insert_session(connection, newest, EMPTY_METADATA);
+        let (stale, fresh) = (SessionId::generate(), SessionId::generate());
+        insert_session(connection, fresh, EMPTY_METADATA);
+        insert_session(connection, stale, EMPTY_METADATA);
         connection
             .execute(
                 "UPDATE sessions SET updated_at = 1 WHERE id = ?1",
-                params![newest.as_bytes().as_slice()],
+                params![fresh.as_bytes().as_slice()],
             )
             .unwrap();
-        let hash = hash_of(&reference);
 
-        assert!(fixture.database.references_media(&hash).unwrap());
-        assert!(
-            !fixture
-                .database
-                .references_media_where(&hash, |id| id != oldest)
-                .unwrap()
+        assert_eq!(
+            fixture.database.sessions_newest_first().unwrap(),
+            vec![fresh, stale]
         );
     }
 }

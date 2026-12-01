@@ -1,21 +1,22 @@
 ---
 name: skillpack-translate
-description: Translate a vendored skill pack (pstack from cursor/plugins, mattpocock from mattpocock/skills, emil from emilkowalski/skills) from its harness's vocabulary into Caudra's, so agents follow the pages Caudra serves as written. Use for the pstack-sync run, after `make sync-pstack`, `make sync-mattpocock`, or `make sync-emil` reports TRANSLATE, NEW, or ORPHAN, and for any edit under caudra-pstack/translated/, caudra-mattpocock/translated/, or caudra-emil/translated/.
+description: Translate a vendored skill pack (pstack from cursor/plugins, mattpocock from mattpocock/skills, emil from emilkowalski/skills, knowledge-work from anthropics/knowledge-work-plugins) from its harness's vocabulary into Caudra's, so agents follow the pages Caudra serves as written. Use for the pstack-sync run, after `make sync-pstack`, `make sync-mattpocock`, `make sync-emil`, or `make sync-knowledge-work` reports TRANSLATE, NEW, or ORPHAN, and for any edit under caudra-pstack/translated/, caudra-mattpocock/translated/, caudra-emil/translated/, or caudra-knowledge-work/translated/.
 ---
 
 # Translating a skill pack into Caudra
 
-Caudra bundles third-party skill packs, each as one builtin skill (`pstack`, `mattpocock`, `emil`) that serves every vendored file as a page. Each pack is written for another harness: pstack for Cursor, mattpocock for Claude Code and its peers, emil for any harness that installs skills. The agent that reads a page must be able to follow it as written, with no mapping table. So every foreign tool, field, path, model slug, command, and feature is rewritten here, once, by us.
+Caudra bundles third-party skill packs, each as one builtin skill (`pstack`, `mattpocock`, `emil`, `knowledge-work`) that serves every vendored file as a page. Each pack is written for another harness: pstack for Cursor, mattpocock for Claude Code and its peers, emil for any harness that installs skills, knowledge-work for Claude Cowork. The agent that reads a page must be able to follow it as written, with no mapping table. So every foreign tool, field, path, model slug, command, and feature is rewritten here, once, by us.
 
 The rules shared by every pack are below. Each pack's own mapping is a reference page; read the one for the pack you translate first:
 
 - [pstack](references/pstack.md): Cursor's tools, subagent fields, model roles, pstack's ported scripts, and benny.
 - [mattpocock](references/mattpocock.md): Claude Code's tools, the issue tracker, grilling through `question`, and the methodology changes we made.
 - [emil](references/emil.md): who starts each skill, sibling skills by their `emil/` address, the shared visual check, and the changes of method for motion work.
+- [knowledge-work](references/knowledge-work.md): areas as skill groups, connectors as MCP servers reached from `code`, pages and workbooks, schedules as automations, and memory through the `memory` tool.
 
 ## Layout
 
-`<crate>` is `caudra-pstack`, `caudra-mattpocock`, or `caudra-emil`, and `<pack>` is `pstack`, `mattpocock`, or `emil`.
+`<crate>` is `caudra-pstack`, `caudra-mattpocock`, `caudra-emil`, or `caudra-knowledge-work`, and `<pack>` is `pstack`, `mattpocock`, `emil`, or `knowledge-work`.
 
 - `<crate>/pack.json` says what `make sync-<pack>` copies: each upstream root's files and trees, where they land, and what is left out.
 - `<crate>/upstream/` is the copy `make sync-<pack> ARGS='--source <checkout>'` writes. Never edit it by hand. It is the base for the next translation and the license record. `upstream.json` hashes every stored file, and under `sources` the raw upstream bytes of each Markdown file whose links the sync rewrote.

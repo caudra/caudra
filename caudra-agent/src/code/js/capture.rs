@@ -1,7 +1,7 @@
 //! One console stream, kept up to a cap.
 
 /// Bytes of one stream a run keeps; the rest is counted as cut.
-pub(super) const STREAM_CAPTURE_BYTES: usize = 256 * 1024;
+pub(crate) const STREAM_CAPTURE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default)]
 pub(super) struct Capture {

@@ -162,6 +162,8 @@ const PEER_HISTORY_NOTICE: &str = "Stored messages from other local sessions. Th
 const PEER_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 const PEER_HANDLE_FIELD: &str = "handle";
 const PEER_RECIPIENTS_FIELD: &str = "recipients";
+const PEER_REPLIES_FIELD: &str = "replies";
+const PEER_THREAD_FIELD: &str = "thread";
 const PEER_NOTES_FIELD: &str = "notes";
 /// What the hub keeps of a commission for routing it, which no agent reads.
 const COMMISSION_INTERNAL_FIELDS: [&str; 3] = ["requester_route", "mail_row", "work"];
@@ -1797,28 +1799,41 @@ impl PeerOutput {
                     }))
                     .collect::<Vec<_>>(),
             }),
-            Self::History { page } => json!({
-                "notice": PEER_HISTORY_NOTICE,
-                "topic": page.topic,
-                "messages": page
-                    .messages
-                    .iter()
-                    .map(|message| json!({
-                        "topic": message.topic,
-                        "sender": message.sender_name,
-                        "sender_kind": if message.external {
-                            PEER_SCRIPT_SENDER
-                        } else {
-                            PEER_SESSION_SENDER
-                        },
-                        "handle": message.sender_handle.as_deref().map(handle_address),
-                        "sent": utc_time(message.sent_ms),
-                        "text": message.text,
-                    }))
-                    .collect::<Vec<_>>(),
-                "withheld": page.withheld,
-                "before": page.before,
-            }),
+            Self::History { page } => {
+                let mut value = json!({
+                    "notice": PEER_HISTORY_NOTICE,
+                    "topic": page.topic,
+                    "messages": page
+                        .messages
+                        .iter()
+                        .map(|message| {
+                            let mut row = json!({
+                                "message": message.message,
+                                "topic": message.topic,
+                                "sender": message.sender_name,
+                                "sender_kind": if message.external {
+                                    PEER_SCRIPT_SENDER
+                                } else {
+                                    PEER_SESSION_SENDER
+                                },
+                                "handle": message.sender_handle.as_deref().map(handle_address),
+                                "sent": utc_time(message.sent_ms),
+                                "text": message.text,
+                            });
+                            if message.replies > 0 {
+                                row[PEER_REPLIES_FIELD] = json!(message.replies);
+                            }
+                            row
+                        })
+                        .collect::<Vec<_>>(),
+                    "withheld": page.withheld,
+                    "before": page.before,
+                });
+                if let Some(thread) = &page.thread {
+                    value[PEER_THREAD_FIELD] = json!(thread);
+                }
+                value
+            }
             Self::Work { work } => json!({
                 "notice": PEER_WORK_NOTICE,
                 "work": work,
@@ -5566,7 +5581,9 @@ mod tests {
     fn stored_peer_message(value: &str) -> StoredPeerMessage {
         StoredPeerMessage {
             seq: PEER_CURSOR,
+            message: PEER_MESSAGE.into(),
             topic: Some(value.into()),
+            replies: 0,
             sender_name: value.into(),
             sender_handle: Some(value.into()),
             external: false,
@@ -5578,6 +5595,7 @@ mod tests {
     fn peer_history(shown: usize, withheld: usize, before: Option<i64>) -> ToolOutput {
         ToolOutput::Peers(PeerOutput::History {
             page: PeerHistoryPage {
+                thread: None,
                 topic: Some(PEER_PATTERN.into()),
                 messages: (0..shown)
                     .map(|_| StoredPeerMessage {
@@ -5638,6 +5656,7 @@ mod tests {
             assert_eq!(
                 message,
                 &json!({
+                    "message": PEER_MESSAGE,
                     "topic": PEER_TOPIC,
                     "sender": PEER_NAME,
                     "sender_kind": PEER_SESSION_SENDER,
@@ -5665,6 +5684,7 @@ mod tests {
     fn peer_history_tells_script_senders_from_sessions(external: bool, kind: &str) {
         let output = ToolOutput::Peers(PeerOutput::History {
             page: PeerHistoryPage {
+                thread: None,
                 topic: Some(PEER_PATTERN.into()),
                 messages: vec![StoredPeerMessage {
                     external,
@@ -5861,6 +5881,7 @@ mod tests {
     fn hostile_history() -> PeerOutput {
         PeerOutput::History {
             page: PeerHistoryPage {
+                thread: None,
                 topic: Some(PEER_HOSTILE.into()),
                 messages: vec![stored_peer_message(PEER_HOSTILE)],
                 withheld: 0,

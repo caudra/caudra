@@ -60,6 +60,7 @@ const senderSchema = z.object({
   external: z.boolean(),
   webhook: z.boolean(),
   text: z.string(),
+  thread_topic: z.string().optional(),
 })
 
 export const commissionStateSchema = z.enum(["requested", "accepted", "in_progress", "completed", "failed", "declined", "cancelled"])

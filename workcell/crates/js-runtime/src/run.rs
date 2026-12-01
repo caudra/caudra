@@ -9,7 +9,7 @@ use crate::engine::Runtime;
 use crate::fingerprint::Fingerprint;
 use crate::host::{HostConfig, HostState, Stop, StopHandle, SyncHost};
 use crate::syntax::{SourceKind, SyntaxError};
-use crate::{CallId, Error, Limits, Progress, RunOptions, State, Termination};
+use crate::{CallId, Error, Limits, Progress, RunOptions, State, Termination, Unhandled};
 
 const STATUS_OK: i32 = 0;
 const STATUS_PENDING: i32 = 0;
@@ -46,6 +46,7 @@ struct Exports {
     output_ptr: TypedFunc<(), u32>,
     output_len: TypedFunc<(), u32>,
     pending_calls: TypedFunc<(), u32>,
+    unhandled: TypedFunc<(), i32>,
 }
 
 struct Guest {
@@ -96,13 +97,14 @@ impl Guest {
             func("guest_run")?,
             func("guest_settle")?,
         );
-        let (compile, drain, state, output_ptr, output_len, pending_calls) = (
+        let (compile, drain, state, output_ptr, output_len, pending_calls, unhandled) = (
             func("guest_compile")?,
             func("guest_drain")?,
             func("guest_state")?,
             func("guest_output_ptr")?,
             func("guest_output_len")?,
             func("guest_pending_calls")?,
+            func("guest_unhandled")?,
         );
         let typed = |error: wasmtime::Error| Error::InvalidGuest(error.to_string());
         let exports = Exports {
@@ -117,6 +119,7 @@ impl Guest {
             output_ptr: output_ptr.typed(&store).map_err(typed)?,
             output_len: output_len.typed(&store).map_err(typed)?,
             pending_calls: pending_calls.typed(&store).map_err(typed)?,
+            unhandled: unhandled.typed(&store).map_err(typed)?,
         };
         Ok(Self {
             store,
@@ -422,12 +425,9 @@ impl Run {
         }
         let consistent = self.deliveries.check_outcome(id, outcome.is_ok());
         self.diverged(consistent)?;
-        let mut calls = Vec::new();
-        let mut state = None;
+        let mut progress = None;
         if self.deliveries.is_due(id) {
-            let progress = self.deliver(id, outcome)?;
-            calls.extend(progress.calls);
-            state = Some(progress.state);
+            progress = Some(self.deliver(id, outcome)?);
         } else {
             self.deliveries.hold(id, outcome);
         }
@@ -435,16 +435,18 @@ impl Run {
             && let Some((call, outcome)) = self.deliveries.take_due()
         {
             let outcome = outcome.as_ref().map(String::as_str).map_err(String::as_str);
-            let progress = self.deliver(call, outcome)?;
-            calls.extend(progress.calls);
-            state = Some(progress.state);
+            let next = self.deliver(call, outcome)?;
+            progress = Some(match progress {
+                Some(earlier) => earlier.then(next),
+                None => next,
+            });
         }
-        let state = match state {
-            Some(state) => state,
-            None => self.step(Some(STATUS_OK))?.state,
+        let progress = match progress {
+            Some(progress) => progress,
+            None => self.step(Some(STATUS_OK))?,
         };
         self.check_next_delivery()?;
-        Ok(Progress { calls, state })
+        Ok(progress)
     }
 
     /// Settlements in the order the run applied them, with dense seqs from 0. Pass them to
@@ -515,6 +517,11 @@ impl Run {
         self.guest.store.data().polls
     }
 
+    /// Host calls the script has made so far, which is also the id of its next one.
+    pub fn calls_made(&self) -> u32 {
+        self.guest.store.data().next_call
+    }
+
     /// Host calls the guest still holds promises for.
     pub fn pending_calls(&mut self) -> Result<usize, Error> {
         self.guest
@@ -556,10 +563,40 @@ impl Run {
         if matches!(state, State::Terminated(_)) {
             self.guest.ended = true;
         }
+        let calls = std::mem::take(&mut self.guest.store.data_mut().issued);
+        let (state, unhandled) = match state {
+            State::Fulfilled(_) | State::Rejected(_) if self.pending_calls()? == 0 => {
+                let unhandled = self.unhandled()?;
+                match self.guest.store.data().termination.clone() {
+                    Some(termination) => {
+                        self.guest.ended = true;
+                        (State::Terminated(termination), None)
+                    }
+                    None => (state, unhandled),
+                }
+            }
+            state => (state, None),
+        };
         Ok(Progress {
-            calls: std::mem::take(&mut self.guest.store.data_mut().issued),
+            calls,
             state,
+            unhandled,
         })
+    }
+
+    /// What the guest's rejection tracker holds once the run ended. `None` when describing it
+    /// stopped the guest. A host call while describing ends the run, since nothing journals it.
+    fn unhandled(&mut self) -> Result<Option<Unhandled>, Error> {
+        self.guest.store.data_mut().settled = true;
+        let status = self
+            .guest
+            .call(|store, exports, _| exports.unhandled.call(store, ()))?;
+        if status != Some(STATUS_OK) || self.guest.store.data().termination.is_some() {
+            return Ok(None);
+        }
+        serde_json::from_str(&self.guest.output()?)
+            .map(Some)
+            .map_err(|error| Error::Guest(format!("unreadable unhandled rejections: {error}")))
     }
 }
 

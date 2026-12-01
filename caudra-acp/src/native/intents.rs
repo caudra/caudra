@@ -16,14 +16,15 @@ use caudra_agent::session::control::{
     ForkedSession, HostImplemented, PlanImplementation, SessionModel, SessionSettings, Transition,
     WorkspaceRebindTarget,
 };
+use caudra_agent::session::shown_media::session_shows_file;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::{PlanTarget, local_plan_path};
 use caudra_agent::{AgentConfig, AgentInput, AgentMode, ImageSource, Message, SettingsChange};
 use caudra_config::{fail_closed_permissions, try_load_permissions};
-use caudra_providers::{DocumentSource, ThinkingConfig};
+use caudra_providers::{ContentBlock, DocumentSource, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::media::MediaStore;
+use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::{PermissionMode, private_sessions};
 use caudra_storage::thinking::StoredThinking;
 use smol::future;
@@ -102,6 +103,7 @@ pub(crate) struct NodeSession {
     /// the host.
     pub(crate) directories: Option<RemoteDirectories>,
     pub(crate) storage: StateDir,
+    pub(crate) session: SessionId,
     pub(crate) config: AgentConfig,
     pub(crate) prompt_profiles: Arc<PromptProfileCatalog>,
     pub(crate) registry: Arc<ToolRegistry>,
@@ -129,12 +131,13 @@ impl NodeIntents {
 impl NodeSession {
     /// The input a prompt runs as. The session's own mode, level and speed apply to it as they
     /// do to a prompt the node's own front end drafted. Each mention must name what the session
-    /// reaches on the host, and each image and PDF must carry its bytes (S5).
+    /// reaches on the host, and each image and PDF must carry its bytes (S5), but for an image of
+    /// a file the session already shows.
     fn input(&self, prompt: WirePrompt) -> Result<AgentInput, String> {
         let WirePrompt {
             text,
             message_id,
-            images,
+            mut images,
             documents,
             mentions,
             commits,
@@ -143,11 +146,6 @@ impl NodeSession {
             preamble,
             prompt,
         } = prompt;
-        let media = MediaStore::new(&self.storage);
-        let images = images
-            .into_iter()
-            .map(|image| held(image, &media))
-            .collect::<Result<_, _>>()?;
         let documents = documents
             .into_iter()
             .map(document)
@@ -156,11 +154,12 @@ impl NodeSession {
             .into_iter()
             .map(|mention| reached(mention, &self.cwd, self.remote))
             .collect::<Result<_, _>>()?;
-        let preamble = preamble
+        let mut preamble = preamble
             .into_iter()
             .map(Message::from_wire)
-            .collect::<Result<_, _>>()
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
+        hold_all(&mut images, &mut preamble, &self.storage, self.session)?;
         let mode = self.mode.get();
         Ok(AgentInput {
             paste_ranges,
@@ -245,10 +244,39 @@ fn reached(mention: Mention, cwd: &Path, remote: bool) -> Result<Mention, String
     }
 }
 
-/// `image` with its bytes, from the host's media store when it came as a reference to it.
-fn held(mut image: ImageSource, media: &MediaStore) -> Result<ImageSource, String> {
-    if image.data().is_some() || image.load_from(media) {
-        return Ok(image);
+/// Loads the bytes of the prompt's `images` and of the images its `preamble` carries, as [`hold`]
+/// loads each for `session`.
+fn hold_all(
+    images: &mut [ImageSource],
+    preamble: &mut [Message],
+    storage: &StateDir,
+    session: SessionId,
+) -> Result<(), String> {
+    let media = MediaStore::new(storage);
+    let preamble_images = preamble
+        .iter_mut()
+        .flat_map(|message| &mut message.content)
+        .filter_map(|block| match block {
+            ContentBlock::Image { source } => Some(source),
+            _ => None,
+        });
+    let shown = |hash: &MediaHash| session_shows_file(storage, session, hash);
+    images
+        .iter_mut()
+        .chain(preamble_images)
+        .try_for_each(|image| hold(image, &media, shown))
+}
+
+/// Loads `image`'s bytes, unless it came with them, from the host's media store when it came as
+/// a reference to a file the session already shows. A reference to any other file is refused.
+fn hold(
+    image: &mut ImageSource,
+    media: &MediaStore,
+    shown: impl Fn(&MediaHash) -> bool,
+) -> Result<(), String> {
+    let shown_here = image.stored().is_some_and(|stored| shown(&stored.sha256));
+    if image.data().is_some() || (shown_here && image.load_from(media)) {
+        return Ok(());
     }
     Err(IMAGE_NOT_HELD.to_owned())
 }
@@ -463,9 +491,15 @@ mod tests {
     use caudra_storage::plans::new_plan_path;
     use caudra_workspace::PlanRef;
 
+    use caudra_agent::{ImageSource, Message, StoredSession};
+    use caudra_providers::{ContentBlock, ImageMediaType, Role};
+    use caudra_storage::id::SessionId;
+    use caudra_storage::media::{MediaStore, StoredImage, StoredMedia};
+    use caudra_storage::sessions::SessionDatabase;
+
     use super::{
-        DOCUMENT_NOT_HELD, LOCAL_ON_REMOTE, NOT_ON_HOST, PLAN_NOT_ON_HOST, document, hosted_plan,
-        reached,
+        DOCUMENT_NOT_HELD, IMAGE_NOT_HELD, LOCAL_ON_REMOTE, NOT_ON_HOST, PLAN_NOT_ON_HOST,
+        document, hold_all, hosted_plan, reached,
     };
     use crate::native::rpc::WireDocument;
 
@@ -477,6 +511,20 @@ mod tests {
     const ELSEWHERE: &str = "/elsewhere/plan.md";
     const PLAN_REFERENCE: &str = "plan-test";
     const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+    const MODEL: &str = "test/model";
+    const PNG: &str = "image/png";
+    const IMAGE_BYTES: &[u8] = b"held image";
+    const IMAGE_BASE64: &str = "aGVsZCBpbWFnZQ==";
+
+    enum Attached {
+        Inline,
+        ByReference,
+    }
+
+    enum Within {
+        Prompt,
+        Preamble,
+    }
 
     fn mention(path: &str) -> Mention {
         Mention {
@@ -555,5 +603,74 @@ mod tests {
                 Ok(reference),
             ]
         );
+    }
+
+    /// Saves a session that shows `shown` as an image of its unsent draft, when it names one.
+    fn saved(database: &mut SessionDatabase, cwd: &str, shown: Option<&StoredMedia>) -> SessionId {
+        let mut session = StoredSession::new(MODEL, cwd);
+        session
+            .meta
+            .input_draft_images
+            .extend(shown.map(|media| StoredImage::Media {
+                media_type: PNG.into(),
+                media: media.clone(),
+            }));
+        database.save(&session, None).unwrap();
+        session.id
+    }
+
+    /// A controller's image runs with the bytes it came with, or as a reference to a file the
+    /// session already shows. A reference to a file only another session shows is refused, in
+    /// the prompt and in its preamble alike, so a controller that knows its hash gets no copy.
+    #[cfg(unix)]
+    #[test_case(Attached::Inline, Within::Prompt, false => Ok(()) ; "an_inline_upload")]
+    #[test_case(Attached::ByReference, Within::Prompt, true => Ok(()) ; "a_file_the_session_shows")]
+    #[test_case(Attached::ByReference, Within::Preamble, true => Ok(()) ; "a_file_the_session_shows_in_the_preamble")]
+    #[test_case(Attached::ByReference, Within::Prompt, false => Err(IMAGE_NOT_HELD.to_owned()) ; "a_file_only_another_session_shows")]
+    #[test_case(Attached::ByReference, Within::Preamble, false => Err(IMAGE_NOT_HELD.to_owned()) ; "a_file_only_another_session_shows_in_the_preamble")]
+    fn an_image_by_reference_runs_only_when_the_session_already_shows_it(
+        attached: Attached,
+        within: Within,
+        target_shows: bool,
+    ) -> Result<(), String> {
+        let root = TempDir::new().unwrap();
+        fs::set_permissions(root.path(), Permissions::from_mode(PRIVATE_DIRECTORY_MODE)).unwrap();
+        let state = StateDir::from_path(root.path().into());
+        let cwd = root.path().to_str().unwrap();
+        let media = MediaStore::new(&state).put(IMAGE_BYTES).unwrap();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        saved(&mut database, cwd, Some(&media));
+        let target = saved(&mut database, cwd, target_shows.then_some(&media));
+        let image = match attached {
+            Attached::Inline => ImageSource::new(ImageMediaType::Png, IMAGE_BASE64.into()),
+            Attached::ByReference => ImageSource::try_from(StoredImage::Media {
+                media_type: PNG.into(),
+                media,
+            })
+            .unwrap(),
+        };
+        let (mut images, mut preamble) = match within {
+            Within::Prompt => (vec![image], Vec::new()),
+            Within::Preamble => (
+                Vec::new(),
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Image { source: image }],
+                    ..Message::default()
+                }],
+            ),
+        };
+
+        hold_all(&mut images, &mut preamble, &state, target)?;
+
+        let held = images.first().or_else(|| match &preamble[0].content[0] {
+            ContentBlock::Image { source } => Some(source),
+            _ => None,
+        });
+        assert_eq!(
+            held.and_then(ImageSource::data).map(|data| &**data),
+            Some(IMAGE_BASE64)
+        );
+        Ok(())
     }
 }

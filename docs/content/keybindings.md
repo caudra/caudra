@@ -308,6 +308,7 @@ Some pickers add extra bindings on top of the defaults:
 | Peer Manager | `Ctrl+R` | Refresh peer discovery or the message history without blocking the interface |
 | Peer Manager | `Ctrl+Y` | Copy the selected peer's @name or exact target outside filter editing |
 | Peer Manager | `o` | Load the selected channel's older stored messages |
+| Peer Manager | `t` / `T` | Mark a topic message with replies; Enter opens its thread |
 | Peer Manager | `s` | Subscribe to or unsubscribe from the selected topic, or switch broadcasts on or off |
 | Peer Manager | `y` | Approve the current rendered message review once |
 | Peer Manager | `n` | Confirm rejection of the current reviewed message |

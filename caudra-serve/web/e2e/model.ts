@@ -192,6 +192,15 @@ export const ARTIFACTS_PROMPT = "Draft the release dashboard, then revise it."
 export const ARTIFACTS_REPLY = "The release dashboard has two versions."
 export const ARTIFACTS_TITLE = "Release dashboard"
 export const artifactPage = (version: number) => `<!doctype html><html><body><h1 id="version">Dashboard version ${version}</h1></body></html>`
+/** How long the snippet that renders the second version keeps running after it: until its
+ * `timeoutSec` stops it, since the guest's clock stands still. */
+export const ARTIFACTS_LIVE_SECONDS = 12
+const artifactCall = (version: number) => {
+  const render = `await render.html(${JSON.stringify(artifactPage(version))}, { title: ${JSON.stringify(ARTIFACTS_TITLE)} })`
+  return version === 1
+    ? { code: `return ${render}` }
+    : { code: `${render}\nwhile (true) {}`, timeoutSec: ARTIFACTS_LIVE_SECONDS }
+}
 export const SHEET_PROMPT = "Start the budget workbook, then raise the rent."
 export const SHEET_REPLY = "The budget workbook has the new rent."
 export const SHEET_BOOK = "budget.xlsx"
@@ -211,6 +220,11 @@ export const SHEET_AGAIN_PROMPT = "Raise the budget's rent again, and keep what 
 export const SHEET_AGAIN_WAIT = "The budget is read again, and the raise waits."
 export const SHEET_AGAIN_RENT = 1450
 export const SHEET_AGAIN_REPLY = "The rent is raised again, beside your edit."
+export const REFERENCES_PROMPT = "Start a workbook whose total adds up a column and a cell."
+export const REFERENCES_REPLY = "The workbook's total adds up the column and the cell."
+export const REFERENCES_BOOK = "references.xlsx"
+export const REFERENCES_FORMULA = "SUM(A1:A3)+B1"
+const REFERENCES_GRID = `1,4,=${REFERENCES_FORMULA}\n2\n3`
 /** A `code` call that sets `cells` of the budget workbook. */
 const setBudget = (cells: Record<string, string | number>) => ({ name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, ${JSON.stringify(cells)})` } })
 /** The start of a `sheet.write` of the budget's rent, as far as a draft names the workbook and starts its grid. */
@@ -573,13 +587,17 @@ export const SCENARIOS: Scenario[] = [{
   ] },
   { prompt: ARTIFACTS_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
-    ...[1, 2].map((version) => ({ tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(artifactPage(version))}, { title: ${JSON.stringify(ARTIFACTS_TITLE)} })` } } })),
+    ...[1, 2].map((version) => ({ tool: { name: "code", arguments: artifactCall(version) } })),
     { text: ARTIFACTS_REPLY },
   ] },
   { prompt: SHEET_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: `const book = await sheet.create(${JSON.stringify(SHEET_BOOK)}, { sheets: ["Q1"] })\nreturn await sheet.write(book, "Q1!A1", ${JSON.stringify(SHEET_GRID)})` } } },
     { tool: setBudget({ "Q1!B2": SHEET_RAISED_RENT }) },
     { text: SHEET_REPLY },
+  ] },
+  { prompt: REFERENCES_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `const book = await sheet.create(${JSON.stringify(REFERENCES_BOOK)}, { sheets: ["Q1"] })\nreturn await sheet.write(book, "Q1!A1", ${JSON.stringify(REFERENCES_GRID)})` } } },
+    { text: REFERENCES_REPLY },
   ] },
   { prompt: SHEET_AGENT_PROMPT, turns: [
     { tool: draftedCall(`return await ${WRITING_RENT}${String(SHEET_AGENT_RENT).slice(2)}")`, WRITING_RENT) },

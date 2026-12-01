@@ -1052,6 +1052,7 @@ mod tests {
                     text: STATE_VALUE.into(),
                     reply_to: None,
                     created_ms: TIMESTAMP,
+                    thread: None,
                 },
                 &[MessageRecipient {
                     session: SESSION_B.into(),

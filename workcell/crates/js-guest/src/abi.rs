@@ -162,3 +162,8 @@ pub extern "C" fn guest_state() -> i32 {
 pub extern "C" fn guest_pending_calls() -> usize {
     crate::pending_calls()
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn guest_unhandled() -> i32 {
+    crate::unhandled()
+}

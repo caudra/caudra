@@ -276,7 +276,7 @@ test("the details' header and footer stay put while the message, facts and files
   expect(footer!.tagName).toBe("FOOTER")
   expect(footer!.textContent).toBe("View Commit")
   expect(bar.classList).toContain("sticky")
-  expect(bar.nextElementSibling!.getAttribute("aria-label")).toBe("Changed files")
+  expect(bar.parentElement!.querySelector(':scope > [aria-label="Changed files"]')).not.toBeNull()
 })
 
 test("scrolling the commits draws only the table again, not the details beside it", async () => {

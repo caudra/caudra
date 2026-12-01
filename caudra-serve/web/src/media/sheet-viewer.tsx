@@ -5,6 +5,8 @@ import { MessageSquareQuoteIcon } from "lucide-react"
 import { Component, memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { toast } from "sonner"
 
+import { SELECTION_REFERENCES } from "../../scripts/ironcalc-edit-start"
+
 import { sessionTitle } from "#web/chat/chat-pane"
 import { useResolvedTheme } from "#web/components/theme"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
@@ -637,7 +639,7 @@ export default function SheetViewer({
             </button>
           </div>
         ) : workbook ? (
-          <div ref={setRoot} className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+          <div ref={setRoot} {...{ [SELECTION_REFERENCES]: editing ? undefined : "" }} className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
             {root && shown && (
               <EngineBoundary key={`${workbook.serial}:${theme}:${editable}`} onFault={halt}>
                 <Engine model={workbook.model} rootContainer={root} canEdit={editable} themeVariables={theme === "dark" ? darkThemeVariables : undefined} />

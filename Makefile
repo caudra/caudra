@@ -43,7 +43,7 @@ SYNTAX_PARITY := --locked --manifest-path workcell/crates/syntax-parity/Cargo.to
 ANDROID_TARGET := aarch64-linux-android
 ANDROID_FORBIDDEN := crossterm|image|hyper
 
-.PHONY: help hooks js-guest syntax-guest syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest syntax-guest syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil sync-knowledge-work workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -81,6 +81,7 @@ help:
 		'  make sync-pstack    Refresh the bundled pstack (ARGS="--source <cursor/plugins checkout>")' \
 		'  make sync-mattpocock  Refresh the bundled mattpocock skills (ARGS="--source <mattpocock/skills checkout>")' \
 		'  make sync-emil      Refresh the bundled emil skills (ARGS="--source <emilkowalski/skills checkout>")' \
+		'  make sync-knowledge-work  Refresh the bundled knowledge-work skills (ARGS="--source <anthropics/knowledge-work-plugins checkout>")' \
 		'  make workcell-build Build the standalone Workcell server' \
 		'  make workcell-run   Run Workcell (server flags via ARGS)' \
 		'  make workcell-release  Build the release Workcell server' \
@@ -253,6 +254,9 @@ sync-mattpocock:
 
 sync-emil:
 	$(PYTHON) scripts/sync-skillpack.py emil $(ARGS)
+
+sync-knowledge-work:
+	$(PYTHON) scripts/sync-skillpack.py knowledge-work $(ARGS)
 
 workcell-build: js-guest syntax-guest target-sweep
 	$(CARGO) build $(if $(filter --locked,$(ARGS)),,--locked) --package workcell-mcp $(ARGS)

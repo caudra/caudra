@@ -8,11 +8,12 @@ use super::field::TABLE_SEPARATOR;
 const NOW_TABLES: [&str; 3] = ["decisions", "web", "websearch"];
 /// Keys that apply as soon as the file is saved, in a table whose other keys wait. A key
 /// may be a dotted path into the table.
-pub const NOW_KEYS: [(&str, &str); 4] = [
+pub const NOW_KEYS: [(&str, &str); 5] = [
     ("ui", "show_decisions"),
     ("plugins", "skill.pstack"),
     ("plugins", "skill.mattpocock"),
     ("plugins", "skill.emil"),
+    ("plugins", "skill.knowledge_work"),
 ];
 /// The tables whose settings a session adopts at its next turn.
 const LIVE_TABLES: [&str; 2] = ["agent", "autopilot"];

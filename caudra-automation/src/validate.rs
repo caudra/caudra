@@ -262,6 +262,7 @@ fn canned_message(filter: &MessageFilter) -> MessageDetail {
         sender_cwd: None,
         text: text(),
         reply_to: None,
+        thread: None,
         admission: first(&filter.admissions, Admission::Queued),
         delivery: Delivery::Live,
         consumed: filter.consume,

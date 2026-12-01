@@ -4,11 +4,16 @@
 //! permission, opens the run's change record, runs it, and settles its row, so no module can let a
 //! call skip any of that.
 
+use std::collections::BTreeMap;
+
+use futures_lite::future;
 use serde_json::Value;
 
 use super::gateway::Permission;
 use super::output::CodeCall;
-use super::runner::{ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName};
+use super::runner::{
+    ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName,
+};
 use super::types::{Param, Side, TS_INDENT, TS_MEMBER_INDENT, Type, doc_comment};
 use crate::mcp::output::{McpInteraction, McpOutput};
 use crate::tools::registry::BoxFuture;
@@ -18,6 +23,7 @@ use crate::tools::{ToolContext, ToolFailure};
 const MODULE_INTERFACE: &str = "Module";
 const OPTIONS_SUFFIX: &str = "Options";
 const OPTIONS_PARAM: &str = "options";
+const NO_WAIT: &str = "this module starts no work to wait on";
 /// Follows the call's name in what a read-first call throws before its reference was read.
 pub const UNREAD_NOTE: &str =
     " did not run: its reference comes first, and follows. Call it again with what it says.";
@@ -48,7 +54,7 @@ pub struct MemberDoc {
     pub params: &'static [Param],
     pub returns: Type,
     /// Whether a call still in flight when its run stopped may be made again when the run resumes:
-    /// it changes nothing and bills nothing.
+    /// it changes nothing and bills nothing, or its call key lands a repeat on what the first did.
     pub replay_safe: bool,
     /// Whether its reference must be read before its first call: an agent's first call throws
     /// with the page instead of running, unless `help` already showed it.
@@ -262,6 +268,21 @@ pub trait HostModule: Send + Sync {
     fn declarations(&self) -> Vec<Declaration> {
         vec![self.doc().declaration()]
     }
+    /// The namespaces [`declarations`](Self::declarations) declares, without building them.
+    fn namespaces(&self) -> Vec<String> {
+        vec![self.doc().namespace.to_owned()]
+    }
+    /// What each namespace the module defines that could name something else later is bound to
+    /// now. A resumed run refuses calls on one bound otherwise since it started.
+    fn bindings(&self) -> Vec<(String, Value)> {
+        Vec::new()
+    }
+    /// Which of those namespaces `call` reaches through an argument that names one now or in
+    /// `started`, the bindings its run started with. A run refuses the call when that namespace
+    /// is not one it started with as it was bound then.
+    fn reached(&self, _call: &ScriptCall, _started: &BTreeMap<String, Value>) -> Option<String> {
+        None
+    }
     /// Whether a call to `namespace.name` still in flight when its run stopped may be made again
     /// when the run resumes.
     fn replay_safe(&self, _namespace: &str, name: &str) -> bool {
@@ -271,6 +292,22 @@ pub trait HostModule: Send + Sync {
     }
     /// What a call to one of the module's names becomes.
     fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared;
+    /// Waits until the work a [`Prepared::Durable`] call started under `handle` is done, then
+    /// names the read whose answer the snippet receives. It must stop once `ctx` is cancelled
+    /// and leave the work itself running. A read that failed as one a later try may get past
+    /// waits again, so the wait must tell a lost read from a refusal on every try.
+    fn wait(
+        &self,
+        _ctx: &ToolContext,
+        _call: &ScriptCall,
+        _handle: Value,
+    ) -> BoxFuture<'static, Result<ToolRead, ScriptError>> {
+        Box::pin(future::ready(Err(ScriptError::new(
+            ScriptErrorKind::Runtime,
+            NO_WAIT,
+        )
+        .with_code(ErrorCode::Unavailable))))
+    }
     /// What the module can add to a type checker's rejection of the snippet.
     fn rejection_hints(&self, _diagnostic: &str) -> Vec<String> {
         Vec::new()
@@ -303,7 +340,8 @@ impl HostModule for AbsentModule {
         Prepared::Plan(Err(ScriptError::new(
             ScriptErrorKind::Runtime,
             self.reason.to_owned(),
-        )))
+        )
+        .with_code(ErrorCode::Unavailable)))
     }
 }
 
@@ -319,6 +357,25 @@ pub enum Prepared {
     /// A registered tool the gateway runs through tool dispatch, which holds it to the session's
     /// mode, asks under the tool's own rules and records it, exactly as a call the model made.
     Tool(Box<ToolCallPlan>),
+    /// Work that outlives its start: the gateway runs `start` as it runs [`Prepared::Tool`],
+    /// reports the handle its answer holds, then answers once the module's
+    /// [`wait`](HostModule::wait) does. A resume prepares the call again for its row and only
+    /// waits.
+    Durable(Box<DurablePlan>),
+}
+
+pub struct DurablePlan {
+    pub call: ScriptCall,
+    pub start: ToolCallPlan,
+    /// What a resume waits on, read from the start's answer before screening.
+    pub handle: fn(&Value) -> Option<Value>,
+}
+
+/// A registered tool's read the gateway runs through tool dispatch, so its answer is screened as
+/// any tool's is.
+pub struct ToolRead {
+    pub tool: &'static str,
+    pub input: Value,
 }
 
 pub struct ToolCallPlan {
@@ -442,7 +499,7 @@ mod tests {
 
     /// A call may be made again after a restart only when it changes nothing and bills nothing.
     #[test]
-    fn only_calls_that_change_or_bill_nothing_are_replay_safe() {
+    fn only_calls_that_change_nothing_are_replay_safe() {
         let unsafe_calls: Vec<String> = MODULE_DOCS
             .iter()
             .copied()

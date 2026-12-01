@@ -112,6 +112,7 @@ fn an_early_settlement_is_held_and_leaves_the_run_pending() {
         Progress {
             calls: Vec::new(),
             state: State::Pending,
+            unhandled: None,
         }
     );
     assert!(run.deliveries().is_empty());

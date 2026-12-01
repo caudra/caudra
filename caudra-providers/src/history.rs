@@ -347,6 +347,35 @@ pub fn transcript_history_items(
     items: &[HistoryItem],
     head: Option<ItemId>,
 ) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
+    transcript(items, head, Seams::Reconstructed)
+}
+
+/// [`transcript_history_items`] across the seams compaction recorded, and across a seam rebuilt
+/// from store order only where everything stored before the summary, back to the chain's root,
+/// is one branch that nothing else branches from. Elsewhere the item stored before the summary
+/// may be the tip of a branch a rewind or a fork left. What a session lets its readers open
+/// follows this walk.
+pub fn unambiguous_transcript_history_items(
+    items: &[HistoryItem],
+    head: Option<ItemId>,
+) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
+    transcript(items, head, Seams::Unambiguous)
+}
+
+/// Which seams a transcript crosses: those compaction recorded and those rebuilt from store
+/// order over a single branch, or every seam rebuilt from store order for sessions compacted
+/// before seams were recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seams {
+    Unambiguous,
+    Reconstructed,
+}
+
+fn transcript(
+    items: &[HistoryItem],
+    head: Option<ItemId>,
+    seams: Seams,
+) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
     let index = validate_history_graph(items)?;
     let Some(head) = head else {
         return Ok(Vec::new());
@@ -367,7 +396,7 @@ pub fn transcript_history_items(
             current = item.parent_id;
         }
         segment.reverse();
-        resume = superseded_by(items, &index, &segment, &visited);
+        resume = superseded_by(items, &index, &segment, &visited, seams);
         segments.push((segment, reconstructed));
     }
 
@@ -396,6 +425,7 @@ fn superseded_by(
     index: &HashMap<ItemId, usize>,
     segment: &[HistoryItem],
     visited: &HashSet<ItemId>,
+    seams: Seams,
 ) -> Option<(ItemId, bool)> {
     let root = segment.first().filter(|root| root.parent_id.is_none())?;
     if let Some(id) = root.supersedes.filter(|id| index.contains_key(id)) {
@@ -412,8 +442,33 @@ fn superseded_by(
     if !introduces_a_summary {
         return None;
     }
-    let previous = items.get(index[&root.id].checked_sub(1)?)?;
+    let position = index[&root.id];
+    let previous = items.get(position.checked_sub(1)?)?;
+    if seams == Seams::Unambiguous && !single_branch(items, position) {
+        return None;
+    }
     (!visited.contains(&previous.id)).then_some((previous.id, true))
+}
+
+/// Whether the items stored before position `seam` end in one chain from its root, each the
+/// child of the item stored just before it, that no item stored anywhere else branches from.
+fn single_branch(items: &[HistoryItem], seam: usize) -> bool {
+    let before = &items[..seam];
+    let start = before
+        .windows(2)
+        .rposition(|pair| pair[1].parent_id != Some(pair[0].id))
+        .map_or(0, |break_at| break_at + 1);
+    if before
+        .get(start)
+        .is_none_or(|root| root.parent_id.is_some())
+    {
+        return false;
+    }
+    let chain: HashSet<ItemId> = before[start..].iter().map(|item| item.id).collect();
+    items[..start]
+        .iter()
+        .chain(&items[seam..])
+        .all(|item| !item.parent_id.is_some_and(|parent| chain.contains(&parent)))
 }
 
 /// Drops the turns a reconstructed seam would show twice. Compaction re-expands
@@ -1189,6 +1244,7 @@ mod tests {
     const SUMMARY_TEXT: &str = "## Objective";
     const FIRST_TURN: &str = "start the work";
     const PRESERVED_TURN: &str = "and keep going";
+    const BRANCH_TURN: &str = "try it another way";
     const REASONING_DURATION_MS: u64 = 9_700;
     const SENT_THINKING: &str = "high";
     const REPLY_TEXT: &str = "done";
@@ -2559,6 +2615,49 @@ mod tests {
         let transcript = transcript_history_items(&items, Some(head)).unwrap();
 
         assert_eq!(user_texts(&transcript), [FIRST_TURN, ANCHOR_TEXT]);
+    }
+
+    enum Stored {
+        OneBranch,
+        BranchLast,
+        BranchAfterSummary,
+        BranchLastRecorded,
+    }
+
+    /// What a reader may open crosses a seam guessed from store order only over one branch. A
+    /// branch a rewind left, stored right before the summary or taken from the replaced stretch
+    /// after it, keeps that stretch out unless compaction recorded the seam.
+    #[test_case(Stored::OneBranch, &[FIRST_TURN, PRESERVED_TURN, ANCHOR_TEXT]; "one_branch")]
+    #[test_case(Stored::BranchLast, &[ANCHOR_TEXT]; "a_branch_stored_right_before_the_summary")]
+    #[test_case(Stored::BranchAfterSummary, &[ANCHOR_TEXT]; "a_branch_taken_after_the_summary")]
+    #[test_case(Stored::BranchLastRecorded, &[FIRST_TURN, PRESERVED_TURN, ANCHOR_TEXT]; "a_recorded_seam")]
+    fn an_unambiguous_transcript_guesses_a_seam_only_over_one_branch(
+        stored: Stored,
+        expected: &[&str],
+    ) {
+        let mut items = Vec::new();
+        append_message(&mut items, &Message::user(FIRST_TURN.into()));
+        append_message(&mut items, &Message::user(PRESERVED_TURN.into()));
+        let (first, superseded) = (items[0].id, items.last().unwrap().id);
+        let branch = || expand_message(&Message::user(BRANCH_TURN.into()), Some(first));
+        if matches!(stored, Stored::BranchLast | Stored::BranchLastRecorded) {
+            items.extend(branch());
+        }
+        let mut fresh = Vec::new();
+        append_message(&mut fresh, &Message::synthetic(ANCHOR_TEXT.into()));
+        append_message(&mut fresh, &summary(SUMMARY_TEXT));
+        if matches!(stored, Stored::BranchLastRecorded) {
+            fresh[0].supersedes = Some(superseded);
+        }
+        let head = fresh.last().unwrap().id;
+        items.extend(fresh);
+        if matches!(stored, Stored::BranchAfterSummary) {
+            items.extend(branch());
+        }
+
+        let transcript = unambiguous_transcript_history_items(&items, Some(head)).unwrap();
+
+        assert_eq!(user_texts(&transcript), expected);
     }
 
     #[test]

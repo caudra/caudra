@@ -80,7 +80,7 @@
             || (builtins.match ".*/decisions/questions/.*" path != null)
             || (builtins.match ".*/caudra-automation/(skill|tests/examples)/.*" path != null)
             || (
-              builtins.match ".*/caudra-(emil|mattpocock|pstack)/(upstream|translated|caudra|automations)/.*" path
+              builtins.match ".*/caudra-(emil|knowledge-work|mattpocock|pstack)/(upstream|translated|caudra|automations)/.*" path
               != null
             )
             || (builtins.match ".*/docs/(content|examples)/.*" path != null)

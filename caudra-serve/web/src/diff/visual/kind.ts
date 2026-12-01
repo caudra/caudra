@@ -10,8 +10,8 @@ export const DIFF_MODES = ["visual", "source", "hex"] as const
 export type DiffMode = (typeof DIFF_MODES)[number]
 export const DIFF_MODE_LABELS: Record<DiffMode, string> = { visual: "Visual", source: "Source", hex: "Hex" }
 const MODE_KEY = "caudra-diff-view-"
-/** The preview kinds that draw as each visual kind. Drawings join once their diff draws them. */
-const VISUAL_KINDS: Partial<Record<PreviewKind, VisualKindName>> = { image: "image", svg: "image", sheet: "sheet" }
+/** The preview kinds that draw as each visual kind. */
+const VISUAL_KINDS: Partial<Record<PreviewKind, VisualKindName>> = { image: "image", svg: "image", sheet: "sheet", drawing: "drawing" }
 
 /** Both sides of a diff, null where the file is absent. */
 export type Sides<Side> = Record<BinarySideName, Side | null>

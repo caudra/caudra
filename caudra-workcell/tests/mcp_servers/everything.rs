@@ -189,7 +189,7 @@ fn plan_mode_refuses_an_unrecognised_server() {
         PermissionMode::Yolo,
     );
     let output = servers.run(CALL_SUM);
-    let CodeOutcome::Raised { kind, message } = &output.outcome else {
+    let CodeOutcome::Raised { kind, message, .. } = &output.outcome else {
         panic!("{output:?}");
     };
     assert_eq!(kind, PERMISSION_ERROR);

@@ -5,9 +5,10 @@ use test_case::test_case;
 
 use super::{Recorder, SEED, START_UNIX_MS, fulfilled, image};
 use crate::{
-    CallId, CallState, DurableError, DurableRun, Ending, Entry, HostCall, INTERRUPTED, Image,
-    Journal, JournalDivergence, JournalError, JournalSink, Limits, MAX_JOURNAL_BYTES, Settlement,
-    StartRecord, State, Step, Stop, Surface, SyncHost, Termination, source_digest,
+    CallClass, CallId, CallPolicy, CallState, DurableError, DurableRun, Ending, Entry, HostCall,
+    Image, Journal, JournalDivergence, JournalError, JournalSink, Limits, MAX_JOURNAL_BYTES,
+    Refusal, Settlement, StartRecord, State, Step, Stop, Surface, SyncHost, Termination,
+    source_digest,
 };
 
 const MICROS_PER_MILLI: u64 = 1_000;
@@ -45,12 +46,55 @@ const SECOND_REPLY: &str = "two";
 const OTHER_SOURCE: &str = "return 2;";
 const DEADLINE_SECONDS: u64 = 1;
 const LATE_SECONDS: u64 = 2;
+const INTERRUPTED: &str = "interrupted";
+const OVER_BUDGET: &str = "over budget";
+const WAIT: &str = "wait";
+const FREE: &str = "free";
+const HANDLE: &str = r#"{"job":7}"#;
+const BUDGET: u32 = 100;
+const LAST: &str = "last";
+const OVER: &str = "over";
+const BUSY_BUDGET: u32 = 3;
+const BUSY_LOOPS: u32 = 5_000;
+const STARTED: &str = r#"
+const w = host("wait", 0);
+const a = await host("a", 1);
+const b = await host("b", a);
+return { w: await w, b };
+"#;
+const LATE_REJECTION: &str = r#"host("late", 1); return await host("awaited", 2);"#;
+const AWAITED_REPLY: &str = "2";
+const LATE_REASON: &str = "late failure";
+
+/// Declares every call replay-safe or none, charges every call but [`FREE`], and rejects with
+/// [`INTERRUPTED`] or [`OVER_BUDGET`].
+struct Policy {
+    replay_safe: bool,
+}
+
+impl CallPolicy for Policy {
+    fn classify(&self, call: &HostCall) -> CallClass {
+        CallClass {
+            replay_safe: self.replay_safe,
+            charged: call.name != FREE,
+        }
+    }
+
+    fn refusal(&self, refusal: Refusal) -> String {
+        match refusal {
+            Refusal::Interrupted => INTERRUPTED.to_owned(),
+            Refusal::OverBudget { .. } => OVER_BUDGET.to_owned(),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Recorded {
     journal: Option<Journal>,
     ending: Option<Ending>,
     refuse_issued: bool,
+    /// Settlement writes the sink takes before it fails, as a crash would stop them.
+    settled_left: Option<usize>,
     replayed: Vec<(usize, usize)>,
 }
 
@@ -98,8 +142,17 @@ impl JournalSink for Memory {
             .try_for_each(|(call, entry)| journal.issue(*call, entry.clone()))
     }
 
+    fn started(&mut self, call: CallId, handle: &str) -> Result<(), JournalError> {
+        let mut recorded = self.recorded();
+        let journal = recorded.journal.as_mut().expect("journal");
+        journal.start_call(call, handle.to_owned())
+    }
+
     fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), JournalError> {
         let mut recorded = self.recorded();
+        if let Some(left) = recorded.settled_left.as_mut() {
+            *left = left.checked_sub(1).ok_or(JournalError::Full)?;
+        }
         let journal = recorded.journal.as_mut().expect("journal");
         journal.settle(call, settlement.clone())
     }
@@ -122,8 +175,16 @@ fn start_record(image: &Image, source: &str) -> StartRecord {
         deadline_unix_ms: None,
         fingerprint: image.fingerprint().digest(),
         source: source_digest(source),
-        store: None,
+        inputs: None,
+        call_budget: None,
     }
+}
+
+fn budgeted(image: &Image, source: &str, budget: u32) -> Journal {
+    Journal::new(StartRecord {
+        call_budget: Some(budget),
+        ..start_record(image, source)
+    })
 }
 
 fn at(seconds: u64) -> u64 {
@@ -153,7 +214,7 @@ fn open(
         journal,
         sync,
         sink.clone(),
-        move |_: &HostCall| replay_safe,
+        Policy { replay_safe },
         at(RESUMED_AT_SECONDS),
     )?;
     Ok((durable, step, sink))
@@ -164,6 +225,7 @@ struct Attempt {
     durable: DurableRun<Memory>,
     sink: Memory,
     dispatched: Vec<HostCall>,
+    reattached: Vec<(HostCall, String)>,
     state: State,
 }
 
@@ -181,6 +243,7 @@ impl Attempt {
             durable,
             sink,
             dispatched: step.dispatch,
+            reattached: step.reattach,
             state: step.state,
         }
     }
@@ -195,22 +258,40 @@ impl Attempt {
     }
 
     /// Settles `order[index]` at second `index + 1`, answering from the calls this attempt
-    /// dispatched.
+    /// dispatched or reattached.
     fn settle(&mut self, order: &[u32], from: usize) {
         for (index, call) in order.iter().enumerate().skip(from) {
             let host_call = self
                 .dispatched
                 .iter()
+                .chain(self.reattached.iter().map(|(call, _)| call))
                 .find(|dispatched| dispatched.id.0 == *call)
                 .expect("settled calls were dispatched by this attempt")
                 .clone();
-            let step = self
-                .durable
-                .settle(host_call.id, Ok(&answer(&host_call)), at(index as u64 + 1))
+            self.answer(&host_call, at(index as u64 + 1))
                 .expect("settle");
-            self.dispatched.extend(step.dispatch);
-            self.state = step.state;
         }
+    }
+
+    /// Settles every dispatched call in order, the ones each settlement lets the script make
+    /// included, until none is left or the run fails.
+    fn settle_all(&mut self) -> Result<(), DurableError> {
+        let mut next = 0;
+        while let Some(call) = self.dispatched.get(next).cloned() {
+            next += 1;
+            self.answer(&call, at(next as u64))?;
+        }
+        Ok(())
+    }
+
+    fn answer(&mut self, call: &HostCall, at_unix_micros: u64) -> Result<(), DurableError> {
+        let step = self
+            .durable
+            .settle(call.id, Ok(&answer(call)), at_unix_micros)?;
+        self.dispatched.extend(step.dispatch);
+        self.reattached.extend(step.reattach);
+        self.state = step.state;
+        Ok(())
     }
 }
 
@@ -359,7 +440,7 @@ fn a_divergence_is_recorded_as_the_run_ending() {
         sink.journal(),
         replying(SECOND_REPLY),
         resumed_sink.clone(),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
         at(RESUMED_AT_SECONDS),
     )
     .err()
@@ -425,7 +506,7 @@ fn a_settlement_past_the_deadline_ends_the_run() {
         Journal::new(start.clone()),
         Recorder::default().host(),
         sink.clone(),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
         at(0),
     )
     .expect("open");
@@ -445,7 +526,7 @@ fn a_settlement_past_the_deadline_ends_the_run() {
         sink.journal(),
         Recorder::default().host(),
         Memory::new(&sink.journal()),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
         at(LATE_SECONDS),
     );
     assert!(matches!(resumed, Err(DurableError::DeadlineExpired { .. })));
@@ -462,7 +543,7 @@ fn a_call_whose_issue_record_fails_is_never_dispatched() {
         journal,
         Recorder::default().host(),
         sink.clone(),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
         at(0),
     );
     assert!(matches!(opened, Err(DurableError::Sink(_))));
@@ -529,7 +610,7 @@ fn a_draining_run_records_the_scripts_ending_after_its_calls(settle_unawaited: b
         journal,
         Recorder::default().host(),
         sink.clone(),
-        |_: &HostCall| true,
+        Policy { replay_safe: true },
     )
     .expect("new")
     .draining();
@@ -565,4 +646,191 @@ fn cancelling_a_run_records_its_end_once(order: &[u32], expected: Option<Ending>
     let sink = attempt.sink.clone();
     attempt.durable.cancel().expect("cancel");
     assert_eq!(sink.ending(), expected.or(before));
+}
+
+/// Spends all but one of [`BUDGET`], then makes the last call it may and one past it in the
+/// same step. The refused call's `catch` makes a [`FREE`] call.
+fn at_the_budget() -> String {
+    format!(
+        r#"
+for (let i = 0; i < {spent}; i++) await host("step", i);
+const last = host("{LAST}", 0);
+const after = host("{OVER}", 0).catch((e) => host("{FREE}", e.message));
+return {{ last: await last, after: await after }};
+"#,
+        spent = BUDGET - 1
+    )
+}
+
+fn busy() -> String {
+    format!(
+        r#"
+let made = 0;
+for (let i = 0; i < {BUSY_LOOPS}; i++) {{ try {{ await host("f", i); made++; }} catch {{}} }}
+return made;
+"#
+    )
+}
+
+#[test]
+fn a_crash_before_a_call_past_the_budget_is_refused_never_dispatches_it() {
+    let image = image(Limits::default());
+    let source = at_the_budget();
+    let mut reference = Attempt::open(&image, &source, budgeted(&image, &source, BUDGET), true);
+    reference.settle_all().expect("reference run");
+    assert!(matches!(reference.state, State::Fulfilled(Some(_))));
+    assert!(!names(&reference.dispatched).contains(&OVER));
+
+    let mut crashed = Attempt::open(&image, &source, budgeted(&image, &source, BUDGET), true);
+    crashed.sink.recorded().settled_left = Some(BUDGET as usize - 1);
+    let error = crashed
+        .settle_all()
+        .expect_err("the refusal is never written");
+    assert!(matches!(error, DurableError::Sink(_)));
+    assert!(!names(&crashed.dispatched).contains(&OVER));
+    let journal = crashed.sink.journal();
+    for (call, name) in [(BUDGET - 1, LAST), (BUDGET, OVER)] {
+        let entry = journal.get(CallId(call)).expect("issued together");
+        assert_eq!(
+            (entry.name.as_str(), &entry.state),
+            (name, &CallState::Issued)
+        );
+    }
+    drop(crashed);
+
+    let mut resumed = Attempt::open(&image, &source, journal, true);
+    assert_eq!(names(&resumed.dispatched), [LAST, FREE]);
+    assert!(matches!(
+        &resumed.sink.journal().get(CallId(BUDGET)).expect("refused").state,
+        CallState::Settled(Settlement { ok: false, result, .. }) if result == OVER_BUDGET
+    ));
+    resumed.settle_all().expect("resumed run");
+    assert_eq!(resumed.state, reference.state);
+}
+
+#[test]
+fn a_script_that_keeps_calling_past_its_budget_is_refused_in_a_loop() {
+    let image = image(Limits {
+        host_calls: BUSY_LOOPS,
+        ..Limits::default()
+    });
+    let source = busy();
+    let mut attempt = Attempt::open(
+        &image,
+        &source,
+        budgeted(&image, &source, BUSY_BUDGET),
+        true,
+    );
+    attempt.settle_all().expect("settle");
+    assert_eq!(
+        attempt.state,
+        State::Fulfilled(Some(BUSY_BUDGET.to_string()))
+    );
+    assert_eq!(attempt.dispatched.len(), BUSY_BUDGET as usize);
+    assert_eq!(attempt.sink.journal().len(), BUSY_LOOPS as usize);
+}
+
+/// The started call precedes a journaled call the resume makes again, which must not read as
+/// one the script no longer makes.
+#[test]
+fn a_started_call_is_reattached_after_a_crash_and_never_dispatched_again() {
+    let image = image(Limits::default());
+    let mut crashed = Attempt::fresh(&image, STARTED);
+    assert_eq!(names(&crashed.dispatched), [WAIT, "a"]);
+    let wait = crashed.dispatched[0].clone();
+    crashed
+        .durable
+        .started(wait.id, HANDLE.to_owned())
+        .expect("started");
+    crashed.settle(&[1], 0);
+    let journal = crashed.sink.journal();
+    assert_eq!(
+        journal.get(wait.id).map(|entry| &entry.state),
+        Some(&CallState::Started {
+            handle: HANDLE.to_owned()
+        })
+    );
+    drop(crashed);
+
+    let mut resumed = Attempt::open(&image, STARTED, journal, true);
+    assert_eq!(names(&resumed.dispatched), ["b"]);
+    assert_eq!(resumed.reattached, [(wait, HANDLE.to_owned())]);
+    resumed.settle(&[0, 2], 0);
+    assert!(matches!(resumed.state, State::Fulfilled(Some(_))));
+}
+
+#[test]
+fn a_draining_run_reports_a_late_rejection_once_its_last_call_settles_and_again_on_a_replay() {
+    let image = image(Limits::default());
+    let journal = Journal::new(start_record(&image, LATE_REJECTION));
+    let sink = Memory::new(&journal);
+    let mut durable = DurableRun::new(
+        &image,
+        journal,
+        Recorder::default().host(),
+        sink.clone(),
+        Policy { replay_safe: true },
+    )
+    .expect("new")
+    .draining();
+    let started = durable.start(LATE_REJECTION, at(0)).expect("start");
+    assert_eq!(started.unhandled, None);
+    let returned = durable
+        .settle(CallId(1), Ok(AWAITED_REPLY), at(1))
+        .expect("settle awaited");
+    assert_eq!(
+        returned.state,
+        State::Fulfilled(Some(AWAITED_REPLY.to_owned()))
+    );
+    assert_eq!((returned.unhandled, sink.ending()), (None, None));
+
+    let ended = durable
+        .settle(CallId(0), Err(LATE_REASON), at(2))
+        .expect("settle late");
+    let unhandled = ended.unhandled.expect("read once every call settled");
+    assert_eq!(unhandled.reasons.len(), 1);
+    assert!(unhandled.reasons[0].contains(LATE_REASON));
+    assert!(sink.ending().is_some());
+
+    let (_, replayed, _) = open(
+        &image,
+        LATE_REJECTION,
+        sink.journal(),
+        true,
+        Recorder::default().host(),
+    )
+    .expect("replay");
+    assert_eq!(replayed.unhandled, Some(unhandled));
+}
+
+/// A durable call whose start is not replay-safe is interrupted when a crash came before its
+/// handle was journaled, and reattached once it was.
+#[test_case(false ; "interrupted_before_its_handle")]
+#[test_case(true ; "reattached_after_its_handle")]
+fn an_unsafe_durable_call_is_reattached_only_once_its_handle_is_journaled(started: bool) {
+    let image = image(Limits::default());
+    let fresh = Journal::new(start_record(&image, STARTED));
+    let mut crashed = Attempt::open(&image, STARTED, fresh, false);
+    let wait = crashed.dispatched[0].clone();
+    if started {
+        crashed
+            .durable
+            .started(wait.id, HANDLE.to_owned())
+            .expect("started");
+    }
+    let journal = crashed.sink.journal();
+    drop(crashed);
+
+    let resumed = Attempt::open(&image, STARTED, journal, false);
+    assert!(resumed.dispatched.is_empty(), "{:?}", resumed.dispatched);
+    let reattached = match started {
+        true => vec![(wait.clone(), HANDLE.to_owned())],
+        false => Vec::new(),
+    };
+    assert_eq!(resumed.reattached, reattached);
+    let interrupted = matches!(
+        resumed.sink.journal().get(wait.id).map(|entry| &entry.state),
+        Some(CallState::Settled(settlement)) if settlement.result == INTERRUPTED
+    );
+    assert_eq!(interrupted, !started);
 }

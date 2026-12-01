@@ -183,6 +183,8 @@ interface MessageReceivedEvent extends EventBase {
   readonly sender_cwd: Untrusted | null;
   readonly text: Untrusted;
   readonly reply_to: string | null;
+  /** The topic thread a reply belongs to: the keys of its first message and of the message it answers, which `publish` takes as `reply_to`. */
+  readonly thread: { readonly root: string; readonly parent: string } | null;
   readonly admission: Admission;
   readonly delivery: "live" | "catch_up";
   readonly consumed: boolean;
@@ -343,8 +345,8 @@ interface PublishReceipt {
   queued: { group: string; work: string }[];
 }
 
-/** Publishes on a topic listed in `messaging.publish`. */
-declare function publish(topic: string, text: Text): Promise<PublishReceipt>;
+/** Publishes on a topic listed in `messaging.publish`; with `reply_to`, as a reply in the thread of that topic message. */
+declare function publish(topic: string, text: Text, options?: { reply_to?: string }): Promise<PublishReceipt>;
 
 /** Publishes to every session; needs `"broadcast"` in `messaging.publish`. */
 declare function broadcast(text: Text): Promise<PublishReceipt>;

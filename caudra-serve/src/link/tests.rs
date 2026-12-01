@@ -2485,27 +2485,35 @@ mod over_the_socket {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeProgressEvent, HostedResult};
     use caudra_agent::peers::hub::WakeRequest;
+    use caudra_agent::session::live_media::LiveMedia;
+    use caudra_agent::{AgentEvent, Envelope, StoredSession, ToolOutput};
     use caudra_link::transport::{Transport, UnixTransport};
     use caudra_link::{Invitation, LinkError, Session};
+    use caudra_storage::StateDir;
+    use caudra_storage::media::{MediaStore, StoredMedia};
     use caudra_storage::serve_record::{read_serve_record, serve_record_path};
+    use caudra_storage::sessions::SessionDatabase;
     use http::{Method, StatusCode};
     use rustix::process::getuid;
     use serde_json::{Value, json};
+    use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
     use super::{
         HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH,
-        LINKED_AT_FIELD, LOCAL_KIND, NODES_PATH, NODES_PREFIX, PROJECTS_PATH, Probe, Rig,
-        SELF_NODE, SWITCHED, TERMINALS_PATH, TestNode, UNPAIRED_NODE, WAIT, now_ms,
+        LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH, NODES_PREFIX, OpenLink, PROJECTS_PATH,
+        Probe, Rig, SELF_NODE, SWITCHED, TERMINALS_PATH, TestNode, UNPAIRED_NODE, URL_FIELD, WAIT,
+        eventually, now_ms,
     };
     use crate::access::{Refusal, Scope};
     use crate::link::api::LINK_PROTOCOL;
     use crate::link::{
         LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, SHELL_HISTORY_LINE, node_path,
     };
-    use crate::node::Node;
+    use crate::node::{Node, SELF_PREFIX};
     use crate::test_server::TestServer;
     use crate::{
         Claim, Instance, Running, ServeError, ServeRecord, grant_node, invite_node, node_lines,
@@ -2527,6 +2535,12 @@ mod over_the_socket {
     const UNKNOWN_SCOPE: &str = "tui";
     const WAKE_CWD: &str = "/work";
     const NOT_RUNNING: &str = "the hub did not answer as running";
+    const HTML: &str = "<!doctype html><h1>Preview</h1>";
+    const RENDER_CALL: &str = "render-call";
+    const MEDIA_PREFIX: &str = "/media/";
+    const FRAME_TICKET_ROUTE: &str = "/frame-ticket";
+    const BOTH_INSTANCES_UNLISTED: &str = "the hub did not list both processes";
+    const EXITED_INSTANCE_LISTED: &str = "the exited process stayed listed";
 
     /// The server's socket, switched to link records as a process of this
     /// machine asks.
@@ -2608,13 +2622,11 @@ mod over_the_socket {
         rig.until_online(&node.id(), true);
     }
 
-    #[test]
-    fn process_sharing_the_servers_state_links_as_this_machine() {
-        let rig = Rig::around(TestServer::start_claimed());
-        let process = TestNode::sharing(&rig.hub.state_dir, Arc::default());
+    /// Links `process`, which shares the hub's state, over the hub's socket, as a TUI on this
+    /// machine does.
+    fn link_locally(rig: &Rig, process: &TestNode) -> OpenLink {
         let socket = socket_of(&rig.hub);
-
-        let _open = process
+        process
             .runtime
             .block_on(async {
                 let transport = UnixTransport {
@@ -2624,11 +2636,134 @@ mod over_the_socket {
                 let session = Session::local(frames, &process.identity, true).await?;
                 process.serve(session)
             })
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn process_sharing_the_servers_state_links_as_this_machine() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let process = TestNode::sharing(&rig.hub.state_dir, Arc::default());
+
+        let _open = link_locally(&rig, &process);
 
         rig.until_online(&process.id(), true);
         let listed = rig.node(&process.id()).unwrap();
         assert_eq!(listed[KIND_FIELD], Value::from(LOCAL_KIND));
+    }
+
+    enum Asked {
+        Holder,
+        AnotherInstance,
+        ServersOwnNode,
+        HolderAfterRewind,
+        HolderAfterExit,
+    }
+
+    /// A page a session's running call rendered reaches the hub only from the process that runs
+    /// the session, so the hub asks that process for it, and the process answers from its own
+    /// grant: a fresh ticket and a download open at once, before any save names the page.
+    /// Another instance of the machine, and the hub's own node, hold no grant for a session they
+    /// do not run. A rewind takes the grant back, and a holder that exits takes its grants and
+    /// its route with it. Every process here stores the same session and the same bytes, so
+    /// only the grant tells them apart.
+    #[test_case(Asked::Holder => [StatusCode::OK; 2]; "the_holder")]
+    #[test_case(Asked::AnotherInstance => [StatusCode::NOT_FOUND; 2]; "another_instance_of_the_machine")]
+    #[test_case(Asked::ServersOwnNode => [StatusCode::NOT_FOUND; 2]; "the_servers_own_node")]
+    #[test_case(Asked::HolderAfterRewind => [StatusCode::NOT_FOUND; 2]; "the_holder_after_a_rewind")]
+    #[test_case(Asked::HolderAfterExit => [StatusCode::NOT_FOUND; 2]; "the_holder_after_it_exits")]
+    fn a_running_calls_page_opens_from_the_process_that_runs_its_session(
+        asked: Asked,
+    ) -> [StatusCode; 2] {
+        let rig = Rig::around(TestServer::start_claimed());
+        let holder = TestNode::sharing(&rig.hub.state_dir, Arc::default());
+        let other = TestNode::sharing(&rig.hub.state_dir, Arc::default());
+        let holder_link = link_locally(&rig, &holder);
+        let _other_link = link_locally(&rig, &other);
+        let id = holder.id();
+        eventually(BOTH_INSTANCES_UNLISTED, || instances(&rig, &id) == 2);
+        let cwd = rig.hub.state_dir.path().to_str().unwrap();
+        let session = StoredSession::new(MODEL, cwd).id;
+        let dirs = [&holder, &other]
+            .map(|process| StateDir::from_path(process.root().canonicalize().unwrap()));
+        let mut media = None;
+        for dir in dirs.iter().chain([&rig.hub.state_dir]) {
+            media = Some(MediaStore::new(dir).put(HTML.as_bytes()).unwrap());
+            let mut stored = StoredSession::new(MODEL, cwd);
+            stored.id = session;
+            SessionDatabase::open_state(dir)
+                .unwrap()
+                .save(&stored, None)
+                .unwrap();
+        }
+        let media = media.unwrap();
+        let hash = media.sha256.clone();
+        let live = LiveMedia::new(dirs[0].clone(), session);
+        live.observe(&rendering(media));
+        let instance = match asked {
+            Asked::Holder | Asked::HolderAfterRewind | Asked::HolderAfterExit => {
+                Some(holder.instance.to_string())
+            }
+            Asked::AnotherInstance => Some(other.instance.to_string()),
+            Asked::ServersOwnNode => None,
+        };
+        match asked {
+            Asked::HolderAfterRewind => live.clear(),
+            Asked::HolderAfterExit => {
+                holder.lose(holder_link);
+                drop(live);
+                eventually(EXITED_INSTANCE_LISTED, || instances(&rig, &id) == 1);
+            }
+            _ => {}
+        }
+
+        let at = |route: &str| match &instance {
+            Some(instance) => {
+                format!("{NODES_PREFIX}{id}{MEDIA_PREFIX}{hash}{route}?instance={instance}")
+            }
+            None => format!("{SELF_PREFIX}{MEDIA_PREFIX}{hash}{route}"),
+        };
+        let minted = rig.send(Method::POST, &at(FRAME_TICKET_ROUTE), None);
+        let downloaded = rig.send(Method::GET, &at(""), None);
+        if minted.status == StatusCode::OK {
+            let url = serde_json::from_str::<Value>(&minted.body).unwrap()[URL_FIELD]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let frame = rig.hub.send(Method::GET, &url, |request| request);
+            assert_eq!((frame.status, frame.body.as_str()), (StatusCode::OK, HTML));
+        }
+        [minted.status, downloaded.status]
+    }
+
+    fn instances(rig: &Rig, id: &str) -> usize {
+        rig.node(id)
+            .and_then(|node| node[INSTANCES_FIELD].as_array().map(Vec::len))
+            .unwrap_or_default()
+    }
+
+    /// A running `code` call showing its clients the page it rendered as `media`.
+    fn rendering(media: StoredMedia) -> Envelope {
+        Envelope {
+            event: AgentEvent::CodeProgress(Box::new(CodeProgressEvent {
+                id: RENDER_CALL.into(),
+                index: 0,
+                call: CodeCall {
+                    status: CodeCallStatus::Success,
+                    hosted: Some(Box::new(HostedResult {
+                        output: Some(ToolOutput::HtmlRender {
+                            bytes: media.bytes,
+                            media,
+                            title: None,
+                        }),
+                        ..HostedResult::default()
+                    })),
+                    ..CodeCall::default()
+                },
+            })),
+            subagent: None,
+            run_id: 0,
+            task: None,
+        }
     }
 
     #[test]

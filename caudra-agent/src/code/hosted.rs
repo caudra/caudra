@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::media::MediaHash;
@@ -78,14 +79,23 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
 
 /// One module call of a hosted tool, carried on the call's context: dispatch accepts the tool for
 /// it alone, shows `called_as` in the permission prompt, and the tool leaves what the snippet
-/// receives in `value` when it has more than its text. `run` is what the earlier calls of its
-/// `code` run left.
+/// receives in `value` when it has more than its text, and marks it `lost` when the service it
+/// reads was out of reach. `run` is what the earlier calls of its `code` run left.
 #[derive(Clone, Debug)]
 pub struct HostedCall {
     tool: &'static str,
     pub called_as: String,
-    value: Arc<Mutex<Option<Value>>>,
+    answer: Arc<HostedAnswer>,
     run: HostedRun,
+    covered: bool,
+}
+
+/// What the tool leaves its module call. Kept behind one pointer, so every context that carries
+/// the call, and every nested dispatch future holding one, stays as small as it can.
+#[derive(Debug, Default)]
+struct HostedAnswer {
+    value: Mutex<Option<Value>>,
+    lost: AtomicBool,
 }
 
 impl HostedCall {
@@ -93,14 +103,28 @@ impl HostedCall {
         Self {
             tool,
             called_as,
-            value: Arc::default(),
+            answer: Arc::default(),
             run: HostedRun::default(),
+            covered: false,
         }
     }
 
     /// The same call, made by the `code` run whose calls share `run`.
     pub fn in_run(self, run: HostedRun) -> Self {
         Self { run, ..self }
+    }
+
+    /// The same call as the read that ends a durable call's wait. The start it follows was let
+    /// through, so dispatch asks nothing for it as long as it only reads.
+    pub fn covered(self) -> Self {
+        Self {
+            covered: true,
+            ..self
+        }
+    }
+
+    pub fn is_covered(&self) -> bool {
+        self.covered
     }
 
     pub fn run(&self) -> &HostedRun {
@@ -112,7 +136,11 @@ impl HostedCall {
     }
 
     pub fn offer(&self, value: Value) {
-        *self.value.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+        *self
+            .answer
+            .value
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(value);
     }
 
     /// Offers a runtime's answer, tagged as `{"kind", "detail"}`, as its `detail`: the record
@@ -124,10 +152,21 @@ impl HostedCall {
     }
 
     pub fn take(&self) -> Option<Value> {
-        self.value
+        self.answer
+            .value
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// Marks the call failed because the service it reads could not answer, or did not know
+    /// this session yet: a later try may get through, unlike a refusal.
+    pub fn mark_lost(&self) {
+        self.answer.lost.store(true, Ordering::Release);
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.answer.lost.load(Ordering::Acquire)
     }
 }
 
