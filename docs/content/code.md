@@ -84,7 +84,7 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `render` | `html`, `screenshot`: an HTML page shown in the chat, as [HTML previews](/docs/serve/#media-and-html-previews-experimental) describes |
 | `sheet` | `create`, `open`, `write`, `set`, `format`, `read`: `.xlsx` workbooks, computed by IronCalc |
 | `drawing` | `create`, `read`, `add`, `update`, `delete`: Excalidraw `.excalidraw` drawings |
-| `typst` | `check`, `compile`, `preview`: Typst documents compiled to PDF, PNG, or SVG, as [Typst](#typst) describes |
+| `typst` | `check`, `compile`, `preview`, `templates`, `new`: Typst documents compiled to PDF, PNG, or SVG, as [Typst](#typst) describes |
 | `host` | `environment`: the capabilities of the machine that runs commands |
 | `automation` | `list`, `validate`, `history`, `arm`, `disarm`, `delete` |
 | `browser` | `open`, `observe`, `perform`, `read`, `run`, and more: the [built-in browser](/docs/serve/#built-in-browser-experimental) |
@@ -368,9 +368,9 @@ Each call saves one PNG and never overwrites a local file, so read the returned 
 
 ### Typst
 
-The `typst` calls work on Typst 0.15.1 documents in the project. `typst.check(path)` compiles a document, makes no PDF or images, and writes nothing. `typst.compile(path)` writes a PDF beside the main file, and `{ format: "png" }` or `"svg"` writes one file per page. `typst.preview(path, { pages })` renders up to 8 pages as images that the model sees after the `code` result, so it can check the layout. Every call returns the document's `errors` and `warnings`, each with its file, line, and column.
+The `typst` calls work on Typst 0.15.1 documents in the project. `typst.check(path)` compiles a document, makes no PDF or images, and writes nothing. `typst.compile(path)` writes a PDF beside the main file, and `{ format: "png" }` or `"svg"` writes one file per page. `typst.preview(path, { pages })` renders up to 8 pages as images that the model sees after the `code` result, so it can check the layout. Every call returns the document's `errors` and `warnings`, each with its file, line, and column. `typst.templates()` lists the built-in, user, and project [templates](/docs/documents/#templates), and `typst.new(path, { template })` starts a document from one, never over a file.
 
-Each call compiles the whole document in a separate process that gets 60 seconds and 2 GiB of memory. A document reads files only inside the project directory. New Computer Modern, Libertinus Serif, and DejaVu Sans Mono are built in. Fonts installed on the system or for the user, and fonts in the project's `fonts/` folder, work too. Every call asks as a file read of the main file does, and `compile` also as a file write for its output. Importing a Typst Universe package that is not in Caudra's cache asks permission to download it from packages.typst.org. In read-only or plan mode nothing is downloaded. The [typst skill](/docs/skills/#typst) teaches the model the syntax and has templates for common documents.
+Each call compiles the whole document in a separate process that gets 60 seconds and 2 GiB of memory. A document reads files only inside the project directory. New Computer Modern, Libertinus Serif, and DejaVu Sans Mono are built in. Fonts installed on the system or for the user, and fonts in the project's `fonts/` folder, work too. Every call asks as a file read of the main file does, and `compile` also as a file write for its output. Importing a Typst Universe package that is not in Caudra's cache asks permission to download it from packages.typst.org. In read-only or plan mode nothing is downloaded. The [typst skill](/docs/skills/#typst) teaches the model the syntax and has templates for common documents. [Documents](/docs/documents/) covers templates, packages, and the web preview.
 
 ## pstack scripts
 
