@@ -587,6 +587,10 @@ mod tests {
     const OTHER_BOOK: &str = "/project/forecast.xlsx";
     const SET: &str = "sheet.set";
     const NOTE: &str = "note";
+    const REJECTION_NAME: &str = "TypeError";
+    const REJECTION_MESSAGE: &str = "no such issue";
+    const REJECTION_CODE: &str = "not_found";
+    const MORE_REJECTIONS: usize = 3;
     /// What a call told, with a line break and quotes that JSON escapes.
     const TOLD_TEXT: &str =
         "The file changed since the version you last saw\nQ1!A1    \"draft\" → \"final\"";
@@ -640,11 +644,6 @@ mod tests {
 
         assert_eq!(run.told(), None);
     }
-
-    const REJECTION_NAME: &str = "TypeError";
-    const REJECTION_MESSAGE: &str = "no such issue";
-    const REJECTION_CODE: &str = "not_found";
-    const MORE_REJECTIONS: usize = 3;
 
     /// Rejections nothing awaited are listed however the run ended, after why it failed.
     #[test_case(CodeOutcome::Completed ; "completed")]
