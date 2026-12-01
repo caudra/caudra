@@ -73,7 +73,7 @@ const COPILOT_ENTERPRISE: &str = "copilot-enterprise";
 const SUBSCRIPTION_LOGINS: [(&str, &[Method]); 5] = [
     (ANTHROPIC, &[Method::Subscription, Method::ApiKey]),
     (OPENAI, &[Method::Subscription, Method::ApiKey]),
-    (XAI, &[Method::Subscription, Method::ApiKey]),
+    (XAI, &[Method::Device, Method::Browser, Method::ApiKey]),
     (COPILOT, &[Method::Subscription]),
     (COPILOT_ENTERPRISE, &[Method::Subscription]),
 ];
@@ -165,6 +165,14 @@ pub(crate) struct LoginChoice {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct LoginChoices {
     providers: Vec<LoginChoice>,
+}
+
+impl LoginChoices {
+    fn offers(&self, provider: &str, method: Method) -> bool {
+        self.providers
+            .iter()
+            .any(|choice| choice.provider == provider && choice.methods.contains(&method))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,24 +499,24 @@ fn panicked(error: &task::JoinError) -> Response {
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-/// The login `begin` asks for, or why there is none.
-fn request(begin: &Begin) -> Result<LoginRequest, String> {
+/// The login `begin` asks for, or why there is none: only what `choices`
+/// offers begins.
+fn request(begin: &Begin, choices: &LoginChoices) -> Result<LoginRequest, String> {
+    if !choices.offers(&begin.provider, begin.method) {
+        return Err(UNSUPPORTED.to_owned());
+    }
     let subscription = match (begin.method, begin.provider.as_str()) {
         (Method::ApiKey, provider) => {
-            return credential_spec(provider)
-                .map(|_| LoginRequest::ApiKey {
-                    provider: provider.to_owned(),
-                })
-                .map_err(|_| UNSUPPORTED.to_owned());
+            return Ok(LoginRequest::ApiKey {
+                provider: provider.to_owned(),
+            });
         }
         (Method::Subscription, ANTHROPIC) => Subscription::Anthropic,
-        (Method::Subscription | Method::Device, OPENAI) => Subscription::OpenAi,
-        (Method::Subscription | Method::Device, XAI) => Subscription::Xai(XaiMethod::Device),
+        (Method::Subscription, OPENAI) => Subscription::OpenAi,
+        (Method::Device, XAI) => Subscription::Xai(XaiMethod::Device),
         (Method::Browser, XAI) => Subscription::Xai(XaiMethod::Browser),
-        (Method::Subscription | Method::Device, COPILOT) => {
-            Subscription::Copilot(CopilotAccount::Public)
-        }
-        (Method::Subscription | Method::Device, COPILOT_ENTERPRISE) => {
+        (Method::Subscription, COPILOT) => Subscription::Copilot(CopilotAccount::Public),
+        (Method::Subscription, COPILOT_ENTERPRISE) => {
             let host = begin.host.as_deref().ok_or(NO_HOST)?;
             let host =
                 EnterpriseHost::parse(host).map_err(|error| format!("{NO_HOST}: {error}"))?;
@@ -519,13 +527,19 @@ fn request(begin: &Begin) -> Result<LoginRequest, String> {
     Ok(LoginRequest::Subscription(subscription))
 }
 
-/// Every provider a login on this node may sign in to: the subscription
-/// logins first, then the other built-in providers that take a key, the
-/// custom providers `providers.toml` defines, and the bundled catalog's.
+/// Every provider a login on this node may sign in to, and the only logins
+/// a begin accepts: the subscription logins first, then the other built-in
+/// providers that take a key or run without one, the custom providers
+/// `providers.toml` defines, and the bundled catalog's. A provider the
+/// managing hub defined signs in only with what the hub lends, so it is
+/// never offered.
 fn choices() -> LoginChoices {
+    let config = ProvidersConfig::load();
     let mut providers: Vec<LoginChoice> = Vec::new();
     let mut offer = |provider: &str, name: &str, source: ChoiceSource, methods: &[Method]| {
-        if providers.iter().any(|offered| offered.provider == provider) {
+        if config.is_hub_defined(provider)
+            || providers.iter().any(|offered| offered.provider == provider)
+        {
             return;
         }
         let Ok(spec) = credential_spec(provider) else {
@@ -548,10 +562,10 @@ fn choices() -> LoginChoices {
             .map_or(slug, |builtin| builtin.display_name);
         offer(slug, name, ChoiceSource::BuiltIn, methods);
     }
-    for builtin in builtins
-        .iter()
-        .filter(|builtin| !builtin.default_api_key_env.is_empty())
-    {
+    for builtin in builtins.iter().filter(|builtin| {
+        !builtin.default_api_key_env.is_empty()
+            || credential_spec(builtin.slug).is_ok_and(|spec| spec.keyless)
+    }) {
         offer(
             builtin.slug,
             builtin.display_name,
@@ -559,7 +573,6 @@ fn choices() -> LoginChoices {
             &[Method::ApiKey],
         );
     }
-    let config = ProvidersConfig::load();
     let mut custom: Vec<(&String, &ProviderDef)> = config
         .providers
         .iter()
@@ -605,13 +618,15 @@ async fn start(
     let Ok(asked) = serde_json::from_slice::<Begin>(&body) else {
         return refused(StatusCode::BAD_REQUEST, INVALID_BEGIN, INVALID_BODY_KIND);
     };
-    let request = match request(&asked) {
-        Ok(request) => request,
-        Err(why) => {
+    let notice_accepted = asked.notice_accepted;
+    let request = match task::spawn_blocking(move || request(&asked, &choices())).await {
+        Ok(Ok(request)) => request,
+        Ok(Err(why)) => {
             return refused(StatusCode::UNPROCESSABLE_ENTITY, &why, UNSUPPORTED_KIND);
         }
+        Err(error) => return panicked(&error),
     };
-    if let Some(notice) = request.notice().filter(|_| !asked.notice_accepted) {
+    if let Some(notice) = request.notice().filter(|_| !notice_accepted) {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -627,7 +642,7 @@ async fn start(
     };
     let options = LoginOptions {
         loopback: false,
-        notice_accepted: asked.notice_accepted,
+        notice_accepted,
     };
     let provider = request.provider().to_owned();
     let pending = match task::spawn_blocking(move || begin(request, &options)).await {
@@ -779,8 +794,11 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use caudra_config::providers::Protocol;
+    use caudra_providers::accounts::hub::{CustomProvider, define_hub_providers};
     use caudra_providers::copilot_auth::EnterpriseHostError;
 
+    use super::Method as LoginMethod;
     use super::*;
     use crate::manage::tests::handed_over_guard;
     use crate::test_server::{TestServer, self_path};
@@ -793,6 +811,9 @@ mod tests {
     const CANCELLED_STATE: &str = "cancelled";
     const DEVICE_PROVIDER: &str = "openai";
     const ENTERPRISE_HOST: &str = "acme.ghe.com";
+    const APERTURE: &str = "aperture";
+    const HUB_SLUG: &str = "ninfer";
+    const HUB_URL: &str = "https://ninfer.example.com/v1";
 
     fn login_path(id: &str) -> String {
         self_path(&LOGIN_PATH.replace("{id}", id))
@@ -803,20 +824,25 @@ mod tests {
     }
 
     fn begin_key(server: &TestServer, token: &str) -> LoginView {
+        begin_key_for(server, token, PROVIDER)
+    }
+
+    fn begin_key_for(server: &TestServer, token: &str, provider: &str) -> LoginView {
         let reply = server.send(Method::POST, &self_path(LOGINS_PATH), |request| {
             request
                 .bearer_auth(token)
-                .json(&json!({ "provider": PROVIDER, "method": "api_key" }))
+                .json(&json!({ "provider": provider, "method": "api_key" }))
         });
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
         serde_json::from_str(&reply.body).unwrap()
     }
 
-    #[test]
-    fn an_api_key_login_saves_an_account_and_never_answers_the_key() {
+    #[test_case(PROVIDER ; "keyed")]
+    #[test_case(APERTURE ; "key_optional")]
+    fn an_api_key_login_saves_an_account_and_never_answers_the_key(provider: &str) {
         let server = TestServer::start();
         let token = server.device_token();
-        let begun = begin_key(&server, &token);
+        let begun = begin_key_for(&server, &token, provider);
         assert!(matches!(begun.challenge, ChallengeView::ApiKey { .. }));
 
         let reply = server.send(Method::POST, &finish_path(&begun.id), |request| {
@@ -960,9 +986,49 @@ mod tests {
                     notice_accepted: false,
                     host: choice.needs_host.then(|| ENTERPRISE_HOST.to_owned()),
                 };
-                assert!(request(&begin).is_ok(), "{} {method:?}", choice.provider);
+                assert!(
+                    request(&begin, &listed).is_ok(),
+                    "{} {method:?}",
+                    choice.provider
+                );
             }
         }
+    }
+
+    #[test_case(XAI, LoginMethod::Device ; "xai_device")]
+    #[test_case(XAI, LoginMethod::Browser ; "xai_browser")]
+    #[test_case(APERTURE, LoginMethod::ApiKey ; "aperture_key")]
+    fn the_picker_offers_every_login_a_node_can_complete(provider: &str, method: LoginMethod) {
+        assert!(choices().offers(provider, method));
+    }
+
+    #[test]
+    fn a_provider_the_hub_defined_offers_no_login() {
+        define_hub_providers(vec![CustomProvider {
+            slug: HUB_SLUG.to_owned(),
+            name: HUB_SLUG.to_owned(),
+            protocol: Protocol::Openai,
+            base_url: HUB_URL.to_owned(),
+            models: Vec::new(),
+        }]);
+        let begin = Begin {
+            provider: HUB_SLUG.to_owned(),
+            method: LoginMethod::ApiKey,
+            notice_accepted: false,
+            host: None,
+        };
+
+        let listed = choices();
+        let refused = request(&begin, &listed);
+        define_hub_providers(Vec::new());
+
+        assert!(
+            listed
+                .providers
+                .iter()
+                .all(|choice| choice.provider != HUB_SLUG)
+        );
+        assert_eq!(refused.err().as_deref(), Some(UNSUPPORTED));
     }
 
     #[test_case(None, NO_HOST.to_owned() ; "no_host")]
@@ -971,12 +1037,12 @@ mod tests {
     fn an_enterprise_login_says_what_is_wrong_with_its_host(host: Option<&str>, expected: String) {
         let begin = Begin {
             provider: COPILOT_ENTERPRISE.to_owned(),
-            method: super::Method::Subscription,
+            method: LoginMethod::Subscription,
             notice_accepted: false,
             host: host.map(str::to_owned),
         };
 
-        let refused = request(&begin).err().unwrap();
+        let refused = request(&begin, &choices()).err().unwrap();
 
         assert!(refused.contains(&expected), "{refused}");
     }
@@ -1053,7 +1119,7 @@ mod tests {
         let reply = server.send(Method::POST, &self_path(LOGINS_PATH), |request| {
             request
                 .bearer_auth(&token)
-                .json(&json!({ "provider": DEVICE_PROVIDER, "method": "device" }))
+                .json(&json!({ "provider": DEVICE_PROVIDER, "method": "subscription" }))
         });
 
         assert_eq!(
