@@ -161,6 +161,8 @@ impl ScriptRunner for HistoryRunner {
                 name: SEARCH_METHOD.to_owned(),
                 args: vec![Value::from(QUERY)],
                 kwargs: Map::new(),
+                timeout: None,
+                key: None,
             };
             let reply = match answer(run.host.call(search())).await {
                 Ok(found) => Ok(found),
@@ -179,10 +181,7 @@ impl ScriptRunner for HistoryRunner {
 }
 
 async fn answer(invocation: ScriptInvocation) -> ScriptReply {
-    match invocation {
-        ScriptInvocation::Ready(reply) => reply,
-        ScriptInvocation::Deferred(future) => future.await,
-    }
+    invocation.reply().await
 }
 
 fn response(content: Vec<ContentBlock>, stop: StopReason) -> StreamResponse {

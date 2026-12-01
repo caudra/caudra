@@ -7827,7 +7827,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
             let body = format!(
                 r#"state.{REPLIED_KEY} = await reply("{ANSWER}");
 state.{SENT_KEY} = await send(event.sender!, "{ANSWER}", {{ reply_to: event.message_id }});
-state.{PUBLISHED_KEY} = await publish("{STATUS_TOPIC}", "{ANSWER}");
+state.{PUBLISHED_KEY} = await publish("{STATUS_TOPIC}", "{ANSWER}", {{ reply_to: event.message_id }});
 state.{BROADCAST_KEY} = await broadcast("{ANSWER}");"#
             );
             fixture.script(TAKER, &[CONSUMING], &[MESSAGING], &body);
@@ -7859,10 +7859,11 @@ state.{BROADCAST_KEY} = await broadcast("{ANSWER}");"#
                 reply_to: Some(message.key.clone()),
                 request_id: request_id.into(),
             };
-            let publish = |audience, request_id: &str| MessagingCall::Publish {
+            let publish = |audience, reply_to, request_id: &str| MessagingCall::Publish {
                 origin: origin.clone(),
                 audience,
                 text: ANSWER.into(),
+                reply_to,
                 request_id: request_id.into(),
             };
             let topic = PeerAudience::Topic {
@@ -7874,8 +7875,8 @@ state.{BROADCAST_KEY} = await broadcast("{ANSWER}");"#
                     settle_call(&message, TAKER),
                     reply(&ids[0]),
                     reply(&ids[1]),
-                    publish(topic, &ids[2]),
-                    publish(PeerAudience::Broadcast, &ids[3]),
+                    publish(topic, Some(message.key.clone()), &ids[2]),
+                    publish(PeerAudience::Broadcast, None, &ids[3]),
                 ],
                 "{SENT_AS_AUTOMATION}"
             );
@@ -8109,7 +8110,9 @@ for (let i = 0; i < {over}; i++) {{ await message("{MESSAGE}"); }}"#
         use super::*;
         use crate::AgentMode;
         use crate::automation::testing::BootHold;
-        use crate::peers::{MessageChannel, PeerDescriptor, PeerHost, PeerSession};
+        use crate::peers::{
+            MessageChannel, PeerDescriptor, PeerHost, PeerSession, RequestIdentity, handle_address,
+        };
 
         const DIRECTORY_MODE: u32 = 0o700;
         const BOOT_WAIT: Duration = Duration::from_secs(30);
@@ -8117,6 +8120,7 @@ for (let i = 0; i < {over}; i++) {{ await message("{MESSAGE}"); }}"#
         const ASKER: &str = "asker";
         const ANSWERER: &str = "answerer";
         const QUESTION_REQUEST: &str = "question-1";
+        const FIRE_ID: &str = "fire-1";
         const HISTORY_PAGE: usize = 8;
         const LISTED: &str = "the host must list the answering session";
         const ASKED: &str = "the answerer's history must hold the question";
@@ -8129,8 +8133,8 @@ for (let i = 0; i < {over}; i++) {{ await message("{MESSAGE}"); }}"#
         struct Peers {
             asker: PeerSession,
             answerer: PeerSession,
-            _host: PeerHost,
-            _directory: TempDir,
+            host: PeerHost,
+            directory: TempDir,
         }
 
         impl Peers {
@@ -8157,8 +8161,8 @@ for (let i = 0; i < {over}; i++) {{ await message("{MESSAGE}"); }}"#
                 Self {
                     asker: register(ASKER),
                     answerer: register(ANSWERER),
-                    _host: host,
-                    _directory: directory,
+                    host,
+                    directory,
                 }
             }
 
@@ -8180,7 +8184,12 @@ for (let i = 0; i < {over}; i++) {{ await message("{MESSAGE}"); }}"#
                     .expect(LISTED)
                     .target;
                 self.asker
-                    .send_named(&target, QUESTION, None, QUESTION_REQUEST)
+                    .send_named(
+                        &target,
+                        QUESTION,
+                        None,
+                        RequestIdentity::call(QUESTION_REQUEST),
+                    )
                     .await
                     .unwrap();
             }
@@ -8201,6 +8210,34 @@ for (let i = 0; i < {over}; i++) {{ await message("{MESSAGE}"); }}"#
                 let recipient = &question.recipients[0];
                 (recipient.status.clone(), recipient.reason.clone())
             }
+        }
+
+        #[test]
+        fn an_automation_firing_replayed_after_restart_sends_once() {
+            smol::block_on(async {
+                let peers = Peers::new();
+                let cwd = peers.directory.path().canonicalize().unwrap();
+                let receiver = peers.host.named(&cwd, ANSWERER).await;
+                let send = |session: &PeerSession| {
+                    Messaging::send(
+                        session,
+                        SendOrigin::Automation(TAKER.into()),
+                        handle_address(ANSWERER),
+                        QUESTION.into(),
+                        None,
+                        request_id(FIRE_ID, 0),
+                    )
+                };
+                let first = send(&peers.asker).await.unwrap();
+                let descriptor = peers.asker.descriptor();
+                peers.asker.close();
+                let restarted = peers.host.register(descriptor).unwrap();
+
+                let replayed = send(&restarted).await.unwrap();
+
+                assert_eq!(replayed, first);
+                assert_eq!(receiver.claim().unwrap().messages().len(), 1);
+            });
         }
 
         #[test]

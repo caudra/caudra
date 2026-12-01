@@ -65,6 +65,10 @@ impl JournalSink for Recorder {
         Ok(())
     }
 
+    fn started(&mut self, _: CallId, _: &str) -> Result<(), Infallible> {
+        Ok(())
+    }
+
     fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), Infallible> {
         self.0
             .lock()

@@ -241,6 +241,7 @@ test("each turn lists the files it changed and opens their diffs", async ({ page
   await expect(files.getByRole("button", { name: /^w8d/ })).toBeVisible()
   await files.getByRole("button", { name: /second\.ts/ }).click()
   await expect(changes.getByTestId("change-diff")).toBeVisible()
+  await expect(files.getByRole("button", { name: /second\.ts/ }), "an open file's row stays in sight over its diff").toHaveCSS("position", "sticky")
   await expect(changes.getByRole("link", { name: "Open in Files" })).toBeVisible()
   await shot(page, `${info.project.name}-w8d-changes`)
 

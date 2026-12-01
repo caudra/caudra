@@ -1155,6 +1155,7 @@ dependencies = [
  "caudra-diff",
  "caudra-emil",
  "caudra-files",
+ "caudra-knowledge-work",
  "caudra-language",
  "caudra-mattpocock",
  "caudra-otel",
@@ -1165,6 +1166,7 @@ dependencies = [
  "caudra-terminal-host",
  "caudra-workspace",
  "color-eyre",
+ "criterion",
  "event-listener",
  "fastrand",
  "flume",
@@ -1539,6 +1541,16 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "url",
+ "workspace-hack",
+]
+
+[[package]]
+name = "caudra-knowledge-work"
+version = "0.2.0-preview.17"
+dependencies = [
+ "caudra-skillpack",
+ "include_dir",
+ "regex",
  "workspace-hack",
 ]
 

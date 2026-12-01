@@ -19,10 +19,10 @@ const BARE_COMMAND_MSG: &str = "a command the user types carries the pack's scop
 
 pub fn every_skill_is_named_by_its_directory(library: &Library) {
     for (path, text) in library.pages() {
-        if let Some(directory) = skill_of(path) {
+        if let Some(place) = skill_of(path) {
             assert_eq!(
                 frontmatter(text).name.as_deref(),
-                Some(directory),
+                Some(place.directory),
                 "{NAME_MISMATCH_MSG}: {path}"
             );
         }
@@ -168,7 +168,7 @@ pub fn every_skill_command_carries_the_scope(library: &Library, skipped: impl Fn
     let names: Vec<String> = library
         .skills()
         .iter()
-        .map(|skill| regex::escape(&skill.name))
+        .map(|skill| regex::escape(skill.leaf()))
         .collect();
     let bare = Regex::new(&format!(
         r"(?m)(^|[\s`(\[*'])/({})($|[^\w-])",

@@ -9,6 +9,7 @@ import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { errorMessage } from "@/lib/error-message"
 import { useOpenInTab } from "../../open"
+import { StickyBand, useStickyRows } from "../../sticky-band"
 import { useVirtualRows } from "../../virtual-rows"
 import type { GitRefs, RangeFiles } from "@/workbench/schema"
 import { useShownCommit, worktreeRefOf } from "../../use-worktree"
@@ -21,7 +22,7 @@ import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, rangeComparison, type Changeset } from "./actions"
 import { refStates } from "./format"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
-import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, Lanes, ShallowNotice, shownNote, type LaneLines } from "./row"
+import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, Lanes, PinnedCommit, PinnedCommitFolder, ShallowNotice, shownNote, type LaneLines } from "./row"
 import { useGraphSource } from "./graph-source"
 import { useGraphRequests } from "./requests"
 import { useBranchSessions } from "./session-marks"
@@ -108,6 +109,8 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
 
   const keys = useMemo(() => lines.map(line => line.key), [lines])
   const { virtualizer, shown: rendered, height } = useVirtualRows(scroll, keys, ROW_HEIGHT, OVERSCAN)
+  const depths = useMemo(() => lines.map(line => line.kind === "change" ? line.row.depth + 1 : line.kind === "note" ? 1 : 0), [lines])
+  const sticky = useStickyRows({ scroll, depths, rowHeight: ROW_HEIGHT })
   const last = rendered.at(-1)?.index ?? -1
   const { more } = graph
   useEffect(() => { if (open && last >= 0 && last >= lines.length - rendered.length * 2) more() }, [open, last, lines.length, rendered.length, more])
@@ -159,6 +162,16 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
       {graph.error && <p role="alert" className="wb-error">{graph.error}</p>}
       {graph.loading && graph.items.length === 0 && <p className="wb-empty">Loading history…</p>}
       {!graph.loading && !graph.error && graph.items.length === 0 && <p className="wb-empty">No commits yet.</p>}
+      <StickyBand placement={sticky.placement} rowHeight={ROW_HEIGHT}>
+        {(index, slot) => {
+          const line = lines[index]!
+          const reveal = () => sticky.pin(index, slot)
+          if (line.kind === "commit") return <PinnedCommit item={line.item} graph={line.graph} label={markerLabel(line.item)} current={line.item.commit?.id === current}
+            onReveal={reveal} onFold={() => { if (line.changeset) toggleChangeset(line.changeset); reveal() }} />
+          return line.kind === "change" && line.row.kind === "folder" && <PinnedCommitFolder row={line.row} lanes={line.lanes} onReveal={reveal}
+            onFold={() => { toggleFolder(line.changeset.key, line.row.path); reveal() }} />
+        }}
+      </StickyBand>
       <div role="tree" aria-label="Commit graph" className="relative" style={{ height }}>
         {rendered.map(virtual => {
           const line = lines[virtual.index]!

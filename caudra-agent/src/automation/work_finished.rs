@@ -363,8 +363,8 @@ mod tests {
         AutomationFixture, DESCRIPTION, FakeMessaging, MessagingCall, until,
     };
     use crate::peers::{
-        AssignedWork, PeerDescriptor, PeerHost, PeerSession, PublishReceipt, WorkAction,
-        WorkCursor, handle_address, history_retention,
+        AssignedWork, PeerDescriptor, PeerHost, PeerSession, PublishReceipt, RequestIdentity,
+        WorkAction, WorkCursor, handle_address, history_retention,
     };
     use crate::{AgentMode, DoneReason};
 
@@ -485,7 +485,11 @@ mod tests {
                 topic: TOPIC.into(),
             };
             self.publisher
-                .publish(audience, TEXT, &format!("{REQUEST_ID}-{number}"))
+                .publish(
+                    audience,
+                    TEXT,
+                    RequestIdentity::call(&format!("{REQUEST_ID}-{number}")),
+                )
                 .await
                 .unwrap()
         }

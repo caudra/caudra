@@ -465,7 +465,7 @@ mod tests {
     use test_case::test_case;
 
     use super::super::gateway::Gateway;
-    use super::super::runner::{ScriptHost, ScriptInvocation, ScriptReply};
+    use super::super::runner::{ScriptHost, ScriptReply};
     use super::process::COMMAND_CANCELLED;
     use super::*;
     use crate::AgentMode;
@@ -511,6 +511,8 @@ mod tests {
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), value.clone()))
                 .collect(),
+            timeout: None,
+            key: None,
         }
     }
 
@@ -766,10 +768,7 @@ mod tests {
     }
 
     fn invoke(gateway: &Gateway, name: &str, argv: &[&str]) -> ScriptReply {
-        match gateway.call(call(name, strings(argv), &[])) {
-            ScriptInvocation::Ready(reply) => reply,
-            ScriptInvocation::Deferred(future) => smol::block_on(future),
-        }
+        smol::block_on(gateway.call(call(name, strings(argv), &[])).reply())
     }
 
     #[test]

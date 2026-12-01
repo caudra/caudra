@@ -12,6 +12,7 @@ use caudra_storage::sessions::StoredPeerControls;
 use tempfile::TempDir;
 use test_case::test_case;
 
+use super::RequestIdentity;
 use super::commission::OwnedCommission;
 use super::hub::MAIL_RETENTION;
 use super::mail::{MailSettlement, SettlementToken};
@@ -251,7 +252,7 @@ fn caught_up_topic_messages_are_screened() {
             topic: TOPIC.into(),
         };
         publisher
-            .publish(audience, IMPERATIVE, NONCE)
+            .publish(audience, IMPERATIVE, RequestIdentity::call(NONCE))
             .await
             .unwrap();
         let subscriber = screened.session_with(

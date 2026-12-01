@@ -460,6 +460,7 @@ fn paused_item(item: WorkItem, hub: &str) -> InboxItem {
         external,
         webhook: token.is_some(),
         text: message.text,
+        thread_topic: None,
     };
     InboxItem {
         kind: ItemKind::WorkReview,

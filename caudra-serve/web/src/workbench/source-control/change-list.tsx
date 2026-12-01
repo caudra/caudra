@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react"
-import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual"
+import type { VirtualItem } from "@tanstack/react-virtual"
 import { cn } from "cn"
 import { CopyIcon, FileDiffIcon, FileIcon, FolderGit2Icon, FolderOpenIcon, GitMergeIcon, MinusIcon, PlusIcon, Undo2Icon } from "lucide-react"
 
@@ -11,7 +11,9 @@ import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { OPEN_IN_MERGE_EDITOR, useOpenInTab } from "../open"
 import type { GitStatus } from "@/workbench/schema"
 import { copy } from "#web/lib/clipboard"
-import { changeLines, changeTitle, GROUPS, linePaths, parentLine, STATUS_NAMES, toggled, type ChangeLine, type GroupKey } from "./model"
+import { PinnedFolder, StickyBand, useStickyRows } from "../sticky-band"
+import { useVirtualRows } from "../virtual-rows"
+import { changeLines, changeTitle, GROUPS, lineDepth, linePaths, parentLine, STATUS_NAMES, toggled, type ChangeLine, type GroupKey } from "./model"
 import { Action, Chevron, ChevronSpace, FileName, Indent, ON_HOVER, ROW, StatusLetter, TREE_START, treeMove, useRowHeight } from "./parts"
 
 const OVERSCAN = 8
@@ -53,11 +55,13 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
-  const virtualizer = useVirtualizer({ count: lines.length, getScrollElement: () => scroll.current, estimateSize: () => rowHeight, overscan: OVERSCAN, scrollMargin: margin, getItemKey: index => lines[index]!.key })
-  useEffect(() => virtualizer.measure(), [rowHeight])
+  const keys = useMemo(() => lines.map(line => line.key), [lines])
+  const depths = useMemo(() => lines.map(lineDepth), [lines])
+  const { virtualizer, shown: items, height } = useVirtualRows(scroll, keys, rowHeight, OVERSCAN, margin)
+  useEffect(() => virtualizer.measure(), [virtualizer, rowHeight])
+  const sticky = useStickyRows({ scroll, depths, rowHeight, margin })
   const [active, setActive] = useState<string | null>(null)
   const activeIndex = Math.max(0, lines.findIndex(line => line.key === active))
-  const items = virtualizer.getVirtualItems()
   const activeShown = items.some(item => item.index === activeIndex)
   const refocus = useRef<string[] | null>(null)
 
@@ -65,7 +69,7 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
     const target = Math.max(0, Math.min(lines.length - 1, index))
     if (!lines[target]) return
     setActive(lines[target].key)
-    virtualizer.scrollToIndex(target)
+    sticky.reveal(target)
     requestAnimationFrame(() => scroll.current?.querySelector<HTMLElement>(`[data-row="${target}"]`)?.focus())
   }
   useEffect(() => {
@@ -125,7 +129,19 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
 
   return <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" data-testid="workbench-changes">
     <div ref={top}>{head}</div>
-    <div className="relative" style={{ height: virtualizer.getTotalSize() }} tabIndex={activeShown || lines.length === 0 ? undefined : 0}
+    <StickyBand placement={sticky.placement} rowHeight={rowHeight}>
+      {(index, slot) => {
+        const line = lines[index]!
+        const revealLine = () => { sticky.pin(index, slot); focusRow(index) }
+        const fold = () => { toggle(line); revealLine() }
+        return line.kind === "group"
+          ? <PinnedFolder path={line.label} label={line.label} depth={0} start={0} gap={2} icon={null} className="text-xs font-semibold"
+            trailing={<CountBadge count={line.entries.length} />} onReveal={revealLine} onFold={fold} />
+          : <PinnedFolder path={line.row.path} label={line.row.name} depth={line.row.depth} start={TREE_START} onReveal={revealLine} onFold={fold}
+            menu={<ChangeMenu line={line} busy={busy} stage={() => stageLine(line)} discard={() => discardLine(line)} openChanges={() => openDiff(line, true)} openMerge={() => openMerge(line)} openFile={() => reveal(line)} />} />
+      }}
+    </StickyBand>
+    <div className="relative" style={{ height }} tabIndex={activeShown || lines.length === 0 ? undefined : 0}
       onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}>
       {sections.map(({ group, items }) => {
         const start = items[0]!.start
@@ -172,34 +188,48 @@ function GroupHeader({ line, index, style, tabbable, busy, onKeyDown, onFocus, t
         ? <Action label="Unstage All Changes" tabIndex={-1} disabled={busy} onClick={stage}><MinusIcon /></Action>
         : <Action label={`Stage All ${label}`} tabIndex={-1} disabled={busy || line.paths.length === 0} onClick={stage}><PlusIcon /></Action>}
     </span>
-    <Badge variant="secondary" className="ml-1 h-4 min-w-4 rounded-full px-1 text-[10px] tabular-nums">{entries.length}</Badge>
+    <CountBadge count={entries.length} />
   </div>
 }
 
-type ChangeItemProps = RowProps & { line: ChangeItemLine; tree: boolean; open: (keep?: boolean) => void; openChanges: () => void; openMerge: () => void; openFile: () => void }
+type MenuProps = { line: ChangeItemLine; busy: boolean; stage: () => void; discard: () => void; openChanges: () => void; openMerge: () => void; openFile: () => void }
+type ChangeItemProps = RowProps & MenuProps & { tree: boolean; open: (keep?: boolean) => void }
+
+function CountBadge({ count }: { count: number }) {
+  return <Badge variant="secondary" className="ml-1 h-4 min-w-4 rounded-full px-1 text-[10px] tabular-nums">{count}</Badge>
+}
+
+/** A change's commands, which open on a right-click on its row. */
+function ChangeMenu({ line, busy, stage, discard, openChanges, openMerge, openFile }: MenuProps) {
+  const { row, group } = line
+  const staged = group === "staged"
+  const conflicted = group === "conflicts"
+  const nested = repository(line)
+  const file = row.kind === "file" && !nested
+  const changeable = linePaths(line).length > 0
+  return <ContextMenuContent className="w-48">
+    {file && conflicted && <ContextMenuItem onSelect={openMerge}><GitMergeIcon />{OPEN_IN_MERGE_EDITOR}</ContextMenuItem>}
+    {file && <ContextMenuItem onSelect={openChanges}><FileDiffIcon />Open Changes</ContextMenuItem>}
+    {file && <ContextMenuItem disabled={row.status === "D"} onSelect={openFile}><FileIcon />Open File</ContextMenuItem>}
+    {nested && <ContextMenuItem onSelect={openFile}><FolderOpenIcon />Reveal in Files</ContextMenuItem>}
+    {file && <ContextMenuSeparator />}
+    {changeable && <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? <MinusIcon /> : <PlusIcon />}{staged ? "Unstage" : conflicted ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>}
+    {changeable && group === "unstaged" && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}><Undo2Icon />Discard Changes…</ContextMenuItem>}
+    {(changeable || nested) && <ContextMenuSeparator />}
+    <ContextMenuItem onSelect={() => copy(row.path, "Path")}><CopyIcon />Copy Path</ContextMenuItem>
+  </ContextMenuContent>
+}
 
 function ChangeItem({ line, tree, index, style, tabbable, busy, onKeyDown, onFocus, toggle, stage, discard, open, openChanges, openMerge, openFile }: ChangeItemProps) {
   const { row, group } = line
   const staged = group === "staged"
-  const conflicted = group === "conflicts"
   const discardable = group === "unstaged"
   const nested = repository(line)
   const file = row.kind === "file" && !nested
   const missing = file && row.status === "D"
   const changeable = linePaths(line).length > 0
   const focus = { "data-row": index, tabIndex: tabbable ? 0 : -1, onKeyDown, onFocus }
-  const menu = <ContextMenuContent className="w-48">
-    {file && conflicted && <ContextMenuItem onSelect={openMerge}><GitMergeIcon />{OPEN_IN_MERGE_EDITOR}</ContextMenuItem>}
-    {file && <ContextMenuItem onSelect={openChanges}><FileDiffIcon />Open Changes</ContextMenuItem>}
-    {file && <ContextMenuItem disabled={missing} onSelect={openFile}><FileIcon />Open File</ContextMenuItem>}
-    {nested && <ContextMenuItem onSelect={openFile}><FolderOpenIcon />Reveal in Files</ContextMenuItem>}
-    {file && <ContextMenuSeparator />}
-    {changeable && <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? <MinusIcon /> : <PlusIcon />}{staged ? "Unstage" : conflicted ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>}
-    {changeable && discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}><Undo2Icon />Discard Changes…</ContextMenuItem>}
-    {(changeable || nested) && <ContextMenuSeparator />}
-    <ContextMenuItem onSelect={() => copy(row.path, "Path")}><CopyIcon />Copy Path</ContextMenuItem>
-  </ContextMenuContent>
-  return <LazyContextMenu content={menu}>
+  return <LazyContextMenu content={<ChangeMenu line={line} busy={busy} stage={stage} discard={discard} openChanges={openChanges} openMerge={openMerge} openFile={openFile} />}>
     <div className={cn(ROW, LINE)} style={style}>
       <Indent depth={row.depth} start={TREE_START} />
       {row.kind === "folder"

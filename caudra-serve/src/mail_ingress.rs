@@ -6,7 +6,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
-use caudra_agent::peers::hub::{ExternalSender, MailRouter, SqliteMailStore};
+use caudra_agent::peers::hub::{
+    ExternalSender, MailRouter, REQUEST_CONFLICT, REQUEST_IN_FLIGHT, SqliteMailStore,
+};
 use caudra_agent::peers::mail::SenderNode;
 use caudra_agent::peers::parse_handle_address;
 use caudra_agent::peers::script::parse_label;
@@ -16,6 +18,7 @@ use caudra_storage::id::MailTokenId;
 use caudra_storage::mail_ingress::{
     IngressRequest, IngressToken, IngressTokens, Reservation, ScopeKind, SecretHash, TokenPolicy,
 };
+use caudra_storage::messages::check_request_key;
 use caudra_storage::private_file::PrivateFile;
 use caudra_storage::sessions::SessionError;
 use hmac::{Hmac, KeyInit, Mac};
@@ -40,7 +43,6 @@ const BEARER_PREFIX: &str = "Bearer ";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const DIGEST_BYTES: usize = 32;
 const MINUTE_SECONDS: u64 = 60;
-const REQUEST_ID_LIMIT: usize = 128;
 const SIGNATURE_HEADER: &str = "x-caudra-signature";
 const SIGNATURE_PREFIX: &str = "sha256=";
 const KEY_DIRECTORY: &str = "serve/mail-keys";
@@ -156,25 +158,6 @@ impl MailIngress {
         }
         let request: MailRequest =
             serde_json::from_slice(&body).map_err(|_| MailError::bad(INVALID_REQUEST))?;
-        // Bind a request id to both its raw body and its operation.
-        let mut hash = Sha256::new();
-        hash.update([u8::from(publish)]);
-        hash.update(&body);
-        let reservation = IngressRequest {
-            token: token.id,
-            request_id: request.request_id.clone(),
-            body_sha256: hash.finalize().into(),
-            bytes: request.text.len() as u64,
-        };
-        let now = now_ms();
-        let replay = reservation.clone();
-        if let Some(earlier) = self
-            .database(move |tokens| tokens.replay(&replay, now))
-            .await?
-            && let Some(response) = reservation_response(earlier, now)?
-        {
-            return Ok(response);
-        }
         let destination = request.destination(publish)?;
         if !allowed(&token, destination, publish) {
             return Err(MailError::new(StatusCode::FORBIDDEN, OUT_OF_SCOPE));
@@ -187,38 +170,58 @@ impl MailIngress {
             node: self.node.clone(),
             hold: token.policy != TokenPolicy::Accept,
         };
-        let timestamp = request.timestamp_ms;
-        let reserved = self
-            .database(move |tokens| tokens.reserve_fresh(&reservation, now, timestamp))
-            .await?;
-        if let Some(response) = reservation_response(reserved, now)? {
-            return Ok(response);
-        }
+        let reservation = IngressRequest {
+            token: token.id,
+            request_id: request.request_id.clone(),
+            digest: request.digest(publish),
+            bytes: request.text.len() as u64,
+        };
+        let (now, timestamp) = (now_ms(), request.timestamp_ms);
+        let charged = match self
+            .database(move |tokens| tokens.reserve(&reservation, now, timestamp))
+            .await?
+        {
+            Reservation::Charged => true,
+            Reservation::Earlier => false,
+            refused => return Err(reservation_refusal(refused, now)),
+        };
+        let key = Some(request.request_id.clone());
         let admitted = if publish {
             self.router
-                .publish_external(&sender, destination, &request.text)
+                .publish_external(&sender, destination, &request.text, key)
                 .await
         } else {
             self.router
-                .admit_external(&sender, destination, &request.text)
+                .admit_external(&sender, destination, &request.text, key)
                 .await
         };
-        let id = token.id;
-        let request_id = request.request_id;
-        match admitted {
+        let (id, request_id) = (token.id, request.request_id);
+        let (outcome, stored) = match admitted {
             Ok(receipt) => {
-                let result = serde_json::to_string(&receipt).map_err(MailError::internal)?;
-                let stored = result.clone();
-                self.database(move |tokens| tokens.settle(&id, &request_id, &stored))
-                    .await?;
-                Ok(json_response(result))
+                let result = serde_json::to_string(&receipt.answer).map_err(MailError::internal)?;
+                (Ok(json_response(result.clone())), result)
             }
-            Err(_) => {
-                self.database(move |tokens| tokens.release(&id, &request_id))
-                    .await?;
-                Err(MailError::unavailable())
-            }
+            Err(reason) => (Err(hub_refusal(&reason)), reason),
+        };
+        // A charge stands once anything may have gone out: always for an
+        // earlier attempt's, and for this one's once the hub answered.
+        if charged && outcome.is_err() {
+            self.database(move |tokens| tokens.release(&id, &request_id))
+                .await?;
+        } else {
+            self.database(move |tokens| tokens.settle(&id, &request_id, &stored))
+                .await?;
         }
+        outcome
+    }
+}
+
+/// The refusal the hub answered a request with, by its reason.
+fn hub_refusal(reason: &str) -> MailError {
+    match reason {
+        REQUEST_CONFLICT => MailError::new(StatusCode::CONFLICT, MISMATCH),
+        REQUEST_IN_FLIGHT => MailError::new(StatusCode::CONFLICT, IN_FLIGHT),
+        _ => MailError::unavailable(),
     }
 }
 
@@ -237,8 +240,7 @@ impl MailRequest {
     fn destination(&self, publish: bool) -> Result<&str, MailError> {
         if self.text.trim().is_empty()
             || self.text.len() > TEXT_LIMIT
-            || self.request_id.is_empty()
-            || self.request_id.len() > REQUEST_ID_LIMIT
+            || check_request_key(&self.request_id).is_err()
         {
             return Err(MailError::bad(INVALID_REQUEST));
         }
@@ -247,6 +249,30 @@ impl MailRequest {
             (None, Some(topic), true) if parse_topic(topic).is_ok() => Ok(topic),
             _ => Err(MailError::bad(INVALID_REQUEST)),
         }
+    }
+
+    /// What makes two requests under one `request_id` the same: the
+    /// operation, the destination as written, the text and the label, never
+    /// the timestamp or how the JSON was written.
+    fn digest(&self, publish: bool) -> [u8; DIGEST_BYTES] {
+        let mut hash = Sha256::new();
+        hash.update([u8::from(publish)]);
+        for field in [
+            self.alias.as_deref(),
+            self.topic.as_deref(),
+            Some(self.text.as_str()),
+            self.label.as_deref(),
+        ] {
+            match field {
+                Some(value) => {
+                    hash.update([1]);
+                    hash.update((value.len() as u64).to_le_bytes());
+                    hash.update(value);
+                }
+                None => hash.update([0]),
+            }
+        }
+        hash.finalize().into()
     }
 }
 
@@ -289,23 +315,21 @@ fn verify_signature(key: &[u8], body: &[u8], signature: &str) -> Result<(), Mail
         .map_err(|_| MailError::unauthorized())
 }
 
-fn reservation_response(reserved: Reservation, now: u64) -> Result<Option<Response>, MailError> {
-    match reserved {
-        Reservation::Replay(result) => Ok(Some(json_response(result))),
-        Reservation::Charged => Ok(None),
-        Reservation::Revoked | Reservation::SubscribeOnly => Err(MailError::unauthorized()),
-        Reservation::Stale => Err(MailError::bad(STALE)),
-        Reservation::Mismatch => Err(MailError::new(StatusCode::CONFLICT, MISMATCH)),
-        Reservation::InFlight => Err(MailError::new(StatusCode::CONFLICT, IN_FLIGHT)),
-        Reservation::RateLimited => Err(MailError::limited(RATE_LIMITED, MINUTE_SECONDS)),
-        Reservation::DailyMessages => Err(MailError::limited(
-            DAILY_MESSAGES,
-            DAY_SECONDS - now / 1000 % DAY_SECONDS,
-        )),
-        Reservation::DailyBytes => Err(MailError::limited(
-            DAILY_BYTES,
-            DAY_SECONDS - now / 1000 % DAY_SECONDS,
-        )),
+/// Why a request was refused before the hub saw it.
+fn reservation_refusal(refused: Reservation, now: u64) -> MailError {
+    match refused {
+        Reservation::Revoked | Reservation::SubscribeOnly => MailError::unauthorized(),
+        Reservation::Stale => MailError::bad(STALE),
+        Reservation::Mismatch => MailError::new(StatusCode::CONFLICT, MISMATCH),
+        Reservation::InFlight => MailError::new(StatusCode::CONFLICT, IN_FLIGHT),
+        Reservation::RateLimited => MailError::limited(RATE_LIMITED, MINUTE_SECONDS),
+        Reservation::Charged | Reservation::Earlier | Reservation::Full => MailError::unavailable(),
+        Reservation::DailyMessages => {
+            MailError::limited(DAILY_MESSAGES, DAY_SECONDS - now / 1000 % DAY_SECONDS)
+        }
+        Reservation::DailyBytes => {
+            MailError::limited(DAILY_BYTES, DAY_SECONDS - now / 1000 % DAY_SECONDS)
+        }
     }
 }
 
@@ -454,7 +478,8 @@ mod tests {
     use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
     use caudra_config::InboundPolicy;
     use caudra_storage::id::SessionId;
-    use caudra_storage::mail_ingress::TIMESTAMP_WINDOW_MS;
+    use caudra_storage::mail_ingress::{IngressTokens, TIMESTAMP_WINDOW_MS};
+    use caudra_storage::messages::{GroupPolicy, WorkFilter};
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
     #[cfg(unix)]
     use hmac::{Hmac, KeyInit, Mac};
@@ -505,6 +530,10 @@ mod tests {
     const MODE_MASK: u32 = 0o777;
     #[cfg(unix)]
     const MOVED_KEY: &str = "moved-key";
+    const GROUP: &str = "ci-triage";
+    const DEAD_RUN: &str = "a-run-that-died";
+    const ROWS: u32 = 10;
+    const BOTH_KEYS: &str = "the charge and the hub's key both stay unsettled";
 
     fn access(host: Option<PeerHost>) -> Access {
         Access {
@@ -804,7 +833,6 @@ mod tests {
         assert_eq!(first.status, StatusCode::OK);
         if changed {
             body["text"] = SECOND.into();
-            body["topic"] = SECOND.into();
         }
         let replay = send(&server, &token, &body, true);
         if changed {
@@ -813,7 +841,56 @@ mod tests {
             assert_eq!(replay.body, first.body);
         }
         body["request_id"] = SECOND.into();
-        body["topic"] = TOPIC.into();
+        assert_eq!(send(&server, &token, &body, true).status, StatusCode::OK);
+    }
+
+    /// A request signed again with a new timestamp and other JSON spacing
+    /// and field order still means the first one.
+    #[cfg(unix)]
+    #[test]
+    fn resigned_semantic_replay_returns_first_receipt() {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| {
+            spec["signed"] = true.into();
+            spec["daily_messages"] = 1.into();
+        });
+        let key = token.signing_key.as_ref().unwrap().expose();
+        let post = |body: String| {
+            let signature = signature(key, body.as_bytes());
+            server.send(Method::POST, PUBLISH_PATH, |request| {
+                request
+                    .bearer_auth(token.secret.expose())
+                    .header(SIGNATURE_HEADER, signature)
+                    .body(body)
+            })
+        };
+        let first = post(payload(true, TOPIC).to_string());
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let resigned = format!(
+            r#"{{ "timestamp_ms": {}, "topic": "{TOPIC}", "request_id": "{REQUEST}", "text": "{TEXT}" }}"#,
+            now_ms() + 1
+        );
+
+        let replay = post(resigned);
+
+        assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
+        assert_eq!(replay.body, first.body);
+    }
+
+    #[test]
+    fn changed_text_conflicts_without_charging() {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| spec["daily_messages"] = 2.into());
+        let mut body = payload(true, TOPIC);
+        let first = send(&server, &token, &body, true);
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        body["timestamp_ms"] = (now_ms() + 1).into();
+        body["text"] = SECOND.into();
+
+        let changed = send(&server, &token, &body, true);
+
+        refused(changed, StatusCode::CONFLICT, MISMATCH);
+        body["request_id"] = SECOND.into();
         assert_eq!(send(&server, &token, &body, true).status, StatusCode::OK);
     }
 
@@ -832,6 +909,53 @@ mod tests {
 
         assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
         assert_eq!(replay.body, first.body);
+    }
+
+    /// The hub sent a request and recorded it, then its run died before
+    /// either key settled. A retry takes both over, charges nothing, and
+    /// sends nothing again: one message in the history and one work item.
+    #[test]
+    fn a_request_a_crash_left_unsettled_is_taken_over_once() {
+        let server = TestServer::start_claimed_with_access(access(None));
+        let record = read_record(&record_path(&server.state_dir))
+            .unwrap()
+            .unwrap();
+        let client = ServeClient::new().unwrap();
+        let command =
+            |command: MailCommand| client.mail_command(&record, &command, TIMEOUT).unwrap();
+        command(MailCommand::CreateGroup {
+            name: GROUP.into(),
+            patterns: vec![PATTERN.into()],
+            policy: GroupPolicy::default(),
+        });
+        let token = create(&server, |spec| spec["daily_messages"] = 1.into());
+        let body = payload(true, TOPIC);
+        let first = send(&server, &token, &body, true);
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let unsettled = IngressTokens::open(&server.state_dir)
+            .unwrap()
+            .crash_before_settling(&token.token.id, REQUEST, DEAD_RUN)
+            .unwrap();
+        assert_eq!(unsettled, 2, "{BOTH_KEYS}");
+
+        let retry = send(&server, &token, &body, true);
+
+        assert_eq!(retry.status, StatusCode::OK, "{}", retry.body);
+        assert_eq!(retry.body, first.body);
+        let CommandAnswer::Log { entries } = command(MailCommand::Log {
+            channel: LogChannel::All,
+            limit: ROWS,
+        }) else {
+            panic!("expected the log");
+        };
+        let CommandAnswer::Work { items } = command(MailCommand::Work {
+            filter: WorkFilter::default(),
+            before: None,
+            limit: ROWS,
+        }) else {
+            panic!("expected the work");
+        };
+        assert_eq!((entries.len(), items.len()), (1, 1));
     }
 
     #[test_case("rate_per_minute", RATE_LIMITED; "rate")]

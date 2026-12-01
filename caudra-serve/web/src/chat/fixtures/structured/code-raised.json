@@ -5,7 +5,11 @@
       "outcome": {
         "status": "raised",
         "kind": "TypeError",
-        "message": "book is undefined"
+        "message": "MCP server `github` has no tool `get_isue`.",
+        "code": "not_found",
+        "suggestions": [
+          "get_issue"
+        ]
       }
     }
   }

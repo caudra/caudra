@@ -6,6 +6,7 @@
 
 use std::{
     any::Any,
+    collections::BTreeMap,
     fmt,
     future::{Future, ready},
     pin::Pin,
@@ -18,9 +19,12 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use serde_json::{Map, Value};
 
+use super::output::Unobserved;
 use crate::cancel::CancelToken;
+use crate::tools::ToolFailure;
 
 const NO_RESUME: &str = "this code runner keeps no journal to resume a run from";
+const NO_REATTACH: &str = "this host cannot wait again on work an earlier attempt started";
 
 pub type ScriptReply = Result<Value, ScriptError>;
 /// A deferred call. It must do nothing until first polled: a call the snippet never awaits is
@@ -47,6 +51,11 @@ pub struct ScriptCall {
     pub name: String,
     pub args: Vec<Value>,
     pub kwargs: Map<String, Value>,
+    /// How long the call may run once it is let through, never past the run's deadline.
+    pub timeout: Option<Duration>,
+    /// `{run_id}:{call_id}`, the same on every attempt at the call, so a module can make a
+    /// repeated call land on what the first did. `None` for a call no snippet's run made.
+    pub key: Option<String>,
 }
 
 pub enum ScriptInvocation {
@@ -54,6 +63,33 @@ pub enum ScriptInvocation {
     Ready(ScriptReply),
     /// Answered later, as an awaitable.
     Deferred(ScriptFuture),
+    /// Answered once work that outlives its start is done. The future reports the handle the
+    /// start returned to [`Started`] before it waits, so a resume waits on that work again.
+    Durable(Box<dyn FnOnce(Started) -> ScriptFuture + Send>),
+}
+
+impl ScriptInvocation {
+    /// The reply, for a caller that keeps no journal and so ignores a durable call's handle.
+    pub async fn reply(self) -> ScriptReply {
+        match self {
+            Self::Ready(reply) => reply,
+            Self::Deferred(future) => future.await,
+            Self::Durable(start) => start(Started::new(drop)).await,
+        }
+    }
+}
+
+/// Where a durable call reports the handle its start returned.
+pub struct Started(Box<dyn FnOnce(Value) + Send>);
+
+impl Started {
+    pub fn new(report: impl FnOnce(Value) + Send + 'static) -> Self {
+        Self(Box::new(report))
+    }
+
+    pub fn report(self, handle: Value) {
+        (self.0)(handle);
+    }
 }
 
 /// The error a refused or failed call throws inside the snippet.
@@ -70,10 +106,76 @@ pub enum ScriptErrorKind {
     Name,
 }
 
+/// Why a call failed, for a snippet to branch on as `err.code`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorCode {
+    Denied,
+    Cancelled,
+    Timeout,
+    NotFound,
+    InvalidInput,
+    /// In flight when Caudra stopped, and not safe to make again.
+    Interrupted,
+    CallLimit,
+    TooLarge,
+    Unavailable,
+    /// The call's reference must be read first; the error holds it, and a retry runs.
+    ReadFirst,
+    Other,
+}
+
+impl ErrorCode {
+    pub const ALL: [Self; 11] = [
+        Self::Denied,
+        Self::Cancelled,
+        Self::Timeout,
+        Self::NotFound,
+        Self::InvalidInput,
+        Self::Interrupted,
+        Self::CallLimit,
+        Self::TooLarge,
+        Self::Unavailable,
+        Self::ReadFirst,
+        Self::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::NotFound => "not_found",
+            Self::InvalidInput => "invalid_input",
+            Self::Interrupted => "interrupted",
+            Self::CallLimit => "call_limit",
+            Self::TooLarge => "too_large",
+            Self::Unavailable => "unavailable",
+            Self::ReadFirst => "read_first",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl From<ToolFailure> for ErrorCode {
+    fn from(failure: ToolFailure) -> Self {
+        match failure {
+            ToolFailure::Cancelled => Self::Cancelled,
+            ToolFailure::Timeout => Self::Timeout,
+            ToolFailure::Denied => Self::Denied,
+            ToolFailure::NotFound => Self::NotFound,
+            ToolFailure::InvalidInput => Self::InvalidInput,
+            ToolFailure::Other => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScriptError {
     pub kind: ScriptErrorKind,
     pub message: String,
+    pub code: Option<ErrorCode>,
+    /// Names the snippet may have meant.
+    pub suggestions: Vec<String>,
 }
 
 impl ScriptError {
@@ -81,6 +183,27 @@ impl ScriptError {
         Self {
             kind,
             message: message.into(),
+            code: None,
+            suggestions: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_code(self, code: impl Into<ErrorCode>) -> Self {
+        Self {
+            code: Some(code.into()),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub fn with_suggestions(
+        self,
+        suggestions: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            suggestions: suggestions.into_iter().map(Into::into).collect(),
+            ..self
         }
     }
 }
@@ -88,13 +211,40 @@ impl ScriptError {
 /// The host side of one run.
 pub trait ScriptHost: Send + Sync {
     fn call(&self, call: ScriptCall) -> ScriptInvocation;
+    /// Waits again on `call`, a durable call whose start an earlier attempt of the run already
+    /// made and which returned `handle`, without starting it again or asking again.
+    fn reattach(&self, _call: ScriptCall, _handle: Value) -> ScriptInvocation {
+        ScriptInvocation::Ready(Err(ScriptError::new(ScriptErrorKind::Runtime, NO_REATTACH)
+            .with_code(ErrorCode::Unavailable)))
+    }
     /// TypeScript declarations for everything the host exposes, checked before the snippet runs.
     fn declarations(&self) -> String {
         String::new()
     }
-    /// The global names that are namespaces, sorted.
+    /// The namespaces [`declarations`](Self::declarations) declares, sorted. A run records them
+    /// when it starts, and its resumes resolve the same globals.
     fn namespaces(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// What each of [`namespaces`](Self::namespaces) that could name something else later is
+    /// bound to now, as an MCP server's namespace names a server and its methods tools. A run
+    /// records them when it starts, and its resumes refuse a namespace bound otherwise since.
+    fn bindings(&self) -> BTreeMap<String, Value> {
+        BTreeMap::new()
+    }
+    /// The references the agent has read, which a run records when it starts. Those a call adds
+    /// while the host answers it are recorded with that call's settlement.
+    fn read(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Marks `read` as read again once a resume's journal was accepted: what the run recorded at
+    /// its start, and what its settled calls recorded as shown since.
+    fn resuming(&self, _read: Vec<String>) {}
+    /// The namespace a call reaches through an argument, as `mcp.read_resource(server, uri)`
+    /// reaches the server's, when the argument names one now or one of `started`, the
+    /// [`bindings`](Self::bindings) its run started with.
+    fn reached(&self, _call: &ScriptCall, _started: &BTreeMap<String, Value>) -> Option<String> {
+        None
     }
     /// A JavaScript call `name(...args)`: positional arguments, then the options object a member
     /// takes as keywords.
@@ -104,6 +254,8 @@ pub trait ScriptHost: Send + Sync {
             name: name.to_owned(),
             args,
             kwargs: Map::new(),
+            timeout: None,
+            key: None,
         }
     }
     /// Whether `call`, still in flight when its run stopped, may be made again when it resumes.
@@ -224,10 +376,13 @@ pub enum ScriptStatus {
     Unavailable,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScriptException {
     pub kind: String,
     pub message: String,
+    /// The `code` the thrown error carried, such as a failed call's.
+    pub code: Option<String>,
+    pub suggestions: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -243,6 +398,7 @@ pub struct ScriptOutput {
     pub diagnostic: Option<String>,
     pub duration_ms: u64,
     pub timed_out: bool,
+    pub unobserved: Unobserved,
 }
 
 #[derive(Debug, Default)]
@@ -309,6 +465,7 @@ impl ScriptOutput {
             diagnostic: Some(diagnostic.into()),
             duration_ms: 0,
             timed_out: false,
+            unobserved: Unobserved::default(),
         }
     }
 }

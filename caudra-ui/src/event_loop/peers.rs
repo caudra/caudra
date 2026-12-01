@@ -377,6 +377,7 @@ impl PeerRegistration {
             |(_, request)| {
                 self.session.channel_messages(
                     request.channel.clone(),
+                    request.thread,
                     request.before,
                     MAX_HISTORY_PAGE,
                 )

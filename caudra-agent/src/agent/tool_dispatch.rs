@@ -42,9 +42,10 @@ use crate::tools::registry::{
 };
 use crate::tools::{
     CHILD_GATED_TOOL_NAMES, CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry, LockKey,
-    PLAN_UNVOUCHED_RESTRICTED, PLAN_WRITE_RESTRICTED, PathGuards, READ_ONLY_CALL_GUIDANCE,
-    READ_ONLY_TOOL_RESTRICTED, TASK_CONTROL_TOOL_NAME, ToolContext, ToolEffect, ToolError,
-    ToolExecResult, ToolFailure, ToolSource, humanize_duration, output_so_far,
+    PLAN_UNVOUCHED_RESTRICTED, PLAN_WRITE_RESTRICTED, PathGuards, PermissionScopes,
+    READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED, TASK_CONTROL_TOOL_NAME, ToolContext,
+    ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolSource, humanize_duration,
+    output_so_far,
 };
 use crate::{
     AgentError, AgentEvent, CancelToken, LuaToolProvenance, ToolAccounting, ToolDoneEvent,
@@ -2149,10 +2150,37 @@ async fn enforce_permission(
         }
         (intent, _) => intent,
     };
+    // The read that ends a durable wait was let through with its start, so it
+    // asks nothing, though the rules that deny it still do.
+    let covered_read = entry.effect_for(inv) == ToolEffect::ReadOnly
+        && ctx
+            .hosted
+            .as_ref()
+            .is_some_and(|hosted| hosted.is_covered() && hosted.is_for(name));
+    if let Some(intent) = intent
+        && let Some(refusal) = ctx.outside_read_roots(intent)
+    {
+        return Err(ToolError::new(ToolFailure::Denied, refusal));
+    }
+    if covered_read {
+        let scopes = match intent {
+            Some(intent) => intent.scopes.clone(),
+            None => legacy_scopes(inv, input, ctx).await,
+        };
+        return match ctx.permissions.refusal_unasked(
+            &tool_key,
+            &scopes,
+            intent,
+            input,
+            identity,
+            include_builtin_allows,
+            hosted_action.as_deref(),
+        ) {
+            Some(error) => Err(permission_refusal(ctx, &error)),
+            None => Ok(()),
+        };
+    }
     if let Some(intent) = intent {
-        if let Some(refusal) = ctx.outside_read_roots(intent) {
-            return Err(ToolError::new(ToolFailure::Denied, refusal));
-        }
         if inv.active_plan_access().is_some()
             && matches!(entry.source, ToolSource::Native { trusted: true, .. })
         {
@@ -2178,9 +2206,7 @@ async fn enforce_permission(
             .await
             .map_err(|error| permission_refusal(ctx, &error))?;
     } else {
-        let scopes = inv.permission_scopes(ctx).await.unwrap_or_else(|| {
-            crate::tools::PermissionScopes::single(crate::permissions::canonical_json(input))
-        });
+        let scopes = legacy_scopes(inv, input, ctx).await;
         ctx.permissions
             .enforce_with_identity(
                 &tool_key,
@@ -2199,6 +2225,16 @@ async fn enforce_permission(
             .map_err(|error| permission_refusal(ctx, &error))?;
     }
     Ok(())
+}
+
+async fn legacy_scopes(
+    inv: &dyn ToolInvocation,
+    input: &Value,
+    ctx: &ToolContext,
+) -> PermissionScopes {
+    inv.permission_scopes(ctx)
+        .await
+        .unwrap_or_else(|| PermissionScopes::single(canonical_json(input)))
 }
 
 /// The local file a `name` call with `input` would read, when dispatch would
@@ -2692,6 +2728,7 @@ mod tests {
     const WITHHELD_FLAG_REASON: &str = "chunk 1 of 1 (injection 100%, addressed to agent 100%)";
     const WITHHELD_FAILURE_REASON: &str = "the decision engine failed";
     const PEER_TOPIC: &str = "ci.failures";
+    const PEER_MESSAGE: &str = "pmsg_brisk-calm-otter";
     const PEER_SENDER: &str = "Review bot";
     const PEER_ROUTE: &str = "peer-route";
     const PEER_KEY: &str = "nightly-failure";
@@ -3510,10 +3547,13 @@ mod tests {
                 },
                 Self::TopicHistory => PeerOutput::History {
                     page: PeerHistoryPage {
+                        thread: None,
                         topic: Some(PEER_TOPIC.into()),
                         messages: vec![StoredPeerMessage {
                             seq: 1,
+                            message: PEER_MESSAGE.into(),
                             topic: Some(PEER_TOPIC.into()),
+                            replies: 0,
                             sender_name: PEER_SENDER.into(),
                             sender_handle: None,
                             external: false,

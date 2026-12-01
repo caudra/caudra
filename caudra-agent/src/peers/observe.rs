@@ -129,12 +129,22 @@ pub struct ObservedMessage {
     pub text: String,
     /// This session's name for the message it replies to.
     pub reply_to: Option<String>,
+    /// The topic thread the message replies in, as the hub stamped it.
+    pub thread: Option<ObservedThread>,
     pub held: bool,
     pub catch_up: bool,
     pub delivery: StoredDelivery,
     /// How a commission this session's agent requested finished, when the message is the
     /// hub's outcome mail for it.
     pub commission: Option<Box<FinishedCommission>>,
+}
+
+/// Where a thread reply sits: its thread's first message and the message it
+/// answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedThread {
+    pub root: MessageKey,
+    pub parent: MessageKey,
 }
 
 /// A finished commission as the hub attests it on its outcome mail. The result, evidence and

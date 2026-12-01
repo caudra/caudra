@@ -267,6 +267,7 @@ mod tests {
             sender_machine: None,
             delivery: None,
             thread: None,
+            topic_thread: None,
             commission: None,
             screening: None,
         }

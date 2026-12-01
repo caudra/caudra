@@ -279,6 +279,7 @@ fn message(consumed: bool, sender: Option<&str>) -> Event {
         sender_cwd: None,
         text: Untrusted::text(TEXT),
         reply_to: None,
+        thread: None,
         admission: Admission::Queued,
         delivery: Delivery::Live,
         consumed,
@@ -896,6 +897,7 @@ fn other_sinks_accept_untrusted_text() {
             ActionRequest::Publish {
                 topic: "swarm.status".to_owned(),
                 text: line.clone(),
+                reply_to: None,
             },
         ]
     );

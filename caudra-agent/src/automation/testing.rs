@@ -89,6 +89,7 @@ pub enum MessagingCall {
         origin: SendOrigin,
         audience: PeerAudience,
         text: String,
+        reply_to: Option<MessageKey>,
         request_id: String,
     },
     Settle {
@@ -216,6 +217,7 @@ impl Messaging for FakeMessaging {
         origin: SendOrigin,
         audience: PeerAudience,
         text: String,
+        reply_to: Option<MessageKey>,
         request_id: String,
     ) -> MessagingFuture<Result<PublishReceipt, SendFailure>> {
         let receipt = PublishReceipt {
@@ -229,6 +231,7 @@ impl Messaging for FakeMessaging {
             origin,
             audience,
             text,
+            reply_to,
             request_id,
         });
         self.answer(receipt)
@@ -338,6 +341,7 @@ impl FakePeer {
             cwd: None,
             text: text.to_owned(),
             reply_to: None,
+            thread: None,
             held,
             catch_up: false,
             delivery: serde_json::from_value::<StoredDelivery>(delivery).expect(DELIVERY_SHAPE),

@@ -188,7 +188,9 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
             "state_note": "Kept book for the next run.",
             "printed_repeats": [1],
             "result_repeats": 0,
-            "duration_ms": 1377
+            "duration_ms": 1377,
+            "unobserved": {"rejections": [{"name": "PermissionError", "message": "The user declined this call.", "code": "denied"}], "more": 2},
+            "printed_truncated": true
         }}),
     ];
     let mut outputs: Vec<ToolOutput> = samples
@@ -272,7 +274,7 @@ fn structured_output_contract(_: ()) {
 #[test_case("image-media", json!({"Image": {"source": {"type": "media", "media_type": "image/png", "sha256": STORED_HASH, "bytes": 5, "width": 2, "height": 1}, "text": "Image"}}); "stored_image")]
 #[test_case("code-running", json!({"Code": {"code": SNIPPET, "outcome": {"status": "running"}}}); "code_running")]
 #[test_case("code-cancelled", json!({"Code": {"code": SNIPPET, "outcome": {"status": "cancelled"}}}); "code_cancelled")]
-#[test_case("code-raised", json!({"Code": {"code": SNIPPET, "outcome": {"status": "raised", "kind": "TypeError", "message": "book is undefined"}}}); "code_raised")]
+#[test_case("code-raised", json!({"Code": {"code": SNIPPET, "outcome": {"status": "raised", "kind": "TypeError", "message": "MCP server `github` has no tool `get_isue`.", "code": "not_found", "suggestions": ["get_issue"]}}}); "code_raised")]
 #[test_case("code-rejected", json!({"Code": {"code": SNIPPET, "outcome": {"status": "rejected", "message": "Unexpected token at 1:3"}}}); "code_rejected")]
 #[test_case("code-limited", json!({"Code": {"code": SNIPPET, "outcome": {"status": "limited", "message": "The run made more than 200 calls"}}}); "code_limited")]
 #[test_case("code-unavailable", json!({"Code": {"code": SNIPPET, "outcome": {"status": "unavailable", "message": "No runtime can run JavaScript here"}}}); "code_unavailable")]
@@ -593,6 +595,7 @@ fn screened_peer() -> PeerMessageOrigin {
         sender_machine: None,
         delivery: None,
         thread: None,
+        topic_thread: None,
         commission: None,
         screening: Some(Box::new(PeerScreening {
             kind: PeerScreeningKind::Flagged,

@@ -10,6 +10,8 @@ use crate::tools::native::skill::{
     BuiltinSkill, SkillServe, install_builtin_skill, remove_builtin_skill,
 };
 
+const PACK_SEPARATOR: char = '/';
+
 /// How one pack is served. A plain pack serves its index and pages as they are; pstack tailors
 /// both to the session's model roles.
 pub struct Pack {
@@ -45,11 +47,67 @@ pub static EMIL: Pack = Pack {
     commanded: |_| true,
 };
 
+pub static KNOWLEDGE_WORK: Pack = Pack {
+    description: caudra_knowledge_work::SKILL_DESCRIPTION,
+    library: caudra_knowledge_work::library,
+    index: |_| caudra_knowledge_work::index(),
+    load: |address, _| caudra_knowledge_work::load(address),
+    commanded: |_| true,
+};
+
+/// One skill of a pack that skill suggestions may offer in place of the whole pack.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SuggestedSkill {
+    /// `<pack>/<skill>`, such as `knowledge-work/sales/call-prep`.
+    pub address: String,
+    pub description: String,
+}
+
+fn packs() -> [&'static Pack; 4] {
+    [&crate::pstack::PSTACK, &MATTPOCOCK, &EMIL, &KNOWLEDGE_WORK]
+}
+
+fn pack_named(name: &str) -> Option<&'static Pack> {
+    packs()
+        .into_iter()
+        .find(|pack| (pack.library)().name() == name)
+}
+
+pub fn is_pack(name: &str) -> bool {
+    pack_named(name).is_some()
+}
+
+/// The skills of the pack called `name` that the agent may start on its own: none that only the
+/// user runs, and none of the leaves other skills read. `None` when no pack has that name.
+pub fn suggested_skills(name: &str) -> Option<Vec<SuggestedSkill>> {
+    let pack = pack_named(name)?;
+    let skills = (pack.library)()
+        .skills()
+        .iter()
+        .filter(|skill| !skill.user_only && (pack.commanded)(skill))
+        .map(|skill| SuggestedSkill {
+            address: format!("{name}/{}", skill.name),
+            description: skill.description.clone(),
+        })
+        .collect();
+    Some(skills)
+}
+
+/// The `<pack>/<skill>` a page of a pack belongs to, such as `knowledge-work/sales/call-prep` for
+/// `knowledge-work/sales/call-prep/references/questions.md`. `None` for a pack's index, an area,
+/// a search, or an address outside every pack.
+pub fn skill_at(address: &str) -> Option<String> {
+    let (name, rest) = address.split_once(PACK_SEPARATOR)?;
+    let skill = (pack_named(name)?.library)().skill_at(rest)?;
+    Some(format!("{name}/{}", skill.name))
+}
+
 /// Applied at startup and on every settings reload: the skill registry is process-wide.
 pub fn install_all(packs: &SkillPacks) {
     crate::pstack::install(packs.pstack);
     install(&MATTPOCOCK, packs.mattpocock);
     install(&EMIL, packs.emil);
+    install(&KNOWLEDGE_WORK, packs.knowledge_work);
 }
 
 /// The `/<pack>:` commands of every pack that is on.
@@ -57,6 +115,7 @@ pub fn all_commands(packs: &SkillPacks) -> Vec<CustomCommand> {
     let mut commands = crate::pstack::commands(packs.pstack);
     commands.extend(commands_of(&MATTPOCOCK, packs.mattpocock));
     commands.extend(commands_of(&EMIL, packs.emil));
+    commands.extend(commands_of(&KNOWLEDGE_WORK, packs.knowledge_work));
     commands
 }
 
@@ -90,9 +149,9 @@ fn skill_commands(pack: &Pack) -> Vec<CustomCommand> {
     library
         .skills()
         .iter()
-        .filter(|skill| (pack.commanded)(skill))
+        .filter(|skill| !skill.model_only && (pack.commanded)(skill))
         .map(|skill| CustomCommand {
-            name: skill.name.clone(),
+            name: skill.command(),
             description: skill.summary().to_owned(),
             content: format!(
                 "Load the `{name}/{}` skill with the `skill` tool and follow it.\n\n{ARGUMENTS_PLACEHOLDER}",
@@ -113,9 +172,64 @@ mod tests {
     use super::*;
 
     const FIX: &str = "the onboarding flow";
+    const CALL_PREP: &str = "knowledge-work/sales/call-prep";
+    const USER_ONLY: &str = "emil/prototype";
+    const PRINCIPLE: &str = "pstack/principle-";
+    const SHARED_NAMES: [&str; 2] = [
+        "knowledge-work/marketing/competitive-brief",
+        "knowledge-work/product-management/competitive-brief",
+    ];
+    const MODEL_ONLY: &str = "knowledge-work/data/sql-queries";
+    const SUGGESTED_MSG: &str = "a skill the agent may start on its own must be suggestable";
+    const UNSUGGESTED_MSG: &str = "a user-only skill or a principle leaf must never be suggested";
+
+    fn suggested(pack: &str) -> Vec<String> {
+        suggested_skills(pack)
+            .unwrap()
+            .into_iter()
+            .map(|skill| skill.address)
+            .collect()
+    }
+
+    #[test]
+    fn a_pack_suggests_each_skill_the_agent_may_start() {
+        let addresses: Vec<String> = packs()
+            .into_iter()
+            .flat_map(|pack| suggested((pack.library)().name()))
+            .collect();
+        for address in [CALL_PREP, MODEL_ONLY].iter().chain(&SHARED_NAMES) {
+            assert!(
+                addresses.iter().any(|found| found == address),
+                "{SUGGESTED_MSG}: {address}"
+            );
+        }
+        assert!(
+            addresses
+                .iter()
+                .all(|address| address != USER_ONLY && !address.starts_with(PRINCIPLE)),
+            "{UNSUGGESTED_MSG}"
+        );
+    }
+
+    #[test]
+    fn only_a_pack_has_suggested_skills() {
+        assert_eq!(suggested_skills("caudra-docs"), None);
+    }
+
+    #[test_case("knowledge-work/sales/call-prep", Some(CALL_PREP) ; "skill")]
+    #[test_case("knowledge-work/sales/call-prep/references/x.md", Some(CALL_PREP) ; "page")]
+    #[test_case("knowledge-work/sales", None ; "area")]
+    #[test_case("knowledge-work", None ; "index")]
+    #[test_case("knowledge-work/caudra/tools.md", None ; "pack_page")]
+    #[test_case("emil/animate/RECIPES.md", Some("emil/animate") ; "ungrouped_page")]
+    #[test_case("caudra-docs/tools", None ; "not_a_pack")]
+    fn a_page_belongs_to_its_pack_skill(address: &str, expected: Option<&str>) {
+        assert_eq!(skill_at(address).as_deref(), expected);
+    }
 
     #[test_case(&MATTPOCOCK, "grill-me", "/mattpocock:grill-me", "`mattpocock/grill-me`" ; "mattpocock")]
     #[test_case(&EMIL, "prototype", "/emil:prototype", "`emil/prototype`" ; "emil_user_only")]
+    #[test_case(&KNOWLEDGE_WORK, "sales-call-prep", "/knowledge-work:sales-call-prep", "`knowledge-work/sales/call-prep`" ; "knowledge_work_grouped")]
     fn every_pack_skill_has_a_scoped_command(
         pack: &Pack,
         skill: &str,
@@ -123,7 +237,12 @@ mod tests {
         loaded: &str,
     ) {
         let commands = commands_of(pack, true);
-        assert_eq!(commands.len(), (pack.library)().skills().len());
+        let commanded = (pack.library)()
+            .skills()
+            .iter()
+            .filter(|skill| !skill.model_only)
+            .count();
+        assert_eq!(commands.len(), commanded);
         let command = commands
             .iter()
             .find(|command| command.name == skill)
@@ -133,11 +252,12 @@ mod tests {
         assert!(sent.contains(loaded) && sent.ends_with(FIX), "{sent}");
     }
 
-    #[test_case(SkillPacks::default(), (false, false, false) ; "all_off")]
-    #[test_case(SkillPacks { mattpocock: true, ..SkillPacks::default() }, (false, true, false) ; "mattpocock_alone")]
-    #[test_case(SkillPacks { emil: true, ..SkillPacks::default() }, (false, false, true) ; "emil_alone")]
-    #[test_case(SkillPacks { pstack: true, mattpocock: true, emil: true }, (true, true, true) ; "all_on")]
-    fn each_pack_follows_its_own_switch(packs: SkillPacks, expected: (bool, bool, bool)) {
+    #[test_case(SkillPacks::default(), (false, false, false, false) ; "all_off")]
+    #[test_case(SkillPacks { mattpocock: true, ..SkillPacks::default() }, (false, true, false, false) ; "mattpocock_alone")]
+    #[test_case(SkillPacks { emil: true, ..SkillPacks::default() }, (false, false, true, false) ; "emil_alone")]
+    #[test_case(SkillPacks { knowledge_work: true, ..SkillPacks::default() }, (false, false, false, true) ; "knowledge_work_alone")]
+    #[test_case(SkillPacks { pstack: true, mattpocock: true, emil: true, knowledge_work: true }, (true, true, true, true) ; "all_on")]
+    fn each_pack_follows_its_own_switch(packs: SkillPacks, expected: (bool, bool, bool, bool)) {
         let commands = all_commands(&packs);
         let has = |scope: &'static str| {
             commands
@@ -148,6 +268,7 @@ mod tests {
             has(caudra_pstack::NAME),
             has(caudra_mattpocock::NAME),
             has(caudra_emil::NAME),
+            has(caudra_knowledge_work::NAME),
         );
         assert_eq!(scopes, expected);
     }

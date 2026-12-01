@@ -13,7 +13,7 @@ use crate::tools::native::skill::SkillServe;
 
 pub mod roles;
 
-static PSTACK: Pack = Pack {
+pub(crate) static PSTACK: Pack = Pack {
     description: SKILL_DESCRIPTION,
     library: || library().pages(),
     index: |serve| library().index(&table(serve)),
