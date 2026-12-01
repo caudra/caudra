@@ -224,7 +224,8 @@ pub fn saved_session_shows(
 }
 
 /// Whether any saved session `visible` lets through shows `hash` in a form `served` serves, the
-/// most recently updated first.
+/// most recently updated first. A session that cannot be read shows nothing, so it refuses only
+/// what it alone would show.
 pub fn saved_sessions_show(
     database: &SessionDatabase,
     hash: &MediaHash,
@@ -232,8 +233,15 @@ pub fn saved_sessions_show(
     visible: impl Fn(SessionId) -> bool,
 ) -> Result<bool, SessionError> {
     for session in database.sessions_newest_first()? {
-        if visible(session) && saved_session_shows(database, session, hash, served)? {
-            return Ok(true);
+        if !visible(session) {
+            continue;
+        }
+        match saved_session_shows(database, session, hash, served) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => {
+                warn!(session_id = %session, %error, "showing no media of a saved session that cannot be read");
+            }
         }
     }
     Ok(false)

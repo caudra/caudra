@@ -733,7 +733,9 @@ mod tests {
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::id::SessionId;
     use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
-    use caudra_storage::sessions::{PendingConversationRevert, SessionDatabase, SessionLease};
+    use caudra_storage::sessions::{
+        PendingConversationRevert, SESSIONS_DB_FILE, SessionDatabase, SessionLease,
+    };
     use flume::Selector;
     use http::header::{
         ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
@@ -769,6 +771,8 @@ mod tests {
     const REWOUND_PAGE_OPENED: &str = "a page only a rewound turn rendered must not open";
     const UNDONE_REWIND_CLOSED: &str = "undoing the rewind must open its turn's page again";
     const PAST_BOUND_WAITED: &str = "a request past the waiting bound must not wait for the writer";
+    const UNREADABLE_SESSION_CLOSED: &str =
+        "a saved session that cannot be read must not close media another session shows";
     const WAITING_REQUESTS: usize = 4;
     const VIDEO_TYPE: &str = "video/mp4";
     const AUDIO_TYPE: &str = "audio/ogg";
@@ -1412,6 +1416,32 @@ mod tests {
                 assert_eq!(request.join().unwrap(), StatusCode::NOT_FOUND);
             }
         });
+    }
+
+    /// A newer session row that names the hash as a draft image but cannot be loaded, ahead of the
+    /// session that shows it.
+    #[test]
+    fn an_unreadable_session_leaves_media_another_session_shows_open() {
+        let server = TestServer::start();
+        let path = saved(&server, SVG.as_bytes());
+        let hash = path.rsplit('/').next().unwrap();
+        rusqlite::Connection::open(server.state_dir.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions (id, format_version, title, cwd, model, created_at, \
+                 updated_at, token_usage, metadata) SELECT randomblob(16), format_version, title, \
+                 cwd, model, created_at, updated_at + 1, token_usage, json_set(metadata, \
+                 '$.input_draft_images', json_array(json_object('type', 'media', 'media_type', \
+                 'image/svg+xml', 'sha256', ?1, 'bytes', 1))) FROM sessions",
+                [hash],
+            )
+            .unwrap();
+
+        let reply = server.send(Method::GET, &path, |request| {
+            request.bearer_auth(server.device_token())
+        });
+
+        assert_eq!(reply.status, StatusCode::OK, "{UNREADABLE_SESSION_CLOSED}");
     }
 
     #[test]
