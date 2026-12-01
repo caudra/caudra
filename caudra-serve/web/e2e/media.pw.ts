@@ -59,6 +59,21 @@ async function expandMedia(scope: Page | Locator) {
     await toggle.click()
 }
 
+/**
+ * Puts the file at `path` in the media store, named by a saved session of its own as an unsent
+ * attachment. The media routes open a stored file only for what a saved session names in a typed
+ * place, and a row the running session's writer never rewrites keeps its version honest.
+ */
+async function storeMedia(runtime: { env: NodeJS.ProcessEnv }, path: string, mediaType: string) {
+  await promisify(execFile)("python3", [
+    "-c",
+    `import hashlib,json,pathlib,sqlite3,sys\nroot=pathlib.Path(sys.argv[1]); data=pathlib.Path(sys.argv[2]).read_bytes(); h=hashlib.sha256(data).hexdigest()\ndb=next(root.rglob('caudra.db')); dest=db.parent/'media'/'sha256'/h[:2]/h[2:]; dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700); dest.write_bytes(data)\ndraft=json.dumps([{'type':'media','media_type':sys.argv[3],'sha256':h,'bytes':len(data)}])\ncon=sqlite3.connect(db); con.execute("INSERT INTO sessions (id,format_version,title,cwd,model,created_at,updated_at,token_usage,metadata,workspace_binding,workspace_source,workspace_authority,workspace_principal,workspace_project,workspace_cursor) SELECT randomblob(16),format_version,'Stored media fixture',cwd,model,created_at,updated_at,token_usage,json_set(metadata,'$.input_draft_images',json(?)),workspace_binding,workspace_source,workspace_authority,workspace_principal,workspace_project,workspace_cursor FROM sessions ORDER BY updated_at DESC LIMIT 1",(draft,)); con.commit(); con.close()`,
+    runtime.env.XDG_STATE_HOME!,
+    path,
+    mediaType
+  ])
+}
+
 /** Opens a new session in the runtime's project, keeping its ACP socket on `window.mediaSocket`. */
 async function openSession(page: Page, runtime: { binary: string; env: NodeJS.ProcessEnv; project: string }) {
   await page.addInitScript(() => {
@@ -209,13 +224,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   const hash = createHash("sha256").update(pdf).digest("hex")
   const pdfPath = join(process.env.E2E_ARTIFACTS!, `${info.project.name}-fixture.pdf`)
   await writeFile(pdfPath, pdf)
-  await promisify(execFile)("python3", [
-    "-c",
-    `import json,pathlib,sqlite3,sys\nroot=pathlib.Path(sys.argv[1]); data=pathlib.Path(sys.argv[2]).read_bytes(); h=sys.argv[3]\ndb=next(root.rglob('caudra.db')); dest=db.parent/'media'/'sha256'/h[:2]/h[2:]; dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700); dest.write_bytes(data)\ncon=sqlite3.connect(db); con.execute("UPDATE sessions SET metadata=json_set(metadata,'$.media_viewer_fixture',json(?))",(json.dumps({'sha256':h,'bytes':len(data)},separators=(',',':')),)); con.commit(); con.close()`,
-    runtime.env.XDG_STATE_HOME,
-    pdfPath,
-    hash
-  ])
+  await storeMedia(runtime, pdfPath, "application/pdf")
   const attachDocument = () =>
     page.evaluate(
       ({ hash, bytes }) => {
@@ -336,11 +345,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     }
     const fixture = join(process.env.E2E_ARTIFACTS!, `${info.project.name}-stored-${kind}`)
     await writeFile(fixture, bytes)
-    await promisify(execFile)("python3", [
-      "-c",
-      `import json,pathlib,sqlite3,sys\nroot=pathlib.Path(sys.argv[1]); data=pathlib.Path(sys.argv[2]).read_bytes(); h=sys.argv[3]\ndb=next(root.rglob('caudra.db')); dest=db.parent/'media'/'sha256'/h[:2]/h[2:]; dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700); dest.write_bytes(data)\ncon=sqlite3.connect(db); con.execute("UPDATE sessions SET metadata=json_set(metadata,?,json(?))",('$.playback_fixture_'+sys.argv[4],json.dumps({'sha256':h,'bytes':len(data)},separators=(',',':')))); con.commit(); con.close()`,
-      runtime.env.XDG_STATE_HOME, fixture, hash, kind
-    ])
+    await storeMedia(runtime, fixture, kind === "audio" ? "audio/wav" : "image/svg+xml")
     await page.evaluate(({ hash, bytes, kind }) => {
       (window as unknown as MediaWindow).mediaSocket.dispatchEvent(new MessageEvent("message", {
         data: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
