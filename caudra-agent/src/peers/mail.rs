@@ -1467,6 +1467,7 @@ mod tests {
     #[test_case(commissioned(CommissionAnswer::Renewed { until_ms: ISSUED_MS }); "commissioned_renewed")]
     #[test_case(commissioned(CommissionAnswer::Guided { commission: Box::new(stored_commission()), note: Box::new(stored_note()), receipt: SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None) }); "commissioned_guided")]
     #[test_case(MailFrame::Commissioned { id: 12, result: Err(LedgerFailure::Refused { reason: STALE_REVIEW.into() }) }; "commissioned_refused")]
+    #[test_case(MailFrame::Commissioned { id: 12, result: Err(LedgerFailure::failed(STALE_REVIEW)) }; "commissioned_failed")]
     #[test_case(MailFrame::Revoke { route: HOST.into(), commission: CommissionId::generate(), reason: TEXT.into() }; "revoke")]
     #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
     #[test_case(MailFrame::List { id: 3 }; "list")]

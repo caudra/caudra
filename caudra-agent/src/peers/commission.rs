@@ -396,7 +396,7 @@ pub enum CommissionRead {
     /// session registered again: a later read may get through.
     Lost(String),
     /// The hub refused the read, as for a commission it does not know or this session's agent
-    /// is no party to.
+    /// is no party to, or cannot serve it, as when it keeps no history or its storage failed.
     Refused(String),
 }
 
@@ -509,7 +509,9 @@ impl PeerSession {
             {
                 Err(CommissionRead::Lost(reason))
             }
-            Err(LedgerFailure::Refused { reason }) => Err(CommissionRead::Refused(reason)),
+            Err(LedgerFailure::Refused { reason } | LedgerFailure::Failed { reason }) => {
+                Err(CommissionRead::Refused(reason))
+            }
         }
     }
 
@@ -719,7 +721,10 @@ impl PeerSession {
         token: &str,
         answer: Result<CommissionAnswer, LedgerFailure>,
     ) -> Result<Commission, String> {
-        if !matches!(answer, Err(LedgerFailure::Unavailable { .. })) {
+        if !matches!(
+            answer,
+            Err(LedgerFailure::Unavailable { .. } | LedgerFailure::Failed { .. })
+        ) {
             let mut state = lock(&self.0.state);
             if let Some(owned) = state.work.commission.take_if(|owned| owned.token == token) {
                 self.0.drop_guidance(&mut state, owned.id);
@@ -763,7 +768,9 @@ impl PeerSession {
                 owned.lease_until_ms = until_ms;
                 return true;
             }
-            Err(LedgerFailure::Unavailable { reason }) if wall_ms() < owned.lease_until_ms => {
+            Err(LedgerFailure::Unavailable { reason } | LedgerFailure::Failed { reason })
+                if wall_ms() < owned.lease_until_ms =>
+            {
                 warn!(%reason, %id, "renewing a commission lease failed");
                 return true;
             }

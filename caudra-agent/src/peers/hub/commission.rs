@@ -141,7 +141,9 @@ impl From<LedgerFailure> for OwnerRefusal {
     fn from(failure: LedgerFailure) -> Self {
         match failure {
             LedgerFailure::Refused { reason } => Self::WrongState(reason),
-            LedgerFailure::Unavailable { reason } => Self::Unavailable(reason),
+            LedgerFailure::Unavailable { reason } | LedgerFailure::Failed { reason } => {
+                Self::Unavailable(reason)
+            }
         }
     }
 }
@@ -149,7 +151,7 @@ impl From<LedgerFailure> for OwnerRefusal {
 impl From<OwnerRefusal> for LedgerFailure {
     fn from(refusal: OwnerRefusal) -> Self {
         match refusal {
-            OwnerRefusal::Unavailable(reason) => Self::Unavailable { reason },
+            OwnerRefusal::Unavailable(reason) => Self::Failed { reason },
             refusal => Self::Refused {
                 reason: refusal.to_string(),
             },
@@ -195,7 +197,7 @@ impl<S> RouterState<S> {
         let pin = self
             .store
             .pin(&handle)
-            .map_err(LedgerFailure::unavailable)?
+            .map_err(LedgerFailure::failed)?
             .ok_or_else(|| refused(NO_AGENT))?;
         Ok(Acting {
             address: agent_address(&handle, &pin.agent),
@@ -259,7 +261,7 @@ impl<S> RouterState<S> {
         let agent = match self
             .store
             .resolve(&alias, agent.as_ref())
-            .map_err(LedgerFailure::unavailable)?
+            .map_err(LedgerFailure::failed)?
         {
             Resolution::Agent { agent, .. } => agent.id,
             Resolution::Retired { .. } => return Err(refused(ALIAS_RETIRED)),
@@ -269,7 +271,7 @@ impl<S> RouterState<S> {
         let needs_approval = self
             .store
             .revision(&agent)
-            .map_err(LedgerFailure::unavailable)?
+            .map_err(LedgerFailure::failed)?
             .is_some_and(|revision| revision.definition.inbound_policy == HOLD_POLICY);
         Ok((agent, agent_address(&alias, &agent), needs_approval))
     }
@@ -288,7 +290,7 @@ impl<S> RouterState<S> {
         if self
             .store
             .stopped(&stamp.chain_id)
-            .map_err(LedgerFailure::unavailable)?
+            .map_err(LedgerFailure::failed)?
             .is_some()
         {
             return Err(refused(CHAIN_STOPPED));
@@ -300,7 +302,7 @@ impl<S> RouterState<S> {
                 Err(refused(&reason))
             }
             Err(AdmissionRefusal::Limit(reason)) => Err(refused(&reason)),
-            Err(AdmissionRefusal::Store(error)) => Err(LedgerFailure::unavailable(error)),
+            Err(AdmissionRefusal::Store(error)) => Err(LedgerFailure::failed(error)),
         }
     }
 
@@ -365,7 +367,7 @@ fn admission_failure(admission: Admission) -> LedgerFailure {
 }
 
 /// Runs `job` on the history after everything queued before it. A refused
-/// change answers its reason; a history that could not answer is unavailable.
+/// change answers its reason; a history that could not answer failed.
 async fn commissions<T: Send + 'static>(
     ledger: &HubHistory,
     job: impl FnOnce(&mut MessageLog) -> Result<T, CommissionError> + Send + 'static,
@@ -384,7 +386,7 @@ async fn commissions<T: Send + 'static>(
     match decided {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(reason)) => Err(LedgerFailure::Refused { reason }),
-        Err(reason) => Err(LedgerFailure::Unavailable { reason }),
+        Err(reason) => Err(LedgerFailure::Failed { reason }),
     }
 }
 
@@ -1000,7 +1002,7 @@ impl<S: MailStore> Router<S> {
             delivery.chain = Some(stamp.clone());
             Some(
                 serde_json::to_string(&delivery)
-                    .map_err(|error| LedgerFailure::unavailable(error.to_string()))?,
+                    .map_err(|error| LedgerFailure::failed(error.to_string()))?,
             )
         } else {
             None
@@ -1053,7 +1055,7 @@ impl<S: MailStore> Router<S> {
             commission,
             receipt,
         })
-        .map_err(|error| LedgerFailure::unavailable(error.to_string()))?;
+        .map_err(|error| LedgerFailure::failed(error.to_string()))?;
         let kept = commissions(self.ledger()?, move |log| {
             log.commissions().answered(&id, &answer)
         })
@@ -1175,7 +1177,7 @@ impl<S: MailStore> Router<S> {
             let taken = state
                 .store
                 .linked(&LinkRecipient::Agent(agent), &sender_route, &message_id)
-                .map_err(LedgerFailure::unavailable)?;
+                .map_err(LedgerFailure::failed)?;
             if taken.is_some() {
                 return Ok(None);
             }
@@ -1264,7 +1266,7 @@ impl<S: MailStore> Router<S> {
             kind,
             author: agent,
             body,
-            message_id: message_name().map_err(LedgerFailure::unavailable)?,
+            message_id: message_name().map_err(LedgerFailure::failed)?,
         };
         let (commission, note) = commissions(ledger, move |log| {
             log.commissions().report(&id, &token, &report, now)
@@ -1807,9 +1809,10 @@ mod tests {
     use test_case::test_case;
 
     use super::super::super::commission::{
-        CommissionAnswer, CommissionOp, GuidanceFrom, INTERRUPT_DOWNGRADED, NOT_HELD,
-        RequestedCommission,
+        CommissionAnswer, CommissionOp, CommissionRead, GuidanceFrom, INTERRUPT_DOWNGRADED,
+        NOT_HELD, RequestedCommission,
     };
+    use super::super::super::history::STOPPED as HISTORY_STOPPED;
     use super::super::super::ledger::picked;
     use super::super::super::mail::{MailFuture, SenderNode};
     use super::super::super::tests::{Recorder, descriptor, directory, observe};
@@ -1819,6 +1822,7 @@ mod tests {
         message_name, push_roster, token, unsaved_spans, wall_ms,
     };
     use super::super::budget::CHAIN_TURNS_SPENT;
+    use super::super::command::NO_HUB_HISTORY;
     use super::super::{
         Budgets, HOP_LIMIT, HOST_LINKED, HubHistory, MailRouter, MailStore, MemoryMailStore,
         RouterOptions, WakeHost, WakeRequest, WakeSender, attach_remote, usd_micros,
@@ -2179,6 +2183,13 @@ mod tests {
 
     /// A session the hub granted `handle`, listed at the hub before this answers.
     async fn named(host: &PeerHost, cwd: &Path, handle: &str) -> PeerSession {
+        let session = registered(host, cwd, handle).await;
+        session.commissions(LISTED).await.unwrap();
+        session
+    }
+
+    /// A session the hub granted `handle`, its roster sent to the hub.
+    async fn registered(host: &PeerHost, cwd: &Path, handle: &str) -> PeerSession {
         let descriptor = descriptor(cwd, InboundPolicy::Auto);
         host.reserve_handle(descriptor.session_id, handle)
             .await
@@ -2197,8 +2208,36 @@ mod tests {
         if let Some((link, Some(pushed))) = host.0.mail() {
             push_roster(&Arc::downgrade(&host.0), link.as_ref(), &pushed).await;
         }
-        session.commissions(LISTED).await.unwrap();
         session
+    }
+
+    /// A read the hub was reached for but cannot serve, because it keeps no history or its
+    /// history failed, is refused at once rather than read as lost, so no wait outlasts it.
+    #[test_case(false, NO_HUB_HISTORY ; "a_hub_without_history")]
+    #[test_case(true, HISTORY_STOPPED ; "a_history_that_failed")]
+    fn a_read_the_hub_cannot_serve_is_not_lost(kept: bool, reason: &str) {
+        smol::block_on(async {
+            let machine = directory();
+            let hub_node = SenderNode {
+                id: HUB_NODE.into(),
+                label: HUB_NODE.into(),
+            };
+            let (store, options) = (MemoryMailStore::default(), RouterOptions::default());
+            let hub = match kept {
+                true => MailRouter::with_history(store, hub_node, options, HubHistory::stopped()),
+                false => MailRouter::new(store, hub_node, options),
+            };
+            let host = PeerHost::unlinked_in(machine.path().to_owned(), Arc::default()).unwrap();
+            attach_remote(&hub, &host, node(REQUESTING)).unwrap();
+            let session = registered(&host, machine.path(), REQUESTER).await;
+
+            let read = session
+                .awaited_commission(CommissionId::generate())
+                .await
+                .unwrap_err();
+
+            assert_eq!(read, CommissionRead::Refused(reason.to_owned()));
+        });
     }
 
     async fn next_message(session: &PeerSession) -> Message {

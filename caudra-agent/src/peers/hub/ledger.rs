@@ -174,7 +174,7 @@ fn answered<T>(decided: Result<Result<T, WorkRefusal>, String>) -> Result<T, Led
         Ok(Err(refusal)) => Err(LedgerFailure::Refused {
             reason: refusal.to_string(),
         }),
-        Err(reason) => Err(LedgerFailure::Unavailable { reason }),
+        Err(reason) => Err(LedgerFailure::Failed { reason }),
     }
 }
 
@@ -421,7 +421,7 @@ impl<S: MailStore> Router<S> {
     pub(super) fn ledger(&self) -> Result<&HubHistory, LedgerFailure> {
         self.history
             .as_ref()
-            .ok_or_else(|| LedgerFailure::unavailable(NO_HUB_HISTORY))
+            .ok_or_else(|| LedgerFailure::failed(NO_HUB_HISTORY))
     }
 }
 
