@@ -6,10 +6,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use serde_json::{Value, json};
+
 use super::view::{ServerView, ToolView};
 use crate::code::names::is_reserved;
 
 const PLACEHOLDER: char = '_';
+const BINDING_SERVER: &str = "server";
+const BINDING_METHODS: &str = "methods";
 const RESERVED_MARK: char = '_';
 const FIRST_DUPLICATE: usize = 2;
 const MIN_SUGGESTION_DISTANCE: usize = 2;
@@ -112,6 +116,12 @@ impl Names {
         self.by_namespace
             .iter()
             .map(|(namespace, entry)| (namespace.as_str(), entry.server.as_str()))
+    }
+
+    /// What `namespace` names: its server, and the raw tool each method calls.
+    pub fn binding(&self, namespace: &str) -> Option<Value> {
+        let entry = self.by_namespace.get(namespace)?;
+        Some(json!({ BINDING_SERVER: entry.server, BINDING_METHODS: entry.methods }))
     }
 
     /// `(method, raw tool)` pairs of one namespace in method order.

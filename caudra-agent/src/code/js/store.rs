@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::sessions::SessionError;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use workcell_js_runtime::{CallId, Ending, Entry, JournalSink, Settlement};
 
 use super::Status;
@@ -45,11 +46,14 @@ impl Store {
 }
 
 /// What a run starts from, kept in its start record so a resume starts from the same: the store,
-/// and the sorted namespaces the snippet could name.
+/// the sorted namespaces the snippet could name, and what those that could name something else
+/// later were bound to.
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Inputs {
     pub(super) store: Store,
     pub(super) namespaces: Vec<String>,
+    #[serde(default)]
+    pub(super) bindings: BTreeMap<String, Value>,
 }
 
 impl Inputs {

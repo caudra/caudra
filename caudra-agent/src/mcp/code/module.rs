@@ -490,6 +490,16 @@ impl HostModule for McpModule {
             .collect()
     }
 
+    fn bindings(&self) -> Vec<(String, Value)> {
+        self.names
+            .namespaces()
+            .filter(|(_, server)| self.view(server).is_some())
+            .filter_map(|(namespace, _)| {
+                Some((namespace.to_owned(), self.names.binding(namespace)?))
+            })
+            .collect()
+    }
+
     /// A server's tool is made again only when a recognised server annotated it `readOnlyHint`.
     fn replay_safe(&self, namespace: &str, name: &str) -> bool {
         if namespace == MCP_MODULE {

@@ -6,6 +6,7 @@
 //! own (`<run>:<n>`) so the prompt and the run's card can find each other. A refusal throws
 //! `PermissionError` where the call was made; only the user cancelling stops the run.
 
+use std::collections::BTreeMap;
 use std::mem;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1550,6 +1551,14 @@ impl ScriptHost for Gateway {
         namespaces
     }
 
+    fn bindings(&self) -> BTreeMap<String, Value> {
+        self.0
+            .modules
+            .iter()
+            .flat_map(|module| module.bindings())
+            .collect()
+    }
+
     fn resuming(&self) {
         self.0.resumed.store(true, Ordering::Release);
     }
@@ -1743,7 +1752,6 @@ fn excerpt(output: &mut McpOutput) {
 mod tests {
     use caudra_automation::snapshot::ArmOrigin;
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
-    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

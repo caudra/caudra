@@ -6,6 +6,7 @@
 
 use std::{
     any::Any,
+    collections::BTreeMap,
     fmt,
     future::{Future, ready},
     pin::Pin,
@@ -224,6 +225,12 @@ pub trait ScriptHost: Send + Sync {
     /// when it starts, and its resumes resolve the same globals.
     fn namespaces(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// What each of [`namespaces`](Self::namespaces) that could name something else later is
+    /// bound to now, as an MCP server's namespace names a server and its methods tools. A run
+    /// records them when it starts, and its resumes refuse a namespace bound otherwise since.
+    fn bindings(&self) -> BTreeMap<String, Value> {
+        BTreeMap::new()
     }
     /// Says the run resumed from its journal, so its snippet was written and checked before.
     fn resuming(&self) {}

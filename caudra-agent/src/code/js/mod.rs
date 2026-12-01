@@ -138,11 +138,21 @@ impl JsRunner {
         let Ok(inputs) = inputs else {
             return unavailable(INPUTS_UNREADABLE.to_owned());
         };
-        let Inputs { store, namespaces } = inputs.unwrap_or_default();
+        let Inputs {
+            store,
+            namespaces,
+            bindings,
+        } = inputs.unwrap_or_default();
         let defined = host.namespaces();
+        let bound = host.bindings();
         let gone = namespaces
             .iter()
-            .filter(|namespace| !defined.contains(namespace))
+            .filter(|namespace| {
+                !defined.contains(namespace)
+                    || bindings
+                        .get(*namespace)
+                        .is_some_and(|binding| bound.get(*namespace) != Some(binding))
+            })
             .cloned()
             .collect();
         host.resuming();
@@ -243,6 +253,7 @@ impl JsRunner {
         let inputs = Inputs {
             store: start,
             namespaces: host.namespaces(),
+            bindings: host.bindings(),
         };
         let now_ms = now_unix_micros() / MICROS_PER_MILLI;
         let start_record = StartRecord {
@@ -265,7 +276,9 @@ impl JsRunner {
             },
             None => (None, Journal::new(start_record)),
         };
-        let Inputs { store, namespaces } = inputs;
+        let Inputs {
+            store, namespaces, ..
+        } = inputs;
         let shared = Shared::new(store);
         let run = Prepared {
             image,
@@ -350,7 +363,8 @@ struct Prepared {
     shared: SharedState,
     /// The namespaces the run started with, which its globals resolve to on every attempt.
     namespaces: Vec<String>,
-    /// Those of `namespaces` the host no longer defines, which a resumed run's calls find gone.
+    /// Those of `namespaces` the host no longer defines or binds otherwise, which a resumed run's
+    /// calls find gone.
     gone: Vec<String>,
     host: Arc<dyn ScriptHost>,
     status: Arc<Status>,

@@ -270,6 +270,11 @@ pub trait HostModule: Send + Sync {
     fn namespaces(&self) -> Vec<String> {
         vec![self.doc().namespace.to_owned()]
     }
+    /// What each namespace the module defines that could name something else later is bound to
+    /// now. A resumed run refuses calls on one bound otherwise since it started.
+    fn bindings(&self) -> Vec<(String, Value)> {
+        Vec::new()
+    }
     /// Whether a call to `namespace.name` still in flight when its run stopped may be made again
     /// when the run resumes.
     fn replay_safe(&self, _namespace: &str, name: &str) -> bool {

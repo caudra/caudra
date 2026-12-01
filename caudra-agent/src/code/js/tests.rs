@@ -2,7 +2,7 @@
 
 mod crash_points;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -51,6 +51,8 @@ const REFUSED: &str = "the user said no";
 const PERMISSION_ERROR: &str = "PermissionError";
 const REFERENCE_ERROR: &str = "ReferenceError";
 const EXTRA: &str = "extra";
+const FIRST_SERVER: &str = "first-server";
+const OTHER_SERVER: &str = "other-server";
 const HELP_TEXT: &str = "stub: echo, refuse, big, gate, first, second, read, write";
 const BIG_INTEGER: u64 = 1 << 60;
 const GATED_CALLS: usize = 20;
@@ -113,6 +115,8 @@ struct FakeHost {
     handoff: (flume::Sender<()>, flume::Receiver<()>),
     in_flight: Arc<AtomicUsize>,
     most: Arc<AtomicUsize>,
+    /// The server every namespace is bound to, when they are bound at all.
+    server: Option<&'static str>,
 }
 
 /// What a test sees of a [`FakeHost`]: the run's status as it changes, which calls started, and
@@ -130,6 +134,15 @@ impl FakeHost {
 
     /// A host whose `namespaces` all answer as `stub` does.
     fn serving(hanging: bool, namespaces: &[&str]) -> (Arc<Self>, Controls) {
+        Self::bound(hanging, namespaces, None)
+    }
+
+    /// [`Self::serving`], with every namespace bound to `server` when given.
+    fn bound(
+        hanging: bool,
+        namespaces: &[&str],
+        server: Option<&'static str>,
+    ) -> (Arc<Self>, Controls) {
         let (status, status_rx) = flume::unbounded();
         let (started, started_rx) = flume::unbounded();
         let (gate_tx, gate) = flume::unbounded();
@@ -148,6 +161,7 @@ impl FakeHost {
             handoff: flume::unbounded(),
             in_flight: Arc::default(),
             most: Arc::default(),
+            server,
         });
         let controls = Controls {
             status: status_rx,
@@ -256,6 +270,17 @@ impl ScriptHost for FakeHost {
 
     fn namespaces(&self) -> Vec<String> {
         self.namespaces.clone()
+    }
+
+    fn bindings(&self) -> BTreeMap<String, Value> {
+        self.server
+            .map(|server| {
+                self.namespaces
+                    .iter()
+                    .map(|namespace| (namespace.clone(), json!(server)))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn replay_safe(&self, call: &ScriptCall) -> bool {
@@ -376,7 +401,7 @@ fn crash(code: &str, stored: &Stored, hang: &str) -> String {
 }
 
 fn crash_with(code: &str, stored: &Stored, hang: &str, options: Options) -> String {
-    crash_serving(code, stored, hang, options, &[NAMESPACE])
+    crash_serving(code, stored, hang, options, FakeHost::new(true))
 }
 
 fn crash_serving(
@@ -384,9 +409,8 @@ fn crash_serving(
     stored: &Stored,
     hang: &str,
     options: Options,
-    namespaces: &[&str],
+    (host, controls): (Arc<FakeHost>, Controls),
 ) -> String {
-    let (host, controls) = FakeHost::serving(true, namespaces);
     let slot = ReplSlot::shared(false);
     let runner = JsRunner::default();
     let crashed = smol::block_on(future::or(
@@ -401,16 +425,15 @@ fn crash_serving(
 }
 
 fn resume(code: &str, stored: &Stored, run_id: String) -> (ScriptOutput, Vec<String>) {
-    resume_serving(code, stored, run_id, &[NAMESPACE])
+    resume_serving(code, stored, run_id, FakeHost::new(false).0)
 }
 
 fn resume_serving(
     code: &str,
     stored: &Stored,
     run_id: String,
-    namespaces: &[&str],
+    host: Arc<FakeHost>,
 ) -> (ScriptOutput, Vec<String>) {
-    let (host, _controls) = FakeHost::serving(false, namespaces);
     let outcome = smol::block_on(JsRunner::default().resume(ScriptResume {
         state_dir: stored.state_dir.clone(),
         run_id,
@@ -954,13 +977,17 @@ fn an_unsafe_call_in_flight_at_the_crash_rejects_as_interrupted() {
     assert!(dispatched.is_empty(), "{dispatched:?}");
 }
 
-fn crash_then_resume(code: &str, started: &[&str], resumed: &[&str]) -> (Value, Vec<String>) {
+fn crash_then_resume(
+    code: &str,
+    crashed: (Arc<FakeHost>, Controls),
+    resumed: Arc<FakeHost>,
+) -> (Value, Vec<String>) {
     let stored = Stored::new();
     let options = Options {
         record: Some(stored.record(CRASHED_CALL, &[CRASHED_CALL])),
         ..Options::default()
     };
-    let run_id = crash_serving(code, &stored, READ, options, started);
+    let run_id = crash_serving(code, &stored, READ, options, crashed);
     let (output, dispatched) = resume_serving(code, &stored, run_id, resumed);
     (output.result, dispatched)
 }
@@ -971,7 +998,11 @@ fn a_namespace_gone_since_the_start_resolves_but_its_calls_are_unavailable() {
     let code = format!(
         "const extra = (globalThis as any).{EXTRA};\nconst read = await stub.read();\ntry {{ return [read, await extra.echo(1)]; }} catch (error) {{ return [read, (error as HostError).code, (error as HostError).message]; }}"
     );
-    let (result, dispatched) = crash_then_resume(&code, &[NAMESPACE, EXTRA], &[NAMESPACE]);
+    let (result, dispatched) = crash_then_resume(
+        &code,
+        FakeHost::serving(true, &[NAMESPACE, EXTRA]),
+        FakeHost::serving(false, &[NAMESPACE]).0,
+    );
     assert_eq!(
         result,
         json!([
@@ -983,12 +1014,40 @@ fn a_namespace_gone_since_the_start_resolves_but_its_calls_are_unavailable() {
     assert_eq!(dispatched, [format!("{NAMESPACE}.{READ}")]);
 }
 
+/// A namespace bound to another server since the run started still resolves, but a call on it
+/// that the resume would make again is never made.
+#[test_case(Some(FIRST_SERVER), Some(FIRST_SERVER), true ; "bound_the_same")]
+#[test_case(Some(FIRST_SERVER), Some(OTHER_SERVER), false ; "bound_otherwise")]
+#[test_case(None, Some(OTHER_SERVER), true ; "unbound_at_the_start")]
+fn a_namespace_bound_otherwise_since_the_start_makes_no_call(
+    started: Option<&'static str>,
+    resumed: Option<&'static str>,
+    made: bool,
+) {
+    let code =
+        "try { return await stub.read(); } catch (error) { return (error as HostError).code; }";
+    let (result, dispatched) = crash_then_resume(
+        code,
+        FakeHost::bound(true, &[NAMESPACE], started),
+        FakeHost::bound(false, &[NAMESPACE], resumed).0,
+    );
+    let expected = match made {
+        true => (json!(READ), vec![format!("{NAMESPACE}.{READ}")]),
+        false => (json!(ErrorCode::Unavailable.as_str()), Vec::new()),
+    };
+    assert_eq!((result, dispatched), expected);
+}
+
 #[test]
 fn a_namespace_added_since_the_start_stays_undefined() {
     let code = format!(
         "await stub.read();\ntry {{ return (globalThis as any).{EXTRA} === undefined; }} catch (error) {{ return (error as Error).name; }}"
     );
-    let (result, _) = crash_then_resume(&code, &[NAMESPACE], &[NAMESPACE, EXTRA]);
+    let (result, _) = crash_then_resume(
+        &code,
+        FakeHost::new(true),
+        FakeHost::serving(false, &[NAMESPACE, EXTRA]).0,
+    );
     assert_eq!(result, json!(REFERENCE_ERROR));
     let (host, _controls) = FakeHost::serving(false, &[NAMESPACE, EXTRA]);
     let fresh = run_with(&code, &host, Options::default()).unwrap();
