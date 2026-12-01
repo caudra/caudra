@@ -31,6 +31,7 @@ PACKS = {
     "pstack": "caudra-pstack",
     "mattpocock": "caudra-mattpocock",
     "emil": "caudra-emil",
+    "knowledge-work": "caudra-knowledge-work",
 }
 PACK_FILE = "pack.json"
 MANIFEST_FILE = "upstream.json"
