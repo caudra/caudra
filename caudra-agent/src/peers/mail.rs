@@ -1,5 +1,5 @@
 //! The mail channel between a node and its hub: `u32be length || JSON`
-//! frames tagged `{"v":3,"type":...}`, the node's client that sends through
+//! frames tagged `{"v":5,"type":...}`, the node's client that sends through
 //! it, and the [`MailLink`] a [`PeerHost`] sends through. A client outside
 //! every session, such as `caudra message`, sends [`MailCommand`]s on it.
 
@@ -39,7 +39,7 @@ use super::{
 };
 use crate::native::{FromWire, Project, WireHeldReview, WirePeerDecision, WirePeerDecisionResult};
 
-pub const MAIL_VERSION: u64 = 3;
+pub const MAIL_VERSION: u64 = 5;
 /// A 32 KiB body with its metadata, JSON escaping included.
 pub const MAX_MAIL_FRAME: usize = 128 * 1024;
 /// Frames either side queues for the other before it waits.
@@ -1571,15 +1571,17 @@ mod tests {
 
     #[test_case(r#"{"type":"list","id":3}"#; "missing_version")]
     #[test_case(r#"{"v":1,"type":"list","id":3}"#; "older_version")]
-    #[test_case(r#"{"v":2,"type":"list","id":3}"#; "previous_version")]
-    #[test_case(r#"{"v":4,"type":"list","id":3}"#; "future_version")]
+    #[test_case(r#"{"v":2,"type":"list","id":3}"#; "second_version")]
+    #[test_case(r#"{"v":3,"type":"list","id":3}"#; "previous_version")]
+    #[test_case(r#"{"v":4,"type":"list","id":3}"#; "version_main_took")]
+    #[test_case(r#"{"v":6,"type":"list","id":3}"#; "future_version")]
     fn other_versions_are_refused(body: &str) {
         assert!(matches!(decode(body.as_bytes()), Err(MailError::Version)));
     }
 
-    #[test_case(r#"{"v":3,"type":"gossip","id":3}"#; "unknown_type")]
-    #[test_case(r#"{"v":3,"type":"list","id":3,"extra":true}"#; "unknown_field")]
-    #[test_case(r#"{"v":3,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
+    #[test_case(r#"{"v":5,"type":"gossip","id":3}"#; "unknown_type")]
+    #[test_case(r#"{"v":5,"type":"list","id":3,"extra":true}"#; "unknown_field")]
+    #[test_case(r#"{"v":5,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
     #[test_case(r#"[1]"#; "not_an_object")]
     fn malformed_frames_are_refused(body: &str) {
         assert!(matches!(
@@ -1591,7 +1593,7 @@ mod tests {
     #[test]
     fn a_malformed_frame_error_never_quotes_the_frame() {
         const QUOTED: &str = "the deploy key is hunter2";
-        let body = format!(r#"{{"v":3,"type":"list","id":"{QUOTED}"}}"#);
+        let body = format!(r#"{{"v":5,"type":"list","id":"{QUOTED}"}}"#);
 
         let Err(error) = decode(body.as_bytes()) else {
             panic!("a string id decoded");
