@@ -1252,7 +1252,7 @@ The limits live in `link-limits.json` in the state directory, beside `link/hubs.
 
 Each root is saved as it resolves, with symlinks followed. A root holds only while it still resolves to that same directory, so a symlink put in its place later never widens it. A root that no longer resolves reaches nothing. When `link-limits.json` does not read, hubs reach no session, directory, or service on the machine until it does. Management stays open, so the managing hub can set the limits again.
 
-Caudra 0.3 moved these keys out of `[link]`. The first start after the upgrade copies them into the machine's own set, with `{env:}` references expanded, and only then comments them out of `caudra.toml`. When a value does not read, as the old version would have refused it, or the copy cannot be saved, the upgrade stops and `caudra.toml` stays as it was. While `[link]` still sets limits that the store does not hold, hubs reach nothing on the machine until Caudra starts or `caudra config migrate` moves them.
+Caudra 0.3 moved these keys out of `[link]`. When Caudra upgrades `caudra.toml` on disk, it first copies them into the machine's own set, with `{env:}` references expanded, and then comments them out of the file. When a value does not read, as the old version would have refused it, or the copy cannot be saved, the upgrade stops and `caudra.toml` stays as it was. Until the upgrade rewrites the file, for example while other Caudra processes run, the machine's own set does not hold them.
 
 On a machine no hub manages, such as one paired with `--no-manage`, change its own limits on the command line:
 

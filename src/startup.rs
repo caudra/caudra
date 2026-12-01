@@ -113,7 +113,6 @@ impl Startup {
         if let Some(config_dir) = &self.config_dir
             && let Ok(state_dir) = StateDir::resolve()
         {
-            adopt_link_limits(config_dir, &state_dir);
             self.upgrade = upgrade_global(config_dir, &state_dir, &Stamp::now(), GLOBAL_FILES);
         }
     }
@@ -140,21 +139,6 @@ impl Startup {
             config_file::load_global_config(&config_file::global_config_path(dir))
                 .is_ok_and(|file| file.features != self.features)
         })
-    }
-}
-
-/// Moves the link limits that `[link]` of an older global `caudra.toml` sets
-/// into the store of `state_dir`, so the store holds them while other
-/// processes keep the file from its upgrade. The upgrade retires them only
-/// once the store holds them.
-fn adopt_link_limits(config_dir: &Path, state_dir: &StateDir) {
-    let config = config_file::global_config_path(config_dir);
-    match link_limits::adopt_legacy(&config, state_dir.persistent_path()) {
-        Ok(true) => tracing::info!("moved the link limits out of [link] in caudra.toml"),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(%error, "could not move the link limits out of [link] in caudra.toml");
-        }
     }
 }
 
@@ -392,11 +376,7 @@ mod tests {
         }
 
         fn store(&self) -> LimitsStore {
-            LimitsStore::with_config(
-                &self.state.path().canonicalize().unwrap(),
-                Some(self.config.path().join(CONFIG_FILE)),
-            )
-            .unwrap()
+            LimitsStore::open(&self.state.path().canonicalize().unwrap()).unwrap()
         }
     }
 
@@ -412,10 +392,6 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(old.config(), OLD_LINK_LIMITS);
-        assert!(
-            old.store().load().is_err(),
-            "no limits read while none moved"
-        );
         fs::remove_file(old.state.path().join(LIMITS_FILE)).unwrap();
 
         let upgraded = old.upgrade();

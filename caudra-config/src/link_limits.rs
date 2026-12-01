@@ -9,9 +9,6 @@
 //! none.
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -20,12 +17,10 @@ use caudra_storage::StateDir;
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use caudra_storage::sessions::PermissionMode;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use toml::de::{DeTable, Deserializer as TomlDeserializer};
 
 use crate::config_version::{CONFIG_VERSION_KEY, FIRST_VERSION};
-use crate::global_config_path;
 use crate::interpolation::{self, Lookup};
 use crate::link::{LINK_TABLE, LinkService};
 
@@ -81,10 +76,6 @@ pub struct StoredLimits {
     pub revision: u64,
     pub own: LinkLimits,
     pub managed: Option<HubLimits>,
-    /// The hash of the limits an older global `caudra.toml` set under
-    /// `[link]` that `own` took up, so the file's upgrade retires only
-    /// limits the store holds.
-    pub adopted: Option<String>,
 }
 
 /// Whose limits are in force.
@@ -104,8 +95,6 @@ struct LimitsFile {
     own: LinkLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed: Option<HubLimits>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    adopted: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -120,22 +109,13 @@ pub enum LimitsError {
     Version(u32),
     #[error("{LIMITS_FILE}: {0}")]
     File(#[from] PrivateFileError),
-    #[error("read the global caudra.toml: {0}")]
-    Config(#[from] io::Error),
     #[error("the link limits under [link] in caudra.toml do not read, so none moved: {0}")]
     Legacy(String),
-    #[error(
-        "caudra.toml sets link limits under [link] that {LIMITS_FILE} does not hold yet, so hubs reach nothing here. Start Caudra again or run caudra config migrate to move them"
-    )]
-    NotMoved,
 }
 
 /// The store of the node whose state's persistent root is `root`.
 pub struct LimitsStore {
     file: PrivateFile,
-    /// The global `caudra.toml` whose limits under `[link]`, from before
-    /// [`LIMITS_MOVED_IN`], the store must hold before it is read.
-    config: Option<PathBuf>,
 }
 
 impl LinkLimits {
@@ -225,18 +205,9 @@ impl StoredLimits {
 }
 
 impl LimitsStore {
-    /// Reads only once the store holds the limits the global `caudra.toml`
-    /// of this machine still sets under `[link]`.
     pub fn open(root: &Path) -> Result<Self, LimitsError> {
-        Self::with_config(root, global_config_path())
-    }
-
-    /// As [`Self::open`], with `config` as the global `caudra.toml`, or
-    /// none.
-    pub fn with_config(root: &Path, config: Option<PathBuf>) -> Result<Self, LimitsError> {
         Ok(Self {
             file: PrivateFile::new(root.join(LIMITS_FILE), FILE_LIMIT)?,
-            config,
         })
     }
 
@@ -244,15 +215,8 @@ impl LimitsStore {
         self.file.path()
     }
 
-    /// Fails with [`LimitsError::NotMoved`] while the global `caudra.toml`
-    /// sets limits under `[link]` that the store does not hold, since
-    /// reading it then would drop them.
     pub fn load(&self) -> Result<StoredLimits, LimitsError> {
-        let stored = decode(self.file.load()?.data.as_deref())?;
-        match &self.config {
-            Some(config) if !holds_legacy(&stored, config)? => Err(LimitsError::NotMoved),
-            _ => Ok(stored),
-        }
+        decode(self.file.load()?.data.as_deref())
     }
 
     /// Sets the node's own limits while the store is at revision
@@ -328,7 +292,6 @@ fn decode(data: Option<&[u8]>) -> Result<StoredLimits, LimitsError> {
         revision: file.revision,
         own: file.own,
         managed: file.managed,
-        adopted: file.adopted,
     })
 }
 
@@ -338,67 +301,37 @@ fn encode(stored: &StoredLimits) -> Vec<u8> {
         revision: stored.revision,
         own: stored.own.clone(),
         managed: stored.managed.clone(),
-        adopted: stored.adopted.clone(),
     };
     serde_json::to_vec_pretty(&file).unwrap_or_default()
 }
 
-/// Whether `stored` holds the limits the global `caudra.toml` at `config`
-/// sets under `[link]`, true when it sets none.
-fn holds_legacy(stored: &StoredLimits, config: &Path) -> Result<bool, LimitsError> {
-    let Some(text) = read_config(config)? else {
-        return Ok(true);
+/// Whether `text`, a global `caudra.toml` in a format from before
+/// [`LIMITS_MOVED_IN`], sets a limit under `[link]`. False when it is newer
+/// or does not parse.
+fn sets_old_limits(text: &str) -> bool {
+    let Ok(document) = text.parse::<toml::Table>() else {
+        return false;
     };
-    Ok(
-        legacy_source(&text)
-            .is_none_or(|source| stored.adopted.as_deref() == Some(source.as_str())),
-    )
-}
-
-fn read_config(config: &Path) -> Result<Option<String>, LimitsError> {
-    match fs::read_to_string(config) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// The hash of the limits `text`, a global `caudra.toml` in a format from
-/// before [`LIMITS_MOVED_IN`], sets under `[link]`, as written. `None` when
-/// it sets none of them, is newer, or does not parse.
-fn legacy_source(text: &str) -> Option<String> {
-    let document: toml::Table = text.parse().ok()?;
     let declared = match document.get(CONFIG_VERSION_KEY) {
-        Some(version) => version.as_integer()?,
-        None => i64::from(FIRST_VERSION),
+        Some(version) => version.as_integer(),
+        None => Some(i64::from(FIRST_VERSION)),
     };
-    if declared >= i64::from(LIMITS_MOVED_IN) {
-        return None;
-    }
-    let link = document.get(LINK_TABLE)?.as_table()?;
-    let written: toml::Table = KEYS
-        .iter()
-        .filter_map(|key| Some(((*key).to_owned(), link.get(*key)?.clone())))
-        .collect();
-    if written.is_empty() {
-        return None;
-    }
-    let digest = Sha256::digest(written.to_string().as_bytes());
-    Some(digest.iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    }))
+    declared.is_some_and(|declared| declared < i64::from(LIMITS_MOVED_IN))
+        && document
+            .get(LINK_TABLE)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|link| KEYS.iter().any(|key| link.contains_key(*key)))
 }
 
 /// The limits `text`, the global `caudra.toml` at `config`, sets under
 /// `[link]` in a format from before [`LIMITS_MOVED_IN`], as that format's
-/// loader read them: each reference expanded and each value checked, with
-/// [`legacy_source`]. `None` when it sets none. Fails on a value the old
-/// loader refused, so nothing moves.
-fn legacy_limits(config: &Path, text: &str) -> Result<Option<(LinkLimits, String)>, LimitsError> {
-    let Some(source) = legacy_source(text) else {
+/// loader read them: each reference expanded and each value checked. `None`
+/// when it sets none. Fails on a value the old loader refused, so nothing
+/// moves.
+fn legacy_limits(config: &Path, text: &str) -> Result<Option<LinkLimits>, LimitsError> {
+    if !sets_old_limits(text) {
         return Ok(None);
-    };
+    }
     let mut root = DeTable::parse(text).map_err(|error| LimitsError::Legacy(error.to_string()))?;
     let link = root.get_mut().remove_entry(LINK_TABLE);
     root.get_mut().clear();
@@ -422,54 +355,33 @@ fn legacy_limits(config: &Path, text: &str) -> Result<Option<(LinkLimits, String
         .try_into::<LinkLimits>()
         .map_err(|error| LimitsError::Legacy(error.to_string()))?;
     limits.check()?;
-    Ok(Some((limits, source)))
+    Ok(Some(limits))
 }
 
-/// Makes the store of the state whose persistent root is `root` hold the
-/// limits `text`, the global `caudra.toml` at `config`, sets under `[link]`,
-/// each root resolved, unless it holds them already. True when it wrote
-/// them.
-fn adopt_text(config: &Path, text: &str, root: &Path) -> Result<bool, LimitsError> {
-    let Some((limits, source)) = legacy_limits(config, text)? else {
-        return Ok(false);
+/// Makes the own limits of the state whose persistent root is `root` the
+/// ones `text`, the global `caudra.toml` at `config`, sets under `[link]`,
+/// each root resolved. Leaves the store alone when it sets none.
+fn move_limits(config: &Path, text: &str, root: &Path) -> Result<(), LimitsError> {
+    let Some(limits) = legacy_limits(config, text)? else {
+        return Ok(());
     };
-    let own = limits.canonical();
     let root = root.canonicalize().map_err(PrivateFileError::from)?;
-    let mut wrote = false;
-    LimitsStore::with_config(&root, None)?.update(None, |stored| {
-        wrote = stored.adopted.as_deref() != Some(source.as_str());
-        if wrote {
-            stored.own = own.clone();
-            stored.adopted = Some(source.clone());
-        }
-        wrote
-    })?;
-    Ok(wrote)
-}
-
-/// Moves the limits that `[link]` of the global `caudra.toml` at `config`
-/// still sets into the store of the state whose persistent root is `root`,
-/// so it holds them while an upgrade of the file waits. Takes them up again
-/// whenever the file sets others. True when it moved them.
-pub fn adopt_legacy(config: &Path, root: &Path) -> Result<bool, LimitsError> {
-    match read_config(config)? {
-        Some(text) => adopt_text(config, &text, root),
-        None => Ok(false),
-    }
+    LimitsStore::open(&root)?
+        .set_own(None, limits.canonical())
+        .map(drop)
 }
 
 /// Run before a rewrite of the global `caudra.toml` at `config` from
-/// `original` retires its limits under `[link]`: makes the store of
-/// `state_dir` hold exactly those. Fails, and the rewrite with it, when they
-/// do not read or the store cannot take them, so they stay in the file.
+/// `original` to [`LIMITS_MOVED_IN`] retires its limits under `[link]`:
+/// makes them the own limits of `state_dir`. Fails, and the rewrite with it,
+/// when they do not read or the store cannot take them, so they stay in the
+/// file.
 pub fn keep_before_rewrite(
     state_dir: &StateDir,
     config: &Path,
     original: &str,
 ) -> Result<(), String> {
-    adopt_text(config, original, state_dir.persistent_path())
-        .map(drop)
-        .map_err(|error| error.to_string())
+    move_limits(config, original, state_dir.persistent_path()).map_err(|error| error.to_string())
 }
 
 #[cfg(all(test, unix))]
@@ -482,8 +394,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use caudra_storage::StateDir;
+
     use super::{
-        HubLimits, LIMITS_FILE, LimitsError, LimitsSource, LimitsStore, LinkLimits, adopt_legacy,
+        HubLimits, LIMITS_FILE, LimitsError, LimitsSource, LimitsStore, LinkLimits,
         keep_before_rewrite, legacy_limits,
     };
     use crate::ENV_FILE;
@@ -496,8 +410,6 @@ mod tests {
     const TENURE: &str = "tenure";
     const LATER_TENURE: &str = "later-tenure";
     const LEGACY: &str = "version = 8\n[link]\nauto_local = false\nroots = [\"/srv/projects\"]\nallow_new_sessions = false\nmax_permission_mode = \"ask\"\nservices = [\"terminal\"]\n";
-    const TIGHTER: &str = "version = 8\n[link]\nauto_local = false\nroots = [\"/srv/projects\"]\nallow_new_sessions = false\nmax_permission_mode = \"ask\"\nservices = []\n";
-    const ELSEWHERE_EDITED: &str = "version = 8\ntheme = \"light\"\n[link]\nauto_local = false\nroots = [\"/srv/projects\"]\nallow_new_sessions = false\nmax_permission_mode = \"ask\"\nservices = [\"terminal\"]\n";
     const REFERENCED: &str = "version = 8\n[link]\nroots = [\"{env:CAUDRA_TEST_LINK_LIMITS_HOME}/work\"]\nmax_permission_mode = \"{env:CAUDRA_TEST_LINK_LIMITS_MODE}\"\n";
     const REFERENCED_VALUES: &str =
         "CAUDRA_TEST_LINK_LIMITS_HOME=/srv\nCAUDRA_TEST_LINK_LIMITS_MODE=ask\n";
@@ -519,18 +431,15 @@ mod tests {
         directory
     }
 
-    fn store(directory: &TempDir) -> LimitsStore {
-        LimitsStore::with_config(&directory.path().canonicalize().unwrap(), None).unwrap()
+    fn store(directory: &Path) -> LimitsStore {
+        LimitsStore::open(&directory.canonicalize().unwrap()).unwrap()
     }
 
-    /// The store of `directory`, read only while it holds what the
-    /// `caudra.toml` in it sets under `[link]`.
-    fn guarded(directory: &TempDir) -> LimitsStore {
-        LimitsStore::with_config(
-            &directory.path().canonicalize().unwrap(),
-            Some(directory.path().join(CONFIG)),
-        )
-        .unwrap()
+    /// Runs the hook a rewrite of the `caudra.toml` in `directory` from
+    /// `original` runs first, with `directory` as the state.
+    fn keep(directory: &Path, original: &str) -> Result<(), String> {
+        let state_dir = StateDir::from_path(directory.to_path_buf());
+        keep_before_rewrite(&state_dir, &directory.join(CONFIG), original)
     }
 
     fn legacy() -> LinkLimits {
@@ -543,9 +452,7 @@ mod tests {
     }
 
     fn read(text: &str) -> Option<LinkLimits> {
-        legacy_limits(Path::new(CONFIG), text)
-            .unwrap()
-            .map(|(limits, _)| limits)
+        legacy_limits(Path::new(CONFIG), text).unwrap()
     }
 
     fn hub_limits(hub: &str, tenure: &str) -> HubLimits {
@@ -567,8 +474,11 @@ mod tests {
     #[test_case("version = 9\n[link]\nroots = [\"/srv\"]\n" ; "already_moved")]
     #[test_case("version = 8\n[link]\nauto_local = false\n" ; "no_limits")]
     #[test_case("version = 8\n" ; "no_link_table")]
-    fn a_config_without_old_limits_gives_up_none(text: &str) {
-        assert_eq!(read(text), None);
+    fn a_rewrite_of_a_config_without_old_limits_leaves_the_store_alone(text: &str) {
+        let directory = private_dir();
+
+        assert_eq!(keep(directory.path(), text), Ok(()));
+        assert!(!directory.path().join(LIMITS_FILE).exists());
     }
 
     #[test_case("version = 8\n[link]\nservices = [\"shell\"]\n" ; "unknown_service")]
@@ -588,7 +498,7 @@ mod tests {
         let directory = private_dir();
         fs::write(directory.path().join(ENV_FILE), REFERENCED_VALUES).unwrap();
 
-        let (limits, _) = legacy_limits(&directory.path().join(CONFIG), REFERENCED)
+        let limits = legacy_limits(&directory.path().join(CONFIG), REFERENCED)
             .unwrap()
             .unwrap();
 
@@ -597,134 +507,51 @@ mod tests {
     }
 
     #[test]
-    fn adopting_moves_the_old_limits_into_a_new_store_once() {
-        let directory = private_dir();
-        let config = directory.path().join(CONFIG);
-        fs::write(&config, LEGACY).unwrap();
-
-        assert!(adopt_legacy(&config, directory.path()).unwrap());
-        assert!(!adopt_legacy(&config, directory.path()).unwrap());
-
-        let stored = guarded(&directory).load().unwrap();
-        assert_eq!(stored.own, legacy());
-        assert_eq!(stored.revision, 1);
-        assert_eq!(stored.managed, None);
-    }
-
-    #[test]
-    fn changed_old_limits_are_taken_up_again() {
-        let directory = private_dir();
-        let config = directory.path().join(CONFIG);
-        fs::write(&config, LEGACY).unwrap();
-        adopt_legacy(&config, directory.path()).unwrap();
-        fs::write(&config, TIGHTER).unwrap();
-        assert!(matches!(
-            guarded(&directory).load(),
-            Err(LimitsError::NotMoved)
-        ));
-
-        assert!(adopt_legacy(&config, directory.path()).unwrap());
-
-        assert_eq!(
-            guarded(&directory).load().unwrap().own.services,
-            Some([].into())
-        );
-    }
-
-    #[test]
-    fn a_change_elsewhere_in_the_file_keeps_the_own_limits() {
-        let directory = private_dir();
-        let config = directory.path().join(CONFIG);
-        fs::write(&config, LEGACY).unwrap();
-        adopt_legacy(&config, directory.path()).unwrap();
-        store(&directory)
-            .set_own(None, LinkLimits::default())
-            .unwrap();
-        fs::write(&config, ELSEWHERE_EDITED).unwrap();
-
-        assert!(!adopt_legacy(&config, directory.path()).unwrap());
-        assert_eq!(
-            guarded(&directory).load().unwrap().own,
-            LinkLimits::default()
-        );
-    }
-
-    #[test]
-    fn a_store_without_the_old_limits_does_not_read() {
-        let directory = private_dir();
-        fs::write(directory.path().join(CONFIG), LEGACY).unwrap();
-
-        assert!(matches!(
-            guarded(&directory).load(),
-            Err(LimitsError::NotMoved)
-        ));
-    }
-
-    #[test]
     fn a_rewrite_goes_ahead_only_once_the_store_holds_the_old_limits() {
         let directory = private_dir();
         let state = directory.path().join(STATE);
         fs::create_dir(&state).unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(READ_ONLY_MODE)).unwrap();
-        let config = directory.path().join(CONFIG);
-        fs::write(&config, LEGACY).unwrap();
-        let state_dir = caudra_storage::StateDir::from_path(state.clone());
 
-        let refused = keep_before_rewrite(&state_dir, &config, LEGACY);
+        let refused = keep(&state, LEGACY);
         fs::set_permissions(&state, fs::Permissions::from_mode(PRIVATE_MODE)).unwrap();
-        let kept = keep_before_rewrite(&state_dir, &config, LEGACY);
+        let kept = keep(&state, LEGACY);
 
         assert!(refused.is_err(), "{refused:?}");
         assert_eq!(kept, Ok(()));
-        let stored = LimitsStore::with_config(&state.canonicalize().unwrap(), Some(config))
-            .unwrap()
-            .load()
-            .unwrap();
+        let stored = store(&state).load().unwrap();
         assert_eq!(stored.own, legacy());
+        assert_eq!(stored.managed, None);
     }
 
     #[test]
-    fn adopting_saves_each_root_resolved() {
+    fn moving_saves_each_root_resolved() {
         let directory = private_dir();
         let target = directory.path().join(TARGET);
         fs::create_dir(&target).unwrap();
         fs::create_dir(directory.path().join(OTHER_TARGET)).unwrap();
         let link = directory.path().join(LINK);
         symlink(&target, &link).unwrap();
-        let config = directory.path().join(CONFIG);
-        fs::write(
-            &config,
-            format!("version = 8\n[link]\nroots = [\"{}\"]\n", link.display()),
+
+        keep(
+            directory.path(),
+            &format!("version = 8\n[link]\nroots = [\"{}\"]\n", link.display()),
         )
         .unwrap();
-
-        adopt_legacy(&config, directory.path()).unwrap();
         fs::remove_file(&link).unwrap();
         symlink(directory.path().join(OTHER_TARGET), &link).unwrap();
 
         assert_eq!(
-            store(&directory).load().unwrap().own.roots,
+            store(directory.path()).load().unwrap().own.roots,
             Some(vec![target.canonicalize().unwrap()])
         );
-    }
-
-    #[test]
-    fn adopting_never_replaces_a_store_that_holds_the_same_limits() {
-        let directory = private_dir();
-        let config = directory.path().join(CONFIG);
-        fs::write(&config, LEGACY).unwrap();
-        adopt_legacy(&config, directory.path()).unwrap();
-        let revision = store(&directory).load().unwrap().revision;
-
-        assert!(!adopt_legacy(&config, directory.path()).unwrap());
-        assert_eq!(store(&directory).load().unwrap().revision, revision);
     }
 
     #[test]
     fn a_missing_store_holds_nothing_at_revision_zero() {
         let directory = private_dir();
 
-        let stored = store(&directory).load().unwrap();
+        let stored = store(directory.path()).load().unwrap();
 
         assert_eq!(stored.revision, 0);
         assert_eq!(
@@ -743,7 +570,7 @@ mod tests {
         expected: LimitsSource,
     ) {
         let directory = private_dir();
-        let store = store(&directory);
+        let store = store(directory.path());
         store.set_own(None, legacy()).unwrap();
         let stored = store.set_managed(None, hub_limits(HUB, TENURE)).unwrap();
 
@@ -760,7 +587,7 @@ mod tests {
     #[test]
     fn a_write_against_a_stale_revision_is_refused() {
         let directory = private_dir();
-        let store = store(&directory);
+        let store = store(directory.path());
         let read = store.load().unwrap().revision;
         store.set_own(Some(read), legacy()).unwrap();
 
@@ -778,7 +605,7 @@ mod tests {
             ..LinkLimits::default()
         };
 
-        let refused = store(&directory).set_own(None, limits);
+        let refused = store(directory.path()).set_own(None, limits);
 
         assert!(
             matches!(refused, Err(LimitsError::RelativeRoot(root)) if root == Path::new(RELATIVE))

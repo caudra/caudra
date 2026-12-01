@@ -620,7 +620,7 @@ mod tests {
             let defaults = defaults(&launch);
             let policy = LiveNodePolicy::new(closed_policy());
             let limits = NodeLimits::new(
-                LimitsStore::with_config(&root, None).unwrap(),
+                LimitsStore::open(&root).unwrap(),
                 Arc::clone(&trust) as _,
                 defaults,
                 policy.clone(),
@@ -636,7 +636,7 @@ mod tests {
         }
 
         fn store(&self) -> LimitsStore {
-            LimitsStore::with_config(&self.state.path().canonicalize().unwrap(), None).unwrap()
+            LimitsStore::open(&self.state.path().canonicalize().unwrap()).unwrap()
         }
 
         fn services(&self) -> BTreeSet<LinkService> {

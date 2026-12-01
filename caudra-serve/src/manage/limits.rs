@@ -45,7 +45,6 @@ const INVALID_BODY: &str = "Send {\"limits\": {...}} with roots, allow_new_sessi
 const RELATIVE_ROOT: &str = "Each root must be an absolute path";
 const UNRESOLVED_ROOT: &str = "A root does not exist on this node";
 const UNREADABLE: &str = "This node's link limits file does not load, so it cannot be changed here";
-const NOT_MOVED: &str = "This node's caudra.toml still sets its link limits under [link]. Start Caudra on the node, or run caudra config migrate there, to move them";
 const UNREADABLE_KIND: &str = "unreadable";
 const WRITE_FAILED: &str = "The node could not save its link limits";
 const NOT_SAVED: &str = "link limits not saved";
@@ -330,10 +329,6 @@ fn refusal(error: &LimitsError) -> Response {
             RELATIVE_ROOT,
             INVALID_KIND,
         ),
-        LimitsError::NotMoved => {
-            tracing::warn!(%error, "{NOT_SAVED}");
-            refused(StatusCode::CONFLICT, NOT_MOVED, UNREADABLE_KIND)
-        }
         LimitsError::Corrupt | LimitsError::Version(_) | LimitsError::Legacy(_) => {
             tracing::warn!(%error, "{NOT_SAVED}");
             refused(StatusCode::CONFLICT, UNREADABLE, UNREADABLE_KIND)
@@ -346,7 +341,7 @@ fn refusal(error: &LimitsError) -> Response {
                 LOCK_UNAVAILABLE_KIND,
             )
         }
-        LimitsError::File(_) | LimitsError::Config(_) => {
+        LimitsError::File(_) => {
             tracing::error!(%error, "{NOT_SAVED}");
             refused(
                 StatusCode::INTERNAL_SERVER_ERROR,
