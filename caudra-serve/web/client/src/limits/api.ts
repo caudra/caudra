@@ -29,6 +29,8 @@ export const limitsReplySchema = z.object({
   revision: z.string(),
   /** Whose limits hold: the node's own, or those of the hub that manages it. */
   source: z.enum(["own", "managed"]),
+  /** The policy that locks the limits, always null until policies can lock them. */
+  locked_by: z.string().nullable(),
   effective: linkLimitsSchema,
   own: linkLimitsSchema,
   /** What the managing hub set, null until it sets them. */

@@ -1,10 +1,12 @@
 //! The settings of the global `caudra.toml` that Caudra changes key by key, apart from any UI:
 //! the sections a settings page shows and the tables each one edits, what every key takes and
-//! when a change applies, the stored value of a key, and a typed edit checked before it is
-//! written. `/settings` renders it in the terminal, and a node serves it as JSON.
+//! when a change applies, the stored value of a key, the layer its value in force comes from,
+//! and a typed edit checked before it is written. `/settings` renders it in the terminal, and a
+//! node serves it as JSON.
 
 mod field;
 mod overrides;
+mod precedence;
 mod timing;
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,7 @@ pub use field::{
     written_text,
 };
 pub use overrides::{CommandLine, FromEnv, env_switch, env_whole_number};
+pub use precedence::{EnvReader, InForce, Overrides, Source};
 pub use timing::{Applies, ApplyTiming, NOW_KEYS, apply_timing, timing_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

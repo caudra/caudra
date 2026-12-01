@@ -1274,6 +1274,7 @@ The managing hub edits the limits on the machine's **Overview**, under **Link li
 {
   "revision": "3",
   "source": "managed",
+  "locked_by": null,
   "effective": {"roots": ["/home/me/work"], "allow_new_sessions": null, "max_permission_mode": "ask", "services": null},
   "own": {"roots": null, "allow_new_sessions": null, "max_permission_mode": null, "services": null},
   "managed": {"roots": ["/home/me/work"], "allow_new_sessions": null, "max_permission_mode": "ask", "services": null},
@@ -1281,7 +1282,7 @@ The managing hub edits the limits on the machine's **Overview**, under **Link li
 }
 ```
 
-`source` is `own` or `managed`, and `effective` is the set in force. A `null` key takes the default. `managed_elsewhere` is `true` while a hub other than the one asking manages the machine. `PATCH` takes `{"limits": {...}}`, the whole set, with `If-Match` set to the `ETag` exactly as the read gave it, in quotes. Across a link, it saves the managing hub's set. On the server's own machine, it saves the machine's own set, and answers `409` with `kind: "managed_elsewhere"` while another hub manages the machine. The reply adds `applied`, which is `false` when the node saved the limits but could not read them back, so its hubs reach nothing there until it can. A write without `If-Match` gets `428`. One after another change, or with a weak or differently written `ETag`, gets `412`. A root that is relative or does not exist on the node gets `422`, and the node saves each root as it resolves. The hub's audit log names every key a write changes, cleared keys included. When the node cannot lock `link-limits.json`, it saves nothing and answers `503` with `kind: "config_lock_unavailable"`, so try again.
+`source` is `own` or `managed`, and `effective` is the set in force. `locked_by` is always `null`, as for a setting, until policies can lock the limits. A `null` key takes the default. `managed_elsewhere` is `true` while a hub other than the one asking manages the machine. `PATCH` takes `{"limits": {...}}`, the whole set, with `If-Match` set to the `ETag` exactly as the read gave it, in quotes. Across a link, it saves the managing hub's set. On the server's own machine, it saves the machine's own set, and answers `409` with `kind: "managed_elsewhere"` while another hub manages the machine. The reply adds `applied`, which is `false` when the node saved the limits but could not read them back, so its hubs reach nothing there until it can. A write without `If-Match` gets `428`. One after another change, or with a weak or differently written `ETag`, gets `412`. A root that is relative or does not exist on the node gets `422`, and the node saves each root as it resolves. The hub's audit log names every key a write changes, cleared keys included. When the node cannot lock `link-limits.json`, it saves nothing and answers `503` with `kind: "config_lock_unavailable"`, so try again.
 
 ### Hub accounts
 

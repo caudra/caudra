@@ -59,6 +59,8 @@ const LOCK_UNAVAILABLE: &str =
 pub(crate) struct LimitsReply {
     pub revision: String,
     pub source: LimitsSource,
+    /// Always `null` until policies can lock the limits, as for a setting.
+    pub locked_by: Option<String>,
     /// The limits that hold, each key left null taking every process's
     /// default.
     pub effective: LinkLimits,
@@ -279,6 +281,7 @@ fn reply(
     Ok(LimitsReply {
         revision: stored.revision.to_string(),
         source,
+        locked_by: None,
         effective: effective.clone(),
         own: stored.own.clone(),
         managed: managing

@@ -14,7 +14,7 @@ const GPU = nodeIdSchema.parse("g".repeat(43))
 const REVISION = "4"
 const STALE_STATUS = 412
 const OWN: LinkLimits = { roots: ["/srv/projects"], allow_new_sessions: null, max_permission_mode: null, services: ["workbench", "terminal"] }
-const REPLY: LimitsReply = { revision: REVISION, source: "own", effective: OWN, own: OWN, managed: null, managed_elsewhere: false }
+const REPLY: LimitsReply = { revision: REVISION, source: "own", locked_by: null, effective: OWN, own: OWN, managed: null, managed_elsewhere: false }
 const LIMIT_OPERATIONS = ["limits.read", "limits.write"]
 
 interface Sent {

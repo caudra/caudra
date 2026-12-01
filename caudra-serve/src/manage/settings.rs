@@ -23,8 +23,8 @@ use caudra_config::config_file::project_config_path;
 use caudra_config::global_file::GlobalFileError;
 use caudra_config::migration::MigrationError;
 use caudra_config::settings::{
-    self, Applies, CommandLine, FromEnv, SectionSchema, SettingEdit, SettingKey, SettingsError,
-    Stored, ValueError, editable_fields, tables,
+    self, Applies, CommandLine, InForce, Overrides, SectionSchema, SettingEdit, SettingKey,
+    SettingsError, Source, Stored, ValueError, editable_fields, tables,
 };
 use caudra_config::settings_file::{GlobalSettingsFile, ProjectSettings};
 use caudra_storage::private_file::FileRevision;
@@ -78,19 +78,6 @@ const WRITE_FAILED: &str = "The node could not write its global caudra.toml";
 const LOCK_UNAVAILABLE: &str = "This node could not lock its global caudra.toml against other editors, so nothing was saved. Change it on the node instead";
 pub(super) const WRITE_FAILED_KIND: &str = "write_failed";
 const NOT_SAVED: &str = "settings not saved";
-
-/// Where a key's value in force comes from, as far as the answering
-/// process can tell: its own command line or environment, the project
-/// asked about, the global file, or the key's default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Source {
-    Default,
-    Global,
-    Project,
-    Env,
-    Cli,
-}
 
 #[derive(Serialize)]
 struct SchemaReply {
@@ -296,15 +283,6 @@ fn project_file(projects: &Projects, root: &str) -> Result<ProjectSettings, Box<
     })
 }
 
-/// Reads one environment variable of the answering process.
-type EnvReader<'a> = Box<dyn Fn(&str) -> Option<String> + 'a>;
-
-/// What the answering process sets keys to for its run.
-struct Overrides<'a> {
-    env: EnvReader<'a>,
-    command_line: &'a CommandLine,
-}
-
 /// Every key a settings page changes, as `file`, `project` and the
 /// process's `overrides` leave it.
 fn envelopes(
@@ -329,9 +307,8 @@ fn envelopes(
         .collect()
 }
 
-/// The command line wins, then a variable that overrides the files, the
-/// project, the global file, a variable that stands in for an unset key, and
-/// last the default. A variable the process ignores counts for none.
+/// `key` as a settings page shows it, in force as [`SettingKey::in_force`]
+/// says.
 fn envelope(
     key: SettingKey,
     file: &GlobalSettingsFile,
@@ -341,33 +318,11 @@ fn envelope(
 ) -> Envelope {
     let stored = key.stored(file);
     let in_project = project.and_then(|project| key.in_project(project));
-    let from_env = key
-        .field
-        .env
-        .and_then(|name| (overrides.env)(name))
-        .and_then(|text| key.from_env(&text));
-    let env_invalid = from_env == Some(FromEnv::Invalid);
-    let from_env = match from_env {
-        Some(FromEnv::Value(value)) => Some(value),
-        Some(FromEnv::Invalid) | None => None,
-    };
-    let (source, effective) = overrides
-        .command_line
-        .value(key)
-        .map(|value| (Source::Cli, value))
-        .or_else(|| {
-            from_env
-                .clone()
-                .filter(|_| key.env_overrides())
-                .map(|value| (Source::Env, value))
-        })
-        .or_else(|| in_project.clone().map(|value| (Source::Project, value)))
-        .or_else(|| stored.clone().map(|value| (Source::Global, value)))
-        .or_else(|| from_env.map(|value| (Source::Env, value)))
-        .map_or_else(
-            || (Source::Default, key.default_value()),
-            |(source, value)| (source, Some(value)),
-        );
+    let InForce {
+        effective,
+        source,
+        env_invalid,
+    } = key.in_force(stored.as_ref(), in_project.as_ref(), overrides);
     Envelope {
         stored,
         effective,
