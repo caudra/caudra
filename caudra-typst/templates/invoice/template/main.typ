@@ -39,7 +39,7 @@
   data.currency + digits + "." + if rest.len() < 2 { "0" + rest } else { rest }
 }
 #let line-total(item) = item.quantity * item.price
-#let subtotal = data.items.map(line-total).sum()
+#let subtotal = data.items.map(line-total).sum(default: 0)
 #let tax = subtotal * data.tax-rate
 #let total = subtotal + tax
 #let due = data.issued + duration(days: data.due-days)

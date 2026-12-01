@@ -10,7 +10,8 @@ await typst.new("invoices/INV-2026-0142.typ", { template: "invoice" });
 
 The `data` block holds:
 
-- `seller` and `client`: names and address lines.
+- `seller`: the name, address lines, email, and tax ID.
+- `client`: the name and address lines.
 - `number`, `issued` (a `datetime`), and `due-days`. The due date is computed from them.
 - `currency` and `tax-rate` (`0.085` is 8.5 %).
 - `items`: an array of `(description, quantity, price)` dictionaries. Every amount updates when it changes.
