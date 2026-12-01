@@ -5,6 +5,7 @@
 //! fresh, because a session's store resolves from the process's own.
 
 mod commissions;
+mod hub_accounts;
 mod messaging;
 mod tui;
 mod tui_stack;
