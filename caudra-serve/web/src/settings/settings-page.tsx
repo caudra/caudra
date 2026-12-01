@@ -262,12 +262,12 @@ function Description({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
   const { summary, rest } = summaryOf(text)
   return (
-    <p className="text-sm text-pretty text-muted-foreground" data-testid="settings-description">
+    <p className="text-sm text-pretty text-muted-foreground @lg/field:col-span-2" data-testid="settings-description" data-dense>
       <WithCode text={open || rest === "" ? text : summary} />
       {rest !== "" && (
         <>
           {" "}
-          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="rounded-sm font-medium text-foreground underline-offset-2 hover:underline pointer-coarse:py-2" data-testid="settings-description-more">
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="relative rounded-sm font-medium text-foreground underline-offset-2 after:absolute after:-inset-x-2 after:-inset-y-3 hover:underline" data-testid="settings-description-more">
             {open ? LESS : MORE}
           </button>
         </>
@@ -350,37 +350,35 @@ function FieldRow({ field, envelope, projectSets, projectChosen, draft, problem,
   return (
     <div className="group/field relative @container/field flex flex-col gap-2 py-3 first:pt-1 last:pb-0" data-testid={`settings-field-${field.key}`} data-changed={draft ? "" : undefined}>
       {draft && <span aria-hidden className="absolute inset-y-3 -left-3 w-0.5 rounded-full bg-primary group-first/field:top-1 group-last/field:bottom-0" />}
-      <div className="grid gap-x-6 gap-y-2 @lg/field:grid-cols-[minmax(0,1fr)_auto]">
-        <div className="flex min-w-0 flex-col gap-1">
-          <Label id={labelId} htmlFor={id} className="text-sm font-medium">
-            {fieldLabel(field)}
-            {draft && <span className="sr-only">({CHANGED})</span>}
-          </Label>
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-            <code>{field.key}</code>
-            {fallback !== null && <span>{DEFAULT_IS}: <code>{fallback}</code></span>}
-            {envelope && envelope.source !== "default" && (
-              <Hint detail={SOURCE_DETAIL[envelope.source]}>
-                <Badge variant="outline" data-testid="settings-source">{SOURCE_LABELS[envelope.source]}</Badge>
-              </Hint>
-            )}
-            {applies && <AppliesBadge applies={applies} />}
-            {projectChosen && field.scope === "global" && (
-              <Hint detail={GLOBAL_ONLY_DETAIL}>
-                <Badge variant="outline" className="text-muted-foreground">{GLOBAL_ONLY}</Badge>
-              </Hint>
-            )}
-            {locked && (
-              <Badge variant="outline" data-testid="settings-locked">
-                <LockIcon aria-hidden />
-                {lockedBy(locked)}
-              </Badge>
-            )}
-          </div>
-          {field.description && <Description text={field.description} />}
+      <div className="grid gap-x-6 gap-y-1.5 @lg/field:grid-cols-[minmax(0,1fr)_auto]">
+        <Label id={labelId} htmlFor={id} className="min-w-0 text-sm font-medium @lg/field:self-center">
+          {fieldLabel(field)}
+          {draft && <span className="sr-only">({CHANGED})</span>}
+        </Label>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground @lg/field:col-span-2">
+          <code>{field.key}</code>
+          {fallback !== null && <span>{DEFAULT_IS}: <code>{fallback}</code></span>}
+          {envelope && envelope.source !== "default" && (
+            <Hint detail={SOURCE_DETAIL[envelope.source]}>
+              <Badge variant="outline" data-testid="settings-source">{SOURCE_LABELS[envelope.source]}</Badge>
+            </Hint>
+          )}
+          {applies && <AppliesBadge applies={applies} />}
+          {projectChosen && field.scope === "global" && (
+            <Hint detail={GLOBAL_ONLY_DETAIL}>
+              <Badge variant="outline" className="text-muted-foreground">{GLOBAL_ONLY}</Badge>
+            </Hint>
+          )}
+          {locked && (
+            <Badge variant="outline" data-testid="settings-locked">
+              <LockIcon aria-hidden />
+              {lockedBy(locked)}
+            </Badge>
+          )}
         </div>
+        {field.description && <Description text={field.description} />}
         {compact && (
-          <div className="flex items-center gap-1 @lg/field:col-start-2 @lg/field:row-start-1 @lg/field:justify-end @lg/field:self-start">
+          <div className="flex items-center gap-1 max-@lg/field:mt-1 @lg/field:col-start-2 @lg/field:row-start-1 @lg/field:justify-end">
             {control}
             {reset ?? <span aria-hidden className="size-7 shrink-0 max-@lg/field:hidden pointer-coarse:size-11" />}
           </div>

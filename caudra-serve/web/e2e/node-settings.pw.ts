@@ -77,7 +77,7 @@ test("a switch turned back leaves nothing to save, and a group of choices is nam
   await expect(page.getByTestId("settings-save-bar")).toHaveCount(0)
 
   await page.goto(WEBSEARCH_SECTION)
-  await expect(page.getByRole("main").getByRole("group", { name: WEBSEARCH_MODE })).toBeVisible()
+  await expect(page.getByRole("main").getByRole("radiogroup", { name: WEBSEARCH_MODE })).toBeVisible()
 })
 
 test("a save over another editor's change is refused, and Reload shows theirs", async ({ page, context }) => {
@@ -186,7 +186,7 @@ test("a chosen project shows the values its file sets beside the global ones it 
   await page.getByTestId("settings-project").click()
   await page.getByRole("option", { name, exact: true }).click()
   await expect(projectValue).toContainText(PROJECT_THEME)
-  await expect(row.getByTestId("settings-source")).not.toHaveText(PROJECT)
+  await expect(row.getByTestId("settings-source").filter({ hasText: PROJECT })).toHaveCount(0)
   await expect(row.getByRole("textbox")).not.toHaveValue(PROJECT_THEME)
 
   await page.getByTestId("settings-project").click()
