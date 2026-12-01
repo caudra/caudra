@@ -5,18 +5,20 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::iter;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
-use event_listener::Event;
+use event_listener::{Event, EventListener};
+use futures_lite::future;
 
 struct Shared {
     cancelled: AtomicBool,
     event: Event,
-    /// Consulted by [`Shared::is_cancelled`] so a child never reports itself
-    /// live while its parent is already cancelled. The forwarder task that
-    /// wakes parked waiters is scheduled, and until it runs the child's own
-    /// flag is still clear.
+    /// Read with the child's own flag and listened to with its own event, so
+    /// a child is cancelled with its parent and no task forwards the cancel.
     parent: Option<Arc<Shared>>,
 }
 
@@ -26,12 +28,14 @@ impl Shared {
         self.event.notify(usize::MAX);
     }
 
+    /// This token's state and every ancestor's, nearest first.
+    fn lineage(&self) -> impl Iterator<Item = &Self> {
+        iter::successors(Some(self), |shared| shared.parent.as_deref())
+    }
+
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.is_cancelled())
+        self.lineage()
+            .any(|shared| shared.cancelled.load(Ordering::Acquire))
     }
 }
 
@@ -84,28 +88,32 @@ impl CancelToken {
             if self.is_cancelled() {
                 return;
             }
-            let listener = self.0.event.listen();
+            let mut listeners: Vec<EventListener> = self
+                .0
+                .lineage()
+                .map(|shared| shared.event.listen())
+                .collect();
             if self.is_cancelled() {
                 return;
             }
-            listener.await;
+            future::poll_fn(|cx| {
+                match listeners
+                    .iter_mut()
+                    .any(|listener| Pin::new(listener).poll(cx).is_ready())
+                {
+                    true => Poll::Ready(()),
+                    false => Poll::Pending,
+                }
+            })
+            .await;
         }
     }
 
-    /// The child observes the parent's cancellation the moment it happens; the
-    /// forwarder exists to wake waiters already parked on the child's event,
-    /// and ends once either is cancelled, so a short-lived child's trigger
-    /// retires it.
+    /// A token cancelled with this one or by its own trigger. It holds nothing
+    /// but a reference to its parent, so a child whose trigger was disarmed
+    /// leaves nothing behind once its last token drops.
     pub fn child(&self) -> (CancelTrigger, Self) {
-        let (child_trigger, child_token) = Self::rooted(Some(Arc::clone(&self.0)));
-        let parent = self.clone();
-        let child = child_token.clone();
-        smol::spawn(async move {
-            futures_lite::future::or(parent.cancelled(), child.cancelled()).await;
-            child.0.fire();
-        })
-        .detach();
-        (child_trigger, child_token)
+        Self::rooted(Some(Arc::clone(&self.0)))
     }
 }
 
@@ -293,6 +301,8 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     #[test]
@@ -342,8 +352,8 @@ mod tests {
 
     /// Callers such as `ensure_open` read the flag without awaiting, so a child
     /// that lagged its parent by a scheduler hop would let an already cancelled
-    /// subagent issue one more model request. No `block_on` here: the forwarder
-    /// task must be irrelevant to the answer.
+    /// subagent issue one more model request. No `block_on` here: nothing may
+    /// need to run for the answer.
     #[test]
     fn a_child_observes_its_parent_without_awaiting() {
         let (parent_trigger, parent_token) = CancelToken::new();
@@ -367,6 +377,35 @@ mod tests {
 
         assert!(child_token.is_cancelled());
         assert!(!parent_token.is_cancelled());
+    }
+
+    /// A waiter parked on a descendant wakes when an ancestor is cancelled.
+    #[test_case(1 ; "child")]
+    #[test_case(2 ; "grandchild")]
+    fn a_parked_waiter_wakes_with_its_ancestor(generations: usize) {
+        let (parent_trigger, parent_token) = CancelToken::new();
+        let lineage: Vec<(CancelTrigger, CancelToken)> =
+            iter::successors(Some(parent_token.child()), |(_, token)| Some(token.child()))
+                .take(generations)
+                .collect();
+        let (_, descendant) = lineage.last().unwrap();
+        smol::block_on(future::zip(descendant.cancelled(), async {
+            parent_trigger.cancel();
+        }));
+        assert!(descendant.is_cancelled());
+    }
+
+    /// A timed call disarms its child's trigger once it answers, and the
+    /// parent can live as long as the session: the child must not outlive its
+    /// last token.
+    #[test]
+    fn a_disarmed_child_is_freed_with_its_last_token() {
+        let (_parent_trigger, parent_token) = CancelToken::new();
+        let (child_trigger, child_token) = parent_token.child();
+        let child = Arc::downgrade(&child_token.0);
+        child_trigger.disarm();
+        drop(child_token);
+        assert!(child.upgrade().is_none());
     }
 
     #[test]
