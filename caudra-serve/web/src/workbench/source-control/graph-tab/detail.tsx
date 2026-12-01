@@ -17,6 +17,7 @@ import type { BranchSession } from "../graph/sessions"
 import { CommitFacts, CommitMenu, CommitSummary, Linked } from "../commit-facts"
 import { ChangedCounts, CommitFileMenu, OPEN_COMPARISON, OpenFileAction, shownNote } from "../graph/row"
 import { OVERSCAN, type GraphItem } from "../graph/use-graph"
+import { PinnedFolder, StickyBand, useStickyRows } from "../../sticky-band"
 import { useVirtualRows } from "../../virtual-rows"
 
 /** A changed-file row's `gap-1`, in pixels. */
@@ -25,6 +26,8 @@ const FILE_GAP = 4
 const FILE_START = 8
 /** A changed-file row's `h-[22px]`. */
 const FILE_ROW_PX = 22
+/** The height of the bar over the files, which stays at the top while they scroll. */
+const FILES_BAR_PX = 28
 const FOOTER_BUTTON = "w-full rounded-sm pointer-coarse:min-h-11"
 
 type Detail = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; detail: RangeFiles }
@@ -169,16 +172,25 @@ function Files({ scroll, detail, commands }: { scroll: RefObject<HTMLDivElement 
   const stats = useMemo(() => new Map(detail.files.map(file => [file.path, file.stats])), [detail.files])
   const rows = useMemo(() => changeRows(detail.files, tree, closed), [detail.files, tree, closed])
   const keys = useMemo(() => rows.map(row => row.path), [rows])
+  const depths = useMemo(() => rows.map(row => row.depth), [rows])
   const list = useRef<HTMLDivElement>(null)
   const margin = useOffsetIn(scroll, list)
   const { shown, height } = useVirtualRows(scroll, keys, FILE_ROW_PX, OVERSCAN, margin)
+  const sticky = useStickyRows({ scroll, depths, rowHeight: FILE_ROW_PX, margin, inset: FILES_BAR_PX })
   const toggle = (path: string) => setClosed(previous => toggled(previous, path))
   return <div>
-    <div data-testid="commit-files-bar" className="sticky top-0 z-10 flex h-7 items-center gap-1 border-y bg-background px-3 text-xs">
+    <div data-testid="commit-files-bar" className="sticky top-0 z-10 flex items-center gap-1 border-y bg-background px-3 text-xs" style={{ height: FILES_BAR_PX }}>
       <ChangedCounts detail={detail} />
       <span className="flex-1" />
       <FileViewAction tree={tree} setTree={setTree} />
     </div>
+    <StickyBand placement={sticky.placement} rowHeight={FILE_ROW_PX} inset={FILES_BAR_PX}>
+      {(index, slot) => {
+        const row = rows[index]!
+        return <PinnedFolder path={row.path} label={row.name} depth={row.depth} start={FILE_START} indentGap={FILE_GAP} className="gap-1 pr-3"
+          onReveal={() => sticky.pin(index, slot)} onFold={() => { toggle(row.path); sticky.pin(index, slot) }} />
+      }}
+    </StickyBand>
     <div ref={list} role="list" aria-label="Changed files" className="relative my-1" style={{ height }}>
       {shown.map(item => {
         const row = rows[item.index]!
