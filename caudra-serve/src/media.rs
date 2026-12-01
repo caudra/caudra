@@ -700,10 +700,11 @@ mod tests {
     use caudra_agent::session::live_media::LiveMedia;
     use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::native::html_render;
-    use caudra_agent::{AgentEvent, Envelope, StoredSession, ToolDoneEvent, ToolOutput};
+    use caudra_agent::{AgentEvent, Envelope, History, StoredSession, ToolDoneEvent, ToolOutput};
+    use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::id::SessionId;
     use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
-    use caudra_storage::sessions::{SessionDatabase, SessionLease};
+    use caudra_storage::sessions::{PendingConversationRevert, SessionDatabase, SessionLease};
     use flume::Selector;
     use http::header::{
         ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
@@ -735,6 +736,8 @@ mod tests {
     const AUDIO: &[u8] = b"OggS\0\x02\0\0\0\0\0\0\0\0";
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
     const SECRET: &[u8] = b"a file only a hidden session holds";
+    const REWOUND_PAGE_OPENED: &str = "a page only a rewound turn rendered must not open";
+    const UNDONE_REWIND_CLOSED: &str = "undoing the rewind must open its turn's page again";
     const VIDEO_TYPE: &str = "video/mp4";
     const AUDIO_TYPE: &str = "audio/ogg";
     const FRAME_TICKET: &str = "frame-ticket";
@@ -1563,6 +1566,99 @@ mod tests {
 
         assert_eq!(download(&secret), StatusCode::NOT_FOUND);
         assert_eq!(download(&produced), StatusCode::OK);
+    }
+
+    /// A rewind keeps the turns it took back for its undo, and what they rendered stays theirs:
+    /// neither a fresh ticket nor a download opens it until the rewind is undone.
+    #[test]
+    fn a_rewound_turns_page_opens_again_only_once_the_rewind_is_undone() {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir)
+            .put(HTML.as_bytes())
+            .unwrap();
+        let path = html_render::url(&media);
+        let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        let message = |role, content| Message {
+            role,
+            content: vec![content],
+            ..Message::default()
+        };
+        History::new(vec![
+            message(
+                Role::User,
+                ContentBlock::Text {
+                    text: String::new(),
+                },
+            ),
+            message(
+                Role::Assistant,
+                ContentBlock::ToolUse {
+                    id: CALL.into(),
+                    name: html_render::NAME.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                },
+            ),
+            message(
+                Role::User,
+                ContentBlock::ToolResult {
+                    tool_use_id: CALL.into(),
+                    content: String::new(),
+                    is_error: false,
+                    output_ref: None,
+                },
+            ),
+        ])
+        .into_items()
+        .into_iter()
+        .for_each(|item| session.push_message(item));
+        session.insert_tool_output(
+            CALL.into(),
+            ToolOutput::HtmlRender {
+                bytes: media.bytes,
+                media,
+                title: None,
+            },
+        );
+        let turn_head = session.messages().last().map(|item| item.id);
+        let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let mut save_at = |head, pending_revert| {
+            session.meta.history_head = head;
+            session.meta.pending_revert = pending_revert;
+            database.save(&session, None).unwrap();
+        };
+        let opened = || {
+            [
+                (Method::POST, format!("{path}/{FRAME_TICKET}")),
+                (Method::GET, path.clone()),
+            ]
+            .map(|(method, route)| {
+                server
+                    .send(method, &route, |request| {
+                        request.bearer_auth(server.device_token())
+                    })
+                    .status
+            })
+        };
+        save_at(turn_head, None);
+        assert_eq!(opened(), [StatusCode::OK; 2]);
+
+        save_at(
+            None,
+            Some(PendingConversationRevert {
+                original_head: turn_head,
+                target_head: None,
+                file_status: None,
+            }),
+        );
+        assert_eq!(
+            opened(),
+            [StatusCode::NOT_FOUND; 2],
+            "{REWOUND_PAGE_OPENED}"
+        );
+
+        save_at(turn_head, None);
+        assert_eq!(opened(), [StatusCode::OK; 2], "{UNDONE_REWIND_CLOSED}");
     }
 
     #[test]

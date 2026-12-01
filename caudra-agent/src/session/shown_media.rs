@@ -4,17 +4,22 @@
 //! so no session gets another session's file by naming its hash.
 
 use std::collections::HashSet;
+use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use caudra_providers::{DocumentSource, HistoryItem, HistoryItemKind, ImageSource, TokenUsage};
+use caudra_providers::{
+    DocumentSource, HistoryItem, HistoryItemKind, ImageSource, TokenUsage, resolve_history_head,
+    transcript_history_items,
+};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::media::{MediaHash, StoredImage, StoredMedia};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use tracing::warn;
 
-use crate::StoredSession;
 use crate::session::live_media::Served;
 use crate::types::ToolOutput;
+use crate::{StoredSession, history_tool_call_ids};
 
 /// Saved sessions whose media this process keeps, each until its record changes.
 const REMEMBERED_SESSIONS: usize = 32;
@@ -63,14 +68,50 @@ impl ShownMedia {
         self.files.extend(other.files);
     }
 
+    /// What the conversation the session stands at shows: its transcript, the subagent tasks
+    /// it did not leave behind, and the results of their calls. The turns a rewind, revert or
+    /// fork stepped away from stay stored for an undo and show nothing until it comes. A result
+    /// the open run saved before its turn was written belongs to no turn yet, and shows.
     fn of_session(session: &StoredSession) -> Self {
-        let mut shown = Self::default();
-        shown.items(session.messages());
-        for items in session.subagent_messages().values() {
-            shown.items(items);
+        let messages = session.messages();
+        let head = resolve_history_head(
+            messages,
+            session.meta.history_head,
+            session.meta.pending_revert.is_some(),
+        );
+        let transcript = transcript_history_items(messages, head).unwrap_or_else(|error| {
+            warn!(session_id = %session.id, %error, "showing no media of a conversation that cannot be read");
+            Vec::new()
+        });
+        let mut left = history_tool_call_ids(messages);
+        for call in history_tool_call_ids(&transcript) {
+            left.remove(&call);
         }
-        for output in session.tool_outputs().values() {
-            shown.output(output);
+        let left_tasks: HashSet<String> = session
+            .subagents()
+            .iter()
+            .filter(|task| {
+                iter::once(&task.tool_use_id)
+                    .chain(&task.parent_tool_use_id)
+                    .chain(&task.root_tool_use_id)
+                    .any(|call| left.contains(call))
+            })
+            .flat_map(|task| iter::once(&task.tool_use_id).chain(&task.parent_tool_use_id))
+            .cloned()
+            .collect();
+        let mut shown = Self::default();
+        shown.items(&transcript);
+        for (task, items) in session.subagent_messages() {
+            if left.contains(task) || left_tasks.contains(task) {
+                left.extend(history_tool_call_ids(items));
+            } else {
+                shown.items(items);
+            }
+        }
+        for (call, output) in session.tool_outputs() {
+            if !left.contains(call) {
+                shown.output(output);
+            }
         }
         let meta = &session.meta;
         meta.input_draft_images
