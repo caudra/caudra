@@ -12,7 +12,7 @@ use std::fs;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -42,6 +42,7 @@ use caudra_storage::token_calibration::StoredCalibration;
 use caudra_storage::tool_ledger::ToolCall;
 use caudra_storage::usage_ledger::{TurnUsage, UsageLedger};
 use caudra_storage::{StateClass, StateDir, StorageError, now_epoch};
+use event_listener::Event;
 use tracing::warn;
 
 use crate::StoredSession;
@@ -125,6 +126,42 @@ enum Pass {
     /// The pass, then what a checked shutdown would report, the writer still
     /// running.
     Settled(SaveCallback),
+    /// The pass, told to everyone who asked for it at once.
+    Shared(Notifying),
+}
+
+/// One pass's notice to everyone waiting for it, however many of them asked.
+#[derive(Debug, Default)]
+pub struct PassNotice {
+    given: AtomicBool,
+    event: Event,
+}
+
+impl PassNotice {
+    /// Returns once the pass is done, or once the writer let go of it unwritten.
+    pub async fn given(&self) {
+        loop {
+            if self.given.load(Ordering::Acquire) {
+                return;
+            }
+            let listener = self.event.listen();
+            if self.given.load(Ordering::Acquire) {
+                return;
+            }
+            listener.await;
+        }
+    }
+}
+
+/// The writer's hold on a [`PassNotice`], which gives the notice as it lets go: after the pass,
+/// or unwritten when the writer stops.
+struct Notifying(Arc<PassNotice>);
+
+impl Drop for Notifying {
+    fn drop(&mut self) {
+        self.0.given.store(true, Ordering::Release);
+        self.0.event.notify(usize::MAX);
+    }
 }
 
 struct PermissionWrite {
@@ -694,23 +731,61 @@ impl SessionWriter {
         }
     }
 
+    /// [`Self::flushed`] for any number of waiters: everyone who asks before the next pass
+    /// starts shares one notice, so a wait adds nothing to what the writer holds, and a waiter
+    /// that gives up leaves nothing behind.
+    pub fn pass_notice(&self) -> Arc<PassNotice> {
+        let mut passes = self.passes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(notice) = passes.iter().find_map(|pass| match pass {
+            Pass::Shared(Notifying(notice)) => Some(Arc::clone(notice)),
+            Pass::Flushed(_) | Pass::Settled(_) => None,
+        }) {
+            drop(passes);
+            self.tell_pass_asked();
+            return notice;
+        }
+        let notice = Arc::<PassNotice>::default();
+        passes.push(Pass::Shared(Notifying(Arc::clone(&notice))));
+        drop(passes);
+        self.ask_pass();
+        notice
+    }
+
+    fn tell_pass_asked(&self) {
+        #[cfg(debug_assertions)]
+        if let Some(asked) = &*self.passes_asked.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = asked.send(());
+        }
+    }
+
+    /// The passes asked for and not yet started.
+    #[cfg(debug_assertions)]
+    pub fn passes_waiting(&self) -> usize {
+        self.passes.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     fn pass(&self, pass: fn(SaveCallback) -> Pass) -> SaveAcknowledgment {
         let (done, ack) = flume::bounded(1);
         self.passes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(pass(done));
-        #[cfg(debug_assertions)]
-        if let Some(asked) = &*self.passes_asked.lock().unwrap_or_else(|e| e.into_inner()) {
-            let _ = asked.send(());
-        }
+        self.ask_pass();
+        ack.into()
+    }
+
+    fn ask_pass(&self) {
+        self.tell_pass_asked();
         if let Err(flume::TrySendError::Disconnected(())) = self.wake.try_send(()) {
             for pass in mem::take(&mut *self.passes.lock().unwrap_or_else(|e| e.into_inner())) {
-                let (Pass::Flushed(done) | Pass::Settled(done)) = pass;
-                let _ = done.send(Err(writer_gone()));
+                match pass {
+                    Pass::Flushed(done) | Pass::Settled(done) => {
+                        let _ = done.send(Err(writer_gone()));
+                    }
+                    Pass::Shared(_) => {}
+                }
             }
         }
-        ack.into()
     }
 
     pub fn submit_permission_mutation(
@@ -1464,6 +1539,7 @@ impl Writer {
                 Pass::Settled(done) => {
                     let _ = done.send(self.settle(usage));
                 }
+                Pass::Shared(_) => {}
             }
         }
         let elapsed = started.elapsed();
@@ -1944,6 +2020,8 @@ mod tests {
     const ENGINE_TOOL_ID: &str = "toolu_1";
     const CONTROL_ERROR_LOST: &str =
         "a save the runtime answered must reach its reader as the runtime's control error";
+    const PASS_WAITERS: usize = 8;
+    const STARTED_PASS_SHARED: &str = "a wait asked after the pass started waits for the next one";
 
     #[test_case(Some(ControlError::Reentrant), ControlError::Reentrant ; "a_refusal_keeps_its_control_error")]
     #[test_case(None, ControlError::Closed ; "a_reply_dropped_unanswered_reads_as_the_session_closing")]
@@ -2547,6 +2625,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(writer.done_rx.is_empty());
+    }
+
+    /// However many wait for the next pass, the writer holds one notice for them, and waiters
+    /// that give up leave nothing behind it.
+    #[test]
+    fn waiters_for_one_pass_share_the_notice_it_gives() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let pause = writer.pause();
+        let notice = writer.pass_notice();
+        let gave_up: Vec<_> = (0..PASS_WAITERS).map(|_| writer.pass_notice()).collect();
+
+        assert!(gave_up.iter().all(|other| Arc::ptr_eq(other, &notice)));
+        drop(gave_up);
+        assert_eq!(writer.passes_waiting(), 1);
+        drop(pause);
+        smol::block_on(notice.given());
+        assert!(
+            !Arc::ptr_eq(&writer.pass_notice(), &notice),
+            "{STARTED_PASS_SHARED}"
+        );
     }
 
     #[test]

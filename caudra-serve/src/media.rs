@@ -29,6 +29,8 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use tokio_util::io::ReaderStream;
 use url::form_urlencoded;
 
@@ -64,9 +66,14 @@ const SNIFF_BYTES: usize = 4096;
 /// How long a media request for a hash no stored session names waits for the saves queued
 /// before it, which the tool result that named the hash may still be in.
 const QUEUED_SAVES_WAIT: Duration = Duration::from_secs(5);
+/// Requests that may wait for the queued saves at once. One past them is answered from what is
+/// stored already.
+const QUEUED_SAVES_WAITERS: usize = 64;
 const HTML_KIND: Kind = ("text/html; charset=utf-8", "html");
 pub(crate) const SVG_KIND: Kind = ("image/svg+xml", "svg");
 pub(crate) const PDF_KIND: Kind = ("application/pdf", "pdf");
+
+static QUEUED_SAVES_ADMISSION: Semaphore = Semaphore::const_new(QUEUED_SAVES_WAITERS);
 
 /// The media routes a page this server served opens with a credential: the
 /// stored bytes and the ticket mints. Every reply runs sandboxed, refusals
@@ -521,13 +528,11 @@ async fn open(
     delivery: Delivery,
     shown_in: Option<SessionId>,
 ) -> Result<MediaFile, Refusal> {
+    let named = || stored_reference(&state, &hash, delivery, shown_in);
+    if !(named().await? || (queued_saves_written(&state.state_dir).await && named().await?)) {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
     spawn_blocking(move || -> Result<MediaFile, Refusal> {
-        let database =
-            SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
-        let referenced = || referenced(&state, &database, &hash, delivery, shown_in);
-        if !(referenced()? || (queued_saves_written(&state.state_dir) && referenced()?)) {
-            return Err(StatusCode::NOT_FOUND.into());
-        }
         let mut file =
             File::open(MediaStore::new(&state.state_dir).path(&hash)).map_err(|error| {
                 if error.kind() == ErrorKind::NotFound {
@@ -543,6 +548,24 @@ async fn open(
         let kind = sniff(&mut file).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         delivery.admit(kind)?;
         Ok(MediaFile { file, size, kind })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+/// [`referenced`] on a database connection of its own, closed before it answers, so no request
+/// holds one while it waits for the writer.
+async fn stored_reference(
+    state: &Arc<NodeState>,
+    hash: &MediaHash,
+    delivery: Delivery,
+    shown_in: Option<SessionId>,
+) -> Result<bool, StatusCode> {
+    let (state, hash) = (Arc::clone(state), hash.clone());
+    spawn_blocking(move || {
+        let database =
+            SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
+        referenced(&state, &database, &hash, delivery, shown_in)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -587,10 +610,16 @@ fn referenced(
 }
 
 /// Waits up to [`QUEUED_SAVES_WAIT`] for the saves this process's sessions queued so far to
-/// reach disk. False when none run here or the writer did not answer in time.
-fn queued_saves_written(state_dir: &StateDir) -> bool {
-    SessionWriter::running(state_dir)
-        .is_some_and(|writer| writer.flushed().recv_timeout(QUEUED_SAVES_WAIT).is_ok())
+/// reach disk, on the notice every waiter for the writer's next pass shares. False when none
+/// run here, the writer did not answer in time, or [`QUEUED_SAVES_WAITERS`] already wait.
+async fn queued_saves_written(state_dir: &StateDir) -> bool {
+    let Ok(_admitted) = QUEUED_SAVES_ADMISSION.try_acquire() else {
+        return false;
+    };
+    let Some(notice) = SessionWriter::running(state_dir).map(|writer| writer.pass_notice()) else {
+        return false;
+    };
+    timeout(QUEUED_SAVES_WAIT, notice.given()).await.is_ok()
 }
 
 /// The kind of `file` from its first bytes, leaving it at its start.
@@ -719,8 +748,9 @@ mod tests {
 
     use super::{
         BYTE_RANGES, CSP, Delivery, FRAME_CSP, FrameTicketReply, INSTANCE_FIELD, NOT_PLAYABLE,
-        NOT_SVG, PLAYBACK_CACHE, PREFIX, PlayTicketReply, SVG_FRAME_CSP, SVG_KIND,
-        frame_ticket_reply, play_ticket_reply, ticketed,
+        NOT_SVG, PLAYBACK_CACHE, PREFIX, PlayTicketReply, QUEUED_SAVES_ADMISSION,
+        QUEUED_SAVES_WAITERS, SVG_FRAME_CSP, SVG_KIND, frame_ticket_reply, play_ticket_reply,
+        ticketed,
     };
     use crate::auth::{PLAYBACK_TICKET_LIFETIME, Principal, TICKET_LIFETIME};
     use crate::devices::DEVICES_PATH;
@@ -738,6 +768,8 @@ mod tests {
     const SECRET: &[u8] = b"a file only a hidden session holds";
     const REWOUND_PAGE_OPENED: &str = "a page only a rewound turn rendered must not open";
     const UNDONE_REWIND_CLOSED: &str = "undoing the rewind must open its turn's page again";
+    const PAST_BOUND_WAITED: &str = "a request past the waiting bound must not wait for the writer";
+    const WAITING_REQUESTS: usize = 4;
     const VIDEO_TYPE: &str = "video/mp4";
     const AUDIO_TYPE: &str = "audio/ogg";
     const FRAME_TICKET: &str = "frame-ticket";
@@ -1347,6 +1379,67 @@ mod tests {
             answered_first.unwrap_or_else(|| reply.recv().unwrap())
         });
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+
+    /// Requests for a hash no session names wait for the paused writer on one shared notice,
+    /// holding no database connection or worker, so a request for a named file still answers.
+    #[test]
+    fn requests_waiting_for_the_writer_hold_up_no_other_request() {
+        let server = TestServer::start();
+        let known = seeded(&server, HTML.as_bytes());
+        let unnamed = unnamed_svg(&server);
+        let writer = SessionWriter::shared(&server.state_dir);
+        let pause = writer.pause();
+        let download = |path: &str| {
+            server
+                .send(Method::GET, path, |request| {
+                    request.bearer_auth(server.device_token())
+                })
+                .status
+        };
+
+        thread::scope(|scope| {
+            let waiting: Vec<_> = (0..WAITING_REQUESTS)
+                .map(|_| scope.spawn(|| download(&unnamed)))
+                .collect();
+            for _ in 0..WAITING_REQUESTS {
+                pause.passes().recv().unwrap();
+            }
+            assert_eq!(download(&known), StatusCode::OK);
+            assert_eq!(writer.passes_waiting(), 1);
+            drop(pause);
+            for request in waiting {
+                assert_eq!(request.join().unwrap(), StatusCode::NOT_FOUND);
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_past_the_waiting_bound_answers_from_what_is_stored() {
+        let server = TestServer::start();
+        seeded(&server, HTML.as_bytes());
+        let unnamed = unnamed_svg(&server);
+        let writer = SessionWriter::shared(&server.state_dir);
+        let pause = writer.pause();
+        let _waiting = QUEUED_SAVES_ADMISSION
+            .try_acquire_many(QUEUED_SAVES_WAITERS as u32)
+            .unwrap();
+
+        let reply = server.send(Method::GET, &unnamed, |request| {
+            request.bearer_auth(server.device_token())
+        });
+
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert!(pause.passes().is_empty(), "{PAST_BOUND_WAITED}");
+    }
+
+    /// A stored SVG no session names.
+    fn unnamed_svg(server: &TestServer) -> String {
+        let hash = MediaStore::new(&server.state_dir)
+            .put(SVG.as_bytes())
+            .unwrap()
+            .sha256;
+        format!("{SELF_PREFIX}{PREFIX}{hash}")
     }
 
     /// What a running `code` call published, which no save names until the call ends.
