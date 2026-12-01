@@ -1468,12 +1468,14 @@ mod tests {
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
     }
 
-    /// Images and drawings a snippet showed load as files while it runs, never as pages.
-    #[test_case("", StatusCode::OK; "as_its_bytes")]
-    #[test_case(FRAME_TICKET, StatusCode::NOT_FOUND; "never_as_a_page")]
-    fn a_running_calls_image_opens_as_a_file(route: &str, status: StatusCode) {
+    /// Images and drawings a snippet showed load as files while it runs. A saved file is never a
+    /// page, even one of HTML.
+    #[test_case(PNG, "", StatusCode::OK; "an_image_as_its_bytes")]
+    #[test_case(HTML.as_bytes(), "", StatusCode::OK; "html_as_its_bytes")]
+    #[test_case(HTML.as_bytes(), FRAME_TICKET, StatusCode::NOT_FOUND; "html_never_as_a_page")]
+    fn a_running_calls_saved_file_opens_as_a_file(bytes: &[u8], route: &str, status: StatusCode) {
         let server = TestServer::start();
-        let running = Running::start(&server, PNG, |media| ToolOutput::SavedImage {
+        let running = Running::start(&server, bytes, |media| ToolOutput::SavedImage {
             path: SAVED_PATH.into(),
             text: String::new(),
             media: Some(media),
