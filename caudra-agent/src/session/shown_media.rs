@@ -17,7 +17,7 @@ use caudra_storage::media::{MediaHash, StoredImage, StoredMedia};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use tracing::warn;
 
-use crate::session::live_media::Served;
+use crate::session::live_media::{self, Served};
 use crate::types::ToolOutput;
 use crate::{StoredSession, history_tool_call_ids};
 
@@ -221,6 +221,21 @@ pub fn saved_session_shows(
         media,
     });
     Ok(shown)
+}
+
+/// Whether `session` already shows `hash` as a file: in what a call it runs here published, or in
+/// its saved record. A prompt from a controller may name a stored file by reference only then, so
+/// a controller that knows the hash of another session's file gets no copy of it.
+pub fn session_shows_file(dir: &StateDir, session: SessionId, hash: &MediaHash) -> bool {
+    if live_media::publishers(dir, hash, Served::File).contains(&session) {
+        return true;
+    }
+    SessionDatabase::open_read_only(dir)
+        .and_then(|database| saved_session_shows(&database, session, hash, Served::File))
+        .unwrap_or_else(|error| {
+            warn!(session_id = %session, %error, "showing no media of a saved session that cannot be read");
+            false
+        })
 }
 
 /// Whether any saved session `visible` lets through shows `hash` in a form `served` serves, the
