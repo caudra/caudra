@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
 import type { NodeInstance } from "@/nodes/api"
-import type { Envelope, SettingField, SettingsSchema } from "@/settings/api"
+import type { Envelope, SettingField, SettingsSchema, Stored } from "@/settings/api"
 import {
   aboveMax,
+  codeSpans,
   belowMin,
   DUPLICATE_ITEM,
   EMPTY_SECRET,
@@ -13,6 +14,8 @@ import {
   NOT_A_CHOICE,
   NOT_A_DECIMAL,
   NOT_A_NUMBER,
+  OFF,
+  ON,
   overrideNote,
   parseInput,
   pendingEdits,
@@ -22,6 +25,9 @@ import {
   SECRET_SET,
   SECRET_UNSET,
   secretState,
+  segmented,
+  shownDefault,
+  storedText,
   STALE,
   unsentDrafts,
   type Draft,
@@ -202,4 +208,34 @@ describe("savedNotice", () => {
   test("a change for new sessions says so", () => {
     expect(savedNotice({ revision: REVISION, changed: [{ key: SWITCH.key, applies: "new_session" }] }, [])).toContain("New sessions")
   })
+})
+
+test.each<[string, Stored, string]>([
+  ["a list joins its items", { state: "value", value: ["a", "b"] }, "a, b"],
+  ["a switch reads on", { state: "value", value: true }, ON],
+  ["a switch reads off", { state: "value", value: false }, OFF],
+  ["a number reads as written", { state: "value", value: 2.5 }, "2.5"],
+  ["a secret's reference shows as written", { state: "reference", reference: REFERENCE }, REFERENCE],
+  ["a hidden secret shows only that it is set", { state: "hidden" }, SECRET_SET],
+])("what a project file sets reads plainly: %s", (_, stored, shown) => {
+  expect(storedText(stored)).toBe(shown)
+})
+
+test.each<[string, string[], boolean]>([
+  ["a few short choices fit a row of buttons", ["auto", "on", "off"], true],
+  ["five choices take a menu", ["a", "b", "c", "d", "e"], false],
+  ["long choices take a menu", ["relay_without_udp", "websocket_only"], false],
+])("%s", (_, choices, expected) => {
+  expect(segmented(field({ kind: "choice", choices }))).toBe(expected)
+})
+
+test.each<[string, string, { text: string; code: boolean }[]]>([
+  ["code between backticks", "Set `auto` here", [{ text: "Set ", code: false }, { text: "auto", code: true }, { text: " here", code: false }]],
+  ["a backtick left open keeps the text whole", "a ` b", [{ text: "a ` b", code: false }]],
+])("a description splits into %s", (_, text, spans) => {
+  expect(codeSpans(text)).toEqual(spans)
+})
+
+test.each<[string | null, string | null]>([["[]", null], ["", null], [null, null], ["auto", "auto"]])("the default %p shows as %p", (text, shown) => {
+  expect(shownDefault(field({ default_text: text }))).toBe(shown)
 })

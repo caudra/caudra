@@ -5,6 +5,7 @@
 //! node serves it as JSON.
 
 mod field;
+mod labels;
 mod overrides;
 mod precedence;
 mod timing;
@@ -29,6 +30,7 @@ pub use field::{
     current_bool, current_choice, current_list, editable_fields, key_path, list_value, next_choice,
     written_text,
 };
+use labels::field_label;
 pub use overrides::{CommandLine, FromEnv, env_switch, env_whole_number};
 pub use precedence::{EnvReader, InForce, Overrides, Source};
 pub use timing::{Applies, ApplyTiming, NOW_KEYS, apply_timing, timing_of};
@@ -65,6 +67,9 @@ pub struct SettingsTable {
     pub path: &'static [&'static str],
     pub fields: &'static [ConfigField],
     pub docs: &'static str,
+    /// What a settings page calls the table, and one line on what it holds.
+    pub title: &'static str,
+    pub summary: &'static str,
 }
 
 const WEB: Section = Section {
@@ -74,6 +79,8 @@ const WEB: Section = Section {
         path: &["web"],
         fields: WebConfig::FIELDS,
         docs: "configuration#web",
+        title: "Web access",
+        summary: "How webfetch and websearch reach the web.",
     }],
 };
 /// Served to a node's settings page only: the terminal edits `[websearch]` on its Web tab with
@@ -86,31 +93,43 @@ const WEBSEARCH: Section = Section {
             path: &[WEBSEARCH_KEY],
             fields: WebsearchConfig::FIELDS,
             docs: "configuration#websearch",
+            title: "Web search",
+            summary: "Which search backends answer, and in what order.",
         },
         SettingsTable {
             path: &[WEBSEARCH_KEY, "searxng"],
             fields: WebsearchBackendName::Searxng.fields(),
             docs: "configuration#websearch-searxng",
+            title: "SearXNG",
+            summary: "A SearXNG instance, and how to sign in to it.",
         },
         SettingsTable {
             path: &[WEBSEARCH_KEY, "exa"],
             fields: WebsearchBackendName::Exa.fields(),
             docs: "configuration#websearch-exa",
+            title: "Exa",
+            summary: "Exa's search API.",
         },
         SettingsTable {
             path: &[WEBSEARCH_KEY, "brave"],
             fields: WebsearchBackendName::Brave.fields(),
             docs: "configuration#websearch-brave",
+            title: "Brave Search",
+            summary: "Brave's search API.",
         },
         SettingsTable {
             path: &[WEBSEARCH_KEY, "kagi"],
             fields: WebsearchBackendName::Kagi.fields(),
             docs: "configuration#websearch-kagi",
+            title: "Kagi",
+            summary: "Kagi's search API.",
         },
         SettingsTable {
             path: &[WEBSEARCH_KEY, "serpapi"],
             fields: WebsearchBackendName::Serpapi.fields(),
             docs: "configuration#websearch-serpapi",
+            title: "SerpApi",
+            summary: "Google or Bing results through SerpApi.",
         },
     ],
 };
@@ -121,6 +140,8 @@ const GENERAL: Section = Section {
         path: &[],
         fields: TOP_LEVEL_FIELDS,
         docs: "configuration#top-level",
+        title: "Session defaults",
+        summary: "The modes every new session starts in.",
     }],
 };
 const UI: Section = Section {
@@ -130,6 +151,8 @@ const UI: Section = Section {
         path: &["ui"],
         fields: UiConfig::FIELDS,
         docs: "configuration#ui",
+        title: "Terminal UI",
+        summary: "How the terminal UI looks and behaves.",
     }],
 };
 const AGENT: Section = Section {
@@ -140,11 +163,15 @@ const AGENT: Section = Section {
             path: &["agent"],
             fields: AgentConfig::FIELDS,
             docs: "configuration#agent",
+            title: "Agent",
+            summary: "Tool limits, reminders, and what the agent does in the background.",
         },
         SettingsTable {
             path: &["agent", "messaging"],
             fields: MessagingConfig::FIELDS,
             docs: "configuration#agent-messaging",
+            title: "Messaging",
+            summary: "Limits on messages between agent sessions, and the hub's message history.",
         },
     ],
 };
@@ -155,6 +182,8 @@ const SKILLS: Section = Section {
         path: &["plugins", "skill"],
         fields: SKILL_OPTIONS,
         docs: "configuration#plugins-skill",
+        title: "Built-in skills",
+        summary: "The skills Caudra offers the model without an install.",
     }],
 };
 const PROVIDER: Section = Section {
@@ -164,6 +193,8 @@ const PROVIDER: Section = Section {
         path: &["provider"],
         fields: ProviderConfig::FIELDS,
         docs: "configuration#provider",
+        title: "Models",
+        summary: "The default model, which models may run, and request timeouts.",
     }],
 };
 const STORAGE: Section = Section {
@@ -174,16 +205,22 @@ const STORAGE: Section = Section {
             path: &["storage"],
             fields: StorageConfig::FIELDS,
             docs: "configuration#storage",
+            title: "Logs and sessions",
+            summary: "Log files, session loading, and input history.",
         },
         SettingsTable {
             path: &["storage", "snapshots"],
             fields: SnapshotsConfig::FIELDS,
             docs: "configuration#storage-snapshots",
+            title: "File change records",
+            summary: "What a file revert can undo.",
         },
         SettingsTable {
             path: &["storage", "retention"],
             fields: RetentionConfig::FIELDS,
             docs: "configuration#storage-retention",
+            title: "Retention",
+            summary: "How often old sessions are swept.",
         },
     ],
 };
@@ -194,6 +231,8 @@ const WORKTREES: Section = Section {
         path: &["worktrees"],
         fields: WorktreesConfig::FIELDS,
         docs: "configuration#worktrees",
+        title: "Worktrees",
+        summary: "What creates worktrees for /worktree, and where they go.",
     }],
 };
 const AUTOPILOT: Section = Section {
@@ -203,6 +242,8 @@ const AUTOPILOT: Section = Section {
         path: &["autopilot"],
         fields: AutopilotConfig::FIELDS,
         docs: "configuration#autopilot",
+        title: "Autopilot limits",
+        summary: "Caps on one autopilot engagement.",
     }],
 };
 const AUTOMATIONS: Section = Section {
@@ -212,6 +253,8 @@ const AUTOMATIONS: Section = Section {
         path: &["automations"],
         fields: AutomationsConfig::FIELDS,
         docs: "configuration#automations",
+        title: "Automations",
+        summary: "What automations may start and reach.",
     }],
 };
 
@@ -463,6 +506,8 @@ pub struct SectionSchema {
 pub struct TableSchema {
     pub path: &'static [&'static str],
     pub docs: &'static str,
+    pub title: &'static str,
+    pub summary: &'static str,
     pub fields: Vec<FieldSchema>,
 }
 
@@ -471,6 +516,8 @@ pub struct FieldSchema {
     /// The dotted path an edit names the key by.
     pub key: String,
     pub name: &'static str,
+    /// What a settings page calls the key, its `name` when no label is listed.
+    pub label: &'static str,
     pub kind: FieldKind,
     /// The default as a value, `None` when only `default_text` can state it or the key is
     /// secret.
@@ -512,8 +559,10 @@ fn table_schema(table: &'static SettingsTable) -> TableSchema {
                 table: table.path,
                 field,
             };
+            let path = key.path();
             Some(FieldSchema {
-                key: key.path(),
+                label: field_label(&path).unwrap_or(field.name),
+                key: path,
                 name: field.name,
                 kind: key.kind()?,
                 default: SettingValue::default_of(field).filter(|_| !field.secret),
@@ -533,6 +582,8 @@ fn table_schema(table: &'static SettingsTable) -> TableSchema {
     TableSchema {
         path: table.path,
         docs: table.docs,
+        title: table.title,
+        summary: table.summary,
         fields,
     }
 }
@@ -616,6 +667,8 @@ mod tests {
             ..ConfigField::GLOBAL
         }],
         docs: "",
+        title: "",
+        summary: "",
     };
     /// A global `caudra.toml` with [`CANARY`] in every credential key it can hold.
     fn canary_config() -> String {
@@ -856,6 +909,22 @@ api_key = "{CANARY}"
                 &json!(false)
             )
         );
+    }
+
+    #[test]
+    fn every_served_key_and_table_has_a_label_of_its_own() {
+        let unlabelled: Vec<String> = tables()
+            .flat_map(|table| {
+                editable_fields(table.fields).map(|field| key_path(table.path, field))
+            })
+            .filter(|path| field_label(path).is_none())
+            .chain(
+                tables()
+                    .filter(|table| table.title.is_empty() || table.summary.is_empty())
+                    .map(|table| table.docs.to_owned()),
+            )
+            .collect();
+        assert_eq!(unlabelled, Vec::<String>::new());
     }
 
     #[test]

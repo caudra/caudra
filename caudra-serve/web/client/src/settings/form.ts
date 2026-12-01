@@ -1,6 +1,6 @@
 import { Refused } from "@/lib/api"
 import { PROCESS_KINDS, type NodeInstance } from "@/nodes/api"
-import { refusalSchema, type Applies, type Envelope, type Problem, type SettingEdit, type SettingField, type SettingsSchema, type SettingValue, type Written } from "@/settings/api"
+import { refusalSchema, type Applies, type Envelope, type Problem, type SettingEdit, type SettingField, type SettingsSchema, type SettingsTable, type SettingValue, type Source, type Stored, type Written } from "@/settings/api"
 
 /** The statuses a node refuses a write with: a stale revision, and a file it cannot write now. */
 export const STALE_STATUS = 412
@@ -24,6 +24,68 @@ export const APPLIES_TEXT: Record<Applies, string> = {
   now: "Applies at once",
   new_session: "Applies to new sessions. A running terminal session picks it up after /reload",
   restart: "Applies after a restart",
+}
+export const SOURCE_LABELS: Record<Source, string> = { default: "Default", global: "Global", project: "Project", env: "Environment", cli: "Command line" }
+export const SOURCE_DETAIL: Record<Source, string> = {
+  default: "No file sets this key, so its default is in force.",
+  global: "The global caudra.toml sets this key. This page edits that file.",
+  project: "The project's caudra.toml sets this key, which wins over the global file in that project.",
+  env: "An environment variable sets this key in the node's server process.",
+  cli: "A command-line option sets this key in the node's server process.",
+}
+export const PROJECT_ONLY_ANNOTATES = "The form edits the global caudra.toml. A key the project sets shows its value, which wins in that project."
+export const GLOBAL_ONLY = "Global only"
+export const GLOBAL_ONLY_DETAIL = "A project's caudra.toml cannot set this key."
+export const lockedBy = (holder: string) => `Locked by ${holder}`
+/** The longest a key's choices may spell, together, to show as one row of buttons rather than a menu. */
+const SEGMENTED_CHOICE_CHARACTERS = 28
+const SEGMENTED_CHOICES = 4
+const TOP_LEVEL = "Top level"
+const CODE_MARK = "`"
+/** The default an empty list states, which the page leaves out. */
+const EMPTY_LIST = "[]"
+export const ON = "On"
+export const OFF = "Off"
+
+export function fieldLabel(field: SettingField): string {
+  return field.label ?? field.name
+}
+
+export function tableTitle(table: SettingsTable): string {
+  return table.title ?? (table.path.join(".") || TOP_LEVEL)
+}
+
+/** Whether a choice key's choices fit one row of buttons. */
+export function segmented(field: SettingField): boolean {
+  return field.choices.length <= SEGMENTED_CHOICES && field.choices.join("").length <= SEGMENTED_CHOICE_CHARACTERS
+}
+
+/** The default the page states for `field`, null when it has none worth stating: a secret's, or an empty list. */
+export function shownDefault(field: SettingField): string | null {
+  const text = field.default_text
+  return text === null || text === "" || text === EMPTY_LIST ? null : text
+}
+
+/** `text` split at its backticks, which mark code in a key's description as in the configuration reference. Text
+ * with a backtick left open stays whole. */
+export function codeSpans(text: string): { text: string; code: boolean }[] {
+  const parts = text.split(CODE_MARK)
+  if (parts.length % 2 === 0) return [{ text, code: false }]
+  return parts.map((part, index) => ({ text: part, code: index % 2 === 1 })).filter((span) => span.text !== "")
+}
+
+/** What a file holds for a key, as the page may show it. A secret shows only its reference or that it is set. */
+export function storedText(stored: Stored): string {
+  switch (stored.state) {
+    case "value":
+      return Array.isArray(stored.value) ? stored.value.join(", ") : typeof stored.value === "boolean" ? (stored.value ? ON : OFF) : String(stored.value)
+    case "reference":
+      return stored.reference
+    case "hidden":
+      return SECRET_SET
+    case "raw":
+      return stored.toml
+  }
 }
 
 /** What the form holds for a key the user changed: a value as typed, or the key removed, so the default applies. */

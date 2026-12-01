@@ -224,6 +224,7 @@ button, [role="button"] { touch-action: manipulation; }
   button, [role="button"], [role="combobox"], input { min-height: 44px; }
   button, [role="button"] { min-width: 44px; }
   [data-dense] :is(button, [role="button"]) { min-height: 0; min-width: 0; }
+  :is([data-slot="switch"], [data-slot="checkbox"]) { min-height: 0; min-width: 0; }
   input, textarea, select { font-size: 16px; }
   [data-slot="sidebar-group-label"] { height: 44px; }
   [data-slot="select-item"],
