@@ -3,7 +3,7 @@ import { RefreshControl, ScrollView, Text, View } from "react-native"
 import { Stack, useLocalSearchParams } from "expo-router"
 
 import type { Account } from "@/accounts/api"
-import { accountStates, NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage } from "@/accounts/usage"
+import { accountName, accountStates, NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage } from "@/accounts/usage"
 import { useAccounts } from "@/headless/use-accounts"
 import { useApp } from "@/store"
 import { ServerScreen } from "~/servers/server-screen"
@@ -26,7 +26,7 @@ const UNPRICED = "Some turns have no reported price."
 function AccountRow({ account }: { account: Account }) {
   return <View className="gap-3 rounded-lg border border-border p-4">
     <View>
-      <Text className="text-base font-semibold text-foreground">{account.name}</Text>
+      <Text className="text-base font-semibold text-foreground">{accountName(account)}</Text>
       <Text className="text-sm text-muted-foreground">{[accountStates[account.state], account.plan, account.pinned && "Pinned"].filter(Boolean).join(" · ")}</Text>
     </View>
     {account.windows.map(window => <View key={window.label} className="gap-1">

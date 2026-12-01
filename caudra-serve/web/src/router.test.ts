@@ -2,11 +2,12 @@ import { expect, mock, test } from "bun:test"
 import { createMemoryHistory } from "@tanstack/react-router"
 
 import { SELF_NODE } from "@/lib/node"
-import { appRouter, routedSession, routerSessionRoute, takePromptLink } from "#web/router"
+import { appRouter, followFocusedChat, onFleetPage, routedSession, routerSessionRoute, syncSessionRoute, takePromptLink } from "#web/router"
 import type { AppState, AppStore } from "@/store"
 
 const LEGACY_SESSION = "4Qm8Mfo2VLLqDxkCzGtGv3"
 const SESSION = "ses_0vkjvr2phecyyz4a0pmkzqbyq8"
+const OTHER_SESSION = "ses_1vkjvr2phecyyz4a0pmkzqbyq8"
 const storage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined }
 
 test.each([
@@ -73,4 +74,104 @@ test("any other address opens nothing", async () => {
 
   expect(openCenterTab).not.toHaveBeenCalled()
   expect(routedSession(router)).toBe("session-1")
+})
+
+test.each([
+  ["/nodes", true],
+  ["/nodes/self/overview", true],
+  [`/nodes/${"g".repeat(43)}/accounts`, true],
+  ["/hub/devices", true],
+  ["/hub/integrations", true],
+  ["/hub/connect", true],
+  ["/hub/push", true],
+  ["/", false],
+  [`/sessions/${SESSION}`, false],
+] as const)("%s is a fleet page: %p", (path, fleet) => {
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  expect(onFleetPage(router, path)).toBe(fleet)
+})
+
+test("a node's address without a section opens its overview in place", async () => {
+  const history = createMemoryHistory({ initialEntries: ["/nodes/self"] })
+  const router = appRouter(history)
+  await router.load()
+
+  expect(router.state.location.pathname).toBe("/nodes/self/overview")
+  expect(history.length).toBe(1)
+})
+
+/** A router at a session, and a store that counts what resumed it. */
+async function sessionThenFleet() {
+  const history = createMemoryHistory({ initialEntries: [`/sessions/${SESSION}?panel=files`] })
+  const router = appRouter(history)
+  await router.load()
+  const resume = mock(() => undefined)
+  const store = { getState: () => ({ connection: "online", resume }) } as unknown as AppStore
+  syncSessionRoute(router, store)
+  await router.navigate({ to: "/nodes" })
+  return { history, router, resume }
+}
+
+test("a fleet page keeps the session the workspace showed, and coming back resumes nothing", async () => {
+  const { router, resume } = await sessionThenFleet()
+
+  expect(routedSession(router)).toBe(SESSION)
+  router.history.back()
+  await router.load()
+
+  expect(router.state.location.pathname).toBe(`/sessions/${SESSION}`)
+  expect(resume).not.toHaveBeenCalled()
+})
+
+test("a fleet page loaded first keeps its address until the workspace shows, which then follows the focused chat", async () => {
+  const history = createMemoryHistory({ initialEntries: ["/nodes"] })
+  const router = appRouter(history)
+  await router.load()
+
+  expect(followFocusedChat(router, storage, SESSION, true)).toBe(false)
+  expect(router.latestLocation.pathname).toBe("/nodes")
+
+  await router.navigate({ to: "/" })
+  expect(followFocusedChat(router, storage, SESSION, true)).toBe(true)
+  await router.load()
+  expect(routedSession(router)).toBe(SESSION)
+})
+
+test.each([
+  ["an address naming a session wins on the first call", true, SESSION],
+  ["a later focus moves the address", false, OTHER_SESSION],
+] as const)("%s", async (_, first, routed) => {
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
+  await router.load()
+
+  followFocusedChat(router, storage, OTHER_SESSION, first)
+  await router.load()
+
+  expect(routedSession(router)).toBe(routed)
+})
+
+test("no focused chat leaves the session for Home", async () => {
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}?panel=files`] }))
+  await router.load()
+
+  followFocusedChat(router, storage, null, false)
+  await router.load()
+
+  expect(router.state.location.pathname).toBe("/")
+  expect(router.state.location.search).toEqual({ panel: "files" })
+})
+
+test("the shown session stays put on a fleet page, and another one leaves it with the page kept in the history", async () => {
+  const { history, router, resume } = await sessionThenFleet()
+  const route = routerSessionRoute(router, storage)
+
+  route.write(SESSION, true)
+  expect(router.latestLocation.pathname).toBe("/nodes")
+
+  route.write(OTHER_SESSION, true)
+  await router.load()
+
+  expect(routedSession(router)).toBe(OTHER_SESSION)
+  expect(history.length).toBe(3)
+  expect(resume).toHaveBeenCalledTimes(1)
 })

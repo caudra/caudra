@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 
 use super::binding::{self, ELBOW_ARROWS};
 use super::element::{
-    Element, Elements, End, FRAME, MAGIC_FRAME, STICKY_NOTE, TEXT, now_millis, random_integer,
+    Element, Elements, End, FRAME, FRAME_ID, MAGIC_FRAME, STICKY_NOTE, TEXT, now_millis,
+    random_integer,
 };
 use super::index::sync_invalid_indices;
 use super::measure::{Metrics, metrics};
@@ -31,7 +32,6 @@ const ID_SEPARATOR: char = ',';
 const LABEL: &str = "label";
 const TEXT_FIELD: &str = "text";
 const POINTS: &str = "points";
-const FRAME_ID: &str = "frameId";
 /// Fields the drawing keeps itself: identity, order, history and the links between elements.
 const KEPT: [&str; 17] = [
     "id",
@@ -266,6 +266,7 @@ impl Scene {
         mut elements: Elements,
         camera: Option<Camera>,
     ) -> Result<Change, DrawingError> {
+        elements.frames_after_children();
         sync_invalid_indices(elements.list_mut())?;
         let count = elements.len();
         if count > MAX_ELEMENTS {
@@ -997,6 +998,70 @@ mod tests {
             .filter_map(|element| element.str("index"))
             .collect();
         assert_eq!(keys, ["a0", "a1", "a2"]);
+    }
+
+    /// The ids of `scene`'s elements in file order, once their order keys are checked to ascend.
+    fn ordered_ids(scene: &Scene) -> Vec<&str> {
+        let list = scene.elements().list();
+        let keys: Vec<&str> = list
+            .iter()
+            .filter_map(|element| element.str("index"))
+            .collect();
+        assert_eq!(keys.len(), list.len(), "every element has a key");
+        assert!(
+            keys.windows(2).all(|pair| pair[0] < pair[1]),
+            "{keys:?} are out of order"
+        );
+        list.iter().map(Element::id).collect()
+    }
+
+    #[test]
+    fn a_created_frame_goes_after_its_children() {
+        let scene = drawing(json!([
+            { "type": "frame", "id": "f", "children": ["a", "b"] },
+            { "type": "rectangle", "id": "a" },
+            { "type": "rectangle", "id": "b", "x": 200 },
+            { "type": "ellipse", "id": "c", "x": 900 },
+        ]));
+        assert_eq!(ordered_ids(&scene), ["a", "b", "f", "c"]);
+    }
+
+    #[test]
+    fn an_added_frame_goes_after_its_children() {
+        let mut scene = drawing(json!([{ "type": "ellipse", "id": "x" }]));
+        scene
+            .add(&[
+                json!({ "type": "frame", "id": "f", "children": ["a"] }),
+                json!({ "type": "rectangle", "id": "a" }),
+            ])
+            .expect("the frame is added");
+        assert_eq!(ordered_ids(&scene), ["x", "a", "f"]);
+    }
+
+    #[test]
+    fn a_shape_updated_into_a_frame_goes_before_it() {
+        let mut scene = drawing(json!([
+            { "type": "frame", "id": "f", "children": ["a"] },
+            { "type": "rectangle", "id": "a" },
+            { "type": "rectangle", "id": "b", "x": 50 },
+        ]));
+        scene
+            .update("b", &props(json!({ "frameId": "f" })))
+            .expect("the shape moves into the frame");
+        assert_eq!(ordered_ids(&scene), ["a", "b", "f"]);
+    }
+
+    #[test]
+    fn deleting_a_child_keeps_its_frame_after_the_rest() {
+        let mut scene = drawing(json!([
+            { "type": "frame", "id": "f", "children": ["a", "b"] },
+            { "type": "rectangle", "id": "a" },
+            { "type": "rectangle", "id": "b", "x": 200 },
+        ]));
+        scene
+            .delete(&["a".to_owned()])
+            .expect("the child is deleted");
+        assert_eq!(ordered_ids(&scene), ["b", "f"]);
     }
 
     #[test]

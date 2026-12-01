@@ -3788,6 +3788,7 @@ fn peer_message_copies_as_its_own_fenced_section() {
             ingress: false,
             automation: None,
             assignment: None,
+            topic_thread: None,
             commission: None,
             sender_machine: None,
             thread: None,
@@ -3829,6 +3830,7 @@ fn a_click_on_a_reports_watch_row_asks_for_the_assignees_live_view() {
             ingress: false,
             automation: None,
             assignment: None,
+            topic_thread: None,
             commission: Some(Box::new(PeerCommission {
                 id: commission.to_string(),
                 deadline_ms: None,

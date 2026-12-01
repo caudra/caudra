@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use tracing::{info, warn};
 
 use super::{Change, ConfigFormat, Stamp, migrate};
-use crate::atomic_file::{self, AtomicFileError};
+use crate::atomic_file::{self, AtomicFileError, Locking};
 
 const NOT_UTF8: &str = "the file is not valid UTF-8";
 const WOULD_NOT_LOAD: &str = "the upgraded file would not load, so the original was left unchanged";
@@ -25,11 +25,16 @@ const BACKUP_FAILED: &str = "it could not be backed up first";
 
 /// Whether a file's upgraded text, read from `path`, loads with its real parser.
 pub type Validator = fn(&Path, &str) -> Result<(), String>;
+/// Keeps elsewhere in `state_dir` what an upgrade of the file at `path`
+/// from its `original` text drops, before the upgrade is written. An error
+/// leaves the file as it is.
+pub type BeforeRewrite = fn(&StateDir, &Path, &str) -> Result<(), String>;
 
 /// A config file an upgrade on disk covers.
 pub struct UpgradableFile {
     pub format: &'static ConfigFormat,
     pub validate: Validator,
+    pub before_rewrite: Option<BeforeRewrite>,
 }
 
 /// What an upgrade on disk did with one file that was not current.
@@ -324,7 +329,7 @@ impl Upgrader<'_> {
                 }
             }
         }
-        match self.commit(name, path, &candidate) {
+        match self.commit(file, path, &candidate) {
             Ok(backup) => Some(Outcome::Upgraded {
                 file: name,
                 from: candidate.from,
@@ -348,21 +353,30 @@ impl Upgrader<'_> {
 
     fn commit(
         &self,
-        file: &'static str,
+        file: &UpgradableFile,
         path: &Path,
         candidate: &Candidate,
     ) -> Result<PathBuf, AtomicFileError> {
-        atomic_file::commit_after(path, &candidate.revision, candidate.text.as_bytes(), || {
-            back_up_config(
-                self.state_dir,
-                self.scope,
-                file,
-                candidate.from,
-                candidate.original.as_bytes(),
-                Timestamp::now(),
-            )
-            .map_err(|error| io::Error::other(format!("{BACKUP_FAILED}: {error}")))
-        })
+        atomic_file::commit_after(
+            path,
+            &candidate.revision,
+            candidate.text.as_bytes(),
+            Locking::BestEffort,
+            || {
+                if let Some(keep) = file.before_rewrite {
+                    keep(self.state_dir, path, &candidate.original).map_err(io::Error::other)?;
+                }
+                back_up_config(
+                    self.state_dir,
+                    self.scope,
+                    file.format.file,
+                    candidate.from,
+                    candidate.original.as_bytes(),
+                    Timestamp::now(),
+                )
+                .map_err(|error| io::Error::other(format!("{BACKUP_FAILED}: {error}")))
+            },
+        )
         .map(|(_, backup)| backup)
     }
 }
@@ -429,19 +443,28 @@ mod tests {
         UpgradableFile {
             format: &BEHIND,
             validate: accepts,
+            before_rewrite: None,
         },
         UpgradableFile {
             format: &UNSTAMPED_FORMAT,
             validate: accepts,
+            before_rewrite: None,
         },
     ];
     const REJECTING: &[UpgradableFile] = &[UpgradableFile {
         format: &BEHIND,
         validate: rejects,
+        before_rewrite: None,
     }];
     const EDITED_ONCE: &[UpgradableFile] = &[UpgradableFile {
         format: &BEHIND,
         validate: edits_once,
+        before_rewrite: None,
+    }];
+    const NOT_KEPT: &[UpgradableFile] = &[UpgradableFile {
+        format: &BEHIND,
+        validate: accepts,
+        before_rewrite: Some(keeps_nothing),
     }];
 
     thread_local! {
@@ -457,6 +480,11 @@ mod tests {
     }
 
     fn rejects(_: &Path, _: &str) -> Result<(), String> {
+        Err(REJECTED.to_owned())
+    }
+
+    fn keeps_nothing(_: &StateDir, _: &Path, original: &str) -> Result<(), String> {
+        assert_eq!(original, LEGACY);
         Err(REJECTED.to_owned())
     }
 
@@ -528,6 +556,20 @@ mod tests {
             latest: 2,
             holders,
         }
+    }
+
+    #[test]
+    fn a_file_whose_dropped_values_cannot_be_kept_stays_as_it_is() {
+        let fixture = Fixture::new(&[(BEHIND_FILE, LEGACY)]);
+
+        let report = fixture.upgrade(NOT_KEPT);
+
+        assert!(
+            matches!(&report.outcomes[..], [Outcome::Failed { error, .. }] if error.contains(REJECTED)),
+            "{report:?}"
+        );
+        assert_eq!(fixture.contents(BEHIND_FILE), LEGACY);
+        assert!(fixture.backups().is_empty());
     }
 
     #[test]

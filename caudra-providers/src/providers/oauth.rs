@@ -5,13 +5,15 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
-    AccountId, StoredSecret, load_account, save_account_tokens_locked, try_lock_account,
+    AccountId, AccountName, StoredSecret, load_account, save_account_tokens_locked,
+    try_lock_account,
 };
 use caudra_storage::auth::OAuthTokens;
 use serde_json::Value;
 use tracing::warn;
 
 use crate::AgentError;
+use crate::accounts::hub::{Lease, hub_credentials};
 use crate::accounts::{AccountCredential, AccountSecret, CredentialSource};
 
 const LOCK_POLL_MIN_MS: u64 = 25;
@@ -36,45 +38,107 @@ impl<'a> RefreshReason<'a> {
     }
 }
 
-/// Where an account read from storage lives, so the provider signing in as
-/// it can refresh its tokens and re-read what a later login replaced.
+/// Where an account's credential lives, so the provider signing in as it
+/// can refresh its tokens and re-read what a later login replaced: the
+/// account store on this machine, or the hub that lends it.
 #[derive(Clone)]
-pub(crate) struct AccountStore {
-    storage: StateDir,
-    id: AccountId,
+pub(crate) enum AccountStore {
+    Local {
+        storage: StateDir,
+        id: AccountId,
+    },
+    Hub {
+        hub: String,
+        provider: String,
+        account: AccountName,
+    },
 }
 
 impl AccountStore {
     pub(crate) fn new(storage: StateDir, id: AccountId) -> Self {
-        Self { storage, id }
+        Self::Local { storage, id }
     }
 
     /// `None` for a credential from the environment or `providers.toml`,
     /// which Caudra can neither refresh nor re-read.
     pub(crate) fn for_account(account: &AccountCredential) -> Result<Option<Self>, AgentError> {
-        if account.source != CredentialSource::Stored {
-            return Ok(None);
+        match &account.source {
+            CredentialSource::Stored => {
+                Ok(Some(Self::new(StateDir::resolve()?, account.id.clone())))
+            }
+            CredentialSource::Hub { hub, account: lent } => Ok(Some(Self::Hub {
+                hub: hub.clone(),
+                provider: account.id.provider.clone(),
+                account: lent.clone(),
+            })),
+            CredentialSource::Env(_) | CredentialSource::Config => Ok(None),
         }
-        Ok(Some(Self::new(StateDir::resolve()?, account.id.clone())))
     }
 
+    /// A fresh token. A hub account's comes from the hub, which alone
+    /// refreshes it: the lease held unless it is near expiry or the token
+    /// the provider refused, and otherwise a new one.
     pub(crate) fn refresh(
         &self,
         reason: RefreshReason<'_>,
         refresh: impl Fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>,
     ) -> Result<OAuthTokens, AgentError> {
-        refresh_from_storage(&self.storage, &self.id, reason, refresh)
+        match self {
+            Self::Local { storage, id } => refresh_from_storage(storage, id, reason, refresh),
+            Self::Hub {
+                hub,
+                provider,
+                account,
+            } => {
+                let lender = hub_credentials().ok_or_else(|| hub_unreachable(hub))?;
+                if let Some(Lease::Access(held)) = lender.held(hub, provider, account)
+                    && usable_without_refresh(&held, reason)
+                {
+                    return Ok(held);
+                }
+                let rejected = match reason {
+                    RefreshReason::Proactive => None,
+                    RefreshReason::Rejected(rejected) => rejected.last().map(String::as_str),
+                };
+                match lender.lease(hub, provider, account, rejected)? {
+                    Lease::Access(tokens) => Ok(tokens),
+                    Lease::ApiKey { .. } => Err(AgentError::api(
+                        401,
+                        format!("hub {hub} lent a key for {provider} account {account}"),
+                    )),
+                }
+            }
+        }
     }
 
     pub(crate) fn reload(&self) -> Result<AccountSecret, AgentError> {
-        load_account(&self.storage, &self.id)?
-            .map(|account| account.secret.into())
-            .ok_or_else(|| AgentError::Config {
-                message: format!(
-                    "{} is signed out; run `caudra auth login {}`",
-                    self.id, self.id.provider
-                ),
-            })
+        match self {
+            Self::Local { storage, id } => load_account(storage, id)?
+                .map(|account| account.secret.into())
+                .ok_or_else(|| AgentError::Config {
+                    message: format!(
+                        "{id} is signed out; run `caudra auth login {}`",
+                        id.provider
+                    ),
+                }),
+            Self::Hub {
+                hub,
+                provider,
+                account,
+            } => {
+                let lender = hub_credentials().ok_or_else(|| hub_unreachable(hub))?;
+                match lender.held(hub, provider, account) {
+                    Some(lease) => Ok(lease.into()),
+                    None => lender.lease(hub, provider, account, None).map(Into::into),
+                }
+            }
+        }
+    }
+}
+
+fn hub_unreachable(hub: &str) -> AgentError {
+    AgentError::Config {
+        message: format!("hub {hub} is unreachable"),
     }
 }
 

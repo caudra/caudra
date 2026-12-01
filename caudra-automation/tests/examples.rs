@@ -706,6 +706,7 @@ fn peer_message(
         sender_cwd: None,
         text: Untrusted::text(text),
         reply_to: None,
+        thread: None,
         admission: Admission::Queued,
         delivery: Delivery::Live,
         consumed: true,

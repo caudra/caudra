@@ -34,13 +34,14 @@ use caudra_config::{
     AgentConfig, Config, DefaultEffect, ModelPolicy, PermissionsConfig, ProfileToolPolicy, ToolKey,
 };
 use caudra_lua::PluginHost;
+use caudra_providers::accounts::login_flow::{Subscription, terminal};
 use caudra_providers::copilot_auth::{CopilotAccount, CopilotIdentity, EnterpriseHost};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{fetch_all_models, seed_setup_thinking};
 use caudra_providers::{
     Model, ModelMarker, ModelPurpose, ProviderData, ThinkingConfig, Timeouts, catalog_providers,
 };
-use caudra_providers::{anthropic_auth, copilot_auth, dynamic, openai_auth, xai_auth};
+use caudra_providers::{copilot_auth, dynamic};
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{AccountName, StoredSecret, list_accounts};
 use caudra_storage::auth::{
@@ -213,11 +214,11 @@ fn login_slug(
     let login = match route {
         LoginRoute::Decision(target) => return login_decision(target, storage),
         LoginRoute::ApiKey => return login_api_key_slug(slug, name, storage),
-        LoginRoute::AnthropicOauth => anthropic_auth::login()?,
-        LoginRoute::OpenAiOauth => openai_auth::login()?,
-        LoginRoute::XaiOauth => xai_auth::login()?,
+        LoginRoute::AnthropicOauth => terminal::login(Subscription::Anthropic)?,
+        LoginRoute::OpenAiOauth => terminal::login(Subscription::OpenAi)?,
+        LoginRoute::XaiOauth => terminal::login_xai()?,
         LoginRoute::CopilotOauth(identity) => {
-            copilot_auth::login(&copilot_account(identity, hostname)?)?
+            terminal::login(Subscription::Copilot(copilot_account(identity, hostname)?))?
         }
         LoginRoute::CopilotImport(identity) => {
             copilot_auth::import(&copilot_account(identity, hostname)?)?

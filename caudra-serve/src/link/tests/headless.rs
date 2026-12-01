@@ -117,7 +117,7 @@ fn a_live_policy_reaches_http_nodes_and_status_without_reconnecting() {
     let root = tree(state.path());
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = node_id(store.identity().public());
     let projects = projects_of(&storage);
     let inside = projects.add(&root.join(PROJECT_DIRECTORY)).unwrap();
@@ -203,7 +203,7 @@ fn a_request_runs_under_the_policy_it_was_admitted_with() {
     let root = tree(state.path());
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = node_id(store.identity().public());
     let host = Arc::new(NarrowsMidRequest::default());
     let projects = Projects::new(
@@ -259,7 +259,7 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
     let root = tree(state.path());
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = node_id(store.identity().public());
     let process = LinkedProcess::tui(
         store,
@@ -382,7 +382,7 @@ impl RunningNode {
         let rig = Rig::start();
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
-        pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+        pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
         let id = node_id(store.identity().public());
         let root = tree(state.path());
         let (stop, ready, ended) = run(
@@ -486,6 +486,7 @@ pub(super) fn parts(
         peer_host: None,
         mail_hub: None,
         memory: false,
+        limits: None,
     }
 }
 
@@ -873,7 +874,7 @@ fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: 
     };
     let store = LinkStore::open(storage.persistent_path()).unwrap();
     if !local {
-        pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+        pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     }
     let id = node_id(store.identity().public());
     let first_session = SessionId::generate();
@@ -962,7 +963,7 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
     let state = private_dir();
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = node_id(store.identity().public());
     let first_root = state.path().join(ROOT_DIRECTORY);
     let second_root = if shared_cwd {
@@ -1182,7 +1183,7 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
     let root = tree(state.path());
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = node_id(store.identity().public());
     let first = LinkedProcess::tui(
         store,
@@ -1315,7 +1316,7 @@ fn revoking_a_hub_disconnects_tuis_without_stopping_their_hosts(count: usize) {
     let state = private_dir();
     let storage = state_dir(&state);
     let store = LinkStore::open(state.path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = node_id(store.identity().public());
     let hosts: Vec<_> = (0..count)
         .map(|_| Agent::holding(SessionId::generate()))
@@ -1387,7 +1388,7 @@ fn stopping_a_headless_node_still_stops_its_host() {
     let rig = Rig::start();
     let state = private_dir();
     let store = LinkStore::open(state.path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let host = Agent::holding(SessionId::generate());
     let (stop, _, ended) = run(
         store,

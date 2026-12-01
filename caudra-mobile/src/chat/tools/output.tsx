@@ -4,6 +4,7 @@ import { Text, View } from "react-native"
 import type { ToolOutput } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
+import { boxedHeader } from "@/chat/output-box"
 import { rowName } from "@/chat/tools/model"
 import { batchCalls, nestedHeader, nestedOpened, parsedOutput, PRINTED, RETURNED, SNIPPET_LANGUAGE, snippetCalls, snippetEnding, snippetSource, type NestedCall, type Runner } from "@/chat/tools/nested"
 import { kindOf, MAX_NESTING, TOO_DEEP, type OutputKind, type OutputOf } from "@/chat/tools/output"
@@ -20,6 +21,7 @@ import { EditBody } from "~/chat/tools/edit"
 import { BodyFold, Caption, Entries, JsonBlock, LiveTail, NotApplied, TextBlock, type BodyProps } from "~/chat/tools/kit"
 import { Fold, ToolLine } from "~/chat/tools/line"
 import { McpBody } from "~/chat/tools/mcp"
+import { NestedOutputBox, useOutputBox } from "~/chat/tools/output-box"
 import { IndexBody, ReadCodeBody } from "~/chat/tools/read"
 import { GraphBody, GrepBody } from "~/chat/tools/search"
 import { ShellBody } from "~/chat/tools/shell"
@@ -89,33 +91,43 @@ export function OutputView({ output, depth, runner, input }: { output: ToolOutpu
  * own, its change landed or not as this call ended, whatever became of the
  * call around it. It opens on its own once it fails, until the reader opens
  * or closes it, which it keeps under its full id past its parent's row. While
- * it runs, the last lines it printed show under its body, and a child it
- * delegated to opens from under it. */
+ * it runs, the last lines it printed show under its body, in an output box for
+ * a shell command, which stays as it is once the command ends while the row
+ * stays drawn, and a child it delegated to opens from under it. */
 function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; scope: string }) {
   const output = useMemo(() => parsedOutput(call.output), [call.output])
   const [open, setOpen] = useOpen(useFoldKey(call.ranBy?.id ?? scope), nestedOpened(call, output))
   const ended = !isOpen(call.execution) && call.execution !== "unknown"
-  const parts = nestedHeader(call, output)
+  const entry = toolEntry(null, call.tool)
+  const box = useOutputBox(entry.drafts === "command", call.execution, call.ranBy?.id)
+  const header = nestedHeader(call, output)
+  const parts = open && box.held ? boxedHeader(header) : header
   const openOutput = useOpenOutput(call.ranBy && { id: call.ranBy.id, call: { toolName: call.tool, execution: call.execution } })
   return (
     <RowActions target={{ kind: "nested", call }} label={rowName(parts)}>
       {(actions) => (
         <View testID="nested-call" className="gap-1">
-          <Fold line={<ToolLine parts={parts} icon={toolIcons[toolEntry(null, call.tool).icon]} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
+          <Fold line={<ToolLine parts={parts} icon={toolIcons[entry.icon]} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
             <BodyFold value={scope}>
               <View className="ml-5 gap-1">
                 {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
-                {call.answer ? (
-                  <DecisionAnswerBody answer={call.answer} />
-                ) : output ? (
-                  <NotApplied value={ended && call.execution !== "succeeded"}>
-                    <OutputView output={output} depth={depth + 1} runner={call.ranBy} input={call.input} />
-                  </NotApplied>
+                {box.held ? (
+                  <NestedOutputBox call={call} output={output} />
                 ) : (
-                  call.output !== undefined && <FallbackBody value={call.output} />
+                  <>
+                    {call.answer ? (
+                      <DecisionAnswerBody answer={call.answer} />
+                    ) : output ? (
+                      <NotApplied value={ended && call.execution !== "succeeded"}>
+                        <OutputView output={output} depth={depth + 1} runner={call.ranBy} input={call.input} />
+                      </NotApplied>
+                    ) : (
+                      call.output !== undefined && <FallbackBody value={call.output} />
+                    )}
+                    {call.error && <Text selectable className="text-sm text-destructive">{call.error}</Text>}
+                    {call.ranBy && isOpen(call.execution) && <LiveTail id={call.ranBy.key} child={call.ranBy.id} />}
+                  </>
                 )}
-                {call.error && <Text selectable className="text-sm text-destructive">{call.error}</Text>}
-                {call.ranBy && isOpen(call.execution) && <LiveTail id={call.ranBy.key} child={call.ranBy.id} />}
               </View>
             </BodyFold>
           </Fold>

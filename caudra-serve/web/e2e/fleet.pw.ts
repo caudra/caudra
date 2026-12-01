@@ -1,0 +1,172 @@
+import { expect, test, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { readFile } from "node:fs/promises"
+import { promisify } from "node:util"
+
+import { REVOKED_ACCOUNTS } from "../client/src/nodes/fleet"
+import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
+import { startSession } from "./actions"
+import { openServerPage } from "./settings"
+
+const exec = promisify(execFile)
+const NODES = "/api/nodes"
+const GPU = "g".repeat(43)
+const NAS = "n".repeat(43)
+const OLD = "o".repeat(43)
+const path = (page: Page) => new URL(page.url()).pathname
+
+function paired(id: string, label: string) {
+  return {
+    id, label, kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [],
+    created_at: null, last_seen: null, revoked_at: null as number | null,
+  }
+}
+
+async function signIn(page: Page) {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+}
+
+test("the server's pages open from Settings, follow Back, and return to the workspace", async ({ page }) => {
+  await signIn(page)
+  const main = await openServerPage(page, "nodes")
+  await expect(main.getByRole("heading", { level: 1, name: "Nodes", exact: true })).toBeVisible()
+  await expect(page.getByRole("navigation", { name: "Server", exact: true })).toBeVisible()
+  await expect(page.getByTestId("fleet-page-nodes")).toHaveAttribute("aria-current", "page")
+
+  await main.getByTestId("hub-card").getByRole("button", { name: await main.getByTestId("hub-label").innerText(), exact: true }).click()
+  await expect.poll(() => path(page)).toBe("/nodes/self/overview")
+  await expect(main.getByTestId("hub-details")).toBeVisible()
+  await main.getByTestId("node-section-accounts").click()
+  await expect.poll(() => path(page)).toBe("/nodes/self/accounts")
+  await expect(main.getByTestId("node-accounts")).toBeVisible()
+
+  await page.getByTestId("fleet-page-devices").click()
+  await expect(main.getByRole("heading", { level: 1, name: "Devices", exact: true })).toBeFocused()
+  await expect(page).toHaveTitle("Devices · Caudra")
+  await page.getByTestId("fleet-page-integrations").click()
+  await expect.poll(() => path(page)).toBe("/hub/integrations")
+  await page.getByTestId("fleet-page-connect").click()
+  await expect.poll(() => path(page)).toBe("/hub/connect")
+  await page.getByTestId("fleet-page-push").click()
+  await expect(main.getByRole("heading", { level: 1, name: "Notifications", exact: true })).toBeFocused()
+
+  for (const expected of ["/hub/connect", "/hub/integrations", "/hub/devices", "/nodes/self/accounts", "/nodes/self/overview", "/nodes"]) {
+    await page.goBack()
+    await expect.poll(() => path(page)).toBe(expected)
+  }
+  await expect(main.getByRole("heading", { level: 1, name: "Nodes", exact: true })).toBeVisible()
+
+  await page.getByTestId("leave-fleet").click()
+  await expect(page.getByTestId("fleet")).toHaveCount(0)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  await expect.poll(() => path(page)).toBe("/")
+})
+
+test("a node's address opens its overview, survives a reload, and the picker keeps the section", async ({ page }) => {
+  await signIn(page)
+  await page.goto("/nodes/self")
+  await expect.poll(() => path(page)).toBe("/nodes/self/overview")
+  const main = page.getByRole("main")
+  await expect(main.getByTestId("hub-details")).toBeVisible()
+
+  await page.goto("/nodes/self/accounts")
+  await expect(main.getByTestId("node-accounts")).toBeVisible()
+  await page.reload()
+  await expect(main.getByTestId("node-accounts")).toBeVisible()
+  await expect(page.getByTestId("node-section-accounts")).toHaveAttribute("aria-current", "page")
+
+  await page.getByTestId("node-picker").click()
+  await page.getByRole("option").first().click()
+  await expect.poll(() => path(page)).toBe("/nodes/self/accounts")
+
+  await page.goto("/nodes/missing-node/overview")
+  await expect(main.getByTestId("no-such-node")).toBeVisible()
+
+  await page.goto("/hub/devices")
+  await expect(main.getByRole("heading", { level: 1, name: "Devices", exact: true })).toBeVisible()
+  await expect(main.getByTestId("device-row").first()).toBeVisible()
+})
+
+test("Settings and the palette open caudra connect and Notifications directly", async ({ page }) => {
+  await signIn(page)
+  const main = await openServerPage(page, "connect")
+  await expect.poll(() => path(page)).toBe("/hub/connect")
+  await expect(main.getByRole("heading", { level: 1, name: "caudra connect", exact: true })).toBeVisible()
+
+  await page.keyboard.press("ControlOrMeta+k")
+  const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
+  await palette.getByRole("combobox").fill(">Open Notifications")
+  await palette.getByRole("option", { name: "Open Notifications", exact: true }).click()
+  await expect.poll(() => path(page)).toBe("/hub/push")
+})
+
+test("a reload of Nodes entered from a session stays on Nodes, and leaving returns to the session", async ({ page }) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await signIn(page)
+  const session = await startSession(page, runtime.project)
+  const main = await openServerPage(page, "nodes")
+  await expect.poll(() => path(page)).toBe("/nodes")
+
+  await page.reload()
+  await expect(main.getByTestId("hub-card")).toBeVisible()
+  await expect(page.getByTestId("prompt").filter({ visible: true })).toHaveCount(0)
+  expect(path(page)).toBe("/nodes")
+
+  await page.getByTestId("leave-fleet").click()
+  await expect.poll(() => path(page)).toBe(session)
+})
+
+test("signing this browser out on Devices shows the sign-in in place of the page", async ({ page }) => {
+  await signIn(page)
+  const main = await openServerPage(page, "devices")
+  const current = main.getByTestId("device-row").filter({ has: page.getByTestId("this-device") })
+  await current.getByRole("button", { name: /^Actions for / }).click()
+  await page.getByTestId("sign-out-device").click()
+
+  await expect(page.getByTestId("sign-in")).toBeVisible()
+  await expect(page.getByTestId("fleet")).toHaveCount(0)
+})
+
+test("a rename left open on one node never reaches another, and a revoked node's accounts say why they are missing", async ({ page }) => {
+  const renamed: string[] = []
+  await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: [paired(GPU, "gpu"), paired(NAS, "nas"), { ...paired(OLD, "old"), online: false, revoked_at: Date.now() }] }))
+  await page.route((url) => url.pathname.startsWith(`${NODES}/`), (route) => {
+    renamed.push(route.request().method())
+    return route.fulfill({ json: paired(NAS, "nas") })
+  })
+  await signIn(page)
+  await page.goto(`/nodes/${GPU}/overview`)
+  const main = page.getByRole("main")
+  await main.getByTestId("rename-node").click()
+  await main.getByRole("textbox", { name: "Node name", exact: true }).fill("draft")
+
+  await page.getByTestId("node-picker").click()
+  await page.getByRole("option", { name: "nas", exact: true }).click()
+  await expect.poll(() => path(page)).toBe(`/nodes/${NAS}/overview`)
+  await expect(main.getByTestId("rename-node-form")).toHaveCount(0)
+  await main.getByTestId("rename-node").click()
+  await expect(main.getByRole("textbox", { name: "Node name", exact: true })).toHaveValue("nas")
+  expect(renamed).toEqual([])
+
+  await page.goto(`/nodes/${OLD}/accounts`)
+  await expect(main.getByTestId("node-accounts-status")).toHaveText(REVOKED_ACCOUNTS)
+})
+
+test("an edge swipe on a phone leaves a server page as it is", async ({ page, context }) => {
+  test.skip(page.viewportSize()!.width >= PHONE_LAYOUT_PX, "Only a phone swipes back")
+  await signIn(page)
+  await openServerPage(page, "nodes")
+  await expect(page.getByRole("main").getByTestId("hub-card")).toBeVisible()
+
+  const cdp = await context.newCDPSession(page)
+  for (const [type, x] of [["touchStart", 4], ["touchMove", 120], ["touchEnd", 220]] as const)
+    await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y: 400, id: 1 }] })
+  await cdp.detach()
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+
+  await expect(page.getByRole("dialog", { name: "Sidebar" })).toHaveCount(0)
+  expect(path(page)).toBe("/nodes")
+})

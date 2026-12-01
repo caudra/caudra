@@ -1,0 +1,28 @@
+{
+  "taskId": "task-7",
+  "invocationId": "invocation-7",
+  "updates": [],
+  "nextCursor": null,
+  "prevCursor": null,
+  "total": 1,
+  "snapshotId": null,
+  "snapshotChanged": false,
+  "stableIds": true,
+  "start": 0,
+  "end": 1,
+  "saved": [],
+  "settled": [],
+  "finished": false,
+  "dropped": false,
+  "notices": [
+    {
+      "eventId": "history:msg_01k8zpx2scfn79y451pb1x9sfp",
+      "event": {
+        "type": "injected",
+        "text": "<system-reminder>\n# Resumed after interruption\nCaudra stopped unexpectedly (a crash or a kill) while you were working. The session has been reopened.\nBefore you continue, reconcile: check what the interrupted work changed (files, git status, processes that may still run detached), and rerun only what is safe to repeat. Then carry on with the task.\n</system-reminder>",
+        "message_id": "msg_01k8zpx2scfn79y451pb1x9sfp"
+      },
+      "messageIndex": 0
+    }
+  ]
+}

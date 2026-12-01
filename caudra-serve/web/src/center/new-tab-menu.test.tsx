@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CenterArea } from "#web/center/center-area"
 import { activeTab, HOME_TAB } from "@/center/model"
-import { ADDS_PROJECT, NEW_BROWSER_TAB, NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN, useNewTabItems } from "#web/center/new-tab-items"
+import { ADDS_PROJECT, NEW_BROWSER_TAB, NEW_BROWSER_TAB_IN, NEW_FILE, NEW_TERMINAL_IN, OPEN_SECTION, TEXT_DRAFT, useNewTabItems } from "#web/center/new-tab-items"
 import type { ChatSession } from "@/chat/types"
 import { emptySession } from "@/chat/reducer"
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -18,6 +18,7 @@ import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { NO_TERMINALS_REFUSAL } from "@/store/terminals"
 import { drawnWith } from "#web/test/drawn"
+import type { NewFileKind } from "@/workbench/new-file"
 
 const MAIN = "/work/app"
 const LINKED = "/work/app.worktrees/login"
@@ -191,27 +192,35 @@ test("New session leads the menu and opens a new session tab in the pane, shown 
   expect(center.chat).toBe(opened)
 })
 
-test("Home follows New session and brings Home to the front", async () => {
-  const { store } = await nowhere()
-  await act(async () => document.querySelector<HTMLElement>('[data-testid="new-chat"]')!.click())
-  await openMenu()
-  const items = [...document.querySelectorAll('[role="menuitem"]')]
-  expect(items[1]?.getAttribute("data-testid")).toBe("home")
+test("the menu groups what it opens and the files it makes, without Home", async () => {
+  await nowhere()
 
-  await act(async () => document.querySelector<HTMLElement>('[data-testid="home"]')!.click())
-
-  expect(activeTab(store.getState().center)).toBe(HOME_TAB)
+  const items = [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.getAttribute("data-testid"))
+  expect(items).toEqual(["new-chat", "new-terminal", "new-browser-tab", "new-markdown", "new-sheet", "new-drawing", "new-file"])
+  const labels = [...document.querySelectorAll('[data-slot="dropdown-menu-label"]')].map((label) => label.textContent)
+  expect(labels).toEqual([OPEN_SECTION, NEW_FILE])
 })
 
-test("New file follows Home and opens Untitled-1 in the pane, shown", async () => {
+test("Text draft opens Untitled-1 in the pane, shown", async () => {
   const { store } = await nowhere()
-  const items = [...document.querySelectorAll('[role="menuitem"]')]
-  expect(items[2]?.getAttribute("data-testid")).toBe("new-file")
+  expect(document.querySelector('[data-testid="new-file"]')?.textContent).toContain(TEXT_DRAFT)
 
   await act(async () => document.querySelector<HTMLElement>('[data-testid="new-file"]')!.click())
 
   const center = store.getState().center
   expect(center.tabs[activeTab(center)!]).toMatchObject({ kind: "untitled", number: 1 })
+})
+
+test.each<[string, NewFileKind]>([
+  ["new-markdown", "markdown"],
+  ["new-sheet", "sheet"],
+  ["new-drawing", "drawing"],
+])("%s asks where the new file goes, for the pane", async (testId, kind) => {
+  const { store } = await nowhere()
+
+  await act(async () => document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)!.click())
+
+  expect(store.getState().creatingFile).toEqual({ kind, group: "main" })
 })
 
 test("a new terminal opens in the checkout chosen, and a machine that runs none greys out its own", async () => {

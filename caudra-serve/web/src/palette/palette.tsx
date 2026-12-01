@@ -45,12 +45,15 @@ export interface PaletteAction {
 }
 type Result = { id: string; label: string; detail?: string; snippet?: Segment[]; run: () => void }
 
+/** `actions` run as given. Every other result is something in the workspace, which `reveal` shows first. */
 export default function Palette({
   close,
   actions,
+  reveal = () => undefined,
 }: {
   close: () => void
   actions: PaletteAction[]
+  reveal?: () => void
 }) {
   const open = useApp((state) => state.open)
   const listed = useApp((state) => state.listed)
@@ -233,6 +236,7 @@ export default function Palette({
     if (result) {
       trigger.current = null
       close()
+      if (!(actions as Result[]).includes(result)) reveal()
       result.run()
     }
   }

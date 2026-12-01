@@ -62,7 +62,7 @@ async function openRequest(page: Page, runtime: Runtime, root: string, number: n
   await startSession(page, root)
   await openSettings(page)
   await page.getByTestId("open-integrations").click()
-  const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
+  const settings = page.getByRole("main")
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
   await service.getByRole("button", { name: "Add connection", exact: true }).click()
   await service.getByRole("radio", { name: "Token", exact: true }).check()
@@ -70,7 +70,7 @@ async function openRequest(page: Page, runtime: Runtime, root: string, number: n
   const connected = page.waitForResponse(response => new URL(response.url()).pathname === "/api/integrations/connections" && response.request().method() === "POST")
   await service.getByRole("button", { name: "Connect", exact: true }).click()
   expect((await connected).status()).toBe(201)
-  await settings.getByRole("button", { name: "Close", exact: true }).click()
+  await page.getByTestId("leave-fleet").click()
   await hideSidebarSheet(page)
   await page.evaluate(({ key, host, repo, number }) => {
     const stored = JSON.parse(localStorage.getItem(key)!)

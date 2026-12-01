@@ -5,7 +5,11 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 
 import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
-import { fetchAccounts, refreshAccounts, type Accounts } from "@/accounts/api"
+import { fetchAccounts, refreshAccounts } from "@/accounts/api"
+import type { AccountsClient } from "@/accounts/fleet"
+import { hubAccountsClient, type HubAccountsClient } from "@/hub-accounts/api"
+import { limitsClient, type LimitsClient } from "@/limits/api"
+import { settingsClient, type SettingsClient } from "@/settings/api"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
 import { createActivitySlice, type ActivitySourcesState } from "@/store/activity"
@@ -28,6 +32,7 @@ import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createNotificationsSlice, type NotificationsState } from "@/store/notifications"
 import { createOfflineSlice, type OfflineState } from "@/store/offline"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
+import { createRecentFilesSlice, type RecentFilesState } from "@/store/recent-files"
 import { createReviewSlice, type ReviewState } from "@/store/review"
 import { createSeenSlice, heardWaiting, lookedSessions, type SeenState } from "@/store/seen"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
@@ -57,6 +62,7 @@ export * from "@/store/nodes"
 export * from "@/store/notifications"
 export * from "@/store/offline"
 export * from "@/store/projects"
+export * from "@/store/recent-files"
 export * from "@/store/seen"
 export * from "@/store/sessions"
 export * from "@/store/shell"
@@ -84,6 +90,7 @@ export type AppState = ShellState &
   ChatState &
   SessionsState &
   ProjectsState &
+  RecentFilesState &
   ReviewState &
   SeenState &
   StatusState &
@@ -98,7 +105,10 @@ export type AppState = ShellState &
   WebhooksState &
   WatchState &
   InboxState & {
-    accountsClient: { list: () => Promise<Accounts>; refresh: () => Promise<void> }
+    accountsClient: AccountsClient
+    settingsClient: SettingsClient
+    limitsClient: LimitsClient
+    hubAccountsClient: HubAccountsClient
   }
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
@@ -128,9 +138,12 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
   const deps = { ...storeDeps, page, notify, server: page }
   const store = createStore<AppState>()(devtools((...slice) => ({
     accountsClient: {
-      list: () => fetchAccounts(deps.fetch, deps.storage),
-      refresh: () => refreshAccounts(deps.fetch, deps.storage),
+      list: (node, signal) => fetchAccounts(deps.fetch, deps.storage, node, signal),
+      refresh: (node, signal) => refreshAccounts(deps.fetch, deps.storage, node, signal),
     },
+    settingsClient: settingsClient(deps.fetch, deps.storage),
+    limitsClient: limitsClient(deps.fetch, deps.storage),
+    hubAccountsClient: hubAccountsClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
     ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),
@@ -145,6 +158,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createConnectSlice(deps.fetch, deps.storage, page)(...slice),
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
+    ...createRecentFilesSlice(deps.storage)(...slice),
     ...createReviewSlice(...slice),
     ...createSeenSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, bundleBuild: null, announceUpdate: notify.update, ...deps })(...slice),

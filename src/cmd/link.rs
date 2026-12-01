@@ -1,18 +1,25 @@
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 
-use caudra_serve::{LinkStore, NodeError, hub_lines, hub_status, pair_hub, remove_hub};
+use caudra_config::LinkService;
+use caudra_serve::{
+    LimitsChange, LinkStore, NodeError, change_limits, hub_lines, hub_status, limit_lines,
+    manage_hub, pair_hub, remove_hub,
+};
 use caudra_storage::StateDir;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
 use crate::cli::LinkAction;
 
-/// `caudra link`: pairs with the hub `url` names, or runs `action` on the
-/// hubs this machine paired with, listing them without either.
+/// `caudra link`: pairs with the hub `url` names, managed by it with
+/// `manage` unless another hub manages this machine, or runs `action` on
+/// the hubs this machine paired with, listing them without either.
 pub fn run(
     action: Option<LinkAction>,
     url: Option<String>,
     label: Option<&str>,
+    manage: bool,
 ) -> Result<ExitCode> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     let store = match LinkStore::open(storage.persistent_path()) {
@@ -23,7 +30,32 @@ pub fn run(
         (Some(LinkAction::List), _) | (None, None) => hub_lines(&store),
         (Some(LinkAction::Status { hub }), _) => hub_status(&store, hub.as_deref()),
         (Some(LinkAction::Remove { hub }), _) => remove_hub(&store, &hub),
-        (None, Some(url)) => pair_hub(&store, &url, label),
+        (Some(LinkAction::Manage { hub, .. }), _) => manage_hub(&store, hub.as_deref()),
+        (
+            Some(LinkAction::Limits {
+                roots,
+                allow_new_sessions,
+                max_permission_mode,
+                services,
+                no_services,
+                reset,
+            }),
+            _,
+        ) => {
+            let change = LimitsChange {
+                reset,
+                roots: (!roots.is_empty()).then_some(roots),
+                allow_new_sessions,
+                max_permission_mode,
+                services: services_change(services, no_services),
+            };
+            if change.changes_nothing() {
+                limit_lines(&store)
+            } else {
+                change_limits(&store, change)
+            }
+        }
+        (None, Some(url)) => pair_hub(&store, &url, label, manage),
     };
     Ok(match printed {
         Ok(printed) => {
@@ -38,4 +70,57 @@ pub fn run(
 pub(super) fn failed(error: &NodeError) -> ExitCode {
     eprintln!("{error}");
     ExitCode::FAILURE
+}
+
+/// The services `caudra link limits` sets: those named, none with `none`,
+/// and no change when it names neither.
+fn services_change(named: Vec<LinkService>, none: bool) -> Option<BTreeSet<LinkService>> {
+    (none || !named.is_empty()).then(|| named.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use caudra_config::LinkService;
+    use clap::Parser;
+    use test_case::test_case;
+
+    use super::services_change;
+    use crate::cli::{Cli, Command, LinkAction};
+
+    #[test_case(&[], None ; "unchanged")]
+    #[test_case(&["--no-services"], Some(BTreeSet::new()) ; "none")]
+    #[test_case(&["--service", "mail"], Some(BTreeSet::from([LinkService::Mail])) ; "named")]
+    fn link_limits_set_the_services_named(flags: &[&str], expected: Option<BTreeSet<LinkService>>) {
+        let args = ["caudra", "link", "limits"].iter().chain(flags);
+        let Some(Command::Link {
+            action:
+                Some(LinkAction::Limits {
+                    services,
+                    no_services,
+                    ..
+                }),
+            ..
+        }) = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("{flags:?}");
+        };
+
+        assert_eq!(services_change(services, no_services), expected);
+    }
+
+    #[test]
+    fn link_limits_take_no_services_or_named_ones() {
+        let args = [
+            "caudra",
+            "link",
+            "limits",
+            "--no-services",
+            "--service",
+            "mail",
+        ];
+
+        assert!(Cli::try_parse_from(args).is_err());
+    }
 }

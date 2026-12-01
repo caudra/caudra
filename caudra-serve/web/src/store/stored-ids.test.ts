@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import { DENSITY_KEY } from "#web/chat/density"
-import { CENTER_LAYOUTS_KEY, chatTabId, parseLayouts } from "@/center/model"
+import { CENTER_LAYOUTS_KEY, chatTabId, HOME, HOME_TAB, parseLayouts } from "@/center/model"
 import { LAYOUT_PREFIX } from "#web/lib/layout"
 import { VISITS_KEY } from "#web/palette/ranking"
 import { COMPOSER_STORAGE } from "@/store/composer"
@@ -35,8 +35,8 @@ function chatLayout(sessions: string[]) {
   return {
     version: 2,
     root: { kind: "group", id: "main" },
-    groups: { main: { tabs: ids, active: ids[0], recent: ids, preview: ids[1] } },
-    tabs: Object.fromEntries(sessions.map((session, index) => [ids[index], { kind: "chat", session, node: "self" }])),
+    groups: { main: { tabs: [HOME_TAB, ...ids], active: ids[0], recent: [...ids, HOME_TAB], preview: ids[1], pinned: 1 } },
+    tabs: { [HOME_TAB]: HOME, ...Object.fromEntries(sessions.map((session, index) => [ids[index], { kind: "chat", session, node: "self" }])) },
     activeGroup: "main",
     chat: ids[0],
   }

@@ -9,6 +9,9 @@ import type { Subscription } from "../../modules/push"
 
 export const PUSH_PATH = "/api/devices/self/push"
 export const TEST_PUSH_PATH = `${PUSH_PATH}/test`
+export const MISSED_PATH = `${PUSH_PATH}/missed`
+/** Without `after`, the server answers only the newest seq it sent this phone. */
+const missedSchema = z.object({ cursor: z.number() })
 const deliverySchema = z.object({ last_accepted: z.iso.datetime({ offset: true }).nullable() })
 /** An older server leaves `endpoint` out. */
 const heldSchema = z.object({ endpoint: z.string().nullable().optional() })
@@ -26,12 +29,12 @@ export const STATUS_KEY = "caudra.push.status"
 export const DELETE_KEY = "caudra.push.delete"
 const REQUEST_TIMEOUT_MS = 15_000
 const CONFLICT = 409
-const NO_TEST_ROUTE = 404
+const NOT_FOUND = 404
 const METHOD_NOT_ALLOWED = 405
 const TEST_UPGRADE = "Update caudra serve to send test notifications from this server."
 const ACTION_REQUIRED = "ACTION_REQUIRED"
 const INVALID_KEY = "The server returned no push key."
-const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
+export const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
 /** How a request that timed out or was cancelled fails. */
 const TRANSPORT_ABORTS: ReadonlySet<string> = new Set(["TimeoutError", "AbortError"])
 export const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, then try again. Allow it to run in the background and exempt it from battery optimization."
@@ -39,6 +42,14 @@ export const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, th
 export const ANSWER_WAIT_MS = 10_000
 export const REGISTRATION_RETRIES = 3
 export const NO_ANSWER = "The push service did not answer. Check the phone's connection and try again, or change the push service."
+export const GOOGLE_UNAVAILABLE = "Google Play services is missing or turned off. Turn it on, or choose another push service."
+export const GOOGLE_NO_ANSWER = "Google Play services did not answer. Allow it to run in the background, then try again."
+const GOOGLE_PREFIX = "GOOGLE:"
+
+/** What a Play services error code, such as `PHONE_REGISTRATION_ERROR`, tells the user. */
+export function googleRefused(code: string): string {
+  return `Google Play services refused to register this phone (${code}).`
+}
 
 export type PushStatus = "off" | "starting" | "on" | "server-off" | "unavailable" | "permission" | "error"
 /** What kind of thing failed, from a fixed list, so a report can name it without quoting the message. */
@@ -70,6 +81,17 @@ export interface RegistrationDeps {
   kind(): "fcm" | "unifiedpush" | "apns"
   /** The live payload schema this phone renders as a card, when it renders one. */
   live?: number
+  /** The phone's record of the server's alerts, on a phone that catches up on missed alerts. */
+  alerts?: AlertRecord
+}
+
+/** Where a catch-up starts. Forgetting the server raises its `generation`, so an answer that arrives after it changes nothing. */
+export interface AlertRecord {
+  read(): { generation: number; seeded: boolean }
+  /** Starts the record at `cursor` unless it holds one already. */
+  seed(generation: number, cursor: number): boolean
+  /** Marks the alerts up to `cursor` handled without posting them, only while the app shows this server. */
+  seen(generation: number, cursor: number): boolean
 }
 
 /** What a server that refuses push answers with its 409. */
@@ -111,6 +133,13 @@ export function pushFailure(error: unknown): Pick<RegistrationState, "status" | 
     return { status: pushDisabled(error) ? "server-off" : "unavailable", detail: null, failure: null }
   }
   return { status: "error", detail: errorMessage(error), failure: httpStatus === null ? known(failureKind(error)) : { kind: "server-refused", httpStatus } }
+}
+
+/** What a push service's registration failure tells the user, worded for Google Play services when it is the channel. */
+function failureText(reason: string, google: boolean): string {
+  if (reason.startsWith(GOOGLE_PREFIX)) return googleRefused(reason.slice(GOOGLE_PREFIX.length))
+  if (reason === ACTION_REQUIRED) return google ? GOOGLE_UNAVAILABLE : DISTRIBUTOR_REQUIRED
+  return REGISTRATION_FAILED
 }
 
 export function createRegistration(deps: RegistrationDeps) {
@@ -163,6 +192,27 @@ export function createRegistration(deps: RegistrationDeps) {
       body: JSON.stringify({ endpoint: subscription.endpoint, p256dh: subscription.p256dh, auth: subscription.auth, kind: deps.kind(), live: deps.live }),
     })
     if (generation === epoch) status("on")
+    if (deps.alerts?.read().seeded === false) void record("seed", generation).catch((error: unknown) => console.warn("Caudra could not read the server's missed alerts", error))
+  }
+
+  /** The newest alert the server sent this phone: null from a server too old to keep missed alerts. */
+  async function missedCursor(): Promise<number | null> {
+    try {
+      const response = await request(MISSED_PATH)
+      return missedSchema.parse(await response.json()).cursor
+    } catch (error) {
+      if (error instanceof Refused && (error.status === NOT_FOUND || error.status === METHOD_NOT_ALLOWED)) return null
+      throw error
+    }
+  }
+
+  /** Hands the server's cursor to the phone's record, unless this registration or the record changed while it was read. */
+  async function record(mark: "seed" | "seen", generation: number) {
+    const alerts = deps.alerts
+    if (!alerts) return
+    const ledger = alerts.read().generation
+    const cursor = await missedCursor()
+    if (cursor !== null && !forgotten && generation === epoch) alerts[mark](ledger, cursor)
   }
 
   /** Asks again when the push service neither answers nor fails, as the embedded FCM distributor does when Google Play services is unavailable. */
@@ -175,7 +225,7 @@ export function createRegistration(deps: RegistrationDeps) {
         return
       }
       ++epoch
-      status("error", NO_ANSWER, known("push-service-silent"))
+      status("error", deps.kind() === "fcm" ? GOOGLE_NO_ANSWER : NO_ANSWER, known("push-service-silent"))
     }, ANSWER_WAIT_MS * 2 ** attempt)
   }
 
@@ -215,6 +265,9 @@ export function createRegistration(deps: RegistrationDeps) {
       return heldSchema.parse(await response.json()).endpoint
     },
     subscription: () => deps.subscription(),
+    missedCursor,
+    /** Marks every alert the server sent so far handled while the app shows this server, so a later catch-up posts none. */
+    acknowledge: () => record("seen", epoch),
     /** Sends a test push, carrying `probe` when given so the phone can tell it arrived. */
     async testDelivery(probe?: string) {
       const init: RequestInit = probe === undefined
@@ -222,7 +275,7 @@ export function createRegistration(deps: RegistrationDeps) {
         : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ probe }) }
       const response = await request(TEST_PUSH_PATH, init).catch((error: unknown) => {
         if (!(error instanceof Refused)) throw error
-        if (error.status === NO_TEST_ROUTE || error.status === METHOD_NOT_ALLOWED) throw new Error(TEST_UPGRADE)
+        if (error.status === NOT_FOUND || error.status === METHOD_NOT_ALLOWED) throw new Error(TEST_UPGRADE)
         if (error.status === CONFLICT) {
           let refusal: unknown
           try { refusal = JSON.parse(error.message) } catch { throw error }
@@ -275,7 +328,7 @@ export function createRegistration(deps: RegistrationDeps) {
       if (!state.getState().enabled) return
       ++epoch
       const required = reason === ACTION_REQUIRED
-      status("error", required ? DISTRIBUTOR_REQUIRED : REGISTRATION_FAILED, known(required ? "no-distributor" : "push-service"))
+      status("error", failureText(reason, deps.kind() === "fcm"), known(required ? "no-distributor" : "push-service"))
     },
     forget() {
       forgotten = true

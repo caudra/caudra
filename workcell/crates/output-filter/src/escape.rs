@@ -35,6 +35,12 @@ pub(crate) const MAX_OSC_CHARS: usize = 512;
 /// long, and the strip would keep it.
 const SCAN_WINDOW_CHARS: usize = MAX_OSC_CHARS + 2;
 
+const BELL: char = '\u{7}';
+
+/// The single-character string terminator, C1 `ST`, which ends an operating
+/// system command as `ESC \` does.
+const STRING_TERMINATOR: char = '\u{9c}';
+
 pub(crate) enum Scan {
     /// The sequence ends before this index.
     Found(usize),
@@ -72,7 +78,7 @@ pub(crate) fn scan_escape(source: &[char], start: usize) -> Scan {
         ']' => {
             let mut index = start + 2;
             while let Some(character) = source.get(index) {
-                if *character == '\u{7}' {
+                if *character == BELL || *character == STRING_TERMINATOR {
                     return Scan::Found(index + 1);
                 }
                 if *character == '\u{1b}' && source.get(index + 1) == Some(&'\\') {
@@ -149,6 +155,25 @@ pub fn strip_escape_sequences(text: &str) -> (String, u64) {
     (out, removed)
 }
 
+/// Where an escape sequence the end of `text` cut short starts, which
+/// [`strip_escape_sequences`] keeps, for a caller showing output still being
+/// written that would rather drop it than show its bytes.
+#[must_use]
+pub fn incomplete_escape_start(text: &str) -> Option<usize> {
+    let window_start = text
+        .char_indices()
+        .rev()
+        .nth(SCAN_WINDOW_CHARS - 1)
+        .map_or(0, |(at, _)| at);
+    text[window_start..]
+        .match_indices('\u{1b}')
+        .map(|(at, _)| window_start + at)
+        .find(|&at| {
+            let window: Vec<char> = text[at..].chars().collect();
+            matches!(scan_escape(&window, 0), Scan::Incomplete)
+        })
+}
+
 /// Byte length of the complete sequence at the front of `window`, or `None` when
 /// there is nothing there this strip is willing to remove.
 fn sequence_bytes(window: &[char]) -> Option<usize> {
@@ -181,6 +206,8 @@ fn sequence_bytes(window: &[char]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     fn stripped(text: &str) -> String {
@@ -205,6 +232,20 @@ mod tests {
     fn operating_system_commands_are_removed() {
         assert_eq!(stripped("\u{1b}]0;title\u{7}abc"), "abc");
         assert_eq!(stripped("\u{1b}]0;title\u{1b}\\abc"), "abc");
+    }
+
+    #[test]
+    fn an_operating_system_command_ends_at_a_single_character_terminator() {
+        assert_eq!(stripped("\u{1b}]0;title\u{9c}abc"), "abc");
+    }
+
+    #[test_case("abc\u{1b}[3", Some(3) ; "a_control_sequence")]
+    #[test_case("abc\u{1b}", Some(3) ; "a_lone_introducer")]
+    #[test_case("abc\u{1b}]0;ti\u{1b}", Some(3) ; "a_command_whose_terminator_is_cut")]
+    #[test_case("abc\u{1b}[33m", None ; "a_complete_sequence")]
+    #[test_case("a\u{1b}\nb", None ; "an_introducer_before_a_line_end")]
+    fn the_start_of_an_incomplete_trailing_escape_is_found(text: &str, start: Option<usize>) {
+        assert_eq!(incomplete_escape_start(text), start);
     }
 
     #[test]

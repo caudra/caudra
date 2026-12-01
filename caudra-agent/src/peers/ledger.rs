@@ -219,6 +219,14 @@ pub enum HistoryRead {
         before: Option<i64>,
         limit: u32,
     },
+    /// The root and replies, newest first, of the topic thread of the
+    /// message `sender_route` sent as `message_id`.
+    Thread {
+        sender_route: String,
+        message_id: String,
+        before: Option<i64>,
+        limit: u32,
+    },
     Version,
 }
 
@@ -232,6 +240,11 @@ pub enum ChannelRead {
     /// The session's direct conversation with the session `peer`.
     Direct {
         peer: String,
+    },
+    /// The thread on `topic` whose root has sequence number `root`.
+    Thread {
+        topic: String,
+        root: i64,
     },
 }
 
@@ -252,6 +265,13 @@ pub enum HistoryAnswer {
     Page {
         messages: Vec<StoredMessage>,
         deliveries: Vec<DeliveryRecord>,
+        cut: bool,
+    },
+    /// A page of a thread, with its root; none when the history keeps no
+    /// topic thread of the message read.
+    Thread {
+        root: Option<Box<StoredMessage>>,
+        messages: Vec<StoredMessage>,
         cut: bool,
     },
     Version {
@@ -420,6 +440,21 @@ impl HistoryAnswer {
                 let total = messages.len();
                 fit_list(messages, |messages| {
                     frame(Self::Messages {
+                        messages,
+                        cut: true,
+                    })
+                });
+                *cut |= messages.len() < total;
+            }
+            Self::Thread {
+                root,
+                messages,
+                cut,
+            } => {
+                let total = messages.len();
+                fit_list(messages, |messages| {
+                    frame(Self::Thread {
+                        root: root.clone(),
                         messages,
                         cut: true,
                     })

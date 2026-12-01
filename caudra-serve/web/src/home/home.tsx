@@ -1,25 +1,30 @@
-import { GitGraphIcon, KanbanIcon, MessageSquarePlusIcon, SquareTerminalIcon } from "lucide-react"
+import { ChevronDownIcon, FilePlusIcon, GitBranchIcon, GitGraphIcon, KanbanIcon, MessageSquarePlusIcon, SearchIcon, SquareTerminalIcon } from "lucide-react"
 import { cn } from "cn"
-import { useContext, useEffect, useMemo } from "react"
+import { useContext, useEffect, useMemo, type ReactNode } from "react"
+import { useNavigate } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { groupOf, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
-import { HOME_LABEL } from "#web/center/tab-menu"
-import { NEW_SESSION, ShellContext } from "#web/components/shell"
+import { NEW_FILE, useCreateCommands, useMachineNotes, type NewTabItem } from "#web/center/new-tab-items"
+import { FileTypeIcon } from "#web/components/file-icon"
+import { NEW_SESSION, SEARCH_EVERYTHING, ShellContext } from "#web/components/shell"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import type { OverviewCard, OverviewCommit } from "@/home/api"
-import { homePlaces, homeSessions, projectName, scopeName, type HomePlace, type HomeState } from "#web/home/model"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import type { OverviewCard } from "@/home/api"
+import { GraphPreview, useGraphPreview } from "#web/home/graph-preview"
+import { homeFiles, homePlaces, homeSessions, projectName, scopeName, soleCheckout, type HomeFile, type HomePlace, type HomeState } from "#web/home/model"
 import { useOverview } from "#web/home/use-overview"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useNow } from "#web/hooks/use-now"
-import { MachineBadge, Row, Section } from "#web/home/section"
+import { Disclosure, MachineBadge, Row, Rows, Section, useSectionOpen } from "#web/home/section"
 import { nodeOf, type NodeId } from "@/lib/node"
+import { baseName } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
-import { placeLabel } from "@/projects/api"
+import { NO_PROJECTS, PLACE_SEPARATOR, placeLabel } from "@/projects/api"
 import { MADE_BY, makerOf } from "@/projects/forest"
-import { usePick } from "#web/projects/project-tree"
+import { ALL_PROJECTS, usePick } from "#web/projects/project-tree"
 import { usePlaceActivity } from "#web/projects/use-place-activity"
 import { ActivityMark } from "#web/sessions/activity-mark"
 import { OriginChip } from "#web/sessions/origin-chip"
@@ -28,23 +33,37 @@ import { activity, age } from "@/sessions/organization"
 import { useSessionLabel } from "#web/sessions/session-row"
 import SessionStarter from "#web/sessions/session-starter"
 import { machineReachable, projectsOf, remoteMachines, useApp } from "@/store"
-import { relativeTime } from "#web/workbench/source-control/graph/format"
+import { useWorkbenchClient } from "#web/workbench/use-worktree"
 
 const OVERVIEW_LIMIT = 20
-const DESKTOP_ROWS = 6
-const PHONE_ROWS = 4
-export const OPEN_GRAPH = "Open graph"
-export const NEEDS_YOU = "Needs you"
-export const WORKING_NOW = "Working now"
-export const RECENT_SESSIONS_LABEL = "Recent sessions"
-export const PLACES = "Projects & worktrees"
-export const BOARD_CARDS = "Board cards"
-export const RECENT_COMMITS = "Recent commits"
+const NEEDS_ROWS = 3
+const LIST_ROWS = 5
+const GRAPH_COMMITS = 10
+const OPEN_GRAPH = "Open graph"
+const NEEDS_YOU = "Needs you"
+const WORKING = "Working"
+const RESUME = "Resume"
+const RECENT_FILES = "Recent files"
+const RECENT_SESSIONS = "Recent sessions"
+const PLACES = "Projects & worktrees"
+const BOARD_CARDS = "Board cards"
+const COMMIT_GRAPH = "Commit graph"
 export const MACHINES = "Machines"
+const CREATE = "Create"
 const OPEN_BOARD = "Open board"
 const OPEN_TERMINAL = "Open terminal"
 /** A place's indent by how many linked worktrees it sits under, the deepest lining up with the last. */
 const INDENTS = ["", "pl-4", "pl-8", "pl-12"]
+const CREATE_BUTTON = "min-h-9 pointer-coarse:min-h-11"
+
+const count = (total: number, noun: string) => `${total} ${total === 1 ? noun : `${noun}s`}`
+
+/** How many `sessions` there are and how long ago the newest changed. */
+function recentSummary(sessions: ListedSession[], now: number): string {
+  const newest = sessions[0]?.updatedAt
+  const ago = newest === undefined ? null : age(newest, now)
+  return ago === null ? count(sessions.length, "session") : `${count(sessions.length, "session")}${PLACE_SEPARATOR}${ago}`
+}
 
 function SessionItem({ session }: { session: ListedSession }) {
   const now = useNow()
@@ -65,6 +84,16 @@ function SessionItem({ session }: { session: ListedSession }) {
   )
 }
 
+/** What opens the board and the graph of checkout `ref`, when given, and a terminal. */
+function placeActions(prefix: string, ref: WorktreeRef | null, reachable: boolean, opens: (tab: CenterTab) => void, openTerminal: () => void): RowAction[] {
+  const actions: RowAction[] = ref === null ? [] : [
+    { label: OPEN_BOARD, icon: KanbanIcon, testId: `${prefix}-board`, disabled: !reachable, movesFocus: true, onSelect: () => opens({ kind: "board", ...ref }) },
+    { label: OPEN_GRAPH, icon: GitGraphIcon, testId: `${prefix}-graph`, disabled: !reachable, movesFocus: true, onSelect: () => opens({ kind: "graph", ...ref }) },
+  ]
+  actions.push({ label: OPEN_TERMINAL, icon: SquareTerminalIcon, testId: `${prefix}-terminal`, disabled: !reachable, movesFocus: true, onSelect: openTerminal })
+  return actions
+}
+
 function PlaceItem({ place, group }: { place: HomePlace; group: string | undefined }) {
   const pick = usePick()
   const node = nodeOf(place.group)
@@ -75,11 +104,7 @@ function PlaceItem({ place, group }: { place: HomePlace; group: string | undefin
   const mark = usePlaceActivity({ root, node })
   const opens = (tab: CenterTab) => openCenterTab(tab, { group, focus: true })
   const ref = place.worktree === null ? null : refOf({ node, instance, worktree: place.worktree.id })
-  const actions: RowAction[] = ref === null ? [] : [
-    { label: OPEN_BOARD, icon: KanbanIcon, testId: "home-place-board", disabled: !reachable, movesFocus: true, onSelect: () => opens({ kind: "board", ...ref }) },
-    { label: OPEN_GRAPH, icon: GitGraphIcon, testId: "home-place-graph", disabled: !reachable, movesFocus: true, onSelect: () => opens({ kind: "graph", ...ref }) },
-  ]
-  actions.push({ label: OPEN_TERMINAL, icon: SquareTerminalIcon, testId: "home-place-terminal", disabled: !reachable, movesFocus: true, onSelect: () => void openTerminal(root, undefined, node, group) })
+  const actions = placeActions("home-place", ref, reachable, opens, () => void openTerminal(root, undefined, node, group))
   const newSession = `${NEW_SESSION} in ${place.label}`
   return (
     <Row
@@ -105,7 +130,7 @@ function PlaceItem({ place, group }: { place: HomePlace; group: string | undefin
   )
 }
 
-function refOf(item: { node: NodeId; instance?: string; worktree: string }): WorktreeRef {
+function refOf(item: { node: NodeId; instance?: string | undefined; worktree: string }): WorktreeRef {
   return { node: item.node, ...(item.instance === undefined ? {} : { instance: item.instance }), worktree: item.worktree }
 }
 
@@ -118,72 +143,149 @@ function CardItem({ card }: { card: OverviewCard }) {
       testId="home-card"
       data-card={card.card}
       title={card.title}
-      details={[project, card.lane_name, linked === 0 ? null : `${linked} ${linked === 1 ? "session" : "sessions"}`]}
+      details={[project, card.lane_name, linked === 0 ? null : count(linked, "session")]}
       badge={<MachineBadge node={card.node} />}
       onOpen={() => openBoardCard(refOf(card), card.card)}
     />
   )
 }
 
-function CommitItem({ commit, group }: { commit: OverviewCommit; group: string | undefined }) {
-  const now = useNow()
+function FileItem({ file: { file, place }, group }: { file: HomeFile; group: string | undefined }) {
   const openCenterTab = useApp((state) => state.openCenterTab)
-  const open = useApp((state) => state.open)
-  const project = useApp((state) => projectName(state, commit.node, commit.project))
-  const { origin } = commit
+  const folder = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : null
   return (
     <Row
-      testId="home-commit"
-      data-commit={commit.id}
-      title={commit.summary}
-      details={[project, commit.branch, commit.author, relativeTime(commit.time, now)]}
-      badge={<MachineBadge node={commit.node} />}
-      onOpen={() => openCenterTab({ kind: "commit", id: commit.id, ...refOf(commit) }, { group, focus: true })}
-      actions={
-        origin !== null && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="max-w-40 shrink-0 text-xs text-muted-foreground"
-            title={`From ${origin.title}`}
-            data-testid="home-commit-origin"
-            onClick={() => open({ id: origin.session, title: origin.title, cwd: origin.cwd, node: commit.node, ...(commit.instance === undefined ? {} : { instance: commit.instance }) }, "tab")}
-          >
-            <span className="truncate">{origin.title}</span>
-          </Button>
-        )
-      }
+      testId="home-file"
+      data-path={file.path}
+      title={baseName(file.path)}
+      details={[folder, place]}
+      icon={<FileTypeIcon path={file.path} className="size-4 shrink-0" />}
+      badge={<MachineBadge node={file.node} />}
+      onOpen={() => openCenterTab({ kind: "file", ...refOf(file), path: file.path }, { group, focus: true })}
     />
   )
 }
 
 function MachineItem({ machine }: { machine: { id: NodeId; label: string; sessions: { total: number } } }) {
-  const shell = useContext(ShellContext)
+  const navigate = useNavigate()
   const reachable = useApp((state) => machineReachable(state, machine.id))
   return (
     <Row
       testId="home-machine"
       data-node={machine.id}
       title={machine.label}
-      details={[reachable ? "Online" : "Offline", `${machine.sessions.total} ${machine.sessions.total === 1 ? "session" : "sessions"}`]}
-      onOpen={() => shell?.openNodes()}
+      details={[reachable ? "Online" : "Offline", count(machine.sessions.total, "session")]}
+      onOpen={() => void navigate({ to: "/nodes/$node/overview", params: { node: machine.id } })}
     />
   )
 }
 
-/** The commits' one checkout, when they all come from one. */
-function soleCheckout(commits: OverviewCommit[]): WorktreeRef | null {
-  const [first] = commits
-  if (first === undefined) return null
-  const ref = refOf(first)
-  return commits.every((commit) => commit.node === ref.node && commit.instance === ref.instance && commit.worktree === ref.worktree) ? ref : null
+/** A create command as a button, or, when it asks where first, as a menu of the places. */
+function CreateButton({ item }: { item: NewTabItem }) {
+  const places = item.places
+  const { names, refusals } = useMachineNotes([...new Set((places ?? []).map((place) => place.node))])
+  const face = <>{item.icon}{item.short}</>
+  if (places === undefined) {
+    return <Button type="button" variant="outline" size="sm" className={CREATE_BUTTON} disabled={item.disabled} title={item.note ?? item.label} data-testid={`home-${item.id}`} onClick={item.run}>{face}</Button>
+  }
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button type="button" variant="outline" size="sm" className={CREATE_BUTTON} disabled={item.disabled} title={item.label} data-testid={`home-${item.id}`}>{face}<ChevronDownIcon /></Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="max-h-(--radix-dropdown-menu-content-available-height) max-w-80 overflow-y-auto">
+        {places.length === 0 ? <DropdownMenuItem disabled>{NO_PROJECTS}</DropdownMenuItem> : places.map((place) => {
+          const refusal = item.refuses ? refusals[place.node] : null
+          const note = refusal ?? names[place.node]
+          return (
+            <DropdownMenuItem key={place.key} disabled={refusal != null} onSelect={place.open} data-testid="open-in">
+              <span className="min-w-0 flex-1 truncate">{place.label}</span>
+              {note && <span className="max-w-1/2 truncate text-xs text-muted-foreground">{note}</span>}
+            </DropdownMenuItem>
+          )
+        })}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
 }
 
-/** The overview of what goes on in the picked row's scope, and where new sessions start. */
+/** What Home makes: terminals, browser tabs and files. A phone folds the kinds of file into one menu. */
+function CreateStrip({ group, worktree, phone }: { group: string; worktree: WorktreeRef | undefined; phone: boolean }) {
+  const { open, files } = useCreateCommands(group, undefined, worktree)
+  return (
+    <section className="flex flex-wrap gap-2" aria-label={CREATE} data-testid="home-create">
+      {open.map((item) => <CreateButton key={item.id} item={item} />)}
+      {phone ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" variant="outline" size="sm" className={CREATE_BUTTON} data-testid="home-new-file-menu"><FilePlusIcon />{`${NEW_FILE}…`}<ChevronDownIcon /></Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start">
+            {files.map((item) => <DropdownMenuItem key={item.id} onSelect={item.run} data-testid={`home-${item.id}`}>{item.icon}{item.short}</DropdownMenuItem>)}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : files.map((item) => <CreateButton key={item.id} item={item} />)}
+    </section>
+  )
+}
+
+/** Where Home stands, with what opens there and the palette. */
+function Header({ heading, node, branch, actions }: { heading: string; node: NodeId | null; branch: string | null; actions: RowAction[] }) {
+  const shell = useContext(ShellContext)
+  const online = useApp((state) => state.connection === "online")
+  return (
+    <header className="flex min-w-0 flex-wrap items-center gap-2">
+      <h1 className="min-w-0 truncate text-lg font-semibold" data-testid="home-heading">{heading}</h1>
+      {branch !== null && <span className="flex min-w-0 items-center gap-1 rounded-full border px-2 py-0.5 text-xs text-muted-foreground" data-testid="home-branch"><GitBranchIcon className="size-3 shrink-0" /><span className="truncate">{branch}</span></span>}
+      {node !== null && <MachineBadge node={node} />}
+      <span className="ml-auto flex items-center gap-1">
+        {actions.map(({ label, icon: Icon, testId, disabled, onSelect }) => (
+          <Button key={label} type="button" variant="ghost" size="icon-sm" className="pointer-coarse:size-11" title={label} aria-label={label} data-testid={testId} disabled={disabled} onClick={onSelect}>
+            {Icon && <Icon />}
+          </Button>
+        ))}
+        <Button type="button" variant="outline" size="sm" className={CREATE_BUTTON} disabled={!online || shell === null} title={SEARCH_EVERYTHING} data-testid="home-search" onClick={() => shell?.openPalette()}>
+          <SearchIcon />
+          Search
+        </Button>
+      </span>
+    </header>
+  )
+}
+
+/** The checkout's newest commits on their lanes, read once the section opens. */
+function GraphSection({ checkout, group }: { checkout: NonNullable<ReturnType<typeof soleCheckout>>; group: string | undefined }) {
+  const [open, setOpen] = useSectionOpen("graph")
+  const openCenterTab = useApp((state) => state.openCenterTab)
+  return (
+    <Disclosure title={COMMIT_GRAPH} summary={checkout.worktree.branch} testId="home-commits" open={open} setOpen={setOpen}>
+      <GraphRows worktree={checkout.ref} group={group} />
+      <Button type="button" variant="link" size="sm" className="mt-1 h-auto px-0" onClick={() => openCenterTab({ kind: "graph", ...checkout.ref }, { group, focus: true })}>{OPEN_GRAPH}</Button>
+    </Disclosure>
+  )
+}
+
+function GraphRows({ worktree, group }: { worktree: WorktreeRef; group: string | undefined }) {
+  const client = useWorkbenchClient(worktree.worktree, worktree.node, worktree.instance)
+  const preview = useGraphPreview(client, GRAPH_COMMITS)
+  return <GraphPreview preview={preview} worktree={worktree} group={group} />
+}
+
+/** A section folded to `title` and `summary`, its rows shown once opened. */
+function Folded({ id, title, summary, testId, rows }: { id: string; title: string; summary: string | null; testId: string; rows: ReactNode[] | null }) {
+  const [open, setOpen] = useSectionOpen(id)
+  return (
+    <Disclosure title={title} summary={summary} testId={testId} open={open} setOpen={setOpen}>
+      <Rows rows={rows} limit={LIST_ROWS} />
+    </Disclosure>
+  )
+}
+
+/** The overview of what goes on in the picked row's scope: where new sessions start and what
+ * opens there, what needs the user, what to pick up again, and the rest folded away. */
 export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
   const phone = usePhoneLayout()
-  const limit = phone ? PHONE_ROWS : DESKTOP_ROWS
+  const now = useNow()
   const group = useApp((state) => groupOf(state.center, id))
   const inputs: HomeState = useApp(
     useShallow((state) => ({
@@ -199,43 +301,58 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
       workingOrder: state.workingOrder,
     }))
   )
+  const recentFiles = useApp((state) => state.recentFiles)
   const sessions = useMemo(() => homeSessions(inputs), [inputs])
   const places = useMemo(() => homePlaces(inputs), [inputs])
+  const files = useMemo(() => homeFiles(inputs, recentFiles, LIST_ROWS), [inputs, recentFiles])
   const machines = useMemo(() => remoteMachines(inputs), [inputs])
-  const heading = scopeName(inputs) ?? HOME_LABEL
+  const online = useApp((state) => machines.filter((machine) => machineReachable(state, machine.id)).length)
+  const checkout = soleCheckout(places)
+  const scopeNode = inputs.group !== null ? nodeOf(inputs.group) : checkout === null ? null : nodeOf(checkout.place.group)
+  const reachable = useApp((state) => scopeNode === null || machineReachable(state, scopeNode))
+  const openCenterTab = useApp((state) => state.openCenterTab)
+  const openTerminal = useApp((state) => state.openTerminal)
   const learnSessions = useApp((state) => state.learnSessions)
   const unknown = sessions.unknown.join("\n")
   useEffect(() => {
     if (shown && unknown !== "") void learnSessions(unknown.split("\n"))
   }, [shown, unknown, learnSessions])
   const { overview, error } = useOverview(shown, OVERVIEW_LIMIT)
-  const openCenterTab = useApp((state) => state.openCenterTab)
-  const graph = overview === null ? null : soleCheckout(overview.commits)
+  const [workingOpen, setWorkingOpen] = useSectionOpen("working")
+  const [resume, ...older] = sessions.recent
+  const terminalRoot = inputs.group?.root ?? checkout?.place.group.root ?? null
+  const actions = scopeNode === null || terminalRoot === null ? [] : placeActions("home-scope", checkout?.ref ?? null, reachable, (tab) => openCenterTab(tab, { group, focus: true }), () => void openTerminal(terminalRoot, undefined, scopeNode, group))
   const sessionRows = (rows: ListedSession[]) => rows.map((session) => <SessionItem key={session.id} session={session} />)
+  const cards = overview?.cards ?? null
   return (
     <div className="min-h-0 flex-1 overflow-auto" data-testid="home-page">
       <div className="mx-auto grid w-full max-w-6xl gap-6 p-4 md:p-6">
-        <h1 className="truncate text-lg font-semibold">{heading}</h1>
+        <Header heading={scopeName(inputs) ?? ALL_PROJECTS} node={scopeNode} branch={checkout?.worktree.branch ?? null} actions={actions} />
         <SessionStarter placement="tab" />
+        {group !== undefined && <CreateStrip group={group} worktree={checkout?.ref} phone={phone} />}
         {error !== null && <Notice tone="danger" role="alert">{error}</Notice>}
-        <div className={cn("grid min-w-0 gap-6", !phone && "grid-cols-2 items-start")}>
-          <div className="grid min-w-0 gap-6">
-            <Section title={NEEDS_YOU} testId="home-needs" rows={sessionRows(sessions.needs)} limit={limit} empty="Nothing waits on you." />
-            <Section title={WORKING_NOW} testId="home-working" rows={sessionRows(sessions.working)} limit={limit} />
-            <Section title={RECENT_SESSIONS_LABEL} testId="home-recent" rows={sessionRows(sessions.recent)} limit={phone ? PHONE_ROWS : sessions.recent.length} empty="No sessions yet." />
+        {(sessions.needs.length > 0 || sessions.working.length > 0) && (
+          <div className="grid min-w-0 gap-3" data-testid="home-attention">
+            <Section title={NEEDS_YOU} testId="home-needs" rows={sessionRows(sessions.needs)} limit={NEEDS_ROWS} />
+            {sessions.working.length > 0 && (
+              <Disclosure title={`${WORKING}${PLACE_SEPARATOR}${sessions.working.length}`} summary={null} testId="home-working" open={workingOpen} setOpen={setWorkingOpen}>
+                <Rows rows={sessionRows(sessions.working)} limit={LIST_ROWS} />
+              </Disclosure>
+            )}
           </div>
+        )}
+        <div className={cn("grid min-w-0 gap-6", !phone && places.length > 1 && "grid-cols-2 items-start")}>
           <div className="grid min-w-0 gap-6">
-            <Section title={PLACES} testId="home-places" rows={places.map((place) => <PlaceItem key={place.key} place={place} group={group} />)} limit={limit} />
-            <Section title={BOARD_CARDS} testId="home-cards" rows={overview?.cards.map((card) => <CardItem key={`${card.node}/${card.instance ?? ""}/${card.repository}/${card.card}`} card={card} />) ?? null} limit={limit} />
-            <Section
-              title={RECENT_COMMITS}
-              testId="home-commits"
-              rows={overview?.commits.map((commit) => <CommitItem key={`${commit.node}/${commit.instance ?? ""}/${commit.worktree}/${commit.id}`} commit={commit} group={group} />) ?? null}
-              limit={limit}
-              more={graph === null ? undefined : { label: OPEN_GRAPH, run: () => openCenterTab({ kind: "graph", ...graph }, { group, focus: true }) }}
-            />
-            <Section title={MACHINES} testId="home-machines" rows={machines.map((machine) => <MachineItem key={machine.id} machine={machine} />)} limit={limit} />
+            {resume !== undefined && <Section title={RESUME} testId="home-resume" rows={sessionRows([resume])} limit={1} />}
+            <Section title={RECENT_FILES} testId="home-files" rows={files.map((file) => <FileItem key={`${file.file.node}/${file.file.instance ?? ""}/${file.file.worktree}/${file.file.path}`} file={file} group={group} />)} limit={LIST_ROWS} />
           </div>
+          {places.length > 1 && <Section title={PLACES} testId="home-places" rows={places.map((place) => <PlaceItem key={place.key} place={place} group={group} />)} limit={LIST_ROWS} />}
+        </div>
+        <div className="grid min-w-0 gap-3">
+          {older.length > 0 && <Folded id="sessions" title={RECENT_SESSIONS} summary={recentSummary(older, now)} testId="home-recent" rows={sessionRows(older)} />}
+          {checkout !== null && <GraphSection checkout={checkout} group={group} />}
+          {cards !== null && cards.length > 0 && <Folded id="cards" title={BOARD_CARDS} summary={count(cards.length, "card")} testId="home-cards" rows={cards.map((card) => <CardItem key={`${card.node}/${card.instance ?? ""}/${card.repository}/${card.card}`} card={card} />)} />}
+          {machines.length > 0 && <Folded id="machines" title={MACHINES} summary={`${online} online`} testId="home-machines" rows={machines.map((machine) => <MachineItem key={machine.id} machine={machine} />)} />}
         </div>
       </div>
     </div>

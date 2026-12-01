@@ -6,15 +6,14 @@ import type { AddressInfo } from "node:net"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { chromium, expect, test, type Page, type Worker } from "@playwright/test"
-import { openSettings } from "./settings"
+import { NOTIFICATIONS_BLOCKED, NOTIFICATIONS_ON, TURN_OFF as OFF, TURN_ON as ON } from "../src/push/notification-text"
+import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
 const KEY = "test-vapid-key"
 const SUB = { endpoint: "https://push.example.test/fixture", keys: { auth: "auth", p256dh: "key" } }
-const ON = "Turn on browser notifications"
-const OFF = "Turn off browser notifications"
 const ALERT = { id: "session", title: "Session title", body: "Needs permission", url: "caudra://n/self/s/session" }
-const reopen = (page: Page) => page.getByRole("button", { name: "Settings", exact: true }).click()
+const toggle = (page: Page, name: string) => page.getByRole("main").getByRole("button", { name, exact: true }).click()
 
 async function settings(page: Page, permission: NotificationPermission) {
   const methods: string[] = []
@@ -48,31 +47,30 @@ async function settings(page: Page, permission: NotificationPermission) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  await openSettings(page)
-  await page.getByRole("menuitem", { name: ON }).click()
+  const main = await openServerPage(page, "push")
+  await expect(main.getByRole("heading", { level: 1, name: "Notifications", exact: true })).toBeVisible()
+  await toggle(page, ON)
   return methods
 }
 
-test("permission denied in Settings leaves the browser unsubscribed", async ({ page }) => {
+test("permission denied on Notifications leaves the browser unsubscribed", async ({ page }) => {
   const methods = await settings(page, "denied")
   await expect(page.getByText("Allow notifications in your browser settings to receive session alerts.")).toBeVisible()
-  await reopen(page)
-  await expect(page.getByRole("menuitem", { name: "Notifications blocked in browser settings" })).toBeDisabled()
+  await expect(page.getByRole("main").getByRole("status")).toHaveText(NOTIFICATIONS_BLOCKED)
+  await expect(page.getByRole("main").getByRole("button", { name: ON, exact: true })).toHaveCount(0)
   expect(methods).toEqual([])
   expect(await page.evaluate(() => navigator.serviceWorker.getRegistration("/").then(Boolean))).toBe(false)
 })
 
-test("Settings and device sign-out both remove the subscription", async ({ page }) => {
+test("Notifications and device sign-out both remove the subscription", async ({ page }) => {
   const methods = await settings(page, "granted")
   await expect.poll(() => [...methods]).toEqual(["PUT"])
-  await reopen(page)
-  await page.getByRole("menuitem", { name: OFF }).click()
+  await expect(page.getByRole("main").getByRole("status")).toHaveText(NOTIFICATIONS_ON)
+  await toggle(page, OFF)
   await expect.poll(() => [...methods]).toEqual(["PUT", "DELETE"])
-  await reopen(page)
-  await page.getByRole("menuitem", { name: ON }).click()
+  await toggle(page, ON)
   await expect.poll(() => [...methods]).toEqual(["PUT", "DELETE", "PUT"])
-  await reopen(page)
-  await page.getByTestId("open-devices").click()
+  await page.getByTestId("fleet-page-devices").click()
   const current = page.getByTestId("device-row").filter({ has: page.getByTestId("this-device") })
   await current.getByRole("button", { name: /^Actions for / }).click()
   await page.getByTestId("sign-out-device").click()

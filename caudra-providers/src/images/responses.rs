@@ -13,7 +13,6 @@
 use std::time::{Duration, Instant};
 
 use caudra_config::user_agent;
-use caudra_storage::StateDir;
 use futures_lite::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use http::Request;
 use serde_json::{Value, json};
@@ -53,9 +52,9 @@ const IGNORES_SEED: &str = "the ChatGPT backend ignores seed";
 
 /// The headers and account name a subscription call signs with, refreshing
 /// rather than handing back an expired token: a one-shot request has no
-/// retry loop behind it. Blocking.
+/// retry loop behind it. A hub account's token comes from its hub, which
+/// alone refreshes it. Blocking.
 pub(super) fn subscription_auth(
-    dir: &StateDir,
     provider: &str,
 ) -> Result<(Vec<(String, String)>, String), AgentError> {
     if provider != PROVIDER {
@@ -67,7 +66,10 @@ pub(super) fn subscription_auth(
         message: NOT_AUTHENTICATED.into(),
     })?;
     let name = account.id.name.to_string();
-    let tokens = AccountStore::new(dir.clone(), account.id)
+    let tokens = AccountStore::for_account(&account)?
+        .ok_or_else(|| AgentError::Config {
+            message: NOT_AUTHENTICATED.into(),
+        })?
         .refresh(RefreshReason::Proactive, refresh_tokens)?;
     Ok((build_coding_plan_resolved(&tokens).headers, name))
 }
@@ -250,11 +252,72 @@ mod tests {
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
+    use caudra_storage::accounts::{AccountName, StoredAccountHealth};
+    use caudra_storage::auth::OAuthTokens;
+
     use super::*;
+    use crate::accounts::hub::{
+        HubAccountKind, HubAssignment, HubCredentials, Lease, install_hub_credentials,
+    };
     use crate::images::ImageSize;
     use crate::types::ImageMediaType;
 
     const PIXEL: &str = "iVBORw0KGgo=";
+    const HUB: &str = "hub-fingerprint";
+    const HUB_ACCOUNT: &str = "work";
+    const LENT_ACCESS: &str = "lent-access-canary";
+    const POOL_NAME: &str = "work-hub";
+
+    /// A hub that lends this node its ChatGPT subscription `work`.
+    struct Lending;
+
+    impl HubCredentials for Lending {
+        fn assigned(&self) -> Vec<HubAssignment> {
+            vec![HubAssignment {
+                hub: HUB.to_owned(),
+                provider: PROVIDER.to_owned(),
+                account: AccountName::new(HUB_ACCOUNT).unwrap(),
+                kind: HubAccountKind::Subscription,
+            }]
+        }
+
+        fn held(&self, _: &str, _: &str, _: &AccountName) -> Option<Lease> {
+            Some(Lease::Access(OAuthTokens {
+                access: LENT_ACCESS.to_owned(),
+                refresh: String::new(),
+                expires: u64::MAX,
+                account_id: None,
+            }))
+        }
+
+        fn lease(
+            &self,
+            hub: &str,
+            provider: &str,
+            account: &AccountName,
+            _: Option<&str>,
+        ) -> Result<Lease, AgentError> {
+            Ok(self.held(hub, provider, account).unwrap())
+        }
+
+        fn report_quota(&self, _: &str, _: &str, _: &AccountName, _: &StoredAccountHealth) {}
+    }
+
+    /// Image generation over a hub's subscription signs with what the hub
+    /// lent, never a local store that holds no such account.
+    #[test]
+    fn a_hub_subscription_signs_with_its_lease() {
+        install_hub_credentials(Arc::new(Lending));
+
+        let (headers, account) = subscription_auth(PROVIDER).unwrap();
+
+        assert_eq!(account, POOL_NAME);
+        assert!(
+            headers.iter().any(|(_, value)| value.contains(LENT_ACCESS)),
+            "{headers:?}"
+        );
+    }
+
     const STREAM_TIMEOUT: Duration = Duration::from_secs(5);
     const PROMPT: &str = "a red square";
     const IMAGE_MODEL: &str = "gpt-image-2.5-sunburst";

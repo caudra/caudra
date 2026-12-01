@@ -1,6 +1,7 @@
 //! Which account each provider uses: one the user pinned, or `auto` to let
 //! the switching policy choose. One global state row maps each provider to
-//! its pinned name; a provider without an entry is automatic.
+//! its pinned name, or to `hub:<hub>/<account>` for a hub's account; a
+//! provider without an entry is automatic.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,7 +10,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::{AUTO_SELECTION, AccountName, AccountNameError, validate_provider_slug};
+use super::{AUTO_SELECTION, AccountName, AccountNameError, NameError, validate_provider_slug};
 use crate::state::{self, SCOPE_GLOBAL, StateKey};
 use crate::{StateClass, StateDir, StorageError};
 
@@ -17,6 +18,8 @@ const ACTIVE: StateKey = StateKey {
     name: "accounts.active",
     class: StateClass::Persistent,
 };
+const HUB_PIN_PREFIX: &str = "hub:";
+const HUB_PIN_SEPARATOR: char = '/';
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -60,10 +63,56 @@ impl From<AccountSelection> for String {
     }
 }
 
+/// A provider's saved selection: one of this machine's own, or a pin of a
+/// hub's account by the hub's id and the hub's own name for it, which keeps
+/// naming that account whatever name the pool gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedSelection {
+    Own(AccountSelection),
+    Hub { hub: String, account: AccountName },
+}
+
+impl Default for SavedSelection {
+    fn default() -> Self {
+        Self::Own(AccountSelection::Auto)
+    }
+}
+
+impl SavedSelection {
+    fn parse(value: &str) -> Result<Self, AccountNameError> {
+        let Some(pinned) = value.strip_prefix(HUB_PIN_PREFIX) else {
+            return value.parse().map(Self::Own);
+        };
+        let (hub, account) = pinned.split_once(HUB_PIN_SEPARATOR).unwrap_or_default();
+        let account = AccountName::new(account)?;
+        if hub.is_empty() {
+            return Err(AccountNameError::Invalid(NameError::Empty));
+        }
+        Ok(Self::Hub {
+            hub: hub.to_owned(),
+            account,
+        })
+    }
+}
+
+impl fmt::Display for SavedSelection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Own(selection) => selection.fmt(formatter),
+            Self::Hub { hub, account } => {
+                write!(
+                    formatter,
+                    "{HUB_PIN_PREFIX}{hub}{HUB_PIN_SEPARATOR}{account}"
+                )
+            }
+        }
+    }
+}
+
 /// Every provider's selection. An unreadable row reads as all automatic, and
 /// an entry that no longer parses is skipped, so a damaged value never keeps
 /// a provider from answering.
-pub fn read_account_selections(dir: &StateDir) -> BTreeMap<String, AccountSelection> {
+pub fn read_account_selections(dir: &StateDir) -> BTreeMap<String, SavedSelection> {
     let stored = state::get::<BTreeMap<String, String>>(dir, SCOPE_GLOBAL, ACTIVE)
         .unwrap_or_else(|error| {
             warn!(%error, "failed to read the account selections");
@@ -72,7 +121,7 @@ pub fn read_account_selections(dir: &StateDir) -> BTreeMap<String, AccountSelect
         .unwrap_or_default();
     stored
         .into_iter()
-        .filter_map(|(provider, value)| match value.parse() {
+        .filter_map(|(provider, value)| match SavedSelection::parse(&value) {
             Ok(selection) => Some((provider, selection)),
             Err(error) => {
                 warn!(%provider, %value, %error, "ignoring an invalid account selection");
@@ -82,10 +131,19 @@ pub fn read_account_selections(dir: &StateDir) -> BTreeMap<String, AccountSelect
         .collect()
 }
 
-pub fn read_account_selection(dir: &StateDir, provider: &str) -> AccountSelection {
+pub fn read_saved_selection(dir: &StateDir, provider: &str) -> SavedSelection {
     read_account_selections(dir)
         .remove(provider)
         .unwrap_or_default()
+}
+
+/// The provider's selection among this machine's own accounts: automatic
+/// while it pins a hub's account.
+pub fn read_account_selection(dir: &StateDir, provider: &str) -> AccountSelection {
+    match read_saved_selection(dir, provider) {
+        SavedSelection::Own(selection) => selection,
+        SavedSelection::Hub { .. } => AccountSelection::Auto,
+    }
 }
 
 /// [`AccountSelection::Auto`] removes the provider's entry. The error reaches
@@ -96,17 +154,25 @@ pub fn persist_account_selection(
     provider: &str,
     selection: &AccountSelection,
 ) -> Result<(), StorageError> {
+    persist_saved_selection(dir, provider, &SavedSelection::Own(selection.clone()))
+}
+
+pub fn persist_saved_selection(
+    dir: &StateDir,
+    provider: &str,
+    selection: &SavedSelection,
+) -> Result<(), StorageError> {
     validate_provider_slug(provider)?;
     state::update(
         dir,
         SCOPE_GLOBAL,
         ACTIVE,
         |selections: &mut BTreeMap<String, String>| match selection {
-            AccountSelection::Auto => {
+            SavedSelection::Own(AccountSelection::Auto) => {
                 selections.remove(provider);
             }
-            AccountSelection::Pinned(name) => {
-                selections.insert(provider.to_owned(), name.to_string());
+            pinned => {
+                selections.insert(provider.to_owned(), pinned.to_string());
             }
         },
     )
@@ -123,6 +189,7 @@ mod tests {
     const OPENAI: &str = "openai";
     const PERSONAL: &str = "personal";
     const WORK: &str = "work";
+    const HUB: &str = "hub-fingerprint";
     const ABSENT_IS_AUTO: &str = "a provider with no entry must be automatic";
     const AUTO_DELETES: &str = "choosing auto must remove the provider's entry";
 
@@ -164,7 +231,7 @@ mod tests {
 
         assert_eq!(
             read_account_selections(&dir),
-            BTreeMap::from([(OPENAI.to_owned(), pinned(WORK))]),
+            BTreeMap::from([(OPENAI.to_owned(), SavedSelection::Own(pinned(WORK)))]),
             "{AUTO_DELETES}"
         );
     }
@@ -182,8 +249,33 @@ mod tests {
 
         assert_eq!(
             read_account_selections(&dir),
-            BTreeMap::from([(OPENAI.to_owned(), pinned(PERSONAL))])
+            BTreeMap::from([(OPENAI.to_owned(), SavedSelection::Own(pinned(PERSONAL)))])
         );
+    }
+
+    /// A hub account's pin names the hub and the hub's own account, and
+    /// reads as automatic to code that knows only this machine's accounts.
+    #[test]
+    fn a_hub_pin_round_trips_apart_from_own_names() {
+        let (_temp, dir) = state();
+        let hub_pin = SavedSelection::Hub {
+            hub: HUB.to_owned(),
+            account: AccountName::new(WORK).unwrap(),
+        };
+
+        persist_saved_selection(&dir, ANTHROPIC, &hub_pin).unwrap();
+
+        assert_eq!(read_saved_selection(&dir, ANTHROPIC), hub_pin);
+        assert_eq!(
+            read_account_selection(&dir, ANTHROPIC),
+            AccountSelection::Auto
+        );
+    }
+
+    #[test_case("hub:/work" ; "no_hub")]
+    #[test_case("hub:abc" ; "no_account")]
+    fn a_malformed_hub_pin_is_refused(value: &str) {
+        assert!(SavedSelection::parse(value).is_err());
     }
 
     #[test_case(AUTO_SELECTION, AccountSelection::Auto ; "auto")]

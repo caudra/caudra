@@ -1,0 +1,96 @@
+import { expect, test, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { readFile } from "node:fs/promises"
+import { promisify } from "node:util"
+
+import { ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-accounts"
+import { openServerPage } from "./settings"
+
+const exec = promisify(execFile)
+const NODES = "/api/nodes"
+const GPU = "g".repeat(43)
+const GPU_HUB_ACCOUNTS = `/api/nodes/${GPU}/hub-accounts`
+const GPU_ACCOUNTS = `/api/n/${GPU}/manage/accounts`
+const API_KEY = "sk-e2e-canary-hub-vault-7731"
+const WARNING = "Sharing one consumer subscription across machines may break the provider's terms."
+const REVISION = 7
+
+async function signIn(page: Page) {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+}
+
+test("an API key login from the browser lands in the hub's vault, and the key never comes back", async ({ page }) => {
+  const answers: Promise<string>[] = []
+  page.on("response", (response) => {
+    const json = response.headers()["content-type"]?.startsWith("application/json") ?? false
+    if (json && new URL(response.url()).pathname.startsWith("/api/")) answers.push(response.text().catch(() => ""))
+  })
+  await signIn(page)
+  const main = await openServerPage(page, "nodes")
+  await page.getByTestId("fleet-page-accounts").click()
+  await expect(main.getByRole("heading", { level: 1, name: "Accounts", exact: true })).toBeVisible()
+
+  await main.getByTestId("hub-sign-in").click()
+  const dialog = page.getByTestId("hub-login")
+  await dialog.getByTestId("login-openai-api_key").click()
+  await dialog.getByTestId("login-secret").fill(API_KEY)
+  await dialog.getByTestId("login-submit").click()
+  await expect(dialog.getByTestId("login-done")).toBeVisible()
+  await dialog.getByTestId("login-close").click()
+
+  const openai = main.getByRole("region", { name: "OpenAI", exact: true })
+  await expect(openai.getByTestId("hub-account")).toHaveCount(1)
+  await expect(openai.getByTestId("hub-account")).toContainText("API key")
+
+  const bodies = await Promise.all(answers)
+  expect(bodies.some((body) => body.includes(API_KEY))).toBe(false)
+  const kept = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]))
+  expect(kept.includes(API_KEY)).toBe(false)
+})
+
+test("a node's Accounts page chooses the hub accounts it may borrow, against the list it read", async ({ page }) => {
+  const puts: { ifMatch: string | undefined; body: unknown }[] = []
+  let assigned: { provider: string; account: string }[] = []
+  let revision = REVISION
+  const listing = () => ({
+    revision: String(revision),
+    managed: true,
+    accounts: [
+      { provider: "anthropic", account: "work", kind: "subscription", leasable: true, assigned: assigned.some((held) => held.account === "work"), shared_with: 1 },
+      { provider: "openai", account: "key", kind: "api_key", leasable: true, assigned: assigned.some((held) => held.account === "key"), shared_with: 0 },
+    ],
+    ...(assigned.some((held) => held.account === "work") ? { warning: WARNING } : {}),
+  })
+  await page.route((url) => url.pathname === NODES, (route) => route.fulfill({
+    json: [{
+      id: GPU, label: "gpu", kind: "remote", online: true, managed: true, no_manage: false, incompatible: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [],
+      created_at: null, last_seen: null, revoked_at: null,
+    }],
+  }))
+  await page.route((url) => url.pathname === GPU_ACCOUNTS, (route) => route.fulfill({ json: { providers: [] } }))
+  await page.route((url) => url.pathname === GPU_HUB_ACCOUNTS, (route) => {
+    const request = route.request()
+    if (request.method() === "PUT") {
+      puts.push({ ifMatch: request.headers()["if-match"], body: request.postDataJSON() })
+      assigned = (request.postDataJSON() as { assigned: typeof assigned }).assigned
+      revision += 1
+    }
+    return route.fulfill({ json: listing(), headers: { ETag: `"${revision}"` } })
+  })
+  await signIn(page)
+  const main = await openServerPage(page, "nodes")
+  await main.getByTestId("node-card").filter({ hasText: "gpu" }).getByRole("button", { name: "gpu", exact: true }).click()
+  await main.getByTestId("node-section-accounts").click()
+
+  const form = main.getByTestId("node-hub-accounts")
+  await form.locator('input[data-account="anthropic/work"]').check()
+  await form.getByTestId("save-hub-accounts").click()
+
+  await expect(form.getByTestId("node-hub-accounts-saved")).toHaveText(ASSIGNMENT_SAVED)
+  await expect(form.getByTestId("node-hub-accounts-warning")).toHaveText(WARNING)
+  expect(puts).toEqual([{ ifMatch: `"${REVISION}"`, body: { assigned: [{ provider: "anthropic", account: "work" }] } }])
+  await expect(form.locator('input[data-account="anthropic/work"]')).toBeChecked()
+})

@@ -167,7 +167,7 @@ pub fn resolve_backend(
     match backend {
         ImageBackend::Preset(preset) => match preset.credential {
             ImageCredential::Subscription { provider } => {
-                let (headers, account) = responses::subscription_auth(dir, provider)?;
+                let (headers, account) = responses::subscription_auth(provider)?;
                 Ok(ImageEndpoint {
                     headers,
                     billing: Billing::Subscription,

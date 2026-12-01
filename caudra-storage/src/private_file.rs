@@ -37,6 +37,10 @@ pub enum PrivateFileError {
     Conflict,
     #[error("another writer holds the private file lock; retry after it completes")]
     Busy,
+    /// The filesystem refused the lock itself, as an NFS mount without a
+    /// lock manager does. A write never goes ahead without it.
+    #[error("the filesystem refused the private file lock ({0:?}), so nothing was written")]
+    LockUnavailable(io::ErrorKind),
     #[error("private file I/O failed ({0:?})")]
     Io(io::ErrorKind),
     #[error(
@@ -177,7 +181,7 @@ mod unix {
     #[cfg(test)]
     use std::cell::{Cell, RefCell};
     use std::ffi::{OsStr, OsString};
-    use std::fs::{File, Metadata};
+    use std::fs::{File, Metadata, TryLockError};
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
@@ -398,8 +402,8 @@ mod unix {
                 file.try_lock_shared()
             })
             .map_err(|error| match error {
-                std::fs::TryLockError::WouldBlock => PrivateFileError::Busy,
-                std::fs::TryLockError::Error(error) => PrivateFileError::from(error),
+                TryLockError::WouldBlock => PrivateFileError::Busy,
+                TryLockError::Error(error) => PrivateFileError::LockUnavailable(error.kind()),
             })?;
             Ok(file)
         }

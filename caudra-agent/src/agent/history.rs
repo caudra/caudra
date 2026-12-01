@@ -262,6 +262,13 @@ impl History {
         self.active_items().last().map(|item| item.id)
     }
 
+    /// The id each message's items are kept under, oldest first.
+    pub fn message_ids(&self) -> impl DoubleEndedIterator<Item = MessageId> + '_ {
+        self.active_items()
+            .chunk_by(|left, right| left.group_id == right.group_id)
+            .map(|group| group[0].group_id)
+    }
+
     /// The item of the call `call_id` on the active branch, newest first.
     pub fn call_item(&self, call_id: &str) -> Option<ItemId> {
         self.active_items()

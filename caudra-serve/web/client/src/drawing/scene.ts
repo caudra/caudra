@@ -309,6 +309,11 @@ const TYPED: readonly [string, Check, ReadonlySet<string>?][] = [
   ["status", (value) => !value || IMAGE_STATUSES.has(value), new Set([IMAGE])],
 ]
 
+/** The text of a drawing file that holds `elements` alone. */
+export function drawingFileOf(elements: readonly unknown[]): string {
+  return JSON.stringify({ type: FILE_TYPE, version: FORMAT_VERSION, elements, appState: {}, files: {} })
+}
+
 /** The drawing the file `text` of `size` bytes holds, within `DRAWING_LIMITS`. */
 export function openDrawing(text: string, size: number): OpenedDrawing {
   try {

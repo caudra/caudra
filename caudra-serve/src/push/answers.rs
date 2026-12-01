@@ -181,6 +181,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{ACTIONS, Choice, MobileSession, OPTIONS, PREVIEW, offers_options, permission};
+    use crate::push::ledger::Stamp;
     use crate::push::live::LIVE_BUDGET_BYTES;
     use crate::push::triggers::{Alert, payload};
     use caudra_storage::sessions::SessionName;
@@ -222,6 +223,7 @@ mod tests {
             &SessionName::Title(text),
             Alert::Question,
             Some(&detail),
+            &Stamp { seq: 1, at: 0 },
             false,
         )
         .unwrap();

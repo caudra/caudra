@@ -16,7 +16,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/compo
 import { useIntelKeys } from "#web/intel/keys"
 import { nodeOf } from "@/lib/node"
 import { isSignedIn } from "#web/lib/server-status"
-import { routedSession, useLeaveSession, useOpenSession } from "#web/router"
+import { followFocusedChat, useOnFleetPage } from "#web/router"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
 const Home = lazy(() => import("#web/home/home"))
@@ -27,6 +27,7 @@ const FileTab = lazy(() => import("#web/workbench/file-tab"))
 const UntitledTab = lazy(() => import("#web/workbench/untitled-tab"))
 const LanguagePicker = lazy(() => import("#web/workbench/language-picker"))
 const SaveAsDialog = lazy(() => import("#web/workbench/save-as-dialog"))
+const CreateFileDialog = lazy(() => import("#web/workbench/create-file-dialog"))
 const CompareRevisionPicker = lazy(() => import("#web/workbench/compare-revision-picker"))
 const DiffTab = lazy(() => import("#web/workbench/diff-tab"))
 const GraphTab = lazy(() => import("#web/workbench/source-control/graph-tab"))
@@ -226,21 +227,16 @@ function TabContent({ id }: { id: TabId }) {
   }
 }
 
-/** Keeps the address on the session of the chat focused last. The address
+/** Keeps the address on the session of the chat focused last, once no fleet page shows. The address
  * a page loads with wins over the chat this browser last focused. */
 function useChatRoute() {
   const router = useRouter()
   const session = useApp((state) => focusedSession(state.center))
-  const openSession = useOpenSession()
-  const leaveSession = useLeaveSession()
+  const fleet = useOnFleetPage()
   const loaded = useRef(false)
   useEffect(() => {
-    const first = !loaded.current
-    loaded.current = true
-    if (first && routedSession(router) !== null) return
-    if (session === null) leaveSession()
-    else openSession(session)
-  }, [session])
+    if (followFocusedChat(router, localStorage, session, !loaded.current)) loaded.current = true
+  }, [session, fleet])
 }
 
 
@@ -279,6 +275,7 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
   const error = useApp((state) => state.terminalError)
   const choosingLanguage = useApp((state) => state.choosingLanguage)
   const savingAs = useApp((state) => state.savingAs)
+  const creatingFile = useApp((state) => state.creatingFile)
   const comparingRevision = useApp((state) => state.comparingRevision)
   const refreshTerminals = useApp((state) => state.refreshTerminals)
   const serving = useApp((state) =>
@@ -322,6 +319,11 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
       {savingAs !== null && (
         <Suspense fallback={null}>
           <SaveAsDialog key={savingAs.id} saving={savingAs} />
+        </Suspense>
+      )}
+      {creatingFile !== null && (
+        <Suspense fallback={null}>
+          <CreateFileDialog creating={creatingFile} />
         </Suspense>
       )}
       {comparingRevision !== null && (

@@ -144,6 +144,12 @@ Switched to OpenAI gpt-6-astra: every Anthropic subscription is spent (5h 97% us
 
 In the TUI, a move changes the model of every session, as choosing a model does, and choosing a model yourself ends the move. `--print` reports a move on stderr, and SDK mode as a `system` event with the subtype `model_rerouted`.
 
+## Accounts from a hub
+
+A node linked to a [`caudra serve` hub](/docs/serve/#hub-accounts) that manages it can borrow accounts that the hub keeps, so you sign in once on the hub instead of on every machine (experimental). A hub never lends a GitHub Copilot account. Sign in on the hub's **Accounts** page, and choose what each node may borrow on that node's **Accounts** tab. A borrowed account shows on the node as the hub's name followed by `(hub)`, such as `work (hub)`, and Auto chooses among it and the node's own accounts.
+
+The node keeps no credential of a borrowed account on disk. It asks the hub over the link, holds what the hub lends in memory, and asks again over the next link after one ends. Only the hub renews a subscription, so its refresh token never leaves the hub. While the hub is unreachable, `/accounts` and `caudra auth status` show the account as `hub unreachable`, and Auto uses the node's own accounts.
+
 ## In the TUI
 
 `/accounts` or `Ctrl+X i` lists the accounts of every provider you signed in to, the current model's provider first, with the quota left in each window, such as the 5-hour and weekly windows of a subscription, and when each one resets. Opening it asks every subscription whose reading is more than a minute old for a new one, and the list updates when they answer.

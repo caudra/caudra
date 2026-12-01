@@ -1,0 +1,168 @@
+import { useCallback, useEffect, useRef, useState } from "react"
+
+import { Refused } from "@/lib/api"
+import type { NodeId } from "@/lib/node"
+import { noticeOf, type Assignment, type FleetHubAccount, type HubAccountsReply, type Login, type LoginAnswer, type LoginMethod } from "@/hub-accounts/api"
+import { useApp } from "@/store"
+
+const STALE_STATUS = 412
+const LOGIN_POLL_MS = 2_000
+const WAITING: readonly Login["state"][] = ["pending", "in_progress"]
+export const STALE_ASSIGNMENT = "The hub's accounts for this node changed since this page read them, so nothing was saved. Reload them and choose again."
+export const ASSIGNMENT_SAVED = "Saved. The node uses the accounts checked here from now on."
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+const keyOf = (account: Assignment) => `${account.provider}/${account.account}`
+
+/** Every account the hub stores, the nodes that may use each, and what each node last read of its quota. */
+export function useFleetHubAccounts() {
+  const client = useApp((state) => state.hubAccountsClient)
+  const [accounts, setAccounts] = useState<FleetHubAccount[] | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  const [generation, setGeneration] = useState(0)
+  useEffect(() => {
+    const cancel = new AbortController()
+    client.fleet(cancel.signal).then(
+      (read) => { if (!cancel.signal.aborted) { setAccounts(read); setFailure(null) } },
+      (error: unknown) => { if (!cancel.signal.aborted) setFailure(messageOf(error)) },
+    )
+    return () => cancel.abort()
+  }, [client, generation])
+  const reload = useCallback(() => setGeneration((current) => current + 1), [])
+  return { accounts, failure, reload }
+}
+
+export type AssignmentView = { state: "loading" } | { state: "failed"; message: string } | { state: "ready"; reply: HubAccountsReply }
+
+/** Which of the hub's accounts `node` may use. A save replaces the list against the revision the page read. */
+export function useNodeHubAccounts(node: NodeId) {
+  const client = useApp((state) => state.hubAccountsClient)
+  const [view, setView] = useState<AssignmentView>({ state: "loading" })
+  const [edited, setEdited] = useState<ReadonlySet<string> | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [generation, setGeneration] = useState(0)
+
+  useEffect(() => {
+    const cancel = new AbortController()
+    setView({ state: "loading" })
+    client.read(node, cancel.signal).then(
+      (reply) => { if (!cancel.signal.aborted) setView({ state: "ready", reply }) },
+      (error: unknown) => { if (!cancel.signal.aborted) setView({ state: "failed", message: messageOf(error) }) },
+    )
+    return () => cancel.abort()
+  }, [client, node, generation])
+
+  const reload = useCallback(() => {
+    setEdited(null)
+    setFailure(null)
+    setNotice(null)
+    setGeneration((current) => current + 1)
+  }, [])
+
+  const accounts = view.state === "ready" ? view.reply.accounts : []
+  const chosen = edited ?? new Set(accounts.filter((account) => account.assigned).map(keyOf))
+
+  const toggle = (account: Assignment, on: boolean) => {
+    const next = new Set(chosen)
+    if (on) next.add(keyOf(account))
+    else next.delete(keyOf(account))
+    setEdited(next)
+    setNotice(null)
+  }
+
+  const save = async () => {
+    if (view.state !== "ready" || edited === null) return
+    setSaving(true)
+    setFailure(null)
+    try {
+      const assigned = accounts.filter((account) => edited.has(keyOf(account))).map(({ provider, account }) => ({ provider, account }))
+      const reply = await client.write(node, view.reply.revision, assigned)
+      setView({ state: "ready", reply })
+      setEdited(null)
+      setNotice(ASSIGNMENT_SAVED)
+    } catch (error) {
+      setFailure(error instanceof Refused && error.status === STALE_STATUS ? STALE_ASSIGNMENT : messageOf(error))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return { view, chosen: (account: Assignment) => chosen.has(keyOf(account)), edited: edited !== null, failure, notice, saving, toggle, save, reload }
+}
+
+/** Where a login from the page stands. */
+export type LoginStep =
+  | { step: "choosing" }
+  | { step: "starting" }
+  | { step: "notice"; notice: string; provider: string; method: LoginMethod }
+  | { step: "login"; login: Login }
+  | { step: "refused"; message: string }
+
+/** A login on the hub's own machine, which saves the account to the hub's vault. A device code login is read
+ * until it ends; a paste or key login ends with the answer. Closing the page cancels a login still waiting. */
+export function useHubLogin(pollMs = LOGIN_POLL_MS) {
+  const client = useApp((state) => state.hubAccountsClient)
+  const [shown, setShown] = useState<LoginStep>({ step: "choosing" })
+  const [answering, setAnswering] = useState(false)
+  const waiting = useRef<string | null>(null)
+
+  const show = useCallback((next: LoginStep) => {
+    waiting.current = next.step === "login" && WAITING.includes(next.login.state) ? next.login.id : null
+    setShown(next)
+  }, [])
+
+  const begin = async (provider: string, method: LoginMethod, noticeAccepted = false) => {
+    show({ step: "starting" })
+    try {
+      show({ step: "login", login: await client.begin(provider, method, noticeAccepted) })
+    } catch (error) {
+      const notice = noticeOf(error)
+      show(notice === null ? { step: "refused", message: messageOf(error) } : { step: "notice", notice, provider, method })
+    }
+  }
+
+  const answer = async (given: LoginAnswer) => {
+    if (shown.step !== "login") return
+    setAnswering(true)
+    try {
+      show({ step: "login", login: await client.finish(shown.login.id, given) })
+    } catch (error) {
+      show({ step: "refused", message: messageOf(error) })
+    } finally {
+      setAnswering(false)
+    }
+  }
+
+  const cancel = useCallback(() => {
+    const id = waiting.current
+    waiting.current = null
+    if (id !== null) void client.cancel(id).catch(() => undefined)
+  }, [client])
+
+  const restart = () => {
+    cancel()
+    show({ step: "choosing" })
+  }
+
+  const polled = shown.step === "login" && shown.login.challenge.kind === "device_code" && WAITING.includes(shown.login.state) ? shown.login.id : null
+  useEffect(() => {
+    if (polled === null) return
+    let stopped = false
+    const timer = setTimeout(() => {
+      client.login(polled).then(
+        (login) => { if (!stopped) show({ step: "login", login }) },
+        (error: unknown) => { if (!stopped) show({ step: "refused", message: messageOf(error) }) },
+      )
+    }, pollMs)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
+  }, [client, polled, pollMs, shown, show])
+
+  useEffect(() => cancel, [cancel])
+
+  return { shown, answering, begin, answer, restart }
+}

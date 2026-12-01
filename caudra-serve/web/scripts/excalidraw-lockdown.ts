@@ -12,6 +12,21 @@ export const INSERT_IMAGES = "insertImages"
  * tool, and each insert of image files, from any tool or drop, as it starts: the promise of the
  * paste, the pick, or the insert. */
 export const WATCH_INSERTS = "watchInserts"
+/** The method the lockdown adds to the editor's API that offers what is selected through the context
+ * menu, as `{ label, take }`, or offers nothing again with null. */
+export const OFFER_SELECTION = "offerSelection"
+/** The method the lockdown adds to the editor's API that takes the elements whose ids it is handed
+ * out of every undo and redo step, and drops each step that then changes no element. */
+export const FORGET_HISTORY = "forgetHistoryOf"
+/** What the prelude names the function behind `FORGET_HISTORY`, which takes the editor's history. */
+export const FORGOTTEN = "__caudraForget"
+/** The name of the context menu's item that hands the selection's ids to the offer's `take`. */
+export const OFFERED_ITEM = "offeredSelection"
+/** The field of a context menu item that holds its label as shown, which no translation names. */
+export const CAPTION = "__caudraCaption"
+const SELECTION_OFFER = "selectionOffer"
+const WITH_OFFER = "__caudraWithOffer"
+const UNOFFERED_ITEMS = "getContextMenuItemsUnoffered"
 const UNWATCHED_INSERT = "insertImagesUnwatched"
 const INSERT_WATCHER = "insertWatcher"
 const WATCHED_PASTE = "__caudraWatchedPaste"
@@ -55,6 +70,29 @@ const ${PREVIEW_SCALE} = (node) => (width, height) => Math.min(
   (${PREVIEW_PIXELS} * window.devicePixelRatio) / height,
   ((node.clientWidth || ${PREVIEW_PIXELS}) * window.devicePixelRatio) / width
 );
+const ${WITH_OFFER} = (app, type, items) => {
+  const offer = app.${SELECTION_OFFER};
+  if (type === "canvas" || !offer) return items;
+  const selected = (appState) => Object.keys(appState.selectedElementIds).filter((id) => appState.selectedElementIds[id]);
+  const offered = {
+    name: ${JSON.stringify(OFFERED_ITEM)},
+    ${CAPTION}: offer.label,
+    predicate: (elements, appState) => selected(appState).length > 0,
+    perform: (elements, appState) => (offer.take(selected(appState)), false),
+  };
+  return [offered, "separator", ...items];
+};
+const ${FORGOTTEN} = (history, ids) => {
+  for (const stack of [history.undoStack, history.redoStack]) {
+    const kept = stack.filter(({ elements }) => {
+      if (elements.isEmpty()) return true;
+      for (const changes of [elements.added, elements.removed, elements.updated]) for (const id of ids) delete changes[id];
+      return !elements.isEmpty();
+    });
+    stack.splice(0, stack.length, ...kept);
+  }
+  history.onHistoryChangedEmitter.trigger({ isUndoStackEmpty: history.isUndoStackEmpty, isRedoStackEmpty: history.isRedoStackEmpty });
+};
 `
 
 /** The modes of the editor `app` as it holds them now, which it turns off when a state an action
@@ -114,9 +152,28 @@ const EDITS: readonly Edit[] = [
     prod: ['ss("a",{href:xb(t.link||""),', `ss("a",{href:window.${LINK_HREF}?.(t.link||""),`],
   },
   {
-    what: "lets the editor insert image files as images, and hear of each paste and insert",
-    dev: ["addFiles: this.addFiles,", `addFiles: this.addFiles,\n      ${INSERT_IMAGES}: this.insertImages,\n      ${WATCH_INSERTS}: (watch) => {\n        this.${INSERT_WATCHER} = watch;\n      },`],
-    prod: ["addFiles:this.addFiles,", `addFiles:this.addFiles,${INSERT_IMAGES}:this.insertImages,${WATCH_INSERTS}:t=>{this.${INSERT_WATCHER}=t},`],
+    what: "lets the editor insert image files as images, hear of each paste and insert, offer what is selected through the context menu, and take elements out of its undo and redo",
+    dev: [
+      "addFiles: this.addFiles,",
+      `addFiles: this.addFiles,\n      ${INSERT_IMAGES}: this.insertImages,\n      ${WATCH_INSERTS}: (watch) => {\n        this.${INSERT_WATCHER} = watch;\n      },\n      ${OFFER_SELECTION}: (offer) => {\n        this.${SELECTION_OFFER} = offer;\n      },\n      ${FORGET_HISTORY}: (ids) => ${FORGOTTEN}(this.history, ids),`,
+    ],
+    prod: ["addFiles:this.addFiles,", `addFiles:this.addFiles,${INSERT_IMAGES}:this.insertImages,${WATCH_INSERTS}:t=>{this.${INSERT_WATCHER}=t},${OFFER_SELECTION}:t=>{this.${SELECTION_OFFER}=t},${FORGET_HISTORY}:t=>${FORGOTTEN}(this.history,t),`],
+  },
+  {
+    what: "puts the editor's offer first in the context menu of selected elements",
+    dev: [
+      '__publicField(this, "getContextMenuItems", (type) => {\n      const options = [];',
+      `__publicField(this, "getContextMenuItems", (type) => ${WITH_OFFER}(this, type, this.${UNOFFERED_ITEMS}(type)));\n    __publicField(this, "${UNOFFERED_ITEMS}", (type) => {\n      const options = [];`,
+    ],
+    prod: ['y(this,"getContextMenuItems",n=>{let o=[]', `y(this,"getContextMenuItems",n=>${WITH_OFFER}(this,n,this.${UNOFFERED_ITEMS}(n)));y(this,"${UNOFFERED_ITEMS}",n=>{let o=[]`],
+  },
+  {
+    what: "shows a context menu item's own caption, which no translation names, in place of its label",
+    dev: [
+      'const actionName = item.name;\n              let label = "";\n              if (item.label) {',
+      `const actionName = item.name;\n              let label = item.${CAPTION} ?? "";\n              if (!item.${CAPTION} && item.label) {`,
+    ],
+    prod: ['let d=l.name,p="";return l.label&&(', `let d=l.name,p=l.${CAPTION}??"";return!l.${CAPTION}&&l.label&&(`],
   },
   {
     what: "reports each paste as it starts, before it reads the clipboard",

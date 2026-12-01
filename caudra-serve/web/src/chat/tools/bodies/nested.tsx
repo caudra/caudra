@@ -15,6 +15,8 @@ import { DecisionAnswerBody } from "#web/chat/tools/bodies/decision-answer"
 import { copyValue, rowName, toolDetails } from "@/chat/tools/model"
 import { nestedHeader, nestedOpened, parsedOutput, type NestedCall } from "@/chat/tools/nested"
 import { Nest } from "#web/chat/tools/nesting"
+import { NestedOutputBox, useOutputBox } from "#web/chat/tools/output-box"
+import { boxedHeader } from "@/chat/output-box"
 import { useOpen } from "@/chat/tools/pins"
 import { LiveWindow } from "#web/chat/tools/window"
 import { ProvenanceNote } from "#web/chat/tools/provenance"
@@ -26,13 +28,16 @@ import { ServicesContext } from "@/chat/transcript"
 
 /** One call inside another, drawn by the same header and the same bodies as a
  * call of the turn's own, its pin kept under its parent's `scope`. While it
- * runs, what it prints so far shows under its body. */
+ * runs, what it prints so far shows under its body, in an output box for a
+ * shell command, which stays as it is once the command ends until the reader
+ * no longer sees it. */
 function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; scope: string }) {
   const { sessionId = "" } = useContext(ServicesContext)
   const output = useMemo(() => parsedOutput(call.output), [call.output])
   const [open, setOpen] = useOpen(`${sessionId}:${scope}`, nestedOpened(call, output))
   const entry = toolEntry(null, call.tool)
-  const shown = nestedHeader(call, output)
+  const box = useOutputBox(entry.drafts === "command", call.execution, call.ranBy?.id)
+  const shown = open && box.held ? boxedHeader(nestedHeader(call, output)) : nestedHeader(call, output)
   const details = toolDetails({ ...call, toolName: call.tool })
   const detailsKey = useRowDetailsKey(details, true)
   const opened = useShellOf(call.ranBy?.id ?? "")
@@ -52,9 +57,15 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
         {open && (
           <div className="tool-body">
             {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
-            {call.answer ? <DecisionAnswerBody answer={call.answer} /> : output ? <OutputBody output={output} depth={depth + 1} scope={scope} runner={call.ranBy} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
-            {call.error && <Text text={call.error} />}
-            {call.ranBy && isOpen(call.execution) && <LiveWindow id={call.ranBy.key} child={call.ranBy.id} live empty />}
+            {box.held ? (
+              <NestedOutputBox ref={box.ref} call={call} output={output} />
+            ) : (
+              <>
+                {call.answer ? <DecisionAnswerBody answer={call.answer} /> : output ? <OutputBody output={output} depth={depth + 1} scope={scope} runner={call.ranBy} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
+                {call.error && <Text text={call.error} />}
+                {call.ranBy && isOpen(call.execution) && <LiveWindow id={call.ranBy.key} child={call.ranBy.id} live empty />}
+              </>
+            )}
             <ProvenanceNote call={call} />
           </div>
         )}

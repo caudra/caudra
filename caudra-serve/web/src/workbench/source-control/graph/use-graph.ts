@@ -46,7 +46,8 @@ export function itemGraph(item: GraphItem): RowGraph {
   return graph
 }
 
-function items(page: GitGraph, client: ReturnType<typeof workbenchClient>): GraphItem[] {
+/** The rows of `page`, each with its commit and the session that made it. */
+export function graphItems(page: GitGraph, client: ReturnType<typeof workbenchClient>): GraphItem[] {
   const commits = new Map(page.commits.map(commit => [commit.id, commit]))
   return page.layout.rows.map(row => {
     const origin = row.id === null ? undefined : page.origins[row.id]
@@ -71,7 +72,7 @@ export function useGraph(client: ReturnType<typeof workbenchClient>, query: Grap
     const limit = Math.min(MAX_PAGE, Math.max(PAGE, shown.current))
     client.graph({ ...query, offset: 0, limit }).then(page => {
       if (id !== request.current) return
-      const next = items(page, client)
+      const next = graphItems(page, client)
       shown.current = page.commits.length
       setState(previous => ({ items: sharedBy(previous.items, next, itemKey), next: page.next, head: page.head, upstream: page.upstream, shallow: page.shallow, loading: false, error: null, query: key }))
     }, error => { if (id === request.current) setState(previous => ({ ...previous, loading: false, error: errorMessage(error) })) })
@@ -83,7 +84,7 @@ export function useGraph(client: ReturnType<typeof workbenchClient>, query: Grap
     client.graph({ ...query, offset: state.next, limit: PAGE }).then(page => {
       if (id !== request.current) return
       shown.current += page.commits.length
-      setState(previous => ({ ...previous, items: [...previous.items, ...items(page, client)], next: page.next, loading: false }))
+      setState(previous => ({ ...previous, items: [...previous.items, ...graphItems(page, client)], next: page.next, loading: false }))
     }, error => { if (id === request.current) setState(previous => ({ ...previous, loading: false, error: errorMessage(error) })) })
   }, [client, key, state.loading, state.next])
   return { ...state, loading: state.loading || state.query !== key, more }

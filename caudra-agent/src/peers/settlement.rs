@@ -461,7 +461,8 @@ mod tests {
 
     use super::{Journal, Settlements, delivered, settle_through};
     use crate::peers::mail::{
-        Directory, MailFuture, MailLink, MailSettlement, SettlementOutcome, SettlementToken,
+        Answered, Directory, MailFuture, MailLink, MailSettlement, SettlementOutcome,
+        SettlementToken,
     };
     use crate::peers::{Delivery, PeerInfo, STATUS_QUEUED, SendReceipt, SenderNode, lock, wall_ms};
 
@@ -503,8 +504,15 @@ mod tests {
             Box::pin(async { Ok(Directory::default()) })
         }
 
-        fn send(&self, _target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {
-            Box::pin(async move { SendReceipt::new(STATUS_QUEUED, &delivery.message_id, None) })
+        fn send(
+            &self,
+            _target: String,
+            delivery: Delivery,
+            _key: Option<String>,
+        ) -> MailFuture<'_, Answered<SendReceipt>> {
+            Box::pin(async move {
+                Answered::fresh(SendReceipt::new(STATUS_QUEUED, &delivery.message_id, None))
+            })
         }
 
         fn roster(&self, _peers: Vec<PeerInfo>) -> MailFuture<'_, ()> {

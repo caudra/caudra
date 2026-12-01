@@ -158,6 +158,13 @@ export class SheetSaver {
     return this.queued
   }
 
+  /** Saves until the file holds every edit, those made while a save runs among them. Resolves once
+   * it does, and rejects with why a save failed. */
+  async drain(): Promise<void> {
+    do await this.save()
+    while (this.engine !== null && !this.clean())
+  }
+
   /** Lets go of `engine` before it is freed. When it is the view's own, the view is going, so the
    * edits it holds are saved first, once the save on its way ends, unless the file refused them.
    * What it saves is settled as it lets go, so an engine the view shows next changes none of it,

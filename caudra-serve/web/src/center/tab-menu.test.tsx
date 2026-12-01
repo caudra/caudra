@@ -11,6 +11,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/com
 import { EVENTS_PATH } from "@/events/stream"
 import { EDITOR_KEYS, TAB_KEYS, type Keybinding } from "#web/lib/keybindings"
 import { SELF_NODE } from "@/lib/node"
+import { offerAttach } from "@/media/editors"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "#web/workbench/editors"
@@ -25,6 +26,7 @@ const ROOT = "/repo"
 const SESSION = "s1"
 const CHANGED = "src/a.ts"
 const OTHER = "b.ts"
+const DRAWING = "flow.excalidraw"
 const COMMIT = "0123456789abcdef0123456789abcdef01234567"
 const file = (path: string): CenterTab => ({ kind: "file", ...WORKTREE, path })
 const SEPARATOR = "---"
@@ -107,10 +109,10 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
     CHANGED,
     SEPARATOR,
     "Close tab (alt+w)",
-    "Close others (2 tabs)",
+    "Close others (1 tab)",
     "Close to the right (1 tab)",
-    "Close saved (3 tabs)",
-    "Close all (3 tabs · alt+shift+w)",
+    "Close saved (2 tabs)",
+    "Close all (2 tabs · alt+shift+w)",
     SEPARATOR,
     "Copy path (alt+shift+c)",
     "Copy relative path (mod+alt+shift+c)",
@@ -134,6 +136,42 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
     "Split left",
     "Split up",
   ])
+})
+
+test("Add to chat in a file tab's menu adds a mention of the file, and in a drawing's tab adds the drawing as its toolbar does", async () => {
+  const store = setup()
+  const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
+  const drawingTab = tabId(file(OTHER))
+  const drawingAttached: string[] = []
+  const withdraw = offerAttach(drawingTab, () => drawingAttached.push(drawingTab))
+  await openMenu(store, tabId(file(CHANGED)))
+  await act(async () => item("Add to chat").click())
+  closeMenus()
+  await openMenu(store, drawingTab)
+  await act(async () => item("Add to chat").click())
+  withdraw()
+
+  expect(attachments()).toMatchObject([{ name: CHANGED }])
+  expect(drawingAttached).toEqual([drawingTab])
+})
+
+test("Add to chat in a drawing's tab waits until the drawing offers its picture, and adds no mention of the file meanwhile", async () => {
+  const store = setup()
+  const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
+  const drawing = file(DRAWING)
+  const attached: string[] = []
+  store.getState().openCenterTab(drawing, { focus: true })
+  await openMenu(store, tabId(drawing))
+  const loading = item("Add to chat").getAttribute("aria-disabled")
+  await act(async () => item("Add to chat").click())
+  closeMenus()
+  const withdraw = offerAttach(tabId(drawing), () => attached.push(DRAWING))
+  await openMenu(store, tabId(drawing))
+  const offered = item("Add to chat").getAttribute("aria-disabled")
+  await act(async () => item("Add to chat").click())
+  withdraw()
+
+  expect([loading, offered, attachments(), attached]).toEqual(["true", null, [], [DRAWING]])
 })
 
 test.each([WRAP, MINIMAP, "Code intelligence", "Automatic completion"])("%s in a file tab's menu turns the setting over for every editor", async (label) => {
@@ -182,24 +220,21 @@ test("a commit's diff tab selects its file at the commit, and Compare with revis
   expect(store.getState().comparingRevision).toMatchObject({ path: CHANGED, rev: COMMIT, kind: "file" })
 })
 
-test("a chat's menu closes it like any tab, and notes that bulk closing skips pinned tabs", async () => {
+test("Home's menu offers no close, pin or split of its own, and bulk closing skips the pinned tabs", async () => {
   const store = setup()
   store.getState().pinCenterTab(tabId(file(OTHER)))
   await openMenu(store, HOME_TAB)
 
-  expect(entries().slice(0, 8)).toEqual([
-    "Close tab (alt+w)",
+  expect(entries()).toEqual([
     "Close others (1 tab)",
     "Close to the right (1 tab)",
-    "Close saved (2 tabs)",
-    "Close all (2 tabs · alt+shift+w)",
+    "Close saved (1 tab)",
+    "Close all (1 tab · alt+shift+w)",
     "Skips pinned tabs",
-    SEPARATOR,
-    "Pin tab (alt+shift+p)",
   ])
   await act(async () => item("Close all").click())
 
-  expect(Object.keys(store.getState().center.tabs)).toEqual([tabId(file(OTHER))])
+  expect(Object.keys(store.getState().center.tabs).sort()).toEqual([HOME_TAB, tabId(file(OTHER))].sort())
 })
 
 async function shortcut(store: AppStore, keys: string) {
@@ -230,8 +265,8 @@ test("closing a pinned tab by key shows the pane's last unpinned tab instead", a
 })
 
 test.each([
-  ["pins", false, 1],
-  ["unpins", true, undefined],
+  ["pins", false, 2],
+  ["unpins", true, 1],
 ])("the pin key %s the shown tab", async (_, pinned, count) => {
   const store = setup()
   if (pinned) store.getState().pinCenterTab(tabId(file(OTHER)))

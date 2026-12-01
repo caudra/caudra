@@ -12,6 +12,29 @@ export const DRAFT_COLUMNS = 50
 export const DRAFT_CELLS = 2_000
 const SHEET = "sheet"
 const WRITE = "write"
+const DRAWING = "drawing"
+/** The members of `drawing` that write the drawing their first argument names. */
+const DRAWING_WRITES: ReadonlySet<string> = new Set(["create", "add", "update", "delete"])
+/** The members of `drawing` that take element skeletons: `add` as its second argument, `create` as
+ * the `elements` of its options. */
+const DRAWING_ADDS: ReadonlySet<string> = new Set(["create", "add"])
+const CREATE = "create"
+const ELEMENTS = "elements"
+/** The most skeletons one call takes, as the `drawing` module bounds them. */
+export const DRAFT_SKELETONS = 2_000
+/** The entries of a skeleton list that add nothing to draw. */
+const UNDRAWN_ENTRIES: ReadonlySet<unknown> = new Set(["delete", "cameraUpdate"])
+/** The fields of an arrow that bind an end to an element by its id. */
+const BOUND_ENDS = ["start", "end"] as const
+const LEGACY_BINDINGS = ["startBinding", "endBinding"] as const
+const LIST_PUNCTUATION: ReadonlySet<string> = new Set(["[", ",", "]"])
+const OBJECT_PUNCTUATION: ReadonlySet<string> = new Set(["{", ",", "}"])
+const CLOSERS: Readonly<Record<string, string>> = { ObjectExpression: "}", ArrayExpression: "]" }
+const SIGNS: Readonly<Record<string, number>> = { "-": -1, "+": 1 }
+const NUMBER_SEPARATOR = /_/g
+/** What a value holds where it is not written out as plain literals. */
+const WITHDRAWN = Symbol("withdrawn")
+const NO_PATHS: readonly string[] = []
 const OPENERS: ReadonlySet<string> = new Set(["open", "create"])
 const BINDINGS: ReadonlySet<string> = new Set(["const", "let"])
 const LITERALS: ReadonlySet<string> = new Set(["String", "TemplateString"])
@@ -63,6 +86,21 @@ export interface CallDrafts {
   writes: DraftedWrite[]
 }
 
+/** A value written out as literals alone. */
+export type Plain = string | number | boolean | null | Plain[] | { [field: string]: Plain }
+
+/** An element skeleton written out as literals alone. */
+export type Skeleton = { [field: string]: Plain }
+
+/** A `drawing.add` or `drawing.create` call of a snippet the model may still be writing. */
+export interface DraftedAdd {
+  /** The drawing the call names, when its first argument names one as `draftedDrawings` reads it. */
+  path: string | null
+  /** The skeletons the model finished writing that draw something, in order, without the skeleton
+   * it is still writing. */
+  skeletons: Skeleton[]
+}
+
 interface Literal {
   text: string
   complete: boolean
@@ -92,6 +130,7 @@ interface Parse {
 
 const parses: Parse[] = []
 const sessionsDrafted = new WeakMap<object, { openCalls: readonly string[]; parser: Parser; drafts: readonly CallDrafts[] }>()
+const sessionsDrawing = new WeakMap<object, { openCalls: readonly string[]; parser: Parser; paths: readonly string[] }>()
 
 /** The writes each of `session`'s calls that has yet to start drafts, in the order the calls
  * opened, read again whenever the session changes. The same session gives the same list. */
@@ -108,6 +147,21 @@ export function sessionDrafts(session: Pick<ChatSession, "entities" | "openCalls
   const drafts = found.length === 0 ? NO_DRAFTS : found
   sessionsDrafted.set(session.entities, { openCalls: session.openCalls, parser, drafts })
   return drafts
+}
+
+/** The paths of the drawings that `session`'s calls that have yet to start draft writes to, as their
+ * snippets name them, read again whenever the session changes. */
+export function sessionDrawingDrafts(session: Pick<ChatSession, "entities" | "openCalls">, parser: Parser): readonly string[] {
+  const cached = sessionsDrawing.get(session.entities)
+  if (cached?.openCalls === session.openCalls && cached.parser === parser) return cached.paths
+  const found = session.openCalls.flatMap((key) => {
+    const item = session.entities[key]
+    const snippet = item?.type === "tool" ? unstartedSnippet(item) : null
+    return snippet === null ? [] : draftedDrawings(snippet, parser)
+  })
+  const paths = found.length === 0 ? NO_PATHS : found
+  sessionsDrawing.set(session.entities, { openCalls: session.openCalls, parser, paths })
+  return paths
 }
 
 /** `sessionDrafts` of the session the chat shows. */
@@ -131,12 +185,166 @@ function unstartedSnippet({ call }: ToolItem): string | null {
  * interpolation counts, and a grid the server would refuse once whole counts for nothing. */
 export function draftedWrites(code: string, parser: Parser): DraftedWrite[] {
   if (!code.includes(SHEET)) return []
-  const scan = scanned(code, parser)
+  const scan = scanned(code, parser, (call) => moduleMember(code, call, SHEET) === WRITE, bind)
   if (scan.definitions.has(SHEET)) return []
   return scan.writes.flatMap((call) => {
     const write = draftedWrite(code, call, scan)
     return write === null ? [] : [write]
   })
+}
+
+/** The paths of the drawings the `drawing` calls that `code` makes write to, as far as it goes, in
+ * order. Only a call whose first argument is a whole string literal counts, or a variable that one
+ * `const` or `let` before it sets to one and nothing assigns again. */
+export function draftedDrawings(code: string, parser: Parser): string[] {
+  if (!code.includes(DRAWING)) return []
+  const scan = scanned(code, parser, (call) => DRAWING_WRITES.has(moduleMember(code, call, DRAWING) ?? ""), bindText)
+  if (scan.definitions.has(DRAWING)) return []
+  return scan.writes.flatMap((call) => {
+    const [target] = argumentsOf(code, call) ?? []
+    const path = target === undefined ? null : drawingPath(code, target, call, scan)
+    return path === null ? [] : [path]
+  })
+}
+
+/** The path the first argument `target` of the `drawing` call `call` names, or null. */
+function drawingPath(code: string, target: SyntaxNode, call: SyntaxNode, scan: Scan): string | null {
+  const named = bookOf(code, target, call, scan)
+  return named !== null && "path" in named && (target.name === "VariableName" || literalOf(code, target)?.complete) ? named.path : null
+}
+
+/** The `drawing.add` and `drawing.create` calls `code` makes, as far as it goes, in order, each with
+ * the skeletons the model finished writing. A call shows nothing once its list holds anything but
+ * literals: a spread, a name, a call, or a template that interpolates. */
+export function draftedAdds(code: string, parser: Parser): DraftedAdd[] {
+  if (!code.includes(DRAWING)) return []
+  const scan = scanned(code, parser, (call) => DRAWING_ADDS.has(moduleMember(code, call, DRAWING) ?? ""), bindText)
+  if (scan.definitions.has(DRAWING)) return []
+  return scan.writes.flatMap((call) => {
+    const args = argumentsOf(code, call)
+    const list = args?.[1] && (moduleMember(code, call, DRAWING) === CREATE ? fieldOf(code, args[1], ELEMENTS) : args[1])
+    const skeletons = list ? draftedSkeletons(code, list) : null
+    return skeletons?.length ? [{ path: drawingPath(code, args![0], call, scan), skeletons }] : []
+  })
+}
+
+/** The skeletons of the list `list` the model finished writing that draw something, or null when the
+ * list is not a list of literals. */
+function draftedSkeletons(code: string, list: SyntaxNode): Skeleton[] | null {
+  if (list.name !== "ArrayExpression") return null
+  const skeletons: Skeleton[] = []
+  for (let entry = list.firstChild; entry && skeletons.length < DRAFT_SKELETONS; entry = entry.nextSibling) {
+    if (LIST_PUNCTUATION.has(entry.name)) continue
+    if (entry.type.isError) {
+      if (entry.from < code.length) return null
+      continue
+    }
+    if (entry.to >= code.length && !(entry.name === "ObjectExpression" && closed(code, entry))) break
+    const skeleton = plainOf(code, entry)
+    if (skeleton === WITHDRAWN || skeleton === null || typeof skeleton !== "object" || Array.isArray(skeleton)) return null
+    if (!UNDRAWN_ENTRIES.has(skeleton.type)) skeletons.push(skeleton)
+  }
+  return withKnownEnds(skeletons)
+}
+
+/** `skeletons` with each arrow end bound to an element the list does not hold left unbound, since
+ * only the drawing the call adds to holds it. */
+function withKnownEnds(skeletons: Skeleton[]): Skeleton[] {
+  const ids = new Set(skeletons.map(({ id }) => id).filter((id) => typeof id === "string"))
+  const known = (end: Plain | undefined, field: string) => !end || typeof end !== "object" || Array.isArray(end) || typeof end[field] !== "string" || ids.has(end[field])
+  return skeletons.map((skeleton) => {
+    const unknown = [...BOUND_ENDS.filter((end) => !known(skeleton[end], "id")), ...LEGACY_BINDINGS.filter((end) => !known(skeleton[end], "elementId"))]
+    if (unknown.length === 0) return skeleton
+    const kept = { ...skeleton }
+    for (const end of unknown) delete kept[end]
+    return kept
+  })
+}
+
+/** The value of the field `field` of the object literal `node`, as far as the code goes. */
+function fieldOf(code: string, node: SyntaxNode, field: string): SyntaxNode | null {
+  if (node.name !== "ObjectExpression") return null
+  for (const property of node.getChildren("Property")) {
+    const key = property.firstChild
+    if (key && keyOf(code, key) === field && key.nextSibling?.name === ":") return key.nextSibling.nextSibling
+  }
+  return null
+}
+
+/** Whether the code closes the object or list literal `node`. */
+function closed(code: string, node: SyntaxNode): boolean {
+  const last = node.lastChild
+  return last !== null && last.name === CLOSERS[node.name] && last.to - last.from === 1 && last.to <= code.length
+}
+
+/** The name a property's key `key` gives it, or null where the code computes it. */
+function keyOf(code: string, key: SyntaxNode): string | null {
+  if (key.name === "PropertyDefinition") return text(code, key)
+  if (key.name === "Number") {
+    const value = numberOf(text(code, key))
+    return value === null ? null : String(value)
+  }
+  const literal = literalOf(code, key)
+  return literal?.complete ? literal.text : null
+}
+
+/** The value the literal `node` writes out, or `WITHDRAWN` where it holds anything else. */
+function plainOf(code: string, node: SyntaxNode): Plain | typeof WITHDRAWN {
+  switch (node.name) {
+    case "String":
+    case "TemplateString": {
+      const literal = literalOf(code, node)
+      return literal?.complete ? literal.text : WITHDRAWN
+    }
+    case "Number":
+      return numberOf(text(code, node)) ?? WITHDRAWN
+    case "BooleanLiteral":
+      return text(code, node) === "true"
+    case "null":
+      return null
+    case "UnaryExpression": {
+      const sign = node.firstChild && SIGNS[text(code, node.firstChild)]
+      const operand = node.lastChild
+      const value = operand?.name === "Number" ? numberOf(text(code, operand)) : null
+      return sign && value !== null ? sign * value : WITHDRAWN
+    }
+    case "ArrayExpression":
+      return closed(code, node) ? plainList(code, node) : WITHDRAWN
+    case "ObjectExpression":
+      return closed(code, node) ? plainObject(code, node) : WITHDRAWN
+    default:
+      return WITHDRAWN
+  }
+}
+
+function plainList(code: string, node: SyntaxNode): Plain[] | typeof WITHDRAWN {
+  const values: Plain[] = []
+  for (let item = node.firstChild; item; item = item.nextSibling) {
+    if (LIST_PUNCTUATION.has(item.name)) continue
+    const value = plainOf(code, item)
+    if (value === WITHDRAWN) return WITHDRAWN
+    values.push(value)
+  }
+  return values
+}
+
+function plainObject(code: string, node: SyntaxNode): Skeleton | typeof WITHDRAWN {
+  const fields: Skeleton = Object.create(null)
+  for (let property = node.firstChild; property; property = property.nextSibling) {
+    if (OBJECT_PUNCTUATION.has(property.name)) continue
+    const key = property.name === "Property" ? property.firstChild : null
+    const name = key && keyOf(code, key)
+    const value = name !== null && key!.nextSibling?.name === ":" && key!.nextSibling.nextSibling ? plainOf(code, key!.nextSibling.nextSibling) : WITHDRAWN
+    if (value === WITHDRAWN || name === null) return WITHDRAWN
+    fields[name] = value
+  }
+  return { ...fields }
+}
+
+/** The number the numeric literal `literal` writes, or null for a BigInt or one past a float's range. */
+function numberOf(literal: string): number | null {
+  const value = Number(literal.replace(NUMBER_SEPARATOR, ""))
+  return Number.isFinite(value) ? value : null
 }
 
 /** The syntax of `code`, reusing what a recent parse of its start found, as each piece the model
@@ -156,13 +364,14 @@ function syntax(code: string, parser: Parser): Tree {
   return tree
 }
 
-function scanned(code: string, parser: Parser): Scan {
+/** The calls of `code` that `writes` picks, with what `bind` keeps of its declarations. */
+function scanned(code: string, parser: Parser, writes: (call: SyntaxNode) => boolean, bind: (code: string, declaration: SyntaxNode, bindings: Map<string, Binding>) => void): Scan {
   const scan: Scan = { writes: [], definitions: new Map(), assigned: new Set(), bindings: new Map() }
   syntax(code, parser).iterate({
     enter: (ref) => {
       switch (ref.name) {
         case "CallExpression":
-          if (sheetMember(code, ref.node) === WRITE) scan.writes.push(ref.node)
+          if (writes(ref.node)) scan.writes.push(ref.node)
           break
         case "VariableDefinition": {
           const name = code.slice(ref.from, ref.to)
@@ -182,16 +391,34 @@ function scanned(code: string, parser: Parser): Scan {
   return scan
 }
 
-/** The member of `sheet` that `call` calls, if it calls one. */
-function sheetMember(code: string, call: SyntaxNode): string | null {
+/** The member of the module `module` that `call` calls, if it calls one. */
+function moduleMember(code: string, call: SyntaxNode, module: string): string | null {
   const callee = call.firstChild
   const object = callee?.name === "MemberExpression" ? callee.firstChild : null
   const property = callee?.lastChild
-  return object && property && text(code, object) === SHEET ? text(code, property) : null
+  return object && property && text(code, object) === module ? text(code, property) : null
 }
 
 /** Keeps each `const|let name = await sheet.open|create("path", …)` of `declaration`. */
 function bind(code: string, declaration: SyntaxNode, bindings: Map<string, Binding>) {
+  bindValues(code, declaration, bindings, (value) => {
+    const opened = value.name === "AwaitExpression" ? value.lastChild : null
+    if (!opened || !OPENERS.has(moduleMember(code, opened, SHEET) ?? "")) return null
+    const [path] = argumentsOf(code, opened) ?? []
+    return path === undefined ? null : literalOf(code, path)
+  })
+}
+
+/** Keeps each `const|let name = "path"` of `declaration` whose literal is whole. */
+function bindText(code: string, declaration: SyntaxNode, bindings: Map<string, Binding>) {
+  bindValues(code, declaration, bindings, (value) => {
+    const literal = literalOf(code, value)
+    return literal?.complete ? literal : null
+  })
+}
+
+/** Keeps each name `declaration` declares with `const` or `let` whose value `path` reads a path from. */
+function bindValues(code: string, declaration: SyntaxNode, bindings: Map<string, Binding>, path: (value: SyntaxNode) => Literal | null) {
   const keyword = declaration.firstChild
   const scope = declaration.parent
   if (!keyword || !BINDINGS.has(keyword.name) || !scope) return
@@ -200,10 +427,7 @@ function bind(code: string, declaration: SyntaxNode, bindings: Map<string, Bindi
     let equals = name.nextSibling
     if (equals?.name === "TypeAnnotation") equals = equals.nextSibling
     const value = equals?.name === "Equals" ? equals.nextSibling : null
-    const opened = value?.name === "AwaitExpression" ? value.lastChild : null
-    if (!opened || !OPENERS.has(sheetMember(code, opened) ?? "")) continue
-    const [path] = argumentsOf(code, opened) ?? []
-    const literal = path === undefined ? null : literalOf(code, path)
+    const literal = value ? path(value) : null
     if (literal) bindings.set(text(code, name), { path: literal.text, declared: declaration.to, scope: { from: scope.from, to: scope.to } })
   }
 }

@@ -226,7 +226,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{MAX_PENDING_SPENDS, Spends, report_through};
-    use crate::peers::mail::{Directory, MailFuture, MailLink, TurnSpend};
+    use crate::peers::mail::{Answered, Directory, MailFuture, MailLink, TurnSpend};
     use crate::peers::settlement::Journal;
     use crate::peers::{Delivery, PeerInfo, STATUS_QUEUED, SendReceipt, SenderNode, lock, wall_ms};
 
@@ -268,8 +268,15 @@ mod tests {
             Box::pin(async { Ok(Directory::default()) })
         }
 
-        fn send(&self, _target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {
-            Box::pin(async move { SendReceipt::new(STATUS_QUEUED, &delivery.message_id, None) })
+        fn send(
+            &self,
+            _target: String,
+            delivery: Delivery,
+            _key: Option<String>,
+        ) -> MailFuture<'_, Answered<SendReceipt>> {
+            Box::pin(async move {
+                Answered::fresh(SendReceipt::new(STATUS_QUEUED, &delivery.message_id, None))
+            })
         }
 
         fn roster(&self, _peers: Vec<PeerInfo>) -> MailFuture<'_, ()> {

@@ -152,9 +152,7 @@ impl IntoResponse for Refusal {
             Self::Status(status) => status.into_response(),
             Self::NotPlayable => (StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_PLAYABLE).into_response(),
             Self::NotSvg => (StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_SVG).into_response(),
-            Self::Workbook(error) => {
-                (sheets::refusal_status(&error), error.to_string()).into_response()
-            }
+            Self::Workbook(error) => sheets::refusal(&error).into_response(),
         }
     }
 }
@@ -448,7 +446,7 @@ pub(crate) async fn sheet(
         within_bound(size)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        sheets::convert(&bytes)
+        sheets::convert(&bytes, false)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

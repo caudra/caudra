@@ -38,6 +38,7 @@ jest.mock("../../modules/push", () => ({
     liveSettings: () => ({ followTurns: true, countsOnly: false }),
     promotionStatus: () => "unsupported",
     follows: () => [],
+    showServer: jest.fn(),
   },
 }))
 
@@ -136,6 +137,23 @@ test("a notification from a server other than the one shown switches to its serv
   await waitFor(() => expect(navigate).toHaveBeenCalledWith(pushHref(pushTarget(CHAT_PATH))))
   expect(show).toHaveBeenCalledWith(SERVER)
   expect(show.mock.invocationCallOrder[0]).toBeLessThan(navigate.mock.invocationCallOrder[0]!)
+})
+
+test("the phone learns which server the app shows, so only that server's alerts stay out of the shade", async () => {
+  const registry = registryOf([SERVER, OTHER_SERVER], SERVER)
+  const manager = createPushManager(registry, () => undefined)
+  native.pendingUnfollows.mockReturnValue([])
+  native.showServer.mockClear()
+
+  const view = await render(
+    <PushProvider manager={manager} registry={registry} show={() => undefined}>
+      {null}
+    </PushProvider>
+  )
+  await act(async () => { registry.state.setState({ activeId: OTHER_SERVER }) })
+  await act(async () => { await view.unmount() })
+
+  expect(native.showServer.mock.calls).toEqual([[SERVER], [null], [OTHER_SERVER], [null]])
 })
 
 test("the tap that started the app is taken with the manager, which still opens its chat", async () => {

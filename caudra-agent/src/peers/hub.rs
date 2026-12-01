@@ -28,6 +28,7 @@ use caudra_storage::mail::{
     Admission as StoredAdmission, AdmissionStatus, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
     Settlement,
 };
+use caudra_storage::messages::process_run;
 use event_listener::Event;
 use futures_lite::future;
 use sha2::{Digest, Sha256};
@@ -51,6 +52,7 @@ mod directory;
 mod inbox;
 mod ledger;
 mod memory;
+mod requests;
 mod wake;
 use super::{
     CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, MessageKey,
@@ -63,6 +65,10 @@ pub use budget::{Budgets, usd_micros};
 pub use commission::{AWAITING_APPROVAL, CANCELLED_BY_OWNER, NO_AGENT, OwnerRefusal};
 pub use directory::{AGENT_DISABLED, AGENT_PAUSED, HUB_PAUSED, NO_WAKER, NODE_UNLINKED};
 pub use inbox::{HubReview, InboxRefusal, WorkReview};
+pub use requests::{
+    INVALID_REQUEST_KEY, MAX_REQUEST_KEY_BYTES, REQUEST_CONFLICT, REQUEST_IN_FLIGHT,
+    REQUEST_UNREADABLE, REQUESTS_FULL,
+};
 pub use wake::{
     AdmissionRefusal, AdmissionRequest, Stage, WakeAdmission, WakeHost, WakeRequest, WakeSender,
 };
@@ -711,6 +717,8 @@ pub struct RouterOptions {
     pub max_sends_per_minute: usize,
     pub max_node_sends_per_minute: usize,
     pub max_recipient_sends_per_minute: usize,
+    /// This hub run, which owns the retry keys its attempts reserve.
+    pub run: Arc<str>,
 }
 
 impl Default for RouterOptions {
@@ -728,6 +736,7 @@ impl Default for RouterOptions {
             max_sends_per_minute: MAX_SENDS_PER_MINUTE,
             max_node_sends_per_minute: MAX_NODE_SENDS_PER_MINUTE,
             max_recipient_sends_per_minute: MAX_RECIPIENT_SENDS_PER_MINUTE,
+            run: process_run().into(),
         }
     }
 }
@@ -1171,15 +1180,20 @@ impl<S: MailStore> MailConnection<S> {
                 id,
                 target,
                 delivery,
+                key,
             } if router.history.is_some() => {
                 let mut tasks = self.router.refresh();
-                tasks.push(self.send_recorded(id, target, *delivery)?);
+                tasks.push(match key {
+                    Some(key) => self.send_keyed(id, target, *delivery, key)?,
+                    None => self.send_recorded(id, target, *delivery)?,
+                });
                 Ok(join(tasks))
             }
             MailFrame::Send {
                 id,
                 target,
                 delivery,
+                ..
             } => {
                 let mut tasks = self.router.refresh();
                 let (admission, outbound) = {
@@ -1320,7 +1334,7 @@ impl<S: MailStore> MailConnection<S> {
                 state.readmit(self.endpoint, &token, &status, reason.as_deref(), now);
                 Ok(None)
             }
-            MailFrame::Publish { id, delivery } => self.publish(id, *delivery),
+            MailFrame::Publish { id, delivery, key } => self.publish(id, *delivery, key),
             MailFrame::Commission { id, route, op } => self.commission(id, &route, *op),
             answer @ (MailFrame::Reviewed { id, .. } | MailFrame::Decided { id, .. }) => {
                 let mut state = lock(&router.state);
@@ -1460,7 +1474,13 @@ impl<S: MailStore> Router<S> {
     ) -> MailTask {
         Box::pin(async move {
             let receipt = self.settle(admission).await;
-            let _ = outbound.send_async(MailFrame::Sent { id, receipt }).await;
+            let _ = outbound
+                .send_async(MailFrame::Sent {
+                    id,
+                    receipt,
+                    replay: None,
+                })
+                .await;
         })
     }
 
@@ -2313,6 +2333,19 @@ impl<S: MailStore> RouterState<S> {
         ) {
             return Err((STATUS_RATE_LIMITED, NODE_RATE_LIMITED));
         }
+        self.identify(endpoint, delivery)
+    }
+
+    /// [`Self::attest`] without counting the send against any rate, for a
+    /// repeat the hub answers from what it kept.
+    fn identify(
+        &self,
+        endpoint: u64,
+        delivery: &mut Delivery,
+    ) -> Result<PeerInfo, (&'static str, &'static str)> {
+        let Some(linked) = self.endpoints.get(&endpoint) else {
+            return Err((STATUS_UNAVAILABLE, HELLO_FIRST));
+        };
         let sender = delivery.sender.route.target();
         let listed = linked
             .roster
@@ -2329,6 +2362,7 @@ impl<S: MailStore> RouterState<S> {
             .ok_or((STATUS_REFUSED, NOT_ATTESTED))?;
         delivery.sender.node = Some(linked.node.clone());
         delivery.commission = None;
+        delivery.thread = None;
         Ok(listed)
     }
 
@@ -2725,15 +2759,14 @@ mod tests {
         Settlement,
     };
     use caudra_storage::messages::{
-        GroupPolicy, HistoryChannel, MessageLog, Retention, WorkFilter,
+        GroupPolicy, HistoryChannel, MAX_PRINCIPAL_REQUESTS, MAX_THREAD_REPLIES, MessageLog,
+        MessageRef, MessageThread, Retention, STALE_ATTEMPT_MS, WorkFilter,
     };
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::future;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
-    #[cfg(unix)]
-    use tempfile::TempDir;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
     #[cfg(unix)]
@@ -2743,18 +2776,22 @@ mod tests {
     };
     use super::command::NO_HUB_HISTORY;
     use super::directory::directory_frame;
+    use super::requests::{SENDER_REQUESTS_FULL, SESSION_PRINCIPAL, Settled};
     use super::{
         ALIAS_HELD, AgentPin, CHAIN_STOPPED, ExternalSender, HELLO_FIRST, HOP_LIMIT, HUB_FRAME,
         HUB_FULL, HUB_RATE_LIMITED, HUB_STORE, HubHistory, INVALID_CAUSE, MAIL_RETENTION,
         MAX_AGENT_MAIL, MAX_DIRECTORY, MAX_HUB_MAIL, MailConnection, MailCounts, MailRouter,
         MailStore, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail, QUEUED_AT_HUB,
-        QueuedMail, RECIPIENT_BACKLOG, RouterOptions, SqliteMailStore, root,
+        QueuedMail, RECIPIENT_BACKLOG, REQUEST_CONFLICT, REQUEST_IN_FLIGHT, RouterOptions,
+        SqliteMailStore, root,
     };
     use super::{
         AdmissionRefusal, AdmissionRequest, Budgets, MAIL_PAUSED, NODE_RATE_LIMITED,
         RECIPIENT_RATE_LIMITED, Stage, WakeAdmission, usd_micros,
     };
+    use crate::peers::RequestIdentity;
     use crate::peers::commission::{CommissionTag, GuidanceFrom, GuidanceTag};
+    use crate::peers::ledger::Publication;
     use crate::peers::mail::{
         CHARGE_UNRECORDED, CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailCommand,
         MailError, MailFrame, MailSettlement, RegisteredAgent, SenderNode, SettlementOutcome,
@@ -2768,10 +2805,11 @@ mod tests {
     use crate::peers::tests::{descriptor, directory};
     use crate::peers::{
         CLOSED, Delivery, EXPIRED_DELIVERY, FULL, HELD_FOR_REVIEW, HELD_INGRESS, MessageKey,
-        PeerInfo, PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route, SCREENING,
-        STALE_TARGET, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
-        STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, Sender, UNKNOWN_HANDLE, WireMode,
-        handle_address, lock, token, wall_ms,
+        NO_THREAD, PeerInfo, PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route,
+        SCREENING, STALE_TARGET, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
+        STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, Sender, THREAD_FULL,
+        THREAD_TOPIC_MISMATCH, ThreadStamp, UNKNOWN_HANDLE, WireMode, handle_address, lock, token,
+        wall_ms,
     };
     #[cfg(unix)]
     use crate::peers::{PeerHost, PeerSession};
@@ -2784,6 +2822,8 @@ mod tests {
     const TOKEN: &str = "mtk_brisk-calm-otter";
     const GROUP: &str = "builders";
     const TOPIC: &str = "ci.builds";
+    const OTHER_TOPIC: &str = "ci.deploys";
+    const NO_GROUP_WORK: &str = "a thread reply queues no consumer-group work";
     const CALL: u64 = 1;
     const ALIAS: &str = "ci-watcher";
     const WAKEABLE_ALIAS: &str = "night-owl";
@@ -2791,6 +2831,12 @@ mod tests {
     const UNLINKED_ALIAS: &str = "far-owl";
     const MISSING_ALIAS: &str = "nobody-here";
     const TEXT: &str = "The nightly build failed";
+    const OTHER_TEXT: &str = "The nightly build passed";
+    const RETRY_KEY: &str = "nightly-build-42";
+    const OTHER_LABEL: &str = "weekly-ci";
+    const OTHER_GROUP: &str = "reviewers";
+    const DEAD_RUN: &str = "run-that-died";
+    const OTHER_RUN: &str = "run-after-restart";
     const NAME: &str = "peer";
     const FORGED_NODE: &str = "forged";
     const ROUNDS: usize = 3;
@@ -2834,6 +2880,18 @@ mod tests {
             let state = StateDir::from_path(directory.to_owned());
             let history = HubHistory::open(&state, &MessagingConfig::default()).unwrap();
             Self::build(Timeout::Never, super::MAX_SENDS_PER_MINUTE, Some(history))
+        }
+
+        /// [`Self::recorded`] as the hub run `run`.
+        fn recorded_run(directory: &Path, run: &str) -> Self {
+            let state = StateDir::from_path(directory.to_owned());
+            let history = HubHistory::open(&state, &MessagingConfig::default()).unwrap();
+            Self::with_options(
+                MemoryMailStore::default(),
+                Timeout::Never,
+                Some(history),
+                |options| options.run = run.into(),
+            )
         }
 
         fn build(
@@ -3138,6 +3196,7 @@ mod tests {
             cause: None,
             chain: None,
             commission: None,
+            thread: None,
         }
     }
 
@@ -3191,11 +3250,17 @@ mod tests {
 
         /// Sends `delivery` to `target` without waiting for the answer.
         fn send(&mut self, target: &str, delivery: Delivery) -> u64 {
+            self.send_keyed(target, delivery, None)
+        }
+
+        /// [`Self::send`] under the retry `key`, if any.
+        fn send_keyed(&mut self, target: &str, delivery: Delivery, key: Option<&str>) -> u64 {
             self.next_send += 1;
             self.receive(MailFrame::Send {
                 id: self.next_send,
                 target: target.into(),
                 delivery: Box::new(delivery),
+                key: key.map(str::to_owned),
             });
             self.next_send
         }
@@ -3301,7 +3366,7 @@ mod tests {
 
     fn receipt_of(answer: CommandAnswer) -> PublishReceipt {
         match answer {
-            CommandAnswer::Receipt { receipt } => receipt,
+            CommandAnswer::Receipt { receipt, .. } => receipt,
             answer => panic!("expected a receipt, got {answer:?}"),
         }
     }
@@ -3966,12 +4031,12 @@ mod tests {
         let router = hub.router.clone();
         let admitted = smol::spawn(async move {
             router
-                .admit_external(&sender, &handle_address(ALIAS), TEXT)
+                .admit_external(&sender, &handle_address(ALIAS), TEXT, None)
                 .await
         });
         let (id, received) = recipient.delivered();
         recipient.answer(id, &received);
-        let receipt = smol::block_on(admitted).unwrap();
+        let receipt = smol::block_on(admitted).unwrap().answer;
         let attested = received.sender;
         assert!(attested.external);
         assert_eq!(
@@ -4010,6 +4075,7 @@ mod tests {
             from: LABEL.into(),
             to: handle_address(ALIAS),
             text: TEXT.into(),
+            key: None,
         });
         assert_eq!(answer, CommandAnswer::refused(NO_HUB_HISTORY));
     }
@@ -4024,6 +4090,7 @@ mod tests {
             from: LABEL.into(),
             to: handle_address(ALIAS),
             text: TEXT.into(),
+            key: None,
         }));
         assert_eq!(
             receipt
@@ -4070,6 +4137,7 @@ mod tests {
             from: LABEL.into(),
             topic: TOPIC.into(),
             text: TEXT.into(),
+            key: None,
         }));
         assert_eq!(receipt.queued.len(), 1);
         let CommandAnswer::Work { items } = client.command(MailCommand::Work {
@@ -4363,6 +4431,7 @@ mod tests {
             id: CALL,
             target: handle_address(ALIAS),
             delivery: Box::new(delivery(&route(&token().unwrap()))),
+            key: None,
         };
         let mut body = serde_json::to_value(frame).unwrap();
         body[VERSION_FIELD] = MAIL_VERSION.into();
@@ -4616,7 +4685,11 @@ mod tests {
         let target = recipient.route.target();
         let send = || {
             let (session, target) = (session.clone(), target.clone());
-            smol::spawn(async move { session.send(&target, TEXT, None, REQUEST_ID).await })
+            smol::spawn(async move {
+                session
+                    .send(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
+                    .await
+            })
         };
         let (to_hub, at_hub) = flume::unbounded();
         let (to_node, at_node) = flume::unbounded();
@@ -4868,7 +4941,7 @@ mod tests {
             node: node(HUB),
             hold,
         };
-        smol::block_on(hub.router.publish_external(&sender, TOPIC, TEXT)).unwrap();
+        smol::block_on(hub.router.publish_external(&sender, TOPIC, TEXT, None)).unwrap();
         let log = MessageLog::open(
             &StateDir::from_path(directory.path().to_owned()),
             &Retention {
@@ -5064,11 +5137,13 @@ mod tests {
         node.receive(MailFrame::Publish {
             id: CALL,
             delivery: Box::new(delivery),
+            key: None,
         });
         match node.next() {
             MailFrame::Published {
                 id: CALL,
                 result: Ok(receipt),
+                ..
             } => *receipt,
             frame => panic!("expected a publication receipt, got {frame:?}"),
         }
@@ -5416,17 +5491,921 @@ mod tests {
             hold: false,
         };
 
-        let receipt = smol::block_on(hub.router.admit_external(
-            &sender,
-            &handle_address(ALIAS),
-            TEXT,
-        ))
-        .unwrap();
+        let receipt =
+            smol::block_on(
+                hub.router
+                    .admit_external(&sender, &handle_address(ALIAS), TEXT, None),
+            )
+            .unwrap()
+            .answer;
 
         let recipient = &receipt.recipients[0];
         assert_eq!(
             (recipient.status.as_str(), recipient.reason.as_deref()),
             (status, Some(why))
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum Request {
+        Send,
+        Publish,
+        Broadcast,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Origin {
+        Session,
+        Script(&'static str),
+    }
+
+    impl<S: MailStore> Node<S> {
+        /// The answer to the next send, and the route the first attempt
+        /// sent from when the hub replayed it.
+        fn answered(&self) -> (SendReceipt, Option<String>) {
+            match self.next() {
+                MailFrame::Sent {
+                    receipt, replay, ..
+                } => (receipt, replay),
+                frame => panic!("expected an answer, got {frame:?}"),
+            }
+        }
+
+        /// Publishes `delivery` to `audience` under the retry `key`
+        /// without waiting for the answer.
+        fn publish_keyed(&self, audience: PeerAudience, delivery: Delivery, key: &str) {
+            self.receive(MailFrame::Publish {
+                id: CALL,
+                delivery: Box::new(Delivery {
+                    audience,
+                    ..delivery
+                }),
+                key: Some(key.into()),
+            });
+        }
+
+        /// The answer to the next publication, and the route the first
+        /// attempt sent from when the hub replayed it.
+        fn published(&self) -> (Publication, Option<String>) {
+            match self.next() {
+                MailFrame::Published { result, replay, .. } => (result, replay),
+                frame => panic!("expected a publication answer, got {frame:?}"),
+            }
+        }
+
+        /// Lists its session as taking `TOPIC` and broadcasts.
+        fn subscribe(&self) {
+            let mut listed = peer(&self.route, None);
+            listed.topics = vec![TOPIC.into()];
+            listed.broadcasts = true;
+            self.receive(MailFrame::Roster {
+                peers: vec![listed],
+            });
+        }
+    }
+
+    fn topic() -> PeerAudience {
+        PeerAudience::Topic {
+            topic: TOPIC.into(),
+        }
+    }
+
+    /// The route of the session at `route` once it restarted.
+    fn restarted(route: &Route) -> Route {
+        Route {
+            generation: token().unwrap(),
+            ..route.clone()
+        }
+    }
+
+    /// What the hub answered `request` of `text` under `RETRY_KEY` from
+    /// `node`: the message id it names, else why it refused, and whether it
+    /// replayed an earlier answer. Nobody takes the request live.
+    fn keyed(
+        node: &mut Node,
+        request: Request,
+        text: &str,
+    ) -> (Result<String, String>, Option<String>) {
+        let sent = Delivery {
+            text: text.into(),
+            ..delivery(&node.route)
+        };
+        let audience = match request {
+            Request::Send => {
+                node.send_keyed(&handle_address(ALIAS), sent, Some(RETRY_KEY));
+                let (receipt, replay) = node.answered();
+                let answer = match receipt.status.as_str() {
+                    STATUS_REFUSED | STATUS_UNAVAILABLE => Err(receipt.reason.unwrap_or_default()),
+                    _ => Ok(receipt.message_id),
+                };
+                return (answer, replay);
+            }
+            Request::Publish => topic(),
+            Request::Broadcast => PeerAudience::Broadcast,
+        };
+        node.publish_keyed(audience, sent, RETRY_KEY);
+        let (result, replay) = node.published();
+        (
+            result
+                .map(|receipt| receipt.message_id)
+                .map_err(|refusal| refusal.reason),
+            replay,
+        )
+    }
+
+    /// The message id `origin` sends under `RETRY_KEY` to `ALIAS` with,
+    /// and whether the hub replayed an earlier answer.
+    fn send_as(hub: &Hub, origin: Origin) -> (String, bool) {
+        let mut sender = Node::link(hub, OTHER_NODE, None);
+        match origin {
+            Origin::Session => {
+                sender.send_keyed(
+                    &handle_address(ALIAS),
+                    delivery(&sender.route),
+                    Some(RETRY_KEY),
+                );
+                let (receipt, replay) = sender.answered();
+                (receipt.message_id, replay.is_some())
+            }
+            Origin::Script(label) => match sender.command(MailCommand::Send {
+                from: label.into(),
+                to: handle_address(ALIAS),
+                text: TEXT.into(),
+                key: Some(RETRY_KEY.into()),
+            }) {
+                CommandAnswer::Receipt { receipt, replay } => (receipt.message_id, replay),
+                answer => panic!("expected a receipt, got {answer:?}"),
+            },
+        }
+    }
+
+    #[test]
+    fn a_keyed_send_replayed_after_the_sender_restarts_returns_the_first_receipt() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let first = delivery(&sender.route);
+        sender.send_keyed(&handle_address(ALIAS), first.clone(), Some(RETRY_KEY));
+        let (receipt, replay) = sender.answered();
+        assert_eq!(replay, None);
+        let route = restarted(&sender.route);
+        drop(sender);
+        let mut sender = Node::link_as(&hub, OTHER_NODE, route, None);
+
+        sender.send_keyed(
+            &handle_address(ALIAS),
+            delivery(&sender.route),
+            Some(RETRY_KEY),
+        );
+
+        let (replayed, replay) = sender.answered();
+        assert_eq!(replay, Some(first.sender.route.target()));
+        assert_eq!(replayed, receipt);
+        assert_eq!(replayed.message_id, first.message_id);
+        assert_eq!(hub.queued(), 1, "{ONE_RECORD}");
+    }
+
+    #[test]
+    fn a_keyed_publication_replay_sends_nothing_again() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let subscriber = Node::link(&hub, NODE, None);
+        subscriber.subscribe();
+        let publisher = Node::link(&hub, OTHER_NODE, None);
+        publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
+        let (id, received) = subscriber.delivered();
+        subscriber.answer(id, &received);
+        let (first, replay) = publisher.published();
+        let first = first.unwrap();
+        assert_eq!(replay, None);
+
+        publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
+
+        let (again, replay) = publisher.published();
+        assert_eq!(replay, Some(publisher.route.target()));
+        assert_eq!(again.unwrap(), first);
+        assert!(subscriber.frames.is_empty());
+    }
+
+    #[test_case(Request::Send; "send")]
+    #[test_case(Request::Publish; "publish")]
+    #[test_case(Request::Broadcast; "broadcast")]
+    fn a_key_reused_for_other_text_is_a_conflict(request: Request) {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let (first, _) = keyed(&mut sender, request, TEXT);
+        assert!(first.is_ok(), "{first:?}");
+
+        let again = keyed(&mut sender, request, OTHER_TEXT);
+
+        assert_eq!(again, (Err(REQUEST_CONFLICT.into()), None));
+    }
+
+    #[test]
+    fn a_concurrent_request_under_one_key_answers_in_flight() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        sender.send_keyed(
+            &handle_address(ALIAS),
+            delivery(&sender.route),
+            Some(RETRY_KEY),
+        );
+        holder.delivered();
+
+        let second = sender.send_keyed(
+            &handle_address(ALIAS),
+            delivery(&sender.route),
+            Some(RETRY_KEY),
+        );
+
+        let MailFrame::Sent {
+            id,
+            receipt,
+            replay,
+        } = sender.next()
+        else {
+            panic!("expected an answer");
+        };
+        assert_eq!(
+            (id, reason(&receipt), replay),
+            (second, (STATUS_UNAVAILABLE, Some(REQUEST_IN_FLIGHT)), None)
+        );
+        assert!(holder.frames.is_empty());
+    }
+
+    /// The first attempt routed the mail and the history learned its
+    /// outcome, but the attempt never settled the key: its hub died, or it
+    /// hung past its time. A repeat answers what the history knows and
+    /// sends nothing, since the mail may have gone out already.
+    #[test_case(true; "after_the_hub_restarts")]
+    #[test_case(false; "once_the_attempt_goes_stale")]
+    fn an_abandoned_reservation_answers_from_the_history(restart: bool) {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded_run(directory.path(), DEAD_RUN);
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let first = delivery(&sender.route);
+        sender.send_keyed(&handle_address(ALIAS), first.clone(), Some(RETRY_KEY));
+        holder.delivered();
+        let (sender_route, message_id) = (first.sender.route.target(), first.message_id.clone());
+        smol::block_on(
+            hub.router
+                .0
+                .history
+                .as_ref()
+                .unwrap()
+                .history
+                .query(move |log| {
+                    log.record_receipt(
+                        &sender_route,
+                        &message_id,
+                        &handle_address(ALIAS),
+                        STATUS_QUEUED,
+                        Some(SCREENING),
+                        wall_ms(),
+                    )
+                }),
+        )
+        .unwrap();
+        let (_dead, _hub, holder) = if restart {
+            let route = restarted(&sender.route);
+            let restarted = Hub::recorded_run(directory.path(), OTHER_RUN);
+            let holder_again = Node::link(&restarted, NODE, Some(ALIAS));
+            sender = Node::link_as(&restarted, OTHER_NODE, route, None);
+            (Some((hub, holder)), restarted, holder_again)
+        } else {
+            hub.advance(STALE_ATTEMPT_MS + 1);
+            (None, hub, holder)
+        };
+
+        sender.send_keyed(
+            &handle_address(ALIAS),
+            delivery(&sender.route),
+            Some(RETRY_KEY),
+        );
+
+        let (receipt, replay) = sender.answered();
+        assert_eq!(replay, Some(first.sender.route.target()));
+        assert_eq!(
+            (reason(&receipt), receipt.message_id.as_str()),
+            ((STATUS_QUEUED, Some(SCREENING)), first.message_id.as_str())
+        );
+        assert!(holder.frames.is_empty());
+    }
+
+    #[test_case(Origin::Session, Origin::Session; "two_sessions")]
+    #[test_case(Origin::Session, Origin::Script(LABEL); "session_and_script")]
+    #[test_case(Origin::Script(LABEL), Origin::Script(OTHER_LABEL); "two_script_labels")]
+    fn one_key_from_two_principals_sends_twice(first: Origin, second: Origin) {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+
+        let (first, first_replayed) = send_as(&hub, first);
+        let (second, second_replayed) = send_as(&hub, second);
+
+        assert_ne!(first, second);
+        assert_eq!((first_replayed, second_replayed), (false, false));
+        assert_eq!(hub.queued(), 2);
+    }
+
+    /// One subscriber took the publication; the other's outcome is
+    /// unknown. A repeat within the delivery window sends again only to
+    /// the second, under the first message's identity; past it, to nobody.
+    #[test_case(true; "within_the_window")]
+    #[test_case(false; "past_the_window")]
+    fn lost_reply_retries_only_original_unknown_recipients(within_window: bool) {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let taken = Node::link(&hub, NODE, None);
+        let unknown = Node::link(&hub, THIRD_NODE, None);
+        taken.subscribe();
+        unknown.subscribe();
+        let publisher = Node::link(&hub, OTHER_NODE, None);
+        let first = delivery(&publisher.route);
+        publisher.publish_keyed(topic(), first.clone(), RETRY_KEY);
+        let (id, received) = taken.delivered();
+        taken.answer(id, &received);
+        let (id, received) = unknown.delivered();
+        unknown.answer_with(id, &received, STATUS_UNKNOWN, None);
+        publisher.published().0.unwrap();
+        if !within_window {
+            hub.advance(RETRY_WINDOW.as_millis() as u64);
+        }
+
+        publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
+
+        if within_window {
+            let (id, again) = unknown.delivered();
+            assert_eq!(again.message_id, first.message_id);
+            unknown.answer(id, &again);
+        }
+        let (receipt, replay) = publisher.published();
+        let receipt = receipt.unwrap();
+        let expected = if within_window {
+            STATUS_QUEUED
+        } else {
+            STATUS_UNKNOWN
+        };
+        let unknown_target = unknown.route.target();
+        let outcome = receipt
+            .recipients
+            .iter()
+            .find(|recipient| recipient.target == unknown_target)
+            .map(|recipient| recipient.status.as_str());
+        assert_eq!(replay, Some(first.sender.route.target()));
+        assert_eq!(receipt.message_id, first.message_id);
+        assert_eq!(outcome, Some(expected));
+        assert!(taken.frames.is_empty());
+        assert!(unknown.frames.is_empty());
+    }
+
+    /// The receiving host took the mail, but its answer never reached the
+    /// hub. A repeat sends the delivery the hub froze, which the host knows
+    /// for the one it took, rather than one rebuilt from the repeat.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_answer_is_sent_again_as_the_delivery_the_receiver_took() {
+        let receiving = directory();
+        let host = PeerHost::unlinked_in(receiving.path().to_owned(), Arc::default()).unwrap();
+        let session = host
+            .register(descriptor(receiving.path(), InboundPolicy::Accept))
+            .unwrap();
+        session
+            .set_subscriptions(vec![TOPIC.into()], false)
+            .unwrap();
+        let history = tempdir().unwrap();
+        let hub = Hub::recorded(history.path());
+        let subscriber = Node::link_as(&hub, NODE, session.0.route.clone(), None);
+        subscriber.subscribe();
+        let publisher = Node::link(&hub, OTHER_NODE, None);
+        publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
+        let (id, received, queued_until_ms) = subscriber.delivered_until();
+        let taken = host.receive_mail(received.clone(), queued_until_ms, None);
+        subscriber.answer_with(id, &received, STATUS_UNKNOWN, None);
+        assert_eq!(first_status(publisher.published().0), STATUS_UNKNOWN);
+
+        publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
+
+        let (id, resent, queued_until_ms) = subscriber.delivered_until();
+        let again = host.receive_mail(resent.clone(), queued_until_ms, None);
+        subscriber.receive(MailFrame::Receipt {
+            id,
+            receipt: again.clone(),
+        });
+        let (publication, replay) = publisher.published();
+        assert_eq!(
+            serde_json::to_value(&resent).unwrap(),
+            serde_json::to_value(&received).unwrap()
+        );
+        assert_eq!(taken.status, STATUS_QUEUED);
+        assert_eq!(again, taken);
+        assert_eq!(first_status(publication), STATUS_QUEUED);
+        assert_eq!(replay, Some(publisher.route.target()));
+        assert_eq!(session.claim().unwrap().messages().len(), 1);
+    }
+
+    fn first_status(publication: Publication) -> String {
+        publication.unwrap().recipients[0].status.clone()
+    }
+
+    /// Two repeats overlap while the first answer is unknown: only one sends
+    /// again, the other answers what is known so far, and the outcome the
+    /// resend learns is what every later repeat answers.
+    #[test]
+    fn overlapping_repeats_send_a_lost_answer_again_once() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let subscriber = Node::link(&hub, NODE, None);
+        subscriber.subscribe();
+        let publisher = Node::link(&hub, OTHER_NODE, None);
+        let repeat = || publisher.publish_keyed(topic(), delivery(&publisher.route), RETRY_KEY);
+        repeat();
+        let (id, received) = subscriber.delivered();
+        subscriber.answer_with(id, &received, STATUS_UNKNOWN, None);
+        assert_eq!(first_status(publisher.published().0), STATUS_UNKNOWN);
+
+        repeat();
+        let (id, resent) = subscriber.delivered();
+        repeat();
+        let (overlapped, overlapped_replay) = publisher.published();
+        subscriber.answer(id, &resent);
+        let resent_answer = first_status(publisher.published().0);
+        repeat();
+        let later = first_status(publisher.published().0);
+
+        assert!(overlapped_replay.is_some());
+        assert_eq!(first_status(overlapped), STATUS_UNKNOWN);
+        assert_eq!(resent_answer, STATUS_QUEUED);
+        assert_eq!(later, STATUS_QUEUED);
+        assert!(subscriber.frames.is_empty());
+    }
+
+    #[test]
+    fn a_resend_learns_only_the_outcomes_still_unknown() {
+        let settled = |statuses: [&str; 3]| Settled {
+            run: None,
+            outcomes: statuses.map(|status| (status.to_owned(), None)).to_vec(),
+            queued: Vec::new(),
+        };
+
+        let merged = settled([STATUS_QUEUED, STATUS_UNKNOWN, STATUS_UNKNOWN]).merged(settled([
+            STATUS_UNKNOWN,
+            STATUS_REFUSED,
+            STATUS_UNKNOWN,
+        ]));
+
+        assert_eq!(
+            merged.outcomes,
+            settled([STATUS_QUEUED, STATUS_REFUSED, STATUS_UNKNOWN]).outcomes
+        );
+    }
+
+    /// A sender holding its share of retry keys is refused a new one while
+    /// every key it holds stays, and another sender still sends.
+    #[test]
+    fn a_sender_at_its_share_of_retry_keys_is_refused_a_new_one() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let principal = format!("{SESSION_PRINCIPAL}{OTHER_NODE}:{}", sender.route.session);
+        let now_ms = hub.clock.load(Ordering::Relaxed);
+        smol::block_on(
+            hub.router
+                .0
+                .history
+                .as_ref()
+                .unwrap()
+                .history
+                .query(move |log| {
+                    Ok(log
+                        .requests()
+                        .seed(&principal, MAX_PRINCIPAL_REQUESTS, now_ms)?)
+                }),
+        )
+        .unwrap();
+
+        let refused = keyed(&mut sender, Request::Send, TEXT);
+
+        let mut other = Node::link(&hub, THIRD_NODE, None);
+        let (sent, _) = keyed(&mut other, Request::Send, TEXT);
+        assert_eq!(refused, (Err(SENDER_REQUESTS_FULL.into()), None));
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(hub.queued(), 1);
+    }
+
+    /// Sending a recorded publication again answers the work it first
+    /// queued, not work for a group created since.
+    #[test]
+    fn a_publication_sent_again_answers_the_work_it_first_queued() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let publisher = Node::link(&hub, NODE, None);
+        let create = |name: &str| {
+            publisher.command(MailCommand::CreateGroup {
+                name: name.into(),
+                patterns: vec![TOPIC.into()],
+                policy: GroupPolicy::default(),
+            })
+        };
+        create(GROUP);
+        let published = delivery(&publisher.route);
+        let first = publish_topic(&publisher, &published);
+        create(OTHER_GROUP);
+
+        let again = publish_topic(&publisher, &published);
+
+        assert_eq!(first.queued.len(), 1);
+        assert_eq!(again.queued, first.queued);
+    }
+
+    /// Who took part in a thread on `TOPIC`: `author` published its root,
+    /// which `replier` and `watcher` subscribe to and took.
+    struct Thread {
+        _directory: TempDir,
+        hub: Hub,
+        author: Node,
+        replier: Node,
+        watcher: Node,
+        root: Delivery,
+    }
+
+    impl Thread {
+        fn new() -> Self {
+            Self::authored(None, |_, _| {})
+        }
+
+        /// A thread whose author answers to `handle` and was `prepared`
+        /// before it published the root.
+        fn authored(handle: Option<&str>, prepare: fn(&Hub, &Node)) -> Self {
+            let directory = tempdir().unwrap();
+            let hub = Hub::recorded(directory.path());
+            let author = Node::link(&hub, NODE, handle);
+            prepare(&hub, &author);
+            let replier = Node::link(&hub, OTHER_NODE, None);
+            let watcher = Node::link(&hub, THIRD_NODE, None);
+            replier.subscribe();
+            watcher.subscribe();
+            let mut root = Delivery {
+                audience: topic(),
+                ..delivery(&author.route)
+            };
+            root.sender.handle = handle.map(str::to_owned);
+            publish(&author, root.clone());
+            for node in [&replier, &watcher] {
+                let (id, received) = node.delivered();
+                node.answer(id, &received);
+            }
+            author.published().0.unwrap();
+            Self {
+                _directory: directory,
+                hub,
+                author,
+                replier,
+                watcher,
+                root,
+            }
+        }
+
+        /// Takes what `nodes` were sent of the last publication, then its
+        /// receipt from `publisher`.
+        fn taken(&self, publisher: &Node, nodes: &[&Node]) -> (Vec<Delivery>, Publication) {
+            let received = nodes
+                .iter()
+                .map(|node| {
+                    let (id, received) = node.delivered();
+                    node.answer(id, &received);
+                    received
+                })
+                .collect();
+            (received, publisher.published().0)
+        }
+    }
+
+    fn publish(node: &Node, delivery: Delivery) {
+        node.receive(MailFrame::Publish {
+            id: CALL,
+            delivery: Box::new(delivery),
+            key: None,
+        });
+    }
+
+    /// A reply from `node` on `TOPIC` in the thread of `parent`.
+    fn reply(node: &Node, parent: &Delivery) -> Delivery {
+        Delivery {
+            audience: topic(),
+            reply_to: Some(parent.message_id.clone()),
+            reply_sender: Some(parent.sender.route.target()),
+            ..delivery(&node.route)
+        }
+    }
+
+    /// Who sent the message `stamp` names, and as what.
+    fn named(stamp: &MessageRef) -> (&str, &str) {
+        (&stamp.sender_route, &stamp.message_id)
+    }
+
+    fn refusal(publication: Publication) -> String {
+        publication.unwrap_err().reason
+    }
+
+    #[test]
+    fn a_thread_reply_reaches_every_subscriber_of_the_root_topic() {
+        let thread = Thread::new();
+        thread.author.command(MailCommand::CreateGroup {
+            name: GROUP.into(),
+            patterns: vec![TOPIC.into()],
+            policy: GroupPolicy::default(),
+        });
+
+        publish(&thread.replier, reply(&thread.replier, &thread.root));
+
+        let (received, receipt) = thread.taken(&thread.replier, &[&thread.watcher, &thread.author]);
+        let stamp = received[0].thread.clone().unwrap();
+        let root = (
+            thread.root.sender.route.target(),
+            thread.root.message_id.clone(),
+        );
+        let root = (root.0.as_str(), root.1.as_str());
+        assert_eq!(
+            (named(&stamp.root), named(&stamp.parent), stamp.root_author),
+            (root, root, false)
+        );
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.recipients.len(), 2);
+        assert!(receipt.queued.is_empty(), "{NO_GROUP_WORK}");
+    }
+
+    #[test]
+    fn a_thread_reply_reaches_the_unsubscribed_root_author() {
+        let thread = Thread::new();
+
+        publish(&thread.replier, reply(&thread.replier, &thread.root));
+
+        let (received, receipt) = thread.taken(&thread.replier, &[&thread.watcher, &thread.author]);
+        let author_target = thread.author.route.target();
+        let author = receipt
+            .unwrap()
+            .recipients
+            .into_iter()
+            .find(|recipient| recipient.target == author_target)
+            .map(|recipient| recipient.status);
+        assert_eq!(author.as_deref(), Some(STATUS_QUEUED));
+        assert!(received[1].thread.as_ref().unwrap().root_author);
+    }
+
+    #[test]
+    fn a_thread_reply_reaches_the_queue_of_a_persistent_root_author() {
+        let Thread {
+            _directory,
+            hub,
+            author,
+            replier,
+            watcher,
+            root,
+        } = Thread::authored(Some(ALIAS), |hub, author| {
+            persistent(hub, author.route.session);
+        });
+        let agent = pin(&hub).agent;
+        drop(author);
+
+        publish(&replier, reply(&replier, &root));
+
+        let (id, received) = watcher.delivered();
+        watcher.answer(id, &received);
+        let queue = format!("{}#{agent}", handle_address(ALIAS));
+        let author = replier
+            .published()
+            .0
+            .unwrap()
+            .recipients
+            .into_iter()
+            .find(|recipient| recipient.target == queue)
+            .map(|recipient| recipient.status);
+        assert_eq!(author.as_deref(), Some(STATUS_QUEUED));
+        let state = lock(&hub.router.0.state);
+        let queued: Vec<Delivery> = state
+            .store
+            .queue
+            .values()
+            .map(|queued| serde_json::from_str(&queued.mail.delivery).unwrap())
+            .collect();
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].thread.as_ref().unwrap().root_author);
+    }
+
+    #[test]
+    fn a_root_author_name_passed_to_another_agent_gets_no_thread_copy() {
+        let Thread {
+            _directory,
+            hub,
+            author,
+            replier,
+            watcher,
+            root,
+        } = Thread::authored(Some(ALIAS), |_, _| {});
+        drop(author);
+        lock(&hub.router.0.state).store.aliases.remove(ALIAS);
+        asleep(&hub, ALIAS, NODE);
+
+        publish(&replier, reply(&replier, &root));
+
+        let (id, received) = watcher.delivered();
+        watcher.answer(id, &received);
+        let receipt = replier.published().0.unwrap();
+        assert_eq!(receipt.recipients.len(), 1);
+        assert_eq!(hub.queued(), 0);
+    }
+
+    #[test]
+    fn a_thread_reply_never_returns_to_its_author() {
+        let thread = Thread::new();
+        thread.author.subscribe();
+
+        publish(&thread.author, reply(&thread.author, &thread.root));
+
+        let (_, receipt) = thread.taken(&thread.author, &[&thread.replier, &thread.watcher]);
+        assert_eq!(receipt.unwrap().recipients.len(), 2);
+        assert!(thread.author.frames.is_empty());
+    }
+
+    #[test_case(PeerAudience::Direct; "direct")]
+    #[test_case(PeerAudience::Broadcast; "broadcast")]
+    fn a_reply_to_a_direct_or_broadcast_message_has_no_thread(audience: PeerAudience) {
+        let mut thread = Thread::new();
+        let parent = Delivery {
+            audience: audience.clone(),
+            ..delivery(&thread.author.route)
+        };
+        if audience.is_direct() {
+            thread
+                .author
+                .send(&thread.replier.route.target(), parent.clone());
+            let (id, received) = thread.replier.delivered();
+            thread.replier.answer(id, &received);
+            thread.author.sent();
+        } else {
+            publish(&thread.author, parent.clone());
+            thread
+                .taken(&thread.author, &[&thread.replier, &thread.watcher])
+                .1
+                .unwrap();
+        }
+
+        publish(&thread.replier, reply(&thread.replier, &parent));
+
+        assert_eq!(refusal(thread.replier.published().0), NO_THREAD);
+    }
+
+    #[test]
+    fn a_mismatched_topic_is_refused() {
+        let thread = Thread::new();
+        let elsewhere = Delivery {
+            audience: PeerAudience::Topic {
+                topic: OTHER_TOPIC.into(),
+            },
+            ..reply(&thread.replier, &thread.root)
+        };
+
+        publish(&thread.replier, elsewhere);
+
+        assert_eq!(refusal(thread.replier.published().0), THREAD_TOPIC_MISMATCH);
+    }
+
+    #[test]
+    fn a_thread_past_its_reply_cap_is_refused() {
+        let thread = Thread::new();
+        let root = thread.root.clone();
+        smol::block_on(
+            thread
+                .hub
+                .router
+                .0
+                .history
+                .as_ref()
+                .unwrap()
+                .history
+                .query(move |log| {
+                    let sender_route = root.sender.route.target();
+                    let seq = log.recorded(&sender_route, &root.message_id)?.unwrap();
+                    let root_ref = MessageRef {
+                        seq,
+                        sender_route,
+                        message_id: root.message_id.clone(),
+                    };
+                    let stamp = ThreadStamp::new(&MessageThread {
+                        root: root_ref.clone(),
+                        parent: root_ref,
+                    });
+                    for _ in 0..MAX_THREAD_REPLIES {
+                        let reply = Delivery {
+                            audience: topic(),
+                            thread: Some(stamp.clone()),
+                            ..delivery(&root.sender.route)
+                        };
+                        log.record(&reply.history_entry(wall_ms()), &[])?;
+                    }
+                    Ok(())
+                }),
+        )
+        .unwrap();
+
+        publish(&thread.replier, reply(&thread.replier, &thread.root));
+
+        assert_eq!(refusal(thread.replier.published().0), THREAD_FULL);
+        assert!(thread.watcher.frames.is_empty());
+    }
+
+    #[test]
+    fn thread_replies_keep_the_chain_hop_limit() {
+        let thread = Thread::new();
+        let cause = delivery(&thread.author.route);
+        lock(&thread.hub.router.0.state)
+            .store
+            .link(&MailLink {
+                recipient: LinkRecipient::Session(thread.replier.route.session.to_string()),
+                sender_route: cause.sender.route.target(),
+                message_id: cause.message_id.clone(),
+                stamp: ChainStamp {
+                    hop: DEFAULT_MAX_HOPS,
+                    ..root(&cause)
+                },
+                created_ms: wall_ms(),
+            })
+            .unwrap();
+        let mut answer = reply(&thread.replier, &thread.root);
+        answer.cause = Some(key(&cause));
+
+        publish(&thread.replier, answer);
+
+        let receipt = thread.replier.published().0.unwrap();
+        let outcomes: Vec<_> = receipt
+            .recipients
+            .iter()
+            .map(|recipient| (recipient.status.as_str(), recipient.reason.as_deref()))
+            .collect();
+        assert_eq!(outcomes, [(STATUS_REFUSED, Some(HOP_LIMIT)); 2]);
+        assert!(thread.watcher.frames.is_empty() && thread.author.frames.is_empty());
+    }
+
+    #[test_case(PeerAudience::Direct; "direct")]
+    #[test_case(topic(); "publication")]
+    fn a_sender_cannot_set_the_thread_stamp(audience: PeerAudience) {
+        let mut thread = Thread::new();
+        let root = MessageRef {
+            seq: 1,
+            sender_route: thread.root.sender.route.target(),
+            message_id: thread.root.message_id.clone(),
+        };
+        let forged = Delivery {
+            audience: audience.clone(),
+            thread: Some(ThreadStamp {
+                root_author: true,
+                ..ThreadStamp::new(&MessageThread {
+                    root: root.clone(),
+                    parent: root,
+                })
+            }),
+            ..delivery(&thread.replier.route)
+        };
+
+        let received = if audience.is_direct() {
+            thread.replier.send(&thread.watcher.route.target(), forged);
+            let (id, received) = thread.watcher.delivered();
+            thread.watcher.answer(id, &received);
+            thread.replier.sent();
+            received
+        } else {
+            publish(&thread.replier, forged);
+            let (mut received, _) = thread.taken(&thread.replier, &[&thread.watcher]);
+            received.remove(0)
+        };
+
+        assert_eq!(received.thread, None);
+        assert!(thread.author.frames.is_empty());
+    }
+
+    #[test]
+    fn a_keyed_thread_reply_replays_its_first_receipt() {
+        let thread = Thread::new();
+        thread
+            .replier
+            .publish_keyed(topic(), reply(&thread.replier, &thread.root), RETRY_KEY);
+        let (_, first) = thread.taken(&thread.replier, &[&thread.watcher, &thread.author]);
+
+        thread
+            .replier
+            .publish_keyed(topic(), reply(&thread.replier, &thread.root), RETRY_KEY);
+
+        let (again, replay) = thread.replier.published();
+        assert_eq!(replay, Some(thread.replier.route.target()));
+        assert_eq!(again.unwrap(), first.unwrap());
+        assert!(thread.watcher.frames.is_empty() && thread.author.frames.is_empty());
     }
 }

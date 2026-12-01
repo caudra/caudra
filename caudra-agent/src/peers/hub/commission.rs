@@ -544,6 +544,7 @@ fn request_mail(commission: &Commission, stored: StoredMessage, address: &str) -
             commission,
             commission.approval == Approval::Approved,
         )),
+        thread: None,
     })
 }
 
@@ -605,6 +606,7 @@ fn commission_mail(
         cause: None,
         chain: commission.chain.clone(),
         commission: Some(tag),
+        thread: None,
     }
 }
 
@@ -2076,6 +2078,7 @@ mod tests {
                 cause: None,
                 chain: None,
                 commission: None,
+                thread: None,
             };
             delivery.sender.node = Some(node(REQUESTING));
             let message_id = delivery.message_id.clone();
@@ -2627,6 +2630,7 @@ mod tests {
                     cause: None,
                     chain: None,
                     commission: None,
+                    thread: None,
                 }
             };
             forged.sender.handle = Some(ASSIGNEE.into());

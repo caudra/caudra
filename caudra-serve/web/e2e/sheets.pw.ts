@@ -1,8 +1,8 @@
-import { expect, test, type Locator } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 import { readFile } from "node:fs/promises"
 
 import { AGENT_EDITING, SAVED, STOP, STORED_VERSION } from "../src/media/sheet-words"
-import { SHEET_AGENT_PROMPT, SHEET_AGENT_RENT, SHEET_AGENT_WAIT, SHEET_BOOK, SHEET_RAISED_RENT, SHEET_RENT } from "./model"
+import { SHEET_AGENT_PROMPT, SHEET_AGENT_RENT, SHEET_AGENT_REPLY, SHEET_AGENT_WAIT, SHEET_BOOK, SHEET_RAISED_RENT, SHEET_RENT } from "./model"
 import { latestSheet, shoot } from "./timeline"
 import { FORMULA_BAR, SHEET, editBudget, enter, expectCell, expectSaved, onDisk, openInFiles, status } from "./workbook"
 
@@ -93,7 +93,7 @@ test("an edit in a Files tab saves to the workbook's file, which opens with it",
   expect(external).toEqual([])
 })
 
-test("a turn that writes the open workbook holds the view read-only with a Stop, and the view edits again once the turn ends", async ({ page, context }, info) => {
+test("a sheet call that writes the open workbook holds the view read-only with a Stop, and the view edits again once the call ends, while the turn goes on", async ({ page, context }, info) => {
   test.skip(info.project.name === "phone", PHONE_READS)
   const { file, errors, external } = await editBudget(page, context, info, "sheet-agent")
   const { panel, viewer } = await openInArtifacts(await latestSheet(page))
@@ -101,21 +101,33 @@ test("a turn that writes the open workbook holds the view read-only with a Stop,
   await expect(status(viewer)).toHaveText(SAVED)
   await expectCell(viewer, TO_RENT, "B2", String(SHEET_RAISED_RENT))
 
-  await page.getByTestId("prompt").fill(SHEET_AGENT_PROMPT)
-  await page.getByTestId("send").click()
-  await expect(page.getByText(SHEET_AGENT_WAIT, { exact: true })).toBeVisible()
-  await expect(status(viewer)).toHaveText(AGENT_EDITING)
-  await expect(viewer.locator(FORMULA_BAR), "the write reloads the view on the cell it had selected").toContainText("B2")
-  await expect(viewer.locator(FORMULA_BAR)).toContainText(String(SHEET_AGENT_RENT))
-  await shoot(page, info, SHOTS, "agent-editing")
+  try {
+    await page.getByTestId("prompt").fill(SHEET_AGENT_PROMPT)
+    await page.getByTestId("send").click()
+    await expect(status(viewer), "the snippet the model writes holds the view").toHaveText(AGENT_EDITING)
+    await expect(viewer.getByRole("button", { name: STOP, exact: true })).toBeVisible()
+    await shoot(page, info, SHOTS, "agent-editing")
 
-  await viewer.getByRole("button", { name: STOP, exact: true }).click()
-  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
-  await expect(status(viewer), "the view takes edits once the turn ends").toHaveText(SAVED)
-  const before = await readFile(file)
-  await enter(viewer, String(TYPED_RENT))
-  await expectSaved(file, before, "an edit after the turn reaches the file")
-  await expectCell(viewer, ["ArrowUp"], "B2", String(TYPED_RENT))
+    await releaseModel(page)
+    await expect(page.getByText(SHEET_AGENT_WAIT, { exact: true })).toBeVisible()
+    await expect(status(viewer), "the view takes edits once the call ends").toHaveText(SAVED)
+    await expect(viewer.locator(FORMULA_BAR), "the write reloads the view on the cell it had selected").toContainText("B2")
+    await expect(viewer.locator(FORMULA_BAR)).toContainText(String(SHEET_AGENT_RENT))
+    await expect(page.getByTestId("chat"), "the turn goes on").toHaveAttribute("data-busy", "true")
+    const before = await readFile(file)
+    await enter(viewer, String(TYPED_RENT))
+    await expectSaved(file, before, "an edit between the turn's calls reaches the file")
+    await expectCell(viewer, ["ArrowUp"], "B2", String(TYPED_RENT))
+  } finally {
+    await releaseModel(page)
+  }
+  await expect(page.getByText(SHEET_AGENT_REPLY, { exact: true })).toBeVisible()
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
+
+/** Lets every turn the scripted model holds go on. */
+async function releaseModel(page: Page) {
+  const { modelOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await page.request.post(`${modelOrigin}/release`)
+}

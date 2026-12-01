@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use caudra_agent::AgentMode;
-use caudra_agent::peers::{PeerDescriptor, PeerHost, PeerSession, STATUS_QUEUED, SendReceipt};
+use caudra_agent::peers::{
+    PeerDescriptor, PeerHost, PeerSession, RequestIdentity, STATUS_QUEUED, SendReceipt,
+};
 use caudra_config::config_file::CONFIG_VERSION;
 use caudra_config::{InboundPolicy, LinkConfig, global_config_path};
 use caudra_serve::{
@@ -77,7 +79,13 @@ fn send(from: &PeerSession, to: &PeerSession) -> SendReceipt {
             .find(|peer| peer.session_id == to.session_id())
             .map(|peer| peer.target)
     });
-    smol::block_on(from.send(&target, TEXT, None, REQUEST)).unwrap()
+    smol::block_on(from.send(
+        &target,
+        TEXT,
+        None,
+        RequestIdentity::Call(REQUEST.to_owned()),
+    ))
+    .unwrap()
 }
 
 /// The machine the message `session` takes next says its sender is on.
@@ -140,6 +148,7 @@ fn caudra_message_commands_reach_the_paired_hub_over_a_link_of_their_own() {
             &LinkStore::open(node_state.persistent_path()).unwrap(),
             invitation["urls"][0].as_str().unwrap(),
             Some(HUB_LABEL),
+            true,
         )
         .unwrap();
         let link = LinkConfig::default();
@@ -201,6 +210,42 @@ fn caudra_message_tokens_show_a_secret_once_on_the_hub_of_this_machine() {
         for listing in [&listed, &shown] {
             assert!(!listing.contains(secret), "{listing}");
         }
+    });
+}
+
+#[test]
+fn a_script_retry_with_a_key_sends_once() {
+    isolated(|| {
+        let state_root = private_dir();
+        let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
+        let _hub = Hub::serving(&state, ANY_PORT, messaging_on());
+        let link = LinkConfig::default();
+        let publish = || {
+            message(
+                &state,
+                &link,
+                &[
+                    "publish",
+                    "--topic",
+                    TOPIC,
+                    "--from",
+                    SENDER_LABEL,
+                    "--key",
+                    REQUEST,
+                    "--json",
+                    TEXT,
+                ],
+            )
+        };
+
+        let (first, receipt, _) = publish();
+        let (retried, replayed, _) = publish();
+        let (_, logged, _) = message(&state, &link, &["log", "--topic", TOPIC, "--json"]);
+
+        assert_eq!(first, ExitCode::SUCCESS, "{receipt}");
+        assert_eq!(retried, ExitCode::SUCCESS, "{replayed}");
+        assert_eq!(replayed, receipt);
+        assert_eq!(json_lines(&logged).len(), 1, "{logged}");
     });
 }
 
@@ -313,6 +358,7 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
             &store,
             invitation["urls"][0].as_str().unwrap(),
             Some(HUB_LABEL),
+            true,
         )
         .unwrap();
         let mut cli = Cli::try_parse_from(["caudra", "node"]).unwrap();
@@ -327,11 +373,13 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
         .unwrap();
         let node_host = served.peer_host.as_deref().cloned().expect(NO_MESSAGING);
         let (parts, _guards) = node_parts(
+            &store,
             served,
             vec![cwd.clone()],
             Vec::new(),
             NODE_NAME.parse::<NodeLabel>().ok(),
         )
+        .unwrap()
         .unwrap();
         let node = HeadlessNode::start(store, parts).unwrap();
         let id = hub.until_linked();

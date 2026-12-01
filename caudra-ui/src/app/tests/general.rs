@@ -588,6 +588,7 @@ fn retry_preserves_partial_output_only_after_injected_settlement(
     if settled {
         app.update(agent_msg(AgentEvent::Injected {
             text: INTERRUPTION.into(),
+            message_id: None,
             task_event: None,
             peer_event: None,
             automation_event: None,

@@ -35,13 +35,13 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{
-    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, bounded, handle, page, preview,
-    stored_output,
+    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, TAIL_LINES, bounded, handle, page,
+    preview, stored_output,
 };
 use crate::asks::ClientProfile;
 use crate::notices::NOTICE_EVENT;
 use crate::outbound::{ConnectionId, Frame, Frames, Outbound};
-use crate::test_support::{Wire, transports};
+use crate::test_support::{FIXTURE_MESSAGE_ID, Wire, transports};
 use crate::{restore, translate};
 
 const CALL: &str = "structured-call";
@@ -68,6 +68,9 @@ const SETTLED_TOKENS: u32 = 340;
 const STORED_HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const EARLIER_HASH: &str = "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7";
 const SNIPPET: &str = "6 * 7";
+const PROGRESS_ROW: &str = "line downloading 40%";
+const LINE_START: &str = "line ";
+const LONG_ROWS_PER_PAGE: usize = 8;
 
 pub(crate) fn outputs() -> Vec<ToolOutput> {
     let samples = vec![
@@ -530,6 +533,7 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
         (
             AgentEvent::Injected {
                 text: BODY.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: None,
@@ -540,6 +544,18 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
         (
             AgentEvent::Injected {
                 text: BODY.into(),
+                message_id: Some(FIXTURE_MESSAGE_ID.parse().unwrap()),
+                task_event: None,
+                peer_event: None,
+                automation_event: None,
+                autopilot_event: None,
+            },
+            json!({"type": "injected", "text": BODY, "message_id": FIXTURE_MESSAGE_ID}),
+        ),
+        (
+            AgentEvent::Injected {
+                text: BODY.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: Some(screened_peer()),
                 automation_event: None,
@@ -579,6 +595,7 @@ fn screened_peer() -> PeerMessageOrigin {
         sender_machine: None,
         delivery: None,
         thread: None,
+        topic_thread: None,
         commission: None,
         screening: Some(Box::new(PeerScreening {
             kind: PeerScreeningKind::Flagged,
@@ -633,6 +650,7 @@ fn oversized_runtime_event_is_readable(_: ()) {
         let message = UNICODE.repeat(INLINE_BYTES);
         let event = AgentEvent::Injected {
             text: message.clone(),
+            message_id: None,
             task_event: None,
             peer_event: None,
             automation_event: None,
@@ -1215,4 +1233,65 @@ fn a_plain_client_is_not_sent_a_structured_update(meta: Value) {
 #[test_case(None, false; "no_meta")]
 fn only_a_marked_line_is_kept_from_structured_clients(meta: Option<Value>, kept: bool) {
     assert_eq!(super::plain_only(&update_line(CALL_UPDATE, meta)), kept);
+}
+
+fn numbered(lines: usize, last: &str) -> String {
+    (0..lines)
+        .map(|line| format!("line {line}\n"))
+        .collect::<String>()
+        + last
+}
+
+#[test_case(numbered(TAIL_LINES + 5, ""), TAIL_LINES ; "finished_rows")]
+#[test_case(numbered(TAIL_LINES + 5, PROGRESS_ROW), TAIL_LINES ; "a_row_in_progress")]
+#[test_case(numbered(3, ""), 3 ; "fewer_lines")]
+fn a_shell_tail_keeps_its_last_lines(printed: String, lines: usize) {
+    let tail = super::shell_tail(&printed);
+
+    assert!(printed.ends_with(&tail));
+    assert!(tail.starts_with(LINE_START));
+    assert_eq!(tail.trim_end_matches('\n').lines().count(), lines);
+}
+
+#[test]
+fn a_shell_tail_of_long_lines_starts_at_a_line_within_its_bytes() {
+    let row = "x".repeat(PAGE_BYTES / LONG_ROWS_PER_PAGE) + "\n";
+    let printed = row.repeat(LONG_ROWS_PER_PAGE * 2);
+
+    let tail = super::shell_tail(&printed);
+
+    assert!(tail.len() <= PAGE_BYTES);
+    assert_eq!(tail.len() % row.len(), 0);
+}
+
+#[test_case("\u{1b}[31mred\u{1b}[0m\n", "red\n" ; "colour")]
+#[test_case("\u{1b}]0;title\u{7}text\n", "text\n" ; "a_window_title")]
+#[test_case("\u{1b}]8;;https://example.com\u{1b}\\link\u{1b}]8;;\u{1b}\\\n", "link\n" ; "a_hyperlink")]
+#[test_case("\u{1b}(Bplain\u{1b}=\n", "plain\n" ; "charset_and_keypad")]
+#[test_case("\u{1b}]0;title\u{9c}text\n", "text\n" ; "a_title_ended_by_a_single_character")]
+#[test_case("done\nbuil\u{1b}[3", "done\nbuil" ; "a_sequence_still_being_written")]
+#[test_case("done\n\u{1b}]8;;https://exa", "done\n" ; "a_link_still_being_written")]
+fn a_shell_tail_holds_no_escape_sequence(printed: &str, shown: &str) {
+    assert_eq!(super::shell_tail(printed), shown);
+}
+
+#[test]
+fn a_shell_tail_of_exactly_its_bytes_keeps_its_first_row() {
+    let row = "x".repeat(PAGE_BYTES / LONG_ROWS_PER_PAGE - 1) + "\n";
+    let printed = row.repeat(LONG_ROWS_PER_PAGE);
+    assert_eq!(printed.len(), PAGE_BYTES);
+
+    assert_eq!(super::shell_tail(&printed), printed);
+}
+
+#[test_case(numbered(TAIL_LINES * 3, ""), TAIL_LINES * 3 ; "finished_rows")]
+#[test_case(numbered(TAIL_LINES * 3, PROGRESS_ROW), TAIL_LINES * 3 + 1 ; "a_row_in_progress")]
+#[test_case(String::new(), 0 ; "nothing")]
+fn a_shell_output_counts_every_line_its_tail_leaves_out(printed: String, lines: usize) {
+    let output = AgentEvent::ToolOutput {
+        id: CALL.into(),
+        content: printed,
+    };
+
+    assert_eq!(super::event(&output).unwrap()["lines"], lines);
 }

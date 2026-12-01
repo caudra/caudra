@@ -15,8 +15,8 @@ use std::{
 };
 
 use crate::{
-    CloseCode, HubAddress, HubPin, HubPins, Invitation, LinkError, MAX_HANDSHAKE, NodeIdentity,
-    PublicIdentity, PublicKey, Result, TrustState, WIRE_VERSION,
+    CloseCode, HubAddress, HubPin, HubPins, Invitation, LinkError, MAX_HANDSHAKE, Management,
+    NodeIdentity, PublicIdentity, PublicKey, Result, TrustState,
     identity::{Encoded, Locator, PAIR_PATTERN},
     secure::SecureRecords,
     transport::{Frames, VerifiedLocalFrames},
@@ -31,6 +31,11 @@ pub const MAX_LINKS: usize = 32;
 const RECONNECT_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
 const PREAMBLE_LEN: usize = 4 + 2 + 1 + 16;
 const PROLOGUE: &[u8] = b"caudra-link-v1";
+/// The version a link's preamble and handshake confirmations carry. It
+/// stays put as [`crate::WIRE_VERSION`] rises, so peers of two wire
+/// versions still authenticate each other, and a hub knows which node it
+/// refuses as `version_mismatch` once their hellos disagree.
+const HANDSHAKE_VERSION: u16 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -53,7 +58,7 @@ impl Preamble {
         };
         [
             b"CLNK".as_slice(),
-            &WIRE_VERSION.to_be_bytes(),
+            &HANDSHAKE_VERSION.to_be_bytes(),
             &[mode],
             &self.locator.0,
         ]
@@ -65,7 +70,7 @@ impl Preamble {
         if bytes.len() != PREAMBLE_LEN || &bytes[..4] != b"CLNK" {
             return Err(LinkError::Protocol("invalid link preamble"));
         }
-        if bytes[4..6] != WIRE_VERSION.to_be_bytes() {
+        if bytes[4..6] != HANDSHAKE_VERSION.to_be_bytes() {
             return Err(LinkError::Closed(CloseCode::VersionMismatch));
         }
         let mode = match bytes[6] {
@@ -181,6 +186,7 @@ impl Session {
                 created_at: now_ms,
                 expires_at: None,
                 revoked_at: None,
+                management: Management::Operational,
             };
             trust.save_pin(&pin).await?;
             send_handshake(&mut frames, &mut noise, &identity.public().payload()).await?;
@@ -438,7 +444,7 @@ fn revocation(verdict: Result<()>) -> Result<bool> {
 
 async fn send_json(records: &mut SecureRecords, message: &Confirmation) -> Result<()> {
     let mut json = serde_json::to_value(message)?;
-    json["v"] = WIRE_VERSION.into();
+    json["v"] = HANDSHAKE_VERSION.into();
     records.send(serde_json::to_vec(&json)?.into()).await
 }
 
@@ -451,7 +457,7 @@ async fn read_confirmation(records: &mut SecureRecords) -> Result<Confirmation> 
         return Err(LinkError::Oversized);
     }
     let parsed: VersionedConfirmation = serde_json::from_slice(&record)?;
-    if parsed.v != WIRE_VERSION {
+    if parsed.v != HANDSHAKE_VERSION {
         return Err(LinkError::Closed(CloseCode::VersionMismatch));
     }
     Ok(parsed.message)

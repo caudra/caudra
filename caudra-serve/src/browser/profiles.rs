@@ -29,10 +29,9 @@ pub(crate) const PROFILE_COOKIES_PREVIEW_PATH: &str = "/browser/profiles/{name}/
 pub(crate) const PROJECT_PROFILE_PATH: &str = "/browser/{project}/profile";
 pub(crate) const PROJECT_COOKIES_PATH: &str = "/browser/{project}/cookies";
 pub(crate) const PROJECT_COOKIES_PREVIEW_PATH: &str = "/browser/{project}/cookies/preview";
-pub(crate) const COOKIES_OUTSIDE_ROOTS: &str = "Cookie import reads any file on this machine, so it does not run for a hub held to [link] roots";
-pub(crate) const EXTENSIONS_OUTSIDE_ROOTS: &str =
-    "An extension can be any directory on this machine, so a hub held to [link] roots loads none";
-pub(crate) const FILTER_FILES_OUTSIDE_ROOTS: &str = "A filter list file can be any file on this machine, so a hub held to [link] roots takes only presets and URLs";
+pub(crate) const COOKIES_OUTSIDE_ROOTS: &str = "Cookie import reads any file on this machine, so it does not run for a hub held to the roots of the link limits";
+pub(crate) const EXTENSIONS_OUTSIDE_ROOTS: &str = "An extension can be any directory on this machine, so a hub held to the roots of the link limits loads none";
+pub(crate) const FILTER_FILES_OUTSIDE_ROOTS: &str = "A filter list file can be any file on this machine, so a hub held to the roots of the link limits takes only presets and URLs";
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
@@ -140,7 +139,8 @@ async fn set_extensions(
     ))
 }
 
-/// Refuses, for `reason`, what may read any file here on a hub held to [link] roots.
+/// Refuses, for `reason`, what may read any file here on a hub held to the
+/// roots of the link limits.
 fn reads_any_file(state: &NodeState, reason: &'static str) -> Result<(), ApiError> {
     match state.projects.roots() {
         Some(_) => Err(ApiError::new(StatusCode::FORBIDDEN, reason)),

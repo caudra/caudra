@@ -155,6 +155,7 @@ fn a_linked_tui_starts_and_exits_within_a_one_mebibyte_stack() {
         &LinkStore::open(&state).unwrap(),
         invitation["urls"][0].as_str().unwrap(),
         Some(super::HUB_LABEL),
+        true,
     )
     .unwrap();
 

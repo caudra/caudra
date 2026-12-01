@@ -89,6 +89,7 @@ macro_rules! rule {
                 env: None,
                 choices: &[],
                 description: $description,
+                ..ConfigField::SHARED
             }),+];
 
             fn validate(&self, path: &str) -> Result<(), ConfigError> {
@@ -188,6 +189,7 @@ impl SteeringRule {
             env: None,
             choices: &[],
             description: "Explicit `false` disables this rule.",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "prompt",
@@ -198,6 +200,7 @@ impl SteeringRule {
             env: None,
             choices: &[],
             description: "Use built-in guidance when omitted. Custom text must be nonblank and at most 16,384 UTF-8 bytes.",
+            ..ConfigField::SHARED
         },
     ];
 }
@@ -335,6 +338,7 @@ impl SteeringConfig {
             env: None,
             choices: &[],
             description: "Master switch for automatic steering, including truncation recovery and repeat-policy blocking.",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "max_recoveries",
@@ -345,6 +349,7 @@ impl SteeringConfig {
             env: None,
             choices: &[],
             description: "Corrective continuations per externally initiated invocation. Zero prevents optional recovery continuations.",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "max_advisories",
@@ -355,6 +360,7 @@ impl SteeringConfig {
             env: None,
             choices: &[],
             description: "Advisory injections per invocation. Zero suppresses advisories.",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "max_stalled_turns",
@@ -365,6 +371,7 @@ impl SteeringConfig {
             env: None,
             choices: &[],
             description: "Consecutive turns carrying neither a tool call nor visible text before the run ends, whichever rule intervened. Zero disables the backstop.",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "rules",
@@ -375,6 +382,7 @@ impl SteeringConfig {
             env: None,
             choices: &[],
             description: "Overrides by rule name, listed below. Omission uses built-in defaults.",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "models",
@@ -385,6 +393,7 @@ impl SteeringConfig {
             env: None,
             choices: &[],
             description: "Up to 256 exact `provider/model-id` keys, each with its own overrides.",
+            ..ConfigField::SHARED
         },
     ];
 

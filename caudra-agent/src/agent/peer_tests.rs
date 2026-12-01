@@ -39,6 +39,7 @@ mod peer_tests {
         RunFuture, ScriptCall, ScriptOutcome, ScriptOutput, ScriptRun,
         ScriptRunner, ScriptStatus, install,
     };
+    use crate::peers::RequestIdentity;
     use crate::peers::screening_testing::{FLAGGED, screening, source};
     use crate::peers::{
         PeerDecision, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SendReceipt,
@@ -218,7 +219,12 @@ mod peer_tests {
                 .expect(PEER_MISSING)
                 .target;
             let earlier = receiver
-                .send_named(&reply_target, PEER_FIRST_TURN, None, PEER_REPLY_REQUEST)
+                .send_named(
+                    &reply_target,
+                    PEER_FIRST_TURN,
+                    None,
+                    RequestIdentity::call(PEER_REPLY_REQUEST),
+                )
                 .await
                 .unwrap();
             assert_eq!(earlier.status, PEER_QUEUED);
@@ -264,7 +270,12 @@ mod peer_tests {
         async fn queue(&self, text: &str) -> PeerMessageOrigin {
             let receipt = self
                 .sender
-                .send_named(&self.target, text, Some(&self.reply_to), PEER_REQUEST_ID)
+                .send_named(
+                    &self.target,
+                    text,
+                    Some(&self.reply_to),
+                    RequestIdentity::call(PEER_REQUEST_ID),
+                )
                 .await
                 .unwrap();
             assert_eq!(receipt.status, PEER_QUEUED);
@@ -286,6 +297,7 @@ mod peer_tests {
                 sender_machine: None,
                 delivery: None,
                 thread: Some(self.thread.clone()),
+                topic_thread: None,
                 commission: None,
                 screening: Some(Box::new(PeerScreening {
                     kind: PeerScreeningKind::NotScreened,
@@ -688,6 +700,7 @@ mod peer_tests {
                         task_event,
                         automation_event,
                         autopilot_event,
+                        ..
                     } => {
                         assert_eq!(saved, &origin);
                         assert!(task_event.is_none());
@@ -781,7 +794,12 @@ mod peer_tests {
                 if send {
                     let receipt = self
                         .sender
-                        .send_named(&self.target, PEER_TEXT, None, PEER_LATE_REQUEST_ID)
+                        .send_named(
+                            &self.target,
+                            PEER_TEXT,
+                            None,
+                            RequestIdentity::call(PEER_LATE_REQUEST_ID),
+                        )
                         .await
                         .unwrap();
                     assert_eq!(receipt.status, PEER_QUEUED);
@@ -1139,7 +1157,12 @@ mod peer_tests {
             );
             let receipt = fixture
                 .sender
-                .send_named(&fixture.target, PEER_TEXT, None, PEER_AFTER_DONE_ID)
+                .send_named(
+                    &fixture.target,
+                    PEER_TEXT,
+                    None,
+                    RequestIdentity::call(PEER_AFTER_DONE_ID),
+                )
                 .await
                 .unwrap();
             assert_eq!(receipt.status, PEER_REFUSED);

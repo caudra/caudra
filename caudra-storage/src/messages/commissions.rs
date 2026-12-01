@@ -19,7 +19,7 @@ use super::groups::{
 };
 use super::{
     DELIVERY_COLUMNS, DeliveryRecord, MESSAGE_COLUMNS, MessageAudience, MessageLog,
-    MessageLogError, MessageRecipient, NewMessage, StoredMessage, delivery_record,
+    MessageLogError, MessageRecipient, NewMessage, StoredMessage, THREAD_JOINS, delivery_record,
     insert_deliveries, insert_message, json_list, sql_ms, stored_message,
 };
 use crate::agents::agent_id;
@@ -96,7 +96,7 @@ CREATE TABLE commission_notes (
 ) STRICT, WITHOUT ROWID;
 "#;
 
-/// Schema 64: what the hub answered each request, and the key, digest and answer of each
+/// Schema 65: what the hub answered each request, and the key, digest and answer of each
 /// finished commission pruning dropped, so a repeat of its request still answers as the first.
 pub(crate) const ANSWER_SCHEMA: &str = r#"
 ALTER TABLE commissions ADD COLUMN answer TEXT;
@@ -788,7 +788,7 @@ impl Commissions<'_> {
             return Ok(Requested::Replayed(Box::new(replay)));
         }
         check_open(&transaction, &new.assignee)?;
-        let (seq, _) = insert_message(&transaction, &new.request)?;
+        let (seq, ..) = insert_message(&transaction, &new.request, None, 0)?;
         if new.held_mail.is_none() {
             insert_deliveries(
                 &transaction,
@@ -1533,7 +1533,7 @@ fn replay_on(
             &format!(
                 "SELECT {MESSAGE_COLUMNS} FROM commissions c
                  JOIN group_work w ON w.id = c.work_id JOIN messages m ON m.seq = w.seq
-                 WHERE c.commission_id = ?1"
+                 {THREAD_JOINS} WHERE c.commission_id = ?1"
             ),
             [&id],
             stored_message,
@@ -2137,6 +2137,7 @@ mod tests {
                     text: text.into(),
                     reply_to: None,
                     created_ms: NOW_MS,
+                    thread: None,
                 },
                 deadline_ms: None,
                 held_mail: needs_approval.then(|| HELD_MAIL.into()),

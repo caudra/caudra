@@ -215,7 +215,7 @@ const queueItem = z.strictObject({ id: count, message_id: z.string().nullable().
 const turnTotalsSchema = z.strictObject({ type: z.literal("turnTotals"), messageId: z.string(), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string(), durationMs: count.nullable() })
 const carriedTurnTotalsSchema = z.object({ caudra: z.object({ turnTotals: turnTotalsSchema }) })
 export const structuredEventSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("shellOutput"), toolCallId: z.string(), tail: z.string(), bytes: count }),
+  z.strictObject({ type: z.literal("shellOutput"), toolCallId: z.string(), tail: z.string(), bytes: count, lines: count.optional() }),
   taskOutputSchema.extend({ type: z.literal("taskOutput") }),
   z.strictObject({ type: z.literal("turnUsage"), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string() }),
   turnTotalsSchema,
@@ -235,7 +235,7 @@ export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("task_transcript_saved"), taskId: z.string(), invocationId: z.string(), messages: count, snapshotId: z.string().nullable().optional(), rewritten: z.boolean().optional() }),
   z.strictObject({ type: z.literal("stream_reset"), messageId: z.string() }),
   z.strictObject({
-    type: z.literal("injected"), text: z.string(),
+    type: z.literal("injected"), text: z.string(), message_id: z.string().optional(),
     task_event: json.optional(), peer_event: json.optional(), automation_event: json.optional(), autopilot_event: json.optional(),
   }),
   z.strictObject({ type: z.literal("tool_pending"), id: z.string(), name: z.string() }),

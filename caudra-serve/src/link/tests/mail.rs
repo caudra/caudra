@@ -15,7 +15,8 @@ use caudra_agent::peers::mail::{
     CommandAnswer, LogChannel, MailCommand, MailFrame, read_frame, write_frame,
 };
 use caudra_agent::peers::{
-    NO_HUB, PeerDescriptor, PeerHost, PeerInfo, PeerSession, STATUS_QUEUED, handle_address,
+    NO_HUB, PeerDescriptor, PeerHost, PeerInfo, PeerSession, RequestIdentity, STATUS_QUEUED,
+    handle_address,
 };
 use caudra_config::{InboundPolicy, LinkConfig, LinkService, MessagingConfig};
 use caudra_link::control::Policy;
@@ -124,6 +125,7 @@ async fn linked_commands_have_hub_history(publish: bool) {
             topic: ALIAS.to_owned(),
             text: TEXT.to_owned(),
             from: CONTROLLER.to_owned(),
+            key: None,
         }
     } else {
         MailCommand::Log {
@@ -231,7 +233,7 @@ impl Machine {
     pub(super) fn linked(rig: &Rig) -> Self {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
-        pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+        pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
         let peers = private_dir();
         let host =
             PeerHost::unlinked_in(peers.path().canonicalize().unwrap(), Arc::default()).unwrap();
@@ -378,7 +380,8 @@ fn sessions_on_linked_machines_message_each_other_through_their_hub() {
     let to = recipient.register(None);
     let target = listed(&from, to.session_id()).target;
 
-    let receipt = block_on(from.send(&target, TEXT, None, REQUEST)).unwrap();
+    let receipt =
+        block_on(from.send(&target, TEXT, None, RequestIdentity::Call(REQUEST.into()))).unwrap();
 
     assert_eq!(receipt.status, STATUS_QUEUED);
     assert!(to.held().is_empty());
@@ -395,7 +398,8 @@ fn the_servers_own_sessions_take_mail_from_linked_machines() {
     let to = register(&own, peers.path(), None);
     let target = listed(&from, to.session_id()).target;
 
-    let receipt = block_on(from.send(&target, TEXT, None, REQUEST)).unwrap();
+    let receipt =
+        block_on(from.send(&target, TEXT, None, RequestIdentity::Call(REQUEST.into()))).unwrap();
 
     assert_eq!(receipt.status, STATUS_QUEUED);
     assert!(to.held().is_empty());
@@ -434,8 +438,20 @@ fn a_process_sharing_the_servers_state_mails_the_servers_sessions_as_this_machin
     let to_server = listed(&in_process, on_server.session_id()).target;
     let to_process = listed(&on_server, in_process.session_id()).target;
 
-    let sent = block_on(in_process.send(&to_server, TEXT, None, REQUEST)).unwrap();
-    let answered = block_on(on_server.send(&to_process, TEXT, None, REQUEST)).unwrap();
+    let sent = block_on(in_process.send(
+        &to_server,
+        TEXT,
+        None,
+        RequestIdentity::Call(REQUEST.into()),
+    ))
+    .unwrap();
+    let answered = block_on(on_server.send(
+        &to_process,
+        TEXT,
+        None,
+        RequestIdentity::Call(REQUEST.into()),
+    ))
+    .unwrap();
 
     assert_eq!(
         [sent.status.as_str(), answered.status.as_str()],
@@ -459,7 +475,13 @@ fn mail_to_an_unlinked_alias_waits_at_the_hub_until_it_links_again() {
     recipient.unlink(&rig);
     eventually(STILL_LISTED, || listing(&from, to.session_id()).is_none());
 
-    let receipt = block_on(from.send_named(&handle_address(ALIAS), TEXT, None, REQUEST)).unwrap();
+    let receipt = block_on(from.send_named(
+        &handle_address(ALIAS),
+        TEXT,
+        None,
+        RequestIdentity::Call(REQUEST.into()),
+    ))
+    .unwrap();
     recipient.link(&rig);
 
     assert_eq!(
@@ -504,7 +526,13 @@ fn mail_queued_for_an_alias_reaches_it_once_it_links_to_the_restarted_hub() {
     assert_eq!(pinned(&rig, ALIAS), recipient.id);
     recipient.unlink(&rig);
     eventually(STILL_LISTED, || listing(&from, to.session_id()).is_none());
-    let receipt = block_on(from.send_named(&handle_address(ALIAS), TEXT, None, REQUEST)).unwrap();
+    let receipt = block_on(from.send_named(
+        &handle_address(ALIAS),
+        TEXT,
+        None,
+        RequestIdentity::Call(REQUEST.into()),
+    ))
+    .unwrap();
     assert_eq!(
         (receipt.status.as_str(), receipt.reason.as_deref()),
         (STATUS_QUEUED, Some(QUEUED_AT_HUB))
@@ -539,6 +567,7 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
         &LinkStore::open(state.path()).unwrap(),
         &rig.invite(),
         Some(HUB_LABEL),
+        true,
     )
     .unwrap();
     let send = |command| mail_command(&state_dir(&state), &LinkConfig::default(), command);
@@ -547,6 +576,7 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
         from: CONTROLLER.to_owned(),
         topic: ALIAS.to_owned(),
         text: TEXT.to_owned(),
+        key: None,
     })
     .unwrap();
     let logged = send(log_of(ALIAS)).unwrap();

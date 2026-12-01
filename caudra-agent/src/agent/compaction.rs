@@ -11,8 +11,8 @@ use caudra_config::{
 };
 use caudra_providers::provider::Provider;
 use caudra_providers::{
-    Billing, ContentBlock, Message, Model, ModelPurpose, ReasoningTransport, RequestOptions, Role,
-    StreamResponse, Timeouts, TokenUsage,
+    Billing, ContentBlock, Message, MessageId, Model, ModelPurpose, ReasoningTransport,
+    RequestOptions, Role, StreamResponse, Timeouts, TokenUsage,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
 use tracing::{info, warn};
@@ -30,6 +30,7 @@ use super::streaming::{StreamError, StreamRetry, stream_with_retry};
 use crate::cancel::CancelToken;
 use crate::decisions::{DecisionFeature, NoteAnchor, NoteDraft, NoteSink};
 use crate::nudge::Nudge;
+use crate::restart::is_resume_nudge;
 use crate::{
     AgentError, AgentEvent, BackgroundReminderContext, DoneReason, EventSender, TurnCompleteEvent,
 };
@@ -141,6 +142,13 @@ impl PreparedCompaction {
     ) -> Result<CompactionSpend, AgentError> {
         self.validate()?;
         let reminders = self.history.as_slice()[self.reminders_from..].to_vec();
+        let mut ids: Vec<_> = self
+            .history
+            .message_ids()
+            .rev()
+            .take(reminders.len())
+            .collect();
+        ids.reverse();
         history.install(std::mem::take(&mut self.history));
         event_tx.send(AgentEvent::CompactionDone {
             rewrite_generation: history.rewrite_generation(),
@@ -151,10 +159,11 @@ impl PreparedCompaction {
         if let Some(note) = self.note.take() {
             event_tx.try_send(note.anchored(NoteAnchor::History(history.transcript().count())));
         }
-        for reminder in reminders {
+        for (reminder, id) in reminders.iter().zip(ids) {
             if let Some(text) = reminder.user_text() {
                 event_tx.send(AgentEvent::Injected {
                     text: text.to_owned(),
+                    message_id: Some(id),
                     task_event: None,
                     peer_event: None,
                     automation_event: None,
@@ -416,8 +425,14 @@ pub async fn prepare_compaction(
     }
     let usage = response.usage;
     let stranded = stranded_reminders(history.as_slice(), head_end);
+    let unanswered = unanswered_resume(history, head_end);
     let mut staged = history.staged();
     let completed = finish_compact(response, &mut staged, head_end, compact_start, model);
+    match unanswered {
+        Some((reminder, Some(id))) => staged.push_in(reminder, id),
+        Some((reminder, None)) => staged.push(reminder),
+        None => {}
+    }
     let reminders_from = staged.len();
     for reminder in stranded {
         staged.push(reminder);
@@ -510,6 +525,27 @@ fn head_end(messages: &[Message], budget: u32) -> usize {
         }
     }
     split
+}
+
+/// The latest restart reminder the model has not answered yet, when the cut at `head_end`
+/// summarizes it, with the message it is kept under where the history names one, so every
+/// surface that showed it keeps one row. A run picked up with no prompt of its own has only it
+/// to go on, and the cut otherwise leaves it to the summary to tell.
+fn unanswered_resume(history: &History, head_end: usize) -> Option<(Message, Option<MessageId>)> {
+    let messages = history.as_slice();
+    let answered = messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)
+        .map_or(0, |at| at + 1);
+    let at = (answered..messages.len()).rev().find(|&at| {
+        !is_user_turn(&messages[at]) && messages[at].user_text().is_some_and(is_resume_nudge)
+    })?;
+    if at >= head_end {
+        return None;
+    }
+    let ids: Vec<_> = history.message_ids().collect();
+    let id = (ids.len() == messages.len()).then(|| ids[at]);
+    Some((messages[at].clone(), id))
 }
 
 fn finish_compact(
@@ -684,6 +720,7 @@ pub fn append_post_compaction_instructions(
         history.push(Message::synthetic(post.to_owned()));
         event_tx.send(AgentEvent::Injected {
             text: post.to_owned(),
+            message_id: history.message_ids().next_back(),
             task_event: None,
             peer_event: None,
             automation_event: None,

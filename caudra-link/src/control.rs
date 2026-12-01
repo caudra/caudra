@@ -25,7 +25,7 @@ use std::{
 use thiserror::Error;
 
 use crate::{
-    CloseCode, HubAddress, LinkError, PublicIdentity, PublicKey, Result, WIRE_VERSION,
+    CloseCode, HubAddress, LinkError, Management, PublicIdentity, PublicKey, Result, WIRE_VERSION,
     identity::{Locator, random_id},
     todos::TodoSummary,
 };
@@ -152,6 +152,14 @@ pub struct Hello {
     pub policy: Policy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<NodeLabel>,
+    /// Which hub manages the node: the one it links to (`Managing`),
+    /// another (`Operational`), or none (`OptedOut`). Nothing reads it in a
+    /// hub's own hello.
+    pub management: Management,
+    /// The tenure of the hub's management of the node, while it manages
+    /// it. A hub binds what it gives the node to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenure: Option<Locator>,
 }
 
 /// The initial policy travels in Hello, before a process becomes routable.
@@ -438,6 +446,85 @@ impl<'de> Deserialize<'de> for PunchKey {
     }
 }
 
+/// A credential a hub lends, which no `Debug` output shows.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LeasedSecret(String);
+
+impl LeasedSecret {
+    pub fn new(secret: impl Into<String>) -> Self {
+        Self(secret.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for LeasedSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("LeasedSecret")
+    }
+}
+
+/// How one of a hub's accounts signs in, which is all a node learns of it
+/// before it holds a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubAccountKind {
+    Subscription,
+    ApiKey,
+}
+
+/// One of a hub's accounts that a node may use, by name only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubAccount {
+    pub provider: String,
+    pub account: String,
+    pub kind: HubAccountKind,
+}
+
+/// What a hub lends a node for one of its accounts: a subscription's
+/// access token without the refresh token that renews it, or an API key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LeaseGrant {
+    Access {
+        access: LeasedSecret,
+        /// Unix milliseconds.
+        expires_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+    },
+    ApiKey {
+        key: LeasedSecret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum LeaseOutcome {
+    /// Lent in the tenure `tenure` of the hub's management of the node,
+    /// which the node keeps only while that tenure lasts.
+    Granted { grant: LeaseGrant, tenure: Locator },
+    /// `code` says why: `not_assigned`, `not_managing`, `not_leasable`,
+    /// `signed_out`, `failed`, or `busy`, which asks the node to try again
+    /// later.
+    Refused { code: String },
+}
+
+/// One quota window as a node read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindowReading {
+    pub label: String,
+    pub used_percent: f32,
+    /// Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
@@ -560,6 +647,51 @@ pub enum Message {
     /// for it.
     SignedIn {
         devices: Vec<String>,
+    },
+    /// Which hub manages the node now, as [`Hello::management`] tells it,
+    /// and the tenure, told by the node each time either changes after the
+    /// hello.
+    Management {
+        management: Management,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenure: Option<Locator>,
+    },
+    /// The hub's accounts the node may use in the tenure `tenure` of the
+    /// hub's management, told when a link opens and each time the list
+    /// changes. A lease for an account the list no longer names ends with
+    /// it, and a node in another tenure takes the list as empty.
+    HubAccounts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenure: Option<Locator>,
+        accounts: Vec<HubAccount>,
+    },
+    /// Asks the hub to lend one of its accounts. `rejected` is the access
+    /// token the provider refused, which the hub renews only while it is
+    /// still the current one.
+    LeaseRequest {
+        request: Locator,
+        provider: String,
+        account: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejected: Option<LeasedSecret>,
+    },
+    /// The hub's answer to the [`Message::LeaseRequest`] named `request`.
+    Lease {
+        request: Locator,
+        outcome: LeaseOutcome,
+    },
+    /// Withdraws what the hub lent for one of its accounts.
+    LeaseRevoked {
+        provider: String,
+        account: String,
+    },
+    /// What the node last read of a hub account's quota.
+    QuotaReading {
+        provider: String,
+        account: String,
+        /// Unix milliseconds.
+        observed_at_ms: u64,
+        windows: Vec<QuotaWindowReading>,
     },
 }
 
@@ -973,7 +1105,9 @@ mod tests {
         LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE, Message, MoveOutcome, MoveRefusal, MoveWhen,
         PUNCH_FEATURE, PUNCH_KEY_BYTES, Policy, ProcessKind, PunchKey,
     };
-    use crate::{CloseCode, LinkError, NodeIdentity, WIRE_VERSION, identity::random_id};
+    use crate::{
+        CloseCode, LinkError, Management, NodeIdentity, WIRE_VERSION, identity::random_id,
+    };
 
     const SESSION: &str = "session";
     const DEADLINE_MS: Counter = Counter(1_800_000_000_000);
@@ -1001,6 +1135,7 @@ mod tests {
     const PUNCH_IN_MS: Counter = Counter(50);
     const PUNCH_OFFER_TYPE: &str = "punch_offer";
     const KEY_FIELD: &str = "key";
+    const MANAGEMENT_TYPE: &str = "management";
 
     fn move_request(when: MoveWhen) -> Message {
         Message::Move {
@@ -1029,6 +1164,8 @@ mod tests {
             required_features: BTreeSet::new(),
             policy: Policy::default(),
             label: None,
+            management: Default::default(),
+            tenure: None,
         }
     }
 
@@ -1149,6 +1286,7 @@ mod tests {
     #[test_case(Message::DirectCandidates { server_name: SERVER_NAME.into(), candidates: Vec::new() }; "direct_candidates")]
     #[test_case(Message::PunchRequest { round: ROUND, local: Vec::new() }; "punch_request")]
     #[test_case(Message::SignedIn { devices: Vec::new() }; "signed_in")]
+    #[test_case(Message::Management { management: Management::Managing, tenure: None }; "management")]
     #[test_case(Message::Unlink { op_id: random_id().unwrap(), reason: UNKNOWN_OUTCOME.into() }; "unlink")]
     #[test_case(Message::OperationStatus { op_id: random_id().unwrap() }; "operation_status")]
     #[test_case(Message::Result { op_id: random_id().unwrap(), state: UNKNOWN_OUTCOME.into(), value: None, code: None }; "unrelated_result")]
@@ -1199,6 +1337,30 @@ mod tests {
                     { "address": TAILSCALE_CANDIDATE, "via": "tailscale" },
                     { "address": LAN_CANDIDATE, "via": "lan" },
                 ],
+            })
+        );
+    }
+
+    #[test_case(Management::Managing, "managing"; "managing")]
+    #[test_case(Management::Operational, "operational"; "operational")]
+    #[test_case(Management::OptedOut, "opted_out"; "opted_out")]
+    fn management_travels_by_its_name(management: Management, name: &str) {
+        let tenure = random_id().unwrap();
+        let message = Message::Management {
+            management,
+            tenure: Some(tenure.clone()),
+        };
+
+        let encoded = message.encode().unwrap();
+
+        assert_eq!(Message::decode(&encoded).unwrap(), message);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encoded).unwrap(),
+            json!({
+                "v": WIRE_VERSION,
+                "type": MANAGEMENT_TYPE,
+                "management": name,
+                "tenure": tenure.to_string(),
             })
         );
     }

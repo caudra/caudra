@@ -16,6 +16,7 @@ import type { Document } from "@/workbench/model"
 
 const SESSION = "s1"
 const SESSION_TITLE = "Fix the login form"
+const HUB = "home"
 const CWD = "/home/me/orca"
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -54,8 +55,8 @@ function Title({ needing }: { needing: number }) {
   return null
 }
 
-async function mount(store: AppStore, needing = 0) {
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+async function mount(store: AppStore, needing = 0, path = "/") {
+  const router = appRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
@@ -93,6 +94,19 @@ test("a focused file names itself and its worktree, and marks unsaved changes", 
   await act(async () => publishWorkbench(KEY, { worktree: { root: CWD }, client: {}, workbench: { documents: { [PATH]: editedFile("edited") } } } as unknown as HostedWorkbench))
 
   expect(document.title).toBe(`${UNSAVED_MARK}model.ts · orca · ${APP_TITLE}`)
+})
+
+test.each([
+  ["/hub/push", `Notifications · ${APP_TITLE}`],
+  ["/nodes/self/accounts", `Accounts · ${HUB} · ${APP_TITLE}`],
+])("the fleet page at %s names itself in place of the focused tab", async (path, title) => {
+  const store = onlineStore()
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE), { focus: true })
+  store.setState({ info: { version: "0.3.0", pid: 1, started_at: "", ephemeral: false, name: HUB } })
+
+  await mount(store, 0, path)
+
+  expect(document.title).toBe(title)
 })
 
 test("a signed-out page asks to sign in whatever tab is focused", async () => {

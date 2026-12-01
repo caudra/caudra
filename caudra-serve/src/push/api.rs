@@ -25,6 +25,11 @@
 //! - `POST /api/devices/self/push/test` sends the device a test push. An
 //!   optional body `{"probe": "<id>"}` puts the id in the push, so the app
 //!   can tell that this test arrived.
+//! - `GET /api/devices/self/push/missed?after=<seq>` answers `{"cursor",
+//!   "alerts": [{"seq", "at", "resolved", "payload"}]}`: the alerts pushed
+//!   to the device after `seq`, oldest first, each payload as it was
+//!   pushed, and the `seq` to ask after next time. Without `after`, only
+//!   the cursor, so an app starts from now.
 //!
 //! Only a device may call all but the first, as the subscription and the
 //! follows go with its sign-in. While `[experimental] push` is off, every
@@ -45,6 +50,7 @@ use caudra_storage::id::SessionId;
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -60,6 +66,7 @@ pub(crate) const SELF_PUSH_PATH: &str = "/api/devices/self/push";
 pub(crate) const TEST_PUSH_PATH: &str = "/api/devices/self/push/test";
 pub(super) const TEST_BODY: &str = "Your Caudra server sent this notification.";
 pub(crate) const ANSWER_PATH: &str = "/api/devices/self/push/answer/{session}";
+pub(crate) const MISSED_PATH: &str = "/api/devices/self/push/missed";
 const TEST_INTERVAL: Duration = Duration::from_secs(10);
 const TEST_TTL: Duration = Duration::from_secs(60);
 const TEST_TITLE: &str = "Caudra test notification";
@@ -145,6 +152,25 @@ impl From<Followed> for FollowView {
     }
 }
 
+#[derive(Deserialize)]
+struct MissedQuery {
+    after: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct MissedReply<'a> {
+    cursor: u64,
+    alerts: Vec<MissedAlertView<'a>>,
+}
+
+#[derive(Serialize)]
+struct MissedAlertView<'a> {
+    seq: u64,
+    at: i64,
+    resolved: bool,
+    payload: &'a RawValue,
+}
+
 #[derive(Serialize)]
 struct VapidReply {
     public_key: String,
@@ -159,6 +185,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         )
         .route(ANSWER_PATH, post(answer))
         .route(TEST_PUSH_PATH, post(test_push))
+        .route(MISSED_PATH, get(missed))
         .route(FOLLOWS_PATH, get(follows))
         .route(FOLLOW_PATH, put(follow).delete(unfollow))
 }
@@ -382,6 +409,45 @@ async fn test_push(
     Json(TestReceipt {
         status,
         last_accepted: push.tests.last(&id),
+    })
+    .into_response()
+}
+
+async fn missed(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<MissedQuery>,
+) -> Response {
+    let push = match sender(&state) {
+        Ok(push) => push,
+        Err(off) => return off.into_response(),
+    };
+    let id = match device(principal) {
+        Ok(id) => id,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let missed = push
+        .ledger
+        .missed(state.auth.devices(), &id, query.after, Timestamp::now());
+    let alerts = missed
+        .alerts
+        .iter()
+        .filter_map(|alert| match serde_json::from_slice(&alert.payload) {
+            Ok(payload) => Some(MissedAlertView {
+                seq: alert.stamp.seq,
+                at: alert.stamp.at,
+                resolved: alert.resolved,
+                payload,
+            }),
+            Err(error) => {
+                tracing::error!(device = %id, seq = alert.stamp.seq, %error, "a logged push is not JSON");
+                None
+            }
+        })
+        .collect();
+    Json(MissedReply {
+        cursor: missed.cursor,
+        alerts,
     })
     .into_response()
 }

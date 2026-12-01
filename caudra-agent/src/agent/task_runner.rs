@@ -11,6 +11,7 @@
 
 use crate::AnswerBroker;
 use std::future::Future;
+use std::mem;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +23,7 @@ use async_lock::Semaphore;
 use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::Provider;
-use caudra_providers::{RequestOptions, Timeouts, ToolNameAliases};
+use caudra_providers::{Message, RequestOptions, Timeouts, ToolNameAliases};
 use caudra_storage::history_search::HistoryStream;
 use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
@@ -207,9 +208,17 @@ async fn run_checked(
     }
 }
 
+/// What a task reads as its run starts.
+enum Opening {
+    /// A prompt someone wrote, or `None` to pick its history back up with nothing new.
+    Prompt(Option<String>),
+    /// The host's reminder, which picks its history back up and shows as one.
+    Reminder(String),
+}
+
 pub(crate) struct PreparedTask {
     session: OpenSession,
-    prompt: Option<String>,
+    opening: Opening,
     validating: bool,
     captured: Arc<Mutex<Captured>>,
     reporter: Option<crate::background::TaskReporter>,
@@ -275,7 +284,7 @@ impl PreparedTask {
         }
         Ok(Self {
             session,
-            prompt: request.prompt,
+            opening: Opening::Prompt(request.prompt),
             validating,
             captured,
             reporter,
@@ -285,6 +294,14 @@ impl PreparedTask {
 
     pub(crate) fn mode(&self) -> SubagentTaskMode {
         self.session.0.task_mode()
+    }
+
+    /// Has the task read its prompt as the host's reminder rather than as a
+    /// turn someone wrote, as a restart's is.
+    pub(crate) fn as_reminder(&mut self) {
+        if let Opening::Prompt(Some(text)) = &mut self.opening {
+            self.opening = Opening::Reminder(mem::take(text));
+        }
     }
 
     pub(crate) fn checkpoint(&self) -> Result<(Value, Value), String> {
@@ -331,7 +348,7 @@ impl PreparedTask {
             }
             converse(
                 &mut session.0,
-                self.prompt,
+                self.opening,
                 self.validating,
                 &self.captured,
                 self.reporter.as_ref(),
@@ -432,18 +449,23 @@ fn clamp_mode(
 /// immediately.
 async fn converse(
     session: &mut Subagent,
-    prompt: Option<String>,
+    opening: Opening,
     validating: bool,
     captured: &Mutex<Captured>,
     reporter: Option<&crate::background::TaskReporter>,
 ) -> Result<Value, Failure> {
-    let message = prompt.map(|mut message| {
-        if validating {
-            message.push_str(STRUCTURED_OUTPUT_PROMPT_SUFFIX);
+    let mut reply = match opening {
+        Opening::Prompt(prompt) => {
+            let message = prompt.map(|mut message| {
+                if validating {
+                    message.push_str(STRUCTURED_OUTPUT_PROMPT_SUFFIX);
+                }
+                message
+            });
+            session.prompt(message).await?
         }
-        message
-    });
-    let mut reply = session.prompt(message).await?;
+        Opening::Reminder(text) => session.remind(Message::observation(text)).await?,
+    };
     if let Some(reporter) = reporter.filter(|reporter| reporter.blocked.load(Ordering::Acquire)) {
         return Err(reporter.blocker().into());
     }

@@ -185,7 +185,7 @@ DROP TABLE script_runs_",
 }
 pub(crate) use rebuild_runs;
 
-/// Schema 64: whether a call counts against its run's budget, the handle of a
+/// Schema 65: whether a call counts against its run's budget, the handle of a
 /// durable call that started, and the references a settled call's run had
 /// been shown by then beyond its start. The table is rebuilt because its stored
 /// `bytes` must count the handle, and `ALTER TABLE` cannot change a generated

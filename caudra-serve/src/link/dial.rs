@@ -11,9 +11,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -21,17 +19,18 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_config::LinkService;
+use caudra_config::link_limits::{LimitsError, LimitsStore};
 #[cfg(test)]
 use caudra_h3::nat::Nat;
 use caudra_h3::{Families, PUNCH_WITHIN, PunchKey, PunchRole, punch};
 use caudra_link::control::{Counter, Hello, MAX_PUNCH_ROUNDS, Message, PUNCH_FEATURE, ProcessKind};
 #[cfg(unix)]
 use caudra_link::control::{LOCAL_CONTROL_SERVICE, Policy};
-use caudra_link::identity::random_id;
+use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::Frames;
 use caudra_link::{
-    AddressKind, CloseCode, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust, Invitation,
-    Link, LinkError, LinkOptions, NodeIdentity, PublicIdentity, Session,
+    AddressKind, CloseCode, Enrollment, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust,
+    Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
 };
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
@@ -46,12 +45,14 @@ use url::{Host, Url};
 use super::channels::serve_control;
 use super::channels::{Served, admit_from_hub, serve_link};
 use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
+use super::hub_leases::HubLeases;
 use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::policy::LiveNodePolicy;
 use super::probe::{self, DirectOffers, FIRST_PROBE, ProbeSchedule, Probing, Target};
 use super::quic::{self, Cycle, Dialed, LinkEndpoint, LinkTransport, QuicHandshake, Raced, Races};
 use super::{blocking, now_ms};
+use crate::manage::{Enrollments, Managers};
 use crate::print_line;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -78,6 +79,9 @@ const ROUND_TAKEN: &str = "a punch round's number is taken";
 /// This machine's link key and the hubs it trusts.
 pub struct LinkStore {
     identity: NodeIdentity,
+    /// The state's persistent root, resolved, which holds the pins and the
+    /// link limits.
+    root: PathBuf,
     pins: Arc<Pins>,
     races: Races,
     /// How long one try at a connect address gets, from its dial to its
@@ -89,6 +93,8 @@ pub struct LinkStore {
     /// Told each time a pin is saved, as when a hub tells its addresses.
     pins_saved: watch::Sender<()>,
     direct_offers: DirectOffers,
+    /// The hub accounts this node may use, and what its hubs lend it.
+    hub_leases: Arc<HubLeases>,
     /// Counts each probe that no target took a link at.
     #[cfg(test)]
     failed_probes: watch::Sender<usize>,
@@ -97,7 +103,7 @@ pub struct LinkStore {
 /// The hubs a node trusts. Every call reads or writes their file, so async
 /// code calls it off the runtime's workers.
 struct Pins {
-    trust: HubTrust,
+    trust: Arc<HubTrust>,
     /// Runs before every read or write of the file, as a slow disk would
     /// stall it.
     #[cfg(test)]
@@ -129,10 +135,12 @@ impl LinkStore {
     pub fn open(persistent: &Path) -> Result<Self, LinkError> {
         let root = persistent.canonicalize()?;
         let identity = when_unlocked(|| NodeIdentity::load_or_create(&root))?;
-        let trust = HubTrust::open(&root)?;
+        let trust = Arc::new(HubTrust::open(&root)?);
         trust.list()?;
+        let hub_leases = Arc::new(HubLeases::open(&root, Arc::clone(&trust) as Managers)?);
         Ok(Self {
             identity,
+            root,
             pins: Arc::new(Pins {
                 trust,
                 #[cfg(test)]
@@ -143,6 +151,7 @@ impl LinkStore {
             first_probe: FIRST_PROBE,
             pins_saved: watch::Sender::new(()),
             direct_offers: DirectOffers::new(),
+            hub_leases,
             #[cfg(test)]
             failed_probes: watch::Sender::new(0),
         })
@@ -169,6 +178,11 @@ impl LinkStore {
     /// Where each hub's direct endpoint takes connections, as its link told.
     pub(super) fn direct_offers(&self) -> &DirectOffers {
         &self.direct_offers
+    }
+
+    /// The hub accounts this node may use, and what its hubs lend it.
+    pub(crate) fn hub_leases(&self) -> &Arc<HubLeases> {
+        &self.hub_leases
     }
 
     /// The store with QUIC dialing alone for `head_start` before TCP joins.
@@ -225,6 +239,31 @@ impl LinkStore {
         when_unlocked(|| self.pins.trust()?.remove(id))
     }
 
+    /// Sets whether hub `id` manages this node, taking management from any
+    /// other hub when it does. False when no hub has that id.
+    pub(crate) fn set_management(
+        &self,
+        id: &str,
+        management: Management,
+    ) -> Result<bool, LinkError> {
+        when_unlocked(|| self.pins.trust()?.set_management(id, management))
+    }
+
+    /// Which hub manages this node, as its pins say when asked.
+    pub(crate) fn managers(&self) -> Managers {
+        Arc::clone(&self.pins.trust) as Managers
+    }
+
+    /// The file that holds the node's pins.
+    pub(crate) fn pins_path(&self) -> &Path {
+        self.pins.trust.path()
+    }
+
+    /// The node's link limits, beside its pins.
+    pub(crate) fn limits(&self) -> Result<LimitsStore, LimitsError> {
+        LimitsStore::open(&self.root)
+    }
+
     /// Notes hub `id` as revoked, so the node never dials it again.
     fn revoke(&self, id: &str) -> Result<(), LinkError> {
         let Some(pin) = self.pin(id)? else {
@@ -242,17 +281,90 @@ impl LinkStore {
 impl HubPins for LinkStore {
     fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>, LinkError>> {
         let (pins, id) = (Arc::clone(&self.pins), id.to_owned());
-        async move { blocking(move || pins.pin(&id)).await? }.boxed()
+        async move { blocking(move || when_unlocked(|| pins.pin(&id))).await? }.boxed()
     }
 
     fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
-        let (pins, pin) = (Arc::clone(&self.pins), pin.clone());
+        self.saving(pin.clone())
+    }
+}
+
+impl LinkStore {
+    /// Hub `id`'s pin and how this node stands toward that hub, `None` when
+    /// no hub has that id.
+    async fn standing(&self, id: &str) -> Result<Option<(HubPin, Standing)>, LinkError> {
+        let (pins, id) = (Arc::clone(&self.pins), id.to_owned());
+        blocking(move || {
+            when_unlocked(|| {
+                let Some(pin) = pins.pin(&id)? else {
+                    return Ok(None);
+                };
+                let managing = pins.trust()?.managing_hub(now_ms())?;
+                let standing = Standing::toward(&pin, managing);
+                Ok(Some((pin, standing)))
+            })
+        })
+        .await?
+    }
+
+    fn saving(&self, pin: HubPin) -> BoxFuture<'_, Result<(), LinkError>> {
+        let pins = Arc::clone(&self.pins);
         async move {
-            blocking(move || pins.trust()?.save(&pin)).await??;
+            blocking(move || when_unlocked(|| pins.trust()?.save(&pin))).await??;
             self.pins_saved.send_replace(());
             Ok(())
         }
         .boxed()
+    }
+}
+
+/// The pins a pairing reads and saves, where a hub new to this node asks
+/// to enroll as `management`, which [`HubTrust::save`] settles in the
+/// write that adds it.
+struct Enrolling<'a> {
+    store: &'a LinkStore,
+    management: Management,
+}
+
+impl HubPins for Enrolling<'_> {
+    fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>, LinkError>> {
+        self.store.load_pin(id)
+    }
+
+    fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
+        self.store.saving(HubPin {
+            management: self.management,
+            ..pin.clone()
+        })
+    }
+}
+
+impl Enrollments for HubTrust {
+    fn enrollment(&self, hub: &str) -> Result<Option<Enrollment>, LinkError> {
+        when_unlocked(|| HubTrust::enrollment(self, hub, now_ms()))
+    }
+
+    fn managing(&self) -> Result<Option<(String, Enrollment)>, LinkError> {
+        when_unlocked(|| self.managing_hub(now_ms()))
+    }
+
+    fn while_enrolled(
+        &self,
+        hub: &str,
+        enrollment: &Enrollment,
+        commit: &mut dyn FnMut(),
+    ) -> Result<bool, LinkError> {
+        when_unlocked(|| {
+            HubTrust::while_enrolled(self, hub, enrollment, now_ms(), &mut *commit)
+                .map(|committed| committed.is_some())
+        })
+    }
+
+    fn while_unmanaged(&self, commit: &mut dyn FnMut()) -> Result<bool, LinkError> {
+        when_unlocked(|| {
+            HubTrust::while_unmanaged(self, now_ms(), &mut *commit)
+                .map(|committed| committed.is_some())
+        })
     }
 }
 
@@ -314,6 +426,16 @@ pub(crate) enum HubEnd {
     Removed,
 }
 
+/// [`enroll`], where a hub new to this node does not manage it.
+#[cfg(test)]
+pub(crate) async fn pair(
+    store: &LinkStore,
+    invitation: &Invitation,
+    label: &str,
+) -> Result<HubPin, LinkError> {
+    enroll(store, invitation, label, Management::Operational).await
+}
+
 /// Pairs with the hub `invitation` names over its WebSocket, and answers
 /// the pin saved, labelled `label`. A connect address that no HTTP proxy
 /// carries gets the tries [`in_turn`] makes, one after another, so a node
@@ -328,17 +450,21 @@ pub(crate) enum HubEnd {
 /// as QUIC may need longer than the grace to open. A hub that neither
 /// transport completes a handshake with takes up to three connect
 /// deadlines. The link the handshake opened ends here: the node links
-/// again with the pin.
-pub(crate) async fn pair(
+/// again with the pin. A hub new to this node enrolls as `management`
+/// asks, except that it manages the node only when no other hub does. A
+/// hub paired before keeps what it had.
+pub(crate) async fn enroll(
     store: &LinkStore,
     invitation: &Invitation,
     label: &str,
+    management: Management,
 ) -> Result<HubPin, LinkError> {
     let address = HubAddress {
         url: invitation.dial_address().to_string(),
         kind: invitation.kind().clone(),
     };
-    let pairing = |frames| Session::pair(frames, &store.identity, invitation, store, now_ms());
+    let enrolling = Enrolling { store, management };
+    let pairing = |frames| Session::pair(frames, &store.identity, invitation, &enrolling, now_ms());
     let races = quic::races(invitation.dial_address(), invitation.kind());
     let linked = in_turn(races, |cycle| linked(store, &address, cycle, &pairing)).await?;
     let id = linked.session.peer_identity().fingerprint().to_string();
@@ -396,6 +522,35 @@ struct Live {
     ip: Option<IpAddr>,
     /// Notes it as the link open to its hub, once a move made it so.
     opened: Option<Opened>,
+    /// What its hello told of the hub's management of the node.
+    standing: Standing,
+}
+
+/// How a node stands toward a hub, as it tells the hub: managed by it, in
+/// which tenure, managed by another hub (`Operational`), or managed by none
+/// (`OptedOut`), so the hub tells its owner which one.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Standing {
+    management: Management,
+    tenure: Option<Locator>,
+}
+
+impl Standing {
+    /// How the node stands toward the hub `pin` names while `managing`,
+    /// the hub that manages it now with its enrollment, does.
+    fn toward(pin: &HubPin, managing: Option<(String, Enrollment)>) -> Self {
+        match managing {
+            Some((hub, enrollment)) if hub == pin.identity.fingerprint().to_string() => Self {
+                management: Management::Managing,
+                tenure: Some(enrollment.tenure().clone()),
+            },
+            Some(_) => Self::default(),
+            None => Self {
+                management: Management::OptedOut,
+                tenure: None,
+            },
+        }
+    }
 }
 
 /// How serving a link ended.
@@ -451,7 +606,8 @@ impl Dialer {
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
-                    let mut live = self.start(&hub, *linked, epoch);
+                    let standing = self.standing(&hub).await;
+                    let mut live = self.start(&hub, *linked, epoch, standing);
                     let mut end = None;
                     while let Some(serving) = live.take() {
                         match self.serve(&hub, serving, &mut epoch, admitted).await? {
@@ -500,9 +656,25 @@ impl Dialer {
         }
     }
 
-    /// Starts link `epoch` to `hub` over the session of `linked`. `None`
-    /// when it did not start.
-    fn start(&self, hub: &Hub, linked: Linked, epoch: u64) -> Option<Live> {
+    /// Whether this node lets `hub` manage it, and in which tenure, as its
+    /// pins say now. A hub of the node's own state has no pin, and the hub
+    /// never asks it.
+    async fn standing(&self, hub: &Hub) -> Standing {
+        let Hub::Paired { id, .. } = hub else {
+            return Standing::default();
+        };
+        match self.store.standing(id).await {
+            Ok(standing) => standing.map(|(_, standing)| standing).unwrap_or_default(),
+            Err(error) => {
+                tracing::debug!(%hub, %error, "could not read whether a hub manages this node");
+                Standing::default()
+            }
+        }
+    }
+
+    /// Starts link `epoch` to `hub` over the session of `linked`, its hello
+    /// telling `standing`. `None` when it did not start.
+    fn start(&self, hub: &Hub, linked: Linked, epoch: u64, standing: Standing) -> Option<Live> {
         let Linked {
             session,
             path,
@@ -515,6 +687,8 @@ impl Dialer {
             addresses: Vec::new(),
             hello: Hello {
                 policy: self.policy.snapshot().wire(),
+                management: standing.management,
+                tenure: standing.tenure.clone(),
                 ..self.hello.clone()
             },
             link_epoch: Counter(epoch),
@@ -530,6 +704,7 @@ impl Dialer {
                 endpoint,
                 ip,
                 opened: None,
+                standing,
             }),
             Err(error) => {
                 tracing::warn!(%hub, %error, "a link to a hub did not start");
@@ -559,6 +734,7 @@ impl Dialer {
             endpoint,
             ip,
             opened,
+            standing,
         } = live;
         let _opened = opened.unwrap_or_else(|| self.activity.linked(hub, link.clone()));
         let mailing = self
@@ -625,7 +801,7 @@ impl Dialer {
                     _ => Ok(Serving::Ended(None)),
                 },
                 () = self.stop.cancelled() => break Ok(Serving::Ended(Some(HubEnd::Stopped))),
-                removed = self.removed(hub) => break removed.map(|end| Serving::Ended(Some(end))),
+                removed = self.removed(hub, &link, standing.clone()) => break removed.map(|end| Serving::Ended(Some(end))),
                 served = &mut serving => {
                     if matches!(served, Ok(CloseCode::LinkDisabled)) {
                         link.control().send(Message::Unlink {
@@ -718,7 +894,8 @@ impl Dialer {
         epoch: u64,
         old: &mut JoinHandle<Result<(), LinkError>>,
     ) -> Option<Live> {
-        let mut live = self.start(hub, proven, epoch)?;
+        let standing = self.standing(hub).await;
+        let mut live = self.start(hub, proven, epoch, standing)?;
         let ready = tokio::select! {
             ready = time::timeout(HANDSHAKE_DEADLINE, live.link.ready()) => {
                 ready.unwrap_or(Err(LinkError::Timeout)).map(drop)
@@ -755,18 +932,43 @@ impl Dialer {
         Some(live)
     }
 
-    /// Resolves once `hub`'s pin went or no longer allows a link. A hub of
-    /// the node's own state has no pin, so it never resolves. Fails only
-    /// when the node's link storage refuses.
-    async fn removed(&self, hub: &Hub) -> Result<HubEnd, LinkError> {
+    /// Resolves once `hub`'s pin went or no longer allows a link, telling
+    /// the hub over `link` each time the pins change whether it manages
+    /// this node, or in which tenure, from `told`. A hub of the node's own
+    /// state has no pin, so it never resolves. Fails only when the node's
+    /// link storage refuses.
+    async fn removed(
+        &self,
+        hub: &Hub,
+        link: &Link,
+        mut told: Standing,
+    ) -> Result<HubEnd, LinkError> {
         let Hub::Paired { id, .. } = hub else {
             return std::future::pending().await;
         };
         let mut reads = time::interval(PINS_READ_EVERY);
         loop {
             reads.tick().await;
-            match self.store.load_pin(id).await {
-                Ok(Some(pin)) if pin.authorize(now_ms()).is_ok() => {}
+            let leases = Arc::clone(self.store.hub_leases());
+            if leases.keeps_any() {
+                let _ = blocking(move || leases.recheck_management()).await;
+            }
+            match self.store.standing(id).await {
+                Ok(Some((pin, standing))) if pin.authorize(now_ms()).is_ok() => {
+                    if standing == told {
+                        continue;
+                    }
+                    let message = Message::Management {
+                        management: standing.management,
+                        tenure: standing.tenure.clone(),
+                    };
+                    match link.control().send(message) {
+                        Ok(()) => told = standing,
+                        Err(error) => {
+                            tracing::debug!(%hub, %error, "could not tell a hub whether it manages this node");
+                        }
+                    }
+                }
                 Ok(Some(_)) => return Ok(HubEnd::Revoked),
                 Ok(None) => return Ok(HubEnd::Removed),
                 Err(error) if error.is_storage_refusal() => return Err(error),
@@ -1436,8 +1638,8 @@ mod tests {
     use caudra_h3::Families;
 
     use super::{
-        Backoff, FIRST_RETRY, LAST_RETRY, LinkStore, dial_order, ends_a_try_in, ends_the_dial,
-        in_turn, linked_through, punchable,
+        Backoff, FIRST_RETRY, LAST_RETRY, LinkStore, Standing, dial_order, ends_a_try_in,
+        ends_the_dial, in_turn, linked_through, punchable,
     };
     use crate::link::quic::{
         Cycle, Dialed, Lead, LinkEndpoint, LinkTransport, QuicHandshake, Raced,
@@ -1445,7 +1647,8 @@ mod tests {
     use crate::test_server::private_dir;
     use caudra_link::transport::{Frames, memory_pair};
     use caudra_link::{
-        AddressKind, CloseCode, HubAddress, HubPin, LinkError, NodeIdentity, TrustState,
+        AddressKind, CloseCode, HubAddress, HubPin, HubTrust, LinkError, Management, NodeIdentity,
+        TrustState,
     };
     use futures_util::future::{self, BoxFuture};
     use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -1489,6 +1692,8 @@ mod tests {
     const TAILNET: &str = "ws://100.64.0.1/link";
     const CONNECT: &str = "wss://hub.example/link";
     const REMOVED: &str = "ws://192.168.1.3/link";
+    const SEEN_HUB: &str = "seen";
+    const OTHER_HUB: &str = "other";
 
     #[test_case(DIRECT, false, vec![DIRECT, TAILNET, CONNECT]; "direct_last_good")]
     #[test_case(TAILNET, false, vec![TAILNET, DIRECT, CONNECT]; "tailnet_last_good")]
@@ -1533,6 +1738,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: None,
+            management: Default::default(),
         };
         let ordered = dial_order(&pin);
         if old && last_good == CONNECT {
@@ -2023,5 +2229,44 @@ mod tests {
         let targets = punchable(addresses(offered), Families::of(addresses(reached)));
 
         assert_eq!(targets, addresses(expected));
+    }
+
+    #[test_case(Some(SEEN_HUB), Management::Managing ; "by_it")]
+    #[test_case(Some(OTHER_HUB), Management::Operational ; "by_another")]
+    #[test_case(None, Management::OptedOut ; "by_none")]
+    fn a_node_tells_a_hub_which_hub_manages_it(managing: Option<&str>, told: Management) {
+        let directory = private_dir();
+        let trust = HubTrust::open(&directory.path().canonicalize().unwrap()).unwrap();
+        for id in [SEEN_HUB, OTHER_HUB] {
+            trust
+                .save(&HubPin {
+                    id: id.to_owned(),
+                    url: DIRECT.to_owned(),
+                    url_kind: AddressKind::Direct,
+                    addresses: Vec::new(),
+                    label: id.to_owned(),
+                    identity: NodeIdentity::generate().unwrap().public().clone(),
+                    state: TrustState::Active,
+                    created_at: 0,
+                    expires_at: None,
+                    revoked_at: None,
+                    management: Management::Operational,
+                })
+                .unwrap();
+        }
+        if let Some(id) = managing {
+            trust.set_management(id, Management::Managing).unwrap();
+        }
+        let seen = trust
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|pin| pin.id == SEEN_HUB)
+            .unwrap();
+
+        let standing = Standing::toward(&seen, trust.managing_hub(0).unwrap());
+
+        assert_eq!(standing.management, told);
+        assert_eq!(standing.tenure.is_some(), told == Management::Managing);
     }
 }

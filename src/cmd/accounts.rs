@@ -8,14 +8,15 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 
 use caudra_providers::Timeouts;
+use caudra_providers::accounts::login_flow::{LoginInput, LoginOptions, LoginRequest, begin};
 use caudra_providers::accounts::{
     AccountKind, AccountStatus, AccountTier, LoginCredential, LoginTarget, PoolStatus, SavedLogin,
     fetch_account_usage, login_target, pool_status, rename_account, save_login, select_account,
     sign_out,
 };
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{AccountIdentity, AccountName, AccountSelection, StoredSecret};
-use caudra_storage::auth::{ProviderCredentials, now_millis};
+use caudra_storage::accounts::{AccountIdentity, AccountName, AccountSelection};
+use caudra_storage::auth::now_millis;
 
 use super::subcmd::PROVIDER_SLUG_WIDTH;
 
@@ -32,6 +33,9 @@ const MENU_ADD: &str = "Add an account";
 const MENU_SUBSCRIPTION: &str = "subscription";
 const MENU_API_KEY: &str = "API key";
 const MENU_SIGNED_OUT: &str = "signed out";
+const HUB_SUBSCRIPTION: &str = "hub subscription";
+const HUB_KEY: &str = "hub key";
+const HUB_UNREACHABLE: &str = "hub unreachable";
 
 /// A provider's header line and one line per account, or `None` when it has
 /// no account to show: none at all, or only the one a keyless provider
@@ -134,6 +138,9 @@ fn account_detail(slug: &str, account: &AccountStatus, now_ms: u64) -> String {
             "signed out (run: caudra auth login {slug} --name {})",
             account.name
         ),
+        AccountKind::HubSubscription => HUB_SUBSCRIPTION.to_owned(),
+        AccountKind::HubKey => HUB_KEY.to_owned(),
+        AccountKind::HubUnreachable => HUB_UNREACHABLE.to_owned(),
     }];
     let AccountIdentity {
         email,
@@ -290,14 +297,11 @@ pub(super) fn save_key(
     api_key: String,
     name: Option<AccountName>,
 ) -> Result<SavedLogin> {
-    let login = LoginCredential {
-        secret: StoredSecret::ApiKey(ProviderCredentials {
-            api_key,
-            host: None,
-        }),
-        identity: AccountIdentity::default(),
+    let request = LoginRequest::ApiKey {
+        provider: slug.to_owned(),
     };
-    save(storage, slug, login, name)
+    let finished = begin(request, &LoginOptions::default())?.finish(LoginInput::ApiKey(api_key))?;
+    save(storage, slug, finished.credential, name)
 }
 
 /// Stores `login` under `name`, or where [`login_name`] puts it, and says
@@ -475,6 +479,7 @@ mod tests {
     fn account(name: &str, kind: AccountKind) -> AccountStatus {
         AccountStatus {
             name: name.into(),
+            hub_account: None,
             kind,
             billing: Billing::from_oauth(kind == AccountKind::Subscription),
             fallback: false,

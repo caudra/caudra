@@ -5,13 +5,25 @@ export const RETRY = "Retry"
 export const BUSY = "Too many drawings are waiting to be drawn."
 export const RESTORE_CUTS = "this Excalidraw version would leave out"
 export const NO_EXPORT = "this Excalidraw version could not draw it"
+export const NO_FRAME = "its frame is gone"
 export const PAINT_FAILED = "this Excalidraw version failed to draw some of its elements"
 export const UNPRICED_SCALE = "this Excalidraw version would draw it larger than this build estimated"
-export const EDIT = "Edit"
-export const DONE = "Done"
 export const LOADING_EDITOR = "Loading editor…"
+export const ADD_TO_CHAT = "Add to chat"
+export const ADD_SELECTION = "Add selection to chat"
+export const PRESENT = "Present"
+export const ADD_SLIDE = "Add slide to chat"
+export const SLIDES = "Slides"
+export const LEAVE_PRESENTING = "Leave"
+export const PREVIOUS_SLIDE = "Previous slide"
+export const NEXT_SLIDE = "Next slide"
+export const PRESENTING = "Presenting"
+export const NO_SESSION = "Open a session to add this to chat."
+export const NOTHING_SELECTED = "The selected elements are no longer in the drawing."
 export const IMAGE_REFUSED = "Only PNG, JPEG, GIF, and WebP images go into a drawing."
 export const DROP_REFUSED = "You can drop only image files into a drawing."
+export const MERGE_REFUSED = "With the agent's changes, your edits would make a drawing you could no longer edit here, so the editor opened the agent's version."
+export const DROP_WHILE_AGENT_EDITS = "The agent is editing this drawing. Drop the image again once it finishes."
 export const EMBED_REFUSED = "You cannot paste web embeds or AI frames into a drawing."
 export const WEB_IMAGE_REFUSED = "The pasted content has images that would load from the web. Copy the image itself instead."
 export const PASTE_REFUSED = "The editor could not read what you pasted, so it left it out."
@@ -37,6 +49,26 @@ export function notDrawn(reason: string): string {
 /** What an attached picture of a drawing tells the model and the user it shows as empty boxes. */
 export function pictureNote(omitted: readonly string[]): string {
   return `In this picture of the drawing, ${omitted.join("; ")}.`
+}
+
+/** What a picture of the selected elements of the drawing `title` and its block are named in the chat. */
+export function selectionName(title: string): string {
+  return `Selection of ${title}`
+}
+
+/** Where a slide sits in the deck, as "3 / 12". */
+export function slidePosition(at: number, count: number): string {
+  return `${at + 1} / ${count}`
+}
+
+/** What a slide is called: its frame's name, or its place in the deck when the frame has none. */
+export function slideTitle(name: string | null, at: number): string {
+  return name?.trim() || `Slide ${at + 1}`
+}
+
+/** The name a slide's picture takes in the chat. */
+export function slideName(title: string, slide: string): string {
+  return `${slide} of ${title}`
 }
 
 /** Why the editor refuses a pasted image over `bytes`. */

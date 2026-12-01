@@ -448,6 +448,7 @@ impl PeerSession {
                 cause: state.cause.clone(),
                 chain: None,
                 commission: None,
+                thread: None,
             };
             CommissionOp::Request {
                 target,

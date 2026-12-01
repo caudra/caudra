@@ -2,20 +2,27 @@
 //! version a `sheet` call stored, converted to and from IronCalc's own encoding off the async
 //! runtime by the `sheet` module's engine, under its bounds and limits.
 
+use std::fmt::Display;
 use std::fs;
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, Request, State};
 use axum::response::{IntoResponse, Response};
+use caudra_agent::code::sheet::book::CellNumber;
 use caudra_agent::code::sheet::engine::Engine;
-use caudra_agent::code::sheet::{SheetError, require_xlsx};
+use caudra_agent::code::sheet::{SheetError, require_xlsx, within_bound};
 use caudra_files::fs::confined::{self, Root};
-use http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use futures_util::StreamExt;
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderName, StatusCode};
 use serde::Deserialize;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::task::{JoinError, JoinHandle};
+use tokio::time::timeout;
 use url::form_urlencoded;
 
 use super::files::{EMPTY_PATH, FileQuery, HashReply, STALE, hash, require_file};
@@ -38,11 +45,31 @@ pub(crate) const SHEET_SAVE_REFUSED_HEADER: HeaderName =
 /// as values in place of formulas past what the viewer's engine takes.
 pub(crate) const SHEET_READ_ONLY_HEADER: HeaderName =
     HeaderName::from_static("x-caudra-sheet-read-only");
+/// How many cells' exact numbers follow the encoding in the reply's body, each as its sheet's
+/// index, row, and column as little-endian 32-bit integers, then the number's 64 bits.
+pub(crate) const SHEET_NUMBERS_HEADER: HeaderName =
+    HeaderName::from_static("x-caudra-sheet-numbers");
 const ENGINE_TYPE: &str = "application/octet-stream";
 const DROPPED_SEPARATOR: &str = ", ";
 pub(super) const LOSSY: &str =
     "The save would drop features the viewer cannot keep, so it wrote nothing:";
 pub(super) const TAKEN: &str = "A file is already at this path, so the save wrote nothing";
+/// The conversions of bytes a viewer sends that hold their body at once: both sides of two diffs.
+pub(super) const MAX_CONVERSIONS: usize = 4;
+pub(super) const CONVERSION_WAIT: Duration = Duration::from_secs(5);
+pub(super) const CONVERSIONS_BUSY: &str =
+    "Too many workbooks are converting. Try again in a moment";
+/// How long an admitted conversion's body may take to arrive whole, so a slow upload never keeps
+/// one of [`CONVERSIONS`].
+pub(super) const BODY_DEADLINE: Duration = match cfg!(test) {
+    true => Duration::from_secs(1),
+    false => Duration::from_secs(30),
+};
+pub(super) const BODY_TOO_SLOW: &str = "The workbook took too long to arrive. Try again";
+pub(super) const BODY_CUT: &str = "The workbook did not arrive whole. Try again";
+pub(crate) const WORKBOOK_FAILED: &str = "The workbook could not be converted or saved. Try again, and see the server log if it keeps failing";
+
+pub(super) static CONVERSIONS: Semaphore = Semaphore::const_new(MAX_CONVERSIONS);
 
 /// A workbook in the engine's encoding. Never cached: a file changes in place, and the encoding
 /// of a stored version changes with the engine.
@@ -52,10 +79,18 @@ pub(crate) struct Converted {
     dropped: String,
     save_refused: String,
     read_only: String,
+    numbers: Vec<CellNumber>,
 }
 
 impl IntoResponse for Converted {
     fn into_response(self) -> Response {
+        let mut body = self.bytes;
+        for number in &self.numbers {
+            body.extend_from_slice(&number.sheet.to_le_bytes());
+            body.extend_from_slice(&number.row.to_le_bytes());
+            body.extend_from_slice(&number.column.to_le_bytes());
+            body.extend_from_slice(&number.value.to_le_bytes());
+        }
         (
             [
                 (CONTENT_TYPE, ENGINE_TYPE.to_owned()),
@@ -64,8 +99,9 @@ impl IntoResponse for Converted {
                 (SHEET_DROPPED_HEADER, self.dropped),
                 (SHEET_SAVE_REFUSED_HEADER, self.save_refused),
                 (SHEET_READ_ONLY_HEADER, self.read_only),
+                (SHEET_NUMBERS_HEADER, self.numbers.len().to_string()),
             ],
-            self.bytes,
+            body,
         )
             .into_response()
     }
@@ -79,9 +115,18 @@ pub(super) struct SaveQuery {
     expected_hash: Option<String>,
 }
 
-/// `xlsx` in the engine's encoding, once it passed the bounds. Blocks.
-pub(crate) fn convert(xlsx: &[u8]) -> Result<Converted, SheetError> {
-    let opened = Engine::current().open(xlsx)?;
+/// What a viewer asks of a conversion: the exact number of each cell that holds one, as a diff
+/// compares them.
+#[derive(Deserialize)]
+pub(super) struct ConvertQuery {
+    #[serde(default)]
+    numbers: bool,
+}
+
+/// `xlsx` in the engine's encoding, once it passed the bounds, with the exact number of each cell
+/// that holds one when `numbers` asks. Blocks.
+pub(crate) fn convert(xlsx: &[u8], numbers: bool) -> Result<Converted, SheetError> {
+    let opened = Engine::current().open(xlsx, numbers)?;
     Ok(Converted {
         bytes: opened.encoded,
         hash: hash(xlsx),
@@ -95,6 +140,7 @@ pub(crate) fn convert(xlsx: &[u8]) -> Result<Converted, SheetError> {
             .as_deref()
             .map(form_encoded)
             .unwrap_or_default(),
+        numbers: opened.numbers,
     })
 }
 
@@ -106,7 +152,7 @@ fn form_encoded(text: &str) -> String {
 /// How a workbook the engine refused answers: past a bound or a limit, not a workbook it reads,
 /// an engine that failed, or engines a later try may find: free ones, or ones of this build
 /// after a restart.
-pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
+fn refusal_status(error: &SheetError) -> StatusCode {
     match error {
         SheetError::TooLarge { .. }
         | SheetError::Unpacked
@@ -125,8 +171,32 @@ pub(crate) fn refusal_status(error: &SheetError) -> StatusCode {
     }
 }
 
+/// How a workbook the engine refused answers, and why: past a bound or a limit, or not a workbook
+/// it reads, in the engine's words, but for a read, a write or an engine that failed only that it
+/// failed, with the cause in the log.
+pub(crate) fn refusal(error: &SheetError) -> (StatusCode, String) {
+    match refusal_status(error) {
+        StatusCode::INTERNAL_SERVER_ERROR => failure(error),
+        status => (status, error.to_string()),
+    }
+}
+
+fn failure(error: &dyn Display) -> (StatusCode, String) {
+    tracing::error!(%error, "a workbook could not be converted or saved");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        WORKBOOK_FAILED.to_owned(),
+    )
+}
+
 fn refused(error: SheetError) -> ApiError {
-    ApiError::new(refusal_status(&error), error)
+    let (status, message) = refusal(&error);
+    ApiError::new(status, message)
+}
+
+fn failed(error: JoinError) -> ApiError {
+    let (status, message) = failure(&error);
+    ApiError::new(status, message)
 }
 
 /// The workbook at `path` in the engine's encoding, converted once the read let go of the
@@ -141,10 +211,65 @@ pub(super) async fn sheet(
         Ok(root.read(&query.path)?)
     })
     .await?;
-    spawn_blocking(move || convert(&bytes))
+    spawn_blocking(move || convert(&bytes, false))
         .await
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map_err(failed)?
         .map_err(refused)
+}
+
+/// The `.xlsx` bytes a viewer already holds, such as a side of a diff, in the engine's encoding,
+/// under the bounds and limits a worktree's workbook opens under. Nothing is stored. A body
+/// declared past the workbook bound is refused unread. The rest wait no longer than
+/// [`CONVERSION_WAIT`] for one of [`CONVERSIONS`], so a burst of uploads never holds more than that
+/// many bodies or queues more blocking work, and must arrive within [`BODY_DEADLINE`]. The
+/// conversion keeps its slot until the engine is done with the body, even when the page is gone.
+pub(super) async fn convert_bytes(
+    Query(query): Query<ConvertQuery>,
+    request: Request,
+) -> Result<Converted, ApiError> {
+    let declared = request
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    if let Some(size) = declared {
+        within_bound(size).map_err(refused)?;
+    }
+    let permit = timeout(CONVERSION_WAIT, CONVERSIONS.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, CONVERSIONS_BUSY))?;
+    let body = timeout(BODY_DEADLINE, bounded_body(request.into_body()))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, BODY_TOO_SLOW))??;
+    blocking_with(permit, move || convert(&body, query.numbers))
+        .await
+        .map_err(failed)?
+        .map_err(refused)
+}
+
+/// `body` whole, refused once it passes the workbook bound.
+async fn bounded_body(body: Body) -> Result<Vec<u8>, ApiError> {
+    let mut stream = body.into_data_stream();
+    let mut read = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk: Bytes = chunk.map_err(|_| ApiError::bad(BODY_CUT))?;
+        read.extend_from_slice(&chunk);
+        within_bound(read.len() as u64).map_err(refused)?;
+    }
+    Ok(read)
+}
+
+/// `work` run off the async runtime with `permit` held until it returns, however long the caller
+/// waits for it.
+pub(super) fn blocking_with<R: Send + 'static>(
+    permit: SemaphorePermit<'static>,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> JoinHandle<R> {
+    spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
 }
 
 /// Saves the workbook a viewer sends in the engine's encoding as the `.xlsx` file at `path`:
@@ -189,7 +314,7 @@ pub(super) async fn save(
         Ok((xlsx, original))
     })
     .await
-    .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))??;
+    .map_err(failed)??;
     run_busy_as(
         state,
         id,

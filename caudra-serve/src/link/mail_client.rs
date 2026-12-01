@@ -2,8 +2,10 @@
 //! one command to the server of this machine while it runs and `[link]
 //! mail_hub` names no other, else to the paired hub `mail_hub` names, or the
 //! only one, over a link of its own that carries the command and closes. A
-//! process that serves no hub keeps a [`MailLink`] that carries only mail.
+//! process that serves no hub keeps a [`MailLink`] that carries only mail,
+//! while the link limits in force serve mail.
 
+use std::future;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,12 +26,16 @@ use caudra_storage::{StateDir, try_serve_lock};
 use http::{Method, StatusCode};
 use serde_json::Value;
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::watch;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 
 use super::dial::{Backoff, Hub, HubEnd, LinkStore, Tried, dial, dial_paired};
 use super::headless::{NodeError, chosen};
 use super::hello;
+use super::limits::{LimitDefaults, NodeLimits, closed_policy};
 use super::mail::{NO_WELCOME, attach_mail, mail_hub, mail_only_policy};
+use super::policy::{LiveNodePolicy, PolicySnapshot};
 use crate::ServeError;
 use crate::client::Client;
 use crate::instance::{ServeRecord, read_record, record_path};
@@ -50,6 +56,13 @@ const FIRST_EPOCH: u64 = 1;
 pub(super) const FIRST_TRY_WAIT: Duration = Duration::from_secs(1);
 const MAIL_THREAD: &str = "caudra-mail";
 const MAIL_WORKERS: usize = 1;
+/// What a process that serves no hub takes where the link limits leave a
+/// key unset. Only their services matter to it.
+const MAIL_DEFAULTS: LimitDefaults = LimitDefaults {
+    allow_new_sessions: false,
+    roots: Vec::new(),
+    replace_roots: false,
+};
 pub const NOT_THE_HUB: &str = "Ingress tokens live on the hub that takes the webhooks, and no Caudra server runs on this machine. Start caudra serve here, or run the command on the hub's machine";
 pub const MAIL_OFF: &str = "The Caudra server of this machine routes no mail. Set `agent_messaging = true` under [experimental], then restart it with caudra serve --replace";
 pub const NO_SUCH_TOKEN: &str =
@@ -336,10 +349,12 @@ fn mail_only_options(store: &LinkStore, instance: Locator, epoch: u64) -> LinkOp
 }
 
 /// The link a process that serves no hub keeps to the hub that holds this
-/// machine's mail: `--print`, SDK sessions, and `caudra acp`. It carries only
-/// the mail channel, and dials again with backoff while it lives, so a hub
-/// that starts later takes the process's mail from then on. Dropping it ends
-/// the link.
+/// machine's mail: `--print`, SDK sessions, `caudra acp`, and a TUI that does
+/// not link. It carries only the mail channel, and dials again with backoff
+/// while it lives, so a hub that starts later takes the process's mail from
+/// then on. It follows the link limits in force: it closes the channel once
+/// they leave out mail, or do not read, and dials again once they serve it.
+/// Dropping it ends the link.
 pub struct MailLink {
     runtime: Option<Runtime>,
 }
@@ -375,8 +390,32 @@ impl MailLink {
                 return None;
             }
         };
+        let policy = mail_policy(&store);
+        match store.limits() {
+            Ok(limits) => {
+                let limits = NodeLimits::new(
+                    limits,
+                    store.managers(),
+                    MAIL_DEFAULTS,
+                    policy.clone(),
+                    store.pins_path(),
+                );
+                runtime.spawn(limits.follow(CancellationToken::new()));
+            }
+            Err(error) => {
+                tracing::warn!(%hub, %error, "messaging could not follow the link limits");
+                return None;
+            }
+        }
         let (tried, first_try) = flume::bounded(1);
-        runtime.spawn(keep_mail(store, hub.clone(), host.clone(), instance, tried));
+        runtime.spawn(keep_mail(
+            store,
+            hub.clone(),
+            host.clone(),
+            instance,
+            tried,
+            policy.subscribe(),
+        ));
         let linked = first_try.recv_timeout(FIRST_TRY_WAIT).unwrap_or(false);
         tracing::info!(
             %hub,
@@ -398,16 +437,21 @@ impl Drop for MailLink {
     }
 }
 
+/// The policy of the limits in force for a process that serves no hub, the
+/// closed one while they do not read.
+fn mail_policy(store: &LinkStore) -> LiveNodePolicy {
+    LiveNodePolicy::new(store.node_policy(&MAIL_DEFAULTS).unwrap_or_else(|error| {
+        tracing::warn!(%error, "the link limits did not read, so messaging waits until they do");
+        closed_policy()
+    }))
+}
+
 /// This machine's link key and the hub that holds its mail, as `link`
-/// chooses it: `None` while `[link] services` leaves out mail or no hub
-/// holds it.
+/// chooses it: `None` while no hub holds it.
 fn held_by(
     state_dir: &StateDir,
     link: &LinkConfig,
 ) -> Result<Option<(Arc<LinkStore>, Hub)>, MailHubError> {
-    if !link.services.contains(&LinkService::Mail) {
-        return Ok(None);
-    }
     let store = LinkStore::open(state_dir.persistent_path()).map_err(NodeError::from)?;
     let hubs = chosen(&store, &link.hubs, link.auto_local, state_dir)?;
     let hub = mail_hub(&hubs, link.mail_hub.as_deref())
@@ -418,23 +462,29 @@ fn held_by(
 
 /// Keeps `host`'s mail on a link to `hub` as process `instance` until the
 /// runtime stops or the hub's pin goes, dialing again with backoff whenever
-/// a try fails or the link ends. Tells `tried` whether the first try
-/// attached the host.
+/// a try fails or the link ends, and only while `policy` serves mail. Tells
+/// `tried` whether the first try attached the host.
 async fn keep_mail(
     store: Arc<LinkStore>,
     hub: Hub,
     host: PeerHost,
     instance: Locator,
     tried: flume::Sender<bool>,
+    mut policy: watch::Receiver<Arc<PolicySnapshot>>,
 ) {
     let mut backoff = Backoff::default();
     let mut epoch = 0;
     loop {
+        if !serves_mail(&mut policy) {
+            let _ = tried.try_send(false);
+            until_mail(&mut policy, true).await;
+            continue;
+        }
         match dial(&store, &hub).await {
             Ok(Tried::Linked(linked)) => {
                 epoch += 1;
                 let options = mail_only_options(&store, instance.clone(), epoch);
-                if carry_mail(linked.session, options, &host, &tried).await {
+                if carry_mail(linked.session, options, &host, &tried, &mut policy).await {
                     backoff = Backoff::default();
                 }
             }
@@ -456,13 +506,14 @@ async fn keep_mail(
 }
 
 /// Carries `host`'s mail over a link `session` opened, under `options`,
-/// until it ends. Tells `tried`, and answers, whether the hub welcomed the
-/// mail channel.
+/// until it ends or `policy` leaves out mail. Tells `tried`, and answers,
+/// whether the hub welcomed the mail channel.
 async fn carry_mail(
     session: Session,
     options: LinkOptions,
     host: &PeerHost,
     tried: &flume::Sender<bool>,
+    policy: &mut watch::Receiver<Arc<PolicySnapshot>>,
 ) -> bool {
     let controller = options.hello.instance.to_string();
     let (link, driver) = match Link::start(session, options) {
@@ -481,11 +532,31 @@ async fn carry_mail(
         tokio::select! {
             () = carrying => {}
             () = async { while control.recv().await.is_ok() {} } => {}
+            () = until_mail(policy, false) => {
+                tracing::info!("the link limits leave out mail, so messaging closed its link");
+            }
         }
     }
     link.close(CloseCode::Normal);
     let _ = driven.await;
     attached
+}
+
+fn serves_mail(policy: &mut watch::Receiver<Arc<PolicySnapshot>>) -> bool {
+    policy
+        .borrow_and_update()
+        .policy
+        .services
+        .contains(&LinkService::Mail)
+}
+
+/// Returns once `policy` serves mail as `served` says.
+async fn until_mail(policy: &mut watch::Receiver<Arc<PolicySnapshot>>, served: bool) {
+    while serves_mail(policy) != served {
+        if policy.changed().await.is_err() {
+            future::pending::<()>().await;
+        }
+    }
 }
 
 /// Says a client's hello on `channel`, sends `command` once welcomed, and
@@ -516,14 +587,9 @@ async fn ask(channel: &mut Channel, command: MailCommand) -> Result<CommandAnswe
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::collections::BTreeSet;
-
     use caudra_agent::peers::NO_HUB;
     use caudra_agent::peers::mail::{LogChannel, MailCommand};
     use caudra_config::LinkConfig;
-    #[cfg(unix)]
-    use caudra_config::LinkService;
     use caudra_link::{HubPin, HubTrust, NodeIdentity, TrustState};
     use caudra_storage::StateDir;
     use tempfile::TempDir;
@@ -543,10 +609,6 @@ mod tests {
     const HUB_URL: &str = "ws://127.0.0.1:9/link";
     #[cfg(unix)]
     const LOCAL_HUB: &str = "the server of this machine";
-    #[cfg(unix)]
-    const ALL: &[LinkService] = &LinkService::ALL;
-    #[cfg(unix)]
-    const NO_MAIL: &[LinkService] = &[LinkService::Terminal];
 
     fn pin(label: &str) -> HubPin {
         let identity = NodeIdentity::generate().unwrap();
@@ -561,6 +623,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: None,
+            management: Default::default(),
         }
     }
 
@@ -582,26 +645,23 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test_case(&[], false, None, ALL, Ok(None); "nothing_paired")]
-    #[test_case(&[], true, None, ALL, Ok(Some(LOCAL_HUB)); "the_local_server")]
-    #[test_case(&[FIRST_HUB], true, None, ALL, Ok(Some(LOCAL_HUB)); "the_local_server_before_a_paired_hub")]
-    #[test_case(&[FIRST_HUB], false, None, ALL, Ok(Some(FIRST_HUB)); "the_only_paired_hub")]
-    #[test_case(&[FIRST_HUB, SECOND_HUB], true, Some(SECOND_HUB), ALL, Ok(Some(SECOND_HUB)); "the_named_hub")]
-    #[test_case(&[FIRST_HUB, SECOND_HUB], false, None, ALL, Err(MAIL_HUB_AMBIGUOUS); "several_paired_hubs")]
-    #[test_case(&[FIRST_HUB], false, Some(UNKNOWN_HUB), ALL, Err(MAIL_HUB_UNKNOWN); "an_unknown_name")]
-    #[test_case(&[FIRST_HUB], true, None, NO_MAIL, Ok(None); "mail_not_shared")]
+    #[test_case(&[], false, None, Ok(None); "nothing_paired")]
+    #[test_case(&[], true, None, Ok(Some(LOCAL_HUB)); "the_local_server")]
+    #[test_case(&[FIRST_HUB], true, None, Ok(Some(LOCAL_HUB)); "the_local_server_before_a_paired_hub")]
+    #[test_case(&[FIRST_HUB], false, None, Ok(Some(FIRST_HUB)); "the_only_paired_hub")]
+    #[test_case(&[FIRST_HUB, SECOND_HUB], true, Some(SECOND_HUB), Ok(Some(SECOND_HUB)); "the_named_hub")]
+    #[test_case(&[FIRST_HUB, SECOND_HUB], false, None, Err(MAIL_HUB_AMBIGUOUS); "several_paired_hubs")]
+    #[test_case(&[FIRST_HUB], false, Some(UNKNOWN_HUB), Err(MAIL_HUB_UNKNOWN); "an_unknown_name")]
     fn mail_is_held_by_the_hub_messaging_chooses(
         labels: &[&str],
         auto_local: bool,
         mail_hub: Option<&str>,
-        services: &[LinkService],
         expected: Result<Option<&str>, &str>,
     ) {
         let temp = paired(labels);
         let link = LinkConfig {
             auto_local,
             mail_hub: mail_hub.map(str::to_owned),
-            services: services.iter().copied().collect::<BTreeSet<_>>(),
             ..LinkConfig::default()
         };
 

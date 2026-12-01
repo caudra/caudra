@@ -261,6 +261,8 @@ struct Held {
     devices: HashMap<TokenDigest, Device>,
     unsaved_sign_outs: HashMap<DeviceId, DeviceRecord>,
     not_saved: NotSaved,
+    /// The generation the last push subscription kept got.
+    push_generation: u64,
 }
 
 /// The device a token belongs to, and whether checking the token changed
@@ -286,6 +288,13 @@ impl Held {
         self.devices
             .values()
             .any(|device| device.record.id == *id && now < device.record.expires_at)
+    }
+
+    /// `registration` under a generation no other subscription kept has.
+    fn generation(&mut self, mut registration: Registration) -> Registration {
+        self.push_generation += 1;
+        registration.generation = self.push_generation;
+        registration
     }
 }
 
@@ -426,7 +435,8 @@ impl Devices {
         live.sort_by_key(|record| Reverse((record.last_seen, record.created_at)));
         live.truncate(MAX_DEVICES);
         drop_shared_endpoints(&mut live);
-        for record in live {
+        for mut record in live {
+            record.push = record.push.map(|push| held.generation(push));
             let device = Device {
                 record,
                 signed_out: stop.child_token(),
@@ -693,7 +703,9 @@ impl Devices {
     /// that id is signed in. A push endpoint reaches one app, so another
     /// device that holds the same endpoint, as an app paired twice with this
     /// server does, loses its subscription: the newest registration takes
-    /// over, and the phone gets each push once.
+    /// over, and the phone gets each push once. A subscription other than
+    /// the one the device holds gets a new generation, while the same one
+    /// sent again keeps its own.
     pub(crate) fn set_push(
         &self,
         id: &DeviceId,
@@ -706,6 +718,17 @@ impl Devices {
             if !held.signed_in(id, now) {
                 return Ok(false);
             }
+            let kept = held
+                .devices
+                .values()
+                .find(|device| device.record.id == *id)
+                .and_then(|device| device.record.push.clone());
+            let registration = registration.map(|registration| {
+                match kept.filter(|kept| registration.same_subscription(kept)) {
+                    Some(kept) => kept,
+                    None => held.generation(registration),
+                }
+            });
             for device in held.devices.values_mut() {
                 let record = &mut device.record;
                 if record.id == *id {
@@ -1277,6 +1300,7 @@ mod tests {
     const OTHER_ENDPOINT: &str = "https://push.example.net/v1/other";
     const P256DH: &str = "a subscriber's public key";
     const AUTH: &str = "a subscriber's auth secret";
+    const OTHER_P256DH: &str = "another subscriber's public key";
 
     /// Where a test outside a runtime runs the writes
     /// [`Devices::admit_saving_later`] hands off.
@@ -2252,6 +2276,7 @@ mod tests {
             kind: PushKind::Apns,
             browser: false,
             live: None,
+            generation: 0,
         }
     }
 
@@ -2288,6 +2313,46 @@ mod tests {
         assert!(kept.contains(&second));
         let reloaded = subscribed(&load(&dir, now()), now());
         assert_eq!(reloaded.len(), kept.len());
+    }
+
+    #[derive(Clone, Copy)]
+    enum Resubscribe {
+        Same,
+        OtherKeys,
+        AfterUnsubscribing,
+    }
+
+    #[test_case(Resubscribe::Same, true ; "the_same_subscription_again")]
+    #[test_case(Resubscribe::OtherKeys, false ; "other_keys_at_the_same_endpoint")]
+    #[test_case(Resubscribe::AfterUnsubscribing, false ; "after_unsubscribing")]
+    fn a_push_subscription_keeps_its_generation_only_when_sent_again(
+        resubscribe: Resubscribe,
+        kept: bool,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let (devices, id) = signed_in(&dir);
+        let set = |registration| assert!(devices.set_push(&id, registration, now()).unwrap());
+        set(Some(registration(SHARED_ENDPOINT)));
+        let first = devices.push_registration(&id, now()).unwrap();
+        let mut again = registration(SHARED_ENDPOINT);
+        match resubscribe {
+            Resubscribe::Same => {}
+            Resubscribe::OtherKeys => OTHER_P256DH.clone_into(&mut again.p256dh),
+            Resubscribe::AfterUnsubscribing => set(None),
+        }
+
+        set(Some(again));
+
+        let second = devices.push_registration(&id, now()).unwrap();
+        assert_eq!(second.generation == first.generation, kept);
+        assert_eq!(devices.has_push(&id, &first, now()), kept);
+        assert_ne!(
+            load(&dir, now())
+                .push_registration(&id, now())
+                .unwrap()
+                .generation,
+            0
+        );
     }
 
     /// A file written before one endpoint went to one device keeps the

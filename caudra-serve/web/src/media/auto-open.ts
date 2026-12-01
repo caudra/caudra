@@ -1,6 +1,6 @@
 import { useContext, useEffect, useEffectEvent, useRef } from "react"
 
-import { usePanel } from "#web/router"
+import { useOnFleetPage, usePanel } from "#web/router"
 import { lastTurn } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactId, autoOpens, watchArtifacts, type ArtifactWatch } from "@/media/artifacts"
@@ -19,6 +19,7 @@ export function useArtifactAutoOpen(phone: boolean) {
   const store = useContext(StoreContext)
   const { panel, search, sessionId, setPanel } = usePanel()
   const [enabled] = useArtifactsAutoOpen()
+  const away = useOnFleetPage()
   const watch = useRef<ArtifactWatch | null>(null)
   const dismissed = useRef<string | null>(null)
   const shown = useRef(panel)
@@ -30,7 +31,7 @@ export function useArtifactAutoOpen(phone: boolean) {
 
   const open = useEffectEvent((fresh: MediaItem[], turn: string | null) => {
     const id = artifactId(fresh.at(-1)!)
-    const busy = search.media !== undefined || document.querySelector(BUSY) !== null
+    const busy = away || search.media !== undefined || document.querySelector(BUSY) !== null
     if (id && autoOpens({ enabled, phone, panel, busy, dismissed: turn !== null && dismissed.current === turn }))
       setPanel(ARTIFACTS_PANEL, { ...CLEARED_ARTIFACT_CHOICE, artifact: id })
   })

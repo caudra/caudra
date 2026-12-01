@@ -8,13 +8,16 @@ import { compileEngine, engine } from "./sheet-wasm"
  * leaves the glue's finalizer, so collecting it never calls a stopped engine. */
 const FORGET = "__destroy_into_raw"
 const FREE = "free"
+const BLANK_LOCALE = "en"
+const BLANK_LANGUAGE = "en"
+const BLANK_ZONE = "UTC"
 
 type Forgettable = Model & Record<typeof FORGET, () => number>
 
 let compiled: Promise<WebAssembly.Module> | null = null
 
 /** Compiles the engine once per page. A compile that failed is tried again by the next view. */
-function compile(): Promise<WebAssembly.Module> {
+export function compiledEngine(): Promise<WebAssembly.Module> {
   compiled ??= compileEngine().catch((error: unknown) => {
     compiled = null
     throw error
@@ -37,7 +40,7 @@ export class ViewEngine {
   }
 
   static async start(onStop: () => void): Promise<ViewEngine> {
-    const module = await compile()
+    const module = await compiledEngine()
     const glue = engine()
     await glue.default({ module_or_path: module })
     return new ViewEngine(glue, onStop)
@@ -82,5 +85,19 @@ export class ViewEngine {
     for (const model of this.models) (model as Forgettable)[FORGET]()
     this.models.clear()
     this.onStop()
+  }
+}
+
+/** A workbook named `name` with one empty sheet, in the engine's encoding, in the browser's time zone. */
+export async function blankWorkbook(name: string): Promise<Uint8Array<ArrayBuffer>> {
+  const module = await compiledEngine()
+  const glue = engine()
+  await glue.default({ module_or_path: module })
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || BLANK_ZONE
+  const model = new glue.Model(name, BLANK_LOCALE, zone, BLANK_LANGUAGE)
+  try {
+    return new Uint8Array(model.toBytes())
+  } finally {
+    model.free()
   }
 }

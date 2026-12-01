@@ -21,6 +21,8 @@ pub const ARROW: &str = "arrow";
 pub const LINE: &str = "line";
 pub const FRAME: &str = "frame";
 pub const MAGIC_FRAME: &str = "magicframe";
+pub const FRAME_ID: &str = "frameId";
+const INDEX: &str = "index";
 pub const STICKY_NOTE: &str = "stickynote";
 pub const ORBIT: &str = "orbit";
 pub const INSIDE: &str = "inside";
@@ -479,6 +481,33 @@ impl Elements {
     pub fn retain(&mut self, keep: impl FnMut(&Element) -> bool) {
         self.list.retain(keep);
         self.reindex();
+    }
+
+    /// Moves each frame right after the last of its children, where Excalidraw keeps a frame, and
+    /// clears the `index` of each frame it moves, so that frame takes a key in its new place. A
+    /// label may follow the frame, as the pinned editor's skeletons place an arrow's label.
+    pub fn frames_after_children(&mut self) {
+        let frames: Vec<String> = self
+            .list
+            .iter()
+            .filter(|element| matches!(element.kind(), FRAME | MAGIC_FRAME))
+            .map(|frame| frame.id().to_owned())
+            .collect();
+        for frame_id in frames {
+            let Some(&at) = self.positions.get(&frame_id) else {
+                continue;
+            };
+            let last_child = self.list.iter().rposition(|element| {
+                element.str(FRAME_ID) == Some(frame_id.as_str()) && element.container_id().is_none()
+            });
+            let Some(last_child) = last_child.filter(|&last_child| last_child > at) else {
+                continue;
+            };
+            let mut frame = self.list.remove(at);
+            frame.set(INDEX, Value::Null);
+            self.list.insert(last_child, frame);
+            self.reindex();
+        }
     }
 }
 

@@ -197,6 +197,19 @@ impl LiveNodePolicy {
         })
     }
 
+    /// Replaces what the policy lets hubs do, keeping whether it is paused
+    /// or off.
+    pub(crate) fn set_policy(&self, policy: NodePolicy) -> io::Result<()> {
+        let policy = NodePolicy {
+            roots: Arc::new(policy.roots.snapshot()),
+            ..policy
+        };
+        self.change(|current| PolicySnapshot {
+            policy,
+            ..current.clone()
+        })
+    }
+
     pub fn set_paused(&self, paused: bool) -> io::Result<()> {
         self.change(|current| PolicySnapshot {
             paused,
