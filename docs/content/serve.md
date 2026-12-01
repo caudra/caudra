@@ -239,8 +239,9 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 |---|---|
 | `/nodes` | Every machine, as [Nodes](#linked-processes-experimental) describes |
 | `/nodes/<id>/overview` | One machine's instances, policies, and grants. `/nodes/<id>` opens it too |
-| `/nodes/<id>/accounts` | One machine's [accounts](#web-ui) |
+| `/nodes/<id>/accounts` | One machine's [accounts](#web-ui), and on a paired node, the [hub accounts](#hub-accounts) it may borrow |
 | `/nodes/<id>/settings/<section>` | One machine's [settings](#node-settings). `/nodes/<id>/settings` opens the first section, and **Server settings** opens `/nodes/self/settings` |
+| `/hub/accounts` | The server's [hub accounts](#hub-accounts) and **Sign in** |
 | `/hub/devices` | The signed-in [devices](#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
 | `/hub/connect` | The [caudra connect](/docs/connect/#set-up) status and setup |
@@ -1269,6 +1270,32 @@ The managing hub edits the limits on the machine's **Overview**, under **Link li
 ```
 
 `source` is `own` or `managed`, and `effective` is the set in force. A `null` key takes the default. `managed_elsewhere` is `true` while a hub other than the one asking manages the machine. `PATCH` takes `{"limits": {...}}`, the whole set, with `If-Match` set to the `ETag` exactly as the read gave it, in quotes. Across a link, it saves the managing hub's set. On the server's own machine, it saves the machine's own set, and answers `409` with `kind: "managed_elsewhere"` while another hub manages the machine. The reply adds `applied`, which is `false` when the node saved the limits but could not read them back, so its hubs reach nothing there until it can. A write without `If-Match` gets `428`. One after another change, or with a weak or differently written `ETag`, gets `412`. A root that is relative or does not exist on the node gets `422`, and the node saves each root as it resolves. The hub's audit log names every key a write changes, cleared keys included. When the node cannot lock `link-limits.json`, it saves nothing and answers `503` with `kind: "config_lock_unavailable"`, so try again.
+
+### Hub accounts
+
+The server can keep provider accounts for its nodes, so you sign in once instead of on every machine. Open **Accounts** among the server pages and choose **Sign in**. The dialog offers each provider's subscription and API key logins. A device code login shows the code and waits for the provider. A paste login takes the code the provider shows, and an API key login takes the key. Claude subscription sign-in is experimental, and the dialog first shows Anthropic's notice that its terms limit Pro and Max subscriptions to official clients. The server saves the account as `caudra auth login` would on its own machine. Closing the dialog cancels a login that is still waiting.
+
+**Accounts** lists every account the server keeps, the nodes it lends each one to, and each node's latest quota reading on its own line. The page never adds readings from different machines together.
+
+A paired node's **Accounts** tab lists the server's accounts under **Hub accounts**. Check the ones the node may borrow, then choose **Save**. When another browser changed the list since the page read it, the server saves nothing and the page offers **Reload**. While a Claude subscription that the node borrows is lent to another node too, the tab shows Anthropic's notice.
+
+The node lists each borrowed account as the hub's name followed by `(hub)`, such as `work (hub)`, beside its own accounts. Auto chooses among both, and a pinned hub account stays pinned across restarts. The node keeps the list of borrowed accounts in `link/hub-accounts.json` in its state directory, with no credential. It asks the server for a credential over the link, holds it in memory, drops it when the link ends, and asks again over the next link. Only the server renews a subscription's token, so many nodes and processes share one renewal. When the server is unreachable, a borrowed account reads **hub unreachable** and Auto uses the node's own accounts. When you uncheck an account, or revoke the node, the server tells the node to drop what it lent, and refuses to lend an account to a node it is not assigned to.
+
+Nodes report their quota readings of borrowed accounts to the server, which keeps them in memory. A GitHub Copilot account lends its GitHub token, which Copilot uses directly.
+
+`GET /api/hub-accounts` answers `{"accounts": [{"provider", "account", "kind", "nodes", "readings"}]}`. `kind` is `subscription` or `api_key`, and each reading is `{"node", "observed_at_ms", "windows": [{"label", "used_percent", "resets_at_ms"}]}`. `GET /api/nodes/<id>/hub-accounts` answers with an `ETag` that holds `revision`:
+
+```json
+{
+  "revision": "4",
+  "accounts": [{"provider": "anthropic", "account": "work", "kind": "subscription", "assigned": true, "shared_with": 1}],
+  "warning": "..."
+}
+```
+
+`shared_with` counts the other nodes that may borrow the account, and `usage` holds the node's latest reading when it has one. `warning` is the provider's notice while a Claude subscription the node borrows is lent to another node too. `PUT` takes `{"assigned": [{"provider": "anthropic", "account": "work"}]}`, the whole list, with `If-Match` set to the `ETag`. A write without `If-Match` gets `428`, one after another change gets `412`, and an account the server does not keep gets `422`.
+
+The login dialog uses the server's own node routes under `/api/n/self/manage/logins`, which any [managed node](#manage-a-node) serves. `POST` takes `{"provider", "method", "notice_accepted"}`, where `method` is `subscription`, `device`, `browser`, or `api_key`, and answers `201` with the login: `{"id", "provider", "state", "challenge"}`. `challenge.kind` is `device_code`, `paste`, or `api_key`. A login with a notice answers `409` with `kind: "notice_required"` and the `notice` until the request sets `notice_accepted`. `POST .../<id>/finish` takes `{"pasted": "..."}` or `{"api_key": "..."}`, `GET .../<id>` reads the state, and `DELETE .../<id>` cancels the login. `state` is `pending`, `in_progress`, `done`, `cancelled`, `expired`, or `failed`, and a done login names the saved `account`. No answer holds the credential. Only the browser or command line that began a login reads or finishes it. A node holds at most 8 logins at a time and answers `429` beyond that. It drops a login 5 minutes after it ends, and any login 30 minutes after it began.
 
 ### Link a TUI
 
