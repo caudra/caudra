@@ -1991,9 +1991,9 @@ mod tests {
         CommissionQuery, CommissionState, Commissions, GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST,
         GUIDANCE_UNREAD, INTERRUPT_UNREAD, KeptRequest, LONG_GUIDANCE, MAX_GUIDANCE,
         MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REPORTS,
-        MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE, NewCommission, NewGuidance,
-        NewReport, NoteKind, Placement, REPORT_WINDOW_MS, Replay, ReportKind, Requested,
-        request_digest,
+        MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE, NO_HELD_MAIL, NewCommission,
+        NewGuidance, NewReport, NoteKind, Placement, REPORT_WINDOW_MS, Replay, ReportKind,
+        Requested, request_digest,
     };
     use crate::StateDir;
     use crate::id::{AgentId, CommissionId};
@@ -2710,12 +2710,28 @@ mod tests {
         assert_eq!(fixture.held_mail(&commission.id), None);
     }
 
-    /// An approval whose held mail cannot be read commits nothing, so the request still awaits
-    /// approval with its mail, and no delivery was recorded for it.
-    #[test]
-    fn an_unreadable_held_mail_leaves_the_request_awaiting_approval() {
+    /// An approval whose held mail is missing or cannot be read commits nothing, so the request
+    /// still awaits approval with whatever mail it held, and no delivery was recorded for it.
+    #[test_case(false, NO_HELD_MAIL, None; "missing")]
+    #[test_case(true, UNREADABLE, Some(HELD_MAIL); "undecodable")]
+    fn an_unreadable_held_mail_leaves_the_request_awaiting_approval(
+        held: bool,
+        refusal: &str,
+        kept_mail: Option<&str>,
+    ) {
         let mut fixture = Fixture::new();
         let (commission, _) = fixture.reach(Stage::AwaitingApproval);
+        if !held {
+            fixture
+                .commissions()
+                .database
+                .connection()
+                .execute(
+                    "UPDATE commissions SET held_mail = NULL WHERE commission_id = ?1",
+                    [commission.id.to_string()],
+                )
+                .unwrap();
+        }
 
         let error = fixture
             .commissions()
@@ -2725,7 +2741,7 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(&error, CommissionError::HeldMail(reason) if reason == UNREADABLE),
+            matches!(&error, CommissionError::HeldMail(reason) if reason == refusal),
             "{error:?}"
         );
         let current = fixture.current(&commission.id);
@@ -2733,10 +2749,7 @@ mod tests {
             (current.revision, current.approval),
             (commission.revision, Approval::Pending)
         );
-        assert_eq!(
-            fixture.held_mail(&commission.id).as_deref(),
-            Some(HELD_MAIL)
-        );
+        assert_eq!(fixture.held_mail(&commission.id).as_deref(), kept_mail);
         let new = fixture.new_commission(TEXT, true);
         let digest = request_digest(&new.target, TEXT, new.deadline_ms);
         let requester = fixture.requester;
