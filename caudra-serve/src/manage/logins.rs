@@ -1,5 +1,6 @@
 //! `manage/logins`: provider logins run on the node from a browser, with no
-//! terminal. `POST manage/logins` begins one and answers its challenge,
+//! terminal. `GET manage/logins/choices` lists every provider a login may
+//! sign in to, `POST manage/logins` begins one and answers its challenge,
 //! `POST manage/logins/{id}/finish` takes the pasted redirect or the API key,
 //! `GET manage/logins/{id}` says where it stands, and `DELETE` cancels it.
 //! A device code login waits for the provider in the background from the
@@ -9,6 +10,7 @@
 //! are swept, so a login's secrets never outlive it for long.
 
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -17,6 +19,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use caudra_config::providers::{ProviderDef, ProvidersConfig, all_builtins};
 use caudra_link::Acting;
 use caudra_link::identity::random_id;
 use caudra_providers::accounts::login_flow::{
@@ -24,8 +27,9 @@ use caudra_providers::accounts::login_flow::{
     LoginState, PendingLogin, Subscription, XaiMethod, begin,
 };
 use caudra_providers::accounts::save_login;
+use caudra_providers::catalog_providers;
 use caudra_providers::copilot_auth::{CopilotAccount, EnterpriseHost};
-use caudra_providers::provider::credential_spec;
+use caudra_providers::provider::{ProviderKind, credential_spec};
 use caudra_storage::StateDir;
 use http::StatusCode;
 use jiff::Timestamp;
@@ -43,7 +47,9 @@ use crate::precondition::refused;
 pub(crate) const LOGINS_PATH: &str = "/manage/logins";
 pub(crate) const LOGIN_PATH: &str = "/manage/logins/{id}";
 pub(crate) const LOGIN_FINISH_PATH: &str = "/manage/logins/{id}/finish";
+pub(crate) const LOGIN_CHOICES_PATH: &str = "/manage/logins/choices";
 /// The operations [`super::Capabilities`] lists for these routes.
+pub(super) const CHOICES_OPERATION: &str = "logins.choices";
 pub(super) const BEGIN_OPERATION: &str = "logins.begin";
 pub(super) const READ_OPERATION: &str = "logins.read";
 pub(super) const FINISH_OPERATION: &str = "logins.finish";
@@ -62,6 +68,15 @@ const OPENAI: &str = "openai";
 const XAI: &str = "xai";
 const COPILOT: &str = "copilot";
 const COPILOT_ENTERPRISE: &str = "copilot-enterprise";
+/// The providers a subscription login signs in to, as the choices list them
+/// first, with every way each offers.
+const SUBSCRIPTION_LOGINS: [(&str, &[Method]); 5] = [
+    (ANTHROPIC, &[Method::Subscription, Method::ApiKey]),
+    (OPENAI, &[Method::Subscription, Method::ApiKey]),
+    (XAI, &[Method::Subscription, Method::ApiKey]),
+    (COPILOT, &[Method::Subscription]),
+    (COPILOT_ENTERPRISE, &[Method::Subscription]),
+];
 const NO_LOGIN: &str = "No login with this id is waiting here";
 const NO_LOGIN_KIND: &str = "unknown_login";
 const TOO_MANY: &str = "Too many logins are open on this node. Finish or cancel one first";
@@ -97,7 +112,7 @@ impl Owner {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Method {
     Subscription,
@@ -123,6 +138,33 @@ struct Begin {
 enum Finish {
     Pasted(String),
     ApiKey(String),
+}
+
+/// Where a provider a login may sign in to comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ChoiceSource {
+    BuiltIn,
+    Custom,
+    Catalog,
+}
+
+/// A provider a login may sign in to, and the ways it offers.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LoginChoice {
+    provider: String,
+    name: String,
+    source: ChoiceSource,
+    methods: Vec<Method>,
+    /// The provider runs without a key, so a key login is optional.
+    key_optional: bool,
+    /// A login names the GitHub Enterprise host it signs in at.
+    needs_host: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct LoginChoices {
+    providers: Vec<LoginChoice>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +472,7 @@ async fn sweep_on_timer(held: Weak<Mutex<Held>>) {
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
+        .route(LOGIN_CHOICES_PATH, get(list_choices))
         .route(LOGINS_PATH, post(start))
         .route(LOGIN_PATH, get(read).delete(cancel))
         .route(LOGIN_FINISH_PATH, post(finish))
@@ -449,14 +492,14 @@ fn panicked(error: &task::JoinError) -> Response {
 }
 
 /// The login `begin` asks for, or why there is none.
-fn request(begin: &Begin) -> Result<LoginRequest, &'static str> {
+fn request(begin: &Begin) -> Result<LoginRequest, String> {
     let subscription = match (begin.method, begin.provider.as_str()) {
         (Method::ApiKey, provider) => {
             return credential_spec(provider)
                 .map(|_| LoginRequest::ApiKey {
                     provider: provider.to_owned(),
                 })
-                .map_err(|_| UNSUPPORTED);
+                .map_err(|_| UNSUPPORTED.to_owned());
         }
         (Method::Subscription, ANTHROPIC) => Subscription::Anthropic,
         (Method::Subscription | Method::Device, OPENAI) => Subscription::OpenAi,
@@ -466,16 +509,88 @@ fn request(begin: &Begin) -> Result<LoginRequest, &'static str> {
             Subscription::Copilot(CopilotAccount::Public)
         }
         (Method::Subscription | Method::Device, COPILOT_ENTERPRISE) => {
-            let host = begin
-                .host
-                .as_deref()
-                .and_then(|host| EnterpriseHost::parse(host).ok())
-                .ok_or(NO_HOST)?;
+            let host = begin.host.as_deref().ok_or(NO_HOST)?;
+            let host =
+                EnterpriseHost::parse(host).map_err(|error| format!("{NO_HOST}: {error}"))?;
             Subscription::Copilot(CopilotAccount::Enterprise(host))
         }
-        _ => return Err(UNSUPPORTED),
+        _ => return Err(UNSUPPORTED.to_owned()),
     };
     Ok(LoginRequest::Subscription(subscription))
+}
+
+/// Every provider a login on this node may sign in to: the subscription
+/// logins first, then the other built-in providers that take a key, the
+/// custom providers `providers.toml` defines, and the bundled catalog's.
+fn choices() -> LoginChoices {
+    let mut providers: Vec<LoginChoice> = Vec::new();
+    let mut offer = |provider: &str, name: &str, source: ChoiceSource, methods: &[Method]| {
+        if providers.iter().any(|offered| offered.provider == provider) {
+            return;
+        }
+        let Ok(spec) = credential_spec(provider) else {
+            return;
+        };
+        providers.push(LoginChoice {
+            provider: provider.to_owned(),
+            name: name.to_owned(),
+            source,
+            methods: methods.to_vec(),
+            key_optional: spec.keyless,
+            needs_host: provider == COPILOT_ENTERPRISE,
+        });
+    };
+    let builtins = all_builtins();
+    for (slug, methods) in SUBSCRIPTION_LOGINS {
+        let name = builtins
+            .iter()
+            .find(|builtin| builtin.slug == slug)
+            .map_or(slug, |builtin| builtin.display_name);
+        offer(slug, name, ChoiceSource::BuiltIn, methods);
+    }
+    for builtin in builtins
+        .iter()
+        .filter(|builtin| !builtin.default_api_key_env.is_empty())
+    {
+        offer(
+            builtin.slug,
+            builtin.display_name,
+            ChoiceSource::BuiltIn,
+            &[Method::ApiKey],
+        );
+    }
+    let config = ProvidersConfig::load();
+    let mut custom: Vec<(&String, &ProviderDef)> = config
+        .providers
+        .iter()
+        .filter(|(slug, definition)| {
+            ProviderKind::from_str(slug).is_err()
+                && definition.protocol.is_some()
+                && config.defines_provider(slug)
+        })
+        .collect();
+    custom.sort_unstable_by_key(|(slug, _)| *slug);
+    for (slug, definition) in custom {
+        let name = definition.display_name.as_deref().unwrap_or(slug);
+        offer(slug, name, ChoiceSource::Custom, &[Method::ApiKey]);
+    }
+    for provider in catalog_providers() {
+        offer(
+            &provider.slug,
+            &provider.display_name,
+            ChoiceSource::Catalog,
+            &[Method::ApiKey],
+        );
+    }
+    LoginChoices { providers }
+}
+
+/// `GET manage/logins/choices`: every provider a login may sign in to.
+async fn list_choices() -> Response {
+    match task::spawn_blocking(choices).await {
+        Ok(choices) => Json(choices).into_response(),
+        Err(error) => panicked(&error),
+    }
 }
 
 /// `POST manage/logins`: begins a login and answers its challenge. A login
@@ -493,7 +608,7 @@ async fn start(
     let request = match request(&asked) {
         Ok(request) => request,
         Err(why) => {
-            return refused(StatusCode::UNPROCESSABLE_ENTITY, why, UNSUPPORTED_KIND);
+            return refused(StatusCode::UNPROCESSABLE_ENTITY, &why, UNSUPPORTED_KIND);
         }
     };
     if let Some(notice) = request.notice().filter(|_| !asked.notice_accepted) {
@@ -664,6 +779,8 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use caudra_providers::copilot_auth::EnterpriseHostError;
+
     use super::*;
     use crate::manage::tests::handed_over_guard;
     use crate::test_server::{TestServer, self_path};
@@ -675,6 +792,7 @@ mod tests {
     const KIND_FIELD: &str = "kind";
     const CANCELLED_STATE: &str = "cancelled";
     const DEVICE_PROVIDER: &str = "openai";
+    const ENTERPRISE_HOST: &str = "acme.ghe.com";
 
     fn login_path(id: &str) -> String {
         self_path(&LOGIN_PATH.replace("{id}", id))
@@ -808,6 +926,59 @@ mod tests {
         );
         let refused: Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(refused[KIND_FIELD], UNSUPPORTED_KIND);
+    }
+
+    /// The picker offers only what a login begins, so each choice it lists
+    /// passes the same check a begin does.
+    #[test]
+    fn every_listed_choice_begins_a_login() {
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        let reply = server.send(Method::GET, &self_path(LOGIN_CHOICES_PATH), |request| {
+            request.bearer_auth(&token)
+        });
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let listed: LoginChoices = serde_json::from_str(&reply.body).unwrap();
+        let first: Vec<&str> = listed.providers[..SUBSCRIPTION_LOGINS.len()]
+            .iter()
+            .map(|choice| choice.provider.as_str())
+            .collect();
+        assert_eq!(first, SUBSCRIPTION_LOGINS.map(|(slug, _)| slug));
+        assert!(
+            listed
+                .providers
+                .iter()
+                .any(|choice| choice.source == ChoiceSource::Catalog)
+        );
+        for choice in &listed.providers {
+            for method in &choice.methods {
+                let begin = Begin {
+                    provider: choice.provider.clone(),
+                    method: *method,
+                    notice_accepted: false,
+                    host: choice.needs_host.then(|| ENTERPRISE_HOST.to_owned()),
+                };
+                assert!(request(&begin).is_ok(), "{} {method:?}", choice.provider);
+            }
+        }
+    }
+
+    #[test_case(None, NO_HOST.to_owned() ; "no_host")]
+    #[test_case(Some("http://acme.ghe.com"), EnterpriseHostError::InsecureScheme.to_string() ; "insecure")]
+    #[test_case(Some("github.com"), EnterpriseHostError::PublicGithub.to_string() ; "public_github")]
+    fn an_enterprise_login_says_what_is_wrong_with_its_host(host: Option<&str>, expected: String) {
+        let begin = Begin {
+            provider: COPILOT_ENTERPRISE.to_owned(),
+            method: super::Method::Subscription,
+            notice_accepted: false,
+            host: host.map(str::to_owned),
+        };
+
+        let refused = request(&begin).err().unwrap();
+
+        assert!(refused.contains(&expected), "{refused}");
     }
 
     fn api_key_login(owner: Owner) -> Login {

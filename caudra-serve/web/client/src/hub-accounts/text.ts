@@ -1,17 +1,20 @@
 import { readingAge } from "@/accounts/usage"
-import type { HubAccountKind, HubReading, Login, LoginMethod, QuotaReading } from "@/hub-accounts/api"
+import type { HubAccountKind, HubReading, Login, LoginChoice, LoginMethod, QuotaReading } from "@/hub-accounts/api"
 
 const MS_PER_SECOND = 1000
 export const HUB_ACCOUNTS = "Accounts"
 
-/** The providers a login from the page signs in to, and the ways each one offers. */
-export const LOGIN_PROVIDERS: readonly { provider: string; name: string; methods: readonly LoginMethod[] }[] = [
-  { provider: "anthropic", name: "Anthropic", methods: ["subscription", "api_key"] },
-  { provider: "openai", name: "OpenAI", methods: ["subscription", "api_key"] },
-  { provider: "xai", name: "xAI", methods: ["subscription", "api_key"] },
-  { provider: "copilot", name: "GitHub Copilot", methods: ["subscription"] },
-]
-export const METHOD_LABELS: Record<LoginMethod, string> = { subscription: "Subscription", api_key: "API key" }
+/** Names for the providers whose slug reads poorly on its own. Every other provider shows its slug. */
+const PROVIDER_NAMES: Record<string, string> = {
+  anthropic: "Anthropic",
+  openai: "OpenAI",
+  xai: "xAI",
+  copilot: "GitHub Copilot",
+  "copilot-enterprise": "GitHub Enterprise",
+}
+export const METHOD_LABELS: Record<LoginMethod, string> = { subscription: "Subscription", device: "Device code", browser: "Browser", api_key: "API key" }
+export const KEY_OPTIONAL = "Key optional"
+export const SOURCE_LABELS: Record<LoginChoice["source"], string> = { built_in: "Built-in", custom: "Custom", catalog: "Catalog" }
 export const KIND_LABELS: Record<HubAccountKind, string> = { subscription: "Subscription", api_key: "API key" }
 export const LOGIN_ENDED: Record<Exclude<Login["state"], "pending" | "in_progress" | "done">, string> = {
   cancelled: "The login was cancelled.",
@@ -32,7 +35,36 @@ export const NEVER_LENT = "Never lent"
 export const NEVER_LENT_DETAIL = "A Copilot account signs in with its GitHub token, which a hub never lends."
 
 export function providerName(provider: string): string {
-  return LOGIN_PROVIDERS.find((listed) => listed.provider === provider)?.name ?? provider
+  return PROVIDER_NAMES[provider] ?? provider
+}
+
+/** The choices whose name or slug holds every word of `query`, in the order the hub listed them. */
+export function matchingChoices(choices: readonly LoginChoice[], query: string): LoginChoice[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  return choices.filter((choice) => {
+    const named = `${choice.name} ${choice.provider} ${providerName(choice.provider)}`.toLowerCase()
+    return words.every((word) => named.includes(word))
+  })
+}
+
+export const ENTERPRISE_HOST_EMPTY = "Enter the host name, such as company or company.ghe.com."
+export const ENTERPRISE_HOST_INSECURE = "Use https://, or the host name alone."
+export const ENTERPRISE_HOST_MALFORMED = "Enter the host name alone, with no path, port, or spaces."
+export const ENTERPRISE_HOST_PUBLIC = "github.com is public GitHub. Choose GitHub Copilot instead."
+const HOST_NAME = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i
+const PUBLIC_GITHUB = /^(.+\.)?github\.com$/i
+const HTTPS_PREFIX = /^https:\/\//i
+const HTTP_PREFIX = /^http:\/\//i
+
+/** Why `host` is no GitHub Enterprise host name, or null when it may be one. The hub checks it again. */
+export function enterpriseHostProblem(host: string): string | null {
+  const given = host.trim()
+  if (HTTP_PREFIX.test(given)) return ENTERPRISE_HOST_INSECURE
+  const name = given.replace(HTTPS_PREFIX, "").replace(/\/$/, "")
+  if (name === "") return ENTERPRISE_HOST_EMPTY
+  if (!HOST_NAME.test(name)) return ENTERPRISE_HOST_MALFORMED
+  if (PUBLIC_GITHUB.test(name)) return ENTERPRISE_HOST_PUBLIC
+  return null
 }
 
 /** When a window of a reading resets, as the accounts list states it. */

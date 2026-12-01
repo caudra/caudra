@@ -8,8 +8,9 @@ import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
 import { NodeHubAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-accounts/node-assignment"
 import { HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
-import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, hubAccountsPath, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login } from "@/hub-accounts/api"
+import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
+import { ENTERPRISE_HOST_PUBLIC } from "@/hub-accounts/text"
 import { nodeIdSchema } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
@@ -43,6 +44,13 @@ const LISTING: HubAccountsReply = {
     { provider: "copilot", account: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0, ...THRESHOLDS },
   ],
 }
+const CHOICES: LoginChoice[] = [
+  { provider: "anthropic", name: "Anthropic", source: "built_in", methods: ["subscription", "api_key"], key_optional: false, needs_host: false },
+  { provider: "copilot-enterprise", name: "Copilot Enterprise", source: "built_in", methods: ["subscription"], key_optional: false, needs_host: true },
+  { provider: "ninfer", name: "Ninfer", source: "custom", methods: ["api_key"], key_optional: true, needs_host: false },
+  { provider: "groq", name: "Groq", source: "catalog", methods: ["api_key"], key_optional: false, needs_host: false },
+]
+const ENTERPRISE_HOST = "acme.ghe.com"
 const TOO_MANY = "The list must fit in one link message. Assign fewer accounts"
 const TOO_MANY_STATUS = 422
 const READING_POLL_MS = 1_000
@@ -85,6 +93,7 @@ async function mount(page: ReactNode, answer: (sent: Sent) => Response | undefin
     fetch: async (requested, init) => {
       const request = { path: String(requested), method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
       if (request.path === NODES_PATH) return Response.json([NODE])
+      if (request.path === LOGIN_CHOICES_PATH) return Response.json({ providers: CHOICES })
       if (request.method !== "GET") sent.push(request)
       return answer(request) ?? new Promise<Response>(() => undefined)
     },
@@ -117,8 +126,8 @@ async function click(id: string) {
   await settled()
 }
 
-async function type(text: string) {
-  const field = testId("login-secret") as HTMLInputElement
+async function type(text: string, id = "login-secret") {
+  const field = testId(id) as HTMLInputElement
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, text)
     field.dispatchEvent(new Event("input", { bubbles: true }))
@@ -346,4 +355,41 @@ test("the vault marks a Copilot account as never lent", async () => {
   await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([copilot])) : undefined))
 
   expect(testId("hub-account")?.textContent).toContain(NEVER_LENT_DETAIL)
+})
+
+test("the sign-in picker lists built-in providers first and narrows to what the search names", async () => {
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([])) : undefined))
+  await click("hub-sign-in")
+  const listed = () => [...document.querySelectorAll('[data-testid="login-choice"]')].map((row) => row.querySelector(".font-mono")?.textContent)
+  expect(listed()).toEqual(CHOICES.map((choice) => choice.provider))
+
+  await type("nin", "login-search")
+
+  expect(listed()).toEqual(["ninfer"])
+  expect(testId("login-choices")?.textContent).toContain("Custom")
+  await type("no such provider", "login-search")
+  expect(testId("login-no-match")).not.toBeNull()
+})
+
+test("a GitHub Enterprise login asks for its host, refuses public GitHub, and sends the host it was given", async () => {
+  const { sent } = await mount(<HubAccountsPage />, ({ path }) => {
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply([]))
+    if (path === LOGINS_PATH) return Response.json({ id: LOGIN_ID, provider: "copilot-enterprise", state: "pending", challenge: { kind: "device_code", verification_uri: `https://${ENTERPRISE_HOST}/login/device`, user_code: "ABCD-1234" } }, { status: 201 })
+    return undefined
+  })
+  await click("hub-sign-in")
+  await click("login-copilot-enterprise-subscription")
+  expect(testId("login-host-form")).not.toBeNull()
+
+  await type("github.com", "login-host")
+  await act(async () => (testId("login-host-form") as HTMLFormElement).requestSubmit())
+  expect(testId("login-host-hint")?.textContent).toBe(ENTERPRISE_HOST_PUBLIC)
+  expect(sent).toEqual([])
+
+  await type(ENTERPRISE_HOST, "login-host")
+  await act(async () => (testId("login-host-form") as HTMLFormElement).requestSubmit())
+  await settled()
+
+  expect(sent.map(({ path, body }) => [path, body])).toEqual([[LOGINS_PATH, { provider: "copilot-enterprise", method: "subscription", notice_accepted: false, host: ENTERPRISE_HOST }]])
+  expect(testId("login-user-code")).not.toBeNull()
 })

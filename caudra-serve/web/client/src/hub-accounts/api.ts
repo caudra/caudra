@@ -11,6 +11,7 @@ export const FLEET_HUB_ACCOUNTS_PATH = "/api/hub-accounts"
 export const FLEET_REFRESH_PATH = "/api/hub-accounts/refresh"
 
 export const hubAccountsPath = (node: NodeId) => `/api/nodes/${node}/hub-accounts`
+export const LOGIN_CHOICES_PATH = `${LOGINS_PATH}/choices`
 export const loginPath = (id: string) => `${LOGINS_PATH}/${id}`
 export const loginFinishPath = (id: string) => `${loginPath(id)}/finish`
 
@@ -88,6 +89,22 @@ const challengeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("api_key"), env_hint: z.string() }),
 ])
 
+const methodSchema = z.enum(["subscription", "device", "browser", "api_key"])
+
+/** A provider the hub may sign in to, built-in ones first, and the ways each offers. */
+const choiceSchema = z.object({
+  provider: z.string(),
+  name: z.string(),
+  source: z.enum(["built_in", "custom", "catalog"]),
+  methods: z.array(methodSchema),
+  /** The provider runs without a key, so a key is optional. */
+  key_optional: z.boolean(),
+  /** A login names the GitHub Enterprise host it signs in at. */
+  needs_host: z.boolean(),
+})
+
+export const loginChoicesSchema = z.object({ providers: z.array(choiceSchema) })
+
 export const loginSchema = z.object({
   id: z.string(),
   provider: z.string(),
@@ -107,7 +124,8 @@ export type HubAccountsReply = z.infer<typeof hubAccountsReplySchema>
 export type FleetHubAccount = z.infer<typeof fleetAccountSchema>
 export type FleetReply = z.infer<typeof fleetReplySchema>
 export type Login = z.infer<typeof loginSchema>
-export type LoginMethod = "subscription" | "api_key"
+export type LoginMethod = z.infer<typeof methodSchema>
+export type LoginChoice = z.infer<typeof choiceSchema>
 export interface Assignment {
   provider: string
   account: string
@@ -121,7 +139,9 @@ export interface HubAccountsClient {
   read: (node: NodeId, signal?: AbortSignal) => Promise<HubAccountsReply>
   /** Replaces the accounts `node` may use, while the hub's list is still at `revision`. */
   write: (node: NodeId, revision: string, assigned: Assignment[]) => Promise<HubAccountsReply>
-  begin: (provider: string, method: LoginMethod, noticeAccepted: boolean) => Promise<Login>
+  choices: (signal?: AbortSignal) => Promise<LoginChoice[]>
+  /** `host` is the GitHub Enterprise host a `copilot-enterprise` login signs in at. */
+  begin: (provider: string, method: LoginMethod, noticeAccepted: boolean, host?: string) => Promise<Login>
   login: (id: string) => Promise<Login>
   finish: (id: string, answer: LoginAnswer) => Promise<Login>
   cancel: (id: string) => Promise<void>
@@ -142,7 +162,8 @@ export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccou
       })
       return hubAccountsReplySchema.parse(await written.json())
     },
-    begin: async (provider, method, noticeAccepted) => loginSchema.parse(await (await post(LOGINS_PATH, { provider, method, notice_accepted: noticeAccepted })).json()),
+    choices: async (signal) => loginChoicesSchema.parse(await (await send(LOGIN_CHOICES_PATH, { signal })).json()).providers,
+    begin: async (provider, method, noticeAccepted, host) => loginSchema.parse(await (await post(LOGINS_PATH, { provider, method, notice_accepted: noticeAccepted, ...(host === undefined ? {} : { host }) })).json()),
     login: async (id) => loginSchema.parse(await (await send(loginPath(id))).json()),
     finish: async (id, answer) => loginSchema.parse(await (await post(loginFinishPath(id), answer)).json()),
     cancel: async (id) => { await send(loginPath(id), { method: "DELETE" }) },

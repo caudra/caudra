@@ -33,9 +33,10 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 10] = [
+const OPERATIONS: [&str; 11] = [
     accounts::READ_OPERATION,
     accounts::REFRESH_OPERATION,
+    logins::CHOICES_OPERATION,
     logins::BEGIN_OPERATION,
     logins::READ_OPERATION,
     logins::FINISH_OPERATION,
@@ -49,7 +50,7 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 12] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 13] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (
         Method::GET,
@@ -60,6 +61,11 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 12] = [
         Method::POST,
         accounts::ACCOUNTS_REFRESH_PATH,
         accounts::REFRESH_OPERATION,
+    ),
+    (
+        Method::GET,
+        logins::LOGIN_CHOICES_PATH,
+        logins::CHOICES_OPERATION,
     ),
     (Method::POST, logins::LOGINS_PATH, logins::BEGIN_OPERATION),
     (Method::GET, logins::LOGIN_PATH, logins::READ_OPERATION),
@@ -334,9 +340,10 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 10] = [
+    const OPERATIONS: [&str; 11] = [
         "accounts.read",
         "accounts.refresh",
+        "logins.choices",
         "logins.begin",
         "logins.read",
         "logins.finish",
@@ -402,6 +409,8 @@ mod tests {
     #[test_case(Method::PATCH, "manage/limits", "limits.write" ; "limits_write")]
     #[test_case(Method::POST, "manage/logins/abc/finish", "logins.finish" ; "login_finish")]
     #[test_case(Method::DELETE, "manage/logins/abc", "logins.cancel" ; "login_cancel")]
+    #[test_case(Method::GET, "manage/logins/choices", "logins.choices" ; "login_choices")]
+    #[test_case(Method::GET, "manage/logins/abc", "logins.read" ; "login_read")]
     #[test_case(Method::POST, "manage/logins//finish", UNKNOWN ; "an_empty_login_id")]
     #[test_case(Method::GET, "manage/accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
     #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]

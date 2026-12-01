@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { Refused } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
-import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type Login, type LoginAnswer, type LoginMethod } from "@/hub-accounts/api"
+import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type Login, type LoginAnswer, type LoginChoice, type LoginMethod } from "@/hub-accounts/api"
 import { useApp } from "@/store"
 
 const STALE_STATUS = 412
@@ -120,11 +120,29 @@ export function useNodeHubAccounts(node: NodeId) {
   return { view, chosen: (account: Assignment) => chosen.has(keyOf(account)), edited: edited !== null, failure, notice, saving, toggle, save, reload }
 }
 
-/** Where a login from the page stands. */
+/** Every provider the hub may sign in to, read while `open`, null until read. */
+export function useLoginChoices(open: boolean) {
+  const client = useApp((state) => state.hubAccountsClient)
+  const [choices, setChoices] = useState<LoginChoice[] | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  useEffect(() => {
+    if (!open) return
+    const cancel = new AbortController()
+    client.choices(cancel.signal).then(
+      (read) => { if (!cancel.signal.aborted) { setChoices(read); setFailure(null) } },
+      (error: unknown) => { if (!cancel.signal.aborted) setFailure(messageOf(error)) },
+    )
+    return () => cancel.abort()
+  }, [client, open])
+  return { choices, failure }
+}
+
+/** Where a login from the page stands. `host` asks for the GitHub Enterprise host before the login begins. */
 export type LoginStep =
   | { step: "choosing" }
+  | { step: "host"; provider: string; method: LoginMethod }
   | { step: "starting" }
-  | { step: "notice"; notice: string; provider: string; method: LoginMethod }
+  | { step: "notice"; notice: string; provider: string; method: LoginMethod; host?: string }
   | { step: "login"; login: Login }
   | { step: "refused"; message: string }
 
@@ -141,15 +159,17 @@ export function useHubLogin(pollMs = LOGIN_POLL_MS) {
     setShown(next)
   }, [])
 
-  const begin = async (provider: string, method: LoginMethod, noticeAccepted = false) => {
+  const begin = async (provider: string, method: LoginMethod, noticeAccepted = false, host?: string) => {
     show({ step: "starting" })
     try {
-      show({ step: "login", login: await client.begin(provider, method, noticeAccepted) })
+      show({ step: "login", login: await client.begin(provider, method, noticeAccepted, host) })
     } catch (error) {
       const notice = noticeOf(error)
-      show(notice === null ? { step: "refused", message: messageOf(error) } : { step: "notice", notice, provider, method })
+      show(notice === null ? { step: "refused", message: messageOf(error) } : { step: "notice", notice, provider, method, host })
     }
   }
+
+  const askHost = (provider: string, method: LoginMethod) => show({ step: "host", provider, method })
 
   const answer = async (given: LoginAnswer) => {
     if (shown.step !== "login") return
@@ -192,5 +212,5 @@ export function useHubLogin(pollMs = LOGIN_POLL_MS) {
 
   useEffect(() => cancel, [cancel])
 
-  return { shown, answering, begin, answer, restart }
+  return { shown, answering, begin, askHost, answer, restart }
 }
