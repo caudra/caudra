@@ -3,8 +3,9 @@ import { cn } from "cn"
 
 import type { Account, ProviderAccounts } from "@/accounts/api"
 import type { NodeAccounts } from "@/accounts/fleet"
-import { accountName, accountStates, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage } from "@/accounts/usage"
+import { accountName, accountStates, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage, type Thresholds } from "@/accounts/usage"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { QuotaBar } from "#web/accounts/quota-bar"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
@@ -26,7 +27,7 @@ const STATE_PILLS: Record<Account["state"], { tone: PillTone; icon: LucideIcon }
   hub_unreachable: { tone: "warn", icon: CircleOffIcon },
 }
 
-function AccountCard({ account }: { account: Account }) {
+function AccountCard({ account, thresholds }: { account: Account; thresholds: Thresholds }) {
   const { tone, icon } = STATE_PILLS[account.state]
   return (
     <ListCard
@@ -46,7 +47,7 @@ function AccountCard({ account }: { account: Account }) {
             <span>{windowUsage(window.label, window.used_percent)}</span>
             <span className="text-muted-foreground">{resetText(window.resets_at)}</span>
           </div>
-          <progress aria-label={`${accountName(account)} ${window.label} used`} className="block h-1.5 w-full overflow-hidden rounded-full accent-primary" value={window.used_percent} max={100} />
+          <QuotaBar label={`${accountName(account)} ${window.label} used`} used={window.used_percent} thresholds={thresholds} />
         </div>
       ))}
     </ListCard>
@@ -62,7 +63,7 @@ function ProvidersList({ providers }: { providers: ProviderAccounts[] }) {
       </h4>
       <ul className="flex flex-col gap-2">
         {provider.accounts.map((account) => (
-          <AccountCard key={account.name} account={account} />
+          <AccountCard key={account.name} account={account} thresholds={provider} />
         ))}
       </ul>
     </section>

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { contextPercent, lowestLeft, readingAge, resetText, sessionUsage } from "@/accounts/usage"
+import { contextPercent, lowestLeft, quotaTier, readingAge, resetText, sessionUsage, type QuotaTier } from "@/accounts/usage"
 import { NO_USAGE } from "@/chat/turns"
 
 test("reset time distinguishes an elapsed window from one with no reset date", () => {
@@ -35,4 +35,17 @@ test.each([
   [{ used: 300, size: 200 }, 100],
 ])("context %p is %p% full", (usage, percent) => {
   expect(contextPercent(usage)).toBe(percent)
+})
+
+const THRESHOLDS = { switch_below: 5, prefer_below: 20 }
+
+test.each<[number, QuotaTier]>([
+  [40, "healthy"],
+  [80, "healthy"],
+  [80.6, "low"],
+  [95, "low"],
+  [95.6, "spent"],
+  [100, "spent"],
+])("a window %p percent used is %p, as the terminal colours it", (used, tier) => {
+  expect(quotaTier(used, THRESHOLDS)).toBe(tier)
 })

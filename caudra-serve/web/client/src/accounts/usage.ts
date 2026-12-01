@@ -1,4 +1,4 @@
-import type { Account } from "@/accounts/api"
+import type { Account, ProviderAccounts } from "@/accounts/api"
 import { turnDetails } from "@/chat/turn/facts"
 import type { UsageTotals } from "@/chat/turns"
 
@@ -15,6 +15,17 @@ export const NODE_NO_ACCOUNTS = "This node has no provider accounts."
 /** An account's name as Caudra lists it: a hub account's own name, marked as the hub's. */
 export function accountName(account: Pick<Account, "name" | "hub_account">) {
   return account.hub_account === undefined ? account.name : `${account.hub_account} (hub)`
+}
+
+export type QuotaTier = "healthy" | "low" | "spent"
+export type Thresholds = Pick<ProviderAccounts, "switch_below" | "prefer_below">
+
+/** A window's tier as the terminal's `/accounts` colours it: spent below the provider's `switch_below` share left,
+ * low below `prefer_below`. */
+export function quotaTier(usedPercent: number, { switch_below, prefer_below }: Thresholds): QuotaTier {
+  const left = Math.round(Math.min(WHOLE, Math.max(0, WHOLE - usedPercent)))
+  if (left < switch_below) return "spent"
+  return left < prefer_below ? "low" : "healthy"
 }
 
 export function windowUsage(label: string, used: number) {

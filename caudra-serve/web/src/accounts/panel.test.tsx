@@ -43,7 +43,8 @@ test("Accounts shows each reading and lists again after requesting fresh reading
   await settled()
   const dialog = document.querySelector('[role="dialog"]')!
   for (const text of ["Anthropic", "Auto", "work", "Low", "max", "5h · 88% used", "Read 1 min ago"]) expect(dialog.textContent).toContain(text)
-  expect(dialog.querySelector("progress")?.getAttribute("value")).toBe("88")
+  const bar = dialog.querySelector('[role="progressbar"]')
+  expect([bar?.getAttribute("aria-valuenow"), bar?.getAttribute("data-tier")]).toEqual(["88", "low"])
   expect(dialog.querySelector('[data-testid="machine-accounts"]')).toBeNull()
   await click(dialog.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!)
   await settled()
