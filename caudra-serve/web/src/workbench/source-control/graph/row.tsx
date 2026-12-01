@@ -1,7 +1,7 @@
 import { useState, type MouseEvent, type ReactElement, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
 import {
-  CheckIcon, CherryIcon, CloudDownloadIcon, CloudIcon, CopyIcon, FileClockIcon, FileDiffIcon, FileIcon, GitBranchIcon, GitBranchPlusIcon,
+  CheckIcon, CherryIcon, ChevronsDownUpIcon, CloudDownloadIcon, CloudIcon, CopyIcon, FileClockIcon, FileDiffIcon, FileIcon, GitBranchIcon, GitBranchPlusIcon,
   GitCommitHorizontalIcon, GitCommitVerticalIcon, GitCompareArrowsIcon, GitGraphIcon, HistoryIcon, TagIcon, Trash2Icon, UnlinkIcon,
 } from "lucide-react"
 
@@ -25,6 +25,7 @@ import { HEAD, qualifiedRef } from "@/workbench/compare"
 import { SHORT_HASH } from "@/workbench/model"
 import { COMPARE_TITLES, CompareItems } from "../../compare-selection"
 import { onMiddleClick, openIntent, useOpenInTab, type OpenIntent } from "../../open"
+import { PinnedFolder } from "../../sticky-band"
 import type { RangeFiles } from "@/workbench/schema"
 import { OpenOnHostItem } from "../commit-detail"
 import { changeTitle, type ChangeRow, type Status } from "../model"
@@ -42,6 +43,7 @@ import type { GraphItem } from "./use-graph"
 
 const HOVER_DELAY = 500
 const VIEW_COMMIT = "View Commit"
+const CLOSE_FILES = "Close Files"
 export const COMPARE_WITH_CURRENT = "Compare with Current Branch"
 export const COMPARE_WITH = "Compare with…"
 export const COMPARE_WITH_HEAD = "Compare with HEAD"
@@ -391,6 +393,24 @@ export function CommitFileRow({ row, lanes, tree, commands }: { row: Extract<Cha
       <StatusLetter status={row.status} />
     </div>
   </CommitFileMenu>
+}
+
+/** An expanded commit pinned over the graph while its files scroll under it: a press scrolls back
+ * to it, and its button closes its files. */
+export function PinnedCommit({ item: { commit }, graph, label, current, onReveal, onFold }: { item: GraphItem; graph: RowGraph; label: string; current: boolean; onReveal: () => void; onFold: () => void }) {
+  const summary = commit?.summary ?? label
+  return <div data-sticky-row data-sticky-path={commit?.id ?? label} title={summary} className={cn(TREE_ROW, current ? CURRENT_ROW : "bg-accent/60")} onClick={onReveal}>
+    <Lanes {...graph} />
+    <span className={cn("min-w-0 flex-1 truncate", !commit && "text-muted-foreground italic")}>{summary}</span>
+    {commit && <span className="min-w-0 truncate text-xs text-muted-foreground">{commit.author}</span>}
+    <Action label={CLOSE_FILES} tabIndex={-1} onClick={event => { event.stopPropagation(); onFold() }}><ChevronsDownUpIcon /></Action>
+  </div>
+}
+
+/** A folder of an expanded commit's files pinned over the graph, beside the commit's lanes. */
+export function PinnedCommitFolder({ row, lanes, onReveal, onFold }: { row: Extract<ChangeRow, { kind: "folder" }>; lanes: LaneLines; onReveal: () => void; onFold: () => void }) {
+  return <PinnedFolder path={row.path} label={row.name} depth={row.depth} start={FILE_INDENT} indentGap={GRAPH_ROW_GAP} gap={GRAPH_ROW_GAP}
+    lead={<Lanes {...lanes} />} className={TREE_ROW} onReveal={onReveal} onFold={onFold} />
 }
 
 /** A folder of an expanded commit's files, which folds them away. */
