@@ -14,11 +14,12 @@ use axum::extract::{Path as UrlPath, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use caudra_link::LinkError;
 use caudra_link::control::{
     HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, LeasedSecret,
     MAX_CONTROL_MESSAGE, Message, QuotaWindowReading,
 };
-use caudra_link::{LinkError, Management};
+use caudra_link::identity::{Encoded, Locator};
 use caudra_providers::accounts::hub::{
     HubAccountKind, Lease, VaultAccount, leasable, lend as lend_from_vault, vault,
 };
@@ -69,6 +70,8 @@ pub(crate) const LEASE_NOT_MANAGED: &str = "not_managed";
 pub(crate) const LEASE_NOT_LEASABLE: &str = "not_leasable";
 pub(crate) const LEASE_SIGNED_OUT: &str = "signed_out";
 pub(crate) const LEASE_FAILED: &str = "failed";
+/// A tenure, each as long as any other, which measures a list's message.
+const MEASURED_TENURE: Locator = Encoded([0; 16]);
 
 /// One account a node may use, by the hub's provider and account name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -82,8 +85,20 @@ pub(crate) struct Assignment {
 struct Stored {
     version: u32,
     revision: u64,
-    nodes: BTreeMap<String, Vec<Assignment>>,
+    nodes: BTreeMap<String, Given>,
 }
+
+/// The accounts a node was given while it let this hub manage it in the
+/// tenure `tenure`, which hold only while that tenure lasts.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Given {
+    tenure: Locator,
+    assigned: Vec<Assignment>,
+}
+
+/// The tenure in which each node lets this hub manage it, by node id.
+pub(super) type Tenures = BTreeMap<String, Locator>;
 
 /// The hub's assignments. Every call reads or writes the file, so async
 /// code calls it off the runtime's workers.
@@ -161,14 +176,12 @@ impl HubAccountsStore {
         self.changed.subscribe()
     }
 
-    /// Whether node `id` may use `provider`'s `account`.
-    pub(crate) fn allows(&self, id: &str, provider: &str, account: &str) -> bool {
-        self.read().is_ok_and(|stored| {
-            stored.nodes.get(id).is_some_and(|assigned| {
-                assigned
-                    .iter()
-                    .any(|held| held.provider == provider && held.account.as_str() == account)
-            })
+    /// Whether node `id` may use `provider`'s `account` in `tenure`.
+    pub(crate) fn allows(&self, id: &str, tenure: &Locator, provider: &str, account: &str) -> bool {
+        self.assigned(id, Some(tenure)).is_ok_and(|(_, assigned)| {
+            assigned
+                .iter()
+                .any(|held| held.provider == provider && held.account.as_str() == account)
         })
     }
 
@@ -205,21 +218,43 @@ impl HubAccountsStore {
         by_account
     }
 
-    /// The store's revision and node `id`'s accounts.
-    pub(crate) fn assigned(&self, id: &str) -> Result<(u64, Vec<Assignment>), StoreError> {
+    /// The store's revision and node `id`'s accounts, those it was given in
+    /// `tenure` only, none without one.
+    pub(crate) fn assigned(
+        &self,
+        id: &str,
+        tenure: Option<&Locator>,
+    ) -> Result<(u64, Vec<Assignment>), StoreError> {
         let stored = self.read()?;
-        Ok((
-            stored.revision,
-            stored.nodes.get(id).cloned().unwrap_or_default(),
-        ))
+        let assigned = stored
+            .nodes
+            .get(id)
+            .filter(|given| Some(&given.tenure) == tenure)
+            .map(|given| given.assigned.clone())
+            .unwrap_or_default();
+        Ok((stored.revision, assigned))
     }
 
-    /// How many nodes besides `id` may use each account.
-    fn shared(&self, id: &str) -> Result<BTreeMap<Assignment, usize>, StoreError> {
-        let mut shared = BTreeMap::new();
-        for assignment in self
+    /// Each node's accounts, of those given in the tenure `tenures` names.
+    fn current(&self, tenures: &Tenures) -> Result<BTreeMap<String, Vec<Assignment>>, StoreError> {
+        Ok(self
             .read()?
             .nodes
+            .into_iter()
+            .filter(|(node, given)| tenures.get(node) == Some(&given.tenure))
+            .map(|(node, given)| (node, given.assigned))
+            .collect())
+    }
+
+    /// How many nodes besides `id` may use each account now.
+    fn shared(
+        &self,
+        id: &str,
+        tenures: &Tenures,
+    ) -> Result<BTreeMap<Assignment, usize>, StoreError> {
+        let mut shared = BTreeMap::new();
+        for assignment in self
+            .current(tenures)?
             .into_iter()
             .filter(|(node, _)| node != id)
             .flat_map(|(_, assigned)| assigned)
@@ -229,12 +264,14 @@ impl HubAccountsStore {
         Ok(shared)
     }
 
-    /// Replaces node `id`'s accounts with `assigned` when the store is still
-    /// at `expected`, answering the new revision, `None` when it moved on.
+    /// Replaces node `id`'s accounts with `assigned`, given in `tenure`,
+    /// when the store is still at `expected`, answering the new revision,
+    /// `None` when it moved on. No accounts need no tenure.
     pub(crate) fn replace(
         &self,
         id: &str,
         expected: u64,
+        tenure: Option<&Locator>,
         mut assigned: Vec<Assignment>,
     ) -> Result<Option<u64>, StoreError> {
         assigned.sort();
@@ -243,10 +280,19 @@ impl HubAccountsStore {
             if stored.revision != expected {
                 return None;
             }
-            if assigned.is_empty() {
-                stored.nodes.remove(id);
-            } else {
-                stored.nodes.insert(id.to_owned(), assigned.clone());
+            match tenure.filter(|_| !assigned.is_empty()) {
+                Some(tenure) => {
+                    stored.nodes.insert(
+                        id.to_owned(),
+                        Given {
+                            tenure: tenure.clone(),
+                            assigned: assigned.clone(),
+                        },
+                    );
+                }
+                None => {
+                    stored.nodes.remove(id);
+                }
             }
             Some(())
         })?;
@@ -260,15 +306,34 @@ impl HubAccountsStore {
         Ok(saved)
     }
 
-    /// Takes every account off node `id`, as a revoke or the end of this
-    /// hub's management does.
+    /// Takes every account off node `id`, as a revoke does.
     pub(crate) fn forget(&self, id: &str) -> Result<(), StoreError> {
+        self.forget_unless(id, None)
+    }
+
+    /// Takes every account off node `id` unless it was given them in
+    /// `tenure`, as the end of this hub's management or a hand-over and
+    /// back does.
+    pub(crate) fn forget_unless(
+        &self,
+        id: &str,
+        tenure: Option<&Locator>,
+    ) -> Result<(), StoreError> {
+        let stale = |stored: &Stored| {
+            stored
+                .nodes
+                .get(id)
+                .is_some_and(|given| Some(&given.tenure) != tenure)
+        };
+        if tenure.is_some() && !stale(&self.read()?) {
+            return Ok(());
+        }
         self.moved_on(id);
         self.readings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(node, _), _| node != id);
-        self.update(|stored| stored.nodes.remove(id).map(drop))
+        self.update(|stored| stale(stored).then(|| drop(stored.nodes.remove(id))))
             .map(drop)
     }
 
@@ -319,9 +384,11 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
 
 /// What the hub lends node `id`: the accounts it may use that the hub
 /// still stores and may lend, with how each signs in, and a digest of each
-/// key, which moves when the key is replaced.
+/// key, which moves when the key is replaced, in the tenure of this hub's
+/// management of the node.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Lending {
+    pub tenure: Option<Locator>,
     pub accounts: Vec<HubAccount>,
     pub keys: BTreeMap<(String, String), String>,
 }
@@ -329,12 +396,15 @@ pub(super) struct Lending {
 /// What node `id` may use now, as its links tell it: nothing while this
 /// hub does not manage it.
 pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
-    if !managed(links, id)? {
+    let Some(tenure) = managed_in(links, id)? else {
         return Ok(Lending::default());
-    }
-    let (_, assigned) = links.hub_accounts.assigned(id)?;
+    };
+    let (_, assigned) = links.hub_accounts.assigned(id, Some(&tenure))?;
     let stored = vault(&links.store)?;
-    let mut lending = Lending::default();
+    let mut lending = Lending {
+        tenure: Some(tenure),
+        ..Lending::default()
+    };
     for held in assigned.into_iter().filter(|held| leasable(&held.provider)) {
         let Some(account) = stored
             .iter()
@@ -364,12 +434,22 @@ fn wire_kind(kind: HubAccountKind) -> WireKind {
     }
 }
 
-/// Whether node `id` is paired, not revoked, and lets this hub manage it,
-/// as it last told.
-fn managed(links: &LinkHub, id: &str) -> Result<bool, Failure> {
-    Ok(links.pairing.registry.list()?.iter().any(|node| {
-        node.id == id && node.revoked_at.is_none() && node.management == Management::Managing
-    }))
+/// The tenure in which each paired node lets this hub manage it, as it
+/// last told.
+fn tenures(links: &LinkHub) -> Result<Tenures, LinkError> {
+    Ok(links
+        .pairing
+        .registry
+        .list()?
+        .into_iter()
+        .filter_map(|node| Some((node.id.clone(), node.managed_in()?.clone())))
+        .collect())
+}
+
+/// The tenure in which node `id` lets this hub manage it, as it last told,
+/// `None` while it does not or once it was revoked.
+pub(super) fn managed_in(links: &LinkHub, id: &str) -> Result<Option<Locator>, LinkError> {
+    Ok(tenures(links)?.remove(id))
 }
 
 /// Whether node `id`'s list of `assigned` fits in one control message, with
@@ -377,6 +457,7 @@ fn managed(links: &LinkHub, id: &str) -> Result<bool, Failure> {
 /// kind never pushes it over.
 pub(super) fn fits(assigned: &[Assignment]) -> bool {
     Message::HubAccounts {
+        tenure: Some(MEASURED_TENURE),
         accounts: assigned
             .iter()
             .map(|held| HubAccount {
@@ -390,22 +471,22 @@ pub(super) fn fits(assigned: &[Assignment]) -> bool {
     .is_ok()
 }
 
-/// The name of an account node `id` may be lent now, or the code that
-/// refuses it.
+/// The name of an account node `id` may be lent now, with the tenure of
+/// this hub's management it is lent in, or the code that refuses it.
 fn may_lend(
     links: &LinkHub,
     id: &str,
     provider: &str,
     account: &str,
-) -> Result<AccountName, &'static str> {
+) -> Result<(AccountName, Locator), &'static str> {
     if !leasable(provider) {
         return Err(LEASE_NOT_LEASABLE);
     }
-    if !managed(links, id).unwrap_or(false) {
+    let Some(tenure) = managed_in(links, id).ok().flatten() else {
         return Err(LEASE_NOT_MANAGED);
-    }
+    };
     match AccountName::new(account) {
-        Ok(name) if links.hub_accounts.allows(id, provider, account) => Ok(name),
+        Ok(name) if links.hub_accounts.allows(id, &tenure, provider, account) => Ok((name, tenure)),
         _ => Err(LEASE_NOT_ASSIGNED),
     }
 }
@@ -423,8 +504,8 @@ pub(super) fn lend(
         code: code.to_owned(),
     };
     let generation = links.hub_accounts.generation(id);
-    let name = match may_lend(links, id, provider, account) {
-        Ok(name) => name,
+    let (name, tenure) = match may_lend(links, id, provider, account) {
+        Ok(lendable) => lendable,
         Err(code) => {
             tracing::warn!(node = %id, %provider, %account, code, "refused a lease");
             return refused(code);
@@ -436,11 +517,16 @@ pub(super) fn lend(
         &name,
         rejected.map(LeasedSecret::expose),
     );
-    if links.hub_accounts.generation(id) != generation
-        && let Err(code) = may_lend(links, id, provider, account)
-    {
-        tracing::info!(node = %id, %provider, %account, code, "withheld a lease the node lost while it was made");
-        return refused(code);
+    if links.hub_accounts.generation(id) != generation {
+        let code = match may_lend(links, id, provider, account) {
+            Ok((_, still)) if still == tenure => None,
+            Ok(_) => Some(LEASE_NOT_MANAGED),
+            Err(code) => Some(code),
+        };
+        if let Some(code) = code {
+            tracing::info!(node = %id, %provider, %account, code, "withheld a lease the node lost while it was made");
+            return refused(code);
+        }
     }
     match lent {
         Ok(Some(Lease::Access(tokens))) => LeaseOutcome::Granted {
@@ -449,12 +535,14 @@ pub(super) fn lend(
                 expires_ms: tokens.expires,
                 account_id: tokens.account_id,
             },
+            tenure,
         },
         Ok(Some(Lease::ApiKey { key, host })) => LeaseOutcome::Granted {
             grant: LeaseGrant::ApiKey {
                 key: LeasedSecret::new(key),
                 host,
             },
+            tenure,
         },
         Ok(None) => refused(LEASE_SIGNED_OUT),
         Err(error) => {
@@ -544,7 +632,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
     };
     let answered = blocking(move || -> Result<FleetReply, Failure> {
         let mut readings = links.hub_accounts.readings();
-        let assigned = links.hub_accounts.read()?.nodes;
+        let assigned = links.hub_accounts.current(&tenures(&links)?)?;
         let accounts = vault(&links.store)?
             .into_iter()
             .map(|account| {
@@ -690,7 +778,8 @@ async fn replace(
     answer(
         blocking(move || {
             known_node(&links, &id)?;
-            if !assigned.is_empty() && !managed(&links, &id)? {
+            let tenure = managed_in(&links, &id)?;
+            if !assigned.is_empty() && tenure.is_none() {
                 return Err(Failure::NotManaged);
             }
             let stored = vault(&links.store)?;
@@ -710,7 +799,7 @@ async fn replace(
             let count = assigned.len();
             links
                 .hub_accounts
-                .replace(&id, expected, assigned)?
+                .replace(&id, expected, tenure.as_ref(), assigned)?
                 .ok_or(Failure::Stale)?;
             tracing::info!(node = %id, accounts = count, "changed which hub accounts a node may use");
             listing(&links, &id)
@@ -747,8 +836,9 @@ fn known_node(links: &LinkHub, id: &str) -> Result<(), Failure> {
 
 fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
     known_node(links, id)?;
-    let (revision, assigned) = links.hub_accounts.assigned(id)?;
-    let shared = links.hub_accounts.shared(id)?;
+    let tenures = tenures(links)?;
+    let (revision, assigned) = links.hub_accounts.assigned(id, tenures.get(id))?;
+    let shared = links.hub_accounts.shared(id, &tenures)?;
     let stored = vault(&links.store)?;
     let readings = links.hub_accounts.readings();
     let usage = |key: &Assignment| {
@@ -792,7 +882,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
         .map(str::to_owned);
     Ok(HubAccountsReply {
         revision: revision.to_string(),
-        managed: managed(links, id)?,
+        managed: tenures.contains_key(id),
         accounts,
         warning,
     })

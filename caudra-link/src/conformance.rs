@@ -333,6 +333,7 @@ fn hello(identity: &PublicIdentity) -> Hello {
         policy: Policy::default(),
         label: None,
         management: Default::default(),
+        tenure: None,
     }
 }
 
@@ -1273,10 +1274,11 @@ fn an_inventory_keeps_a_prompt_out_of_the_title(title: &str, prompt: Option<&str
 }
 
 fn hub_account_messages() -> Vec<(Message, &'static str)> {
-    let request = random_id().unwrap();
+    let (request, tenure) = (random_id().unwrap(), random_id().unwrap());
     vec![
         (
             Message::HubAccounts {
+                tenure: Some(tenure.clone()),
                 accounts: vec![HubAccount {
                     provider: LEASED_PROVIDER.into(),
                     account: LEASED_ACCOUNT.into(),
@@ -1303,6 +1305,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                         expires_ms: NOW_MS,
                         account_id: None,
                     },
+                    tenure: tenure.clone(),
                 },
             },
             "lease",
@@ -1315,6 +1318,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                         key: LeasedSecret::new(LEASED_KEY),
                         host: None,
                     },
+                    tenure,
                 },
             },
             "lease",

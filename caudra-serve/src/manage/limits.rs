@@ -226,7 +226,7 @@ fn save(
     let current = store.load()?;
     let replaced = match guard.managing_hub() {
         Some((hub, enrollment)) => current
-            .managed_by(hub, &enrollment.tenure())
+            .managed_by(hub, &enrollment.tenure().to_string())
             .cloned()
             .unwrap_or_default(),
         None => current.own,
@@ -238,7 +238,7 @@ fn save(
                 Some(expected),
                 HubLimits {
                     hub: hub.to_owned(),
-                    tenure: enrollment.tenure(),
+                    tenure: enrollment.tenure().to_string(),
                     limits,
                 },
             )?),
@@ -315,7 +315,7 @@ fn reply(
         own: stored.own.clone(),
         managed: managing
             .as_ref()
-            .and_then(|(hub, enrollment)| stored.managed_by(hub, &enrollment.tenure()))
+            .and_then(|(hub, enrollment)| stored.managed_by(hub, &enrollment.tenure().to_string()))
             .cloned(),
         managed_elsewhere: guard.managing_hub().is_none() && managing.is_some(),
         applied: None,

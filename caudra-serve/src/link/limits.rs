@@ -164,7 +164,7 @@ pub(crate) fn limits_in_force<'a>(
     stored: &'a StoredLimits,
     managing: Option<&(String, Enrollment)>,
 ) -> (&'a LinkLimits, LimitsSource) {
-    let tenure = managing.map(|(hub, enrollment)| (hub.as_str(), enrollment.tenure()));
+    let tenure = managing.map(|(hub, enrollment)| (hub.as_str(), enrollment.tenure().to_string()));
     stored.in_force(tenure.as_ref().map(|(hub, tenure)| (*hub, tenure.as_str())))
 }
 
@@ -713,7 +713,7 @@ mod tests {
                 None,
                 HubLimits {
                     hub,
-                    tenure: enrollment.tenure(),
+                    tenure: enrollment.tenure().to_string(),
                     limits: serving(&[LinkService::Workbench]),
                 },
             )

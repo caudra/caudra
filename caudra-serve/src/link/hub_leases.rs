@@ -18,7 +18,7 @@ use caudra_link::control::{
     Control, HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, LeasedSecret,
     Message, QuotaWindowReading,
 };
-use caudra_link::identity::random_id;
+use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{HubAccountKind, HubAssignment, HubCredentials, Lease};
 use caudra_providers::accounts::invalidate;
@@ -26,6 +26,8 @@ use caudra_storage::accounts::{AccountName, StoredAccountHealth};
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::private_file::PrivateFile;
 use serde::{Deserialize, Serialize};
+
+use crate::manage::Managers;
 
 /// The first version of the file.
 pub(crate) const HUB_LEASES_VERSION: u32 = 1;
@@ -46,11 +48,6 @@ pub(crate) const LEASE_WITHDRAWN: &str = "withdrawn";
 const WINDOW_SCOPE_SEPARATOR: char = ' ';
 const REFRESH_THREAD: &str = "hub-accounts";
 
-/// The hub that manages this node now and its tenure, `None` when no hub
-/// does. Reads the node's pins.
-pub(crate) type Managing =
-    Box<dyn Fn() -> Result<Option<(String, String)>, LinkError> + Send + Sync>;
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
@@ -63,7 +60,7 @@ struct Stored {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Told {
-    tenure: String,
+    tenure: Locator,
     accounts: Vec<HubAccount>,
 }
 
@@ -128,11 +125,31 @@ impl Leasing {
             lender == hub && drops(provider, account)
         })
     }
+
+    /// Withdraws whatever any hub lent or was asked for.
+    fn withdraw_all(&mut self) -> HashSet<String> {
+        let hubs: HashSet<String> = self
+            .held
+            .keys()
+            .map(|(hub, _, _)| hub.clone())
+            .chain(self.asked.values().map(|asked| asked.hub.clone()))
+            .collect();
+        hubs.iter()
+            .flat_map(|hub| self.withdraw(hub, |_, _| true))
+            .collect()
+    }
+
+    /// Whether `hub` told its accounts in `tenure`.
+    fn told_in(&self, hub: &str, tenure: &Locator) -> bool {
+        self.assigned
+            .get(hub)
+            .is_some_and(|told| told.tenure == *tenure)
+    }
 }
 
 pub(crate) struct HubLeases {
     file: PrivateFile,
-    managing: Managing,
+    managers: Managers,
     leasing: Mutex<Leasing>,
 }
 
@@ -168,7 +185,7 @@ impl HubLeases {
     /// Opens the list the node keeps under the state's persistent root, an
     /// empty one when it cannot be read, keeping only what the hub that
     /// manages the node now told in its current tenure.
-    pub(crate) fn open(root: &Path, managing: Managing) -> Result<Self, LinkError> {
+    pub(crate) fn open(root: &Path, managers: Managers) -> Result<Self, LinkError> {
         let file = PrivateFile::new(root.join(HUB_LEASES_FILE), HUB_LEASES_LIMIT)?;
         let mut assigned = match file.load() {
             Ok(snapshot) => snapshot
@@ -183,14 +200,14 @@ impl HubLeases {
                 BTreeMap::new()
             }
         };
-        let current = managing().unwrap_or_else(|error| {
+        let current = managing(&managers).unwrap_or_else(|error| {
             tracing::warn!(%error, "could not read which hub manages this node");
             None
         });
         assigned.retain(|hub, told| current.as_ref() == Some(&(hub.clone(), told.tenure.clone())));
         Ok(Self {
             file,
-            managing,
+            managers,
             leasing: Mutex::new(Leasing {
                 assigned,
                 ..Leasing::default()
@@ -203,9 +220,9 @@ impl HubLeases {
     }
 
     /// The tenure in which `hub` manages this node now, `None` when it
-    /// does not or the pins cannot be read.
-    fn tenure(&self, hub: &str) -> Option<String> {
-        match (self.managing)() {
+    /// does not or the pins cannot be read, which confirms no tenure.
+    fn tenure(&self, hub: &str) -> Option<Locator> {
+        match managing(&self.managers) {
             Ok(managing) => managing
                 .filter(|(managing, _)| managing == hub)
                 .map(|(_, tenure)| tenure),
@@ -248,16 +265,19 @@ impl HubLeases {
     }
 
     /// Keeps the accounts `hub` lets the node use while it manages the
-    /// node, and drops what it lent for any other, then asks for a lease of
-    /// each it does not hold. A hub that does not manage the node is heard
-    /// as listing none.
-    pub(super) fn told(&self, hub: &str, accounts: Vec<HubAccount>) {
-        let tenure = self.tenure(hub);
+    /// node in `told_in`, the tenure it told them for, and drops what it
+    /// lent for any other, then asks for a lease of each it does not hold.
+    /// A hub that does not manage the node in that tenure, as far as the
+    /// node can confirm, is heard as listing none.
+    pub(super) fn told(&self, hub: &str, told_in: Option<Locator>, accounts: Vec<HubAccount>) {
+        let tenure = self
+            .tenure(hub)
+            .filter(|tenure| told_in.as_ref() == Some(tenure));
         let accounts = if tenure.is_some() {
             accounts
         } else {
             if !accounts.is_empty() {
-                tracing::warn!(%hub, "ignored hub accounts from a hub that does not manage this node");
+                tracing::warn!(%hub, "ignored hub accounts told outside the hub's current management of this node");
             }
             Vec::new()
         };
@@ -328,12 +348,16 @@ impl HubLeases {
     }
 
     /// Drops every hub's accounts and leases unless that hub manages the
-    /// node now in the tenure it told them in, as after a hand-over.
+    /// node now in the tenure it told them in, as after a hand-over. While
+    /// the pins cannot be read, which confirms no tenure, keeps the
+    /// accounts but withdraws every lease.
     pub(super) fn recheck_management(&self) {
-        let current = match (self.managing)() {
+        let current = match managing(&self.managers) {
             Ok(current) => current,
             Err(error) => {
-                tracing::debug!(%error, "could not read which hub manages this node");
+                tracing::warn!(%error, "withdrew hub leases as this node could not read which hub manages it");
+                let providers = self.leasing().withdraw_all();
+                refresh_pools(providers);
                 return;
             }
         };
@@ -394,12 +418,15 @@ impl HubLeases {
     /// Takes `hub`'s answer, over the link `link`, to request `request`:
     /// a lease is kept, and reaches whoever waits, only while the request
     /// is current, the link the same, the account still the node's, and
-    /// the hub still the one that manages the node. A refusal drops what
-    /// the node held of the account.
+    /// the hub lent it in the tenure it manages the node in now and told
+    /// the account in. A refusal drops what the node held of the account.
     fn answered(&self, hub: &str, link: u64, request: &str, outcome: LeaseOutcome, now_ms: u64) {
-        let tenure = matches!(outcome, LeaseOutcome::Granted { .. })
-            .then(|| self.tenure(hub))
-            .flatten();
+        let tenure = match &outcome {
+            LeaseOutcome::Granted { tenure, .. } => {
+                self.tenure(hub).filter(|current| current == tenure)
+            }
+            LeaseOutcome::Refused { .. } => None,
+        };
         let provider = {
             let mut leasing = self.leasing();
             let Some(asked) = leasing.asked.remove(request) else {
@@ -415,11 +442,13 @@ impl HubLeases {
                 && asked.generation == leasing.generation(hub)
                 && leasing.allows(hub, &asked.provider, &asked.account);
             let outcome = match outcome {
-                LeaseOutcome::Granted { grant }
-                    if current
-                        && tenure.is_some()
-                        && tenure.as_ref()
-                            == leasing.assigned.get(hub).map(|told| &told.tenure) =>
+                LeaseOutcome::Granted {
+                    grant,
+                    tenure: lent_in,
+                } if current
+                    && tenure
+                        .as_ref()
+                        .is_some_and(|tenure| leasing.told_in(hub, tenure)) =>
                 {
                     leasing.held.insert(
                         key,
@@ -428,7 +457,10 @@ impl HubLeases {
                             until_ms: now_ms.saturating_add(millis(LEASE_TERM)),
                         },
                     );
-                    LeaseOutcome::Granted { grant }
+                    LeaseOutcome::Granted {
+                        grant,
+                        tenure: lent_in,
+                    }
                 }
                 LeaseOutcome::Granted { .. } => {
                     tracing::info!(%hub, provider = %asked.provider, "dropped a lease that came after its account was withdrawn");
@@ -571,13 +603,25 @@ impl HubLeases {
             .map(|(_, control)| control.clone())
     }
 
+    /// What `key`'s hub lent, while its term lasts at `now_ms` and the hub
+    /// still manages the node in the tenure it told the account in.
     fn held_at(&self, key: &Key, now_ms: u64) -> Option<Lease> {
-        self.leasing()
+        let tenure = self.tenure(&key.0)?;
+        let leasing = self.leasing();
+        leasing
             .held
             .get(key)
-            .filter(|held| held.until_ms > now_ms)
+            .filter(|held| held.until_ms > now_ms && leasing.told_in(&key.0, &tenure))
             .map(|held| held.lease.clone())
     }
+}
+
+/// The hub that manages the node `managers` reads the pins of now, and
+/// its tenure, `None` when no hub does.
+fn managing(managers: &Managers) -> Result<Option<(String, Locator)>, LinkError> {
+    Ok(managers
+        .managing()?
+        .map(|(hub, enrollment)| (hub, enrollment.tenure().clone())))
 }
 
 /// Drops each lease `drops` picks, answering the providers they were for.
@@ -700,7 +744,7 @@ impl HubCredentials for HubLeases {
             unreachable(hub)
         })?;
         match outcome {
-            LeaseOutcome::Granted { grant } => Ok(lease(grant)),
+            LeaseOutcome::Granted { grant, .. } => Ok(lease(grant)),
             LeaseOutcome::Refused { code } => Err(AgentError::api(
                 401,
                 format!("hub {hub} refused to lend {provider} account {account}: {code}"),
@@ -744,14 +788,28 @@ impl HubCredentials for HubLeases {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
+    use std::sync::mpsc::{self, Receiver};
 
+    use caudra_link::control::{
+        HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, LeasedSecret,
+    };
+    use caudra_link::identity::{Locator, random_id};
+    use caudra_link::{AddressKind, HubPin, HubTrust, Management, NodeIdentity, TrustState};
+    use caudra_providers::accounts::hub::HubCredentials;
+    use caudra_storage::accounts::AccountName;
     use tempfile::TempDir;
 
-    use super::*;
+    use super::{Asked, HubLeases, LEASE_TERM, LEASE_WITHDRAWN, millis, withdrawn};
+    use crate::manage::Managers;
+    use crate::test_server::private_dir;
 
-    const HUB: &str = "hub-fingerprint";
-    const TENURE: &str = "tenure-one";
+    const MANAGING: &str = "managing";
+    const OTHER: &str = "other";
+    const HUB_ADDRESS: &str = "https://localhost/link";
+    const PINS_FILE: &str = "link/hubs.json";
+    const UNREADABLE_PINS: &[u8] = b"not pins";
     const PROVIDER: &str = "openrouter";
     const WORK: &str = "work";
     const SPARE: &str = "spare";
@@ -759,21 +817,113 @@ mod tests {
     const REQUEST: &str = "request-one";
     const NOW_MS: u64 = 1_800_000_000_000;
 
-    /// A node's leases, managed by [`HUB`] in [`TENURE`] while `managed`
-    /// holds the hub and tenure.
-    fn leases(managed: &Arc<Mutex<Option<(String, String)>>>) -> (TempDir, HubLeases) {
-        let state = TempDir::new().unwrap();
-        let managed = Arc::clone(managed);
-        let leases = HubLeases::open(
-            state.path(),
-            Box::new(move || Ok(managed.lock().unwrap().clone())),
-        )
-        .unwrap();
-        (state, leases)
+    /// A node whose pins name a managing hub and another, and its leases.
+    struct Node {
+        state: TempDir,
+        trust: Arc<HubTrust>,
+        leases: HubLeases,
+        hub: String,
     }
 
-    fn managing() -> Arc<Mutex<Option<(String, String)>>> {
-        Arc::new(Mutex::new(Some((HUB.to_owned(), TENURE.to_owned()))))
+    impl Node {
+        fn managed_by(management: Management) -> Self {
+            let state = private_dir();
+            let root = state.path().canonicalize().unwrap();
+            let trust = Arc::new(HubTrust::open(&root).unwrap());
+            let managing = pin(MANAGING);
+            trust.save(&managing).unwrap();
+            trust.save(&pin(OTHER)).unwrap();
+            trust.set_management(MANAGING, management).unwrap();
+            let leases = HubLeases::open(&root, Arc::clone(&trust) as Managers).unwrap();
+            Self {
+                state,
+                trust,
+                leases,
+                hub: managing.identity.fingerprint().to_string(),
+            }
+        }
+
+        fn managed() -> Self {
+            Self::managed_by(Management::Managing)
+        }
+
+        fn tenure(&self) -> Locator {
+            self.leases.tenure(&self.hub).unwrap()
+        }
+
+        /// Hands management to the other hub and back, which starts a new
+        /// tenure.
+        fn hand_over_and_back(&self) {
+            self.trust
+                .set_management(OTHER, Management::Managing)
+                .unwrap();
+            self.trust
+                .set_management(MANAGING, Management::Managing)
+                .unwrap();
+        }
+
+        fn told(&self, accounts: Vec<HubAccount>) {
+            self.leases.told(&self.hub, Some(self.tenure()), accounts);
+        }
+
+        /// Waits for a lease of `account` as asked before anything changed.
+        fn asking(&self, account: &str) -> Receiver<LeaseOutcome> {
+            let (waiter, answer) = mpsc::sync_channel(1);
+            let mut leasing = self.leases.leasing();
+            let generation = leasing.generation(&self.hub);
+            leasing.asked.insert(
+                REQUEST.to_owned(),
+                Asked {
+                    hub: self.hub.clone(),
+                    provider: PROVIDER.to_owned(),
+                    account: account.to_owned(),
+                    link: 0,
+                    generation,
+                    waiter: Some(waiter),
+                },
+            );
+            answer
+        }
+
+        fn answered(&self, link: u64, outcome: LeaseOutcome) {
+            self.leases
+                .answered(&self.hub, link, REQUEST, outcome, NOW_MS);
+        }
+
+        fn granted(&self) -> LeaseOutcome {
+            granted_in(self.tenure())
+        }
+
+        fn held(&self) -> bool {
+            self.leases.held(&self.hub, PROVIDER, &work()).is_some()
+        }
+
+        /// Holds a lease of [`WORK`].
+        fn leased() -> Self {
+            let node = Self::managed();
+            node.told(vec![account(WORK)]);
+            let answer = node.asking(WORK);
+            node.answered(0, node.granted());
+            assert!(answer.try_recv().is_ok());
+            assert!(node.held());
+            node
+        }
+    }
+
+    fn pin(id: &str) -> HubPin {
+        HubPin {
+            id: id.to_owned(),
+            url: HUB_ADDRESS.to_owned(),
+            url_kind: AddressKind::Direct,
+            addresses: Vec::new(),
+            label: id.to_owned(),
+            identity: NodeIdentity::generate().unwrap().public().clone(),
+            state: TrustState::Active,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+            management: Management::Operational,
+        }
     }
 
     fn account(name: &str) -> HubAccount {
@@ -784,32 +934,14 @@ mod tests {
         }
     }
 
-    fn granted() -> LeaseOutcome {
+    fn granted_in(tenure: Locator) -> LeaseOutcome {
         LeaseOutcome::Granted {
             grant: LeaseGrant::ApiKey {
                 key: LeasedSecret::new(KEY),
                 host: None,
             },
+            tenure,
         }
-    }
-
-    /// Waits for a lease of `account` as asked before anything changed.
-    fn asking(leases: &HubLeases, account: &str) -> mpsc::Receiver<LeaseOutcome> {
-        let (waiter, answer) = mpsc::sync_channel(1);
-        let mut leasing = leases.leasing();
-        let generation = leasing.generation(HUB);
-        leasing.asked.insert(
-            REQUEST.to_owned(),
-            Asked {
-                hub: HUB.to_owned(),
-                provider: PROVIDER.to_owned(),
-                account: account.to_owned(),
-                link: 0,
-                generation,
-                waiter: Some(waiter),
-            },
-        );
-        answer
     }
 
     fn work() -> AccountName {
@@ -818,69 +950,102 @@ mod tests {
 
     #[test]
     fn a_node_keeps_no_accounts_from_a_hub_that_does_not_manage_it() {
-        let (_state, leases) = leases(&Arc::new(Mutex::new(None)));
+        let node = Node::managed_by(Management::Operational);
 
-        leases.told(HUB, vec![account(WORK)]);
+        node.leases
+            .told(&node.hub, Some(random_id().unwrap()), vec![account(WORK)]);
 
-        assert!(leases.assigned().is_empty());
+        assert!(node.leases.assigned().is_empty());
+    }
+
+    /// A list the hub told for another tenure, as one it kept from before
+    /// management went away and came back, is taken as empty.
+    #[test]
+    fn a_list_told_for_another_tenure_is_taken_as_empty() {
+        let node = Node::managed();
+
+        node.leases
+            .told(&node.hub, Some(random_id().unwrap()), vec![account(WORK)]);
+
+        assert!(node.leases.assigned().is_empty());
     }
 
     /// Once another hub manages the node, or none does, what the old hub
     /// told and lent goes, on the node's own reading of its pins.
     #[test]
     fn a_hand_over_drops_the_old_hubs_accounts_and_leases() {
-        let managed = managing();
-        let (_state, leases) = leases(&managed);
-        leases.told(HUB, vec![account(WORK)]);
-        let answer = asking(&leases, WORK);
-        leases.answered(HUB, 0, REQUEST, granted(), NOW_MS);
-        assert!(answer.try_recv().is_ok());
-        assert!(leases.held(HUB, PROVIDER, &work()).is_some());
+        let node = Node::leased();
 
-        *managed.lock().unwrap() = Some((HUB.to_owned(), TENURE.to_owned() + "-next"));
-        leases.recheck_management();
+        node.hand_over_and_back();
+        assert!(!node.held());
+        node.leases.recheck_management();
 
-        assert!(leases.assigned().is_empty());
-        assert!(leases.held(HUB, PROVIDER, &work()).is_none());
+        assert!(node.leases.assigned().is_empty());
+        assert!(node.leases.leasing().held.is_empty());
+    }
+
+    /// Pins the node cannot read confirm no tenure: every lease goes, and
+    /// the accounts stay listed for when they read again.
+    #[test]
+    fn unreadable_pins_withdraw_every_lease() {
+        let node = Node::leased();
+        fs::write(node.state.path().join(PINS_FILE), UNREADABLE_PINS).unwrap();
+
+        node.leases.recheck_management();
+
+        assert!(node.leases.leasing().held.is_empty());
+        assert_eq!(node.leases.assigned().len(), 1);
+    }
+
+    #[test]
+    fn a_grant_lent_in_another_tenure_is_never_delivered() {
+        let node = Node::managed();
+        node.told(vec![account(WORK)]);
+        let answer = node.asking(WORK);
+
+        node.answered(0, granted_in(random_id().unwrap()));
+
+        assert_eq!(answer.try_recv().unwrap(), withdrawn());
+        assert!(!node.held());
     }
 
     /// A grant that arrives after its account was withdrawn reaches neither
     /// the caller nor the pool.
     #[test]
     fn a_grant_after_its_account_was_withdrawn_is_never_delivered() {
-        let (_state, leases) = leases(&managing());
-        leases.told(HUB, vec![account(WORK), account(SPARE)]);
-        let answer = asking(&leases, WORK);
+        let node = Node::managed();
+        node.told(vec![account(WORK), account(SPARE)]);
+        let answer = node.asking(WORK);
 
-        leases.told(HUB, vec![account(SPARE)]);
-        leases.answered(HUB, 0, REQUEST, granted(), NOW_MS);
+        node.told(vec![account(SPARE)]);
+        node.answered(0, node.granted());
 
         assert_eq!(answer.try_recv().unwrap(), withdrawn());
-        assert!(leases.held(HUB, PROVIDER, &work()).is_none());
+        assert!(!node.held());
     }
 
     /// A request asked before the hub withdrew anything of the node's gets
     /// no lease, even of an account the node keeps, and is asked again.
     #[test]
     fn a_grant_asked_before_a_withdrawal_is_never_delivered() {
-        let (_state, leases) = leases(&managing());
-        leases.told(HUB, vec![account(WORK), account(SPARE)]);
-        let answer = asking(&leases, WORK);
+        let node = Node::managed();
+        node.told(vec![account(WORK), account(SPARE)]);
+        let answer = node.asking(WORK);
 
-        leases.revoked(HUB, PROVIDER, SPARE);
-        leases.answered(HUB, 0, REQUEST, granted(), NOW_MS);
+        node.leases.revoked(&node.hub, PROVIDER, SPARE);
+        node.answered(0, node.granted());
 
         assert_eq!(answer.try_recv().unwrap(), withdrawn());
-        assert!(leases.held(HUB, PROVIDER, &work()).is_none());
+        assert!(!node.held());
     }
 
     #[test]
     fn a_grant_over_another_link_is_never_delivered() {
-        let (_state, leases) = leases(&managing());
-        leases.told(HUB, vec![account(WORK)]);
-        let answer = asking(&leases, WORK);
+        let node = Node::managed();
+        node.told(vec![account(WORK)]);
+        let answer = node.asking(WORK);
 
-        leases.answered(HUB, 1, REQUEST, granted(), NOW_MS);
+        node.answered(1, node.granted());
 
         assert_eq!(answer.try_recv().unwrap(), withdrawn());
     }
@@ -889,37 +1054,28 @@ mod tests {
     /// would take it, and a term that ended drops it.
     #[test]
     fn a_lease_ends_with_its_term() {
-        let (_state, leases) = leases(&managing());
-        leases.told(HUB, vec![account(WORK)]);
-        asking(&leases, WORK);
-        leases.answered(HUB, 0, REQUEST, granted(), NOW_MS);
-        let key = (HUB.to_owned(), PROVIDER.to_owned(), WORK.to_owned());
+        let node = Node::leased();
+        let key = (node.hub.clone(), PROVIDER.to_owned(), WORK.to_owned());
         let ended = NOW_MS + millis(LEASE_TERM);
 
-        assert!(leases.held_at(&key, ended - 1).is_some());
-        assert!(leases.held_at(&key, ended).is_none());
-        leases.renew(HUB, ended);
-        assert!(leases.leasing().held.is_empty());
+        assert!(node.leases.held_at(&key, ended - 1).is_some());
+        assert!(node.leases.held_at(&key, ended).is_none());
+        node.leases.renew(&node.hub, ended);
+        assert!(node.leases.leasing().held.is_empty());
     }
 
     #[test]
     fn a_refused_renewal_drops_the_lease() {
-        let (_state, leases) = leases(&managing());
-        leases.told(HUB, vec![account(WORK)]);
-        asking(&leases, WORK);
-        leases.answered(HUB, 0, REQUEST, granted(), NOW_MS);
-        asking(&leases, WORK);
+        let node = Node::leased();
+        node.asking(WORK);
 
-        leases.answered(
-            HUB,
+        node.answered(
             0,
-            REQUEST,
             LeaseOutcome::Refused {
                 code: LEASE_WITHDRAWN.to_owned(),
             },
-            NOW_MS,
         );
 
-        assert!(leases.leasing().held.is_empty());
+        assert!(node.leases.leasing().held.is_empty());
     }
 }

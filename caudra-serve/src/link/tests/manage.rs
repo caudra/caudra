@@ -38,7 +38,10 @@ fn linked(pinned: Management, told: Management) -> Linked {
         .open
         .link
         .control()
-        .send(ControlMessage::Management { management: told })
+        .send(ControlMessage::Management {
+            management: told,
+            tenure: None,
+        })
         .unwrap();
     eventually(NEVER_TOLD_MANAGEMENT, || {
         linked.rig.node(&linked.id).is_some_and(|node| {
@@ -128,6 +131,7 @@ fn the_event_stream_tells_when_a_node_hands_the_hub_management() {
         .control()
         .send(ControlMessage::Management {
             management: Management::Managing,
+            tenure: None,
         })
         .unwrap();
 

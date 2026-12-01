@@ -222,20 +222,21 @@ struct Pairing {
 impl Pairing {
     /// The scopes node `id` holds while it may link, and whether it lets
     /// this hub manage it, as its record holds once `label`, the name it
-    /// gives itself when it has none yet, and `management`, what it tells,
-    /// are saved; `None` once it may not.
+    /// gives itself when it has none yet, and `management` and `tenure`,
+    /// what it tells, are saved; `None` once it may not.
     fn admit(
         &self,
         id: &str,
         label: Option<&NodeLabel>,
         management: Management,
+        tenure: Option<&Locator>,
     ) -> Option<(BTreeSet<Scope>, Management)> {
         if self.registry.revoked(id) {
             return None;
         }
         if let Err(error) = self
             .registry
-            .told(id, label.map(NodeLabel::as_str), management)
+            .told(id, label.map(NodeLabel::as_str), management, tenure)
         {
             tracing::warn!(node = %id, %error, "could not save what a node told of itself");
         }
@@ -670,7 +671,7 @@ impl LinkHub {
                     .await
                 {
                     if kind == NodeKind::Remote {
-                        self.unmanaged(&id, negotiated.peer.management).await;
+                        self.forget_stale_accounts(&id).await;
                     }
                     let seen = seen.filter(|_| {
                         carries == Carries::Channels
@@ -807,11 +808,14 @@ impl LinkHub {
                             provider: held.provider.clone(),
                             account: held.account.clone(),
                         })
-                        .chain((before.accounts != lending.accounts).then(|| {
-                            Message::HubAccounts {
-                                accounts: lending.accounts.clone(),
-                            }
-                        }));
+                        .chain(
+                            (before.accounts != lending.accounts
+                                || before.tenure != lending.tenure)
+                                .then(|| Message::HubAccounts {
+                                    tenure: lending.tenure.clone(),
+                                    accounts: lending.accounts.clone(),
+                                }),
+                        );
                     for message in messages {
                         if let Err(error) = link.link.control().send(message) {
                             link.close(error.close_code());
@@ -848,10 +852,15 @@ impl LinkHub {
             let Ok(account) = AccountName::new(account) else {
                 return;
             };
-            if !links
-                .hub_accounts
-                .allows(&node, &provider, account.as_str())
-            {
+            let allowed = hub_accounts::managed_in(&links, &node)
+                .ok()
+                .flatten()
+                .is_some_and(|tenure| {
+                    links
+                        .hub_accounts
+                        .allows(&node, &tenure, &provider, account.as_str())
+                });
+            if !allowed {
                 return;
             }
             let reading = NodeReading {
@@ -1218,7 +1227,15 @@ impl LinkHub {
             let grants = self.grants.load(Ordering::Relaxed);
             let admitted = match kind {
                 NodeKind::Local => Some((Scope::all(), Management::Managing)),
-                NodeKind::Remote => self.admit(id, hello.label.clone(), hello.management).await,
+                NodeKind::Remote => {
+                    self.admit(
+                        id,
+                        hello.label.clone(),
+                        hello.management,
+                        hello.tenure.clone(),
+                    )
+                    .await
+                }
             };
             let linked = self.linked();
             if self.grants.load(Ordering::Relaxed) == grants {
@@ -1281,9 +1298,10 @@ impl LinkHub {
         id: &str,
         label: Option<NodeLabel>,
         management: Management,
+        tenure: Option<Locator>,
     ) -> Option<(BTreeSet<Scope>, Management)> {
         let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
-        blocking(move || pairing.admit(&id, label.as_ref(), management))
+        blocking(move || pairing.admit(&id, label.as_ref(), management, tenure.as_ref()))
             .await
             .ok()
             .flatten()
@@ -1399,8 +1417,8 @@ impl LinkHub {
                     link.close(CloseCode::LinkDisabled);
                     return;
                 }
-                Ok(Message::Management { management }) => {
-                    self.note_management(id, management).await;
+                Ok(Message::Management { management, tenure }) => {
+                    self.note_management(id, management, tenure).await;
                     Ok(())
                 }
                 Ok(Message::LeaseRequest {
@@ -1615,10 +1633,16 @@ impl LinkHub {
             .is_some_and(|presence| presence.revoked)
     }
 
-    /// Notes that remote node `id` lets this hub manage it, or no longer
-    /// does, once that is saved, so the node's listing never changes back.
-    /// The streams tell it. A save that fails changes nothing here either.
-    async fn note_management(&self, id: &str, management: Management) {
+    /// Notes that remote node `id` lets this hub manage it, in `tenure`, or
+    /// no longer does, once that is saved, so the node's listing never
+    /// changes back. The streams tell it. A save that fails changes nothing
+    /// here either.
+    async fn note_management(
+        self: &Arc<Self>,
+        id: &str,
+        management: Management,
+        tenure: Option<Locator>,
+    ) {
         let remote = self
             .linked()
             .get(id)
@@ -1628,12 +1652,17 @@ impl LinkHub {
         }
         let pairing = Arc::clone(&self.pairing);
         let saving = id.to_owned();
-        let saved = blocking(move || pairing.registry.told(&saving, None, management)).await;
+        let saved = blocking(move || {
+            pairing
+                .registry
+                .told(&saving, None, management, tenure.as_ref())
+        })
+        .await;
         if let Err(error) = saved.and_then(|saved| saved) {
             tracing::warn!(node = %id, %error, "could not save whether a node lets this hub manage it");
             return;
         }
-        self.unmanaged(id, management).await;
+        self.forget_stale_accounts(id).await;
         let mut linked = self.linked();
         let Some(node) = linked.get_mut(id) else {
             return;
@@ -1645,20 +1674,25 @@ impl LinkHub {
         self.changed.notify_one();
     }
 
-    /// Takes every hub account off node `id` once it no longer lets this
-    /// hub manage it, which withdraws each lease over its links. A node
-    /// that hands management back starts with none.
-    async fn unmanaged(&self, id: &str, management: Management) {
-        if management == Management::Managing {
-            return;
-        }
-        let (store, node) = (Arc::clone(&self.hub_accounts), id.to_owned());
-        let forgotten = blocking(move || store.forget(&node).map_err(|error| error.to_string()))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|forgotten| forgotten);
+    /// Takes every hub account off node `id` unless it was given them in
+    /// the tenure in which it lets this hub manage it now, as its record
+    /// says, which withdraws each lease over its links. A node that hands
+    /// management back, or away and back, starts with none.
+    async fn forget_stale_accounts(self: &Arc<Self>, id: &str) {
+        let (links, node) = (Arc::clone(self), id.to_owned());
+        let forgotten = blocking(move || {
+            let tenure =
+                hub_accounts::managed_in(&links, &node).map_err(|error| error.to_string())?;
+            links
+                .hub_accounts
+                .forget_unless(&node, tenure.as_ref())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|forgotten| forgotten);
         if let Err(error) = forgotten {
-            tracing::warn!(node = %id, %error, "could not take hub accounts off a node this hub no longer manages");
+            tracing::warn!(node = %id, %error, "could not take hub accounts off a node outside their tenure");
         }
     }
 
@@ -1833,6 +1867,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         policy: Policy::default(),
         label: None,
         management: Management::Operational,
+        tenure: None,
     }
 }
 

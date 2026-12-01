@@ -22,10 +22,9 @@ use test_case::test_case;
 
 use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
 use crate::instance::SERVE_DIRECTORY;
-use crate::link::hub_accounts::{
-    Assignment, HubAccountsStore, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGED, fits,
-};
-use crate::link::hub_leases::{HubLeases, Managing};
+use crate::link::hub_accounts::{Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGED, fits};
+use crate::link::hub_leases::HubLeases;
+use crate::manage::Managers;
 use crate::test_server::Reply;
 
 const SUBSCRIPTION_PROVIDER: &str = "anthropic";
@@ -41,6 +40,7 @@ const ACCOUNTS_FIELD: &str = "accounts";
 const WARNING_FIELD: &str = "warning";
 const REVISION_FIELD: &str = "revision";
 const NODE_FILE: &str = "link/hub-accounts.json";
+const HUB_FILE: &str = "hub-accounts.json";
 const NEVER_LEASED: &str = "the node never held the hub's lease";
 const NEVER_WITHDRAWN: &str = "the hub never withdrew the node's lease";
 const NEVER_READ: &str = "the hub never showed the node's quota reading";
@@ -121,9 +121,14 @@ fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, management: Mana
     eventually(NEVER_SET, || {
         node.trust.set_management(&pin.id, management).is_ok()
     });
+    let tenure = node
+        .trust
+        .managing_hub(now_ms())
+        .unwrap()
+        .map(|(_, enrollment)| enrollment.tenure().clone());
     open.link
         .control()
-        .send(ControlMessage::Management { management })
+        .send(ControlMessage::Management { management, tenure })
         .unwrap();
     let managed = management == Management::Managing;
     eventually(NEVER_MANAGED, || {
@@ -139,15 +144,10 @@ fn managed(node: TestNode) -> Linked {
     linked
 }
 
-/// What the node's pins say of the hub that manages it, as its link store
+/// The node's pins, which say which hub manages it, as its link store
 /// reads them.
-fn managing_of(linked: &Linked) -> Managing {
-    let root = linked.node.root().to_path_buf();
-    Box::new(move || {
-        Ok(HubTrust::open(&root)?
-            .managing_hub(now_ms())?
-            .map(|(hub, enrollment)| (hub, enrollment.tenure())))
-    })
+fn managers_of(linked: &Linked) -> Managers {
+    Arc::new(HubTrust::open(&linked.node.root().canonicalize().unwrap()).unwrap())
 }
 
 fn read(rig: &Rig, id: &str) -> Reply {
@@ -467,7 +467,7 @@ fn a_node_restarted_with_its_hub_offline_lists_its_hub_accounts_unleased() {
     let linked = leased();
     let (root, hub) = (linked.node.root().to_path_buf(), hub_id(&linked));
 
-    let restarted = HubLeases::open(&root.canonicalize().unwrap(), managing_of(&linked)).unwrap();
+    let restarted = HubLeases::open(&root.canonicalize().unwrap(), managers_of(&linked)).unwrap();
 
     let assigned = restarted.assigned();
     assert_eq!(assigned.len(), 1);
@@ -500,11 +500,35 @@ fn a_revoked_node_loses_its_hub_accounts() {
         .persistent_path()
         .canonicalize()
         .unwrap();
-    let (_, kept) = HubAccountsStore::open(&root.join(SERVE_DIRECTORY))
-        .unwrap()
-        .assigned(&linked.id)
-        .unwrap();
-    assert!(kept.is_empty());
+    let kept = fs::read_to_string(root.join(SERVE_DIRECTORY).join(HUB_FILE)).unwrap();
+    assert!(!kept.contains(&linked.id), "{kept}");
+}
+
+/// A node that handed management away and back while the hub did not
+/// hear it, as while the hub was offline, starts a new tenure: the hub
+/// drops what it gave the node in the old one, and the node holds none of
+/// it.
+#[test]
+fn a_hand_over_and_back_the_hub_never_saw_drops_the_old_accounts() {
+    let linked = leased();
+    let (leases, hub) = (leases(&linked), hub_id(&linked));
+    eventually(NEVER_SET, || {
+        linked
+            .node
+            .trust
+            .set_management(&hub, Management::OptedOut)
+            .is_ok()
+    });
+
+    manage(&linked.rig, &linked.node, &linked.open);
+
+    eventually(NEVER_WITHDRAWN, || {
+        assigned(&read(&linked.rig, &linked.id)).is_empty()
+            && leases
+                .held(&hub, SUBSCRIPTION_PROVIDER, &work_name())
+                .is_none()
+            && leases.assigned().is_empty()
+    });
 }
 
 /// A hub may give its accounts only to a node that lets it manage it.
@@ -670,6 +694,12 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
     let leases = leases(&linked);
     eventually(NEVER_TOLD, || leases.assigned().len() == most);
     let encoded = ControlMessage::HubAccounts {
+        tenure: linked
+            .node
+            .trust
+            .managing_hub(now_ms())
+            .unwrap()
+            .map(|(_, enrollment)| enrollment.tenure().clone()),
         accounts: assignments(most)
             .into_iter()
             .map(|held| HubAccount {

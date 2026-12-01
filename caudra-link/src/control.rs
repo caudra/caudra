@@ -155,6 +155,10 @@ pub struct Hello {
     /// Whether the node lets the hub it links to manage it, as its pin of
     /// that hub says. Nothing reads it in a hub's own hello.
     pub management: Management,
+    /// The tenure of the hub's management of the node, while it manages
+    /// it. A hub binds what it gives the node to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenure: Option<Locator>,
 }
 
 /// The initial policy travels in Hello, before a process becomes routable.
@@ -501,13 +505,11 @@ pub enum LeaseGrant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum LeaseOutcome {
-    Granted {
-        grant: LeaseGrant,
-    },
+    /// Lent in the tenure `tenure` of the hub's management of the node,
+    /// which the node keeps only while that tenure lasts.
+    Granted { grant: LeaseGrant, tenure: Locator },
     /// `code` says why: `not_assigned`, `signed_out`, or `failed`.
-    Refused {
-        code: String,
-    },
+    Refused { code: String },
 }
 
 /// One quota window as a node read it.
@@ -643,15 +645,20 @@ pub enum Message {
     SignedIn {
         devices: Vec<String>,
     },
-    /// Whether the node lets the hub manage it now, told by the node each
-    /// time its pin of the hub changes that after the hello.
+    /// Whether the node lets the hub manage it now, and in which tenure,
+    /// told by the node each time either changes after the hello.
     Management {
         management: Management,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenure: Option<Locator>,
     },
-    /// The hub's accounts the node may use, told when a link opens and each
-    /// time the list changes. A lease for an account the list no longer
-    /// names ends with it.
+    /// The hub's accounts the node may use in the tenure `tenure` of the
+    /// hub's management, told when a link opens and each time the list
+    /// changes. A lease for an account the list no longer names ends with
+    /// it, and a node in another tenure takes the list as empty.
     HubAccounts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenure: Option<Locator>,
         accounts: Vec<HubAccount>,
     },
     /// Asks the hub to lend one of its accounts. `rejected` is the access
@@ -1154,6 +1161,7 @@ mod tests {
             policy: Policy::default(),
             label: None,
             management: Default::default(),
+            tenure: None,
         }
     }
 
@@ -1274,7 +1282,7 @@ mod tests {
     #[test_case(Message::DirectCandidates { server_name: SERVER_NAME.into(), candidates: Vec::new() }; "direct_candidates")]
     #[test_case(Message::PunchRequest { round: ROUND, local: Vec::new() }; "punch_request")]
     #[test_case(Message::SignedIn { devices: Vec::new() }; "signed_in")]
-    #[test_case(Message::Management { management: Management::Managing }; "management")]
+    #[test_case(Message::Management { management: Management::Managing, tenure: None }; "management")]
     #[test_case(Message::Unlink { op_id: random_id().unwrap(), reason: UNKNOWN_OUTCOME.into() }; "unlink")]
     #[test_case(Message::OperationStatus { op_id: random_id().unwrap() }; "operation_status")]
     #[test_case(Message::Result { op_id: random_id().unwrap(), state: UNKNOWN_OUTCOME.into(), value: None, code: None }; "unrelated_result")]
@@ -1333,14 +1341,23 @@ mod tests {
     #[test_case(Management::Operational, "operational"; "operational")]
     #[test_case(Management::OptedOut, "opted_out"; "opted_out")]
     fn management_travels_by_its_name(management: Management, name: &str) {
-        let message = Message::Management { management };
+        let tenure = random_id().unwrap();
+        let message = Message::Management {
+            management,
+            tenure: Some(tenure.clone()),
+        };
 
         let encoded = message.encode().unwrap();
 
         assert_eq!(Message::decode(&encoded).unwrap(), message);
         assert_eq!(
             serde_json::from_slice::<Value>(&encoded).unwrap(),
-            json!({ "v": WIRE_VERSION, "type": MANAGEMENT_TYPE, "management": name })
+            json!({
+                "v": WIRE_VERSION,
+                "type": MANAGEMENT_TYPE,
+                "management": name,
+                "tenure": tenure.to_string(),
+            })
         );
     }
 

@@ -85,6 +85,7 @@ fn options(identity: &PublicIdentity, process_kind: ProcessKind) -> LinkOptions 
             policy: Policy::default(),
             label: None,
             management: Default::default(),
+            tenure: None,
         },
         link_epoch: Counter(1),
         authorize: Arc::new(|header| {

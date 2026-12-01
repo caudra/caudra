@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use caudra_link::identity::Locator;
 use caudra_link::{CloseCode, LinkError, Management, PublicIdentity, PublicKey};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError, PrivateFileSnapshot};
 use serde::{Deserialize, Serialize};
@@ -57,11 +58,23 @@ pub(crate) struct NodeRecord {
     /// Whether the node let this hub manage it, as it last told.
     #[serde(default, skip_serializing_if = "Management::is_operational")]
     pub management: Management,
+    /// The tenure of this hub's management of the node, as it last told,
+    /// while it lets this hub manage it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenure: Option<Locator>,
 }
 
 impl NodeRecord {
     pub(crate) fn label(&self) -> &str {
         self.label.as_deref().unwrap_or(DEFAULT_LABEL)
+    }
+
+    /// The tenure in which the node lets this hub manage it, as it last
+    /// told, `None` while it does not or once it was revoked.
+    pub(crate) fn managed_in(&self) -> Option<&Locator> {
+        self.tenure
+            .as_ref()
+            .filter(|_| self.revoked_at.is_none() && self.management == Management::Managing)
     }
 
     fn trusts(&self, identity: &PublicIdentity, now_ms: u64) -> Result<(), LinkError> {
@@ -139,6 +152,7 @@ impl NodeRegistry {
                 expires_at: None,
                 revoked_at: None,
                 management: Management::Operational,
+                tenure: None,
             };
             nodes.push(record.clone());
             Ok(record)
@@ -197,14 +211,15 @@ impl NodeRegistry {
     }
 
     /// Notes what node `id` told of itself: whether it lets this hub manage
-    /// it, unless it was revoked, and `label`, its name, unless it has a
-    /// name already, so the name a node gives itself sticks from its first
-    /// link, and a rename here wins over it.
+    /// it, and in which tenure, unless it was revoked, and `label`, its
+    /// name, unless it has a name already, so the name a node gives itself
+    /// sticks from its first link, and a rename here wins over it.
     pub(crate) fn told(
         &self,
         id: &str,
         label: Option<&str>,
         management: Management,
+        tenure: Option<&Locator>,
     ) -> Result<(), LinkError> {
         self.update(|nodes| {
             if let Some(node) = nodes.iter_mut().find(|node| node.id == id) {
@@ -213,6 +228,9 @@ impl NodeRegistry {
                 }
                 if node.revoked_at.is_none() {
                     node.management = management;
+                    node.tenure = tenure
+                        .filter(|_| management == Management::Managing)
+                        .cloned();
                 }
             }
             Ok(())
@@ -249,6 +267,7 @@ impl NodeRegistry {
             for node in nodes.iter_mut().filter(|node| unsaved.contains(&node.id)) {
                 node.revoked_at.get_or_insert(now_ms);
                 node.management = Management::Operational;
+                node.tenure = None;
             }
             Ok(())
         })?;
@@ -485,7 +504,7 @@ mod tests {
 
         for name in names {
             registry
-                .told(&record.id, Some(name), Management::Operational)
+                .told(&record.id, Some(name), Management::Operational, None)
                 .unwrap();
         }
 
@@ -499,11 +518,11 @@ mod tests {
         let record = registry.trust(&node, PAIRED_AT).unwrap();
 
         registry
-            .told(&record.id, Some(SELF_NAMED), Management::Operational)
+            .told(&record.id, Some(SELF_NAMED), Management::Operational, None)
             .unwrap();
         registry.change(&record.id, Some(LABEL), None).unwrap();
         registry
-            .told(&record.id, Some(OTHER_NAME), Management::Operational)
+            .told(&record.id, Some(OTHER_NAME), Management::Operational, None)
             .unwrap();
 
         assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
@@ -571,9 +590,9 @@ mod tests {
         let record = registry.trust(&node, PAIRED_AT).unwrap();
 
         registry
-            .told(&record.id, None, Management::Managing)
+            .told(&record.id, None, Management::Managing, None)
             .unwrap();
-        registry.told(&record.id, None, management).unwrap();
+        registry.told(&record.id, None, management, None).unwrap();
         let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
 
         assert_eq!(
@@ -587,12 +606,12 @@ mod tests {
         let (_directory, registry) = registry();
         let record = registry.trust(&identity(), PAIRED_AT).unwrap();
         registry
-            .told(&record.id, None, Management::Managing)
+            .told(&record.id, None, Management::Managing, None)
             .unwrap();
 
         registry.revoke(&record.id, LATER).unwrap();
         registry
-            .told(&record.id, None, Management::Managing)
+            .told(&record.id, None, Management::Managing, None)
             .unwrap();
 
         let listed = registry.list().unwrap().remove(0);

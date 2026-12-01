@@ -26,7 +26,7 @@ use caudra_h3::{Families, PUNCH_WITHIN, PunchKey, PunchRole, punch};
 use caudra_link::control::{Counter, Hello, MAX_PUNCH_ROUNDS, Message, PUNCH_FEATURE, ProcessKind};
 #[cfg(unix)]
 use caudra_link::control::{LOCAL_CONTROL_SERVICE, Policy};
-use caudra_link::identity::random_id;
+use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::Frames;
 use caudra_link::{
     AddressKind, CloseCode, Enrollment, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust,
@@ -137,15 +137,7 @@ impl LinkStore {
         let identity = when_unlocked(|| NodeIdentity::load_or_create(&root))?;
         let trust = Arc::new(HubTrust::open(&root)?);
         trust.list()?;
-        let managers = Arc::clone(&trust) as Managers;
-        let hub_leases = Arc::new(HubLeases::open(
-            &root,
-            Box::new(move || {
-                Ok(managers
-                    .managing()?
-                    .map(|(hub, enrollment)| (hub, enrollment.tenure())))
-            }),
-        )?);
+        let hub_leases = Arc::new(HubLeases::open(&root, Arc::clone(&trust) as Managers)?);
         Ok(Self {
             identity,
             root,
@@ -298,6 +290,27 @@ impl HubPins for LinkStore {
 }
 
 impl LinkStore {
+    /// Hub `id`'s pin and whether, and in which tenure, it manages this
+    /// node, `None` when no hub has that id.
+    async fn standing(&self, id: &str) -> Result<Option<(HubPin, Standing)>, LinkError> {
+        let (pins, id) = (Arc::clone(&self.pins), id.to_owned());
+        blocking(move || {
+            let Some(pin) = pins.pin(&id)? else {
+                return Ok(None);
+            };
+            let tenure = pins
+                .trust()?
+                .enrollment(&pin.identity.fingerprint().to_string(), now_ms())?
+                .map(|enrollment| enrollment.tenure().clone());
+            let standing = Standing {
+                management: pin.management,
+                tenure,
+            };
+            Ok(Some((pin, standing)))
+        })
+        .await?
+    }
+
     fn saving(&self, pin: HubPin) -> BoxFuture<'_, Result<(), LinkError>> {
         let pins = Arc::clone(&self.pins);
         async move {
@@ -513,8 +526,16 @@ struct Live {
     ip: Option<IpAddr>,
     /// Notes it as the link open to its hub, once a move made it so.
     opened: Option<Opened>,
-    /// Whether its hello let the hub manage the node.
+    /// What its hello told of the hub's management of the node.
+    standing: Standing,
+}
+
+/// Whether a node lets a hub manage it, and in which tenure, as it tells
+/// the hub.
+#[derive(Clone, Default, PartialEq)]
+struct Standing {
     management: Management,
+    tenure: Option<Locator>,
 }
 
 /// How serving a link ended.
@@ -570,8 +591,8 @@ impl Dialer {
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
-                    let management = self.management(&hub).await;
-                    let mut live = self.start(&hub, *linked, epoch, management);
+                    let standing = self.standing(&hub).await;
+                    let mut live = self.start(&hub, *linked, epoch, standing);
                     let mut end = None;
                     while let Some(serving) = live.take() {
                         match self.serve(&hub, serving, &mut epoch, admitted).await? {
@@ -620,24 +641,25 @@ impl Dialer {
         }
     }
 
-    /// Whether this node lets `hub` manage it, as its pin says now. A hub of
-    /// the node's own state has no pin, and the hub never asks it.
-    async fn management(&self, hub: &Hub) -> Management {
+    /// Whether this node lets `hub` manage it, and in which tenure, as its
+    /// pins say now. A hub of the node's own state has no pin, and the hub
+    /// never asks it.
+    async fn standing(&self, hub: &Hub) -> Standing {
         let Hub::Paired { id, .. } = hub else {
-            return Management::Operational;
+            return Standing::default();
         };
-        match self.store.load_pin(id).await {
-            Ok(pin) => pin.map(|pin| pin.management).unwrap_or_default(),
+        match self.store.standing(id).await {
+            Ok(standing) => standing.map(|(_, standing)| standing).unwrap_or_default(),
             Err(error) => {
                 tracing::debug!(%hub, %error, "could not read whether a hub manages this node");
-                Management::Operational
+                Standing::default()
             }
         }
     }
 
     /// Starts link `epoch` to `hub` over the session of `linked`, its hello
-    /// saying `management`. `None` when it did not start.
-    fn start(&self, hub: &Hub, linked: Linked, epoch: u64, management: Management) -> Option<Live> {
+    /// telling `standing`. `None` when it did not start.
+    fn start(&self, hub: &Hub, linked: Linked, epoch: u64, standing: Standing) -> Option<Live> {
         let Linked {
             session,
             path,
@@ -650,7 +672,8 @@ impl Dialer {
             addresses: Vec::new(),
             hello: Hello {
                 policy: self.policy.snapshot().wire(),
-                management,
+                management: standing.management,
+                tenure: standing.tenure.clone(),
                 ..self.hello.clone()
             },
             link_epoch: Counter(epoch),
@@ -666,7 +689,7 @@ impl Dialer {
                 endpoint,
                 ip,
                 opened: None,
-                management,
+                standing,
             }),
             Err(error) => {
                 tracing::warn!(%hub, %error, "a link to a hub did not start");
@@ -696,7 +719,7 @@ impl Dialer {
             endpoint,
             ip,
             opened,
-            management,
+            standing,
         } = live;
         let _opened = opened.unwrap_or_else(|| self.activity.linked(hub, link.clone()));
         let mailing = self
@@ -763,7 +786,7 @@ impl Dialer {
                     _ => Ok(Serving::Ended(None)),
                 },
                 () = self.stop.cancelled() => break Ok(Serving::Ended(Some(HubEnd::Stopped))),
-                removed = self.removed(hub, &link, management) => break removed.map(|end| Serving::Ended(Some(end))),
+                removed = self.removed(hub, &link, standing.clone()) => break removed.map(|end| Serving::Ended(Some(end))),
                 served = &mut serving => {
                     if matches!(served, Ok(CloseCode::LinkDisabled)) {
                         link.control().send(Message::Unlink {
@@ -856,8 +879,8 @@ impl Dialer {
         epoch: u64,
         old: &mut JoinHandle<Result<(), LinkError>>,
     ) -> Option<Live> {
-        let management = self.management(hub).await;
-        let mut live = self.start(hub, proven, epoch, management)?;
+        let standing = self.standing(hub).await;
+        let mut live = self.start(hub, proven, epoch, standing)?;
         let ready = tokio::select! {
             ready = time::timeout(HANDSHAKE_DEADLINE, live.link.ready()) => {
                 ready.unwrap_or(Err(LinkError::Timeout)).map(drop)
@@ -895,14 +918,15 @@ impl Dialer {
     }
 
     /// Resolves once `hub`'s pin went or no longer allows a link, telling
-    /// the hub over `link` each time the pin changes whether it manages
-    /// this node from `told`. A hub of the node's own state has no pin, so
-    /// it never resolves. Fails only when the node's link storage refuses.
+    /// the hub over `link` each time the pins change whether it manages
+    /// this node, or in which tenure, from `told`. A hub of the node's own
+    /// state has no pin, so it never resolves. Fails only when the node's
+    /// link storage refuses.
     async fn removed(
         &self,
         hub: &Hub,
         link: &Link,
-        mut told: Management,
+        mut told: Standing,
     ) -> Result<HubEnd, LinkError> {
         let Hub::Paired { id, .. } = hub else {
             return std::future::pending().await;
@@ -914,14 +938,17 @@ impl Dialer {
             if leases.keeps_any() {
                 let _ = blocking(move || leases.recheck_management()).await;
             }
-            match self.store.load_pin(id).await {
-                Ok(Some(pin)) if pin.authorize(now_ms()).is_ok() => {
-                    if pin.management == told {
+            match self.store.standing(id).await {
+                Ok(Some((pin, standing))) if pin.authorize(now_ms()).is_ok() => {
+                    if standing == told {
                         continue;
                     }
-                    let management = pin.management;
-                    match link.control().send(Message::Management { management }) {
-                        Ok(()) => told = management,
+                    let message = Message::Management {
+                        management: standing.management,
+                        tenure: standing.tenure.clone(),
+                    };
+                    match link.control().send(message) {
+                        Ok(()) => told = standing,
                         Err(error) => {
                             tracing::debug!(%hub, %error, "could not tell a hub whether it manages this node");
                         }
