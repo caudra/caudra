@@ -682,8 +682,6 @@ mod tests {
     /// The id of a snippet's first host call.
     const FIRST_CALL: u32 = 0;
     const CALL_KEYED: &str = "a commission must be keyed by the call that requested it";
-    const RECEIPT_FIELD: &str = "receipt";
-    const MESSAGE_ID_FIELD: &str = "message_id";
     const NOT_CANCELLED: &str = "the run was not cancelled";
 
     /// Fails when `text`, a JSON answer, has a key the requester keeps to itself.
@@ -1543,12 +1541,7 @@ mod tests {
                 vec![Arc::new(MessagingModule::for_session(&ctx))],
             );
             let output = resume_run(&gateway, events, &state, run_id, snippet).await;
-            assert_eq!(output.result["commission"], first["commission"]);
-            assert_eq!(
-                output.result[RECEIPT_FIELD][MESSAGE_ID_FIELD],
-                first[RECEIPT_FIELD][MESSAGE_ID_FIELD],
-                "{output:?}"
-            );
+            assert_eq!(output.result, first, "{output:?}");
             assert_eq!(fixture.requested().await, 1);
         });
     }

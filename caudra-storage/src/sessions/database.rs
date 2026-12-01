@@ -173,7 +173,8 @@ macro_rules! call_state_downgrade {
             "INSERT INTO script_calls (run_id, call_id, name, request, replay_safe, seq, ok, \
              result, at_us)\n\
              SELECT run_id, call_id, name, request, replay_safe, seq, ok, result, at_us \
-             FROM script_calls_v64;\nDROP TABLE script_calls_v64;\n"
+             FROM script_calls_v64;\nDROP TABLE script_calls_v64;\n\
+             DROP TABLE commission_keys;\nALTER TABLE commissions DROP COLUMN answer;\n"
         )
     };
 }
@@ -1714,7 +1715,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1748,7 +1749,8 @@ fn full_schema() -> String {
         crate::worktree_origins::TABLE,
         MEMORY_SCHEMA.concat(),
         crate::browser_profiles::TABLES,
-        crate::script_runs::CALL_STATE_COLUMNS
+        crate::script_runs::CALL_STATE_COLUMNS,
+        crate::messages::COMMISSION_ANSWER_SCHEMA
     )
 }
 
@@ -7154,6 +7156,9 @@ fn migrate_to_current(
                 transaction.execute_batch(sql)?;
             }
         }
+        if step.to == 64 {
+            transaction.execute_batch(crate::messages::COMMISSION_ANSWER_SCHEMA)?;
+        }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
             label: COMMIT_PHASE,
@@ -9001,7 +9006,6 @@ mod tests {
     const OLD_CALL_KEPT: &str =
         "a call journaled before schema 64 must load as it was, uncharged and not started";
     const MEMORY_DOWNGRADE: &str = concat!(
-        call_state_downgrade!(),
         call_state_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!()
@@ -18287,6 +18291,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MEMORY_SCHEMA.concat(), "")
                     .replace(crate::browser_profiles::TABLES, "")
@@ -18421,6 +18426,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MEMORY_SCHEMA.concat(), "")
                     .replace(crate::browser_profiles::TABLES, "")
