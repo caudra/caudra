@@ -22,6 +22,8 @@ const MAX_REASON_BYTES: usize = 4 << 10;
 const LONG: &str = r#"Promise.reject("x".repeat(10000)); return 1;"#;
 const GETTER_CALLS: &str =
     r#"Promise.reject({ get sneak() { host("sneak"); return 1; } }); return 1;"#;
+const GETTER_LOGS: &str =
+    r#"Promise.reject({ get sneak() { log("sneak"); return 1; } }); return 1;"#;
 const ONE: &str = "1";
 /// What the hooked prelude's `result` makes of a script that returned 1.
 const RETURNED_ONE: &str = r#"{"result":1}"#;
@@ -93,11 +95,14 @@ fn two_restores_of_one_image_track_rejections_apart() {
 }
 
 /// Describing a rejection reason runs its getters after the script settled, when nothing would
-/// journal a call: one that calls the host ends the run, and no call is issued.
-#[test_case(image(Limits::default()) ; "default_description")]
-#[test_case(hooked() ; "describe_hook")]
-fn a_getter_that_calls_the_host_while_described_ends_the_run(image: Image) {
-    let (run, progress) = start(&image, SEED, GETTER_CALLS, Recorder::default().host());
+/// journal a call: one that calls the host ends the run, and no call is issued or answered.
+#[test_case(image(Limits::default()), GETTER_CALLS ; "default_description")]
+#[test_case(hooked(), GETTER_CALLS ; "describe_hook")]
+#[test_case(image(Limits::default()), GETTER_LOGS ; "a_synchronous_call")]
+fn a_getter_that_calls_the_host_while_described_ends_the_run(image: Image, source: &str) {
+    let recorder = Recorder::default();
+    let (run, progress) = start(&image, SEED, source, recorder.host());
+    assert!(recorder.logs().is_empty(), "{:?}", recorder.logs());
     assert_eq!(
         (progress.state, progress.unhandled, progress.calls.len()),
         (
