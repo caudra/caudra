@@ -44,13 +44,18 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `messaging` | `sessions`, `send`, `publish`, `read`, `work` and the `*_work` calls, `commission`, `commissions` and the `*_commission` calls: [agent messaging](/docs/messaging/), experimental |
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
+| `render` | `html`, `screenshot`: an HTML page shown in the chat, as [HTML previews](/docs/serve/#media-and-html-previews-experimental) describes |
+| `sheet` | `create`, `open`, `write`, `set`, `format`, `read`: `.xlsx` workbooks, computed by IronCalc |
+| `drawing` | `create`, `read`, `add`, `update`, `delete`: Excalidraw `.excalidraw` drawings |
+| `typst` | `check`, `compile`, `preview`: Typst documents compiled to PDF, PNG, or SVG, as [Typst](#typst) describes |
 | `host` | `environment`: the capabilities of the machine that runs commands |
 | `automation` | `list`, `validate`, `history`, `arm`, `disarm`, `delete` |
+| `browser` | `open`, `observe`, `perform`, `read`, `run`, and more: the [built-in browser](/docs/serve/#built-in-browser-experimental) |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
 A call takes its required arguments in order, then one object of options, as in `history.search("flaky test", { scope: "all" })`.
 
-`help` is available alongside `store`, `load`, and `console`. The `code` description has one line per module, and `help` returns the rest as text when the model needs it:
+`help` is available alongside `store`, `load`, and `console`. The `code` description has one line per module that names what the module is for and the words that call for it. `help` returns how to use it as text when the model needs it:
 
 - `await help()` lists every module, and whether this session can reach it now.
 - `await help("history")` returns a module's page with every call's signature.
@@ -282,8 +287,13 @@ These built-in tools are not offered to the model on their own. The model calls 
 | Call | Runs the tool |
 |---|---|
 | `await image.generate(prompt, out, { quality, size, images, aspect_ratio, seed })` | `image_generate` |
+| `await render.<action>(...)` | `html_render` |
+| `await sheet.<action>(...)` | `sheet` |
+| `await drawing.<action>(...)` | `drawing` |
+| `await typst.<action>(...)` | `typst` |
 | `await host.environment()` | `execution_environment` |
 | `await automation.<action>(...)` | `automation` |
+| `await browser.<action>(...)` | `browser` |
 | `await messaging.sessions()` | `list_sessions` |
 | `await messaging.send(target, text, { reply_to })` | `send_message` |
 | `await messaging.publish(text, { topic, broadcast })` | `publish_message` |
@@ -300,6 +310,12 @@ A direct call of one of these tools, on its own or inside `batch`, fails with th
 `image.generate()` draws with the image model picked on the Images page of `/model`. With no pick and no [`[images] model`](/docs/configuration/#images), it uses the first backend you are signed in to. [Image endpoints](/docs/providers/#image-endpoints) lists the backends, how each signs in, and their prices.
 
 Each call saves one PNG and never overwrites a local file, so read the returned `path`. The object also holds `model`, the `<backend>/<model>` that drew the image, and `cost` in US dollars. `cost` is `null` when a subscription paid or the price is unknown. The card header shows both, and the cost counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `image` purpose and toward run budgets. `help("image.generate")` lists the size rules, the quality levels, and how to pass reference images.
+
+### Typst
+
+The `typst` calls work on Typst 0.15.1 documents in the project. `typst.check(path)` compiles a document and writes nothing. `typst.compile(path)` writes a PDF beside the main file, and `{ format: "png" }` or `"svg"` writes one file per page. `typst.preview(path, { pages })` renders up to 8 pages as images that the model sees after the `code` result, so it can check the layout. Every call returns the document's `errors` and `warnings`, each with its file, line, and column.
+
+Each call compiles the whole document in a separate process that gets 60 seconds and 2 GiB of memory. A document reads files only inside the project directory. New Computer Modern, Libertinus Serif, and DejaVu Sans Mono are built in, and system fonts and fonts in the project's `fonts/` folder work too. `check` and `preview` ask as file reads do, and `compile` as a file write for its output. Importing a Typst Universe package that is not in Caudra's cache asks permission to download it from packages.typst.org. The [typst skill](/docs/skills/#typst) teaches the model the syntax and has templates for common documents.
 
 ## pstack scripts
 
@@ -336,7 +352,7 @@ Starting a run needs no permission prompt. The `code` tool is allowed by default
 | `history` in the current project | Allowed |
 | `history` in another project, or `scope: "all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |
 | `decisions.decide()`, `decisions.rerank()` | Allowed |
-| `image`, `host`, `automation` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
+| `image`, `render`, `sheet`, `drawing`, `typst`, `host`, `automation`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
 | `pstack.log()`, an `orch` command that changes the store, `statechart`'s `from-spec` and `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input's folder and the output folder, so file rules and protected paths apply. Plan mode refuses them, because they write files |
 | `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `statechart`'s help and `compare`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |
 | `help()`, `mcp.search()`, `mcp.servers()` | Allowed |

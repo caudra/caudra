@@ -40,7 +40,7 @@ Examples: `await decisions.decide({ body: b }, [{ type: \"score\", name: \"sever
 pub static DOC: ModuleDoc = ModuleDoc {
     cues: &[],
     namespace: DECISIONS_MODULE,
-    summary: "`decisions`: judge or sort what a snippet gathered with the session's decision engine, when one is set up: `decisions.decide`, `decisions.rerank`.",
+    summary: "`decisions`: the session's decision engine, when one is set up; judge, classify, score or rerank what a snippet gathered",
     page: GUIDANCE,
     members: &[
         MemberDoc {

@@ -192,8 +192,9 @@ pub static DOC: ModuleDoc = ModuleDoc {
         "let know",
     ],
     namespace: MESSAGING_MODULE,
-    summary: "`messaging`: communicate with other agents. Send a direct message to an @recipient, reply, broadcast to a topic, commission a peer or report assigned work as done. Use `messaging.sessions` to find peers and `messaging.send` to contact one.",
+    summary: "`messaging`: other agents' sessions; direct messages to an @recipient, replies, topics, broadcasts, commissions, assigned work",
     page: "messaging: this session's peers, as the peer tools reach them. Needs agent messaging and a live local main session. Each call asks and is refused exactly as its peer tool is: every call that sends, reports, or changes a commission or work asks permission and is refused in read-only mode. A profile or `disabled_tools` that turns off one peer tool turns off only the calls it backs. Answers are the objects the peer tools return.\n\
+Find peers with `sessions`, then contact one with `send`.\n\
 Rules:\n\
 - Flagged answers carry a `caution` field. A withheld answer is only the notice text.\n\
 - `send` is for requests and replies to one session, `publish` for events others may act on. Never send a reply that only acknowledges, and answer a topic or broadcast message only when action is needed.\n\

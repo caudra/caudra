@@ -35,7 +35,8 @@ pub struct ModuleDoc {
     /// Request words that suggest this namespace, singular: a plural in the request matches
     /// too. A multi-word cue needs every word.
     pub cues: &'static [&'static str],
-    /// One line, always loaded, so it must be the same for every session.
+    /// One index line, always loaded, so it must be the same for every session: "`name`: what it
+    /// is for; keywords", never how to call it, which `help()` and the cue reminder carry.
     pub summary: &'static str,
     /// What `help("<namespace>")` returns before the member signatures.
     pub page: &'static str,

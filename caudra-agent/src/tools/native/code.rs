@@ -27,8 +27,8 @@ const SNIPPETS: &str = "Run JavaScript or TypeScript in an isolated runtime: com
 const MODULES: &str =
     "- Modules are namespaces of async calls that reach beyond the runtime. `await` each call:";
 const CALLS: &str = "- A call takes its positional arguments, then one options object: `const page = await history.search(\"flaky test\", { scope: \"all\" })`. A call starts when it is made, so `await Promise.all([a(), b()])` runs calls together.";
-const HELP: &str = "- `await help()` lists the modules and what this session can reach now. `help(\"history\")` shows a module's calls, `help(\"history.search\")` one call's full reference, `help(\"github\")` an MCP server's tools. A call a module line says to read `help(...)` for first throws its reference instead of running, until this agent has read it. Then call it again.";
-const READ_FIRST_LEAD: &str = " Before the first ";
+const HELP: &str = "- `await help()` lists the modules and what this session can reach now. Before using a module, read `help(\"<module>\")` for its calls, or `help(\"<module>.<call>\")` for one call's full reference; an MCP server's name works the same way. A call a module line says to read `help(...)` for first throws its reference instead of running, until this agent has read it. Then call it again.";
+const READ_FIRST_LEAD: &str = ". Before the first ";
 const READ_FIRST_JOIN: &str = " or ";
 const READ_FIRST_HELP: &str = ", read ";
 const FAILURES: &str = "- A failed call throws an `Error` and a refused one a `PermissionError`. Catch them to carry on. Calls that ran before a failure keep their effects.";
@@ -46,7 +46,7 @@ pub static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
         .collect::<Vec<_>>()
         .join("\n")
 });
-/// ` Before the first `image.generate`, read `help("image")`.`: what a module line adds when some
+/// `. Before the first `image.generate`, read `help("image")`.`: what a module line adds when some
 /// of its calls need their reference first, which `help("<module>")` shows in full.
 fn read_first_note(doc: &ModuleDoc) -> String {
     let calls: Vec<String> = doc
@@ -203,11 +203,14 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::code::pstack;
 
     const SNIPPET: &str = "return 1";
     /// What the always-loaded description may cost; the rest of every module loads with `help()`.
-    const DESCRIPTION_TOKENS: usize = 1_050;
-    const SUMMARY_CHARS: usize = 260;
+    const DESCRIPTION_TOKENS: usize = 1_000;
+    const SUMMARY_CHARS: usize = 140;
+    const SUMMARY_KEYWORDS: &str = "; ";
+    const HELP_CALL: &str = "help(";
 
     #[test]
     fn the_description_lists_every_module_within_its_budget() {
@@ -218,14 +221,27 @@ mod tests {
         assert!(tokens <= DESCRIPTION_TOKENS, "{tokens}");
     }
 
-    /// Every module documents both layers, and no two share a namespace.
+    /// Every module documents both layers, and no two share a namespace. A summary is an index
+    /// line, what the module is for and then its keywords, never how to call it.
     #[test]
     fn every_module_documents_itself_in_both_layers() {
         let mut namespaces = HashSet::new();
-        for doc in MODULE_DOCS {
+        for doc in MODULE_DOCS.iter().copied().chain([&pstack::DOC]) {
             assert!(namespaces.insert(doc.namespace), "{}", doc.namespace);
             assert!(doc.summary.len() <= SUMMARY_CHARS, "{}", doc.namespace);
-            assert!(doc.summary.starts_with(&format!("`{}`", doc.namespace)));
+            assert!(doc.summary.starts_with(&format!("`{}`: ", doc.namespace)));
+            assert_eq!(
+                doc.summary.matches(SUMMARY_KEYWORDS).count(),
+                1,
+                "{}",
+                doc.namespace
+            );
+            assert!(
+                !doc.summary.contains(&format!("{}.", doc.namespace))
+                    && !doc.summary.contains(HELP_CALL),
+                "{}",
+                doc.namespace
+            );
             assert!(
                 !doc.page.is_empty() && !doc.members.is_empty(),
                 "{}",
