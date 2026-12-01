@@ -6623,6 +6623,7 @@ mod tests {
         Envelope {
             event: AgentEvent::Injected {
                 text: AUTOMATION_PROMPT.into(),
+                message_id: None,
                 task_event: None,
                 peer_event: None,
                 automation_event: Some(origin.clone()),
@@ -7943,6 +7944,7 @@ mod tests {
         assert_eq!(shared.lock().unwrap().permission_mode, PermissionMode::Plan);
         pump.handle(parent_envelope(AgentEvent::Injected {
             text: AUTOPILOT_SUBJECT.into(),
+            message_id: None,
             task_event: None,
             peer_event: None,
             automation_event: None,

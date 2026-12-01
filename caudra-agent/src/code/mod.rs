@@ -9,6 +9,7 @@ pub mod board;
 pub mod decide;
 pub mod declarations;
 pub mod drawing;
+pub mod editors;
 pub mod gateway;
 pub mod history;
 pub mod hosted;

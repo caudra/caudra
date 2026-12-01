@@ -31,6 +31,7 @@ const WHILE_WORKING: &str = "while you were working";
 const WHILE_WAITING: &str = "while you were waiting on background work";
 const REOPENED: &str = "The session has been reopened.";
 const INTERRUPTED_HEADING: &str = "Interrupted:";
+const LINE_MARK: &str = "- ";
 pub const CALL_INTERRUPTED: &str = "Interrupted: Caudra stopped while this call ran. Its effects are unknown and it was not run again.";
 pub const CODE_RESUMES: &str = "Interrupted: Caudra stopped while this `code` run ran. It resumes from its journal and skips the calls it already finished. Its result arrives as a report.";
 const TASK_TOOL: &str = "task";
@@ -947,6 +948,47 @@ pub fn is_resume_nudge(text: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('\n') || rest.starts_with(HEADING_DETAIL_SEPARATOR))
 }
 
+/// Whether `text` is the whole of a reminder [`Interruption::task_nudge`] writes, line by line:
+/// its heading, the sentence on the stop, any interrupted lines under their heading, the
+/// request to reconcile and the closing tag, and nothing else. A task restarted before its
+/// reminder was kept as an observation kept this as its prompt, and only the whole of it tells
+/// that apart from a prompt someone wrote.
+pub fn is_task_nudge(text: &str) -> bool {
+    let Some(body) = text
+        .strip_prefix(NUDGE_OPEN)
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .and_then(|rest| rest.strip_suffix(NUDGE_CLOSE))
+        .and_then(|rest| rest.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    let mut lines = body.split('\n');
+    let stopped = lines.next().is_some_and(|line| {
+        [CRASHED, SHUT_DOWN].into_iter().any(|stopped| {
+            line.strip_prefix(stopped)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .and_then(|rest| rest.strip_prefix(WHILE_WORKING))
+                .and_then(|rest| rest.strip_prefix(". "))
+                == Some(REOPENED)
+        })
+    });
+    if !stopped || lines.next_back() != Some(RECONCILE) {
+        return false;
+    }
+    match lines.next() {
+        None => true,
+        Some(INTERRUPTED_HEADING) => {
+            let listed: Vec<_> = lines.collect();
+            !listed.is_empty()
+                && listed.iter().all(|line| {
+                    line.strip_prefix(LINE_MARK)
+                        .is_some_and(|item| !item.trim().is_empty())
+                })
+        }
+        Some(_) => false,
+    }
+}
+
 /// The reminder a resumed agent reads first, its heading followed by
 /// `detail` when there is one. `None` when nothing it owned was cut off and
 /// it was not working either.
@@ -978,7 +1020,7 @@ pub fn nudge(
         text.push_str(INTERRUPTED_HEADING);
         text.push('\n');
         for line in lines {
-            text.push_str("- ");
+            text.push_str(LINE_MARK);
             text.push_str(line);
             text.push('\n');
         }
@@ -1037,6 +1079,9 @@ mod tests {
     const WORKDIR: &str = "/repo";
     const BARE_HEADING: &str = "# Resumed after interruption";
     const RESUMED_HEADING: &str = "# Resumed after interruption: main turn, 1 task";
+    const PASTED_QUESTION: &str = "why did the build stop?";
+    const LISTED: &str =
+        "background shell `cargo test`: interrupted, outcome unknown, not run again";
 
     fn job(kind: JobKind, owner: JobOwner, background: bool, cause: StopCause) -> InterruptedJob {
         InterruptedJob {
@@ -1226,6 +1271,28 @@ mod tests {
         let nudge = interruption.task_nudge(&interruption.work.jobs[0]);
         assert!(is_resume_nudge(&nudge));
         assert_eq!(nudge.lines().nth(1), Some(BARE_HEADING));
+    }
+
+    fn listing_reminder() -> String {
+        nudge(StopCause::Crash, true, &[LISTED.into()], None).unwrap()
+    }
+
+    #[test_case(nudge(StopCause::Shutdown, true, &[], None).unwrap(); "a_shutdown_with_nothing_listed")]
+    #[test_case(listing_reminder(); "a_crash_with_a_listed_job")]
+    #[test_case(nudge(StopCause::Crash, true, &[LISTED.into(), LISTED.into()], None).unwrap(); "a_crash_with_two_listed_jobs")]
+    fn a_task_reminder_is_told_by_its_whole(text: String) {
+        assert!(is_task_nudge(&text));
+    }
+
+    #[test_case(format!("{NUDGE_OPEN}\n{PASTED_QUESTION}"); "its_heading_over_a_question")]
+    #[test_case(format!("{NUDGE_OPEN}: {PASTED_QUESTION}"); "its_heading_naming_a_question")]
+    #[test_case(format!("{}\n{PASTED_QUESTION}", nudge(StopCause::Shutdown, true, &[], None).unwrap()); "a_whole_reminder_and_a_question")]
+    #[test_case(nudge(StopCause::Shutdown, true, &[], Some(PASTED_QUESTION)).unwrap(); "a_main_reminder_with_a_summary")]
+    #[test_case(nudge(StopCause::Shutdown, false, &[LISTED.into()], None).unwrap(); "a_reminder_while_waiting")]
+    #[test_case([listing_reminder(), listing_reminder()].join("\n"); "two_listing_reminders_pasted")]
+    #[test_case(listing_reminder().replacen(LISTED, &format!("{LISTED}\n{PASTED_QUESTION}"), 1); "a_question_among_the_listed_lines")]
+    fn a_prompt_quoting_a_reminder_is_no_task_reminder(text: String) {
+        assert!(!is_task_nudge(&text));
     }
 
     #[test_case("<system-reminder>\n# Background work\n</system-reminder>"; "another_reminder")]

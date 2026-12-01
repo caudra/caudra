@@ -580,6 +580,7 @@ fn a_click_on_a_delivery_opens_the_inspector_on_its_firing() {
     let _ = app.chats[0].handle_event(
         AgentEvent::Injected {
             text: COURIER_MESSAGE.into(),
+            message_id: None,
             task_event: None,
             peer_event: None,
             automation_event: Some(AutomationEventOrigin {

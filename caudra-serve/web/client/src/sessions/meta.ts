@@ -265,6 +265,7 @@ export const taskTranscriptResultSchema = z.strictObject({
   snapshotId: z.string().nullable().optional(), snapshotChanged: z.boolean().optional(), stableIds: z.boolean().optional(),
   start: count.optional(), end: count.optional(), saved: z.array(z.string()).optional(), settled: z.array(z.string()).optional(),
   finished: z.boolean().optional(), dropped: z.boolean().optional(),
+  notices: z.array(z.strictObject({ eventId: z.string(), event: z.looseObject({ type: z.string() }), messageIndex: count })).optional(),
 })
 /** The `_caudra/event` every structured connection hears when a running
  * task's transcript saved, at most once a second per invocation. A child

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import type { ZodType } from "zod"
 
-import { structuredEventNotificationSchema } from "../acp/structured"
+import { structuredEventNotificationSchema, structuredEventSchema } from "../acp/structured"
 import { GOAL_STATE_FEATURE, REVERT_AT_FEATURE } from "../acp/controls"
 import { shellBackgroundResultSchema, shellConflictSchema, shellControlRequestSchema } from "../acp/shell"
 import { taskOutputRequestSchema, taskOutputSchema } from "../acp/tasks"
@@ -60,6 +60,7 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/task-output-call.json": taskOutputRequestSchema,
   "acp/task-output-event.json": structuredEventNotificationSchema,
   "acp/task-output-result.json": taskOutputSchema,
+  "acp/task-transcript-child-result.json": taskTranscriptResultSchema,
   "acp/task-transcript-end.json": taskTranscriptSchema,
   "acp/task-transcript-invocation.json": taskTranscriptSchema,
   "acp/task-transcript-result.json": taskTranscriptResultSchema,
@@ -100,6 +101,11 @@ describe("Rust session payload contract", () => {
   test("a transcript save reaches the structured event handler", () => {
     const value = JSON.parse(readFileSync(new URL("acp/task-transcript-saved.json", fixtures), "utf8"))
     expect(structuredEventNotificationSchema.parse(value)).toEqual(value)
+  })
+  test("a page's notices are the events their live runs told", () => {
+    const page = taskTranscriptResultSchema.parse(JSON.parse(readFileSync(new URL("acp/task-transcript-child-result.json", fixtures), "utf8")))
+    expect(page.notices?.length).toBe(1)
+    for (const { event } of page.notices ?? []) expect<unknown>(structuredEventSchema.parse(event)).toEqual(event)
   })
   test("names the initialize features in the recording, with revertAt and goal/state negotiated per session", () => {
     const extensions = agentExtensionsSchema.parse(

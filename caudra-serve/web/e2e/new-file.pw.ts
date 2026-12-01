@@ -150,6 +150,7 @@ test("the New menu makes Markdown, spreadsheet and drawing files, never over one
     await create(item, name)
     await expect(dialog).toHaveCount(0)
     await expectTabCount(page, (scope) => scope.locator(`[data-testid="file-tab"][data-path="${name}"]`), 1)
+    if (name === MARKDOWN) await expect(page.getByRole("textbox", { name: `Editor for ${MARKDOWN}`, exact: true })).toBeVisible()
   }
   expect(await readFile(join(root, MARKDOWN), "utf8")).toBe("")
   expect(JSON.parse(await readFile(join(root, "sketch.excalidraw"), "utf8")).type).toBe("excalidraw")

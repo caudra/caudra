@@ -1,4 +1,4 @@
-import type { ExcalidrawElement, NonDeletedExcalidrawElement } from "@excalidraw/excalidraw/element/types"
+import type { ExcalidrawElement, ExcalidrawFrameLikeElement, NonDeleted, NonDeletedExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import type { BinaryFiles } from "@excalidraw/excalidraw/types"
 import { useCallback, useLayoutEffect, useSyncExternalStore } from "react"
 
@@ -6,8 +6,10 @@ import { readDrawing, type DrawingTarget } from "@/drawing/file"
 import { DRAWING_LIMITS } from "@/drawing/limits"
 import { kindOf, textOf, type Fields } from "@/drawing/restore"
 import { byteLength } from "@/composer/draft"
-import { capped, omissions, openDrawing, overBudget, readOnlyReasons, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
+import { capped, drawingFileOf, omissions, openDrawing, overBudget, readOnlyReasons, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
 import { pictureScale } from "@/drawing/work"
+import type { Skeleton } from "@/sheet/draft"
+import { slideFile, type Slide } from "@/drawing/slides"
 import { turns } from "#web/lib/turns"
 import type { DrawingMedia } from "@/media/model"
 import type { DrawingCamera } from "@/media/schema"
@@ -15,7 +17,7 @@ import { mediaRequest } from "./client"
 import { cutFrameNames, shownArea } from "./drawing-area"
 import { DRAWING_FONT_FOLDERS } from "./drawing-fonts"
 import { undecodedImages } from "./drawing-images"
-import { BUSY, EMPTY_DRAWING, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, NO_EXPORT, PAINT_FAILED, RESTORE_CUTS, UNPRICED_SCALE } from "./drawing-words"
+import { BUSY, EMPTY_DRAWING, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, NO_EXPORT, NO_FRAME, PAINT_FAILED, RESTORE_CUTS, UNPRICED_SCALE } from "./drawing-words"
 import { images } from "./image-store"
 
 declare const __DRAWING_ASSETS__: string
@@ -46,6 +48,7 @@ const MAX_WAITING = 8
 const MAX_NAMED_ELEMENTS = 5
 const KEY_PREFIX = "drawing:"
 const TEXT = "text"
+const FRAMES: ReadonlySet<string> = new Set(["frame", "magicframe"])
 const NO_UNSUBSCRIBE = () => {}
 const NOTHING_LEFT_OUT: LeftOutCounts = new Map()
 
@@ -53,13 +56,15 @@ type Excalidraw = typeof import("@excalidraw/excalidraw")
 
 /** How a drawing is pictured: in which theme, in at most how many pixels, with each side at most
  * `side` pixels, enlarged at most `enlarge` times, and framing only `camera`, an area of the scene,
- * when given rather than the whole drawing. */
+ * when given rather than the whole drawing. With `frame`, the id of a frame, it draws that frame as
+ * a slide: clipped to the frame, with neither its name nor its outline. */
 export interface PictureOptions {
   theme: "light" | "dark"
   pixels: number
   side?: number
   enlarge?: number
   camera?: DrawingCamera
+  frame?: string
 }
 
 /** A drawing that opened to draw. */
@@ -121,7 +126,7 @@ function servedHere(url: URL | string): boolean {
  * drawing. Throws `NotDrawn` when restore would leave out an element the file draws, the export would
  * draw at a larger scale than the estimate priced, or the package fails or fails to draw an element,
  * and `EmptyDrawing` when nothing is left to draw. */
-async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge, camera }: PictureOptions): Promise<Picture> {
+async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge, camera, frame }: PictureOptions): Promise<Picture> {
   const { elements, background, files, images, area } = drawing.scene
   const excalidraw = await loadExcalidraw()
   const { exportScene, restoreElements, Fonts } = excalidraw
@@ -130,6 +135,8 @@ async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge,
   if (lost) throw new NotDrawn(lost)
   const kept = restored.filter((element) => !element.isDeleted)
   if (kept.length === 0) throw new EmptyDrawing()
+  const exportingFrame = frame === undefined ? null : (kept.find(({ id, type }) => id === frame && FRAMES.has(type)) as NonDeleted<ExcalidrawFrameLikeElement> | undefined)
+  if (exportingFrame === undefined) throw new NotDrawn(NO_FRAME)
   await inPackage(() => Fonts.loadElementsFonts(kept))
   const framed = camera ?? (await inPackage(() => shownArea(kept, excalidraw)))
   const cutNames = await inPackage(() => cutFrameNames(kept, excalidraw))
@@ -156,6 +163,7 @@ async function picture(drawing: DrawableDrawing, { theme, pixels, side, enlarge,
         y: framed.y,
         width: framed.width,
         height: framed.height,
+        exportingFrame,
         environment: { createImage: () => watchedImage(unloaded) },
       },
     })
@@ -227,9 +235,9 @@ export async function editRefusal(text: string, theme: PictureOptions["theme"]):
 }
 
 /** The key the page keeps the picture of the drawing whose file hashes to `hash` under. */
-export function pictureKey(hash: string, { theme, pixels, side = DRAWING_LIMITS.pictureSide, enlarge = DRAWING_LIMITS.pictureScale, camera }: PictureOptions): string {
-  const frame = camera ? `:${camera.x},${camera.y},${camera.width},${camera.height}` : ""
-  return `${KEY_PREFIX}${hash}:${theme}:${pixels}:${side}:${enlarge}${frame}`
+export function pictureKey(hash: string, { theme, pixels, side = DRAWING_LIMITS.pictureSide, enlarge = DRAWING_LIMITS.pictureScale, camera, frame }: PictureOptions): string {
+  const area = camera ? `:${camera.x},${camera.y},${camera.width},${camera.height}` : ""
+  return `${KEY_PREFIX}${hash}:${theme}:${pixels}:${side}:${enlarge}${area}${frame === undefined ? "" : `#${JSON.stringify(frame)}`}`
 }
 
 /** A PNG of `drawing`, whose file hashes to `hash`, drawn once and kept with the page's images.
@@ -273,10 +281,48 @@ export async function itemPicture(item: DrawingMedia, target: DrawingTarget, opt
  * and drawn smaller while it holds over `bytes`. Throws `NotDrawn` for a drawing that does not draw. */
 export async function attachedPicture(item: DrawingMedia, target: DrawingTarget, bytes: number): Promise<{ blob: Blob; omitted: readonly string[] }> {
   const { hash, drawing } = await drawableItem(item, target)
+  return fittedPicture(hash, drawing, bytes)
+}
+
+/** A PNG of `drawing` to attach to a prompt, as `attachedPicture` draws one, and what it shows as
+ * empty boxes. `hash` names what the drawing holds, as the hash of its file does. */
+export async function fittedPicture(hash: string, drawing: DrawableDrawing, bytes: number, framing: Pick<PictureOptions, "camera" | "frame"> = {}): Promise<{ blob: Blob; omitted: readonly string[] }> {
   for (let side = ATTACHED_SIDE; ; side = Math.floor(side * ATTACHED_SHRINK)) {
-    const blob = await drawingPicture(hash, drawing, { theme: "light", pixels: side * side, side, enlarge: 1 })
+    const blob = await drawingPicture(hash, drawing, { theme: "light", pixels: side * side, side, enlarge: 1, ...framing })
     if (blob.size <= bytes || side <= MIN_ATTACHED_SIDE) return { blob, omitted: omissions(pictureLeftOut(blob)) }
   }
+}
+
+/** A PNG of the elements `skeletons` describe, alone, as `drawingPicture` draws a drawing, kept under
+ * `hash`: what a call the model is still writing would add. The package makes the elements, and the
+ * drawing they make passes the gate a drawing file does. Throws `NotDrawn` when they do not draw. */
+export async function draftPicture(hash: string, skeletons: readonly Skeleton[], options: PictureOptions, signal?: AbortSignal): Promise<Blob> {
+  const { convertToExcalidrawElements } = await loadExcalidraw()
+  const elements = await inPackage(() => convertToExcalidrawElements(skeletons as never, { regenerateIds: false }))
+  return drawingPicture(hash, gatedDrawing(drawingFileOf(elements), options.pixels), options, signal)
+}
+
+/** The drawing file `text` opened to draw in `pixels`, past the gate a viewer checks a drawing
+ * against. Throws `NotDrawn` with the reason it does not draw. */
+export function gatedDrawing(text: string, pixels: number, camera?: DrawingCamera): DrawableDrawing {
+  const drawing = openDrawing(text, byteLength(text))
+  if ("refused" in drawing) throw new NotDrawn(drawing.refused)
+  const reason = readOnlyReasons(drawing)[0] ?? overBudget(drawing.scene, pixels, camera)
+  if (reason) throw new NotDrawn(reason)
+  return drawing
+}
+
+/** The area `slide`'s frame covers, for a picture to frame. */
+export function slideCamera({ box }: Slide): DrawingCamera {
+  return { x: box.left, y: box.top, width: box.width, height: box.height }
+}
+
+/** A PNG of `slide` of the parsed drawing file `file`, whose text hashes to `hash`: the frame alone,
+ * clipped to its edge, checked against the limits with only what overlaps it. Throws `NotDrawn`
+ * with why the slide does not draw. */
+export async function slidePicture(hash: string, file: Fields, slide: Slide, options: PictureOptions, signal?: AbortSignal): Promise<Blob> {
+  const camera = slideCamera(slide)
+  return drawingPicture(hash, gatedDrawing(slideFile(file, slide), options.pixels, camera), { ...options, camera, frame: slide.id }, signal)
 }
 
 /** The object URL of the picture `key` names once the page holds it, kept while shown. */

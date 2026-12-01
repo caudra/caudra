@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { Refused, signedIn } from "@/lib/api"
+import { bodyWithin, Refused, signedIn } from "@/lib/api"
 
 const CONFLICT = 409
 const CONFLICT_TEXT = "Conflict"
@@ -10,6 +10,7 @@ const REFUSAL_BYTES = 4 * 1024
 const CHUNK_BYTES = 1024
 const CHUNKS = 64
 const LETTER = 0x78
+const STOPPED = "The read stopped."
 
 async function refusal(response: Response, refusalBytes?: number): Promise<Refused> {
   const send = signedIn(async () => response, { getItem: () => null, setItem: () => undefined, removeItem: () => undefined }, refusalBytes)
@@ -64,4 +65,27 @@ test("a refusal past the bytes its sender reads gives only its status, and its b
   expect(refused.message).toBe(`${CONFLICT} ${CONFLICT_TEXT}`)
   expect(taken.stopped).toBe(true)
   expect(taken.chunks).toBeLessThan(CHUNKS)
+})
+
+test("a body whose stream fails mid-read rejects its reader alone, and leaves no rejection unhandled", async () => {
+  const unhandled: unknown[] = []
+  const record = (reason: unknown) => unhandled.push(reason)
+  process.on("unhandledRejection", record)
+  try {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(CHUNK_BYTES).fill(LETTER))
+      },
+      pull(controller) {
+        controller.error(new Error(STOPPED))
+      }
+    })
+
+    await expect(bodyWithin(new Response(body), CHUNK_BYTES * CHUNKS)).rejects.toThrow(STOPPED)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(unhandled).toEqual([])
+  } finally {
+    process.off("unhandledRejection", record)
+  }
 })

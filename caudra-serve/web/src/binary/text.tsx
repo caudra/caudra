@@ -1,7 +1,10 @@
-import { lazy, Suspense, useEffect, useId, useMemo, useState } from "react"
+import { lazy, Suspense, useEffect, useId, useState } from "react"
 
-import { decode, defaultEncoding, ENCODING_LABELS, ENCODINGS, type Encoding } from "./encoding"
+import { workerAnswer } from "#web/lib/worker-answer"
+import { errorMessage } from "@/lib/error-message"
+import { ENCODING_LABELS, ENCODINGS, type Encoding } from "./encoding"
 import { PANE, SIDES, type BinarySideName, type BinarySource } from "./source"
+import { NOT_COMPARED_AS_TEXT, TEXT_DEADLINE_MS, TEXT_TOO_LONG, type TextAnswer, type TextRequest } from "./text-diff"
 
 const DiffView = lazy(() => import("#web/diff/view"))
 
@@ -23,12 +26,20 @@ export function EncodingPicker({ value, onChange }: { value: Encoding; onChange:
   </span>
 }
 
-/** Both sides of a binary diff decoded as text and compared line by line, read-only. The
- * encoding starts as the one the new side, or the old where there is no new, looks like. */
+/** What the text worker answers `request`, ended once it answers, `signal` aborts, or
+ * `TEXT_DEADLINE_MS` passes. */
+export function textAnswer(worker: Worker, request: TextRequest, signal: AbortSignal): Promise<TextAnswer> {
+  return workerAnswer<TextAnswer>(worker, request, signal, TEXT_DEADLINE_MS, TEXT_TOO_LONG, NOT_COMPARED_AS_TEXT)
+}
+
+/** Both sides of a binary diff decoded as text and compared line by line, read-only, off the
+ * page's thread. The encoding starts as the one the new side, or the old where there is no new,
+ * looks like. */
 export function BinaryText({ source }: { source: BinarySource }) {
   const [read, setRead] = useState<Read | null>(null)
   const [error, setError] = useState("")
   const [chosen, setChosen] = useState<Encoding | null>(null)
+  const [answer, setAnswer] = useState<TextAnswer | null>(null)
   useEffect(() => {
     setRead(null)
     setError("")
@@ -40,16 +51,27 @@ export function BinaryText({ source }: { source: BinarySource }) {
       return [side, size == null ? undefined : size ? await source.read!(side, 0, size, signal) : EMPTY] as const
     })).then(
       sides => { if (!signal.aborted) setRead(Object.fromEntries(sides)) },
-      problem => { if (!signal.aborted) setError(problem instanceof Error ? problem.message : String(problem)) },
+      problem => { if (!signal.aborted) setError(errorMessage(problem)) },
     )
     return () => controller.abort()
   }, [source])
-  const encoding = chosen ?? defaultEncoding(read?.new ?? read?.old ?? EMPTY)
-  const texts = useMemo(() => read && { old: decode(read.old ?? EMPTY, encoding), next: decode(read.new ?? EMPTY, encoding) }, [read, encoding])
+  useEffect(() => {
+    setAnswer(null)
+    if (!read) return
+    const controller = new AbortController()
+    const { signal } = controller
+    textAnswer(new Worker(new URL("./text.worker.ts", import.meta.url), { type: "module" }), { old: read.old ?? null, next: read.new ?? null, encoding: chosen }, signal).then(
+      found => { if (!signal.aborted) setAnswer(found) },
+      problem => { if (!signal.aborted) setError(errorMessage(problem)) },
+    )
+    return () => controller.abort()
+  }, [read, chosen])
+  const encoding = chosen ?? answer?.encoding
   return <div className={PANE}>
-    <div className="flex flex-wrap items-center gap-2 border-b p-2"><EncodingPicker value={encoding} onChange={setChosen} /></div>
+    <div className="flex flex-wrap items-center gap-2 border-b p-2">{encoding && <EncodingPicker value={encoding} onChange={setChosen} />}</div>
     {error ? <p role="alert" className={`${NOTE} text-destructive`}>{error}</p>
-      : !texts ? <p role="status" className={`${NOTE} text-muted-foreground`}>{READING}</p>
-      : <Suspense fallback={<p role="status" className={`${NOTE} text-muted-foreground`}>{READING}</p>}><DiffView path={source.path} old={texts.old} next={texts.next} /></Suspense>}
+      : !answer ? <p role="status" className={`${NOTE} text-muted-foreground`}>{READING}</p>
+      : "refused" in answer ? <p role="alert" className={`${NOTE} text-muted-foreground`}>{answer.refused}</p>
+      : <Suspense fallback={<p role="status" className={`${NOTE} text-muted-foreground`}>{READING}</p>}><DiffView path={source.path} old={answer.old} next={answer.next} structure={answer.structure} /></Suspense>}
   </div>
 }

@@ -73,7 +73,9 @@ export function useOpenInTab(source?: TabId) {
 }
 
 /** Adds `attachment` to the open session's draft, with a toast that shows the chat and the notes
- * the model reads beside its images. */
+ * the model reads beside its images. Open chat takes the focus out of the toast first: the toaster
+ * hands it back to where it was before once it leaves, which would otherwise be on the reader's next
+ * click, into the prompt. */
 export function useAddToChat() {
   const phone = usePhoneLayout()
   const { sessionId, setPanel } = usePanel()
@@ -83,7 +85,7 @@ export function useAddToChat() {
     if (!sessionId || !addAttachments(sessionId, attachments)) return false
     const added = attachments.length === 1 ? attachments[0]!.name : counted(attachments.length, "file", "files")
     const notes = attachments.flatMap(attachment => (attachment.kind === "image" && attachment.note ? [attachment.note] : []))
-    toast.success(`Added ${added} to the chat`, { description: notes.join(" ") || undefined, action: { label: "Open chat", onClick: () => { focusTab(chatTabId(sessionId)); if (phone) setPanel("chat") } } })
+    toast.success(`Added ${added} to the chat`, { description: notes.join(" ") || undefined, action: { label: "Open chat", onClick: event => { event.currentTarget.blur(); focusTab(chatTabId(sessionId)); if (phone) setPanel("chat") } } })
     return true
   }
 }

@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, jest, test } from "bun:test"
 
-import { ANSWER_WAIT_MS, createRegistration, DELETE_KEY, NO_ANSWER, PREFERENCE_KEY, PUSH_PATH, REGISTRATION_RETRIES, STATUS_KEY, VAPID_PATH, pushFailure, type RegistrationDeps } from "./registration"
+import { Refused } from "@/lib/api"
+
+import {
+  ANSWER_WAIT_MS, createRegistration, DELETE_KEY, DISTRIBUTOR_REQUIRED, GOOGLE_NO_ANSWER, GOOGLE_UNAVAILABLE, googleRefused, MISSED_PATH, NO_ANSWER,
+  PREFERENCE_KEY, PUSH_PATH, REGISTRATION_FAILED, REGISTRATION_RETRIES, STATUS_KEY, VAPID_PATH, pushFailure, type RegistrationDeps,
+} from "./registration"
 
 const KEY = "server-vapid-key"
 const SUBSCRIPTION = { endpoint: "https://push.example/subscription", p256dh: "public-key", auth: "auth-secret" }
@@ -8,6 +13,8 @@ const DISABLED = JSON.stringify({ reason: "disabled", message: "Push notificatio
 const UNAVAILABLE = JSON.stringify({ reason: "unavailable", message: "Push notifications could not start on the running server." })
 const UNEXPLAINED = "Conflict"
 const OFFLINE = "Network request failed"
+const CURSOR = 1_764_000_000_000_000
+const GENERATION = 3
 
 function setup(preference: boolean | null = true) {
   const storage = new Map<string, string>()
@@ -259,4 +266,86 @@ describe("push registration", () => {
     expect(first.storage.get(PREFERENCE_KEY)).toBe("true")
     expect(second.requests.every(({ init }) => init?.method !== "PUT")).toBe(true)
   })
+
+  test("Google that never answers says to let Play services run in the background", async () => {
+    jest.useFakeTimers()
+    const { registration, deps } = setup()
+    deps.kind = () => "fcm"
+    const registrations = countRegistrations(deps)
+    await registration.start()
+    for (let attempt = 0; attempt < REGISTRATION_RETRIES; attempt++) await registrations.after(ANSWER_WAIT_MS * 2 ** attempt)
+    jest.advanceTimersByTime(ANSWER_WAIT_MS * 2 ** REGISTRATION_RETRIES)
+    expect(registration.state.getState()).toMatchObject({ status: "error", detail: GOOGLE_NO_ANSWER, failure: { kind: "push-service-silent" } })
+  })
+
+  test.each([
+    ["unifiedpush", "ACTION_REQUIRED", DISTRIBUTOR_REQUIRED, "no-distributor"],
+    ["fcm", "ACTION_REQUIRED", GOOGLE_UNAVAILABLE, "no-distributor"],
+    ["fcm", "GOOGLE:PHONE_REGISTRATION_ERROR", googleRefused("PHONE_REGISTRATION_ERROR"), "push-service"],
+    ["fcm", "INTERNAL_ERROR", REGISTRATION_FAILED, "push-service"],
+  ] as const)("a %s registration failing with %s says what to do", (kind, reason, detail, failure) => {
+    const { registration, deps } = setup()
+    deps.kind = () => kind
+    registration.failed(reason)
+    expect(registration.state.getState()).toMatchObject({ status: "error", detail, failure: { kind: failure } })
+  })
+
+  test("a first registration starts the phone's record at the server's newest alert", async () => {
+    const { registration, deps } = setup()
+    const record = alertRecord(deps, false)
+    deps.request = async (path) => path === MISSED_PATH ? Response.json({ cursor: CURSOR, alerts: [] }) : new Response(null, { status: 204 })
+    await registration.registered(SUBSCRIPTION)
+    expect(await record.marked.promise).toEqual(["seed", GENERATION, CURSOR])
+  })
+
+  test("registering again at launch leaves a record that holds a cursor alone, so other servers' missed alerts still post", async () => {
+    const { registration, deps, requests } = setup()
+    const record = alertRecord(deps, true)
+    await registration.registered(SUBSCRIPTION)
+    await Promise.resolve()
+    expect(requests.map(({ path }) => path)).not.toContain(MISSED_PATH)
+    expect(record.marks).toEqual([])
+  })
+
+  test("acknowledging marks the server's alerts seen under the record it read first", async () => {
+    const { registration, deps } = setup()
+    const record = alertRecord(deps, true)
+    deps.request = async () => Response.json({ cursor: CURSOR, alerts: [] })
+    await registration.acknowledge()
+    expect(record.marks).toEqual([["seen", GENERATION, CURSOR]])
+  })
+
+  test("an acknowledgement answered after push was turned off changes nothing", async () => {
+    const { registration, deps } = setup()
+    const record = alertRecord(deps, true)
+    const answer = Promise.withResolvers<Response>()
+    deps.request = (path) => path === MISSED_PATH ? answer.promise : Promise.resolve(new Response(null, { status: 204 }))
+    const acknowledged = registration.acknowledge()
+    await registration.setEnabled(false)
+    answer.resolve(Response.json({ cursor: CURSOR, alerts: [] }))
+    await acknowledged
+    expect(record.marks).toEqual([])
+  })
+
+  test("a server too old to keep missed alerts leaves the phone's record alone", async () => {
+    const { registration, deps } = setup()
+    const record = alertRecord(deps, true)
+    deps.request = async (path) => { if (path === MISSED_PATH) throw new Refused("Not Found", 404); return new Response(null, { status: 204 }) }
+    expect(await registration.missedCursor()).toBeNull()
+    await registration.acknowledge()
+    expect(record.marks).toEqual([])
+  })
 })
+
+/** A phone's alert record that notes each cursor handed to it, resolving `marked` at the first. */
+function alertRecord(deps: RegistrationDeps, seeded: boolean) {
+  const marks: [string, number, number][] = []
+  const marked = Promise.withResolvers<[string, number, number]>()
+  const mark = (kind: string) => (generation: number, cursor: number) => {
+    marks.push([kind, generation, cursor])
+    marked.resolve([kind, generation, cursor])
+    return true
+  }
+  deps.alerts = { read: () => ({ generation: GENERATION, seeded }), seed: mark("seed"), seen: mark("seen") }
+  return { marks, marked }
+}

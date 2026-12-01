@@ -40,13 +40,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::TEST_PUSH_PATH;
 use super::api::{
-    FOLLOW_PATH, FOLLOWS_PATH, NEWER_FOLLOW, NOT_A_DEVICE, PUSH_DISABLED, PUSH_UNAVAILABLE,
-    PushOff, PushStatus, SELF_PUSH_PATH, TEST_BODY, TEST_URL, TOO_MANY_FOLLOWS, TestOutcome,
-    TestReceipt, UNKNOWN_SESSION, UNREADABLE_PROBE, UNREADABLE_SUBSCRIPTION, VAPID_PATH,
+    FOLLOW_PATH, FOLLOWS_PATH, MISSED_PATH, NEWER_FOLLOW, NOT_A_DEVICE, PUSH_DISABLED,
+    PUSH_UNAVAILABLE, PushOff, PushStatus, SELF_PUSH_PATH, TEST_BODY, TEST_URL, TOO_MANY_FOLLOWS,
+    TestOutcome, TestReceipt, UNKNOWN_SESSION, UNREADABLE_PROBE, UNREADABLE_SUBSCRIPTION,
+    VAPID_PATH,
 };
 use super::encryption::tests::{UNCOMPRESSED_POINT, open};
 use super::encryption::{AUTH_BYTES, PUBLIC_KEY_BYTES};
 use super::follows::{FollowKey, MAX_FOLLOWS, Timing};
+use super::ledger::Missed;
+use super::ledger::wire::{ALERT_FIELD, AT_FIELD, SEQ_FIELD};
 use super::live::{LIVE_KIND, LIVE_TTL, topic};
 use super::triggers::{
     APP_URL_PREFIX, ASK_BURST, FINISH_GRACE, FINISHED_BODY, KEEP_FOR, PERMISSION_BODY,
@@ -54,16 +57,19 @@ use super::triggers::{
 };
 use super::vapid::KEY_DIRECTORY;
 use super::{
-    AES128GCM, Live, LiveNotifier, Registration, TOPIC, TTL, Topic, URGENCY, URGENCY_HIGH,
-    URGENCY_NORMAL, WebPush,
+    AES128GCM, Live, LiveNotifier, Notifier, Registration, TOPIC, TTL, Topic, URGENCY,
+    URGENCY_HIGH, URGENCY_NORMAL, WebPush,
 };
 use crate::Access;
-use crate::devices::{DEVICES_PATH, DeviceId};
+use crate::acp_socket::{SOCKET_LIMITS, Sockets};
+use crate::auth::Principal;
+use crate::device_sessions::DeviceSessions;
+use crate::devices::{DEVICES_PATH, DeviceId, Devices};
 use crate::events::{Activity, StatusFeed};
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::SELF_NODE;
-use crate::notification_policy::{NOTIFICATIONS_PATH, SESSION_NOTIFICATIONS_PATH};
-use crate::test_server::{TestServer, no_status};
+use crate::notification_policy::{NOTIFICATIONS_PATH, SESSION_NOTIFICATIONS_PATH, SessionPolicy};
+use crate::test_server::{TestServer, echo, no_status, projects_of};
 use caudra_proxy::tls::crypto_provider;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -146,6 +152,14 @@ const SILENT: &str = "silent";
 const MUTED_FIELD: &str = "muted";
 const SNOOZED_UNTIL_FIELD: &str = "snoozed_until";
 const QUIET_FIELD: &str = "quiet";
+const CURSOR_FIELD: &str = "cursor";
+const ALERTS_FIELD: &str = "alerts";
+const RESOLVED_FIELD: &str = "resolved";
+const PAYLOAD_FIELD: &str = "payload";
+const PERMISSION_ALERT: &str = "permission";
+const FAILED_ALERT: &str = "failed";
+const AFTER_QUERY: &str = "after";
+const SECOND_DEVICE_PATH: &str = "/second";
 /// Every change is sent at once, and a turn ends soon after it rests.
 const FAST: Timing = Timing {
     spacing: Duration::ZERO,
@@ -659,6 +673,8 @@ fn push_vapid_key_is_an_uncompressed_point() {
 #[test_case(Method::GET, FOLLOWS_PATH, PushOff::Disabled ; "follows_disabled")]
 #[test_case(Method::PUT, FOLLOW_PATH, PushOff::Disabled ; "follow_disabled")]
 #[test_case(Method::DELETE, FOLLOW_PATH, PushOff::Disabled ; "unfollow_disabled")]
+#[test_case(Method::GET, MISSED_PATH, PushOff::Disabled ; "missed_disabled")]
+#[test_case(Method::GET, MISSED_PATH, PushOff::Unavailable ; "missed_unavailable")]
 #[test_case(Method::GET, VAPID_PATH, PushOff::Unavailable ; "vapid_unavailable")]
 #[test_case(Method::PUT, SELF_PUSH_PATH, PushOff::Unavailable ; "subscribe_unavailable")]
 #[test_case(Method::DELETE, SELF_PUSH_PATH, PushOff::Unavailable ; "unsubscribe_unavailable")]
@@ -1162,4 +1178,305 @@ fn a_quiet_finish_is_marked_and_not_urgent() {
     let payload = subscriber.read(&pushed);
     assert_eq!(payload[BODY_FIELD], FINISHED_BODY);
     assert_eq!(payload[QUIET_FIELD], true);
+}
+
+/// The alerts the server logged for the device of `token`, after `after`.
+fn missed(server: &TestServer, token: &str, after: Option<u64>) -> Value {
+    let path = match after {
+        Some(after) => format!("{MISSED_PATH}?{AFTER_QUERY}={after}"),
+        None => MISSED_PATH.to_owned(),
+    };
+    let reply = server.send(Method::GET, &path, |request| request.bearer_auth(token));
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+#[test]
+fn missed_push_api_lists_what_was_pushed_after_the_cursor() {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let session = SessionId::generate();
+    working(&status, session, PaneState::Working);
+    let server = TestServer::start_with_access_and_status(service.access(), status.clone());
+    let token = server.device_token();
+    let subscriber = Subscriber::new();
+    subscribe(&server, &token, &subscriber.registration(&service.endpoint));
+    let start = missed(&server, &token, None);
+    let before = Timestamp::now().as_second();
+
+    working(&status, session, PERMISSION);
+
+    let pushed = subscriber.read(&service.received.recv_timeout(WAIT).expect(NO_PUSH));
+    let cursor = start[CURSOR_FIELD].as_u64().unwrap();
+    let listed = missed(&server, &token, Some(cursor));
+    let again = missed(&server, &token, None);
+    let seq = pushed[SEQ_FIELD].as_u64().unwrap();
+    assert_eq!(start[ALERTS_FIELD], json!([]));
+    assert!(seq > cursor);
+    assert!(pushed[AT_FIELD].as_i64().unwrap() >= before);
+    assert_eq!(pushed[ALERT_FIELD], PERMISSION_ALERT);
+    assert_eq!(
+        listed,
+        json!({
+            CURSOR_FIELD: seq,
+            ALERTS_FIELD: [{
+                SEQ_FIELD: seq,
+                AT_FIELD: pushed[AT_FIELD],
+                RESOLVED_FIELD: false,
+                PAYLOAD_FIELD: pushed.clone(),
+            }],
+        })
+    );
+    assert_eq!(again, json!({CURSOR_FIELD: seq, ALERTS_FIELD: []}));
+    assert_eq!(missed(&server, &token, Some(seq))[ALERTS_FIELD], json!([]));
+}
+
+#[test]
+fn missed_push_api_without_a_subscription_answers_the_clock() {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start_with_access(service.access());
+    let token = server.device_token();
+    let now = u64::try_from(Timestamp::now().as_microsecond()).unwrap();
+
+    let answered = missed(&server, &token, Some(0));
+
+    assert!(answered[CURSOR_FIELD].as_u64().unwrap() >= now);
+    assert_eq!(answered[ALERTS_FIELD], json!([]));
+}
+
+#[test_case(true, StatusCode::FORBIDDEN ; "command_line")]
+#[test_case(false, StatusCode::UNAUTHORIZED ; "nobody")]
+fn missed_push_api_needs_a_device(command_line: bool, expected: StatusCode) {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start_with_access(service.access());
+    let secret = server.server.secret().expose().to_owned();
+
+    let reply = server.send(Method::GET, MISSED_PATH, |request| {
+        if command_line {
+            request.bearer_auth(&secret)
+        } else {
+            request
+        }
+    });
+
+    assert_eq!(reply.status, expected);
+    if command_line {
+        assert_eq!(reply.body, NOT_A_DEVICE);
+    }
+}
+
+/// A notifier of its own that pushes what `feed` tells to `service`, with
+/// the sockets and session settings it reads.
+struct Rig {
+    push: Arc<WebPush>,
+    devices: Arc<Devices>,
+    sockets: Arc<Sockets>,
+    settings: Arc<DeviceSessions>,
+    _runtime: Runtime,
+}
+
+impl Rig {
+    fn start(
+        server: &TestServer,
+        service: &PushService,
+        feed: &StatusFeed,
+        stop: &CancellationToken,
+    ) -> Self {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let push = Arc::new(
+            WebPush::local(server.state_dir.persistent_path(), service.roots.clone()).unwrap(),
+        );
+        let sockets = Arc::new(Sockets::new(SOCKET_LIMITS));
+        let settings = Arc::new(DeviceSessions::load(server.state_dir.persistent_path()));
+        let live = Arc::new(Live::new(
+            feed.clone(),
+            None,
+            server.state_dir.clone(),
+            FAST,
+            Timestamp::now,
+        ));
+        let _context = runtime.enter();
+        Notifier {
+            host: echo(),
+            live,
+            push: Arc::clone(&push),
+            devices: Arc::clone(server.server.auth.devices()),
+            device_sessions: Arc::clone(&settings),
+            sockets: Arc::clone(&sockets),
+            feed: feed.clone(),
+            links: None,
+            browsers: projects_of(&server.state_dir).browsers(),
+        }
+        .start(stop.clone());
+        Self {
+            push,
+            devices: Arc::clone(server.server.auth.devices()),
+            sockets,
+            settings,
+            _runtime: runtime,
+        }
+    }
+
+    /// What was logged for `device` at the subscription it holds.
+    fn missed(&self, device: &DeviceId) -> Missed {
+        self.push
+            .ledger
+            .missed(&self.devices, device, Some(0), Timestamp::now())
+    }
+
+    /// The `(alert, resolved)` of each alert logged for `device`, oldest
+    /// first.
+    fn logged(&self, device: &DeviceId) -> Vec<(Value, bool)> {
+        self.missed(device)
+            .alerts
+            .into_iter()
+            .map(|alert| {
+                let payload: Value = serde_json::from_slice(&alert.payload).unwrap();
+                (payload[ALERT_FIELD].clone(), alert.resolved)
+            })
+            .collect()
+    }
+}
+
+/// A device of `server` subscribed at `endpoint`, as its app is.
+fn subscribed_device(server: &TestServer, endpoint: &str) -> (DeviceId, Subscriber) {
+    let token = server.device_token();
+    let device = DeviceId::try_from(server.device_id(&token)).unwrap();
+    let subscriber = resubscribe(server, &device, endpoint);
+    (device, subscriber)
+}
+
+#[test]
+fn alerts_carry_a_growing_seq_and_each_is_logged_as_pushed() {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start();
+    let feed = no_status();
+    let session = SessionId::generate();
+    working(&feed, session, PaneState::Working);
+    let stop = CancellationToken::new();
+    let rig = Rig::start(&server, &service, &feed, &stop);
+    let (device, subscriber) = subscribed_device(&server, &service.endpoint);
+    let before = Timestamp::now().as_second();
+
+    working(&feed, session, PERMISSION);
+    let asked = subscriber.read(&service.received.recv_timeout(WAIT).expect(NO_PUSH));
+    working(&feed, session, PaneState::Error);
+    service.received.recv_timeout(WAIT).expect(NO_PUSH);
+
+    let missed = rig.missed(&device);
+    let logged: Vec<Value> = missed
+        .alerts
+        .iter()
+        .map(|alert| serde_json::from_slice(&alert.payload).unwrap())
+        .collect();
+    let seqs: Vec<u64> = missed.alerts.iter().map(|alert| alert.stamp.seq).collect();
+    assert_eq!(logged[0], asked);
+    assert_eq!(
+        logged
+            .iter()
+            .map(|pushed| pushed[SEQ_FIELD].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        seqs
+    );
+    assert!(seqs[0] < seqs[1]);
+    assert!(asked[AT_FIELD].as_i64().unwrap() >= before);
+    assert!(logged[1][AT_FIELD].as_i64() >= asked[AT_FIELD].as_i64());
+    assert_eq!(
+        rig.logged(&device),
+        [
+            (json!(PERMISSION_ALERT), true),
+            (json!(FAILED_ALERT), false)
+        ]
+    );
+    stop.cancel();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Skipped {
+    OpenSocket,
+    Muted,
+}
+
+/// A device the alert skips gets nothing logged, while another device
+/// gets the push.
+#[test_case(Skipped::OpenSocket ; "open_socket")]
+#[test_case(Skipped::Muted ; "withheld")]
+fn nothing_is_logged_for_a_device_an_alert_skips(skipped: Skipped) {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start();
+    let feed = no_status();
+    let session = SessionId::generate();
+    working(&feed, session, PaneState::Working);
+    let stop = CancellationToken::new();
+    let rig = Rig::start(&server, &service, &feed, &stop);
+    let (skipping, _) = subscribed_device(&server, &service.endpoint);
+    let second = format!("{}{SECOND_DEVICE_PATH}", service.endpoint);
+    let (reached, _) = subscribed_device(&server, &second);
+    let _socket = match skipped {
+        Skipped::OpenSocket => rig
+            .sockets
+            .held_by(Some(&Principal::Device(skipping.clone()))),
+        Skipped::Muted => {
+            rig.settings
+                .set_session(
+                    skipping.clone(),
+                    SELF_NODE.to_owned(),
+                    session,
+                    SessionPolicy {
+                        muted: true,
+                        snoozed_until: None,
+                    },
+                    Timestamp::now(),
+                    |_| true,
+                )
+                .unwrap();
+            None
+        }
+    };
+
+    working(&feed, session, PERMISSION);
+
+    service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    assert!(rig.logged(&skipping).is_empty());
+    assert_eq!(rig.logged(&reached), [(json!(PERMISSION_ALERT), false)]);
+    assert!(service.received.try_recv().is_err());
+    stop.cancel();
+}
+
+#[test]
+fn nothing_is_logged_for_an_ask_past_the_rate() {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start();
+    let feed = no_status();
+    let asking: Vec<SessionId> = iter::repeat_with(SessionId::generate)
+        .take(ASK_BURST + 1)
+        .collect();
+    let failing = SessionId::generate();
+    for session in asking.iter().chain([&failing]) {
+        working(&feed, *session, PaneState::Working);
+    }
+    let stop = CancellationToken::new();
+    let rig = Rig::start(&server, &service, &feed, &stop);
+    let (device, _) = subscribed_device(&server, &service.endpoint);
+
+    for session in &asking {
+        working(&feed, *session, PERMISSION);
+    }
+    working(&feed, failing, PaneState::Error);
+
+    for _ in 0..=ASK_BURST {
+        service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    }
+    let logged = rig.logged(&device);
+    let asks = logged
+        .iter()
+        .filter(|(alert, _)| *alert == json!(PERMISSION_ALERT))
+        .count();
+    assert_eq!(asks, ASK_BURST);
+    assert_eq!(logged.len(), ASK_BURST + 1);
+    stop.cancel();
 }

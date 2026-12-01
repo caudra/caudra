@@ -74,7 +74,7 @@ export async function bodyWithin(response: Response, limit: number): Promise<Uin
       chunks.push(read.value)
     }
   } finally {
-    void reader.cancel()
+    reader.cancel().catch(() => undefined)
   }
   const bytes = new Uint8Array(length)
   let offset = 0

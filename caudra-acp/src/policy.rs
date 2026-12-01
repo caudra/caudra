@@ -127,6 +127,11 @@ impl ConnectionPolicy {
         }
     }
 
+    /// Whether `path`, its links already resolved, lies in one of the roots.
+    pub(crate) fn shows(&self, path: &Path) -> bool {
+        self.roots.iter().any(|root| path.starts_with(root))
+    }
+
     fn holds(&self, cwd: &Path) -> bool {
         cwd.canonicalize()
             .is_ok_and(|cwd| self.roots.iter().any(|root| cwd.starts_with(root)))

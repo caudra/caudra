@@ -1,10 +1,12 @@
 import type { ToolCallStatus } from "@agentclientprotocol/sdk"
 import { RequestError } from "@agentclientprotocol/sdk"
 import { afterEach, expect, jest, test } from "@jest/globals"
-import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react-native"
+import { setStringAsync } from "expo-clipboard"
 import { Alert } from "react-native"
 
 import { SHELL_CONTROL_FEATURE } from "@/acp/shell"
+import type { ToolOutput } from "@/acp/structured"
 import { TASK_OUTPUT_FEATURE, type TaskReport } from "@/acp/tasks"
 import { STOP_KEEPS } from "@/chat/children/words"
 import { toolKey } from "@/chat/draft"
@@ -24,6 +26,15 @@ const TAIL = "building…"
 const REPORT = "all done"
 const COMMAND = "make"
 const INVALID_REQUEST = -32600
+const FILTERED = "1 passed"
+const RAW_LINE = "test a ok"
+const RAW_OUT = `${RAW_LINE}\n${FILTERED}\n`
+const SHELL_RESULT: Extract<ToolOutput, { Shell: unknown }>["Shell"] = {
+  model_text: FILTERED, relative_workdir: ".", timeout_ms: 1000, duration_ms: 10, exit_code: 0, signal: null, timed_out: false, output_limit_exceeded: false,
+  final_sequence: 1, stdout_utf8_bytes: RAW_OUT.length, stderr_utf8_bytes: 0, stdout: RAW_OUT, stderr: "",
+  stdout_capture_truncated: false, stderr_capture_truncated: false, stdout_preview_truncated: false, stderr_preview_truncated: false,
+  stdout_redraws_collapsed: 0, stderr_redraws_collapsed: 0, filter: { stages: ["dedupe"], unfiltered_utf8_bytes: 100, filtered_utf8_bytes: 10 },
+}
 const ROOT_SHELL: ShellTarget = { callId: CALL, lane: null }
 const CHILD: Subagent = { id: "child-1", label: "Fix the parser", state: "working", tokens: null, activity: null, error: null }
 
@@ -72,9 +83,10 @@ async function openMenu() {
 
 test("a command running in its turn shows what it prints, that the turn waits for it, and how long it runs", async () => {
   const { store } = await renderSheet(running(), [], ROOT_SHELL)
-  expect(screen.getByTestId("shell-output")).toHaveTextContent(TAIL)
+  expect(screen.getAllByTestId("output-box")).toHaveLength(1)
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(TAIL)
   expect(screen.getByLabelText(FOREGROUND_TIP)).toBeOnTheScreen()
-  expect(screen.getByTestId("shell-clock")).toBeOnTheScreen()
+  expect(within(screen.getByTestId("output-box-status")).getByTestId("output-box-clock")).toBeOnTheScreen()
   expect(store.getState().sideViews[SESSION]).toEqual({ kind: "shell", ...ROOT_SHELL })
 })
 
@@ -117,7 +129,7 @@ test("a background command reads what it printed so far as the sheet opens, show
   const fields = { ...backgroundTask("running"), taskOutputs: { [TASK]: { invocationId: "inv", toolCallId: CALL, tail: TAIL, bytes: TAIL.length } } }
   const { calls } = await renderSheet(fields, [TASK_OUTPUT_FEATURE], { ...ROOT_SHELL, taskId: TASK })
   expect(calls.taskOutput).toHaveBeenCalledWith(SESSION, { taskId: TASK })
-  expect(screen.getByTestId("shell-output")).toHaveTextContent(TAIL)
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(TAIL)
   expect(screen.getByLabelText(BACKGROUND)).toBeOnTheScreen()
   await openMenu()
   await fireEvent.press(screen.getByTestId("stop-shell"))
@@ -131,7 +143,22 @@ test("a background command says its output shows once it ends where the server s
   expect(screen.getByTestId("shell-note")).toHaveTextContent(new RegExp(LIVE_OUTPUT_UNAVAILABLE))
   await act(async () => store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION]!, ...backgroundTask("completed", REPORT) } } }))
   expect(screen.queryByTestId("shell-note")).toBeNull()
-  expect(screen.getByTestId("shell-output")).toHaveTextContent(REPORT)
+  await waitFor(() => expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(REPORT))
+})
+
+test("a command that ends shows its filtered result in the same box, all it printed a switch away and in the copy", async () => {
+  const { store } = await renderSheet(running(), [], ROOT_SHELL)
+  const box = screen.getByTestId("output-box")
+  const item = shellItem("completed")
+  const ended = { ...item, call: { ...item.call, structured: { output: { Shell: SHELL_RESULT } } } }
+  await act(async () => store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION]!, entities: { [toolKey(CALL)]: ended } } } }))
+  await waitFor(() => expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(FILTERED))
+  expect(screen.getByTestId("output-box")).toBe(box)
+  await fireEvent.press(screen.getByTestId("output-box-raw"))
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(new RegExp(`^${RAW_LINE}\\s+${FILTERED}$`))
+  await openMenu()
+  await fireEvent.press(screen.getByTestId("shell-copy-output"))
+  expect(setStringAsync).toHaveBeenCalledWith(RAW_OUT)
 })
 
 test.each<[string, Partial<ChatSession>, ShellTarget, CallSite]>([

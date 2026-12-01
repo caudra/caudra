@@ -11,6 +11,7 @@ import type { ModelCatalog } from "@/composer/catalog"
 import { joinedDrafts, withoutDraft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
 import { nodeOf, type NodeId } from "@/lib/node"
+import { saveEditors } from "@/media/editors"
 import { ActionLog, actionLogEnabled, exposeActionLog } from "@/lib/action-log"
 import type { RequestId } from "@/chat/types"
 import { keyOf, sessionKey } from "@/chat/machine/ctx"
@@ -251,9 +252,10 @@ export function createChatRuntime(
   const ticket = () => socketTicket(deps)
 
   /** What a channel to `key` hears, as messages tagged with its number. */
-  function eventsFor(key: string, channel: number, opening: { features: string[]; models: ModelCatalog | null; open: boolean }): AcpEvents {
+  function eventsFor(key: string, channel: number, opening: { features: string[]; models: ModelCatalog | null; open: boolean }, node: NodeId): AcpEvents {
     const over = { key, channel }
     return {
+      saveEditors: (paths, link) => saveEditors(node, paths, link),
       features: (features) => void (opening.features = features),
       models: (models) => (opening.open ? dispatch({ type: "ModelsChanged", ...over, models }) : void (opening.models = models)),
       rewound: (sessionId, messageId) => dispatch({ type: "Rewound", ...over, sessionId, messageId }),
@@ -300,7 +302,7 @@ export function createChatRuntime(
     const opening = { features: [] as string[], models: null as ModelCatalog | null, open: false }
     try {
       const socket = await deps.openSocket(await ticket(), target.node, target.instance)
-      const through = connectAcp(socket, eventsFor(key, channel, opening))
+      const through = connectAcp(socket, eventsFor(key, channel, opening, nodeOf(target)))
       await through.initialize()
       channels.set(channel, through)
       numbers.set(through, { key, channel })

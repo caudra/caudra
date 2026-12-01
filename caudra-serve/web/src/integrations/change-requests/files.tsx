@@ -14,15 +14,21 @@ import { ReviewThread } from "./threads"
 import type { WriteAction } from "./use-write"
 import { useViewed } from "./use-viewed"
 import { integrationBinarySource } from "./binary-source"
+import type { BinarySource } from "#web/binary/source"
+import { visualKindOf } from "#web/diff/visual/kind"
 
 const DiffView = lazy(() => import("#web/diff/view"))
 const BinaryDiff = lazy(() => import("#web/binary/diff").then(module => ({ default: module.BinaryDiff })))
 const BinaryHex = lazy(() => import("#web/binary/hex").then(module => ({ default: module.BinaryHex })))
+const VisualDiff = lazy(() => import("#web/diff/visual/visual-diff").then(module => ({ default: module.VisualDiff })))
+const TextVisualDiff = lazy(() => import("#web/diff/visual/visual-diff").then(module => ({ default: module.TextVisualDiff })))
 export const BINARY_DIFF = "Binary file changed. A text diff is not available."
 export const LARGE_DIFF = "This file is too large to show a text diff."
 const MAX_DIFF_CHARACTERS = 1_048_576
 const NO_VIEWED: ViewedFile[] = []
 export const VIEWED_CHANGED = "This file changed since you marked it as viewed."
+
+const hexView = (source: BinarySource) => <BinaryHex source={source} />
 
 type FilesProps = { tabId: string; request: RequestRef; detail: ChangeRequestDetail; capabilities: Capabilities | undefined; threads: Thread[]; write: WriteAction; shown: boolean; service?: string }
 
@@ -51,12 +57,16 @@ function FileContents({ file, ...props }: FilesProps & { file: ChangedFile }) {
       return { side, anchor, line: Math.max(anchor, line), start_line: anchor === line ? null : Math.min(anchor, line) }
     })
   }
+  const kind = visualKindOf(file.path)
+  const text = data && <Suspense fallback={<p className="p-3">Loading diff…</p>}><DiffView path={file.path} old={data.old ?? ""} next={data.new ?? ""} fit split lineWidgets={widgets} onLineAction={canReview ? selectLine : undefined} /></Suspense>
   return <>
     {error !== null && <div className="p-3"><IntegrationFailure error={error} onRetry={refresh} /></div>}
     {binary ? !data ? error === null ? <p role="status" className="p-3">Loading diff…</p> : <p className="p-3">{BINARY_DIFF}</p>
-      : <Suspense fallback={<p className="p-3">{BINARY_DIFF}</p>}><BinaryDiff source={source} hex={source => <BinaryHex source={source} />} /></Suspense>
-      : tooLarge ? <p className="p-3">{LARGE_DIFF}</p> : data ?
-      <Suspense fallback={<p className="p-3">Loading diff…</p>}><DiffView path={file.path} old={data.old ?? ""} next={data.new ?? ""} fit split lineWidgets={widgets} onLineAction={canReview ? selectLine : undefined} /></Suspense>
+      : <Suspense fallback={<p className="p-3">{BINARY_DIFF}</p>}>{kind ? <VisualDiff kind={kind} source={source} hex={hexView} summary />
+        : <BinaryDiff source={source} hex={hexView} />}</Suspense>
+      : tooLarge ? <p className="p-3">{LARGE_DIFF}</p> : data ? kind
+        ? <Suspense fallback={<p className="p-3">Loading diff…</p>}><TextVisualDiff kind={kind} path={file.path} old={data.old} next={data.new} text={text} hex={hexView} /></Suspense>
+        : text
       : error === null && <p role="status" className="p-3">Loading diff…</p>}
     <div className="space-y-3 p-3">{threads.filter(thread => !inline.includes(thread)).map(renderThread)}</div>
   </>

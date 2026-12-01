@@ -85,6 +85,18 @@ interface PushModule extends NotificationEvents {
   takeUnregistered(): string[]
   /** The probe of the last test push server `instance` sent that arrived, once. */
   takeProbe(instance: string): string | null
+  /** Why the push service last refused to register server `instance`, once: a reason a `failed` event carries. */
+  takeFailure(instance: string): string | null
+  /** Tells the phone which server the app has on screen, whose alerts it then keeps out of the shade; null for none. */
+  showServer(instance: string | null): void
+  /** Server `instance`'s alert record: its generation, which forgetting the server raises, and whether it holds a cursor. */
+  alertLedger(instance: string): { generation: number; seeded: boolean }
+  /** Starts server `instance`'s record at `cursor` unless it holds one; false once the server was forgotten since `generation`. */
+  seedAlerts(instance: string, generation: number, cursor: number): boolean
+  /** Marks server `instance`'s alerts up to `cursor` handled, only while the app shows it and its record is still `generation`. */
+  seenAlerts(instance: string, generation: number, cursor: number): boolean
+  /** Whether the phone can fetch server `instance`'s missed alerts while the app is closed: only over a paired HTTPS address. */
+  catchUpInBackground(instance: string): boolean
   notificationsAllowed(): boolean
   /** Lets live pushes of follow `gen` (or a newer one) show a card. */
   armFollow(instance: string, node: string, session: string, gen: number): void

@@ -1,0 +1,94 @@
+diff --git a/react.js b/react.js
+index 4500177b44094138489d1581f6ece97e719dc4de..350d7c95c10dc8f7bae2cfb03818d84a7c8b138f 100644
+--- a/react.js
++++ b/react.js
+@@ -5243,7 +5243,7 @@ function runOrScheduleMVCPRecalculate(ctx, isFollowingEnd) {
+     if (((_a3 = state.userScrollAnchorReset) == null ? void 0 : _a3.keys.size) === 0) {
+       state.userScrollAnchorReset = void 0;
+     }
+-  } else if (state.mvcpAnchorLock && !isFollowingEnd) {
++  } else if (state.mvcpAnchorLock && !isFollowingEnd && !isFlushingResizeObserverBatch) {
+     if (!state.scheduledWork.has("mvcpRecalculate")) {
+       state.scheduledWork.frame(
+         () => calculateItemsInView(ctx, { doMVCP: true, mvcpAdjustmentSource: "item-size" }),
+@@ -5871,19 +5871,25 @@ function Separator({ ItemSeparatorComponent, leadingItem }) {
+ 
+ // src/hooks/createResizeObserver.ts
+ var globalResizeObserver = null;
++var isFlushingResizeObserverBatch = false;
+ function getGlobalResizeObserver() {
+   if (!globalResizeObserver) {
+     globalResizeObserver = new ResizeObserver((entries) => {
+-      batchItemSizeUpdates(() => {
+-        for (const entry of entries) {
+-          const callbacks = callbackMap.get(entry.target);
+-          if (callbacks) {
+-            for (const callback of callbacks) {
+-              callback(entry);
++      isFlushingResizeObserverBatch = true;
++      try {
++        batchItemSizeUpdates(() => {
++          for (const entry of entries) {
++            const callbacks = callbackMap.get(entry.target);
++            if (callbacks) {
++              for (const callback of callbacks) {
++                callback(entry);
++              }
+             }
+           }
+-        }
+-      });
++        });
++      } finally {
++        isFlushingResizeObserverBatch = false;
++      }
+     });
+   }
+   return globalResizeObserver;
+diff --git a/react.mjs b/react.mjs
+index 1dab5e5a279a58ba07deb490aa87231415d37210..f6adfcebee5ed8f64c03b8ae1845f6c9158a3faf 100644
+--- a/react.mjs
++++ b/react.mjs
+@@ -5222,7 +5222,7 @@ function runOrScheduleMVCPRecalculate(ctx, isFollowingEnd) {
+     if (((_a3 = state.userScrollAnchorReset) == null ? void 0 : _a3.keys.size) === 0) {
+       state.userScrollAnchorReset = void 0;
+     }
+-  } else if (state.mvcpAnchorLock && !isFollowingEnd) {
++  } else if (state.mvcpAnchorLock && !isFollowingEnd && !isFlushingResizeObserverBatch) {
+     if (!state.scheduledWork.has("mvcpRecalculate")) {
+       state.scheduledWork.frame(
+         () => calculateItemsInView(ctx, { doMVCP: true, mvcpAdjustmentSource: "item-size" }),
+@@ -5850,19 +5850,25 @@ function Separator({ ItemSeparatorComponent, leadingItem }) {
+ 
+ // src/hooks/createResizeObserver.ts
+ var globalResizeObserver = null;
++var isFlushingResizeObserverBatch = false;
+ function getGlobalResizeObserver() {
+   if (!globalResizeObserver) {
+     globalResizeObserver = new ResizeObserver((entries) => {
+-      batchItemSizeUpdates(() => {
+-        for (const entry of entries) {
+-          const callbacks = callbackMap.get(entry.target);
+-          if (callbacks) {
+-            for (const callback of callbacks) {
+-              callback(entry);
++      isFlushingResizeObserverBatch = true;
++      try {
++        batchItemSizeUpdates(() => {
++          for (const entry of entries) {
++            const callbacks = callbackMap.get(entry.target);
++            if (callbacks) {
++              for (const callback of callbacks) {
++                callback(entry);
++              }
+             }
+           }
+-        }
+-      });
++        });
++      } finally {
++        isFlushingResizeObserverBatch = false;
++      }
+     });
+   }
+   return globalResizeObserver;

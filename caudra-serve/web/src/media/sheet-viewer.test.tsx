@@ -19,6 +19,8 @@ import { SIDECAR_FORMAT, SIDECAR_VERSION, parseSidecar, serializeSidecar, sideca
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
 import { formatTime } from "@/devices/text"
+import { SELF_NODE } from "@/lib/node"
+import { saveEditors } from "@/media/editors"
 import type { FileSource, SheetMedia } from "@/media/model"
 import type { SheetCell, SheetOutput } from "@/media/schema"
 import { EXPECTED_HASH_FIELD, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER, type LiveSheet } from "@/media/sheet"
@@ -824,7 +826,7 @@ test("a read-only view holds no prompt", async () => {
   expect(held).toEqual([])
 })
 
-test("an agent turn that writes the workbook makes the view read-only with Stop, reloads it at each change, and lets it go at its end", async () => {
+test("an agent's sheet call that writes the workbook makes the view read-only with Stop until the call ends, and the view loads the version it left and takes edits while the turn goes on", async () => {
   const stopped: string[] = []
   store.setState({ stop: (sessionId) => void stopped.push(sessionId) })
   const disk = new Disk()
@@ -838,24 +840,48 @@ test("an agent turn that writes the workbook makes the view read-only with Stop,
 
   show(disk.write(BOOK, OUTSIDE_EDIT))
   await elapse(RELOAD_DELAY_MS)
-  expect([...shownModel()!.bytes]).toEqual(OUTSIDE_EDIT)
-  expect(canEdit()).toBe(false)
+  expect([[...shownModel()!.bytes], canEdit()]).toEqual([OUTSIDE_EDIT, false])
 
-  runningTurn(ended)
+  runningTurn(progress(0, { ...RUNNING_WRITE, status: "success", hosted: { ...RUNNING_WRITE.hosted, output: { Sheet: { action: "write", path: `${ROOT}/${BOOK}`, media: { sha256: disk.hash(), bytes: 1 }, sheets: STAND_IN_SHEETS, text: "" } } } }))
   await elapse(RELOAD_DELAY_MS)
   expect([status(), canEdit()]).toEqual([SAVED, true])
   expect(disk.reads).toHaveLength(3)
 })
 
-test("an edit made just before an agent turn makes the view read-only is saved", async () => {
+test("an edit made just before an agent's call makes the view read-only is saved at once", async () => {
   const disk = new Disk()
   await opened(disk)
 
   shownModel()!.edit(7)
   runningTurn()
-  await elapse(SAVE_DELAY_MS)
+  await settle()
   expect(canEdit()).toBe(false)
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+})
+
+test("an agent call about to work on the workbook has the view save its edits at once", async () => {
+  const disk = new Disk()
+  await opened(disk)
+
+  await edit(7)
+  await act(() => saveEditors(SELF_NODE, [`${ROOT}/${BOOK}`]))
+  expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
+})
+
+test("an agent call about to work on the workbook waits until the file holds the edits made while the view's save was on its way", async () => {
+  const disk = new Disk()
+  await opened(disk)
+  const answer = disk.holdSaves()
+
+  await edit(7)
+  let saved = false
+  const asked = saveEditors(SELF_NODE, [`${ROOT}/${BOOK}`]).then(() => (saved = true))
+  await settle()
+  await edit(8)
+  answer()
+  await act(() => asked)
+  expect(saved).toBe(true)
+  expect(disk.files.get(BOOK)?.bytes).toEqual([...LOADED, 7, 8])
 })
 
 test("a workbook the server would refuse to save says why and stays editable, a save that still holds the formula is not saved, and the notice goes once one is", async () => {

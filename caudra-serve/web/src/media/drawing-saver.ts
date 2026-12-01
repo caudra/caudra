@@ -31,8 +31,17 @@ const SAVING: SaveState = { status: "saving" }
 export class DrawingSaver {
   private base: string
   private text: string
-  /** The versions of the file this editor opened or wrote. */
-  private readonly versions: Set<string>
+  /** The versions of the file this editor's saves wrote, oldest first, that the editor has not yet
+   * seen the file at, nor taken another writer's version over. */
+  private echoes: string[] = []
+  /** The version the editor last saw the file at, of those it knew, or null once the file went back
+   * to it after the editor's saves. */
+  private onDisk: string | null
+  /** A version a read found the file back at, which the next read confirms or not. */
+  private doubted: string | null = null
+  /** The agent's writes of the file, by key, that the editor merged in or opened after, so a file
+   * back at one of their versions is no longer the agent's. */
+  private readonly taken = new Set<string>()
   private scene: (() => Promise<string>) | null = null
   private pending: () => boolean = () => false
   private touched = false
@@ -53,8 +62,8 @@ export class DrawingSaver {
   /** A saver of the file version `base`, which holds `text`, that saves through `write`. */
   constructor(base: string, text: string, write: WriteDrawing) {
     this.base = base
+    this.onDisk = base
     this.text = text
-    this.versions = new Set([base])
     this.write = write
   }
 
@@ -72,9 +81,42 @@ export class DrawingSaver {
     return { text: this.text, hash: this.base }
   }
 
-  /** Whether the file version `hash` is one this editor opened or wrote. */
+  /** Whether the file version `hash` is the one the editor's edits build on, the one it last saw the
+   * file at, or one its saves wrote that the file may still show on its way to the latest. A file
+   * back at an earlier version is news. */
   knows(hash: string): boolean {
-    return this.versions.has(hash)
+    return hash === this.base || hash === this.onDisk || this.echoes.includes(hash)
+  }
+
+  /** Tells the saver that a read of the file found the version `hash`, so that, when it knows that
+   * version, the versions its saves wrote before it are no longer on their way. A read that finds
+   * the file back at the version it showed before the saves still on their way may have started
+   * before they landed, or come after another writer put that version back: answers true when it
+   * takes another read to tell, and once a second read finds it again, the version is news. */
+  seen(hash: string): boolean {
+    if (hash === this.onDisk && hash !== this.base && this.echoes.length > 0) {
+      if (this.doubted !== hash) {
+        this.doubted = hash
+        return true
+      }
+      this.onDisk = null
+    }
+    this.doubted = null
+    if (this.knows(hash)) {
+      this.onDisk = hash
+      this.echoes = this.echoes.slice(this.echoes.indexOf(hash) + 1)
+    }
+    return false
+  }
+
+  /** Tells the saver that the editor merged in, or opened after, the agent's writes `keys`. */
+  take(keys: Iterable<string>) {
+    for (const key of keys) this.taken.add(key)
+  }
+
+  /** Whether the editor merged in, or opened after, the agent's write `key`. */
+  took(key: string): boolean {
+    return this.taken.has(key)
   }
 
   /** Reads the editor's scene as the file's text whenever a save starts, once the editor has
@@ -96,11 +138,33 @@ export class DrawingSaver {
     if (!this.touched) this.filed = signature
     if (signature === this.filed || this.released) return
     this.edited = true
-    if (!saveConflict(this.failure)) {
+    this.saveSoon()
+    this.publish()
+  }
+
+  /** Takes the version `hash` of the file, which holds `text` and which another writer left, as the
+   * one the editor's edits build on, once the editor merged it into its scene, which now shows
+   * `signature`. Unless the editor held `edited` work the file lacked, that scene is the file's and
+   * nothing saves; else it saves a second later. */
+  rebase(hash: string, text: string, signature: string, edited: boolean) {
+    this.echoes = []
+    this.base = hash
+    this.onDisk = hash
+    this.text = text
+    this.failure = null
+    this.latest = signature
+    this.edited = edited
+    if (edited) this.saveSoon()
+    else {
       clearTimeout(this.delay)
-      this.delay = setTimeout(() => void this.save().catch(() => {}), SAVE_DELAY_MS)
+      this.filed = signature
     }
     this.publish()
+  }
+
+  /** Resolves once no save runs or waits to start, however the last ended. */
+  async idle(): Promise<void> {
+    while (this.queued !== null || this.flight !== null) await (this.queued ?? this.flight)!.catch(() => {})
   }
 
   /** Whether the editor holds nothing the file lacks, with no save on its way. */
@@ -155,6 +219,12 @@ export class DrawingSaver {
     )
   }
 
+  private saveSoon() {
+    if (saveConflict(this.failure) || this.released) return
+    clearTimeout(this.delay)
+    this.delay = setTimeout(() => void this.save().catch(() => {}), SAVE_DELAY_MS)
+  }
+
   private settled(): Promise<unknown> {
     return (this.flight ?? Promise.resolve()).catch(() => {})
   }
@@ -179,7 +249,7 @@ export class DrawingSaver {
       const text = await scene()
       if (text !== this.text) {
         const hash = await this.write(text, base)
-        this.versions.add(hash)
+        this.echoes.push(hash)
         this.base = hash
         this.text = text
       }

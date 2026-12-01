@@ -182,10 +182,12 @@ export function nestedChild(entities: Readonly<Record<string, ChatItem>>, id: st
 }
 
 /** Keeps what the call `id`, run by the call `root`, printed so far on
- * `root`'s row, where the child shows. */
-function childTail(draft: Draft, root: ToolItem, id: string, tail: string) {
-  if (!isOpen(root.call.execution) || root.call.childTails?.[id] === tail) return
-  putTool(draft, { ...root, call: { ...root.call, childTails: { ...root.call.childTails, [id]: tail } } }, root)
+ * `root`'s row, where the child shows, and how many lines that is in all where the server said. */
+function childTail(draft: Draft, root: ToolItem, id: string, tail: string, lines: number | undefined) {
+  const { call } = root
+  if (!isOpen(call.execution) || (call.childTails?.[id] === tail && call.childLines?.[id] === lines)) return
+  const counted = lines === undefined ? {} : { childLines: { ...call.childLines, [id]: lines } }
+  putTool(draft, { ...root, call: { ...call, childTails: { ...call.childTails, [id]: tail }, ...counted } }, root)
 }
 
 /** Stores a call, and keeps the list of open calls with it. */
@@ -218,7 +220,7 @@ export function applyTool(draft: Draft, id: string, detail: Partial<CallDetail>,
   if (found === undefined) {
     const nested = nestedChild(draft.entities, id)
     if (nested !== null) {
-      if (detail.tail !== undefined) childTail(draft, tool(draft, nested.root)!, id, detail.tail)
+      if (detail.tail !== undefined) childTail(draft, tool(draft, nested.root)!, id, detail.tail, detail.printedLines)
       return
     }
     putTool(draft, { type: "tool", key, id, early: announces ? null : detail, call: { ...UNANNOUNCED, ...detail, ...advance(UNANNOUNCED_RUN, said, draft.now) } }, undefined)

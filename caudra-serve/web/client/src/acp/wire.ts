@@ -16,6 +16,9 @@ export const SESSION_DELIVERY = "_caudra/session/delivery"
 export const SESSION_UNSHOWN = "_caudra/session/unshown"
 /** What a restart cut off in a session no longer describes it: a run started. */
 export const INTERRUPTION_ENDED = "_caudra/interruption/ended"
+/** Asks the page to save what its editors of the files it names hold, before an agent call works on
+ * them, and waits for the answer. */
+export const EDITOR_SAVE = "_caudra/editor/save"
 export const SUBAGENT_SPAWNED = "_caudra/subagent/spawned"
 export const SUBAGENT_PROGRESS = "_caudra/subagent/progress"
 export const SUBAGENT_FINISHED = "_caudra/subagent/finished"
@@ -30,7 +33,8 @@ export const CHILD_WORK_METHODS = [
 /** What the page renders, so Caudra sends child work as `_caudra/*`, each
  * child's conversation on a session of its own, an MCP server's questions as
  * forms and the agent's own as `_caudra/question`, and each task's waiting
- * guidance, with the guidance it never read back. */
+ * guidance, with the guidance it never read back; and that its editors save
+ * when asked. */
 export const CLIENT_CAPABILITIES = {
   elicitation: { form: {} },
   _meta: {
@@ -40,6 +44,7 @@ export const CLIENT_CAPABILITIES = {
     "caudra/planChoice": true,
     "caudra/taskQueue": true,
     "caudra/nativeQuestions": true,
+    "caudra/editorSaves": true,
   },
 }
 

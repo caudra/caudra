@@ -3,7 +3,7 @@ import type { ReactNode } from "react"
 import { ActivityIndicator, Pressable, Text, View } from "react-native"
 
 import { formatElapsed } from "@/chat/clock"
-import { BLANK_CLOCK, rowName, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
+import { BLANK_CLOCK, BOXED_CLOCK, rowName, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 import { Clock } from "~/chat/clock"
 import { useFoldHeader } from "~/chat/pinned-fold"
@@ -29,9 +29,28 @@ const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
 
 /** A line that opens to more on a tap, and offers its row's actions on a long press where it has any. A chat
  * row's line says by its state and icon that it opens, so only a fold inside a body, `marked`, draws a chevron.
- * `action` stands beside the line, apart from what a tap on the line does. */
-export function Fold({ line, open, toggle, onLongPress, marked = false, action, children }: { line: ReactNode; open: boolean; toggle: (() => void) | null; onLongPress?: () => void; marked?: boolean; action?: ReactNode; children?: ReactNode }) {
-  const pin = useFoldHeader(line, open ? toggle : null)
+ * `action` stands beside the line, apart from what a tap on the line does. A `headless` fold draws only what it
+ * holds, in the same place, so what it holds stays as it is when the line comes. */
+export function Fold({
+  line,
+  open,
+  toggle,
+  onLongPress,
+  marked = false,
+  headless = false,
+  action,
+  children,
+}: {
+  line: ReactNode
+  open: boolean
+  toggle: (() => void) | null
+  onLongPress?: () => void
+  marked?: boolean
+  headless?: boolean
+  action?: ReactNode
+  children?: ReactNode
+}) {
+  const pin = useFoldHeader(line, open && !headless ? toggle : null)
   const actionable = toggle !== null || onLongPress !== undefined
   const header = (
     <Pressable
@@ -51,7 +70,7 @@ export function Fold({ line, open, toggle, onLongPress, marked = false, action, 
   )
   return (
     <View ref={pin.frame} onLayout={pin.onLayout} className="gap-1">
-      {action ? <View className="flex-row items-center">{header}{action}</View> : header}
+      {headless ? null : action ? <View className="flex-row items-center">{header}{action}</View> : header}
       {open && children}
     </View>
   )
@@ -77,7 +96,7 @@ const CLOCK_CLASSES = "text-xs text-muted-foreground"
 
 /** How long a call has run while it runs, or took once it ended, where its tool is timed. */
 function LineClock({ clock }: { clock: HeaderClock }) {
-  if (clock === null || clock === BLANK_CLOCK) return null
+  if (clock === null || clock === BLANK_CLOCK || clock === BOXED_CLOCK) return null
   if ("since" in clock) return <Clock since={clock.since} testID="tool-clock-running" className={CLOCK_CLASSES} />
   return <Text testID="tool-clock" className={CLOCK_CLASSES}>{formatElapsed(clock.ms)}</Text>
 }

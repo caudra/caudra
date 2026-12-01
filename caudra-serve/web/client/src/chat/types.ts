@@ -100,8 +100,12 @@ export interface CallWire {
 export interface ToolCallState {
   structured?: StructuredTool
   tail?: string
+  /** How many lines it printed in all, `tail` and those before it, where the server said. */
+  printedLines?: number
   /** What each call a batch or snippet runs printed so far, by the id it runs under. */
   childTails?: Readonly<Record<string, string>>
+  /** How many lines each call a batch or snippet runs printed in all so far, by its id, where the server said. */
+  childLines?: Readonly<Record<string, number>>
   title: string
   toolName: string | null
   kind: ToolKind | null
@@ -334,14 +338,15 @@ export interface ChatSession extends Transcript {
   taskOutputs?: Readonly<Record<string, LiveTaskOutput>>
 }
 
-/** The last bytes a running background shell printed, of `bytes` in all, and the call that started it in the
- * conversation of `subagentId`, the session's own when absent. */
+/** The last bytes a running background shell printed, of `bytes` and `lines` (where the server said) in all, and
+ * the call that started it in the conversation of `subagentId`, the session's own when absent. */
 export interface LiveTaskOutput {
   invocationId: string
   toolCallId: string
   subagentId?: string
   tail: string
   bytes: number
+  lines?: number
 }
 
 /** A session apart from its transcript and prefills, which streaming changes

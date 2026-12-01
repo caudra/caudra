@@ -119,6 +119,15 @@ test("a reader that gives up leaves the read to the others, and the last one sto
   finish({ blob: bytes(1), etag: null })
 })
 
+test("a reader that gave up before it asks starts no read", async () => {
+  const store = imageStore()
+  const load = loaded(bytes(1))
+  const read = store.read("a", load, { signal: AbortSignal.abort() })
+
+  await expect(read).rejects.toThrow()
+  expect(load).not.toHaveBeenCalled()
+})
+
 test("a read stopped before it lands starts afresh for the next reader", async () => {
   const store = imageStore()
   const stopped = new AbortController()

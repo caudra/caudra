@@ -260,3 +260,107 @@ test.each<[string, () => Promise<unknown> | null]>([
   await flushed
   expect([calls.map(({ text }) => text), saver.clean()]).toEqual([["arrived"], true])
 })
+
+const AGENT_VERSION = "d".repeat(64)
+const AGENT_TEXT = "agent"
+
+test("a version the agent wrote, merged into an editor without edits, is the file's scene, so nothing saves", async () => {
+  saver.change("1")
+  saver.touch()
+  saver.rebase(AGENT_VERSION, AGENT_TEXT, "2", false)
+  saver.change("2")
+  jest.advanceTimersByTime(SAVE_DELAY_MS * 3)
+  await settle()
+
+  expect(calls).toEqual([])
+  expect([saver.clean(), saver.knows(AGENT_VERSION), saver.saved]).toEqual([true, true, { text: AGENT_TEXT, hash: AGENT_VERSION }])
+})
+
+test("the file back at a version the editor left for the agent's is news, though the editor opened it", () => {
+  saver.rebase(AGENT_VERSION, AGENT_TEXT, "2", false)
+
+  expect([saver.knows(AGENT_VERSION), saver.knows(LOADED)]).toEqual([true, false])
+})
+
+test("the versions the editor's saves wrote are its own until the file shows a later one", async () => {
+  for (const [text, signature, hash] of [["one", "8", FIRST_SAVE], ["two", "9", SECOND_SAVE]]) {
+    draw(text, signature)
+    void saver.save()
+    await settle()
+    calls.at(-1)!.answer(hash)
+    await saver.idle()
+  }
+  expect([LOADED, FIRST_SAVE, SECOND_SAVE].map((hash) => saver.knows(hash))).toEqual([true, true, true])
+
+  saver.seen(FIRST_SAVE)
+  expect([LOADED, FIRST_SAVE, SECOND_SAVE].map((hash) => saver.knows(hash))).toEqual([false, true, true])
+  saver.seen(SECOND_SAVE)
+  expect([LOADED, FIRST_SAVE, SECOND_SAVE].map((hash) => saver.knows(hash))).toEqual([false, false, true])
+})
+
+test("a read that finds the file back at the version it showed before a save still on its way is news once a second read finds it too", async () => {
+  draw("one", "8")
+  void saver.save()
+  await settle()
+  calls[0].answer(FIRST_SAVE)
+  await saver.idle()
+
+  expect([saver.seen(LOADED), saver.knows(LOADED)]).toEqual([true, true])
+  expect([saver.seen(LOADED), saver.knows(LOADED)]).toEqual([false, false])
+  expect([saver.seen(FIRST_SAVE), saver.knows(FIRST_SAVE)]).toEqual([false, true])
+})
+
+test("a read that finds the file back at its earlier version, then one that finds the save, takes the save as the version the file shows", async () => {
+  draw("one", "8")
+  void saver.save()
+  await settle()
+  calls[0].answer(FIRST_SAVE)
+  await saver.idle()
+
+  expect(saver.seen(LOADED)).toBe(true)
+  expect([saver.seen(FIRST_SAVE), saver.knows(LOADED), saver.knows(FIRST_SAVE)]).toEqual([false, false, true])
+})
+
+test("a version the agent wrote, merged into an editor with edits, saves the merged scene over it a second later", async () => {
+  draw("one", "8")
+  scene = "merged"
+  saver.rebase(AGENT_VERSION, AGENT_TEXT, "9", true)
+  saver.change("9")
+  jest.advanceTimersByTime(SAVE_DELAY_MS)
+  await settle()
+
+  expect(calls.map(({ text, base }) => [text, base])).toEqual([["merged", AGENT_VERSION]])
+})
+
+test("a merge after a save the agent's write made stale clears the conflict and saves the edits over the agent's version", async () => {
+  const refusal = new Refused(STALE, PRECONDITION_FAILED)
+  draw("one", "8")
+  const flush = saver.save().catch(() => {})
+  await settle()
+  calls[0].refuse(refusal)
+  await saver.idle()
+  await flush
+  expect(saver.state()).toEqual({ status: "conflict", error: refusal })
+
+  saver.rebase(AGENT_VERSION, AGENT_TEXT, "9", !saver.clean())
+  expect(saver.state()).toEqual({ status: "unsaved" })
+  jest.advanceTimersByTime(SAVE_DELAY_MS)
+  await settle()
+  expect(calls.map(({ base }) => base)).toEqual([LOADED, AGENT_VERSION])
+})
+
+test("idle waits for the save on its way and the one queued behind it", async () => {
+  draw("one", "8")
+  void saver.save()
+  await settle()
+  draw("two", "9")
+  void saver.save().catch(() => {})
+  let idle = false
+  void saver.idle().then(() => (idle = true))
+  calls[0].answer(FIRST_SAVE)
+  await settle()
+  expect(idle).toBe(false)
+  calls[1].answer(SECOND_SAVE)
+  await settle()
+  expect(idle).toBe(true)
+})

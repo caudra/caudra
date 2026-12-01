@@ -24,3 +24,15 @@ export const SIDES: readonly BinarySideName[] = ["old", "new"]
 /** A view of the sides' bytes, which scrolls on its own: it fills a pane that has a height,
  * and stays a usable size in one that grows with its content. */
 export const PANE = "flex min-h-96 max-h-[80dvh] flex-1 flex-col"
+
+/** Every byte of `side`: read whole where the source reads ranges, else fetched from its URL. */
+export async function sideBytes(source: BinarySource, side: BinarySideName, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+  const size = source.side(side)?.size
+  if (source.read && size != null) return new Uint8Array(await source.read(side, 0, size, signal))
+  const url = await source.url(side, signal)
+  try {
+    return new Uint8Array(await (await fetch(url, { signal })).arrayBuffer())
+  } finally {
+    if (url.startsWith("blob:")) URL.revokeObjectURL(url)
+  }
+}

@@ -109,28 +109,32 @@ function texts(value: unknown): string[] {
   return []
 }
 
-/** The cells of the sheet `sheet` that hold anything, by row and column. IronCalc's wasm model
- * answers no used range (worksheet.rs:683 `dimension` stays inside), so the sheet is read a column at a
- * time, each read walking every row the sheet holds, until that takes as long as reading every
- * row once, timed on `SAMPLED_ROWS` of them; then every row is read instead. */
-export function filledCells(model: Model, sheet: number): [number, number][] {
+/** The cells of the sheet `sheet` that hold anything, by row and column, or the first past `most`
+ * of them. IronCalc's wasm model answers no used range (worksheet.rs:683 `dimension` stays
+ * inside), so the sheet is read a column at a time, each read walking every row the sheet holds,
+ * until that takes as long as reading every row once, timed on `SAMPLED_ROWS` of them; then every
+ * row is read instead. */
+export function filledCells(model: Model, sheet: number, most = Infinity): [number, number][] {
   const sampled = performance.now()
   for (let row = 1; row <= SAMPLED_ROWS; row++) model.getFirstNonEmptyInRowAfterColumn(sheet, row, 0)
   const rowScanMs = ((performance.now() - sampled) * LAST_ROW) / SAMPLED_ROWS
   const cells: [number, number][] = []
   const started = performance.now()
   for (let column = 1; column <= LAST_COLUMN; column++) {
-    for (const row of model.getRowsWithData(sheet, column)) cells.push([row, column])
-    if (performance.now() - started > rowScanMs) return filledRows(model, sheet)
+    for (const row of model.getRowsWithData(sheet, column)) {
+      cells.push([row, column])
+      if (cells.length > most) return cells
+    }
+    if (performance.now() - started > rowScanMs) return filledRows(model, sheet, most)
   }
   return cells
 }
 
 /** The cells of the sheet `sheet` that hold anything, read a row at a time. A row whose cells hold
  * only a style holds no formula (user_model/common.rs:2004-2021). */
-function filledRows(model: Model, sheet: number): [number, number][] {
+function filledRows(model: Model, sheet: number, most: number): [number, number][] {
   const cells: [number, number][] = []
-  for (let row = 1; row <= LAST_ROW; row++)
+  for (let row = 1; row <= LAST_ROW && cells.length <= most; row++)
     if (model.getFirstNonEmptyInRowAfterColumn(sheet, row, 0) !== undefined)
       for (const column of model.getColumnsWithData(sheet, row)) cells.push([row, column])
   return cells

@@ -768,6 +768,7 @@ impl TestServer {
             policy: None,
             policy_source: None,
             agent_host: None,
+            editors: None,
         };
         let mut server = Server {
             connections: HashMap::from([(ConnectionId::TEST, connection)]),
@@ -984,6 +985,7 @@ impl TestServer {
             policy: None,
             policy_source: None,
             agent_host: None,
+            editors: None,
         };
         self.server.connections.insert(id, connection);
         (id, frames.queue)
