@@ -19,6 +19,7 @@ pub mod history;
 pub mod learning;
 pub mod mailbox;
 pub mod mcp;
+pub mod media_diff;
 mod media;
 pub use media::load_stored_media;
 pub mod memory;

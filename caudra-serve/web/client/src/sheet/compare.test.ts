@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 
 import { alignLines } from "./align"
 import { COMPARE_MODES, compareBooks, compareSheets, insertedAndDeleted, MAX_ALIGNED_CELLS, narrowed, sheetName, type BookCell, type BookSheet, type CompareMode, type ValueType } from "./compare"
@@ -179,4 +180,15 @@ test("lines unique on both sides anchor a moved block, and what lies between pai
     { old: 3, new: 3 },
   ])
   expect(alignLines(["a", "b", "c"], ["a", "B", "c"])).toEqual([{ old: 0, new: 0 }, { old: 1, new: 1 }, { old: 2, new: 2 }])
+})
+
+type VectorCell = (Partial<BookCell> & { input: string }) | string | null
+type VectorSheet = { name: string; rows: VectorCell[][] }
+/** The cases the Rust summary reads too, so the two compares cannot drift. */
+const SHARED = JSON.parse(readFileSync(new URL("../../../../../caudra-agent/src/media_diff/testdata/sheet-compare.json", import.meta.url), "utf8")) as { name: string; old: VectorSheet[] | null; new: VectorSheet[] | null; expected: unknown }[]
+const vectorBook = (sheets: VectorSheet[] | null) => (sheets ?? []).map(({ name, rows }) => sheet(name, rows))
+
+test.each(SHARED.map((vector) => [vector.name, vector] as const))("shared vector %s", (_, vector) => {
+  const diffs = compareBooks(vectorBook(vector.old), vectorBook(vector.new), "both")
+  expect(diffs.map((diff) => ({ old: diff.old?.name ?? null, new: diff.new?.name ?? null, aligned: diff.aligned, rows: diff.rows, columns: diff.columns, cells: diff.cells.map(({ sheet: _sheet, row: _row, column: _column, ...cell }) => cell), formats: diff.formats && { count: diff.formats.count, range: diff.formats.range } }))).toEqual(vector.expected as never)
 })

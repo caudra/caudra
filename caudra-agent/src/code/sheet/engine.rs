@@ -28,6 +28,8 @@ pub use process::{ENGINE_COMMAND, LIMITS, Limits, run_if_asked};
 use super::book::{Book, CellNumber, within_engine_bytes};
 use super::diff::diff;
 use super::{SheetError, archive, within_bound};
+use crate::media_diff::sheet::{BookSheet, compare_books};
+use crate::media_diff::{BookComparison, compacted};
 
 const MISMATCHED: &str = "the spreadsheet engine answered another job than the one asked";
 
@@ -87,6 +89,9 @@ enum Job {
     /// Tells what changed between two versions of a workbook, under `heading`, naming the
     /// workbook `path`. Takes the version seen, then the current one.
     Changed { heading: String, path: String },
+    /// Compares two versions of a workbook as the web's visual diff compares them. Takes the old
+    /// version, then the new one, each only when the file was there.
+    Compare { old: bool, new: bool },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -107,6 +112,7 @@ enum Answer {
     Called(Box<Called>),
     /// What changed, or none when no cell did.
     Changed(Option<String>),
+    Compared(BookComparison),
 }
 
 type Response = Result<(Answer, Option<Vec<u8>>), SheetError>;
@@ -224,6 +230,24 @@ impl Engine {
         }
     }
 
+    /// What changed from `old` to `new`, either absent where the file is, each sheet's changed
+    /// cells listed no further than a summary lists them.
+    pub fn compare(
+        &self,
+        old: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> Result<BookComparison, SheetError> {
+        let job = Job::Compare {
+            old: old.is_some(),
+            new: new.is_some(),
+        };
+        let workbooks: Vec<&[u8]> = [old, new].into_iter().flatten().collect();
+        match self.run(job, &workbooks, &never)? {
+            (Answer::Compared(comparison), None) => Ok(comparison),
+            _ => Err(mismatched()),
+        }
+    }
+
     /// Runs `job` on `workbooks`, ending a child process that runs it once `stop` answers true.
     fn run(&self, job: Job, workbooks: &[&[u8]], stop: &dyn Fn() -> bool) -> Response {
         match self {
@@ -312,7 +336,29 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
             let told = (!changes.is_empty()).then(|| changes.render(&heading, &path));
             Ok((Answer::Changed(told), None))
         }
+        (Job::Compare { old, new }, workbooks)
+            if workbooks.len() == usize::from(old) + usize::from(new) =>
+        {
+            let mut books = workbooks.iter();
+            let mut side = |present: bool| match present {
+                true => compared_sheets(books.next().copied().unwrap_or_default()),
+                false => Ok(Vec::new()),
+            };
+            let (before, after) = (side(old)?, side(new)?);
+            let comparison = compacted(compare_books(&before, &after));
+            Ok((Answer::Compared(comparison), None))
+        }
         _ => Err(mismatched()),
+    }
+}
+
+/// The sheets of `xlsx` as the web viewer reads them to compare: the copy its engine opens when
+/// the workbook holds formulas past what that engine takes, else the workbook itself.
+fn compared_sheets(xlsx: &[u8]) -> Result<Vec<BookSheet>, SheetError> {
+    let book = Book::load(xlsx)?;
+    match book.browser_copy()? {
+        Some(copy) => Book::from_bytes(&copy.encoded)?.book_sheets(),
+        None => book.book_sheets(),
     }
 }
 

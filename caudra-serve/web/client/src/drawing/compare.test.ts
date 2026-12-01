@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 
 import { compareDrawings, countsText, detailText, MAX_LISTED_CHANGES, parsedDrawing, unionFrame, type Detail, type ParsedDrawing } from "./compare"
 import { NOT_DRAWING } from "./scene"
@@ -109,4 +110,15 @@ test.each<[Detail, string]>([
   [{ aspect: "other", fields: ["link"], more: 2 }, "link and 2 more changed"],
 ])("detailText reads %p as %p", (detail, text) => {
   expect(detailText(detail)).toBe(text)
+})
+
+/** The cases the Rust summary reads too, so the two compares cannot drift. */
+const SHARED = JSON.parse(readFileSync(new URL("../../../../../caudra-agent/src/media_diff/testdata/drawing-compare.json", import.meta.url), "utf8")) as { name: string; old: unknown; new: unknown; expected: unknown }[]
+const side = (document: unknown) => (document === null ? null : parsedDrawing(JSON.stringify(document)))
+
+describe("shared vectors", () => {
+  test.each(SHARED.map((vector) => [vector.name, vector] as const))("%s", (_, vector) => {
+    const { changes, counts, background } = compareDrawings(side(vector.old), side(vector.new))
+    expect({ changes: changes.map(({ old: _old, new: _new, ...change }) => change), counts, background }).toEqual(vector.expected as never)
+  })
 })

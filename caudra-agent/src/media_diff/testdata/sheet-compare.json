@@ -1,0 +1,1296 @@
+[
+ {
+  "name": "content_value_and_format",
+  "old": [
+   {
+    "name": "Q1",
+    "rows": [
+     [
+      "1",
+      {
+       "input": "=A1*2",
+       "shown": "2"
+      },
+      "label",
+      "kept"
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "Q1",
+    "rows": [
+     [
+      "2",
+      {
+       "input": "=A1*2",
+       "shown": "4"
+      },
+      {
+       "input": "label",
+       "style": "bold"
+      },
+      "kept"
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "Q1",
+    "new": "Q1",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     },
+     {
+      "old": 3,
+      "new": 3
+     },
+     {
+      "old": 4,
+      "new": 4
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "changed",
+      "before": {
+       "input": "1",
+       "shown": "1"
+      },
+      "after": {
+       "input": "2",
+       "value": "2"
+      },
+      "values": null,
+      "cell": "A1"
+     },
+     {
+      "kind": "value",
+      "recomputed": true,
+      "change": "changed",
+      "before": {
+       "input": "=A1*2",
+       "shown": "2"
+      },
+      "after": {
+       "input": "=A1*2",
+       "value": "4"
+      },
+      "values": {
+       "before": "2",
+       "after": "4"
+      },
+      "cell": "B1"
+     }
+    ],
+    "formats": {
+     "count": 1,
+     "range": "C1"
+    }
+   }
+  ]
+ },
+ {
+  "name": "inserted_row_shifts_nothing",
+  "old": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "a",
+      "1"
+     ],
+     [
+      "b",
+      "2"
+     ],
+     [
+      "c",
+      "3"
+     ],
+     [
+      "d",
+      "4"
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "a",
+      "1"
+     ],
+     [
+      "b",
+      "2"
+     ],
+     [
+      "new",
+      "9"
+     ],
+     [
+      "c",
+      "3"
+     ],
+     [
+      "d",
+      "4"
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "S",
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     },
+     {
+      "old": null,
+      "new": 3
+     },
+     {
+      "old": 3,
+      "new": 4
+     },
+     {
+      "old": 4,
+      "new": 5
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "added",
+      "before": {
+       "input": "",
+       "shown": ""
+      },
+      "after": {
+       "input": "new",
+       "value": "new"
+      },
+      "values": null,
+      "cell": "A3"
+     },
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "added",
+      "before": {
+       "input": "",
+       "shown": ""
+      },
+      "after": {
+       "input": "9",
+       "value": "9"
+      },
+      "values": null,
+      "cell": "B3"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ },
+ {
+  "name": "deleted_column",
+  "old": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "h1",
+      "h2",
+      "h3"
+     ],
+     [
+      "a",
+      "x",
+      "1"
+     ],
+     [
+      "b",
+      "y",
+      "2"
+     ],
+     [
+      "c",
+      "z",
+      "3"
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "h1",
+      "h3"
+     ],
+     [
+      "a",
+      "1"
+     ],
+     [
+      "b",
+      "2"
+     ],
+     [
+      "c",
+      "3"
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "S",
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     },
+     {
+      "old": 3,
+      "new": 3
+     },
+     {
+      "old": 4,
+      "new": 4
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": null
+     },
+     {
+      "old": 3,
+      "new": 2
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "removed",
+      "before": {
+       "input": "h2",
+       "shown": "h2"
+      },
+      "after": {
+       "input": "",
+       "value": ""
+      },
+      "values": null,
+      "cell": "B1"
+     },
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "removed",
+      "before": {
+       "input": "x",
+       "shown": "x"
+      },
+      "after": {
+       "input": "",
+       "value": ""
+      },
+      "values": null,
+      "cell": "B2"
+     },
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "removed",
+      "before": {
+       "input": "y",
+       "shown": "y"
+      },
+      "after": {
+       "input": "",
+       "value": ""
+      },
+      "values": null,
+      "cell": "B3"
+     },
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "removed",
+      "before": {
+       "input": "z",
+       "shown": "z"
+      },
+      "after": {
+       "input": "",
+       "value": ""
+      },
+      "values": null,
+      "cell": "B4"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ },
+ {
+  "name": "renamed_added_removed_sheets",
+  "old": [
+   {
+    "name": "Old",
+    "rows": [
+     [
+      "a"
+     ],
+     [
+      "b"
+     ],
+     [
+      "c"
+     ]
+    ]
+   },
+   {
+    "name": "Gone",
+    "rows": [
+     [
+      "z"
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "New",
+    "rows": [
+     [
+      "a"
+     ],
+     [
+      "b"
+     ],
+     [
+      "c2"
+     ]
+    ]
+   },
+   {
+    "name": "Fresh",
+    "rows": [
+     [
+      "q"
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "Old",
+    "new": "New",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     },
+     {
+      "old": 3,
+      "new": 3
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "changed",
+      "before": {
+       "input": "c",
+       "shown": "c"
+      },
+      "after": {
+       "input": "c2",
+       "value": "c2"
+      },
+      "values": null,
+      "cell": "A3"
+     }
+    ],
+    "formats": null
+   },
+   {
+    "old": null,
+    "new": "Fresh",
+    "aligned": true,
+    "rows": [
+     {
+      "old": null,
+      "new": 1
+     }
+    ],
+    "columns": [
+     {
+      "old": null,
+      "new": 1
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "added",
+      "before": {
+       "input": "",
+       "shown": ""
+      },
+      "after": {
+       "input": "q",
+       "value": "q"
+      },
+      "values": null,
+      "cell": "A1"
+     }
+    ],
+    "formats": null
+   },
+   {
+    "old": "Gone",
+    "new": null,
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": null
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": null
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "removed",
+      "before": {
+       "input": "z",
+       "shown": "z"
+      },
+      "after": {
+       "input": "",
+       "value": ""
+      },
+      "values": null,
+      "cell": "A1"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ },
+ {
+  "name": "exact_number_past_shown_digits",
+  "old": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      {
+       "input": "=0.1+0.2",
+       "shown": "0.3",
+       "type": "number",
+       "value": "0.30000000000000004"
+      },
+      {
+       "input": "1",
+       "shown": "1.00",
+       "type": "number",
+       "value": "1"
+      }
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      {
+       "input": "=0.3",
+       "shown": "0.3",
+       "type": "number",
+       "value": "0.3"
+      },
+      {
+       "input": "1",
+       "shown": "1",
+       "type": "number",
+       "value": "1"
+      }
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "S",
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "changed",
+      "before": {
+       "input": "=0.1+0.2",
+       "shown": "0.30000000000000004"
+      },
+      "after": {
+       "input": "=0.3",
+       "value": "0.3"
+      },
+      "values": {
+       "before": "0.30000000000000004",
+       "after": "0.3"
+      },
+      "cell": "A1"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ },
+ {
+  "name": "type_changes_with_same_text",
+  "old": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      {
+       "input": "TRUE",
+       "shown": "TRUE",
+       "type": "text",
+       "value": "TRUE"
+      }
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      {
+       "input": "TRUE",
+       "shown": "TRUE",
+       "type": "boolean",
+       "value": "TRUE"
+      }
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "S",
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     }
+    ],
+    "cells": [
+     {
+      "kind": "value",
+      "recomputed": true,
+      "change": "changed",
+      "before": {
+       "input": "TRUE",
+       "shown": "TRUE (text)"
+      },
+      "after": {
+       "input": "TRUE",
+       "value": "TRUE (boolean)"
+      },
+      "values": null,
+      "cell": "A1"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ },
+ {
+  "name": "added_and_removed_cells",
+  "old": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "a",
+      "gone"
+     ],
+     [
+      "b",
+      null
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "a",
+      null
+     ],
+     [
+      "b",
+      "new"
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "S",
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "removed",
+      "before": {
+       "input": "gone",
+       "shown": "gone"
+      },
+      "after": {
+       "input": "",
+       "value": ""
+      },
+      "values": null,
+      "cell": "B1"
+     },
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "added",
+      "before": {
+       "input": "",
+       "shown": ""
+      },
+      "after": {
+       "input": "new",
+       "value": "new"
+      },
+      "values": null,
+      "cell": "B2"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ },
+ {
+  "name": "blank_rows_between_runs",
+  "old": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "top"
+     ],
+     [],
+     [
+      "mid"
+     ],
+     [],
+     [],
+     [
+      "end"
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "top"
+     ],
+     [],
+     [],
+     [],
+     [
+      "mid"
+     ],
+     [],
+     [
+      "end"
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "S",
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2,
+      "count": 1
+     },
+     {
+      "old": null,
+      "new": 3,
+      "count": 2
+     },
+     {
+      "old": 3,
+      "new": 5
+     },
+     {
+      "old": 4,
+      "new": 6,
+      "count": 1
+     },
+     {
+      "old": 5,
+      "new": null,
+      "count": 1
+     },
+     {
+      "old": 6,
+      "new": 7
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     }
+    ],
+    "cells": [],
+    "formats": null
+   }
+  ]
+ },
+ {
+  "name": "format_only_block",
+  "old": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "a",
+      "b"
+     ],
+     [
+      "c",
+      "d"
+     ],
+     [
+      "e",
+      "f"
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      {
+       "input": "a",
+       "style": "red"
+      },
+      "b"
+     ],
+     [
+      "c",
+      "d"
+     ],
+     [
+      "e",
+      {
+       "input": "f",
+       "style": "red"
+      }
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "S",
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     },
+     {
+      "old": 3,
+      "new": 3
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     }
+    ],
+    "cells": [],
+    "formats": {
+     "count": 2,
+     "range": "A1:B3"
+    }
+   }
+  ]
+ },
+ {
+  "name": "absent_old_workbook",
+  "old": null,
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "x",
+      {
+       "input": "=1+1",
+       "shown": "2",
+       "type": "number",
+       "value": "2"
+      }
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": null,
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": null,
+      "new": 1
+     }
+    ],
+    "columns": [
+     {
+      "old": null,
+      "new": 1
+     },
+     {
+      "old": null,
+      "new": 2
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "added",
+      "before": {
+       "input": "",
+       "shown": ""
+      },
+      "after": {
+       "input": "x",
+       "value": "x"
+      },
+      "values": null,
+      "cell": "A1"
+     },
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "added",
+      "before": {
+       "input": "",
+       "shown": ""
+      },
+      "after": {
+       "input": "=1+1",
+       "value": "2"
+      },
+      "values": {
+       "before": "",
+       "after": "2"
+      },
+      "cell": "B1"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ },
+ {
+  "name": "formula_retyped_and_recomputed",
+  "old": [
+   {
+    "name": "Sheet1",
+    "rows": [
+     [
+      {
+       "input": "120",
+       "shown": "120",
+       "type": "number",
+       "value": "120"
+      }
+     ],
+     [
+      {
+       "input": "=SUM(A1:A1)",
+       "shown": "120",
+       "type": "number",
+       "value": "120"
+      }
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "Sheet1",
+    "rows": [
+     [
+      {
+       "input": "145",
+       "shown": "145",
+       "type": "number",
+       "value": "145"
+      }
+     ],
+     [
+      {
+       "input": "=SUM(A1)",
+       "shown": "145",
+       "type": "number",
+       "value": "145"
+      }
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "Sheet1",
+    "new": "Sheet1",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "changed",
+      "before": {
+       "input": "120",
+       "shown": "120"
+      },
+      "after": {
+       "input": "145",
+       "value": "145"
+      },
+      "values": null,
+      "cell": "A1"
+     },
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "changed",
+      "before": {
+       "input": "=SUM(A1:A1)",
+       "shown": "120"
+      },
+      "after": {
+       "input": "=SUM(A1)",
+       "value": "145"
+      },
+      "values": {
+       "before": "120",
+       "after": "145"
+      },
+      "cell": "A2"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ },
+ {
+  "name": "inserted_column_in_the_middle",
+  "old": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "k1",
+      "v1"
+     ],
+     [
+      "k2",
+      "v2"
+     ],
+     [
+      "k3",
+      "v3"
+     ]
+    ]
+   }
+  ],
+  "new": [
+   {
+    "name": "S",
+    "rows": [
+     [
+      "k1",
+      "n1",
+      "v1"
+     ],
+     [
+      "k2",
+      "n2",
+      "v2"
+     ],
+     [
+      "k3",
+      "n3",
+      "v3"
+     ]
+    ]
+   }
+  ],
+  "expected": [
+   {
+    "old": "S",
+    "new": "S",
+    "aligned": true,
+    "rows": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": 2,
+      "new": 2
+     },
+     {
+      "old": 3,
+      "new": 3
+     }
+    ],
+    "columns": [
+     {
+      "old": 1,
+      "new": 1
+     },
+     {
+      "old": null,
+      "new": 2
+     },
+     {
+      "old": 2,
+      "new": 3
+     }
+    ],
+    "cells": [
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "added",
+      "before": {
+       "input": "",
+       "shown": ""
+      },
+      "after": {
+       "input": "n1",
+       "value": "n1"
+      },
+      "values": null,
+      "cell": "B1"
+     },
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "added",
+      "before": {
+       "input": "",
+       "shown": ""
+      },
+      "after": {
+       "input": "n2",
+       "value": "n2"
+      },
+      "values": null,
+      "cell": "B2"
+     },
+     {
+      "kind": "content",
+      "recomputed": true,
+      "change": "added",
+      "before": {
+       "input": "",
+       "shown": ""
+      },
+      "after": {
+       "input": "n3",
+       "value": "n3"
+      },
+      "values": null,
+      "cell": "B3"
+     }
+    ],
+    "formats": null
+   }
+  ]
+ }
+]

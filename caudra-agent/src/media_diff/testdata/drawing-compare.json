@@ -1,0 +1,1637 @@
+[
+ {
+  "name": "kinds_sort_changed_added_removed_reordered",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "kept",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "moved",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "gone",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "stacked",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a1",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "new",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "kept",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "moved",
+     "type": "rectangle",
+     "x": 40,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "stacked",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a5",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "moved",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "move",
+       "dx": 40,
+       "dy": 0
+      }
+     ]
+    },
+    {
+     "id": "new",
+     "kind": "added",
+     "type": "rectangle",
+     "label": null,
+     "details": []
+    },
+    {
+     "id": "gone",
+     "kind": "removed",
+     "type": "rectangle",
+     "label": null,
+     "details": []
+    },
+    {
+     "id": "stacked",
+     "kind": "reordered",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "order"
+      }
+     ]
+    }
+   ],
+   "counts": {
+    "changed": 1,
+    "added": 1,
+    "removed": 1,
+    "reordered": 1
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "ignored_fields_change_nothing",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 9,
+     "version": 7,
+     "versionNonce": 5,
+     "updated": 3
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [],
+   "counts": {
+    "changed": 0,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "deleted_counts_as_absent",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "removed",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "back",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "isDeleted": true
+    },
+    {
+     "id": "both",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "isDeleted": true
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "removed",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "isDeleted": true
+    },
+    {
+     "id": "back",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "both",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "isDeleted": true
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "back",
+     "kind": "added",
+     "type": "rectangle",
+     "label": null,
+     "details": []
+    },
+    {
+     "id": "removed",
+     "kind": "removed",
+     "type": "rectangle",
+     "label": null,
+     "details": []
+    }
+   ],
+   "counts": {
+    "changed": 0,
+    "added": 1,
+    "removed": 1,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "absent_old_side",
+  "old": null,
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "b",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "a",
+     "kind": "added",
+     "type": "rectangle",
+     "label": null,
+     "details": []
+    },
+    {
+     "id": "b",
+     "kind": "added",
+     "type": "rectangle",
+     "label": null,
+     "details": []
+    }
+   ],
+   "counts": {
+    "changed": 0,
+    "added": 2,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "absent_new_side",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": null,
+  "expected": {
+   "changes": [
+    {
+     "id": "a",
+     "kind": "removed",
+     "type": "rectangle",
+     "label": null,
+     "details": []
+    }
+   ],
+   "counts": {
+    "changed": 0,
+    "added": 0,
+    "removed": 1,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "first_of_an_id_counts",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 99,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [],
+   "counts": {
+    "changed": 0,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "text_and_labels",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "r",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "t",
+     "type": "text",
+     "containerId": "r",
+     "text": "Sign in",
+     "originalText": "Sign in",
+     "x": 1,
+     "y": 1,
+     "width": 5,
+     "height": 5
+    },
+    {
+     "id": "f",
+     "type": "frame",
+     "name": "Page",
+     "x": 0,
+     "y": 0,
+     "width": 50,
+     "height": 50
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "r",
+     "type": "rectangle",
+     "x": 40,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "t",
+     "type": "text",
+     "containerId": "r",
+     "text": "Log in",
+     "originalText": "Log in",
+     "x": 41,
+     "y": 1,
+     "width": 5,
+     "height": 5
+    },
+    {
+     "id": "f",
+     "type": "frame",
+     "name": "Cover",
+     "x": 0,
+     "y": 0,
+     "width": 50,
+     "height": 50
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "r",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": "Log in",
+     "details": [
+      {
+       "aspect": "move",
+       "dx": 40,
+       "dy": 0
+      }
+     ]
+    },
+    {
+     "id": "t",
+     "kind": "changed",
+     "type": "text",
+     "label": "Log in",
+     "details": [
+      {
+       "aspect": "text",
+       "old": "Sign in",
+       "new": "Log in"
+      },
+      {
+       "aspect": "move",
+       "dx": 40,
+       "dy": 0
+      }
+     ]
+    },
+    {
+     "id": "f",
+     "kind": "changed",
+     "type": "frame",
+     "label": "Cover",
+     "details": [
+      {
+       "aspect": "text",
+       "old": "Page",
+       "new": "Cover"
+      }
+     ]
+    }
+   ],
+   "counts": {
+    "changed": 3,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "styles_each_named",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "s",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "roundness": null,
+     "opacity": 100,
+     "fontFamily": 1,
+     "backgroundColor": "transparent",
+     "strokeWidth": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "s",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#e03131",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "roundness": {
+      "type": 3
+     },
+     "opacity": 50,
+     "fontFamily": 5,
+     "backgroundColor": "#ffec99",
+     "strokeWidth": 2.5
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "s",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "style",
+       "field": "stroke colour",
+       "old": "#1e1e1e",
+       "new": "#e03131"
+      },
+      {
+       "aspect": "style",
+       "field": "fill colour",
+       "old": "transparent",
+       "new": "#ffec99"
+      },
+      {
+       "aspect": "style",
+       "field": "stroke width",
+       "old": "1",
+       "new": "2.5"
+      },
+      {
+       "aspect": "style",
+       "field": "opacity",
+       "old": "100",
+       "new": "50"
+      },
+      {
+       "aspect": "style",
+       "field": "corners",
+       "old": "sharp",
+       "new": "round"
+      },
+      {
+       "aspect": "style",
+       "field": "font",
+       "old": "1",
+       "new": "5"
+      }
+     ]
+    }
+   ],
+   "counts": {
+    "changed": 1,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "move_resize_rotate",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "m",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "angle": 0
+    },
+    {
+     "id": "n",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "angle": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "m",
+     "type": "rectangle",
+     "x": -12.6,
+     "y": 30.4,
+     "width": 1200.4,
+     "height": 20,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "angle": 3.3
+    },
+    {
+     "id": "n",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "angle": -2.141592653589793
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "m",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "move",
+       "dx": -12.6,
+       "dy": 30.4
+      },
+      {
+       "aspect": "resize",
+       "old": {
+        "width": 10,
+        "height": 10
+       },
+       "new": {
+        "width": 1200.4,
+        "height": 20
+       }
+      },
+      {
+       "aspect": "rotation",
+       "degrees": -171
+      }
+     ]
+    },
+    {
+     "id": "n",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "rotation",
+       "degrees": 180
+      }
+     ]
+    }
+   ],
+   "counts": {
+    "changed": 2,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "points_reshape_without_resize",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "l",
+     "type": "line",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "points": [
+      [
+       0,
+       0
+      ],
+      [
+       10,
+       10
+      ]
+     ]
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "l",
+     "type": "line",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "points": [
+      [
+       0,
+       0
+      ],
+      [
+       5,
+       10
+      ]
+     ]
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "l",
+     "kind": "changed",
+     "type": "line",
+     "label": null,
+     "details": [
+      {
+       "aspect": "reshape"
+      }
+     ]
+    }
+   ],
+   "counts": {
+    "changed": 1,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "bindings_frames_images",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "arrow",
+     "startBinding": null,
+     "boundElements": [],
+     "boundElementIds": []
+    },
+    {
+     "id": "p",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "frameId": null
+    },
+    {
+     "id": "q",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "frameId": "f1"
+    },
+    {
+     "id": "w",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "frameId": "f1"
+    },
+    {
+     "id": "i",
+     "type": "image",
+     "fileId": "one"
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "arrow",
+     "startBinding": {
+      "elementId": "p"
+     },
+     "boundElements": [
+      {
+       "id": "x",
+       "type": "text"
+      }
+     ],
+     "boundElementIds": [
+      "x"
+     ]
+    },
+    {
+     "id": "p",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "frameId": "f1"
+    },
+    {
+     "id": "q",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "w",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "frameId": "f2"
+    },
+    {
+     "id": "i",
+     "type": "image",
+     "fileId": "two"
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "a",
+     "kind": "changed",
+     "type": "arrow",
+     "label": null,
+     "details": [
+      {
+       "aspect": "binding",
+       "fields": [
+        "start",
+        "bound elements"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "p",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "frame",
+       "old": null,
+       "new": "f1"
+      }
+     ]
+    },
+    {
+     "id": "q",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "frame",
+       "old": "f1",
+       "new": null
+      }
+     ]
+    },
+    {
+     "id": "w",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "frame",
+       "old": "f1",
+       "new": "f2"
+      }
+     ]
+    },
+    {
+     "id": "i",
+     "kind": "changed",
+     "type": "image",
+     "label": null,
+     "details": [
+      {
+       "aspect": "image"
+      }
+     ]
+    }
+   ],
+   "counts": {
+    "changed": 5,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "other_fields_named_then_counted",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "o",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "link": null,
+     "locked": false,
+     "customData": {
+      "a": 1
+     }
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "o",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "link": "https://x",
+     "locked": true,
+     "customData": {
+      "a": 2
+     },
+     "groupIds": [
+      "g"
+     ],
+     "f1": 1,
+     "f2": 2,
+     "f3": 3
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "o",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "other",
+       "fields": [
+        "link",
+        "locked",
+        "customData",
+        "groupIds",
+        "f1"
+       ],
+       "more": 2
+      }
+     ]
+    }
+   ],
+   "counts": {
+    "changed": 1,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "background_changes",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": 12.5
+   }
+  },
+  "expected": {
+   "changes": [],
+   "counts": {
+    "changed": 0,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": {
+    "old": "#ffffff",
+    "new": "12.5"
+   }
+  }
+ },
+ {
+  "name": "no_id_and_non_objects_ignored",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "type": "rectangle"
+    },
+    7,
+    "x",
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "type": "ellipse"
+    },
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [],
+   "counts": {
+    "changed": 0,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "order_with_another_change_is_changed",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a3",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1,
+     "strokeStyle": "dashed"
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "a",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "style",
+       "field": "stroke style",
+       "old": "none",
+       "new": "dashed"
+      },
+      {
+       "aspect": "order"
+      }
+     ]
+    }
+   ],
+   "counts": {
+    "changed": 1,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ },
+ {
+  "name": "fractional_and_large_moves",
+  "old": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0.25,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "b",
+     "type": "rectangle",
+     "x": 1e+21,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "new": {
+   "type": "excalidraw",
+   "elements": [
+    {
+     "id": "a",
+     "type": "rectangle",
+     "x": 0.75,
+     "y": 0,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    },
+    {
+     "id": "b",
+     "type": "rectangle",
+     "x": 2e+21,
+     "y": 1e-7,
+     "width": 10,
+     "height": 10,
+     "strokeColor": "#1e1e1e",
+     "index": "a0",
+     "seed": 1,
+     "version": 1,
+     "versionNonce": 1,
+     "updated": 1
+    }
+   ],
+   "appState": {
+    "viewBackgroundColor": "#ffffff"
+   }
+  },
+  "expected": {
+   "changes": [
+    {
+     "id": "a",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "move",
+       "dx": 0.5,
+       "dy": 0
+      }
+     ]
+    },
+    {
+     "id": "b",
+     "kind": "changed",
+     "type": "rectangle",
+     "label": null,
+     "details": [
+      {
+       "aspect": "move",
+       "dx": 1e+21,
+       "dy": 1e-7
+      }
+     ]
+    }
+   ],
+   "counts": {
+    "changed": 2,
+    "added": 0,
+    "removed": 0,
+    "reordered": 0
+   },
+   "background": null
+  }
+ }
+]

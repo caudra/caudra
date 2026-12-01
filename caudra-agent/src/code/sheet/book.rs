@@ -26,6 +26,8 @@ use super::{
     MAX_CELL_TEXT_BYTES, MAX_CELLS, MAX_ENGINE_BYTES, MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS,
     MAX_NUMBER_FORMAT_CHARS, SheetError, archive, named, quoted, written,
 };
+use crate::media_diff::js_number;
+use crate::media_diff::sheet::{BookCell, BookSheet, ValueType};
 
 const BOOK_NAME: &str = "workbook";
 /// The characters Excel refuses anywhere in a sheet name.
@@ -831,6 +833,77 @@ impl Book {
             }
         }
         Ok(Snapshot { sheets })
+    }
+
+    /// Every sheet's cells that hold content, as the web's visual diff reads them to compare:
+    /// what was typed, what it shows, the type of what it holds and its value apart from its
+    /// format, a number's with every bit of it as JavaScript writes it, and its formatting.
+    /// Refused once their text passes [`MAX_CELL_TEXT_BYTES`] together.
+    pub fn book_sheets(&self) -> Result<Vec<BookSheet>, SheetError> {
+        let mut sheets: Vec<BookSheet> = self
+            .model
+            .get_worksheets_properties()
+            .into_iter()
+            .map(|sheet| BookSheet {
+                name: sheet.name,
+                rows: BTreeMap::new(),
+            })
+            .collect();
+        let mut text = 0;
+        for (index, worksheet) in self.model.workbook.worksheets.iter().enumerate() {
+            let sheet = index as u32;
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                if matches!(*cell, Cell::EmptyCell { .. }) {
+                    continue;
+                }
+                let input = self
+                    .model
+                    .get_localized_cell_content(sheet, row, column)
+                    .map_err(engine)?;
+                let shown = self.shown(sheet, row, column);
+                let value_type = match self
+                    .model
+                    .get_cell_type(sheet, row, column)
+                    .map_err(engine)?
+                {
+                    CellType::Number => ValueType::Number,
+                    CellType::LogicalValue => ValueType::Boolean,
+                    CellType::ErrorValue => ValueType::Error,
+                    _ => ValueType::Text,
+                };
+                let value = match (
+                    value_type,
+                    self.model.get_cell_value_by_index(sheet, row, column),
+                ) {
+                    (ValueType::Number, Ok(CellValue::Number(number))) => js_number(number),
+                    _ => shown.clone(),
+                };
+                let style = self
+                    .model
+                    .get_cell_style_or_none(sheet, row, column)
+                    .ok()
+                    .flatten()
+                    .map(|style| style_key(&style))
+                    .unwrap_or_default();
+                text += input.len() + shown.len() + value.len();
+                if text > MAX_CELL_TEXT_BYTES {
+                    return Err(SheetError::TooMuchCellText);
+                }
+                if let Some(book_sheet) = sheets.get_mut(index) {
+                    book_sheet.rows.entry(row).or_default().insert(
+                        column,
+                        BookCell {
+                            input,
+                            shown,
+                            value_type,
+                            value,
+                            style,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(sheets)
     }
 
     /// Every cell that holds a number, typed or computed, with every bit of it, which the cell's
