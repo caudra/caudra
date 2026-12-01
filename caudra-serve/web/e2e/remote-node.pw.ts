@@ -5,6 +5,7 @@ import { appendFile, mkdir, readFile, realpath, writeFile } from "node:fs/promis
 import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
+import { LIMITS_SAVED } from "../client/src/limits/form"
 import { NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 import { checkMachineChip } from "./menus"
 import { openSettings } from "./settings"
@@ -24,6 +25,7 @@ const REVOKED = "Revoked"
 const DRAFT = "A draft for the revoked node"
 const OUTSIDE_ROOTS = "is outside the directories this machine lets a hub reach"
 const DEVICE_TOKEN = "caudra-device-token"
+const MEMORY = "memory"
 const LINK_TIMEOUT = 30_000
 const REPLY_TIMEOUT = 40_000
 const STOP_TIMEOUT = 5_000
@@ -161,7 +163,13 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
 
       await ours.getByTestId("node-label").click()
       await expect(page).toHaveURL(new RegExp(`/nodes/${id}/overview$`))
-      await expect(page.getByTestId("node-details").getByTestId("node-policy")).toBeVisible()
+      const policy = page.getByTestId("node-details").getByTestId("node-policy")
+      await expect(policy).toContainText(MEMORY)
+      const limits = page.getByTestId("node-limits")
+      await limits.locator(`input[data-service="${MEMORY}"]`).uncheck()
+      await limits.getByTestId("save-limits").click()
+      await expect(page.getByTestId("node-limits-saved")).toHaveText(LIMITS_SAVED)
+      await expect(policy, "the running caudra node applies the limits the hub saved").not.toContainText(MEMORY)
       await page.getByTestId("leave-fleet").click()
       await expect(sheet).not.toBeVisible()
       await showProjects()

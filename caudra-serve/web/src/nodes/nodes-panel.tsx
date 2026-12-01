@@ -13,6 +13,7 @@ import { Input } from "#web/components/ui/input"
 import { formatTime } from "@/devices/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
+import { NodeLimits } from "#web/nodes/limits-panel"
 import { attention, management, MANAGEMENT_TEXT, NEEDS_ATTENTION, quotaSummary } from "@/nodes/fleet"
 import { routeDetail, routeLabel, TRANSPORTS, type Route } from "@/lib/route"
 import { hubName, listedNodes, localProcesses, OFFLINE, ONLINE, PAUSED, sessionCount, useApp } from "@/store"
@@ -28,7 +29,7 @@ export const REVOKED = "Revoked"
 export const NEEDS_UPDATE = "Needs update"
 export const REVOKE_DETAIL =
   "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
-export const GRANTS_DETAIL = "What this server may use on the node. The node's own [link] settings can still narrow it."
+export const GRANTS_DETAIL = "What this server may use on the node. The node's link limits can still narrow it."
 export const SCOPE_TEXT: Record<NodeScope, { label: string; detail: string }> = {
   sessions: { label: "Sessions", detail: "Open, start and attach to its sessions" },
   workbench: { label: "Workbench", detail: "Its files, changes and search" },
@@ -377,6 +378,7 @@ export function NodeOverview({ node }: { node: LinkedNode }) {
         {renaming && <Rename initial={node.label} field="Node name" testId="rename-node-form" save={(label) => renameNode(node.id, label)} done={() => setRenaming(false)} />}
       </div>
       {paired(node) && <Grants node={node} />}
+      {paired(node) && <NodeLimits node={node.id} managed={managed} />}
       <Processes nodes={[node]} />
       {paired(node) && (
         <section aria-label="Revoke" className="flex flex-col items-start gap-2 border-t pt-4">
@@ -424,6 +426,7 @@ export function HubOverview() {
         )}
         {renaming && <Rename initial={name} field="Server name" testId="rename-hub-form" save={renameHub} done={() => setRenaming(false)} />}
       </div>
+      <NodeLimits node={SELF_NODE} managed={null} />
       {localProcesses(locals) !== null && <p className="text-sm text-muted-foreground">{LOCAL_PROCESSES_DETAIL}</p>}
       <Processes nodes={locals} />
     </div>
