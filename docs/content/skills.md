@@ -59,6 +59,8 @@ The model receives the body with each line numbered, so it can cite a line and r
 
 Skills are not slash commands: typing `/git-release` does nothing unless you also add a [custom command](/docs/commands/#custom-commands). Ask the agent to use a skill, or let it pick one on its own.
 
+With a [decision endpoint](/docs/providers/#decision-endpoints), `skill_suggestions` can remind the agent of a skill that fits your request. A bundled pack that is on is offered as its single skills, such as `knowledge-work/sales/call-prep`, never as the whole pack. Skills that only you start, and pages other skills read, are never suggested. A suggestion names the skill for the agent to load, not a command for you to type.
+
 ## Seeing what the agent has
 
 `/skills` opens a report with every skill, its file location, and whether its body is already in the context window. It also lists every candidate directory and whether it is selected, superseded, or missing. The report reads the disk when it opens, so it works before the first request.

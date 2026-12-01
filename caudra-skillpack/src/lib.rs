@@ -200,6 +200,20 @@ impl Library {
         self.skills.iter().find(|skill| skill.name == name)
     }
 
+    /// The skill an address after the pack's name belongs to: the skill itself or any page in its
+    /// directory. A listing above a skill, a page outside every skill, and a search belong to none.
+    pub fn skill_at(&self, address: &str) -> Option<&Skill> {
+        let path = normalize(address)?;
+        let bases = bases(&path);
+        self.skills.iter().find(|skill| {
+            let directory = skill_directory(&skill.name);
+            bases.iter().any(|base| {
+                base.strip_prefix(&directory)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(PATH_SEPARATOR))
+            })
+        })
+    }
+
     /// The index line of one skill.
     pub fn entry(&self, skill: &Skill) -> String {
         format!("- `{}/{}`: {}\n", self.name, skill.name, skill.summary())
@@ -385,6 +399,14 @@ fn bases(path: &str) -> Vec<String> {
         bases.push(format!("{group}/{SKILLS_DIR}/{rest}"));
     }
     bases
+}
+
+/// The directory a skill's `SKILL.md` sits in: `skills/<name>`, or `<group>/skills/<name>`.
+fn skill_directory(name: &str) -> String {
+    match name.split_once(PATH_SEPARATOR) {
+        Some((group, leaf)) => format!("{group}/{SKILLS_DIR}/{leaf}"),
+        None => format!("{SKILLS_DIR}/{name}"),
+    }
 }
 
 fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
@@ -583,6 +605,31 @@ mod tests {
                 .model_only
         );
         assert!(!library.skill("sales/call-prep").unwrap().model_only);
+    }
+
+    #[test_case("sales/call-prep", Some("sales/call-prep") ; "grouped_skill")]
+    #[test_case("sales/call-prep/references/questions.md", Some("sales/call-prep") ; "grouped_page")]
+    #[test_case("sales/skills/call-prep/SKILL.md", Some("sales/call-prep") ; "grouped_full_path")]
+    #[test_case("marketing/competitive-brief", Some("marketing/competitive-brief") ; "shared_name")]
+    #[test_case("sales", None ; "group")]
+    #[test_case("sales/skills", None ; "group_skills")]
+    #[test_case("sales/README.md", None ; "group_page")]
+    #[test_case("sales/call-prep-extra", None ; "longer_name")]
+    fn an_address_belongs_to_its_grouped_skill(address: &str, expected: Option<&str>) {
+        let library = grouped();
+        let skill = library.skill_at(address).map(|skill| skill.name.as_str());
+        assert_eq!(skill, expected);
+    }
+
+    #[test_case("tdd", Some("tdd") ; "skill")]
+    #[test_case("tdd/notes/mocking.md", Some("tdd") ; "page")]
+    #[test_case("skills/to-spec/SKILL.md", Some("to-spec") ; "full_path")]
+    #[test_case("skills", None ; "listing")]
+    #[test_case("../tdd", None ; "outside")]
+    fn an_address_belongs_to_its_skill(address: &str, expected: Option<&str>) {
+        let library = library();
+        let skill = library.skill_at(address).map(|skill| skill.name.as_str());
+        assert_eq!(skill, expected);
     }
 
     #[test]
