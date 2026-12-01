@@ -358,7 +358,6 @@ mod tests {
     use std::io::ErrorKind;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
-    use std::sync::Mutex;
 
     use axum::body::to_bytes;
     use caudra_config::link_limits::{LimitsError, LimitsStore};
@@ -369,9 +368,9 @@ mod tests {
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
-    use tracing_subscriber::fmt::MakeWriter;
 
     use super::{LIMITS_PATH, LimitsReply, WRITE_OPERATION, refusal};
+    use crate::test_logs::capture_logs;
     use crate::test_server::{Reply, TestServer, private_dir, self_path};
 
     const KIND_FIELD: &str = "kind";
@@ -469,14 +468,7 @@ mod tests {
 
     #[test]
     fn a_reset_names_each_key_it_clears() {
-        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-        tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_writer(|| LOGS.make_writer())
-                .finish(),
-        )
-        .unwrap();
+        let capture = capture_logs();
         let server = TestServer::start();
         let set = write(
             &server,
@@ -490,7 +482,7 @@ mod tests {
         let reset = write(&server, &revision, json!({}));
 
         assert_eq!(reset.status, StatusCode::OK, "{}", reset.body);
-        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        let logs = capture.text();
         let audited = logs
             .lines()
             .rfind(|line| line.contains(MANAGED_A_NODE) && line.contains(WRITE_OPERATION))

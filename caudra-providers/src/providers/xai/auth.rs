@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::str;
@@ -617,7 +617,7 @@ fn accept_callback(
     let mut buf = [0u8; 4096];
     stream.set_nonblocking(false).ok();
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+    let n = stream.read(&mut buf).unwrap_or(0);
     let request = String::from_utf8_lossy(&buf[..n]);
     let Some(target) = request.split_whitespace().nth(1) else {
         return Ok(None);

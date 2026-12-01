@@ -181,7 +181,7 @@ mod unix {
     #[cfg(test)]
     use std::cell::{Cell, RefCell};
     use std::ffi::{OsStr, OsString};
-    use std::fs::{File, Metadata};
+    use std::fs::{File, Metadata, TryLockError};
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
@@ -402,10 +402,8 @@ mod unix {
                 file.try_lock_shared()
             })
             .map_err(|error| match error {
-                std::fs::TryLockError::WouldBlock => PrivateFileError::Busy,
-                std::fs::TryLockError::Error(error) => {
-                    PrivateFileError::LockUnavailable(error.kind())
-                }
+                TryLockError::WouldBlock => PrivateFileError::Busy,
+                TryLockError::Error(error) => PrivateFileError::LockUnavailable(error.kind()),
             })?;
             Ok(file)
         }

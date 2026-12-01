@@ -1,3 +1,4 @@
+use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -276,7 +277,7 @@ fn open(
     let store = LinkStore::open(storage.persistent_path()).map_err(NodeError::from)?;
     let defaults = LimitDefaults {
         allow_new_sessions: TUI_ALLOWS_NEW_SESSIONS,
-        roots: vec![std::env::current_dir()?],
+        roots: vec![env::current_dir()?],
         replace_roots: false,
     };
     let policy = LiveNodePolicy::new(store.node_policy(&defaults)?);

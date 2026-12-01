@@ -202,7 +202,7 @@ fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 mod tests {
     use std::env;
     use std::fs;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{self, BufRead, BufReader, Read};
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
@@ -269,7 +269,7 @@ mod tests {
             &revision,
             AFTER.as_bytes(),
             Locking::BestEffort,
-            || -> std::io::Result<()> { panic!("prepare ran over a conflict") },
+            || -> io::Result<()> { panic!("prepare ran over a conflict") },
         )
         .unwrap_err();
 
@@ -333,7 +333,7 @@ mod tests {
             &revision,
             AFTER.as_bytes(),
             Locking::BestEffort,
-            || Err::<(), _>(std::io::ErrorKind::Other.into()),
+            || Err::<(), _>(io::ErrorKind::Other.into()),
         )
         .unwrap_err();
 

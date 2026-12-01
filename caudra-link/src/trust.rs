@@ -414,6 +414,7 @@ impl HubTrust {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     #[cfg(unix)]
     use std::fs::Permissions;
     #[cfg(unix)]
@@ -568,7 +569,7 @@ mod tests {
         let opted_out = pin(SECOND, Management::OptedOut);
         let path = directory.path().join(HUBS_FILE);
         trust.remove(UNKNOWN).unwrap();
-        std::fs::write(
+        fs::write(
             &path,
             serde_json::to_vec(&json!({
                 "version": PRE_ENROLLMENT_VERSION,
@@ -580,7 +581,7 @@ mod tests {
 
         trust.set_management(UNKNOWN, Management::Managing).unwrap();
 
-        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["version"], HUBS_VERSION);
         assert_eq!(
             managements(&trust),
@@ -593,7 +594,7 @@ mod tests {
         let directory = private_directory();
         let trust = HubTrust::open(directory.path()).unwrap();
         trust.remove(UNKNOWN).unwrap();
-        std::fs::write(
+        fs::write(
             directory.path().join(HUBS_FILE),
             serde_json::to_vec(&json!({ "version": NEWER_VERSION, "hubs": [] })).unwrap(),
         )

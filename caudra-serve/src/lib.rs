@@ -60,6 +60,8 @@ pub mod stamp;
 mod take_over;
 mod terminal;
 #[cfg(test)]
+mod test_logs;
+#[cfg(test)]
 mod test_server;
 mod websocket;
 mod workbench;

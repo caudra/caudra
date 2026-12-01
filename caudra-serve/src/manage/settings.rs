@@ -7,6 +7,7 @@
 //! repeats a value a client sent, and none expands a reference.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fmt::Write;
 use std::fs;
 use std::io::ErrorKind;
@@ -204,7 +205,7 @@ async fn read(
         let file = GlobalSettingsFile::load(&path).map_err(|error| Box::new(unloaded(&error)))?;
         let revision = etag(file.revision());
         let overrides = Overrides {
-            env: Box::new(|name| std::env::var(name).ok()),
+            env: Box::new(|name| env::var(name).ok()),
             command_line: CommandLine::of_process(),
         };
         let settings = envelopes(&file, project_settings.as_ref(), &revision, &overrides);
@@ -537,7 +538,6 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::sync::Mutex;
 
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_config::settings::SettingValue;
@@ -548,8 +548,6 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
-    use tracing::Level;
-    use tracing_subscriber::fmt::MakeWriter;
     use url::form_urlencoded;
 
     use super::*;
@@ -557,6 +555,7 @@ mod tests {
     use crate::precondition::REVISION_REQUIRED_KIND;
     use crate::projects::PROJECTS_PATH;
     use crate::roots::Roots;
+    use crate::test_logs::capture_logs;
     use crate::test_server::{Reply, TestServer, projects_of, self_path};
 
     const UPDATE_CHECK: &str = "ui.update_check";
@@ -849,15 +848,7 @@ mod tests {
     /// write's refused values, shows in no answer and no audit line.
     #[test]
     fn no_answer_or_audit_shows_a_credential() {
-        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-        tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt()
-                .with_max_level(Level::TRACE)
-                .with_ansi(false)
-                .with_writer(|| LOGS.make_writer())
-                .finish(),
-        )
-        .unwrap();
+        let capture = capture_logs();
         let (server, _directory, _path, token) = serving(Some(&current(&format!(
             "[telemetry]\nheaders = {{ Authorization = \"Bearer {CANARY}\" }}\n\n[websearch.exa]\napi_key = \"{CANARY}\"\n"
         ))));
@@ -874,7 +865,7 @@ mod tests {
         );
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{written}");
-        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        let logs = capture.text();
         let audited = logs
             .lines()
             .find(|line| line.contains(MANAGED_A_NODE) && line.contains(WRITE_OPERATION))

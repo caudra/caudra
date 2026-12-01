@@ -1,4 +1,4 @@
-use std::{fmt, io};
+use std::io;
 
 use caudra_config::client::TransportError;
 use serde::Serialize;
@@ -9,7 +9,8 @@ use crate::AgentError;
 /// Why a login failed. It names a [`LoginErrorKind`] and, for a provider's
 /// refusal, the HTTP status, and nothing else: no provider answer and nothing
 /// the user pasted, so it can go to a remote caller or a log as it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{kind}{}", .status.map(|status| format!(" (HTTP {status})")).unwrap_or_default())]
 pub struct LoginError {
     kind: LoginErrorKind,
     status: Option<u16>,
@@ -103,17 +104,6 @@ impl LoginError {
         self.kind.is_retryable()
     }
 }
-
-impl fmt::Display for LoginError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.status {
-            Some(status) => write!(formatter, "{} (HTTP {status})", self.kind),
-            None => write!(formatter, "{}", self.kind),
-        }
-    }
-}
-
-impl std::error::Error for LoginError {}
 
 impl From<LoginErrorKind> for LoginError {
     fn from(kind: LoginErrorKind) -> Self {

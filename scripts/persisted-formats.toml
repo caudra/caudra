@@ -529,3 +529,8 @@ reason = "Excel's limit on the length of a number format, a sheet edit's input b
 path = "caudra-files/src/fs/digest.rs"
 const = "VERSION_BYTES"
 reason = "Length of a file's version token. The serving process computes and checks it on each request and browsers keep it only in memory, so a new length answers 412 like a changed file"
+
+[[exempt]]
+path = "caudra-serve/src/workbench/sheets.rs"
+const = "MAX_CONVERSIONS"
+reason = "How many sheet conversions run at once, a process-local bound whose name only contains VERSION"

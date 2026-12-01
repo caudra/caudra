@@ -6,6 +6,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Display;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -671,7 +672,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-fn unreadable(error: &dyn std::fmt::Display) -> Response {
+fn unreadable(error: &dyn Display) -> Response {
     tracing::error!(%error, "could not read the hub's accounts");
     refused(
         StatusCode::INTERNAL_SERVER_ERROR,
