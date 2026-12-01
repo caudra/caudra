@@ -2452,21 +2452,49 @@ mod tests {
         });
     }
 
-    /// The owner's approval setting is no part of the request, so changing it between two
-    /// attempts answers what the first answered, held or mailed.
-    #[test_case(false; "approval_required_after_the_first")]
-    #[test_case(true; "approval_dropped_after_the_first")]
-    fn a_repeat_after_the_approval_setting_changed_replays_the_first(held_first: bool) {
+    /// What happens to a request before its repeat arrives.
+    enum Between {
+        ApprovalRequired,
+        ApprovalDropped,
+        Pruned,
+    }
+
+    /// A repeat answers what the first request answered and makes no commission: the owner's
+    /// approval setting is no part of the request, so changing it between two attempts answers
+    /// what the first answered, held or mailed, and so does a repeat of a pruned commission.
+    #[test_case(Between::ApprovalRequired ; "approval_required_after_the_first")]
+    #[test_case(Between::ApprovalDropped ; "approval_dropped_after_the_first")]
+    #[test_case(Between::Pruned ; "pruned_after_the_first")]
+    fn a_repeat_answers_what_the_first_answered(between: Between) {
         smol::block_on(async {
             let fixture = Fixture::new().await;
-            let [first_policy, then_policy] = match held_first {
-                true => [HOLD, ACCEPT],
-                false => [ACCEPT, HOLD],
+            let policies = match between {
+                Between::ApprovalRequired => Some([ACCEPT, HOLD]),
+                Between::ApprovalDropped => Some([HOLD, ACCEPT]),
+                Between::Pruned => None,
             };
-            fixture.define(first_policy, None);
+            if let Some([first_policy, _]) = policies {
+                fixture.define(first_policy, None);
+            }
             let first = fixture.request(TEXT, None).await.unwrap();
+            match policies {
+                Some([_, then_policy]) => {
+                    fixture.define(then_policy, None);
+                }
+                None => {
+                    fixture
+                        .requester
+                        .cancel_commission(first.commission.id, REASON)
+                        .await
+                        .unwrap();
+                    let pruned_ms = fixture.now() + COMMISSION_RETENTION_MS + 1;
+                    let ledger = fixture.hub.0.ledger().unwrap();
+                    commissions(ledger, move |log| log.commissions().prune(pruned_ms))
+                        .await
+                        .unwrap();
+                }
+            }
             let queued = fixture.queued_rows();
-            fixture.define(then_policy, None);
 
             let repeated = fixture.request(TEXT, None).await.unwrap();
             assert_eq!(
@@ -2508,36 +2536,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(fixture.queued_rows(), queued + 1, "{MAILED_ONCE}");
-        });
-    }
-
-    /// A repeat of a request whose commission was pruned answers what the first answered and
-    /// makes no commission.
-    #[test]
-    fn a_repeat_after_pruning_answers_the_first() {
-        smol::block_on(async {
-            let fixture = Fixture::new().await;
-            let first = fixture.request(TEXT, None).await.unwrap();
-            let id = first.commission.id;
-            fixture
-                .requester
-                .cancel_commission(id, REASON)
-                .await
-                .unwrap();
-            let pruned_ms = fixture.now() + COMMISSION_RETENTION_MS + 1;
-            let ledger = fixture.hub.0.ledger().unwrap();
-            commissions(ledger, move |log| log.commissions().prune(pruned_ms))
-                .await
-                .unwrap();
-            let queued = fixture.queued_rows();
-
-            let repeated = fixture.request(TEXT, None).await.unwrap();
-            assert_eq!(
-                (repeated.commission, repeated.receipt),
-                (first.commission, first.receipt),
-                "{SAME_RECEIPT}"
-            );
-            assert_eq!(fixture.queued_rows(), queued, "{ONE_REQUEST}");
         });
     }
 

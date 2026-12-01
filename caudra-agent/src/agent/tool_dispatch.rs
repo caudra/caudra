@@ -42,9 +42,10 @@ use crate::tools::registry::{
 };
 use crate::tools::{
     CHILD_GATED_TOOL_NAMES, CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry, LockKey,
-    PLAN_UNVOUCHED_RESTRICTED, PLAN_WRITE_RESTRICTED, PathGuards, READ_ONLY_CALL_GUIDANCE,
-    READ_ONLY_TOOL_RESTRICTED, TASK_CONTROL_TOOL_NAME, ToolContext, ToolEffect, ToolError,
-    ToolExecResult, ToolFailure, ToolSource, humanize_duration, output_so_far,
+    PLAN_UNVOUCHED_RESTRICTED, PLAN_WRITE_RESTRICTED, PathGuards, PermissionScopes,
+    READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED, TASK_CONTROL_TOOL_NAME, ToolContext,
+    ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolSource, humanize_duration,
+    output_so_far,
 };
 use crate::{
     AgentError, AgentEvent, CancelToken, LuaToolProvenance, ToolAccounting, ToolDoneEvent,
@@ -2230,10 +2231,10 @@ async fn legacy_scopes(
     inv: &dyn ToolInvocation,
     input: &Value,
     ctx: &ToolContext,
-) -> crate::tools::PermissionScopes {
-    inv.permission_scopes(ctx).await.unwrap_or_else(|| {
-        crate::tools::PermissionScopes::single(crate::permissions::canonical_json(input))
-    })
+) -> PermissionScopes {
+    inv.permission_scopes(ctx)
+        .await
+        .unwrap_or_else(|| PermissionScopes::single(canonical_json(input)))
 }
 
 /// The local file a `name` call with `input` would read, when dispatch would
