@@ -1,0 +1,28 @@
+[package]
+name = "caudra-pdf"
+description = "PDF reading for Caudra with hayro: document info, positioned text and blocks, page renders, embedded images, and page-aligned diffs."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hayro.workspace = true
+hayro-interpret.workspace = true
+image = { workspace = true, features = ["png"] }
+kurbo.workspace = true
+serde.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+workcell-pdf-text.workspace = true
+workspace-hack.workspace = true
+
+[dev-dependencies]
+caudra-typst.workspace = true
+tempfile.workspace = true
+test-case.workspace = true
+
+[lints]
+workspace = true

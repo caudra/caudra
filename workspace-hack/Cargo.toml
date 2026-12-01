@@ -60,6 +60,7 @@ getrandom = { version = "0.4", default-features = false, features = ["std", "sys
 half = { version = "2" }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
+hayro-syntax = { version = "0.7", features = ["unsafe"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "server-auto", "service"] }
 icu_collections = { version = "2", default-features = false, features = ["serde"] }
@@ -84,6 +85,7 @@ num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
+phf = { version = "0.13", features = ["macros"] }
 phf_shared = { version = "0.13" }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
@@ -91,6 +93,7 @@ pulley-interpreter = { version = "50", default-features = false, features = ["di
 quick-xml = { version = "0.42", features = ["serialize"] }
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 rand = { version = "0.10" }
+read-fonts = { version = "0.39" }
 regex = { version = "1" }
 regex-automata = { version = "0.4" }
 regex-syntax = { version = "0.8" }
@@ -145,6 +148,7 @@ zerofrom = { version = "0.1", default-features = false, features = ["alloc", "de
 zerotrie = { version = "0.2", default-features = false, features = ["serde", "yoke", "zerofrom", "zerovec"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "serde", "yoke"] }
 zlib-rs = { version = "0.6" }
+zune-jpeg = { version = "0.5" }
 
 [build-dependencies]
 aho-corasick = { version = "1" }
@@ -191,6 +195,7 @@ getrandom = { version = "0.4", default-features = false, features = ["std", "sys
 half = { version = "2" }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
+hayro-syntax = { version = "0.7", features = ["unsafe"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "server-auto", "service"] }
 icu_collections = { version = "2", default-features = false, features = ["serde"] }
@@ -215,6 +220,7 @@ num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
+phf = { version = "0.13", features = ["macros"] }
 phf_shared = { version = "0.13" }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
@@ -224,6 +230,7 @@ quick-xml = { version = "0.42", features = ["serialize"] }
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 quote = { version = "1" }
 rand = { version = "0.10" }
+read-fonts = { version = "0.39" }
 regex = { version = "1" }
 regex-automata = { version = "0.4" }
 regex-syntax = { version = "0.8" }
@@ -281,6 +288,7 @@ zerofrom = { version = "0.1", default-features = false, features = ["alloc", "de
 zerotrie = { version = "0.2", default-features = false, features = ["serde", "yoke", "zerofrom", "zerovec"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "serde", "yoke"] }
 zlib-rs = { version = "0.6" }
+zune-jpeg = { version = "0.5" }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 byteorder = { version = "1" }

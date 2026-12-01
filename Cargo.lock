@@ -1770,6 +1770,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "caudra-pdf"
+version = "0.2.0-preview.17"
+dependencies = [
+ "caudra-typst",
+ "hayro",
+ "hayro-interpret",
+ "image",
+ "kurbo",
+ "serde",
+ "similar",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "workcell-pdf-text",
+ "workspace-hack",
+]
+
+[[package]]
 name = "caudra-providers"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -12815,6 +12833,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "workcell-pdf-text"
+version = "0.2.0-preview.17"
+dependencies = [
+ "hayro-interpret",
+ "kurbo",
+ "test-case",
+ "thiserror 2.0.21",
+ "typst-assets",
+ "unicode-normalization",
+ "workspace-hack",
+]
+
+[[package]]
 name = "workcell-snapshot-store"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -13002,6 +13033,7 @@ dependencies = [
  "half",
  "hashbrown 0.16.1",
  "hashbrown 0.17.1",
+ "hayro-syntax",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -13032,6 +13064,7 @@ dependencies = [
  "once_cell",
  "parking_lot 0.12.5",
  "percent-encoding",
+ "phf 0.13.1",
  "phf_shared 0.13.1",
  "postcard",
  "potential_utf",
@@ -13041,6 +13074,7 @@ dependencies = [
  "quinn",
  "quote",
  "rand 0.10.3",
+ "read-fonts",
  "regex",
  "regex-automata",
  "regex-syntax",
@@ -13106,6 +13140,7 @@ dependencies = [
  "zerotrie",
  "zerovec",
  "zlib-rs",
+ "zune-jpeg",
 ]
 
 [[package]]

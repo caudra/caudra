@@ -125,6 +125,7 @@ members = [
   "caudra-mobile-transport",
   "caudra-models",
   "caudra-otel",
+  "caudra-pdf",
   "caudra-providers",
   "caudra-proxy",
   "caudra-pstack",
@@ -153,6 +154,7 @@ members = [
   "workcell/crates/mcp-web",
   "workcell/crates/net",
   "workcell/crates/output-filter",
+  "workcell/crates/pdf-text",
   "workcell/crates/snapshot-store",
   "workcell/crates/source-icons",
   "workcell/crates/source-languages",
@@ -224,6 +226,7 @@ caudra-mattpocock = { path = "caudra-mattpocock" }
 caudra-mobile-transport = { path = "caudra-mobile-transport" }
 caudra-models = { path = "caudra-models" }
 caudra-otel = { path = "caudra-otel" }
+caudra-pdf = { path = "caudra-pdf" }
 caudra-workbench = { path = "caudra-workbench" }
 caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
@@ -241,6 +244,7 @@ workcell-mcp-shell = { path = "workcell/crates/mcp-shell" }
 workcell-mcp-web = { path = "workcell/crates/mcp-web" }
 workcell-net = { path = "workcell/crates/net" }
 workcell-output-filter = { path = "workcell/crates/output-filter" }
+workcell-pdf-text = { path = "workcell/crates/pdf-text" }
 workcell-snapshot-store = { path = "workcell/crates/snapshot-store" }
 workcell-source-icons = { path = "workcell/crates/source-icons" }
 workcell-source-languages = { path = "workcell/crates/source-languages" }
@@ -412,6 +416,9 @@ bitcode = "0.6.9"
 quick-xml = "0.42.0"
 rayon = "1.12"
 tar = "0.4.46"
+hayro = { version = "=0.7.1", default-features = false }
+hayro-interpret = { version = "=0.7.0", default-features = false }
+kurbo = "=0.13.1"
 typst = "=0.15.1"
 typst-assets = "=0.15.1"
 typst-kit = { version = "=0.15.1", default-features = false }
