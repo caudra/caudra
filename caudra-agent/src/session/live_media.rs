@@ -2,6 +2,7 @@
 //! call settles. A server serving stored files asks here for what its stored sessions do not name
 //! yet, so a page a snippet rendered opens while the snippet still runs.
 
+use std::iter;
 use std::sync::{Mutex, MutexGuard};
 
 use caudra_storage::StateDir;
@@ -11,6 +12,7 @@ use caudra_storage::media::MediaHash;
 use crate::automation::frontend::run_end;
 use crate::code::output::CodeCall;
 use crate::session::shown_media::ShownMedia;
+use crate::tools::native::batch::child_parent;
 use crate::types::{AgentEvent, Envelope};
 
 /// What a running call published, in the forms the media routes serve.
@@ -110,13 +112,20 @@ impl LiveMedia {
         }
     }
 
+    /// Drops the grants of call `id` and of every call a batch `id` ran, whose results its own
+    /// result saves.
     fn settle(&self, id: &str) {
-        grants().retain(|grant| !(self.owns(grant) && grant.call == id));
+        grants().retain(|grant| !(self.owns(grant) && ran_within(&grant.call, id)));
     }
 
     fn owns(&self, grant: &Grant) -> bool {
         grant.session == self.session && grant.dir == self.dir
     }
+}
+
+/// Whether `call` is `id` or a child of the batch `id`, at any depth.
+fn ran_within(call: &str, id: &str) -> bool {
+    iter::successors(Some(call), |call| child_parent(call)).any(|call| call == id)
 }
 
 impl Drop for LiveMedia {
@@ -136,10 +145,12 @@ mod tests {
 
     use super::*;
     use crate::code::output::{CodeCallStatus, CodeProgressEvent, HostedResult};
+    use crate::tools::native::batch::child_tool_use_id;
     use crate::types::{AbandonReason, ToolDoneEvent, ToolOutput};
 
     const CALL: &str = "code-1";
     const OTHER_CALL: &str = "code-2";
+    const BATCH: &str = "batch-1";
     const PAGE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const FILE: &str = "2222222222222222222222222222222222222222222222222222222222222222";
     const NOT_GRANTED: &str = "only the session whose running call published it holds a grant";
@@ -236,6 +247,22 @@ mod tests {
         let dir = state_dir(&tmp);
         let live = LiveMedia::new(dir.clone(), SessionId::generate());
         live.observe(&rendered(CALL));
+
+        live.observe(&envelope(settled));
+
+        assert!(
+            publishers(&dir, &hash(PAGE), Served::Page).is_empty(),
+            "{SETTLED}"
+        );
+    }
+
+    #[test_case(AgentEvent::ToolDone(Box::new(ToolDoneEvent::success(BATCH.into(), Arc::from("batch"), "done"))); "its_result_arrives")]
+    #[test_case(AgentEvent::ToolAbandoned { id: BATCH.into(), reason: AbandonReason::TurnEnded, finished: false }; "it_is_abandoned")]
+    fn a_batched_calls_grant_goes_when_its_batch_settles(settled: AgentEvent) {
+        let tmp = TempDir::new().unwrap();
+        let dir = state_dir(&tmp);
+        let live = LiveMedia::new(dir.clone(), SessionId::generate());
+        live.observe(&rendered(&child_tool_use_id(Some(BATCH), 0)));
 
         live.observe(&envelope(settled));
 
