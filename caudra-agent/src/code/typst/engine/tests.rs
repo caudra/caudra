@@ -3,11 +3,12 @@ use std::fs;
 use std::process::Command;
 use std::time::Instant;
 
-use caudra_typst::{Format, Severity, embedded_font_file};
+use caudra_typst::{Format, Severity, embedded_font_file, packages};
 use tempfile::TempDir;
 use test_case::test_case;
 
 use super::*;
+use crate::code::typst::skill::package_block;
 use crate::engine::testing;
 
 /// The environment variable that has [`the_typst_engine_process`] run the engine.
@@ -28,6 +29,9 @@ const UNKNOWN_VARIABLE: &str = "unknown variable: nonexistent";
 /// Blocks nested past Typst's layout depth limit, which pages lay out on the layout threads.
 const DEEP: &str = "#let deep(n) = if n == 0 [x] else { deep(n - 1) }\n#let nest(n) = if n == 0 { context deep(75) } else { block(nest(n - 1)) }\n#nest(70)\n#let nested = [x]\n#for _ in range(200) { nested = block(nested) }\n#nested\n";
 const LAYOUT_DEPTH_EXCEEDED: &str = "maximum layout depth exceeded";
+const CETZ: &str = "@preview/cetz:0.5.3";
+/// The package CeTZ imports for number formatting.
+const OXIFMT: &str = "@preview/oxifmt:1.0.0";
 /// A built-in family, and a name of the same length no system has, which a copy of its font
 /// takes.
 const BUILT_IN_FAMILY: &str = "DejaVu Sans Mono";
@@ -242,6 +246,40 @@ fn a_font_the_user_installed_is_found(installed: bool) {
         "{:?}",
         compiled.diagnostics
     );
+}
+
+/// The skill's CeTZ diagram misses CeTZ, then the package CeTZ imports, and compiles once both
+/// are downloaded, running CeTZ's wasm plugin in the engine process within its limits.
+#[test]
+#[ignore = "downloads @preview/cetz:0.5.3 from Typst Universe"]
+fn a_downloaded_universe_package_compiles_in_the_engine_process() {
+    let project = Project::new(&package_block());
+    let request = project.request(Format::Pdf);
+    let mut missed = Vec::new();
+    let compiled = loop {
+        let started = Instant::now();
+        let compiled = Engine::Entry(LIMITS)
+            .compile(request.clone(), &never)
+            .unwrap();
+        eprintln!("compiled in {:?}", started.elapsed());
+        let [package] = compiled.missing_packages.as_slice() else {
+            break compiled;
+        };
+        let started = Instant::now();
+        packages::download(package, &request.packages).unwrap();
+        eprintln!("downloaded {package} in {:?}", started.elapsed());
+        assert!(request.packages.find(&package.0).unwrap().is_some());
+        assert!(!missed.contains(&package.to_string()), "{package}");
+        missed.push(package.to_string());
+    };
+    assert_eq!(missed, [CETZ, OXIFMT]);
+    assert!(
+        compiled.diagnostics.is_empty(),
+        "{:?}",
+        compiled.diagnostics
+    );
+    assert!(compiled.missing_packages.is_empty());
+    assert!(compiled.output[0].starts_with(PDF_MAGIC));
 }
 
 /// `font` with every [`BUILT_IN_FAMILY`] in its names, in ASCII and in UTF-16, made

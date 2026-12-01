@@ -9,6 +9,12 @@ const NAME_FIELD: &str = "name";
 const DESCRIPTION_FIELD: &str = "description";
 const FALLBACK_NAME: &str = "typst";
 const PAGE_PREFIX: char = '/';
+/// The fence of a block that imports a Typst Universe package. It compiles only once the package
+/// is downloaded, so the offline tests skip it and the live download tests compile it.
+#[cfg(test)]
+pub(crate) const PACKAGE_FENCE: &str = "```typst-package";
+#[cfg(test)]
+const CLOSING_FENCE: &str = "```";
 
 /// The frontmatter names the skill, so `SKILL.md` is the single source for how it is listed.
 pub fn typst_skill() -> BuiltinSkill {
@@ -42,6 +48,38 @@ pub fn typst_skill() -> BuiltinSkill {
     }
 }
 
+/// The fenced blocks of `text` that open with one of `fences`, each a document on its own.
+#[cfg(test)]
+pub(crate) fn fenced_blocks(text: &str, fences: &[&str]) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut open: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        match open.as_mut() {
+            Some(lines) if line.trim_end() == CLOSING_FENCE => {
+                blocks.push(lines.join("\n"));
+                open = None;
+            }
+            Some(lines) => lines.push(line),
+            None if fences.contains(&line.trim_end()) => open = Some(Vec::new()),
+            None => {}
+        }
+    }
+    blocks
+}
+
+/// The skill's one block that imports a Universe package, which the live download tests compile.
+#[cfg(test)]
+pub(crate) fn package_block() -> String {
+    let blocks = fenced_blocks(SKILL, &[PACKAGE_FENCE]);
+    let [block] = blocks.as_slice() else {
+        panic!(
+            "SKILL.md holds {} {PACKAGE_FENCE} blocks, not 1",
+            blocks.len()
+        );
+    };
+    block.clone()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -58,8 +96,9 @@ mod tests {
     const SKILL_FILE: &str = "SKILL.md";
     const HELP_PAGE: &str = "help(\"typst\")";
     const MAIN: &str = "main.typ";
+    /// The fences of the blocks every offline test compiles. [`PACKAGE_FENCE`] is left out.
     const TYPST_FENCES: [&str; 2] = ["```typ", "```typst-fragment"];
-    const CLOSING_FENCE: &str = "```";
+    const CETZ_IMPORT: &str = "#import \"@preview/cetz:0.5.3\": canvas, draw";
     const HEADING: &str = "# Typst";
     const ADDRESS_START: &str = "`typst/";
     const NO_BLOCKS: &str = "holds no Typst block to compile";
@@ -75,22 +114,8 @@ mod tests {
             .unwrap()
     }
 
-    /// The fenced blocks tagged `typ` or `typst-fragment`, each a document on its own.
     fn typst_blocks(text: &str) -> Vec<String> {
-        let mut blocks = Vec::new();
-        let mut open: Option<Vec<&str>> = None;
-        for line in text.lines() {
-            match open.as_mut() {
-                Some(lines) if line.trim_end() == CLOSING_FENCE => {
-                    blocks.push(lines.join("\n"));
-                    open = None;
-                }
-                Some(lines) => lines.push(line),
-                None if TYPST_FENCES.contains(&line.trim_end()) => open = Some(Vec::new()),
-                None => {}
-            }
-        }
-        blocks
+        fenced_blocks(text, &TYPST_FENCES)
     }
 
     /// Every failure as `<file> block <index>: <diagnostics>`, compiled with the embedded fonts
@@ -155,6 +180,15 @@ mod tests {
         assert!(!blocks.is_empty(), "{HELP_PAGE} {NO_BLOCKS}");
         let failed = failures(HELP_PAGE, &blocks);
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn the_package_block_imports_the_pinned_cetz() {
+        assert!(
+            package_block().starts_with(CETZ_IMPORT),
+            "{}",
+            package_block()
+        );
     }
 
     #[test]

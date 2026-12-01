@@ -1182,18 +1182,21 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use caudra_config::{Effect, PermissionRule};
+    use caudra_config::{Effect, PermissionRule, PermissionsConfig};
     use caudra_storage::StateDir;
     use caudra_storage::tool_outputs::ToolOutputStore;
+    use flume::Receiver;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
-    use crate::AgentMode;
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::hosted::HostedCall;
-    use crate::tools::test_support::stub_ctx_in;
+    use crate::code::typst::skill::package_block;
+    use crate::permissions::{PermissionAnswer, PermissionManager};
+    use crate::tools::test_support::{stub_ctx_asking, stub_ctx_in};
     use crate::types::ToolDoneEvent;
+    use crate::{AgentEvent, AgentMode, Envelope, EventSender};
 
     const MAIN: &str = "report.typ";
     const PDF: &str = "report.pdf";
@@ -1222,6 +1225,11 @@ mod tests {
     const CHAPTER_ERROR: &str = "#let f() = nonexistent";
     const CALLS_CHAPTER: &str = "= Report\n#import \"chapter.typ\": f\n#f()";
     const CHAPTER_CALL: &str = "report.typ:3";
+    const CETZ: &str = "@preview/cetz:0.5.3";
+    /// The package CeTZ imports for number formatting.
+    const OXIFMT: &str = "@preview/oxifmt:1.0.0";
+    const CACHED_BEFORE: &str = "the test's package cache must start without the package";
+    const ASKED_AGAIN: &str = "a call that finds the package cached must ask nothing";
     /// More pages than a preview shows, and than PNG or SVG output renders at once.
     const MANY_PAGES: usize = 70;
 
@@ -1239,11 +1247,30 @@ mod tests {
         /// A project at `<temp>/project` whose `report.typ` holds `main`, its agent working under
         /// the configured `rules`, with the registry and the state directory a session gives.
         fn under(main: &str, rules: Vec<PermissionRule>) -> Self {
+            Self::with(main, |root| stub_ctx_in(root, rules))
+        }
+
+        /// A project whose permission prompts go out on the returned channel, for the test to
+        /// answer through the context's permissions.
+        fn asking(main: &str) -> (Self, Receiver<Envelope>) {
+            let (tx, events) = flume::unbounded();
+            let project = Self::with(main, |root| {
+                let permissions = Arc::new(PermissionManager::new_nonpersistent(
+                    PermissionsConfig::default(),
+                    root.to_owned(),
+                    Arc::default(),
+                ));
+                stub_ctx_asking(&AgentMode::Build, permissions, &EventSender::new(tx, 0))
+            });
+            (project, events)
+        }
+
+        fn with(main: &str, ctx: impl FnOnce(&Path) -> ToolContext) -> Self {
             let dir = TempDir::new().unwrap();
             let root = dir.path().canonicalize().unwrap().join(PROJECT);
             fs::create_dir(&root).unwrap();
             fs::write(root.join(MAIN), main).unwrap();
-            let mut ctx = stub_ctx_in(&root, rules);
+            let mut ctx = ctx(&root);
             crate::tools::native::register(&ctx.registry, caudra_config::FeatureFlags::all())
                 .unwrap();
             let state = StateDir::from_path(dir.path().join(STATE));
@@ -1567,6 +1594,83 @@ mod tests {
             hints.contains(&format!("{MISSING_PACKAGE} {NO_DOWNLOADS}")),
             "{hints}"
         );
+    }
+
+    type Called = Result<(TypstOutput, Value), ToolError>;
+
+    /// Runs `input`, allowing once every download it asks for, and gives the URLs each prompt
+    /// named with what the call gave.
+    async fn allowing(
+        project: &Project,
+        events: &Receiver<Envelope>,
+        input: Value,
+    ) -> (Vec<Vec<String>>, Called) {
+        let call = TypstCall::parse(&input).unwrap();
+        let ctx = project.ctx.clone();
+        let mut running = smol::spawn(async move { call.run(&ctx).await });
+        let mut asked = Vec::new();
+        loop {
+            let prompt = future::or(
+                async {
+                    loop {
+                        if let AgentEvent::PermissionRequest(request) =
+                            events.recv_async().await.unwrap().event
+                        {
+                            return Ok(request);
+                        }
+                    }
+                },
+                async { Err(Box::new((&mut running).await)) },
+            )
+            .await;
+            match prompt {
+                Ok(request) => {
+                    assert!(
+                        project
+                            .ctx
+                            .permissions
+                            .answer(&request.id, PermissionAnswer::AllowOnce)
+                    );
+                    asked.push(request.scopes);
+                }
+                Err(called) => return (asked, *called),
+            }
+        }
+    }
+
+    /// The test binary's own package cache, which nextest makes anew for each run, starts without
+    /// the packages. The first call asks to download CeTZ, then the package CeTZ imports, and
+    /// runs CeTZ's wasm plugin. A second call finds both cached and asks nothing.
+    #[test]
+    #[ignore = "downloads @preview/cetz:0.5.3 from Typst Universe"]
+    fn a_universe_package_downloads_once_allowed_and_later_calls_ask_nothing() {
+        let (project, events) = Project::asking(&package_block());
+        let [cetz, oxifmt]: [PackageId; 2] = [CETZ, OXIFMT].map(|package| package.parse().unwrap());
+        let dirs = engine::package_dirs().unwrap();
+        for package in [&cetz, &oxifmt] {
+            assert!(dirs.find(&package.0).unwrap().is_none(), "{CACHED_BEFORE}");
+        }
+        let input = json!({"action": "compile", "path": MAIN});
+        smol::block_on(async {
+            let (asked, called) = allowing(&project, &events, input.clone()).await;
+            assert_eq!(asked, [[archive_url(&cetz)], [archive_url(&oxifmt)]]);
+            assert_eq!(
+                called.unwrap().1,
+                json!({"out": PDF, "pages": 1, "errors": [], "warnings": []})
+            );
+            for package in [&cetz, &oxifmt] {
+                assert!(dirs.find(&package.0).unwrap().is_some(), "{package}");
+            }
+            fs::remove_file(project.root.join(PDF)).unwrap();
+            let (asked, called) = allowing(&project, &events, input).await;
+            assert!(asked.is_empty(), "{ASKED_AGAIN}: {asked:?}");
+            assert_eq!(called.unwrap().1[ERRORS_FIELD], json!([]));
+            assert!(
+                fs::read(project.root.join(PDF))
+                    .unwrap()
+                    .starts_with(PDF_MAGIC)
+            );
+        });
     }
 
     #[test]

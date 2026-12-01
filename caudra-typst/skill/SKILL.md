@@ -325,6 +325,30 @@ Reviewed so far: #context reviewed.get(); in total: #context reviewed.final().
 
 With files: `json("data.json")`, `csv("data.csv")` (an array of rows, each an array of strings; `row-type: dictionary` keys rows by the header), `yaml("data.yaml")`, `toml("data.toml")`, `xml("data.xml")`, and `read("notes.txt")` for a plain string. CSV values are strings: convert with `int(...)` or `float(...)` before computing. The `.decode` functions (`json.decode`, ...) were removed in 0.15; pass `bytes(...)` to `json`, `csv`, and the others instead.
 
+## Diagrams with CeTZ
+
+For diagrams such as flowcharts, with shapes, labels and arrows placed by coordinates, use the CeTZ package at this exact version:
+
+```typst-package
+#import "@preview/cetz:0.5.3": canvas, draw
+
+#canvas({
+  import draw: *
+  rect((0, 0), (3, 1), name: "draft")
+  content("draft", [Draft])
+  rect((5, 0), (8, 1), name: "review")
+  content("review", [Review])
+  line("draft.east", "review.west", mark: (end: ">"))
+  circle((4, -2), radius: 0.6, name: "done")
+  content("done", [Done])
+  line("review.south", "done.east", mark: (end: ">"))
+})
+```
+
+Coordinates are in centimeters, with y pointing up. `name` names a shape, and `"draft.east"` or `"done.north"` is a point on its edge.
+
+CeTZ is a Typst Universe package, not part of Caudra. The first `typst` call that imports it asks the user twice, once to download CeTZ and once for the package CeTZ imports. Later calls read both from Caudra's cache without asking. Until it is cached, it is not available offline or in read-only or plan mode. For a table or a figure with only lines and text, the built-in `table`, `grid`, `rect` and `line` need no download.
+
 ## Math
 
 Load `typst/math` for the full cheat sheet.
