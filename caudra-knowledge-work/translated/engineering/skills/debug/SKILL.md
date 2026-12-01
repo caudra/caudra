@@ -1,0 +1,97 @@
+---
+name: debug
+description: Structured debugging session — reproduce, isolate, diagnose, and fix. Trigger with an error message or stack trace, "this works in staging but not prod", "something broke after the deploy", or when behavior diverges from expected and the cause isn't obvious.
+argument-hint: "<error message or problem description>"
+---
+
+# /knowledge-work:engineering-debug
+
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+
+Run a structured debugging session to find and fix issues systematically.
+
+## Usage
+
+```
+/knowledge-work:engineering-debug <error message or problem description>
+```
+
+## How It Works
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                       DEBUG                                        │
+├─────────────────────────────────────────────────────────────────┤
+│  Step 1: REPRODUCE                                                │
+│  ✓ Understand the expected vs. actual behavior                   │
+│  ✓ Identify exact reproduction steps                             │
+│  ✓ Determine scope (when did it start? who is affected?)        │
+│                                                                    │
+│  Step 2: ISOLATE                                                   │
+│  ✓ Narrow down the component, service, or code path             │
+│  ✓ Check recent changes (deploys, config changes, dependencies) │
+│  ✓ Review logs and error messages                                │
+│                                                                    │
+│  Step 3: DIAGNOSE                                                  │
+│  ✓ Form hypotheses and test them                                 │
+│  ✓ Trace the code path                                           │
+│  ✓ Identify root cause (not just symptoms)                      │
+│                                                                    │
+│  Step 4: FIX                                                       │
+│  ✓ Propose a fix with explanation                                │
+│  ✓ Consider side effects and edge cases                          │
+│  ✓ Suggest tests to prevent regression                           │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+## What I Need From You
+
+Tell me about the problem. Any of these help:
+- Error message or stack trace
+- Steps to reproduce
+- What changed recently
+- Logs or screenshots
+- Expected vs. actual behavior
+
+## Output
+
+```markdown
+## Debug Report: [Issue Summary]
+
+### Reproduction
+- **Expected**: [What should happen]
+- **Actual**: [What happens instead]
+- **Steps**: [How to reproduce]
+
+### Root Cause
+[Explanation of why the bug occurs]
+
+### Fix
+[Code changes or configuration fixes needed]
+
+### Prevention
+- [Test to add]
+- [Guard to put in place]
+```
+
+## If MCP Servers Are Connected
+
+In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
+
+If the **monitoring** MCP server is connected:
+- Pull logs, error rates, and metrics around the time of the issue
+- Show recent deploys and config changes that may correlate
+
+If the **source control** MCP server is connected:
+- Identify recent commits and PRs that touched affected code paths
+- Check if the issue correlates with a specific change
+
+If the **project tracker** MCP server is connected:
+- Search for related bug reports or known issues
+- Create a ticket for the fix once identified
+
+## Tips
+
+1. **Share error messages exactly** — Don't paraphrase. The exact text matters.
+2. **Mention what changed** — Recent deploys, dependency updates, and config changes are top suspects.
+3. **Include context** — "This works in staging but not prod" or "Only affects large payloads" narrows things fast.

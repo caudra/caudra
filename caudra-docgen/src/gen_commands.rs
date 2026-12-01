@@ -456,7 +456,7 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "With the [pstack skill](/docs/skills/#pstack) on, the palette also lists a `/pstack:<name>` command for each pstack skill you run directly. `/pstack:poteto-mode fix the flaky test` tells the agent to load `pstack/poteto-mode` and follow it for that request. The [mattpocock skill](/docs/skills/#mattpocock) and the [emil skill](/docs/skills/#emil) add a `/mattpocock:<name>` or `/emil:<name>` command for each of their skills the same way. Their own prefix keeps them apart, so a command of yours with the same name never replaces one."
+        "With the [pstack skill](/docs/skills/#pstack) on, the palette also lists a `/pstack:<name>` command for each pstack skill you run directly. `/pstack:poteto-mode fix the flaky test` tells the agent to load `pstack/poteto-mode` and follow it for that request. The [mattpocock skill](/docs/skills/#mattpocock) and the [emil skill](/docs/skills/#emil) add a `/mattpocock:<name>` or `/emil:<name>` command for each of their skills the same way, and the [knowledge-work skill](/docs/skills/#knowledge-work) adds `/knowledge-work:<area>-<skill>`, such as `/knowledge-work:sales-call-prep`. Their own prefix keeps them apart, so a command of yours with the same name never replaces one."
     )
     .unwrap();
     writeln!(out).unwrap();

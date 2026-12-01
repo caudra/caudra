@@ -1768,6 +1768,12 @@ version = 9
 # Type: boolean.
 # emil = false
 
+# Offer Anthropic's bundled knowledge-work skills (sales, support, product,
+# marketing, legal, finance, data, HR, operations, design, research, small
+# business): the `knowledge-work` skill and the `/knowledge-work:` commands.
+# Type: boolean.
+# knowledge_work = false
+
 [plugins.task]
 
 # Max concurrently running subagents.

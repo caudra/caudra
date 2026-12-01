@@ -577,12 +577,13 @@ fn goal_evaluation_is_billed_to_its_own_provider_and_purpose() {
 
 /// A live skill-pack flip reaches a remote tab, whose commands come from its own project
 /// rather than the ones the event loop rediscovers locally.
-#[test_case(false, false, false ; "all_off")]
-#[test_case(true, false, false ; "pstack_on")]
-#[test_case(false, true, false ; "mattpocock_on")]
-#[test_case(false, false, true ; "emil_on")]
-#[test_case(true, true, true ; "all_on")]
-fn a_remote_tab_follows_the_skill_pack_switches(pstack: bool, mattpocock: bool, emil: bool) {
+#[test_case(SkillPacks::default() ; "all_off")]
+#[test_case(SkillPacks { pstack: true, ..SkillPacks::default() } ; "pstack_on")]
+#[test_case(SkillPacks { mattpocock: true, ..SkillPacks::default() } ; "mattpocock_on")]
+#[test_case(SkillPacks { emil: true, ..SkillPacks::default() } ; "emil_on")]
+#[test_case(SkillPacks { knowledge_work: true, ..SkillPacks::default() } ; "knowledge_work_on")]
+#[test_case(SkillPacks { pstack: true, mattpocock: true, emil: true, knowledge_work: true } ; "all_on")]
+fn a_remote_tab_follows_the_skill_pack_switches(packs: SkillPacks) {
     let mut app = test_app();
     let original = remote_workspace_session();
     let workspace = WorkspaceSession::new(
@@ -612,23 +613,27 @@ fn a_remote_tab_follows_the_skill_pack_switches(pstack: bool, mattpocock: bool, 
     .display_name();
     let animate = caudra_agent::skill_pack::commands_of(&caudra_agent::skill_pack::EMIL, true)[0]
         .display_name();
-    let packs = SkillPacks {
-        pstack,
-        mattpocock,
-        emil,
-    };
+    let brief =
+        caudra_agent::skill_pack::commands_of(&caudra_agent::skill_pack::KNOWLEDGE_WORK, true)[0]
+            .display_name();
 
     app.set_skill_packs(SkillPacks {
-        pstack: !pstack,
-        mattpocock: !mattpocock,
-        emil: !emil,
+        pstack: !packs.pstack,
+        mattpocock: !packs.mattpocock,
+        emil: !packs.emil,
+        knowledge_work: !packs.knowledge_work,
     });
-    app.set_skill_packs(packs);
+    app.set_skill_packs(packs.clone());
 
     let listed = |name: &str| app.command_palette.find_custom_command(name).is_some();
     assert_eq!(
-        (listed(&poteto), listed(&grill), listed(&animate)),
-        (pstack, mattpocock, emil)
+        (
+            listed(&poteto),
+            listed(&grill),
+            listed(&animate),
+            listed(&brief)
+        ),
+        (packs.pstack, packs.mattpocock, packs.emil, packs.knowledge_work)
     );
 }
 

@@ -45,11 +45,20 @@ pub static EMIL: Pack = Pack {
     commanded: |_| true,
 };
 
+pub static KNOWLEDGE_WORK: Pack = Pack {
+    description: caudra_knowledge_work::SKILL_DESCRIPTION,
+    library: caudra_knowledge_work::library,
+    index: |_| caudra_knowledge_work::index(),
+    load: |address, _| caudra_knowledge_work::load(address),
+    commanded: |_| true,
+};
+
 /// Applied at startup and on every settings reload: the skill registry is process-wide.
 pub fn install_all(packs: &SkillPacks) {
     crate::pstack::install(packs.pstack);
     install(&MATTPOCOCK, packs.mattpocock);
     install(&EMIL, packs.emil);
+    install(&KNOWLEDGE_WORK, packs.knowledge_work);
 }
 
 /// The `/<pack>:` commands of every pack that is on.
@@ -57,6 +66,7 @@ pub fn all_commands(packs: &SkillPacks) -> Vec<CustomCommand> {
     let mut commands = crate::pstack::commands(packs.pstack);
     commands.extend(commands_of(&MATTPOCOCK, packs.mattpocock));
     commands.extend(commands_of(&EMIL, packs.emil));
+    commands.extend(commands_of(&KNOWLEDGE_WORK, packs.knowledge_work));
     commands
 }
 
@@ -116,6 +126,7 @@ mod tests {
 
     #[test_case(&MATTPOCOCK, "grill-me", "/mattpocock:grill-me", "`mattpocock/grill-me`" ; "mattpocock")]
     #[test_case(&EMIL, "prototype", "/emil:prototype", "`emil/prototype`" ; "emil_user_only")]
+    #[test_case(&KNOWLEDGE_WORK, "sales-call-prep", "/knowledge-work:sales-call-prep", "`knowledge-work/sales/call-prep`" ; "knowledge_work_grouped")]
     fn every_pack_skill_has_a_scoped_command(
         pack: &Pack,
         skill: &str,
@@ -123,7 +134,12 @@ mod tests {
         loaded: &str,
     ) {
         let commands = commands_of(pack, true);
-        assert_eq!(commands.len(), (pack.library)().skills().len());
+        let commanded = (pack.library)()
+            .skills()
+            .iter()
+            .filter(|skill| !skill.model_only)
+            .count();
+        assert_eq!(commands.len(), commanded);
         let command = commands
             .iter()
             .find(|command| command.name == skill)
@@ -133,11 +149,12 @@ mod tests {
         assert!(sent.contains(loaded) && sent.ends_with(FIX), "{sent}");
     }
 
-    #[test_case(SkillPacks::default(), (false, false, false) ; "all_off")]
-    #[test_case(SkillPacks { mattpocock: true, ..SkillPacks::default() }, (false, true, false) ; "mattpocock_alone")]
-    #[test_case(SkillPacks { emil: true, ..SkillPacks::default() }, (false, false, true) ; "emil_alone")]
-    #[test_case(SkillPacks { pstack: true, mattpocock: true, emil: true }, (true, true, true) ; "all_on")]
-    fn each_pack_follows_its_own_switch(packs: SkillPacks, expected: (bool, bool, bool)) {
+    #[test_case(SkillPacks::default(), (false, false, false, false) ; "all_off")]
+    #[test_case(SkillPacks { mattpocock: true, ..SkillPacks::default() }, (false, true, false, false) ; "mattpocock_alone")]
+    #[test_case(SkillPacks { emil: true, ..SkillPacks::default() }, (false, false, true, false) ; "emil_alone")]
+    #[test_case(SkillPacks { knowledge_work: true, ..SkillPacks::default() }, (false, false, false, true) ; "knowledge_work_alone")]
+    #[test_case(SkillPacks { pstack: true, mattpocock: true, emil: true, knowledge_work: true }, (true, true, true, true) ; "all_on")]
+    fn each_pack_follows_its_own_switch(packs: SkillPacks, expected: (bool, bool, bool, bool)) {
         let commands = all_commands(&packs);
         let has = |scope: &'static str| {
             commands
@@ -148,6 +165,7 @@ mod tests {
             has(caudra_pstack::NAME),
             has(caudra_mattpocock::NAME),
             has(caudra_emil::NAME),
+            has(caudra_knowledge_work::NAME),
         );
         assert_eq!(scopes, expected);
     }

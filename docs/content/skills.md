@@ -203,6 +203,43 @@ Caudra translates the skills and adapts them to how it works:
 - `break-ui` and `prototype` add only dev-only fixtures, routes or a standalone HTML file in the scratch directory, and remove what they added. In Plan mode, skills that edit code put the change into the session plan instead.
 - Skills read the installed versions of Expo, Reanimated, Sonner or Swift before applying a recipe, and never upgrade a dependency unless you ask.
 
+### knowledge-work
+
+It is off by default. [knowledge-work](https://github.com/anthropics/knowledge-work-plugins) is Anthropic's set of skills for work outside code, bundled under its Apache-2.0 license. Caudra ships the 178 skills of 15 areas. It leaves out the plugins that build Cowork plugins or view PDFs inside Cowork, and the partner-built ones. `knowledge_work = true` adds two things:
+
+- The `knowledge-work` skill, one line in the `skill` tool's list. Its description names the work that makes the agent reach for it, such as call prep, a contract review or a month-end close.
+- A `/knowledge-work:<area>-<skill>` command for each skill you can start. `/knowledge-work:sales-call-prep Acme, tomorrow at 10` tells the agent to load `knowledge-work/sales/call-prep` and follow it for that request.
+
+| Area | Skills for |
+|---|---|
+| `productivity` | tasks, a daily plan, and a memory of the people and terms of your work |
+| `sales` | call prep, account research, pipeline and deal reviews, forecasts, outreach, and CRM upkeep |
+| `customer-support` | ticket triage, replies, escalations, customer research, and knowledge-base articles |
+| `product-management` | specs, roadmaps, sprint planning, research synthesis, metrics, and stakeholder updates |
+| `marketing` | content, campaigns, email sequences, brand review, SEO, competitive briefs, and performance reports |
+| `legal` | contract review, NDA triage, compliance checks, risk assessment, and legal responses |
+| `finance` | journal entries, reconciliations, financial statements, variance analysis, month-end close, and audit support |
+| `data` | SQL, data exploration, statistics, charts, dashboards, and validating an analysis |
+| `human-resources` | recruiting, interviews, offers, onboarding, performance reviews, compensation, and policy questions |
+| `operations` | runbooks, process docs, change requests, vendor and risk reviews, capacity plans, and status reports |
+| `design` | design critique, accessibility review, handoff, design systems, UX copy, and user research |
+| `engineering` | standups, code review, debugging, architecture, incidents, tech debt, and deploy checklists |
+| `enterprise-search` | one question answered across your mail, chat, documents and wikis |
+| `small-business` | a small business's back office: cash, bills, payroll, invoices, leads, marketing, hiring, and taxes |
+| `bio-research` | literature search, single-cell analysis, Nextflow pipelines, lab instrument data, and choosing research problems |
+
+Twelve skills have no command, because upstream leaves them to the agent: `data/sql-queries`, `data/statistical-analysis`, `data/data-visualization`, `productivity/memory-management`, `productivity/task-management`, `finance/close-management`, `finance/audit-support`, `finance/journal-entry-prep`, `enterprise-search/search-strategy`, `enterprise-search/knowledge-synthesis`, `enterprise-search/source-management` and `marketing/content-creation`.
+
+A skill's name keeps its area, because areas share skill names: `knowledge-work/marketing/competitive-brief` and `knowledge-work/product-management/competitive-brief` are two skills. `knowledge-work` lists the areas, `knowledge-work/sales` lists an area's skills, and `knowledge-work?forecast` searches the pack.
+
+Caudra translates the skills and adapts them to how it works:
+
+- A skill names a kind of tool, such as the CRM, the calendar or the data warehouse, rather than a product. It uses the [MCP server](/docs/mcp/) of that kind you connected, works from files you give it when none is connected, and says which kinds of tool it used.
+- Your [permission rules](/docs/permissions/) decide which calls run. When one is refused, the skill turns the change into a checklist or text you can apply yourself, and never retries it through another tool.
+- Briefs, dashboards and other pages a skill shows beside the chat go to the web UI's Artifacts panel through `render.html`, or into an `.html` file without it. Workbooks are `.xlsx` files built with `sheet`, with live formulas.
+- A skill that offers to run on a schedule, such as a Monday brief, writes an [automation](/docs/automations/) that sends its command. That needs `experimental.automations`, and the automation runs only while Caudra has the session open.
+- A skill's Python scripts, such as those of `bio-research/scvi-tools`, are written to the scratch directory and run there. A missing package is installed only after you agree, into a virtual environment in the scratch directory.
+
 Each builtin has a switch under `plugins.skill`:
 
 ```toml
@@ -211,9 +248,10 @@ Each builtin has a switch under `plugins.skill`:
 automation_dev = true
 docs = false
 emil = true
+knowledge_work = true
 mattpocock = true
 plugin_dev = true
 pstack = true
 ```
 
-`automation_dev` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false` or `emil = false` removes that pack's skill and commands. While the terminal UI runs, switching `pstack`, `mattpocock` or `emil` applies as soon as you save the file.
+`automation_dev` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.

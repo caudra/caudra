@@ -17,6 +17,7 @@ caudra-diff = { workspace = true }
 caudra-files = { workspace = true }
 caudra-otel = { workspace = true }
 caudra-emil = { workspace = true }
+caudra-knowledge-work = { workspace = true }
 caudra-language = { workspace = true }
 caudra-mattpocock = { workspace = true }
 caudra-pstack = { workspace = true }

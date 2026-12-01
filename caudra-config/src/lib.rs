@@ -260,19 +260,25 @@ pub const DEFAULT_SKILL_MATTPOCOCK: bool = false;
 /// Off, like the other packs: Emil Kowalski's skills are a third-party design
 /// workflow, and turning them on also adds their `/emil:` commands.
 pub const DEFAULT_SKILL_EMIL: bool = false;
+/// Off, like the other packs: Anthropic's knowledge-work skills serve roles
+/// outside engineering, and turning them on also adds their `/knowledge-work:`
+/// commands.
+pub const DEFAULT_SKILL_KNOWLEDGE_WORK: bool = false;
 const SKILL_PLUGIN_DEV_FIELD: &str = "plugin_dev";
 const SKILL_AUTOMATION_DEV_FIELD: &str = "automation_dev";
 const SKILL_DOCS_FIELD: &str = "docs";
 const SKILL_PSTACK_FIELD: &str = "pstack";
 const SKILL_MATTPOCOCK_FIELD: &str = "mattpocock";
 const SKILL_EMIL_FIELD: &str = "emil";
-const SKILL_FIELDS: [&str; 6] = [
+const SKILL_KNOWLEDGE_WORK_FIELD: &str = "knowledge_work";
+const SKILL_FIELDS: [&str; 7] = [
     SKILL_PLUGIN_DEV_FIELD,
     SKILL_AUTOMATION_DEV_FIELD,
     SKILL_DOCS_FIELD,
     SKILL_PSTACK_FIELD,
     SKILL_MATTPOCOCK_FIELD,
     SKILL_EMIL_FIELD,
+    SKILL_KNOWLEDGE_WORK_FIELD,
 ];
 const TASK_MAX_CONCURRENT_FIELD: &str = "max_concurrent";
 pub const DEFAULT_TASK_MAX_CONCURRENT: usize = 8;
@@ -414,6 +420,17 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer Emil Kowalski's bundled design-engineering skills (animation, motion review, UI stress tests, prototypes, mobile polish, Swift): the `emil` skill and the `/emil:` commands.",
+        ..ConfigField::SHARED
+    },
+    ConfigField {
+        name: SKILL_KNOWLEDGE_WORK_FIELD,
+        ty: "boolean",
+        default: ConfigValue::Bool(DEFAULT_SKILL_KNOWLEDGE_WORK),
+        min: None,
+        max: None,
+        env: None,
+        choices: &[],
+        description: "Offer Anthropic's bundled knowledge-work skills (sales, support, product, marketing, legal, finance, data, HR, operations, design, research, small business): the `knowledge-work` skill and the `/knowledge-work:` commands.",
         ..ConfigField::SHARED
     },
 ];
@@ -1442,6 +1459,8 @@ impl RawConfig {
             pstack: self.skill_flag(SKILL_PSTACK_FIELD, DEFAULT_SKILL_PSTACK)?,
             mattpocock: self.skill_flag(SKILL_MATTPOCOCK_FIELD, DEFAULT_SKILL_MATTPOCOCK)?,
             emil: self.skill_flag(SKILL_EMIL_FIELD, DEFAULT_SKILL_EMIL)?,
+            knowledge_work: self
+                .skill_flag(SKILL_KNOWLEDGE_WORK_FIELD, DEFAULT_SKILL_KNOWLEDGE_WORK)?,
         })
     }
 
@@ -3554,6 +3573,7 @@ pub struct BuiltinSkills {
     pub pstack: bool,
     pub mattpocock: bool,
     pub emil: bool,
+    pub knowledge_work: bool,
 }
 
 impl Default for BuiltinSkills {
@@ -3565,6 +3585,7 @@ impl Default for BuiltinSkills {
             pstack: DEFAULT_SKILL_PSTACK,
             mattpocock: DEFAULT_SKILL_MATTPOCOCK,
             emil: DEFAULT_SKILL_EMIL,
+            knowledge_work: DEFAULT_SKILL_KNOWLEDGE_WORK,
         }
     }
 }
@@ -3575,6 +3596,7 @@ impl BuiltinSkills {
             pstack: self.pstack,
             mattpocock: self.mattpocock,
             emil: self.emil,
+            knowledge_work: self.knowledge_work,
         }
     }
 }
@@ -3586,6 +3608,7 @@ pub struct SkillPacks {
     pub pstack: bool,
     pub mattpocock: bool,
     pub emil: bool,
+    pub knowledge_work: bool,
 }
 
 #[derive(Debug, Clone, ConfigSection)]
@@ -8778,9 +8801,10 @@ allow = [\"list_issues\"]
     #[test_case("pstack = true", BuiltinSkills { pstack: true, ..BuiltinSkills::default() } ; "pstack_alone")]
     #[test_case("mattpocock = true", BuiltinSkills { mattpocock: true, ..BuiltinSkills::default() } ; "mattpocock_alone")]
     #[test_case("emil = true", BuiltinSkills { emil: true, ..BuiltinSkills::default() } ; "emil_alone")]
+    #[test_case("knowledge_work = true", BuiltinSkills { knowledge_work: true, ..BuiltinSkills::default() } ; "knowledge_work_alone")]
     #[test_case(
-        "plugin_dev = true\nautomation_dev = false\ndocs = false\npstack = true\nmattpocock = true\nemil = true",
-        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, pstack: true, mattpocock: true, emil: true } ;
+        "plugin_dev = true\nautomation_dev = false\ndocs = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = true",
+        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, pstack: true, mattpocock: true, emil: true, knowledge_work: true } ;
         "all"
     )]
     fn skill_flags_are_read_independently(options: &str, expected: BuiltinSkills) {
