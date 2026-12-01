@@ -146,7 +146,7 @@ In the TUI, a move changes the model of every session, as choosing a model does,
 
 ## Accounts from a hub
 
-A node linked to a [`caudra serve` hub](/docs/serve/#hub-accounts) can borrow accounts that the hub keeps, so you sign in once on the hub instead of on every machine (experimental). Sign in on the hub's **Accounts** page, and choose what each node may borrow on that node's **Accounts** tab. A borrowed account shows on the node as the hub's name followed by `(hub)`, such as `work (hub)`, and Auto chooses among it and the node's own accounts.
+A node linked to a [`caudra serve` hub](/docs/serve/#hub-accounts) that manages it can borrow accounts that the hub keeps, so you sign in once on the hub instead of on every machine (experimental). A hub never lends a GitHub Copilot account. Sign in on the hub's **Accounts** page, and choose what each node may borrow on that node's **Accounts** tab. A borrowed account shows on the node as the hub's name followed by `(hub)`, such as `work (hub)`, and Auto chooses among it and the node's own accounts.
 
 The node keeps no credential of a borrowed account on disk. It asks the hub over the link, holds what the hub lends in memory, and asks again over the next link after one ends. Only the hub renews a subscription, so its refresh token never leaves the hub. While the hub is unreachable, `/accounts` and `caudra auth status` show the account as `hub unreachable`, and Auto uses the node's own accounts.
 
