@@ -45,6 +45,9 @@ const DEGREES = 180 / Math.PI
 const TURN = 360
 const HALF_TURN = 180
 
+/** Why a side of a diff is not compared, from the reason it was refused for. */
+export const notCompared = (reason: string) => `Not compared because ${reason}.`
+
 export type ChangeKind = "changed" | "added" | "removed" | "reordered"
 /** The kinds in the order a diff lists them. */
 export const CHANGE_KINDS: readonly ChangeKind[] = ["changed", "added", "removed", "reordered"]
@@ -92,9 +95,27 @@ export interface ParsedDrawing {
 
 /** The elements and canvas colour of the drawing file `text`. Throws when it is not a drawing. */
 export function parsedDrawing(text: string): ParsedDrawing {
-  const document: unknown = JSON.parse(text)
+  let document: unknown
+  try {
+    document = JSON.parse(text)
+  } catch (error) {
+    throw new Error(`${NOT_DRAWING}: ${capped(error instanceof Error ? error.message : String(error))}`)
+  }
   if (!isFields(document) || !Array.isArray(document.elements)) throw new Error(NOT_DRAWING)
   return { elements: document.elements.filter(isFields), background: isFields(document.appState) ? document.appState.viewBackgroundColor : undefined }
+}
+
+/** What changed from the drawing file `old` to `next`, either null where the file is absent.
+ * Throws with the side's name in `labels` and why when a side is not a drawing. */
+export function compareTexts(old: string | null, next: string | null, labels: { old: string; new: string }): DrawingChanges {
+  const parsed = (text: string | null, label: string) => {
+    try {
+      return text === null ? null : parsedDrawing(text)
+    } catch (error) {
+      throw new Error(`${label}: ${notCompared(error instanceof Error ? error.message : String(error))}`)
+    }
+  }
+  return compareDrawings(parsed(old, labels.old), parsed(next, labels.new))
 }
 
 /** What changed from `old` to `next`, either absent where the file is, element by element by id.

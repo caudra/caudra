@@ -14,10 +14,10 @@ const NOTE = "px-3 py-6 text-center text-xs text-muted-foreground"
 
 const BinaryText = lazy(async () => ({ default: (await import("#web/binary/text")).BinaryText }))
 
-const PANES: Record<VisualKindName, ComponentType<{ source: BinarySource }> | null> = {
+const PANES: Record<VisualKindName, ComponentType<{ source: BinarySource }>> = {
   image: lazy(async () => ({ default: (await import("./image")).ImageDiff })),
   sheet: lazy(async () => ({ default: (await import("./sheet")).WorkbookDiff })),
-  drawing: null,
+  drawing: lazy(async () => ({ default: (await import("./drawing")).DrawingDiff })),
 }
 
 type VisualDiffProps = {
@@ -37,7 +37,7 @@ export function VisualDiff({ kind, source, text, hex, summary }: VisualDiffProps
   const [remembered, remember] = useDiffMode(kind)
   const Pane = PANES[kind]
   const sourceView = text ?? (readableAsText(source) ? <Suspense fallback={<p role="status" className={NOTE}>{LOADING_SIDES}</p>}><BinaryText source={source} /></Suspense> : undefined)
-  const modes: DiffMode[] = [...Pane ? ["visual"] as const : [], ...sourceView ? ["source"] as const : [], ...hex ? ["hex"] as const : []]
+  const modes: DiffMode[] = ["visual", ...sourceView ? ["source"] as const : [], ...hex ? ["hex"] as const : []]
   const mode = modes.includes(remembered) ? remembered : modes[0]
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto" data-testid="visual-diff">
     <div className={`flex flex-wrap items-center gap-2 border-b pr-2 ${summary ? "" : "py-1 pl-3"}`}>
@@ -47,7 +47,7 @@ export function VisualDiff({ kind, source, text, hex, summary }: VisualDiffProps
         {modes.map(option => <ToggleGroupItem key={option} value={option} className={OPTION}>{DIFF_MODE_LABELS[option]}</ToggleGroupItem>)}
       </ToggleGroup>}
     </div>
-    {mode === "visual" && Pane ? <Suspense fallback={<p role="status" className={NOTE}>{LOADING_SIDES}</p>}><Pane source={source} /></Suspense>
+    {mode === "visual" ? <Suspense fallback={<p role="status" className={NOTE}>{LOADING_SIDES}</p>}><Pane source={source} /></Suspense>
       : mode === "source" ? sourceView
       : mode === "hex" ? hex?.(source)
       : null}

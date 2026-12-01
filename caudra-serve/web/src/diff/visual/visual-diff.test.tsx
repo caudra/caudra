@@ -130,7 +130,7 @@ test.each([
   ["blob", ["image/png"], "image"],
   ["notes.txt", [], null],
   ["budget.xlsx", [], "sheet"],
-  ["scene.excalidraw", [], null],
+  ["scene.excalidraw", [], "drawing"],
 ] as const)("%s draws as %p", (path, types, kind) => {
   expect(visualKindOf(path, types)).toBe(kind)
 })
@@ -296,7 +296,7 @@ test("the mode last chosen is remembered for its kind alone", async () => {
   act(() => mounted.pop()!.unmount())
 
   await render(<VisualDiff kind="drawing" source={images({ old: SMALL, new: SMALL })} text={TEXT} hex={() => HEX} />)
-  expect(checked("Diff view")).toBe(DIFF_MODE_LABELS.source)
+  expect(checked("Diff view")).toBe(DIFF_MODE_LABELS.visual)
 })
 
 test.each<[string, Highlight, string]>([

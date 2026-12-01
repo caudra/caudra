@@ -149,7 +149,7 @@ function HighlightView({ next, frame, highlight }: { next: ImageSide; frame: Fra
   </figure>
 }
 
-function SideImage({ side, alt, className, style }: { side: ImageSide; alt: string; className?: string; style?: CSSProperties }) {
+function SideImage({ side, alt, className, style }: { side: Pick<ImageSide, "url">; alt: string; className?: string; style?: CSSProperties }) {
   return <img src={side.url} alt={alt} draggable={false} className={className} style={style} />
 }
 
@@ -174,7 +174,7 @@ function SideBySide({ source, sides }: { source: BinarySource; sides: Sides<Imag
 }
 
 /** The new side over the old one: revealed from the left up to a slider, or faded in by it. */
-function Overlay({ mode, sides }: { mode: "swipe" | "onion"; sides: Sides<ImageSide> }) {
+export function Overlay({ mode, sides }: { mode: "swipe" | "onion"; sides: Sides<Pick<ImageSide, "url">> }) {
   const [amount, setAmount] = useState(HALF)
   const style = mode === "swipe" ? { clipPath: `inset(0 ${FULL - amount}% 0 0)` } : { opacity: amount / FULL }
   return <div className="flex flex-col items-center gap-2 p-3">

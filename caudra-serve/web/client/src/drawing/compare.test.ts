@@ -91,7 +91,7 @@ describe("compareDrawings", () => {
   })
 })
 
-test.each(["[]", '{"type":"excalidraw"}', '{"elements":{}}'])("%s is not a drawing", (text) => {
+test.each(["{", "[]", '{"type":"excalidraw"}', '{"elements":{}}'])("%s is not a drawing", (text) => {
   expect(() => parsedDrawing(text)).toThrow(NOT_DRAWING)
 })
 
