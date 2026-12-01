@@ -927,6 +927,7 @@ impl HubCredentials for HubLeases {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{self, ErrorKind};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver};
@@ -1109,21 +1110,28 @@ mod tests {
         }
     }
 
-    /// Whether any file under `dir` holds `text`.
-    fn written_under(dir: &Path, text: &str) -> bool {
-        fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|entry| {
-                let path = entry.path();
-                if path.is_dir() {
-                    written_under(&path, text)
-                } else {
-                    fs::read(&path)
-                        .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(text))
+    /// Whether any file under `dir` holds `text`. A path gone before it
+    /// was read holds nothing, and any other read error fails the check.
+    fn written_under(dir: &Path, text: &str) -> io::Result<bool> {
+        let entries = match fs::read_dir(dir) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            entries => entries?,
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let holds = if path.is_dir() {
+                written_under(&path, text)?
+            } else {
+                match fs::read(&path) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => false,
+                    read => String::from_utf8_lossy(&read?).contains(text),
                 }
-            })
+            };
+            if holds {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn granted_in(tenure: Locator) -> LeaseOutcome {
@@ -1275,8 +1283,8 @@ mod tests {
 
         assert!(ProvidersConfig::load().is_hub_defined(DEFINED));
         assert_eq!(node.leases.assigned().len(), 1);
-        assert!(!written_under(node.state.path(), DEFINED));
-        assert!(!written_under(&config_dir_path().unwrap(), DEFINED_URL));
+        assert!(!written_under(node.state.path(), DEFINED).unwrap());
+        assert!(!written_under(&config_dir_path().unwrap(), DEFINED_URL).unwrap());
         node.hand_over_and_back();
         node.leases.recheck_management();
         assert!(ProvidersConfig::load().get(DEFINED).is_none());
