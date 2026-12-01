@@ -200,20 +200,25 @@ describe("watchArtifacts", () => {
     expect(watchArtifacts(watch, SESSION, true, turn(TURN, ["1"]), entities(first)).fresh).toEqual([])
   })
 
+  test("a replay that comes in with the session's readiness is never fresh", () => {
+    const loading = watchArtifacts(null, SESSION, false, null, {}).watch
+    expect(watchArtifacts(loading, SESSION, true, turn(TURN, ["1"]), entities(first)).fresh).toEqual([])
+  })
+
   test("media a ready session's last turn shows anew is fresh once", () => {
-    const seeded = watchArtifacts(null, SESSION, false, turn(TURN, ["1"]), entities(first)).watch
+    const seeded = watchArtifacts(null, SESSION, true, turn(TURN, ["1"]), entities(first)).watch
     const grown = watchArtifacts(seeded, SESSION, true, turn(TURN, ["1", "2"]), entities(first, second))
     expect(keys(grown.fresh)).toEqual([SECOND])
     expect(watchArtifacts(grown.watch, SESSION, true, turn(TURN, ["1", "2"]), entities(first, second)).fresh).toEqual([])
   })
 
   test("every artifact of a new turn is fresh", () => {
-    const seeded: ArtifactWatch = { session: SESSION, turn: TURN, seen: new Set() }
+    const seeded: ArtifactWatch = { session: SESSION, ready: true, turn: TURN, seen: new Set() }
     expect(keys(watchArtifacts(seeded, SESSION, true, turn(NEXT_TURN, ["1"]), entities(first)).fresh)).toEqual([FIRST])
   })
 
   test("another session starts seen", () => {
-    const seeded: ArtifactWatch = { session: OTHER_SESSION, turn: TURN, seen: new Set() }
+    const seeded: ArtifactWatch = { session: OTHER_SESSION, ready: true, turn: TURN, seen: new Set() }
     expect(watchArtifacts(seeded, SESSION, true, turn(TURN, ["1"]), entities(first)).fresh).toEqual([])
   })
 })

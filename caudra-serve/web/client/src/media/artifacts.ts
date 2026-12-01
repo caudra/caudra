@@ -44,6 +44,8 @@ export interface ArtifactSelection {
 /** The media of the last turn seen so far, which tells a new artifact from one a load replayed. */
 export interface ArtifactWatch {
   session: string
+  /** Whether the session's replay was in when the watch was taken. */
+  ready: boolean
   turn: string | null
   seen: ReadonlySet<string>
 }
@@ -159,7 +161,8 @@ export function versionChoice({ id, versions }: Artifact, version: number): Arti
 }
 
 /** The watch after the session's last turn reads as `turn`, and the media its tool calls showed
- * since the watch before. Until the session's replay is in, everything it shows counts as seen. */
+ * since the watch before. Until the session's replay is in, everything it shows counts as seen, and
+ * so does what the step that makes it ready brings: a load hands over its replay in that step. */
 export function watchArtifacts(
   watch: ArtifactWatch | null,
   session: string,
@@ -172,8 +175,8 @@ export function watchArtifacts(
     const entry = entities[key]
     if (entry?.type === "tool") for (const { media } of itemMedia(entry)) if (artifactId(media) !== null) shown.set(mediaKey(media), media)
   }
-  const next = { session, turn: turn?.id ?? null, seen: new Set(shown.keys()) }
-  const known = watch?.session === session && ready ? (watch.turn === next.turn ? watch.seen : new Set<string>()) : null
+  const next = { session, ready, turn: turn?.id ?? null, seen: new Set(shown.keys()) }
+  const known = watch?.session === session && watch.ready && ready ? (watch.turn === next.turn ? watch.seen : new Set<string>()) : null
   if (known === null) return { watch: next, fresh: [] }
   return { watch: next, fresh: [...shown].filter(([key]) => !known.has(key)).map(([, item]) => item) }
 }
