@@ -3,7 +3,7 @@ use std::future::{self, Future};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -12,7 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{self, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::code::sheet::{SheetError, within_bound};
+use caudra_agent::session::persist::SessionWriter;
 use caudra_browser::render::FRAME_CSP;
+use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::SessionDatabase;
@@ -57,6 +59,9 @@ pub(crate) const NOT_PLAYABLE: &str =
     "Only audio and video play in the browser. Download this file instead.";
 pub(crate) const NOT_SVG: &str = "Only an SVG image opens in an SVG frame.";
 const SNIFF_BYTES: usize = 4096;
+/// How long a media request for a hash no stored session names waits for the saves queued
+/// before it, which the tool result that named the hash may still be in.
+const QUEUED_SAVES_WAIT: Duration = Duration::from_secs(5);
 const HTML_KIND: Kind = ("text/html; charset=utf-8", "html");
 pub(crate) const SVG_KIND: Kind = ("image/svg+xml", "svg");
 pub(crate) const PDF_KIND: Kind = ("application/pdf", "pdf");
@@ -505,7 +510,9 @@ pub(crate) async fn ranged(
 
 /// The stored file `hash` names, once a session the caller may see refers to
 /// it in a form `delivery` serves. `shown_in` is searched first, and only
-/// while it is visible.
+/// while it is visible. A session hands its clients a tool result before its
+/// writer stores it, so a hash no stored session names yet is looked up again
+/// once the saves queued so far are on disk.
 async fn open(
     state: Arc<NodeState>,
     hash: MediaHash,
@@ -515,25 +522,8 @@ async fn open(
     spawn_blocking(move || -> Result<MediaFile, Refusal> {
         let database =
             SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
-        let visible = state
-            .host
-            .session_visibility()
-            .snapshot(&state.state_dir)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let referenced = match delivery {
-            Delivery::Html => {
-                database.references_html_render_where(&hash, |id| visible.contains(id))
-            }
-            Delivery::Download | Delivery::Play | Delivery::Svg => {
-                let shown = shown_in.filter(|session| visible.contains(*session));
-                match shown.map(|session| database.references_media_in_session(&hash, session)) {
-                    Some(Ok(true)) => Ok(true),
-                    Some(Err(error)) => Err(error),
-                    _ => database.references_media_where(&hash, |id| visible.contains(id)),
-                }
-            }
-        };
-        if !referenced.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+        let referenced = || referenced(&state, &database, &hash, delivery, shown_in);
+        if !(referenced()? || (queued_saves_written(&state.state_dir) && referenced()?)) {
             return Err(StatusCode::NOT_FOUND.into());
         }
         let mut file =
@@ -554,6 +544,40 @@ async fn open(
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+/// Whether a session the caller may see now names `hash` in a form `delivery` serves.
+fn referenced(
+    state: &NodeState,
+    database: &SessionDatabase,
+    hash: &MediaHash,
+    delivery: Delivery,
+    shown_in: Option<SessionId>,
+) -> Result<bool, StatusCode> {
+    let visible = state
+        .host
+        .session_visibility()
+        .snapshot(&state.state_dir)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match delivery {
+        Delivery::Html => database.references_html_render_where(hash, |id| visible.contains(id)),
+        Delivery::Download | Delivery::Play | Delivery::Svg => {
+            let shown = shown_in.filter(|session| visible.contains(*session));
+            match shown.map(|session| database.references_media_in_session(hash, session)) {
+                Some(Ok(true)) => Ok(true),
+                Some(Err(error)) => Err(error),
+                _ => database.references_media_where(hash, |id| visible.contains(id)),
+            }
+        }
+    }
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Waits up to [`QUEUED_SAVES_WAIT`] for the saves this process's sessions queued so far to
+/// reach disk. False when none run here or the writer did not answer in time.
+fn queued_saves_written(state_dir: &StateDir) -> bool {
+    SessionWriter::running(state_dir)
+        .is_some_and(|writer| writer.flushed().recv_timeout(QUEUED_SAVES_WAIT).is_ok())
 }
 
 /// The kind of `file` from its first bytes, leaving it at its start.
@@ -653,14 +677,18 @@ pub(crate) fn content_type(bytes: &[u8]) -> Kind {
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use caudra_agent::code::output::{CodeCall, CodeOutput, HostedResult};
+    use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::native::html_render;
     use caudra_agent::{StoredSession, ToolOutput};
     use caudra_storage::id::SessionId;
     use caudra_storage::media::{MediaHash, MediaStore};
     use caudra_storage::sessions::{SessionDatabase, SessionLease};
+    use flume::Selector;
     use http::header::{
         ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
         CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, REFERRER_POLICY,
@@ -1254,6 +1282,51 @@ mod tests {
             request.bearer_auth(server.device_token())
         });
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    /// A session hands its clients a rendered page before its writer stores the call, so a
+    /// viewer that opens the page at once asks for a ticket the database cannot grant yet.
+    #[test]
+    fn a_frame_ticket_waits_for_the_queued_save_that_renders_the_page() {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir)
+            .put(HTML.as_bytes())
+            .unwrap();
+        let path = html_render::url(&media);
+        let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+        session.insert_tool_output(
+            CALL.into(),
+            ToolOutput::HtmlRender {
+                bytes: media.bytes,
+                media,
+                title: None,
+            },
+        );
+        let token = server.device_token();
+        let writer = SessionWriter::shared(&server.state_dir);
+        let pause = writer.pause();
+        writer.send(Arc::new(session));
+        let (replied, reply) = flume::bounded(1);
+        let reply = thread::scope(|scope| {
+            scope.spawn(|| {
+                let reply =
+                    server.send(Method::POST, &format!("{path}/{FRAME_TICKET}"), |request| {
+                        request.bearer_auth(&token)
+                    });
+                replied.send(reply).unwrap();
+            });
+            let answered_first = Selector::new()
+                .recv(pause.passes(), |_| None)
+                .recv(&reply, |reply| reply.ok())
+                .wait();
+            drop(pause);
+            answered_first.unwrap_or_else(|| reply.recv().unwrap())
+        });
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     }
 
     #[test]
