@@ -37,7 +37,8 @@ const PATH_WHAT = "Path"
 const PREVIEW_CUT = `Showing the first ${formatBytes(TEXT_PREVIEW_BYTES)}.`
 const PDF_TYPE = "application/pdf"
 const SAVE_KEY = "s"
-const EDITOR_PANELS = ".cm-panel"
+/** An editor panel or a PDF's find bar, each of which closes on Escape before the dialog does. */
+const OWNS_ESCAPE = '.cm-panel, [role="search"]'
 const META_SEPARATOR = " · "
 /** How long the estimate of edited text waits for typing to pause. */
 const ESTIMATE_DELAY_MS = 400
@@ -139,7 +140,7 @@ export default function AttachmentInspectorDialog({ sessionId, attachment, save,
           remove()
         }}
         onEscapeKeyDown={(event) => {
-          if (event.target instanceof Element && event.target.closest(EDITOR_PANELS)) return event.preventDefault()
+          if (event.target instanceof Element && event.target.closest(OWNS_ESCAPE)) return event.preventDefault()
           if (!dirty && !confirming) return
           event.preventDefault()
           if (confirming) keepEditing()

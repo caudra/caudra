@@ -9,6 +9,8 @@ import { mediaKey, type MediaItem } from "@/media/model"
 import ImageViewer from "./image-viewer"
 
 const Preview = lazy(() => import("./preview"))
+/** A find bar in the preview, which closes on Escape before the dialog does. */
+const FIND_BAR = '[role="search"]'
 
 export default function Lightbox({
   item,
@@ -43,6 +45,9 @@ export default function Lightbox({
         className="media-dialog"
         showCloseButton={false}
         aria-describedby={undefined}
+        onEscapeKeyDown={(event) => {
+          if (event.target instanceof Element && event.target.closest(FIND_BAR)) event.preventDefault()
+        }}
         onCloseAutoFocus={(event) => {
           event.preventDefault()
           if (trigger.current instanceof HTMLElement) trigger.current.focus()

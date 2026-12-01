@@ -16,8 +16,11 @@ const LARGE_BYTES = 9 * MIB
 const REWRITTEN_BYTES = 10 * MIB
 const PDF = "large-report.pdf"
 const WAV = "large-take.wav"
-const PAGES = ["First streamed page", "Second streamed page", "Third streamed page"]
+/** Enough pages that the last lies far below the first, out of the reach of the pages drawn near
+ * the view. */
+const PAGES = Array.from({ length: 6 }, (_, index) => `Streamed page ${index + 1}.`)
 const REWRITTEN_PAGE = "Rewritten first page"
+const THUMBNAILS_KEY = "caudra-pdf-thumbnails"
 const WAV_HEADER_BYTES = 44
 /** What `previewWav` plays in a second: 8 kHz of 8-bit mono. */
 const WAV_BYTES_PER_SECOND = 8000
@@ -106,9 +109,12 @@ test("Files streams PDFs and audio past what a read holds, in ranges of the vers
   const panel = page.getByTestId("center-pane")
   const changed = page.getByRole("status").filter({ hasText: CHANGED_ON_DISK })
 
+  // The thumbnail strip would draw every page of this PDF, and read each page's range.
+  await page.evaluate((key) => localStorage.setItem(key, "closed"), THUMBNAILS_KEY)
   await page.goto(`${session}?file=${PDF}`)
-  const text = panel.getByTestId("pdf-page").locator(".textLayer")
+  const text = panel.locator('[data-testid="pdf-page"][data-current] .textLayer')
   const next = panel.getByRole("button", { name: "Next page", exact: true })
+  const pageNumber = panel.getByRole("spinbutton", { name: "Page number" })
   await expect(text).toContainText(PAGES[0])
   await next.click()
   await expect(text).toContainText(PAGES[1])
@@ -116,9 +122,17 @@ test("Files streams PDFs and audio past what a read holds, in ranges of the vers
   await expect.poll(() => pdfRanges.some((range) => range.start > MIB && range.start < LARGE_BYTES - MIB), "the second page streams from the middle of the file").toBe(true)
   expect(pdfRanges.reduce((sum, range) => sum + range.bytes, 0), "the viewer reads a few ranges, never the file").toBeLessThan(MOVED_LIMIT)
 
+  // The last page's range leaves before the file changes and reaches the server after, so the
+  // server refuses it before the tab hears of the change.
+  const heldRanges: Route[] = []
+  const holdRanges = (route: Route) => (route.request().method() === "GET" ? void heldRanges.push(route) : route.fallback())
+  await page.route(PREVIEW, holdRanges)
+  await pageNumber.fill(String(PAGES.length))
+  await expect.poll(() => heldRanges.length, "the last page asks for its range").toBeGreaterThan(0)
   const heldPdf = await holdProbes(page)
   await writeFile(join(root, PDF), largePdf([REWRITTEN_PAGE, ...PAGES.slice(1)], LARGE_BYTES))
-  await next.click()
+  await page.unroute(PREVIEW, holdRanges)
+  for (const route of heldRanges) await route.continue()
   await expect(changed).toBeVisible()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-stream-changed.png`), animations: "disabled" })
   for (const route of heldPdf) await route.continue()
